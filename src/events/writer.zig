@@ -1,11 +1,14 @@
 //! Append-only events.jsonl writer.
 //!
 //! Each event is encoded into one buffer and written with a single write(2)
-//! on an O_APPEND fd, so a crash cannot interleave lines. Events that precede
-//! a mutation are synced with fdatasync before the supervisor lets the
-//! syscall continue (invariant 1); exec events are not synced on their own,
-//! the next synced event flushes them too. Readers must ignore a trailing
-//! line without '\n' (a write cut short by power loss).
+//! on an O_APPEND fd, so a crash cannot interleave lines. An event appended
+//! with `sync` is fdatasync'ed before append returns (invariant 1: the caller
+//! lets the syscall continue only after that). Other events are
+//! group-committed: the supervisor loop calls flushIfDue, which fdatasyncs
+//! once the oldest unsynced event is `interval_ms` old, and flush at session
+//! end. Any fdatasync also makes every earlier line durable, so after a crash
+//! the log is always a prefix. Readers must ignore a trailing line without
+//! '\n' (a write cut short by power loss).
 
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
@@ -18,6 +21,11 @@ pub const Writer = struct {
     buf: std.ArrayList(u8) = .empty,
     next_seq: u64 = 0,
     stats: *Stats,
+    /// Monotonic ms of the oldest event not yet synced, null if all synced.
+    dirty_since_ms: ?i64 = null,
+    /// Group-commit fdatasync failures (the events stay in the page cache;
+    /// they are lost only if the machine also crashes).
+    flush_errors: u64 = 0,
 
     pub fn nextSeq(w: *Writer) u64 {
         return w.next_seq;
@@ -38,7 +46,41 @@ pub const Writer = struct {
         if (sync) {
             try sys.fdatasync(w.fd);
             w.stats.fsyncs += 1;
+            w.dirty_since_ms = null;
+        } else if (w.dirty_since_ms == null) {
+            w.dirty_since_ms = monoMs();
         }
         return ev.seq;
     }
+
+    /// Milliseconds until the pending group commit is due; null if nothing
+    /// is pending.
+    pub fn msUntilDue(w: *const Writer, interval_ms: i64) ?i64 {
+        const since = w.dirty_since_ms orelse return null;
+        return @max(0, since + interval_ms - monoMs());
+    }
+
+    pub fn flushIfDue(w: *Writer, interval_ms: i64) void {
+        const due = w.msUntilDue(interval_ms) orelse return;
+        if (due == 0) w.flush();
+    }
+
+    /// fdatasync now if anything is pending.
+    pub fn flush(w: *Writer) void {
+        if (w.dirty_since_ms == null) return;
+        w.dirty_since_ms = null;
+        w.stats.fsyncs += 1;
+        w.stats.group_commits += 1;
+        sys.fdatasync(w.fd) catch {
+            if (w.flush_errors == 0)
+                sys.stderrPrint("hostgraph: fdatasync of the event log failed (errno {d}); events since the last sync are not durable\n", .{sys.last_errno});
+            w.flush_errors += 1;
+            w.stats.group_commit_errors += 1;
+        };
+    }
 };
+
+fn monoMs() i64 {
+    const t = sys.clockMonotonic();
+    return t.sec * 1000 + @divFloor(t.nsec, 1_000_000);
+}

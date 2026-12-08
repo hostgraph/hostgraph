@@ -32,17 +32,15 @@ const Op = event.Op;
 const Target = resolve.Target;
 const PATH_MAX = resolve.PATH_MAX;
 
-/// Which events are fdatasync'ed before the syscall continues.
+/// Which events are fdatasync'ed before the syscall continues (invariant 1).
 pub const FsyncPolicy = enum {
-    /// Every event that precedes a mutation (CLAUDE.md, transaction dir).
+    /// Events that must be durable first (see mustSync) are synced before the
+    /// syscall continues; the rest are group-committed by the supervisor loop
+    /// (at most --fsync-interval ms later, and at session end). Losing them
+    /// in a crash can only leave new files behind after rollback.
+    group,
+    /// Every event that precedes a mutation is synced before it continues.
     all,
-    /// Only events that record an original state (first touch of a path:
-    /// `before`, `to_before`, or the path's absence). Later events on the same
-    /// path (`prior`) are flushed by the next synced event. Invariant 1 still
-    /// holds: every original and its event are durable before the mutation.
-    /// After power loss the log is a prefix; it can miss trailing `prior`
-    /// events whose syscalls already ran.
-    first_touch,
 };
 
 pub const Verdict = union(enum) {
@@ -302,7 +300,7 @@ const Call = struct {
     }
 
     fn emit(c: *Call, ev: Event, sync: bool) ?u64 {
-        const s = sync and (c.h.fsync_policy == .all or recordsOriginal(ev));
+        const s = sync and (c.h.fsync_policy == .all or event.mustSync(ev));
         return c.h.emit(ev, s) catch null;
     }
 
@@ -731,11 +729,6 @@ const Call = struct {
     }
 };
 
-/// True if the event is the first touch of its path (or of its rename target).
-fn recordsOriginal(ev: Event) bool {
-    if (ev.prior == null) return true;
-    return ev.to != null and ev.to_prior == null;
-}
 
 fn dirIsEmpty(opath_fd: sys.fd_t) bool {
     var pb: [48]u8 = undefined;
