@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# E2E runner. Runs scenarios as root directly on this host (the sandbox VM or
+# a matrix VM, never a developer workstation), then checks for leaks.
+#
+#   test/e2e/run.sh              all scenarios
+#   test/e2e/run.sh NAME...      selected scenarios (file names without .sh)
+#
+# Exit 0 only if every scenario passed or was skipped (exit 77, feature not in
+# this kernel) and the host fingerprint is unchanged.
+set -u
+E2E=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$E2E/../.." && pwd)
+export E2E ROOT
+export HG_BIN=${HG_BIN:-$ROOT/zig-out/bin/hostgraph}
+export HG_HELPER=${HG_HELPER:-$ROOT/zig-out/bin/hg-testhelper}
+LOGS=/tmp/hg-e2e-logs
+export LOGS
+
+if [ "$(id -u)" != 0 ]; then
+    echo "run.sh: must run as root, on the sandbox or a matrix VM only (CLAUDE.md, invariant 8)" >&2
+    exit 2
+fi
+for b in "$HG_BIN" "$HG_HELPER"; do
+    [ -x "$b" ] || { echo "run.sh: missing $b (zig build first, or use test/remote.sh)" >&2; exit 2; }
+done
+command -v python3 >/dev/null || { echo "run.sh: python3 is required" >&2; exit 2; }
+
+rm -rf "$LOGS" /tmp/hg-e2e
+mkdir -p "$LOGS"
+
+if [ $# -gt 0 ]; then
+    scenarios=("$@")
+else
+    scenarios=()
+    for f in "$E2E"/scenarios/*.sh; do scenarios+=("$(basename "$f" .sh)"); done
+fi
+
+echo "host: $(hostname)  kernel: $(uname -r)  $(. /etc/os-release && echo "$PRETTY_NAME")"
+"$HG_BIN" probe | sed 's/^/  probe: /'
+
+"$E2E/fingerprint.sh" > "$LOGS/fingerprint-before.txt"
+
+# Test package, built from sources in the repo.
+"$E2E/pkg/build.sh" "$LOGS/pkg" > "$LOGS/pkg-build.log" 2>&1 || { echo "run.sh: building hostgraph-testpkg failed:"; cat "$LOGS/pkg-build.log"; exit 1; }
+export HG_TESTPKG_DEB="$LOGS/pkg/hostgraph-testpkg.deb"
+
+pass=0; fail=0; skip=0; failed=()
+for s in "${scenarios[@]}"; do
+    f="$E2E/scenarios/$s.sh"
+    if [ ! -f "$f" ]; then echo "FAIL  $s (no such scenario)"; fail=$((fail+1)); failed+=("$s"); continue; fi
+    start=$(date +%s.%N)
+    timeout --kill-after=10 300 bash "$f" > "$LOGS/$s.log" 2>&1
+    rc=$?
+    dur=$(awk -v a="$start" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1fs", b-a}')
+    case $rc in
+        0) echo "PASS  $s ($dur)"; pass=$((pass+1)) ;;
+        77) echo "SKIP  $s ($dur): $(tail -n 1 "$LOGS/$s.log")"; skip=$((skip+1)) ;;
+        *) echo "FAIL  $s (exit $rc, $dur)"; fail=$((fail+1)); failed+=("$s")
+           sed 's/^/    | /' "$LOGS/$s.log" | tail -n 40 ;;
+    esac
+done
+
+rm -rf /tmp/hg-e2e
+"$E2E/fingerprint.sh" > "$LOGS/fingerprint-after.txt"
+leak=0
+if ! diff -u "$LOGS/fingerprint-before.txt" "$LOGS/fingerprint-after.txt" > "$LOGS/fingerprint.diff"; then
+    leak=1
+    echo "LEAK  host state changed during the suite:"
+    sed 's/^/    | /' "$LOGS/fingerprint.diff" | head -n 60
+fi
+
+echo "summary: $pass passed, $fail failed, $skip skipped, leak check $([ $leak = 0 ] && echo clean || echo FAILED)  (logs: $LOGS)"
+[ $fail = 0 ] && [ $leak = 0 ]

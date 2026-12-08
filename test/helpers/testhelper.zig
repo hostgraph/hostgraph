@@ -1,0 +1,281 @@
+//! hg-testhelper: issues syscalls that coreutils does not, for e2e scenarios.
+//! Exit codes: 0 ok, 1 unexpected result, 2 usage, 77 not supported by this
+//! kernel (scenario is skipped).
+
+const std = @import("std");
+const sys = @import("sys");
+const landlock = @import("landlock");
+const linux = std.os.linux;
+
+fn out(comptime fmt: []const u8, args: anytype) void {
+    var b: [512]u8 = undefined;
+    const s = std.fmt.bufPrint(&b, fmt, args) catch return;
+    _ = sys.write(1, s) catch {};
+}
+
+fn fail(comptime what: []const u8) noreturn {
+    out("{s} failed: errno={d}\n", .{ what, sys.last_errno });
+    sys.exit(1);
+}
+
+fn z(buf: []u8, s: []const u8) [:0]const u8 {
+    return sys.bufPrintZ(buf, "{s}", .{s});
+}
+
+fn raw(nr: linux.syscalls.X64, a: anytype) usize {
+    const A = @TypeOf(a);
+    var v: [6]usize = @splat(0);
+    inline for (@typeInfo(A).@"struct".field_names, 0..) |name, i| {
+        const x = @field(a, name);
+        v[i] = switch (@typeInfo(@TypeOf(x))) {
+            .pointer => @intFromPtr(x),
+            .int, .comptime_int => if (@TypeOf(x) == i32 or (@TypeOf(x) == comptime_int and x < 0)) @bitCast(@as(isize, x)) else x,
+            else => @compileError("bad arg"),
+        };
+    }
+    return linux.syscall6(@enumFromInt(@intFromEnum(nr)), v[0], v[1], v[2], v[3], v[4], v[5]);
+}
+
+fn chk(rc: usize, comptime what: []const u8) usize {
+    return sys.check(rc) catch fail(what);
+}
+
+fn skipIfNosys(rc: usize) void {
+    if (sys.errnoOf(rc) == sys.ENOSYS) {
+        out("ENOSYS: not supported by this kernel\n", .{});
+        sys.exit(77);
+    }
+}
+
+pub fn main(init: std.process.Init.Minimal) u8 {
+    const args = init.args.vector;
+    if (args.len < 2) return 2;
+    const cmd = std.mem.span(args[1]);
+    var b1: [4096]u8 = undefined;
+    var b2: [4096]u8 = undefined;
+    var b3: [4096]u8 = undefined;
+    const a = struct {
+        fn get(v: []const [*:0]const u8, i: usize) []const u8 {
+            if (i >= v.len) {
+                out("missing argument {d}\n", .{i});
+                sys.exit(2);
+            }
+            return std.mem.span(v[i]);
+        }
+    }.get;
+
+    if (std.mem.eql(u8, cmd, "openat2-write")) {
+        const how = sys.OpenHow{ .flags = sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, .mode = 0o644, .resolve = 0 };
+        const fd = sys.openat2(sys.AT_FDCWD, z(&b1, a(args, 2)), &how) catch fail("openat2");
+        sys.writeAll(fd, a(args, 3)) catch fail("write");
+        sys.close(fd);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "openat2-inroot")) {
+        // openat2(dirfd, "/name", RESOLVE_IN_ROOT): "/" means dirfd.
+        const dfd = sys.open(z(&b1, a(args, 2)), sys.O_PATH | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch fail("open dir");
+        const how = sys.OpenHow{ .flags = sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, .mode = 0o644, .resolve = sys.RESOLVE_IN_ROOT };
+        const fd = sys.openat2(dfd, z(&b2, a(args, 3)), &how) catch fail("openat2");
+        sys.writeAll(fd, a(args, 4)) catch fail("write");
+        sys.close(fd);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "tmpfile-link")) {
+        // tmpfile-link DIR NEWPATH CONTENT empty|proc
+        const fd = sys.open(z(&b1, a(args, 2)), sys.O_TMPFILE | sys.O_WRONLY | sys.O_CLOEXEC, 0o644) catch fail("open O_TMPFILE");
+        sys.writeAll(fd, a(args, 4)) catch fail("write");
+        const new = z(&b2, a(args, 3));
+        if (std.mem.eql(u8, a(args, 5), "empty")) {
+            _ = chk(raw(.linkat, .{ fd, "", sys.AT_FDCWD, new.ptr, sys.AT_EMPTY_PATH }), "linkat AT_EMPTY_PATH");
+        } else {
+            const p = sys.bufPrintZ(&b3, "/proc/self/fd/{d}", .{fd});
+            _ = chk(raw(.linkat, .{ sys.AT_FDCWD, p.ptr, sys.AT_FDCWD, new.ptr, sys.AT_SYMLINK_FOLLOW }), "linkat /proc/self/fd");
+        }
+        sys.close(fd);
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "io-uring")) {
+        var params: [120]u8 = @splat(0);
+        const rc = raw(.io_uring_setup, .{ @as(usize, 4), &params });
+        const e = sys.errnoOf(rc);
+        out("io_uring_setup errno={d}\n", .{e});
+        if (e == 0) sys.close(@intCast(rc));
+        return if (e == sys.EPERM) 0 else 1;
+    }
+    if (std.mem.eql(u8, cmd, "write-loop")) {
+        // write-loop PATH COUNT INTERVAL_MS: append a line COUNT times.
+        const path = z(&b1, a(args, 2));
+        const count = std.fmt.parseInt(u32, a(args, 3), 10) catch return 2;
+        const ms = std.fmt.parseInt(u32, a(args, 4), 10) catch return 2;
+        out("ready pid={d}\n", .{sys.getpid()});
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            const fd = sys.open(path, sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND | sys.O_CLOEXEC, 0o644) catch {
+                out("open errno={d} after {d} writes\n", .{ sys.last_errno, i });
+                return 3;
+            };
+            sys.writeAll(fd, "line\n") catch {};
+            sys.close(fd);
+            const ts = sys.timespec{ .sec = ms / 1000, .nsec = @as(i64, ms % 1000) * 1_000_000 };
+            _ = linux.syscall2(.nanosleep, @intFromPtr(&ts), 0);
+        }
+        out("done {d} writes\n", .{count});
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "fchmod-ro")) {
+        const fd = sys.open(z(&b1, a(args, 2)), sys.O_RDONLY | sys.O_CLOEXEC, 0) catch fail("open");
+        const mode = std.fmt.parseInt(u32, a(args, 3), 8) catch return 2;
+        _ = chk(raw(.fchmod, .{ fd, mode }), "fchmod");
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "fchown-ro")) {
+        const fd = sys.open(z(&b1, a(args, 2)), sys.O_RDONLY | sys.O_CLOEXEC, 0) catch fail("open");
+        const uid = std.fmt.parseInt(u32, a(args, 3), 10) catch return 2;
+        const gid = std.fmt.parseInt(u32, a(args, 4), 10) catch return 2;
+        _ = chk(raw(.fchown, .{ fd, uid, gid }), "fchown");
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "fsetxattr-ro")) {
+        const fd = sys.open(z(&b1, a(args, 2)), sys.O_RDONLY | sys.O_CLOEXEC, 0) catch fail("open");
+        const v = a(args, 4);
+        _ = chk(raw(.fsetxattr, .{ fd, z(&b2, a(args, 3)).ptr, v.ptr, v.len, @as(usize, 0) }), "fsetxattr");
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "fremovexattr-ro")) {
+        const fd = sys.open(z(&b1, a(args, 2)), sys.O_RDONLY | sys.O_CLOEXEC, 0) catch fail("open");
+        _ = chk(raw(.fremovexattr, .{ fd, z(&b2, a(args, 3)).ptr }), "fremovexattr");
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "setxattrat")) {
+        // struct xattr_args { __aligned_u64 value; __u32 size; __u32 flags; }
+        const v = a(args, 4);
+        var xa: extern struct { value: u64, size: u32, flags: u32 } = .{ .value = @intFromPtr(v.ptr), .size = @intCast(v.len), .flags = 0 };
+        const rc = raw(.setxattrat, .{ sys.AT_FDCWD, z(&b1, a(args, 2)).ptr, @as(usize, 0), z(&b2, a(args, 3)).ptr, &xa, @as(usize, 16) });
+        skipIfNosys(rc);
+        _ = chk(rc, "setxattrat");
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "removexattrat")) {
+        const rc = raw(.removexattrat, .{ sys.AT_FDCWD, z(&b1, a(args, 2)).ptr, @as(usize, 0), z(&b2, a(args, 3)).ptr });
+        skipIfNosys(rc);
+        _ = chk(rc, "removexattrat");
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "file-setattr")) {
+        // struct file_attr { u64 fa_xflags; u32 fa_extsize, fa_nextents, fa_projid, fa_cowextsize; } (24 bytes)
+        const FileAttr = extern struct { xflags: u64, extsize: u32, nextents: u32, projid: u32, cowextsize: u32 };
+        var fa = std.mem.zeroes(FileAttr);
+        const path = z(&b1, a(args, 2));
+        const g = raw(.file_getattr, .{ sys.AT_FDCWD, path.ptr, &fa, @as(usize, 24), @as(usize, 0) });
+        skipIfNosys(g);
+        _ = chk(g, "file_getattr");
+        fa.xflags |= 0x80; // FS_XFLAG_NODUMP
+        fa.nextents = 0; // must be zero on set
+        const rc = raw(.file_setattr, .{ sys.AT_FDCWD, path.ptr, &fa, @as(usize, 24), @as(usize, 0) });
+        _ = chk(rc, "file_setattr");
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "mknod-fifo")) {
+        _ = chk(raw(.mknodat, .{ sys.AT_FDCWD, z(&b1, a(args, 2)).ptr, @as(usize, sys.S_IFIFO | 0o640), @as(usize, 0) }), "mknodat");
+        _ = chk(raw(.mknod, .{ z(&b2, a(args, 3)).ptr, @as(usize, sys.S_IFIFO | 0o600), @as(usize, 0) }), "mknod");
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "handle-write")) {
+        // handle-write PATH CONTENT: name_to_handle_at + open_by_handle_at(O_WRONLY|O_TRUNC)
+        const path = z(&b1, a(args, 2));
+        var fh: [8 + 128]u8 align(8) = @splat(0);
+        std.mem.writeInt(u32, fh[0..4], 128, .little);
+        var mount_id: i32 = 0;
+        _ = chk(raw(.name_to_handle_at, .{ sys.AT_FDCWD, path.ptr, &fh, &mount_id, @as(usize, 0) }), "name_to_handle_at");
+        const sp = std.mem.findScalarLast(u8, path, '/') orelse return 2;
+        const dir = sys.bufPrintZ(&b2, "{s}", .{if (sp == 0) "/" else path[0..sp]});
+        const mfd = sys.open(dir, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch fail("open mount dir");
+        const fd: i32 = @intCast(chk(raw(.open_by_handle_at, .{ mfd, &fh, @as(usize, sys.O_WRONLY | sys.O_TRUNC | sys.O_CLOEXEC) }), "open_by_handle_at"));
+        sys.writeAll(fd, a(args, 3)) catch fail("write");
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "rename-exchange")) {
+        _ = chk(raw(.renameat2, .{ sys.AT_FDCWD, z(&b1, a(args, 2)).ptr, sys.AT_FDCWD, z(&b2, a(args, 3)).ptr, @as(usize, sys.RENAME_EXCHANGE) }), "renameat2 RENAME_EXCHANGE");
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "raw-syscalls")) return rawSyscalls(a(args, 2));
+    if (std.mem.eql(u8, cmd, "landlock-run")) {
+        // landlock-run DIR CMD ARGS...: protect DIR with the same ruleset as
+        // `trace --landlock`, without the supervisor, and exec CMD.
+        const abi = landlock.abiVersion();
+        const r = landlock.buildAllExcept(a(args, 2), abi) catch {
+            out("{s}\n", .{landlock.decisionText(abi)});
+            sys.exit(77);
+        };
+        out("landlock abi={d} rules={d} build_us={d}\n", .{ abi, r.rules, r.build_ns / 1000 });
+        landlock.restrictSelf(r.fd) catch fail("landlock_restrict_self");
+        const exe = z(&b1, a(args, 3));
+        const envp = [_:null]?[*:0]const u8{};
+        _ = raw(.execve, .{ exe.ptr, args[3..].ptr, &envp });
+        fail("execve");
+    }
+    if (std.mem.eql(u8, cmd, "execveat")) {
+        // execveat(AT_FDCWD, PATH, [PATH], envp, 0)
+        const path = z(&b1, a(args, 2));
+        const argv = [_:null]?[*:0]const u8{path.ptr};
+        const envp = [_:null]?[*:0]const u8{};
+        const rc = raw(.execveat, .{ sys.AT_FDCWD, path.ptr, &argv, &envp, @as(usize, 0) });
+        out("execveat failed: errno={d}\n", .{sys.errnoOf(rc)});
+        return 1;
+    }
+    out("unknown command {s}\n", .{cmd});
+    return 2;
+}
+
+/// Exercise the legacy (non-*at) and *at syscall numbers in DIR with raw
+/// syscalls, so the test does not depend on which variant libc picks.
+/// DIR/existing must exist with some content.
+fn rawSyscalls(dir: []const u8) u8 {
+    var p: [16][512]u8 = undefined;
+    const ex = sys.bufPrintZ(&p[0], "{s}/existing", .{dir});
+    const cr = sys.bufPrintZ(&p[1], "{s}/creat.txt", .{dir});
+    const op = sys.bufPrintZ(&p[2], "{s}/open.txt", .{dir});
+    const rn = sys.bufPrintZ(&p[3], "{s}/renamed.txt", .{dir});
+    const hd = sys.bufPrintZ(&p[4], "{s}/hard", .{dir});
+    const sy = sys.bufPrintZ(&p[5], "{s}/sym", .{dir});
+    const dd = sys.bufPrintZ(&p[6], "{s}/d", .{dir});
+
+    const fd1: i32 = @intCast(chk(raw(.creat, .{ cr.ptr, @as(usize, 0o644) }), "creat"));
+    sys.writeAll(fd1, "c") catch {};
+    sys.close(fd1);
+    const fd2: i32 = @intCast(chk(raw(.open, .{ op.ptr, @as(usize, sys.O_CREAT | sys.O_WRONLY), @as(usize, 0o644) }), "open"));
+    sys.writeAll(fd2, "o") catch {};
+    sys.close(fd2);
+    _ = chk(raw(.truncate, .{ ex.ptr, @as(usize, 1) }), "truncate");
+    _ = chk(raw(.chmod, .{ ex.ptr, @as(usize, 0o600) }), "chmod");
+    _ = chk(raw(.chown, .{ ex.ptr, @as(usize, 0), @as(usize, 0) }), "chown");
+    _ = chk(raw(.setxattr, .{ ex.ptr, "user.hg", "1", @as(usize, 1), @as(usize, 0) }), "setxattr");
+    _ = chk(raw(.lsetxattr, .{ ex.ptr, "user.hg2", "2", @as(usize, 1), @as(usize, 0) }), "lsetxattr");
+    _ = chk(raw(.removexattr, .{ ex.ptr, "user.hg" }), "removexattr");
+    _ = chk(raw(.lremovexattr, .{ ex.ptr, "user.hg2" }), "lremovexattr");
+    _ = chk(raw(.link, .{ ex.ptr, hd.ptr }), "link");
+    _ = chk(raw(.symlink, .{ "existing", sy.ptr }), "symlink");
+    _ = chk(raw(.lchown, .{ sy.ptr, @as(usize, 0), @as(usize, 0) }), "lchown");
+    _ = chk(raw(.mkdir, .{ dd.ptr, @as(usize, 0o755) }), "mkdir");
+    _ = chk(raw(.rmdir, .{dd.ptr}), "rmdir");
+    _ = chk(raw(.rename, .{ op.ptr, rn.ptr }), "rename");
+    _ = chk(raw(.unlink, .{cr.ptr}), "unlink");
+
+    const d2 = sys.bufPrintZ(&p[7], "{s}/d2", .{dir});
+    const hd2 = sys.bufPrintZ(&p[8], "{s}/hard2", .{dir});
+    const sy2 = sys.bufPrintZ(&p[9], "{s}/sym2", .{dir});
+    const rn2 = sys.bufPrintZ(&p[10], "{s}/renamed2.txt", .{dir});
+    const at = sys.AT_FDCWD;
+    _ = chk(raw(.mkdirat, .{ at, d2.ptr, @as(usize, 0o755) }), "mkdirat");
+    _ = chk(raw(.unlinkat, .{ at, d2.ptr, @as(usize, sys.AT_REMOVEDIR) }), "unlinkat AT_REMOVEDIR");
+    _ = chk(raw(.fchmodat, .{ at, ex.ptr, @as(usize, 0o640) }), "fchmodat");
+    const f2 = raw(.fchmodat2, .{ at, ex.ptr, @as(usize, 0o644), @as(usize, 0) });
+    if (sys.errnoOf(f2) == sys.ENOSYS) out("fchmodat2: ENOSYS\n", .{}) else _ = chk(f2, "fchmodat2");
+    _ = chk(raw(.fchownat, .{ at, ex.ptr, @as(usize, 0), @as(usize, 0), @as(usize, 0) }), "fchownat");
+    _ = chk(raw(.linkat, .{ at, ex.ptr, at, hd2.ptr, @as(usize, 0) }), "linkat");
+    _ = chk(raw(.symlinkat, .{ "existing", at, sy2.ptr }), "symlinkat");
+    _ = chk(raw(.renameat, .{ at, rn.ptr, at, rn2.ptr }), "renameat");
+    _ = chk(raw(.unlinkat, .{ at, hd2.ptr, @as(usize, 0) }), "unlinkat");
+    out("ok\n", .{});
+    return 0;
+}

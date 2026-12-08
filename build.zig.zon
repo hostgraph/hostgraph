@@ -1,0 +1,13 @@
+.{
+    .name = .hostgraph,
+    .version = "0.0.0",
+    .fingerprint = 0x8a2df2a5d6aab17c,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "test/helpers",
+    },
+}

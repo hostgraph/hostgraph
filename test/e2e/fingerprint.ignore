@@ -1,0 +1,17 @@
+# Regexes (grep -E) for fingerprint lines that change on an idle host.
+# Every entry says why it is volatile. Keep this list short: anything here is
+# a blind spot of the leak check.
+
+# Kernel caches and counters, change with any activity.
+^fs\.dentry-state =
+^fs\.inode-nr =
+^fs\.inode-state =
+^fs\.file-nr =
+^fs\.quota\.
+^fs\.aio-nr =
+^kernel\.ns_last_pid =
+^kernel\.pty\.nr =
+^net\.netfilter\.nf_conntrack_count =
+# Random on every read.
+^kernel\.random\.uuid =
+^kernel\.random\.entropy_avail =

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Host state fingerprint for leak detection. run.sh takes one before and one
+# after the suite and diffs them; any difference fails the run.
+#
+# Covers: /etc (type, mode, owner, symlink target, content hash), installed
+# packages, enabled/masked units, sysctl (minus volatile keys), leftover
+# Hostgraph cgroups, leftover test paths.
+#
+# Lines matching a regex in fingerprint.ignore are dropped (each with a reason).
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+ignore=$(grep -v -E '^\s*(#|$)' "$here/fingerprint.ignore")
+
+emit() {
+    if [ -n "$ignore" ]; then grep -v -E -e "$ignore"; else cat; fi
+}
+
+{
+    echo "### /etc entries: type mode owner path -> target"
+    find /etc -xdev -printf '%y %#m %u:%g %p -> %l\n' 2>/dev/null | LC_ALL=C sort
+    echo "### /etc content"
+    find /etc -xdev -type f -print0 2>/dev/null | LC_ALL=C sort -z | xargs -0 -r sha256sum 2>/dev/null
+    echo "### packages"
+    dpkg-query -W -f='${db:Status-Abbrev} ${Package}:${Architecture} ${Version}\n' | LC_ALL=C sort
+    echo "### unit files enabled/masked"
+    systemctl list-unit-files --no-legend --no-pager --state=enabled,masked 2>/dev/null | awk '{print $1, $2}' | LC_ALL=C sort
+    echo "### sysctl"
+    sysctl -a 2>/dev/null | LC_ALL=C sort
+    echo "### hostgraph cgroups"
+    find /sys/fs/cgroup/hostgraph -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort
+    echo "### test paths"
+    ls -d /etc/hostgraph-test /etc/hostgraph-testpkg /tmp/hg-e2e 2>/dev/null
+} | emit

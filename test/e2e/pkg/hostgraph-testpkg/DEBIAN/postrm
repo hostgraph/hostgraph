@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+if [ "$1" = purge ]; then
+    rm -f /etc/hostgraph-testpkg/postinst-wrote
+    rmdir /etc/hostgraph-testpkg 2>/dev/null || true
+fi

@@ -1,0 +1,12 @@
+//! Unit test root: pure modules only, so `zig build test` runs on any host
+//! (including macOS) without root.
+
+test {
+    _ = @import("supervisor/filter.zig");
+    _ = @import("supervisor/syscalls.zig");
+    _ = @import("supervisor/procs.zig");
+    _ = @import("events/json.zig");
+    _ = @import("events/event.zig");
+    _ = @import("capture/pathutil.zig");
+    _ = @import("landlock.zig");
+}
