@@ -29,5 +29,5 @@ emit() {
     echo "### hostgraph cgroups"
     find /sys/fs/cgroup/hostgraph -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort
     echo "### test paths"
-    ls -d /etc/hostgraph-test /etc/hostgraph-testpkg /tmp/hg-e2e 2>/dev/null
+    ls -d /etc/hostgraph-test /etc/hostgraph-testpkg "${HG_E2E_DIR:-/var/tmp/hg-e2e}" 2>/dev/null
 } | emit

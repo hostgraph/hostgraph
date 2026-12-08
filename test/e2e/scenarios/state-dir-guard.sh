@@ -9,7 +9,7 @@ hg -- sh -c '
   truncate -s 0 "$ev" && echo "truncate succeeded"
   echo x > "$(dirname "$ev")/meta.json" && echo "overwrite succeeded"
   echo x > '"$STATE"'/planted && echo "create succeeded"
-  mv "$ev" /tmp/stolen && echo "mv succeeded"
+  mv "$ev" '"$S"'/stolen && echo "mv succeeded"
   python3 -c "import os,sys; os.truncate(sys.argv[1], 0)" "$ev" 2>/dev/null && echo "truncate(2) succeeded"
   true' > "$S/out" 2>&1
 cat "$S/out"

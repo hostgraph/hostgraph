@@ -34,8 +34,12 @@ remote_main() {
     local u
     for u in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
         if have_unit "$u"; then
-            systemctl disable --now "$u" >/dev/null 2>&1 || warn "could not disable $u"
-            log "disabled $u"
+            if [ "$(systemctl is-enabled "$u" 2>/dev/null)" = disabled ] && ! systemctl is-active -q "$u"; then
+                log "$u: already disabled"
+            else
+                systemctl disable --now "$u" >/dev/null 2>&1 || warn "could not disable $u"
+                log "disabled $u"
+            fi
         else
             log "$u: not installed"
         fi
@@ -45,7 +49,11 @@ remote_main() {
         have_unit "$u" && systemctl stop "$u" 2>/dev/null || true
     done
     if command -v snap >/dev/null 2>&1; then
-        snap refresh --hold >/dev/null && log "snap refreshes held" || warn "snap refresh --hold failed"
+        if snap refresh --time 2>/dev/null | grep -q '^hold: *forever'; then
+            log "snap refreshes: already held"
+        else
+            snap refresh --hold >/dev/null && log "snap refreshes held" || warn "snap refresh --hold failed"
+        fi
     else
         log "snap: not installed"
     fi

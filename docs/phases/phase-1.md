@@ -263,9 +263,10 @@ transactions (the phase 0 goal, a session with a checkpoint, a filename with
 `\x1b[31m` and a non-UTF-8 byte), `show`, `show --tree`, `--json` parsed by
 Python and compared with the log, `list`; no line over 80 columns.
 
-### 4. Kernel matrix
+### 4. Kernel matrix (done)
 
 - **Targets**: `alias` or `alias@kernel` (`hg-u24@5.15`, `hg-u24@default`).
+  A plain alias runs on the kernel the machine is running now.
   `test/matrix/targets` lists the full matrix, one target per line.
 - **`test/remote.sh <target>[,<target>...]|all [scenario...]`**: builds once,
   runs different hosts in parallel and targets on the same host one after
@@ -273,15 +274,15 @@ Python and compared with the log, `list`; no line over 80 columns.
   as today (live output). Several: one log per target in
   `test/matrix/logs/` (gitignored), one line per finished target, then a
   summary table, then the FAIL and LEAK excerpts. Exit 0 only if every target
-  ran and passed with a clean leak check. Hosts with more than one kernel end
-  on their default kernel.
+  ran and passed with a clean leak check. A machine that was booted into a
+  kernel ends on its default kernel.
 
   ```
-  target           kernel                     pass fail skip  leak   time
-  hg-sandbox       7.0.0-38-generic             38    0    0  clean  4m12s
-  hg-u24@default   6.8.0-151-generic            36    0    2  clean  4m40s
-  hg-u24@5.15      5.15.227-0515227-generic     35    0    3  clean  5m02s
-  hg-deb13         6.12.x                        -    -    -  -      unreachable
+  target           kernel                      pass fail skip  leak          time
+  hg-sandbox       7.0.0-38-generic              31    0    0  clean        0m13s
+  hg-u24@default   6.8.0-151-generic             29    0    2  clean        0m13s
+  hg-u24@5.15      5.15.227-0515227-generic      28    0    3  clean        0m35s
+  hg-deb13         6.12.118+deb13-cloud-amd64    29    0    2  clean        0m11s
   ```
 
   `run.sh` prints a final machine-readable line
