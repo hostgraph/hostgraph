@@ -1,0 +1,61 @@
+const std = @import("std");
+
+// Hostgraph ships one static x86_64 Linux binary without libc. `zig build`
+// cross-compiles it from any host. `zig build test` runs the unit tests on the
+// host: only pure modules (no syscalls) are part of the unit tests, so they run
+// anywhere, including macOS. Everything that needs a Linux kernel is covered by
+// the e2e suite (test/e2e, run as root on the sandbox or matrix VMs).
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{
+        .default_target = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .none },
+    });
+    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
+
+    const exe = b.addExecutable(.{
+        .name = "hostgraph",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = false,
+        }),
+    });
+    b.installArtifact(exe);
+
+    // Test helper used by e2e scenarios: issues syscalls that coreutils does not
+    // (openat2, O_TMPFILE + linkat, io_uring_setup, legacy syscall numbers, ...).
+    const sys_mod = b.createModule(.{
+        .root_source_file = b.path("src/linux/sys.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const helper = b.addExecutable(.{
+        .name = "hg-testhelper",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/helpers/testhelper.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = false,
+            .imports = &.{
+                .{ .name = "sys", .module = sys_mod },
+                .{ .name = "landlock", .module = b.createModule(.{
+                    .root_source_file = b.path("src/landlock.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                }) },
+            },
+        }),
+    });
+    b.installArtifact(helper);
+
+    const unit = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/unit_tests.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const run_unit = b.addRunArtifact(unit);
+    const test_step = b.step("test", "Run unit tests (no root, any host)");
+    test_step.dependOn(&run_unit.step);
+}

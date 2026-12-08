@@ -1,0 +1,605 @@
+//! Thin raw-syscall layer for x86_64 Linux.
+//!
+//! We call `std.os.linux.syscallN` directly with plain integers and our own
+//! kernel-ABI structs instead of the typed std wrappers: the kernel ABI is
+//! stable, the std wrappers change between Zig releases. Everything here is
+//! x86_64-specific on purpose (CLAUDE.md: x86_64 only for now).
+//!
+//! Errors: every wrapper returns `error.Sys` and stores the errno in
+//! `last_errno`. The supervisor is single-threaded, so a global is fine.
+
+const std = @import("std");
+const linux = std.os.linux;
+const SYS = linux.SYS;
+
+pub var last_errno: u16 = 0;
+pub const Error = error{Sys};
+
+pub inline fn check(rc: usize) Error!usize {
+    const s: isize = @bitCast(rc);
+    if (s < 0 and s > -4096) {
+        last_errno = @intCast(-s);
+        return error.Sys;
+    }
+    return rc;
+}
+
+/// errno of a raw return value, 0 if it is not an error.
+pub inline fn errnoOf(rc: usize) u16 {
+    const s: isize = @bitCast(rc);
+    return if (s < 0 and s > -4096) @intCast(-s) else 0;
+}
+
+pub const fd_t = i32;
+
+// ---------------------------------------------------------------- errno
+pub const EPERM = 1;
+pub const ENOENT = 2;
+pub const ESRCH = 3;
+pub const EINTR = 4;
+pub const EIO = 5;
+pub const E2BIG = 7;
+pub const EBADF = 9;
+pub const ECHILD = 10;
+pub const EAGAIN = 11;
+pub const ENOMEM = 12;
+pub const EACCES = 13;
+pub const EFAULT = 14;
+pub const EBUSY = 16;
+pub const EEXIST = 17;
+pub const EXDEV = 18;
+pub const ENOTDIR = 20;
+pub const EISDIR = 21;
+pub const EINVAL = 22;
+pub const ENOSPC = 28;
+pub const EROFS = 30;
+pub const ERANGE = 34;
+pub const ENAMETOOLONG = 36;
+pub const ENOSYS = 38;
+pub const ENOTEMPTY = 39;
+pub const ELOOP = 40;
+pub const ENODATA = 61;
+pub const EOPNOTSUPP = 95;
+
+// ---------------------------------------------------------------- open flags
+pub const O_RDONLY: u32 = 0o0;
+pub const O_WRONLY: u32 = 0o1;
+pub const O_RDWR: u32 = 0o2;
+pub const O_ACCMODE: u32 = 0o3;
+pub const O_CREAT: u32 = 0o100;
+pub const O_EXCL: u32 = 0o200;
+pub const O_NOCTTY: u32 = 0o400;
+pub const O_TRUNC: u32 = 0o1000;
+pub const O_APPEND: u32 = 0o2000;
+pub const O_NONBLOCK: u32 = 0o4000;
+pub const O_DIRECTORY: u32 = 0o200000;
+pub const O_NOFOLLOW: u32 = 0o400000;
+pub const O_NOATIME: u32 = 0o1000000;
+pub const O_CLOEXEC: u32 = 0o2000000;
+pub const O_PATH: u32 = 0o10000000;
+pub const O_TMPFILE_FLAG: u32 = 0o20000000; // __O_TMPFILE
+pub const O_TMPFILE: u32 = O_TMPFILE_FLAG | O_DIRECTORY;
+
+/// Flags that make an open() a potential mutation.
+pub const O_WRITE_MASK: u32 = O_WRONLY | O_RDWR | O_TRUNC | O_CREAT;
+
+pub const AT_FDCWD: i32 = -100;
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+pub const AT_REMOVEDIR: u32 = 0x200;
+pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
+pub const AT_EMPTY_PATH: u32 = 0x1000;
+
+pub const RENAME_NOREPLACE: u32 = 1;
+pub const RENAME_EXCHANGE: u32 = 2;
+pub const RENAME_WHITEOUT: u32 = 4;
+
+pub const RESOLVE_IN_ROOT: u64 = 0x10;
+
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFSOCK: u32 = 0o140000;
+pub const S_IFLNK: u32 = 0o120000;
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFBLK: u32 = 0o060000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFIFO: u32 = 0o010000;
+
+pub const F_GETFL: i32 = 3;
+
+// ---------------------------------------------------------------- structs
+pub const Statx = extern struct {
+    mask: u32,
+    blksize: u32,
+    attributes: u64,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    _spare0: u16,
+    ino: u64,
+    size: u64,
+    blocks: u64,
+    attributes_mask: u64,
+    atime: [16]u8,
+    btime: [16]u8,
+    ctime: [16]u8,
+    mtime: [16]u8,
+    rdev_major: u32,
+    rdev_minor: u32,
+    dev_major: u32,
+    dev_minor: u32,
+    _rest: [112]u8,
+};
+comptime {
+    std.debug.assert(@sizeOf(Statx) == 256);
+}
+pub const STATX_BASIC_STATS: u32 = 0x7ff;
+pub const STATX_BTIME: u32 = 0x800;
+
+pub const iovec = extern struct { base: usize, len: usize };
+
+pub const pollfd = extern struct { fd: i32, events: i16, revents: i16 };
+pub const POLLIN: i16 = 0x1;
+pub const POLLPRI: i16 = 0x2;
+pub const POLLERR: i16 = 0x8;
+pub const POLLHUP: i16 = 0x10;
+pub const POLLNVAL: i16 = 0x20;
+
+pub const timespec = extern struct { sec: i64, nsec: i64 };
+
+pub const OpenHow = extern struct { flags: u64, mode: u64, resolve: u64 };
+
+pub const CloneArgs = extern struct {
+    flags: u64 = 0,
+    pidfd: u64 = 0,
+    child_tid: u64 = 0,
+    parent_tid: u64 = 0,
+    exit_signal: u64 = 0,
+    stack: u64 = 0,
+    stack_size: u64 = 0,
+    tls: u64 = 0,
+    set_tid: u64 = 0,
+    set_tid_size: u64 = 0,
+    cgroup: u64 = 0,
+};
+pub const CLONE_PIDFD: u64 = 0x1000;
+pub const CLONE_INTO_CGROUP: u64 = 0x200000000;
+
+// ---------------------------------------------------------------- signals
+pub const SIGHUP = 1;
+pub const SIGINT = 2;
+pub const SIGQUIT = 3;
+pub const SIGKILL = 9;
+pub const SIGPIPE = 13;
+pub const SIGTERM = 15;
+pub const SIGCHLD = 17;
+pub const SIGSTOP = 19;
+pub const SIGTSTP = 20;
+pub const SIGTTIN = 21;
+pub const SIGTTOU = 22;
+pub const NSIG = 65;
+
+pub const SIG_DFL: usize = 0;
+pub const SIG_IGN: usize = 1;
+pub const SIG_BLOCK: u32 = 0;
+pub const SIG_UNBLOCK: u32 = 1;
+pub const SIG_SETMASK: u32 = 2;
+
+const KSigaction = extern struct { handler: usize, flags: u64, restorer: usize, mask: u64 };
+
+/// Set a signal to SIG_DFL or SIG_IGN. No handlers: we never need one, and a
+/// handler would need an x86_64 restorer trampoline.
+pub fn setSignal(sig: u32, disposition: usize) Error!void {
+    std.debug.assert(disposition == SIG_DFL or disposition == SIG_IGN);
+    var act: KSigaction = .{ .handler = disposition, .flags = 0, .restorer = 0, .mask = 0 };
+    _ = try check(linux.syscall4(.rt_sigaction, sig, @intFromPtr(&act), 0, 8));
+}
+
+pub fn sigmask(sig: u32) u64 {
+    return @as(u64, 1) << @intCast(sig - 1);
+}
+
+pub fn sigprocmask(how: u32, set: ?*const u64, old: ?*u64) Error!void {
+    _ = try check(linux.syscall4(.rt_sigprocmask, how, @intFromPtr(set), @intFromPtr(old), 8));
+}
+
+pub const SFD_NONBLOCK: u32 = 0o4000;
+pub const SFD_CLOEXEC: u32 = 0o2000000;
+
+pub fn signalfd(mask: *const u64, flags: u32) Error!fd_t {
+    return @intCast(try check(linux.syscall4(.signalfd4, @bitCast(@as(isize, -1)), @intFromPtr(mask), 8, flags)));
+}
+
+pub fn kill(pid: i32, sig: u32) Error!void {
+    _ = try check(linux.syscall2(.kill, @bitCast(@as(isize, pid)), sig));
+}
+
+// ---------------------------------------------------------------- wait
+pub const P_ALL: u32 = 0;
+pub const P_PID: u32 = 1;
+pub const WNOHANG: u32 = 1;
+pub const WEXITED: u32 = 4;
+pub const CLD_EXITED: i32 = 1;
+pub const CLD_KILLED: i32 = 2;
+pub const CLD_DUMPED: i32 = 3;
+
+pub const SigInfo = extern struct {
+    signo: i32,
+    errno_: i32,
+    code: i32,
+    _pad: i32,
+    pid: i32,
+    uid: u32,
+    status: i32,
+    _rest: [100]u8,
+};
+comptime {
+    std.debug.assert(@sizeOf(SigInfo) == 128);
+}
+
+pub fn waitid(idtype: u32, id: i32, info: *SigInfo, options: u32) Error!void {
+    _ = try check(linux.syscall5(.waitid, idtype, @bitCast(@as(isize, id)), @intFromPtr(info), options, 0));
+}
+
+/// Exit status in shell convention: code, or 128 + signal.
+pub fn shellStatus(info: *const SigInfo) u8 {
+    return switch (info.code) {
+        CLD_EXITED => @truncate(@as(u32, @bitCast(info.status))),
+        CLD_KILLED, CLD_DUMPED => @truncate(128 + @as(u32, @bitCast(info.status))),
+        else => 1,
+    };
+}
+
+// ---------------------------------------------------------------- files
+pub fn openat(dirfd: fd_t, path: [*:0]const u8, flags: u32, mode: u32) Error!fd_t {
+    return @intCast(try check(linux.syscall4(.openat, @bitCast(@as(isize, dirfd)), @intFromPtr(path), flags, mode)));
+}
+
+pub fn open(path: [*:0]const u8, flags: u32, mode: u32) Error!fd_t {
+    return openat(AT_FDCWD, path, flags, mode);
+}
+
+pub fn openat2(dirfd: fd_t, path: [*:0]const u8, how: *const OpenHow) Error!fd_t {
+    return @intCast(try check(linux.syscall4(.openat2, @bitCast(@as(isize, dirfd)), @intFromPtr(path), @intFromPtr(how), @sizeOf(OpenHow))));
+}
+
+pub fn close(fd: fd_t) void {
+    _ = linux.syscall1(.close, @bitCast(@as(isize, fd)));
+}
+
+pub fn read(fd: fd_t, buf: []u8) Error!usize {
+    while (true) {
+        const rc = linux.syscall3(.read, @bitCast(@as(isize, fd)), @intFromPtr(buf.ptr), buf.len);
+        if (errnoOf(rc) == EINTR) continue;
+        return check(rc);
+    }
+}
+
+pub fn write(fd: fd_t, buf: []const u8) Error!usize {
+    while (true) {
+        const rc = linux.syscall3(.write, @bitCast(@as(isize, fd)), @intFromPtr(buf.ptr), buf.len);
+        if (errnoOf(rc) == EINTR) continue;
+        return check(rc);
+    }
+}
+
+pub fn writeAll(fd: fd_t, buf: []const u8) Error!void {
+    var off: usize = 0;
+    while (off < buf.len) off += try write(fd, buf[off..]);
+}
+
+pub fn pread(fd: fd_t, buf: []u8, off: u64) Error!usize {
+    return check(linux.syscall4(.pread64, @bitCast(@as(isize, fd)), @intFromPtr(buf.ptr), buf.len, off));
+}
+
+pub fn lseek(fd: fd_t, off: i64, whence: u32) Error!u64 {
+    return check(linux.syscall3(.lseek, @bitCast(@as(isize, fd)), @bitCast(off), whence));
+}
+
+pub fn fsync(fd: fd_t) Error!void {
+    _ = try check(linux.syscall1(.fsync, @bitCast(@as(isize, fd))));
+}
+
+pub fn fdatasync(fd: fd_t) Error!void {
+    _ = try check(linux.syscall1(.fdatasync, @bitCast(@as(isize, fd))));
+}
+
+pub fn statx(dirfd: fd_t, path: [*:0]const u8, flags: u32, buf: *Statx) Error!void {
+    _ = try check(linux.syscall5(.statx, @bitCast(@as(isize, dirfd)), @intFromPtr(path), flags, STATX_BASIC_STATS | STATX_BTIME, @intFromPtr(buf)));
+}
+
+/// stat of an fd (including O_PATH fds), never following a final symlink.
+pub fn fstatx(fd: fd_t, buf: *Statx) Error!void {
+    return statx(fd, "", AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW, buf);
+}
+
+pub fn fstatfsType(fd: fd_t) Error!u64 {
+    var buf: [120]u8 align(8) = undefined;
+    _ = try check(linux.syscall2(.fstatfs, @bitCast(@as(isize, fd)), @intFromPtr(&buf)));
+    return std.mem.readInt(u64, buf[0..8], .little);
+}
+
+pub fn statfsType(path: [*:0]const u8) Error!u64 {
+    var buf: [120]u8 align(8) = undefined;
+    _ = try check(linux.syscall2(.statfs, @intFromPtr(path), @intFromPtr(&buf)));
+    return std.mem.readInt(u64, buf[0..8], .little);
+}
+
+pub fn readlinkat(dirfd: fd_t, path: [*:0]const u8, buf: []u8) Error![]u8 {
+    const n = try check(linux.syscall4(.readlinkat, @bitCast(@as(isize, dirfd)), @intFromPtr(path), @intFromPtr(buf.ptr), buf.len));
+    if (n == buf.len) {
+        last_errno = ENAMETOOLONG;
+        return error.Sys;
+    }
+    return buf[0..n];
+}
+
+pub fn mkdirat(dirfd: fd_t, path: [*:0]const u8, mode: u32) Error!void {
+    _ = try check(linux.syscall3(.mkdirat, @bitCast(@as(isize, dirfd)), @intFromPtr(path), mode));
+}
+
+pub fn unlinkat(dirfd: fd_t, path: [*:0]const u8, flags: u32) Error!void {
+    _ = try check(linux.syscall3(.unlinkat, @bitCast(@as(isize, dirfd)), @intFromPtr(path), flags));
+}
+
+pub fn renameat(olddir: fd_t, old: [*:0]const u8, newdir: fd_t, new: [*:0]const u8) Error!void {
+    _ = try check(linux.syscall5(.renameat2, @bitCast(@as(isize, olddir)), @intFromPtr(old), @bitCast(@as(isize, newdir)), @intFromPtr(new), 0));
+}
+
+pub fn fcntl(fd: fd_t, cmd: i32, arg: usize) Error!usize {
+    return check(linux.syscall3(.fcntl, @bitCast(@as(isize, fd)), @bitCast(@as(isize, cmd)), arg));
+}
+
+pub fn lgetxattr(path: [*:0]const u8, name: [*:0]const u8, buf: []u8) Error!usize {
+    return check(linux.syscall4(.lgetxattr, @intFromPtr(path), @intFromPtr(name), @intFromPtr(buf.ptr), buf.len));
+}
+
+pub const DirEnt = struct { name: []const u8, kind: u8 };
+
+/// getdents64 into `buf`; returns the number of bytes filled (0 at end).
+pub fn getdents(fd: fd_t, buf: []u8) Error!usize {
+    return check(linux.syscall3(.getdents64, @bitCast(@as(isize, fd)), @intFromPtr(buf.ptr), buf.len));
+}
+
+pub const DirIter = struct {
+    buf: []u8,
+    len: usize = 0,
+    pos: usize = 0,
+    fd: fd_t,
+
+    pub fn next(it: *DirIter) Error!?DirEnt {
+        while (true) {
+            if (it.pos >= it.len) {
+                it.len = try getdents(it.fd, it.buf);
+                it.pos = 0;
+                if (it.len == 0) return null;
+            }
+            const rec = it.buf[it.pos..];
+            const reclen = std.mem.readInt(u16, rec[16..18], .little);
+            const kind = rec[18];
+            const name_z: [*:0]const u8 = @ptrCast(rec[19..].ptr);
+            it.pos += reclen;
+            const name = std.mem.span(name_z);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            return .{ .name = name, .kind = kind };
+        }
+    }
+};
+
+// ---------------------------------------------------------------- process
+pub fn getpid() i32 {
+    return @intCast(linux.syscall0(.getpid));
+}
+
+pub fn exit(code: u8) noreturn {
+    _ = linux.syscall1(.exit_group, code);
+    unreachable;
+}
+
+pub fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) Error!void {
+    _ = try check(linux.syscall3(.execve, @intFromPtr(path), @intFromPtr(argv), @intFromPtr(envp)));
+}
+
+pub fn clone3(args: *CloneArgs) Error!i32 {
+    return @intCast(try check(linux.syscall2(.clone3, @intFromPtr(args), @sizeOf(CloneArgs))));
+}
+
+pub fn fork() Error!i32 {
+    return @intCast(try check(linux.syscall0(.fork)));
+}
+
+pub const PR_SET_NO_NEW_PRIVS = 38;
+pub const PR_SET_CHILD_SUBREAPER = 36;
+pub const PR_SET_PDEATHSIG = 1;
+
+pub fn prctl(option: u32, arg2: usize) Error!void {
+    _ = try check(linux.syscall5(.prctl, option, arg2, 0, 0, 0));
+}
+
+pub fn processVmRead(pid: i32, local: []u8, remote: usize) Error!usize {
+    const l = iovec{ .base = @intFromPtr(local.ptr), .len = local.len };
+    const r = iovec{ .base = remote, .len = local.len };
+    return check(linux.syscall6(.process_vm_readv, @bitCast(@as(isize, pid)), @intFromPtr(&l), 1, @intFromPtr(&r), 1, 0));
+}
+
+pub fn poll(fds: []pollfd, timeout_ms: i32) Error!usize {
+    while (true) {
+        const rc = linux.syscall3(.poll, @intFromPtr(fds.ptr), fds.len, @bitCast(@as(isize, timeout_ms)));
+        if (errnoOf(rc) == EINTR) continue;
+        return check(rc);
+    }
+}
+
+pub fn ioctl(fd: fd_t, req: u32, arg: usize) Error!usize {
+    return check(linux.syscall3(.ioctl, @bitCast(@as(isize, fd)), req, arg));
+}
+
+pub fn clockRealtime() timespec {
+    var ts: timespec = undefined;
+    _ = linux.syscall2(.clock_gettime, 0, @intFromPtr(&ts));
+    return ts;
+}
+
+pub fn clockMonotonic() timespec {
+    var ts: timespec = undefined;
+    _ = linux.syscall2(.clock_gettime, 1, @intFromPtr(&ts));
+    return ts;
+}
+
+pub fn getrandom(buf: []u8) void {
+    _ = linux.syscall3(.getrandom, @intFromPtr(buf.ptr), buf.len, 0);
+}
+
+pub const Utsname = extern struct {
+    sysname: [65]u8,
+    nodename: [65]u8,
+    release: [65]u8,
+    version: [65]u8,
+    machine: [65]u8,
+    domainname: [65]u8,
+};
+
+pub fn uname(u: *Utsname) void {
+    _ = linux.syscall1(.uname, @intFromPtr(u));
+}
+
+/// Effective capability check for the calling process.
+pub fn hasCap(cap: u5) bool {
+    const Hdr = extern struct { version: u32, pid: i32 };
+    const Data = extern struct { effective: u32, permitted: u32, inheritable: u32 };
+    var hdr = Hdr{ .version = 0x20080522, .pid = 0 };
+    var data: [2]Data = undefined;
+    const rc = linux.syscall2(.capget, @intFromPtr(&hdr), @intFromPtr(&data));
+    if (errnoOf(rc) != 0) return false;
+    return (data[0].effective >> cap) & 1 == 1;
+}
+pub const CAP_SYS_ADMIN: u5 = 21;
+
+// ---------------------------------------------------------------- sockets
+pub const AF_UNIX = 1;
+pub const SOCK_SEQPACKET = 5;
+pub const SOCK_CLOEXEC: u32 = 0o2000000;
+pub const SOL_SOCKET = 1;
+pub const SCM_RIGHTS = 1;
+
+pub fn socketpair(domain: u32, typ: u32, proto: u32, fds: *[2]fd_t) Error!void {
+    _ = try check(linux.syscall4(.socketpair, domain, typ, proto, @intFromPtr(fds)));
+}
+
+const MsgHdr = extern struct {
+    name: usize = 0,
+    namelen: u32 = 0,
+    _pad0: u32 = 0,
+    iov: usize,
+    iovlen: usize,
+    control: usize,
+    controllen: usize,
+    flags: i32 = 0,
+    _pad1: u32 = 0,
+};
+
+const CmsgFd = extern struct {
+    len: usize,
+    level: i32,
+    typ: i32,
+    fd: i32,
+    _pad: u32 = 0,
+};
+
+/// Send one fd over a unix socket (SCM_RIGHTS) with a one-byte payload.
+pub fn sendFd(sock: fd_t, fd: fd_t) Error!void {
+    var byte: u8 = 'F';
+    var iov = iovec{ .base = @intFromPtr(&byte), .len = 1 };
+    var cm = CmsgFd{ .len = 20, .level = SOL_SOCKET, .typ = SCM_RIGHTS, .fd = fd };
+    const msg = MsgHdr{ .iov = @intFromPtr(&iov), .iovlen = 1, .control = @intFromPtr(&cm), .controllen = @sizeOf(CmsgFd) };
+    _ = try check(linux.syscall3(.sendmsg, @bitCast(@as(isize, sock)), @intFromPtr(&msg), 0));
+}
+
+/// Receive one fd sent by sendFd. Returns error with EIO if the peer closed
+/// without sending one.
+pub fn recvFd(sock: fd_t) Error!fd_t {
+    var byte: u8 = 0;
+    var iov = iovec{ .base = @intFromPtr(&byte), .len = 1 };
+    var cm = std.mem.zeroes(CmsgFd);
+    var msg = MsgHdr{ .iov = @intFromPtr(&iov), .iovlen = 1, .control = @intFromPtr(&cm), .controllen = @sizeOf(CmsgFd) };
+    const MSG_CMSG_CLOEXEC = 0x40000000;
+    while (true) {
+        const rc = linux.syscall3(.recvmsg, @bitCast(@as(isize, sock)), @intFromPtr(&msg), MSG_CMSG_CLOEXEC);
+        if (errnoOf(rc) == EINTR) continue;
+        const n = try check(rc);
+        if (n == 0 or cm.level != SOL_SOCKET or cm.typ != SCM_RIGHTS or cm.len < 20) {
+            last_errno = EIO;
+            return error.Sys;
+        }
+        return cm.fd;
+    }
+}
+
+// ---------------------------------------------------------------- seccomp
+pub const SECCOMP_SET_MODE_FILTER = 1;
+pub const SECCOMP_GET_ACTION_AVAIL = 2;
+pub const SECCOMP_FILTER_FLAG_NEW_LISTENER: u32 = 1 << 3;
+pub const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1;
+pub const SECCOMP_IOCTL_NOTIF_RECV: u32 = 0xc0502100;
+pub const SECCOMP_IOCTL_NOTIF_SEND: u32 = 0xc0182101;
+pub const SECCOMP_IOCTL_NOTIF_ID_VALID: u32 = 0x40082102;
+
+pub const SeccompData = extern struct {
+    nr: i32,
+    arch: u32,
+    ip: u64,
+    args: [6]u64,
+};
+pub const SeccompNotif = extern struct {
+    id: u64,
+    pid: u32,
+    flags: u32,
+    data: SeccompData,
+};
+pub const SeccompNotifResp = extern struct {
+    id: u64,
+    val: i64,
+    err: i32,
+    flags: u32,
+};
+comptime {
+    std.debug.assert(@sizeOf(SeccompNotif) == 80);
+    std.debug.assert(@sizeOf(SeccompNotifResp) == 24);
+}
+
+pub fn seccomp(op: u32, flags: u32, args: usize) Error!usize {
+    return check(linux.syscall3(.seccomp, op, flags, args));
+}
+
+// ---------------------------------------------------------------- misc helpers
+
+/// Format into a buffer and NUL-terminate. Panics on overflow (callers pass
+/// buffers sized for PATH_MAX).
+pub fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) [:0]u8 {
+    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args) catch {
+        buf[0] = 0;
+        return buf[0..0 :0];
+    };
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
+}
+
+/// Read a whole small file (procfs, sysfs) into buf.
+pub fn readFile(path: [*:0]const u8, buf: []u8) Error![]u8 {
+    const fd = try open(path, O_RDONLY | O_CLOEXEC, 0);
+    defer close(fd);
+    var n: usize = 0;
+    while (n < buf.len) {
+        const r = try read(fd, buf[n..]);
+        if (r == 0) break;
+        n += r;
+    }
+    return buf[0..n];
+}
+
+pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
+    var buf: [2048]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
+    // Ignore errors: stderr may be a hung-up terminal after a lost SSH session.
+    _ = write(2, s) catch {};
+}

@@ -1,0 +1,9 @@
+Package: hostgraph-testpkg
+Version: 1.0
+Architecture: all
+Maintainer: Hostgraph e2e tests <noreply@invalid>
+Section: misc
+Priority: optional
+Description: Hostgraph e2e test package
+ Installed and purged by the dpkg scenario of the Hostgraph e2e suite.
+ Ships a conffile, two data files, and a postinst that writes a file.

@@ -1,0 +1,365 @@
+# Hostgraph
+
+Hostgraph makes changes to a live Linux host reversible. Anything that changes a
+server (a human in a shell, an Ansible run, a script, an AI agent) runs inside a
+Hostgraph session. Every change is recorded with the command that caused it, the
+original state is saved before it is overwritten, and the whole session can be
+committed or rolled back, automatically if health checks fail or nobody confirms.
+
+Project name: **Hostgraph**. Binary: `hostgraph`, with an `hgr` symlink for
+interactive use. Never abbreviate the project to "HG" in docs or code (`hg` is
+Mercurial, and Hosted Graphite already uses "HG").
+
+Open source (Apache-2.0). Single maintainer for now. Correctness and the user's
+ability to trust the tool matter more than features.
+
+## Roadmap
+
+The current phase and project state live in `docs/HANDOFF.md`, not here.
+
+| Phase | Deliverable |
+|---|---|
+| 0 | Supervisor spike: fork, seccomp user notification, exec; capture writes and execs; copy originals before write. De-risks the core. |
+| 1 | `observe` mode + event model: `hostgraph trace -- <cmd>`, `hostgraph show --tree`. Shell sessions: `hostgraph begin` / `end` (a supervised `$SHELL` with a prompt marker), `hostgraph checkpoint <label>` from inside the session. Kernel matrix runner on separate VMs (see Testing). |
+| 2 | `transact` mode + rollback: risk-zone pre-copy, copy-before-write, dpkg snapshot + .deb cache, systemd and sysctl state, rollback WAL, generated `rollback.sh`, boot-time recovery unit. |
+| 3 | `hostgraph try --confirm <dur>`, health checks (incl. SSH from outside), `hostgraph blame`. First public release. |
+| 4 | `dry` mode: overlayfs + mount ns, service/sysctl/module stubs, config validators (`nginx -t`, `sshd -t`, ...), plan vs reality. |
+| 5 | Agents: `hostgraph session -- <agent>`, policies (seccomp deny, Landlock, BPF LSM where enabled), review screen, MCP server. |
+| 6 | Kernel and driver changes via one-shot boot (`grub-reboot`) with automatic fallback; GPU checks. |
+| 7 | Host-wide recording: `hostgraph record on` / `off`. Observes every process (cron, daemons, SSH sessions outside Hostgraph) via fanotify, later eBPF. Risk-zone, dpkg, systemd and sysctl snapshots at `record on`; full undo only on btrfs/ZFS/LVM thin. Path exclusions for noise, conflict checks between overlapping transactions, drift detection. |
+
+Do not build ahead of the current phase. If something from a later phase looks
+necessary, write it down in `docs/notes.md` and ask.
+
+## Architecture
+
+### One supervisor, three modes
+
+A single supervisor launches the target command in a new process tree with a
+seccomp filter that sends selected syscalls to the supervisor (seccomp user
+notification). The modes differ only in where writes go:
+
+| Mode | Writes go to | Side effects | Purpose |
+|---|---|---|---|
+| `observe` | real filesystem | allowed | audit: "what did this command change?" |
+| `transact` | real filesystem, original copied to undo store first | allowed | live change with rollback |
+| `dry` | overlayfs upper layer | intercepted and recorded as intents | preview |
+
+### Entry points
+
+How a change gets into a transaction. All of them produce the same events.
+
+| Entry point | How | Phase | Capture before write |
+|---|---|---|---|
+| One command | `hostgraph trace -- <cmd>`, `hostgraph try -- <cmd>` | 1, 3 | yes (seccomp) |
+| Shell session | `hostgraph begin` ... `exit` / `hostgraph end` | 1 | yes (seccomp) |
+| Per user | `ForceCommand hostgraph session` in `sshd_config` | 5 | yes (seccomp) |
+| Agent | MCP `begin / exec / checkpoint / commit / rollback` | 5 | yes (seccomp) |
+| Whole host | `hostgraph record on` / `off` | 7 | no: observation only, plus snapshots taken at `record on` |
+
+Constraint behind this table: a seccomp filter can only be installed by a
+process on itself and is inherited by its children. Hostgraph cannot attach to a
+process that is already running (an existing shell, systemd, cron). "Start
+recording" therefore always means "start a new supervised process tree", except
+for host-wide mode, which trades capture-before-write for coverage.
+
+Host-wide mode must say so honestly: on ext4/XFS, files outside the risk zone
+that are changed by unsupervised processes are recorded as `uncaptured`, never
+silently treated as reversible.
+
+### Event model
+
+Everything is an event appended to `events.jsonl` in the transaction directory.
+One JSON object per line, schema versioned (`"v":1`). Minimum fields:
+
+```json
+{"v":1,"seq":41,"ts":"2026-12-08T18:40:12.345Z","step":7,"pid":2231,
+ "chain":["claude","bash","sed"],"op":"write",
+ "path":"/etc/nginx/sites-enabled/default",
+ "before":{"sha256":"ab3f...","mode":420,"uid":0,"gid":0},
+ "after":null}
+```
+
+- `step`: a top-level command of the session (a direct child exec of the
+  session root, an MCP `exec` call, later an Ansible task).
+- `chain`: process ancestry from the session root, built from execve events.
+- `op`: `exec`, `create`, `write`, `truncate`, `unlink`, `rename`, `mkdir`,
+  `rmdir`, `chmod`, `chown`, `link`, `symlink`, `setxattr`, `setattr`,
+  `denied`, `uncaptured` (we saw it but could not save the original, with a
+  reason).
+- `before` is recorded on the first touch of a path only; later events on the
+  same path carry `prior` (the seq of that first event), so each path's
+  original state is in exactly one event.
+- `after` is filled at commit time (hash of the final state), not at syscall time.
+
+The full schema (all fields, escaping of non-UTF-8 paths, fsync policies) is in
+`docs/events.md`. Change it there and here together.
+
+Every other feature (show, blame, rollback, plan vs reality, MCP `changes`)
+reads events. Never add a feature that bypasses the event log.
+
+### Transaction directory
+
+```
+/var/lib/hostgraph/tx/<txid>/
+  meta.json          # txid, start/end, mode, command, host info, kernel
+  events.jsonl       # append-only, fsync after every event that precedes a mutation (--fsync all, the default)
+  undo/ab/ab3f...    # original file contents, content-addressed by sha256
+  rollback.sh        # (phase 2) POSIX sh, coreutils + dpkg only
+```
+
+State dir is configurable (`--state-dir`) so tests can use a temp dir.
+
+## Invariants (never break these)
+
+1. **Write-ahead.** The original is copied to `undo/` and its event is fsynced
+   *before* the supervisor lets the mutating syscall continue.
+2. **Fail closed.** If the supervisor dies, filtered syscalls in the session must
+   fail (the kernel returns ENOSYS when the listener is gone). Never "fall back"
+   to letting the session run unsupervised.
+3. **Never silently lose an original.** If we cannot save it (too large,
+   unreadable, special file, race), emit an `uncaptured` event with the reason.
+4. **Rollback must not depend on Hostgraph working.** Plain files, documented
+   formats, and (from phase 2) a generated `rollback.sh` a human can read and run.
+5. **Rollback steps are idempotent** and recorded in a WAL so an interrupted
+   rollback (power loss) resumes after reboot.
+6. **Application data is not ours.** `/var/lib/postgresql`, `/var/lib/mysql`,
+   etc. are excluded by default; changes there are recorded, never restored.
+7. **seccomp CONTINUE is for bookkeeping, not security.** Argument values can
+   change between our check and the kernel's execution (TOCTOU). Anything that
+   must be enforced (policy denies) goes through Landlock or BPF LSM, or seccomp
+   returning an errno without CONTINUE.
+8. **Root-requiring tests run only on the sandbox VM or matrix VMs**, never on a
+   developer workstation.
+9. **Develop on a new kernel, ship for an old one.** The sandbox runs a much
+   newer kernel than our floor (5.15). Any kernel feature newer than 5.15 must be
+   detected at runtime, with a fallback or an explicit "unsupported" message.
+
+## Target platforms
+
+- x86_64 only for now.
+- Ubuntu 22.04 and every newer release (22.04, 24.04, 26.04, ...); Debian 12
+  and newer (12, 13, ...). 22.04 / kernel 5.15 is the floor, not the only target.
+- Why not older: Ubuntu 20.04 ships kernel 5.4, which lacks
+  `SECCOMP_USER_NOTIF_FLAG_CONTINUE` (5.5), `openat2` (5.6) and
+  `CLONE_INTO_CGROUP` (5.7), and boots with cgroup v1 by default.
+- Required kernel features: seccomp user notification with
+  `SECCOMP_USER_NOTIF_FLAG_CONTINUE` (5.5), `openat2` (5.6), cgroup v2,
+  `CLONE_INTO_CGROUP` (5.7), pidfd (5.3).
+- Enforcement layers, each optional and detected at runtime, recorded in
+  `meta.json`:
+  - seccomp returning errno: always available.
+  - Landlock (5.13+; ABI grows with the kernel): filesystem restrictions that
+    the session cannot lift, no root or reboot needed. Enabled by default on
+    Ubuntu (it is in the LSM list of the sandbox). Check the ABI version with
+    `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)`.
+    ABI limits that matter on our floor:
+    - ABI 1 (5.13–5.18, incl. 5.15): any rename or link into a different
+      directory is always denied inside a domain. Never apply Landlock to a
+      whole session on ABI 1: it breaks `mv` across directories.
+    - ABI < 3 (before 6.2): `truncate(2)` by path is not restricted.
+    - "Everything except X" needs one rule per sibling along X's ancestors and
+      blocks creating entries directly in those ancestors (e.g.
+      `/var/lib/<new>`). So state-dir protection via Landlock is opt-in
+      (`trace --landlock`), experimental, and only on ABI >= 2. The always-on
+      protection is the supervisor's state-dir guard (EACCES + `denied`
+      event), which is bookkeeping under invariant 7, not enforcement. Details
+      and costs: `docs/notes.md` → Landlock spike.
+  - BPF LSM: only if `bpf` is in `/sys/kernel/security/lsm`. It is **not**
+    enabled by default on Ubuntu 26.04 (verified on the sandbox), so never make
+    it a requirement.
+
+## Stack
+
+- **Zig 0.17.1, pinned.** Record it in `build.zig.zon`
+  (`minimum_zig_version`) and `.zig-version`. Do not use master. Zig breaks APIs
+  between releases, so do not rely on examples or memory from older versions
+  (0.13–0.16): check the 0.17 std source and release notes. `@cImport` no
+  longer exists; if C headers are ever needed, go through the build system.
+  Upgrading Zig is a separate, deliberate task, never a side effect.
+- Prefer raw syscalls via `std.os.linux` and no libc. Static binary.
+- BPF programs (phase 5 and later): C with CO-RE, compiled with
+  clang (`zig cc -target bpfel`), loaded via libbpf linked statically (musl).
+  Do not try to write BPF programs in Zig.
+- Shell out to `dpkg`, `dpkg-query`, `apt-get`, `systemctl`; do not link libapt
+  or libsystemd.
+- No database. JSON lines and content-addressed files only.
+
+## Code layout
+
+```
+src/
+  main.zig              # CLI entry, subcommand dispatch, option parsing
+  probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
+  landlock.zig          # Landlock ruleset for state-dir protection (std only)
+  unit_tests.zig        # root of `zig build test`
+  linux/sys.zig         # raw syscalls, constants and structs we need (no libc)
+  supervisor/
+    session.zig         # trace: tx setup, cgroup, clone3, child setup, notification loop, finish
+    filter.zig          # classic BPF filter, built at comptime, + a test interpreter
+    syscalls.zig        # table of notified syscalls and their argument layout
+    procs.zig           # pid -> parent/name/step map, `chain`
+    tracee.zig          # process_vm_readv string/argv reads, NOTIF_ID_VALID
+  capture/
+    capture.zig         # per-syscall handlers: resolve, snapshot, emit event, respond
+    resolve.zig         # path resolution from the tracee's view via /proc/<pid>/{root,cwd,fd}
+    undo.zig            # content-addressed undo store (copy, sha256, fsync, rename)
+    pathutil.zig        # pure path helpers
+  events/               # event types + encoder, JSON writer, JSONL writer with fsync
+  tx/                   # transaction dir, meta.json, stats
+bpf/                    # C BPF programs (later)
+test/
+  remote.sh             # build here, run the e2e suite on a test machine
+  helpers/testhelper.zig  # `hg-testhelper`: raw-syscall programs for scenarios
+  e2e/run.sh            # runner: probe, fingerprint, scenarios, leak check
+  e2e/lib.sh            # scenario helpers (setup, hg, pycheck, ...)
+  e2e/hgcheck.py        # event/undo assertions used by scenarios
+  e2e/fingerprint.sh    # host state fingerprint for leak detection (+ .ignore)
+  e2e/pkg/              # sources of hostgraph-testpkg, built with dpkg-deb
+  e2e/scenarios/*.sh    # one scenario per file
+  bench/apt-install.sh  # overhead benchmark (changes the host; test machines only)
+  matrix/               # scripts to switch kernels / run the matrix (later)
+docs/
+  HANDOFF.md            # current project state, rewritten at the end of every task
+  events.md             # event log format (part of the rollback contract)
+  phases/               # one task file per phase
+  notes.md              # durable findings: machines, kernel quirks, measurements, gaps
+```
+
+## Known pitfalls (read before touching the supervisor)
+
+- **Deadlock at filter install.** After the child installs the filter, it must
+  not make any filtered syscall until the listener fd has been handed to the
+  parent (SCM_RIGHTS over a socketpair; `sendmsg` must not be filtered).
+- **Architecture checks.** The filter must check `AUDIT_ARCH_X86_64` and reject
+  x32 syscalls (`nr & __X32_SYSCALL_BIT`). Otherwise i386 or x32 entry points
+  bypass it.
+- **io_uring bypasses seccomp.** Deny `io_uring_setup` with EPERM in sessions.
+- **Path arguments live in the tracee's memory.** Read them with
+  `process_vm_readv`, then call `SECCOMP_IOCTL_NOTIF_ID_VALID` to make sure the
+  request is still alive (pid reuse). Resolve relative paths against the dirfd
+  (`/proc/<pid>/fd/<n>`) or cwd (`/proc/<pid>/cwd`), from the tracee's view.
+- **fd-based writes** (`write`, `ftruncate`, `mmap MAP_SHARED`, `copy_file_range`,
+  `fallocate`) are covered by capturing at open time with write flags.
+- **Inherited fds.** fds opened before the session (e.g. a redirect in the
+  parent shell) are not seen at open time. Record writable inherited fds at
+  session start as `uncaptured`.
+- **Renames over existing files** (`sed -i`, dpkg, editors): save the
+  destination before `rename*` continues.
+- **`O_TMPFILE` + `linkat`**: capture at `linkat`.
+- **Hardlinks:** the undo copy must be a real copy, never a hardlink.
+- **Large files:** above `--max-copy-size` (default 256 MiB) emit `uncaptured`.
+- **Signals.** The supervisor must survive SIGHUP (lost SSH is our core use
+  case), SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU: it ignores them, set only
+  *after* `clone3`. The child resets every signal disposition and the signal
+  mask to defaults before exec, so Ctrl-C reaches the session command. SIGCHLD
+  is blocked in the supervisor and read via signalfd.
+- **NO_NEW_PRIVS.** Root sessions (CAP_SYS_ADMIN) install the filter without
+  NNP, so setuid binaries and LSM exec transitions behave as outside the
+  session; `meta.json` records the choice. Non-root sessions (phase 5) must
+  set NNP, the kernel requires it for them.
+- **Leftover processes.** When the root exits with the cgroup still populated
+  (`sleep 1000 &`), keep supervising, print the leftover pids, exit when the
+  cgroup empties. The supervisor is a child subreaper and reaps everything.
+- **`/proc/self` in a tracee's path** means the tracee: rewrite it to
+  `/proc/<tgid>` before resolving.
+- **`open_by_handle_at`** rejects an `O_PATH` mount fd (EBADF); reopen the
+  tracee's mount fd read-only before resolving the handle.
+- **dpkg** creates directories as `<dir>.dpkg-new` and renames them; never
+  expect a `mkdir` of the final path.
+- **Benchmarks on tmpfs are meaningless** (fsync is free). The sandbox's
+  `/tmp` is tmpfs; keep benchmark state dirs on the root fs.
+
+## Testing
+
+Three levels. No Docker: containers share the kernel, add their own seccomp
+profile, have no real systemd, and share sysctl and modules with the host, so
+they would test Docker rather than Hostgraph.
+
+1. **Unit tests** (`zig build test`): no root, run anywhere.
+2. **E2E on the sandbox VM** (main dev loop). Root, run directly on the host, no
+   containers. Environment facts are in `docs/notes.md`. Code and git live on
+   the maintainer's Mac; `test/remote.sh <alias> [scenario...]` builds for
+   x86_64-linux-none, rsyncs `zig-out/bin` and `test/` to `/root/hostgraph/` on
+   the machine, runs the runner there as root and propagates its exit code.
+   Test machines are disposable and get reverted to snapshots: never keep the
+   only copy of anything there. Rules:
+   - Each scenario uses only its own paths: `/tmp/hg-e2e/<scenario>/` for the
+     state dir and scratch files, `/etc/hostgraph-test/<scenario>/` when a file
+     must live under `/etc`. Package scenarios use a dedicated test package
+     (`hostgraph-testpkg`) that the scenario installs and purges itself.
+   - **Leak detection:** the runner takes a fingerprint before the suite
+     (hashes of `/etc`, `dpkg-query -W`, enabled units, `sysctl -a` minus
+     volatile keys) and compares after. Any difference fails the run, even if
+     every scenario passed.
+   - Scenarios that need a newer kernel feature exit 77 (SKIP) when the
+     syscall is missing; the runner reports them separately.
+   - Before risky work (from phase 2: breaking sshd, the network, the boot
+     config) ask the maintainer to take a hypervisor snapshot of the sandbox.
+     The sandbox has no `/dev/kvm`, so nested VMs are not an option there.
+3. **Kernel matrix** (before releases): the same e2e suite on separate VMs.
+   unattended-upgrades and apt timers are disabled on all of them; updates are
+   applied manually, followed by a new snapshot.
+
+   | Alias | Userspace | Kernels |
+   |---|---|---|
+   | `hg-sandbox` | Ubuntu 26.04 | 7.0 (main dev loop) |
+   | `hg-u24` | Ubuntu 24.04 | 6.8 (default boot), 5.15 mainline (the floor, one-shot via `grub-reboot`) |
+   | (planned) | Debian 13 | 6.12 |
+
+   Not covered: Ubuntu 22.04 userspace (dpkg, apt, systemd 249) and Debian 12
+   (kernel 6.1).
+
+## Commands
+
+```
+zig build                        # build zig-out/bin/{hostgraph,hg-testhelper} (x86_64-linux-none)
+zig build -Drelease              # ReleaseSafe build (what remote.sh uses)
+zig build test                   # unit tests, no root needed, run on the Mac
+test/remote.sh hg-sandbox        # all e2e scenarios + leak check on a test machine
+test/remote.sh hg-u24 goal dpkg  # selected scenarios
+sudo test/e2e/run.sh [name...]   # the same, when already on a test machine
+test/bench/apt-install.sh [PKG] [RUNS]  # overhead benchmark, on a test machine only
+hostgraph probe [--json]         # what the running kernel offers
+hostgraph trace [--state-dir DIR] [--max-copy-size N] [--fsync all|first-touch] [--landlock] -- CMD...
+```
+
+## Handoff
+
+`docs/HANDOFF.md` is the first thing to read when starting work and the last
+thing to write when finishing a task. It describes **the project as it is now**,
+so the next session (human or agent) can continue without any other context.
+
+At the end of every task, **rewrite the whole file** from scratch:
+
+- Do not append, do not keep history, do not write "in this session I...".
+- No commit hashes, branch names, or dates as a timeline. History is git's job.
+- Every statement is about the current state: what exists, what works, what
+  does not, what is next.
+- Keep it under ~150 lines. Durable findings (kernel quirks, measurements) go to
+  `docs/notes.md`; decisions that change architecture or invariants go to
+  `CLAUDE.md`. HANDOFF links to them instead of copying.
+- If the task stopped halfway, say exactly what is half-done and in what state
+  the files are, so nobody mistakes it for working code.
+
+Required sections, in this order:
+
+```
+# Handoff
+## Phase            current phase and one-line status
+## Works            what is implemented and verified, and how it was verified
+## Does not work    known bugs, gaps, unsupported cases
+## Half-done        unfinished work and its exact state (or "nothing")
+## Next             ordered list of next steps
+## Questions        decisions waiting for the maintainer
+## Run              how to build, test, and try it right now
+```
+
+## Working agreements
+
+- Code, comments, commit messages, and docs in English.
+- Before a non-trivial change, state the plan briefly. For anything touching
+  invariants, ask first.
+- Every new captured syscall gets an e2e scenario.
+- When the kernel surprises you, write it down in `docs/notes.md` with the
+  kernel version and a minimal reproducer.
