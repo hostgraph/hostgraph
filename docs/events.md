@@ -18,17 +18,27 @@ txids sort by start time.
 
 ## Durability
 
-An event that precedes a mutation is written with one `write(2)` on an
-`O_APPEND` fd and, depending on `--fsync`, `fdatasync`ed before the syscall is
-allowed to continue (invariant 1). The undo blob it refers to is written to a
-temp file, fsynced, renamed into place and its directory fsynced before the
-event is written.
+Every event is written with one `write(2)` on an `O_APPEND` fd. Undo blobs
+are written to a temp file, fsynced, renamed into place and their directory
+fsynced before the event that names them is written.
 
-- `--fsync all` (default): every event is synced before its syscall continues.
-- `--fsync first-touch`: only events that record an original (`before`,
-  `to_before`) are synced. Later touches of an already-captured path rely on
-  the next synced event or session end. A crash can lose those events, never
-  an original.
+`--fsync group` (default), invariant 1:
+
+- synced (`fdatasync`) before the syscall continues: every event with a
+  non-null `before` or `to_before` (an original), and every `unlink`,
+  `rmdir`, `rename`, `setxattr` and `uncaptured` event;
+- group-committed: everything else (`exec`, creates, changes to paths whose
+  original is already in the log). One `fdatasync` at most
+  `--fsync-interval` ms (default 50) after the oldest pending event, and at
+  session end.
+
+A crash can lose only group-committed events; their loss can leave new files
+behind after rollback, never lose an original. Since any `fdatasync` makes all
+earlier lines durable, the log after a crash is always a prefix of what was
+written.
+
+`--fsync all`: every event that precedes a mutation is synced before its
+syscall continues (slower; `meta.json` records the policy and interval).
 
 A reader must tolerate a final line without a trailing newline (supervisor
 killed mid-write): ignore it.
@@ -108,6 +118,7 @@ An event is written before the syscall runs, so a syscall that then fails
 
 ## meta.json
 
+`mode` is `transact` for every supervised session (originals are saved).
 Written as `status: "running"` at start, atomically rewritten at the end with
 `status: "finished"` (or `"error"`), `end`, `exit_code`, `stats`, and
 `leftover_pids` (processes that outlived the session root). Also records the

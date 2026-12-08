@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Overhead benchmark: wall time of `apt-get install PKG` without and with the
-# supervisor (`hostgraph trace`, once per --fsync policy), plus what the
+# supervisor (`hostgraph trace`, once per --fsync policy: group, all), plus what the
 # supervisor did (notifications, events, files copied, bytes copied, fsyncs,
 # time spent handling notifications).
 #
@@ -45,10 +45,10 @@ purge
 
 echo "host: $(hostname)  kernel: $(uname -r)  $(. /etc/os-release && echo "$PRETTY_NAME")  cpus: $(nproc)"
 echo "package: $pkg ($(apt-get -s install "$pkg" | grep -c '^Inst') packages, $nfiles paths)  runs: $runs"
-printf '%-4s %-11s %8s  %s\n' run mode wall_s "notif events captured dedup bytes_copied fsyncs uncaptured handle_ms max_handle_ms"
+printf '%-4s %-11s %8s  %s\n' run mode wall_s "notif events captured dedup bytes_copied fsyncs group_commits uncaptured handle_ms max_handle_ms"
 : > "$work/results"
 for i in $(seq "$runs"); do
-    for mode in plain all first-touch; do
+    for mode in plain group all; do
         t0=$(now)
         if [ "$mode" = plain ]; then
             "${install_cmd[@]}" > "$work/run.log" 2>&1
@@ -63,7 +63,7 @@ for i in $(seq "$runs"); do
             stats=$(python3 -c '
 import json, sys
 s = json.load(open(sys.argv[1] + "/meta.json"))["stats"]
-print(s["notifications"], s["events"], s["captured_files"], s["deduplicated_files"], s["bytes_copied"], s["fsyncs"], s["uncaptured"], round(s["handle_ns"]/1e6), round(s["max_handle_ns"]/1e6, 1))
+print(s["notifications"], s["events"], s["captured_files"], s["deduplicated_files"], s["bytes_copied"], s["fsyncs"], s["group_commits"], s["uncaptured"], round(s["handle_ns"]/1e6), round(s["max_handle_ns"]/1e6, 1))
 ' "$tx")
             rm -rf "$work/state"
         fi
@@ -78,8 +78,8 @@ import statistics, sys
 rows = [l.split() for l in open(sys.argv[1])]
 mp = statistics.median(float(r[1]) for r in rows if r[0] == 'plain')
 print(f"median wall: plain {mp:.2f}s")
-names = "notifications events captured_files deduplicated bytes_copied fsyncs uncaptured handle_ms max_handle_ms".split()
-for mode in ('all', 'first-touch'):
+names = "notifications events captured_files deduplicated bytes_copied fsyncs group_commits uncaptured handle_ms max_handle_ms".split()
+for mode in ('group', 'all'):
     mt = statistics.median(float(r[1]) for r in rows if r[0] == mode)
     t = [list(map(float, r[2:])) for r in rows if r[0] == mode]
     print(f"--fsync {mode}: median wall {mt:.2f}s  overhead {mt - mp:+.2f}s ({(mt / mp - 1) * 100:+.0f}%)")

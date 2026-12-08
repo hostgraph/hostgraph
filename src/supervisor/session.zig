@@ -36,7 +36,9 @@ pub const VERSION = "0.0.0-phase0";
 pub const Options = struct {
     state_dir: []const u8,
     max_copy_size: u64,
-    fsync_policy: capture.FsyncPolicy = .all,
+    fsync_policy: capture.FsyncPolicy = .group,
+    /// Group-commit interval for events that need not be synced first.
+    fsync_interval_ms: u32 = 50,
     /// Experimental: Landlock ruleset protecting the state dir (ABI >= 2).
     landlock: bool = false,
     argv: []const [*:0]const u8,
@@ -131,7 +133,7 @@ const Meta = struct {
         try w.beginObject();
         try w.fieldInt("v", 1);
         try w.fieldStr("txid", m.tx.id);
-        try w.fieldStr("mode", "observe");
+        try w.fieldStr("mode", "transact"); // every supervised session saves originals
         try w.fieldStr("status", m.status);
         try w.key("command");
         try w.beginArray();
@@ -157,6 +159,7 @@ const Meta = struct {
         try w.fieldStr("state_dir", m.opts.state_dir);
         try w.fieldInt("max_copy_size", m.opts.max_copy_size);
         try w.fieldStr("fsync_policy", @tagName(m.opts.fsync_policy));
+        try w.fieldInt("fsync_interval_ms", m.opts.fsync_interval_ms);
         try w.fieldStr("state_dir_canonical", m.state_canon);
         try w.fieldStr("state_dir_guard", "supervisor (EACCES + denied event; best effort)");
         try w.key("landlock");
@@ -352,6 +355,7 @@ pub fn trace(gpa: std.mem.Allocator, opts: Options) u8 {
         var info: sys.SigInfo = undefined;
         sys.waitid(sys.P_PID, pid, &info, sys.WEXITED) catch {};
         sys.stderrPrint("hostgraph: session child failed before installing the filter (status {d})\n", .{sys.shellStatus(&info)});
+        writer.flush();
         meta.status = "error";
         meta.end = sys.clockRealtime();
         meta.write(gpa);
@@ -390,8 +394,11 @@ pub fn trace(gpa: std.mem.Allocator, opts: Options) u8 {
         .{ .fd = sigfd, .events = sys.POLLIN, .revents = 0 },
         .{ .fd = evfd, .events = sys.POLLPRI, .revents = 0 },
     };
+    const interval: i64 = opts.fsync_interval_ms;
     while (!(root_done and !populated)) {
-        _ = sys.poll(&fds, if (root_done) 200 else -1) catch {};
+        var timeout: i64 = if (root_done) 200 else -1;
+        if (writer.msUntilDue(interval)) |due| timeout = if (timeout < 0) due else @min(timeout, due);
+        _ = sys.poll(&fds, @intCast(timeout)) catch {};
         if (fds[0].revents & sys.POLLIN != 0) {
             var n = std.mem.zeroes(sys.SeccompNotif);
             if (sys.ioctl(listener, sys.SECCOMP_IOCTL_NOTIF_RECV, @intFromPtr(&n))) |_| {
@@ -420,6 +427,7 @@ pub fn trace(gpa: std.mem.Allocator, opts: Options) u8 {
         if (fds[2].revents != 0 or root_done) {
             if (readPopulated(evfd)) |p| populated = p;
         }
+        writer.flushIfDue(interval);
         if (root_done and populated and !leftover_reported and monoMs() - root_done_at >= leftover_grace_ms) {
             leftover_reported = true;
             listCgroupProcs(cg_path, gpa, &leftovers);
@@ -437,6 +445,7 @@ pub fn trace(gpa: std.mem.Allocator, opts: Options) u8 {
     }
 
     sys.close(listener);
+    writer.flush();
     meta.end = sys.clockRealtime();
     meta.status = "finished";
     meta.exit_code = root_status;

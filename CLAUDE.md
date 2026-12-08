@@ -20,8 +20,8 @@ The current phase and project state live in `docs/HANDOFF.md`, not here.
 | Phase | Deliverable |
 |---|---|
 | 0 | Supervisor spike: fork, seccomp user notification, exec; capture writes and execs; copy originals before write. De-risks the core. |
-| 1 | `observe` mode + event model: `hostgraph trace -- <cmd>`, `hostgraph show --tree`. Shell sessions: `hostgraph begin` / `end` (a supervised `$SHELL` with a prompt marker), `hostgraph checkpoint <label>` from inside the session. Kernel matrix runner on separate VMs (see Testing). |
-| 2 | `transact` mode + rollback: risk-zone pre-copy, copy-before-write, dpkg snapshot + .deb cache, systemd and sysctl state, rollback WAL, generated `rollback.sh`, boot-time recovery unit. |
+| 1 | Event model + session commands: `hostgraph trace -- <cmd>`, `hostgraph show --tree`. Shell sessions: `hostgraph begin` / `end` (a supervised `$SHELL` with a prompt marker), `hostgraph checkpoint <label>` from inside the session. Kernel matrix runner on separate VMs (see Testing). |
+| 2 | Rollback (see "Phase 2 direction"): risk-zone pre-copy, dpkg snapshot + .deb cache, systemd and sysctl state, rollback WAL, generated `rollback.sh`, boot-time recovery unit. |
 | 3 | `hostgraph try --confirm <dur>`, health checks (incl. SSH from outside), `hostgraph blame`. First public release. |
 | 4 | `dry` mode: overlayfs + mount ns, service/sysctl/module stubs, config validators (`nginx -t`, `sshd -t`, ...), plan vs reality. |
 | 5 | Agents: `hostgraph session -- <agent>`, policies (seccomp deny, Landlock, BPF LSM where enabled), review screen, MCP server. |
@@ -39,11 +39,15 @@ A single supervisor launches the target command in a new process tree with a
 seccomp filter that sends selected syscalls to the supervisor (seccomp user
 notification). The modes differ only in where writes go:
 
-| Mode | Writes go to | Side effects | Purpose |
+| Mode | Writes go to | Side effects | Used by |
 |---|---|---|---|
-| `observe` | real filesystem | allowed | audit: "what did this command change?" |
-| `transact` | real filesystem, original copied to undo store first | allowed | live change with rollback |
-| `dry` | overlayfs upper layer | intercepted and recorded as intents | preview |
+| `transact` | real filesystem, original copied to undo store first | allowed | every supervised entry point (`trace`, `try`, `begin`, `session`, MCP) |
+| `dry` | overlayfs upper layer | intercepted and recorded as intents | preview (phase 4) |
+| `observe` | real filesystem, nothing copied | allowed | host-wide recording only (phase 7) |
+
+There is no observe-only supervised session: whenever Hostgraph supervises a
+process tree it saves originals, because that is what makes the record
+useful. `meta.json` `mode` is `transact` for every supervised session.
 
 ### Entry points
 
@@ -103,7 +107,7 @@ reads events. Never add a feature that bypasses the event log.
 ```
 /var/lib/hostgraph/tx/<txid>/
   meta.json          # txid, start/end, mode, command, host info, kernel
-  events.jsonl       # append-only, fsync after every event that precedes a mutation (--fsync all, the default)
+  events.jsonl       # append-only; synced per invariant 1 (originals before the mutation, the rest group-committed)
   undo/ab/ab3f...    # original file contents, content-addressed by sha256
   rollback.sh        # (phase 2) POSIX sh, coreutils + dpkg only
 ```
@@ -112,8 +116,18 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 
 ## Invariants (never break these)
 
-1. **Write-ahead.** The original is copied to `undo/` and its event is fsynced
-   *before* the supervisor lets the mutating syscall continue.
+1. **Write-ahead.** Every original is durable before the mutation continues:
+   its undo blob and the event that records it are fsynced *before* the
+   supervisor lets the mutating syscall continue. Events that remove or move a
+   name (`unlink`, `rmdir`, `rename`) and `setxattr` (its `xattr_before` lives
+   only in the event) are synced the same way, because without them a
+   rollback could not put an original back. All other events (`exec`,
+   creates, changes to paths whose original is already saved) are
+   group-committed: one fdatasync at most every `--fsync-interval` ms
+   (default 50) and at session end. The only allowed consequence of losing
+   them in a crash is new files left behind after rollback; never an
+   overwritten or deleted original. `--fsync all` syncs every event before its
+   syscall continues. After a crash the log is always a prefix.
 2. **Fail closed.** If the supervisor dies, filtered syscalls in the session must
    fail (the kernel returns ENOSYS when the listener is gone). Never "fall back"
    to letting the session run unsupervised.
@@ -125,21 +139,49 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    rollback (power loss) resumes after reboot.
 6. **Application data is not ours.** `/var/lib/postgresql`, `/var/lib/mysql`,
    etc. are excluded by default; changes there are recorded, never restored.
-7. **seccomp CONTINUE is for bookkeeping, not security.** Argument values can
-   change between our check and the kernel's execution (TOCTOU). Anything that
-   must be enforced (policy denies) goes through Landlock or BPF LSM, or seccomp
-   returning an errno without CONTINUE.
+7. **The supervisor records; only the kernel enforces.** seccomp CONTINUE is
+   bookkeeping, and so is any deny the supervisor decides from arguments it
+   read in tracee memory: the tracee can change them between our check and
+   the kernel's (TOCTOU), so a path that passes the check reaches the kernel
+   through the CONTINUE branch. Real enforcement is only (a) the BPF filter
+   itself, on syscall numbers and non-pointer arguments, (b) an LSM
+   (Landlock, BPF LSM), (c) the kernel's own checks inside a namespace we set
+   up (e.g. a read-only bind mount in a private mount namespace). See Threat
+   model.
 8. **Root-requiring tests run only on the sandbox VM or matrix VMs**, never on a
    developer workstation.
 9. **Develop on a new kernel, ship for an old one.** The sandbox runs a much
    newer kernel than our floor (5.15). Any kernel feature newer than 5.15 must be
    detected at runtime, with a fallback or an explicit "unsupported" message.
 
+## Threat model
+
+- **Phases 0-4: mistakes, not adversaries.** The session is a human, a script
+  or a configuration tool that may do the wrong thing but does not try to
+  defeat Hostgraph. The supervisor's state-dir guard (EACCES + `denied` event
+  for mutations beneath the state dir) is enough here. It is a **safety
+  guard, not enforcement**: call it that in code, docs and output.
+- **Phase 5: a possibly adversarial agent.** The session may try to escape
+  recording, tamper with the state dir or attack the supervisor
+  (`pidfd_getfd` of the listener, `ptrace`, `process_vm_writev`, `kill`).
+  Only invariant-7 enforcement counts. Candidate design to evaluate then: a
+  private mount namespace for the session with the state dir bind-mounted
+  read-only, plus `mount`, `umount2`, `mount_setattr`, `open_tree`,
+  `move_mount`, `fsopen`, `fsmount`, `fsconfig`, `pivot_root`, `setns`
+  denied by number in the filter (and `pidfd_getfd`, `ptrace`,
+  `process_vm_writev`). Works on 5.15 and does not break `mv` or `mkdir` the
+  way Landlock does. Landlock stays opt-in (`--landlock`) as it is.
+
 ## Target platforms
 
 - x86_64 only for now.
-- Ubuntu 22.04 and every newer release (22.04, 24.04, 26.04, ...); Debian 12
-  and newer (12, 13, ...). 22.04 / kernel 5.15 is the floor, not the only target.
+- **Tested** (in the kernel matrix, see Testing): Ubuntu 24.04 and 26.04;
+  Debian 13 once it is in the matrix. Kernel floor 5.15 (tested as mainline
+  5.15 on Ubuntu 24.04 userspace).
+- **Expected to work, untested**: Ubuntu 22.04 (its dpkg, apt, systemd 249)
+  and Debian 12 (kernel 6.1). Say so wherever support is claimed.
+- Every newer Ubuntu and Debian release is a target; 5.15 is the floor, not
+  the only target.
 - Why not older: Ubuntu 20.04 ships kernel 5.4, which lacks
   `SECCOMP_USER_NOTIF_FLAG_CONTINUE` (5.5), `openat2` (5.6) and
   `CLONE_INTO_CGROUP` (5.7), and boots with cgroup v1 by default.
@@ -162,12 +204,45 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
       blocks creating entries directly in those ancestors (e.g.
       `/var/lib/<new>`). So state-dir protection via Landlock is opt-in
       (`trace --landlock`), experimental, and only on ABI >= 2. The always-on
-      protection is the supervisor's state-dir guard (EACCES + `denied`
-      event), which is bookkeeping under invariant 7, not enforcement. Details
-      and costs: `docs/notes.md` → Landlock spike.
+      protection is the supervisor's state-dir guard, a safety guard, not
+      enforcement (invariant 7, Threat model). Details and costs:
+      `docs/notes.md` → Landlock spike.
   - BPF LSM: only if `bpf` is in `/sys/kernel/security/lsm`. It is **not**
     enabled by default on Ubuntu 26.04 (verified on the sandbox), so never make
     it a requirement.
+
+## Phase 2 direction (decided, not implemented)
+
+- **Rollback is a reverse replay of the event log**, not "restore each path
+  from its first event". Directory renames make path-based restore wrong.
+- **Every inverse step is conditional**: it runs only if the current state
+  matches the post-state the event leads us to expect (existence, inode,
+  size/hash); otherwise it is skipped and reported. This handles syscalls
+  that failed after their event was logged, and makes rollback idempotent
+  after a crash in the middle of it (invariant 5).
+- **Events must carry those post-state expectations.** Missing today:
+  - object identity: `before` has `ino` but no `dev` and no `btime`, and
+    events with `prior` carry no identity at all. Every event needs the
+    (dev, ino, btime) of each object it touches, as seen before the syscall;
+  - renames: the source's identity when the source has `prior`; the
+    destination's identity when it is replaced or exchanged;
+  - creates (`create`, `mkdir`, `mknod`, `symlink`, `link`, `O_TMPFILE`
+    links): the new object's identity is unknown when the event is written
+    (before the syscall); it must be learned afterwards (next notification
+    on that path, or at session end) and recorded;
+  - `link`: the identity of the linked inode;
+  - content changes (`write`, `truncate`, fd writes after open): no
+    post-state until commit (`after`); a crashed session has only identity
+    to compare;
+  - `setxattr`: the new value (or its hash); `setattr`: old and new flags;
+  - `unlink`/`rmdir` with `prior`: what was removed (identity, kind).
+- **Full metadata with every original**: atime/mtime (ctime cannot be
+  restored), all xattrs including `security.*` and POSIX ACLs
+  (`system.posix_acl_*`), and inode flags (`FS_IOC_GETFLAGS` /
+  `file_getattr`).
+- **Regenerable paths are recorded but never copied**: apt's
+  `/var/cache/apt/pkgcache.bin` and `srcpkgcache.bin`, `/var/lib/apt/lists/`.
+  Their events say so explicitly; rollback does not restore them.
 
 ## Stack
 
@@ -321,7 +396,7 @@ test/remote.sh hg-u24 goal dpkg  # selected scenarios
 sudo test/e2e/run.sh [name...]   # the same, when already on a test machine
 test/bench/apt-install.sh [PKG] [RUNS]  # overhead benchmark, on a test machine only
 hostgraph probe [--json]         # what the running kernel offers
-hostgraph trace [--state-dir DIR] [--max-copy-size N] [--fsync all|first-touch] [--landlock] -- CMD...
+hostgraph trace [--state-dir DIR] [--max-copy-size N] [--fsync group|all] [--fsync-interval MS] [--landlock] -- CMD...
 ```
 
 ## Handoff

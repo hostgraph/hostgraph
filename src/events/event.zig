@@ -121,6 +121,45 @@ pub const Event = struct {
     before: ?Before = null,
 };
 
+/// Under the group policy: must this event be durable before its syscall
+/// continues? Yes if it records an original state that exists (its blob was
+/// just saved, or its metadata/link target is only in this event), and for
+/// every op that moves or removes a name or changes an xattr: if such an
+/// event were lost, a rollback could not put an original back where it was.
+/// Everything else (exec, new names, changes to already-captured paths) can
+/// only leave new files behind if lost, and is group-committed.
+pub fn mustSync(ev: Event) bool {
+    if (ev.before != null or ev.to_before != null) return true;
+    return switch (ev.op) {
+        .unlink, .rmdir, .rename, .setxattr, .uncaptured => true,
+        else => false,
+    };
+}
+
+test "mustSync" {
+    const t = std.testing;
+    const b = Before{ .kind = .file, .mode = 0o644, .uid = 0, .gid = 0, .size = 1, .nlink = 1, .ino = 1 };
+    const base = Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 1, .chain = &.{}, .op = .write, .path = "/a" };
+    var e = base;
+    try t.expect(!mustSync(e)); // write to an already-captured path (prior)
+    e.before = b;
+    try t.expect(mustSync(e)); // first touch of an existing file
+    e = base;
+    e.op = .create;
+    try t.expect(!mustSync(e)); // new file: before null
+    e.op = .exec;
+    try t.expect(!mustSync(e));
+    e.op = .unlink;
+    try t.expect(mustSync(e)); // even with prior
+    e.op = .rename;
+    e.to = "/b";
+    e.to_absent = true;
+    try t.expect(mustSync(e));
+    e = base;
+    e.op = .link;
+    try t.expect(!mustSync(e));
+}
+
 fn writeBefore(w: *json.W, b: Before) json.W.Error!void {
     try w.beginObject();
     try w.fieldStr("kind", @tagName(b.kind));

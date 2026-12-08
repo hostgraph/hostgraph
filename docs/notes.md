@@ -70,9 +70,11 @@ Observed by the maintainer:
 | pidfd_open | yes | yes | yes |
 | CAP_SYS_ADMIN | yes | yes | yes |
 
-Suite results: hg-sandbox 30/30 pass; hg-u24 6.8 28 pass, 2 skip (`xattrat`,
-`file-setattr`: syscalls absent); hg-u24 5.15 27 pass, 3 skip (same two plus
-`landlock`: ABI 1). Leak check clean on all three.
+Suite results: hg-sandbox 31/31 pass (with `--fsync group` as default and
+the `group-commit` scenario). hg-u24, run before those two changes (30
+scenarios, `--fsync all` default): 6.8 28 pass, 2 skip (`xattrat`,
+`file-setattr`: syscalls absent); 5.15 27 pass, 3 skip (same two plus
+`landlock`: ABI 1). Leak check clean on all.
 
 ## Kernel quirks
 
@@ -104,22 +106,33 @@ Suite results: hg-sandbox 30/30 pass; hg-u24 6.8 28 pass, 2 skip (`xattrat`,
 
 `test/bench/apt-install.sh apache2 3`: packages pre-downloaded, one warm-up,
 plain and traced runs alternate, purge with autoremove after each. State dir on
-the root ext4 fs. Median wall time:
+the root ext4 fs. Median wall time, current policies:
 
-| Machine | plain | traced, `--fsync all` | traced, `--fsync first-touch` |
+| Machine | plain | `--fsync group` (default) | `--fsync all` |
+|---|---|---|---|
+| hg-sandbox 7.0 | 9.32 s | 14.51 s (+56%) | 24.14 s (+159%) |
+
+Per traced run: ~8955 notifications, 5756 events, 52 files copied plus 32
+deduplicated, ~65 MB copied. fsyncs 1512 (`group`, of which 62 group commits)
+vs 5455 (`all`). Time inside notification handling ~4.5 s vs ~14 s; the
+slowest single notification ~300–340 ms (the pkgcache.bin copy).
+
+Earlier measurement with a since-removed policy (`first-touch`: only
+first-touch events synced, no timer), same method:
+
+| Machine | plain | `all` | `first-touch` |
 |---|---|---|---|
 | hg-sandbox 7.0 | 9.34 s | 23.84 s (+155%) | 15.55 s (+66%) |
 | hg-u24 5.15 | 8.84 s | 23.90 s (+170%) | 15.95 s (+80%) |
 
-Per traced run (both machines alike): ~8950 notifications, ~5750 events,
-51–52 files copied plus 31–32 deduplicated, 64–67 MB copied, 5400 fsyncs
-(`all`) vs 2000 (`first-touch`). Time inside notification handling ~14.2 s
-(`all`) vs ~6 s (`first-touch`); the slowest single notification 300–400 ms.
+`group` has not been measured on 5.15 yet; expect it close to the 7.0 result
+(fsync latency was the same on both VMs).
 
 Where the time goes:
 
 - **fsync dominates.** `fdatasync` costs ~2.1–2.7 ms on ext4 on both VMs;
-  5400 × ~2.5 ms ≈ the whole overhead of `all`. With the state dir on tmpfs
+  5450 × ~2.5 ms ≈ the whole overhead of `all`; `group` cuts fsyncs to ~1500,
+  most of them for originals (blob, blob dir, event) and unlink/rename. With the state dir on tmpfs
   (an early, wrong run on the sandbox) overhead was +5% and supervisor CPU
   ~0.7 s.
 - **56 of ~65 MB copied is `/var/cache/apt/pkgcache.bin`**, which apt unlinks
@@ -131,8 +144,8 @@ Where the time goes:
 
 Ideas, not built (phase 2 decisions): "record, don't copy" for caches that
 are regenerated (`/var/cache/apt/*.bin`, man db); size-only capture for files
-opened `O_APPEND` (logs: rollback truncates to the old size); group commit
-(batch the fsync of several events) once handling is multi-threaded.
+opened `O_APPEND` (logs: rollback truncates to the old size); batching the
+synced events of concurrent notifications once handling is multi-threaded.
 
 ## Landlock spike (step 9)
 
@@ -163,7 +176,9 @@ supervisor's state-dir guard (seccomp notification answering `EACCES` +
 `denied` event for opens with write flags, `truncate(2)`, unlink, rename,
 create beneath the state dir), which covers truncate on every kernel. It is
 best effort, not security: it decides on a path read from tracee memory
-(TOCTOU, invariant 7). Real enforcement is phase 5 (BPF LSM where available).
+(TOCTOU, invariant 7). It is a safety guard for the phase 0-4 threat model (mistakes), not
+enforcement; the phase 5 candidate is a private mount namespace with a
+read-only bind mount of the state dir (`CLAUDE.md` → Threat model).
 
 ## Known gaps
 
@@ -197,6 +212,9 @@ Capture and correctness:
   filtered syscall has unknown ancestry: `chain` is `[root, "?", ...]`.
 - **Application data** (`/var/lib/postgresql` etc.) is not excluded yet
   (invariant 6 is not implemented in phase 0).
+- **Group-commit loss window** (`--fsync group`, the default): up to
+  `--fsync-interval` ms (50) of exec/create/change-of-captured-path events can
+  be lost in a power failure. Rollback may then leave new files behind.
 - **`kill -9` of the supervisor** leaves the empty cgroup directory and
   `meta.json` with `status: running`. Fail-closed holds (the session gets
   `ENOSYS`).

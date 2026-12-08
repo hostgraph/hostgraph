@@ -9,7 +9,8 @@ const json = @import("events/json.zig");
 const usage =
     \\usage:
     \\  hostgraph trace [--state-dir DIR] [--max-copy-size BYTES[K|M|G]]
-    \\                  [--fsync all|first-touch] [--landlock] -- COMMAND [ARGS...]
+    \\                  [--fsync group|all] [--fsync-interval MS] [--landlock]
+    \\                  -- COMMAND [ARGS...]
     \\  hostgraph probe [--json]
     \\  hostgraph version
     \\
@@ -64,7 +65,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (std.mem.eql(u8, cmd, "trace")) {
         var state_dir: []const u8 = "/var/lib/hostgraph";
         var max_copy: u64 = 256 * 1024 * 1024;
-        var fsync_policy: @import("capture/capture.zig").FsyncPolicy = .all;
+        var fsync_policy: @import("capture/capture.zig").FsyncPolicy = .group;
+        var fsync_interval: u32 = 50;
         var use_landlock = false;
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
@@ -86,7 +88,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 i += 1;
                 if (i >= args.len) die("--fsync needs a value", .{});
                 const v = std.mem.span(args[i]);
-                fsync_policy = if (std.mem.eql(u8, v, "all")) .all else if (std.mem.eql(u8, v, "first-touch")) .first_touch else die("--fsync must be all or first-touch", .{});
+                fsync_policy = if (std.mem.eql(u8, v, "all")) .all else if (std.mem.eql(u8, v, "group")) .group else die("--fsync must be group or all", .{});
+            } else if (std.mem.eql(u8, a, "--fsync-interval")) {
+                i += 1;
+                if (i >= args.len) die("--fsync-interval needs a value", .{});
+                fsync_interval = std.fmt.parseInt(u32, std.mem.span(args[i]), 10) catch die("bad --fsync-interval (milliseconds)", .{});
+                if (fsync_interval > 60_000) die("--fsync-interval must be at most 60000 ms", .{});
             } else die("unknown option {s}\n{s}", .{ a, usage });
         }
         if (i >= args.len) die("trace: missing command after --", .{});
@@ -96,6 +103,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             .state_dir = state_dir,
             .max_copy_size = max_copy,
             .fsync_policy = fsync_policy,
+            .fsync_interval_ms = fsync_interval,
             .landlock = use_landlock,
             .argv = args[i..],
             .envp = envp,
