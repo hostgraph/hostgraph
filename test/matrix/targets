@@ -1,0 +1,9 @@
+# Kernel matrix for `test/remote.sh all`: one target per line.
+# alias          run on the kernel the machine is running now
+# alias@kernel   boot that kernel first (test/matrix/boot-kernel.sh):
+#                `default`, or a version prefix matching one installed kernel
+# Machines and roles: docs/notes.md -> Test machines.
+hg-sandbox
+hg-u24@default
+hg-u24@5.15
+hg-deb13

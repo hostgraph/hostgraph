@@ -285,7 +285,7 @@ src/
   tx/                   # transaction dir, meta.json, stats
 bpf/                    # C BPF programs (later)
 test/
-  remote.sh             # build here, run the e2e suite on a test machine
+  remote.sh             # build here, run the e2e suite on one or more targets (matrix)
   helpers/testhelper.zig  # `hg-testhelper`: raw-syscall programs for scenarios
   e2e/run.sh            # runner: probe, fingerprint, scenarios, leak check
   e2e/lib.sh            # scenario helpers (setup, hg, pycheck, ...)
@@ -294,7 +294,8 @@ test/
   e2e/pkg/              # sources of hostgraph-testpkg, built with dpkg-deb
   e2e/scenarios/*.sh    # one scenario per file
   bench/apt-install.sh  # overhead benchmark (changes the host; test machines only)
-  matrix/               # scripts to switch kernels / run the matrix (later)
+  matrix/targets        # the full matrix: alias or alias@kernel per line
+  matrix/boot-kernel.sh # one-shot boot into a kernel (grub-reboot), verified
   machines/provision.sh # bring a freshly created test machine to a known state
 docs/
   HANDOFF.md            # current project state, rewritten at the end of every task
@@ -344,8 +345,9 @@ docs/
   tracee's mount fd read-only before resolving the handle.
 - **dpkg** creates directories as `<dir>.dpkg-new` and renames them; never
   expect a `mkdir` of the final path.
-- **Benchmarks on tmpfs are meaningless** (fsync is free). The sandbox's
-  `/tmp` is tmpfs; keep benchmark state dirs on the root fs.
+- **Benchmarks and durability tests on tmpfs are meaningless** (fsync is
+  free). `/tmp` is tmpfs on the sandbox and on Debian 13; keep state dirs on
+  the root fs (e2e uses `/var/tmp/hg-e2e`, and refuses tmpfs).
 
 ## Testing
 
@@ -364,9 +366,11 @@ they would test Docker rather than Hostgraph.
    with `test/machines/provision.sh <alias> <role>`. A recreated machine gets
    a new IP and a new host key. Never keep the only copy of anything there.
    Rules:
-   - Each scenario uses only its own paths: `/tmp/hg-e2e/<scenario>/` for the
-     state dir and scratch files, `/etc/hostgraph-test/<scenario>/` when a file
-     must live under `/etc`. Package scenarios use a dedicated test package
+   - Each scenario uses only its own paths: `/var/tmp/hg-e2e/<scenario>/`
+     for the state dir and scratch files (disk-backed on every machine; the
+     runner and `setup` fail on tmpfs unless a scenario passes
+     `--allow-tmpfs`), `/etc/hostgraph-test/<scenario>/` when a file must
+     live under `/etc`. Package scenarios use a dedicated test package
      (`hostgraph-testpkg`) that the scenario installs and purges itself.
    - **Leak detection:** the runner takes a fingerprint before the suite
      (hashes of `/etc`, `dpkg-query -W`, enabled units, `sysctl -a` minus
@@ -378,8 +382,10 @@ they would test Docker rather than Hostgraph.
      config) tell the maintainer first: the provider has no snapshots, so a
      broken machine is deleted, recreated and provisioned again.
      The sandbox has no `/dev/kvm`, so nested VMs are not an option there.
-3. **Kernel matrix** (before releases): the same e2e suite on separate VMs.
-   `provision.sh` disables unattended-upgrades and the apt timers on all of
+3. **Kernel matrix** (before releases): the same e2e suite on separate VMs,
+   `test/remote.sh all` (targets in `test/matrix/targets`; `alias@kernel`
+   boots that kernel first, machines end on their default kernel; machines
+   run in parallel; a summary table at the end). `provision.sh` disables unattended-upgrades and the apt timers on all of
    them; updates are applied manually, or the machine is recreated.
 
    | Alias | Userspace | Kernels |
@@ -399,6 +405,10 @@ zig build -Drelease              # ReleaseSafe build (what remote.sh uses)
 zig build test                   # unit tests, no root needed, run on the Mac
 test/remote.sh hg-sandbox        # all e2e scenarios + leak check on a test machine
 test/remote.sh hg-u24 goal dpkg  # selected scenarios
+test/remote.sh all               # the whole kernel matrix (test/matrix/targets), summary table
+test/remote.sh hg-u24@5.15,hg-deb13 goal   # chosen targets; @kernel boots it first
+test/matrix/boot-kernel.sh hg-u24 5.15|default   # switch a machine's kernel, verified
+test/machines/provision.sh ALIAS ROLE        # bring a recreated machine to a known state
 sudo test/e2e/run.sh [name...]   # the same, when already on a test machine
 test/bench/apt-install.sh [PKG] [RUNS]  # overhead benchmark, on a test machine only
 hostgraph probe [--json]         # what the running kernel offers

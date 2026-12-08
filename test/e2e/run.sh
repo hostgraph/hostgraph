@@ -13,7 +13,10 @@ ROOT=$(cd "$E2E/../.." && pwd)
 export E2E ROOT
 export HG_BIN=${HG_BIN:-$ROOT/zig-out/bin/hostgraph}
 export HG_HELPER=${HG_HELPER:-$ROOT/zig-out/bin/hg-testhelper}
-LOGS=/tmp/hg-e2e-logs
+# Scratch and state dirs of all scenarios. Disk-backed on purpose: /tmp is
+# tmpfs on some machines (hg-sandbox, Debian 13), where fsync is free.
+export HG_E2E_DIR=${HG_E2E_DIR:-/var/tmp/hg-e2e}
+LOGS=/var/tmp/hg-e2e-logs
 export LOGS
 
 if [ "$(id -u)" != 0 ]; then
@@ -25,8 +28,14 @@ for b in "$HG_BIN" "$HG_HELPER"; do
 done
 command -v python3 >/dev/null || { echo "run.sh: python3 is required" >&2; exit 2; }
 
-rm -rf "$LOGS" /tmp/hg-e2e
-mkdir -p "$LOGS"
+rm -rf "$LOGS" "$HG_E2E_DIR"
+mkdir -p "$LOGS" "$HG_E2E_DIR"
+if [ "$(stat -f -c %T "$HG_E2E_DIR")" = tmpfs ]; then
+    echo "run.sh: $HG_E2E_DIR is on tmpfs: fsync is free there and hides durability behaviour; set HG_E2E_DIR to a disk-backed dir" >&2
+    rmdir "$HG_E2E_DIR"
+    exit 2
+fi
+rmdir "$HG_E2E_DIR"
 
 if [ $# -gt 0 ]; then
     scenarios=("$@")
@@ -60,7 +69,7 @@ for s in "${scenarios[@]}"; do
     esac
 done
 
-rm -rf /tmp/hg-e2e
+rm -rf "$HG_E2E_DIR"
 "$E2E/fingerprint.sh" > "$LOGS/fingerprint-after.txt"
 leak=0
 if ! diff -u "$LOGS/fingerprint-before.txt" "$LOGS/fingerprint-after.txt" > "$LOGS/fingerprint.diff"; then
@@ -70,4 +79,6 @@ if ! diff -u "$LOGS/fingerprint-before.txt" "$LOGS/fingerprint-after.txt" > "$LO
 fi
 
 echo "summary: $pass passed, $fail failed, $skip skipped, leak check $([ $leak = 0 ] && echo clean || echo FAILED)  (logs: $LOGS)"
+# Machine-readable, for the matrix summary (test/remote.sh with several targets).
+echo "HGSUMMARY host=$(hostname) kernel=$(uname -r) pass=$pass fail=$fail skip=$skip leak=$([ $leak = 0 ] && echo clean || echo failed)"
 [ $fail = 0 ] && [ $leak = 0 ]

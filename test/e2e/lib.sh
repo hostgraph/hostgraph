@@ -1,6 +1,9 @@
 # Sourced by every scenario. Provides:
-#   setup NAME       per-scenario dirs: $S=/tmp/hg-e2e/NAME (scratch, state),
-#                    $E=/etc/hostgraph-test/NAME; removed again on exit
+#   setup NAME [--allow-tmpfs]
+#                    per-scenario dirs: $S=$HG_E2E_DIR/NAME (scratch, state),
+#                    $E=/etc/hostgraph-test/NAME; removed again on exit.
+#                    Fails if the state dir is on tmpfs (fsync is free there
+#                    and hides durability behaviour), unless --allow-tmpfs
 #   hg ARGS...       hostgraph trace --state-dir $STATE ARGS...
 #   txdir            the newest transaction dir of this scenario
 #   pycheck          run python assertions from stdin (see hgcheck.py)
@@ -18,13 +21,18 @@ sha() { sha256sum "$1" | cut -d' ' -f1; }
 
 setup() {
     NAME=$1
-    S=/tmp/hg-e2e/$NAME
+    local allow_tmpfs=0
+    [ "${2:-}" = --allow-tmpfs ] && allow_tmpfs=1
+    S=${HG_E2E_DIR:-/var/tmp/hg-e2e}/$NAME
     E=/etc/hostgraph-test/$NAME
     STATE=$S/state
     export NAME S E STATE
     rm -rf "$S" "$E"
     mkdir -p "$S" "$E"
     trap cleanup EXIT
+    if [ $allow_tmpfs = 0 ] && [ "$(stat -f -c %T "$S")" = tmpfs ]; then
+        die "$S is on tmpfs; use a disk-backed HG_E2E_DIR or setup $NAME --allow-tmpfs"
+    fi
 }
 
 cleanup() {
@@ -33,7 +41,7 @@ cleanup() {
     chattr -R -i -a "$E" 2>/dev/null || true
     rm -rf "$S" "$E"
     rmdir /etc/hostgraph-test 2>/dev/null || true
-    rmdir /tmp/hg-e2e 2>/dev/null || true
+    rmdir "${HG_E2E_DIR:-/var/tmp/hg-e2e}" 2>/dev/null || true
     exit $rc
 }
 

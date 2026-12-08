@@ -53,7 +53,12 @@ Observed by the maintainer:
 ### hg-u24
 
 - Default boot: stock 6.8. The 5.15 floor kernel boots one-shot via
-  `grub-reboot` (`GRUB_DEFAULT=saved` is set); a plain reboot returns to 6.8.
+  `test/matrix/boot-kernel.sh hg-u24 5.15` (`grub-reboot`;
+  `GRUB_DEFAULT=saved` is set in `/etc/default/grub`); a plain reboot or
+  `boot-kernel.sh hg-u24 default` returns to 6.8. A reboot takes ~20 s.
+- `provision.sh hg-u24 floor` and `provision.sh hg-sandbox sandbox` were run
+  on the existing machines and changed nothing (packages, units, snap holds,
+  GRUB config and grub.cfg identical before and after).
 - On 5.15: LSM list `lockdown,capability,landlock,yama,apparmor`, cgroup v2.
 - `/tmp` is ext4 (not tmpfs).
 
@@ -95,6 +100,22 @@ pass; hg-u24 6.8 29 pass, 2 skip (`xattrat`, `file-setattr`: syscalls
 absent); hg-u24 5.15 28 pass, 3 skip (same two plus `landlock`: ABI 1);
 hg-deb13 6.12 29 pass, 2 skip (`xattrat`, `file-setattr`). Leak check clean
 on all.
+
+Matrix run (`test/remote.sh all`, 1m09s wall; the 5.15 target includes a
+~21 s reboot, the return to 6.8 another ~20 s):
+
+```
+target           kernel                      pass fail skip  leak          time
+hg-sandbox       7.0.0-38-generic              31    0    0  clean        0m13s
+hg-u24@default   6.8.0-151-generic             29    0    2  clean        0m13s
+hg-u24@5.15      5.15.227-0515227-generic      28    0    3  clean        0m35s
+hg-deb13         6.12.118+deb13-cloud-amd64    29    0    2  clean        0m11s
+```
+
+E2E scratch and state dirs are in `/var/tmp/hg-e2e` (disk-backed on every
+machine; `/tmp` is tmpfs on hg-sandbox and hg-deb13). The runner refuses to
+start if that dir is on tmpfs; a scenario can opt in with
+`setup NAME --allow-tmpfs` (none does).
 
 ## Kernel quirks
 
