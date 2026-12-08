@@ -5,17 +5,24 @@ Each entry says where and on which kernel it was observed.
 
 ## Test machines
 
-All test machines are disposable VMs that get reverted to snapshots. Code and
-git live on the maintainer's Mac; `test/remote.sh <alias>` builds there and
-runs the suite on the machine. On every test machine unattended-upgrades and
-the apt timers are disabled, so background package changes do not trip the
-leak check. Updates are applied manually, followed by a new snapshot.
+All test machines are disposable VMs (cattle). The provider (Verda) has no
+snapshots: a dirty or broken machine is deleted, recreated from the
+provider's image and provisioned with `test/machines/provision.sh <alias>
+<role>`, run from the Mac. A recreated machine gets a new IP and host key
+(update `~/.ssh/config` and `known_hosts`). Code and git live on the
+maintainer's Mac; `test/remote.sh <alias>` builds there and runs the suite on
+the machine. `provision.sh` disables unattended-upgrades and the apt timers,
+so background package changes do not trip the leak check. Updates are
+applied manually, or the machine is recreated.
 
 | Alias | OS | Kernel(s) | Role |
 |---|---|---|---|
 | `hg-sandbox` | Ubuntu 26.04.1 LTS | 7.0.0-38-generic | main dev loop |
 | `hg-u24` | Ubuntu 24.04.5 LTS | 6.8.0-151-generic (default boot); 5.15.227-0515227-generic (mainline, the floor) | matrix |
-| Debian 13 | Debian 13 | 6.12 | matrix, not set up yet |
+| `hg-deb13` | Debian 13 (trixie) | 6.12.118+deb13-cloud-amd64 | matrix |
+
+Roles for `test/machines/provision.sh`: hg-sandbox `sandbox`, hg-u24
+`floor`, hg-deb13 `plain`.
 
 Matrix gaps: the 5.15 floor is tested with 24.04 userspace, so Ubuntu 22.04
 userspace (its dpkg, apt, systemd 249) is untested. Debian 12 is not in the
@@ -50,31 +57,44 @@ Observed by the maintainer:
 - On 5.15: LSM list `lockdown,capability,landlock,yama,apparmor`, cgroup v2.
 - `/tmp` is ext4 (not tmpfs).
 
+### hg-deb13
+
+- Provisioned with `provision.sh hg-deb13 plain` (installed `rsync`; python3
+  was present; no snap). 4 vCPU, 15 GiB, root fs ext4 on `/dev/vda1`.
+- Debian's **cloud kernel flavour** (`-cloud-amd64`), not the generic one:
+  fewer drivers, same LSM set as far as we use it.
+- LSM list `lockdown,capability,landlock,yama,apparmor,tomoyo,bpf,ipe,ima,evm`:
+  **BPF LSM is enabled by default** here (unlike both Ubuntu machines). This
+  is the only matrix machine for BPF LSM work (phase 5).
+- `/tmp` is tmpfs (Debian 13 default): fsync there is free, as on the sandbox.
+- GNU coreutils (no uutils), `/bin/sh` is dash, bash 5.2.37.
+- Only one kernel installed; `boot-kernel.sh` supports `default` only.
+
 ### `hostgraph probe` per machine
 
-| | hg-sandbox 7.0 | hg-u24 6.8 | hg-u24 5.15 |
-|---|---|---|---|
-| kernel | 7.0.0-38-generic | 6.8.0-151-generic | 5.15.227-0515227-generic |
-| seccomp user notification / FLAG_CONTINUE | yes / yes | yes / yes | yes / yes |
-| openat2 | yes | yes | yes |
-| cgroup v2 | yes | yes | yes |
-| clone3 CLONE_INTO_CGROUP | yes | yes | yes |
-| Landlock | ABI 8 | ABI 4 | ABI 1 |
-| state dir protection | experimental (`--landlock`) | experimental (`--landlock`) | not used: ABI 1 denies every cross-directory rename/link |
-| LSM list | lockdown,capability,landlock,yama,apparmor,ima,evm | lockdown,capability,landlock,yama,apparmor | lockdown,capability,landlock,yama,apparmor |
-| bpf LSM | no | no | no |
-| lockdown | none | none | none |
-| fchmodat2 (6.6) | yes | yes | no |
-| setxattrat (6.13) | yes | no | no |
-| file_setattr (6.17) | yes | no | no |
-| pidfd_open | yes | yes | yes |
-| CAP_SYS_ADMIN | yes | yes | yes |
+| | hg-sandbox 7.0 | hg-u24 6.8 | hg-u24 5.15 | hg-deb13 6.12 |
+|---|---|---|---|---|
+| kernel | 7.0.0-38-generic | 6.8.0-151-generic | 5.15.227-0515227-generic | 6.12.118+deb13-cloud-amd64 |
+| seccomp user notification / FLAG_CONTINUE | yes / yes | yes / yes | yes / yes | yes / yes |
+| openat2 | yes | yes | yes | yes |
+| cgroup v2 | yes | yes | yes | yes |
+| clone3 CLONE_INTO_CGROUP | yes | yes | yes | yes |
+| Landlock | ABI 8 | ABI 4 | ABI 1 | ABI 6 |
+| state dir protection | experimental (`--landlock`) | experimental (`--landlock`) | not used: ABI 1 denies every cross-directory rename/link | experimental (`--landlock`) |
+| LSM list | lockdown,capability,landlock,yama,apparmor,ima,evm | lockdown,capability,landlock,yama,apparmor | lockdown,capability,landlock,yama,apparmor | lockdown,capability,landlock,yama,apparmor,tomoyo,bpf,ipe,ima,evm |
+| bpf LSM | no | no | no | **yes** |
+| lockdown | none | none | none | none |
+| fchmodat2 (6.6) | yes | yes | no | yes |
+| setxattrat (6.13) | yes | no | no | no |
+| file_setattr (6.17) | yes | no | no | no |
+| pidfd_open | yes | yes | yes | yes |
+| CAP_SYS_ADMIN | yes | yes | yes | yes |
 
-Suite results: hg-sandbox 31/31 pass (with `--fsync group` as default and
-the `group-commit` scenario). hg-u24, run before those two changes (30
-scenarios, `--fsync all` default): 6.8 28 pass, 2 skip (`xattrat`,
-`file-setattr`: syscalls absent); 5.15 27 pass, 3 skip (same two plus
-`landlock`: ABI 1). Leak check clean on all.
+Suite results (31 scenarios, `--fsync group` default): hg-sandbox 7.0 31
+pass; hg-u24 6.8 29 pass, 2 skip (`xattrat`, `file-setattr`: syscalls
+absent); hg-u24 5.15 28 pass, 3 skip (same two plus `landlock`: ABI 1);
+hg-deb13 6.12 29 pass, 2 skip (`xattrat`, `file-setattr`). Leak check clean
+on all.
 
 ## Kernel quirks
 

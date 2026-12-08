@@ -5,8 +5,9 @@
 #
 # Builds for x86_64-linux-none (release), rsyncs zig-out/bin and test/ to
 # /root/hostgraph/ on the host, runs test/e2e/run.sh there as root, and exits
-# with its exit code. Test machines are disposable and get reverted to
-# snapshots: nothing there is ever the only copy of anything.
+# with its exit code. Test machines are disposable (deleted and recreated,
+# see test/machines/provision.sh): nothing there is ever the only copy of
+# anything.
 set -euo pipefail
 host=${1:?usage: test/remote.sh <host-alias> [scenario...]}
 shift

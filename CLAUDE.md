@@ -175,9 +175,9 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 ## Target platforms
 
 - x86_64 only for now.
-- **Tested** (in the kernel matrix, see Testing): Ubuntu 24.04 and 26.04;
-  Debian 13 once it is in the matrix. Kernel floor 5.15 (tested as mainline
-  5.15 on Ubuntu 24.04 userspace).
+- **Tested** (in the kernel matrix, see Testing): Ubuntu 24.04 and 26.04,
+  Debian 13. Kernel floor 5.15 (tested as mainline 5.15 on Ubuntu 24.04
+  userspace).
 - **Expected to work, untested**: Ubuntu 22.04 (its dpkg, apt, systemd 249)
   and Debian 12 (kernel 6.1). Say so wherever support is claimed.
 - Every newer Ubuntu and Debian release is a target; 5.15 is the floor, not
@@ -208,8 +208,9 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
       enforcement (invariant 7, Threat model). Details and costs:
       `docs/notes.md` → Landlock spike.
   - BPF LSM: only if `bpf` is in `/sys/kernel/security/lsm`. It is **not**
-    enabled by default on Ubuntu 26.04 (verified on the sandbox), so never make
-    it a requirement.
+    enabled by default on Ubuntu 24.04 or 26.04 (verified on hg-u24 and the
+    sandbox), so never make it a requirement. Debian 13 enables it by
+    default (hg-deb13).
 
 ## Phase 2 direction (decided, not implemented)
 
@@ -294,6 +295,7 @@ test/
   e2e/scenarios/*.sh    # one scenario per file
   bench/apt-install.sh  # overhead benchmark (changes the host; test machines only)
   matrix/               # scripts to switch kernels / run the matrix (later)
+  machines/provision.sh # bring a freshly created test machine to a known state
 docs/
   HANDOFF.md            # current project state, rewritten at the end of every task
   events.md             # event log format (part of the rollback contract)
@@ -357,8 +359,11 @@ they would test Docker rather than Hostgraph.
    the maintainer's Mac; `test/remote.sh <alias> [scenario...]` builds for
    x86_64-linux-none, rsyncs `zig-out/bin` and `test/` to `/root/hostgraph/` on
    the machine, runs the runner there as root and propagates its exit code.
-   Test machines are disposable and get reverted to snapshots: never keep the
-   only copy of anything there. Rules:
+   Test machines are disposable (cattle): when one is dirty or broken it is
+   deleted, recreated from the provider's image and brought to a known state
+   with `test/machines/provision.sh <alias> <role>`. A recreated machine gets
+   a new IP and a new host key. Never keep the only copy of anything there.
+   Rules:
    - Each scenario uses only its own paths: `/tmp/hg-e2e/<scenario>/` for the
      state dir and scratch files, `/etc/hostgraph-test/<scenario>/` when a file
      must live under `/etc`. Package scenarios use a dedicated test package
@@ -370,17 +375,18 @@ they would test Docker rather than Hostgraph.
    - Scenarios that need a newer kernel feature exit 77 (SKIP) when the
      syscall is missing; the runner reports them separately.
    - Before risky work (from phase 2: breaking sshd, the network, the boot
-     config) ask the maintainer to take a hypervisor snapshot of the sandbox.
+     config) tell the maintainer first: the provider has no snapshots, so a
+     broken machine is deleted, recreated and provisioned again.
      The sandbox has no `/dev/kvm`, so nested VMs are not an option there.
 3. **Kernel matrix** (before releases): the same e2e suite on separate VMs.
-   unattended-upgrades and apt timers are disabled on all of them; updates are
-   applied manually, followed by a new snapshot.
+   `provision.sh` disables unattended-upgrades and the apt timers on all of
+   them; updates are applied manually, or the machine is recreated.
 
    | Alias | Userspace | Kernels |
    |---|---|---|
    | `hg-sandbox` | Ubuntu 26.04 | 7.0 (main dev loop) |
    | `hg-u24` | Ubuntu 24.04 | 6.8 (default boot), 5.15 mainline (the floor, one-shot via `grub-reboot`) |
-   | (planned) | Debian 13 | 6.12 |
+   | `hg-deb13` | Debian 13 | 6.12 (Debian cloud flavour) |
 
    Not covered: Ubuntu 22.04 userspace (dpkg, apt, systemd 249) and Debian 12
    (kernel 6.1).
