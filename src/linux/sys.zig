@@ -491,6 +491,35 @@ pub fn fork() Error!i32 {
     return @intCast(try check(linux.syscall0(.fork)));
 }
 
+pub fn ftruncate(fd: fd_t, len: u64) Error!void {
+    _ = try check(linux.syscall2(.ftruncate, @bitCast(@as(isize, fd)), len));
+}
+
+/// Run `argv` (absolute path in argv[0]) with `envp`, stdin from
+/// /dev/null, and wait for it. Returns its exit status (128+signal when
+/// killed); error if it cannot be started.
+pub fn runWait(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) Error!u8 {
+    const pid = try fork();
+    if (pid == 0) {
+        if (open("/dev/null", O_RDONLY | O_CLOEXEC, 0)) |n| {
+            _ = linux.syscall2(.dup2, @bitCast(@as(isize, n)), 0);
+        } else |_| {}
+        execve(argv[0].?, argv, envp) catch {};
+        exit(127);
+    }
+    var info: SigInfo = undefined;
+    while (true) {
+        waitid(P_PID, pid, &info, WEXITED) catch |e| {
+            if (last_errno == EINTR) continue;
+            return e;
+        };
+        break;
+    }
+    // CLD_EXITED = 1
+    if (info.code == 1) return @intCast(info.status & 0xff);
+    return @intCast(128 + @as(u32, @intCast(info.status & 0x7f)));
+}
+
 pub const PR_SET_NO_NEW_PRIVS = 38;
 pub const PR_SET_CHILD_SUBREAPER = 36;
 pub const PR_SET_PDEATHSIG = 1;

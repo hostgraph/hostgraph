@@ -62,6 +62,41 @@ const Look = union(enum) {
 
 pub const Error = live.Error || error{ BlobCorrupt, BlobMissing, Action, Log };
 
+/// Test failpoints (`--test-crash-at POINT:N --test-crash-mode kill|sysrq`):
+/// the process dies at POINT of plan step N, as a crash or power loss
+/// would stop it. Ignored unless given explicitly.
+pub const Crash = struct {
+    point: Point,
+    n: usize = 0,
+    mode: How = .kill,
+
+    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, before_pending_removal };
+    pub const How = enum { kill, sysrq };
+
+    /// "after-rename:17", "before-pending-removal".
+    pub fn parse(at: []const u8, mode: []const u8) ?Crash {
+        const colon = std.mem.findScalar(u8, at, ':');
+        const name = at[0 .. colon orelse at.len];
+        var buf: [32]u8 = undefined;
+        if (name.len > buf.len) return null;
+        for (name, 0..) |c, k| buf[k] = if (c == '-') '_' else c;
+        const point = std.meta.stringToEnum(Point, buf[0..name.len]) orelse return null;
+        const n = if (colon) |c| std.fmt.parseInt(usize, at[c + 1 ..], 10) catch return null else 0;
+        const m = std.meta.stringToEnum(How, mode) orelse return null;
+        return .{ .point = point, .n = n, .mode = m };
+    }
+
+    pub fn now(c: Crash) noreturn {
+        if (c.mode == .sysrq) {
+            if (sys.open("/proc/sysrq-trigger", sys.O_WRONLY | sys.O_CLOEXEC, 0)) |fd| {
+                _ = sys.writeAll(fd, "b") catch {};
+            } else |_| {}
+        }
+        _ = sys.kill(sys.getpid(), sys.SIGKILL) catch {};
+        sys.exit(137);
+    }
+};
+
 pub const Run = struct {
     a: std.mem.Allocator,
     m: *model.Model,
@@ -95,6 +130,13 @@ pub const Run = struct {
     strict: bool = false,
     /// Times in reasons (ctime of a conflict).
     zone: *const tz.Zone = &tz.Zone.utc,
+
+    /// Failpoint for the crash tests.
+    crash: ?Crash = null,
+    /// Resuming: per step, whether the log already has actions of it, and
+    /// its `rb_done`. A step found done that has actions ran here.
+    acted: ?[]const bool = null,
+    done_logged: ?[]const bool = null,
 
     // Execution (run) only.
     log: ?*Log = null,
@@ -508,6 +550,25 @@ pub const Run = struct {
 
     /// Run the steps. `check` must have run, and under Mode.stop found no
     /// conflicts. Stops at the first unexpected error (`failure`).
+    /// Resuming: remove a temp file (or directory) an interrupted run of
+    /// step i created and never renamed into place. Its name is unique
+    /// to this rollback; logged like any removal.
+    pub fn removeLeftover(r: *Run, i: usize, path: []const u8, dir: bool) Error!void {
+        if (try r.host.lookup(path, false) == null) return;
+        const s = r.p.steps[i];
+        try r.log.?.mutation(i, s, if (dir) .rmdir else .unlink, path, .{});
+        const pd = try r.openParent(path);
+        defer sys.close(pd.fd);
+        sys.unlinkat(pd.fd, pd.name, if (dir) sys.AT_REMOVEDIR else 0) catch
+            return r.fail("remove leftover {s}: errno {d}", .{ path, sys.last_errno });
+        try r.syncDir(pd.fd);
+    }
+
+    pub fn failpoint(r: *Run, p: Crash.Point, i: usize) void {
+        const c = r.crash orelse return;
+        if (c.point == p and c.n == i) c.now();
+    }
+
     pub fn run(r: *Run, lg: *Log) Error!void {
         r.log = lg;
         r.ops.clearRetainingCapacity();
@@ -522,7 +583,13 @@ pub const Run = struct {
             const v = try r.evaluate(i);
             switch (v) {
                 .done => |why| {
-                    r.status[i] = .{ .tag = .done, .why = why };
+                    const ran_before = if (r.acted) |ac| ac[i] else false;
+                    if (ran_before) {
+                        // An earlier run of this rollback did it; its
+                        // rb_done may have been lost with the crash.
+                        if (!(r.done_logged.?[i])) try lg.done(i, s);
+                        r.status[i] = .{ .tag = .ran };
+                    } else r.status[i] = .{ .tag = .done, .why = why };
                     continue;
                 },
                 .conflict => |c| if (!r.overrides(c)) {
@@ -552,6 +619,7 @@ pub const Run = struct {
             if (r.cleared_ia) why = try std.fmt.allocPrint(r.a, "{s}; immutable/append-only cleared", .{why});
             r.status[i] = .{ .tag = if (v == .conflict) .forced else .ran, .why = why };
             if ((s.kind == .recreate or s.kind == .replace) and std.mem.eql(u8, r.m.obj(s.obj).kind, "dir")) try dirs.append(r.a, s.obj);
+            r.failpoint(.before_rb_done, i);
             try lg.done(i, s);
         }
         if (!times_done) r.dirTimes(dirs.items);
@@ -605,16 +673,10 @@ pub const Run = struct {
             .recreate, .replace => {
                 const pd = try r.openParent(s.path);
                 defer sys.close(pd.fd);
+                // Directories too go through a temp name: a crash leaves a
+                // leftover the resume recognises, never a half-made object
+                // at the path.
                 const exists = (try r.host.lookup(s.path, false)) != null;
-                if (std.mem.eql(u8, r.m.obj(s.obj).kind, "dir") and !exists) {
-                    // mkdir in place: nothing is there to replace.
-                    try lg.mutation(i, s, .mkdir, s.path, .{});
-                    sys.mkdirat(pd.fd, pd.name, 0o700) catch return r.fail("mkdir {s}: errno {d}", .{ s.path, sys.last_errno });
-                    try r.applyMeta(pd.fd, pd.name, s.obj, false); // flags at the end
-                    try r.syncDir(pd.fd);
-                    try r.noteNew(i, s, s.path, s.obj);
-                    return;
-                }
                 try r.putOriginal(i, s, pd, exists);
             },
             .move => {
@@ -624,11 +686,13 @@ pub const Run = struct {
                 defer sys.close(from.fd);
                 const over = (try r.host.lookup(s.path, false)) != null;
                 try lg.rename(i, s, s.from.?, s.path, false);
+                r.failpoint(.after_wal, i);
                 if (over) _ = r.clearIA(to.fd, to.name);
                 sys.renameat2(from.fd, from.name, to.fd, to.name, if (over) 0 else sys.RENAME_NOREPLACE) catch
                     return r.fail("rename {s} -> {s}: errno {d}", .{ s.from.?, s.path, sys.last_errno });
                 try r.syncDir(to.fd);
                 try r.syncDir(from.fd);
+                r.failpoint(.after_rename, i);
             },
             .exchange => {
                 const pa = try r.openParent(s.path);
@@ -636,16 +700,19 @@ pub const Run = struct {
                 const pb = try r.openParent(s.from.?);
                 defer sys.close(pb.fd);
                 try lg.rename(i, s, s.path, s.from.?, true);
+                r.failpoint(.after_wal, i);
                 sys.renameat2(pa.fd, pa.name, pb.fd, pb.name, sys.RENAME_EXCHANGE) catch
                     return r.fail("exchange {s} <-> {s}: errno {d}", .{ s.path, s.from.?, sys.last_errno });
                 try r.syncDir(pa.fd);
                 try r.syncDir(pb.fd);
+                r.failpoint(.after_rename, i);
             },
             .remove, .unlink => {
                 const pd = try r.openParent(s.path);
                 defer sys.close(pd.fd);
                 const dir = s.kind == .remove and std.mem.eql(u8, r.m.obj(s.obj).kind, "dir");
                 try lg.mutation(i, s, if (dir) .rmdir else .unlink, s.path, .{ .capture = true });
+                r.failpoint(.after_wal, i);
                 _ = r.clearIA(pd.fd, pd.name);
                 sys.unlinkat(pd.fd, pd.name, if (dir) sys.AT_REMOVEDIR else 0) catch
                     return r.fail("remove {s}: errno {d}", .{ s.path, sys.last_errno });
@@ -676,6 +743,7 @@ pub const Run = struct {
         const want = (have & ~FL_IA) | (on orelse 0);
         if (want == have) return;
         try lg.flags(i, s, s.path, have, want);
+        r.failpoint(.after_wal, i);
         var v: u64 = want;
         _ = sys.ioctl(fd, sys.FS_IOC_SETFLAGS, @intFromPtr(&v)) catch return r.fail("set flags of {s}: errno {d}", .{ s.path, sys.last_errno });
         sys.fsync(fd) catch return r.fail("fsync {s}: errno {d}", .{ s.path, sys.last_errno });
@@ -702,7 +770,9 @@ pub const Run = struct {
             return e;
         };
         try r.noteNew(i, s, tmp_path, s.obj);
+        r.failpoint(.after_temp_write, i);
         try lg.rename(i, s, tmp_path, s.path, false);
+        r.failpoint(.after_wal, i);
         if (over) _ = r.clearIA(pd.fd, pd.name);
         sys.renameat2(pd.fd, tmp, pd.fd, pd.name, if (over) 0 else sys.RENAME_NOREPLACE) catch {
             const e = sys.last_errno;
@@ -710,6 +780,7 @@ pub const Run = struct {
             return r.fail("rename into {s}: errno {d}", .{ s.path, e });
         };
         try r.syncDir(pd.fd);
+        r.failpoint(.after_rename, i);
         if (kind != .dir) try r.setFlags(pd.fd, pd.name, s.obj); // directories: at the end
         try r.learn(s.path, s.obj);
     }
@@ -736,6 +807,7 @@ pub const Run = struct {
         const foreign = v == .conflict and !r.holds(.{ .live = .{ .st = cur, .path = s.path } }, s.obj);
         if (!content_differs and !foreign) {
             try lg.mutation(i, s, .setattr, s.path, .{ .capture = true });
+            r.failpoint(.after_wal, i);
             _ = r.clearIA(pd.fd, pd.name);
             try r.applyMeta(pd.fd, pd.name, s.obj, true);
             return;
@@ -766,6 +838,7 @@ pub const Run = struct {
         if (!std.mem.eql(u8, &got, sha)) return error.BlobCorrupt;
         _ = sys.lseek(blob, 0, 0) catch return error.BlobMissing;
         try lg.mutation(i, s, .write, s.path, .{ .capture = true });
+        r.failpoint(.after_wal, i);
         _ = r.clearIA(pd.fd, pd.name);
         const fd = sys.openat(pd.fd, pd.name, sys.O_WRONLY | sys.O_TRUNC | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch
             return r.fail("open {s} for writing: errno {d}", .{ s.path, sys.last_errno });
@@ -1018,6 +1091,16 @@ fn atEnd(ts: []const u8, last_ts: []const u8, window_ns: i64) bool {
     const a = vmodel.parseTsMs(ts) orelse return false;
     const b = vmodel.parseTsMs(last_ts) orelse return false;
     return a * 1_000_000 >= b * 1_000_000 - window_ns;
+}
+
+test "Crash.parse" {
+    const t = std.testing;
+    const c = Crash.parse("after-rename:17", "kill").?;
+    try t.expect(c.point == .after_rename and c.n == 17 and c.mode == .kill);
+    try t.expect(Crash.parse("before-pending-removal", "sysrq").?.point == .before_pending_removal);
+    try t.expect(Crash.parse("nowhere:1", "kill") == null);
+    try t.expect(Crash.parse("after-wal:x", "kill") == null);
+    try t.expect(Crash.parse("after-wal:1", "boom") == null);
 }
 
 test changedSince {

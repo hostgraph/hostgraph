@@ -47,6 +47,9 @@ fi
 echo "host: $(hostname)  kernel: $(uname -r)  $(. /etc/os-release && echo "$PRETTY_NAME")"
 "$HG_BIN" probe | sed 's/^/  probe: /'
 
+# Every real rollback installs the boot recovery unit (idempotent); install
+# it before the fingerprint so the first rollback scenario is not a leak.
+"$HG_BIN" recover --install-unit 2>&1 | sed 's/^/  /'
 "$E2E/fingerprint.sh" > "$LOGS/fingerprint-before.txt"
 
 # Test package, built from sources in the repo.

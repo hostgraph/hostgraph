@@ -123,6 +123,8 @@ reads events. Never add a feature that bypasses the event log.
   events.jsonl       # append-only; synced per invariant 1 (originals before the mutation, the rest group-committed)
   undo/ab/ab3f...    # original file contents, content-addressed by sha256
   rollback.sh        # (phase 2) POSIX sh, coreutils + dpkg only
+/var/lib/hostgraph/pending/<rollback txid>   # marker of a running rollback, whatever --state-dir is;
+                                             # resumed by `hostgraph recover` / hostgraph-recover.service
 ```
 
 State dir is configurable (`--state-dir`) so tests can use a temp dir.
@@ -293,7 +295,8 @@ src/
   cmd/supervise.zig     # `trace` and `begin`: options, nested-session refusal, shell choice
   cmd/client.zig        # `checkpoint`, `end`, `_step` (bash hooks): talk to the supervisor
   cmd/view.zig          # `list`, `show`: find transactions, read files, terminal width and locale
-  cmd/rollback.zig      # `rollback`: refusals, lock, dry run, the rollback transaction, report
+  cmd/rollback.zig      # `rollback`: refusals, lock, dry run, the rollback transaction, report;
+                        #   resume, pending markers, `recover`, the boot unit
   probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
   landlock.zig          # Landlock ruleset for state-dir protection (std only)
   pathclass.zig         # path classes (system, dpkg-db, log, ...): show and rollback policy
@@ -466,6 +469,7 @@ hostgraph end                    # inside a shell session: end it (from any proc
 hostgraph list [--json]          # transactions, newest first (--state-dir DIR, default /var/lib/hostgraph)
 hostgraph show TX [--tree] [--all] [--json]   # TX: full txid, short id, or a unique prefix
 hostgraph rollback TX [--dry-run] [-v] [--skip-conflicts|--force] [--json]   # exit 3: conflicts, nothing changed
+hostgraph recover [--boot] [--install-unit]   # resume interrupted rollbacks (hostgraph-recover.service runs it at boot)
 ```
 
 ## Handoff

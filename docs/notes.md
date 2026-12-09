@@ -112,6 +112,16 @@ hg-u24@5.15      5.15.227-0515227-generic      40    0    3  clean        0m39s
 hg-deb13         6.12.118+deb13-cloud-amd64    41    0    2  clean        0m16s
 ```
 
+Phase 2 after step 4 (64 scenarios, the same skips):
+
+```
+target           kernel                      pass fail skip  leak          time
+hg-sandbox       7.0.0-38-generic              64    0    0  clean        1m05s
+hg-u24@default   6.8.0-151-generic             62    0    2  clean        1m05s
+hg-u24@5.15      5.15.227-0515227-generic      61    0    3  clean        1m24s
+hg-deb13         6.12.118+deb13-cloud-amd64    62    0    2  clean        1m02s
+```
+
 E2E scratch and state dirs are in `/var/tmp/hg-e2e` (disk-backed on every
 machine; `/tmp` is tmpfs on hg-sandbox and hg-deb13). The runner refuses to
 start if that dir is on tmpfs; a scenario can opt in with
@@ -587,6 +597,27 @@ Rollback (phase 2, step 3):
   rollback of another transaction replaced an object with a restored copy,
   the copy counts as the object. Any other replacement (a later session's
   `sed -i`) is a conflict naming that transaction.
+
+Rollback resume (phase 2, step 4):
+
+- **A WAL event is intent, not fact.** A crash between a step's synced
+  `rename` event and the `renameat2` leaves the temp file and the old
+  object in place. The first resume took the temp's `identity` event as
+  the object's new identity and called the old object "replaced by
+  another file after the session" (exit 3, found by `rb-resume`,
+  `after-wal` at a restore step). Identities from earlier runs now count
+  only when the rename was logged, the temp is gone and no resume removed
+  it. Any other "learned from the log" state needs the same check.
+- **In-place `mkdir` had a crash window** between `mkdir` and its
+  `identity` event: a directory nobody could identify, a conflict on
+  resume. Recreated directories now go through a temp name like files.
+- **Markers outlive state dirs.** A test that fails mid-rollback leaves
+  `/var/lib/hostgraph/pending/<rid>` pointing at a state dir the runner
+  deletes. `recover` removes a marker whose rollback transaction is gone
+  but keeps (and reports, exit 1) one whose state dir is missing, since
+  that may be an unmounted filesystem; such a marker makes the boot unit
+  fail every boot until removed. `rb-resume` removes its own markers on
+  exit, and the leak check lists the pending dir.
 
 Security (must be closed before sessions are a trust boundary, phase 5):
 

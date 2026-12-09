@@ -4,7 +4,7 @@
 #
 # Covers: /etc (type, mode, owner, symlink target, content hash), installed
 # packages, enabled/masked units, sysctl (minus volatile keys), leftover
-# Hostgraph cgroups, leftover test paths.
+# Hostgraph cgroups, pending rollback markers, leftover test paths.
 #
 # Lines matching a regex in fingerprint.ignore are dropped (each with a reason).
 set -u
@@ -28,6 +28,8 @@ emit() {
     sysctl -a 2>/dev/null | LC_ALL=C sort
     echo "### hostgraph cgroups"
     find /sys/fs/cgroup/hostgraph -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort
+    echo "### pending rollbacks (markers left behind)"
+    find /var/lib/hostgraph/pending -mindepth 1 2>/dev/null | LC_ALL=C sort
     echo "### test paths"
     ls -d /etc/hostgraph-test /etc/hostgraph-testpkg "${HG_E2E_DIR:-/var/tmp/hg-e2e}" 2>/dev/null
 } | emit
