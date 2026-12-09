@@ -78,7 +78,7 @@ One JSON object per line, schema versioned (`"v":1`). Minimum fields:
 
 ```json
 {"v":1,"seq":41,"ts":"2026-12-08T18:40:12.345Z","step":7,"pid":2231,
- "chain":["claude","bash","sed"],"op":"write",
+ "ppid":2230,"chain":["claude","bash","sed"],"op":"write",
  "path":"/etc/nginx/sites-enabled/default",
  "before":{"sha256":"ab3f...","mode":420,"uid":0,"gid":0},
  "after":null}
@@ -271,6 +271,7 @@ src/
   main.zig              # CLI entry, subcommand dispatch
   cmd/supervise.zig     # `trace` and `begin`: options, nested-session refusal, shell choice
   cmd/client.zig        # `checkpoint`, `end`, `_step` (bash hooks): talk to the supervisor
+  cmd/view.zig          # `list`, `show`: find transactions, read files, terminal width and locale
   probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
   landlock.zig          # Landlock ruleset for state-dir protection (std only)
   unit_tests.zig        # root of `zig build test`
@@ -289,6 +290,8 @@ src/
     undo.zig            # content-addressed undo store (copy, sha256, fsync, rename)
     pathutil.zig        # pure path helpers
   events/               # event types + encoder, JSON writer, JSONL writer with fsync
+  view/                 # pure, unit-tested: jsonread (exact bytes back), model (replay,
+                        #   steps, net changes), diff (Myers line counts), render (text, JSON)
   tx/                   # transaction dir, meta.json, stats
 bpf/                    # C BPF programs (later)
 test/
@@ -424,6 +427,8 @@ hostgraph trace [--state-dir DIR] [--max-copy-size N] [--fsync group|all] [--fsy
 hostgraph begin [same options]   # supervised $SHELL with prompt marker [hgr <short id>]; `exit` ends it
 hostgraph checkpoint LABEL       # inside a session: numbered, synced checkpoint event
 hostgraph end                    # inside a shell session: end it (from any process in it)
+hostgraph list [--json]          # transactions, newest first (--state-dir DIR, default /var/lib/hostgraph)
+hostgraph show TX [--tree] [--all] [--json]   # TX: full txid, short id, or a unique prefix
 ```
 
 ## Handoff

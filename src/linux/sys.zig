@@ -539,6 +539,13 @@ pub fn isatty(fd: fd_t) bool {
     return errnoOf(linux.syscall3(.ioctl, @bitCast(@as(isize, fd)), TCGETS, @intFromPtr(&t))) == 0;
 }
 
+/// Columns of the terminal on `fd` (TIOCGWINSZ), null if not a terminal.
+pub fn termCols(fd: fd_t) ?u16 {
+    var ws: [4]u16 = undefined; // rows, cols, xpixel, ypixel
+    if (errnoOf(linux.syscall3(.ioctl, @bitCast(@as(isize, fd)), 0x5413, @intFromPtr(&ws))) != 0) return null;
+    return if (ws[1] == 0) null else ws[1];
+}
+
 pub fn getpgrp() i32 {
     return @intCast(linux.syscall1(.getpgid, 0));
 }
