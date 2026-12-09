@@ -180,7 +180,9 @@ the root ext4 fs. Median wall time, current policies:
 
 | Machine | plain | `--fsync group` (default) | `--fsync all` |
 |---|---|---|---|
-| hg-sandbox 7.0 | 9.32 s | 14.51 s (+56%) | 24.14 s (+159%) |
+| hg-sandbox 7.0 | 8.85 s | 14.08 s (+59%) | 23.70 s (+168%) |
+| hg-u24 6.8 | 8.86 s | 14.04 s (+58%) | 23.43 s (+164%) |
+| hg-u24 5.15 | 8.90 s | 14.01 s (+57%) | 25.52 s (+187%) |
 
 Per traced run: ~8955 notifications, 5756 events, 52 files copied plus 32
 deduplicated, ~65 MB copied. fsyncs 1512 (`group`, of which 62 group commits)
@@ -195,8 +197,24 @@ first-touch events synced, no timer), same method:
 | hg-sandbox 7.0 | 9.34 s | 23.84 s (+155%) | 15.55 s (+66%) |
 | hg-u24 5.15 | 8.84 s | 23.90 s (+170%) | 15.95 s (+80%) |
 
-`group` has not been measured on 5.15 yet; expect it close to the 7.0 result
-(fsync latency was the same on both VMs).
+Where `group`'s fsyncs go (one run per machine, identical within ±1% on all
+three; `test/bench/sync-reasons.py`):
+
+| | count | fsync time |
+|---|---|---|
+| undo blobs | 51 | ~240 ms |
+| `undo/xx/` | 20 | ~40 ms |
+| `undo/` | 18 | ~0 ms |
+| synced events: originals | 54 | |
+| synced events: unlink/rename/rmdir of a pre-session object | 39–41 | |
+| synced events: unlink/rename of an object created in the session | 1257–1263 | |
+| synced events, all | ~1355 | 3.2–3.6 s |
+| group commits | 52–67 | ~250 ms |
+
+93% of the synced events, and ~3 s of the ~5 s overhead, are removals and
+renames of objects created in the same session (counted, not broken down by
+name; consistent with dpkg unpacking to `*.dpkg-new` and renaming into
+place over nothing for a new package).
 
 Where the time goes:
 
@@ -216,6 +234,90 @@ Ideas, not built (phase 2 decisions): "record, don't copy" for caches that
 are regenerated (`/var/cache/apt/*.bin`, man db); size-only capture for files
 opened `O_APPEND` (logs: rollback truncates to the old size); batching the
 synced events of concurrent notifications once handling is multi-threaded.
+
+### Fsync cost per capture (phase 1, step 6)
+
+`test/bench/capture-fsync.sh 200 3` (state dir on the root ext4 fs, virtio
+disk; each case a fresh transaction, so `undo/` starts empty), `--fsync
+group`. Per operation, median of 3 runs; "fsync ms" is time inside fsync
+calls (meta.json `fsync_*_ns`), "wall" the whole session divided by N:
+
+| Case | fsyncs (blob + xx/ + undo/ + event) | 7.0 fsync ms / wall | 6.8 | 5.15 |
+|---|---|---|---|---|
+| overwrite distinct existing file, fresh store | 1 + 1 + 0.7 + 1 = 3.7 | 7.0 / 7.4 | 6.4 / 6.7 | 6.9 / 7.4 |
+| same, `undo/xx/` mostly exists | 1 + 1 + 0.3 + 1 = 3.3 | 5.5 / 5.7 | 6.6 / 6.9 | 6.0 / 6.2 |
+| overwrite with content already in the store | 1 + 0 + 0 + 1 = 2.0 | 4.5 / 4.8 | 4.7 / 5.1 | 5.0 / 5.3 |
+| rename a file created in the session to a new name | 0 + 0 + 0 + 1 = 1.0 | 2.2 / 2.5 | 2.5 / 3.0 | 3.0 / 3.6 |
+
+This confirms the expected table in `docs/phases/phase-1.md` step 6 except
+for one thing: the `undo/` fsync after a new `undo/xx/` costs ~0 ms, because
+the `undo/xx/` fsync just before it commits the journal transaction that
+already holds the `mkdir`.
+
+`hg-testhelper fsync-pattern DIR 1000 MODE` (the same pattern outside the
+supervisor, 4 KiB blobs, 3 runs each), median latency per capture:
+
+| Mode | 7.0 | 6.8 | 5.15 |
+|---|---|---|---|
+| `event`: append + fdatasync log only (one journal commit) | 2.0–2.2 ms | 2.3–2.5 ms | 2.1–2.5 ms |
+| `seq`: blob fsync, rename, xx/ fsync, append, fdatasync (today) | 6.0–6.1 ms | 5.8–7.2 ms | 6.5–7.2 ms |
+| `conc`: rename + append, then the three syncs at once | 3.4–3.5 ms | 3.3–3.4 ms | 3.2–3.3 ms |
+
+Concurrent syncs cost ~1.4 journal commits instead of ~3 (p99 6–8 ms vs
+9–12 ms). No XFS machine was measured.
+
+### Proposal (waiting for the maintainer's OK)
+
+Order by what it buys:
+
+1. **Group-commit events that touch no pre-session object** (candidate 4,
+   approved in principle). apt apache2: synced events ~1355 → ~97, about
+   3.0–3.3 s of fsync time removed; expected `group` overhead ~+2 s
+   (+20–25%) instead of +5 s, to be measured after implementing. Invariant
+   1 still holds because the events that stay synced are exactly those
+   whose loss could lose, overwrite or misplace a pre-session object: an
+   original's event, and every unlink/rename/rmdir/setxattr whose source,
+   destination, or anything beneath them existed before the session. A
+   lost group-committed event is a removal or move of a session-created
+   object: rollback then either leaves that object behind (allowed) or
+   finds it already gone (a conditional step, skipped). Every fdatasync
+   still covers all earlier lines, so the log stays a prefix. How the
+   supervisor knows: a set of objects created in the session, keyed by
+   (dev, ino) as seen right after the create (learned at the next
+   notification on that path or by `statx` before CONTINUE of the next
+   event on it), plus "holds a pre-session object" marks on session-created
+   directories, set when a pre-session object is moved or linked into their
+   subtree and inherited by renames. Anything not provably session-created
+   is synced (a path below a directory it no longer tracks, an inode it
+   never saw created, a hard link to an inode with nlink > 1 at its first
+   touch). The rewording of invariant 1 is the maintainer's text in
+   `docs/phases/phase-1.md`; one scenario per case as listed there, checked
+   through `synced_*` counters.
+2. **Hash before copy** (candidate 1). For files up to the copy buffer
+   (1 MiB), read the whole file into memory, hash it, and if
+   `undo/xx/<sha256>` exists skip the temp file and its fsync; otherwise
+   write from memory (no second read). Saves one fsync (~2.3 ms, ~45% of
+   the capture) per duplicate; apt: 31 duplicates, ~0.07 s; repetitive
+   config runs (dpkg `status`, files rewritten by every Ansible run with the
+   same content) gain more. Invariant 1 holds: a blob present in the store
+   was fsynced, with its directory, before the CONTINUE of the capture that
+   created it, and the supervisor handles one capture at a time; the event
+   that references it is still synced before this CONTINUE.
+3. **Concurrent syncs** (candidate 2): ~45% per capture with a new original
+   (6–7 ms → ~3.3 ms), but only ~0.15 s for apt (51 captures). Recommend
+   deferring it to phase 2. Its safety argument depends on two rollback
+   rules that do not exist yet (skip a path whose current content already
+   equals `before`; verify a blob's hash before restoring from it): until
+   CONTINUE the original is still in place, so a crash that leaves the event
+   durable and the blob not is harmless only if rollback checks both. It
+   also adds two sync threads to a supervisor that is single-threaded today.
+4. **Flat undo layout** (candidate 3): drop. The `undo/` fsync costs ~0 ms
+   on ext4 (measured above); the `undo/xx/` fsync remains either way,
+   since a blob's directory entry must be durable.
+
+After 1 and 2, the remaining apt overhead is mostly notification handling
+outside fsync (~0.5–1 s) and the 56 MB `pkgcache.bin` copy (the slowest
+notification, ~0.3 s), which the `cache` class stops copying in phase 2.
 
 ## Landlock spike (step 9)
 

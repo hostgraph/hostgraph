@@ -318,6 +318,7 @@ test/
   e2e/pkg/              # sources of hostgraph-testpkg, built with dpkg-deb
   e2e/scenarios/*.sh    # one scenario per file
   bench/apt-install.sh  # overhead benchmark (changes the host; test machines only)
+  bench/capture-fsync.sh  # fsync cost per capture by kind + concurrent-sync microbenchmark
   matrix/targets        # the full matrix: alias or alias@kernel per line
   matrix/boot-kernel.sh # one-shot boot into a kernel (grub-reboot), verified
   machines/provision.sh # bring a freshly created test machine to a known state
@@ -436,6 +437,7 @@ test/matrix/boot-kernel.sh hg-u24 5.15|default   # switch a machine's kernel, ve
 test/machines/provision.sh ALIAS ROLE        # bring a recreated machine to a known state
 sudo test/e2e/run.sh [name...]   # the same, when already on a test machine
 test/bench/apt-install.sh [PKG] [RUNS]  # overhead benchmark, on a test machine only
+test/bench/capture-fsync.sh [N] [RUNS]  # fsync cost per capture, on a test machine only
 hostgraph probe [--json]         # what the running kernel offers
 hostgraph trace [--state-dir DIR] [--max-copy-size N] [--fsync group|all] [--fsync-interval MS] [--landlock] -- CMD...
 hostgraph begin [same options]   # supervised $SHELL with prompt marker [hgr <short id>]; `exit` ends it

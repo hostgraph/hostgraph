@@ -164,7 +164,16 @@ started (for shells, e.g. `bash --rcfile <txdir>/shellrc -i`), `shell` the
 canonical path of the session shell (or null), `end_reason` one of `exit`
 (the shell or command exited), `end` (`hostgraph end`), `hangup` (the
 terminal went away), `signal N` (the root was killed by signal N);
-`checkpoints` counts checkpoint events. `user` says who started the
+`checkpoints` counts checkpoint events. `stats` holds counters
+(`src/tx/stats.zig`): notifications, events, captured and deduplicated
+files, bytes copied, `fsyncs` in total and per kind with total nanoseconds
+(`fsync_undo_blob`, `fsync_undo_blob_dir`, `fsync_undo_dir`, `fsync_event`,
+`fsync_group_commit`, each also `_ns`), synced events by reason
+(`synced_original`, `synced_unlink`, `synced_rmdir`, `synced_rename`,
+`synced_setxattr`, `synced_uncaptured`, `synced_checkpoint`, and
+`synced_policy_all` for events synced only because of `--fsync all`, each
+also `_ns`), and time spent handling notifications. They describe cost,
+not content, and may grow. `user` says who started the
 session: `uid` and `name` (the effective user of the supervisor),
 `login_uid` and `login_name` (`/proc/self/loginuid`, set at login and kept
 across `sudo` and `su`; null when unset, e.g. started from a service), and

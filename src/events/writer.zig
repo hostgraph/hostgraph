@@ -13,7 +13,8 @@
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const event = @import("event.zig");
-const Stats = @import("../tx/stats.zig").Stats;
+const stats_mod = @import("../tx/stats.zig");
+const Stats = stats_mod.Stats;
 
 pub const Writer = struct {
     fd: sys.fd_t,
@@ -44,8 +45,11 @@ pub const Writer = struct {
         w.next_seq += 1;
         w.stats.events += 1;
         if (sync) {
+            const t0 = stats_mod.monoNs();
             try sys.fdatasync(w.fd);
-            w.stats.fsyncs += 1;
+            const ns = stats_mod.monoNs() - t0;
+            w.stats.fsync(.event, ns);
+            w.stats.synced(event.syncReason(ev), ns);
             w.dirty_since_ms = null;
         } else if (w.dirty_since_ms == null) {
             w.dirty_since_ms = monoMs();
@@ -69,8 +73,9 @@ pub const Writer = struct {
     pub fn flush(w: *Writer) void {
         if (w.dirty_since_ms == null) return;
         w.dirty_since_ms = null;
-        w.stats.fsyncs += 1;
         w.stats.group_commits += 1;
+        const t0 = stats_mod.monoNs();
+        defer w.stats.fsync(.group_commit, stats_mod.monoNs() - t0);
         sys.fdatasync(w.fd) catch {
             if (w.flush_errors == 0)
                 sys.stderrPrint("hostgraph: fdatasync of the event log failed (errno {d}); events since the last sync are not durable\n", .{sys.last_errno});

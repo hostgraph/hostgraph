@@ -2,7 +2,9 @@
 # Overhead benchmark: wall time of `apt-get install PKG` without and with the
 # supervisor (`hostgraph trace`, once per --fsync policy: group, all), plus what the
 # supervisor did (notifications, events, files copied, bytes copied, fsyncs,
-# time spent handling notifications).
+# time spent handling notifications), and why events were synced
+# (sync-reasons.py: originals, removals/renames of pre-session objects, of
+# objects created in the session).
 #
 # The state dir is on the root filesystem (like /var/lib/hostgraph), never on
 # tmpfs: on tmpfs fsync is free and the numbers would be meaningless.
@@ -65,9 +67,11 @@ import json, sys
 s = json.load(open(sys.argv[1] + "/meta.json"))["stats"]
 print(s["notifications"], s["events"], s["captured_files"], s["deduplicated_files"], s["bytes_copied"], s["fsyncs"], s["group_commits"], s["uncaptured"], round(s["handle_ns"]/1e6), round(s["max_handle_ns"]/1e6, 1))
 ' "$tx")
+            reasons=$(python3 "$here/sync-reasons.py" "$tx")
             rm -rf "$work/state"
         fi
         printf '%-4s %-11s %8s  %s\n' "$i" "$mode" "$wall" "$stats"
+        [ "$mode" = plain ] || printf '%-4s %-11s %8s  synced: %s\n' "" "" "" "$reasons"
         echo "$mode $wall $stats" >> "$work/results"
         purge
     done

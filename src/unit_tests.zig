@@ -9,6 +9,7 @@ test {
     _ = @import("supervisor/shellrc.zig");
     _ = @import("events/json.zig");
     _ = @import("events/event.zig");
+    _ = @import("tx/stats.zig");
     _ = @import("capture/pathutil.zig");
     _ = @import("landlock.zig");
     _ = @import("pathclass.zig");
