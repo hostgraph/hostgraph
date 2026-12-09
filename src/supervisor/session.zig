@@ -151,7 +151,7 @@ const Meta = struct {
     user: User = .{},
     boot_id: []const u8 = "",
     /// Devices named by event ids (capture.Handler.devs), mapped to
-    /// filesystems in meta.json once the session has ended.
+    /// filesystems in meta.json, rewritten when a new one appears.
     devs: ?*const std.AutoHashMapUnmanaged(u64, capture.DevSeen) = null,
 
     fn write(m: *const Meta, gpa: std.mem.Allocator) void {
@@ -282,7 +282,7 @@ fn readBootId(buf: []u8) []const u8 {
     return std.mem.trim(u8, s, " \n");
 }
 
-fn readOsName(buf: []u8) []const u8 {
+pub fn readOsName(buf: []u8) []const u8 {
     var b: [4096]u8 = undefined;
     const s = sys.readFile("/etc/os-release", &b) catch return "unknown";
     var it = std.mem.splitScalar(u8, s, '\n');
@@ -641,6 +641,13 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     // Inherited writable fds can change their files during the session:
     // their state at the end goes into `final` events too.
     for (inherited[0..n_inherited]) |*f| handler.noteInherited(f.path[0..f.path_len], capmeta.idOf(&f.stx, null));
+    // The filesystem map is kept current in meta.json while the session
+    // runs (a crashed session has no other).
+    meta.devs = &handler.devs;
+    if (handler.new_devs) {
+        handler.new_devs = false;
+        meta.write(gpa);
+    }
     var ctl = Ctl{ .gpa = gpa, .kind = opts.kind, .handler = &handler, .procs = &procs, .meta = &meta, .root_pid = pid };
 
     var root_done = false;
@@ -671,6 +678,10 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
             var n = std.mem.zeroes(sys.SeccompNotif);
             if (sys.ioctl(listener, sys.SECCOMP_IOCTL_NOTIF_RECV, @intFromPtr(&n))) |_| {
                 handler.handle(&n);
+                if (handler.new_devs) {
+                    handler.new_devs = false;
+                    meta.write(gpa);
+                }
             } else |_| {}
         } else if (fds[0].revents & (sys.POLLHUP | sys.POLLERR | sys.POLLNVAL) != 0) {
             // No task uses the filter any more (5.8+ reports POLLHUP).

@@ -47,6 +47,8 @@ pub const Op = enum {
     identity,
     held,
     final,
+    rb_done,
+    rb_skipped,
     unknown,
 };
 
@@ -354,7 +356,7 @@ const Replay = struct {
     fn event(r: *Replay, e: *Ev) !void {
         const m = r.m;
         switch (e.op) {
-            .checkpoint, .step_end, .held, .denied, .unknown => return,
+            .checkpoint, .step_end, .held, .denied, .unknown, .rb_done, .rb_skipped => return,
             .step => {
                 if (e.str("line")) |l| try m.step_labels.put(r.a, e.step, l);
                 return;

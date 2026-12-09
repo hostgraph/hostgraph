@@ -353,6 +353,7 @@ hostgraph rollback TX [--to N|LABEL] [--dry-run] [--skip-conflicts | --force]
     batch. Each action is made durable (file fsync, then its directory)
     before the step's `rb_done`. Batching keeps the ~4 fsyncs per step
     from making a package rollback slower than the install.
+    **Not built yet** (see "As built"): write-ahead is per step.
   - The rolled-back transaction's directory is never modified (evidence).
     `list` and `show` find rollbacks through the `rolls_back` field of
     rollback transactions: status `rolled back`, `rolled back to 1`,
@@ -407,6 +408,64 @@ directories; never inode numbers or ctime. `hgcheck.py` gets `treefp`):
   rollback, a dpkg-db transaction (until 2b), a pre-phase-2 log.
 - `rb-crashed`: supervisor killed with `kill -9` mid-session, rollback of
   the crashed transaction (D4).
+
+**As built** (where the code is more specific than the plan above, or
+differs from it):
+
+- **Write-ahead is per step, not batched.** Each step syncs its event
+  (and any blob it captured) before its action, then the file and its
+  directory before `rb_done`: about 4 fsyncs per step. Batching is left
+  until step 6 measures a package-sized rollback.
+- **Evaluation** (`src/rollback/exec.zig`): each step is `done`, `ready`
+  or a `conflict` (forceable or not). `--dry-run` and the pre-check run
+  against an overlay of the steps before (virtual put, gone, move, swap)
+  that maps paths back to the live tree, so later steps are judged as
+  if the earlier ones had run. Paths are opened with `openat2`
+  `RESOLVE_NO_SYMLINKS`; a symlink on the path is a conflict, never
+  followed. Not forceable: an object not where a move expects it, a
+  missing parent, a directory holding entries that did not come from the
+  session ("directory holds NAME, not from the session (kept)"). When
+  what blocks a step is the leftover of an earlier step that does not
+  run (at, beneath or above the same path), the step says "depends on
+  the conflict at PATH" instead, and is not forceable by itself.
+- **Removing a session object** is done when the name is absent, and also
+  when a different object holds the name now (reported "the session's
+  object is gone; another one is there now (kept)"); it is never
+  removed. A changed session object is a forceable conflict.
+- **Putting an original back** (`recreate`, `replace`, content restore):
+  a temp file `.hostgraph-rb-<step>-<hex>` in the same directory, the
+  blob's hash checked while copying, metadata applied (owner, mode,
+  xattrs, times), then `renameat2` (`RENAME_NOREPLACE` unless replacing),
+  and only then inode flags: an append-only or immutable file cannot be
+  renamed (`docs/notes.md` → Kernel quirks). `i`/`a` on a target are
+  cleared before it is replaced or removed. In place only when the inode
+  has other links (nlink > 1) or the rename gives `EBUSY`; the blob is
+  verified before the file is truncated. Recreated directories get their
+  times and flags in a last pass, deepest first.
+- **A corrupted or missing blob** skips that step (`rb_skipped`, "saved
+  original is corrupted (hash mismatch); nothing written" / "saved
+  original is missing"); the rollback goes on and exits 4.
+- **Later runs** read earlier rollbacks of the same TX (`identity` events
+  with `rb_obj`) to know the objects they created, so a resumed or
+  repeated rollback finds its own work done. Rollbacks of *other*
+  transactions that replaced an object with a restored copy (`rename` with
+  `to_id` → `id`) make the copy count as that object (successors).
+- **Conflict reports name later transactions** that touched the path:
+  "changed later by TX (hostgraph show ...): roll that back first".
+  Rollback transactions are never named.
+- **Crashed sessions** (D4): a transaction whose `meta.json` says
+  `running` and whose supervisor pid is not a hostgraph process. With no
+  `final` events, a step is a conflict when the object's ctime is later
+  than the last event. To make the filesystem map available after a
+  crash, the supervisor rewrites `meta.json` whenever it first sees a
+  device.
+- **`--to`** is refused with exit 2 until step 7.
+- **Text output**: the plan with a status per step (`[already done]`,
+  `[CONFLICT: why]`, `[done]`, `[SKIPPED: why]`, `[FAILED: why]`,
+  `[forced]`), then mismatches as `verify: PATH: why`, then
+  `rolled back X: N steps done, M already done, K skipped, F failed; V
+  paths verified` and the rollback's own id. A dry run ends with `dry
+  run: N to do, M already done, K conflicts; nothing changed`.
 
 ### 4. Resume after a crash: `hostgraph recover` and the boot unit
 

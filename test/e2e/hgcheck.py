@@ -13,9 +13,11 @@ import stat
 REQUIRED = ("v", "seq", "ts", "step", "pid", "chain", "op", "path", "before", "after")
 OPS = {"exec", "create", "write", "truncate", "unlink", "rename", "mkdir", "rmdir",
        "chmod", "chown", "link", "symlink", "setxattr", "setattr", "denied", "uncaptured",
-       "checkpoint", "step", "step_end", "utimes", "identity", "held", "final"}
+       "checkpoint", "step", "step_end", "utimes", "identity", "held", "final",
+       "rb_done", "rb_skipped"}
 # Ops that are not changes made by the session.
-MARKERS = {"exec", "denied", "checkpoint", "step", "step_end", "identity", "held", "final"}
+MARKERS = {"exec", "denied", "checkpoint", "step", "step_end", "identity", "held", "final",
+           "rb_done", "rb_skipped"}
 
 
 def env(name):
@@ -197,3 +199,62 @@ class Tx:
     def dump(self, out):
         for e in self.events:
             out.write(json.dumps(e) + "\n")
+
+
+FS_IOC_GETFLAGS = 0x80086601
+FLAGS_MODIFIABLE = 0x000380FF
+
+
+def inode_flags(path):
+    """Modifiable inode flags (chattr) of a regular file or directory."""
+    import fcntl
+    import struct as st
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        buf = fcntl.ioctl(fd, FS_IOC_GETFLAGS, b"\0" * 8)
+        return st.unpack("<I", buf[:4])[0] & FLAGS_MODIFIABLE
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def treefp(root):
+    """Fingerprint of a tree for rollback scenarios: per path (relative)
+    type, mode, owner, size, sha256, link target, every xattr, inode flags,
+    and the mtime of non-directories. Never inode numbers or ctime."""
+    out = {}
+    paths = [root]
+    for d, dirs, files in os.walk(root):
+        dirs.sort()
+        paths += [os.path.join(d, n) for n in sorted(dirs + files)]
+    for p in paths:
+        st = os.lstat(p)
+        rel = os.path.relpath(p, root)
+        fp = {"type": stat.S_IFMT(st.st_mode), "mode": stat.S_IMODE(st.st_mode),
+              "uid": st.st_uid, "gid": st.st_gid}
+        if stat.S_ISREG(st.st_mode):
+            fp["size"] = st.st_size
+            fp["sha256"] = sha256_file(p)
+        if stat.S_ISLNK(st.st_mode):
+            fp["link"] = os.readlink(p)
+        if not stat.S_ISDIR(st.st_mode):
+            fp["mtime_ns"] = st.st_mtime_ns
+        fp["xattrs"] = {x: os.getxattr(p, x, follow_symlinks=False).hex()
+                        for x in sorted(os.listxattr(p, follow_symlinks=False))}
+        if stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode):
+            fp["flags"] = inode_flags(p)
+        out[rel] = fp
+    return out
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) == 3 and sys.argv[1] == "treefp":
+        for k, v in sorted(treefp(sys.argv[2]).items()):
+            print(k, json.dumps(v, sort_keys=True))
+    else:
+        sys.exit("usage: hgcheck.py treefp DIR")

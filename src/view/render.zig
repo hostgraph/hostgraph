@@ -1150,6 +1150,10 @@ pub const Row = struct {
 
 /// The command column: the shell's name for shell sessions, else the argv.
 pub fn rowCommand(a: std.mem.Allocator, m: *const Model) ![]const u8 {
+    if (std.mem.eql(u8, m.meta.kind, "rollback")) {
+        const t = Value.str(m.meta.raw.get("rolls_back")) orelse "?";
+        return std.fmt.allocPrint(a, "rollback {s}", .{if (std.mem.findScalarLast(u8, t, '-')) |i| t[i + 1 ..] else t});
+    }
     if (std.mem.eql(u8, m.meta.kind, "shell")) {
         if (m.meta.shell) |sh| return std.fmt.allocPrint(a, "{s} (shell)", .{base(sh)});
     }
@@ -1189,19 +1193,23 @@ pub fn list(gpa: std.mem.Allocator, rows: []const Row, st: Style) ![]u8 {
     var o = Out{ .a = a, .st = st };
     var sw: usize = "STARTED".len;
     var uw: usize = "USER".len;
+    var kw: usize = 5; // "trace", "shell"
+    var stw: usize = 10;
     for (rows) |r| {
         sw = @max(sw, cols(try safe(a, r.started)));
         uw = @max(uw, @min(cols(try safe(a, r.user)), 12));
+        kw = @max(kw, cols(try safe(a, r.kind)));
+        stw = @max(stw, cols(try safe(a, r.status)) + 1);
     }
-    try o.line(&.{ "ID      ", try padRight(a, "STARTED", sw), "  ", try padRight(a, "USER", uw), "  KIND  STATUS    STEPS CHANGES  COMMAND" });
+    try o.line(&.{ "ID      ", try padRight(a, "STARTED", sw), "  ", try padRight(a, "USER", uw), "  ", try padRight(a, "KIND", kw), " ", try padRight(a, "STATUS", stw), "STEPS CHANGES  COMMAND" });
     for (rows) |r| {
         const id = if (std.mem.findScalarLast(u8, r.txid, '-')) |i| r.txid[i + 1 ..] else r.txid;
         const left = try std.fmt.allocPrint(a, "{s}  {s}  {s}  {s} {s}{d: >5} {d: >7}  ", .{
             try padRight(a, try safe(a, id), 6),
             try padRight(a, try safe(a, r.started), sw),
             try padRight(a, try fitMiddle(a, try safe(a, r.user), uw, st), uw),
-            try padRight(a, try safe(a, r.kind), 5),
-            try padRight(a, try safe(a, r.status), 10),
+            try padRight(a, try safe(a, r.kind), kw),
+            try padRight(a, try safe(a, r.status), stw),
             r.steps,
             r.changes,
         });

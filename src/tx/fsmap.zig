@@ -154,6 +154,46 @@ fn uuidOf(source: []const u8, out: []u8) ?[]const u8 {
     return null;
 }
 
+/// How a device is described in `filesystems`, for matching a recorded
+/// device with a live one (rollback).
+pub const Desc = struct {
+    mount_point: ?[]const u8 = null,
+    fstype: []const u8 = "",
+    uuid: ?[]const u8 = null,
+    subvol_id: ?u64 = null,
+};
+
+/// Describe the live device `dev` holding `path`, as `write` records it.
+/// Strings are allocated in `a`.
+pub fn describe(a: std.mem.Allocator, mountinfo: []const u8, dev: u64, path: []const u8) !Desc {
+    const major: u32 = @intCast(dev >> 32);
+    const minor: u32 = @truncate(dev);
+    const m = findMount(mountinfo, major, minor) orelse containingMount(mountinfo, path) orelse return .{};
+    var d = Desc{ .mount_point = try a.dupe(u8, m.mount_point), .fstype = try a.dupe(u8, m.fstype) };
+    var ub: [128]u8 = undefined;
+    if (uuidOf(m.source, &ub)) |u| d.uuid = try a.dupe(u8, u);
+    if (std.mem.eql(u8, m.fstype, "btrfs")) d.subvol_id = btrfsSubvolId(path, dev);
+    return d;
+}
+
+/// Whether two descriptions name the same filesystem (and btrfs
+/// subvolume): (uuid, subvol_id) on btrfs, uuid elsewhere, mount point and
+/// type when there is no uuid. A btrfs device without a subvolume id
+/// matches nothing.
+pub fn sameFs(rec: Desc, cur: Desc) bool {
+    if (!std.mem.eql(u8, rec.fstype, cur.fstype)) return false;
+    if (std.mem.eql(u8, rec.fstype, "btrfs")) {
+        const r = rec.subvol_id orelse return false;
+        const c = cur.subvol_id orelse return false;
+        if (r != c) return false;
+    }
+    if (rec.uuid) |u| return cur.uuid != null and std.mem.eql(u8, u, cur.uuid.?);
+    if (cur.uuid != null) return false;
+    const rm = rec.mount_point orelse return false;
+    const cm = cur.mount_point orelse return false;
+    return std.mem.eql(u8, rm, cm);
+}
+
 /// A device (major << 32 | minor), a path seen on it, and its btrfs
 /// subvolume id if it was looked up when the device was first seen.
 pub const Dev = struct { dev: u64, path: []const u8, subvol_id: ?u64 = null };
@@ -243,4 +283,15 @@ test containingMount {
 test "BTRFS_IOC_INO_LOOKUP number" {
     // _IOWR(0x94, 18, 4096 bytes): dir 3 << 30 | size << 16 | type << 8 | nr
     try std.testing.expectEqual(@as(u32, (3 << 30) | (4096 << 16) | (0x94 << 8) | 18), BTRFS_IOC_INO_LOOKUP);
+}
+
+test sameFs {
+    const t = std.testing;
+    try t.expect(sameFs(.{ .fstype = "ext4", .uuid = "u1", .mount_point = "/" }, .{ .fstype = "ext4", .uuid = "u1", .mount_point = "/mnt" }));
+    try t.expect(!sameFs(.{ .fstype = "ext4", .uuid = "u1" }, .{ .fstype = "ext4", .uuid = "u2" }));
+    try t.expect(sameFs(.{ .fstype = "btrfs", .uuid = "b", .subvol_id = 257 }, .{ .fstype = "btrfs", .uuid = "b", .subvol_id = 257 }));
+    try t.expect(!sameFs(.{ .fstype = "btrfs", .uuid = "b", .subvol_id = 257 }, .{ .fstype = "btrfs", .uuid = "b", .subvol_id = 5 }));
+    try t.expect(!sameFs(.{ .fstype = "btrfs", .uuid = "b" }, .{ .fstype = "btrfs", .uuid = "b", .subvol_id = 5 }));
+    try t.expect(sameFs(.{ .fstype = "tmpfs", .mount_point = "/run" }, .{ .fstype = "tmpfs", .mount_point = "/run" }));
+    try t.expect(!sameFs(.{ .fstype = "tmpfs", .mount_point = "/run" }, .{ .fstype = "tmpfs", .mount_point = "/tmp" }));
 }

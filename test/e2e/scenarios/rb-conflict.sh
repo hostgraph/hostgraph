@@ -1,0 +1,95 @@
+# Conflicts (D4): a change made after the session stops the whole rollback
+# before anything changes (exit 3); --skip-conflicts runs the rest (exit 4);
+# --force restores over the change. A later Hostgraph session on the same
+# path is named, and rolling that one back first makes the rollback work.
+# A foreign file inside a directory the session created keeps the
+# directory, reported. Steps blocked only by an earlier conflict's leftover
+# name that conflict instead of blaming an outside change.
+source "$E2E/lib.sh"
+setup rb-conflict
+D=$E/t
+base() {
+    rm -rf "$D"
+    mkdir -p "$D"
+    printf 'f0\n' > "$D/f"
+    printf 'g0\n' > "$D/g"
+    touch -d '2021-01-02 03:04:05' "$D/f" "$D/g"
+}
+newest() { basename "$(txdir)"; }
+
+echo "--- outside change: stop, nothing changed"
+base
+treefp "$D" > "$S/before.fp"
+hg -- bash -c "printf f1 >> $D/f; printf g1 >> $D/g"
+TX=$(newest)
+printf '# local\n' >> "$D/f"                   # outside any session
+treefp "$D" > "$S/changed.fp"
+rc=0; rb "$TX" > "$S/out" || rc=$?
+cat "$S/out"
+[ $rc = 3 ] || die "expected exit 3, got $rc"
+grep -q "/f  (changed in step .*)  \[CONFLICT: content changed after the session (ctime " "$S/out" || die "conflict line"
+grep -q "stopped before changing anything: 1 conflict" "$S/out" || die "stop line"
+treefp "$D" | cmp -s - "$S/changed.fp" || die "a stopped rollback changed the tree"
+[ "$(ls "$STATE/tx" | wc -l)" = 1 ] || die "a stopped rollback created a transaction"
+
+echo "--- --skip-conflicts"
+rc=0; rb "$TX" --skip-conflicts > "$S/out" || rc=$?
+cat "$S/out"
+[ $rc = 4 ] || die "expected exit 4, got $rc"
+[ "$(cat "$D/g")" = g0 ] || die "g not restored"
+grep -q '# local' "$D/f" || die "f was overwritten despite --skip-conflicts"
+grep -q 'SKIPPED' "$S/out" || die "skipped step not shown"
+
+echo "--- --force"
+rc=0; rb "$TX" --force > "$S/out" || rc=$?
+cat "$S/out"
+[ $rc = 0 ] || die "expected exit 0, got $rc"
+treefp "$D" | diff "$S/before.fp" - || die "--force did not restore f"
+
+echo "--- a later session on the same path is named"
+base
+treefp "$D" > "$S/before.fp"
+hg -- bash -c "printf one >> $D/f"
+TX1=$(newest)
+hg -- bash -c "printf two >> $D/f"
+TX2=$(newest)
+rc=0; rb "$TX1" > "$S/out" || rc=$?
+cat "$S/out"
+[ $rc = 3 ] || die "expected exit 3, got $rc"
+grep -q "changed by later transaction ${TX2##*-}: roll that back first" "$S/out" || die "later transaction not named"
+rb "$TX2" > "$S/out" || { cat "$S/out"; die "rollback of the later session failed"; }
+rb "$TX1" > "$S/out" || { cat "$S/out"; die "rollback after the later one failed"; }
+treefp "$D" | diff "$S/before.fp" - || die "not back to the original"
+
+echo "--- a foreign file in a directory the session created"
+base
+hg -- bash -c "mkdir $D/n; printf x > $D/n/mine"
+TX=$(newest)
+printf 'theirs\n' > "$D/n/theirs"
+rc=0; rb "$TX" > "$S/out" || rc=$?
+cat "$S/out"
+[ $rc = 3 ] || die "expected exit 3, got $rc"
+grep -q 'directory holds theirs, not from the session (kept)' "$S/out" || die "foreign file not reported"
+rc=0; rb "$TX" --skip-conflicts > "$S/out" || rc=$?
+cat "$S/out"
+[ $rc = 4 ] || die "expected exit 4, got $rc"
+[ -f "$D/n/theirs" ] && [ ! -e "$D/n/mine" ] || die "expected n/theirs kept and n/mine removed"
+
+echo "--- steps blocked by an earlier conflict name it"
+base
+mkdir -p "$D/c.d"; printf 'a\n' > "$D/c.d/a"
+treefp "$D" > "$S/before.fp"
+hg -- bash -c "cd $D && mv c.d c.d.old && mkdir c.d && cp -p c.d.old/a c.d/"
+TX=$(newest)
+printf 'later\n' >> "$D/c.d/a"
+rc=0; rb "$TX" > "$S/out" || rc=$?
+cat "$S/out"
+[ $rc = 3 ] || die "expected exit 3, got $rc"
+grep -q "c.d/a .*\[CONFLICT: content changed after the session" "$S/out" || die "the edit is not the conflict"
+grep -q "remove .*/c.d  (new in the session)  \[CONFLICT: depends on the conflict at $D/c.d/a\]" "$S/out" || die "directory removal not attributed"
+grep -q "move back .*\[CONFLICT: depends on the conflict at $D/c.d\]" "$S/out" || die "move back not attributed"
+grep -q "created after the session\|not from the session" "$S/out" && die "a leftover blamed on an outside change"
+rc=0; rb "$TX" --force > "$S/out" || rc=$?
+cat "$S/out"
+[ $rc = 0 ] || die "--force: expected exit 0, got $rc"
+treefp "$D" | diff "$S/before.fp" - || die "--force did not restore the tree"

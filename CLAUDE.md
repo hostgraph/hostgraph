@@ -96,7 +96,8 @@ One JSON object per line, schema versioned (`"v":1`). Minimum fields:
   typed line), `step_end`; rollback data `identity` (a created object's
   identity, learned after the create), `held` (a file open for writing
   across a checkpoint, saved then), `final` (per touched path, its state at
-  session end).
+  session end); in rollback transactions `rb_done` / `rb_skipped` (a plan
+  step's outcome), with `rb_step`, `rb_of` on every event of a step.
 - `id`: the object an event touches, as (dev, ino, btime or inode
   generation); `meta.json` `filesystems` maps each dev to a mount point and
   UUID so identities survive a reboot.
@@ -292,6 +293,7 @@ src/
   cmd/supervise.zig     # `trace` and `begin`: options, nested-session refusal, shell choice
   cmd/client.zig        # `checkpoint`, `end`, `_step` (bash hooks): talk to the supervisor
   cmd/view.zig          # `list`, `show`: find transactions, read files, terminal width and locale
+  cmd/rollback.zig      # `rollback`: refusals, lock, dry run, the rollback transaction, report
   probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
   landlock.zig          # Landlock ruleset for state-dir protection (std only)
   pathclass.zig         # path classes (system, dpkg-db, log, ...): show and rollback policy
@@ -318,6 +320,11 @@ src/
                         #   steps, net changes), diff (Myers line counts), render (text, JSON),
                         #   tz (TZif and POSIX TZ, local time without libc)
   tx/                   # transaction dir, meta.json, stats, fsmap (dev -> mount point, UUID)
+  rollback/
+    model.zig           # pure: replay a transaction's events into objects and their histories
+    plan.zig            # pure: objects -> ordered conditional steps; render
+    live.zig            # live host state of a path (no symlinks followed), identity matching
+    exec.zig            # evaluate steps (overlay for dry run), run them with a WAL, verify
 bpf/                    # C BPF programs (later)
 test/
   remote.sh             # build here, run the e2e suite on one or more targets (matrix)
@@ -458,6 +465,7 @@ hostgraph checkpoint LABEL       # inside a session: numbered, synced checkpoint
 hostgraph end                    # inside a shell session: end it (from any process in it)
 hostgraph list [--json]          # transactions, newest first (--state-dir DIR, default /var/lib/hostgraph)
 hostgraph show TX [--tree] [--all] [--json]   # TX: full txid, short id, or a unique prefix
+hostgraph rollback TX [--dry-run] [--skip-conflicts|--force] [--json]   # exit 3: conflicts, nothing changed
 ```
 
 ## Handoff

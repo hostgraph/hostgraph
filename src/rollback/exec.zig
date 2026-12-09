@@ -1,0 +1,1075 @@
+//! Executing a rollback plan (docs/phases/phase-2.md, step 3).
+//!
+//! `check` evaluates every step against the live host before anything
+//! changes: done (its done-check already holds), ready (its precondition
+//! holds) or conflict. Later steps depend on earlier ones (`move b -> a`
+//! then `recreate b` needs b empty), so each step is evaluated against an
+//! overlay: the steps before it that would run are applied virtually, and a
+//! path is translated back through them to the live host (or to "absent",
+//! or to "the object a step put there").
+//!
+//! `run` executes the steps in order against the real host (empty overlay,
+//! each step evaluated again right before it runs). The rollback is itself
+//! a transaction (D3): before each action it logs the action in the same
+//! ops a session uses (`create` of a temp file, `rename` over the target,
+//! `unlink`, ...) with the state it overwrites captured like any original
+//! (content in its own undo store), synced; after the action is durable,
+//! `rb_done`. So an interrupted rollback can be resumed (each step's
+//! done-check), and a finished one can itself be rolled back.
+
+const std = @import("std");
+const sys = @import("../linux/sys.zig");
+const event = @import("../events/event.zig");
+const json = @import("../events/json.zig");
+const writer_mod = @import("../events/writer.zig");
+const stats_mod = @import("../tx/stats.zig");
+const undo = @import("../capture/undo.zig");
+const meta = @import("../capture/meta.zig");
+const fsmap = @import("../tx/fsmap.zig");
+const model = @import("model.zig");
+const planmod = @import("plan.zig");
+const live = @import("live.zig");
+const Value = model.Value;
+const Step = planmod.Step;
+const Status = planmod.Status;
+
+pub const Mode = enum { stop, skip_conflicts, force };
+
+pub const Conflict = struct { why: []const u8, forceable: bool };
+pub const Verdict = union(enum) {
+    /// The done-check holds; `note` says something worth reporting.
+    done: []const u8,
+    ready,
+    conflict: Conflict,
+};
+
+const VOp = union(enum) {
+    move: struct { from: []const u8, to: []const u8 },
+    gone: []const u8,
+    put: struct { path: []const u8, obj: u32, fresh: bool },
+    swap: struct { a: []const u8, b: []const u8 },
+};
+
+const Look = union(enum) {
+    absent,
+    /// A step before this one put object n here (in its original state).
+    virt: u32,
+    live: struct { st: live.State, path: []const u8 },
+};
+
+pub const Error = live.Error || error{ BlobCorrupt, BlobMissing, Action, Log };
+
+pub const Run = struct {
+    a: std.mem.Allocator,
+    m: *model.Model,
+    p: planmod.Plan,
+    host: live.Host,
+    mode: Mode,
+    /// The rolled-back transaction's directory (its undo blobs).
+    txdir: []const u8,
+    /// Per object: the identity to expect instead of the recorded one (an
+    /// object this rollback, or an earlier run of it, created).
+    want: []?live.Want,
+    ops: std.ArrayList(VOp) = .empty,
+    status: []Status,
+    /// An earlier run of this rollback exists (its objects are expected).
+    earlier_runs: bool = false,
+    /// Objects that later rollbacks (of other transactions) put in place of
+    /// an object: rollback restores by replacing, so the object this
+    /// transaction knows may now be such a replacement.
+    successors: std.ArrayList(struct { o: u32, w: live.Want }) = .empty,
+
+    // Execution (run) only.
+    log: ?*Log = null,
+    /// Error text of the step that stopped the run.
+    failure: ?[]const u8 = null,
+
+    pub fn init(a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, txdir: []const u8, mode: Mode, max_hash: u64) !Run {
+        const want = try a.alloc(?live.Want, m.objs.items.len);
+        @memset(want, null);
+        const st = try a.alloc(Status, p.steps.len);
+        @memset(st, .{});
+        return .{ .a = a, .m = m, .p = p, .host = try live.Host.init(a, max_hash), .mode = mode, .txdir = txdir, .want = want, .status = st };
+    }
+
+    fn wantOf(r: *Run, o: u32) ?live.Want {
+        if (r.want[o]) |w| return w;
+        const key = r.m.obj(o).id orelse return null;
+        return live.Want.fromKey(key, r.m.meta.get("filesystems") orelse .null);
+    }
+
+    // ---------------------------------------------------------- overlay
+
+    fn resolve(r: *Run, path: []const u8) !union(enum) { absent, virt: u32, live: []const u8 } {
+        var p = path;
+        var i = r.ops.items.len;
+        while (i > 0) {
+            i -= 1;
+            switch (r.ops.items[i]) {
+                .put => |x| {
+                    if (std.mem.eql(u8, p, x.path)) return .{ .virt = x.obj };
+                    if (x.fresh and model.isBeneath(p, x.path)) return .absent;
+                },
+                .gone => |g| if (atOrBeneath(p, g)) return .absent,
+                .move => |x| {
+                    if (atOrBeneath(p, x.to)) {
+                        p = try rebase(r.a, p, x.to, x.from);
+                    } else if (atOrBeneath(p, x.from)) return .absent;
+                },
+                .swap => |x| {
+                    if (atOrBeneath(p, x.a)) {
+                        p = try rebase(r.a, p, x.a, x.b);
+                    } else if (atOrBeneath(p, x.b)) p = try rebase(r.a, p, x.b, x.a);
+                },
+            }
+        }
+        return .{ .live = p };
+    }
+
+    fn look(r: *Run, path: []const u8, full: bool) Error!Look {
+        switch (try r.resolve(path)) {
+            .absent => return .absent,
+            .virt => |o| return .{ .virt = o },
+            .live => |lp| {
+                const st = try r.host.lookup(lp, full) orelse return .absent;
+                return .{ .live = .{ .st = st, .path = lp } };
+            },
+        }
+    }
+
+    fn holds(r: *Run, l: Look, o: u32) bool {
+        return switch (l) {
+            .absent => false,
+            .virt => |v| v == o,
+            .live => |x| {
+                if (r.wantOf(o)) |w| if (r.host.holds(&x.st, x.path, w)) return true;
+                for (r.successors.items) |sc| if (sc.o == o and r.host.holds(&x.st, x.path, sc.w)) return true;
+                return false;
+            },
+        };
+    }
+
+    /// Whether the recorded identity `w` (from another transaction's log)
+    /// names object o or one of its successors.
+    pub fn isObject(r: *Run, o: u32, w: live.Want) bool {
+        if (r.want[o] == null) if (r.wantOf(o)) |mine| if (live.sameRec(mine, w)) return true;
+        for (r.successors.items) |sc| if (sc.o == o and live.sameRec(sc.w, w)) return true;
+        return false;
+    }
+
+    /// null: `l` equals object o's original state; else what differs.
+    fn vsOriginal(r: *Run, l: Look, o: u32) ?[]const u8 {
+        const orig = r.m.obj(o).original orelse return "original not recorded";
+        return switch (l) {
+            .absent => "missing",
+            .virt => |v| if (v == o) null else "another object",
+            .live => |x| live.differs(r.a, &x.st, orig, true),
+        };
+    }
+
+    /// null: `l` (holding o) is as the session left it; else what changed.
+    fn vsFinal(r: *Run, l: Look, o: u32) ?[]const u8 {
+        const x = switch (l) {
+            .live => |x| x,
+            else => return null,
+        };
+        const ob = r.m.obj(o);
+        if (ob.final) |f| {
+            if (live.differs(r.a, &x.st, f, true)) |d| return d;
+            return null;
+        }
+        if (!r.m.has_final) {
+            // A crashed session (D4): anything changed after its last event.
+            var tb: [24]u8 = undefined;
+            const ct = json.formatTs(&tb, x.st.ctime.sec, x.st.ctime.nsec);
+            if (std.mem.order(u8, ct, r.m.last_ts) == .gt) return "changed after the session's last event";
+        }
+        return null;
+    }
+
+    fn changedAfter(r: *Run, l: Look, what: []const u8) ![]const u8 {
+        const x = switch (l) {
+            .live => |x| x,
+            else => return what,
+        };
+        var tb: [24]u8 = undefined;
+        const ct = json.formatTs(&tb, x.st.ctime.sec, x.st.ctime.nsec);
+        if (std.mem.startsWith(u8, what, "changed after")) return std.fmt.allocPrint(r.a, "{s} (ctime {s})", .{ what, ct });
+        return std.fmt.allocPrint(r.a, "{s} changed after the session (ctime {s})", .{ what, ct });
+    }
+
+    fn parentMissing(r: *Run, path: []const u8) Error!bool {
+        const d = std.fs.path.dirname(path) orelse return false;
+        return switch (try r.look(d, false)) {
+            .absent => true,
+            .virt => |o| !std.mem.eql(u8, r.m.obj(o).kind, "dir"),
+            .live => |x| x.st.kind != .dir,
+        };
+    }
+
+    /// A later step puts an object at `path` and that object is already
+    /// there (a previous run did it): the name is not foreign.
+    fn laterPutHolds(r: *Run, i: usize, l: Look, path: []const u8) bool {
+        for (r.p.steps[i + 1 ..]) |s| {
+            if (!std.mem.eql(u8, s.path, path)) continue;
+            switch (s.kind) {
+                .recreate, .replace, .move => if (r.holds(l, s.obj) or r.vsOriginal(l, s.obj) == null) return true,
+                .exchange => if (s.other) |o| if (r.holds(l, o)) return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    /// Entries of directory `path` (looked up as `l`) that no earlier step
+    /// removes or moves away: what keeps it from being removed.
+    fn foreignEntry(r: *Run, path: []const u8, l: Look) Error!?[]const u8 {
+        const lp = switch (l) {
+            .live => |x| x.path,
+            else => return null,
+        };
+        const z = try r.a.dupeSentinel(u8, lp, 0);
+        const fd = sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC | sys.O_NOATIME, 0) catch
+            sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch return null;
+        defer sys.close(fd);
+        var buf: [4096]u8 align(8) = undefined;
+        var it = sys.DirIter{ .buf = &buf, .fd = fd };
+        while (it.next() catch null) |e| {
+            if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
+            const child = try std.fs.path.join(r.a, &.{ path, e.name });
+            switch (try r.resolve(child)) {
+                .absent => {},
+                else => return try r.a.dupe(u8, e.name),
+            }
+        }
+        // Objects earlier steps put beneath it.
+        for (r.ops.items) |op| {
+            const dst = switch (op) {
+                .put => |x| x.path,
+                .move => |x| x.to,
+                else => continue,
+            };
+            if (!model.isBeneath(dst, path)) continue;
+            switch (try r.resolve(dst)) {
+                .absent => {},
+                else => return dst[path.len + 1 ..],
+            }
+        }
+        return null;
+    }
+
+    /// An earlier step at, beneath or above `path` that does not run (a
+    /// conflict, skipped, failed): what blocks step i is then its
+    /// leftover, not a change made after the session.
+    fn blockedBy(r: *Run, i: usize, path: []const u8) ?usize {
+        var j = i;
+        while (j > 0) {
+            j -= 1;
+            switch (r.status[j].tag) {
+                .conflict, .skipped, .failed => {},
+                else => continue,
+            }
+            const s = r.p.steps[j];
+            if (related(s.path, path)) return j;
+            if (s.from) |f| if (related(f, path)) return j;
+        }
+        return null;
+    }
+
+    fn dependsOn(r: *Run, j: usize) Error!Verdict {
+        const word = if (r.status[j].tag == .conflict) "the conflict at" else "the step not run at";
+        return conflict(try std.fmt.allocPrint(r.a, "depends on {s} {s}", .{ word, r.p.steps[j].path }), false);
+    }
+
+    fn missingParent(r: *Run, i: usize, path: []const u8) Error!Verdict {
+        if (r.blockedBy(i, std.fs.path.dirname(path).?)) |j| return r.dependsOn(j);
+        return conflict("parent directory missing", false);
+    }
+
+    fn conflict(why: []const u8, forceable: bool) Verdict {
+        return .{ .conflict = .{ .why = why, .forceable = forceable } };
+    }
+
+    /// Evaluate step i (see the table in plan.zig).
+    pub fn evaluate(r: *Run, i: usize) Error!Verdict {
+        const s = r.p.steps[i];
+        if (s.refused) |why| return conflict(why, false);
+        return r.evaluateInner(i, s) catch |e| switch (e) {
+            error.Symlink => conflict("a directory on the path is now a symlink", false),
+            error.Unreadable => conflict(try std.fmt.allocPrint(r.a, "cannot examine (errno {d})", .{r.host.errno}), false),
+            else => return e,
+        };
+    }
+
+    fn evaluateInner(r: *Run, i: usize, s: Step) Error!Verdict {
+        switch (s.kind) {
+            .restore => {
+                const l = try r.look(s.path, true);
+                if (l == .absent) return conflict("missing (removed after the session)", true);
+                if (!r.holds(l, s.obj)) {
+                    if (r.vsOriginal(l, s.obj) == null) return .{ .done = "" };
+                    return conflict("replaced by another file after the session", true);
+                }
+                if (r.vsOriginal(l, s.obj) == null) return .{ .done = "" };
+                if (r.vsFinal(l, s.obj)) |d| return conflict(try r.changedAfter(l, d), true);
+                return .ready;
+            },
+            .recreate => {
+                const l = try r.look(s.path, true);
+                if (l != .absent) {
+                    if (r.vsOriginal(l, s.obj) == null) return .{ .done = "" };
+                    if (r.blockedBy(i, s.path)) |j| return r.dependsOn(j);
+                    return conflict("exists (created after the session)", true);
+                }
+                if (try r.parentMissing(s.path)) return r.missingParent(i, s.path);
+                return .ready;
+            },
+            .replace => {
+                const l = try r.look(s.path, true);
+                const x = s.displaces.?;
+                if (r.holds(l, x)) {
+                    if (r.vsFinal(l, x)) |d| return conflict(try r.changedAfter(l, d), true);
+                    return .ready;
+                }
+                if (l != .absent and r.vsOriginal(l, s.obj) == null) return .{ .done = "" };
+                if (l == .absent) {
+                    if (try r.parentMissing(s.path)) return r.missingParent(i, s.path);
+                    return conflict("missing (removed after the session)", true);
+                }
+                return conflict("replaced by another file after the session", true);
+            },
+            .move => {
+                const to = try r.look(s.path, false);
+                const from = try r.look(s.from.?, false);
+                if (r.holds(to, s.obj) and !r.holds(from, s.obj)) return .{ .done = "" };
+                if (!r.holds(from, s.obj)) return conflict(try std.fmt.allocPrint(r.a, "not found at {s} (moved or replaced after the session)", .{s.from.?}), false);
+                if (to != .absent) {
+                    if (s.displaces) |x| if (r.holds(to, x)) return .ready;
+                    if (r.blockedBy(i, s.path)) |j| return r.dependsOn(j);
+                    return conflict("the destination exists (created after the session)", true);
+                }
+                if (try r.parentMissing(s.path)) return r.missingParent(i, s.path);
+                return .ready;
+            },
+            .exchange => {
+                const pa = try r.look(s.path, false);
+                const pb = try r.look(s.from.?, false);
+                const other_ok_a = if (s.other) |o| r.holds(pa, o) else pa != .absent;
+                const other_ok_b = if (s.other) |o| r.holds(pb, o) else pb != .absent;
+                if (r.holds(pa, s.obj) and other_ok_b) return .{ .done = "" };
+                if (r.holds(pb, s.obj) and other_ok_a) return .ready;
+                return conflict("the two names no longer hold the swapped objects", false);
+            },
+            .keep => return .{ .done = "" },
+            .remove, .unlink => {
+                const l = try r.look(s.path, s.kind == .remove);
+                if (l == .absent) return .{ .done = "" };
+                if (!r.holds(l, s.obj)) {
+                    // The session's object is gone from this name: nothing
+                    // to remove. What is there now is never removed.
+                    if (r.laterPutHolds(i, l, s.path) or r.earlier_runs) return .{ .done = "" };
+                    return .{ .done = "the session's object is gone; another one is there now (kept)" };
+                }
+                if (s.kind == .unlink) return .ready;
+                if (std.mem.eql(u8, r.m.obj(s.obj).kind, "dir")) {
+                    if (try r.foreignEntry(s.path, l)) |name| {
+                        const child = try std.fs.path.join(r.a, &.{ s.path, name });
+                        if (r.blockedBy(i, child)) |j| return r.dependsOn(j);
+                        return conflict(try std.fmt.allocPrint(r.a, "directory holds {s}, not from the session (kept)", .{name}), false);
+                    }
+                    return .ready;
+                }
+                if (r.vsFinal(l, s.obj)) |d| return conflict(try r.changedAfter(l, d), true);
+                return .ready;
+            },
+        }
+    }
+
+    fn applyVirtual(r: *Run, s: Step) !void {
+        try r.ops.append(r.a, switch (s.kind) {
+            .restore => .{ .put = .{ .path = s.path, .obj = s.obj, .fresh = false } },
+            .recreate, .replace => .{ .put = .{ .path = s.path, .obj = s.obj, .fresh = true } },
+            .move => .{ .move = .{ .from = s.from.?, .to = s.path } },
+            .exchange => .{ .swap = .{ .a = s.path, .b = s.from.? } },
+            .remove, .unlink => .{ .gone = s.path },
+            .keep => return,
+        });
+    }
+
+    /// Whether a conflict is run anyway.
+    fn overrides(r: *Run, c: Conflict) bool {
+        return r.mode == .force and c.forceable;
+    }
+
+    /// Evaluate every step against the host as the steps before it would
+    /// leave it. Fills `status`; returns the number of conflicts that
+    /// would not run.
+    pub fn check(r: *Run) Error!usize {
+        r.ops.clearRetainingCapacity();
+        var conflicts: usize = 0;
+        for (r.p.steps, 0..) |s, i| {
+            switch (try r.evaluate(i)) {
+                .done => |why| r.status[i] = .{ .tag = .done, .why = why },
+                .ready => {
+                    r.status[i] = .{ .tag = .todo };
+                    try r.applyVirtual(s);
+                },
+                .conflict => |c| {
+                    if (r.overrides(c)) {
+                        r.status[i] = .{ .tag = .forced, .why = c.why };
+                        try r.applyVirtual(s);
+                    } else {
+                        r.status[i] = .{ .tag = .conflict, .why = c.why };
+                        conflicts += 1;
+                    }
+                },
+            }
+        }
+        r.ops.clearRetainingCapacity();
+        return conflicts;
+    }
+
+    // ---------------------------------------------------------- running
+
+    /// Run the steps. `check` must have run, and under Mode.stop found no
+    /// conflicts. Stops at the first unexpected error (`failure`).
+    pub fn run(r: *Run, lg: *Log) Error!void {
+        r.log = lg;
+        r.ops.clearRetainingCapacity();
+        var dirs: std.ArrayList(u32) = .empty;
+        for (r.p.steps, 0..) |s, i| {
+            const v = try r.evaluate(i);
+            switch (v) {
+                .done => |why| {
+                    r.status[i] = .{ .tag = .done, .why = why };
+                    continue;
+                },
+                .conflict => |c| if (!r.overrides(c)) {
+                    r.status[i] = .{ .tag = .skipped, .why = c.why };
+                    try lg.skipped(i, s, c.why);
+                    continue;
+                },
+                .ready => {},
+            }
+            r.act(i, s, v) catch |e| switch (e) {
+                error.BlobCorrupt, error.BlobMissing => {
+                    const why = if (e == error.BlobCorrupt) "saved original is corrupted (hash mismatch); nothing written" else "saved original is missing";
+                    r.status[i] = .{ .tag = .skipped, .why = why };
+                    try lg.skipped(i, s, why);
+                    continue;
+                },
+                error.Action => {
+                    const why = r.failure orelse "error";
+                    r.status[i] = .{ .tag = .failed, .why = why };
+                    try lg.skipped(i, s, why);
+                    return;
+                },
+                else => return e,
+            };
+            r.status[i] = .{ .tag = if (v == .conflict) .forced else .ran, .why = if (v == .conflict) v.conflict.why else "" };
+            if ((s.kind == .recreate or s.kind == .replace) and std.mem.eql(u8, r.m.obj(s.obj).kind, "dir")) try dirs.append(r.a, s.obj);
+            try lg.done(i, s);
+        }
+        // Directories recreated before their entries: their times again,
+        // deepest first.
+        std.mem.sort(u32, dirs.items, r, struct {
+            fn deeper(rr: *Run, x: u32, y: u32) bool {
+                return std.mem.count(u8, rr.p.start[x] orelse "", "/") > std.mem.count(u8, rr.p.start[y] orelse "", "/");
+            }
+        }.deeper);
+        for (dirs.items) |o| {
+            const p = r.p.start[o] orelse continue;
+            const orig = r.m.obj(o).original orelse continue;
+            const pd = r.openParent(p) catch continue;
+            defer sys.close(pd.fd);
+            setTimes(pd.fd, pd.name, orig) catch {};
+            r.setFlags(pd.fd, pd.name, o) catch {
+                r.failure = null;
+            };
+        }
+    }
+
+    const Parent = struct { fd: sys.fd_t, name: [:0]const u8 };
+
+    fn openParent(r: *Run, path: []const u8) Error!Parent {
+        const d = std.fs.path.dirname(path) orelse return r.fail("no parent directory", .{});
+        const z = try r.a.dupeSentinel(u8, d, 0);
+        const how = sys.OpenHow{ .flags = sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, .mode = 0, .resolve = sys.RESOLVE_NO_SYMLINKS };
+        const fd = sys.openat2(sys.AT_FDCWD, z, &how) catch return r.fail("open {s}: errno {d}", .{ d, sys.last_errno });
+        return .{ .fd = fd, .name = try r.a.dupeSentinel(u8, std.fs.path.basename(path), 0) };
+    }
+
+    fn fail(r: *Run, comptime fmt: []const u8, args: anytype) error{ Action, OutOfMemory } {
+        r.failure = try std.fmt.allocPrint(r.a, fmt, args);
+        return error.Action;
+    }
+
+    fn tmpName(r: *Run, i: usize) ![:0]u8 {
+        var rnd: [4]u8 = undefined;
+        sys.getrandom(&rnd);
+        return std.fmt.allocPrintSentinel(r.a, ".hostgraph-rb-{d}-{x}", .{ i, rnd }, 0);
+    }
+
+    fn act(r: *Run, i: usize, s: Step, v: Verdict) Error!void {
+        const lg = r.log.?;
+        switch (s.kind) {
+            .restore => try r.restore(i, s, v),
+            .recreate, .replace => {
+                const pd = try r.openParent(s.path);
+                defer sys.close(pd.fd);
+                const exists = (try r.host.lookup(s.path, false)) != null;
+                if (std.mem.eql(u8, r.m.obj(s.obj).kind, "dir") and !exists) {
+                    // mkdir in place: nothing is there to replace.
+                    try lg.mutation(i, s, .mkdir, s.path, .{});
+                    sys.mkdirat(pd.fd, pd.name, 0o700) catch return r.fail("mkdir {s}: errno {d}", .{ s.path, sys.last_errno });
+                    try r.applyMeta(pd.fd, pd.name, s.obj, false); // flags at the end
+                    try r.syncDir(pd.fd);
+                    try r.noteNew(i, s, s.path, s.obj);
+                    return;
+                }
+                try r.putOriginal(i, s, pd, exists);
+            },
+            .move => {
+                const to = try r.openParent(s.path);
+                defer sys.close(to.fd);
+                const from = try r.openParent(s.from.?);
+                defer sys.close(from.fd);
+                const over = (try r.host.lookup(s.path, false)) != null;
+                try lg.rename(i, s, s.from.?, s.path, false);
+                if (over) _ = r.clearIA(to.fd, to.name);
+                sys.renameat2(from.fd, from.name, to.fd, to.name, if (over) 0 else sys.RENAME_NOREPLACE) catch
+                    return r.fail("rename {s} -> {s}: errno {d}", .{ s.from.?, s.path, sys.last_errno });
+                try r.syncDir(to.fd);
+                try r.syncDir(from.fd);
+            },
+            .exchange => {
+                const pa = try r.openParent(s.path);
+                defer sys.close(pa.fd);
+                const pb = try r.openParent(s.from.?);
+                defer sys.close(pb.fd);
+                try lg.rename(i, s, s.path, s.from.?, true);
+                sys.renameat2(pa.fd, pa.name, pb.fd, pb.name, sys.RENAME_EXCHANGE) catch
+                    return r.fail("exchange {s} <-> {s}: errno {d}", .{ s.path, s.from.?, sys.last_errno });
+                try r.syncDir(pa.fd);
+                try r.syncDir(pb.fd);
+            },
+            .remove, .unlink => {
+                const pd = try r.openParent(s.path);
+                defer sys.close(pd.fd);
+                const dir = s.kind == .remove and std.mem.eql(u8, r.m.obj(s.obj).kind, "dir");
+                try lg.mutation(i, s, if (dir) .rmdir else .unlink, s.path, .{ .capture = true });
+                _ = r.clearIA(pd.fd, pd.name);
+                sys.unlinkat(pd.fd, pd.name, if (dir) sys.AT_REMOVEDIR else 0) catch
+                    return r.fail("remove {s}: errno {d}", .{ s.path, sys.last_errno });
+                try r.syncDir(pd.fd);
+            },
+            .keep => {},
+        }
+    }
+
+    /// Write object o's original next to `pd.name` under a temp name and
+    /// rename it into place (over what is there when `over`).
+    fn putOriginal(r: *Run, i: usize, s: Step, pd: Parent, over: bool) Error!void {
+        const lg = r.log.?;
+        const tmp = try r.tmpName(i);
+        const tmp_path = try std.fs.path.join(r.a, &.{ std.fs.path.dirname(s.path).?, tmp });
+        const ob = r.m.obj(s.obj);
+        const orig = ob.original.?;
+        const kind = std.meta.stringToEnum(event.FileKind, ob.kind) orelse .file;
+        try lg.mutation(i, s, switch (kind) {
+            .dir => .mkdir,
+            .symlink => .symlink,
+            else => .create,
+        }, tmp_path, .{ .node = if (kind == .fifo) .fifo else null, .target = if (kind == .symlink) Value.str(orig.get("link")) else null });
+        r.writeOriginal(s.obj, pd.fd, tmp) catch |e| {
+            sys.unlinkat(pd.fd, tmp, if (kind == .dir) sys.AT_REMOVEDIR else 0) catch {};
+            // One identity per create, also for one that is gone again.
+            lg.identity(i, s, tmp_path, s.obj) catch {};
+            return e;
+        };
+        try r.noteNew(i, s, tmp_path, s.obj);
+        try lg.rename(i, s, tmp_path, s.path, false);
+        if (over) _ = r.clearIA(pd.fd, pd.name);
+        sys.renameat2(pd.fd, tmp, pd.fd, pd.name, if (over) 0 else sys.RENAME_NOREPLACE) catch {
+            const e = sys.last_errno;
+            sys.unlinkat(pd.fd, tmp, if (kind == .dir) sys.AT_REMOVEDIR else 0) catch {};
+            return r.fail("rename into {s}: errno {d}", .{ s.path, e });
+        };
+        try r.syncDir(pd.fd);
+        if (kind != .dir) try r.setFlags(pd.fd, pd.name, s.obj); // directories: at the end
+        try r.learn(s.path, s.obj);
+    }
+
+    fn restore(r: *Run, i: usize, s: Step, v: Verdict) Error!void {
+        const lg = r.log.?;
+        const pd = try r.openParent(s.path);
+        defer sys.close(pd.fd);
+        const ob = r.m.obj(s.obj);
+        const orig = ob.original.?;
+        const cur = try r.host.lookup(s.path, true) orelse {
+            // Forced over a missing file: put the original back.
+            return r.putOriginal(i, s, pd, false);
+        };
+        const kind = Value.str(orig.get("kind")) orelse "file";
+        const same_kind = std.mem.eql(u8, kind, @tagName(cur.kind));
+        const content_differs = blk: {
+            if (!same_kind) break :blk true;
+            if (cur.kind == .symlink) break :blk !std.mem.eql(u8, Value.str(orig.get("link")) orelse "", cur.link orelse "");
+            if (cur.kind != .file) break :blk false;
+            const want = Value.str(orig.get("sha256")) orelse break :blk false;
+            break :blk cur.sha256 == null or !std.mem.eql(u8, want, &cur.sha256.?);
+        };
+        const foreign = v == .conflict and !r.holds(.{ .live = .{ .st = cur, .path = s.path } }, s.obj);
+        if (!content_differs and !foreign) {
+            try lg.mutation(i, s, .setattr, s.path, .{ .capture = true });
+            _ = r.clearIA(pd.fd, pd.name);
+            try r.applyMeta(pd.fd, pd.name, s.obj, true);
+            return;
+        }
+        // In place when other names share the inode (they get the content
+        // back too) and it is still the original object; else atomic.
+        if (cur.kind == .file and same_kind and cur.nlink > 1 and !foreign) {
+            try r.writeInPlace(i, s, pd);
+            return;
+        }
+        r.putOriginal(i, s, pd, true) catch |e| {
+            if (e == error.Action and std.mem.endsWith(u8, r.failure orelse "", "errno 16") and cur.kind == .file and same_kind) {
+                // A mount point (EBUSY on rename): restore in place.
+                r.failure = null;
+                return r.writeInPlace(i, s, pd);
+            }
+            return e;
+        };
+    }
+
+    fn writeInPlace(r: *Run, i: usize, s: Step, pd: Parent) Error!void {
+        const lg = r.log.?;
+        const sha = Value.str(r.m.obj(s.obj).original.?.get("sha256")).?;
+        const blob = try r.openBlob(sha);
+        defer sys.close(blob);
+        // Verify before truncating anything.
+        const got = live.hashOpen(blob, r.host.buf) orelse return error.BlobMissing;
+        if (!std.mem.eql(u8, &got, sha)) return error.BlobCorrupt;
+        _ = sys.lseek(blob, 0, 0) catch return error.BlobMissing;
+        try lg.mutation(i, s, .write, s.path, .{ .capture = true });
+        _ = r.clearIA(pd.fd, pd.name);
+        const fd = sys.openat(pd.fd, pd.name, sys.O_WRONLY | sys.O_TRUNC | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch
+            return r.fail("open {s} for writing: errno {d}", .{ s.path, sys.last_errno });
+        defer sys.close(fd);
+        try r.copy(blob, fd, s.path);
+        sys.fsync(fd) catch return r.fail("fsync {s}: errno {d}", .{ s.path, sys.last_errno });
+        try r.applyMeta(pd.fd, pd.name, s.obj, true);
+    }
+
+    fn openBlob(r: *Run, sha: []const u8) Error!sys.fd_t {
+        if (sha.len != 64) return error.BlobMissing;
+        for (sha) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.BlobMissing;
+        const p = try std.fmt.allocPrintSentinel(r.a, "{s}/undo/{s}/{s}", .{ r.txdir, sha[0..2], sha }, 0);
+        return sys.open(p, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch error.BlobMissing;
+    }
+
+    fn copy(r: *Run, from: sys.fd_t, to: sys.fd_t, what: []const u8) Error!void {
+        while (true) {
+            const n = sys.read(from, r.host.buf) catch return error.BlobMissing;
+            if (n == 0) break;
+            sys.writeAll(to, r.host.buf[0..n]) catch return r.fail("write {s}: errno {d}", .{ what, sys.last_errno });
+        }
+    }
+
+    /// Create `name` in `dirfd` as object o's original: content (hash
+    /// verified while copying), then metadata.
+    fn writeOriginal(r: *Run, o: u32, dirfd: sys.fd_t, name: [:0]const u8) Error!void {
+        const orig = r.m.obj(o).original.?;
+        const kind = Value.str(orig.get("kind")) orelse "file";
+        if (std.mem.eql(u8, kind, "file")) {
+            const sha = Value.str(orig.get("sha256")) orelse return error.BlobMissing;
+            const blob = try r.openBlob(sha);
+            defer sys.close(blob);
+            const fd = sys.openat(dirfd, name, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o600) catch
+                return r.fail("create temp file: errno {d}", .{sys.last_errno});
+            defer sys.close(fd);
+            var hs = std.crypto.hash.sha2.Sha256.init(.{});
+            while (true) {
+                const n = sys.read(blob, r.host.buf) catch return error.BlobMissing;
+                if (n == 0) break;
+                hs.update(r.host.buf[0..n]);
+                sys.writeAll(fd, r.host.buf[0..n]) catch return r.fail("write temp file: errno {d}", .{sys.last_errno});
+            }
+            var d: [32]u8 = undefined;
+            hs.final(&d);
+            if (!std.mem.eql(u8, &std.fmt.bytesToHex(d, .lower), sha)) return error.BlobCorrupt;
+            sys.fsync(fd) catch return r.fail("fsync temp file: errno {d}", .{sys.last_errno});
+        } else if (std.mem.eql(u8, kind, "symlink")) {
+            const target = try r.a.dupeSentinel(u8, Value.str(orig.get("link")) orelse return error.BlobMissing, 0);
+            sys.symlinkat(target, dirfd, name) catch return r.fail("symlink: errno {d}", .{sys.last_errno});
+        } else if (std.mem.eql(u8, kind, "fifo")) {
+            sys.mknodat(dirfd, name, sys.S_IFIFO | 0o600, 0) catch return r.fail("mkfifo: errno {d}", .{sys.last_errno});
+        } else if (std.mem.eql(u8, kind, "dir")) {
+            sys.mkdirat(dirfd, name, 0o700) catch return r.fail("mkdir: errno {d}", .{sys.last_errno});
+        } else return r.fail("cannot create a {s}", .{kind});
+        try r.applyMeta(dirfd, name, o, false);
+    }
+
+    /// Owner, mode, xattrs, times, then (`flags`) inode flags and project
+    /// id, from o's original. Flags come last and separately: an
+    /// append-only or immutable file can be neither renamed into place nor
+    /// changed, and an immutable directory cannot get entries.
+    fn applyMeta(r: *Run, dirfd: sys.fd_t, name: [:0]const u8, o: u32, flags: bool) Error!void {
+        const orig = r.m.obj(o).original.?;
+        const kind = Value.str(orig.get("kind")) orelse "file";
+        const is_link = std.mem.eql(u8, kind, "symlink");
+        const uid: u32 = @intCast(Value.int(orig.get("uid")) orelse 0);
+        const gid: u32 = @intCast(Value.int(orig.get("gid")) orelse 0);
+        sys.fchownat(dirfd, name, uid, gid, sys.AT_SYMLINK_NOFOLLOW) catch return r.fail("chown {s}: errno {d}", .{ name, sys.last_errno });
+        if (!is_link) if (Value.int(orig.get("mode"))) |m| {
+            sys.fchmodat(dirfd, name, @intCast(m)) catch return r.fail("chmod {s}: errno {d}", .{ name, sys.last_errno });
+        };
+        if (orig.get("xattrs")) |xv| if (xv == .object) try r.setXattrs(dirfd, name, xv, orig.get("xattrs_unreadable"));
+        setTimes(dirfd, name, orig) catch return r.fail("set times of {s}: errno {d}", .{ name, sys.last_errno });
+        if (flags) try r.setFlags(dirfd, name, o);
+    }
+
+    fn setFlags(r: *Run, dirfd: sys.fd_t, name: [:0]const u8, o: u32) Error!void {
+        const orig = r.m.obj(o).original.?;
+        const kind = Value.str(orig.get("kind")) orelse "file";
+        const is_reg_or_dir = std.mem.eql(u8, kind, "file") or std.mem.eql(u8, kind, "dir");
+        if (!is_reg_or_dir) return;
+        const want_flags = Value.int(orig.get("flags"));
+        const want_proj = if (orig.get("fsx")) |fx| Value.int(fx.get("projid")) else null;
+        if (want_flags == null and want_proj == null) return;
+        const fd = sys.openat(dirfd, name, sys.O_RDONLY | sys.O_NONBLOCK | sys.O_NOFOLLOW | sys.O_NOCTTY | sys.O_CLOEXEC, 0) catch
+            return r.fail("open {s} for flags: errno {d}", .{ name, sys.last_errno });
+        defer sys.close(fd);
+        if (want_proj) |pj| if (meta.getFsx(fd)) |fx| if (fx.projid != pj) {
+            var x = sys.FsXattr{};
+            _ = sys.ioctl(fd, sys.FS_IOC_FSGETXATTR, @intFromPtr(&x)) catch {};
+            x.projid = @intCast(pj);
+            _ = sys.ioctl(fd, sys.FS_IOC_FSSETXATTR, @intFromPtr(&x)) catch return r.fail("set project id of {s}: errno {d}", .{ name, sys.last_errno });
+        };
+        if (want_flags) |wf| if (meta.getFlags(fd)) |have| {
+            const nf = (have & ~live.FLAGS_MODIFIABLE) | (@as(u32, @intCast(wf)) & live.FLAGS_MODIFIABLE);
+            if (nf != have) {
+                var v: u64 = nf;
+                _ = sys.ioctl(fd, sys.FS_IOC_SETFLAGS, @intFromPtr(&v)) catch return r.fail("set flags of {s}: errno {d}", .{ name, sys.last_errno });
+            }
+        };
+    }
+
+    fn setXattrs(r: *Run, dirfd: sys.fd_t, name: [:0]const u8, xv: Value, unreadable: ?Value) Error!void {
+        const p = try std.fmt.allocPrintSentinel(r.a, "/proc/self/fd/{d}/{s}", .{ dirfd, name }, 0);
+        const skip = struct {
+            fn f(u: ?Value, n: []const u8) bool {
+                const v = u orelse return false;
+                return v == .object and v.get(n) != null;
+            }
+        }.f;
+        // Remove what the original did not have.
+        var lb: [65536]u8 = undefined;
+        const n = sys.llistxattr(p, &lb) catch 0;
+        var it = std.mem.splitScalar(u8, lb[0..n], 0);
+        while (it.next()) |x| {
+            if (x.len == 0 or skip(unreadable, x) or xv.get(x) != null) continue;
+            const xz = try r.a.dupeSentinel(u8, x, 0);
+            sys.lremovexattr(p, xz) catch return r.fail("remove xattr {s} of {s}: errno {d}", .{ x, name, sys.last_errno });
+        }
+        const dec = std.base64.standard.Decoder;
+        for (xv.object) |f| {
+            const b64 = Value.str(f.value) orelse continue;
+            const val = try r.a.alloc(u8, dec.calcSizeForSlice(b64) catch continue);
+            dec.decode(val, b64) catch continue;
+            const xz = try r.a.dupeSentinel(u8, f.key, 0);
+            sys.lsetxattr(p, xz, val) catch return r.fail("set xattr {s} of {s}: errno {d}", .{ f.key, name, sys.last_errno });
+        }
+    }
+
+    /// Clear immutable/append-only on `name` (they block every change).
+    fn clearIA(r: *Run, dirfd: sys.fd_t, name: [:0]const u8) bool {
+        _ = r;
+        const fd = sys.openat(dirfd, name, sys.O_RDONLY | sys.O_NONBLOCK | sys.O_NOFOLLOW | sys.O_NOCTTY | sys.O_CLOEXEC, 0) catch return false;
+        defer sys.close(fd);
+        const f = meta.getFlags(fd) orelse return false;
+        if (f & (live.FS_IMMUTABLE_FL | live.FS_APPEND_FL) == 0) return false;
+        var v: u64 = f & ~(live.FS_IMMUTABLE_FL | live.FS_APPEND_FL);
+        _ = sys.ioctl(fd, sys.FS_IOC_SETFLAGS, @intFromPtr(&v)) catch return false;
+        return true;
+    }
+
+    fn syncDir(r: *Run, fd: sys.fd_t) Error!void {
+        sys.fsync(fd) catch return r.fail("fsync of a directory: errno {d}", .{sys.last_errno});
+    }
+
+    /// Object o now lives at `path` as a new inode: expect that identity.
+    fn learn(r: *Run, path: []const u8, o: u32) Error!void {
+        const st = try r.host.lookup(path, false) orelse return;
+        r.want[o] = live.Want.ofState(&st);
+    }
+
+    fn noteNew(r: *Run, i: usize, s: Step, path: []const u8, o: u32) Error!void {
+        try r.learn(path, o);
+        try r.log.?.identity(i, s, path, o);
+    }
+
+    // ---------------------------------------------------------- verify
+
+    pub const Mismatch = struct { path: []const u8, why: []const u8 };
+
+    /// Compare the host with the target state: every pre-session object a
+    /// step put back is at its start path (and, if restored, equals its
+    /// original); every name a step removed is gone. Only steps that ran or
+    /// were already done count; a skipped step's objects are not checked.
+    pub fn verify(r: *Run, out: *std.ArrayList(Mismatch)) Error!usize {
+        r.ops.clearRetainingCapacity();
+        const n = r.m.objs.items.len;
+        const ok = try r.a.alloc(bool, n);
+        const check_content = try r.a.alloc(bool, n);
+        @memset(ok, true);
+        @memset(check_content, false);
+        for (r.p.steps, r.status) |s, st| {
+            const good = st.tag == .ran or st.tag == .done or st.tag == .forced;
+            inline for (.{ "obj", "other" }) |f| {
+                const x: ?u32 = @field(s, f);
+                if (x) |o| {
+                    if (!good) ok[o] = false;
+                    if (s.kind == .restore or s.kind == .recreate or s.kind == .replace) check_content[o] = true;
+                }
+            }
+        }
+        var verified: usize = 0;
+        for (0..n) |i| {
+            const o: u32 = @intCast(i);
+            const p = r.p.start[o] orelse continue;
+            if (!ok[o]) continue;
+            const l = r.look(p, check_content[o]) catch {
+                try out.append(r.a, .{ .path = p, .why = "cannot examine" });
+                continue;
+            };
+            if (!r.holds(l, o)) {
+                if (!(check_content[o] and l != .absent and r.vsOriginal(l, o) == null)) {
+                    try out.append(r.a, .{ .path = p, .why = if (l == .absent) "missing" else "another object is there" });
+                    continue;
+                }
+            }
+            if (check_content[o]) if (r.vsOriginal(l, o)) |d| {
+                try out.append(r.a, .{ .path = p, .why = try std.fmt.allocPrint(r.a, "{s} differs from the original", .{d}) });
+                continue;
+            };
+            verified += 1;
+        }
+        // Removed names: the session's object is no longer there (the name
+        // itself may hold an original again, e.g. a directory moved back).
+        for (r.p.steps, r.status) |s, st| {
+            if (s.kind != .remove and s.kind != .unlink) continue;
+            if (st.tag != .ran and st.tag != .done and st.tag != .forced) continue;
+            const l = r.look(s.path, false) catch continue;
+            if (r.holds(l, s.obj)) {
+                try out.append(r.a, .{ .path = s.path, .why = "still there" });
+            } else verified += 1;
+        }
+        return verified;
+    }
+};
+
+/// One path is at, beneath or above the other.
+fn related(x: []const u8, y: []const u8) bool {
+    return atOrBeneath(x, y) or atOrBeneath(y, x);
+}
+
+fn atOrBeneath(p: []const u8, dir: []const u8) bool {
+    return std.mem.eql(u8, p, dir) or model.isBeneath(p, dir);
+}
+
+fn rebase(a: std.mem.Allocator, p: []const u8, from: []const u8, to: []const u8) ![]const u8 {
+    if (p.len == from.len) return to;
+    return std.mem.concat(a, u8, &.{ to, p[from.len..] });
+}
+
+fn parseTime(s: []const u8) ?sys.timespec {
+    const dot = std.mem.findScalar(u8, s, '.') orelse return null;
+    return .{
+        .sec = std.fmt.parseInt(i64, s[0..dot], 10) catch return null,
+        .nsec = std.fmt.parseInt(i64, s[dot + 1 ..], 10) catch return null,
+    };
+}
+
+fn setTimes(dirfd: sys.fd_t, name: [:0]const u8, orig: Value) sys.Error!void {
+    const at = parseTime(Value.str(orig.get("atime")) orelse return) orelse return;
+    const mt = parseTime(Value.str(orig.get("mtime")) orelse return) orelse return;
+    try sys.utimensat(dirfd, name, &.{ at, mt }, sys.AT_SYMLINK_NOFOLLOW);
+}
+
+// ------------------------------------------------------------------ log
+
+/// The rollback transaction's event log and undo store.
+pub const Log = struct {
+    a: std.mem.Allocator,
+    w: *writer_mod.Writer,
+    store: *undo.Store,
+    host: *live.Host,
+    pid: i32,
+    /// Paths this rollback touched (for its `final` events).
+    touched: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// Devices of the objects it logged (for its `filesystems`).
+    devs: std.AutoArrayHashMapUnmanaged(u64, []const u8) = .empty,
+    /// Called when a device is seen for the first time (meta.json rewrite).
+    on_new_dev: ?*const fn (*Log) void = null,
+    ctx: ?*anyopaque = null,
+
+    const Opts = struct {
+        capture: bool = false,
+        node: ?event.FileKind = null,
+        target: ?[]const u8 = null,
+    };
+
+    fn base(l: *Log, op: event.Op, path: ?[]const u8, i: usize, s: Step) event.Event {
+        return .{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = s.step, .pid = l.pid, .chain = &.{}, .op = op, .path = path, .rb_step = @intCast(i), .rb_of = s.of };
+    }
+
+    fn noteDev(l: *Log, id: event.Id, path: []const u8) !void {
+        const dev = @as(u64, id.dev_major) << 32 | id.dev_minor;
+        if (l.devs.contains(dev)) return;
+        try l.devs.put(l.a, dev, try l.a.dupe(u8, path));
+        if (l.on_new_dev) |f| f(l);
+    }
+
+    /// State of `path` now, captured (content saved), and its identity.
+    fn capture(l: *Log, path: []const u8, b: *?event.Before, id: *?event.Id, unc: *?[]const u8) Error!void {
+        const fd = try l.host.openPath(path) orelse return;
+        defer sys.close(fd);
+        var stx: sys.Statx = undefined;
+        sys.fstatx(fd, &stx) catch return error.Unreadable;
+        id.* = meta.idOfFd(fd, &stx);
+        try l.noteDev(id.*.?, path);
+        b.* = try l.host.snapshot(fd, path, l.store, unc);
+    }
+
+    fn emit(l: *Log, e: event.Event, sync: bool) Error!void {
+        _ = l.w.append(e, sync) catch return error.Log;
+    }
+
+    fn touch(l: *Log, p: []const u8) !void {
+        try l.touched.put(l.a, try l.a.dupe(u8, p), {});
+    }
+
+    /// One mutation of `path`, logged (synced) before it happens.
+    pub fn mutation(l: *Log, i: usize, s: Step, op: event.Op, path: []const u8, o: Opts) Error!void {
+        var e = l.base(op, path, i, s);
+        e.node = o.node;
+        e.target = o.target;
+        try l.touch(path);
+        if (o.capture) {
+            var unc: ?[]const u8 = null;
+            try l.capture(path, &e.before, &e.id, &unc);
+            if (unc) |why| {
+                var u = l.base(.uncaptured, path, i, s);
+                u.for_op = op;
+                u.reason = why;
+                u.id = e.id;
+                u.before = e.before;
+                try l.emit(u, true);
+                e.before = null;
+                e.prior = l.w.next_seq - 1;
+            }
+        }
+        // Creates of new names only leave leftovers if lost; the rest is
+        // write-ahead (invariant 1).
+        try l.emit(e, !(op == .create or op == .mkdir or op == .symlink));
+    }
+
+    pub fn rename(l: *Log, i: usize, s: Step, from: []const u8, to: []const u8, exchange: bool) Error!void {
+        var e = l.base(.rename, from, i, s);
+        e.to = to;
+        e.exchange = exchange;
+        try l.touch(from);
+        try l.touch(to);
+        // The moved object keeps its content and metadata: its identity
+        // is enough. What it replaces (or exchanges with) is captured.
+        e.id = try l.idOf(from);
+        var unc: ?[]const u8 = null;
+        try l.capture(to, &e.to_before, &e.to_id, &unc);
+        if (e.to_before == null) e.to_absent = true;
+        if (unc) |why| {
+            var u = l.base(.uncaptured, to, i, s);
+            u.for_op = .rename;
+            u.reason = why;
+            u.id = e.to_id;
+            try l.emit(u, true);
+            e.to_before = null;
+            e.to_prior = l.w.next_seq - 1;
+        }
+        try l.emit(e, true);
+    }
+
+    fn idOf(l: *Log, path: []const u8) Error!?event.Id {
+        const fd = try l.host.openPath(path) orelse return null;
+        defer sys.close(fd);
+        var stx: sys.Statx = undefined;
+        sys.fstatx(fd, &stx) catch return null;
+        const id = meta.idOfFd(fd, &stx);
+        try l.noteDev(id, path);
+        return id;
+    }
+
+    pub fn identity(l: *Log, i: usize, s: Step, path: []const u8, o: u32) Error!void {
+        var e = l.base(.identity, path, i, s);
+        e.of = l.w.next_seq - 1;
+        e.rb_obj = o;
+        e.id = try l.idOf(path);
+        if (e.id == null) e.reason = "absent right after it was created";
+        try l.emit(e, false);
+    }
+
+    pub fn done(l: *Log, i: usize, s: Step) Error!void {
+        try l.emit(l.base(.rb_done, null, i, s), false);
+    }
+
+    pub fn skipped(l: *Log, i: usize, s: Step, why: []const u8) Error!void {
+        var e = l.base(.rb_skipped, s.path, i, s);
+        e.reason = why;
+        try l.emit(e, false);
+    }
+
+    /// `final` events for every touched path, then a sync.
+    pub fn finals(l: *Log) Error!void {
+        const keys = l.touched.keys();
+        std.mem.sort([]const u8, keys, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        for (keys) |p| {
+            var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .final, .path = p };
+            var id: ?event.Id = null;
+            e.state = l.host.finalState(p, &id) catch null;
+            e.id = id;
+            if (id) |x| try l.noteDev(x, p);
+            try l.emit(e, false);
+        }
+        l.w.flush();
+    }
+};
+
+// ------------------------------------------------------------------ tests
+
+test "overlay: resolve through moves, removals and puts" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r: Run = undefined;
+    r.a = a;
+    r.ops = .empty;
+    try r.ops.append(a, .{ .move = .{ .from = "/e/m", .to = "/e/n" } });
+    try r.ops.append(a, .{ .move = .{ .from = "/e/n/f", .to = "/e/f" } });
+    try r.ops.append(a, .{ .gone = "/e/x" });
+    try r.ops.append(a, .{ .put = .{ .path = "/e/d", .obj = 7, .fresh = true } });
+    try r.ops.append(a, .{ .swap = .{ .a = "/e/p", .b = "/e/q" } });
+    try t.expectEqualStrings("/e/m/f", (try r.resolve("/e/f")).live);
+    try t.expectEqualStrings("/e/m/g", (try r.resolve("/e/n/g")).live);
+    try t.expect((try r.resolve("/e/n/f")) == .absent);
+    try t.expect((try r.resolve("/e/m")) == .absent);
+    try t.expect((try r.resolve("/e/x/y")) == .absent);
+    try t.expectEqual(@as(u32, 7), (try r.resolve("/e/d")).virt);
+    try t.expect((try r.resolve("/e/d/c")) == .absent);
+    try t.expectEqualStrings("/e/q/z", (try r.resolve("/e/p/z")).live);
+    try t.expectEqualStrings("/e/p", (try r.resolve("/e/q")).live);
+}

@@ -6,6 +6,7 @@
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const model = @import("../view/model.zig");
+const Value = @import("../view/jsonread.zig").Value;
 const render = @import("../view/render.zig");
 const diff = @import("../view/diff.zig");
 const tz = @import("../view/tz.zig");
@@ -83,7 +84,7 @@ fn zoneFile(a: std.mem.Allocator, path: []const u8) ?tz.Zone {
 }
 
 /// Whole file, up to `max` bytes.
-fn readAll(gpa: std.mem.Allocator, path: []const u8, max: u64) ![]u8 {
+pub fn readAll(gpa: std.mem.Allocator, path: []const u8, max: u64) ![]u8 {
     const z = try gpa.dupeSentinel(u8, path, 0);
     defer gpa.free(z);
     const fd = try sys.open(z, sys.O_RDONLY | sys.O_CLOEXEC, 0);
@@ -147,7 +148,7 @@ fn undoBlob(ctx: *anyopaque, sha: []const u8) render.Blob {
 
 // ------------------------------------------------------------ transactions
 
-fn txids(gpa: std.mem.Allocator, state_dir: []const u8) ![][]const u8 {
+pub fn txids(gpa: std.mem.Allocator, state_dir: []const u8) ![][]const u8 {
     const d = try std.fmt.allocPrintSentinel(gpa, "{s}/tx", .{state_dir}, 0);
     const fd = sys.open(d, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch |e| {
         if (sys.last_errno == sys.ENOENT) return &.{};
@@ -268,6 +269,8 @@ pub fn list(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
     const a = arena.allocator();
     const ids = txids(a, o.state_dir) catch return fail(1, "cannot read {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
     var rows: std.ArrayList(render.Row) = .empty;
+    // Rollback transactions, newest first: target txid -> its rollback state.
+    var rolled: std.StringHashMapUnmanaged([]const u8) = .empty;
     const lst = style(a, envp, false);
     for (ids) |id| {
         const m = loadTx(gpa, o.state_dir, id) catch {
@@ -276,6 +279,9 @@ pub fn list(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
         };
         defer freeTx(gpa, m);
         const st = render.status(m, supervisorAlive(m));
+        if (rollbackOf(m)) |target| if (!rolled.contains(target)) {
+            rolled.put(a, a.dupe(u8, target) catch return 1, rollbackState(st)) catch return 1;
+        };
         var row = render.rowOf(a, m, st, lst) catch return 1;
         // The row outlives the model: copy its strings.
         row.txid = a.dupe(u8, row.txid) catch return 1;
@@ -288,9 +294,27 @@ pub fn list(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
         if (row.end) |s| row.end = a.dupe(u8, s) catch return 1;
         rows.append(a, row) catch return 1;
     }
+    for (rows.items) |*r| if (rolled.get(r.txid)) |rs| {
+        r.status = rs;
+    };
     const out = (if (o.json) render.listJson(a, rows.items) else render.list(a, rows.items, lst)) catch return 1;
     sys.writeAll(1, out) catch {};
     return 0;
+}
+
+/// The transaction a rollback transaction rolls back.
+fn rollbackOf(m: *const model.Model) ?[]const u8 {
+    if (!std.mem.eql(u8, m.meta.kind, "rollback")) return null;
+    return Value.str(m.meta.raw.get("rolls_back"));
+}
+
+/// How a transaction stands after its newest rollback, from that
+/// rollback's own status.
+fn rollbackState(st: []const u8) []const u8 {
+    if (std.mem.eql(u8, st, "finished")) return "rolled back";
+    if (std.mem.eql(u8, st, "incomplete")) return "rolled back, with exceptions";
+    if (std.mem.eql(u8, st, "running")) return "rolling back";
+    return "rollback interrupted";
 }
 
 pub fn show(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) u8 {
@@ -321,6 +345,18 @@ pub fn show(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
     else
         render.show(a, m, st, files, style(a, envp, o.all))) catch return fail(1, "out of memory", .{});
     sys.writeAll(1, out) catch {};
+    if (!o.json) {
+        // Rollbacks of this transaction, newest first.
+        for (ids) |x| {
+            if (std.mem.eql(u8, x, id)) continue;
+            const rm = loadTx(gpa, o.state_dir, x) catch continue;
+            defer freeTx(gpa, rm);
+            const target = rollbackOf(rm) orelse continue;
+            if (!std.mem.eql(u8, target, id)) continue;
+            const line = std.fmt.allocPrint(a, "{s} by {s} (hostgraph show {s})\n", .{ rollbackState(render.status(rm, supervisorAlive(rm))), x, shortOf(x) }) catch break;
+            sys.writeAll(1, line) catch {};
+        }
+    }
     return 0;
 }
 
