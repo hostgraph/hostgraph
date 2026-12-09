@@ -43,6 +43,10 @@ pub const Op = enum {
     /// At session end: the state of a path the session touched (`state`,
     /// null when nothing is there).
     final,
+    /// Rollback transactions: plan step `rb_step` finished (its action is
+    /// durable) or was skipped (`reason`).
+    rb_done,
+    rb_skipped,
 };
 
 /// Timestamp as "sec.nsec" in JSON.
@@ -236,6 +240,13 @@ pub const Event = struct {
     ioctl: ?[]const u8 = null,
     fstype: ?[]const u8 = null,
     state: ?Before = null,
+
+    // Rollback transactions: the plan step this event belongs to, the
+    // event of the rolled-back transaction it inverts, and (identity) the
+    // plan's object number the new object stands for.
+    rb_step: ?u32 = null,
+    rb_of: ?u64 = null,
+    rb_obj: ?u32 = null,
 
     before: ?Before = null,
 };
@@ -517,6 +528,9 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
     if (e.for_op) |o| try w.fieldStr("for", @tagName(o));
     if (e.reason) |r| try w.fieldStr("reason", r);
     if (e.prior) |p| try w.fieldInt("prior", p);
+    if (e.rb_step) |x| try w.fieldInt("rb_step", x);
+    if (e.rb_of) |x| try w.fieldInt("rb_of", x);
+    if (e.rb_obj) |x| try w.fieldInt("rb_obj", x);
     try w.key("before");
     if (e.before) |b| try writeBefore(&w, b) else try w.null_();
     try w.fieldNull("after");

@@ -243,6 +243,8 @@ supervisor died) has no `final` events.
 | `checkpoint` | `hostgraph checkpoint LABEL` inside the session | `n` (1, 2, ... per session), `label` (at most 256 bytes). `path: null`, `pid` and `step` are the caller's. Synced |
 | `step` | a typed command line starts (bash sessions with the step hook) | `line` (as in bash history, a multi-line command joined by bash; `null` when the line did not reach history: `HISTCONTROL=ignorespace`/`ignoredups`, `set +o history`), `line_truncated` (over 16 KiB). `step` is the new step's number, `pid` the hook process |
 | `step_end` | the shell is back at its prompt after that line | `step` is the step that ended. Missing when the line never returned (`exit`, the hook was removed) |
+| `rb_done` | rollback transactions: a plan step's action is done and durable | `rb_step`, `rb_of`; `path: null` |
+| `rb_skipped` | rollback transactions: a plan step was not run | `rb_step`, `rb_of`, `path`, `reason` (the conflict, a corrupted or missing undo blob, or the error that stopped the rollback) |
 
 `uncaptured` reasons include: file over `--max-copy-size`; unreadable; block
 device; pseudo-filesystem (`/proc`, `/sys`, `cgroup2`, ...) path; inherited
@@ -330,7 +332,9 @@ full metadata, `identity`, `final` and `held` events, capture intervals.
 rollback refuses it, as it refuses a version it does not know.
 `host.boot_id` is the kernel's boot
 id (`/proc/sys/kernel/random/boot_id`): whether the host rebooted since.
-At the end, `filesystems` maps each `dev` that appears in an `id` to
+`filesystems` (rewritten whenever the session first sees a device, so a
+transaction whose supervisor died has it too) maps each `dev` that
+appears in an `id` to
 `{"mount_point","fstype","source","uuid"}` (from `/proc/self/mountinfo`
 and `/dev/disk/by-uuid`; `uuid` null when there is none), plus
 `subvol_id` on btrfs. Device numbers are not stable across reboots, so a
@@ -344,6 +348,55 @@ mountinfo line, so `mount_point` is the mount that contains the path, and
 not be learned; rollback refuses paths on that device. `stats` also counts
 `identity_events`, `held_events` (and `held_ns`), `final_events`,
 `final_ns` and `final_bytes_hashed`.
+
+## Rollback transactions
+
+`hostgraph rollback TX` is itself a transaction (phase 2, D3) in the same
+state dir, with the same files, so it can be shown, resumed and rolled
+back. Its `meta.json` has `kind: "rollback"`, `mode: "rollback"`,
+`rolls_back` (the full txid), `to_checkpoint` (null until `--to`),
+`conflicts` (`stop`, `skip_conflicts` or `force`), `rollback_data`,
+`user`, `host` (with `boot_id`), `supervisor` (`pid`, `state_dir`,
+`state_dir_canonical`), `filesystems` (rewritten when a new device is
+seen), `status` (`running`, then `finished`: done and verified,
+`incomplete`: steps skipped or verification failed, `interrupted`: an
+error stopped it, rerun to resume) with `end` and `exit_code`, and
+`summary` (`steps`, `ran`, `done` (found already done), `skipped`,
+`failed`, `verified`, `mismatches`).
+
+Its `events.jsonl` is the rollback's write-ahead log. Each plan step logs
+its mutation in the ops a session uses, before the action, with `rb_step`
+(the step's index in the plan) and `rb_of` (the seq in TX of the event
+it inverts):
+
+- putting an original back (`recreate`, `replace`, an atomic `restore`):
+  `create` (or `mkdir`, `symlink` with `target`, `create` with `node`) of a
+  temp name `.hostgraph-rb-<step>-<hex>` in the target's directory, then
+  `identity` of the new object with `rb_obj` (the plan's object number in
+  TX), then `rename` of the temp name over the target with `to_before` and
+  `to_id` (what it replaces, its content saved in this transaction's
+  `undo/`) or `to_before: null`;
+- a restore in place (metadata only, or content when other hard links
+  share the inode): `setattr` or `write` with `id` and `before` (content
+  saved);
+- moving a name back: `rename` with `id` (the moved object keeps content
+  and metadata) and `to_before`/`to_id` if it replaces something;
+- `exchange` back: `rename` with `exchange: true`, `id`, `to_id`,
+  `to_before`;
+- removing a session object: `unlink` or `rmdir` with `id` and `before`
+  (content saved);
+- a recreated directory: `mkdir` of the target, then `identity`.
+
+Mutations of names that existed are synced before the action (invariant
+1); creates of new names are group-committed. After the action is
+durable (file and directory fsynced), `rb_done`; a step not run gets
+`rb_skipped` with the reason. At the end come `final` events for every
+path the rollback touched and a sync, then `meta.json`.
+
+A later `hostgraph rollback TX` reads earlier rollbacks of TX (their
+`identity` events with `rb_obj`) to recognise objects they created, and
+rollbacks of other transactions (`rename` events with `to_id` and `id`)
+to follow an object that a rollback replaced with a restored copy.
 
 ## Derived views (`hostgraph show --json`, `hostgraph list --json`)
 

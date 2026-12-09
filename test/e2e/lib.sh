@@ -13,6 +13,12 @@
 #                    Pty (hgpty.py), begin(), run(p, line), PROMPT, ENV, S, E,
 #                    STATE, HG, txdirs(), events(txdir), meta(txdir)
 #   sha FILE         sha256 of a file
+#   rb ARGS...       hostgraph rollback --state-dir $STATE ARGS...
+#   treefp DIR       tree fingerprint for rollback checks (hgcheck.py treefp)
+#   rbcheck DIR SCRIPT
+#                    fingerprint DIR, run SCRIPT (bash) in a session, roll it
+#                    back, and require DIR to be as before; $RBTX is the
+#                    session's txid, $S/rb.out the rollback's output
 #   die MSG          fail the scenario
 #   skip MSG         skip the scenario (exit 77)
 set -euo pipefail
@@ -103,4 +109,20 @@ def meta(t):
 code = sys.stdin.read()
 exec(compile(code, "<scenario>", "exec"))
 '
+}
+
+rb() { "$HG_BIN" rollback --state-dir "$STATE" "$@"; }
+treefp() { python3 "$E2E/hgcheck.py" treefp "$1"; }
+
+rbcheck() {
+    local dir=$1 script=$2 rc=0
+    treefp "$dir" > "$S/rb-before.fp"
+    hg -- bash -c "$script" || die "session [$script] failed"
+    RBTX=$(basename "$(txdir)")
+    rb "$RBTX" > "$S/rb.out" 2>&1 || rc=$?
+    if [ $rc != 0 ]; then cat "$S/rb.out"; die "rollback of [$script] exit $rc"; fi
+    if ! treefp "$dir" | diff "$S/rb-before.fp" - >&2; then
+        cat "$S/rb.out"
+        die "tree differs after rolling back [$script]"
+    fi
 }

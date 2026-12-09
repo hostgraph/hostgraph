@@ -180,6 +180,12 @@ Findings from `hostgraph begin` (bash 5.3 on Ubuntu 26.04; scenarios
 - **An immutable file's other flags cannot change**: `chattr +a` on a
   file with `i` set fails with `EPERM` (7.0). The `setattr` event is still
   written (events precede the syscall).
+- **An append-only file cannot be renamed**: `renameat2` of a file with
+  `FS_APPEND_FL` (or `FS_IMMUTABLE_FL`) as the source fails with `EPERM`,
+  and so does replacing such a file (observed on 7.0). The rollback
+  sets flags only after the rename of its temporary file, and clears
+  `i`/`a` on a target before replacing or removing it. Reproducer:
+  scenario `rb-metadata` (`chattr +a` on a file, then a rollback).
 
 ## Measurements
 
@@ -456,10 +462,12 @@ Capture and correctness:
   kernel executes the syscall; a multi-threaded tracee can change the path
   buffer or swap a symlink in between. Recording may name the wrong file.
 - **Events precede the syscall.** A syscall that then fails (EACCES, ENOENT,
-  EEXIST) is still logged as a mutation.
-- **Directory renames** record the directory, not the subtree. The event log
-  is a path-state model; phase 2 must decide whether rollback works on path
-  states or inverse operations.
+  EEXIST) is still logged as a mutation. Rollback steps are conditional,
+  so such an event's inverse finds its post-state missing and is reported
+  as already done (scenario `rb-failed-syscall`).
+- **Directory renames** record the directory, not the subtree. Rollback is
+  a reverse replay of objects, not of paths, so it handles them (scenario
+  `rb-dirrename`); `show` still lists paths as they were named.
 - **chroot / per-process root**: resolution uses `/proc/<pid>/root`, but
   `pivot_root` and mount namespaces created inside the session are untested.
 - **Not captured**: sysctl, netfilter and routing state (phase 2 steps
@@ -512,7 +520,11 @@ Capture and correctness:
   `hostnamectl` by systemd-hostnamed, and so on. These writes are outside the
   process tree and are not seen.
 - **Hardlinks**: the first touch of an inode records `same_inode_as` for later
-  paths of the same inode, but rollback of link relationships is not designed.
+  paths of the same inode. A link the session added or removed is undone
+  (`rb-hardlink`). An atomic replace in the session (`sed -i`, editors)
+  breaks a hard link; rollback restores the original under the name the
+  session replaced and leaves the other name on the old inode, so the two
+  names are no longer linked. Restores in place (nlink > 1) keep links.
 - **Inherited writable fds** are recorded as `uncaptured` (regular files only);
   writes through them are not seen.
 - **Orphans**: a process reparented to the supervisor before its first
@@ -536,7 +548,26 @@ Capture and correctness:
   pre-session object. No filesystem in the matrix lacks birth time.
 - **`kill -9` of the supervisor** leaves the empty cgroup directory and
   `meta.json` with `status: running`. Fail-closed holds (the session gets
-  `ENOSYS`).
+  `ENOSYS`). Rollback treats it as crashed once no hostgraph process with
+  its pid runs (D4).
+
+Rollback (phase 2, step 3):
+
+- **Parent directory mtimes.** Adding or removing an entry changes the
+  directory's mtime and ctime. A directory the session itself touched gets
+  its saved times back; any other parent keeps the time of the rollback.
+- **Write-ahead is per step.** Each step syncs its event, its file and its
+  directory before the next step: about 4 fsyncs per step. Not batched;
+  fine for config-sized sessions, slow for a dpkg session with thousands
+  of paths (measure in step 6).
+- **Crashed sessions** have no `final` events. A step then counts as a
+  conflict when the object's ctime is later than the session's last
+  event; ctime is compared at millisecond resolution, so a change within
+  the same millisecond as the last event is not seen.
+- **Successors are followed only through rollbacks.** When a later
+  rollback of another transaction replaced an object with a restored copy,
+  the copy counts as the object. Any other replacement (a later session's
+  `sed -i`) is a conflict naming that transaction.
 
 Security (must be closed before sessions are a trust boundary, phase 5):
 

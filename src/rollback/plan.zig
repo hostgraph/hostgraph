@@ -111,6 +111,10 @@ pub const Left = struct {
 pub const Plan = struct {
     steps: []Step,
     left: []Left,
+    /// Per object: its path when the session started (where rollback puts
+    /// it back), null for objects the session created or that rollback
+    /// does not put back. For verify.
+    start: []const ?[]const u8 = &.{},
     /// The whole transaction cannot be rolled back (yet).
     refused: ?[]const u8 = null,
 };
@@ -185,12 +189,21 @@ const Builder = struct {
         return true;
     }
 
-    /// Whether `o`'s original can be written back (content saved).
-    fn haveOriginal(b: *Builder, o: u32, step: u32) !bool {
+    /// Whether `o`'s original can be written back (content saved);
+    /// `create`: also whether it can be created anew (recreate, replace).
+    fn haveOriginal(b: *Builder, o: u32, step: u32, create: bool) !bool {
         const ob = b.m.obj(o);
         if (ob.original == null) {
             try b.leave(ob.original_path, step, .no_original, "");
             return false;
+        }
+        if (create) {
+            const k = ob.kind;
+            const ok = std.mem.eql(u8, k, "file") or std.mem.eql(u8, k, "dir") or std.mem.eql(u8, k, "symlink") or std.mem.eql(u8, k, "fifo");
+            if (!ok) {
+                try b.leave(ob.original_path, step, .uncaptured, try std.fmt.allocPrint(b.a, "a {s} cannot be recreated", .{k}));
+                return false;
+            }
         }
         if (ob.uncaptured) |r| {
             try b.leave(ob.original_path, step, .uncaptured, r);
@@ -230,7 +243,7 @@ const Builder = struct {
             },
             .unlink, .rmdir => {
                 if (ob.origin == .created) return;
-                if (!try b.mayRestore(o, e.step) or !try b.haveOriginal(o, e.step))
+                if (!try b.mayRestore(o, e.step) or !try b.haveOriginal(o, e.step, true))
                     return b.add(.{ .kind = .keep, .path = path, .obj = o, .of = e.seq, .step = e.step });
                 try b.add(.{ .kind = .recreate, .path = path, .obj = o, .of = e.seq, .step = e.step });
                 try b.set(path, o);
@@ -258,7 +271,7 @@ const Builder = struct {
                 const r = e.to_obj orelse return;
                 const rb = m.obj(r);
                 if (rb.origin == .created) return; // the session destroyed its own object
-                if (!try b.mayRestore(r, e.step) or !try b.haveOriginal(r, e.step)) {
+                if (!try b.mayRestore(r, e.step) or !try b.haveOriginal(r, e.step, true)) {
                     // The session's object stays where the original was.
                     if (!back and b.cur.get(to) == o) b.clear(to);
                     return;
@@ -298,7 +311,7 @@ const Builder = struct {
             if (ob.origin != .pre or !ob.touched or b.recreated[o]) continue;
             const p = b.where[o] orelse continue;
             if (!try b.mayRestore(o, ob.first_step)) continue;
-            if (!try b.haveOriginal(o, ob.first_step)) continue;
+            if (!try b.haveOriginal(o, ob.first_step, false)) continue;
             const s = Step{ .kind = .restore, .path = p, .obj = o, .of = ob.first_seq, .step = ob.first_step };
             if (std.mem.eql(u8, ob.kind, "dir")) try dirs.append(b.a, s) else try files.append(b.a, s);
         }
@@ -415,15 +428,48 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
     try b.restores();
     b.merge();
     b.refuseUnidentified();
-    return .{ .steps = b.steps.items, .left = b.left.items };
+    // Start paths of the pre-session objects some step puts back.
+    const start = try al.alloc(?[]const u8, n);
+    @memset(start, null);
+    for (b.steps.items) |s| {
+        inline for (.{ "obj", "other" }) |f| {
+            const x: ?u32 = @field(s, f);
+            if (x) |o| if (m.obj(o).origin == .pre) {
+                start[o] = b.where[o];
+            };
+        }
+    }
+    return .{ .steps = b.steps.items, .left = b.left.items, .start = start };
 }
 
 // ------------------------------------------------------------------ text
 
+/// What became of a step (checked against the host, or run).
+pub const Status = struct {
+    tag: Tag = .todo,
+    /// conflict, skipped, failed: why.
+    why: []const u8 = "",
+
+    pub const Tag = enum { todo, done, conflict, ran, skipped, failed, forced };
+
+    fn word(s: Status) []const u8 {
+        return switch (s.tag) {
+            .todo => "",
+            .done => "already done",
+            .conflict => "CONFLICT",
+            .ran => "done",
+            .skipped => "SKIPPED",
+            .failed => "FAILED",
+            .forced => "forced",
+        };
+    }
+};
+
 /// The plan as `rollback --dry-run` prints it: steps in execution order,
 /// grouped by the session step that caused them; then what is left as it
-/// is, and what rollback does not cover.
-pub fn render(gpa: std.mem.Allocator, m: *const Model, p: Plan) ![]u8 {
+/// is, and what rollback does not cover. `status` (one per step) adds what
+/// the check against the host found or what running the step did.
+pub fn render(gpa: std.mem.Allocator, m: *const Model, p: Plan, status: ?[]const Status) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     const txid = Value.str(m.meta.get("txid")) orelse "?";
@@ -434,7 +480,7 @@ pub fn render(gpa: std.mem.Allocator, m: *const Model, p: Plan) ![]u8 {
     try out.print(gpa, "rollback plan for {s}: {d} action{s}\n", .{ txid, p.steps.len, if (p.steps.len == 1) "" else "s" });
     var last_step: ?u32 = null;
     var in_restores = false;
-    for (p.steps) |s| {
+    for (p.steps, 0..) |s, idx| {
         if (s.kind == .restore and !in_restores) {
             in_restores = true;
             try out.appendSlice(gpa, "then content and metadata:\n");
@@ -443,7 +489,9 @@ pub fn render(gpa: std.mem.Allocator, m: *const Model, p: Plan) ![]u8 {
             last_step = s.step;
             const label = m.stepLabel(s.step);
             if (label.len > 0) {
-                try out.print(gpa, "step {d}  {s}\n", .{ s.step, label });
+                try out.print(gpa, "step {d}  ", .{s.step});
+                try oneLine(&out, gpa, label, 100);
+                try out.append(gpa, '\n');
             } else try out.print(gpa, "step {d}\n", .{s.step});
         }
         try out.print(gpa, "  {s: <9} ", .{s.kind.word()});
@@ -462,6 +510,14 @@ pub fn render(gpa: std.mem.Allocator, m: *const Model, p: Plan) ![]u8 {
             .exchange, .keep => {},
         }
         if (s.refused) |r| try out.print(gpa, "  REFUSED: {s}", .{r});
+        if (status) |st| {
+            const x = st[idx];
+            if (x.tag != .todo) {
+                try out.print(gpa, "  [{s}", .{x.word()});
+                if (x.why.len > 0) try out.print(gpa, ": {s}", .{x.why});
+                try out.append(gpa, ']');
+            }
+        }
         try out.append(gpa, '\n');
     }
     if (p.left.len > 0) {
@@ -492,6 +548,27 @@ pub fn render(gpa: std.mem.Allocator, m: *const Model, p: Plan) ![]u8 {
     };
     if (!m.has_final) try out.print(gpa, "the session did not end cleanly (no final events): changes after seq {d} ({s}) are judged by identity and ctime\n", .{ m.last_seq, m.last_ts });
     return out.toOwnedSlice(gpa);
+}
+
+/// `s` on one line: line breaks as "; ", other control characters as
+/// "?", cut at `max` bytes with "...".
+fn oneLine(out: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8, max: usize) !void {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (n >= max) return out.appendSlice(gpa, "...");
+        const c = s[i];
+        if (c == '\n') {
+            if (i + 1 < s.len) try out.appendSlice(gpa, "; ");
+            n += 2;
+        } else if (c < 0x20 or c == 0x7f) {
+            try out.append(gpa, '?');
+            n += 1;
+        } else {
+            try out.append(gpa, c);
+            n += 1;
+        }
+    }
 }
 
 // ------------------------------------------------------------------ tests
@@ -545,7 +622,7 @@ test "plan: the Goal session" {
     const m = try model.load(t.allocator, model.test_meta, try goalLog(arena.allocator()));
     defer m.deinit();
     const p = try plan(m, .{});
-    const txt = try render(t.allocator, m, p);
+    const txt = try render(t.allocator, m, p, null);
     defer t.allocator.free(txt);
     try t.expectEqualStrings(
         \\rollback plan for 20261210T091502.114Z-a1b2c3: 6 actions
@@ -589,7 +666,7 @@ test "plan: unlink then create at the same path is one replace" {
     try t.expectEqual(@as(usize, 2), p.steps.len);
     try t.expect(p.steps[0].kind == .remove and std.mem.eql(u8, p.steps[0].path, "/e/u"));
     try t.expect(p.steps[1].kind == .replace and std.mem.eql(u8, p.steps[1].path, "/e/f") and p.steps[1].displaces != null);
-    const txt = try render(t.allocator, m, p);
+    const txt = try render(t.allocator, m, p, null);
     defer t.allocator.free(txt);
     try t.expect(std.mem.find(u8, txt, "did not end cleanly") != null);
 }
@@ -609,7 +686,7 @@ test "plan: pre-session file moved into a new directory that is renamed" {
     const m = try model.load(t.allocator, model.test_meta, l.buf.items);
     defer m.deinit();
     const p = try plan(m, .{});
-    const txt = try render(t.allocator, m, p);
+    const txt = try render(t.allocator, m, p, null);
     defer t.allocator.free(txt);
     try t.expectEqualStrings(
         \\rollback plan for 20261210T091502.114Z-a1b2c3: 3 actions
@@ -668,7 +745,7 @@ test "plan: exchange, mv over a pre-session file, rmdir, uncaptured, edit beneat
     const m = try model.load(t.allocator, model.test_meta, l.buf.items);
     defer m.deinit();
     const p = try plan(m, .{});
-    const txt = try render(t.allocator, m, p);
+    const txt = try render(t.allocator, m, p, null);
     defer t.allocator.free(txt);
     try t.expectEqualStrings(
         \\rollback plan for 20261210T091502.114Z-a1b2c3: 7 actions

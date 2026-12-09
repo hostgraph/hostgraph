@@ -59,6 +59,7 @@ pub const ENOSYS = 38;
 pub const ENOTEMPTY = 39;
 pub const ELOOP = 40;
 pub const ENODATA = 61;
+pub const EWOULDBLOCK = EAGAIN;
 pub const EOPNOTSUPP = 95;
 
 // ---------------------------------------------------------------- open flags
@@ -117,6 +118,7 @@ pub const RENAME_NOREPLACE: u32 = 1;
 pub const RENAME_EXCHANGE: u32 = 2;
 pub const RENAME_WHITEOUT: u32 = 4;
 
+pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 pub const RESOLVE_IN_ROOT: u64 = 0x10;
 
 pub const S_IFMT: u32 = 0o170000;
@@ -368,6 +370,48 @@ pub fn unlinkat(dirfd: fd_t, path: [*:0]const u8, flags: u32) Error!void {
 
 pub fn renameat(olddir: fd_t, old: [*:0]const u8, newdir: fd_t, new: [*:0]const u8) Error!void {
     _ = try check(linux.syscall5(.renameat2, @bitCast(@as(isize, olddir)), @intFromPtr(old), @bitCast(@as(isize, newdir)), @intFromPtr(new), 0));
+}
+
+pub fn renameat2(olddir: fd_t, old: [*:0]const u8, newdir: fd_t, new: [*:0]const u8, flags: u32) Error!void {
+    _ = try check(linux.syscall5(.renameat2, @bitCast(@as(isize, olddir)), @intFromPtr(old), @bitCast(@as(isize, newdir)), @intFromPtr(new), flags));
+}
+
+pub fn symlinkat(target: [*:0]const u8, dirfd: fd_t, path: [*:0]const u8) Error!void {
+    _ = try check(linux.syscall3(.symlinkat, @intFromPtr(target), @bitCast(@as(isize, dirfd)), @intFromPtr(path)));
+}
+
+pub fn mknodat(dirfd: fd_t, path: [*:0]const u8, mode: u32, dev: u64) Error!void {
+    _ = try check(linux.syscall4(.mknodat, @bitCast(@as(isize, dirfd)), @intFromPtr(path), mode, dev));
+}
+
+pub fn fchownat(dirfd: fd_t, path: [*:0]const u8, uid: u32, gid: u32, flags: u32) Error!void {
+    _ = try check(linux.syscall5(.fchownat, @bitCast(@as(isize, dirfd)), @intFromPtr(path), uid, gid, flags));
+}
+
+/// chmod of `path` relative to `dirfd` (follows a final symlink: callers
+/// never pass one).
+pub fn fchmodat(dirfd: fd_t, path: [*:0]const u8, mode: u32) Error!void {
+    _ = try check(linux.syscall3(.fchmodat, @bitCast(@as(isize, dirfd)), @intFromPtr(path), mode));
+}
+
+pub fn lsetxattr(path: [*:0]const u8, name: [*:0]const u8, value: []const u8) Error!void {
+    _ = try check(linux.syscall5(.lsetxattr, @intFromPtr(path), @intFromPtr(name), @intFromPtr(value.ptr), value.len, 0));
+}
+
+pub fn lremovexattr(path: [*:0]const u8, name: [*:0]const u8) Error!void {
+    _ = try check(linux.syscall2(.lremovexattr, @intFromPtr(path), @intFromPtr(name)));
+}
+
+/// utimensat with two timespecs (atime, mtime).
+pub fn utimensat(dirfd: fd_t, path: [*:0]const u8, times: *const [2]timespec, flags: u32) Error!void {
+    _ = try check(linux.syscall4(.utimensat, @bitCast(@as(isize, dirfd)), @intFromPtr(path), @intFromPtr(times), flags));
+}
+
+pub const LOCK_EX: u32 = 2;
+pub const LOCK_NB: u32 = 4;
+
+pub fn flock(fd: fd_t, op: u32) Error!void {
+    _ = try check(linux.syscall2(.flock, @bitCast(@as(isize, fd)), op));
 }
 
 pub fn fcntl(fd: fd_t, cmd: i32, arg: usize) Error!usize {

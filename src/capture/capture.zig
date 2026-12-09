@@ -112,6 +112,10 @@ pub const Handler = struct {
     /// path seen on it: meta.json maps them to filesystems (fsmap.zig needs
     /// a path to find a nested btrfs subvolume and its id).
     devs: std.AutoHashMapUnmanaged(u64, DevSeen) = .empty,
+    /// A device was added to `devs` since meta.json was last written: the
+    /// session writes it again, so a transaction whose supervisor dies still
+    /// has the filesystem map rollback needs.
+    new_devs: bool = false,
     /// The session cgroup's directory (for `held` captures at checkpoints).
     cgroup: []const u8 = "",
 
@@ -293,6 +297,7 @@ pub const Handler = struct {
         // The btrfs subvolume id now, while the path exists: a subvolume
         // deleted later in the session would leave nothing to ask.
         g.value_ptr.* = .{ .path = h.gpa.dupe(u8, path) catch "", .subvol_id = fsmap.btrfsSubvolId(path, devKey(id)) };
+        h.new_devs = true;
     }
 
     /// A path written through an inherited fd (recorded as `uncaptured` at
