@@ -1,0 +1,945 @@
+# Phase 2: rollback
+
+Read `CLAUDE.md` and `docs/HANDOFF.md` first. Phases 0 and 1 record every
+change a session makes and save originals before they are overwritten.
+Phase 2 is what that record is for: put the host back. It is the core
+promise of the project, so correctness and the user's ability to trust the
+result come before speed and features. A rollback that is unsure must stop
+and say why. It must not guess.
+
+The phase has two parts, each with its own "Done when":
+
+- **2a, file rollback**: `hostgraph rollback`, conditional reverse replay,
+  conflicts, a rollback WAL that survives power loss, `rollback.sh`, full
+  metadata.
+- **2b, beyond files**: path classes drive capture, packages, systemd units,
+  sysctl, network kernel state (firewall, routes), risk-zone pre-copy of
+  `/etc`.
+
+2b starts only after 2a is done and reviewed.
+
+Out of scope: `try --confirm` and its timer, health checks, `blame`, dry
+run, agents, host-wide recording, kernels and boot configuration. Kernel
+modules loaded during the session, mounts and tc qdiscs stay known gaps
+(`docs/notes.md`). If one of these looks necessary, write it down in
+`docs/notes.md` and ask.
+
+**Status: approved**, with the decisions D1–D11 as recorded at the end.
+Anything that changes them, or touches an invariant, needs the
+maintainer's OK first.
+
+**Review stops.** Stop and report after step 1 (the new event data and
+its measured capture cost), and after step 3 (real output of a rollback
+of the Goal session, of a conflict, and of `--dry-run`). Continue after
+the maintainer's OK.
+
+## Goal
+
+### 2a
+
+On a test machine, as root:
+
+```
+# hostgraph begin
+hostgraph: session 20261210T091502.114Z-a1b2c3 started (short id a1b2c3).
+[hgr a1b2c3] # cd /etc/hostgraph-test/demo
+[hgr a1b2c3] # sed -i s/80/8080/ site.conf
+[hgr a1b2c3] # hostgraph checkpoint "port changed"
+hostgraph: checkpoint 1 "port changed" (seq 9)
+[hgr a1b2c3] # mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
+[hgr a1b2c3] # setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
+[hgr a1b2c3] # exit
+hostgraph: session a1b2c3 ended: 3 steps with changes, 5 originals saved.
+# hostgraph rollback a1b2c3 --to "port changed"
+hostgraph: rolling back a1b2c3 to checkpoint 1 "port changed" (steps 2-3): 8 changes.
+hostgraph: done: 6 paths verified equal to checkpoint 1. Rollback transaction d4e5f6.
+# hostgraph rollback a1b2c3
+hostgraph: rolling back a1b2c3 (step 1; steps 2-3 already rolled back by d4e5f6): 1 change.
+hostgraph: done: 1 path verified equal to its original. Rollback transaction 7a8b9c.
+```
+
+After that, `/etc/hostgraph-test/demo` matches its state before the session:
+content, type, mode, owner, symlink targets, all xattrs including ACLs,
+inode flags, and mtimes. A second `rollback` changes nothing and says so.
+
+Conflicts stop the rollback before it changes anything:
+
+```
+# echo '# local' >> /etc/hostgraph-test/demo/site.conf        # outside any session
+# hostgraph rollback a1b2c3
+hostgraph: 1 conflict; nothing was changed.
+  M /etc/hostgraph-test/demo/site.conf   changed after the session ended (outside Hostgraph, 10:21:07)
+hostgraph: '--skip-conflicts' rolls back everything else; '--force' also overwrites the conflicts.
+# echo $?
+3
+```
+
+`hostgraph rollback a1b2c3 --dry-run` prints the plan and the conflicts and
+changes nothing. `sh /var/lib/hostgraph/tx/<txid>/rollback.sh` gives the
+same result as `hostgraph rollback`, with the `hostgraph` binary deleted.
+
+### 2b
+
+```
+# hostgraph trace -- apt-get install -y apache2
+# hostgraph rollback b7c8d9
+hostgraph: rolling back b7c8d9: 10 packages (removed), 2 units, 845 paths.
+  stop apache2.service, apache-htcacheclean.service (started by the session)
+hostgraph: done: dpkg state equals the snapshot; 845 paths verified. Rollback transaction e1f2a3.
+```
+
+Afterwards `test/e2e/fingerprint.sh` (`/etc`, packages, enabled units,
+sysctl) is identical to its output before the install. No apache2 process
+is running and nothing listens on port 80. The same holds for an upgrade
+(`hostgraph-testpkg` 1.0 → 2.0, rolled back to 1.0), and for
+`systemctl enable` and `sysctl -w` done inside a session.
+
+The lockout case, over SSH:
+
+```
+# hostgraph begin
+[hgr c4d5e6] # ufw default deny incoming && ufw --force enable    # no rule for SSH
+[hgr c4d5e6] # exit
+# hostgraph show c4d5e6 --tree
+step 1  ufw default deny incoming && ufw --force enable
+  ├─ firewall: ip filter: 14 chains added (ufw-*), INPUT policy accept → drop
+  ├─ firewall: ip6 filter: 14 chains added (ufw6-*), INPUT policy accept → drop
+  └─ /etc/ufw/ufw.conf  ~1 line
+# hostgraph rollback c4d5e6
+hostgraph: rolling back c4d5e6: firewall (2 tables, 30 chains), 3 paths.
+hostgraph: done: firewall equals the snapshot for the restored chains; 3 paths verified.
+```
+
+New SSH connections work again. A rule that docker or fail2ban added
+outside the session, during or after it, is still there.
+
+## Part 2a: file rollback
+
+### 1. Events carry what rollback needs
+
+These are additions within `v: 1`. `docs/events.md` and `CLAUDE.md` change
+together. This step comes first because every later step reads these
+fields, and transactions recorded before it cannot be rolled back
+(`rollback` refuses them with a clear message).
+
+- **Identity on every event** that names an existing object, as seen before
+  the syscall: `id` for `path`, `to_id` for a rename destination. Its fields
+  are `{"dev":"253:1","ino":5521,"btime":"1733673612.123456789"}`, or
+  `"gen"` where the filesystem has no birth time. Events with `prior` carry
+  it too, and so do `unlink`/`rmdir` (plus `kind`, the kind of the removed
+  object).
+- **Filesystem map** in `meta.json`. `filesystems` maps each `dev` seen to
+  its UUID (when `/dev/disk/by-uuid` has one), mount point and fs type.
+  `meta.json` also gets `boot_id`. A `dev_t` can change across reboots
+  (device mapper, NVMe enumeration), so rollback maps a recorded `dev` to
+  the current one through the UUID, or the mount point if there is no
+  UUID. It never compares raw `dev_t` across boots.
+- **Identity of created objects.** `create`, `mkdir`, `symlink` and `mknod`
+  are logged before the object exists. When the supervisor learns the
+  object's identity (it already does this today for `objset.zig`), it
+  appends an `identity` event: `of` (seq of the create) and `id`. Objects
+  still pending at session end are resolved then. Group-committed: losing
+  one can only make rollback unable to prove an object is the session's,
+  which leaves it in place and reports it.
+- **Full metadata in `before`** (and `to_before`):
+  - `atime`, `mtime`, `ctime` as `"sec.nsec"`. ctime is for comparison
+    only; it cannot be restored.
+  - `xattrs`: every xattr, `{name: base64}`. This includes
+    `system.posix_acl_access`/`_default`, `security.capability` and
+    `trusted.*`. A value that cannot be read is listed in
+    `xattrs_unreadable` with its errno.
+  - `flags`: `FS_IOC_GETFLAGS` (works on 5.15), or null where the fs does
+    not support it. `fsx`: `FS_IOC_FSGETXATTR` xflags and project id.
+  - Shared code in `src/capture/meta.zig` reads all of this for capture
+    and applies it for rollback.
+- **Newly captured syscalls** (D9), each with an e2e scenario:
+  - `utime`, `utimes`, `futimesat`, `utimensat` become op `utimes`, with
+    `new_atime`/`new_mtime` (`"now"`, `"omit"` or a time).
+  - `ioctl` with `FS_IOC_SETFLAGS` or `FS_IOC_FSSETXATTR` (`chattr`)
+    becomes op `setattr` with `flags_before`/`flags_new`. The filter
+    compares the request number, a non-pointer argument, so other ioctls
+    never reach the supervisor. `file_setattr` (6.17) records
+    `flags_before` too, which it does not today.
+  - `setxattr` records the new value's `xattr_new_sha256` and size.
+- **End state: `final` events** (D1). When the cgroup is empty, the
+  supervisor appends one `final` event per path touched in the session.
+  Each holds the state there at the end: exists or not, `id`, kind, mode,
+  owner, size, ctime, mtime, `sha256` (files up to `--max-copy-size`),
+  link target, a hash of all xattrs, and flags. They are synced with the
+  last group commit, before `meta.json` says `finished`. `show` still
+  counts lines against the current files (the content at session end is
+  hashed, not saved), and marks a file whose content differs from its
+  `final` hash as "edited later" (`changed_since_session` in JSON). A
+  transaction without `final` events is crashed or still running.
+- **Checkpoints start a new capture interval** (D2). The data is captured
+  here because it cannot be recovered later; `--to` execution is built
+  last in 2a (step 7). After a checkpoint,
+  the first touch of a path records `before` again. That is the state at
+  the checkpoint, and `--to` needs it. The session original of a path is
+  still its first `before` in the log. At a checkpoint, the supervisor also
+  records a `held` event (with `before`, content saved) for every regular
+  file a session process holds open for writing. It finds them through
+  `/proc/<pid>/fdinfo` of the cgroup's processes. Writes through those fds
+  are never notified, so without this the checkpoint state of such a file
+  would not exist. A concurrent writer races with the capture; document
+  that.
+
+Scenarios: `utimes`, `chattr` (set and clear `i` and `a` on files the
+session created and on originals), `xattr-full` (every namespace we can
+set, ACLs and caps through raw `setxattr` in `hg-testhelper`, so no `acl`
+or `libcap` package is needed), `identity` (each create kind gets its
+`identity` event; `final` matches `stat`), `checkpoint-recapture` (a file
+written before and after a checkpoint has two `before`s; a fd held across
+the checkpoint gets `held`). Re-run `test/bench/apt-install.sh apache2 3`
+and record the cost of the new notifications and the `final` pass.
+
+### 2. Rollback model and plan (pure code)
+
+`src/rollback/model.zig` and `plan.zig` take `meta.json`, `events.jsonl`
+and the rollback transactions already done for this tx, and produce a plan.
+They do no I/O, are unit-tested on fixture logs (`zig build test` on the
+Mac), and get golden tests for the plan text.
+
+**Model: forward replay by object.** An object is its identity, not its
+path. The replay keeps name → object for every path the log mentions. A
+directory rename moves every tracked name beneath it, which is why
+path-based restore is wrong. Each object is either:
+
+- **pre-session** (pre-checkpoint for `--to`): its original state is its
+  first `before`, under whatever name it had then; or
+- **session-created**: its create event, and the identity from `identity`
+  or `final`.
+
+The end state of each name comes from `final`.
+
+**Plan: reverse replay.** Walking the events backwards, the planner emits
+inverse steps. Each step carries three things:
+
+- a **precondition**: the state it expects to find, computed backwards from
+  `final`;
+- an **action**;
+- a **done-check**: the state the action produces.
+
+At execution time there are three outcomes:
+
+- the done-check holds: the step is skipped as done. This covers a rollback
+  resumed after a crash, a second rollback, and a syscall that failed after
+  its event was logged.
+- the precondition holds: the step runs.
+- neither holds: **conflict**.
+
+| Event | Step | Precondition | Done when |
+|---|---|---|---|
+| pre-session object first touched at P (content or metadata) | `restore` P to its original: content from the blob (hash verified first), then owner, mode, xattrs, times, flags | P holds the object (or the replacement this rollback made); if this is its last event, P equals its `final` state | P equals the original |
+| `unlink` P of a pre-session object | `recreate` P from its original | P absent | P equals the original |
+| `rmdir` P of a pre-session dir | `mkdir` P with its original metadata | P absent | P is a dir with that metadata |
+| `rename` A→B of a pre-session object | `move` B→A | B holds the object, A absent | A holds it |
+| same, replacing pre-session R at B | then `recreate` R at B | | |
+| `rename` exchange | `exchange` back | both sides hold the expected objects | swapped back |
+| session-created object, its final names | `remove` each name (dirs last, only if empty) | the name holds the object; files equal their `final` state | name absent |
+
+Rules:
+
+- **Session-created objects get no structural inverses.** They are removed
+  where they are at the end. This turns dpkg's `x.dpkg-new` → `x` and `sed
+  -i`'s temp file into one step each.
+- **Replace atomically.** `remove` of a session object at P followed by
+  `recreate` at P becomes one `replace`: write the original to a temp file
+  in the same directory, apply metadata, check P, `rename` over P. During
+  a package rollback a missing `libc.so.6` for even a moment breaks every
+  new process.
+- **Restore in place** (truncate and write) only when P still holds the
+  original inode and it had other links (`nlink` > 1), so the other names
+  get their content back too. Otherwise restore with the atomic replace. A
+  file that is a mount point (`EBUSY` on rename) is restored in place.
+- **Metadata order**: content, `chown` (it clears setuid/setgid and
+  `security.capability`), `chmod`, xattrs, times, flags last. A target
+  with `i` or `a` set by the session has them cleared first. If they were
+  set outside the session, that is a conflict.
+- **Path classes** (`src/pathclass.zig`): rollback never restores `log`,
+  `runtime`, `shell-history`, `cache` or `app-data` (invariants 6 and 10).
+  It never removes files the session created there, and it never touches
+  the state dir. Files are restored by the class of their **original**
+  name: a pre-session `/etc` file the session moved into `/var/cache` is
+  moved back.
+- **Packages before 2b.** A transaction that changed `dpkg-db` is refused
+  with "package changes need phase 2b". Restoring package files without
+  the database would leave dpkg inconsistent.
+- **Not restorable, reported by name and reason**: `uncaptured` content
+  (structure is still restored, e.g. a big file moved back), sockets,
+  writes through inherited fds, and changes made by daemons for the
+  session (2b closes part of this).
+- **`--to N|LABEL`** is built in step 7, after full rollback and the
+  crash tests pass. Steps 2–6 keep the model ready for it (a checkpoint is
+  a start point like the session start) but reject `--to`.
+
+**Conflicts.** A conflict is anything the precondition check finds changed
+since the session ended (by an outside process, a later session or a
+later rollback), or a precondition on a path the session never touched (a
+name that must be absent now exists). Each conflict reports the path, what
+differs (content, metadata, identity, existence), its ctime, and the later
+Hostgraph transaction that touched the path if one did (found by reading
+the logs of later transactions), with "roll back X first". For a crashed
+transaction (no `final`), see D4.
+
+`hostgraph rollback TX --dry-run [--json]` prints the plan: steps grouped
+by the session step that caused them, the conflicts, and what cannot be
+restored. It runs every precondition against the live host without
+changing it.
+
+### 3. Executing a rollback
+
+`src/rollback/exec.zig`, `src/cmd/rollback.zig`.
+
+```
+hostgraph rollback TX [--to N|LABEL] [--dry-run] [--skip-conflicts | --force]
+                      [--state-dir DIR] [--json]
+```
+
+- **Refused**: inside a session (by cgroup, as for `begin`); for a
+  transaction whose supervisor is alive; while any other session or
+  rollback runs on the host (they are listed; one `flock` on
+  `<state>/rollback.lock`); for transactions recorded before step 1.
+- **Conflicts** (D4): by default the whole rollback stops before it changes
+  anything, with exit 3. `--skip-conflicts` runs every step that does not
+  depend on a conflicted object. The identity preconditions make this fall
+  out: a step after a skipped move finds the wrong object and is skipped
+  too. `--force` restores the conflicts as well.
+- **A rollback is a transaction** (D3) of `kind: "rollback"`, `rolls_back:
+  TX`, `to_checkpoint`. Its `events.jsonl` is the WAL:
+  - every step is logged before its action, in the same ops as a session
+    (`rename`, `unlink`, `create` of the temp file, ...), plus `rb_step`
+    (step number) and `rb_of` (the event in TX it inverts);
+  - the state it overwrites is captured like any original, so a rollback
+    can be rolled back;
+  - outcomes are `rb_done` and `rb_skipped` events, with a reason.
+  - **Write-ahead** (invariant 1) is kept in batches: events and blobs of
+    the next batch of steps are durable before the first action of the
+    batch. Each action is made durable (file fsync, then its directory)
+    before the step's `rb_done`. Batching keeps the ~4 fsyncs per step
+    from making a package rollback slower than the install.
+  - The rolled-back transaction's directory is never modified (evidence).
+    `list` and `show` find rollbacks through the `rolls_back` field of
+    rollback transactions: status `rolled back`, `rolled back to 1`,
+    `rollback interrupted`.
+- **Unexpected errors** (`EIO`, `ENOSPC`, `EBUSY` on something not
+  expected to be a mount point) stop the rollback at that step, exit 1.
+  The rollback stays pending, and the next `hostgraph rollback` or
+  `hostgraph recover` resumes it.
+- **Verify** at the end: every restored path is compared with its target
+  state (content hash, type, mode, owner, xattrs, flags, mtime), and every
+  removed name is checked to be absent. The summary line gives the
+  verified count. Any mismatch means exit 4 and is listed.
+- **Lost SSH** is the core case. Rollback ignores SIGHUP, SIGINT, SIGQUIT,
+  SIGTSTP, SIGTTIN, SIGTTOU and SIGPIPE once it has written its first event,
+  stops printing when the terminal is gone, and keeps the full report in
+  the rollback transaction (`hostgraph show <rollback tx>`).
+- **Exit status**: 0 done and verified; 1 error (rollback pending, rerun to
+  resume); 2 usage; 3 conflicts, nothing changed; 4 finished with skipped
+  steps or failed verification.
+
+Scenarios (each compares a tree fingerprint of its own directory: type,
+mode, owner, size, sha256, link target, every xattr, flags, mtime of non-
+directories; never inode numbers or ctime. `hgcheck.py` gets `treefp`):
+
+- `rb-ops`: one session per op and variant, then rollback. The ops are:
+  write, `O_TRUNC`, `truncate(2)`, create, unlink, rename (to absent, over
+  an original, over a session file, exchange), mkdir/rmdir, chmod/chown
+  (including setuid), link and symlink, setxattr/removexattr, `chattr`,
+  `utimes`, `mknod` fifo, `O_TMPFILE` + `linkat`, `sed -i`, the dpkg
+  pattern (`d.dpkg-new` dir renamed into place, files renamed over
+  originals) done by hand.
+- `rb-dirrename`: changes beneath renamed directories, a directory moved
+  into a new directory that is then renamed (the invariant 1 example), a
+  directory renamed back and forth.
+- `rb-hardlink`: an original with two names written in place (both names
+  restored), and the same file replaced by rename (see "Known limits").
+- `rb-metadata`: ACLs, file caps, `trusted.*`, `user.*`, immutable and
+  append-only files, setuid binaries after `chown`; mtimes restored.
+- `rb-conflict`: an outside change after the session (exit 3, tree
+  unchanged), `--skip-conflicts`, `--force`; a later session on the same
+  path is named, and rolling back that one first then works; a foreign
+  file inside a directory the session created (directory kept, reported).
+- `rb-idempotent`: a second rollback changes nothing; rolling back the
+  rollback gives the session's end state.
+- `rb-failed-syscall`: logged mutations whose syscall failed (`EACCES`,
+  `ENOENT`, `ENOTEMPTY`) roll back cleanly.
+- `rb-blob`: a corrupted or missing undo blob: that step is refused and
+  reported, and no wrong content is ever written.
+- `rb-classes`: logs, runtime files, shell history and caches the session
+  changed or created stay as they are; the state dir is untouched.
+- `rb-refuse`: inside a session, a running transaction, a concurrent
+  rollback, a dpkg-db transaction (until 2b), a pre-phase-2 log.
+- `rb-crashed`: supervisor killed with `kill -9` mid-session, rollback of
+  the crashed transaction (D4).
+
+### 4. Resume after a crash: `hostgraph recover` and the boot unit
+
+Invariant 5.
+
+- When a rollback starts, it creates `/var/lib/hostgraph/pending/<rollback
+  txid>` (always there, whatever `--state-dir` is). The file contains the
+  state dir, the rollback's options and the path of `rollback.sh`. It is
+  fsynced before the first action and removed after verification.
+- `hostgraph recover` resumes every pending rollback. It reads the rollback
+  transaction's log, re-plans (same code as step 2), skips steps whose
+  done-check holds, and continues. The `--skip-conflicts`/`--force` choice
+  made at the start is kept. A crash before the first durable event leaves
+  nothing pending; the user simply runs `rollback` again.
+- **Boot unit** `hostgraph-recover.service` (D7), generated by the binary
+  so its `ExecStart` is the binary's real path:
+  - `DefaultDependencies=no`, `After=local-fs.target`,
+    `Before=sysinit.target`, `ConditionDirectoryNotEmpty=` the pending dir.
+  - It runs the file steps and `systemctl daemon-reload` before any service
+    starts, so services start with the restored files. Steps that need a
+    running system (2b: dpkg fallback, unit start/stop) are queued for a
+    second unit, `hostgraph-recover-late.service`
+    (`After=multi-user.target`).
+  - If the binary is missing, the unit runs the pending rollbacks'
+    `rollback.sh` instead (invariant 4).
+- **Failpoints for tests**: a hidden `--test-crash-at POINT:N` (e.g.
+  `after-wal-batch:3`, `after-temp-write:17`, `after-rename:17`,
+  `before-rb-done:17`, `before-pending-removal`) and `--test-crash-mode
+  kill|sysrq`. Documented in `docs/rollback.md`, ignored unless given
+  explicitly.
+
+Scenario `rb-resume`: every failpoint × `kill`, then `hostgraph recover`.
+The result is identical to an uninterrupted rollback, and each rollback
+transaction's log shows exactly one action per step.
+
+### 5. `rollback.sh`
+
+Invariant 4. Generated at session end into the tx dir (0700), from the
+same plan (`src/rollback/script.zig`, pure, golden tests). `hostgraph
+rollback TX --script` regenerates it, for example for a crashed
+transaction.
+
+- POSIX sh, coreutils and dpkg (2b also uses `systemctl` and writes to
+  `/proc/sys`). `setfattr`, `setfacl` and `chattr` are used when present;
+  otherwise the script lists what it could not restore. It must work with
+  dash and bash, GNU coreutils and uutils (hg-sandbox).
+- `sh rollback.sh [--to N] [--dry-run] [--skip-conflicts|--force]`:
+  - the same two passes as the binary: check every precondition, stop on
+    conflicts, then act;
+  - every step is a short function with a comment giving the event seq,
+    the step and the command that caused it;
+  - identity checks use `stat -c` (inode, birth time) with the filesystem
+    matched by mount point; content checks use `sha256sum`. Each blob's
+    hash is checked before it is used.
+- It keeps no WAL of its own: rerunning it is the resume (every step is
+  conditional). If a pending marker exists for this transaction, it
+  refuses to run concurrently with `hostgraph recover`.
+
+Scenario `rb-script`: every `rb-ops` and `rb-dirrename` case rolled back
+by the script with `hostgraph` removed from `PATH`, compared with the
+binary's result; the script run twice; `sh -n` with dash.
+
+### 6. Crash tests on the matrix
+
+`test/crash/rollback-crash.sh <target>[,<target>...]|all [iterations]`,
+run from the Mac like `remote.sh`. Per iteration:
+
+1. A workload session in `/var/tmp/hg-e2e/crash/` and
+   `/etc/hostgraph-test/crash/`: about 2000 originals written, 500
+   removed, 300 renamed, nested directory renames, xattrs, flags. Large
+   enough that a rollback takes a few seconds.
+2. Fingerprint the tree before the session, and keep the fingerprint of an
+   uninterrupted rollback of the same workload as the reference.
+3. Start the rollback. Trigger `echo b > /proc/sysrq-trigger`, either
+   after a random delay within the measured rollback duration or at a
+   failpoint with `--test-crash-mode sysrq`.
+4. Wait for SSH and a new `boot_id` (timeouts as in `boot-kernel.sh`).
+5. Check that `hostgraph-recover.service` ran and the pending dir is empty,
+   then compare the fingerprint with the reference. If the crash came
+   before the rollback was durably started, run `rollback` again and
+   count that case separately.
+
+`sysrq b` reboots without syncing, so this is a real power-loss test of the
+rollback's fsyncs. It is risky work under `CLAUDE.md` → Testing
+(approved). A machine that does not come back is
+recreated and provisioned. On `hg-u24@5.15`, `grub-reboot` the 5.15 entry
+again before every crash, otherwise recovery runs on 6.8. The summary
+table (target, iterations, by failpoint and random, recovered, identical,
+reruns) goes to `docs/notes.md`.
+
+### 7. `rollback --to N|LABEL` (D2)
+
+Built last in 2a, on the capture from step 1.
+
+- Only events after checkpoint N; "original" means the state at the
+  checkpoint (the first `before` after it, and `held` events).
+- After `rollback --to N`, a full rollback plans from checkpoint N: the
+  planner reads the earlier rollback transaction's `final` events as the
+  expected current state.
+- `--to` a point behind an earlier partial rollback is refused.
+- `rollback.sh --to N` runs the script's steps down to checkpoint N's
+  marker.
+
+Scenario `rb-checkpoint`: `--to N` and `--to LABEL`, then full; a fd held
+across the checkpoint (`exec 3>>f` in bash); `--to` behind a partial
+rollback refused; the same through `rollback.sh`. The crash tests of step
+6 are re-run with a `--to` rollback in the workload.
+
+### 8. Docs
+
+- `docs/rollback.md` (new, part of the rollback contract like
+  `events.md`): the model, the plan rules and the step table, conflicts,
+  the rollback transaction and WAL, `recover` and the boot units,
+  `rollback.sh`, failpoints, known limits.
+- `docs/events.md`: every field and op from step 1, and the rollback
+  transaction's ops.
+- `CLAUDE.md`: event ops; invariants 1 and 5 as decided (D3, D8); the
+  transaction directory (`final`, `rollback.sh`, rollback transactions,
+  the pending dir); code layout; commands; pitfalls (`chown` clears caps
+  and setuid, `dev_t` is not stable across reboots, atomic replace vs in
+  place).
+
+**Known limits, printed by `rollback --dry-run` and documented**: inode
+numbers and ctime change; mtimes of parent directories the session did not
+touch itself are not restored; a hard link broken by a rename-over comes
+back as a separate copy; running processes keep the old files open and
+mapped (restarts are 2b); writes through fds inherited from outside the
+session, and through `mmap` after the fd is closed, are not seen.
+Kernel modules, mounts and tc qdiscs are not rolled back. When the session
+ran `modprobe`, `insmod`, `rmmod`, `mount`, `umount` or `tc` (seen in its
+`exec` events), the rollback output names those steps as not covered.
+
+### Done when (2a)
+
+- `test/remote.sh all` passes on hg-sandbox, hg-u24@default, hg-u24@5.15
+  and hg-deb13 with clean leak checks, including every scenario above. The
+  table is in `docs/notes.md`.
+- The 2a Goal works as shown.
+- Crash tests: per target at least 20 random sysrq crashes plus every
+  failpoint once with `sysrq`, all recovered after reboot and identical to
+  the uninterrupted rollback. Table in `docs/notes.md`.
+- `rollback.sh` gives the same result as the binary in every `rb-script`
+  case, on uutils (hg-sandbox) and GNU coreutils.
+- `docs/rollback.md`, `docs/events.md` and `CLAUDE.md` are updated
+  together; `docs/HANDOFF.md` is rewritten.
+
+## Part 2b: beyond files
+
+### 9. Path classes drive capture
+
+- `log`, `runtime`, `shell-history` and `cache` become **record-only**.
+  Their events still have `before` metadata and identity, but no content
+  is copied and they have no `sha256`. A new field `record_only` holds the
+  class name.
+- **Package state is not cache** (D5): `/var/cache/debconf/**` (the
+  debconf database) and `/var/lib/apt/extended_states` move to the
+  `dpkg-db` class, restored together with the packages. This must land
+  before `cache` becomes record-only. Audit `cache` and `runtime` for
+  other paths that are really state (alternatives, ucf, `/var/lib/
+  systemd`, `/run` state that outlives a reboot, ...) and list in
+  `docs/path-classes.md` what was checked and the verdict for each.
+- `app-data` is **excluded from capture by default**: record-only too,
+  which implements invariant 6 as written ("recorded, never restored").
+- Their events are group-committed (D8). This changes the wording of
+  invariant 1, so it needs approval. An event that also involves a
+  restorable path (a rename between classes) is still synced, and the
+  object's capture follows its restorable end.
+- Measure, then record in `docs/notes.md` (from the phase 1 notes):
+  - `apt-install.sh apache2 3` with `pkgcache.bin` and logs no longer
+    copied;
+  - `capture-fsync.sh` and `apt-install.sh` with the state dir on
+    loop-mounted XFS and btrfs on hg-sandbox (only ext4 has been measured).
+
+Scenario `classes-capture`: no blob for any record-only path, events still
+present, `show` unchanged, rollback leaves those paths as they are.
+
+### 10. Packages
+
+- **Snapshot.** The dpkg state before is the saved original of
+  `/var/lib/dpkg/status` (it is always captured before dpkg replaces it).
+  The state after is its `final` content. From the two, `src/pkg/dpkg.zig`
+  computes the package diff (installed, removed, upgraded, downgraded,
+  config-files). `show` gets the `packages:` line that phase 1 deferred,
+  per step and in the header.
+- **Rollback** (D5, recommended): restore the package files and the dpkg
+  database together, as one unit, through the file rollback of step 3.
+  Every old file of a changed package is already in the undo store,
+  because dpkg renames each new file over the old one. Then verify with
+  dpkg: `dpkg-query -W` equals the snapshot, `dpkg --verify` passes for
+  every changed package, `dpkg --audit` is clean. No maintainer script
+  runs, so no downgrade path has to be supported by the package. Their
+  non-file side effects are handled by step 11 (units). Users and groups
+  are files and are restored with them.
+- **A package that cannot be restored as files** (an `uncaptured` file
+  over `--max-copy-size`, a conflict on one of its paths): its files are
+  restored as far as possible, the database is restored, then the package
+  is reinstalled from the `.deb` cache (`dpkg -i`, a same-version
+  reinstall, which Debian supports). If no `.deb` exists, it is reported
+  with the command to repair it (`apt-get install --reinstall P=V`).
+- **A conflict on `dpkg-db` itself** (packages changed after the session)
+  stops package rollback even with `--force`. Overwriting the database
+  would corrupt it for the later change. The report says to roll back the
+  later change first.
+- **`.deb` cache.** At session end, for each package that was removed,
+  upgraded or downgraded, the old `.deb` is copied into `tx/<txid>/debs/`
+  from `/var/cache/apt/archives` (matched by package, version,
+  architecture and size, and verified with `dpkg-deb -f`). Otherwise,
+  `apt-get download P=OLD` is tried with a timeout; otherwise the package
+  is marked "no .deb" in `meta.json`. The cache is only needed for files
+  that were not captured, so repacking from the undo store is pointless
+  and not planned.
+- `rollback.sh` does the same with `dpkg -i` from `debs/` for the
+  fallback.
+- **Maintainer scripts writing to app-data** (e.g. a postinst creating a
+  database cluster): the rollback output names each one, "package X wrote
+  to Y (app-data), not restored", attributing by the script's exec chain.
+- **Processes still using replaced files.** After a package rollback,
+  report processes that map (`/proc/<pid>/maps`) or hold open
+  (`/proc/<pid>/fd`) a file the rollback replaced or removed, the way
+  needrestart does. They are not restarted beyond step 11's rules.
+
+Test package: `hostgraph-testpkg` gets versions 1.0 and 2.0 (built by
+`test/e2e/pkg/build.sh`). They have a conffile, a systemd service (`sleep
+infinity`) enabled and started through `deb-systemd-helper` and
+`deb-systemd-invoke`, a system user created by `adduser`, and in 2.0 a
+renamed file and one file over a lowered `--max-copy-size` (the `.deb`
+path).
+
+Scenarios: `rb-pkg-install`, `rb-pkg-upgrade` (1.0 → 2.0, back to 1.0,
+conffile edited in the session too), `rb-pkg-remove` (purge with the
+`.deb` in the archive cache), `rb-pkg-nodeb` (reported, nothing
+corrupted), `rb-pkg-conflict` (an outside `dpkg -i` after the session).
+Each one ends with `dpkg --audit` clean and the leak fingerprint's
+package section identical.
+
+### 11. systemd units
+
+- **Snapshot** at session start and end when PID 1 is systemd:
+  `systemctl list-unit-files` (enablement) and `systemctl list-units
+  --all` (active state), as `systemd-before.txt` and `systemd-after.txt`
+  in the tx dir. The cost is measured and recorded.
+- **Rollback, in order:**
+  1. stop units that are active now and that rollback removes or that
+     were inactive before the session (so a unit the session started
+     cannot re-add firewall rules after they are restored);
+  2. network kernel state (step 13), before any file step and before any
+     service starts or restarts: in the lockout case, connectivity comes
+     back first;
+  3. file steps;
+  4. `systemctl daemon-reload` if a unit file, drop-in or
+     `/etc/systemd/*.conf` changed;
+  5. enablement back to the snapshot: the files restore what the session
+     did itself, and `systemctl enable|disable|mask|unmask` restores what
+     PID 1 did for a `systemctl` the session ran (D6);
+  6. start units that were active before and are not now;
+  7. restart **affected** units that are active, where affected means
+     their unit file or drop-in changed, a file of their package was
+     restored, or a restored path appears in their `ExecStart*`,
+     `EnvironmentFile` or `*Directory=` settings.
+
+  Each unit is printed with its reason. `--no-units` skips steps 1, 5, 6
+  and 7 and lists what it skipped.
+- A unit that fails to start or restart is reported (exit 4). Health
+  checks are phase 3.
+
+Scenarios `rb-units`: enable/disable/mask through `systemctl` (PID 1
+writes the symlinks), start/stop, a changed drop-in, the test package's
+service after an install and after an upgrade.
+
+### 12. sysctl
+
+- Writes opened under `/proc/sys` (they are `uncaptured` today, as a
+  pseudo-fs) become op `sysctl` with `key` (dotted name) and
+  `value_before` (the file's text, capped at 4 KiB). They are synced, as
+  originals are. `final` records the value at the end.
+- `sysctl -a` is snapshotted at session start and end, minus the volatile
+  keys of `fingerprint.ignore`, for changes made outside the tree (e.g. a
+  `systemctl restart systemd-sysctl`; D6).
+- Rollback writes the old value when the current one equals the end value
+  (otherwise it is a conflict). `/etc/sysctl.d` files are ordinary files.
+  After a reboot, runtime values are left to `systemd-sysctl` reading the
+  restored files, so the boot unit runs `Before=systemd-sysctl.service`.
+- `/sys` writes stay `uncaptured` (reported).
+
+Scenario `rb-sysctl`: `sysctl -w`, `echo > /proc/sys/...`, a file in
+`/etc/sysctl.d` with `sysctl --system`, all rolled back; leak fingerprint
+sysctl section identical.
+
+### 13. Network kernel state: firewall and routes
+
+Today none of this is captured: a session that runs `ufw enable` leaves no
+trace in the log beyond the files ufw writes, and a rollback could not
+restore the rules it loaded.
+
+**Snapshot** at session start (before the root process starts) and at
+session end, into `tx/<txid>/net/`, of the supervisor's network namespace:
+
+- `nft list ruleset` (nf_tables: native nft, and iptables-nft and ufw on
+  current Ubuntu and Debian);
+- `iptables-legacy-save` and `ip6tables-legacy-save` when the legacy
+  tables are in use (`/proc/net/ip_tables_names` not empty);
+- `ipset save`, when ipset is installed;
+- `ip -j` for `link`, `addr`, `rule` (`-4` and `-6`), and `route show
+  table all` (`-4` and `-6`).
+
+A tool that is missing means that part is not snapshotted. `meta.json`
+`net` says which parts exist, and `show` and `rollback` say what was not
+covered. Record on each matrix machine which tools exist by default
+(`docs/notes.md`). Measure the snapshot cost, including on a host with a
+large docker ruleset, and record it.
+
+**Attribution events** (the supervisor, D9 extended):
+
+- `socket(AF_NETLINK, *, NETLINK_NETFILTER | NETLINK_ROUTE)`. The filter
+  matches these non-pointer arguments, so other sockets never reach the
+  supervisor. The event is op `net` with `via` (`netlink-netfilter`,
+  `netlink-route`), at most one per process and protocol: glibc's
+  `getaddrinfo` opens `NETLINK_ROUTE` for every lookup, so opening the
+  socket is not a change by itself.
+- `setsockopt` at the `IPPROTO_IP`/`IPPROTO_IPV6` level with the
+  iptables-legacy replace options (`via: "iptables-legacy"`). Legacy
+  iptables does not use netlink.
+- Group-committed: no original is involved.
+
+**Diff at session end** (`src/net/`), three snapshots (start S, end E,
+and at rollback time the current state N), per object:
+
+- nf_tables: per table, chain (its rules in order, and the base chain's
+  hook, priority and policy) and named set;
+- legacy: per table and chain;
+- ipset: per set, element by element;
+- routing: per route (table, destination, metric), rule, address and link
+  attribute (up/down, MTU; links the session created).
+
+Each object that differs between S and E becomes a `netstate` event
+(object, change, before and after text in `net/`). The event names the
+step it is attributed to:
+
+- **exact** where the kernel says who made the change. nf_tables
+  generation messages carry the changing process (D11): the supervisor
+  listens to them during the session, and a change by a process outside
+  the session's cgroup (docker, kube-proxy, fail2ban) is not the
+  session's. The pid in each `NFT_MSG_NEWGEN` is matched against the
+  session pids the supervisor already knows (from its exec and
+  notification events, and the cgroup's members at that moment), never
+  by reading `/proc/<pid>/cgroup` later: the `iptables` process is
+  usually gone by then and its pid may be reused. A `/proc` lookup is
+  only a fallback, and such attributions are marked as such. Check
+  whether `NFTA_GEN_PROC_PID` exists on 5.15; runtime-detected.
+- otherwise **by step**: the steps that ran `ufw`, `iptables*`, `nft`,
+  `ip` or `ipset`, or that have a `net` event. One candidate is
+  attributed; several are listed; with none, the change is `external` and
+  never restored.
+
+`show` prints firewall and routing changes per table and chain in the
+step they are attributed to (see the Goal), and `show --json` has them.
+
+**Rollback** restores only the objects the session changed, and only when
+N still equals E for that object:
+
+- **nf_tables**: one `nft -f` file, which is one kernel transaction: for
+  each restored chain `flush chain` and its rules from S, or `add`/`delete
+  chain` for chains the session removed or created, the base chain's
+  policy, and set elements. A table is replaced as a whole only if the
+  session created or deleted it.
+- **legacy**: `iptables-legacy-restore --noflush` per table (one `COMMIT`,
+  atomic per table), flushing and refilling only the changed chains.
+- **ipset**: element-level inverse delta (remove what the session added,
+  add back what it removed); elements added by others stay.
+- **routes, rules, addresses, links**: `ip -batch`, inverse deltas in
+  dependency order (links, addresses, routes, rules). Not atomic (rtnetlink
+  has no transactions); say so in the output. Physical links the session
+  deleted cannot be recreated: reported.
+- **Conflict** when N differs from E for an object the session changed,
+  e.g. docker added a rule to a chain ufw also changed. As with files, this
+  stops the rollback by default (D4); `--force` overwrites that chain.
+- **Order** (step 11): after stopping units, before files and before any
+  service is started or restarted.
+- **After a reboot** the kernel state is gone and comes back from files
+  (`/etc/ufw`, `/etc/nftables.conf`, `/etc/iptables/rules.v*`, netplan).
+  `recover` therefore skips network steps when `boot_id` differs, and
+  reports that; the boot unit runs before `network-pre.target`, so the
+  restored files are what the network services load.
+- **`rollback.sh`** applies the same `nft -f`, `*-restore` and `ip -batch`
+  files from `net/`, after the same three-way check (it compares the
+  current object text with E). `nft`, `iptables` and `ip` join the
+  script's tool list where the snapshot used them.
+
+**Leak check**: `fingerprint.sh` gets a network section (`nft list
+ruleset`, legacy saves, `ipset save`, routes and rules, with volatile
+counters stripped), so a leaked rule fails the run.
+
+**Test machines**: `provision.sh` installs `nftables`, `iptables`, `ipset`
+and `ufw` (left disabled) on every role (approved for the existing
+machines).
+
+Scenarios. They change the firewall of a machine reached over SSH, which
+is risky work under `CLAUDE.md` → Testing. Approved: run them first on
+hg-deb13 only, then the other targets, and tell the maintainer before the
+first run (they will be at the Verda console). Each one first arms a safety net outside the session
+(`systemd-run --on-active=120` that flushes back to the start state),
+which it cancels on success. Each ends with the network section of the
+fingerprint equal to the start.
+
+- `rb-net-ufw`: `ufw default deny incoming && ufw --force enable` without
+  allowing SSH; existing connections survive, a new SSH connection from
+  the Mac fails; rollback; a new connection works; `/etc/ufw` restored.
+- `rb-net-iptables`: `iptables -A INPUT ...` and `-N` of a new chain with
+  a jump to it, directly; rollback removes exactly those.
+- `rb-net-concurrent`: a rule added to another chain of the same table by
+  a process outside the session, during and after the session, survives
+  the rollback; the same rule added to a chain the session changed is a
+  conflict (exit 3, nothing changed).
+- `rb-net-ipset`: the session adds a set and entries, a fail2ban-like
+  helper outside the session adds an entry to a set the session also
+  changed; after rollback only the helper's entry remains.
+- `rb-net-route`: `ip link add` dummy, `ip addr add`, `ip route add` in a
+  test table, `ip rule add`; rollback removes them in order.
+
+### 14. Risk-zone pre-copy (measure, then propose)
+
+Daemons acting for the session write outside its process tree (PID 1 for
+`systemctl enable`, hostnamed, timedated, ...). A pre-copy of `/etc` at
+session start gives their changes an original.
+
+Measure first, and implement only after the maintainer's OK:
+
+- the size and file count of `/etc` on each matrix machine, and after an
+  apache2 install;
+- the cost at session start of a manifest only (path, identity, ctime,
+  metadata, hash), of the manifest plus one blob per file (fsyncs issued
+  concurrently), and of the manifest plus a single pax tar (`risk/etc.tar`,
+  one fsync, readable with `tar --xattrs` without Hostgraph);
+- the cost at session end of walking `/etc` again and diffing.
+
+Then propose the format, a size cap per file, and whether it is on by
+default (`--risk-zone PATH`, repeatable, default `/etc`), with the numbers.
+`docs/notes.md`.
+
+Once approved:
+
+- At session end, every risk-zone path that differs from the manifest and
+  has no session event becomes an `external` event (`before` from the
+  pre-copy, `final` state).
+- It is attributed to a step when its ctime falls inside a step that ran a
+  daemon client (the same detection as `show`'s `(executed by systemd)`).
+- Rollback restores attributed ones and reports the rest (D6).
+
+Scenario `rb-external`: `systemctl enable` (PID 1 writes in `/etc`) rolled
+back; an unrelated write to `/etc/hostgraph-test/` by a process outside the
+session during the session is reported, not restored.
+
+### 15. Crash tests, part 2
+
+Re-run step 6 with a workload that also installs and upgrades
+`hostgraph-testpkg`, enables its unit, and adds nft rules and routes in
+test tables (so network steps are interrupted too; after a reboot they are
+expected to be skipped). Recovery is checked after the
+late unit has run as well: dpkg state, units and files identical to the
+uninterrupted rollback.
+
+### Done when (2b)
+
+- `test/remote.sh all` passes on all four targets with clean leak checks,
+  including every scenario of 2b.
+- The 2b Goal works on hg-sandbox, hg-u24@default, hg-u24@5.15 and
+  hg-deb13: after `apt-get install -y apache2` in a session and its
+  rollback, `fingerprint.sh` equals the output before the install, no
+  apache2 process runs and port 80 is free. The rollback's duration is
+  recorded.
+- The `hostgraph-testpkg` 1.0 → 2.0 upgrade rolls back to 1.0 on all
+  targets.
+- The lockout Goal works on all targets: after rollback a new SSH
+  connection succeeds, and rules added outside the session survive.
+- Crash tests part 2 pass (same counts as 2a).
+- Measurements (record-only, XFS/btrfs, network snapshot, risk zone) and
+  the approved risk-zone proposal are in `docs/notes.md`.
+- Docs as in step 8, plus `docs/path-classes.md` (capture policy now in
+  effect), `docs/events.md` (`net`, `netstate`, `sysctl`, `external`), and
+  `CLAUDE.md` (the phase 2 roadmap row gains network state; the rollback
+  order and the `rollback.sh` tool list); `docs/HANDOFF.md` rewritten.
+
+## Code layout (proposal)
+
+```
+src/cmd/rollback.zig         rollback, recover: options, refusals, lock, output
+src/rollback/model.zig       forward replay by object identity (pure)
+src/rollback/plan.zig        reverse replay -> conditional steps, conflicts (pure)
+src/rollback/exec.zig        preconditions, actions, durability, rollback transaction
+src/rollback/verify.zig      compare the host with the target state
+src/rollback/script.zig      plan -> rollback.sh (pure, golden tests)
+src/rollback/unit.zig        boot units (text generated from the binary path)
+src/capture/meta.zig         full metadata: read for capture, apply for rollback
+src/capture/final.zig        end-of-session `final` and `identity` resolution
+src/capture/sysctl.zig       /proc/sys captures (2b)
+src/capture/riskzone.zig     pre-copy and end diff (2b, after approval)
+src/pkg/dpkg.zig             status parsing, package diff, .deb cache (2b)
+src/net/snapshot.zig         nft/legacy/ipset/ip snapshots, nft generation listener (2b)
+src/net/diff.zig             per-object three-way diff, attribution (pure, 2b)
+src/net/restore.zig          nft -f, *-restore and ip -batch files (2b)
+src/units/systemd.zig        snapshots, affected units, unit actions (2b)
+docs/rollback.md
+test/e2e/scenarios/rb-*.sh
+test/crash/rollback-crash.sh
+test/crash/workload.sh
+```
+
+`src/view/model.zig` keeps its path-based replay for `show` in this phase.
+Moving `show` onto the rollback model is worth doing later, but not here.
+
+## Decisions (approved)
+
+- **D1. End state as `final` events.** `events.jsonl` is append-only, so
+  the `after` field can never be filled in: `final` events are appended at
+  session end; `after` stays null and is documented as unused.
+  `CLAUDE.md` → Event model changes accordingly.
+- **D2. Checkpoints start a new capture interval**, plus `held` events for
+  files open for writing at a checkpoint. The session original of a path
+  is its first `before` in the log. The capture lands in step 1 (it cannot
+  be recovered later); `--to` execution comes last in 2a (step 7), after
+  full rollback and the crash tests pass.
+- **D3. A rollback is a transaction** whose log is the WAL and which
+  captures what it overwrites, so a rollback can itself be rolled back.
+- **D4. Conflicts stop a user-run rollback** before any change (exit 3),
+  with `--skip-conflicts` and `--force`. For crashed transactions (no
+  `final`), conflicts are judged by identity and by ctime after the last
+  logged event. Unattended rollbacks (phase 3) behave differently; see
+  `docs/notes.md` → "For phase 3".
+- **D5. Packages are rolled back as files plus the dpkg database**, as one
+  unit, verified with dpkg; the `.deb` cache only for packages that could
+  not be restored as files. With the additions in step 10: debconf and
+  apt's `extended_states` are package state, app-data written by
+  maintainer scripts is named, and processes still using replaced files
+  are reported.
+- **D6. Changes outside the session's tree during the session** are
+  restored only when attributed to a step that ran a daemon client;
+  otherwise reported.
+- **D7. Boot units** are installed by the first rollback (idempotent,
+  reported); `provision.sh` installs them on test machines.
+- **D8. Invariant 1 for never-restored classes**: events that touch only
+  record-only paths are group-committed; anything that also touches a
+  restorable path is synced. `CLAUDE.md`'s invariant 1 is reworded when
+  that code lands (step 9).
+- **D9. New notified syscalls**: the `utime*` family and `ioctl` filtered
+  to `FS_IOC_SETFLAGS`/`FS_IOC_FSSETXATTR`; cost measured in step 1.
+- **D10. Concurrent syncs** are not in phase 2; revisit after step 9's
+  measurements.
+- **D11. Exact attribution of nf_tables changes** from the generation
+  messages, matched against the session pids the supervisor already
+  knows (step 13).
+
+Approvals for risky work: `provision.sh` on the existing machines
+(installing `nftables`, `iptables`, `ipset`, `ufw` disabled); the sysrq
+crash tests; the firewall scenarios, first on hg-deb13 only, then the
+other targets. Tell the maintainer before the first firewall run (they
+will be at the Verda console).
+
+`CLAUDE.md` (roadmap row with network state, invariant 1 per D8, event
+model per D1) is updated when the corresponding code lands.
+
+## Report back
+
+For each part:
+
+- what works, with the matrix table and the crash test table;
+- rollback times (Goal sessions, apache2) and the capture cost of the new
+  fields and syscalls;
+- the risk-zone numbers and proposal (2b);
+- what surprised you: kernels, filesystems, dpkg, systemd, uutils in
+  `rollback.sh`;
+- anything in `CLAUDE.md` that is now wrong.

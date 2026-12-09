@@ -84,6 +84,17 @@ fn statusFieldSpace(s: []const u8, k: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The open flags of an fd from /proc/<pid>/fdinfo/<fd> ("flags:\t0100002",
+/// octal).
+pub fn fdinfoFlags(fdinfo: []const u8) ?u32 {
+    var it = std.mem.splitScalar(u8, fdinfo, '\n');
+    while (it.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "flags:")) continue;
+        return std.fmt.parseInt(u32, std.mem.trim(u8, line["flags:".len..], " \t"), 8) catch null;
+    }
+    return null;
+}
+
 /// True if `path` is `dir` or lies below it (both canonical, absolute).
 pub fn isUnder(path: []const u8, dir: []const u8) bool {
     if (!std.mem.startsWith(u8, path, dir)) return false;
@@ -139,4 +150,10 @@ test statStartTime {
     const st = "2231 (a b) c) S 2230 2231 2230 34816 2231 4194304 98 0 0 0 0 0 0 0 20 0 1 0 123456 9076736 914 18446744073709551615\n";
     try std.testing.expectEqual(@as(?u64, 123456), statStartTime(st));
     try std.testing.expectEqual(@as(?u64, null), statStartTime("1 (x) S 0"));
+}
+
+test fdinfoFlags {
+    try std.testing.expectEqual(@as(?u32, 0o100002), fdinfoFlags("pos:\t0\nflags:\t0100002\nmnt_id:\t31\nino:\t12\n"));
+    try std.testing.expectEqual(@as(?u32, 0o2001), fdinfoFlags("pos:\t5\nflags:\t02001\n"));
+    try std.testing.expectEqual(@as(?u32, null), fdinfoFlags("pos:\t0\n"));
 }

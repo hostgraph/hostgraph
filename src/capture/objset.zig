@@ -98,31 +98,34 @@ pub const Pending = struct {
 
     pub const max_age = 64;
     pub const max_items = 4096;
-    pub const Item = struct { path: []u8, age: u32 = 0 };
+    /// `of`, `pid`, `step`: the create event, for the `identity` event that
+    /// records the object once it is known.
+    pub const Item = struct { path: []u8, age: u32 = 0, of: u64 = 0, pid: i32 = 0, step: u32 = 0 };
 
     pub fn deinit(p: *Pending) void {
         for (p.items.items) |it| p.gpa.free(it.path);
         p.items.deinit(p.gpa);
     }
 
-    pub fn add(p: *Pending, path: []const u8) void {
+    pub fn add(p: *Pending, path: []const u8, of: u64, pid: i32, step: u32) void {
         if (p.items.items.len >= max_items) {
             const old = p.items.orderedRemove(0);
             p.gpa.free(old.path);
         }
         const owned = p.gpa.dupe(u8, path) catch return;
-        p.items.append(p.gpa, .{ .path = owned }) catch p.gpa.free(owned);
+        p.items.append(p.gpa, .{ .path = owned, .of = of, .pid = pid, .step = step }) catch p.gpa.free(owned);
     }
 
-    /// Call `lookup(ctx, path)` for each entry: `.found` and `.gone` remove
-    /// it, `.missing` keeps it until it is `max_age` notifications old.
-    pub fn resolve(p: *Pending, ctx: anytype, comptime lookup: fn (@TypeOf(ctx), []const u8) Lookup) void {
+    /// Call `lookup(ctx, item)` for each entry: `.found` and `.gone` remove
+    /// it, `.missing` keeps it until it is `max_age` notifications old
+    /// (`final`: resolve now, nothing is kept).
+    pub fn resolve(p: *Pending, ctx: anytype, comptime lookup: fn (@TypeOf(ctx), *const Item) Lookup, final: bool) void {
         var i: usize = 0;
         while (i < p.items.items.len) {
             const it = &p.items.items[i];
-            const r = lookup(ctx, it.path);
+            const r = lookup(ctx, it);
             it.age += 1;
-            if (r == .missing and it.age < max_age) {
+            if (r == .missing and it.age < max_age and !final) {
                 i += 1;
                 continue;
             }
@@ -169,16 +172,20 @@ test "pending: found, missing until max_age" {
     const t = std.testing;
     var p = Pending{ .gpa = t.allocator };
     defer p.deinit();
-    p.add("/a");
-    p.add("/b");
+    p.add("/a", 1, 10, 1);
+    p.add("/b", 2, 10, 1);
     const Ctx = struct {
-        fn look(_: void, path: []const u8) Lookup {
-            return if (std.mem.eql(u8, path, "/a")) .found else .missing;
+        fn look(_: void, it: *const Pending.Item) Lookup {
+            return if (std.mem.eql(u8, it.path, "/a")) .found else .missing;
         }
     };
-    p.resolve({}, Ctx.look);
+    p.resolve({}, Ctx.look, false);
     try t.expectEqual(@as(usize, 1), p.items.items.len);
+    try t.expectEqual(@as(u64, 2), p.items.items[0].of);
     var i: usize = 1;
-    while (i < Pending.max_age) : (i += 1) p.resolve({}, Ctx.look);
+    while (i < Pending.max_age) : (i += 1) p.resolve({}, Ctx.look, false);
+    try t.expectEqual(@as(usize, 0), p.items.items.len);
+    p.add("/c", 3, 10, 1);
+    p.resolve({}, Ctx.look, true);
     try t.expectEqual(@as(usize, 0), p.items.items.len);
 }

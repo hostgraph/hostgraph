@@ -228,8 +228,71 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         out("execveat failed: errno={d}\n", .{sys.errnoOf(rc)});
         return 1;
     }
+    if (std.mem.eql(u8, cmd, "setxattr-hex")) {
+        // setxattr-hex PATH NAME HEX: raw setxattr with a binary value
+        // (POSIX ACLs, file capabilities), no tools needed.
+        const hex = a(args, 4);
+        const v = std.fmt.hexToBytes(&b3, hex) catch return 2;
+        _ = chk(raw(.setxattr, .{ z(&b1, a(args, 2)).ptr, z(&b2, a(args, 3)).ptr, v.ptr, v.len, @as(usize, 0) }), "setxattr");
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "utimes-all")) return utimesAll(a(args, 2));
+    if (std.mem.eql(u8, cmd, "chattr-ioctl")) {
+        // chattr-ioctl PATH: FS_IOC_SETFLAGS adds FS_NODUMP_FL (the request
+        // with garbage in the upper 32 bits, which the kernel ignores), then
+        // FS_IOC_FSSETXATTR adds FS_XFLAG_NOATIME. The GET requests before
+        // them must not be notified.
+        const fd = sys.open(z(&b1, a(args, 2)), sys.O_RDONLY | sys.O_CLOEXEC, 0) catch fail("open");
+        var fl: u32 = 0;
+        _ = chk(raw(.ioctl, .{ fd, @as(usize, sys.FS_IOC_GETFLAGS), &fl }), "FS_IOC_GETFLAGS");
+        fl |= 0x40; // FS_NODUMP_FL
+        _ = chk(raw(.ioctl, .{ fd, @as(usize, sys.FS_IOC_SETFLAGS) | (@as(usize, 0xdead) << 32), &fl }), "FS_IOC_SETFLAGS");
+        var fx = std.mem.zeroes(sys.FsXattr);
+        _ = chk(raw(.ioctl, .{ fd, @as(usize, sys.FS_IOC_FSGETXATTR), &fx }), "FS_IOC_FSGETXATTR");
+        fx.xflags |= 0x40; // FS_XFLAG_NOATIME
+        _ = chk(raw(.ioctl, .{ fd, @as(usize, sys.FS_IOC_FSSETXATTR), &fx }), "FS_IOC_FSSETXATTR");
+        out("ok\n", .{});
+        return 0;
+    }
     out("unknown command {s}\n", .{cmd});
     return 2;
+}
+
+/// utimes-all DIR: every way to set file times, on DIR/t1..t7 and the
+/// symlink DIR/lnk (all must exist):
+///   t1 utime(times)          t2 utime(NULL)
+///   t3 utimes(timeval)       t4 futimesat(AT_FDCWD, NULL)
+///   t5 utimensat(atime omitted, mtime set)
+///   t6 utimensat(fd, NULL path, now/now) (futimens)
+///   t7 futimesat(dirfd, relative name, timeval)
+///   lnk utimensat(AT_SYMLINK_NOFOLLOW): the symlink's own times
+fn utimesAll(dir: []const u8) u8 {
+    var p: [9][4096]u8 = undefined;
+    var t: [8][:0]const u8 = undefined;
+    for (0..7) |i| t[i + 1] = sys.bufPrintZ(&p[i], "{s}/t{d}", .{ dir, i + 1 });
+    const lnk = sys.bufPrintZ(&p[7], "{s}/lnk", .{dir});
+    const at = sys.AT_FDCWD;
+    const Utimbuf = extern struct { actime: i64, modtime: i64 };
+    const Timeval = extern struct { sec: i64, usec: i64 };
+    const Timespec = extern struct { sec: i64, nsec: i64 };
+    const ub = Utimbuf{ .actime = 1000, .modtime = 2000 };
+    _ = chk(raw(.utime, .{ t[1].ptr, &ub }), "utime");
+    _ = chk(raw(.utime, .{ t[2].ptr, @as(usize, 0) }), "utime NULL");
+    const tv = [2]Timeval{ .{ .sec = 3000, .usec = 5 }, .{ .sec = 4000, .usec = 6 } };
+    _ = chk(raw(.utimes, .{ t[3].ptr, &tv }), "utimes");
+    _ = chk(raw(.futimesat, .{ at, t[4].ptr, @as(usize, 0) }), "futimesat NULL");
+    const ts5 = [2]Timespec{ .{ .sec = 0, .nsec = sys.UTIME_OMIT }, .{ .sec = 6000, .nsec = 7 } };
+    _ = chk(raw(.utimensat, .{ at, t[5].ptr, &ts5, @as(usize, 0) }), "utimensat");
+    const fd = sys.open(t[6], sys.O_RDONLY | sys.O_CLOEXEC, 0) catch fail("open t6");
+    const now = [2]Timespec{ .{ .sec = 0, .nsec = sys.UTIME_NOW }, .{ .sec = 0, .nsec = sys.UTIME_NOW } };
+    _ = chk(raw(.utimensat, .{ fd, @as(usize, 0), &now, @as(usize, 0) }), "futimens");
+    const dfd = sys.open(sys.bufPrintZ(&p[8], "{s}", .{dir}), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch fail("open dir");
+    const tv7 = [2]Timeval{ .{ .sec = 7000, .usec = 0 }, .{ .sec = 7001, .usec = 0 } };
+    _ = chk(raw(.futimesat, .{ dfd, "t7", &tv7 }), "futimesat relative");
+    const ts8 = [2]Timespec{ .{ .sec = 8000, .nsec = 0 }, .{ .sec = 9000, .nsec = 0 } };
+    _ = chk(raw(.utimensat, .{ at, lnk.ptr, &ts8, @as(usize, sys.AT_SYMLINK_NOFOLLOW) }), "utimensat nofollow");
+    out("ok\n", .{});
+    return 0;
 }
 
 /// Exercise the legacy (non-*at) and *at syscall numbers in DIR with raw

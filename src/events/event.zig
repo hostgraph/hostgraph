@@ -32,7 +32,58 @@ pub const Op = enum {
     step,
     /// The typed line of `step` has finished (the prompt came back).
     step_end,
+    /// Timestamps set (utime, utimes, futimesat, utimensat).
+    utimes,
+    /// The identity of an object a create/mkdir/symlink/mknod/link event
+    /// (`of`) brought into existence, learned after its syscall ran.
+    identity,
+    /// At a checkpoint: a regular file a session process holds open for
+    /// writing; `before` is its state at the checkpoint.
+    held,
+    /// At session end: the state of a path the session touched (`state`,
+    /// null when nothing is there).
+    final,
 };
+
+/// Timestamp as "sec.nsec" in JSON.
+pub const Time = struct {
+    sec: i64,
+    nsec: u32,
+
+    pub fn of(t: *const [16]u8) Time {
+        return .{ .sec = std.mem.readInt(i64, t[0..8], .little), .nsec = std.mem.readInt(u32, t[8..12], .little) };
+    }
+
+    pub fn format(t: Time, out: *[32]u8) []const u8 {
+        return std.fmt.bufPrint(out, "{d}.{d:0>9}", .{ t.sec, t.nsec }) catch unreachable;
+    }
+};
+
+/// A time argument of utime*/utimensat.
+pub const SetTime = union(enum) { now, omit, at: Time };
+
+/// Identity of an object: (dev, ino) plus a stamp that changes when the inode
+/// number is reused (birth time, or the inode generation where the
+/// filesystem has none; null when neither is known), and its kind.
+pub const Id = struct {
+    dev_major: u32,
+    dev_minor: u32,
+    ino: u64,
+    btime: ?Time = null,
+    gen: ?u32 = null,
+    kind: FileKind,
+};
+
+pub const Xattr = struct {
+    name: []const u8,
+    /// Raw value (base64 in JSON).
+    value: []const u8,
+};
+
+pub const XattrError = struct { name: []const u8, errno: u16 };
+
+/// FS_IOC_FSGETXATTR / file_getattr fields we record.
+pub const Fsx = struct { xflags: u64, projid: u32 };
 
 pub const FileKind = enum { file, dir, symlink, fifo, socket, chr, blk, unknown };
 
@@ -67,6 +118,20 @@ pub const Before = struct {
     /// another name, by the event with this seq. Its current content is no
     /// longer original, so it is not copied again.
     same_inode_as: ?u64 = null,
+
+    // Full metadata (phase 2). ctime is for comparison only.
+    atime: ?Time = null,
+    mtime: ?Time = null,
+    ctime: ?Time = null,
+    /// Every xattr (null: the list could not be read, see xattrs_error).
+    xattrs: ?[]const Xattr = null,
+    xattrs_unreadable: []const XattrError = &.{},
+    xattrs_error: ?u16 = null,
+    /// sha256 over the xattrs (`final` states, see xattrsHash).
+    xattrs_sha256: ?[64]u8 = null,
+    /// FS_IOC_GETFLAGS (null: not supported for this object or filesystem).
+    flags: ?u32 = null,
+    fsx: ?Fsx = null,
 };
 
 pub const Event = struct {
@@ -137,6 +202,36 @@ pub const Event = struct {
     reason: ?[]const u8 = null,
     /// For uncaptured: the op we could not capture.
     for_op: ?Op = null,
+
+    /// Identity of the object at `path` before the syscall (link: the
+    /// object the new name will refer to; identity: the new object).
+    id: ?Id = null,
+    /// Identity of the object at `to` before a rename (replaced or exchanged).
+    to_id: ?Id = null,
+    /// identity: seq of the event that created the object.
+    of: ?u64 = null,
+
+    // utimes
+    new_atime: ?SetTime = null,
+    new_mtime: ?SetTime = null,
+
+    // setattr: inode flags (FS_IOC_SETFLAGS) or xflags/project id
+    // (FS_IOC_FSSETXATTR, file_setattr) right before and as requested.
+    flags_before: ?u32 = null,
+    flags_new: ?u32 = null,
+    fsx_before: ?Fsx = null,
+    fsx_new: ?Fsx = null,
+
+    // setxattr: the new value
+    xattr_new_sha256: ?[64]u8 = null,
+    xattr_new_size: ?u64 = null,
+
+    // held: the holder's fd number
+    fd: ?i32 = null,
+
+    // final: state at session end (null: absent). Uses the Before layout
+    // with xattrs_sha256 instead of the xattrs themselves.
+    state: ?Before = null,
 
     before: ?Before = null,
 };
@@ -221,6 +316,41 @@ test "encode checkpoint and step" {
     try std.testing.expect(std.mem.find(u8, buf.items, "\"op\":\"step\",\"path\":null,\"line\":null,\"before\"") != null);
 }
 
+fn writeTime(w: *json.W, k: []const u8, t: ?Time) json.W.Error!void {
+    var b: [32]u8 = undefined;
+    if (t) |x| try w.fieldStr(k, x.format(&b));
+}
+
+fn writeFsx(w: *json.W, k: []const u8, f: Fsx) json.W.Error!void {
+    try w.key(k);
+    try w.beginObject();
+    try w.fieldInt("xflags", f.xflags);
+    try w.fieldInt("projid", f.projid);
+    try w.endObject();
+}
+
+fn writeSetTime(w: *json.W, k: []const u8, t: ?SetTime) json.W.Error!void {
+    const x = t orelse return;
+    var b: [32]u8 = undefined;
+    switch (x) {
+        .now => try w.fieldStr(k, "now"),
+        .omit => try w.fieldStr(k, "omit"),
+        .at => |v| try w.fieldStr(k, v.format(&b)),
+    }
+}
+
+pub fn writeId(w: *json.W, k: []const u8, id: Id) json.W.Error!void {
+    var b: [32]u8 = undefined;
+    try w.key(k);
+    try w.beginObject();
+    try w.fieldStr("dev", std.fmt.bufPrint(&b, "{d}:{d}", .{ id.dev_major, id.dev_minor }) catch unreachable);
+    try w.fieldInt("ino", id.ino);
+    if (id.btime) |t| try w.fieldStr("btime", t.format(&b));
+    if (id.gen) |g| try w.fieldInt("gen", g);
+    try w.fieldStr("kind", @tagName(id.kind));
+    try w.endObject();
+}
+
 fn writeBefore(w: *json.W, b: Before) json.W.Error!void {
     try w.beginObject();
     try w.fieldStr("kind", @tagName(b.kind));
@@ -233,7 +363,66 @@ fn writeBefore(w: *json.W, b: Before) json.W.Error!void {
     if (b.sha256) |h| try w.fieldStr("sha256", &h);
     if (b.link) |l| try w.fieldStr("link", l);
     if (b.same_inode_as) |s| try w.fieldInt("same_inode_as", s);
+    try writeTime(w, "atime", b.atime);
+    try writeTime(w, "mtime", b.mtime);
+    try writeTime(w, "ctime", b.ctime);
+    if (b.xattrs) |xs| {
+        try w.key("xattrs");
+        try w.beginObject();
+        const enc = std.base64.standard.Encoder;
+        for (xs) |x| {
+            try w.key(x.name);
+            const out = w.gpa.alloc(u8, enc.calcSize(x.value.len)) catch return error.OutOfMemory;
+            defer w.gpa.free(out);
+            try w.str(enc.encode(out, x.value));
+        }
+        try w.endObject();
+    }
+    if (b.xattrs_unreadable.len > 0) {
+        try w.key("xattrs_unreadable");
+        try w.beginObject();
+        for (b.xattrs_unreadable) |x| try w.fieldInt(x.name, x.errno);
+        try w.endObject();
+    }
+    if (b.xattrs_error) |e| try w.fieldInt("xattrs_error", e);
+    if (b.xattrs_sha256) |h| try w.fieldStr("xattrs_sha256", &h);
+    if (b.flags) |f| try w.fieldInt("flags", f);
+    if (b.fsx) |f| try writeFsx(w, "fsx", f);
     try w.endObject();
+}
+
+/// sha256 over a set of xattrs, independent of their order: for each xattr
+/// sorted by name, the name, a NUL byte, the value length as 4 bytes
+/// little-endian, and the value. Hex.
+pub fn xattrsHash(gpa: std.mem.Allocator, xs: []const Xattr) ![64]u8 {
+    const sorted = try gpa.dupe(Xattr, xs);
+    defer gpa.free(sorted);
+    std.mem.sort(Xattr, sorted, {}, struct {
+        fn lt(_: void, a: Xattr, b: Xattr) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lt);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    for (sorted) |x| {
+        h.update(x.name);
+        h.update(&.{0});
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(x.value.len), .little);
+        h.update(&len);
+        h.update(x.value);
+    }
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.fmt.bytesToHex(d, .lower);
+}
+
+test "xattrsHash ignores order" {
+    const gpa = std.testing.allocator;
+    const a = try xattrsHash(gpa, &.{ .{ .name = "user.a", .value = "1" }, .{ .name = "user.b", .value = "" } });
+    const b = try xattrsHash(gpa, &.{ .{ .name = "user.b", .value = "" }, .{ .name = "user.a", .value = "1" } });
+    try std.testing.expectEqualStrings(&a, &b);
+    const c = try xattrsHash(gpa, &.{});
+    try std.testing.expect(!std.mem.eql(u8, &a, &c));
 }
 
 /// Append the event as one JSON line (with trailing newline) to buf.
@@ -254,6 +443,9 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
     try w.fieldStr("op", @tagName(e.op));
     try w.fieldOptStr("path", e.path);
     if (e.sys) |s| try w.fieldStr("sys", s);
+    if (e.id) |id| try writeId(&w, "id", id);
+    if (e.of) |o| try w.fieldInt("of", o);
+    if (e.fd) |f| try w.fieldInt("fd", f);
     if (e.argv) |argv| {
         try w.key("argv");
         try w.beginArray();
@@ -273,6 +465,7 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
         } else if (e.to_absent) {
             try w.fieldNull("to_before");
         }
+        if (e.to_id) |id| try writeId(&w, "to_id", id);
         if (e.exchange) try w.fieldBool("exchange", true);
     }
     if (e.target) |t| try w.fieldStr("target", t);
@@ -284,6 +477,18 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
         if (e.xattr_remove) try w.fieldBool("xattr_remove", true);
         try w.fieldOptStr("xattr_before", e.xattr_before);
         if (e.xattr_before_state) |s| try w.fieldStr("xattr_before_state", s);
+        if (e.xattr_new_sha256) |h| try w.fieldStr("xattr_new_sha256", &h);
+        if (e.xattr_new_size) |n| try w.fieldInt("xattr_new_size", n);
+    }
+    try writeSetTime(&w, "new_atime", e.new_atime);
+    try writeSetTime(&w, "new_mtime", e.new_mtime);
+    if (e.flags_before) |f| try w.fieldInt("flags_before", f);
+    if (e.flags_new) |f| try w.fieldInt("flags_new", f);
+    if (e.fsx_before) |f| try writeFsx(&w, "fsx_before", f);
+    if (e.fsx_new) |f| try writeFsx(&w, "fsx_new", f);
+    if (e.op == .final) {
+        try w.key("state");
+        if (e.state) |s| try writeBefore(&w, s) else try w.null_();
     }
     if (e.node) |k| try w.fieldStr("node", @tagName(k));
     if (e.op == .checkpoint) {
@@ -339,4 +544,60 @@ test "encode rename with absent destination" {
     defer buf.deinit(gpa);
     try encode(&buf, gpa, .{ .seq = 1, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 1, .chain = &.{}, .op = .rename, .path = "/a", .to = "/b", .to_absent = true, .prior = 0 });
     try std.testing.expect(std.mem.find(u8, buf.items, "\"to\":\"/b\",\"to_before\":null,\"prior\":0,\"before\":null,\"after\":null}") != null);
+}
+
+test "encode identity, metadata, utimes, setattr and final" {
+    const gpa = std.testing.allocator;
+    const t = std.testing;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    const id = Id{ .dev_major = 259, .dev_minor = 1, .ino = 42, .btime = .{ .sec = 1796755212, .nsec = 5 }, .kind = .file };
+    // utimes on an object with identity; the first touch carries full metadata.
+    try encode(&buf, gpa, .{
+        .seq = 3, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 9, .chain = &.{}, .op = .utimes, .path = "/etc/a",
+        .sys = "utimensat", .id = id, .new_atime = .now, .new_mtime = .{ .at = .{ .sec = 10, .nsec = 0 } },
+        .before = .{
+            .kind = .file, .mode = 0o600, .uid = 0, .gid = 0, .size = 0, .nlink = 1, .ino = 42,
+            .atime = .{ .sec = 1, .nsec = 2 }, .mtime = .{ .sec = 3, .nsec = 4 }, .ctime = .{ .sec = 5, .nsec = 6 },
+            .xattrs = &.{.{ .name = "security.capability", .value = "\x01\x02" }},
+            .xattrs_unreadable = &.{.{ .name = "trusted.x", .errno = 1 }},
+            .flags = 0x10, .fsx = .{ .xflags = 0x8, .projid = 7 },
+        },
+    });
+    try t.expect(std.mem.find(u8, buf.items, "\"sys\":\"utimensat\",\"id\":{\"dev\":\"259:1\",\"ino\":42,\"btime\":\"1796755212.000000005\",\"kind\":\"file\"}") != null);
+    try t.expect(std.mem.find(u8, buf.items, "\"new_atime\":\"now\",\"new_mtime\":\"10.000000000\"") != null);
+    try t.expect(std.mem.find(u8, buf.items, "\"atime\":\"1.000000002\",\"mtime\":\"3.000000004\",\"ctime\":\"5.000000006\"") != null);
+    try t.expect(std.mem.find(u8, buf.items, "\"xattrs\":{\"security.capability\":\"AQI=\"},\"xattrs_unreadable\":{\"trusted.x\":1}") != null);
+    try t.expect(std.mem.find(u8, buf.items, "\"flags\":16,\"fsx\":{\"xflags\":8,\"projid\":7}}") != null);
+
+    // setattr (chattr): old and new flags, inode generation instead of btime.
+    buf.clearRetainingCapacity();
+    try encode(&buf, gpa, .{
+        .seq = 4, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 9, .chain = &.{}, .op = .setattr, .path = "/etc/a",
+        .sys = "ioctl", .id = .{ .dev_major = 8, .dev_minor = 1, .ino = 42, .gen = 77, .kind = .file },
+        .flags_before = 0, .flags_new = 0x10, .fsx_before = .{ .xflags = 0, .projid = 0 }, .fsx_new = .{ .xflags = 8, .projid = 0 }, .prior = 3,
+    });
+    try t.expect(std.mem.find(u8, buf.items, "\"id\":{\"dev\":\"8:1\",\"ino\":42,\"gen\":77,\"kind\":\"file\"}") != null);
+    try t.expect(std.mem.find(u8, buf.items, "\"flags_before\":0,\"flags_new\":16,\"fsx_before\":{\"xflags\":0,\"projid\":0},\"fsx_new\":{\"xflags\":8,\"projid\":0},\"prior\":3") != null);
+
+    // identity: learned after a create, points at the create's seq.
+    buf.clearRetainingCapacity();
+    try encode(&buf, gpa, .{ .seq = 5, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 9, .chain = &.{}, .op = .identity, .path = "/etc/new", .id = id, .of = 2 });
+    try t.expect(std.mem.find(u8, buf.items, "\"op\":\"identity\",\"path\":\"/etc/new\",\"id\":{") != null);
+    try t.expect(std.mem.find(u8, buf.items, "\"of\":2,\"before\":null") != null);
+
+    // final: the state at session end, or null when nothing is there.
+    buf.clearRetainingCapacity();
+    try encode(&buf, gpa, .{ .seq = 6, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 1, .chain = &.{}, .op = .final, .path = "/etc/gone" });
+    try t.expect(std.mem.find(u8, buf.items, "\"op\":\"final\",\"path\":\"/etc/gone\",\"state\":null,\"before\":null") != null);
+    buf.clearRetainingCapacity();
+    try encode(&buf, gpa, .{ .seq = 7, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 1, .chain = &.{}, .op = .final, .path = "/etc/a", .id = id, .state = .{ .kind = .file, .mode = 0o644, .uid = 0, .gid = 0, .size = 0, .nlink = 1, .ino = 42, .xattrs_sha256 = @splat('c') } });
+    try t.expect(std.mem.find(u8, buf.items, "\"state\":{\"kind\":\"file\",\"mode\":420") != null);
+    try t.expect(std.mem.find(u8, buf.items, "\"xattrs_sha256\":\"cccc") != null);
+
+    // held: a file open for writing at a checkpoint, with its fd.
+    buf.clearRetainingCapacity();
+    try encode(&buf, gpa, .{ .seq = 8, .ts_sec = 0, .ts_nsec = 0, .step = 2, .pid = 9, .chain = &.{}, .op = .held, .path = "/var/lib/x/db", .id = id, .fd = 4 });
+    try t.expect(std.mem.find(u8, buf.items, "\"op\":\"held\",\"path\":\"/var/lib/x/db\",\"id\":{") != null);
+    try t.expect(std.mem.find(u8, buf.items, "\"fd\":4,\"before\":null") != null);
 }

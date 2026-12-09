@@ -21,7 +21,7 @@ rmdir "$cg"
 export LINES_WRITTEN=$lines
 pycheck <<'PY'
 p = env('S') + '/out.txt'
-evs = [e for e in tx.events if e.get('path') == p]
+evs = [e for e in tx.events if e.get('path') == p and e['op'] != 'identity']
 n = int(env('LINES_WRITTEN'))
 # Every open that went through was recorded before it continued; the open in
 # flight when the supervisor died may be recorded and then failed.

@@ -76,6 +76,28 @@ pub const O_DIRECTORY: u32 = 0o200000;
 pub const O_NOFOLLOW: u32 = 0o400000;
 /// _IOR('v', 1, long): inode generation (ext2/3/4, btrfs, ...).
 pub const FS_IOC_GETVERSION: u32 = 0x80087601;
+/// _IOR('f', 1, long) / _IOW('f', 2, long): inode flags (chattr). The
+/// kernel copies an int, despite the `long` in the macro.
+pub const FS_IOC_GETFLAGS: u32 = 0x80086601;
+pub const FS_IOC_SETFLAGS: u32 = 0x40086602;
+/// _IOR('X', 31, struct fsxattr) / _IOW('X', 32, ...): xflags, project id.
+pub const FS_IOC_FSGETXATTR: u32 = 0x801c581f;
+pub const FS_IOC_FSSETXATTR: u32 = 0x401c5820;
+/// struct fsxattr (28 bytes).
+pub const FsXattr = extern struct {
+    xflags: u32 = 0,
+    extsize: u32 = 0,
+    nextents: u32 = 0,
+    projid: u32 = 0,
+    cowextsize: u32 = 0,
+    pad: [8]u8 = @splat(0),
+};
+comptime {
+    std.debug.assert(@sizeOf(FsXattr) == 28);
+}
+/// utimensat: tv_nsec values with a special meaning.
+pub const UTIME_NOW: i64 = (1 << 30) - 1;
+pub const UTIME_OMIT: i64 = (1 << 30) - 2;
 pub const O_NOATIME: u32 = 0o1000000;
 pub const O_CLOEXEC: u32 = 0o2000000;
 pub const O_PATH: u32 = 0o10000000;
@@ -354,6 +376,17 @@ pub fn fcntl(fd: fd_t, cmd: i32, arg: usize) Error!usize {
 
 pub fn lgetxattr(path: [*:0]const u8, name: [*:0]const u8, buf: []u8) Error!usize {
     return check(linux.syscall4(.lgetxattr, @intFromPtr(path), @intFromPtr(name), @intFromPtr(buf.ptr), buf.len));
+}
+
+/// Names of the xattrs of `path` (not following a final symlink), NUL
+/// separated. A zero-length buffer asks for the size.
+pub fn llistxattr(path: [*:0]const u8, buf: []u8) Error!usize {
+    return check(linux.syscall3(.llistxattr, @intFromPtr(path), @intFromPtr(buf.ptr), buf.len));
+}
+
+/// Seconds and nanoseconds of a statx timestamp field (struct statx_timestamp).
+pub fn statxTime(t: *const [16]u8) timespec {
+    return .{ .sec = std.mem.readInt(i64, t[0..8], .little), .nsec = std.mem.readInt(u32, t[8..12], .little) };
 }
 
 pub const DirEnt = struct { name: []const u8, kind: u8 };

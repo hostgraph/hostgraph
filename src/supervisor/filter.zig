@@ -5,6 +5,7 @@
 //!   nr & __X32_SYSCALL_BIT           -> ERRNO(ENOSYS)
 //!   io_uring_setup                   -> ERRNO(EPERM)  (io_uring bypasses seccomp)
 //!   open/openat/open_by_handle_at    -> USER_NOTIF if flags & (WRONLY|RDWR|TRUNC|CREAT)
+//!   ioctl                            -> USER_NOTIF if the request is a chattr one
 //!   every other entry in syscalls.zig-> USER_NOTIF
 //!   anything else                    -> ALLOW
 //!
@@ -57,7 +58,7 @@ fn ret(k: u32) Insn {
 
 fn programLen() usize {
     var len: usize = 8 + 1;
-    for (syscalls.entries) |e| len += if (e.flags_arg != null) 5 else 2;
+    for (syscalls.entries) |e| len += if (e.flags_arg != null) 5 else if (e.match_arg != null) 4 + e.match_values.len else 2;
     return len;
 }
 
@@ -82,6 +83,22 @@ pub const program: [programLen()]Insn = blk: {
     p[i] = ret(RET_ERRNO | EPERM);
     i += 1;
     for (syscalls.entries) |e| {
+        if (e.match_arg) |a| {
+            // jeq nr (else skip the block); ld arg; jeq v1..vn -> notify;
+            // allow; notify
+            const nv = e.match_values.len;
+            p[i] = jeq(e.nr, 0, @intCast(3 + nv));
+            p[i + 1] = ld(offArgLo(a));
+            for (e.match_values, 0..) |v, j| {
+                // On a match jump to the notify: skip the remaining
+                // compares and the allow.
+                p[i + 2 + j] = jeq(v, @intCast(nv - j), 0);
+            }
+            p[i + 2 + nv] = ret(RET_ALLOW);
+            p[i + 3 + nv] = ret(RET_USER_NOTIF);
+            i += 4 + nv;
+            continue;
+        }
         if (e.flags_arg) |a| {
             p[i] = jeq(e.nr, 0, 4);
             p[i + 1] = ld(offArgLo(a));
@@ -187,9 +204,24 @@ test "read-only opens are allowed in the kernel, write opens notify" {
     try std.testing.expectEqual(RET_USER_NOTIF, decide(A, n(.openat2), z));
 }
 
+test "ioctl notifies only for the chattr requests (low 32 bits)" {
+    for (syscalls.ioctl_requests) |r| {
+        try std.testing.expectEqual(RET_USER_NOTIF, decide(A, n(.ioctl), .{ 3, r, 0, 0, 0, 0 }));
+        // High bits are ignored by the kernel (unsigned int cmd): same here.
+        try std.testing.expectEqual(RET_USER_NOTIF, decide(A, n(.ioctl), .{ 3, 0xdead0000_00000000 | @as(u64, r), 0, 0, 0, 0 }));
+    }
+    const TCGETS = 0x5401;
+    const FS_IOC_GETFLAGS = 0x80086601;
+    for ([_]u64{ TCGETS, FS_IOC_GETFLAGS, 0 }) |r| {
+        try std.testing.expectEqual(RET_ALLOW, decide(A, n(.ioctl), .{ 3, r, 0, 0, 0, 0 }));
+    }
+    // The block does not swallow the syscalls listed after it.
+    try std.testing.expectEqual(RET_USER_NOTIF, decide(A, n(.utimensat), z));
+}
+
 test "every listed syscall notifies, unrelated ones are allowed" {
     for (syscalls.entries) |e| {
-        if (e.flags_arg != null) continue;
+        if (e.flags_arg != null or e.match_arg != null) continue;
         try std.testing.expectEqual(RET_USER_NOTIF, decide(A, e.nr, z));
     }
     for ([_]X64{ .read, .write, .close, .mmap, .sendmsg, .getpid, .fstat, .ftruncate, .clone3, .fsync }) |s| {

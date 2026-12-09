@@ -30,6 +30,7 @@ const undo = @import("undo.zig");
 const resolve = @import("resolve.zig");
 const pathutil = @import("pathutil.zig");
 const objset = @import("objset.zig");
+const meta = @import("meta.zig");
 const Stats = @import("../tx/stats.zig").Stats;
 
 const Event = event.Event;
@@ -103,6 +104,14 @@ pub const Handler = struct {
     warned_log_failure: bool = false,
     /// Steps that changed something (for the end-of-session summary).
     changed_steps: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Every path the session touched (all capture intervals): the paths
+    /// that get a `final` event at session end.
+    all_paths: std.StringHashMapUnmanaged(void) = .empty,
+    /// Devices (major << 32 | minor) named by an `id`: meta.json maps them
+    /// to filesystems.
+    devs: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// The session cgroup's directory (for `held` captures at checkpoints).
+    cgroup: []const u8 = "",
 
     pub fn handle(h: *Handler, n: *const sys.SeccompNotif) void {
         const t0 = sys.clockMonotonic();
@@ -162,7 +171,7 @@ pub const Handler = struct {
         };
         if (st.tgid != h.procs.root) h.ensureAncestors(st.ppid, 0);
         _ = h.procs.observe(st.tgid, st.ppid, st.name, h.startKey(st.tgid, st.ppid)) catch return .cont;
-        if (h.pending.items.items.len > 0) h.pending.resolve(h, lookupPending);
+        if (h.pending.items.items.len > 0) h.pending.resolve(h, lookupPending, false);
         var c = Call{
             .h = h,
             .n = n,
@@ -176,8 +185,11 @@ pub const Handler = struct {
         return c.run();
     }
 
-    /// A created path: learn its object's identity (objset.Pending).
-    fn lookupPending(h: *Handler, path: []const u8) objset.Lookup {
+    /// A created path: learn its object's identity (objset.Pending) and
+    /// record it as an `identity` event (group-committed: losing it can only
+    /// make rollback unable to prove the object is the session's).
+    fn lookupPending(h: *Handler, it: *const objset.Pending.Item) objset.Lookup {
+        const path = it.path;
         var zb: [PATH_MAX + 1]u8 = undefined;
         if (path.len >= zb.len) return .gone;
         @memcpy(zb[0..path.len], path);
@@ -186,7 +198,22 @@ pub const Handler = struct {
         var stx: sys.Statx = undefined;
         sys.statx(sys.AT_FDCWD, pz, sys.AT_SYMLINK_NOFOLLOW, &stx) catch
             return if (sys.last_errno == sys.ENOENT) .missing else .gone;
-        const k = objset.keyOf(&stx, if (stx.mask & sys.STATX_BTIME == 0) generationOf(pz, stx.mode) else null);
+        const gen = if (stx.mask & sys.STATX_BTIME == 0) meta.generationOf(pz, stx.mode) else null;
+        var cb: [64][]const u8 = undefined;
+        _ = h.emit(.{
+            .seq = 0,
+            .ts_sec = 0,
+            .ts_nsec = 0,
+            .step = it.step,
+            .pid = it.pid,
+            .chain = h.procs.chain(it.pid, &cb),
+            .op = .identity,
+            .path = path,
+            .of = it.of,
+            .id = meta.idOf(&stx, if (gen != null) pz else null),
+        }, false) catch {};
+        h.stats.identity_events += 1;
+        const k = objset.keyOf(&stx, gen);
         if (k) |key| {
             if (objset.bornAfter(key, h.start)) {
                 h.created.add(key);
@@ -203,7 +230,7 @@ pub const Handler = struct {
         if (!t.exists) return null;
         if (t.stx.mask & sys.STATX_BTIME != 0) return objset.keyOf(&t.stx, null);
         var pb: [48]u8 = undefined;
-        return objset.keyOf(&t.stx, generationOf(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{t.fd}), t.stx.mode));
+        return objset.keyOf(&t.stx, meta.generationOf(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{t.fd}), t.stx.mode));
     }
 
     /// A pre-session object (or a directory holding one) now lives at
@@ -221,7 +248,7 @@ pub const Handler = struct {
             const dz: [*:0]const u8 = @ptrCast(&zb);
             var stx: sys.Statx = undefined;
             sys.statx(sys.AT_FDCWD, dz, sys.AT_SYMLINK_NOFOLLOW, &stx) catch continue;
-            h.created.markHoldsPre(objset.keyOf(&stx, if (stx.mask & sys.STATX_BTIME == 0) generationOf(dz, stx.mode) else null));
+            h.created.markHoldsPre(objset.keyOf(&stx, if (stx.mask & sys.STATX_BTIME == 0) meta.generationOf(dz, stx.mode) else null));
             if (i == 0) break;
         }
     }
@@ -231,9 +258,35 @@ pub const Handler = struct {
     }
 
     pub fn mark(h: *Handler, path: []const u8, seq: u64) void {
+        if (!h.all_paths.contains(path)) {
+            if (h.gpa.dupe(u8, path)) |owned| {
+                h.all_paths.put(h.gpa, owned, {}) catch h.gpa.free(owned);
+            } else |_| {}
+        }
         if (h.paths.contains(path)) return;
         const owned = h.gpa.dupe(u8, path) catch return;
         h.paths.put(h.gpa, owned, seq) catch h.gpa.free(owned);
+    }
+
+    /// A path written through an inherited fd (recorded as `uncaptured` at
+    /// session start, outside `emit`): its device goes into meta.json and it
+    /// gets a `final` event. Not marked as captured: a later open of the
+    /// path still saves its original.
+    pub fn noteInherited(h: *Handler, path: []const u8, id: event.Id) void {
+        h.devs.put(h.gpa, devKey(id), {}) catch {};
+        if (h.all_paths.contains(path)) return;
+        const owned = h.gpa.dupe(u8, path) catch return;
+        h.all_paths.put(h.gpa, owned, {}) catch h.gpa.free(owned);
+    }
+
+    /// A checkpoint starts a new capture interval (phase 2, D2): the first
+    /// touch of a path after it records `before` again, the state at the
+    /// checkpoint. Hard links are deduplicated per interval too.
+    pub fn newInterval(h: *Handler) void {
+        var it = h.paths.keyIterator();
+        while (it.next()) |k| h.gpa.free(k.*);
+        h.paths.clearRetainingCapacity();
+        h.inodes.clearRetainingCapacity();
     }
 
     pub fn emit(h: *Handler, ev_in: Event, sync: bool) !u64 {
@@ -241,6 +294,8 @@ pub const Handler = struct {
         if (ev.ppid == null) {
             if (h.procs.get(ev.pid)) |p| ev.ppid = p.ppid;
         }
+        if (ev.id) |id| h.devs.put(h.gpa, devKey(id), {}) catch {};
+        if (ev.to_id) |id| h.devs.put(h.gpa, devKey(id), {}) catch {};
         const seq = h.writer.append(ev, sync) catch |e| {
             if (!h.warned_log_failure) {
                 sys.stderrPrint("hostgraph: cannot write event log (errno {d}); failing mutating syscalls with EIO\n", .{sys.last_errno});
@@ -249,12 +304,260 @@ pub const Handler = struct {
             return e;
         };
         switch (ev.op) {
-            .exec, .denied, .checkpoint, .step, .step_end => {},
+            .exec, .denied, .checkpoint, .step, .step_end, .identity, .held, .final => {},
             else => h.changed_steps.put(h.gpa, ev.step, {}) catch {},
         }
         return seq;
     }
+
+    /// One fd of a session process, for checkpointCapture.
+    fn heldOne(h: *Handler, pid: i32, fdn: i32, seen: *std.AutoHashMapUnmanaged([2]u64, void)) void {
+        _ = h.arena.reset(.retain_capacity);
+        const a = h.arena.allocator();
+        var ib: [64]u8 = undefined;
+        var info: [512]u8 = undefined;
+        const fi = sys.readFile(sys.bufPrintZ(&ib, "/proc/{d}/fdinfo/{d}", .{ pid, fdn }), &info) catch return;
+        const fl = pathutil.fdinfoFlags(fi) orelse return;
+        if (fl & sys.O_ACCMODE == sys.O_RDONLY) return;
+        // O_PATH open through the magic link: exactly the object of the fd.
+        const ofd = sys.open(sys.bufPrintZ(&ib, "/proc/{d}/fd/{d}", .{ pid, fdn }), sys.O_PATH | sys.O_CLOEXEC, 0) catch return;
+        var t = Target{ .fd = ofd, .exists = true };
+        defer t.deinit();
+        sys.fstatx(ofd, &t.stx) catch return;
+        if (!t.isKind(sys.S_IFREG) or t.stx.nlink == 0) return; // pipes, ttys, deleted files
+        const key = [2]u64{ (@as(u64, t.stx.dev_major) << 32) | t.stx.dev_minor, t.stx.ino };
+        if (seen.contains(key)) return;
+        seen.put(h.gpa, key, {}) catch return;
+        var pb: [48]u8 = undefined;
+        const pbuf: []u8 = a.alloc(u8, PATH_MAX) catch return;
+        t.path = sys.readlinkat(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{ofd}), pbuf) catch return;
+        if (t.path.len == 0 or t.path[0] != '/') return;
+        if (h.state_dir.len > 0 and pathutil.isUnder(t.path, h.state_dir)) return;
+        t.fstype = sys.fstatfsType(ofd) catch 0;
+        if (h.priorOf(t.path) != null) return; // already captured in this interval
+        const s = h.snap(&t);
+        var cb: [64][]const u8 = undefined;
+        var ev = Event{
+            .seq = 0,
+            .ts_sec = 0,
+            .ts_nsec = 0,
+            .step = h.procs.stepOf(pid),
+            .pid = pid,
+            .chain = h.procs.chain(pid, &cb),
+            .op = .held,
+            .path = t.path,
+            .sys = "checkpoint",
+            .fd = fdn,
+            .flags = fl,
+            .id = meta.idOfFd(ofd, &t.stx),
+            .before = s.before,
+        };
+        if (s.uncaptured) |r| {
+            h.stats.uncaptured += 1;
+            ev.for_op = .held;
+            ev.op = .uncaptured;
+            ev.reason = r;
+            ev.before.?.sha256 = null;
+        }
+        const seq = h.emit(ev, true) catch return;
+        h.stats.held_events += 1;
+        h.mark(t.path, seq);
+        s.commit(h, seq);
+    }
+
+    /// At session end (the cgroup is empty): resolve the identities still
+    /// pending, then append one `final` event per path the session touched,
+    /// with the state found there now (phase 2, D1). Group-committed; the
+    /// caller flushes before meta.json says `finished`.
+    pub fn writeFinal(h: *Handler) void {
+        const t0 = PassStats.monoNs();
+        defer h.stats.final_ns += PassStats.monoNs() - t0;
+        if (h.pending.items.items.len > 0) h.pending.resolve(h, lookupPending, true);
+        var list: std.ArrayList([]const u8) = .empty;
+        defer list.deinit(h.gpa);
+        var it = h.all_paths.keyIterator();
+        while (it.next()) |k| list.append(h.gpa, k.*) catch return;
+        std.mem.sort([]const u8, list.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        for (list.items) |p| h.finalOne(p);
+    }
+
+    fn finalOne(h: *Handler, path: []const u8) void {
+        _ = h.arena.reset(.retain_capacity);
+        const a = h.arena.allocator();
+        var ev = Event{
+            .seq = 0,
+            .ts_sec = 0,
+            .ts_nsec = 0,
+            .step = 0,
+            .pid = h.procs.supervisor,
+            .chain = &.{},
+            .op = .final,
+            .path = path,
+        };
+        defer {
+            _ = h.emit(ev, false) catch {};
+            h.stats.final_events += 1;
+        }
+        const pz = a.dupeSentinel(u8, path, 0) catch return;
+        const fd = sys.open(pz, sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch {
+            if (sys.last_errno != sys.ENOENT and sys.last_errno != sys.ENOTDIR)
+                ev.reason = std.fmt.allocPrint(a, "unreadable: errno {d}", .{sys.last_errno}) catch "unreadable";
+            return;
+        };
+        defer sys.close(fd);
+        var stx: sys.Statx = undefined;
+        sys.fstatx(fd, &stx) catch return;
+        const fstype = sys.fstatfsType(fd) catch 0;
+        const k = event.kindFromMode(stx.mode);
+        var b = event.Before{
+            .kind = k,
+            .mode = stx.mode & 0o7777,
+            .uid = stx.uid,
+            .gid = stx.gid,
+            .size = stx.size,
+            .nlink = stx.nlink,
+            .ino = stx.ino,
+        };
+        ev.id = meta.idOfFd(fd, &stx);
+        if (resolve.isPseudoFs(fstype)) {
+            b.atime = event.Time.of(&stx.atime);
+            b.mtime = event.Time.of(&stx.mtime);
+            b.ctime = event.Time.of(&stx.ctime);
+        } else {
+            meta.fill(a, &b, fd, path, &stx);
+            if (b.xattrs) |xs| b.xattrs_sha256 = event.xattrsHash(a, xs) catch null;
+            b.xattrs = null;
+            b.xattrs_unreadable = &.{};
+        }
+        switch (k) {
+            .file => if (!resolve.isPseudoFs(fstype) and stx.size <= h.store.max_copy_size) {
+                b.sha256 = h.hashFile(fd);
+            },
+            .symlink => {
+                const buf: []u8 = a.alloc(u8, PATH_MAX) catch return;
+                b.link = sys.readlinkat(fd, "", buf) catch null;
+            },
+            else => {},
+        }
+        ev.state = b;
+    }
+
+    /// sha256 of the regular file behind an O_PATH fd (null: unreadable).
+    fn hashFile(h: *Handler, opath: sys.fd_t) ?[64]u8 {
+        var pb: [48]u8 = undefined;
+        const p = sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{opath});
+        const fd = sys.open(p, sys.O_RDONLY | sys.O_NOATIME | sys.O_NONBLOCK | sys.O_CLOEXEC, 0) catch
+            sys.open(p, sys.O_RDONLY | sys.O_NONBLOCK | sys.O_CLOEXEC, 0) catch return null;
+        defer sys.close(fd);
+        var hs = std.crypto.hash.sha2.Sha256.init(.{});
+        while (true) {
+            const n = sys.read(fd, h.store.buf) catch return null;
+            if (n == 0) break;
+            hs.update(h.store.buf[0..n]);
+            h.stats.final_bytes_hashed += n;
+        }
+        var d: [32]u8 = undefined;
+        hs.final(&d);
+        return std.fmt.bytesToHex(d, .lower);
+    }
+
+    /// Original state of an existing object: metadata, full metadata
+    /// (meta.zig), and the content saved to the undo store (regular files),
+    /// or the link target (symlinks). Allocations live in the arena.
+    pub fn snap(h: *Handler, t: *Target) Snap {
+        const a = h.arena.allocator();
+        const k = event.kindFromMode(t.stx.mode);
+        var s = Snap{ .before = .{
+            .kind = k,
+            .mode = t.stx.mode & 0o7777,
+            .uid = t.stx.uid,
+            .gid = t.stx.gid,
+            .size = t.stx.size,
+            .nlink = t.stx.nlink,
+            .ino = t.stx.ino,
+        } };
+        if (resolve.isPseudoFs(t.fstype)) {
+            // /proc, /sys, cgroupfs: times only; their xattrs and flags are
+            // not state we could restore.
+            s.before.atime = event.Time.of(&t.stx.atime);
+            s.before.mtime = event.Time.of(&t.stx.mtime);
+            s.before.ctime = event.Time.of(&t.stx.ctime);
+        } else meta.fill(a, &s.before, t.fd, t.path, &t.stx);
+        switch (k) {
+            .file => {
+                const key = inodeKey(&t.stx);
+                if (key) |ik| if (h.inodes.get(ik)) |seq| {
+                    // A hardlink of a file whose original we already saved.
+                    s.before.same_inode_as = seq;
+                    return s;
+                };
+                if (resolve.isPseudoFs(t.fstype)) {
+                    s.uncaptured = std.fmt.allocPrint(a, "file on {s} filesystem: content not saved", .{resolve.fsName(t.fstype)}) catch "pseudo filesystem";
+                } else switch (h.store.save(t.fd, t.stx.size)) {
+                    .saved => |r| {
+                        s.before.sha256 = r.sha256;
+                        s.before.size = r.size;
+                        s.inode = key;
+                    },
+                    .uncaptured => |r| s.uncaptured = a.dupe(u8, r) catch "copy failed",
+                }
+            },
+            .symlink => {
+                const buf: []u8 = a.alloc(u8, PATH_MAX) catch &.{};
+                if (sys.readlinkat(t.fd, "", buf)) |l| {
+                    s.before.link = l;
+                } else |_| {
+                    s.uncaptured = std.fmt.allocPrint(a, "symlink target unreadable: errno {d}", .{sys.last_errno}) catch "symlink target unreadable";
+                }
+            },
+            .blk => s.uncaptured = "block device",
+            else => {},
+        }
+        return s;
+    }
 };
+
+pub const PassStats = @import("../tx/stats.zig");
+
+/// The checkpoint part of capture (phase 2, D2): start a new capture
+/// interval, then record a `held` event (with the file's state saved now)
+/// for every regular file a session process holds open for writing. Writes
+/// through such fds are never notified, so without this the file's state at
+/// the checkpoint would not exist. A process writing at this moment races
+/// with the copy (documented in docs/events.md).
+pub fn checkpointCapture(h: *Handler) void {
+    const t0 = PassStats.monoNs();
+    defer h.stats.held_ns += PassStats.monoNs() - t0;
+    h.newInterval();
+    if (h.cgroup.len == 0) return;
+    var pb: [256]u8 = undefined;
+    const pbuf = h.gpa.alloc(u8, 1 << 16) catch return;
+    defer h.gpa.free(pbuf);
+    const procs_s = sys.readFile(sys.bufPrintZ(&pb, "{s}/cgroup.procs", .{h.cgroup}), pbuf) catch return;
+    var seen: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
+    defer seen.deinit(h.gpa);
+    var lines = std.mem.tokenizeScalar(u8, procs_s, '\n');
+    while (lines.next()) |line| {
+        const pid = std.fmt.parseInt(i32, std.mem.trim(u8, line, " "), 10) catch continue;
+        var db: [64]u8 = undefined;
+        const dfd = sys.open(sys.bufPrintZ(&db, "/proc/{d}/fd", .{pid}), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch continue;
+        defer sys.close(dfd);
+        var dbuf: [4096]u8 align(8) = undefined;
+        var it = sys.DirIter{ .buf = &dbuf, .fd = dfd };
+        while (it.next() catch null) |ent| {
+            const fdn = std.fmt.parseInt(i32, ent.name, 10) catch continue;
+            h.heldOne(pid, fdn, &seen);
+        }
+    }
+}
+
+fn devKey(id: event.Id) u64 {
+    return (@as(u64, id.dev_major) << 32) | id.dev_minor;
+}
 
 const Snap = struct {
     before: event.Before,
@@ -341,47 +644,7 @@ const Call = struct {
     }
 
     fn snapshot(c: *Call, t: *Target) Snap {
-        const k = event.kindFromMode(t.stx.mode);
-        var s = Snap{ .before = .{
-            .kind = k,
-            .mode = t.stx.mode & 0o7777,
-            .uid = t.stx.uid,
-            .gid = t.stx.gid,
-            .size = t.stx.size,
-            .nlink = t.stx.nlink,
-            .ino = t.stx.ino,
-        } };
-        switch (k) {
-            .file => {
-                const key = inodeKey(&t.stx);
-                if (key) |ik| if (c.h.inodes.get(ik)) |seq| {
-                    // A hardlink of a file whose original we already saved.
-                    s.before.same_inode_as = seq;
-                    return s;
-                };
-                if (resolve.isPseudoFs(t.fstype)) {
-                    s.uncaptured = std.fmt.allocPrint(c.arena(), "file on {s} filesystem: content not saved", .{resolve.fsName(t.fstype)}) catch "pseudo filesystem";
-                } else switch (c.h.store.save(t.fd, t.stx.size)) {
-                    .saved => |r| {
-                        s.before.sha256 = r.sha256;
-                        s.before.size = r.size;
-                        s.inode = key;
-                    },
-                    .uncaptured => |r| s.uncaptured = c.arena().dupe(u8, r) catch "copy failed",
-                }
-            },
-            .symlink => {
-                const buf = c.pathBuf();
-                if (sys.readlinkat(t.fd, "", buf)) |l| {
-                    s.before.link = l;
-                } else |_| {
-                    s.uncaptured = std.fmt.allocPrint(c.arena(), "symlink target unreadable: errno {d}", .{sys.last_errno}) catch "symlink target unreadable";
-                }
-            },
-            .blk => s.uncaptured = "block device",
-            else => {},
-        }
-        return s;
+        return c.h.snap(t);
     }
 
     fn emit(c: *Call, ev_in: Event, sync: bool) ?u64 {
@@ -426,6 +689,7 @@ const Call = struct {
         if (c.guard(ev_in.op, t.path)) |v| return v;
         var ev = ev_in;
         ev.path = t.path;
+        ev.id = meta.idOfFd(t.fd, &t.stx);
         if (c.h.priorOf(t.path)) |p| {
             ev.prior = p;
             _ = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
@@ -447,15 +711,16 @@ const Call = struct {
     }
 
     /// Event for a path that does not exist yet (create, mkdir, link, ...).
-    fn create(c: *Call, ev_in: Event, path: []const u8) Verdict {
+    /// `new_object`: the syscall brings a new object into existence (not a
+    /// link to an existing one): its identity is learned afterwards.
+    fn create(c: *Call, ev_in: Event, path: []const u8, new_object: bool) Verdict {
         if (c.guard(ev_in.op, path)) |v| return v;
         var ev = ev_in;
         ev.path = path;
         if (c.h.priorOf(path)) |p| ev.prior = p;
         const seq = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
         c.h.mark(path, seq);
-        // A new object (a link adds a name to an existing one, see link()).
-        if (ev.op != .link) c.h.pending.add(path);
+        if (new_object) c.h.pending.add(path, seq, c.tgid, c.h.procs.stepOf(c.tgid));
         return .cont;
     }
 
@@ -500,15 +765,20 @@ const Call = struct {
             .lchown => c.chown(sys.AT_FDCWD, c.a[0], c.u32Arg(1), c.u32Arg(2), sys.AT_SYMLINK_NOFOLLOW, false),
             .fchownat => c.chown(c.i32Arg(0), c.a[1], c.u32Arg(2), c.u32Arg(3), c.u32Arg(4), false),
             .fchown => c.chown(c.i32Arg(0), 0, c.u32Arg(1), c.u32Arg(2), 0, true),
-            .setxattr => c.xattr(sys.AT_FDCWD, c.a[0], 0, c.a[1], false, false),
-            .lsetxattr => c.xattr(sys.AT_FDCWD, c.a[0], sys.AT_SYMLINK_NOFOLLOW, c.a[1], false, false),
-            .fsetxattr => c.xattr(c.i32Arg(0), 0, 0, c.a[1], false, true),
-            .removexattr => c.xattr(sys.AT_FDCWD, c.a[0], 0, c.a[1], true, false),
-            .lremovexattr => c.xattr(sys.AT_FDCWD, c.a[0], sys.AT_SYMLINK_NOFOLLOW, c.a[1], true, false),
-            .fremovexattr => c.xattr(c.i32Arg(0), 0, 0, c.a[1], true, true),
-            .setxattrat => c.xattr(c.i32Arg(0), c.a[1], c.u32Arg(2), c.a[3], false, false),
-            .removexattrat => c.xattr(c.i32Arg(0), c.a[1], c.u32Arg(2), c.a[3], true, false),
+            .setxattr => c.xattr(sys.AT_FDCWD, c.a[0], 0, c.a[1], .{ .addr = c.a[2], .size = c.a[3] }, false),
+            .lsetxattr => c.xattr(sys.AT_FDCWD, c.a[0], sys.AT_SYMLINK_NOFOLLOW, c.a[1], .{ .addr = c.a[2], .size = c.a[3] }, false),
+            .fsetxattr => c.xattr(c.i32Arg(0), 0, 0, c.a[1], .{ .addr = c.a[2], .size = c.a[3] }, true),
+            .removexattr => c.xattr(sys.AT_FDCWD, c.a[0], 0, c.a[1], null, false),
+            .lremovexattr => c.xattr(sys.AT_FDCWD, c.a[0], sys.AT_SYMLINK_NOFOLLOW, c.a[1], null, false),
+            .fremovexattr => c.xattr(c.i32Arg(0), 0, 0, c.a[1], null, true),
+            .setxattrat => c.xattr(c.i32Arg(0), c.a[1], c.u32Arg(2), c.a[3], c.xattrArgs(), false),
+            .removexattrat => c.xattr(c.i32Arg(0), c.a[1], c.u32Arg(2), c.a[3], null, false),
             .file_setattr => c.setattr(),
+            .utime => c.utimes(sys.AT_FDCWD, c.a[0], c.a[1], 0, .utimbuf),
+            .utimes => c.utimes(sys.AT_FDCWD, c.a[0], c.a[1], 0, .timeval),
+            .futimesat => c.utimes(c.i32Arg(0), c.a[1], c.a[2], 0, .timeval),
+            .utimensat => c.utimes(c.i32Arg(0), c.a[1], c.a[2], c.u32Arg(3), .timespec),
+            .ioctl => c.ioctl(),
         };
     }
 
@@ -564,7 +834,7 @@ const Call = struct {
         if (!t.exists) {
             if (flags & sys.O_CREAT == 0) return .cont; // ENOENT
             ev.op = .create;
-            return c.create(ev, t.path);
+            return c.create(ev, t.path, true);
         }
         if (flags & sys.O_CREAT != 0 and flags & sys.O_EXCL != 0) return .cont; // EEXIST
         switch (t.stx.mode & sys.S_IFMT) {
@@ -681,6 +951,8 @@ const Call = struct {
         var ev = c.base(.rename, src.path);
         ev.to = dst.path;
         ev.exchange = exchange;
+        ev.id = meta.idOfFd(src.fd, &src.stx);
+        if (dst.exists) ev.to_id = meta.idOfFd(dst.fd, &dst.stx);
         const src_key = c.h.targetKey(&src);
         const dst_key = if (dst.exists) c.h.targetKey(&dst) else null;
         const src_new = c.h.created.onlyNew(src_key);
@@ -753,7 +1025,7 @@ const Call = struct {
             const fmt = mode & sys.S_IFMT;
             ev.node = if (fmt == 0) .file else event.kindFromMode(fmt);
         }
-        return c.create(ev, t.path);
+        return c.create(ev, t.path, true);
     }
 
     fn link(c: *Call, odir: i32, old_addr: u64, ndir: i32, new_addr: u64, flags: u32) Verdict {
@@ -768,17 +1040,17 @@ const Call = struct {
             // linkat(fd, "", ..., AT_EMPTY_PATH): typically an O_TMPFILE fd.
             if (flags & sys.AT_EMPTY_PATH == 0) return .cont;
             ev.target = c.fdLinkName(odir) orelse "(unknown fd)";
-            const v = c.create(ev, dst.path);
             // Usually an O_TMPFILE inode, created in the session (if not,
-            // its birth time says so and it is not tracked).
-            if (v == .cont) c.h.pending.add(dst.path);
-            return v;
+            // its birth time says so and it is not tracked). Its identity
+            // is recorded as for a new object.
+            return c.create(ev, dst.path, true);
         }
         var src = c.resolvePath(odir, old, flags & sys.AT_SYMLINK_FOLLOW != 0) orelse return .cont;
         defer src.deinit();
         if (!src.exists) return .cont;
         ev.target = src.path;
-        const v = c.create(ev, dst.path);
+        ev.id = meta.idOfFd(src.fd, &src.stx);
+        const v = c.create(ev, dst.path, false);
         if (v == .cont and !c.h.created.onlyNew(c.h.targetKey(&src))) c.h.markAncestors(dst.path);
         return v;
     }
@@ -797,7 +1069,7 @@ const Call = struct {
         if (t.exists) return .cont;
         var ev = c.base(.symlink, t.path);
         ev.target = target;
-        return c.create(ev, t.path);
+        return c.create(ev, t.path, true);
     }
 
     /// Target of a metadata op: fd-based, or path with *at() flags.
@@ -830,16 +1102,47 @@ const Call = struct {
         return c.touch(ev, &t);
     }
 
-    fn xattr(c: *Call, dirfd: i32, path_addr: u64, at_flags: u32, name_addr: u64, remove: bool, fd_based: bool) Verdict {
+    const XattrValue = struct { addr: u64, size: u64 };
+
+    /// setxattrat's value: struct xattr_args { u64 value; u32 size; u32 flags; }.
+    fn xattrArgs(c: *Call) ?XattrValue {
+        if (c.a[5] < 16) return null; // EINVAL
+        var b: [16]u8 = undefined;
+        tracee.readBytes(c.tid, c.a[4], &b) catch return null;
+        return .{ .addr = std.mem.readInt(u64, b[0..8], .little), .size = std.mem.readInt(u32, b[8..12], .little) };
+    }
+
+    /// `value`: null for removexattr (and a setxattrat whose arguments
+    /// could not be read).
+    fn xattr(c: *Call, dirfd: i32, path_addr: u64, at_flags: u32, name_addr: u64, value: ?XattrValue, fd_based: bool) Verdict {
+        const remove = value == null and switch (c.kind) {
+            .removexattr, .lremovexattr, .fremovexattr, .removexattrat => true,
+            else => false,
+        };
         var nbuf: [256]u8 = undefined;
         const name = tracee.readString(c.tid, name_addr, &nbuf) catch return .cont;
         const name_owned = c.arena().dupe(u8, name) catch return .cont;
+        // The new value, hashed (XATTR_SIZE_MAX is 64 KiB; larger fails E2BIG).
+        var new_hash: ?[64]u8 = null;
+        if (value) |v| if (v.size <= 65536) {
+            if (c.arena().alloc(u8, @intCast(v.size))) |vb| {
+                if (tracee.readBytes(c.tid, v.addr, vb)) |_| {
+                    var d: [32]u8 = undefined;
+                    std.crypto.hash.sha2.Sha256.hash(vb, &d, .{});
+                    new_hash = std.fmt.bytesToHex(d, .lower);
+                } else |_| {}
+            } else |_| {}
+        };
         var t = c.metaTarget(dirfd, path_addr, at_flags, fd_based) orelse return if (c.valid()) .cont else .drop;
         defer t.deinit();
         if (!t.exists) return .cont;
         var ev = c.base(.setxattr, t.path);
         ev.xattr = name_owned;
         ev.xattr_remove = remove;
+        if (value) |v| {
+            ev.xattr_new_size = v.size;
+            ev.xattr_new_sha256 = new_hash;
+        }
         c.only_new = c.h.created.onlyNew(c.h.targetKey(&t));
         c.readXattrBefore(&ev, t.path, name_owned);
         return c.touch(ev, &t);
@@ -863,14 +1166,122 @@ const Call = struct {
     }
 
     fn setattr(c: *Call) Verdict {
-        // file_setattr(dfd, filename, struct file_attr *, size, at_flags)
+        // file_setattr(dfd, filename, struct file_attr *, size, at_flags);
+        // struct file_attr { u64 fa_xflags; u32 fa_extsize; u32 fa_nextents;
+        // u32 fa_projid; u32 fa_cowextsize; } (24 bytes).
+        var new: ?event.Fsx = null;
+        if (c.a[3] >= 24) {
+            var b: [24]u8 = undefined;
+            if (tracee.readBytes(c.tid, c.a[2], &b)) |_| {
+                new = .{ .xflags = std.mem.readInt(u64, b[0..8], .little), .projid = std.mem.readInt(u32, b[16..20], .little) };
+            } else |_| {}
+        }
         var t = c.metaTarget(c.i32Arg(0), c.a[1], c.u32Arg(4), false) orelse return if (c.valid()) .cont else .drop;
         defer t.deinit();
         if (!t.exists) return .cont;
-        return c.touch(c.base(.setattr, t.path), &t);
+        var ev = c.base(.setattr, t.path);
+        ev.fsx_new = new;
+        ev.fsx_before = currentFlags(&t).fsx;
+        return c.touch(ev, &t);
+    }
+
+    /// ioctl(fd, FS_IOC_SETFLAGS, int *) or (fd, FS_IOC_FSSETXATTR, struct
+    /// fsxattr *): the filter lets only these two requests through.
+    fn ioctl(c: *Call) Verdict {
+        const req = c.u32Arg(1);
+        var ev_flags: ?u32 = null;
+        var ev_fsx: ?event.Fsx = null;
+        if (req == syscalls.FS_IOC_SETFLAGS) {
+            var b: [4]u8 = undefined;
+            if (tracee.readBytes(c.tid, c.a[2], &b)) |_| {
+                ev_flags = std.mem.readInt(u32, &b, .little);
+            } else |_| {}
+        } else if (req == syscalls.FS_IOC_FSSETXATTR) {
+            var x = sys.FsXattr{};
+            if (tracee.readBytes(c.tid, c.a[2], std.mem.asBytes(&x))) |_| {
+                ev_fsx = .{ .xflags = x.xflags, .projid = x.projid };
+            } else |_| {}
+        } else return .cont;
+        var t = c.metaTarget(c.i32Arg(0), 0, 0, true) orelse return if (c.valid()) .cont else .drop;
+        defer t.deinit();
+        if (!t.exists) return .cont;
+        // Flags of devices, pipes and sockets are not state we track.
+        if (!t.isKind(sys.S_IFREG) and !t.isKind(sys.S_IFDIR)) return .cont;
+        var ev = c.base(.setattr, t.path);
+        const cur = currentFlags(&t);
+        if (req == syscalls.FS_IOC_SETFLAGS) {
+            ev.flags_before = cur.flags;
+            ev.flags_new = ev_flags;
+        } else {
+            ev.fsx_before = cur.fsx;
+            ev.fsx_new = ev_fsx;
+        }
+        return c.touch(ev, &t);
+    }
+
+    const TimesFmt = enum { utimbuf, timeval, timespec };
+
+    /// utime(path, struct utimbuf *), utimes(path, struct timeval[2]),
+    /// futimesat(dirfd, path, struct timeval[2]), utimensat(dirfd, path,
+    /// struct timespec[2], flags). A NULL times pointer means "now" for both;
+    /// utimensat with a NULL path acts on dirfd itself (futimens).
+    fn utimes(c: *Call, dirfd: i32, path_addr: u64, times_addr: u64, at_flags: u32, fmt: TimesFmt) Verdict {
+        var at: event.SetTime = .now;
+        var mt: event.SetTime = .now;
+        if (times_addr != 0) {
+            var b: [32]u8 = undefined;
+            const n: usize = if (fmt == .utimbuf) 16 else 32;
+            tracee.readBytes(c.tid, times_addr, b[0..n]) catch return .cont; // EFAULT
+            const vals = [4]i64{
+                std.mem.readInt(i64, b[0..8], .little),
+                std.mem.readInt(i64, b[8..16], .little),
+                if (n == 32) std.mem.readInt(i64, b[16..24], .little) else 0,
+                if (n == 32) std.mem.readInt(i64, b[24..32], .little) else 0,
+            };
+            switch (fmt) {
+                .utimbuf => {
+                    at = .{ .at = .{ .sec = vals[0], .nsec = 0 } };
+                    mt = .{ .at = .{ .sec = vals[1], .nsec = 0 } };
+                },
+                .timeval => {
+                    at = .{ .at = .{ .sec = vals[0], .nsec = @intCast(@mod(vals[1], 1_000_000) * 1000) } };
+                    mt = .{ .at = .{ .sec = vals[2], .nsec = @intCast(@mod(vals[3], 1_000_000) * 1000) } };
+                },
+                .timespec => {
+                    at = setTime(vals[0], vals[1]);
+                    mt = setTime(vals[2], vals[3]);
+                },
+            }
+        }
+        if (at == .omit and mt == .omit) return .cont; // changes nothing
+        const fd_based = fmt == .timespec and path_addr == 0;
+        var t = c.metaTarget(dirfd, path_addr, at_flags, fd_based) orelse return if (c.valid()) .cont else .drop;
+        defer t.deinit();
+        if (!t.exists) return .cont;
+        var ev = c.base(.utimes, t.path);
+        ev.new_atime = at;
+        ev.new_mtime = mt;
+        return c.touch(ev, &t);
     }
 };
 
+
+fn setTime(sec: i64, nsec: i64) event.SetTime {
+    if (nsec == sys.UTIME_NOW) return .now;
+    if (nsec == sys.UTIME_OMIT) return .omit;
+    return .{ .at = .{ .sec = sec, .nsec = @intCast(std.math.clamp(nsec, 0, 999_999_999)) } };
+}
+
+const Flags = struct { flags: ?u32 = null, fsx: ?event.Fsx = null };
+
+/// Inode flags of an existing regular file or directory right now.
+fn currentFlags(t: *const Target) Flags {
+    if (!t.isKind(sys.S_IFREG) and !t.isKind(sys.S_IFDIR)) return .{};
+    var pb: [48]u8 = undefined;
+    const fd = sys.open(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{t.fd}), sys.O_RDONLY | sys.O_NONBLOCK | sys.O_NOCTTY | sys.O_CLOEXEC, 0) catch return .{};
+    defer sys.close(fd);
+    return .{ .flags = meta.getFlags(fd), .fsx = meta.getFsx(fd) };
+}
 
 /// Creation key of a process (procs.zig), from /proc/<tgid>/stat.
 pub fn readStartKey(tgid: i32) ?procs_mod.Key {
@@ -879,23 +1290,6 @@ pub fn readStartKey(tgid: i32) ?procs_mod.Key {
     const s = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/stat", .{tgid}), &b) catch return null;
     const ticks = pathutil.statStartTime(s) orelse return null;
     return .{ .ticks = ticks, .pid = tgid };
-}
-
-/// Inode generation (FS_IOC_GETVERSION) of a regular file or directory, for
-/// filesystems without birth time. Other kinds are not opened (opening a
-/// device can have side effects): null, never provably session-created.
-/// `path` is a real path (not followed if it is a symlink now) or one of our
-/// /proc/self/fd magic links (followed: that is the object).
-fn generationOf(path: [*:0]const u8, mode: u32) ?u32 {
-    const fmt = mode & sys.S_IFMT;
-    if (fmt != sys.S_IFREG and fmt != sys.S_IFDIR) return null;
-    const magic = std.mem.startsWith(u8, std.mem.span(path), "/proc/self/fd/");
-    const nofollow: u32 = if (magic) 0 else sys.O_NOFOLLOW;
-    const fd = sys.open(path, sys.O_RDONLY | sys.O_NONBLOCK | sys.O_NOCTTY | nofollow | sys.O_CLOEXEC, 0) catch return null;
-    defer sys.close(fd);
-    var gen: u64 = 0;
-    _ = sys.ioctl(fd, sys.FS_IOC_GETVERSION, @intFromPtr(&gen)) catch return null;
-    return @truncate(gen);
 }
 
 fn dirIsEmpty(opath_fd: sys.fd_t) bool {
