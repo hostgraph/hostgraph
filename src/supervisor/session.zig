@@ -700,8 +700,18 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
                 if (fg != sys.getpgrp()) sys.tcsetpgrp(0, sys.getpgrp()) catch {};
             } else |_| {}
         }
-        sys.stderrPrint("hostgraph: session {s} ended ({s}): {d} step(s) with changes, {d} original(s) saved.\n" ++
-            "hostgraph: see 'hostgraph show {s} --tree'.\n", .{ short_id, meta.end_reason.?, handler.changed_steps.count(), stats.captured_files, short_id });
+        // "ended: 3 steps with changes, 1 original saved." (the reason only
+        // when it is not a plain exit: "ended (hangup): ...").
+        const reason = meta.end_reason.?;
+        const plain = std.mem.eql(u8, reason, "exit");
+        const nsteps = handler.changed_steps.count();
+        const norig = stats.captured_files;
+        sys.stderrPrint("hostgraph: session {s} ended{s}{s}{s}: {d} step{s} with changes, {d} original{s} saved.\n" ++
+            "hostgraph: see 'hostgraph show {s} --tree'.\n", .{
+            short_id, if (plain) "" else " (",      if (plain) "" else reason, if (plain) "" else ")",
+            nsteps,   if (nsteps == 1) "" else "s", norig,                     if (norig == 1) "" else "s",
+            short_id,
+        });
     }
     sys.close(evfd);
     sys.close(cgfd);

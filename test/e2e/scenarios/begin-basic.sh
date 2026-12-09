@@ -18,7 +18,7 @@ p.expect("st=1 tx=" + re.escape(txid))
 p.expect(PROMPT)
 run(p, "echo x > " + S + "/f")
 p.line("exit 3")
-p.expect(r"session " + short + r" ended \(exit\): \d+ step\(s\) with changes")
+p.expect(r"session " + short + r" ended: \d+ steps? with changes, \d+ originals? saved\.")
 st = p.wait()
 assert st == 3, st
 t = txdirs()[-1]

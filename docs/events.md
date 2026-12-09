@@ -64,6 +64,14 @@ syscall continues (slower; `meta.json` records the policy and interval).
 A reader must tolerate a final line without a trailing newline (supervisor
 killed mid-write): ignore it.
 
+## Compatibility
+
+Within `v: 1` fields and ops are only ever added, never renamed, removed or
+given a new meaning (`ppid`, `checkpoint`, `step` and `step_end` were added
+this way). Readers must ignore fields they do not know, and must not fail on
+an op they do not know (treat it as "something happened at this path").
+The same holds for `meta.json` (`stats` in particular grows).
+
 ## Common fields
 
 Every event has, in this order:
