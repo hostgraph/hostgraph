@@ -75,6 +75,8 @@ pub const Event = struct {
     ts_nsec: i64,
     step: u32,
     pid: i32,
+    /// Parent tgid of `pid` as the supervisor knew it (null: unknown).
+    ppid: ?i32 = null,
     chain: []const []const u8,
     op: Op,
     path: ?[]const u8,
@@ -221,6 +223,7 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
     try w.fieldStr("ts", json.formatTs(&tsbuf, e.ts_sec, e.ts_nsec));
     try w.fieldInt("step", e.step);
     try w.fieldInt("pid", e.pid);
+    if (e.ppid) |pp| try w.fieldInt("ppid", pp) else try w.fieldNull("ppid");
     try w.key("chain");
     try w.beginArray();
     for (e.chain) |c| try w.str(c);
@@ -290,6 +293,7 @@ test "encode write event" {
         .ts_nsec = 345_000_000,
         .step = 7,
         .pid = 2231,
+        .ppid = 2230,
         .chain = &.{ "claude", "bash", "sed" },
         .op = .write,
         .path = "/etc/nginx/sites-enabled/default",
@@ -298,7 +302,7 @@ test "encode write event" {
         .before = .{ .kind = .file, .mode = 420, .uid = 0, .gid = 0, .size = 3, .nlink = 1, .ino = 9, .sha256 = h },
     });
     try std.testing.expectEqualStrings(
-        "{\"v\":1,\"seq\":41,\"ts\":\"2026-12-08T18:40:12.345Z\",\"step\":7,\"pid\":2231," ++
+        "{\"v\":1,\"seq\":41,\"ts\":\"2026-12-08T18:40:12.345Z\",\"step\":7,\"pid\":2231,\"ppid\":2230," ++
             "\"chain\":[\"claude\",\"bash\",\"sed\"],\"op\":\"write\",\"path\":\"/etc/nginx/sites-enabled/default\"," ++
             "\"sys\":\"openat\",\"flags\":577,\"before\":{\"kind\":\"file\",\"mode\":420,\"uid\":0,\"gid\":0,\"size\":3," ++
             "\"nlink\":1,\"ino\":9,\"sha256\":\"b" ++ @as([63]u8, @splat('a')) ++ "\"},\"after\":null}\n",

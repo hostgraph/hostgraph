@@ -135,6 +135,9 @@ Findings from `hostgraph begin` (bash 5.3 on Ubuntu 26.04; scenarios
 - A `cmd &` job that installs `nohup` races with an immediate SIGHUP from
   `hostgraph end`: if bash forwards SIGHUP before `nohup` has set SIG_IGN,
   the job dies. Real sessions rarely hit it; `begin-end` waits for the job.
+- `bash -c "a; b; mv x y"` execs the last simple command in place of
+  itself: `mv` then runs as the session root (step 0 in a trace), not as a
+  child with its own step. `show` reflects that faithfully.
 - With `TERM=dumb` readline scrolls long lines horizontally (`<` prefix in
   the transcript); scenarios match on output, not on the echoed line.
 

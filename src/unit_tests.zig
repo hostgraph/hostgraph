@@ -12,4 +12,9 @@ test {
     _ = @import("capture/pathutil.zig");
     _ = @import("landlock.zig");
     _ = @import("cmd/supervise.zig");
+    _ = @import("view/jsonread.zig");
+    _ = @import("view/diff.zig");
+    _ = @import("view/model.zig");
+    _ = @import("view/render.zig");
+    _ = @import("cmd/view.zig");
 }

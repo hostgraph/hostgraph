@@ -174,7 +174,11 @@ pub const Handler = struct {
         h.paths.put(h.gpa, owned, seq) catch h.gpa.free(owned);
     }
 
-    pub fn emit(h: *Handler, ev: Event, sync: bool) !u64 {
+    pub fn emit(h: *Handler, ev_in: Event, sync: bool) !u64 {
+        var ev = ev_in;
+        if (ev.ppid == null) {
+            if (h.procs.get(ev.pid)) |p| ev.ppid = p.ppid;
+        }
         const seq = h.writer.append(ev, sync) catch |e| {
             if (!h.warned_log_failure) {
                 sys.stderrPrint("hostgraph: cannot write event log (errno {d}); failing mutating syscalls with EIO\n", .{sys.last_errno});

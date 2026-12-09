@@ -57,6 +57,7 @@ Every event has, in this order:
 | `ts` | string | RFC 3339 UTC with milliseconds |
 | `step` | int | top-level command, see Steps below. 0 is the session root itself outside any step |
 | `pid` | int | thread group id of the acting process |
+| `ppid` | int or null | its parent's tgid as the supervisor knew it (null if unknown); exact process trees for `show` |
 | `chain` | [string] | process names from the session root to the acting process (`exec` events: up to the parent). An ancestor that was never observed is `"?"` |
 | `op` | string | see below |
 | `path` | string or null | canonical absolute path (symlinks in directories resolved; the last component is resolved only if the syscall follows it) |
@@ -164,3 +165,41 @@ terminal went away), `signal N` (the root was killed by signal N);
 host (`hostname`, `os`, `kernel`), the full `hostgraph probe` result, and
 supervisor settings (`no_new_privs` and why, fsync policy, max copy size,
 state dir, Landlock ABI and decision).
+
+## Derived views (`hostgraph show --json`, `hostgraph list --json`)
+
+Computed from `meta.json`, `events.jsonl`, the undo blobs and the current
+files; not part of the log and not a stable contract yet (phase 1). Strings
+use the same escaping as the log (`\udc80`–`\udcff` for non-UTF-8 bytes).
+
+`show TX --json` is one object:
+
+| Field | Meaning |
+|---|---|
+| `v`, `view` | `1`, `"show"` |
+| `txid`, `status` | `status` is meta's, except `crashed`: meta says `running` but the supervisor pid no longer runs a `hostgraph` binary |
+| `lines_against` | `"current files"`: line counts compare the saved original with the file as it is now (there is no `after` until phase 2) |
+| `log_partial_tail`, `log_bad_lines` | the log ended without a newline (ignored); lines that did not parse (skipped) |
+| `meta` | `meta.json` as is |
+| `checkpoints` | `n`, `label`, `seq`, `ts`, `step` |
+| `steps` | per step: `step`, `label` (the typed line, `(line not in history)`, or the argv of the step's top process), `typed`, `line` (typed steps), `first_seq`, `duration_ms`, `ended`, `processes` (`pid`, `ppid`, `name`, `argv`, `daemon_client`; Hostgraph's own processes left out), `changes` (net within the step) |
+| `paths` | net changes over the whole session |
+
+A change: `path`, `to` (renames), `change` (`created`, `changed`,
+`removed`, `renamed`, `denied`), `detail` (the text `show` prints),
+`original_saved`, `uncaptured` (reason or null), `lines` (`added`,
+`removed`, `approximate`, or null when not computed: not text, over 1 MiB,
+no original, file gone), `pid` (the process that left the path this way),
+`first_seq`.
+
+Net change of a path over a set of events: existence before the first event
+and after the last. Not there before and not after (a temp file, a
+`*.dpkg-new` name) is no change; there before and after with any mutation is
+`changed`; a removal by rename whose destination did not exist before and
+exists after (through any temporary names) is one `renamed` change. Over the
+whole session a file created and then renamed is simply `created` under its
+final name. Directory renames are recorded as one path (see
+`docs/notes.md`, known gaps).
+
+`list --json` is an array of `txid`, `kind`, `status`, `steps_with_changes`,
+`paths_changed`, `command`, `start`, `end`, newest first.

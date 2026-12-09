@@ -1,0 +1,301 @@
+//! `hostgraph list` and `hostgraph show`: read meta.json and events.jsonl of
+//! transactions (and, for line counts, undo blobs and the current files).
+//! They read nothing else of the supervisor and work on a running or
+//! crashed transaction (the log is a prefix).
+
+const std = @import("std");
+const sys = @import("../linux/sys.zig");
+const model = @import("../view/model.zig");
+const render = @import("../view/render.zig");
+const diff = @import("../view/diff.zig");
+
+pub const usage_view =
+    \\  hostgraph list [--state-dir DIR] [--json]
+    \\  hostgraph show TX [--state-dir DIR] [--tree] [--all] [--json]
+    \\                                 TX: full txid, short id, or a unique prefix
+    \\
+;
+
+fn fail(code: u8, comptime fmt: []const u8, args: anytype) u8 {
+    sys.stderrPrint("hostgraph: " ++ fmt ++ "\n", args);
+    return code;
+}
+
+fn getenv(envp: [*:null]const ?[*:0]const u8, name: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (envp[i]) |e| : (i += 1) {
+        const s = std.mem.span(e);
+        if (s.len > name.len and s[name.len] == '=' and std.mem.eql(u8, s[0..name.len], name)) return s[name.len + 1 ..];
+    }
+    return null;
+}
+
+/// UTF-8 output if the locale says so (LC_ALL, then LC_CTYPE, then LANG).
+fn utf8Locale(envp: [*:null]const ?[*:0]const u8) bool {
+    for ([_][]const u8{ "LC_ALL", "LC_CTYPE", "LANG" }) |k| {
+        const v = getenv(envp, k) orelse continue;
+        if (v.len == 0) continue;
+        var buf: [64]u8 = undefined;
+        const low = std.ascii.lowerString(buf[0..@min(v.len, buf.len)], v[0..@min(v.len, buf.len)]);
+        return std.mem.find(u8, low, "utf-8") != null or std.mem.find(u8, low, "utf8") != null;
+    }
+    return false;
+}
+
+fn style(envp: [*:null]const ?[*:0]const u8, all: bool) render.Style {
+    const w: usize = if (sys.termCols(1)) |c| c else 80;
+    return .{ .utf8 = utf8Locale(envp), .width = @max(w, 20), .all = all };
+}
+
+/// Whole file, up to `max` bytes.
+fn readAll(gpa: std.mem.Allocator, path: []const u8, max: u64) ![]u8 {
+    const z = try gpa.dupeSentinel(u8, path, 0);
+    defer gpa.free(z);
+    const fd = try sys.open(z, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    defer sys.close(fd);
+    var stx: sys.Statx = undefined;
+    try sys.fstatx(fd, &stx);
+    if (stx.size > max) return error.TooLarge;
+    var buf = try gpa.alloc(u8, @intCast(stx.size));
+    var n: usize = 0;
+    while (n < buf.len) {
+        const r = try sys.read(fd, buf[n..]);
+        if (r == 0) break;
+        n += r;
+    }
+    // A running session appends: keep only what was there at fstat time.
+    return buf[0..n];
+}
+
+// ------------------------------------------------------------------ files
+
+const FileCtx = struct {
+    gpa: std.mem.Allocator,
+    txdir: []const u8,
+};
+
+fn readRegular(gpa: std.mem.Allocator, path: []const u8) render.Blob {
+    const z = gpa.dupeSentinel(u8, path, 0) catch return .missing;
+    // Only regular files are opened (never a device or FIFO named in the log).
+    var stx: sys.Statx = undefined;
+    sys.statx(sys.AT_FDCWD, z, sys.AT_SYMLINK_NOFOLLOW, &stx) catch return .missing;
+    if (stx.mode & sys.S_IFMT != sys.S_IFREG) return .not_regular;
+    if (stx.size > diff.MAX_TEXT) return .{ .too_large = stx.size };
+    const fd = sys.open(z, sys.O_RDONLY | sys.O_CLOEXEC | sys.O_NOFOLLOW | sys.O_NONBLOCK, 0) catch return .missing;
+    defer sys.close(fd);
+    sys.fstatx(fd, &stx) catch return .missing;
+    if (stx.mode & sys.S_IFMT != sys.S_IFREG) return .not_regular;
+    if (stx.size > diff.MAX_TEXT) return .{ .too_large = stx.size };
+    const buf = gpa.alloc(u8, @intCast(stx.size)) catch return .missing;
+    var n: usize = 0;
+    while (n < buf.len) {
+        const r = sys.read(fd, buf[n..]) catch return .missing;
+        if (r == 0) break;
+        n += r;
+    }
+    return .{ .data = buf[0..n] };
+}
+
+fn currentFile(ctx: *anyopaque, path: []const u8) render.Blob {
+    const c: *FileCtx = @ptrCast(@alignCast(ctx));
+    return readRegular(c.gpa, path);
+}
+
+fn undoBlob(ctx: *anyopaque, sha: []const u8) render.Blob {
+    const c: *FileCtx = @ptrCast(@alignCast(ctx));
+    // The log is untrusted input: a sha256 is 64 lowercase hex digits.
+    if (sha.len != 64) return .missing;
+    for (sha) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return .missing;
+    const p = std.fmt.allocPrint(c.gpa, "{s}/undo/{s}/{s}", .{ c.txdir, sha[0..2], sha }) catch return .missing;
+    return readRegular(c.gpa, p);
+}
+
+// ------------------------------------------------------------ transactions
+
+fn txids(gpa: std.mem.Allocator, state_dir: []const u8) ![][]const u8 {
+    const d = try std.fmt.allocPrintSentinel(gpa, "{s}/tx", .{state_dir}, 0);
+    const fd = sys.open(d, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch |e| {
+        if (sys.last_errno == sys.ENOENT) return &.{};
+        return e;
+    };
+    defer sys.close(fd);
+    var buf: [4096]u8 align(8) = undefined;
+    var it = sys.DirIter{ .buf = &buf, .fd = fd };
+    var out: std.ArrayList([]const u8) = .empty;
+    while (try it.next()) |e| {
+        if (e.name.len < 8 or std.mem.findScalar(u8, e.name, '-') == null) continue;
+        try out.append(gpa, try gpa.dupe(u8, e.name));
+    }
+    std.mem.sort([]const u8, out.items, {}, struct {
+        fn gt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .gt; // newest first
+        }
+    }.gt);
+    return out.items;
+}
+
+fn shortOf(id: []const u8) []const u8 {
+    return if (std.mem.findScalarLast(u8, id, '-')) |i| id[i + 1 ..] else id;
+}
+
+pub const Resolved = union(enum) { one: []const u8, none, many: []const []const u8 };
+
+/// Full txid, short id, or a unique prefix of either.
+pub fn resolve(gpa: std.mem.Allocator, ids: []const []const u8, arg: []const u8) !Resolved {
+    for (ids) |id| if (std.mem.eql(u8, id, arg)) return .{ .one = id };
+    var hits: std.ArrayList([]const u8) = .empty;
+    for (ids) |id| if (std.mem.eql(u8, shortOf(id), arg)) try hits.append(gpa, id);
+    if (hits.items.len == 0) {
+        for (ids) |id| {
+            if (std.mem.startsWith(u8, id, arg) or std.mem.startsWith(u8, shortOf(id), arg)) try hits.append(gpa, id);
+        }
+    }
+    return switch (hits.items.len) {
+        0 => .none,
+        1 => .{ .one = hits.items[0] },
+        else => .{ .many = hits.items },
+    };
+}
+
+/// Is the supervisor of a `running` transaction still there? Its pid must
+/// run a `hostgraph` binary (pid reuse after a crash gives something else).
+fn supervisorAlive(m: *const model.Model) bool {
+    const pid = m.meta.supervisor_pid orelse return false;
+    var pb: [64]u8 = undefined;
+    const p = sys.bufPrintZ(&pb, "/proc/{d}/exe", .{pid});
+    if (p.len == 0) return false;
+    var lb: [4096]u8 = undefined;
+    const target = sys.readlinkat(sys.AT_FDCWD, p, &lb) catch return false;
+    const b = if (std.mem.findScalarLast(u8, target, '/')) |i| target[i + 1 ..] else target;
+    return std.mem.startsWith(u8, b, "hostgraph");
+}
+
+fn loadTx(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) !*model.Model {
+    const dir = try std.fmt.allocPrint(gpa, "{s}/tx/{s}", .{ state_dir, id });
+    defer gpa.free(dir);
+    const mp = try std.fmt.allocPrint(gpa, "{s}/meta.json", .{dir});
+    defer gpa.free(mp);
+    const ep = try std.fmt.allocPrint(gpa, "{s}/events.jsonl", .{dir});
+    defer gpa.free(ep);
+    const meta = readAll(gpa, mp, 64 << 20) catch try gpa.dupe(u8, "{}");
+    defer gpa.free(meta);
+    const evs = readAll(gpa, ep, 4 << 30) catch try gpa.dupe(u8, "");
+    defer gpa.free(evs);
+    const m = try model.load(gpa, meta, evs);
+    // The directory name is what `show` resolves; meta.json may disagree
+    // (a copied or damaged transaction).
+    m.meta.txid = try m.alloc().dupe(u8, id);
+    return m;
+}
+
+fn freeTx(gpa: std.mem.Allocator, m: *model.Model) void {
+    m.deinit();
+    gpa.destroy(m);
+}
+
+const Opts = struct {
+    state_dir: []const u8 = "/var/lib/hostgraph",
+    json: bool = false,
+    tree: bool = false,
+    all: bool = false,
+    tx: ?[]const u8 = null,
+};
+
+fn parse(args: []const [*:0]const u8, allow_tx: bool) ?Opts {
+    var o = Opts{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = std.mem.span(args[i]);
+        if (std.mem.eql(u8, a, "--json")) {
+            o.json = true;
+        } else if (std.mem.eql(u8, a, "--tree") and allow_tx) {
+            o.tree = true;
+        } else if (std.mem.eql(u8, a, "--all") and allow_tx) {
+            o.all = true;
+        } else if (std.mem.eql(u8, a, "--state-dir")) {
+            i += 1;
+            if (i >= args.len) return null;
+            o.state_dir = std.mem.span(args[i]);
+        } else if (std.mem.startsWith(u8, a, "--state-dir=")) {
+            o.state_dir = a["--state-dir=".len..];
+        } else if (allow_tx and o.tx == null and !std.mem.startsWith(u8, a, "-")) {
+            o.tx = a;
+        } else return null;
+    }
+    while (o.state_dir.len > 1 and o.state_dir[o.state_dir.len - 1] == '/') o.state_dir = o.state_dir[0 .. o.state_dir.len - 1];
+    return o;
+}
+
+pub fn list(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) u8 {
+    const o = parse(args, false) orelse return fail(2, "usage:\n" ++ usage_view, .{});
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ids = txids(a, o.state_dir) catch return fail(1, "cannot read {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
+    var rows: std.ArrayList(render.Row) = .empty;
+    for (ids) |id| {
+        const m = loadTx(gpa, o.state_dir, id) catch {
+            rows.append(a, .{ .txid = id, .kind = "?", .status = "unreadable", .steps = 0, .changes = 0, .command = "" }) catch return 1;
+            continue;
+        };
+        defer freeTx(gpa, m);
+        const st = render.status(m, supervisorAlive(m));
+        var row = render.rowOf(a, m, st) catch return 1;
+        // The row outlives the model: copy its strings.
+        row.txid = a.dupe(u8, row.txid) catch return 1;
+        row.kind = a.dupe(u8, row.kind) catch return 1;
+        row.status = a.dupe(u8, row.status) catch return 1;
+        row.command = a.dupe(u8, row.command) catch return 1;
+        if (row.start) |s| row.start = a.dupe(u8, s) catch return 1;
+        if (row.end) |s| row.end = a.dupe(u8, s) catch return 1;
+        rows.append(a, row) catch return 1;
+    }
+    const out = (if (o.json) render.listJson(a, rows.items) else render.list(a, rows.items, style(envp, false))) catch return 1;
+    sys.writeAll(1, out) catch {};
+    return 0;
+}
+
+pub fn show(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) u8 {
+    const o = parse(args, true) orelse return fail(2, "usage:\n" ++ usage_view, .{});
+    const arg = o.tx orelse return fail(2, "usage:\n" ++ usage_view, .{});
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ids = txids(a, o.state_dir) catch return fail(1, "cannot read {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
+    const id = switch (resolve(a, ids, arg) catch return 1) {
+        .one => |x| x,
+        .none => return fail(1, "no transaction matches '{s}' in {s}/tx", .{ arg, o.state_dir }),
+        .many => |xs| {
+            sys.stderrPrint("hostgraph: '{s}' matches {d} transactions:\n", .{ arg, xs.len });
+            for (xs) |x| sys.stderrPrint("  {s}\n", .{x});
+            return 2;
+        },
+    };
+    const m = loadTx(gpa, o.state_dir, id) catch return fail(1, "cannot read transaction {s} (errno {d})", .{ id, sys.last_errno });
+    defer freeTx(gpa, m);
+    var ctx = FileCtx{ .gpa = a, .txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, id }) catch return 1 };
+    const files = render.Files{ .ctx = &ctx, .current = currentFile, .blob = undoBlob };
+    const st = render.status(m, supervisorAlive(m));
+    const out = (if (o.json)
+        render.showJson(a, m, st, files)
+    else if (o.tree)
+        render.tree(a, m, st, files, style(envp, o.all))
+    else
+        render.show(a, m, st, files, style(envp, o.all))) catch return fail(1, "out of memory", .{});
+    sys.writeAll(1, out) catch {};
+    return 0;
+}
+
+test resolve {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ids = [_][]const u8{ "20261209T101512.031Z-a1b2c3", "20261209T094401.778Z-0f9e1d", "20261208T093012.002Z-a1ff01" };
+    try std.testing.expectEqualStrings(ids[1], (try resolve(a, &ids, "0f9e1d")).one);
+    try std.testing.expectEqualStrings(ids[1], (try resolve(a, &ids, ids[1])).one);
+    try std.testing.expectEqualStrings(ids[2], (try resolve(a, &ids, "20261208")).one);
+    try std.testing.expectEqualStrings(ids[0], (try resolve(a, &ids, "a1b")).one);
+    const many = try resolve(a, &ids, "a1");
+    try std.testing.expectEqual(@as(usize, 2), many.many.len);
+    try std.testing.expect(try resolve(a, &ids, "zz") == .none);
+}

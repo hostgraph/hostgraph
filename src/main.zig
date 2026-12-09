@@ -7,12 +7,14 @@ const probe = @import("probe.zig");
 const json = @import("events/json.zig");
 const supervise = @import("cmd/supervise.zig");
 const client = @import("cmd/client.zig");
+const view = @import("cmd/view.zig");
 
 const usage =
     \\usage:
 ++ supervise.usage_trace ++
     \\  hostgraph checkpoint LABEL     inside a session: mark a point
     \\  hostgraph end                  inside a shell session: end it
+++ view.usage_view ++
     \\  hostgraph probe [--json]
     \\  hostgraph version
     \\
@@ -50,6 +52,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (std.mem.eql(u8, cmd, "checkpoint")) return client.checkpoint(gpa, rest);
     if (std.mem.eql(u8, cmd, "end")) return client.end();
     if (std.mem.eql(u8, cmd, "_step")) return client.step(gpa, rest);
+    if (std.mem.eql(u8, cmd, "list")) return view.list(gpa, rest, envp);
+    if (std.mem.eql(u8, cmd, "show")) return view.show(gpa, rest, envp);
     _ = sys.write(2, usage) catch {};
     return 2;
 }
