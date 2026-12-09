@@ -838,12 +838,15 @@ fn stepLabel(a: std.mem.Allocator, m: *const Model, s: *const model.Step) ![]con
 
 /// The process whose changes go directly under the step: the only process
 /// with changes, or the step's single top-level process when its argv is
-/// the step's label (`dpkg -i x.deb` typed as such is not repeated).
+/// the step's label (`dpkg -i x.deb` typed as such is not repeated). Only
+/// direct children of the root count: a process whose parent we never saw
+/// (a subshell that did not exec) descends from one of them.
 fn inlineProc(m: *const Model, a: std.mem.Allocator, s: *const model.Step, label: []const u8, nodes: []const i32, daemons: usize) !?i32 {
     if (nodes.len == 1 and daemons == 0) return nodes[0];
     var top: ?*const model.Proc = null;
     for (m.procs.values()) |*p| {
-        if (p.step != s.n or p.internal or p.pid == rootPid(m) or !isTop(m, p)) continue;
+        if (p.step != s.n or p.internal or p.pid == rootPid(m)) continue;
+        if ((p.ppid orelse rootPid(m)) != rootPid(m)) continue;
         if (top != null) return null; // more than one
         top = p;
     }
@@ -1401,7 +1404,10 @@ test "unchanged files, hidden classes, quoted argv, inline process" {
         ev ++ "3,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":300,\"ppid\":101,\"chain\":[\"bash\",\"p\"],\"op\":\"create\",\"path\":\"/etc/new\",\"before\":null,\"after\":null}\n" ++
         ev ++ "4,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":300,\"ppid\":101,\"chain\":[\"bash\",\"p\"],\"op\":\"create\",\"path\":\"/run/p.pid\",\"before\":null,\"after\":null}\n" ++
         ev ++ "5,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":301,\"ppid\":300,\"chain\":[\"bash\",\"p\"],\"op\":\"exec\",\"path\":\"/usr/bin/q\",\"argv\":[\"q\"],\"before\":null,\"after\":null}\n" ++
-        ev ++ "6,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":301,\"ppid\":300,\"chain\":[\"bash\",\"p\",\"q\"],\"op\":\"create\",\"path\":\"/etc/q\",\"before\":null,\"after\":null}\n";
+        ev ++ "6,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":301,\"ppid\":300,\"chain\":[\"bash\",\"p\",\"q\"],\"op\":\"create\",\"path\":\"/etc/q\",\"before\":null,\"after\":null}\n" ++
+        // Parent 299 never seen (a subshell of p that did not exec): not a
+        // second top-level process.
+        ev ++ "7,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":302,\"ppid\":299,\"chain\":[\"bash\",\"?\"],\"op\":\"exec\",\"path\":\"/usr/bin/r\",\"argv\":[\"r\"],\"before\":null,\"after\":null}\n";
     const m = try model.load(std.testing.allocator, model.testing_meta, log);
     defer freeModel(m);
     const Files2 = struct {
