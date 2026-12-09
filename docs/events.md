@@ -187,6 +187,8 @@ use the same escaping as the log (`\udc80`–`\udcff` for non-UTF-8 bytes).
 
 A change: `path`, `to` (renames), `change` (`created`, `changed`,
 `removed`, `renamed`, `denied`), `detail` (the text `show` prints),
+`unchanged_now` (opened for writing, but byte for byte the saved original
+now: lock files, `touch`; hidden in `--tree` unless `--all`),
 `original_saved`, `uncaptured` (reason or null), `lines` (`added`,
 `removed`, `approximate`, or null when not computed: not text, over 1 MiB,
 no original, file gone), `pid` (the process that left the path this way),
