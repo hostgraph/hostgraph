@@ -7,6 +7,11 @@
 #   hg ARGS...       hostgraph trace --state-dir $STATE ARGS...
 #   txdir            the newest transaction dir of this scenario
 #   pycheck          run python assertions from stdin (see hgcheck.py)
+#   shell_home       scratch $HOME for interactive sessions; its .bashrc sets
+#                    PS1='TP\$ ' (append more with `>> "$S/home/.bashrc"`)
+#   ptyrun           run python from stdin with an interactive session kit:
+#                    Pty (hgpty.py), begin(), run(p, line), PROMPT, ENV, S, E,
+#                    STATE, HG, txdirs(), events(txdir), meta(txdir)
 #   sha FILE         sha256 of a file
 #   die MSG          fail the scenario
 #   skip MSG         skip the scenario (exit 77)
@@ -66,4 +71,36 @@ except AssertionError as e:
     sys.exit(1)
 print("checks ok:", tx.dir)
 ' "$(txdir)"
+}
+
+shell_home() {
+    mkdir -p "$S/home"
+    printf '%s\n' "PS1='TP\\\$ '" > "$S/home/.bashrc"
+}
+
+ptyrun() {
+    python3 -c '
+import json, os, re, sys
+sys.path.insert(0, os.environ["E2E"])
+from hgpty import Pty
+S, E, STATE, HG = (os.environ[k] for k in ("S", "E", "STATE", "HG_BIN"))
+ENV = {"HOME": S + "/home", "TERM": "dumb", "SHELL": "/bin/bash", "LANG": "C.UTF-8",
+       "PATH": os.path.dirname(HG) + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+# The full prompt inside a session: marker + the scratch .bashrc prompt.
+PROMPT = r"\[hgr [0-9a-f]{6}\] TP# "
+def begin(env=None, args=()):
+    return Pty([HG, "begin", "--state-dir", STATE, *args], env=env or ENV, cwd=S)
+def run(p, line, prompt=None):
+    p.line(line)
+    p.expect(prompt or PROMPT)
+def txdirs():
+    d = os.path.join(STATE, "tx")
+    return sorted(os.path.join(d, x) for x in os.listdir(d)) if os.path.isdir(d) else []
+def events(t):
+    return [json.loads(l) for l in open(os.path.join(t, "events.jsonl"))]
+def meta(t):
+    return json.load(open(os.path.join(t, "meta.json")))
+code = sys.stdin.read()
+exec(compile(code, "<scenario>", "exec"))
+'
 }

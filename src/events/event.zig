@@ -26,6 +26,12 @@ pub const Op = enum {
     setattr,
     denied,
     uncaptured,
+    /// `hostgraph checkpoint <label>` inside the session.
+    checkpoint,
+    /// A typed command line starts (bash step hooks); `step` is its number.
+    step,
+    /// The typed line of `step` has finished (the prompt came back).
+    step_end,
 };
 
 pub const FileKind = enum { file, dir, symlink, fifo, socket, chr, blk, unknown };
@@ -82,6 +88,9 @@ pub const Event = struct {
     // exec
     argv: ?[]const []const u8 = null,
     argv_truncated: bool = false,
+    /// Exec of Hostgraph's own step hook: argv cut to `<bin> _step start|end`
+    /// (the typed line belongs only in the `step` event, or nowhere).
+    argv_redacted: bool = false,
 
     // open-for-write
     flags: ?u32 = null,
@@ -113,6 +122,15 @@ pub const Event = struct {
     // create (mknod): kind of node created
     node: ?FileKind = null,
 
+    // checkpoint
+    label: ?[]const u8 = null,
+    /// Checkpoint number, 1, 2, ... per transaction.
+    n: ?u32 = null,
+
+    // step: the line as typed; null if it never reached the shell's history
+    line: ?[]const u8 = null,
+    line_truncated: bool = false,
+
     // uncaptured
     reason: ?[]const u8 = null,
     /// For uncaptured: the op we could not capture.
@@ -131,7 +149,8 @@ pub const Event = struct {
 pub fn mustSync(ev: Event) bool {
     if (ev.before != null or ev.to_before != null) return true;
     return switch (ev.op) {
-        .unlink, .rmdir, .rename, .setxattr, .uncaptured => true,
+        // checkpoint: synced so that a reported checkpoint is durable.
+        .unlink, .rmdir, .rename, .setxattr, .uncaptured, .checkpoint => true,
         else => false,
     };
 }
@@ -158,6 +177,23 @@ test "mustSync" {
     e = base;
     e.op = .link;
     try t.expect(!mustSync(e));
+    e.op = .checkpoint;
+    try t.expect(mustSync(e));
+    e.op = .step;
+    try t.expect(!mustSync(e));
+    e.op = .step_end;
+    try t.expect(!mustSync(e));
+}
+
+test "encode checkpoint and step" {
+    const gpa = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try encode(&buf, gpa, .{ .seq = 5, .ts_sec = 0, .ts_nsec = 0, .step = 3, .pid = 7, .chain = &.{ "bash", "hostgraph" }, .op = .checkpoint, .path = null, .n = 1, .label = "after mv" });
+    try std.testing.expect(std.mem.find(u8, buf.items, "\"op\":\"checkpoint\",\"path\":null,\"n\":1,\"label\":\"after mv\",\"before\":null") != null);
+    buf.clearRetainingCapacity();
+    try encode(&buf, gpa, .{ .seq = 6, .ts_sec = 0, .ts_nsec = 0, .step = 4, .pid = 8, .chain = &.{}, .op = .step, .path = null });
+    try std.testing.expect(std.mem.find(u8, buf.items, "\"op\":\"step\",\"path\":null,\"line\":null,\"before\"") != null);
 }
 
 fn writeBefore(w: *json.W, b: Before) json.W.Error!void {
@@ -198,6 +234,7 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
         for (argv) |a| try w.str(a);
         try w.endArray();
         if (e.argv_truncated) try w.fieldBool("argv_truncated", true);
+        if (e.argv_redacted) try w.fieldBool("argv_redacted", true);
     }
     if (e.flags) |f| try w.fieldInt("flags", f);
     if (e.to) |t| {
@@ -223,6 +260,14 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
         if (e.xattr_before_state) |s| try w.fieldStr("xattr_before_state", s);
     }
     if (e.node) |k| try w.fieldStr("node", @tagName(k));
+    if (e.op == .checkpoint) {
+        try w.fieldInt("n", e.n orelse 0);
+        try w.fieldOptStr("label", e.label);
+    }
+    if (e.op == .step) {
+        try w.fieldOptStr("line", e.line);
+        if (e.line_truncated) try w.fieldBool("line_truncated", true);
+    }
     if (e.for_op) |o| try w.fieldStr("for", @tagName(o));
     if (e.reason) |r| try w.fieldStr("reason", r);
     if (e.prior) |p| try w.fieldInt("prior", p);

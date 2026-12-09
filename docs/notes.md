@@ -117,6 +117,27 @@ machine; `/tmp` is tmpfs on hg-sandbox and hg-deb13). The runner refuses to
 start if that dir is on tmpfs; a scenario can opt in with
 `setup NAME --allow-tmpfs` (none does).
 
+## Shell sessions (bash)
+
+Findings from `hostgraph begin` (bash 5.3 on Ubuntu 26.04; scenarios
+`begin-*` pass on all matrix targets, bash 5.2 on Debian 13 and 24.04):
+
+- `bash --rcfile FILE -i` still reads `/etc/bash.bashrc` first (Debian's
+  `SYS_BASHRC` build option); only `~/.bashrc` is replaced. Our rcfile
+  sources `~/.bashrc` and nothing else.
+- `PS0` is not expanded for an empty line, and is expanded once for a
+  multi-line command (bash stores it joined in history: `for i in 1 2; do
+  echo $i; done`).
+- `PROMPT_COMMAND` runs before the very first prompt, which is what lets the
+  hook report the initial history number (otherwise the first line with a
+  leading space would be compared with nothing and labeled with HISTFILE's
+  last entry).
+- A `cmd &` job that installs `nohup` races with an immediate SIGHUP from
+  `hostgraph end`: if bash forwards SIGHUP before `nohup` has set SIG_IGN,
+  the job dies. Real sessions rarely hit it; `begin-end` waits for the job.
+- With `TERM=dumb` readline scrolls long lines horizontally (`<` prefix in
+  the transcript); scenarios match on output, not on the echoed line.
+
 ## Kernel quirks
 
 - **`open_by_handle_at` rejects an `O_PATH` mount fd** with `EBADF` (observed on
@@ -251,6 +272,9 @@ Capture and correctness:
   writes through them are not seen.
 - **Orphans**: a process reparented to the supervisor before its first
   filtered syscall has unknown ancestry: `chain` is `[root, "?", ...]`.
+- **Step labels are hooks, not enforcement**: a bash session can remove or
+  fake the `PS0`/`PROMPT_COMMAND` hooks. Removing both within one line leaves
+  that line open, and every later command is attributed to it.
 - **Application data** (`/var/lib/postgresql` etc.) is not excluded yet
   (invariant 6 is not implemented in phase 0).
 - **Group-commit loss window** (`--fsync group`, the default): up to

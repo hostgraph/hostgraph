@@ -479,8 +479,81 @@ pub const CAP_SYS_ADMIN: u5 = 21;
 pub const AF_UNIX = 1;
 pub const SOCK_SEQPACKET = 5;
 pub const SOCK_CLOEXEC: u32 = 0o2000000;
+pub const SOCK_NONBLOCK: u32 = 0o4000;
 pub const SOL_SOCKET = 1;
+pub const SO_PEERCRED = 17;
 pub const SCM_RIGHTS = 1;
+pub const ECONNREFUSED = 111;
+
+pub const SockaddrUn = extern struct { family: u16 = AF_UNIX, path: [108]u8 = @splat(0) };
+pub const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+
+/// sockaddr_un for an abstract name (leading NUL, not NUL-terminated).
+/// Returns the address length to pass to bind/connect.
+pub fn abstractAddr(addr: *SockaddrUn, name: []const u8) u32 {
+    const n = @min(name.len, addr.path.len - 1);
+    addr.* = .{};
+    @memcpy(addr.path[1 .. 1 + n], name[0..n]);
+    return @intCast(@sizeOf(u16) + 1 + n);
+}
+
+pub fn socket(domain: u32, typ: u32, proto: u32) Error!fd_t {
+    return @intCast(try check(linux.syscall3(.socket, domain, typ, proto)));
+}
+
+pub fn bind(fd: fd_t, addr: *const SockaddrUn, len: u32) Error!void {
+    _ = try check(linux.syscall3(.bind, @bitCast(@as(isize, fd)), @intFromPtr(addr), len));
+}
+
+pub fn listen(fd: fd_t, backlog: u32) Error!void {
+    _ = try check(linux.syscall2(.listen, @bitCast(@as(isize, fd)), backlog));
+}
+
+pub fn accept4(fd: fd_t, flags: u32) Error!fd_t {
+    return @intCast(try check(linux.syscall4(.accept4, @bitCast(@as(isize, fd)), 0, 0, flags)));
+}
+
+pub fn connect(fd: fd_t, addr: *const SockaddrUn, len: u32) Error!void {
+    while (true) {
+        const rc = linux.syscall3(.connect, @bitCast(@as(isize, fd)), @intFromPtr(addr), len);
+        if (errnoOf(rc) == EINTR) continue;
+        _ = try check(rc);
+        return;
+    }
+}
+
+pub fn peerCred(fd: fd_t) Error!Ucred {
+    var c: Ucred = undefined;
+    var len: u32 = @sizeOf(Ucred);
+    _ = try check(linux.syscall5(.getsockopt, @bitCast(@as(isize, fd)), SOL_SOCKET, SO_PEERCRED, @intFromPtr(&c), @intFromPtr(&len)));
+    return c;
+}
+
+// ---------------------------------------------------------------- terminal
+const TCGETS: u32 = 0x5401;
+const TIOCGPGRP: u32 = 0x540F;
+const TIOCSPGRP: u32 = 0x5410;
+
+pub fn isatty(fd: fd_t) bool {
+    var t: [60]u8 = undefined;
+    return errnoOf(linux.syscall3(.ioctl, @bitCast(@as(isize, fd)), TCGETS, @intFromPtr(&t))) == 0;
+}
+
+pub fn getpgrp() i32 {
+    return @intCast(linux.syscall1(.getpgid, 0));
+}
+
+pub fn tcgetpgrp(fd: fd_t) Error!i32 {
+    var pg: i32 = 0;
+    _ = try check(linux.syscall3(.ioctl, @bitCast(@as(isize, fd)), TIOCGPGRP, @intFromPtr(&pg)));
+    return pg;
+}
+
+/// Needs SIGTTOU ignored or blocked when called from a background group.
+pub fn tcsetpgrp(fd: fd_t, pg: i32) Error!void {
+    var p = pg;
+    _ = try check(linux.syscall3(.ioctl, @bitCast(@as(isize, fd)), TIOCSPGRP, @intFromPtr(&p)));
+}
 
 pub fn socketpair(domain: u32, typ: u32, proto: u32, fds: *[2]fd_t) Error!void {
     _ = try check(linux.syscall4(.socketpair, domain, typ, proto, @intFromPtr(fds)));

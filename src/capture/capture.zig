@@ -19,7 +19,8 @@ const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const syscalls = @import("../supervisor/syscalls.zig");
 const tracee = @import("../supervisor/tracee.zig");
-const Procs = @import("../supervisor/procs.zig").Procs;
+const procs_mod = @import("../supervisor/procs.zig");
+const Procs = procs_mod.Procs;
 const event = @import("../events/event.zig");
 const Writer = @import("../events/writer.zig").Writer;
 const undo = @import("undo.zig");
@@ -82,10 +83,15 @@ pub const Handler = struct {
     /// recorded as `denied`. Best effort: decided on a path read from tracee
     /// memory (invariant 7); Landlock (--landlock) is the kernel-enforced layer.
     state_dir: []const u8 = "",
+    /// Canonical path of this binary: an exec of it with argv[1] `_step` is
+    /// a bash step hook (internal, gets no step of its own).
+    self_exe: []const u8 = "",
     paths: std.StringHashMapUnmanaged(u64) = .empty,
     /// Inodes whose original content is saved -> seq of that event.
     inodes: std.AutoHashMapUnmanaged(InodeKey, u64) = .empty,
     warned_log_failure: bool = false,
+    /// Steps that changed something (for the end-of-session summary).
+    changed_steps: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     pub fn handle(h: *Handler, n: *const sys.SeccompNotif) void {
         const t0 = sys.clockMonotonic();
@@ -122,11 +128,18 @@ pub const Handler = struct {
         return .{ .tgid = tgid, .ppid = ppid, .name = name };
     }
 
+    /// Creation key of a direct child of the root (see procs.zig); null for
+    /// other processes, which do not need it.
+    fn startKey(h: *Handler, tgid: i32, ppid: i32) ?procs_mod.Key {
+        if (ppid != h.procs.root) return null;
+        return readStartKey(tgid);
+    }
+
     fn ensureAncestors(h: *Handler, pid: i32, depth: usize) void {
         if (pid <= 1 or pid == h.procs.supervisor or depth > 32 or h.procs.get(pid) != null) return;
         const st = h.readStatus(pid) orelse return;
         h.ensureAncestors(st.ppid, depth + 1);
-        _ = h.procs.observe(st.tgid, st.ppid, st.name) catch {};
+        _ = h.procs.observe(st.tgid, st.ppid, st.name, h.startKey(st.tgid, st.ppid)) catch {};
     }
 
     fn process(h: *Handler, n: *const sys.SeccompNotif) Verdict {
@@ -137,7 +150,7 @@ pub const Handler = struct {
             return if (tracee.idValid(h.listener, n.id)) .cont else .drop;
         };
         if (st.tgid != h.procs.root) h.ensureAncestors(st.ppid, 0);
-        const proc = h.procs.observe(st.tgid, st.ppid, st.name) catch return .cont;
+        _ = h.procs.observe(st.tgid, st.ppid, st.name, h.startKey(st.tgid, st.ppid)) catch return .cont;
         var c = Call{
             .h = h,
             .n = n,
@@ -145,7 +158,6 @@ pub const Handler = struct {
             .tgid = st.tgid,
             .kind = kind,
             .a = n.data.args,
-            .step = proc.step,
             .res = .{ .tgid = st.tgid, .tid = tid },
         };
         c.chain = h.procs.chain(st.tgid, &c.chain_buf);
@@ -163,13 +175,18 @@ pub const Handler = struct {
     }
 
     pub fn emit(h: *Handler, ev: Event, sync: bool) !u64 {
-        return h.writer.append(ev, sync) catch |e| {
+        const seq = h.writer.append(ev, sync) catch |e| {
             if (!h.warned_log_failure) {
                 sys.stderrPrint("hostgraph: cannot write event log (errno {d}); failing mutating syscalls with EIO\n", .{sys.last_errno});
                 h.warned_log_failure = true;
             }
             return e;
         };
+        switch (ev.op) {
+            .exec, .denied, .checkpoint, .step, .step_end => {},
+            else => h.changed_steps.put(h.gpa, ev.step, {}) catch {},
+        }
+        return seq;
     }
 };
 
@@ -192,7 +209,6 @@ const Call = struct {
     tgid: i32,
     kind: syscalls.Kind,
     a: [6]u64,
-    step: u32,
     res: resolve.Resolver,
     chain_buf: [64][]const u8 = undefined,
     chain: []const []const u8 = &.{},
@@ -206,7 +222,7 @@ const Call = struct {
             .seq = 0,
             .ts_sec = 0,
             .ts_nsec = 0,
-            .step = c.step,
+            .step = 0, // decided in emit()
             .pid = c.tgid,
             .chain = c.chain,
             .op = op,
@@ -299,7 +315,13 @@ const Call = struct {
         return s;
     }
 
-    fn emit(c: *Call, ev: Event, sync: bool) ?u64 {
+    fn emit(c: *Call, ev_in: Event, sync: bool) ?u64 {
+        // The step is decided only for events that are written: a process-rule
+        // step is allocated on first need (procs.zig), and an exec may first
+        // mark the process as an internal hook. Events built but not written
+        // (an open of /dev/null) must not consume a step.
+        var ev = ev_in;
+        ev.step = c.h.procs.stepOf(c.tgid);
         const s = sync and (c.h.fsync_policy == .all or event.mustSync(ev));
         return c.h.emit(ev, s) catch null;
     }
@@ -412,9 +434,18 @@ const Call = struct {
         var t = c.resolveAt(dirfd, path, flags, true) orelse return .cont;
         defer t.deinit();
         if (!t.isKind(sys.S_IFREG)) return .cont; // exec will fail
+        const internal = c.h.self_exe.len > 0 and std.mem.eql(u8, t.path, c.h.self_exe) and
+            argv.args.len > 1 and std.mem.eql(u8, argv.args[1], "_step");
+        c.h.procs.markInternal(c.tgid, internal);
         var ev = c.base(.exec, t.path);
         ev.argv = argv.args;
         ev.argv_truncated = argv.truncated;
+        if (internal and argv.args.len > 3) {
+            // The step hook passes the typed line; a line kept out of history
+            // (and the HISTFILE entry it would repeat) must not reach the log.
+            ev.argv = argv.args[0..3];
+            ev.argv_redacted = true;
+        }
         // Not a mutation: no fdatasync; the next synced event flushes it.
         _ = c.emit(ev, false);
         const name = if (argv.args.len > 0 and argv.args[0].len > 0) pathutil.basename(argv.args[0]) else pathutil.basename(t.path);
@@ -729,6 +760,15 @@ const Call = struct {
     }
 };
 
+
+/// Creation key of a process (procs.zig), from /proc/<tgid>/stat.
+pub fn readStartKey(tgid: i32) ?procs_mod.Key {
+    var pb: [48]u8 = undefined;
+    var b: [1024]u8 = undefined;
+    const s = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/stat", .{tgid}), &b) catch return null;
+    const ticks = pathutil.statStartTime(s) orelse return null;
+    return .{ .ticks = ticks, .pid = tgid };
+}
 
 fn dirIsEmpty(opath_fd: sys.fd_t) bool {
     var pb: [48]u8 = undefined;

@@ -11,10 +11,12 @@ tx/<txid>/
   meta.json        written at start (status "running"), rewritten atomically at the end
   events.jsonl     mode 0600
   undo/ab/ab3f...  original contents, named by sha256, mode 0600, never hardlinks
+  shellrc          bash sessions only: the rcfile with the prompt marker and step hooks
 ```
 
 `txid` is `YYYYMMDDTHHMMSS.mmmZ-xxxxxx` (UTC start time + 6 random hex), so
-txids sort by start time.
+txids sort by start time. The 6 hex digits are the short id shown in the
+prompt marker (`[hgr xxxxxx]`) and accepted by the commands.
 
 ## Durability
 
@@ -26,7 +28,8 @@ fsynced before the event that names them is written.
 
 - synced (`fdatasync`) before the syscall continues: every event with a
   non-null `before` or `to_before` (an original), and every `unlink`,
-  `rmdir`, `rename`, `setxattr` and `uncaptured` event;
+  `rmdir`, `rename`, `setxattr`, `uncaptured` and `checkpoint` event (a
+  checkpoint the user was told about must survive a crash);
 - group-committed: everything else (`exec`, creates, changes to paths whose
   original is already in the log). One `fdatasync` at most
   `--fsync-interval` ms (default 50) after the oldest pending event, and at
@@ -52,7 +55,7 @@ Every event has, in this order:
 | `v` | int | schema version, `1` |
 | `seq` | int | 0, 1, 2, ... per transaction, no gaps |
 | `ts` | string | RFC 3339 UTC with milliseconds |
-| `step` | int | top-level command: 0 is the session root itself, each direct child of the root starts a new step, descendants inherit their parent's |
+| `step` | int | top-level command, see Steps below. 0 is the session root itself outside any step |
 | `pid` | int | thread group id of the acting process |
 | `chain` | [string] | process names from the session root to the acting process (`exec` events: up to the parent). An ancestor that was never observed is `"?"` |
 | `op` | string | see below |
@@ -94,7 +97,7 @@ exactly one event.
 
 | `op` | When | Extra fields |
 |---|---|---|
-| `exec` | `execve`, `execveat` | `path` (canonical binary), `argv`, `argv_truncated` (true if over 256 args or 16 KiB). No `before`. Not synced: it mutates nothing |
+| `exec` | `execve`, `execveat` | `path` (canonical binary), `argv`, `argv_truncated` (true if over 256 args or 16 KiB), `argv_redacted` (the bash step hook's own `hostgraph _step` exec: argv cut to 3 elements, the typed line is only in the `step` event). No `before`. Not synced: it mutates nothing |
 | `create` | new file via `open*`/`creat` with `O_CREAT`, `mknod*` | `flags`; `node` for `mknod` (`fifo`, `chr`, ...). `before: null` |
 | `write` | existing regular file opened for writing without `O_TRUNC` | `flags` |
 | `truncate` | `O_TRUNC` open, `truncate(2)` | `flags` for opens |
@@ -107,6 +110,9 @@ exactly one event.
 | `setattr` | `file_setattr` (6.17+) | old flags are **not** recorded |
 | `denied` | the supervisor refused the syscall with `EACCES` (writes beneath the state dir) | `for` (the op that was refused), `reason` |
 | `uncaptured` | the mutation happened (or may happen) but the original could not be saved | `for` (the op), `reason`; `before` with metadata when known |
+| `checkpoint` | `hostgraph checkpoint LABEL` inside the session | `n` (1, 2, ... per session), `label` (at most 256 bytes). `path: null`, `pid` and `step` are the caller's. Synced |
+| `step` | a typed command line starts (bash sessions with the step hook) | `line` (as in bash history, a multi-line command joined by bash; `null` when the line did not reach history: `HISTCONTROL=ignorespace`/`ignoredups`, `set +o history`), `line_truncated` (over 16 KiB). `step` is the new step's number, `pid` the hook process |
+| `step_end` | the shell is back at its prompt after that line | `step` is the step that ended. Missing when the line never returned (`exit`, the hook was removed) |
 
 `uncaptured` reasons include: file over `--max-copy-size`; unreadable; block
 device; pseudo-filesystem (`/proc`, `/sys`, `cgroup2`, ...) path; inherited
@@ -116,12 +122,45 @@ could not be resolved.
 An event is written before the syscall runs, so a syscall that then fails
 (e.g. `ENOENT`, `EACCES`) still has an event.
 
+Readers must ignore fields they do not know; new optional fields do not
+change `v`.
+
+## Steps
+
+A step is one top-level command of the session; `step` 0 is the session
+root's own activity outside any step.
+
+- **Typed lines** (`hostgraph begin` with bash): bash's `PS0` hook reports
+  each command line before it runs (a `step` event), `PROMPT_COMMAND` reports
+  that it finished (`step_end`). Every process the shell starts while the line
+  runs belongs to that line's step, including pipelines, subshells and
+  background jobs (`cmd &`), whenever they act; the shell's own events
+  (builtin redirections like `echo x > f`) belong to the line that is open.
+  Processes started between lines (e.g. command substitutions in `PS1`)
+  follow the process rule. Attribution is by process start time
+  (`/proc/<pid>/stat` field 22), so it is independent of when the event
+  happens.
+- **Process rule** (trace sessions, `sh`/dash, and bash once the user removes
+  the hooks): each direct child of the session root starts a new step,
+  descendants inherit their parent's. Steps are numbered when they first
+  emit an event, so numbers have no gaps but are not in process start order.
+
+The hooks are a labeling aid, not security: a session can remove or fake
+them. If both hooks are removed within the same line, that line never closes
+and every later command is attributed to it.
+
 ## meta.json
 
 `mode` is `transact` for every supervised session (originals are saved).
 Written as `status: "running"` at start, atomically rewritten at the end with
 `status: "finished"` (or `"error"`), `end`, `exit_code`, `stats`, and
-`leftover_pids` (processes that outlived the session root). Also records the
+`leftover_pids` (processes that outlived the session root). `kind` is
+`trace` or `shell` (`hostgraph begin`); `command` is the argv that was
+started (for shells, e.g. `bash --rcfile <txdir>/shellrc -i`), `shell` the
+canonical path of the session shell (or null), `end_reason` one of `exit`
+(the shell or command exited), `end` (`hostgraph end`), `hangup` (the
+terminal went away), `signal N` (the root was killed by signal N);
+`checkpoints` counts checkpoint events. Also records the
 host (`hostname`, `os`, `kernel`), the full `hostgraph probe` result, and
 supervisor settings (`no_new_privs` and why, fsync policy, max copy size,
 state dir, Landlock ABI and decision).

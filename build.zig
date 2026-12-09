@@ -20,7 +20,13 @@ pub fn build(b: *std.Build) void {
             .link_libc = false,
         }),
     });
-    b.installArtifact(exe);
+    const install_exe = b.addInstallArtifact(exe, .{});
+    b.getInstallStep().dependOn(&install_exe.step);
+    // `hgr`: short name for interactive use, a symlink to the same binary.
+    const hgr = b.addSystemCommand(&.{ "ln", "-sfn", "hostgraph", "hgr" });
+    hgr.setCwd(.{ .relative = .{ .base = .install_bin } });
+    hgr.step.dependOn(&install_exe.step);
+    b.getInstallStep().dependOn(&hgr.step);
 
     // Test helper used by e2e scenarios: issues syscalls that coreutils does not
     // (openat2, O_TMPFILE + linkat, io_uring_setup, legacy syscall numbers, ...).

@@ -56,6 +56,19 @@ pub fn statusField(status: []const u8, k: []const u8) ?[]const u8 {
 }
 
 /// "populated 0|1" from cgroup.events.
+/// Start time (field 22, clock ticks since boot) from /proc/<pid>/stat. The
+/// command name (field 2) is in parentheses and may contain spaces and ')',
+/// so fields are counted after the last ')'.
+pub fn statStartTime(stat: []const u8) ?u64 {
+    const close = std.mem.findScalarLast(u8, stat, ')') orelse return null;
+    var it = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
+    var field: usize = 3;
+    while (it.next()) |tok| : (field += 1) {
+        if (field == 22) return std.fmt.parseInt(u64, std.mem.trimEnd(u8, tok, "\n"), 10) catch null;
+    }
+    return null;
+}
+
 pub fn cgroupPopulated(events: []const u8) ?bool {
     const v = statusFieldSpace(events, "populated") orelse return null;
     return std.mem.eql(u8, v, "1");
@@ -120,4 +133,10 @@ test isUnder {
     try std.testing.expect(isUnder("/var/lib/hostgraph", "/var/lib/hostgraph"));
     try std.testing.expect(!isUnder("/var/lib/hostgraphx", "/var/lib/hostgraph"));
     try std.testing.expect(isUnder("/x", "/"));
+}
+
+test statStartTime {
+    const st = "2231 (a b) c) S 2230 2231 2230 34816 2231 4194304 98 0 0 0 0 0 0 0 20 0 1 0 123456 9076736 914 18446744073709551615\n";
+    try std.testing.expectEqual(@as(?u64, 123456), statStartTime(st));
+    try std.testing.expectEqual(@as(?u64, null), statStartTime("1 (x) S 0"));
 }

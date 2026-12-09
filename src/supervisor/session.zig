@@ -1,4 +1,5 @@
-//! `hostgraph trace`: run one command tree under the seccomp supervisor.
+//! `hostgraph trace` and `hostgraph begin`: run one process tree (a command,
+//! or an interactive shell) under the seccomp supervisor.
 //!
 //! Sequence:
 //!   1. Note writable inherited fds (before we open anything ourselves).
@@ -12,6 +13,9 @@
 //!   6. Parent: ignore SIGHUP/INT/QUIT/TSTP/TTIN/TTOU/PIPE (after clone, so the
 //!      child never inherits them), receive the listener, run the loop until
 //!      the root process has exited and the cgroup is empty.
+//!
+//! The loop also serves the control socket (control.zig): checkpoints, `end`,
+//! and the bash step hooks of `begin` sessions (shellrc.zig).
 //!
 //! The notification loop is single-threaded: a slow copy (a large file)
 //! stalls every process of the session that makes a filtered syscall at the
@@ -30,10 +34,26 @@ const capture = @import("../capture/capture.zig");
 const Tx = @import("../tx/tx.zig").Tx;
 const Stats = @import("../tx/stats.zig").Stats;
 const landlock = @import("../landlock.zig");
+const control = @import("control.zig");
+const shellrc = @import("shellrc.zig");
+const procs_mod = @import("procs.zig");
 
-pub const VERSION = "0.0.0-phase0";
+pub const VERSION = "0.0.0-phase1";
+
+pub const Kind = enum { trace, shell };
+
+pub const Shell = struct {
+    /// Canonical path of $SHELL (symlinks resolved).
+    path: [:0]const u8,
+    kind: shellrc.Kind,
+};
 
 pub const Options = struct {
+    kind: Kind = .trace,
+    /// `begin`: the session shell. argv is built by run().
+    shell: ?Shell = null,
+    /// Canonical path of this binary (bash step hooks call it).
+    self_exe: []const u8 = "",
     state_dir: []const u8,
     max_copy_size: u64,
     fsync_policy: capture.FsyncPolicy = .group,
@@ -41,7 +61,8 @@ pub const Options = struct {
     fsync_interval_ms: u32 = 50,
     /// Experimental: Landlock ruleset protecting the state dir (ABI >= 2).
     landlock: bool = false,
-    argv: []const [*:0]const u8,
+    /// `trace`: the command. Empty for `begin`.
+    argv: []const [*:0]const u8 = &.{},
     envp: [*:null]const ?[*:0]const u8,
 };
 
@@ -101,6 +122,7 @@ fn findInPath(cmd: []const u8, envp: [*:null]const ?[*:0]const u8, out: []u8) ?[
 const Meta = struct {
     tx: *Tx,
     opts: *const Options,
+    argv: []const [*:0]const u8,
     probe: *const probe_mod.Probe,
     start: sys.timespec,
     end: ?sys.timespec = null,
@@ -117,6 +139,8 @@ const Meta = struct {
     landlock_build_ns: u64 = 0,
     hostname: []const u8,
     os: []const u8,
+    end_reason: ?[]const u8 = null,
+    checkpoints: u32 = 0,
 
     fn write(m: *const Meta, gpa: std.mem.Allocator) void {
         var buf: std.ArrayList(u8) = .empty;
@@ -134,14 +158,18 @@ const Meta = struct {
         try w.fieldInt("v", 1);
         try w.fieldStr("txid", m.tx.id);
         try w.fieldStr("mode", "transact"); // every supervised session saves originals
+        try w.fieldStr("kind", @tagName(m.opts.kind));
         try w.fieldStr("status", m.status);
         try w.key("command");
         try w.beginArray();
-        for (m.opts.argv) |a| try w.str(std.mem.span(a));
+        for (m.argv) |a| try w.str(std.mem.span(a));
         try w.endArray();
+        if (m.opts.shell) |sh| try w.fieldStr("shell", sh.path) else try w.fieldNull("shell");
         try w.fieldStr("start", json.formatTs(&tb, m.start.sec, m.start.nsec));
         if (m.end) |e| try w.fieldStr("end", json.formatTs(&tb, e.sec, e.nsec)) else try w.fieldNull("end");
         if (m.exit_code) |c| try w.fieldInt("exit_code", c) else try w.fieldNull("exit_code");
+        try w.fieldOptStr("end_reason", m.end_reason);
+        try w.fieldInt("checkpoints", m.checkpoints);
         try w.key("host");
         try w.beginObject();
         try w.fieldStr("hostname", m.hostname);
@@ -206,7 +234,116 @@ fn readOsName(buf: []u8) []const u8 {
     return "unknown";
 }
 
-pub fn trace(gpa: std.mem.Allocator, opts: Options) u8 {
+/// Environment of the session: the caller's, plus HOSTGRAPH_TX (and PS1 for a
+/// POSIX sh, which has no rcfile). Built before clone: the child must not
+/// allocate.
+fn sessionEnv(gpa: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8, txid: []const u8, ps1: ?[]const u8) ![*:null]const ?[*:0]const u8 {
+    var list: std.ArrayList(?[*:0]const u8) = .empty;
+    var i: usize = 0;
+    while (envp[i]) |e| : (i += 1) {
+        const v = std.mem.span(e);
+        if (std.mem.startsWith(u8, v, "HOSTGRAPH_TX=")) continue;
+        if (ps1 != null and std.mem.startsWith(u8, v, "PS1=")) continue;
+        try list.append(gpa, e);
+    }
+    try list.append(gpa, (try std.fmt.allocPrintSentinel(gpa, "HOSTGRAPH_TX={s}", .{txid}, 0)).ptr);
+    if (ps1) |p| try list.append(gpa, (try std.fmt.allocPrintSentinel(gpa, "PS1={s}", .{p}, 0)).ptr);
+    const out = try gpa.allocSentinel(?[*:0]const u8, list.items.len, null);
+    @memcpy(out, list.items);
+    return out.ptr;
+}
+
+/// Control requests from inside the session (control.zig).
+const Ctl = struct {
+    gpa: std.mem.Allocator,
+    kind: Kind,
+    handler: *capture.Handler,
+    procs: *Procs,
+    meta: *Meta,
+    root_pid: i32 = 0,
+    end_requested: bool = false,
+    /// History number of the last typed line (bash hooks); a repeat means
+    /// the line did not reach history.
+    last_hist: ?u64 = null,
+
+    fn baseEvent(ctl: *Ctl, op: event.Op, pid: i32, step: u32, chain_buf: *[64][]const u8) event.Event {
+        return .{
+            .seq = 0,
+            .ts_sec = 0,
+            .ts_nsec = 0,
+            .step = step,
+            .pid = pid,
+            .chain = ctl.procs.chain(pid, chain_buf),
+            .op = op,
+            .path = null,
+        };
+    }
+
+    pub fn handleRequest(ctl: *Ctl, peer: i32, req: control.Request, out: []u8) control.Server.Reply {
+        var cb: [64][]const u8 = undefined;
+        switch (req) {
+            .checkpoint => |label| {
+                if (label.len == 0) return .{ .text = "err the label is empty" };
+                if (label.len > control.MAX_LABEL) return .{ .text = "err the label is longer than 256 bytes" };
+                var ev = ctl.baseEvent(.checkpoint, peer, ctl.procs.stepOf(peer), &cb);
+                ev.n = ctl.meta.checkpoints + 1;
+                ev.label = label;
+                const seq = ctl.handler.emit(ev, true) catch return .{ .text = "err cannot write the event log" };
+                ctl.meta.checkpoints += 1;
+                return .{ .text = std.fmt.bufPrint(out, "ok {d} {d}", .{ ctl.meta.checkpoints, seq }) catch "ok" };
+            },
+            .end => {
+                if (ctl.kind != .shell) return .{ .text = "err 'hostgraph end' ends shell sessions (hostgraph begin); this session runs one command" };
+                ctl.end_requested = true;
+                return .{ .text = "ok", .wait_for_close = true };
+            },
+            .step_start => |st| {
+                if (ctl.kind != .shell) return .{ .text = "err not a shell session" };
+                const key = capture.readStartKey(peer) orelse return .{ .text = "err cannot read the caller's start time" };
+                const open = ctl.procs.currentLineStep();
+                if (open != 0) {
+                    // The end hook did not run (removed): close the open line.
+                    _ = ctl.handler.emit(ctl.baseEvent(.step_end, peer, open, &cb), false) catch {};
+                }
+                const step = ctl.procs.startLine(key) catch return .{ .text = "err out of memory" };
+                var ev = ctl.baseEvent(.step, peer, step, &cb);
+                const repeated = if (ctl.last_hist) |h| h == st.hist else false;
+                ctl.last_hist = st.hist;
+                if (!repeated) {
+                    ev.line = st.line[0..@min(st.line.len, control.MAX_LINE)];
+                    ev.line_truncated = st.line.len > control.MAX_LINE;
+                }
+                _ = ctl.handler.emit(ev, false) catch return .{ .text = "err cannot write the event log" };
+                return .{ .text = std.fmt.bufPrint(out, "ok {d}", .{step}) catch "ok" };
+            },
+            .step_end => |hist| {
+                // The history number after the line (also sent before the
+                // first prompt): the next line is "not in history" if it
+                // leaves it unchanged. Without it, a first line kept out of
+                // history would be labeled with the last line of HISTFILE.
+                if (hist) |h| ctl.last_hist = h;
+                const key = capture.readStartKey(peer) orelse return .{ .text = "ok" };
+                const step = ctl.procs.endLine(key) orelse return .{ .text = "ok" };
+                _ = ctl.handler.emit(ctl.baseEvent(.step_end, peer, step, &cb), false) catch {};
+                return .{ .text = "ok" };
+            },
+        }
+    }
+
+    pub fn endConfirmed(ctl: *Ctl) void {
+        // The `hostgraph end` client has gone: hang up the session shell.
+        sys.kill(ctl.root_pid, sys.SIGHUP) catch {};
+    }
+};
+
+/// stdin is a terminal that has been hung up (lost SSH, closed pty).
+fn ttyHungUp() bool {
+    var p = [_]sys.pollfd{.{ .fd = 0, .events = sys.POLLIN, .revents = 0 }};
+    _ = sys.poll(&p, 0) catch return false;
+    return p[0].revents & sys.POLLHUP != 0;
+}
+
+pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     var inherited: [32]InheritedFd = undefined;
     const n_inherited = scanInheritedFds(&inherited);
 
@@ -217,12 +354,12 @@ pub fn trace(gpa: std.mem.Allocator, opts: Options) u8 {
         return EXIT_INTERNAL;
     }
     if (!probe.cap_sys_admin) {
-        sys.stderrPrint("hostgraph: trace must run as root in phase 0 (cgroup creation and capture need it)\n", .{});
+        sys.stderrPrint("hostgraph: must run as root for now (cgroup creation and capture need it)\n", .{});
         return EXIT_INTERNAL;
     }
 
     var exe_buf: [4096]u8 = undefined;
-    const exe = findInPath(std.mem.span(opts.argv[0]), opts.envp, &exe_buf) orelse {
+    const exe: [:0]const u8 = if (opts.shell) |sh| sh.path else findInPath(std.mem.span(opts.argv[0]), opts.envp, &exe_buf) orelse {
         sys.stderrPrint("hostgraph: {s}: command not found\n", .{std.mem.span(opts.argv[0])});
         return 127;
     };
@@ -267,6 +404,43 @@ pub fn trace(gpa: std.mem.Allocator, opts: Options) u8 {
     var ev_buf: [160]u8 = undefined;
     const evfd = sys.open(sys.bufPrintZ(&ev_buf, "{s}/cgroup.events", .{cg_path}), sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return EXIT_INTERNAL;
 
+    // Session argv and environment.
+    const short_id = control.shortId(tx.id);
+    var marker_buf: [64]u8 = undefined;
+    const stdin_tty = sys.isatty(0);
+    var argv: []const [*:0]const u8 = opts.argv;
+    var ps1: ?[]const u8 = null;
+    if (opts.shell) |sh| {
+        var list: std.ArrayList([*:0]const u8) = .empty;
+        const base = @import("../capture/pathutil.zig").basename(sh.path);
+        list.append(gpa, (gpa.dupeSentinel(u8, base, 0) catch return EXIT_INTERNAL).ptr) catch return EXIT_INTERNAL;
+        switch (sh.kind) {
+            .bash => if (stdin_tty) {
+                const rc = shellrc.bashRc(gpa, tx.id, short_id, opts.self_exe) catch return EXIT_INTERNAL;
+                tx.writeFile("shellrc", rc) catch {
+                    sys.stderrPrint("hostgraph: cannot write {s}/shellrc (errno {d})\n", .{ tx.dir, sys.last_errno });
+                    return EXIT_INTERNAL;
+                };
+                const rcpath = std.fmt.allocPrintSentinel(gpa, "{s}/shellrc", .{tx.dir}, 0) catch return EXIT_INTERNAL;
+                list.appendSlice(gpa, &.{ "--rcfile", rcpath.ptr, "-i" }) catch return EXIT_INTERNAL;
+            },
+            .posix_sh => if (stdin_tty) {
+                const m = shellrc.marker(&marker_buf, short_id);
+                ps1 = std.fmt.allocPrint(gpa, "{s}# ", .{m}) catch return EXIT_INTERNAL;
+                list.append(gpa, "-i") catch return EXIT_INTERNAL;
+            },
+            .other => {},
+        }
+        argv = list.items;
+    }
+    const envp = sessionEnv(gpa, opts.envp, tx.id, ps1) catch return EXIT_INTERNAL;
+
+    var server = control.Server.listen(tx.id) catch {
+        sys.stderrPrint("hostgraph: cannot create the control socket @hostgraph/{s} (errno {d})\n", .{ tx.id, sys.last_errno });
+        return EXIT_INTERNAL;
+    };
+    defer server.close();
+
     var stats = Stats{};
     var writer = Writer{ .fd = tx.eventsfd, .gpa = gpa, .stats = &stats };
     const copybuf = gpa.alloc(u8, 256 * 1024) catch return EXIT_INTERNAL;
@@ -279,6 +453,7 @@ pub fn trace(gpa: std.mem.Allocator, opts: Options) u8 {
     var meta = Meta{
         .tx = &tx,
         .opts = &opts,
+        .argv = argv,
         .probe = &probe,
         .start = sys.clockRealtime(),
         .nnp = !probe.cap_sys_admin,
@@ -324,8 +499,14 @@ pub fn trace(gpa: std.mem.Allocator, opts: Options) u8 {
     }
 
     // Child argv/envp arrays (built before clone: the child must not allocate).
-    const argv_arr = gpa.allocSentinel(?[*:0]const u8, opts.argv.len, null) catch return EXIT_INTERNAL;
-    for (opts.argv, 0..) |a, i| argv_arr[i] = a;
+    const argv_arr = gpa.allocSentinel(?[*:0]const u8, argv.len, null) catch return EXIT_INTERNAL;
+    for (argv, 0..) |a, i| argv_arr[i] = a;
+
+    if (opts.kind == .shell) {
+        sys.stderrPrint("hostgraph: session {s} started (short id {s}).\nhostgraph: 'exit' or 'hostgraph end' finishes it.\n", .{ tx.id, short_id });
+        if (opts.shell.?.kind == .other)
+            sys.stderrPrint("hostgraph: no prompt marker for {s} (bash and sh have one); $HOSTGRAPH_TX holds the txid.\n", .{opts.shell.?.path});
+    }
 
     var sp: [2]sys.fd_t = undefined;
     sys.socketpair(sys.AF_UNIX, sys.SOCK_SEQPACKET | sys.SOCK_CLOEXEC, 0, &sp) catch return EXIT_INTERNAL;
@@ -340,7 +521,7 @@ pub fn trace(gpa: std.mem.Allocator, opts: Options) u8 {
         _ = sys.unlinkat(sys.AT_FDCWD, cg_path, sys.AT_REMOVEDIR) catch {};
         return EXIT_INTERNAL;
     };
-    if (pid == 0) childMain(sp[1], sp[0], meta.nnp, if (ruleset) |r| r.fd else -1, exe, argv_arr.ptr, opts.envp);
+    if (pid == 0) childMain(sp[1], sp[0], meta.nnp, if (ruleset) |r| r.fd else -1, exe, argv_arr.ptr, envp);
     if (ruleset) |r| sys.close(r.fd);
 
     // ---- parent
@@ -377,10 +558,14 @@ pub fn trace(gpa: std.mem.Allocator, opts: Options) u8 {
         .stats = &stats,
         .fsync_policy = opts.fsync_policy,
         .state_dir = state_canon,
+        .self_exe = opts.self_exe,
     };
+    var ctl = Ctl{ .gpa = gpa, .kind = opts.kind, .handler = &handler, .procs = &procs, .meta = &meta, .root_pid = pid };
 
     var root_done = false;
     var root_status: u8 = 0;
+    var root_signal: ?u32 = null;
+    var hung_up = false;
     var populated = readPopulated(evfd) orelse true;
     var leftover_reported = false;
     var root_done_at: i64 = 0; // monotonic ms
@@ -389,16 +574,18 @@ pub fn trace(gpa: std.mem.Allocator, opts: Options) u8 {
     const leftover_grace_ms = 1000;
     var leftovers: std.ArrayList(i32) = .empty;
 
-    var fds = [_]sys.pollfd{
-        .{ .fd = listener, .events = sys.POLLIN, .revents = 0 },
-        .{ .fd = sigfd, .events = sys.POLLIN, .revents = 0 },
-        .{ .fd = evfd, .events = sys.POLLPRI, .revents = 0 },
-    };
+    const NBASE = 3;
+    var fds: [NBASE + control.Server.NFDS]sys.pollfd = undefined;
+    fds[0] = .{ .fd = listener, .events = sys.POLLIN, .revents = 0 };
+    fds[1] = .{ .fd = sigfd, .events = sys.POLLIN, .revents = 0 };
+    fds[2] = .{ .fd = evfd, .events = sys.POLLPRI, .revents = 0 };
     const interval: i64 = opts.fsync_interval_ms;
     while (!(root_done and !populated)) {
         var timeout: i64 = if (root_done) 200 else -1;
         if (writer.msUntilDue(interval)) |due| timeout = if (timeout < 0) due else @min(timeout, due);
+        server.fillPoll(fds[NBASE..]);
         _ = sys.poll(&fds, @intCast(timeout)) catch {};
+        server.service(fds[NBASE..], &ctl);
         if (fds[0].revents & sys.POLLIN != 0) {
             var n = std.mem.zeroes(sys.SeccompNotif);
             if (sys.ioctl(listener, sys.SECCOMP_IOCTL_NOTIF_RECV, @intFromPtr(&n))) |_| {
@@ -421,6 +608,8 @@ pub fn trace(gpa: std.mem.Allocator, opts: Options) u8 {
                 root_done = true;
                 root_done_at = monoMs();
                 root_status = sys.shellStatus(&info);
+                if (info.code == sys.CLD_KILLED or info.code == sys.CLD_DUMPED) root_signal = @bitCast(info.status);
+                hung_up = stdin_tty and ttyHungUp();
             }
             procs.remove(info.pid);
         }
@@ -449,7 +638,27 @@ pub fn trace(gpa: std.mem.Allocator, opts: Options) u8 {
     meta.end = sys.clockRealtime();
     meta.status = "finished";
     meta.exit_code = root_status;
+    var reason_buf: [24]u8 = undefined;
+    meta.end_reason = if (ctl.end_requested)
+        "end"
+    else if (root_signal) |sig|
+        (if (sig == sys.SIGHUP) "hangup" else std.fmt.bufPrint(&reason_buf, "signal {d}", .{sig}) catch "signal")
+    else if (hung_up)
+        "hangup"
+    else
+        "exit";
     meta.write(gpa);
+    if (opts.kind == .shell) {
+        // An interactive shell gives the terminal back when it exits; one that
+        // was killed may not. Take it back before printing (SIGTTOU is ignored).
+        if (stdin_tty and !hung_up) {
+            if (sys.tcgetpgrp(0)) |fg| {
+                if (fg != sys.getpgrp()) sys.tcsetpgrp(0, sys.getpgrp()) catch {};
+            } else |_| {}
+        }
+        sys.stderrPrint("hostgraph: session {s} ended ({s}): {d} step(s) with changes, {d} original(s) saved.\n" ++
+            "hostgraph: see 'hostgraph show {s} --tree'.\n", .{ short_id, meta.end_reason.?, handler.changed_steps.count(), stats.captured_files, short_id });
+    }
     sys.close(evfd);
     sys.close(cgfd);
     removeCgroup(cg_path);
