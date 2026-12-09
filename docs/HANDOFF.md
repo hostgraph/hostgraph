@@ -3,9 +3,10 @@
 ## Phase
 
 Phase 2 (rollback), part 2a. The task file is `docs/phases/phase-2.md`
-(approved, decisions D1–D11). Step 1 (event data for rollback) is done,
-reviewed, and its review follow-ups are in; step 2 (rollback model and
-plan) is next and approved. Rollback itself does not exist yet.
+(approved, decisions D1–D11). Step 1 (event data for rollback) is done and
+reviewed; step 2 (rollback model and plan, pure code) is done; step 3
+(executing a rollback, `hostgraph rollback`) is next. No command runs a
+rollback yet.
 
 ## Works
 
@@ -55,6 +56,23 @@ hg-sandbox (Ubuntu 26.04, 7.0) 50 pass; hg-u24 (Ubuntu 24.04) 6.8: 48 pass,
     `checkpoint-recapture`, `btrfs-subvol`; `test/e2e/hgcheck.py` checks
     ids, the filesystems map, the identity rule and `final` coverage for
     every scenario.
+- Phase 2 step 2 (`src/rollback/`, unit tests only, no CLI yet):
+  - `model.zig`: forward replay of a log by object identity (names move
+    with directory renames; pre-session vs session-created objects;
+    `final` and `identity` attached; anomalies and not-covered steps such
+    as record-only ioctls and `modprobe`/`mount`/`tc` noted). Refuses logs
+    without a known `rollback_data`.
+  - `plan.zig`: reverse replay into conditional steps (`restore`,
+    `recreate`, `replace`, `move`, `exchange`, `remove`, `unlink`), with
+    the rules of phase-2.md step 2: created non-directories removed where
+    they end, created directories moved back, remove + recreate merged
+    into an atomic `replace`, restores last (dirs deepest first), path
+    classes by original name, the state dir untouched, a session object
+    kept where the original cannot be put back, unidentified created
+    objects left and reported, dpkg-db sessions refused, steps on devices
+    the filesystem map cannot identify refused. `render` gives the
+    `--dry-run` text; golden tests cover the Goal session, directory
+    renames, exchanges, uncaptured originals and refusals.
 - Cost (`test/bench/apt-install.sh apache2 3`): `--fsync group` 11.0–11.5 s
   vs ~9 s plain (+23–28% on 7.0, 6.8, 5.15; 10.6–10.7 s before step 1). The `final` pass is
   320–360 ms of that. Details: `docs/notes.md` → Measurements.
@@ -63,7 +81,9 @@ hg-sandbox (Ubuntu 26.04, 7.0) 50 pass; hg-u24 (Ubuntu 24.04) 6.8: 48 pass,
 
 Full list in `docs/notes.md` → Known gaps. Relevant now:
 
-- No rollback, no `rollback.sh`, no WAL or boot unit (steps 2–7).
+- No `hostgraph rollback` command yet: the plan is not executed, not
+  checked against the live host, and has no `--json` (step 3); no
+  `rollback.sh`, WAL or boot unit (steps 3–7).
 - Path classes only drive `show`; capture still copies and hashes caches
   and logs (`final` hashes `pkgcache.bin`); invariant 6 paths are not
   excluded (step 9).
@@ -81,15 +101,15 @@ Full list in `docs/notes.md` → Known gaps. Relevant now:
 
 ## Half-done
 
-Nothing. Step 1 is complete; step 2 has not started.
+Nothing. Steps 1 and 2 are complete; step 3 has not started.
 
 ## Next
 
-1. Step 2: `src/rollback/model.zig` and `plan.zig`, pure code with fixture
-   logs and golden plan tests (`docs/phases/phase-2.md` → step 2).
-2. Step 3: executing the plan, `hostgraph rollback TX [--dry-run]`; review
+1. Step 3: checking the plan against the live host (an overlay of the
+   steps before each one, so `--dry-run` sees what they leave), executing
+   it, `hostgraph rollback TX [--dry-run]`; review
    stop 2 with real output of the Goal session, a conflict and `--dry-run`.
-3. Steps 4–8 (recovery and boot unit, `rollback.sh`, crash tests,
+2. Steps 4–8 (recovery and boot unit, `rollback.sh`, crash tests,
    `--to` last), then 2b. Firewall scenarios run on hg-deb13 first, and
    only after telling the maintainer.
 

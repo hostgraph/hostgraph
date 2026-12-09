@@ -257,13 +257,22 @@ At execution time there are three outcomes:
 | `rename` A→B of a pre-session object | `move` B→A | B holds the object, A absent | A holds it |
 | same, replacing pre-session R at B | then `recreate` R at B | | |
 | `rename` exchange | `exchange` back | both sides hold the expected objects | swapped back |
-| session-created object, its final names | `remove` each name (dirs last, only if empty) | the name holds the object; files equal their `final` state | name absent |
+| `rename` A→B of a session-created dir | `move` B→A | B holds it, A absent | A holds it |
+| `link` of a pre-session object to new name N | `unlink` N | N holds the object | N absent |
+| create of a session object (file, symlink, fifo, dir) | `remove` it where it is then (dirs only if empty) | the name holds the object; files equal their `final` state | name absent |
 
 Rules:
 
-- **Session-created objects get no structural inverses.** They are removed
-  where they are at the end. This turns dpkg's `x.dpkg-new` → `x` and `sed
-  -i`'s temp file into one step each.
+- **Session-created non-directories get no structural inverses.** They are
+  removed where they are at the end. This turns dpkg's `x.dpkg-new` → `x`
+  and `sed -i`'s temp file into one step each. A session-created
+  **directory** is moved back along its renames and removed, empty, at its
+  create event: it may hold pre-session objects (`mkdir n; mv f n/; mv n
+  m`), and their moves back need the directory at the path it had then.
+- **Order.** Structural steps (move, recreate, replace, remove, unlink,
+  exchange) in reverse event order; then content and metadata `restore`
+  of pre-session objects still in place, files first, then directories
+  deepest first (a directory's mtime is set after its entries change).
 - **Replace atomically.** `remove` of a session object at P followed by
   `recreate` at P becomes one `replace`: write the original to a temp file
   in the same directory, apply metadata, check P, `rename` over P. During
@@ -277,6 +286,10 @@ Rules:
   `security.capability`), `chmod`, xattrs, times, flags last. A target
   with `i` or `a` set by the session has them cleared first. If they were
   set outside the session, that is a conflict.
+- **What cannot be put back keeps its replacement.** When the
+  pre-session object at P cannot be restored (content not saved, a
+  never-restored class, the state dir), the session's object that took its
+  place at P stays; removing it would leave P missing. Both are reported.
 - **Path classes** (`src/pathclass.zig`): rollback never restores `log`,
   `runtime`, `shell-history`, `cache` or `app-data` (invariants 6 and 10).
   It never removes files the session created there, and it never touches
@@ -287,7 +300,8 @@ Rules:
   with "package changes need phase 2b". Restoring package files without
   the database would leave dpkg inconsistent.
 - **Not restorable, reported by name and reason**: `uncaptured` content
-  (structure is still restored, e.g. a big file moved back), sockets,
+  (structure is still restored, e.g. a big file moved back; a file with
+  no saved content is never recreated), sockets,
   writes through inherited fds, and changes made by daemons for the
   session (2b closes part of this).
 - **`--to N|LABEL`** is built in step 7, after full rollback and the
