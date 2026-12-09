@@ -75,6 +75,29 @@ pub const Stats = struct {
     synced_policy_all: u64 = 0,
     synced_policy_all_ns: u64 = 0,
 
+    // Events that would be synced by their op (unlink, rmdir, rename,
+    // setxattr) but were group-committed because every object they touch
+    // was created in the session (invariant 1, capture/objset.zig).
+    deferred_unlink: u64 = 0,
+    deferred_rmdir: u64 = 0,
+    deferred_rename: u64 = 0,
+    deferred_setxattr: u64 = 0,
+    /// Objects created in the session whose identity was learned (tracked),
+    /// or could not be (no birth time or generation, born before the
+    /// session per its birth time, stat failed): their events are synced.
+    created_tracked: u64 = 0,
+    created_untracked: u64 = 0,
+
+    pub fn deferred(s: *Stats, reason: event.SyncReason) void {
+        switch (reason) {
+            .unlink => s.deferred_unlink += 1,
+            .rmdir => s.deferred_rmdir += 1,
+            .rename => s.deferred_rename += 1,
+            .setxattr => s.deferred_setxattr += 1,
+            else => {},
+        }
+    }
+
     pub fn fsync(s: *Stats, kind: FsyncKind, ns: u64) void {
         s.fsyncs += 1;
         switch (kind) {

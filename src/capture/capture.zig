@@ -10,8 +10,11 @@
 //! - If the original cannot be saved, the event is written with op
 //!   `uncaptured`, `for` set to the intended op, and a reason (invariant 3).
 //! - Events that precede a mutation are fdatasync'ed before the syscall is
-//!   allowed to continue (invariant 1). If the event cannot be written, the
-//!   syscall fails with EIO instead of running unrecorded.
+//!   allowed to continue when losing them could lose, overwrite or misplace
+//!   a pre-session object (invariant 1): originals, and unlink, rmdir,
+//!   rename, setxattr unless every object they touch was created in the
+//!   session (objset.zig); the rest are group-committed. If the event cannot
+//!   be written, the syscall fails with EIO instead of running unrecorded.
 //! - Events are written before the syscall runs; a syscall that then fails
 //!   (permissions, ENOTEMPTY, races) still has its event.
 
@@ -26,6 +29,7 @@ const Writer = @import("../events/writer.zig").Writer;
 const undo = @import("undo.zig");
 const resolve = @import("resolve.zig");
 const pathutil = @import("pathutil.zig");
+const objset = @import("objset.zig");
 const Stats = @import("../tx/stats.zig").Stats;
 
 const Event = event.Event;
@@ -89,6 +93,13 @@ pub const Handler = struct {
     paths: std.StringHashMapUnmanaged(u64) = .empty,
     /// Inodes whose original content is saved -> seq of that event.
     inodes: std.AutoHashMapUnmanaged(InodeKey, u64) = .empty,
+    /// Objects created in the session (group-commit rule, invariant 1).
+    created: objset.Set,
+    /// Created paths whose object is stat'ed at the next notification.
+    pending: objset.Pending,
+    /// Session start (realtime): an object born before it is never treated
+    /// as created in the session.
+    start: sys.timespec,
     warned_log_failure: bool = false,
     /// Steps that changed something (for the end-of-session summary).
     changed_steps: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -151,6 +162,7 @@ pub const Handler = struct {
         };
         if (st.tgid != h.procs.root) h.ensureAncestors(st.ppid, 0);
         _ = h.procs.observe(st.tgid, st.ppid, st.name, h.startKey(st.tgid, st.ppid)) catch return .cont;
+        if (h.pending.items.items.len > 0) h.pending.resolve(h, lookupPending);
         var c = Call{
             .h = h,
             .n = n,
@@ -162,6 +174,56 @@ pub const Handler = struct {
         };
         c.chain = h.procs.chain(st.tgid, &c.chain_buf);
         return c.run();
+    }
+
+    /// A created path: learn its object's identity (objset.Pending).
+    fn lookupPending(h: *Handler, path: []const u8) objset.Lookup {
+        var zb: [PATH_MAX + 1]u8 = undefined;
+        if (path.len >= zb.len) return .gone;
+        @memcpy(zb[0..path.len], path);
+        zb[path.len] = 0;
+        const pz: [*:0]const u8 = @ptrCast(&zb);
+        var stx: sys.Statx = undefined;
+        sys.statx(sys.AT_FDCWD, pz, sys.AT_SYMLINK_NOFOLLOW, &stx) catch
+            return if (sys.last_errno == sys.ENOENT) .missing else .gone;
+        const k = objset.keyOf(&stx, if (stx.mask & sys.STATX_BTIME == 0) generationOf(pz, stx.mode) else null);
+        if (k) |key| {
+            if (objset.bornAfter(key, h.start)) {
+                h.created.add(key);
+                h.stats.created_tracked += 1;
+                return .found;
+            }
+        }
+        h.stats.created_untracked += 1;
+        return .found;
+    }
+
+    /// Identity of an existing target (objset.Key), null if not provable.
+    fn targetKey(_: *Handler, t: *const Target) ?objset.Key {
+        if (!t.exists) return null;
+        if (t.stx.mask & sys.STATX_BTIME != 0) return objset.keyOf(&t.stx, null);
+        var pb: [48]u8 = undefined;
+        return objset.keyOf(&t.stx, generationOf(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{t.fd}), t.stx.mode));
+    }
+
+    /// A pre-session object (or a directory holding one) now lives at
+    /// `path`: every session-created directory above it holds one too.
+    fn markAncestors(h: *Handler, path: []const u8) void {
+        if (h.created.map.count() == 0) return;
+        var zb: [PATH_MAX + 1]u8 = undefined;
+        if (path.len >= zb.len) return;
+        var end = path.len;
+        while (std.mem.findScalarLast(u8, path[0..end], '/')) |i| {
+            end = i;
+            const dir = if (i == 0) "/" else path[0..i];
+            @memcpy(zb[0..dir.len], dir);
+            zb[dir.len] = 0;
+            const dz: [*:0]const u8 = @ptrCast(&zb);
+            var stx: sys.Statx = undefined;
+            sys.statx(sys.AT_FDCWD, dz, sys.AT_SYMLINK_NOFOLLOW, &stx) catch continue;
+            h.created.markHoldsPre(objset.keyOf(&stx, if (stx.mask & sys.STATX_BTIME == 0) generationOf(dz, stx.mode) else null));
+            if (i == 0) break;
+        }
     }
 
     pub fn priorOf(h: *Handler, path: []const u8) ?u64 {
@@ -216,6 +278,9 @@ const Call = struct {
     res: resolve.Resolver,
     chain_buf: [64][]const u8 = undefined,
     chain: []const []const u8 = &.{},
+    /// The main event of this call touches only objects created in the
+    /// session: an unlink/rmdir/rename/setxattr is group-committed.
+    only_new: bool = false,
 
     fn arena(c: *Call) std.mem.Allocator {
         return c.h.arena.allocator();
@@ -326,8 +391,24 @@ const Call = struct {
         // (an open of /dev/null) must not consume a step.
         var ev = ev_in;
         ev.step = c.h.procs.stepOf(c.tgid);
-        const s = sync and (c.h.fsync_policy == .all or event.mustSync(ev));
+        const s = sync and (c.h.fsync_policy == .all or c.mustSyncNow(ev));
         return c.h.emit(ev, s) catch null;
+    }
+
+    /// Invariant 1 under the group policy: event.syncReason, except that a
+    /// removal, rename or xattr change of objects that were all created in
+    /// the session is group-committed (losing it can only leave leftovers).
+    fn mustSyncNow(c: *Call, ev: Event) bool {
+        const r = event.syncReason(ev);
+        switch (r) {
+            .none => return false,
+            .unlink, .rmdir, .rename, .setxattr => if (c.only_new) {
+                c.h.stats.deferred(r);
+                return false;
+            },
+            else => {},
+        }
+        return true;
     }
 
     /// Refuse mutations of the state dir. Returns a verdict if refused.
@@ -373,6 +454,8 @@ const Call = struct {
         if (c.h.priorOf(path)) |p| ev.prior = p;
         const seq = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
         c.h.mark(path, seq);
+        // A new object (a link adds a name to an existing one, see link()).
+        if (ev.op != .link) c.h.pending.add(path);
         return .cont;
     }
 
@@ -564,12 +647,19 @@ const Call = struct {
         defer t.deinit();
         if (!t.exists) return .cont;
         const is_dir = t.isKind(sys.S_IFDIR);
+        const key = c.h.targetKey(&t);
+        c.only_new = c.h.created.onlyNew(key);
         if (flags & sys.AT_REMOVEDIR != 0) {
             if (!is_dir or !dirIsEmpty(t.fd)) return .cont; // ENOTDIR / ENOTEMPTY
-            return c.touch(c.base(.rmdir, t.path), &t);
+            const v = c.touch(c.base(.rmdir, t.path), &t);
+            if (v == .cont) c.h.created.remove(key);
+            return v;
         }
         if (is_dir) return .cont; // EISDIR
-        return c.touch(c.base(.unlink, t.path), &t);
+        const v = c.touch(c.base(.unlink, t.path), &t);
+        // Last name gone: the inode number may be reused by another object.
+        if (v == .cont and t.stx.nlink <= 1) c.h.created.remove(key);
+        return v;
     }
 
     fn rename(c: *Call, odir: i32, old_addr: u64, ndir: i32, new_addr: u64, flags: u32) Verdict {
@@ -591,6 +681,11 @@ const Call = struct {
         var ev = c.base(.rename, src.path);
         ev.to = dst.path;
         ev.exchange = exchange;
+        const src_key = c.h.targetKey(&src);
+        const dst_key = if (dst.exists) c.h.targetKey(&dst) else null;
+        const src_new = c.h.created.onlyNew(src_key);
+        const dst_new = dst.exists and c.h.created.onlyNew(dst_key);
+        c.only_new = src_new and (!dst.exists or dst_new);
 
         // Source: original state at its old name.
         var src_snap: ?Snap = null;
@@ -625,6 +720,11 @@ const Call = struct {
         if (dst_snap) |s| s.commit(c.h, seq);
         c.h.mark(src.path, seq);
         c.h.mark(dst.path, seq);
+        // Pre-session objects moving under session-created directories.
+        if (!src_new) c.h.markAncestors(dst.path);
+        if (exchange and !dst_new) c.h.markAncestors(src.path);
+        // A replaced destination loses its name (its last one, unless linked).
+        if (dst.exists and !exchange and (dst.isKind(sys.S_IFDIR) or dst.stx.nlink <= 1)) c.h.created.remove(dst_key);
         return .cont;
     }
 
@@ -668,13 +768,19 @@ const Call = struct {
             // linkat(fd, "", ..., AT_EMPTY_PATH): typically an O_TMPFILE fd.
             if (flags & sys.AT_EMPTY_PATH == 0) return .cont;
             ev.target = c.fdLinkName(odir) orelse "(unknown fd)";
-            return c.create(ev, dst.path);
+            const v = c.create(ev, dst.path);
+            // Usually an O_TMPFILE inode, created in the session (if not,
+            // its birth time says so and it is not tracked).
+            if (v == .cont) c.h.pending.add(dst.path);
+            return v;
         }
         var src = c.resolvePath(odir, old, flags & sys.AT_SYMLINK_FOLLOW != 0) orelse return .cont;
         defer src.deinit();
         if (!src.exists) return .cont;
         ev.target = src.path;
-        return c.create(ev, dst.path);
+        const v = c.create(ev, dst.path);
+        if (v == .cont and !c.h.created.onlyNew(c.h.targetKey(&src))) c.h.markAncestors(dst.path);
+        return v;
     }
 
     fn fdLinkName(c: *Call, fd: i32) ?[]const u8 {
@@ -734,6 +840,7 @@ const Call = struct {
         var ev = c.base(.setxattr, t.path);
         ev.xattr = name_owned;
         ev.xattr_remove = remove;
+        c.only_new = c.h.created.onlyNew(c.h.targetKey(&t));
         c.readXattrBefore(&ev, t.path, name_owned);
         return c.touch(ev, &t);
     }
@@ -772,6 +879,23 @@ pub fn readStartKey(tgid: i32) ?procs_mod.Key {
     const s = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/stat", .{tgid}), &b) catch return null;
     const ticks = pathutil.statStartTime(s) orelse return null;
     return .{ .ticks = ticks, .pid = tgid };
+}
+
+/// Inode generation (FS_IOC_GETVERSION) of a regular file or directory, for
+/// filesystems without birth time. Other kinds are not opened (opening a
+/// device can have side effects): null, never provably session-created.
+/// `path` is a real path (not followed if it is a symlink now) or one of our
+/// /proc/self/fd magic links (followed: that is the object).
+fn generationOf(path: [*:0]const u8, mode: u32) ?u32 {
+    const fmt = mode & sys.S_IFMT;
+    if (fmt != sys.S_IFREG and fmt != sys.S_IFDIR) return null;
+    const magic = std.mem.startsWith(u8, std.mem.span(path), "/proc/self/fd/");
+    const nofollow: u32 = if (magic) 0 else sys.O_NOFOLLOW;
+    const fd = sys.open(path, sys.O_RDONLY | sys.O_NONBLOCK | sys.O_NOCTTY | nofollow | sys.O_CLOEXEC, 0) catch return null;
+    defer sys.close(fd);
+    var gen: u64 = 0;
+    _ = sys.ioctl(fd, sys.FS_IOC_GETVERSION, @intFromPtr(&gen)) catch return null;
+    return @truncate(gen);
 }
 
 fn dirIsEmpty(opath_fd: sys.fd_t) bool {

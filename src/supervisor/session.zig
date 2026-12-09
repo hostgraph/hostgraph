@@ -481,8 +481,10 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
 
     var stats = Stats{};
     var writer = Writer{ .fd = tx.eventsfd, .gpa = gpa, .stats = &stats };
-    const copybuf = gpa.alloc(u8, 256 * 1024) catch return EXIT_INTERNAL;
-    var store = undo.Store{ .dirfd = tx.undofd, .max_copy_size = opts.max_copy_size, .stats = &stats, .buf = copybuf };
+    // 1 MiB: originals up to this size are hashed before anything is written
+    // (a duplicate costs no write and no fsync).
+    const copybuf = gpa.alloc(u8, 1024 * 1024) catch return EXIT_INTERNAL;
+    var store = undo.Store{ .gpa = gpa, .dirfd = tx.undofd, .max_copy_size = opts.max_copy_size, .stats = &stats, .buf = copybuf };
     const self_pid = sys.getpid();
 
     var uts: sys.Utsname = undefined;
@@ -598,6 +600,9 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         .fsync_policy = opts.fsync_policy,
         .state_dir = state_canon,
         .self_exe = opts.self_exe,
+        .created = .{ .gpa = gpa },
+        .pending = .{ .gpa = gpa },
+        .start = meta.start,
     };
     var ctl = Ctl{ .gpa = gpa, .kind = opts.kind, .handler = &handler, .procs = &procs, .meta = &meta, .root_pid = pid };
 

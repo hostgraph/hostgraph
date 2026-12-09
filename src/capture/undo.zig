@@ -1,10 +1,14 @@
 //! Content-addressed undo store: undo/<first 2 hex>/<sha256 hex>.
 //!
-//! A blob is written to a temp file while hashing in one pass, fsynced, then
-//! renamed into place with RENAME_NOREPLACE (an existing blob with the same
-//! hash is kept, the temp file is dropped), and the containing directory is
-//! fsynced. Blobs are always real copies, never hardlinks. Blobs are 0600:
-//! they can hold copies of /etc/shadow and private keys.
+//! A file that fits in the copy buffer is read and hashed first: if a blob
+//! with that hash is already durable in this transaction, nothing is
+//! written (no temp file, no fsync). Otherwise the blob is written to a temp
+//! file (hashing larger files in the same pass), fsynced, renamed into place
+//! with RENAME_NOREPLACE (an existing blob with the same hash is kept, the
+//! temp file is dropped), and the containing directory is fsynced. Only then
+//! is the hash recorded as durable. Blobs are always real copies, never
+//! hardlinks. Blobs are 0600: they can hold copies of /etc/shadow and
+//! private keys.
 
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
@@ -19,12 +23,17 @@ pub const Result = union(enum) {
 };
 
 pub const Store = struct {
+    gpa: std.mem.Allocator,
     dirfd: sys.fd_t,
     max_copy_size: u64,
     stats: *Stats,
     buf: []u8,
     tmp_counter: u64 = 0,
     reason_buf: [128]u8 = undefined,
+    /// Blobs written and fsynced (with their directory) in this
+    /// transaction. A hit here may skip the copy: the blob was durable
+    /// before the syscall of the capture that wrote it continued.
+    durable: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
 
     fn reason(s: *Store, comptime fmt: []const u8, args: anytype) Result {
         const r = std.fmt.bufPrint(&s.reason_buf, fmt, args) catch "error";
@@ -46,6 +55,26 @@ pub const Store = struct {
         };
         defer sys.close(src);
 
+        // Up to one buffer first: most originals fit, and a duplicate is
+        // then recognised before anything is written.
+        var first: usize = 0;
+        while (first < s.buf.len) {
+            const n = sys.read(src, s.buf[first..]) catch return s.reason("read failed: errno {d}", .{sys.last_errno});
+            if (n == 0) break;
+            first += n;
+        }
+        if (first > s.max_copy_size) return s.reason("file grew beyond --max-copy-size {d} while copying", .{s.max_copy_size});
+        const whole = first < s.buf.len; // EOF seen
+        if (whole) {
+            var digest: [32]u8 = undefined;
+            Sha256.hash(s.buf[0..first], &digest, .{});
+            if (s.durable.contains(digest)) {
+                s.stats.deduplicated_files += 1;
+                s.stats.captured_files += 1;
+                return .{ .saved = .{ .sha256 = std.fmt.bytesToHex(digest, .lower), .size = first } };
+            }
+        }
+
         var tname_buf: [48]u8 = undefined;
         s.tmp_counter += 1;
         const tname = sys.bufPrintZ(&tname_buf, ".tmp-{d}", .{s.tmp_counter});
@@ -57,8 +86,10 @@ pub const Store = struct {
         defer if (!keep_tmp) sys.unlinkat(s.dirfd, tname, 0) catch {};
 
         var h = Sha256.init(.{});
-        var total: u64 = 0;
-        while (true) {
+        h.update(s.buf[0..first]);
+        sys.writeAll(tmp, s.buf[0..first]) catch return s.reason("undo store: write failed: errno {d}", .{sys.last_errno});
+        var total: u64 = first;
+        while (!whole) {
             const n = sys.read(src, s.buf) catch return s.reason("read failed: errno {d}", .{sys.last_errno});
             if (n == 0) break;
             total += n;
@@ -90,6 +121,14 @@ pub const Store = struct {
         const e = sys.errnoOf(rc);
         if (e == sys.EEXIST) {
             s.stats.deduplicated_files += 1;
+            if (!s.durable.contains(digest)) {
+                // Left by a capture that failed after its rename: make the
+                // directory entry durable before relying on it.
+                const t1 = stats_mod.monoNs();
+                if (!fsyncDirAt(s.dirfd, sub)) return s.reason("undo store: fsync dir failed: errno {d}", .{sys.last_errno});
+                s.stats.fsync(.undo_blob_dir, stats_mod.monoNs() - t1);
+                s.durable.put(s.gpa, digest, {}) catch {};
+            }
         } else if (e != 0) {
             return s.reason("undo store: rename failed: errno {d}", .{e});
         } else {
@@ -102,6 +141,7 @@ pub const Store = struct {
                 if (!fsyncDirAt(s.dirfd, ".")) return s.reason("undo store: fsync dir failed: errno {d}", .{sys.last_errno});
                 s.stats.fsync(.undo_dir, stats_mod.monoNs() - t2);
             }
+            s.durable.put(s.gpa, digest, {}) catch {}; // out of memory: no dedup, still correct
         }
         s.stats.captured_files += 1;
         s.stats.bytes_copied += total;

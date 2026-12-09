@@ -119,18 +119,28 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 
 ## Invariants (never break these)
 
-1. **Write-ahead.** Every original is durable before the mutation continues:
-   its undo blob and the event that records it are fsynced *before* the
-   supervisor lets the mutating syscall continue. Events that remove or move a
-   name (`unlink`, `rmdir`, `rename`) and `setxattr` (its `xattr_before` lives
-   only in the event) are synced the same way, because without them a
-   rollback could not put an original back. All other events (`exec`,
-   creates, changes to paths whose original is already saved) are
-   group-committed: one fdatasync at most every `--fsync-interval` ms
-   (default 50) and at session end. The only allowed consequence of losing
-   them in a crash is new files left behind after rollback; never an
-   overwritten or deleted original. `--fsync all` syncs every event before its
-   syscall continues. After a crash the log is always a prefix.
+1. **Write-ahead.** An event must be durable before the syscall continues
+   if losing it could make rollback lose, overwrite or misplace anything
+   that existed before the session: captured originals, and
+   unlink/rename/rmdir/setxattr whose source or destination existed before
+   the session. Events that only touch objects created during the session
+   (e.g. foo.dpkg-new -> foo when foo did not exist; unlink of a file
+   created in the session) are group-committed; losing them can only leave
+   leftover objects after rollback.
+   - A captured original's undo blob (and its directory) is fsynced before
+     its event is written.
+   - "Existed before the session" follows the object, not the path:
+     identity is (dev, ino, birth time), or the inode generation where the
+     filesystem has no birth time; an object without either, or born
+     before the session started, counts as pre-session. A directory created
+     in the session counts as pre-session once a pre-session object is
+     moved or linked beneath it. When in doubt, sync
+     (`src/capture/objset.zig`).
+   - Group-committed events (also `exec`, creates, changes to paths whose
+     original is already saved): one fdatasync at most every
+     `--fsync-interval` ms (default 50) and at session end. `--fsync all`
+     syncs every event before its syscall continues. After a crash the log
+     is always a prefix.
 2. **Fail closed.** If the supervisor dies, filtered syscalls in the session must
    fail (the kernel returns ENOSYS when the listener is gone). Never "fall back"
    to letting the session run unsupervised.

@@ -266,7 +266,7 @@ supervisor, 4 KiB blobs, 3 runs each), median latency per capture:
 Concurrent syncs cost ~1.4 journal commits instead of ~3 (p99 6–8 ms vs
 9–12 ms). No XFS machine was measured.
 
-### Proposal (waiting for the maintainer's OK)
+### Proposal (approved: items 1 and 2 implemented, 3 deferred to phase 2, 4 dropped)
 
 Order by what it buys:
 
@@ -290,7 +290,10 @@ Order by what it buys:
    subtree and inherited by renames. Anything not provably session-created
    is synced (a path below a directory it no longer tracks, an inode it
    never saw created, a hard link to an inode with nlink > 1 at its first
-   touch). The rewording of invariant 1 is the maintainer's text in
+   touch). As implemented, at the maintainer's request: identity is (dev,
+   ino, birth time), or the inode generation (`FS_IOC_GETVERSION`) without
+   birth time, else not provable; an object leaves the set when its last
+   name is removed (inode reuse; scenario `inode-reuse`). The rewording of invariant 1 is the maintainer's text in
    `docs/phases/phase-1.md`; one scenario per case as listed there, checked
    through `synced_*` counters.
 2. **Hash before copy** (candidate 1). For files up to the copy buffer
@@ -318,6 +321,17 @@ Order by what it buys:
 After 1 and 2, the remaining apt overhead is mostly notification handling
 outside fsync (~0.5–1 s) and the 56 MB `pkgcache.bin` copy (the slowest
 notification, ~0.3 s), which the `cache` class stops copying in phase 2.
+
+### For phase 2 (not now)
+
+- XFS and btrfs numbers: loop-mounted filesystems on hg-sandbox for the state
+  dir, `capture-fsync.sh` and `apt-install.sh` on each (only ext4 measured).
+- Record-only capture (no copy of the original) for the classes that are
+  never restored: `log`, `runtime`, `shell-history`, alongside `cache`
+  (`docs/path-classes.md`). Their events still carry metadata (size, hash
+  if cheap) so `show` can report the change.
+- Concurrent syncs (proposal item 3), together with the two rollback rules
+  it relies on.
 
 ## Landlock spike (step 9)
 
@@ -388,8 +402,17 @@ Capture and correctness:
 - **Application data** (`/var/lib/postgresql` etc.) is not excluded yet
   (invariant 6 is not implemented in phase 0).
 - **Group-commit loss window** (`--fsync group`, the default): up to
-  `--fsync-interval` ms (50) of exec/create/change-of-captured-path events can
-  be lost in a power failure. Rollback may then leave new files behind.
+  `--fsync-interval` ms (50) of exec/create/change-of-captured-path events,
+  and removals/renames/xattr changes of session-created objects, can be
+  lost in a power failure. Rollback may then leave leftover objects behind.
+- **Identity of a created object is learned one notification late**
+  (`src/capture/objset.zig`): the create's event precedes the syscall, so
+  the supervisor stats the path at the next notification. If a process
+  outside the session swaps another object into that path in between, it
+  is taken for the session's. With birth time this can only be an object
+  born after the session started (never a pre-session one); on a
+  filesystem without birth time (generation fallback) it could be a
+  pre-session object. No filesystem in the matrix lacks birth time.
 - **`kill -9` of the supervisor** leaves the empty cgroup directory and
   `meta.json` with `status: running`. Fail-closed holds (the session gets
   `ENOSYS`).
