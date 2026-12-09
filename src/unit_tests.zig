@@ -23,4 +23,6 @@ test {
     _ = @import("view/model.zig");
     _ = @import("view/render.zig");
     _ = @import("cmd/view.zig");
+    _ = @import("rollback/model.zig");
+    _ = @import("rollback/plan.zig");
 }

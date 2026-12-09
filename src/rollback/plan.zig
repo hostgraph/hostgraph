@@ -1,0 +1,719 @@
+//! Rollback plan: the events of a transaction walked backwards, as
+//! conditional steps (docs/phases/phase-2.md, step 2). Pure.
+//!
+//! Each step names the objects it expects (model.zig object numbers) and
+//! what it does; executing it (step 3) checks, against the live host:
+//!
+//! | step         | precondition                         | done when              |
+//! |--------------|--------------------------------------|------------------------|
+//! | restore P O  | P holds O, O equals its final state  | P equals O's original  |
+//! | recreate P O | P absent                             | P equals O's original  |
+//! | replace P O X| P holds X (session object)           | P equals O's original  |
+//! | move B->A O  | B holds O, A absent (or holds X)     | A holds O, B absent    |
+//! | exchange A B | A, B hold the expected objects       | swapped back           |
+//! | remove P X   | P holds X, X equals its final state  | P absent               |
+//! | unlink P O   | P holds O (a name the session added) | P absent               |
+//!
+//! "Holds O" is by identity: O's recorded (dev, ino, btime|gen), or the
+//! object this rollback put there in its place. A step whose done-check
+//! already holds is skipped as done (a resumed or repeated rollback, a
+//! logged syscall that then failed); a step where neither holds is a
+//! conflict.
+//!
+//! Rules (phase-2.md): session-created non-directories get no structural
+//! inverses, they are removed where they are at the end; a session-created
+//! directory is moved back (it may hold pre-session objects that later
+//! steps move out) and removed, empty, at its create event. Content and
+//! metadata are restored after all structural steps, directories deepest
+//! first. Removing a session file at P followed by putting the original
+//! back at P is one atomic `replace` (or a move over it). When the original
+//! at P cannot be put back, the session's object there stays. Never-restored
+//! classes (log, runtime, shell history, cache, app-data) and the state dir
+//! are left as they are, judged by an object's original name.
+
+const std = @import("std");
+const model = @import("model.zig");
+const pathclass = @import("../pathclass.zig");
+const Value = model.Value;
+const Model = model.Model;
+
+pub const Kind = enum {
+    restore,
+    recreate,
+    replace,
+    move,
+    exchange,
+    remove,
+    unlink,
+    /// Internal, never in a finished plan: the pre-session object at
+    /// `path` cannot be put back, so the session's object that took its
+    /// place stays (cancels the `remove` before it).
+    keep,
+
+    pub fn word(k: Kind) []const u8 {
+        return switch (k) {
+            .restore => "restore",
+            .recreate => "recreate",
+            .replace => "replace",
+            .move => "move back",
+            .exchange => "swap back",
+            .remove => "remove",
+            .unlink => "unlink",
+            .keep => "keep",
+        };
+    }
+};
+
+pub const Step = struct {
+    kind: Kind,
+    /// Where the step acts: the path restored, recreated, replaced or
+    /// removed; a move's destination; one side of an exchange.
+    path: []const u8,
+    /// A move's source; the other side of an exchange.
+    from: ?[]const u8 = null,
+    /// The object restored, recreated, moved or removed.
+    obj: u32,
+    /// replace / move: the session object at `path` that goes away.
+    displaces: ?u32 = null,
+    /// exchange: the object at `from` now.
+    other: ?u32 = null,
+    /// The event it inverts (restore: the object's first touch) and that
+    /// event's session step.
+    of: u64,
+    step: u32,
+    /// Planned but not to be run: the object cannot be identified safely.
+    refused: ?[]const u8 = null,
+};
+
+/// A path rollback leaves as it is, with the reason.
+pub const Left = struct {
+    path: []const u8,
+    step: u32,
+    why: Why,
+    detail: []const u8 = "",
+
+    pub const Why = enum {
+        /// Its class is never restored (log, cache, ...); detail = class.
+        class,
+        /// Beneath the state dir.
+        state_dir,
+        /// Original content was not saved; detail = reason.
+        uncaptured,
+        /// No original state in the log (first seen after a change).
+        no_original,
+        /// Created in the session, identity never learned (no `identity`
+        /// and no `final` id): removing by name alone could remove
+        /// something else; detail = reason.
+        unidentified,
+    };
+};
+
+pub const Plan = struct {
+    steps: []Step,
+    left: []Left,
+    /// The whole transaction cannot be rolled back (yet).
+    refused: ?[]const u8 = null,
+};
+
+pub const Options = struct {
+    /// `--to`: not before step 7.
+    to_checkpoint: ?u32 = null,
+};
+
+pub const Error = error{ OutOfMemory, ToNotSupported };
+
+const Builder = struct {
+    m: *const Model,
+    a: std.mem.Allocator,
+    /// The reverse replay's view: path -> object and object -> a path.
+    cur: std.StringHashMapUnmanaged(u32) = .empty,
+    where: []?[]const u8,
+    recreated: []bool,
+    steps: std.ArrayList(Step) = .empty,
+    left: std.ArrayList(Left) = .empty,
+    left_seen: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn set(b: *Builder, p: []const u8, o: u32) !void {
+        try b.cur.put(b.a, p, o);
+        b.where[o] = p;
+    }
+
+    fn clear(b: *Builder, p: []const u8) void {
+        if (b.cur.fetchRemove(p)) |kv| {
+            if (b.where[kv.value]) |w| if (std.mem.eql(u8, w, p)) {
+                b.where[kv.value] = null;
+            };
+        }
+    }
+
+    fn moveTree(b: *Builder, from: []const u8, to: []const u8) !void {
+        const Mv = struct { old: []const u8, new: []const u8, obj: u32 };
+        var moved: std.ArrayList(Mv) = .empty;
+        var it = b.cur.iterator();
+        while (it.next()) |kv| {
+            const p = kv.key_ptr.*;
+            if (std.mem.eql(u8, p, from)) {
+                try moved.append(b.a, .{ .old = p, .new = to, .obj = kv.value_ptr.* });
+            } else if (model.isBeneath(p, from)) {
+                try moved.append(b.a, .{ .old = p, .new = try std.mem.concat(b.a, u8, &.{ to, p[from.len..] }), .obj = kv.value_ptr.* });
+            }
+        }
+        for (moved.items) |mv| _ = b.cur.remove(mv.old);
+        for (moved.items) |mv| try b.set(mv.new, mv.obj);
+    }
+
+    fn leave(b: *Builder, path: []const u8, step: u32, why: Left.Why, detail: []const u8) !void {
+        const g = try b.left_seen.getOrPut(b.a, path);
+        if (g.found_existing) return;
+        try b.left.append(b.a, .{ .path = path, .step = step, .why = why, .detail = detail });
+    }
+
+    /// Whether rollback may act on pre-session object `o`, judged by its
+    /// original name; records why not.
+    fn mayRestore(b: *Builder, o: u32, step: u32) !bool {
+        const ob = b.m.obj(o);
+        const p = ob.original_path;
+        if (b.m.underStateDir(p)) {
+            try b.leave(p, step, .state_dir, "");
+            return false;
+        }
+        const c = pathclass.classify(p);
+        if (pathclass.policy(c).restore == .never) {
+            try b.leave(p, step, .class, c.name());
+            return false;
+        }
+        return true;
+    }
+
+    /// Whether `o`'s original can be written back (content saved).
+    fn haveOriginal(b: *Builder, o: u32, step: u32) !bool {
+        const ob = b.m.obj(o);
+        if (ob.original == null) {
+            try b.leave(ob.original_path, step, .no_original, "");
+            return false;
+        }
+        if (ob.uncaptured) |r| {
+            try b.leave(ob.original_path, step, .uncaptured, r);
+            return false;
+        }
+        if (std.mem.eql(u8, ob.kind, "file") and Value.str(ob.original.?.get("sha256")) == null) {
+            try b.leave(ob.original_path, step, .uncaptured, "content not saved");
+            return false;
+        }
+        return true;
+    }
+
+    fn mayRemove(b: *Builder, p: []const u8) bool {
+        if (b.m.underStateDir(p)) return false;
+        return pathclass.policy(pathclass.classify(p)).restore != .never;
+    }
+
+    fn add(b: *Builder, s: Step) !void {
+        try b.steps.append(b.a, s);
+    }
+
+    fn event(b: *Builder, e: *const model.Ev) !void {
+        const m = b.m;
+        const o = e.obj orelse return;
+        const ob = m.obj(o);
+        const path = e.path orelse return;
+        switch (e.eff) {
+            .create, .mkdir, .symlink => try b.undoCreate(e, o),
+            .link => {
+                if (e.raw.get("id") == null) return b.undoCreate(e, o); // O_TMPFILE
+                // A name the session added to an existing object.
+                if (!b.mayRemove(path)) return b.leave(path, e.step, .class, pathclass.classify(path).name());
+                if (b.cur.get(path) != null) {
+                    try b.add(.{ .kind = .unlink, .path = path, .obj = o, .of = e.seq, .step = e.step });
+                    b.clear(path);
+                }
+            },
+            .unlink, .rmdir => {
+                if (ob.origin == .created) return;
+                if (!try b.mayRestore(o, e.step) or !try b.haveOriginal(o, e.step))
+                    return b.add(.{ .kind = .keep, .path = path, .obj = o, .of = e.seq, .step = e.step });
+                try b.add(.{ .kind = .recreate, .path = path, .obj = o, .of = e.seq, .step = e.step });
+                try b.set(path, o);
+                b.recreated[o] = true;
+            },
+            .rename => {
+                const to = e.to orelse return;
+                if (Value.boolean(e.raw.get("exchange"))) {
+                    try b.add(.{ .kind = .exchange, .path = path, .from = to, .obj = o, .other = e.to_obj, .of = e.seq, .step = e.step });
+                    const tmp = try std.fmt.allocPrint(b.a, "\x00xchg{d}", .{e.seq});
+                    try b.moveTree(to, tmp);
+                    try b.moveTree(path, to);
+                    try b.moveTree(tmp, path);
+                    return;
+                }
+                const back = if (ob.origin == .created)
+                    std.mem.eql(u8, ob.kind, "dir")
+                else
+                    try b.mayRestore(o, e.step);
+                if (back) {
+                    const src = if (b.cur.get(to) == o) to else (b.where[o] orelse to);
+                    try b.add(.{ .kind = .move, .path = path, .from = src, .obj = o, .of = e.seq, .step = e.step });
+                    try b.moveTree(src, path);
+                }
+                const r = e.to_obj orelse return;
+                const rb = m.obj(r);
+                if (rb.origin == .created) return; // the session destroyed its own object
+                if (!try b.mayRestore(r, e.step) or !try b.haveOriginal(r, e.step)) {
+                    // The session's object stays where the original was.
+                    if (!back and b.cur.get(to) == o) b.clear(to);
+                    return;
+                }
+                if (!back and b.cur.get(to) == o) {
+                    try b.add(.{ .kind = .replace, .path = to, .obj = r, .displaces = o, .of = e.seq, .step = e.step });
+                    b.clear(to);
+                } else {
+                    try b.add(.{ .kind = .recreate, .path = to, .obj = r, .of = e.seq, .step = e.step });
+                }
+                try b.set(to, r);
+                b.recreated[r] = true;
+            },
+            else => {},
+        }
+    }
+
+    fn undoCreate(b: *Builder, e: *const model.Ev, o: u32) !void {
+        const p = b.where[o] orelse return; // replaced or removed in the session
+        if (!b.mayRemove(p)) {
+            if (b.m.underStateDir(p)) return b.leave(p, e.step, .state_dir, "");
+            return b.leave(p, e.step, .class, pathclass.classify(p).name());
+        }
+        const ob = b.m.obj(o);
+        if (ob.id == null) return b.leave(p, e.step, .unidentified, ob.identity_null orelse "no identity event");
+        try b.add(.{ .kind = .remove, .path = p, .obj = o, .of = e.seq, .step = e.step });
+        b.clear(p);
+    }
+
+    /// Content and metadata of pre-session objects still in place.
+    fn restores(b: *Builder) !void {
+        const m = b.m;
+        var files: std.ArrayList(Step) = .empty;
+        var dirs: std.ArrayList(Step) = .empty;
+        for (m.objs.items, 0..) |ob, i| {
+            const o: u32 = @intCast(i);
+            if (ob.origin != .pre or !ob.touched or b.recreated[o]) continue;
+            const p = b.where[o] orelse continue;
+            if (!try b.mayRestore(o, ob.first_step)) continue;
+            if (!try b.haveOriginal(o, ob.first_step)) continue;
+            const s = Step{ .kind = .restore, .path = p, .obj = o, .of = ob.first_seq, .step = ob.first_step };
+            if (std.mem.eql(u8, ob.kind, "dir")) try dirs.append(b.a, s) else try files.append(b.a, s);
+        }
+        std.mem.sort(Step, files.items, {}, byPath);
+        std.mem.sort(Step, dirs.items, {}, deepestFirst);
+        try b.steps.appendSlice(b.a, files.items);
+        try b.steps.appendSlice(b.a, dirs.items);
+    }
+
+    /// `remove P X` followed by `recreate P O` or `move S -> P` (nothing in
+    /// between touching P, its parents or anything beneath it) becomes one
+    /// atomic step: P is never missing.
+    fn merge(b: *Builder) void {
+        var i: usize = 0;
+        while (i < b.steps.items.len) {
+            const s = b.steps.items[i];
+            if (s.kind != .remove) {
+                i += 1;
+                continue;
+            }
+            var j = i + 1;
+            const hit: ?usize = while (j < b.steps.items.len) : (j += 1) {
+                if (touches(b.steps.items[j], s.path)) break j;
+            } else null;
+            if (hit) |h| {
+                const t = &b.steps.items[h];
+                if (t.kind == .keep and std.mem.eql(u8, t.path, s.path)) {
+                    _ = b.steps.orderedRemove(h);
+                    _ = b.steps.orderedRemove(i);
+                    continue;
+                }
+                const dir = std.mem.eql(u8, b.m.obj(s.obj).kind, "dir");
+                if (!dir and std.mem.eql(u8, t.path, s.path) and t.displaces == null and (t.kind == .recreate or t.kind == .move)) {
+                    if (t.kind == .recreate) t.kind = .replace;
+                    t.displaces = s.obj;
+                    _ = b.steps.orderedRemove(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        i = 0;
+        while (i < b.steps.items.len) {
+            if (b.steps.items[i].kind == .keep) _ = b.steps.orderedRemove(i) else i += 1;
+        }
+    }
+
+    fn refuseUnidentified(b: *Builder) void {
+        for (b.steps.items) |*s| {
+            inline for (.{ "obj", "displaces", "other" }) |f| {
+                const x: ?u32 = @field(s, f);
+                if (x) |o| if (b.m.obj(o).dev) |dev| if (b.m.deviceProblem(dev)) |why| {
+                    s.refused = why;
+                };
+            }
+        }
+    }
+};
+
+fn related(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b) or model.isBeneath(a, b) or model.isBeneath(b, a);
+}
+
+fn touches(s: Step, p: []const u8) bool {
+    if (related(s.path, p)) return true;
+    if (s.from) |f| if (related(f, p)) return true;
+    return false;
+}
+
+fn byPath(_: void, x: Step, y: Step) bool {
+    return std.mem.order(u8, x.path, y.path) == .lt;
+}
+
+fn deepestFirst(_: void, x: Step, y: Step) bool {
+    const dx = std.mem.count(u8, x.path, "/");
+    const dy = std.mem.count(u8, y.path, "/");
+    if (dx != dy) return dx > dy;
+    return std.mem.order(u8, x.path, y.path) == .lt;
+}
+
+/// Why the whole transaction cannot be rolled back yet, or null.
+fn refusal(m: *const Model) ?[]const u8 {
+    for (m.events) |*e| {
+        if (e.obj == null) continue;
+        inline for (.{ "path", "to" }) |f| {
+            if (@field(e, f)) |p| if (pathclass.classify(p) == .dpkg_db)
+                return "the session changed the package database: package rollback comes in phase 2b";
+        }
+    }
+    return null;
+}
+
+/// The plan lives in the model's arena (freed by `Model.deinit`).
+pub fn plan(m: *Model, opts: Options) Error!Plan {
+    if (opts.to_checkpoint != null) return error.ToNotSupported;
+    const al = m.alloc();
+    const n = m.objs.items.len;
+    var b = Builder{
+        .m = m,
+        .a = al,
+        .where = try al.alloc(?[]const u8, n),
+        .recreated = try al.alloc(bool, n),
+    };
+    @memset(b.where, null);
+    @memset(b.recreated, false);
+    var it = m.names.iterator();
+    while (it.next()) |kv| try b.set(kv.key_ptr.*, kv.value_ptr.*);
+    if (refusal(m)) |r| return .{ .steps = &.{}, .left = &.{}, .refused = r };
+    var i = m.events.len;
+    while (i > 0) {
+        i -= 1;
+        try b.event(&m.events[i]);
+    }
+    try b.restores();
+    b.merge();
+    b.refuseUnidentified();
+    return .{ .steps = b.steps.items, .left = b.left.items };
+}
+
+// ------------------------------------------------------------------ text
+
+/// The plan as `rollback --dry-run` prints it: steps in execution order,
+/// grouped by the session step that caused them; then what is left as it
+/// is, and what rollback does not cover.
+pub fn render(gpa: std.mem.Allocator, m: *const Model, p: Plan) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const txid = Value.str(m.meta.get("txid")) orelse "?";
+    if (p.refused) |r| {
+        try out.print(gpa, "rollback of {s} refused: {s}\n", .{ txid, r });
+        return out.toOwnedSlice(gpa);
+    }
+    try out.print(gpa, "rollback plan for {s}: {d} action{s}\n", .{ txid, p.steps.len, if (p.steps.len == 1) "" else "s" });
+    var last_step: ?u32 = null;
+    var in_restores = false;
+    for (p.steps) |s| {
+        if (s.kind == .restore and !in_restores) {
+            in_restores = true;
+            try out.appendSlice(gpa, "then content and metadata:\n");
+        }
+        if (!in_restores and last_step != s.step) {
+            last_step = s.step;
+            const label = m.stepLabel(s.step);
+            if (label.len > 0) {
+                try out.print(gpa, "step {d}  {s}\n", .{ s.step, label });
+            } else try out.print(gpa, "step {d}\n", .{s.step});
+        }
+        try out.print(gpa, "  {s: <9} ", .{s.kind.word()});
+        switch (s.kind) {
+            .move => try out.print(gpa, "{s} -> {s}", .{ s.from.?, s.path }),
+            .exchange => try out.print(gpa, "{s} <-> {s}", .{ s.path, s.from.? }),
+            else => try out.appendSlice(gpa, s.path),
+        }
+        switch (s.kind) {
+            .replace => try out.appendSlice(gpa, "  (original back, the session's file goes)"),
+            .recreate => try out.appendSlice(gpa, "  (removed in the session)"),
+            .remove => try out.appendSlice(gpa, "  (new in the session)"),
+            .unlink => try out.appendSlice(gpa, "  (link added in the session)"),
+            .restore => try out.print(gpa, "  (changed in step {d})", .{s.step}),
+            .move => if (s.displaces != null) try out.appendSlice(gpa, "  (over the session's file)"),
+            .exchange, .keep => {},
+        }
+        if (s.refused) |r| try out.print(gpa, "  REFUSED: {s}", .{r});
+        try out.append(gpa, '\n');
+    }
+    if (p.left.len > 0) {
+        try out.appendSlice(gpa, "left as they are:\n");
+        for (p.left) |l| {
+            switch (l.why) {
+                .class => try out.print(gpa, "  {s}  ({s}, never restored)\n", .{ l.path, l.detail }),
+                .state_dir => try out.print(gpa, "  {s}  (Hostgraph's state dir)\n", .{l.path}),
+                .uncaptured => try out.print(gpa, "  {s}  (original not saved: {s})\n", .{ l.path, l.detail }),
+                .no_original => try out.print(gpa, "  {s}  (original state not recorded)\n", .{l.path}),
+                .unidentified => try out.print(gpa, "  {s}  (created in the session, identity unknown: {s})\n", .{ l.path, l.detail }),
+            }
+        }
+    }
+    var covered = true;
+    for (m.notes.items) |n| if (n.kind == .not_covered) {
+        if (covered) try out.appendSlice(gpa, "not covered:\n");
+        covered = false;
+        try out.print(gpa, "  step {d}  {s}", .{ n.step, n.text });
+        if (n.path) |x| try out.print(gpa, " ({s})", .{x});
+        try out.append(gpa, '\n');
+    };
+    var anomalies = true;
+    for (m.notes.items) |n| if (n.kind == .anomaly) {
+        if (anomalies) try out.appendSlice(gpa, "log anomalies:\n");
+        anomalies = false;
+        try out.print(gpa, "  seq {d}  {s}: {s}\n", .{ n.seq, n.path orelse "-", n.text });
+    };
+    if (!m.has_final) try out.print(gpa, "the session did not end cleanly (no final events): changes after seq {d} ({s}) are judged by identity and ctime\n", .{ m.last_seq, m.last_ts });
+    return out.toOwnedSlice(gpa);
+}
+
+// ------------------------------------------------------------------ tests
+
+const TestLog = model.TestLog;
+
+fn goalLog(a: std.mem.Allocator) ![]const u8 {
+    // The 2a Goal session in /e:
+    //   step 1  sed -i s/80/8080/ site.conf
+    //   step 3  mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
+    //   step 4  setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
+    var l = TestLog{ .a = a };
+    try l.ev(1, "\"op\":\"step\",\"path\":null,\"line\":\"sed -i s/80/8080/ site.conf\",\"before\":null,\"after\":null");
+    try l.ev(1, "\"op\":\"create\",\"path\":\"/e/sedX1\",\"flags\":194,\"before\":null,\"after\":null"); // 1
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/sedX1\",\"id\":{s},\"of\":1,\"before\":null,\"after\":null", .{try l.id(10, "file")}));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/sedX1\",\"to\":\"/e/site.conf\",\"id\":{s},\"prior\":1,\"to_before\":{s},\"to_id\":{s},\"before\":null,\"after\":null", .{ try l.id(10, "file"), try l.before(1, "file", "s0"), try l.id(1, "file") }));
+    try l.ev(2, "\"op\":\"checkpoint\",\"path\":null,\"n\":1,\"label\":\"port changed\",\"before\":null,\"after\":null");
+    try l.ev(3, "\"op\":\"step\",\"path\":null,\"line\":\"mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/\",\"before\":null,\"after\":null");
+    try l.ev(3, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/conf.d\",\"to\":\"/e/conf.d.old\",\"id\":{s},\"to_before\":null,\"before\":{s},\"after\":null", .{ try l.id(2, "dir"), try l.before(2, "dir", "") }));
+    try l.ev(3, "\"op\":\"mkdir\",\"path\":\"/e/conf.d\",\"before\":null,\"after\":null"); // 7
+    try l.ev(3, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/conf.d\",\"id\":{s},\"of\":7,\"before\":null,\"after\":null", .{try l.id(11, "dir")}));
+    try l.ev(3, "\"op\":\"create\",\"path\":\"/e/conf.d/a.conf\",\"flags\":193,\"before\":null,\"after\":null"); // 9
+    try l.ev(3, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/conf.d/a.conf\",\"id\":{s},\"of\":9,\"before\":null,\"after\":null", .{try l.id(12, "file")}));
+    try l.ev(3, try std.fmt.allocPrint(a, "\"op\":\"chmod\",\"path\":\"/e/conf.d/a.conf\",\"id\":{s},\"new_mode\":420,\"prior\":9,\"before\":null,\"after\":null", .{try l.id(12, "file")}));
+    try l.ev(4, "\"op\":\"step\",\"path\":null,\"line\":\"setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf\",\"before\":null,\"after\":null");
+    try l.ev(4, try std.fmt.allocPrint(a, "\"op\":\"setxattr\",\"path\":\"/e/key.pem\",\"id\":{s},\"xattr\":\"system.posix_acl_access\",\"before\":{s},\"after\":null", .{ try l.id(3, "file"), try l.before(3, "file", "k0") }));
+    try l.ev(4, try std.fmt.allocPrint(a, "\"op\":\"setattr\",\"path\":\"/e/site.conf\",\"id\":{s},\"flags_before\":0,\"flags_new\":16,\"prior\":1,\"before\":null,\"after\":null", .{try l.id(10, "file")}));
+    try l.ev(4, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"/e/legacy.conf\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(4, "file"), try l.before(4, "file", "l0") }));
+    // Logs and caches: changed and created, never restored.
+    try l.ev(4, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/var/log/demo.log\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(5, "file"), try l.before(5, "file", "g0") }));
+    try l.ev(4, "\"op\":\"create\",\"path\":\"/var/cache/demo/new.bin\",\"flags\":577,\"before\":null,\"after\":null"); // 17
+    try l.ev(4, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/var/cache/demo/new.bin\",\"id\":{s},\"of\":17,\"before\":null,\"after\":null", .{try l.id(13, "file")}));
+    const finals = [_]struct { p: []const u8, n: u32, k: []const u8 }{
+        .{ .p = "/e/conf.d", .n = 11, .k = "dir" },
+        .{ .p = "/e/conf.d.old", .n = 2, .k = "dir" },
+        .{ .p = "/e/conf.d/a.conf", .n = 12, .k = "file" },
+        .{ .p = "/e/key.pem", .n = 3, .k = "file" },
+        .{ .p = "/e/site.conf", .n = 10, .k = "file" },
+        .{ .p = "/var/log/demo.log", .n = 5, .k = "file" },
+        .{ .p = "/var/cache/demo/new.bin", .n = 13, .k = "file" },
+    };
+    for (finals) |f| try l.ev(0, try std.fmt.allocPrint(a, "\"op\":\"final\",\"path\":\"{s}\",\"id\":{s},\"state\":{{\"kind\":\"{s}\"}},\"before\":null,\"after\":null", .{ f.p, try l.id(f.n, f.k), f.k }));
+    for ([_][]const u8{ "/e/legacy.conf", "/e/sedX1" }) |p| try l.ev(0, try std.fmt.allocPrint(a, "\"op\":\"final\",\"path\":\"{s}\",\"state\":null,\"before\":null,\"after\":null", .{p}));
+    return l.buf.items;
+}
+
+test "plan: the Goal session" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const m = try model.load(t.allocator, model.test_meta, try goalLog(arena.allocator()));
+    defer m.deinit();
+    const p = try plan(m, .{});
+    const txt = try render(t.allocator, m, p);
+    defer t.allocator.free(txt);
+    try t.expectEqualStrings(
+        \\rollback plan for 20261210T091502.114Z-a1b2c3: 6 actions
+        \\step 4  setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
+        \\  recreate  /e/legacy.conf  (removed in the session)
+        \\step 3  mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
+        \\  remove    /e/conf.d/a.conf  (new in the session)
+        \\  remove    /e/conf.d  (new in the session)
+        \\  move back /e/conf.d.old -> /e/conf.d
+        \\step 1  sed -i s/80/8080/ site.conf
+        \\  replace   /e/site.conf  (original back, the session's file goes)
+        \\then content and metadata:
+        \\  restore   /e/key.pem  (changed in step 4)
+        \\left as they are:
+        \\  /var/cache/demo/new.bin  (cache, never restored)
+        \\  /var/log/demo.log  (log, never restored)
+        \\
+    , txt);
+    // The replace puts site.conf's original (object 0 in first-seen order
+    // is the sed temp file) back over the session's file.
+    const r = p.steps[4];
+    try t.expect(r.kind == .replace and m.obj(r.obj).origin == .pre and m.obj(r.displaces.?).origin == .created);
+}
+
+test "plan: unlink then create at the same path is one replace" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = TestLog{ .a = a };
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"/e/f\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.before(1, "file", "f0") }));
+    try l.ev(1, "\"op\":\"create\",\"path\":\"/e/f\",\"flags\":577,\"before\":null,\"after\":null");
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/f\",\"id\":{s},\"of\":1,\"before\":null,\"after\":null", .{try l.id(2, "file")}));
+    // A created file moved around: removed where it ends up, no moves.
+    try l.ev(2, "\"op\":\"create\",\"path\":\"/e/t\",\"flags\":577,\"before\":null,\"after\":null");
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/t\",\"id\":{s},\"of\":3,\"before\":null,\"after\":null", .{try l.id(3, "file")}));
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/t\",\"to\":\"/e/u\",\"id\":{s},\"prior\":3,\"to_before\":null,\"before\":null,\"after\":null", .{try l.id(3, "file")}));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    try t.expectEqual(@as(usize, 2), p.steps.len);
+    try t.expect(p.steps[0].kind == .remove and std.mem.eql(u8, p.steps[0].path, "/e/u"));
+    try t.expect(p.steps[1].kind == .replace and std.mem.eql(u8, p.steps[1].path, "/e/f") and p.steps[1].displaces != null);
+    const txt = try render(t.allocator, m, p);
+    defer t.allocator.free(txt);
+    try t.expect(std.mem.find(u8, txt, "did not end cleanly") != null);
+}
+
+test "plan: pre-session file moved into a new directory that is renamed" {
+    // mkdir n; mv f n/f; mv n m  -> move m/f back to f, move m back to n,
+    // remove n. The new directory is moved back so f's path is right.
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = TestLog{ .a = a };
+    try l.ev(1, "\"op\":\"mkdir\",\"path\":\"/e/n\",\"before\":null,\"after\":null");
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/n\",\"id\":{s},\"of\":0,\"before\":null,\"after\":null", .{try l.id(1, "dir")}));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/f\",\"to\":\"/e/n/f\",\"id\":{s},\"to_before\":null,\"before\":{s},\"after\":null", .{ try l.id(2, "file"), try l.before(2, "file", "f0") }));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/n\",\"to\":\"/e/m\",\"id\":{s},\"prior\":0,\"to_before\":null,\"before\":null,\"after\":null", .{try l.id(1, "dir")}));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    const txt = try render(t.allocator, m, p);
+    defer t.allocator.free(txt);
+    try t.expectEqualStrings(
+        \\rollback plan for 20261210T091502.114Z-a1b2c3: 3 actions
+        \\step 1
+        \\  move back /e/m -> /e/n
+        \\  move back /e/n/f -> /e/f
+        \\  remove    /e/n  (new in the session)
+        \\the session did not end cleanly (no final events): changes after seq 3 (2026-12-10T09:15:03.000Z) are judged by identity and ctime
+        \\
+    , txt);
+}
+
+test "plan: refusals" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = TestLog{ .a = a };
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/var/lib/dpkg/status\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.before(1, "file", "d0") }));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    try t.expect(p.refused != null and p.steps.len == 0);
+    try t.expectError(error.ToNotSupported, plan(m, .{ .to_checkpoint = 1 }));
+    // A device the filesystem map does not know: steps refused.
+    var l2 = TestLog{ .a = a };
+    try l2.ev(1, "\"op\":\"write\",\"path\":\"/srv/x\",\"id\":{\"dev\":\"0:61\",\"ino\":5,\"btime\":\"1.0\",\"kind\":\"file\"},\"before\":{\"kind\":\"file\",\"sha256\":\"x0\"},\"after\":null");
+    const m2 = try model.load(t.allocator, model.test_meta, l2.buf.items);
+    defer m2.deinit();
+    const p2 = try plan(m2, .{});
+    try t.expectEqual(@as(usize, 1), p2.steps.len);
+    try t.expectEqualStrings("device not in the filesystem map", p2.steps[0].refused.?);
+}
+
+test "plan: exchange, mv over a pre-session file, rmdir, uncaptured, edit beneath a renamed dir" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = TestLog{ .a = a };
+    // step 1: mv /e/a /e/b (both pre-session)
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/a\",\"to\":\"/e/b\",\"id\":{s},\"before\":{s},\"to_id\":{s},\"to_before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.before(1, "file", "a0"), try l.id(2, "file"), try l.before(2, "file", "b0") }));
+    // step 2: exchange /e/x <-> /e/y
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/x\",\"to\":\"/e/y\",\"exchange\":true,\"id\":{s},\"before\":{s},\"to_id\":{s},\"to_before\":{s},\"after\":null", .{ try l.id(3, "file"), try l.before(3, "file", "x0"), try l.id(4, "file"), try l.before(4, "file", "y0") }));
+    // step 3: rm -r /e/d (pre-session dir with one file)
+    try l.ev(3, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"/e/d/f\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(5, "file"), try l.before(5, "file", "f0") }));
+    try l.ev(3, try std.fmt.allocPrint(a, "\"op\":\"rmdir\",\"path\":\"/e/d\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(6, "dir"), try l.before(6, "dir", "") }));
+    // step 4: mv /e/new /e/big where /e/big (pre-session) was too large to save
+    try l.ev(4, "\"op\":\"create\",\"path\":\"/e/new\",\"flags\":577,\"before\":null,\"after\":null"); // 4
+    try l.ev(4, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/new\",\"id\":{s},\"of\":4,\"before\":null,\"after\":null", .{try l.id(7, "file")}));
+    try l.ev(4, try std.fmt.allocPrint(a, "\"op\":\"uncaptured\",\"for\":\"rename\",\"path\":\"/e/big\",\"id\":{s},\"reason\":\"file over --max-copy-size\",\"before\":{{\"kind\":\"file\",\"mode\":420}},\"after\":null", .{try l.id(8, "file")}));
+    try l.ev(4, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/new\",\"to\":\"/e/big\",\"id\":{s},\"prior\":4,\"to_id\":{s},\"to_prior\":6,\"before\":null,\"after\":null", .{ try l.id(7, "file"), try l.id(8, "file") }));
+    // step 5: mv /e/etc /e/etc2; edit /e/etc2/c
+    try l.ev(5, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/etc\",\"to\":\"/e/etc2\",\"id\":{s},\"before\":{s},\"to_before\":null,\"after\":null", .{ try l.id(9, "dir"), try l.before(9, "dir", "") }));
+    try l.ev(5, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/e/etc2/c\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(10, "file"), try l.before(10, "file", "c0") }));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    const txt = try render(t.allocator, m, p);
+    defer t.allocator.free(txt);
+    try t.expectEqualStrings(
+        \\rollback plan for 20261210T091502.114Z-a1b2c3: 7 actions
+        \\step 5
+        \\  move back /e/etc2 -> /e/etc
+        \\step 3
+        \\  recreate  /e/d  (removed in the session)
+        \\  recreate  /e/d/f  (removed in the session)
+        \\step 2
+        \\  swap back /e/x <-> /e/y
+        \\step 1
+        \\  move back /e/b -> /e/a
+        \\  recreate  /e/b  (removed in the session)
+        \\then content and metadata:
+        \\  restore   /e/etc/c  (changed in step 5)
+        \\left as they are:
+        \\  /e/big  (original not saved: file over --max-copy-size)
+        \\the session did not end cleanly (no final events): changes after seq 9 (2026-12-10T09:15:09.000Z) are judged by identity and ctime
+        \\
+    , txt);
+}
+
+test "plan: a session file over an original that cannot be put back stays" {
+    // rm /e/f (too large to save); echo > /e/f  -> nothing to do at /e/f.
+    // rm /var/log/l; echo > /var/log/l  -> logs are never restored.
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = TestLog{ .a = a };
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"uncaptured\",\"for\":\"unlink\",\"path\":\"/e/f\",\"id\":{s},\"reason\":\"file over --max-copy-size\",\"before\":{{\"kind\":\"file\"}},\"after\":null", .{try l.id(1, "file")}));
+    try l.ev(1, "\"op\":\"create\",\"path\":\"/e/f\",\"flags\":577,\"before\":null,\"after\":null");
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/f\",\"id\":{s},\"of\":1,\"before\":null,\"after\":null", .{try l.id(2, "file")}));
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"/var/log/l\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(3, "file"), try l.before(3, "file", "l0") }));
+    try l.ev(2, "\"op\":\"create\",\"path\":\"/var/log/l\",\"flags\":577,\"before\":null,\"after\":null");
+    // A created file elsewhere is still removed.
+    try l.ev(2, "\"op\":\"create\",\"path\":\"/e/g\",\"flags\":577,\"before\":null,\"after\":null");
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/g\",\"id\":{s},\"of\":5,\"before\":null,\"after\":null", .{try l.id(4, "file")}));
+    // One whose identity never came (crash): left, reported.
+    try l.ev(2, "\"op\":\"create\",\"path\":\"/e/h\",\"flags\":577,\"before\":null,\"after\":null");
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    try t.expectEqual(@as(usize, 1), p.steps.len);
+    try t.expect(p.steps[0].kind == .remove and std.mem.eql(u8, p.steps[0].path, "/e/g"));
+    try t.expectEqual(@as(usize, 3), p.left.len);
+    try t.expect(p.left[0].why == .unidentified and std.mem.eql(u8, p.left[0].path, "/e/h"));
+}
