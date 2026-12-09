@@ -488,7 +488,9 @@ pub fn changes(m: *const Model, a: std.mem.Allocator, idxs: []const u32) ![]Chan
                     ag.created_by = e.eff;
                     ag.created_raw = e.raw;
                 }
-                if (e.eff == .create) ag.content = true;
+                // New content, or a path removed and created again (dpkg's
+                // status-old: unlink + link).
+                if (e.eff == .create or e.eff == .link or ag.pre) ag.content = true;
             },
             .write, .truncate => {
                 ag.mutated = true;

@@ -181,11 +181,23 @@ pub fn fitCommand(a: std.mem.Allocator, s: []const u8, max: usize, st: Style) ![
     return fitMiddle(a, out.items, max, st);
 }
 
+/// argv for display: arguments that are empty or contain blanks or quotes
+/// are single-quoted, so `postinst configure ''` and `checkpoint 'after mv'`
+/// read as they were passed.
 fn joinArgv(a: std.mem.Allocator, argv: []const []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (argv, 0..) |x, i| {
         if (i > 0) try out.append(a, ' ');
-        try out.appendSlice(a, x);
+        const plain = x.len > 0 and std.mem.findAny(u8, x, " \t\n'\"") == null;
+        if (plain) {
+            try out.appendSlice(a, x);
+            continue;
+        }
+        try out.append(a, '\'');
+        for (x) |ch| {
+            if (ch == '\'') try out.appendSlice(a, "'\\''") else try out.append(a, ch);
+        }
+        try out.append(a, '\'');
     }
     return out.items;
 }
@@ -213,6 +225,9 @@ pub const Detail = struct {
     text: []const u8,
     lines: ?Lines = null,
     original_saved: bool = false,
+    /// Opened for writing, but the file is byte for byte the saved original
+    /// now (lock files, `touch`). Hidden in --tree unless --all.
+    unchanged: bool = false,
 };
 
 fn plural(n: usize) []const u8 {
@@ -277,12 +292,16 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
             if (c.content and std.mem.eql(u8, kind, "file")) {
                 const cur = files.current(files.ctx, final_path);
                 const old: Blob = if (sha) |h| files.blob(files.ctx, h) else .missing;
-                if (cur == .data and old == .data and diff.isText(cur.data) and diff.isText(old.data)) {
+                const only_content = c.mode_to == null and c.uid_to == null and c.gid_to == null and !c.xattr;
+                if (c.kind == .changed and only_content and cur == .data and old == .data and std.mem.eql(u8, cur.data, old.data)) {
+                    d.unchanged = true;
+                    try parts.append(a, "unchanged now");
+                } else if (cur == .data and old == .data and diff.isText(cur.data) and diff.isText(old.data)) {
                     const cnt = try diff.count(a, old.data, cur.data, 4096);
                     d.lines = .{ .added = cnt.added, .removed = cnt.removed, .approximate = cnt.approximate };
                     const approx = if (cnt.approximate) " (approx.)" else "";
                     if (cnt.added == 0 and cnt.removed == 0) {
-                        if (c.kind == .changed) try parts.append(a, "same text");
+                        if (c.kind == .changed) try parts.append(a, "same lines");
                     } else if (cnt.added == cnt.removed) {
                         try parts.append(a, try std.fmt.allocPrint(a, "~{d} line{s}{s}", .{ cnt.added, plural(cnt.added), approx }));
                     } else {
@@ -643,6 +662,7 @@ pub fn tree(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Fi
     try o.line(&.{""});
 
     var hidden: usize = 0;
+    var unchanged_hidden: usize = 0;
     var daemon_shown = false;
     var cp_i: usize = 0;
     var shown: usize = 0;
@@ -650,7 +670,16 @@ pub fn tree(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Fi
         while (cp_i < m.checkpoints.len and m.checkpoints[cp_i].seq < s.first_seq) : (cp_i += 1) {
             try checkpointLine(&o, m.checkpoints[cp_i]);
         }
-        const cs = try model.changes(m, a, s.events.items);
+        const cs_all = try model.changes(m, a, s.events.items);
+        var kept: std.ArrayList(Change) = .empty;
+        for (cs_all) |c| {
+            if (!st.all and (try detail(m, a, c, files, st)).unchanged) {
+                unchanged_hidden += 1;
+                continue;
+            }
+            try kept.append(a, c);
+        }
+        const cs = kept.items;
         // Nodes: processes with changes, plus daemon clients.
         var nodes: std.AutoArrayHashMapUnmanaged(i32, std.ArrayList(Change)) = .empty;
         for (cs) |c| {
@@ -707,6 +736,9 @@ pub fn tree(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Fi
     if (hidden > 0) {
         try o.line(&.{ "(", try std.fmt.allocPrint(a, "{d} step{s} without changes hidden; --all shows them)", .{ hidden, plural(hidden) }) });
     }
+    if (unchanged_hidden > 0) {
+        try o.line(&.{ "(", try std.fmt.allocPrint(a, "{d} file{s} opened for writing but unchanged now hidden)", .{ unchanged_hidden, plural(unchanged_hidden) }) });
+    }
     if (daemon_shown) {
         try o.line(&.{"(executed by systemd): a daemon outside the session does the work;"});
         try o.line(&.{"what it changes is not recorded."});
@@ -753,6 +785,7 @@ fn writeChange(w: *jw.W, a: std.mem.Allocator, m: *const Model, c: Change, files
     if (c.to) |t| try w.fieldStr("to", t);
     try w.fieldStr("change", @tagName(c.kind));
     try w.fieldStr("detail", d.text);
+    try w.fieldBool("unchanged_now", d.unchanged);
     try w.fieldBool("original_saved", d.original_saved);
     try w.fieldOptStr("uncaptured", c.uncaptured);
     if (d.lines) |l| {
@@ -784,8 +817,6 @@ pub fn showJson(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files
     try w.fieldStr("lines_against", "current files");
     try w.fieldBool("log_partial_tail", m.partial_tail);
     try w.fieldInt("log_bad_lines", m.bad_lines);
-    try w.key("meta");
-    try writeValue(&w, m.meta.raw);
     try w.key("checkpoints");
     try w.beginArray();
     for (m.checkpoints) |cp| {
@@ -839,6 +870,8 @@ pub fn showJson(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files
     try w.beginArray();
     for (try model.changes(m, a, try model.allEvents(m, a))) |c| try writeChange(&w, a, m, c, files);
     try w.endArray();
+    try w.key("meta");
+    try writeValue(&w, m.meta.raw);
     try w.endObject();
     try buf.append(a, '\n');
     return gpa.dupe(u8, buf.items);
@@ -1068,4 +1101,32 @@ test "safe and fit" {
     try std.testing.expectEqualStrings("…/default", try fitPath(a, "/etc/nginx/sites-enabled/default", 12, st));
     try std.testing.expectEqualStrings("sed -i s/a/b/ …/default", try fitCommand(a, "sed -i s/a/b/ /etc/nginx/sites-enabled/default", 30, st));
     try std.testing.expectEqual(@as(usize, 10), cols(try fitMiddle(a, "abcdefghijklmnopqrstuvwxyz", 10, st)));
+}
+
+test "unchanged files and quoted argv" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = "{\"kind\":\"file\",\"mode\":420,\"uid\":0,\"gid\":0,\"size\":2,\"nlink\":1,\"ino\":5,\"sha256\":\"aa11\"}";
+    const log =
+        "{\"v\":1,\"seq\":0,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":300,\"ppid\":101,\"chain\":[\"bash\"],\"op\":\"exec\",\"path\":\"/usr/bin/p\",\"argv\":[\"p\",\"configure\",\"\",\"a b\"],\"before\":null,\"after\":null}\n" ++
+        "{\"v\":1,\"seq\":1,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":300,\"ppid\":101,\"chain\":[\"bash\",\"p\"],\"op\":\"write\",\"path\":\"/var/lock/x\",\"before\":" ++ f ++ ",\"after\":null}\n" ++
+        "{\"v\":1,\"seq\":2,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":300,\"ppid\":101,\"chain\":[\"bash\",\"p\"],\"op\":\"create\",\"path\":\"/etc/new\",\"before\":null,\"after\":null}\n";
+    const m = try model.load(std.testing.allocator, model.testing_meta, log);
+    defer freeModel(m);
+    const Files2 = struct {
+        fn current(_: *anyopaque, path: []const u8) Blob {
+            if (std.mem.eql(u8, path, "/var/lock/x")) return .{ .data = "w\n" }; // same as the blob
+            return .{ .data = "n\n" };
+        }
+    };
+    const files = Files{ .ctx = &TestFiles.dummy, .current = Files2.current, .blob = TestFiles.blob };
+    const t = try tree(a, m, "finished", files, .{});
+    try std.testing.expect(std.mem.find(u8, t, "/var/lock/x") == null);
+    try std.testing.expect(std.mem.find(u8, t, "(1 file opened for writing but unchanged now hidden)") != null);
+    try std.testing.expect(std.mem.find(u8, t, "step 1  p configure '' 'a b'") != null);
+    const ta = try tree(a, m, "finished", files, .{ .all = true });
+    try std.testing.expect(std.mem.find(u8, ta, "/var/lock/x  unchanged now") != null);
+    const s = try show(a, m, "finished", files, .{});
+    try std.testing.expect(std.mem.find(u8, s, "M  /var/lock/x  unchanged now") != null);
 }
