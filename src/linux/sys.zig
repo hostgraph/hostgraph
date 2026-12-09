@@ -387,6 +387,10 @@ pub const DirIter = struct {
 };
 
 // ---------------------------------------------------------------- process
+pub fn geteuid() u32 {
+    return @truncate(linux.syscall0(.geteuid));
+}
+
 pub fn getpid() i32 {
     return @intCast(linux.syscall0(.getpid));
 }

@@ -140,7 +140,10 @@ root's own activity outside any step.
   Processes started between lines (e.g. command substitutions in `PS1`)
   follow the process rule. Attribution is by process start time
   (`/proc/<pid>/stat` field 22), so it is independent of when the event
-  happens.
+  happens. Everything the shell starts before the first typed line (bash
+  startup files: `/etc/bash.bashrc`, `~/.bashrc`, `lesspipe`, `dircolors`,
+  ...; the first prompt's `PROMPT_COMMAND` and `PS1` substitutions) is step
+  0, "session shell"; typed lines start at step 1.
 - **Process rule** (trace sessions, `sh`/dash, and bash once the user removes
   the hooks): each direct child of the session root starts a new step,
   descendants inherit their parent's. Steps are numbered when they first
@@ -161,7 +164,13 @@ started (for shells, e.g. `bash --rcfile <txdir>/shellrc -i`), `shell` the
 canonical path of the session shell (or null), `end_reason` one of `exit`
 (the shell or command exited), `end` (`hostgraph end`), `hangup` (the
 terminal went away), `signal N` (the root was killed by signal N);
-`checkpoints` counts checkpoint events. Also records the
+`checkpoints` counts checkpoint events. `user` says who started the
+session: `uid` and `name` (the effective user of the supervisor),
+`login_uid` and `login_name` (`/proc/self/loginuid`, set at login and kept
+across `sudo` and `su`; null when unset, e.g. started from a service), and
+`sudo_user` (`SUDO_USER` from the environment, or null). Names come from
+`/etc/passwd` and are null when the uid has no entry. `SUDO_USER` is the
+caller's word, not proof. Also records the
 host (`hostname`, `os`, `kernel`), the full `hostgraph probe` result, and
 supervisor settings (`no_new_privs` and why, fsync policy, max copy size,
 state dir, Landlock ABI and decision).
@@ -187,11 +196,16 @@ use the same escaping as the log (`\udc80`–`\udcff` for non-UTF-8 bytes).
 
 A change: `path`, `to` (renames), `change` (`created`, `changed`,
 `removed`, `renamed`, `denied`), `detail` (the text `show` prints),
+`class` (path class of the final name, see `docs/path-classes.md`),
 `unchanged_now` (opened for writing, but byte for byte the saved original
-now: lock files, `touch`; hidden in `--tree` unless `--all`),
+now: lock files, `touch`), `hidden_by_default` (unchanged now or in a
+hidden class; text output leaves it out unless `--all`),
 `original_saved`, `uncaptured` (reason or null), `lines` (`added`,
 `removed`, `approximate`, or null when not computed: not text, over 1 MiB,
-no original, file gone), `pid` (the process that left the path this way),
+no original, file gone), `fate` (step changes only: what a later step did
+to the path, `kind` `removed`, `renamed` (with `to`) or `changed_again`,
+and `step`; null when nothing did; the first later removal or rename wins
+over a later change), `pid` (the process that left the path this way),
 `first_seq`.
 
 Net change of a path over a set of events: existence before the first event
@@ -203,5 +217,7 @@ whole session a file created and then renamed is simply `created` under its
 final name. Directory renames are recorded as one path (see
 `docs/notes.md`, known gaps).
 
-`list --json` is an array of `txid`, `kind`, `status`, `steps_with_changes`,
+`list --json` is an array of `txid`, `kind`, `status`, `user` (the login
+name, else login uid, else `SUDO_USER`, else the effective user),
+`steps_with_changes`,
 `paths_changed`, `command`, `start`, `end`, newest first.

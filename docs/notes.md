@@ -132,6 +132,11 @@ Findings from `hostgraph begin` (bash 5.3 on Ubuntu 26.04; scenarios
   hook report the initial history number (otherwise the first line with a
   leading space would be compared with nothing and labeled with HISTFILE's
   last entry).
+- `PS1` command substitutions are expanded after `PROMPT_COMMAND`, so a
+  first prompt with `$(git ...)` runs a process after the first end-hook
+  report. Startup (step 0) therefore ends at the first `PS0` report, not at
+  the first `PROMPT_COMMAND`; otherwise that process takes step 1 and typed
+  lines start at 2.
 - A `cmd &` job that installs `nohup` races with an immediate SIGHUP from
   `hostgraph end`: if bash forwards SIGHUP before `nohup` has set SIG_IGN,
   the job dies. Real sessions rarely hit it; `begin-end` waits for the job.

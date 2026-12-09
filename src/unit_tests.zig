@@ -11,9 +11,12 @@ test {
     _ = @import("events/event.zig");
     _ = @import("capture/pathutil.zig");
     _ = @import("landlock.zig");
+    _ = @import("pathclass.zig");
+    _ = @import("userinfo.zig");
     _ = @import("cmd/supervise.zig");
     _ = @import("view/jsonread.zig");
     _ = @import("view/diff.zig");
+    _ = @import("view/tz.zig");
     _ = @import("view/model.zig");
     _ = @import("view/render.zig");
     _ = @import("cmd/view.zig");

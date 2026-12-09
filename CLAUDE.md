@@ -156,6 +156,11 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 9. **Develop on a new kernel, ship for an old one.** The sandbox runs a much
    newer kernel than our floor (5.15). Any kernel feature newer than 5.15 must be
    detected at runtime, with a fallback or an explicit "unsupported" message.
+10. **Rollback never destroys evidence.** Logs and Hostgraph's own journal
+   (the state dir) are never rolled back. Changes to them are recorded like
+   any other; rollback leaves them as they are. Which paths count as logs
+   (and as runtime state, shell history, caches, application data) is one
+   table, `src/pathclass.zig`, documented in `docs/path-classes.md`.
 
 ## Threat model
 
@@ -247,6 +252,11 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 - **Regenerable paths are recorded but never copied**: apt's
   `/var/cache/apt/pkgcache.bin` and `srcpkgcache.bin`, `/var/lib/apt/lists/`.
   Their events say so explicitly; rollback does not restore them.
+- **What rollback restores is decided by path class** (`src/pathclass.zig`,
+  `docs/path-classes.md`): `system` restored, `dpkg-db` restored together
+  with packages, `log`, `runtime`, `shell-history`, `cache` and `app-data`
+  never restored, `cache` originals not copied. Capture and rollback use the
+  same table as `show`.
 
 ## Stack
 
@@ -274,6 +284,8 @@ src/
   cmd/view.zig          # `list`, `show`: find transactions, read files, terminal width and locale
   probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
   landlock.zig          # Landlock ruleset for state-dir protection (std only)
+  pathclass.zig         # path classes (system, dpkg-db, log, ...): show and rollback policy
+  userinfo.zig          # login uid, /etc/passwd lookup (meta.json `user`)
   unit_tests.zig        # root of `zig build test`
   linux/sys.zig         # raw syscalls, constants and structs we need (no libc)
   supervisor/
@@ -291,7 +303,8 @@ src/
     pathutil.zig        # pure path helpers
   events/               # event types + encoder, JSON writer, JSONL writer with fsync
   view/                 # pure, unit-tested: jsonread (exact bytes back), model (replay,
-                        #   steps, net changes), diff (Myers line counts), render (text, JSON)
+                        #   steps, net changes), diff (Myers line counts), render (text, JSON),
+                        #   tz (TZif and POSIX TZ, local time without libc)
   tx/                   # transaction dir, meta.json, stats
 bpf/                    # C BPF programs (later)
 test/
@@ -311,6 +324,7 @@ test/
 docs/
   HANDOFF.md            # current project state, rewritten at the end of every task
   events.md             # event log format (part of the rollback contract)
+  path-classes.md       # path classes: what show hides, what rollback restores
   phases/               # one task file per phase
   notes.md              # durable findings: machines, kernel quirks, measurements, gaps
 ```

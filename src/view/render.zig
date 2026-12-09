@@ -15,12 +15,17 @@ const Model = model.Model;
 const Change = model.Change;
 const diff = @import("diff.zig");
 const jw = @import("../events/json.zig");
+const pathclass = @import("../pathclass.zig");
+const tz = @import("tz.zig");
 
 pub const Style = struct {
     utf8: bool = true,
     width: usize = 80,
-    /// --all: steps without changes, collapsed directories expanded.
+    /// --all: everything (steps without changes, hidden classes, files
+    /// unchanged now, collapsed groups expanded).
     all: bool = false,
+    /// Time zone for local times (start of a session).
+    zone: *const tz.Zone = &tz.Zone.utc,
 
     fn ell(s: Style) []const u8 {
         return if (s.utf8) "…" else "...";
@@ -242,14 +247,29 @@ fn blobSize(b: Blob) ?u64 {
     };
 }
 
-/// What happened to one path, as a short phrase.
-pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st: Style) !Detail {
+fn fateText(a: std.mem.Allocator, path: []const u8, f: model.Fate) ![]const u8 {
+    return switch (f.kind) {
+        .removed => std.fmt.allocPrint(a, "removed in step {d}", .{f.step}),
+        .renamed => blk: {
+            const to = f.to orelse "?";
+            const shown = if (sameDir(path, to)) base(to) else to;
+            break :blk std.fmt.allocPrint(a, "renamed to {s} in step {d}", .{ try safe(a, shown), f.step });
+        },
+        .changed_again => std.fmt.allocPrint(a, "changed again in step {d}", .{f.step}),
+    };
+}
+
+/// What happened to one path, as a short phrase. `fate`: what later steps
+/// did to it (step scope only); when they removed or renamed it, the file
+/// there now is not this step's result, so no line counts.
+pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st: Style, fate: ?model.Fate) !Detail {
     var parts: std.ArrayList([]const u8) = .empty;
     var d = Detail{ .text = "" };
     const orig = m.original(c.path);
     const before: ?Value = if (orig) |o| (if (o.before == .object) o.before else null) else null;
     d.original_saved = before != null and c.uncaptured == null and c.kind != .created and c.kind != .denied;
     const final_path = c.to orelse c.path;
+    const gone_later = if (fate) |f| f.kind != .changed_again else false;
     var sb: [32]u8 = undefined;
     var sb2: [32]u8 = undefined;
     switch (c.kind) {
@@ -271,6 +291,8 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
                     const node = if (c.created_raw) |r| Value.str(r.get("node")) else null;
                     if (node) |n| {
                         try parts.append(a, try std.fmt.allocPrint(a, "new {s}", .{try safe(a, n)}));
+                    } else if (gone_later) {
+                        try parts.append(a, "new");
                     } else switch (files.current(files.ctx, final_path)) {
                         .data => |data| {
                             if (diff.isText(data)) {
@@ -279,7 +301,7 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
                             } else try parts.append(a, try std.fmt.allocPrint(a, "new, {s}", .{fmtSize(&sb, data.len)}));
                         },
                         .too_large => |n| try parts.append(a, try std.fmt.allocPrint(a, "new, {s}", .{fmtSize(&sb, n)})),
-                        .missing => try parts.append(a, "new (gone now)"),
+                        .missing => try parts.append(a, "new (missing now)"),
                         .not_regular => try parts.append(a, "new"),
                     }
                 },
@@ -289,7 +311,9 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
             if (c.kind == .renamed) try parts.append(a, "renamed");
             const kind = if (before) |b| Value.str(b.get("kind")) orelse "" else "";
             const sha = if (before) |b| Value.str(b.get("sha256")) else null;
-            if (c.content and std.mem.eql(u8, kind, "file")) {
+            if (gone_later) {
+                if (c.content and c.kind == .changed) try parts.append(a, "changed");
+            } else if (c.content and std.mem.eql(u8, kind, "file")) {
                 const cur = files.current(files.ctx, final_path);
                 const old: Blob = if (sha) |h| files.blob(files.ctx, h) else .missing;
                 const only_content = c.mode_to == null and c.uid_to == null and c.gid_to == null and !c.xattr;
@@ -308,7 +332,7 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
                         try parts.append(a, try std.fmt.allocPrint(a, "+{d} -{d} lines{s}", .{ cnt.added, cnt.removed, approx }));
                     }
                 } else if (cur == .missing) {
-                    try parts.append(a, "changed (gone now)");
+                    try parts.append(a, "changed (missing now)");
                 } else if (blobSize(old) != null and blobSize(cur) != null) {
                     try parts.append(a, try std.fmt.allocPrint(a, "binary, {s} {s} {s}", .{ fmtSize(&sb, blobSize(old).?), st.arrow(), fmtSize(&sb2, blobSize(cur).?) }));
                 } else if (c.kind == .changed) try parts.append(a, "changed");
@@ -333,7 +357,202 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
     }
     if (c.uncaptured) |r| try parts.append(a, try std.fmt.allocPrint(a, "original not saved: {s}", .{try safe(a, r)}));
     d.text = try std.mem.join(a, ", ", parts.items);
+    if (fate) |f| d.text = try std.mem.concat(a, u8, &.{ d.text, "; ", try fateText(a, final_path, f) });
     return d;
+}
+
+// ---------------------------------------------------- classes and noise
+
+/// A change with what `show` says about it.
+pub const Shown = struct {
+    c: Change,
+    d: Detail,
+    class: pathclass.Class,
+    fate: ?model.Fate = null,
+};
+
+/// What the default view leaves out, for the footer. Each path counts once.
+const Hidden = struct {
+    /// path -> class, or UNCHANGED
+    paths: std.StringArrayHashMapUnmanaged(u8) = .empty,
+    steps: usize = 0,
+    const UNCHANGED: u8 = 255;
+
+    fn add(h: *Hidden, a: std.mem.Allocator, path: []const u8, why: u8) !void {
+        const g = try h.paths.getOrPut(a, path);
+        if (!g.found_existing) g.value_ptr.* = why;
+    }
+
+    /// "(hidden: 3 steps without changes, 4 runtime, 2 unchanged now; --all
+    /// shows them)", wrapped to the width.
+    fn footer(h: *const Hidden, o: *Out) !void {
+        const a = o.a;
+        var parts: std.ArrayList([]const u8) = .empty;
+        if (h.steps > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} step{s} without changes", .{ h.steps, plural(h.steps) }));
+        var counts: [256]usize = @splat(0);
+        for (h.paths.values()) |w| counts[w] += 1;
+        for (std.enums.values(pathclass.Class)) |c| {
+            const n = counts[@intFromEnum(c)];
+            if (n > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} {s}", .{ n, c.name() }));
+        }
+        if (counts[UNCHANGED] > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} unchanged now", .{counts[UNCHANGED]}));
+        if (parts.items.len == 0) return;
+        var line: std.ArrayList(u8) = .empty;
+        try line.appendSlice(a, "(hidden: ");
+        for (parts.items, 0..) |p, i| {
+            const sep = if (i + 1 == parts.items.len) "; --all shows them)" else ",";
+            if (cols(line.items) + 1 + cols(p) + cols(sep) > o.st.width and line.items.len > 1) {
+                try o.line(&.{line.items});
+                line = .empty;
+                try line.append(a, ' ');
+            } else if (i > 0) try line.append(a, ' ');
+            try line.appendSlice(a, p);
+            try line.appendSlice(a, sep);
+        }
+        try o.line(&.{line.items});
+    }
+};
+
+/// Detail, class and fate of each change; drops what the default view
+/// hides (classes shown only with --all, files unchanged now). `step`: the
+/// step the changes belong to (null: whole session).
+fn prepare(m: *const Model, a: std.mem.Allocator, cs: []const Change, files: Files, st: Style, step: ?u32, hidden: *Hidden) ![]Shown {
+    var out: std.ArrayList(Shown) = .empty;
+    for (cs) |c| {
+        const final_path = c.to orelse c.path;
+        const class = pathclass.classify(final_path);
+        const fate: ?model.Fate = if (step) |s| (if (c.kind == .removed or c.kind == .denied) null else model.fateAfter(m, final_path, c.last_seq, s)) else null;
+        const d = try detail(m, a, c, files, st, fate);
+        if (!st.all) {
+            if (pathclass.policy(class).show == .hidden) {
+                try hidden.add(a, final_path, @intFromEnum(class));
+                continue;
+            }
+            if (d.unchanged) {
+                try hidden.add(a, final_path, Hidden.UNCHANGED);
+                continue;
+            }
+        }
+        try out.append(a, .{ .c = c, .d = d, .class = class, .fate = fate });
+    }
+    return out.items;
+}
+
+const Group = struct {
+    n: usize,
+    dir: []const u8,
+    created: usize = 0,
+    changed: usize = 0,
+    removed: usize = 0,
+    class: pathclass.Class,
+};
+
+const Entry = union(enum) {
+    one: Shown,
+    group: Group,
+};
+
+fn makeGroup(members: []const Shown, class: pathclass.Class) Group {
+    var g = Group{ .n = members.len, .dir = dirname(members[0].c.path), .class = class };
+    for (members) |s| {
+        while (!within(s.c.path, g.dir)) g.dir = dirname(g.dir);
+        if (s.c.to) |to| while (!within(to, g.dir)) {
+            g.dir = dirname(g.dir);
+        };
+        switch (s.c.kind) {
+            .created => g.created += 1,
+            .removed => g.removed += 1,
+            else => g.changed += 1,
+        }
+    }
+    return g;
+}
+
+/// Tree order (first touch). Collapsed classes (dpkg-db, log) become one
+/// entry when there is more than one path; otherwise more than 5 changes
+/// under one top-level directory become one entry. --all: one per path.
+fn arrangeTree(a: std.mem.Allocator, shown: []const Shown, st: Style) ![]Entry {
+    var out: std.ArrayList(Entry) = .empty;
+    if (st.all) {
+        for (shown) |s| try out.append(a, .{ .one = s });
+        return out.items;
+    }
+    var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(Shown)) = .empty;
+    var order: std.ArrayList(?[]const u8) = .empty; // null: a single change kept in place
+    var singles: std.ArrayList(Shown) = .empty;
+    for (shown) |s| {
+        const key: ?[]const u8 = if (pathclass.policy(s.class).show == .collapsed)
+            try std.mem.concat(a, u8, &.{ "class:", s.class.name() })
+        else if (topDir(s.c.path)) |t|
+            try std.mem.concat(a, u8, &.{ s.class.name(), ":", t })
+        else
+            null;
+        if (key) |k| {
+            const g = try groups.getOrPut(a, k);
+            if (!g.found_existing) {
+                g.value_ptr.* = .empty;
+                try order.append(a, k);
+            }
+            try g.value_ptr.append(a, s);
+        } else {
+            try singles.append(a, s);
+            try order.append(a, null);
+        }
+    }
+    var si: usize = 0;
+    for (order.items) |k| {
+        if (k == null) {
+            try out.append(a, .{ .one = singles.items[si] });
+            si += 1;
+            continue;
+        }
+        const members = groups.get(k.?).?.items;
+        const class = members[0].class;
+        const limit: usize = if (pathclass.policy(class).show == .collapsed) 1 else 5;
+        if (members.len <= limit) {
+            for (members) |s| try out.append(a, .{ .one = s });
+        } else try out.append(a, .{ .group = makeGroup(members, class) });
+    }
+    return out.items;
+}
+
+fn topDir(p: []const u8) ?[]const u8 {
+    if (p.len < 2 or p[0] != '/') return null;
+    const j = std.mem.findScalarPos(u8, p, 1, '/') orelse return null;
+    return p[0..j];
+}
+
+fn dirname(p: []const u8) []const u8 {
+    const i = std.mem.findScalarLast(u8, p, '/') orelse return "/";
+    return if (i == 0) "/" else p[0..i];
+}
+
+fn within(p: []const u8, dir: []const u8) bool {
+    if (std.mem.eql(u8, dir, "/")) return true;
+    return std.mem.startsWith(u8, p, dir) and p.len > dir.len and p[dir.len] == '/';
+}
+
+fn base(p: []const u8) []const u8 {
+    return if (std.mem.findScalarLast(u8, p, '/')) |i| p[i + 1 ..] else p;
+}
+
+fn sameDir(x: []const u8, y: []const u8) bool {
+    const i = std.mem.findScalarLast(u8, x, '/') orelse return false;
+    const j = std.mem.findScalarLast(u8, y, '/') orelse return false;
+    return std.mem.eql(u8, x[0..i], y[0..j]);
+}
+
+/// " [log]", " [app-data: never restored]", "" for system.
+fn classTag(class: pathclass.Class) []const u8 {
+    return switch (class) {
+        .system => "",
+        .app_data => " [app-data: never restored]",
+        .dpkg_db => " [dpkg-db]",
+        .log => " [log]",
+        .runtime => " [runtime]",
+        .shell_history => " [shell-history]",
+        .cache => " [cache]",
+    };
 }
 
 // ---------------------------------------------------------------- output
@@ -371,12 +590,12 @@ const Out = struct {
     }
 };
 
-/// `path  detail`, shortening the path (or both) to fit after `prefix`.
-fn changeLine(o: *Out, prefix: []const u8, m: *const Model, c: Change, files: Files) !void {
+/// `path  detail[tag]`, shortening the path (or both) to fit after `prefix`.
+fn changeLine(o: *Out, prefix: []const u8, s: Shown, tag: []const u8) !void {
     const a = o.a;
-    const d = try detail(m, a, c, files, o.st);
-    const w = o.st.width -| cols(prefix);
-    var dt = d.text;
+    const c = s.c;
+    const w = o.st.width -| (cols(prefix) + cols(tag));
+    var dt = s.d.text;
     if (cols(dt) > w / 2) dt = try fitMiddle(a, dt, w / 2, o.st);
     const avail = w -| (cols(dt) + 2);
     var p: []const u8 = undefined;
@@ -385,10 +604,8 @@ fn changeLine(o: *Out, prefix: []const u8, m: *const Model, c: Change, files: Fi
         const tp = try safe(a, t);
         const arrow = o.st.arrow();
         const half = (avail -| (cols(arrow) + 2)) / 2;
-        // Keep the shared directory once: a → b in the same directory shows
-        // the full source and only the destination's name.
-        const same_dir = sameDir(c.path, t);
-        if (same_dir and cols(sp) + cols(arrow) + 2 + cols(base(tp)) <= avail) {
+        // a → b in the same directory: the full source, the new name only.
+        if (sameDir(c.path, t) and cols(sp) + cols(arrow) + 2 + cols(base(tp)) <= avail) {
             p = try std.mem.concat(a, u8, &.{ sp, " ", arrow, " ", base(tp) });
         } else if (cols(sp) + cols(tp) + cols(arrow) + 2 <= avail) {
             p = try std.mem.concat(a, u8, &.{ sp, " ", arrow, " ", tp });
@@ -396,20 +613,61 @@ fn changeLine(o: *Out, prefix: []const u8, m: *const Model, c: Change, files: Fi
             p = try std.mem.concat(a, u8, &.{ try fitPath(a, sp, half, o.st), " ", arrow, " ", try fitPath(a, tp, avail -| (half + cols(arrow) + 2), o.st) });
         }
     } else p = try fitPath(a, try safe(a, c.path), avail, o.st);
-    try o.line(&.{ prefix, p, "  ", dt });
+    try o.line(&.{ prefix, p, "  ", dt, tag });
 }
 
-fn base(p: []const u8) []const u8 {
-    return if (std.mem.findScalarLast(u8, p, '/')) |i| p[i + 1 ..] else p;
+fn groupLine(o: *Out, prefix: []const u8, g: Group, tag: []const u8) !void {
+    const a = o.a;
+    var parts: std.ArrayList([]const u8) = .empty;
+    if (g.created > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} new", .{g.created}));
+    if (g.changed > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} changed", .{g.changed}));
+    if (g.removed > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} removed", .{g.removed}));
+    const head = try std.fmt.allocPrint(a, "{d} files in ", .{g.n});
+    const tail = try std.fmt.allocPrint(a, "  ({s}){s}", .{ try std.mem.join(a, ", ", parts.items), tag });
+    const avail = o.st.width -| (cols(prefix) + cols(head) + cols(tail));
+    try o.line(&.{ prefix, head, try fitPath(a, try safe(a, g.dir), avail, o.st), tail });
 }
 
-fn sameDir(x: []const u8, y: []const u8) bool {
-    const i = std.mem.findScalarLast(u8, x, '/') orelse return false;
-    const j = std.mem.findScalarLast(u8, y, '/') orelse return false;
-    return std.mem.eql(u8, x[0..i], y[0..j]);
+fn entryLine(o: *Out, prefix: []const u8, e: Entry) !void {
+    switch (e) {
+        .one => |s| try changeLine(o, prefix, s, classTag(s.class)),
+        .group => |g| try groupLine(o, prefix, g, classTag(g.class)),
+    }
 }
 
 // ------------------------------------------------------------- the header
+
+/// "alice" for a plain login; "login alice, sudo from alice, as root" when
+/// they differ. null for transactions recorded before meta had `user`.
+fn userText(a: std.mem.Allocator, raw: Value) !?[]const u8 {
+    const u = raw.get("user") orelse return null;
+    const name = if (Value.str(u.get("name"))) |n| try safe(a, n) else try std.fmt.allocPrint(a, "uid {d}", .{Value.int(u.get("uid")) orelse -1});
+    const login: ?[]const u8 = if (Value.str(u.get("login_name"))) |n| try safe(a, n) else if (Value.int(u.get("login_uid"))) |l| try std.fmt.allocPrint(a, "uid {d}", .{l}) else null;
+    const sudo: ?[]const u8 = if (Value.str(u.get("sudo_user"))) |s| try safe(a, s) else null;
+    if (sudo == null and (login == null or std.mem.eql(u8, login.?, name))) return name;
+    var parts: std.ArrayList([]const u8) = .empty;
+    if (login) |l| try parts.append(a, try std.fmt.allocPrint(a, "login {s}", .{l}));
+    if (sudo) |s| try parts.append(a, try std.fmt.allocPrint(a, "sudo from {s}", .{s}));
+    try parts.append(a, try std.fmt.allocPrint(a, "as {s}", .{name}));
+    return try std.mem.join(a, ", ", parts.items);
+}
+
+/// The person behind a session, for `list`: login user, else sudo user, else
+/// the effective user.
+pub fn listUser(a: std.mem.Allocator, raw: Value) ![]const u8 {
+    const u = raw.get("user") orelse return "?";
+    if (Value.str(u.get("login_name"))) |n| return safe(a, n);
+    if (Value.int(u.get("login_uid"))) |l| return std.fmt.allocPrint(a, "{d}", .{l});
+    if (Value.str(u.get("sudo_user"))) |s| return safe(a, s);
+    if (Value.str(u.get("name"))) |n| return safe(a, n);
+    return std.fmt.allocPrint(a, "{d}", .{Value.int(u.get("uid")) orelse -1});
+}
+
+fn localTime(a: std.mem.Allocator, ts: []const u8, st: Style, seconds: bool) ![]const u8 {
+    const ms = model.parseTsMs(ts) orelse return safe(a, ts);
+    var b: [64]u8 = undefined;
+    return a.dupe(u8, tz.format(&b, st.zone, @divFloor(ms, 1000), seconds));
+}
 
 fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const Change, steps_with_changes: usize) !void {
     const a = o.a;
@@ -419,16 +677,14 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
     if (mt.end_reason) |r| try desc.print(a, " ({s})", .{try safe(a, r)});
     if (mt.exit_code) |c| try desc.print(a, ", status {d}", .{c});
     try o.line(&.{ "session  ", try safe(a, mt.txid), "  ", desc.items });
+    if (try userText(a, mt.raw)) |u| try o.line(&.{ "user     ", try fitMiddle(a, u, o.st.width - 9, o.st) });
     try o.line(&.{ "host     ", try fitMiddle(a, try std.fmt.allocPrint(a, "{s}, {s}, kernel {s}", .{ try safe(a, mt.hostname), try safe(a, mt.os), try safe(a, mt.kernel) }), o.st.width - 9, o.st) });
     var cmd = try safe(a, try joinArgv(a, mt.command));
     cmd = try fitCommand(a, cmd, o.st.width - 9, o.st);
     try o.line(&.{ "command  ", cmd });
     if (mt.start) |s| {
         var t: std.ArrayList(u8) = .empty;
-        const s1 = try safe(a, s);
-        if (s1.len >= 19) {
-            try t.print(a, "{s} {s} UTC", .{ s1[0..10], s1[11..19] });
-        } else try t.appendSlice(a, s1);
+        try t.appendSlice(a, try localTime(a, s, o.st, true));
         var db: [32]u8 = undefined;
         const sm = model.parseTsMs(s);
         const em = if (mt.end) |e| model.parseTsMs(e) else null;
@@ -469,7 +725,7 @@ fn symbol(c: Change) []const u8 {
     };
 }
 
-/// Steps that have changes or show a daemon client.
+/// Steps that have changes.
 fn stepCounts(m: *const Model, a: std.mem.Allocator) !usize {
     var n: usize = 0;
     for (m.steps) |*s| {
@@ -479,7 +735,12 @@ fn stepCounts(m: *const Model, a: std.mem.Allocator) !usize {
     return n;
 }
 
-/// `hostgraph show TX`: header and one line per path with its net change.
+const class_order = [_]pathclass.Class{ .system, .app_data, .dpkg_db, .log, .runtime, .shell_history, .cache };
+
+/// `hostgraph show TX`: header, then the net change of each path over the
+/// session, grouped by class and sorted by path; the same noise rules as
+/// --tree (hidden classes and files unchanged now only with --all,
+/// collapsed classes as one line).
 pub fn show(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Files, st: Style) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -488,112 +749,36 @@ pub fn show(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Fi
     const all = try model.changes(m, a, try model.allEvents(m, a));
     try headerLines(&o, m, stat, all, try stepCounts(m, a));
     try o.line(&.{""});
-    if (all.len == 0) try o.line(&.{"no changes"});
-    for (all) |c| try changeLine(&o, try std.mem.concat(a, u8, &.{ symbol(c), "  " }), m, c, files);
+    var hidden = Hidden{};
+    const shown = try prepare(m, a, all, files, st, null, &hidden);
+    if (shown.len == 0) try o.line(&.{if (all.len == 0) "no changes" else "no changes shown"});
+    var several = false;
+    for (class_order) |class| {
+        var members: std.ArrayList(Shown) = .empty;
+        for (shown) |s| if (s.class == class) try members.append(a, s);
+        if (members.items.len == 0) continue;
+        std.mem.sort(Shown, members.items, {}, struct {
+            fn lt(_: void, x: Shown, y: Shown) bool {
+                return std.mem.order(u8, x.c.path, y.c.path) == .lt;
+            }
+        }.lt);
+        if (class == .system) {
+            try o.line(&.{"system"});
+        } else try o.line(&.{ class.name(), " (", pathclass.policy(class).note, ")" });
+        if (!st.all and pathclass.policy(class).show == .collapsed and members.items.len > 1) {
+            several = true;
+            try groupLine(&o, "  *  ", makeGroup(members.items, class), "");
+            continue;
+        }
+        for (members.items) |s| try changeLine(&o, try std.mem.concat(a, u8, &.{ "  ", symbol(s.c), "  " }), s, "");
+    }
     try o.line(&.{""});
-    try o.line(&.{ try std.fmt.allocPrint(a, "+ new  M changed  - removed  R renamed  ! original not saved  x denied", .{}) });
+    try hidden.footer(&o);
+    try o.line(&.{if (several)
+        "+ new  M changed  - removed  R renamed  ! not saved  x denied  * several"
+    else
+        "+ new  M changed  - removed  R renamed  ! original not saved  x denied"});
     return gpa.dupe(u8, o.buf.items);
-}
-
-const Item = union(enum) {
-    change: Change,
-    group: struct { n: usize, dir: []const u8, created: usize, changed: usize, removed: usize },
-};
-
-/// Collapse: more than 5 changes under one top-level directory become one
-/// line, named after their deepest common directory.
-fn collapse(a: std.mem.Allocator, cs: []const Change, st: Style) ![]Item {
-    var out: std.ArrayList(Item) = .empty;
-    if (st.all) {
-        for (cs) |c| try out.append(a, .{ .change = c });
-        return out.items;
-    }
-    var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(Change)) = .empty;
-    var order: std.ArrayList(?[]const u8) = .empty; // null: a single change kept in place
-    var singles: std.ArrayList(Change) = .empty;
-    for (cs) |c| {
-        const top = topDir(c.path);
-        if (top) |t| {
-            const g = try groups.getOrPut(a, t);
-            if (!g.found_existing) {
-                g.value_ptr.* = .empty;
-                try order.append(a, t);
-            }
-            try g.value_ptr.append(a, c);
-        } else {
-            try singles.append(a, c);
-            try order.append(a, null);
-        }
-    }
-    var si: usize = 0;
-    for (order.items) |t| {
-        if (t == null) {
-            try out.append(a, .{ .change = singles.items[si] });
-            si += 1;
-            continue;
-        }
-        const members = groups.get(t.?).?.items;
-        if (members.len <= 5) {
-            for (members) |c| try out.append(a, .{ .change = c });
-            continue;
-        }
-        var dir: []const u8 = dirname(members[0].path);
-        var cr: usize = 0;
-        var chg: usize = 0;
-        var rm: usize = 0;
-        for (members) |c| {
-            while (!within(c.path, dir)) dir = dirname(dir);
-            if (c.to) |to| while (!within(to, dir)) {
-                dir = dirname(dir);
-            };
-            switch (c.kind) {
-                .created => cr += 1,
-                .removed => rm += 1,
-                else => chg += 1,
-            }
-        }
-        try out.append(a, .{ .group = .{ .n = members.len, .dir = dir, .created = cr, .changed = chg, .removed = rm } });
-    }
-    return out.items;
-}
-
-fn topDir(p: []const u8) ?[]const u8 {
-    if (p.len < 2 or p[0] != '/') return null;
-    const j = std.mem.findScalarPos(u8, p, 1, '/') orelse return null;
-    return p[0..j];
-}
-
-fn dirname(p: []const u8) []const u8 {
-    const i = std.mem.findScalarLast(u8, p, '/') orelse return "/";
-    return if (i == 0) "/" else p[0..i];
-}
-
-fn within(p: []const u8, dir: []const u8) bool {
-    if (std.mem.eql(u8, dir, "/")) return true;
-    return std.mem.startsWith(u8, p, dir) and p.len > dir.len and p[dir.len] == '/';
-}
-
-fn groupLine(o: *Out, prefix: []const u8, g: anytype) !void {
-    const a = o.a;
-    var parts: std.ArrayList([]const u8) = .empty;
-    if (g.created > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} new", .{g.created}));
-    if (g.changed > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} changed", .{g.changed}));
-    if (g.removed > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} removed", .{g.removed}));
-    const head = try std.fmt.allocPrint(a, "{d} files in ", .{g.n});
-    const tail = try std.fmt.allocPrint(a, "  ({s})", .{try std.mem.join(a, ", ", parts.items)});
-    const avail = o.st.width -| (cols(prefix) + cols(head) + cols(tail));
-    try o.line(&.{ prefix, head, try fitPath(a, try safe(a, g.dir), avail, o.st), tail });
-}
-
-fn renderItems(o: *Out, indent: []const u8, m: *const Model, items: []const Item, files: Files) !void {
-    for (items, 0..) |it, i| {
-        const br = if (i + 1 == items.len) o.st.last() else o.st.tee();
-        const prefix = try std.mem.concat(o.a, u8, &.{ indent, br });
-        switch (it) {
-            .change => |c| try changeLine(o, prefix, m, c, files),
-            .group => |g| try groupLine(o, prefix, g),
-        }
-    }
 }
 
 /// The label of a process node: its argv, after its nearest ancestor in the
@@ -651,6 +836,24 @@ fn stepLabel(a: std.mem.Allocator, m: *const Model, s: *const model.Step) ![]con
     return std.fmt.allocPrint(a, "({s})", .{try safe(a, p.name)});
 }
 
+/// The process whose changes go directly under the step: the only process
+/// with changes, or the step's single top-level process when its argv is
+/// the step's label (`dpkg -i x.deb` typed as such is not repeated).
+fn inlineProc(m: *const Model, a: std.mem.Allocator, s: *const model.Step, label: []const u8, nodes: []const i32, daemons: usize) !?i32 {
+    if (nodes.len == 1 and daemons == 0) return nodes[0];
+    var top: ?*const model.Proc = null;
+    for (m.procs.values()) |*p| {
+        if (p.step != s.n or p.internal or p.pid == rootPid(m) or !isTop(m, p)) continue;
+        if (top != null) return null; // more than one
+        top = p;
+    }
+    const t = top orelse return null;
+    const argv = t.argv orelse return null;
+    if (!std.mem.eql(u8, try safe(a, try joinArgv(a, argv)), label)) return null;
+    for (nodes) |n| if (n == t.pid) return t.pid;
+    return null;
+}
+
 /// `hostgraph show TX --tree`.
 pub fn tree(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Files, st: Style) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -661,84 +864,82 @@ pub fn tree(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Fi
     try headerLines(&o, m, stat, all, try stepCounts(m, a));
     try o.line(&.{""});
 
-    var hidden: usize = 0;
-    var unchanged_hidden: usize = 0;
+    var hidden = Hidden{};
     var daemon_shown = false;
     var cp_i: usize = 0;
-    var shown: usize = 0;
+    var shown_steps: usize = 0;
     for (m.steps) |*s| {
         while (cp_i < m.checkpoints.len and m.checkpoints[cp_i].seq < s.first_seq) : (cp_i += 1) {
             try checkpointLine(&o, m.checkpoints[cp_i]);
         }
-        const cs_all = try model.changes(m, a, s.events.items);
-        var kept: std.ArrayList(Change) = .empty;
-        for (cs_all) |c| {
-            if (!st.all and (try detail(m, a, c, files, st)).unchanged) {
-                unchanged_hidden += 1;
-                continue;
-            }
-            try kept.append(a, c);
-        }
-        const cs = kept.items;
-        // Nodes: processes with changes, plus daemon clients.
-        var nodes: std.AutoArrayHashMapUnmanaged(i32, std.ArrayList(Change)) = .empty;
-        for (cs) |c| {
-            const g = try nodes.getOrPut(a, c.pid);
+        const shown = try prepare(m, a, try model.changes(m, a, s.events.items), files, st, s.n, &hidden);
+        // Nodes: processes with shown changes, plus daemon clients.
+        var nodes: std.AutoArrayHashMapUnmanaged(i32, std.ArrayList(Shown)) = .empty;
+        for (shown) |x| {
+            const g = try nodes.getOrPut(a, x.c.pid);
             if (!g.found_existing) g.value_ptr.* = .empty;
-            try g.value_ptr.append(a, c);
+            try g.value_ptr.append(a, x);
         }
         var daemons: std.ArrayList(i32) = .empty;
         for (m.procs.values()) |*p| {
             if (p.step == s.n and p.daemon and !p.internal and !nodes.contains(p.pid)) try daemons.append(a, p.pid);
         }
-        if (cs.len == 0 and daemons.items.len == 0 and !st.all) {
-            hidden += 1;
+        if (shown.len == 0 and daemons.items.len == 0 and !st.all) {
+            hidden.steps += 1;
             continue;
         }
-        shown += 1;
+        shown_steps += 1;
         // Header: step N  label  duration
         var db: [32]u8 = undefined;
         const dur = if (s.n == 0) "" else fmtDuration(&db, s.end_ms - s.start_ms);
         const left = try std.fmt.allocPrint(a, "step {d}  ", .{s.n});
         const avail = st.width -| (cols(left) + cols(dur) + 2);
-        const label = try fitCommand(a, try stepLabel(a, m, s), avail, st);
+        const label = try stepLabel(a, m, s);
+        const label_fit = try fitCommand(a, label, avail, st);
         if (dur.len == 0) {
-            try o.line(&.{ left, label });
-        } else try o.pad(try std.mem.concat(a, u8, &.{ left, label }), dur);
-        if (cs.len == 0 and daemons.items.len == 0) continue;
-        const single = nodes.count() == 1 and daemons.items.len == 0;
-        if (single) {
-            try renderItems(&o, "  ", m, try collapse(a, cs, st), files);
-            continue;
+            try o.line(&.{ left, label_fit });
+        } else try o.pad(try std.mem.concat(a, u8, &.{ left, label_fit }), dur);
+        if (shown.len == 0 and daemons.items.len == 0) continue;
+
+        // Entries under the step: the inline process's changes, then one
+        // node per other process (in order of first appearance).
+        const inline_pid = try inlineProc(m, a, s, label, nodes.keys(), daemons.items.len);
+        const TreeEntry = union(enum) { item: Entry, node: i32 };
+        var entries: std.ArrayList(TreeEntry) = .empty;
+        if (inline_pid) |ip| {
+            for (try arrangeTree(a, nodes.get(ip).?.items, st)) |e| try entries.append(a, .{ .item = e });
         }
-        // Process level, in order of first appearance.
-        var order: std.ArrayList(i32) = .empty;
         for (m.procs.values()) |*p| {
             if (p.step != s.n) continue;
-            if (nodes.contains(p.pid) or std.mem.indexOfScalar(i32, daemons.items, p.pid) != null) try order.append(a, p.pid);
+            if (inline_pid != null and p.pid == inline_pid.?) continue;
+            if (nodes.contains(p.pid) or std.mem.indexOfScalar(i32, daemons.items, p.pid) != null) try entries.append(a, .{ .node = p.pid });
         }
-        for (order.items, 0..) |pid, i| {
-            const is_last = i + 1 == order.items.len;
+        for (entries.items, 0..) |en, i| {
+            const is_last = i + 1 == entries.items.len;
             const br = if (is_last) st.last() else st.tee();
-            const p = m.proc(pid).?;
-            const note = if (p.daemon) "  (executed by systemd)" else "";
-            if (p.daemon) daemon_shown = true;
-            const plabel = try fitCommand(a, try procLabel(a, m, pid, st), st.width -| (2 + cols(br) + cols(note)), st);
-            try o.line(&.{ "  ", br, plabel, note });
-            if (nodes.get(pid)) |plist| {
-                const indent = try std.mem.concat(a, u8, &.{ "  ", if (is_last) "   " else st.bar() });
-                try renderItems(&o, indent, m, try collapse(a, plist.items, st), files);
+            switch (en) {
+                .item => |e| try entryLine(&o, try std.mem.concat(a, u8, &.{ "  ", br }), e),
+                .node => |pid| {
+                    const p = m.proc(pid).?;
+                    const note = if (p.daemon) "  (executed by systemd)" else "";
+                    if (p.daemon) daemon_shown = true;
+                    const plabel = try fitCommand(a, try procLabel(a, m, pid, st), st.width -| (2 + cols(br) + cols(note)), st);
+                    try o.line(&.{ "  ", br, plabel, note });
+                    if (nodes.get(pid)) |plist| {
+                        const indent = try std.mem.concat(a, u8, &.{ "  ", if (is_last) "   " else st.bar() });
+                        const items = try arrangeTree(a, plist.items, st);
+                        for (items, 0..) |e, j| {
+                            const br2 = if (j + 1 == items.len) st.last() else st.tee();
+                            try entryLine(&o, try std.mem.concat(a, u8, &.{ indent, br2 }), e);
+                        }
+                    }
+                },
             }
         }
     }
     while (cp_i < m.checkpoints.len) : (cp_i += 1) try checkpointLine(&o, m.checkpoints[cp_i]);
-    if (shown == 0 and hidden == 0) try o.line(&.{"no steps"});
-    if (hidden > 0) {
-        try o.line(&.{ "(", try std.fmt.allocPrint(a, "{d} step{s} without changes hidden; --all shows them)", .{ hidden, plural(hidden) }) });
-    }
-    if (unchanged_hidden > 0) {
-        try o.line(&.{ "(", try std.fmt.allocPrint(a, "{d} file{s} opened for writing but unchanged now hidden)", .{ unchanged_hidden, plural(unchanged_hidden) }) });
-    }
+    if (shown_steps == 0 and hidden.steps == 0) try o.line(&.{"no steps"});
+    try hidden.footer(&o);
     if (daemon_shown) {
         try o.line(&.{"(executed by systemd): a daemon outside the session does the work;"});
         try o.line(&.{"what it changes is not recorded."});
@@ -778,14 +979,17 @@ fn writeValue(w: *jw.W, v: Value) !void {
     }
 }
 
-fn writeChange(w: *jw.W, a: std.mem.Allocator, m: *const Model, c: Change, files: Files) !void {
-    const d = try detail(m, a, c, files, .{ .utf8 = true });
+fn writeShown(w: *jw.W, s: Shown) !void {
+    const c = s.c;
+    const d = s.d;
     try w.beginObject();
     try w.fieldStr("path", c.path);
     if (c.to) |t| try w.fieldStr("to", t);
     try w.fieldStr("change", @tagName(c.kind));
+    try w.fieldStr("class", s.class.name());
     try w.fieldStr("detail", d.text);
     try w.fieldBool("unchanged_now", d.unchanged);
+    try w.fieldBool("hidden_by_default", d.unchanged or pathclass.policy(s.class).show == .hidden);
     try w.fieldBool("original_saved", d.original_saved);
     try w.fieldOptStr("uncaptured", c.uncaptured);
     if (d.lines) |l| {
@@ -796,19 +1000,30 @@ fn writeChange(w: *jw.W, a: std.mem.Allocator, m: *const Model, c: Change, files
         try w.fieldBool("approximate", l.approximate);
         try w.endObject();
     } else try w.fieldNull("lines");
+    if (s.fate) |f| {
+        try w.key("fate");
+        try w.beginObject();
+        try w.fieldStr("kind", @tagName(f.kind));
+        if (f.to) |t| try w.fieldStr("to", t);
+        try w.fieldInt("step", f.step);
+        try w.endObject();
+    } else try w.fieldNull("fate");
     try w.fieldInt("pid", c.pid);
     try w.fieldInt("first_seq", c.first_seq);
     try w.endObject();
 }
 
 /// `hostgraph show TX --json`: one document derived from the log (see
-/// docs/events.md, "Derived views").
+/// docs/events.md, "Derived views"). Everything, including what the text
+/// views hide (`hidden_by_default`).
 pub fn showJson(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Files) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var buf: std.ArrayList(u8) = .empty;
     var w = jw.W{ .buf = &buf, .gpa = a };
+    const everything = Style{ .all = true };
+    var hidden = Hidden{};
     try w.beginObject();
     try w.fieldInt("v", 1);
     try w.fieldStr("view", "show");
@@ -832,7 +1047,7 @@ pub fn showJson(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files
     try w.key("steps");
     try w.beginArray();
     for (m.steps) |*s| {
-        const cs = try model.changes(m, a, s.events.items);
+        const shown = try prepare(m, a, try model.changes(m, a, s.events.items), files, everything, s.n, &hidden);
         try w.beginObject();
         try w.fieldInt("step", s.n);
         try w.fieldStr("label", try stepLabel(a, m, s));
@@ -861,14 +1076,14 @@ pub fn showJson(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files
         try w.endArray();
         try w.key("changes");
         try w.beginArray();
-        for (cs) |c| try writeChange(&w, a, m, c, files);
+        for (shown) |x| try writeShown(&w, x);
         try w.endArray();
         try w.endObject();
     }
     try w.endArray();
     try w.key("paths");
     try w.beginArray();
-    for (try model.changes(m, a, try model.allEvents(m, a))) |c| try writeChange(&w, a, m, c, files);
+    for (try prepare(m, a, try model.changes(m, a, try model.allEvents(m, a)), files, everything, null, &hidden)) |x| try writeShown(&w, x);
     try w.endArray();
     try w.key("meta");
     try writeValue(&w, m.meta.raw);
@@ -886,6 +1101,9 @@ pub const Row = struct {
     steps: usize,
     changes: usize,
     command: []const u8,
+    user: []const u8 = "?",
+    /// local time, for the table
+    started: []const u8 = "?",
     start: ?[]const u8 = null,
     end: ?[]const u8 = null,
 };
@@ -898,7 +1116,7 @@ pub fn rowCommand(a: std.mem.Allocator, m: *const Model) ![]const u8 {
     return joinArgv(a, m.meta.command);
 }
 
-pub fn rowOf(a: std.mem.Allocator, m: *const Model, stat: []const u8) !Row {
+pub fn rowOf(a: std.mem.Allocator, m: *const Model, stat: []const u8, st: Style) !Row {
     const all = try model.changes(m, a, try model.allEvents(m, a));
     return .{
         .txid = m.meta.txid,
@@ -907,19 +1125,46 @@ pub fn rowOf(a: std.mem.Allocator, m: *const Model, stat: []const u8) !Row {
         .steps = try stepCounts(m, a),
         .changes = all.len,
         .command = try rowCommand(a, m),
+        .user = try listUser(a, m.meta.raw),
+        .started = if (m.meta.start) |s| try localTime(a, s, st, false) else "?",
         .start = m.meta.start,
         .end = m.meta.end,
     };
 }
 
+fn padRight(a: std.mem.Allocator, s: []const u8, w: usize) ![]const u8 {
+    const c = cols(s);
+    if (c >= w) return s;
+    const sp = try a.alloc(u8, w - c);
+    @memset(sp, ' ');
+    return std.mem.concat(a, u8, &.{ s, sp });
+}
+
+/// `hostgraph list`: short id (what `show` takes), local start time, the
+/// person behind the session, kind, status, counts, command.
 pub fn list(gpa: std.mem.Allocator, rows: []const Row, st: Style) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var o = Out{ .a = a, .st = st };
-    try o.line(&.{"TXID                         KIND  STATUS    STEPS CHANGES  COMMAND"});
+    var sw: usize = "STARTED".len;
+    var uw: usize = "USER".len;
     for (rows) |r| {
-        const left = try std.fmt.allocPrint(a, "{s: <27}  {s: <5} {s: <9} {d: >5} {d: >7}  ", .{ try safe(a, r.txid), try safe(a, r.kind), try safe(a, r.status), r.steps, r.changes });
+        sw = @max(sw, cols(try safe(a, r.started)));
+        uw = @max(uw, @min(cols(try safe(a, r.user)), 12));
+    }
+    try o.line(&.{ "ID      ", try padRight(a, "STARTED", sw), "  ", try padRight(a, "USER", uw), "  KIND  STATUS    STEPS CHANGES  COMMAND" });
+    for (rows) |r| {
+        const id = if (std.mem.findScalarLast(u8, r.txid, '-')) |i| r.txid[i + 1 ..] else r.txid;
+        const left = try std.fmt.allocPrint(a, "{s}  {s}  {s}  {s} {s}{d: >5} {d: >7}  ", .{
+            try padRight(a, try safe(a, id), 6),
+            try padRight(a, try safe(a, r.started), sw),
+            try padRight(a, try fitMiddle(a, try safe(a, r.user), uw, st), uw),
+            try padRight(a, try safe(a, r.kind), 5),
+            try padRight(a, try safe(a, r.status), 10),
+            r.steps,
+            r.changes,
+        });
         const cmd = try fitCommand(a, try safe(a, r.command), st.width -| cols(left), st);
         try o.line(&.{ left, cmd });
     }
@@ -939,6 +1184,7 @@ pub fn listJson(gpa: std.mem.Allocator, rows: []const Row) ![]u8 {
         try w.fieldStr("txid", r.txid);
         try w.fieldStr("kind", r.kind);
         try w.fieldStr("status", r.status);
+        try w.fieldStr("user", r.user);
         try w.fieldInt("steps_with_changes", r.steps);
         try w.fieldInt("paths_changed", r.changes);
         try w.fieldStr("command", r.command);
@@ -992,41 +1238,43 @@ fn expectWidth(text: []const u8, width: usize) !void {
     }
 }
 
+const cet = tz.Zone{ .posix = .{ .std_abbr = "CET", .std_off = 3600, .dst_abbr = "CEST", .dst_off = 7200, .start = .{ .month = 3, .week = 5, .wday = 0, .time = 7200 }, .end = .{ .month = 10, .week = 5, .wday = 0, .time = 10800 } } };
+
 test "tree: golden output, 80 columns, UTF-8" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const m = try testModel(arena.allocator());
     defer freeModel(m);
-    const out = try tree(std.testing.allocator, m, "finished", TestFiles.files(), .{});
+    const out = try tree(std.testing.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet });
     defer std.testing.allocator.free(out);
     try expectWidth(out, 80);
     try std.testing.expectEqualStrings(
         \\session  20261209T101512.031Z-a1b2c3  shell, finished (exit), status 0
+        \\user     login alice, sudo from alice, as root
         \\host     box, Ubuntu 26.04.1 LTS, kernel 7.0.0
         \\command  bash --rcfile /s/tx/x/shellrc -i
-        \\started  2026-12-09 10:15:12 UTC, ran 1m12s
+        \\started  2026-12-09 11:15:12 CET, ran 1m12s
         \\changes  12 paths in 5 steps, 2 originals saved, 1 checkpoint
         \\lines    counted against the files as they are now
         \\log      last line incomplete (still being written, or the supervisor died)
         \\
         \\step 1  echo x > /etc/demo/a.conf                                           0.0s
-        \\  └─ /etc/demo/a.conf  changed (gone now)
+        \\  └─ /etc/demo/a.conf  changed; renamed to b.conf in step 3
         \\step 2  sed -i s/x/y/ /etc/demo/a.conf                                      0.4s
-        \\  └─ /etc/demo/a.conf  changed (gone now)
+        \\  └─ /etc/demo/a.conf  changed; renamed to b.conf in step 3
         \\step 3  mv /etc/demo/a.conf /etc/demo/b.conf                                0.0s
         \\  └─ /etc/demo/a.conf → b.conf  renamed, ~1 line
         \\── checkpoint 1: after mv ──
         \\step 5  dpkg -i /var/tmp/pkg/hostgraph-testpkg.deb                          2.4s
-        \\  ├─ dpkg -i /var/tmp/pkg/hostgraph-testpkg.deb
-        \\  │  ├─ 7 files in /usr/share/pkg  (7 new)
-        \\  │  └─ /etc/pkg.conf  new, 2 lines
+        \\  ├─ 7 files in /usr/share/pkg  (7 new)
+        \\  ├─ /etc/pkg.conf  new, 2 lines
         \\  ├─ /var/lib/dpkg/info/pkg.postinst configure
-        \\  │  └─ /var/log/pkg.log  +1 -0 lines
+        \\  │  └─ /var/log/pkg.log  +1 -0 lines [log]
         \\  └─ pkg.postinst → systemctl restart nginx  (executed by systemd)
         \\step 6  (line not in history)                                               0.0s
-        \\  ├─ /tmp/\x1b[31mred\xff  new (gone now)
+        \\  ├─ /tmp/\x1b[31mred\xff  new (missing now)
         \\  └─ /var/lib/hostgraph/tx/x/events.jsonl  denied (beneath the state dir)
-        \\(1 step without changes hidden; --all shows them)
+        \\(hidden: 1 step without changes; --all shows them)
         \\(executed by systemd): a daemon outside the session does the work;
         \\what it changes is not recorded.
         \\
@@ -1046,26 +1294,58 @@ test "tree: ASCII and a narrow terminal" {
     try std.testing.expect(std.mem.find(u8, out, "/usr/share/pkg/f6") != null); // --all expands
 }
 
-test "show and list" {
+test "show: golden output" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const m = try testModel(a);
     defer freeModel(m);
-    const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{});
+    const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet });
     defer std.testing.allocator.free(out);
     try expectWidth(out, 80);
-    try std.testing.expect(std.mem.find(u8, out, "\nR  /etc/demo/a.conf → b.conf  renamed, ~1 line\n") != null);
-    try std.testing.expect(std.mem.find(u8, out, "\nM  /var/log/pkg.log  +1 -0 lines\n") != null);
-    try std.testing.expect(std.mem.find(u8, out, "\nx  /var/lib/hostgraph/tx/x/events.jsonl  denied") != null);
+    try std.testing.expectEqualStrings(
+        \\session  20261209T101512.031Z-a1b2c3  shell, finished (exit), status 0
+        \\user     login alice, sudo from alice, as root
+        \\host     box, Ubuntu 26.04.1 LTS, kernel 7.0.0
+        \\command  bash --rcfile /s/tx/x/shellrc -i
+        \\started  2026-12-09 11:15:12 CET, ran 1m12s
+        \\changes  12 paths in 5 steps, 2 originals saved, 1 checkpoint
+        \\lines    counted against the files as they are now
+        \\log      last line incomplete (still being written, or the supervisor died)
+        \\
+        \\system
+        \\  R  /etc/demo/a.conf → b.conf  renamed, ~1 line
+        \\  +  /etc/pkg.conf  new, 2 lines
+        \\  +  /tmp/\x1b[31mred\xff  new (missing now)
+        \\  +  /usr/share/pkg/f0  new, 1 line
+        \\  +  /usr/share/pkg/f1  new, 1 line
+        \\  +  /usr/share/pkg/f2  new, 1 line
+        \\  +  /usr/share/pkg/f3  new, 1 line
+        \\  +  /usr/share/pkg/f4  new, 1 line
+        \\  +  /usr/share/pkg/f5  new, 1 line
+        \\  +  /usr/share/pkg/f6  new, 1 line
+        \\  x  /var/lib/hostgraph/tx/x/events.jsonl  denied (beneath the state dir)
+        \\log (never restored)
+        \\  M  /var/log/pkg.log  +1 -0 lines
+        \\
+        \\+ new  M changed  - removed  R renamed  ! original not saved  x denied
+        \\
+    , out);
+}
 
-    const rows = [_]Row{try rowOf(a, m, "finished")};
+test "list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try testModel(a);
+    defer freeModel(m);
+    const rows = [_]Row{try rowOf(a, m, "finished", .{ .zone = &cet })};
     const l = try list(std.testing.allocator, &rows, .{});
     defer std.testing.allocator.free(l);
     try expectWidth(l, 80);
     try std.testing.expectEqualStrings(
-        \\TXID                         KIND  STATUS    STEPS CHANGES  COMMAND
-        \\20261209T101512.031Z-a1b2c3  shell finished      5      12  bash (shell)
+        \\ID      STARTED               USER   KIND  STATUS    STEPS CHANGES  COMMAND
+        \\a1b2c3  2026-12-09 11:15 CET  alice  shell finished      5      12  bash (shell)
         \\
     , l);
 }
@@ -1080,13 +1360,18 @@ test "json view parses and keeps raw bytes" {
     defer std.testing.allocator.free(out);
     const v = try J.parse(a, out);
     try std.testing.expectEqualStrings("finished", Value.str(v.get("status")).?);
-    const paths = v.get("paths").?.array;
     var found = false;
-    for (paths) |p| {
+    for (v.get("paths").?.array) |p| {
         if (std.mem.eql(u8, Value.str(p.get("path")).?, "/tmp/\x1b[31mred\xff")) found = true;
+        if (std.mem.eql(u8, Value.str(p.get("path")).?, "/var/log/pkg.log"))
+            try std.testing.expectEqualStrings("log", Value.str(p.get("class")).?);
     }
     try std.testing.expect(found);
-    try std.testing.expectEqual(@as(usize, 6), v.get("steps").?.array.len);
+    const steps = v.get("steps").?.array;
+    try std.testing.expectEqual(@as(usize, 6), steps.len);
+    // Step 1's change knows its fate.
+    const c1 = steps[1].get("changes").?.array[0];
+    try std.testing.expectEqualStrings("renamed", Value.str(c1.get("fate").?.get("kind")).?);
 }
 
 test "safe and fit" {
@@ -1103,30 +1388,42 @@ test "safe and fit" {
     try std.testing.expectEqual(@as(usize, 10), cols(try fitMiddle(a, "abcdefghijklmnopqrstuvwxyz", 10, st)));
 }
 
-test "unchanged files and quoted argv" {
+test "unchanged files, hidden classes, quoted argv, inline process" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const f = "{\"kind\":\"file\",\"mode\":420,\"uid\":0,\"gid\":0,\"size\":2,\"nlink\":1,\"ino\":5,\"sha256\":\"aa11\"}";
+    const ev = "{\"v\":1,\"seq\":";
     const log =
-        "{\"v\":1,\"seq\":0,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":300,\"ppid\":101,\"chain\":[\"bash\"],\"op\":\"exec\",\"path\":\"/usr/bin/p\",\"argv\":[\"p\",\"configure\",\"\",\"a b\"],\"before\":null,\"after\":null}\n" ++
-        "{\"v\":1,\"seq\":1,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":300,\"ppid\":101,\"chain\":[\"bash\",\"p\"],\"op\":\"write\",\"path\":\"/var/lock/x\",\"before\":" ++ f ++ ",\"after\":null}\n" ++
-        "{\"v\":1,\"seq\":2,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":300,\"ppid\":101,\"chain\":[\"bash\",\"p\"],\"op\":\"create\",\"path\":\"/etc/new\",\"before\":null,\"after\":null}\n";
+        ev ++ "0,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":300,\"ppid\":101,\"chain\":[\"bash\"],\"op\":\"step\",\"path\":null,\"line\":\"p configure '' 'a b'\",\"before\":null,\"after\":null}\n" ++
+        ev ++ "1,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":300,\"ppid\":101,\"chain\":[\"bash\"],\"op\":\"exec\",\"path\":\"/usr/bin/p\",\"argv\":[\"p\",\"configure\",\"\",\"a b\"],\"before\":null,\"after\":null}\n" ++
+        ev ++ "2,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":300,\"ppid\":101,\"chain\":[\"bash\",\"p\"],\"op\":\"write\",\"path\":\"/etc/x\",\"before\":" ++ f ++ ",\"after\":null}\n" ++
+        ev ++ "3,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":300,\"ppid\":101,\"chain\":[\"bash\",\"p\"],\"op\":\"create\",\"path\":\"/etc/new\",\"before\":null,\"after\":null}\n" ++
+        ev ++ "4,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":300,\"ppid\":101,\"chain\":[\"bash\",\"p\"],\"op\":\"create\",\"path\":\"/run/p.pid\",\"before\":null,\"after\":null}\n" ++
+        ev ++ "5,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":301,\"ppid\":300,\"chain\":[\"bash\",\"p\"],\"op\":\"exec\",\"path\":\"/usr/bin/q\",\"argv\":[\"q\"],\"before\":null,\"after\":null}\n" ++
+        ev ++ "6,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":301,\"ppid\":300,\"chain\":[\"bash\",\"p\",\"q\"],\"op\":\"create\",\"path\":\"/etc/q\",\"before\":null,\"after\":null}\n";
     const m = try model.load(std.testing.allocator, model.testing_meta, log);
     defer freeModel(m);
     const Files2 = struct {
         fn current(_: *anyopaque, path: []const u8) Blob {
-            if (std.mem.eql(u8, path, "/var/lock/x")) return .{ .data = "w\n" }; // same as the blob
+            if (std.mem.eql(u8, path, "/etc/x")) return .{ .data = "w\n" }; // same as the blob
             return .{ .data = "n\n" };
         }
     };
     const files = Files{ .ctx = &TestFiles.dummy, .current = Files2.current, .blob = TestFiles.blob };
     const t = try tree(a, m, "finished", files, .{});
-    try std.testing.expect(std.mem.find(u8, t, "/var/lock/x") == null);
-    try std.testing.expect(std.mem.find(u8, t, "(1 file opened for writing but unchanged now hidden)") != null);
+    try std.testing.expect(std.mem.find(u8, t, "/etc/x") == null);
+    try std.testing.expect(std.mem.find(u8, t, "/run/p.pid") == null);
+    try std.testing.expect(std.mem.find(u8, t, "(hidden: 1 runtime, 1 unchanged now; --all shows them)") != null);
+    // p's own change sits directly under the step; q is a node.
     try std.testing.expect(std.mem.find(u8, t, "step 1  p configure '' 'a b'") != null);
+    try std.testing.expect(std.mem.find(u8, t, "\n  ├─ /etc/new  new, 1 line\n  └─ q\n     └─ /etc/q  new, 1 line\n") != null);
     const ta = try tree(a, m, "finished", files, .{ .all = true });
-    try std.testing.expect(std.mem.find(u8, ta, "/var/lock/x  unchanged now") != null);
+    try std.testing.expect(std.mem.find(u8, ta, "/etc/x  unchanged now") != null);
+    try std.testing.expect(std.mem.find(u8, ta, "/run/p.pid  new, 1 line [runtime]") != null);
     const s = try show(a, m, "finished", files, .{});
-    try std.testing.expect(std.mem.find(u8, s, "M  /var/lock/x  unchanged now") != null);
+    try std.testing.expect(std.mem.find(u8, s, "/etc/x") == null);
+    const sa = try show(a, m, "finished", files, .{ .all = true });
+    try std.testing.expect(std.mem.find(u8, sa, "  M  /etc/x  unchanged now") != null);
+    try std.testing.expect(std.mem.find(u8, sa, "runtime (never restored)\n  +  /run/p.pid") != null);
 }
