@@ -2,20 +2,55 @@
 //! what it reads from /proc.
 //!
 //! - Every process is keyed by tgid.
-//! - step 0 is the session root itself. Each direct child of the root gets a
-//!   new step when first seen (a top-level command: an external command or a
-//!   subshell, including redirections it performs before exec). Descendants
-//!   inherit the step of their parent.
+//! - Typed lines (bash step hooks, see shellrc.zig) are intervals
+//!   [start, end) of process creation, keyed by (start time in clock ticks,
+//!   pid). A direct child of the root created inside a line's interval
+//!   belongs to that line's step, with all its descendants, even if it first
+//!   acts after the line ended (`cmd &`). What the root does itself belongs to
+//!   the open line, or to step 0 between lines.
+//! - Process rule (no line covers it: sh, `trace`, bash without hooks, prompt
+//!   command substitutions): each direct child of the root gets its own step.
+//!   That step is allocated lazily, when the first event needs it, so
+//!   Hostgraph's own hook processes (`internal`) never consume one.
+//! - Descendants share the step of their direct-child-of-root ancestor (the
+//!   `anchor`).
 //! - Orphans are reparented to the supervisor (subreaper). If we never saw the
 //!   orphan before it was reparented, its ancestry is unknown: every session
-//!   process descends from the root, so its chain is [root, "?", ...].
+//!   process descends from the root, so its chain is [root, "?", ...] and its
+//!   step is 0.
 
 const std = @import("std");
+
+/// Process creation order: start time (clock ticks since boot, from
+/// /proc/<pid>/stat), then pid within one tick (pids grow monotonically; a
+/// wrap within one tick is not a concern).
+pub const Key = struct {
+    ticks: u64,
+    pid: i32,
+
+    pub fn lessThan(a: Key, b: Key) bool {
+        if (a.ticks != b.ticks) return a.ticks < b.ticks;
+        return a.pid < b.pid;
+    }
+};
+
+pub const Line = struct {
+    step: u32,
+    start: Key,
+    /// null while the line runs.
+    end: ?Key = null,
+};
 
 pub const Proc = struct {
     ppid: i32,
     name: []u8,
-    step: u32,
+    /// The direct child of the root whose step this process shares (itself
+    /// for direct children, the root for the root and unknown orphans).
+    anchor: i32,
+    /// null: not decided yet (process rule, allocated on first need).
+    step: ?u32,
+    /// Hostgraph's own hook process (`hostgraph _step`): never gets a step.
+    internal: bool = false,
 };
 
 pub const Procs = struct {
@@ -24,11 +59,13 @@ pub const Procs = struct {
     root: i32,
     supervisor: i32,
     next_step: u32 = 1,
+    lines: std.ArrayList(Line) = .empty,
 
     pub fn deinit(p: *Procs) void {
         var it = p.map.valueIterator();
         while (it.next()) |v| p.gpa.free(v.name);
         p.map.deinit(p.gpa);
+        p.lines.deinit(p.gpa);
     }
 
     pub fn get(p: *Procs, tgid: i32) ?*Proc {
@@ -36,26 +73,100 @@ pub const Procs = struct {
     }
 
     /// Record (or refresh) a process. `ppid` and `name` come from
-    /// /proc/<tgid>/status at notification time.
-    pub fn observe(p: *Procs, tgid: i32, ppid: i32, name: []const u8) !*Proc {
+    /// /proc/<tgid>/status at notification time; `start` is only needed (and
+    /// only read) for direct children of the root.
+    pub fn observe(p: *Procs, tgid: i32, ppid: i32, name: []const u8, start: ?Key) !*Proc {
         if (p.map.getPtr(tgid)) |e| {
             if (e.ppid == ppid or ppid == p.supervisor or tgid == p.root) return e;
             // Same pid, different parent: the pid was reused.
             p.remove(tgid);
         }
-        var step: u32 = 0;
+        var anchor: i32 = p.root;
+        var step: ?u32 = 0;
         if (tgid == p.root) {
             step = 0;
         } else if (ppid == p.root) {
-            step = p.next_step;
-            p.next_step += 1;
+            anchor = tgid;
+            step = if (start) |k| p.lineFor(k) else null;
         } else if (p.map.getPtr(ppid)) |parent| {
+            anchor = parent.anchor;
             step = parent.step;
         }
         const owned = try p.gpa.dupe(u8, name);
         errdefer p.gpa.free(owned);
-        try p.map.put(p.gpa, tgid, .{ .ppid = ppid, .name = owned, .step = step });
+        try p.map.put(p.gpa, tgid, .{ .ppid = ppid, .name = owned, .anchor = anchor, .step = step });
         return p.map.getPtr(tgid).?;
+    }
+
+    fn lineFor(p: *const Procs, k: Key) ?u32 {
+        var i = p.lines.items.len;
+        while (i > 0) {
+            i -= 1;
+            const l = p.lines.items[i];
+            if (Key.lessThan(l.start, k) and (l.end == null or Key.lessThan(k, l.end.?))) return l.step;
+            if (!Key.lessThan(k, l.start)) break; // k is after this line's start: older lines are older still
+        }
+        return null;
+    }
+
+    fn openLine(p: *Procs) ?*Line {
+        if (p.lines.items.len == 0) return null;
+        const l = &p.lines.items[p.lines.items.len - 1];
+        return if (l.end == null) l else null;
+    }
+
+    /// Step of the line that is running, or 0.
+    pub fn currentLineStep(p: *Procs) u32 {
+        return if (p.openLine()) |l| l.step else 0;
+    }
+
+    /// A typed line starts; `start` is the key of the hook process that
+    /// reported it (created after bash read the line, before it forks the
+    /// line's commands). Closes a line left open (hook removed). Returns the
+    /// new step.
+    pub fn startLine(p: *Procs, start: Key) !u32 {
+        if (p.openLine()) |l| l.end = start;
+        const step = p.next_step;
+        p.next_step += 1;
+        try p.lines.append(p.gpa, .{ .step = step, .start = start });
+        return step;
+    }
+
+    /// The running line ends at `end` (key of the end hook process). Returns
+    /// its step, or null if no line was open.
+    pub fn endLine(p: *Procs, end: Key) ?u32 {
+        const l = p.openLine() orelse return null;
+        l.end = end;
+        return l.step;
+    }
+
+    pub fn markInternal(p: *Procs, tgid: i32, internal: bool) void {
+        if (p.map.getPtr(tgid)) |e| e.internal = internal;
+    }
+
+    /// Step for an event of `tgid`, allocating a process-rule step if needed.
+    pub fn stepOf(p: *Procs, tgid: i32) u32 {
+        if (tgid == p.root) return p.currentLineStep();
+        const e = p.map.getPtr(tgid) orelse return 0;
+        if (e.internal) return p.currentLineStep();
+        if (e.step) |s| return s;
+        const s = blk: {
+            if (e.anchor != tgid) {
+                if (p.map.getPtr(e.anchor)) |a| {
+                    if (a.step == null) {
+                        a.step = p.next_step;
+                        p.next_step += 1;
+                    }
+                    break :blk a.step.?;
+                }
+            }
+            // Its own anchor, or the anchor already exited.
+            const n = p.next_step;
+            p.next_step += 1;
+            break :blk n;
+        };
+        e.step = s;
+        return s;
     }
 
     pub fn setName(p: *Procs, tgid: i32, name: []const u8) !void {
@@ -108,20 +219,26 @@ pub const Procs = struct {
     }
 };
 
-test "steps and chains" {
+test "process rule: lazy steps, descendants share their anchor's" {
     const gpa = std.testing.allocator;
     var p = Procs{ .gpa = gpa, .root = 100, .supervisor = 99 };
     defer p.deinit();
-    _ = try p.observe(100, 99, "bash");
-    const a = try p.observe(101, 100, "bash"); // forked child of root
-    try std.testing.expectEqual(@as(u32, 1), a.step);
+    _ = try p.observe(100, 99, "bash", null);
+    _ = try p.observe(101, 100, "bash", .{ .ticks = 5, .pid = 101 }); // forked child of root
     try p.setName(101, "sed");
-    const b = try p.observe(102, 101, "sed"); // grandchild
-    try std.testing.expectEqual(@as(u32, 1), b.step);
-    const c = try p.observe(103, 100, "bash");
-    try std.testing.expectEqual(@as(u32, 2), c.step);
+    _ = try p.observe(102, 101, "sed", null); // grandchild, seen before 101 acts
+    try std.testing.expectEqual(@as(u32, 1), p.stepOf(102));
+    try std.testing.expectEqual(@as(u32, 1), p.stepOf(101));
+    _ = try p.observe(103, 100, "bash", .{ .ticks = 6, .pid = 103 });
+    // An internal hook process never consumes a step.
+    _ = try p.observe(104, 100, "hostgraph", .{ .ticks = 6, .pid = 104 });
+    p.markInternal(104, true);
+    try std.testing.expectEqual(@as(u32, 0), p.stepOf(104));
+    try std.testing.expectEqual(@as(u32, 2), p.stepOf(103));
     // Seeing 101 again does not create a new step.
-    try std.testing.expectEqual(@as(u32, 1), (try p.observe(101, 100, "sed")).step);
+    _ = try p.observe(101, 100, "sed", null);
+    try std.testing.expectEqual(@as(u32, 1), p.stepOf(101));
+    try std.testing.expectEqual(@as(u32, 0), p.stepOf(100));
 
     var buf: [8][]const u8 = undefined;
     const ch = p.chain(102, &buf);
@@ -132,18 +249,53 @@ test "steps and chains" {
     try std.testing.expectEqual(@as(usize, 1), p.chain(100, &buf).len);
 }
 
+test "typed lines: creation order decides, not activity time" {
+    const gpa = std.testing.allocator;
+    var p = Procs{ .gpa = gpa, .root = 100, .supervisor = 99 };
+    defer p.deinit();
+    _ = try p.observe(100, 99, "bash", null);
+    // Line 1 starts (hook pid 110 at tick 50).
+    const s1 = try p.startLine(.{ .ticks = 50, .pid = 110 });
+    try std.testing.expectEqual(@as(u32, 1), s1);
+    try std.testing.expectEqual(@as(u32, 1), p.stepOf(100)); // the shell's own redirections
+    // Pipeline members and a background subshell, same tick as the hook.
+    _ = try p.observe(111, 100, "grep", .{ .ticks = 50, .pid = 111 });
+    _ = try p.observe(112, 100, "bash", .{ .ticks = 50, .pid = 112 });
+    try std.testing.expectEqual(@as(u32, 1), p.stepOf(111));
+    // Line ends (end hook pid 113, same tick); prompt substitution after it.
+    try std.testing.expectEqual(@as(?u32, 1), p.endLine(.{ .ticks = 50, .pid = 113 }));
+    try std.testing.expectEqual(@as(u32, 0), p.stepOf(100));
+    _ = try p.observe(114, 100, "git", .{ .ticks = 50, .pid = 114 });
+    // Line 2 starts; the background subshell 112 acts only now: still line 1.
+    const s2 = try p.startLine(.{ .ticks = 70, .pid = 120 });
+    try std.testing.expectEqual(@as(u32, 1), p.stepOf(112));
+    _ = try p.observe(121, 100, "sed", .{ .ticks = 71, .pid = 121 });
+    try std.testing.expectEqual(s2, p.stepOf(121));
+    // The prompt child got a process-rule step of its own.
+    const g = p.stepOf(114);
+    try std.testing.expect(g != 1 and g != s2 and g != 0);
+    // A line left open is closed by the next start.
+    const s3 = try p.startLine(.{ .ticks = 90, .pid = 130 });
+    try std.testing.expectEqual(@as(?Key, Key{ .ticks = 90, .pid = 130 }), p.lines.items[1].end);
+    try std.testing.expectEqual(s3, p.currentLineStep());
+}
+
 test "orphans and pid reuse" {
     const gpa = std.testing.allocator;
     var p = Procs{ .gpa = gpa, .root = 100, .supervisor = 99 };
     defer p.deinit();
-    _ = try p.observe(100, 99, "sh");
-    _ = try p.observe(101, 100, "sh");
-    _ = try p.observe(102, 101, "sleep");
+    _ = try p.observe(100, 99, "sh", null);
+    _ = try p.observe(101, 100, "sh", .{ .ticks = 1, .pid = 101 });
+    _ = try p.observe(102, 101, "sleep", null);
     // 101 exits, 102 is reparented to the supervisor: keep known ancestry.
-    const o = try p.observe(102, 99, "sleep");
+    const o = try p.observe(102, 99, "sleep", null);
     try std.testing.expectEqual(@as(i32, 101), o.ppid);
-    // Unknown orphan.
-    _ = try p.observe(200, 99, "daemon");
+    // The anchor exited before its step was decided: 102 gets its own.
+    p.remove(101);
+    try std.testing.expect(p.stepOf(102) != 0);
+    // Unknown orphan: step 0.
+    _ = try p.observe(200, 99, "daemon", null);
+    try std.testing.expectEqual(@as(u32, 0), p.stepOf(200));
     var buf: [8][]const u8 = undefined;
     const ch = p.chain(200, &buf);
     try std.testing.expectEqual(@as(usize, 3), ch.len);
@@ -154,7 +306,7 @@ test "orphans and pid reuse" {
     p.remove(100);
     try std.testing.expectEqualStrings("sh", p.chain(200, &buf)[0]);
     // pid 102 reused by a child of the root.
-    const r = try p.observe(102, 100, "cat");
+    const r = try p.observe(102, 100, "cat", .{ .ticks = 9, .pid = 102 });
     try std.testing.expectEqual(@as(i32, 100), r.ppid);
     try std.testing.expectEqualStrings("cat", r.name);
 }

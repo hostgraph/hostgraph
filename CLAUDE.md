@@ -84,13 +84,16 @@ One JSON object per line, schema versioned (`"v":1`). Minimum fields:
  "after":null}
 ```
 
-- `step`: a top-level command of the session (a direct child exec of the
-  session root, an MCP `exec` call, later an Ansible task).
+- `step`: a top-level command of the session: a command line as typed in a
+  bash session (labeled by `PS0`/`PROMPT_COMMAND` hooks, a labeling aid, not
+  security), otherwise a direct child of the session root; later an MCP
+  `exec` call or an Ansible task. Rules in `docs/events.md` → Steps.
 - `chain`: process ancestry from the session root, built from execve events.
 - `op`: `exec`, `create`, `write`, `truncate`, `unlink`, `rename`, `mkdir`,
   `rmdir`, `chmod`, `chown`, `link`, `symlink`, `setxattr`, `setattr`,
   `denied`, `uncaptured` (we saw it but could not save the original, with a
-  reason).
+  reason); session markers `checkpoint`, `step` (with the typed line),
+  `step_end`.
 - `before` is recorded on the first touch of a path only; later events on the
   same path carry `prior` (the seq of that first event), so each path's
   original state is in exactly one event.
@@ -265,16 +268,20 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 
 ```
 src/
-  main.zig              # CLI entry, subcommand dispatch, option parsing
+  main.zig              # CLI entry, subcommand dispatch
+  cmd/supervise.zig     # `trace` and `begin`: options, nested-session refusal, shell choice
+  cmd/client.zig        # `checkpoint`, `end`, `_step` (bash hooks): talk to the supervisor
   probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
   landlock.zig          # Landlock ruleset for state-dir protection (std only)
   unit_tests.zig        # root of `zig build test`
   linux/sys.zig         # raw syscalls, constants and structs we need (no libc)
   supervisor/
-    session.zig         # trace: tx setup, cgroup, clone3, child setup, notification loop, finish
+    session.zig         # trace and begin: tx setup, cgroup, clone3, child setup, notification loop, finish
+    control.zig         # control socket @hostgraph/<txid>: checkpoint, end, step hooks; peer must be in the session cgroup
+    shellrc.zig         # session shell kind, prompt marker, generated bash rcfile with the step hooks
     filter.zig          # classic BPF filter, built at comptime, + a test interpreter
     syscalls.zig        # table of notified syscalls and their argument layout
-    procs.zig           # pid -> parent/name/step map, `chain`
+    procs.zig           # pid -> parent/name/step map, `chain`, typed-line intervals
     tracee.zig          # process_vm_readv string/argv reads, NOTIF_ID_VALID
   capture/
     capture.zig         # per-syscall handlers: resolve, snapshot, emit event, respond
@@ -290,6 +297,7 @@ test/
   e2e/run.sh            # runner: probe, fingerprint, scenarios, leak check
   e2e/lib.sh            # scenario helpers (setup, hg, pycheck, ...)
   e2e/hgcheck.py        # event/undo assertions used by scenarios
+  e2e/hgpty.py          # drive interactive sessions through a pty (begin-* scenarios)
   e2e/fingerprint.sh    # host state fingerprint for leak detection (+ .ignore)
   e2e/pkg/              # sources of hostgraph-testpkg, built with dpkg-deb
   e2e/scenarios/*.sh    # one scenario per file
@@ -413,6 +421,9 @@ sudo test/e2e/run.sh [name...]   # the same, when already on a test machine
 test/bench/apt-install.sh [PKG] [RUNS]  # overhead benchmark, on a test machine only
 hostgraph probe [--json]         # what the running kernel offers
 hostgraph trace [--state-dir DIR] [--max-copy-size N] [--fsync group|all] [--fsync-interval MS] [--landlock] -- CMD...
+hostgraph begin [same options]   # supervised $SHELL with prompt marker [hgr <short id>]; `exit` ends it
+hostgraph checkpoint LABEL       # inside a session: numbered, synced checkpoint event
+hostgraph end                    # inside a shell session: end it (from any process in it)
 ```
 
 ## Handoff

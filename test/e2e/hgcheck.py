@@ -12,7 +12,8 @@ import stat
 
 REQUIRED = ("v", "seq", "ts", "step", "pid", "chain", "op", "path", "before", "after")
 OPS = {"exec", "create", "write", "truncate", "unlink", "rename", "mkdir", "rmdir",
-       "chmod", "chown", "link", "symlink", "setxattr", "setattr", "denied", "uncaptured"}
+       "chmod", "chown", "link", "symlink", "setxattr", "setattr", "denied", "uncaptured",
+       "checkpoint", "step", "step_end"}
 
 
 def env(name):

@@ -5,8 +5,11 @@ test {
     _ = @import("supervisor/filter.zig");
     _ = @import("supervisor/syscalls.zig");
     _ = @import("supervisor/procs.zig");
+    _ = @import("supervisor/control.zig");
+    _ = @import("supervisor/shellrc.zig");
     _ = @import("events/json.zig");
     _ = @import("events/event.zig");
     _ = @import("capture/pathutil.zig");
     _ = @import("landlock.zig");
+    _ = @import("cmd/supervise.zig");
 }

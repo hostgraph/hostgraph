@@ -40,6 +40,14 @@ pub const Tx = struct {
         try sys.fsync(txrootfd);
     }
 
+    /// A new file in the transaction dir (0600), e.g. the bash rcfile of a
+    /// shell session. Not synced: only needed while the session runs.
+    pub fn writeFile(tx: *Tx, name: [*:0]const u8, content: []const u8) !void {
+        const fd = try sys.openat(tx.dirfd, name, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o600);
+        defer sys.close(fd);
+        try sys.writeAll(fd, content);
+    }
+
     /// Atomically replace meta.json.
     pub fn writeMeta(tx: *Tx, content: []const u8) !void {
         const fd = try sys.openat(tx.dirfd, "meta.json.tmp", sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600);
