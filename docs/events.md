@@ -22,21 +22,39 @@ prompt marker (`[hgr xxxxxx]`) and accepted by the commands.
 
 Every event is written with one `write(2)` on an `O_APPEND` fd. Undo blobs
 are written to a temp file, fsynced, renamed into place and their directory
-fsynced before the event that names them is written.
+fsynced before the event that names them is written; an original whose
+content (up to 1 MiB) is already a durable blob of this transaction is not
+written again.
 
 `--fsync group` (default), invariant 1:
 
 - synced (`fdatasync`) before the syscall continues: every event with a
-  non-null `before` or `to_before` (an original), and every `unlink`,
-  `rmdir`, `rename`, `setxattr`, `uncaptured` and `checkpoint` event (a
+  non-null `before` or `to_before` (an original); every `unlink`, `rmdir`,
+  `rename` and `setxattr` event unless every object it touches was created
+  in the session (see below); every `uncaptured` and `checkpoint` event (a
   checkpoint the user was told about must survive a crash);
 - group-committed: everything else (`exec`, creates, changes to paths whose
-  original is already in the log). One `fdatasync` at most
-  `--fsync-interval` ms (default 50) after the oldest pending event, and at
-  session end.
+  original is already in the log, and removals, renames and xattr changes
+  of objects created in the session, e.g. `foo.dpkg-new -> foo` when `foo`
+  did not exist). One `fdatasync` at most `--fsync-interval` ms (default
+  50) after the oldest pending event, and at session end.
 
-A crash can lose only group-committed events; their loss can leave new files
-behind after rollback, never lose an original. Since any `fdatasync` makes all
+"Created in the session" follows the object, not the path. The supervisor
+learns the identity of each object the session creates (dev, ino and birth
+time from `statx`, or the inode generation from `FS_IOC_GETVERSION` where
+the filesystem has no birth time) at the next notification after the
+create; an object born before the session started is never counted. A
+rename moves the object, so the property moves with it; a directory created
+in the session stops counting once a pre-session object is moved or linked
+anywhere beneath it. An object whose last name is removed leaves the set,
+so a reused inode number is not mistaken for it. Anything the supervisor
+cannot prove to be session-created is synced. `meta.json` `stats` counts
+the group-committed ones (`deferred_unlink`, `deferred_rmdir`,
+`deferred_rename`, `deferred_setxattr`).
+
+A crash can lose only group-committed events; their loss can leave leftover
+objects after rollback, never lose, overwrite or misplace a pre-session
+object. Since any `fdatasync` makes all
 earlier lines durable, the log after a crash is always a prefix of what was
 written.
 
@@ -172,7 +190,10 @@ files, bytes copied, `fsyncs` in total and per kind with total nanoseconds
 (`synced_original`, `synced_unlink`, `synced_rmdir`, `synced_rename`,
 `synced_setxattr`, `synced_uncaptured`, `synced_checkpoint`, and
 `synced_policy_all` for events synced only because of `--fsync all`, each
-also `_ns`), and time spent handling notifications. They describe cost,
+also `_ns`), events group-committed because they touch only session-created
+objects (`deferred_*`), session-created objects whose identity was learned
+or not (`created_tracked`, `created_untracked`), and time spent handling
+notifications. They describe cost,
 not content, and may grow. `user` says who started the
 session: `uid` and `name` (the effective user of the supervisor),
 `login_uid` and `login_name` (`/proc/self/loginuid`, set at login and kept
