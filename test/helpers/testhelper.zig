@@ -237,6 +237,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 0;
     }
     if (std.mem.eql(u8, cmd, "utimes-all")) return utimesAll(a(args, 2));
+    if (std.mem.eql(u8, cmd, "ioctl-raw")) {
+        // ioctl-raw PATH HEXREQ: ioctl(open(PATH), REQ, zeroed 4 KiB) and
+        // print its result; exit 0 whatever the kernel says (the scenario
+        // checks the events). For request numbers the kernel may refuse.
+        const fd = sys.open(z(&b1, a(args, 2)), sys.O_RDONLY | sys.O_NONBLOCK | sys.O_CLOEXEC, 0) catch fail("open");
+        const req = std.fmt.parseInt(u32, a(args, 3), 16) catch return 2;
+        var buf: [4096]u8 align(8) = @splat(0);
+        const rc = raw(.ioctl, .{ fd, @as(usize, req), &buf });
+        out("ioctl {x}: errno={d}\n", .{ req, sys.errnoOf(rc) });
+        return 0;
+    }
     if (std.mem.eql(u8, cmd, "chattr-ioctl")) {
         // chattr-ioctl PATH: FS_IOC_SETFLAGS adds FS_NODUMP_FL (the request
         // with garbage in the upper 32 bits, which the kernel ignores), then

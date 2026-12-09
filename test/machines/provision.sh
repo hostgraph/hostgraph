@@ -61,13 +61,16 @@ remote_main() {
     apt_get() { apt-get -o DPkg::Lock::Timeout=300 -q "$@"; }
     log "apt-get update"
     apt_get update >/dev/null
+    # command:package. btrfs-progs: scenario btrfs-subvol (loop image).
     local pkgs=() t
-    for t in rsync python3; do command -v "$t" >/dev/null 2>&1 || pkgs+=("$t"); done
+    for t in rsync:rsync python3:python3 mkfs.btrfs:btrfs-progs; do
+        command -v "${t%%:*}" >/dev/null 2>&1 || pkgs+=("${t#*:}")
+    done
     if [ ${#pkgs[@]} -gt 0 ]; then
         log "installing ${pkgs[*]}"
         apt_get install -y --no-install-recommends "${pkgs[@]}" >/dev/null
     else
-        log "rsync, python3: present"
+        log "rsync, python3, btrfs-progs: present"
     fi
 
     # --- floor: mainline 5.15.227 as a one-shot boot entry

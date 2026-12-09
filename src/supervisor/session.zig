@@ -152,7 +152,7 @@ const Meta = struct {
     boot_id: []const u8 = "",
     /// Devices named by event ids (capture.Handler.devs), mapped to
     /// filesystems in meta.json once the session has ended.
-    devs: ?*const std.AutoHashMapUnmanaged(u64, []const u8) = null,
+    devs: ?*const std.AutoHashMapUnmanaged(u64, capture.DevSeen) = null,
 
     fn write(m: *const Meta, gpa: std.mem.Allocator) void {
         var buf: std.ArrayList(u8) = .empty;
@@ -205,7 +205,7 @@ const Meta = struct {
             var devs: std.ArrayList(fsmap.Dev) = .empty;
             defer devs.deinit(gpa);
             var it = d.iterator();
-            while (it.next()) |e| try devs.append(gpa, .{ .dev = e.key_ptr.*, .path = e.value_ptr.* });
+            while (it.next()) |e| try devs.append(gpa, .{ .dev = e.key_ptr.*, .path = e.value_ptr.path, .subvol_id = e.value_ptr.subvol_id });
             try fsmap.write(&w, gpa, devs.items);
         }
         try w.key("supervisor");

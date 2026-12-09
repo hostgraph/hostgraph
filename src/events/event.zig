@@ -231,6 +231,10 @@ pub const Event = struct {
 
     // final: state at session end (null: absent). Uses the Before layout
     // with xattrs_sha256 instead of the xattrs themselves.
+    /// `uncaptured` for a record-only ioctl: its name and the fd's
+    /// filesystem type.
+    ioctl: ?[]const u8 = null,
+    fstype: ?[]const u8 = null,
     state: ?Before = null,
 
     before: ?Before = null,
@@ -508,6 +512,8 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
         try w.fieldOptStr("line", e.line);
         if (e.line_truncated) try w.fieldBool("line_truncated", true);
     }
+    if (e.ioctl) |x| try w.fieldStr("ioctl", x);
+    if (e.fstype) |x| try w.fieldStr("fstype", x);
     if (e.for_op) |o| try w.fieldStr("for", @tagName(o));
     if (e.reason) |r| try w.fieldStr("reason", r);
     if (e.prior) |p| try w.fieldInt("prior", p);

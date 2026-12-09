@@ -466,33 +466,34 @@ Capture and correctness:
   12, 13), `ptrace`/`process_vm_writev` into processes outside the session.
   Timestamps, `chattr` flags, all xattrs and ACLs of originals, and old
   flags for `file_setattr` are captured since phase 2 step 1.
-- **State changed through ioctls that are not notified.** Only
-  `FS_IOC_SETFLAGS` (0x40086602) and `FS_IOC_FSSETXATTR` (0x401c5820) are
-  notified (the filter compares the low 32 bits of the request, as the
-  kernel does). Not recorded, and not rolled back:
+- **State changed through ioctls is recorded, not captured.** Notified:
+  `FS_IOC_SETFLAGS` (0x40086602) and `FS_IOC_FSSETXATTR` (0x401c5820),
+  captured as `setattr`; and the record-only list in
+  `src/supervisor/syscalls.zig` (`record_only_ioctls`), recorded as
+  `uncaptured` with the ioctl's name and filesystem, never rolled back:
   - btrfs: `BTRFS_IOC_SUBVOL_CREATE`, `BTRFS_IOC_SUBVOL_CREATE_V2`,
     `BTRFS_IOC_SNAP_CREATE`, `BTRFS_IOC_SNAP_CREATE_V2` (a new subvolume
     or snapshot appears with no `mkdir`), `BTRFS_IOC_SNAP_DESTROY`,
     `BTRFS_IOC_SNAP_DESTROY_V2` (a whole subvolume disappears with no
     `unlink`/`rmdir`), `BTRFS_IOC_SUBVOL_SETFLAGS` (read-only flag, `btrfs
     property set ro`), `BTRFS_IOC_DEFAULT_SUBVOL` (the subvolume mounted
-    by default, which can change what boots), `BTRFS_IOC_SET_RECEIVED_SUBVOL`,
-    `BTRFS_IOC_SET_FSLABEL`. Other btrfs properties are `btrfs.*` xattrs
-    and are recorded as `setxattr`. Clone and dedupe (`FICLONE`,
-    `FICLONERANGE`, `FIDEDUPERANGE`) write into a destination fd opened for
-    writing, which is captured at open.
-  - generic: `FS_IOC_SETFSLABEL`, `FS_IOC_ENABLE_VERITY` (the file becomes
-    read-only for good), `FS_IOC_SET_ENCRYPTION_POLICY`, `FS_IOC_SETVERSION`
-    (changes the inode generation that identifies objects where there is
-    no birth time).
+    by default, which can change what boots), `BTRFS_IOC_SET_RECEIVED_SUBVOL`.
+    Other btrfs properties are `btrfs.*` xattrs and are recorded as
+    `setxattr`. Clone and dedupe (`FICLONE`, `FICLONERANGE`,
+    `FIDEDUPERANGE`) write into a destination fd opened for writing, which
+    is captured at open.
+  - generic: `FS_IOC_SETFSLABEL` (same number as `BTRFS_IOC_SET_FSLABEL`),
+    `FS_IOC_ENABLE_VERITY` (the file becomes read-only for good),
+    `FS_IOC_SET_ENCRYPTION_POLICY`, `FS_IOC_SETVERSION` (changes the inode
+    generation that identifies objects where there is no birth time).
   - ext4: `EXT4_IOC_SWAP_BOOT`, `EXT4_IOC_MOVE_EXT` (the donor fd is open
     for writing; the original is captured only if it was opened for
     writing too), `EXT4_IOC_SETFSUUID`, `EXT4_IOC_RESIZE_FS`.
-  - `FS_IOC32_SETFLAGS` (0x40046602) is the 32-bit form of
-    `FS_IOC_SETFLAGS`; only the compat entry, which the filter kills,
-    accepts it (from the kernel source; not verified on a machine).
-  Cheap next step if wanted: notify these request numbers too and record
-  them as `uncaptured` with the ioctl's name.
+  Not notified at all: every other ioctl, including other filesystems'
+  own state ioctls (XFS, f2fs, bcachefs beyond the shared ones) and
+  `FS_IOC32_SETFLAGS` (0x40046602), the 32-bit form of `FS_IOC_SETFLAGS`,
+  which only the compat entry accepts (the filter kills compat calls;
+  from the kernel source, not verified on a machine).
 - **Symlink atime**: reading a symlink's target (`readlink`) updates its
   atime; there is no `O_NOATIME` for that. `before` and `final` hold the
   value from before the read. Files and directories are read with

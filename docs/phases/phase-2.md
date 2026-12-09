@@ -161,6 +161,15 @@ fields, and transactions recorded before it cannot be rolled back
     never reach the supervisor. `file_setattr` (6.17) records
     `flags_before` too, which it does not today.
   - `setxattr` records the new value's `xattr_new_sha256` and size.
+  - **Record-only ioctls** (D9, extended at review stop 1): btrfs
+    subvolume/snapshot create and destroy, the subvolume read-only flag,
+    default subvolume, received-subvol; filesystem label; fs-verity;
+    fscrypt policy; `FS_IOC_SETVERSION`; ext4 swap-boot, move-extent,
+    set-UUID, resize (`record_only_ioctls` in `src/supervisor/syscalls.zig`).
+    Each becomes `uncaptured` with `ioctl` (the name) and `fstype`. A
+    request on an fd that is not on the ioctl's filesystem is another
+    driver's: no event. Never denied (invariant 7). Scenarios
+    `ioctl-record` (ext4) and `btrfs-subvol`.
 - **End state: `final` events** (D1). When the cgroup is empty, the
   supervisor appends one `final` event per path touched in the session.
   Each holds the state there at the end: exists or not, `id`, kind, mode,
@@ -204,7 +213,9 @@ Mac), and get golden tests for the plan text.
 
 A transaction whose `meta.json` has no `rollback_data` (written before
 step 1) or a version this binary does not know is refused with a message
-saying so; nothing is planned from partial data.
+saying so; nothing is planned from partial data. Paths on a device the
+filesystem map cannot identify (no entry, or btrfs with `subvol_id: null`)
+are refused as conflicts, never matched by guess.
 
 **Model: forward replay by object.** An object is its identity, not its
 path. The replay keeps name → object for every path the log mentions. A
@@ -517,12 +528,11 @@ touch itself are not restored; a hard link broken by a rename-over comes
 back as a separate copy; running processes keep the old files open and
 mapped (restarts are 2b); writes through fds inherited from outside the
 session, and through `mmap` after the fd is closed, are not seen.
-State changed through ioctls the supervisor is not notified of is not
-recorded (list in `docs/notes.md` → Known gaps: btrfs subvolume create,
-snapshot, delete and read-only flag, default subvolume, filesystem label,
-fs-verity, encryption policy, ext4 swap-boot, ...); when the session's
-`exec` events show `btrfs`, `fsverity`, `e4defrag` or `tune2fs`-like tools,
-the output names those steps. Files restored from `held` events can hold
+State changed through the record-only ioctls (step 1, D9: btrfs
+subvolume create, snapshot, delete and read-only flag, default subvolume,
+filesystem label, fs-verity, encryption policy, ext4 swap-boot, ...) is
+recorded as `uncaptured` but not rolled back: the output names each step
+that ran one, with the ioctl and the path. Files restored from `held` events can hold
 part of a concurrent write (step 7).
 Kernel modules, mounts and tc qdiscs are not rolled back. When the session
 ran `modprobe`, `insmod`, `rmmod`, `mount`, `umount` or `tc` (seen in its
@@ -946,6 +956,11 @@ Moving `show` onto the rollback model is worth doing later, but not here.
   that code lands (step 9).
 - **D9. New notified syscalls**: the `utime*` family and `ioctl` filtered
   to `FS_IOC_SETFLAGS`/`FS_IOC_FSSETXATTR`; cost measured in step 1.
+  Extended at review stop 1: the record-only ioctls of step 1 are
+  notified too and recorded as `uncaptured` with the ioctl's name and the
+  fd's filesystem type, only when the fd is on that filesystem (request
+  numbers are not unique across drivers), never denied. Rollback lists the
+  steps that ran them as not covered, like `modprobe` and `mount`.
 - **D10. Concurrent syncs** are not in phase 2; revisit after step 9's
   measurements.
 - **D11. Exact attribution of nf_tables changes** from the generation

@@ -65,7 +65,10 @@ assert all(e['prior'] == tx.one(op='create', path=f'{E}/n')['seq'] for e in n)
 assert tx.final(f'{E}/o')['flags'] & (I | A) == 0
 assert tx.final(f'{E}/n')['flags'] & (I | A) == 0
 # Flag changes of a pre-session object are synced, of a session-created
-# one group-committed (invariant 1).
+# one group-committed (invariant 1). All four on `o` are synced: the first
+# carries its original (`before`), so it counts as `original`, the other
+# three as `setattr`. No other event of this session has an original.
 st = tx.meta['stats']
-assert st['synced_setattr'] == 3 and st['deferred_setattr'] == 4, st
+assert st['synced_original'] == 1 and st['synced_setattr'] == 3, st
+assert st['deferred_setattr'] == 4, st
 PY

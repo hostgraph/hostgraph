@@ -31,6 +31,7 @@ const resolve = @import("resolve.zig");
 const pathutil = @import("pathutil.zig");
 const objset = @import("objset.zig");
 const meta = @import("meta.zig");
+const fsmap = @import("../tx/fsmap.zig");
 const Stats = @import("../tx/stats.zig").Stats;
 
 const Event = event.Event;
@@ -110,7 +111,7 @@ pub const Handler = struct {
     /// Devices (major << 32 | minor) named by an `id`, each with the first
     /// path seen on it: meta.json maps them to filesystems (fsmap.zig needs
     /// a path to find a nested btrfs subvolume and its id).
-    devs: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
+    devs: std.AutoHashMapUnmanaged(u64, DevSeen) = .empty,
     /// The session cgroup's directory (for `held` captures at checkpoints).
     cgroup: []const u8 = "",
 
@@ -289,7 +290,9 @@ pub const Handler = struct {
     fn noteDev(h: *Handler, id: event.Id, path: []const u8) void {
         const g = h.devs.getOrPut(h.gpa, devKey(id)) catch return;
         if (g.found_existing) return;
-        g.value_ptr.* = h.gpa.dupe(u8, path) catch "";
+        // The btrfs subvolume id now, while the path exists: a subvolume
+        // deleted later in the session would leave nothing to ask.
+        g.value_ptr.* = .{ .path = h.gpa.dupe(u8, path) catch "", .subvol_id = fsmap.btrfsSubvolId(path, devKey(id)) };
     }
 
     /// A path written through an inherited fd (recorded as `uncaptured` at
@@ -578,6 +581,9 @@ pub fn checkpointCapture(h: *Handler) void {
         }
     }
 }
+
+/// A device seen in the session (Handler.devs).
+pub const DevSeen = struct { path: []const u8, subvol_id: ?u64 };
 
 fn devKey(id: event.Id) u64 {
     return (@as(u64, id.dev_major) << 32) | id.dev_minor;
@@ -1227,6 +1233,8 @@ const Call = struct {
             if (tracee.readBytes(c.tid, c.a[2], std.mem.asBytes(&x))) |_| {
                 ev_fsx = .{ .xflags = x.xflags, .projid = x.projid };
             } else |_| {}
+        } else if (syscalls.recordOnly(req)) |r| {
+            return c.ioctlRecordOnly(r);
         } else return .cont;
         var t = c.metaTarget(c.i32Arg(0), 0, 0, true) orelse return if (c.valid()) .cont else .drop;
         defer t.deinit();
@@ -1252,6 +1260,28 @@ const Call = struct {
     /// futimesat(dirfd, path, struct timeval[2]), utimensat(dirfd, path,
     /// struct timespec[2], flags). A NULL times pointer means "now" for both;
     /// utimensat with a NULL path acts on dirfd itself (futimens).
+    /// An ioctl that changes state we do not capture (syscalls.zig
+    /// record_only_ioctls): an `uncaptured` event naming it and the fd's
+    /// filesystem, so rollback can list the step as not covered. Never
+    /// denied (invariant 7). On an fd of another filesystem the number
+    /// means another driver's ioctl: no event.
+    fn ioctlRecordOnly(c: *Call, r: *const syscalls.RecordOnly) Verdict {
+        var t = c.metaTarget(c.i32Arg(0), 0, 0, true) orelse return if (c.valid()) .cont else .drop;
+        defer t.deinit();
+        if (!t.exists) return .cont;
+        const fs = for (r.fs) |f| {
+            if (t.fstype == @intFromEnum(f)) break f;
+        } else return .cont;
+        var ev = c.base(.uncaptured, t.path);
+        ev.ioctl = r.name;
+        ev.fstype = @tagName(fs);
+        ev.id = meta.idOfFd(t.fd, &t.stx);
+        ev.reason = std.fmt.allocPrint(c.arena(), "{s} on {s}: state Hostgraph does not capture", .{ r.name, @tagName(fs) }) catch r.name;
+        c.h.stats.uncaptured += 1;
+        _ = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
+        return .cont;
+    }
+
     fn utimes(c: *Call, dirfd: i32, path_addr: u64, times_addr: u64, at_flags: u32, fmt: TimesFmt) Verdict {
         var at: event.SetTime = .now;
         var mt: event.SetTime = .now;
