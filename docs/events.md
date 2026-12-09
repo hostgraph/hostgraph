@@ -360,9 +360,10 @@ back. Its `meta.json` has `kind: "rollback"`, `mode: "rollback"`,
 `state_dir_canonical`), `filesystems` (rewritten when a new device is
 seen), `status` (`running`, then `finished`: done and verified,
 `incomplete`: steps skipped or verification failed, `interrupted`: an
-error stopped it, rerun to resume) with `end` and `exit_code`, and
+error stopped it, rerun to resume) with `end` and `exit_code`,
 `summary` (`steps`, `ran`, `done` (found already done), `skipped`,
-`failed`, `verified`, `mismatches`).
+`failed`, `verified`, `mismatches`), and `resumes` (how many times a
+later run continued it; `start` stays the first run's).
 
 Its `events.jsonl` is the rollback's write-ahead log. Each plan step logs
 its mutation in the ops a session uses, before the action, with `rb_step`
@@ -385,7 +386,8 @@ it inverts):
   `to_before`;
 - removing a session object: `unlink` or `rmdir` with `id` and `before`
   (content saved);
-- a recreated directory: `mkdir` of the target, then `identity`;
+- a recreated directory: like any original put back, `mkdir` of a temp
+  name, `identity`, `rename` into place;
 - clearing or setting immutable/append-only (`clear +i`, `set +i` plan
   steps): `setattr` with `id`, `before` (captured) and
   `flags_before`/`flags_new`.
@@ -396,8 +398,22 @@ durable (file and directory fsynced), `rb_done`; a step not run gets
 `rb_skipped` with the reason. At the end come `final` events for every
 path the rollback touched and a sync, then `meta.json`.
 
+**Resuming.** While a rollback runs, `/var/lib/hostgraph/pending/<its
+txid>` exists (`key=value` lines: `v`, `rollback`, `rolls_back`,
+`state_dir`, `conflicts`, `rollback_sh`); it is removed after
+verification. A resumed run (`hostgraph recover`, the boot unit, or
+`rollback TX` again) appends to the same log: `seq` continues after the
+last complete line (a torn last line is cut off). It first removes
+leftover temp names (a logged create whose name still exists) with
+`unlink`/`rmdir` events of that step. A step that an earlier run acted on
+and that is found done gets its `rb_done` if the crash lost it, so every
+step with actions has exactly one `rb_done`. A step interrupted between
+its WAL event and the syscall logs its action again when it is redone.
+
 A later `hostgraph rollback TX` reads earlier rollbacks of TX (their
-`identity` events with `rb_obj`) to recognise objects they created, and
+`identity` events with `rb_obj`) to recognise objects they created (a
+temp's identity counts only if its `rename` was logged, the temp name is
+gone and no resume removed it), and
 rollbacks of other transactions (`rename` events with `to_id` and `id`)
 to follow an object that a rollback replaced with a restored copy.
 

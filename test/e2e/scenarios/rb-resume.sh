@@ -1,0 +1,159 @@
+# An interrupted rollback resumes (invariant 5, phase 2 step 4). For every
+# plan step and every failpoint (after the WAL event, after a temp file was
+# written, after the rename into place, before rb_done) the rollback is
+# killed there, then `hostgraph recover` finishes it. Each time the result
+# equals an uninterrupted rollback (the tree as before the session), the
+# same rollback transaction was continued (one, resumes=1), every step that
+# acted has exactly one rb_done, no .hostgraph-rb-* temp is left and the
+# pending marker is gone. Also: `hostgraph rollback TX` resumes too, and a
+# crash before the marker's removal leaves recover only the marker to remove.
+source "$E2E/lib.sh"
+setup rb-resume
+PENDING=/var/lib/hostgraph/pending
+# A failed case may leave its marker; it names this scenario's state dirs.
+CLEANUP_HOOK='grep -l "^state_dir=$S/" $PENDING/* 2>/dev/null | xargs -r rm -f'
+D=$E/demo
+mkdir -p "$D/conf.d"
+printf 'listen 80\n' > "$D/site.conf"
+printf 'app\n' > "$D/app.conf"
+printf 'a\n' > "$D/conf.d/a.conf"
+printf 'legacy\n' > "$D/legacy.conf"
+touch -h -d '2021-03-04 05:06:07.123456789' "$D"/* "$D"/conf.d/*
+treefp "$D" > "$S/before.fp"
+mkdir -p "$S/runs"
+
+WORK="cd $D
+sed -i s/80/8080/ site.conf
+echo more >> app.conf
+chmod 600 app.conf
+mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
+chattr +i site.conf
+rm legacy.conf
+ln -s app.conf link"
+
+# A fresh state dir per case: session, then (STATE, TX) for the rollback.
+session() {
+    STATE=$S/runs/$1
+    export STATE
+    hg -- bash -c "$WORK" > /dev/null || die "session failed"
+    TX=$(basename "$(txdir)")
+    export TX
+}
+
+# After the rollback was finished (by recover or a rerun): the tree, the
+# transaction, the marker.
+check() {
+    treefp "$D" | diff "$S/before.fp" - >&2 || die "$1: tree differs from an uninterrupted rollback"
+    if find "$E" -name '.hostgraph-rb-*' | grep -q .; then find "$E" -name '.hostgraph-rb-*' >&2; die "$1: temp files left"; fi
+    CASE=$1 RESUMES=$2 python3 - <<'PY'
+import json, os
+case = os.environ["CASE"]
+d = os.path.join(os.environ["STATE"], "tx")
+txdirs = lambda: sorted(os.path.join(d, x) for x in os.listdir(d))
+meta = lambda t: json.load(open(os.path.join(t, "meta.json")))
+events = lambda t: [json.loads(l) for l in open(os.path.join(t, "events.jsonl"))]
+rb = [t for t in txdirs() if not t.endswith(os.environ["TX"])]
+assert len(rb) == 1, (case, "rollback transactions", rb)
+m = meta(rb[0])
+assert m["status"] == "finished" and m["exit_code"] == 0, (case, m)
+assert m.get("resumes", 0) == int(os.environ["RESUMES"]), (case, m.get("resumes"))
+s = m["summary"]
+assert s["skipped"] == 0 and s["failed"] == 0 and s["mismatches"] == 0, (case, s)
+evs = events(rb[0])
+assert [e["seq"] for e in evs] == list(range(len(evs))), (case, "seq not contiguous")
+acted, done = set(), {}
+for e in evs:
+    if "rb_step" not in e or e.get("rb_step") is None:
+        continue
+    if e["op"] == "rb_done":
+        done[e["rb_step"]] = done.get(e["rb_step"], 0) + 1
+    elif e["op"] == "rb_skipped":
+        raise AssertionError((case, "skipped", e))
+    else:
+        acted.add(e["rb_step"])
+assert all(n == 1 for n in done.values()), (case, "rb_done twice", done)
+assert acted <= set(done), (case, "acted without rb_done", sorted(acted - set(done)))
+assert len(done) == s["ran"], (case, "ran", s["ran"], "rb_done", len(done))
+rid = os.path.basename(rb[0])
+assert not os.path.exists(os.path.join("/var/lib/hostgraph/pending", rid)), (case, "marker left")
+PY
+}
+
+# The marker of the newest rollback in $STATE.
+marker() {
+    local rid
+    rid=$(ls "$STATE/tx" | LC_ALL=C sort | grep -v "^$TX\$" | tail -n 1)
+    echo "$PENDING/$rid"
+}
+
+session plan
+rb "$TX" --dry-run --json > "$S/plan.json" || die "dry run failed"
+N=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["steps"]))' "$S/plan.json")
+[ "$N" -ge 8 ] || die "plan has only $N steps"
+rb "$TX" > /dev/null || die "plain rollback failed"
+check plain 0
+echo "plan: $N steps, uninterrupted rollback ok"
+
+crashed=0
+for point in after-wal after-temp-write after-rename before-rb-done; do
+    hit=0
+    for n in $(seq 0 $((N - 1))); do
+        c=$point:$n
+        session "$point-$n"
+        rc=0; rb "$TX" --test-crash-at "$c" > "$S/runs/$c.out" 2>&1 || rc=$?
+        if [ $rc = 0 ]; then
+            # This step never reaches that point (e.g. no temp file).
+            check "$c (not hit)" 0
+            continue
+        fi
+        [ $rc = 137 ] || { cat "$S/runs/$c.out"; die "$c: rollback exit $rc, expected the kill (137)"; }
+        [ -f "$(marker)" ] || die "$c: no pending marker after the crash"
+        hit=$((hit + 1))
+        if [ "$point" = before-rb-done ] && [ $hit = 1 ] && [ -f /etc/systemd/system/hostgraph-recover.service ]; then
+            # Through the boot unit itself (run.sh installs it).
+            systemctl start hostgraph-recover.service || die "$c: the unit failed: $(systemctl status hostgraph-recover.service --no-pager 2>&1 | tail -n 5)"
+            [ "$(systemctl show -p Result --value hostgraph-recover.service)" = success ] || die "$c: unit result"
+            echo "$c: resumed by hostgraph-recover.service"
+        elif [ "$point" = after-rename ] && [ $hit = 1 ]; then
+            # A rerun of the same command resumes as well.
+            rc=0; rb "$TX" > "$S/runs/$c.resume" 2>&1 || rc=$?
+            [ $rc = 0 ] || { cat "$S/runs/$c.resume"; die "$c: rerun exit $rc"; }
+            grep -q "resum" "$S/runs/$c.resume" || { cat "$S/runs/$c.resume"; die "$c: rerun does not say it resumes"; }
+        else
+            rc=0; "$HG_BIN" recover > "$S/runs/$c.recover" 2>&1 || rc=$?
+            [ $rc = 0 ] || { cat "$S/runs/$c.recover"; die "$c: recover exit $rc"; }
+            grep -q "resuming rollback" "$S/runs/$c.recover" || { cat "$S/runs/$c.recover"; die "$c: recover did not resume"; }
+        fi
+        check "$c" 1
+    done
+    echo "$point: crashed at $hit of $N steps, all resumed"
+    [ $hit -gt 0 ] || die "$point: never hit"
+    crashed=$((crashed + hit))
+done
+
+# Crash after everything was done and verified, before the marker went.
+session before-pending-removal
+rc=0; rb "$TX" --test-crash-at before-pending-removal > "$S/runs/bpr.out" 2>&1 || rc=$?
+[ $rc = 137 ] || { cat "$S/runs/bpr.out"; die "before-pending-removal: exit $rc"; }
+M=$(marker)
+[ -f "$M" ] || die "before-pending-removal: no marker"
+grep -q '^v=1$' "$M" && grep -q "^rolls_back=$TX\$" "$M" && grep -q "^state_dir=$STATE\$" "$M" \
+    && grep -q '^conflicts=stop$' "$M" || { cat "$M"; die "marker content"; }
+"$HG_BIN" recover > "$S/runs/bpr.recover" 2>&1 || { cat "$S/runs/bpr.recover"; die "recover failed"; }
+grep -q "had finished (finished); marker removed" "$S/runs/bpr.recover" || { cat "$S/runs/bpr.recover"; die "recover output"; }
+check before-pending-removal 0
+
+out=$("$HG_BIN" recover)
+[ "$out" = "hostgraph: recover: no interrupted rollback" ] || die "recover with nothing pending: $out"
+
+# The interrupted rollback's transaction was deleted: nothing to resume,
+# recover drops the marker (last: the tree stays half rolled back).
+session vanished
+rc=0; rb "$TX" --test-crash-at after-wal:0 > /dev/null 2>&1 || rc=$?
+[ $rc = 137 ] || die "vanished: exit $rc"
+M=$(marker)
+rm -rf "$STATE/tx/$(basename "$M")"
+out=$("$HG_BIN" recover) || die "vanished: recover failed: $out"
+echo "$out" | grep -q "no longer exists in $STATE; marker removed" || die "vanished: $out"
+[ ! -e "$M" ] || die "vanished: marker kept"
+echo "crashed and resumed $crashed times"

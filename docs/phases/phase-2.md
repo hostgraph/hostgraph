@@ -573,6 +573,87 @@ Scenario `rb-resume`: every failpoint × `kill`, then `hostgraph recover`.
 The result is identical to an uninterrupted rollback, and each rollback
 transaction's log shows exactly one action per step.
 
+**As built:**
+
+- **Marker** `/var/lib/hostgraph/pending/<rollback txid>` (dir 0700, file
+  0600), `key=value` lines so the boot unit's fallback can read it with
+  `sed`: `v=1`, `rollback`, `rolls_back`, `state_dir`, `conflicts`
+  (`stop`, `skip_conflicts` or `force`), `rollback_sh`. Written to a temp
+  name, fsynced, renamed, and the pending dir and `/var/lib/hostgraph`
+  fsynced, after the rollback transaction exists and before the first
+  action. Removed after verification, unless the run stopped on an error
+  (exit 1), which stays resumable. A crash before the marker leaves a
+  rollback transaction marked `running` whose process is gone: a later
+  `rollback TX` continues it like any other.
+- **Resume continues the same rollback transaction**: `rollback TX`
+  (manual) or `recover` finds the newest rollback of TX that is
+  `running` with a dead process, or `interrupted`, reopens its log (a
+  torn last line is cut off), continues its `seq`, keeps its start time
+  and counts `resumes` in `meta.json`. It refuses while that rollback's
+  process is still alive. The plan is rebuilt from TX as in step 2;
+  steps are evaluated as usual, so a step an earlier run finished is
+  `done`. A step that had logged actions and is found done counts as
+  ran, and gets its `rb_done` if the crash lost it, so each acted step
+  has exactly one `rb_done`. Leftover temp objects (a create of
+  `.hostgraph-rb-*` whose name still exists) are removed first, logged
+  as `unlink`/`rmdir` of that step.
+- **Every object a rollback creates starts as a temp** next to its path
+  and is renamed into place, directories included (no in-place `mkdir`):
+  a crash leaves either a recognisable leftover or the finished object.
+  A temp's `identity` event counts for later runs only when its rename
+  was logged, the temp name is gone and no resume removed it as a
+  leftover: a crash between the rename's WAL event and the rename leaves
+  the old object in place, which must not then look foreign (`rb-resume`
+  caught this).
+- **"Exactly one action per step"** is checked as: at most one `rb_done`
+  per step, every step with logged actions has one, and their number
+  equals the summary's `ran`. A step interrupted after its WAL event
+  but before the syscall logs the same action again when it is redone
+  (the WAL records intent; the first one did not happen).
+- **`hostgraph recover [--boot] [--install-unit]`**: resumes every
+  marker in name (time) order with the options it records; a marker
+  whose rollback had finished (crash before the marker's removal) is
+  just removed; a marker whose rollback transaction is gone is removed
+  ("no longer exists"); one whose state dir is missing is kept and
+  reported (exit 1: maybe a filesystem not mounted). Nothing pending:
+  "no interrupted rollback", exit 0. `--boot` runs `systemctl
+  daemon-reload` after anything ran. `--install-unit` installs the unit
+  and nothing else (the e2e runner calls it before its first
+  fingerprint, so the unit is not a leak; D7 said `provision.sh`, but the
+  binary is not on the machine yet when it runs).
+- **Boot unit** `/etc/systemd/system/hostgraph-recover.service`, enabled
+  by a symlink in `sysinit.target.wants` (no `systemctl enable` needed at
+  boot), rewritten and `daemon-reload`ed only when its text changes (the
+  binary moved). `Type=oneshot`, `TimeoutStartSec=0`, output to journal
+  and console, `Conflicts=shutdown.target` and `Before=shutdown.target`
+  besides the above. `ExecStart` is `/bin/sh -c`: the binary's `recover
+  --boot` if it is executable, else each marker's `rollback_sh` with
+  `--skip-conflicts`/`--force` as recorded (step 5 generates it). A
+  binary path with quotes, `$`, `%`, backslash or newline is refused
+  (the rollback still runs, without the unit, and says so).
+  `systemd-analyze verify` is clean on hg-sandbox; `rb-resume` resumes
+  one case through `systemctl start hostgraph-recover.service`.
+- **The late unit** (`hostgraph-recover-late.service`) is not built: no
+  2a step needs a running system. It comes with 2b's first such step.
+- **Failpoints**: `--test-crash-at POINT[:N] [--test-crash-mode
+  kill|sysrq]`, N the plan step (0-based, the events' `rb_step`).
+  Points: `after-wal` (the step's WAL event is synced, before its
+  syscall; the first such event of the step), `after-temp-write` (temp
+  written, synced and identified, before the rename's WAL event),
+  `after-rename` (after the rename into place and the directory fsync),
+  `before-rb-done`, and `before-pending-removal` (no N: verified, before
+  the marker goes). `kill` is SIGKILL to itself; `sysrq` writes `b` to
+  `/proc/sysrq-trigger` first. `after-wal-batch` is not built: the
+  write-ahead is per step (see step 6, First). `docs/rollback.md` (step
+  8) documents them.
+- **Leak check**: the e2e fingerprint lists the pending dir, so a marker
+  left behind fails the run.
+- `rb-resume` on hg-sandbox: 8 plan steps; `after-wal` hit at 8,
+  `after-temp-write` at 3, `after-rename` at 4, `before-rb-done` at 8;
+  every one resumed (one by a rerun of `rollback TX`, one through the
+  unit, the rest by `recover`), plus `before-pending-removal` and a
+  deleted rollback transaction.
+
 ### 5. `rollback.sh`
 
 Invariant 4. Generated at session end into the tx dir (0700), from the

@@ -39,6 +39,8 @@ const EXIT_ERROR = 1;
 const EXIT_USAGE = 2;
 const EXIT_CONFLICTS = 3;
 const EXIT_INCOMPLETE = 4;
+/// recover: no unfinished rollback of that transaction (internal).
+const EXIT_NOTHING_PENDING = 250;
 
 const Opts = struct {
     state_dir: []const u8 = "/var/lib/hostgraph",
@@ -48,7 +50,15 @@ const Opts = struct {
     json: bool = false,
     verbose: bool = false,
     to: ?[]const u8 = null,
+    /// Hidden: crash tests (docs/phases/phase-2.md step 4).
+    test_crash: ?exec.Crash = null,
+    /// `recover`: only resume an unfinished rollback of `tx`.
+    resume_only: bool = false,
 };
+
+/// Pending rollbacks, whatever the state dir: what `hostgraph recover`
+/// and the boot unit resume (invariant 5).
+pub const PENDING_DIR = "/var/lib/hostgraph/pending";
 
 fn out(s: []const u8) void {
     // Ignore errors: the terminal may be gone (lost SSH is the core case).
@@ -64,6 +74,8 @@ fn parse(args: []const [*:0]const u8) ?Opts {
     var o = Opts{};
     var i: usize = 0;
     var modes: usize = 0;
+    var crash_at: ?[]const u8 = null;
+    var crash_mode: []const u8 = "kill";
     while (i < args.len) : (i += 1) {
         const a = std.mem.span(args[i]);
         if (std.mem.eql(u8, a, "--dry-run")) {
@@ -86,11 +98,20 @@ fn parse(args: []const [*:0]const u8) ?Opts {
             i += 1;
             if (i >= args.len) return null;
             o.state_dir = std.mem.span(args[i]);
+        } else if (std.mem.eql(u8, a, "--test-crash-at")) {
+            i += 1;
+            if (i >= args.len) return null;
+            crash_at = std.mem.span(args[i]);
+        } else if (std.mem.eql(u8, a, "--test-crash-mode")) {
+            i += 1;
+            if (i >= args.len) return null;
+            crash_mode = std.mem.span(args[i]);
         } else if (o.tx == null and !std.mem.startsWith(u8, a, "-")) {
             o.tx = a;
         } else return null;
     }
     if (modes > 1 or o.tx == null) return null;
+    if (crash_at) |c| o.test_crash = exec.Crash.parse(c, crash_mode) orelse return null;
     if (o.state_dir.len == 0 or o.state_dir[0] != '/') return null;
     while (o.state_dir.len > 1 and o.state_dir[o.state_dir.len - 1] == '/') o.state_dir = o.state_dir[0 .. o.state_dir.len - 1];
     return o;
@@ -123,6 +144,14 @@ fn runningPid(meta: Value) ?i64 {
     return if (hostgraphAlive(pid)) pid else null;
 }
 
+/// Whether `state_dir` (or its transaction `id`) is a directory.
+fn dirExists(a: std.mem.Allocator, state_dir: []const u8, id: ?[]const u8) bool {
+    const p = (if (id) |x| std.fmt.allocPrintSentinel(a, "{s}/tx/{s}", .{ state_dir, x }, 0) else a.dupeSentinel(u8, state_dir, 0)) catch return true;
+    const fd = sys.open(p, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return sys.last_errno != 2; // ENOENT
+    sys.close(fd);
+    return true;
+}
+
 fn readMeta(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?Value {
     const p = std.fmt.allocPrint(a, "{s}/tx/{s}/meta.json", .{ state_dir, id }) catch return null;
     const b = view.readAll(a, p, 64 << 20) catch return null;
@@ -131,13 +160,43 @@ fn readMeta(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?Value 
 }
 
 pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) u8 {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
     const o = parse(args) orelse {
         sys.stderrPrint("usage:\n{s}", .{usage_rollback});
         return EXIT_USAGE;
     };
+    return runOne(gpa, o, envp);
+}
+
+/// An earlier run of a rollback of TX that did not finish.
+const Unfinished = struct {
+    id: []const u8,
+    meta: Value,
+};
+
+/// The newest rollback of `id` that is unfinished: `running` with no live
+/// process (a crash), or `interrupted` (an error stopped it). error.Alive
+/// when one is running now.
+fn findUnfinished(a: std.mem.Allocator, state_dir: []const u8, ids: []const []const u8, id: []const u8) error{Alive}!?Unfinished {
+    for (ids) |rid| { // newest first
+        if (std.mem.order(u8, rid, id) != .gt) break;
+        const rm = readMeta(a, state_dir, rid) orelse continue;
+        if (!std.mem.eql(u8, Value.str(rm.get("kind")) orelse "", "rollback")) continue;
+        if (!std.mem.eql(u8, Value.str(rm.get("rolls_back")) orelse "", id)) continue;
+        const st = Value.str(rm.get("status")) orelse "";
+        if (std.mem.eql(u8, st, "running")) {
+            if (runningPid(rm) != null) return error.Alive;
+            return .{ .id = rid, .meta = rm };
+        }
+        if (std.mem.eql(u8, st, "interrupted")) return .{ .id = rid, .meta = rm };
+        return null; // the newest rollback of it finished
+    }
+    return null;
+}
+
+fn runOne(gpa: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8) u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
     if (o.to != null) return refuse("rollback --to is not available yet (phase 2, step 7); only a full rollback is", .{});
     var cb: [512]u8 = undefined;
     if (control.sessionOf(0, &cb)) |t| return refuse("inside session {s}: rollback must run outside any session", .{control.shortId(t)});
@@ -172,8 +231,12 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
     const max_hash: u64 = if (m.meta.get("supervisor")) |s| @intCast(@max(0, Value.int(s.get("max_copy_size")) orelse 256 << 20)) else 256 << 20;
     var r = exec.Run.init(a, m, p, txdir, o.mode, max_hash) catch return EXIT_ERROR;
     r.zone = view.loadZone(a, envp);
+    r.crash = o.test_crash;
     loadEarlierRuns(a, &r, o.state_dir, ids, id);
     loadSuccessors(a, &r, o.state_dir, ids, id);
+    const unfinished = findUnfinished(a, o.state_dir, ids, id) catch
+        return refuse("another rollback of {s} is running", .{id});
+    if (o.resume_only and unfinished == null) return EXIT_NOTHING_PENDING;
 
     const conflicts = r.check() catch |e| {
         sys.stderrPrint("hostgraph: checking the plan failed: {s}\n", .{@errorName(e)});
@@ -184,7 +247,8 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
     for (r.status) |s| if (s.tag == .todo or s.tag == .forced) {
         todo += 1;
     };
-    if (o.dry_run or todo == 0 or (conflicts > 0 and o.mode == .stop)) {
+    // A resumed rollback is finished even when nothing is left to do.
+    if (o.dry_run or (todo == 0 and unfinished == null) or (conflicts > 0 and o.mode == .stop)) {
         const code: u8 = if (conflicts > 0) EXIT_CONFLICTS else EXIT_OK;
         if (o.json) {
             emitJson(a, m, p, r.status, id, null, conflicts, null, &.{}, code);
@@ -207,6 +271,8 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
         else
             std.fmt.allocPrint(a, ", {d} can be forced", .{forceable}) catch "";
         if (conflicts > 0 and !o.dry_run) {
+            if (unfinished) |u|
+                txt.print(a, "the interrupted rollback {s} did part of it; ", .{control.shortId(u.id)}) catch {};
             txt.print(a, "stopped before changing anything: {d} conflict{s}{s}.\n", .{ conflicts, plural(conflicts), can }) catch {};
             txt.appendSlice(a, "  --skip-conflicts runs every step that does not depend on a conflict") catch {};
             if (forceable > 0) txt.print(a, "; --force also overwrites {s}", .{if (forceable == 1) "the one that can be forced" else "those that can be forced"}) catch {};
@@ -219,7 +285,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
         out(txt.items);
         return code;
     }
-    return execute(gpa, a, o, m, p, &r, id, conflicts);
+    return execute(gpa, a, o, m, p, &r, id, unfinished);
 }
 
 /// "rolling back bbbf5b (shell, root, started 2026-12-09 17:10 CET): 7 actions"
@@ -251,12 +317,32 @@ fn loadEarlierRuns(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, id
         const fs = rm.get("filesystems") orelse continue;
         const evp = std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, rid }) catch continue;
         const evs = view.readAll(a, evp, 4 << 30) catch continue;
+        // Every object a rollback creates starts as a temp file next to its
+        // path and is renamed into place. A temp's identity counts only if
+        // the rename happened: logged, the temp gone, and not removed as a
+        // leftover by an earlier resume (a crash between the rename's WAL
+        // event and the rename leaves the temp, and the old object in place).
+        var renamed: std.StringHashMapUnmanaged(void) = .empty;
+        var removed: std.StringHashMapUnmanaged(void) = .empty;
+        var it0 = std.mem.splitScalar(u8, evs, '\n');
+        while (it0.next()) |line| {
+            if (std.mem.indexOf(u8, line, ".hostgraph-rb-") == null) continue;
+            const v = @import("../view/jsonread.zig").parse(a, line) catch continue;
+            const op = Value.str(v.get("op")) orelse continue;
+            const path = Value.str(v.get("path")) orelse continue;
+            if (std.mem.eql(u8, op, "rename")) renamed.put(a, path, {}) catch {};
+            if (std.mem.eql(u8, op, "unlink") or std.mem.eql(u8, op, "rmdir")) removed.put(a, path, {}) catch {};
+        }
         var it = std.mem.splitScalar(u8, evs, '\n');
         while (it.next()) |line| {
             if (std.mem.indexOf(u8, line, "\"rb_obj\"") == null) continue;
             const v = @import("../view/jsonread.zig").parse(a, line) catch continue;
             const ob = Value.int(v.get("rb_obj")) orelse continue;
             if (ob < 0 or ob >= r.want.len) continue;
+            if (Value.str(v.get("path"))) |path| if (std.mem.startsWith(u8, std.fs.path.basename(path), ".hostgraph-rb-")) {
+                if (!renamed.contains(path) or removed.contains(path)) continue;
+                if ((r.host.lookup(path, false) catch null) != null) continue;
+            };
             const key = (model.idKey(a, v.get("id")) catch null) orelse continue;
             r.want[@intCast(ob)] = live.Want.fromKey(key, fs);
             r.earlier_runs = true;
@@ -338,6 +424,9 @@ const MetaW = struct {
     mode: exec.Mode,
     state_dir: []const u8,
     start: sys.timespec,
+    /// A resumed rollback keeps its first start.
+    start_str: ?[]const u8 = null,
+    resumes: i64 = 0,
     end: ?sys.timespec = null,
     status: []const u8 = "running",
     exit_code: ?u8 = null,
@@ -381,7 +470,8 @@ const MetaW = struct {
         try w.fieldNull("to_checkpoint");
         try w.fieldStr("conflicts", @tagName(mw.mode));
         try w.fieldStr("status", mw.status);
-        try w.fieldStr("start", json.formatTs(&tb, mw.start.sec, mw.start.nsec));
+        try w.fieldStr("start", mw.start_str orelse json.formatTs(&tb, mw.start.sec, mw.start.nsec));
+        try w.fieldInt("resumes", mw.resumes);
         if (mw.end) |e| try w.fieldStr("end", json.formatTs(&tb, e.sec, e.nsec)) else try w.fieldNull("end");
         if (mw.exit_code) |c| try w.fieldInt("exit_code", c) else try w.fieldNull("exit_code");
         try w.key("user");
@@ -430,8 +520,7 @@ fn cstr(b: []const u8) []const u8 {
     return b[0 .. std.mem.findScalar(u8, b, 0) orelse b.len];
 }
 
-fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, conflicts_before: usize) u8 {
-    _ = conflicts_before;
+fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, unfinished: ?Unfinished) u8 {
     txmod.mkdirP(o.state_dir, 0o700) catch return refuse("cannot create {s}", .{o.state_dir});
     const lockp = std.fmt.allocPrintSentinel(a, "{s}/rollback.lock", .{o.state_dir}, 0) catch return EXIT_ERROR;
     const lockfd = sys.open(lockp, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o600) catch return refuse("cannot open {s}", .{lockp});
@@ -443,20 +532,28 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     var running: std.ArrayList(u8) = .empty;
     for (ids) |x| {
         const mm = readMeta(a, o.state_dir, x) orelse continue;
+        if (std.mem.eql(u8, Value.str(mm.get("kind")) orelse "", "rollback")) continue;
         if (runningPid(mm)) |pid| running.print(a, "\n  {s} (pid {d})", .{ x, pid }) catch {};
     }
     if (running.items.len > 0) return refuse("sessions are running; end them before a rollback:{s}", .{running.items});
 
     var rtx = txmod.Tx{};
-    rtx.create(o.state_dir) catch return refuse("cannot create a transaction in {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
+    var log_bytes: []const u8 = "";
+    if (unfinished) |u| {
+        log_bytes = rtx.open(a, o.state_dir, u.id) catch return refuse("cannot reopen rollback {s} (errno {d})", .{ u.id, sys.last_errno });
+    } else {
+        rtx.create(o.state_dir) catch return refuse("cannot create a transaction in {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
+    }
     // From here on the rollback must finish or be resumable: a lost
     // terminal must not stop it.
     for ([_]u32{ sys.SIGHUP, sys.SIGINT, sys.SIGQUIT, sys.SIGTSTP, sys.SIGTTIN, sys.SIGTTOU, sys.SIGPIPE }) |sg| sys.setSignal(sg, sys.SIG_IGN) catch {};
     if (!o.json) {
         var hl: std.ArrayList(u8) = .empty;
+        if (unfinished) |u| hl.print(a, "resuming rollback {s}: ", .{control.shortId(u.id)}) catch {};
         header(&hl, a, m, p, id, r.zone, false) catch {};
+        if (installUnit(a)) |msg| hl.print(a, "{s}\n", .{msg}) catch {};
         out(hl.items);
-    }
+    } else _ = installUnit(a);
 
     var uts: sys.Utsname = undefined;
     sys.uname(&uts);
@@ -475,10 +572,23 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         .os = session.readOsName(a.alloc(u8, 256) catch &.{}),
         .state_canon = canonicalStateDir(a, &rtx) orelse o.state_dir,
     };
+    if (unfinished) |u| {
+        mw.start_str = Value.str(u.meta.get("start"));
+        mw.resumes = (Value.int(u.meta.get("resumes")) orelse 0) + 1;
+    }
     if (a.alloc(u8, 1 << 20)) |pw| {
         if (sys.readFile("/etc/passwd", pw)) |b| mw.user_name = userinfo.nameForUid(b, sys.geteuid()) else |_| {}
     } else |_| {}
     mw.write();
+
+    // The pending marker is durable before the first action (invariant 5).
+    writeMarker(a, rtx.id, id, mw.state_canon, o.mode) catch {
+        sys.stderrPrint("hostgraph: cannot write the pending marker in {s} (errno {d}); nothing was changed\n", .{ PENDING_DIR, sys.last_errno });
+        mw.status = "interrupted";
+        mw.exit_code = EXIT_ERROR;
+        mw.write();
+        return EXIT_ERROR;
+    };
 
     var stats = stats_mod.Stats{};
     var w = writer_mod.Writer{ .fd = rtx.eventsfd, .gpa = gpa, .stats = &stats };
@@ -490,7 +600,13 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     mw.lg = &lg;
 
     var code: u8 = EXIT_OK;
-    r.run(&lg) catch |e| {
+    if (unfinished != null) {
+        resumeLog(a, r, &lg, &w, log_bytes) catch |e| {
+            sys.stderrPrint("hostgraph: resuming failed: {s}\n", .{@errorName(e)});
+            code = EXIT_ERROR;
+        };
+    }
+    if (code == EXIT_OK) r.run(&lg) catch |e| {
         sys.stderrPrint("hostgraph: rollback stopped: {s}\n", .{@errorName(e)});
         code = EXIT_ERROR;
     };
@@ -517,6 +633,12 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         else => "interrupted",
     };
     mw.write();
+    // Verified (or finished with exceptions): nothing left to resume. An
+    // error keeps the marker, so recover (or a rerun) resumes.
+    if (code != EXIT_ERROR) {
+        if (o.test_crash) |c| if (c.point == .before_pending_removal) c.now();
+        removeMarker(a, rtx.id);
+    }
 
     if (o.json) {
         emitJson(a, m, p, r.status, id, rtx.id, 0, verified, mism.items, code);
@@ -535,13 +657,275 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     };
     out(std.fmt.allocPrint(a, "{s} {s}: {d} step{s} done, {d} already done, {d} skipped, {d} failed; {d} path{s} verified{s}\n" ++
         "rollback transaction {s} (hostgraph show {s})\n", .{
-        word,                                                                                                                                            control.shortId(id), sum.ran,                 plural(sum.ran), sum.done, sum.skipped, sum.failed, verified, plural(verified),
-        if (mism.items.len > 0) std.fmt.allocPrint(a, ", {d} mismatch{s}", .{ mism.items.len, if (mism.items.len == 1) "" else "es" }) catch "" else "", rtx.id,              control.shortId(rtx.id),
+        word,                 control.shortId(id), sum.ran, plural(sum.ran), sum.done, sum.skipped, sum.failed, verified, plural(verified),
+        if (mism.items.len > 0) std.fmt.allocPrint(a, ", {d} mismatch{s}", .{ mism.items.len, if (mism.items.len == 1) "" else "es" }) catch "" else "",
+        rtx.id,               control.shortId(rtx.id),
     }) catch "");
     if (code == EXIT_ERROR) {
-        out(std.fmt.allocPrint(a, "{s}\nrun 'hostgraph rollback {s}' again to resume\n", .{ r.failure orelse "", control.shortId(id) }) catch "");
+        out(std.fmt.allocPrint(a, "{s}\nrun 'hostgraph rollback {s}' again, or 'hostgraph recover', to resume\n", .{ r.failure orelse "", control.shortId(id) }) catch "");
     }
     return code;
+}
+
+/// Continue an interrupted rollback's log: the next seq after its last
+/// event; which steps it acted on and which it finished (`rb_done`); and
+/// its temp files that never got renamed into place, removed (logged).
+fn resumeLog(a: std.mem.Allocator, r: *exec.Run, lg: *exec.Log, w: *writer_mod.Writer, log_bytes: []const u8) !void {
+    const J = @import("../view/jsonread.zig");
+    const n = r.p.steps.len;
+    const acted = try a.alloc(bool, n);
+    const done_logged = try a.alloc(bool, n);
+    @memset(acted, false);
+    @memset(done_logged, false);
+    const Temp = struct { path: []const u8, step: usize, dir: bool };
+    var temps: std.ArrayList(Temp) = .empty;
+    var it = std.mem.splitScalar(u8, log_bytes, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const v = J.parse(a, line) catch continue;
+        if (Value.int(v.get("seq"))) |sq| w.next_seq = @as(u64, @intCast(sq)) + 1;
+        const op = Value.str(v.get("op")) orelse continue;
+        const st = Value.int(v.get("rb_step")) orelse continue;
+        if (st < 0 or st >= n) continue;
+        const i: usize = @intCast(st);
+        if (std.mem.eql(u8, op, "rb_done")) {
+            done_logged[i] = true;
+        } else if (std.mem.eql(u8, op, "rb_skipped") or std.mem.eql(u8, op, "identity") or std.mem.eql(u8, op, "final")) {
+            // not an action
+        } else {
+            acted[i] = true;
+            const path = Value.str(v.get("path")) orelse continue;
+            const temp = std.mem.startsWith(u8, std.fs.path.basename(path), ".hostgraph-rb-");
+            if (temp and (std.mem.eql(u8, op, "create") or std.mem.eql(u8, op, "mkdir") or std.mem.eql(u8, op, "symlink")))
+                try temps.append(a, .{ .path = path, .step = i, .dir = std.mem.eql(u8, op, "mkdir") });
+        }
+    }
+    r.acted = acted;
+    r.done_logged = done_logged;
+    r.log = lg;
+    // A temp file still there was never renamed into place: its step
+    // starts over with a new one.
+    for (temps.items) |t| try r.removeLeftover(t.step, t.path, t.dir);
+}
+
+/// The marker of a running rollback in PENDING_DIR: plain `key=value`
+/// lines, so the boot unit's fallback can read it with sed.
+fn writeMarker(a: std.mem.Allocator, rid: []const u8, id: []const u8, state_dir: []const u8, mode: exec.Mode) !void {
+    if (std.mem.findAny(u8, state_dir, "\n") != null) return error.Sys;
+    txmod.mkdirP(PENDING_DIR, 0o700) catch return error.Sys;
+    const body = try std.fmt.allocPrint(a, "v=1\nrollback={s}\nrolls_back={s}\nstate_dir={s}\nconflicts={s}\nrollback_sh={s}/tx/{s}/rollback.sh\n", .{ rid, id, state_dir, @tagName(mode), state_dir, id });
+    const dirfd = try sys.open(PENDING_DIR, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+    defer sys.close(dirfd);
+    const tmp = try std.fmt.allocPrintSentinel(a, ".{s}.tmp", .{rid}, 0);
+    const name = try a.dupeSentinel(u8, rid, 0);
+    const fd = try sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600);
+    {
+        defer sys.close(fd);
+        try sys.writeAll(fd, body);
+        try sys.fsync(fd);
+    }
+    try sys.renameat(dirfd, tmp, dirfd, name);
+    try sys.fsync(dirfd);
+    const parent = try sys.open("/var/lib/hostgraph", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+    defer sys.close(parent);
+    try sys.fsync(parent);
+}
+
+fn removeMarker(a: std.mem.Allocator, rid: []const u8) void {
+    const p = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ PENDING_DIR, rid }, 0) catch return;
+    sys.unlinkat(sys.AT_FDCWD, p, 0) catch return;
+    const dirfd = sys.open(PENDING_DIR, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return;
+    defer sys.close(dirfd);
+    sys.fsync(dirfd) catch {};
+}
+
+const UNIT_PATH = "/etc/systemd/system/hostgraph-recover.service";
+const UNIT_WANTS = "/etc/systemd/system/sysinit.target.wants/hostgraph-recover.service";
+
+/// The boot unit (D7) for the binary at `bin`, or null if the path cannot
+/// be quoted safely in a unit file.
+pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
+    if (std.mem.findAny(u8, bin, "'\"\\$%\n`") != null) return null;
+    // `$$` is a literal `$` for systemd; the fallback needs only sh and sed.
+    return try std.fmt.allocPrint(a,
+        \\# Generated by hostgraph (rollback, phase 2 step 4). Regenerated when
+        \\# the binary moves; remove with the binary.
+        \\[Unit]
+        \\Description=Hostgraph: resume interrupted rollbacks
+        \\DefaultDependencies=no
+        \\After=local-fs.target
+        \\Before=sysinit.target shutdown.target
+        \\Conflicts=shutdown.target
+        \\ConditionDirectoryNotEmpty={s}
+        \\
+        \\[Service]
+        \\Type=oneshot
+        \\TimeoutStartSec=0
+        \\StandardOutput=journal+console
+        \\ExecStart=/bin/sh -c 'B="{s}"; if [ -x "$$B" ]; then exec "$$B" recover --boot; fi; rc=0; for m in {s}/*; do [ -f "$$m" ] || continue; s=$$(sed -n "s/^rollback_sh=//p" "$$m"); c=$$(sed -n "s/^conflicts=//p" "$$m"); f=; [ "$$c" = skip_conflicts ] && f=--skip-conflicts; [ "$$c" = force ] && f=--force; if [ -f "$$s" ]; then sh "$$s" $$f || rc=1; else echo "hostgraph-recover: $$m: no hostgraph binary and no rollback.sh" >&2; rc=1; fi; done; exit $$rc'
+        \\
+        \\[Install]
+        \\WantedBy=sysinit.target
+        \\
+    , .{ PENDING_DIR, bin, PENDING_DIR });
+}
+
+/// Install or update the boot unit (idempotent). Returns a line to print
+/// when something changed or could not be done; null when it was already
+/// in place.
+pub fn installUnit(a: std.mem.Allocator) ?[]const u8 {
+    var lb: [4096]u8 = undefined;
+    const bin = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &lb) catch return "hostgraph: boot unit not installed: cannot find this binary's path";
+    const text = (unitText(a, bin) catch return null) orelse
+        return std.fmt.allocPrint(a, "hostgraph: boot unit not installed: the binary's path {s} cannot be quoted in a unit file", .{bin}) catch null;
+    const etc = sys.open("/etc/systemd/system", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch
+        return "hostgraph: boot unit not installed: no /etc/systemd/system (not systemd?); interrupted rollbacks resume with 'hostgraph recover'";
+    defer sys.close(etc);
+    var changed = false;
+    const have = view.readAll(a, UNIT_PATH, 1 << 16) catch "";
+    if (!std.mem.eql(u8, have, text)) {
+        writeUnitFile(etc, text) catch return std.fmt.allocPrint(a, "hostgraph: cannot write {s} (errno {d})", .{ UNIT_PATH, sys.last_errno }) catch null;
+        changed = true;
+    }
+    var tb: [4096]u8 = undefined;
+    const target = sys.readlinkat(sys.AT_FDCWD, UNIT_WANTS, &tb) catch "";
+    if (!std.mem.eql(u8, target, UNIT_PATH)) {
+        sys.mkdirat(etc, "sysinit.target.wants", 0o755) catch {};
+        sys.unlinkat(sys.AT_FDCWD, UNIT_WANTS, 0) catch {};
+        sys.symlinkat(UNIT_PATH, sys.AT_FDCWD, UNIT_WANTS) catch return std.fmt.allocPrint(a, "hostgraph: cannot enable {s} (errno {d})", .{ UNIT_PATH, sys.last_errno }) catch null;
+        changed = true;
+    }
+    if (!changed) return null;
+    daemonReload();
+    return "hostgraph: installed hostgraph-recover.service (resumes interrupted rollbacks at boot)";
+}
+
+fn writeUnitFile(etc: sys.fd_t, text: []const u8) !void {
+    const fd = try sys.openat(etc, ".hostgraph-recover.service.tmp", sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o644);
+    {
+        defer sys.close(fd);
+        try sys.writeAll(fd, text);
+        try sys.fsync(fd);
+    }
+    try sys.renameat(etc, ".hostgraph-recover.service.tmp", etc, "hostgraph-recover.service");
+    try sys.fsync(etc);
+}
+
+fn daemonReload() void {
+    const env = [_:null]?[*:0]const u8{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"};
+    for ([_][*:0]const u8{ "/usr/bin/systemctl", "/bin/systemctl" }) |sc| {
+        const argv = [_:null]?[*:0]const u8{ sc, "daemon-reload" };
+        if (sys.runWait(&argv, &env)) |_| return else |_| {}
+    }
+}
+
+pub const usage_recover =
+    \\  hostgraph recover [--boot] [--install-unit]
+    \\                                 resume interrupted rollbacks (run by
+    \\                                 hostgraph-recover.service at boot)
+    \\
+;
+
+/// `hostgraph recover`: resume every rollback in PENDING_DIR with the
+/// options it was started with. `--boot`: from the boot unit (then a
+/// systemd daemon-reload if anything was restored). `--install-unit`:
+/// only install or update the boot unit.
+pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var boot = false;
+    for (args) |x| {
+        const s = std.mem.span(x);
+        if (std.mem.eql(u8, s, "--boot")) {
+            boot = true;
+        } else if (std.mem.eql(u8, s, "--install-unit")) {
+            if (installUnit(a)) |msg| sys.stderrPrint("{s}\n", .{msg});
+            return EXIT_OK;
+        } else {
+            sys.stderrPrint("usage:\n{s}", .{usage_recover});
+            return EXIT_USAGE;
+        }
+    }
+    var names: std.ArrayList([]const u8) = .empty;
+    if (sys.open(PENDING_DIR, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0)) |fd| {
+        defer sys.close(fd);
+        var buf: [4096]u8 align(8) = undefined;
+        var it = sys.DirIter{ .buf = &buf, .fd = fd };
+        while (it.next() catch null) |e| {
+            if (e.name.len == 0 or e.name[0] == '.') continue;
+            names.append(a, a.dupe(u8, e.name) catch continue) catch {};
+        }
+    } else |_| {}
+    if (names.items.len == 0) {
+        out("hostgraph: recover: no interrupted rollback\n");
+        return EXIT_OK;
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    var worst: u8 = EXIT_OK;
+    var any_ran = false;
+    for (names.items) |name| {
+        const path = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ PENDING_DIR, name }, 0) catch continue;
+        var mb: [8192]u8 = undefined;
+        const body = sys.readFile(path, &mb) catch {
+            sys.stderrPrint("hostgraph: recover: cannot read {s}\n", .{path});
+            worst = EXIT_ERROR;
+            continue;
+        };
+        const field = struct {
+            fn f(b: []const u8, k: []const u8) ?[]const u8 {
+                var it = std.mem.splitScalar(u8, b, '\n');
+                while (it.next()) |l| if (std.mem.startsWith(u8, l, k) and l.len > k.len and l[k.len] == '=') return l[k.len + 1 ..];
+                return null;
+            }
+        }.f;
+        const state_dir = field(body, "state_dir");
+        const tx = field(body, "rolls_back");
+        const mode = std.meta.stringToEnum(exec.Mode, field(body, "conflicts") orelse "stop") orelse .stop;
+        if (state_dir == null or tx == null) {
+            sys.stderrPrint("hostgraph: recover: {s} is damaged\n", .{path});
+            worst = EXIT_ERROR;
+            continue;
+        }
+        // The marker is written after the rollback's transaction dir, so
+        // a missing dir was deleted: nothing left to resume. A missing state
+        // dir may be a filesystem not mounted (yet): keep the marker.
+        if (!dirExists(a, state_dir.?, null)) {
+            sys.stderrPrint("hostgraph: recover: rollback {s}: state dir {s} not found; marker {s} kept (remove it if the state dir is gone for good)\n", .{ control.shortId(name), state_dir.?, path });
+            worst = @max(worst, EXIT_ERROR);
+            continue;
+        }
+        if (!dirExists(a, state_dir.?, name)) {
+            out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} no longer exists in {s}; marker removed\n", .{ control.shortId(name), state_dir.? }) catch "");
+            removeMarker(a, name);
+            continue;
+        }
+        // Finished, and only the marker's removal was lost?
+        if (readMeta(a, state_dir.?, name)) |rm| {
+            const st = Value.str(rm.get("status")) orelse "";
+            if (std.mem.eql(u8, st, "finished") or std.mem.eql(u8, st, "incomplete")) {
+                out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} had finished ({s}); marker removed\n", .{ control.shortId(name), st }) catch "");
+                removeMarker(a, name);
+                continue;
+            }
+        }
+        out(std.fmt.allocPrint(a, "hostgraph: recover: resuming rollback {s} of {s} (state dir {s}, {s})\n", .{ control.shortId(name), control.shortId(tx.?), state_dir.?, @tagName(mode) }) catch "");
+        const o = Opts{ .state_dir = a.dupe(u8, state_dir.?) catch continue, .tx = a.dupe(u8, tx.?) catch continue, .mode = mode, .resume_only = true };
+        const code = runOne(gpa, o, envp);
+        if (code == EXIT_NOTHING_PENDING) {
+            out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} is not unfinished; marker removed\n", .{control.shortId(name)}) catch "");
+            removeMarker(a, name);
+            continue;
+        }
+        if (code == EXIT_OK or code == EXIT_INCOMPLETE) any_ran = true;
+        if (code > worst) worst = code;
+    }
+    if (boot and any_ran) daemonReload();
+    return worst;
 }
 
 fn emitJson(a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, code: u8) void {

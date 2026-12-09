@@ -40,6 +40,35 @@ pub const Tx = struct {
         try sys.fsync(txrootfd);
     }
 
+    /// Reopen an existing transaction to continue its log (a resumed
+    /// rollback). A last line without its newline (a write cut by a power
+    /// loss) is cut off; the log stays a prefix. Returns the log's bytes.
+    pub fn open(tx: *Tx, a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ![]const u8 {
+        if (id.len > tx.id_buf.len) return error.Sys;
+        @memcpy(tx.id_buf[0..id.len], id);
+        tx.id = tx.id_buf[0..id.len];
+        const dir = sys.bufPrintZ(&tx.dir_buf, "{s}/tx/{s}", .{ state_dir, id });
+        tx.dir = dir;
+        tx.dirfd = try sys.open(dir, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+        tx.undofd = try sys.openat(tx.dirfd, "undo", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+        tx.eventsfd = try sys.openat(tx.dirfd, "events.jsonl", sys.O_RDWR | sys.O_APPEND | sys.O_CLOEXEC, 0);
+        var data: std.ArrayList(u8) = .empty;
+        var buf: [65536]u8 = undefined;
+        var off: u64 = 0;
+        while (true) {
+            const n = try sys.pread(tx.eventsfd, &buf, off);
+            if (n == 0) break;
+            try data.appendSlice(a, buf[0..n]);
+            off += n;
+        }
+        const keep = if (std.mem.findScalarLast(u8, data.items, '\n')) |i| i + 1 else 0;
+        if (keep != data.items.len) {
+            try sys.ftruncate(tx.eventsfd, keep);
+            try sys.fsync(tx.eventsfd);
+        }
+        return data.items[0..keep];
+    }
+
     /// A new file in the transaction dir (0600), e.g. the bash rcfile of a
     /// shell session. Not synced: only needed while the session runs.
     pub fn writeFile(tx: *Tx, name: [*:0]const u8, content: []const u8) !void {
