@@ -248,6 +248,15 @@ supervisor died) has no `final` events.
 device; pseudo-filesystem (`/proc`, `/sys`, `cgroup2`, ...) path; inherited
 writable fd (at session start, `seq` 0..n, `chain: []`); open-by-handle that
 could not be resolved; a file held open at a checkpoint (`for: "held"`).
+An `ioctl` that changes filesystem state Hostgraph does not capture (btrfs
+subvolume create/delete/read-only, filesystem label, fs-verity, fscrypt
+policy, ext4 swap-boot and others; `record_only_ioctls` in
+`src/supervisor/syscalls.zig`) is `uncaptured` with no `for`, `ioctl` (its
+name, e.g. `BTRFS_IOC_SNAP_DESTROY_V2`), `fstype` (`btrfs`, `ext4`, ...),
+`path` and `id` of the fd it was issued on (for subvolume create and
+delete, the parent directory). The request is recorded only when the fd
+is on a filesystem that ioctl belongs to; never denied. Rollback does not
+undo it and names the step.
 
 An event is written before the syscall runs, so a syscall that then fails
 (e.g. `ENOENT`, `EACCES`) still has an event.
@@ -329,7 +338,10 @@ recorded `dev` is matched to a device by (`uuid`, `subvol_id`) on btrfs,
 where every subvolume has its own device number but all share the UUID;
 by `uuid` elsewhere; by `mount_point` when there is no UUID (tmpfs,
 overlay). On btrfs the device number of a file never matches the
-mountinfo line, so `mount_point` is the mount that contains the path. `stats` also counts
+mountinfo line, so `mount_point` is the mount that contains the path, and
+`subvol_id` is looked up when the device is first seen in the session
+(so a subvolume deleted later keeps it). `subvol_id: null` means it could
+not be learned; rollback refuses paths on that device. `stats` also counts
 `identity_events`, `held_events` (and `held_ns`), `final_events`,
 `final_ns` and `final_bytes_hashed`.
 

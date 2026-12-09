@@ -59,7 +59,101 @@ pub const Kind = enum {
 /// of the argument, as the kernel does.
 pub const FS_IOC_SETFLAGS: u32 = 0x40086602;
 pub const FS_IOC_FSSETXATTR: u32 = 0x401c5820;
-pub const ioctl_requests = [_]u32{ FS_IOC_SETFLAGS, FS_IOC_FSSETXATTR };
+
+/// Request numbers as the kernel's _IO/_IOW/_IOR/_IOWR macros build them
+/// (asm-generic/ioctl.h: dir << 30 | size << 16 | type << 8 | nr).
+fn ioc(dir: u32, typ: u8, nr_: u8, size: u14) u32 {
+    return (dir << 30) | (@as(u32, size) << 16) | (@as(u32, typ) << 8) | nr_;
+}
+fn io(typ: u8, nr_: u8) u32 {
+    return ioc(0, typ, nr_, 0);
+}
+fn iow(typ: u8, nr_: u8, size: u14) u32 {
+    return ioc(1, typ, nr_, size);
+}
+fn ior(typ: u8, nr_: u8, size: u14) u32 {
+    return ioc(2, typ, nr_, size);
+}
+fn iowr(typ: u8, nr_: u8, size: u14) u32 {
+    return ioc(3, typ, nr_, size);
+}
+
+/// Filesystem magics (statfs f_type) the recorded-only ioctls belong to.
+pub const Fs = enum(u64) {
+    btrfs = 0x9123683E,
+    ext4 = 0xEF53, // ext2, ext3 and ext4 share it
+    xfs = 0x58465342,
+    f2fs = 0xF2F52010,
+    ubifs = 0x24051905,
+};
+
+/// ioctls that change filesystem state the supervisor does not capture
+/// (phase 2, D9). They are notified only to be recorded as `uncaptured`
+/// with their name and the fd's filesystem; never denied (invariant 7).
+/// Request numbers are not unique across drivers, so a request on an fd
+/// that is not on one of `fs` is someone else's ioctl: no event.
+pub const RecordOnly = struct { req: u32, name: []const u8, fs: []const Fs };
+
+pub const record_only_ioctls = [_]RecordOnly{
+    // btrfs (BTRFS_IOCTL_MAGIC 0x94). btrfs_ioctl_vol_args and _v2: 4096
+    // bytes; btrfs_ioctl_received_subvol_args: 200.
+    .{ .req = iow(0x94, 1, 4096), .name = "BTRFS_IOC_SNAP_CREATE", .fs = &.{.btrfs} },
+    .{ .req = iow(0x94, 14, 4096), .name = "BTRFS_IOC_SUBVOL_CREATE", .fs = &.{.btrfs} },
+    .{ .req = iow(0x94, 15, 4096), .name = "BTRFS_IOC_SNAP_DESTROY", .fs = &.{.btrfs} },
+    .{ .req = iow(0x94, 19, 8), .name = "BTRFS_IOC_DEFAULT_SUBVOL", .fs = &.{.btrfs} },
+    .{ .req = iow(0x94, 23, 4096), .name = "BTRFS_IOC_SNAP_CREATE_V2", .fs = &.{.btrfs} },
+    .{ .req = iow(0x94, 24, 4096), .name = "BTRFS_IOC_SUBVOL_CREATE_V2", .fs = &.{.btrfs} },
+    .{ .req = iow(0x94, 26, 8), .name = "BTRFS_IOC_SUBVOL_SETFLAGS", .fs = &.{.btrfs} },
+    .{ .req = iowr(0x94, 37, 200), .name = "BTRFS_IOC_SET_RECEIVED_SUBVOL", .fs = &.{.btrfs} },
+    .{ .req = iow(0x94, 63, 4096), .name = "BTRFS_IOC_SNAP_DESTROY_V2", .fs = &.{.btrfs} },
+    // Same number as BTRFS_IOC_SET_FSLABEL (char[256]).
+    .{ .req = iow(0x94, 50, 256), .name = "FS_IOC_SETFSLABEL", .fs = &.{ .btrfs, .ext4, .xfs, .f2fs } },
+    // fs-verity (struct fsverity_enable_arg, 128 bytes) and fscrypt (the
+    // v1 policy size is in the number; v2 policies use the same request).
+    .{ .req = iow('f', 133, 128), .name = "FS_IOC_ENABLE_VERITY", .fs = &.{ .ext4, .f2fs, .btrfs } },
+    .{ .req = ior('f', 19, 12), .name = "FS_IOC_SET_ENCRYPTION_POLICY", .fs = &.{ .ext4, .f2fs, .ubifs } },
+    .{ .req = iow('v', 2, 8), .name = "FS_IOC_SETVERSION", .fs = &.{.ext4} },
+    // ext4 ('f'): struct move_extent 40 bytes, struct fsuuid 8.
+    .{ .req = io('f', 17), .name = "EXT4_IOC_SWAP_BOOT", .fs = &.{.ext4} },
+    .{ .req = iowr('f', 15, 40), .name = "EXT4_IOC_MOVE_EXT", .fs = &.{.ext4} },
+    .{ .req = iow('f', 44, 8), .name = "EXT4_IOC_SETFSUUID", .fs = &.{.ext4} },
+    .{ .req = iow('f', 16, 8), .name = "EXT4_IOC_RESIZE_FS", .fs = &.{.ext4} },
+};
+
+pub fn recordOnly(req: u32) ?*const RecordOnly {
+    for (&record_only_ioctls) |*r| if (r.req == req) return r;
+    return null;
+}
+
+pub const ioctl_requests = blk: {
+    var v: [2 + record_only_ioctls.len]u32 = undefined;
+    v[0] = FS_IOC_SETFLAGS;
+    v[1] = FS_IOC_FSSETXATTR;
+    for (record_only_ioctls, 0..) |r, i| v[2 + i] = r.req;
+    break :blk v;
+};
+
+test "ioctl request numbers" {
+    const t = std.testing;
+    // Known values (strace, headers): the formula reproduces them.
+    try t.expectEqual(FS_IOC_SETFLAGS, iow('f', 2, 8));
+    try t.expectEqual(FS_IOC_FSSETXATTR, iow('X', 32, 28));
+    try t.expectEqual(@as(u32, 0x5000940e), recordOnlyByName("BTRFS_IOC_SUBVOL_CREATE").req);
+    try t.expectEqual(@as(u32, 0x5000943f), recordOnlyByName("BTRFS_IOC_SNAP_DESTROY_V2").req);
+    try t.expectEqual(@as(u32, 0x4008941a), recordOnlyByName("BTRFS_IOC_SUBVOL_SETFLAGS").req);
+    try t.expectEqual(@as(u32, 0x41009432), recordOnlyByName("FS_IOC_SETFSLABEL").req);
+    try t.expectEqual(@as(u32, 0x40806685), recordOnlyByName("FS_IOC_ENABLE_VERITY").req);
+    try t.expectEqual(@as(u32, 0x800c6613), recordOnlyByName("FS_IOC_SET_ENCRYPTION_POLICY").req);
+    try t.expectEqual(@as(u32, 0x40087602), recordOnlyByName("FS_IOC_SETVERSION").req);
+    try t.expectEqual(@as(u32, 0x00006611), recordOnlyByName("EXT4_IOC_SWAP_BOOT").req);
+    // No duplicates, and none collides with the chattr requests.
+    for (ioctl_requests, 0..) |a, i| for (ioctl_requests[i + 1 ..]) |b| try t.expect(a != b);
+}
+
+fn recordOnlyByName(name: []const u8) *const RecordOnly {
+    for (&record_only_ioctls) |*r| if (std.mem.eql(u8, r.name, name)) return r;
+    unreachable;
+}
 
 pub const Entry = struct {
     kind: Kind,

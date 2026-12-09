@@ -9,11 +9,10 @@ plan) is next and approved. Rollback itself does not exist yet.
 
 ## Works
 
-`test/remote.sh all` (49 scenarios) passes with clean leak checks:
-hg-sandbox (Ubuntu 26.04, 7.0) 49 pass; hg-u24 (Ubuntu 24.04) 6.8:
-47 pass, 2 skip; 5.15 mainline: 46 pass, 3 skip; hg-deb13 (Debian 13,
-6.12) 46 pass, 3 skip. Skips are kernel features missing there, and `btrfs-subvol`
-on hg-deb13 (no `mkfs.btrfs`). `zig build test` passes on the Mac.
+`test/remote.sh all` (50 scenarios) passes with clean leak checks:
+hg-sandbox (Ubuntu 26.04, 7.0) 50 pass; hg-u24 (Ubuntu 24.04) 6.8: 48 pass,
+2 skip; 5.15 mainline: 47 pass, 3 skip; hg-deb13 (Debian 13, 6.12) 48 pass,
+2 skip. Skips are kernel features missing there. `zig build test` passes on the Mac.
 
 - Phase 1 as reviewed: `hostgraph trace`, `begin`/`end`/`checkpoint`,
   `list`, `show` (flat, `--tree`, `--json`), path classes for display,
@@ -34,8 +33,11 @@ on hg-deb13 (no `mkfs.btrfs`). `zig build test` passes on the Mac.
     `FS_IOC_FSSETXATTR`, matched in BPF on the low 32 bits of the request
     (`setattr` with old and new flags, synced for pre-session objects
     like `setxattr`). `file_setattr` records old flags; `setxattr` records
-    the new value's size and sha256. Originals, `final` and directory
-    reads use `O_NOATIME`.
+    the new value's size and sha256. Record-only ioctls (btrfs subvolume
+    and snapshot ioctls, labels, fs-verity, fscrypt, ext4 swap-boot, ...)
+    become `uncaptured` with `ioctl` and `fstype`, only on their own
+    filesystem (scenarios `ioctl-record`, `btrfs-subvol`). Originals,
+    `final` and directory reads use `O_NOATIME`.
   - `final` events at session end (one per touched path, also paths of
     inherited writable fds), group-committed and flushed before
     `meta.json` says `finished`. `show` marks files whose content differs
@@ -45,7 +47,9 @@ on hg-deb13 (no `mkfs.btrfs`). `zig build test` passes on the Mac.
     `before` again) and write `held` events for files open for writing.
   - `meta.json`: `rollback_data: 1` (rollback refuses transactions
     without it), `host.boot_id`, `filesystems` (dev → mount point, fstype,
-    source, UUID, btrfs `subvol_id`; matched by (uuid, subvol_id);
+    source, UUID, btrfs `subvol_id` looked up when a device is first
+    seen, so unmounted nested and deleted subvolumes keep it; matched by
+    (uuid, subvol_id);
     `src/tx/fsmap.zig`), new `stats` counters.
   - Scenarios `utimes`, `chattr`, `xattr-full`, `identity`,
     `checkpoint-recapture`, `btrfs-subvol`; `test/e2e/hgcheck.py` checks
@@ -68,9 +72,10 @@ Full list in `docs/notes.md` → Known gaps. Relevant now:
 - A created object moved or removed by something outside the session
   before its lookup gets `identity` with `id: null`.
 - `held` copies race with a concurrent writer.
-- State changed through ioctls that are not notified (btrfs subvolume
-  create/delete/read-only, fs-verity, labels, ...; list in notes.md) is not
-  recorded. A symlink's atime changes when its target is read.
+- State changed through the record-only ioctls (btrfs subvolume
+  create/delete/read-only, fs-verity, labels, ...; list in notes.md) is
+  recorded as `uncaptured` but will not be rolled back; other ioctls are
+  not seen. A symlink's atime changes when its target is read.
 - Packages, systemd, sysctl and network state are not recorded (2b).
 - Only ext4 measured.
 
@@ -91,9 +96,6 @@ Nothing. Step 1 is complete; step 2 has not started.
 ## Questions
 
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
-- Notify the unnotified state-changing ioctls (notes.md list) and record
-  them as `uncaptured`? Cheap with the existing request matching.
-- `btrfs-progs` on hg-deb13 (provision.sh) so `btrfs-subvol` runs there.
 
 ## Run
 

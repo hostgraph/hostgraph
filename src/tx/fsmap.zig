@@ -86,9 +86,14 @@ pub fn containingMount(mountinfo: []const u8, path: []const u8) ?Mount {
 /// (since 4.x, so on our 5.15 floor).
 pub const BTRFS_IOC_INO_LOOKUP: u32 = 0xD0009412;
 
+pub const BTRFS_SUPER_MAGIC: u64 = 0x9123683E;
+
 /// Subvolume id of the btrfs subvolume with device `dev` that holds `path`
-/// (or one of its parent directories still on that device), or null.
-fn btrfsSubvolId(path: []const u8, dev: u64) ?u64 {
+/// (or one of its parent directories still on that device), or null (not
+/// btrfs, or nothing on that device can be opened any more). Called when a
+/// device is first seen in the session, while the path exists, and again
+/// at the end for devices without one.
+pub fn btrfsSubvolId(path: []const u8, dev: u64) ?u64 {
     var pb: [4097]u8 = undefined;
     var p = path;
     while (p.len > 0) {
@@ -104,6 +109,8 @@ fn btrfsSubvolId(path: []const u8, dev: u64) ?u64 {
                 // A directory above the subvolume (its parent subvolume or
                 // another mount): the subvolume itself is gone.
                 if ((@as(u64, stx.dev_major) << 32 | stx.dev_minor) != dev) return null;
+                // The request number means something else elsewhere.
+                if ((sys.fstatfsType(fd) catch 0) != BTRFS_SUPER_MAGIC) return null;
                 var args: extern struct { treeid: u64, objectid: u64, name: [4080]u8 } = .{ .treeid = 0, .objectid = 256, .name = undefined };
                 _ = sys.ioctl(fd, BTRFS_IOC_INO_LOOKUP, @intFromPtr(&args)) catch return null;
                 return args.treeid;
@@ -147,8 +154,9 @@ fn uuidOf(source: []const u8, out: []u8) ?[]const u8 {
     return null;
 }
 
-/// A device (major << 32 | minor) and a path seen on it.
-pub const Dev = struct { dev: u64, path: []const u8 };
+/// A device (major << 32 | minor), a path seen on it, and its btrfs
+/// subvolume id if it was looked up when the device was first seen.
+pub const Dev = struct { dev: u64, path: []const u8, subvol_id: ?u64 = null };
 
 /// Write `"filesystems": {"253:1": {...}, ...}` for the given devices,
 /// sorted by device number.
@@ -182,7 +190,9 @@ pub fn write(w: *json.W, gpa: std.mem.Allocator, devs: []const Dev) !void {
             var ub: [128]u8 = undefined;
             try w.fieldOptStr("uuid", uuidOf(m.source, &ub));
             if (std.mem.eql(u8, m.fstype, "btrfs")) {
-                if (btrfsSubvolId(d.path, d.dev)) |id| try w.fieldInt("subvol_id", id) else try w.fieldNull("subvol_id");
+                // null: rollback refuses paths on this device rather than
+                // guess which subvolume they were on.
+                if (d.subvol_id orelse btrfsSubvolId(d.path, d.dev)) |id| try w.fieldInt("subvol_id", id) else try w.fieldNull("subvol_id");
             }
         } else {
             try w.fieldNull("mount_point");
