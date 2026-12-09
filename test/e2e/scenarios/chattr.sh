@@ -1,8 +1,9 @@
 # Inode flags through ioctl: FS_IOC_SETFLAGS (also with garbage in the upper
 # 32 bits of the request, which the kernel ignores) and FS_IOC_FSSETXATTR are
 # `setattr` events with the flags before and after; the GET requests are not
-# notified. chattr(1) goes the same way: +i/-i and +a/-a on an original and
-# on a file the session created, and +i on a directory.
+# notified. chattr(1) goes the same way: +a, +i, -i, -a on an original and
+# on a file the session created (synced for the original, group-committed
+# for the new file), and +i on a directory.
 source "$E2E/lib.sh"
 setup chattr
 printf 'x\n' > "$E/f"
@@ -40,24 +41,31 @@ assert tx.final(d)['flags'] & 0x10
 PY
 printf 'orig\n' > "$E/o"
 export HO=$(sha "$E/o")
-hg -- sh -c "chattr +i '$E/o'; echo new > '$E/n'; chattr +a '$E/n'; chattr -i '$E/o'; chattr -a '$E/n'"
+hg -- sh -c "chattr +a '$E/o'; chattr +i '$E/o'; chattr -i '$E/o'; chattr -a '$E/o'; echo new > '$E/n'; chattr +a '$E/n'; chattr +i '$E/n'; chattr -i '$E/n'; chattr -a '$E/n'"
 pycheck <<'PY'
 E = env('E')
-def flags(e):
+I, A = 0x10, 0x20            # FS_IMMUTABLE_FL, FS_APPEND_FL
+XI, XA = 0x8, 0x10           # FS_XFLAG_IMMUTABLE, FS_XFLAG_APPEND
+def bits(e):
+    """(before, new) as FS_*_FL bits of i and a, whichever ioctl chattr used."""
     if 'flags_new' in e:
-        return e['flags_before'], e['flags_new']
-    return None
+        return e['flags_before'] & (I | A), e['flags_new'] & (I | A)
+    x = lambda v: (I if v & XI else 0) | (A if v & XA else 0)
+    return x(e['fsx_before']['xflags']), x(e['fsx_new']['xflags'])
+# +a, +i, -i, -a (an immutable file's other flags cannot change: EPERM)
+want = [(0, A), (A, A | I), (A | I, A), (A, 0)]
 o = tx.find(op='setattr', path=f'{E}/o')
-assert len(o) == 2, o
+assert [bits(e) for e in o] == want, [bits(e) for e in o]
 tx.assert_saved(o[0]['before'], env('HO'))
-assert o[0]['before']['flags'] & 0x10 == 0
-assert o[1]['prior'] == o[0]['seq']
+assert o[0]['before']['flags'] & (I | A) == 0
+assert all(e['prior'] == o[0]['seq'] for e in o[1:])
 n = tx.find(op='setattr', path=f'{E}/n')
-assert len(n) == 2 and n[0]['prior'] == tx.one(op='create', path=f'{E}/n')['seq'], n
-# chattr uses FS_IOC_SETFLAGS: +x sets the bit, -x clears it again.
-if flags(o[0]):
-    assert flags(o[0])[1] & 0x10 and not flags(o[1])[1] & 0x10, o
-    assert flags(n[0])[1] & 0x20 and not flags(n[1])[1] & 0x20, n
-assert tx.final(f'{E}/o')['flags'] & 0x30 == 0
-assert tx.final(f'{E}/n')['flags'] & 0x30 == 0
+assert [bits(e) for e in n] == want, [bits(e) for e in n]
+assert all(e['prior'] == tx.one(op='create', path=f'{E}/n')['seq'] for e in n)
+assert tx.final(f'{E}/o')['flags'] & (I | A) == 0
+assert tx.final(f'{E}/n')['flags'] & (I | A) == 0
+# Flag changes of a pre-session object are synced, of a session-created
+# one group-committed (invariant 1).
+st = tx.meta['stats']
+assert st['synced_setattr'] == 3 and st['deferred_setattr'] == 4, st
 PY

@@ -16,7 +16,6 @@ OPS = {"exec", "create", "write", "truncate", "unlink", "rename", "mkdir", "rmdi
        "checkpoint", "step", "step_end", "utimes", "identity", "held", "final"}
 # Ops that are not changes made by the session.
 MARKERS = {"exec", "denied", "checkpoint", "step", "step_end", "identity", "held", "final"}
-CREATES = {"create", "mkdir", "symlink", "link"}
 
 
 def env(name):
@@ -79,11 +78,29 @@ class Tx:
                     assert fs is not None and i["dev"] in fs, f"{i['dev']} not in meta filesystems {fs}"
             if e["op"] == "identity":
                 c = self.events[e["of"]]
-                assert c["op"] in CREATES | {"rename", "uncaptured"} or c.get("flags", 0) & 0o100, (e, c)
-                assert c["path"] == e["path"] or c.get("to") == e["path"], (e, c)
+                assert self.is_new_object(c), (e, c)
+                assert c["path"] == e["path"], (e, c)
                 assert "id" in e, e
+                assert e["id"] is not None or e.get("reason"), e
         if not finished:
             return
+        # One rule for rollback: every event that creates an object has
+        # exactly one `identity` event, written before any later event on
+        # that path (id null with a reason when the object never showed up).
+        ident = {}
+        for e in self.events:
+            if e["op"] == "identity":
+                assert e["of"] not in ident, f"two identity events for seq {e['of']}"
+                ident[e["of"]] = e
+        for c in self.events:
+            if not self.is_new_object(c):
+                continue
+            i = ident.get(c["seq"])
+            assert i is not None, f"no identity event for {c['op']} seq {c['seq']} {c['path']}"
+            for e in self.events[c["seq"] + 1:i["seq"]]:
+                assert c["path"] not in (e.get("path"), e.get("to")) or e["op"] == "identity", \
+                    f"seq {e['seq']} touches {c['path']} before its identity (seq {i['seq']})"
+        assert len(ident) == sum(1 for c in self.events if self.is_new_object(c))
         finals = {}
         first_final = None
         for e in self.events:
@@ -105,6 +122,11 @@ class Tx:
                 sd = self.meta.get("supervisor", {}).get("state_dir_canonical") or "\0"
                 if p is not None and not p.startswith(sd):
                     assert p in finals, f"no final event for {p} ({e['op']} seq {e['seq']})"
+
+    @staticmethod
+    def is_new_object(e):
+        """An event that creates an object (its identity comes later)."""
+        return e["op"] in ("create", "mkdir", "symlink") or (e["op"] == "link" and "id" not in e)
 
     def final(self, path):
         """The state the session left at path (None: nothing there)."""

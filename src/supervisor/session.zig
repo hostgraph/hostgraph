@@ -21,6 +21,10 @@
 //! stalls every process of the session that makes a filtered syscall at the
 //! same time. Documented in docs/notes.md.
 
+/// meta.json `rollback_data`: bump when the data rollback relies on changes
+/// incompatibly (docs/events.md → meta.json).
+pub const ROLLBACK_DATA = 1;
+
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const filter = @import("filter.zig");
@@ -148,7 +152,7 @@ const Meta = struct {
     boot_id: []const u8 = "",
     /// Devices named by event ids (capture.Handler.devs), mapped to
     /// filesystems in meta.json once the session has ended.
-    devs: ?*const std.AutoHashMapUnmanaged(u64, void) = null,
+    devs: ?*const std.AutoHashMapUnmanaged(u64, []const u8) = null,
 
     fn write(m: *const Meta, gpa: std.mem.Allocator) void {
         var buf: std.ArrayList(u8) = .empty;
@@ -166,6 +170,10 @@ const Meta = struct {
         try w.fieldInt("v", 1);
         try w.fieldStr("txid", m.tx.id);
         try w.fieldStr("mode", "transact"); // every supervised session saves originals
+        // Version of the data rollback needs (identities, full metadata,
+        // `final` events, capture intervals; docs/events.md). Transactions
+        // without it predate that data: rollback refuses them.
+        try w.fieldInt("rollback_data", ROLLBACK_DATA);
         try w.fieldStr("kind", @tagName(m.opts.kind));
         try w.fieldStr("status", m.status);
         try w.key("command");
@@ -194,11 +202,11 @@ const Meta = struct {
         try w.fieldStr("boot_id", m.boot_id);
         try w.endObject();
         if (m.devs) |d| {
-            var keys: std.ArrayList(u64) = .empty;
-            defer keys.deinit(gpa);
-            var it = d.keyIterator();
-            while (it.next()) |k| try keys.append(gpa, k.*);
-            try fsmap.write(&w, gpa, keys.items);
+            var devs: std.ArrayList(fsmap.Dev) = .empty;
+            defer devs.deinit(gpa);
+            var it = d.iterator();
+            while (it.next()) |e| try devs.append(gpa, .{ .dev = e.key_ptr.*, .path = e.value_ptr.* });
+            try fsmap.write(&w, gpa, devs.items);
         }
         try w.key("supervisor");
         try w.beginObject();
