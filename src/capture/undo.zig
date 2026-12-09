@@ -8,7 +8,8 @@
 
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
-const Stats = @import("../tx/stats.zig").Stats;
+const stats_mod = @import("../tx/stats.zig");
+const Stats = stats_mod.Stats;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const Result = union(enum) {
@@ -65,8 +66,9 @@ pub const Store = struct {
             h.update(s.buf[0..n]);
             sys.writeAll(tmp, s.buf[0..n]) catch return s.reason("undo store: write failed: errno {d}", .{sys.last_errno});
         }
+        const t0 = stats_mod.monoNs();
         sys.fsync(tmp) catch return s.reason("undo store: fsync failed: errno {d}", .{sys.last_errno});
-        s.stats.fsyncs += 1;
+        s.stats.fsync(.undo_blob, stats_mod.monoNs() - t0);
         sys.close(tmp);
         tmp_open = false;
 
@@ -92,9 +94,13 @@ pub const Store = struct {
             return s.reason("undo store: rename failed: errno {d}", .{e});
         } else {
             keep_tmp = true;
-            if (fsyncDirAt(s.dirfd, sub)) s.stats.fsyncs += 1 else return s.reason("undo store: fsync dir failed: errno {d}", .{sys.last_errno});
+            const t1 = stats_mod.monoNs();
+            if (!fsyncDirAt(s.dirfd, sub)) return s.reason("undo store: fsync dir failed: errno {d}", .{sys.last_errno});
+            s.stats.fsync(.undo_blob_dir, stats_mod.monoNs() - t1);
             if (new_subdir) {
-                if (fsyncDirAt(s.dirfd, ".")) s.stats.fsyncs += 1 else return s.reason("undo store: fsync dir failed: errno {d}", .{sys.last_errno});
+                const t2 = stats_mod.monoNs();
+                if (!fsyncDirAt(s.dirfd, ".")) return s.reason("undo store: fsync dir failed: errno {d}", .{sys.last_errno});
+                s.stats.fsync(.undo_dir, stats_mod.monoNs() - t2);
             }
         }
         s.stats.captured_files += 1;

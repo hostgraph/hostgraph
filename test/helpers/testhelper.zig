@@ -214,6 +214,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         _ = raw(.execve, .{ exe.ptr, args[3..].ptr, &envp });
         fail("execve");
     }
+    if (std.mem.eql(u8, cmd, "fsync-pattern")) {
+        // fsync-pattern DIR N seq|conc|event: see fsyncPattern.
+        const n = std.fmt.parseInt(u32, a(args, 3), 10) catch return 2;
+        return fsyncPattern(a(args, 2), n, a(args, 4));
+    }
     if (std.mem.eql(u8, cmd, "execveat")) {
         // execveat(AT_FDCWD, PATH, [PATH], envp, 0)
         const path = z(&b1, a(args, 2));
@@ -277,5 +282,145 @@ fn rawSyscalls(dir: []const u8) u8 {
     _ = chk(raw(.renameat, .{ at, rn.ptr, at, rn2.ptr }), "renameat");
     _ = chk(raw(.unlinkat, .{ at, hd2.ptr, @as(usize, 0) }), "unlinkat");
     out("ok\n", .{});
+    return 0;
+}
+
+// fsync-pattern: the durability pattern of one capture, outside the
+// supervisor, to see what concurrent syncs buy (docs/notes.md, fsync cost).
+// Per capture: write a 4 KiB blob to undo/.tmp, rename it to undo/xx/<name>
+// (undo/00..ff exist), append a 200-byte line to events.jsonl, and make all
+// three durable:
+//   seq    fsync blob, rename, fsync undo/xx, append, fdatasync log (today)
+//   conc   rename, append, then fsync blob, fsync undo/xx and fdatasync log
+//          at the same time (two worker threads + this one), wait for all
+//   event  append, fdatasync log only (the floor: one journal commit)
+// Prints latency per capture in microseconds (median, p90, p99, mean).
+
+const Shared = struct {
+    gen: std.atomic.Value(u32) = .init(0),
+    done: std.atomic.Value(u32) = .init(0),
+    /// fd for each worker this round; -2 stops it.
+    fds: [2]i32 = .{ -1, -1 },
+};
+
+fn futexWait(p: *const u32, v: u32) void {
+    _ = linux.futex_4arg(p, .{ .cmd = .WAIT, .private = true }, v, null);
+}
+
+fn futexWake(p: *const u32) void {
+    _ = linux.futex_3arg(p, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
+}
+
+fn syncWorker(sh: *Shared, i: usize) void {
+    var seen: u32 = 0;
+    while (true) {
+        var g = sh.gen.load(.acquire);
+        while (g == seen) {
+            futexWait(&sh.gen.raw, seen);
+            g = sh.gen.load(.acquire);
+        }
+        seen = g;
+        const fd = sh.fds[i];
+        if (fd == -2) return;
+        _ = linux.fsync(fd);
+        _ = sh.done.fetchAdd(1, .release);
+        futexWake(&sh.done.raw);
+    }
+}
+
+fn nowNs() u64 {
+    const t = sys.clockMonotonic();
+    return @as(u64, @intCast(t.sec)) * 1_000_000_000 + @as(u64, @intCast(t.nsec));
+}
+
+fn fsyncPattern(dir: []const u8, n: u32, mode: []const u8) u8 {
+    const Mode = enum { seq, conc, event };
+    const m: Mode = if (std.mem.eql(u8, mode, "seq")) .seq else if (std.mem.eql(u8, mode, "conc")) .conc else if (std.mem.eql(u8, mode, "event")) .event else return 2;
+    if (n == 0 or n > 100_000) return 2;
+    var pb: [512]u8 = undefined;
+    _ = sys.mkdirat(sys.AT_FDCWD, z(&pb, dir), 0o700) catch {};
+    const root = sys.open(z(&pb, dir), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch fail("open DIR");
+    sys.mkdirat(root, "undo", 0o700) catch {};
+    const undo = sys.openat(root, "undo", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch fail("open undo");
+    var subs: [256]sys.fd_t = undefined;
+    for (&subs, 0..) |*f, i| {
+        var nb: [3]u8 = undefined;
+        const name = sys.bufPrintZ(&nb, "{x:0>2}", .{i});
+        sys.mkdirat(undo, name, 0o700) catch {};
+        f.* = sys.openat(undo, name, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch fail("open undo/xx");
+        sys.fsync(f.*) catch {};
+    }
+    sys.fsync(undo) catch {};
+    const log = sys.openat(root, "events.jsonl", sys.O_WRONLY | sys.O_CREAT | sys.O_APPEND | sys.O_CLOEXEC, 0o600) catch fail("open log");
+    sys.fsync(log) catch {};
+    sys.fsync(root) catch {};
+
+    var sh = Shared{};
+    var workers: [2]?std.Thread = .{ null, null };
+    if (m == .conc) {
+        for (&workers, 0..) |*w, i| w.* = std.Thread.spawn(.{}, syncWorker, .{ &sh, i }) catch fail("spawn");
+    }
+
+    var blob: [4096]u8 = undefined;
+    var line: [200]u8 = undefined;
+    @memset(&line, 'e');
+    line[199] = '\n';
+    var lat: [100_000]u64 = undefined;
+    var seed: [8]u8 = undefined;
+    sys.getrandom(&seed);
+    const t_all = nowNs();
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        // Unique content per capture and run.
+        for (&blob, 0..) |*c, k| c.* = @truncate(k *% 31 +% i *% 7 +% seed[k % 8]);
+        std.mem.writeInt(u32, blob[0..4], i, .little);
+        const t0 = nowNs();
+        if (m != .event) {
+            const tmp = sys.openat(undo, ".tmp", sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch fail("open tmp");
+            sys.writeAll(tmp, &blob) catch fail("write blob");
+            const sub = subs[i % 256];
+            var fb: [64]u8 = undefined;
+            const final = sys.bufPrintZ(&fb, "{x:0>2}/{x:0>2}{x:0>8}{x:0>16}", .{ i % 256, i % 256, i, std.mem.readInt(u64, &seed, .little) });
+            if (m == .seq) {
+                sys.fsync(tmp) catch fail("fsync blob");
+                sys.renameat(undo, ".tmp", undo, final) catch fail("rename");
+                sys.fsync(sub) catch fail("fsync dir");
+                sys.writeAll(log, &line) catch fail("append");
+                sys.fdatasync(log) catch fail("fdatasync");
+            } else {
+                sys.renameat(undo, ".tmp", undo, final) catch fail("rename");
+                sys.writeAll(log, &line) catch fail("append");
+                sh.done.store(0, .release);
+                sh.fds = .{ tmp, sub };
+                _ = sh.gen.fetchAdd(1, .release);
+                futexWake(&sh.gen.raw);
+                sys.fdatasync(log) catch fail("fdatasync");
+                var d = sh.done.load(.acquire);
+                while (d < 2) {
+                    futexWait(&sh.done.raw, d);
+                    d = sh.done.load(.acquire);
+                }
+            }
+            sys.close(tmp);
+        } else {
+            sys.writeAll(log, &line) catch fail("append");
+            sys.fdatasync(log) catch fail("fdatasync");
+        }
+        lat[i] = nowNs() - t0;
+    }
+    const total = nowNs() - t_all;
+    if (m == .conc) {
+        sh.fds = .{ -2, -2 };
+        _ = sh.gen.fetchAdd(1, .release);
+        futexWake(&sh.gen.raw);
+        for (workers) |w| if (w) |t| t.join();
+    }
+    const l = lat[0..n];
+    std.mem.sort(u64, l, {}, std.sort.asc(u64));
+    var sum: u64 = 0;
+    for (l) |x| sum += x;
+    out("mode={s} n={d} median_us={d} p90_us={d} p99_us={d} mean_us={d} total_ms={d}\n", .{
+        mode, n, l[n / 2] / 1000, l[n * 9 / 10] / 1000, l[@min(n - 1, n * 99 / 100)] / 1000, sum / n / 1000, total / 1_000_000,
+    });
     return 0;
 }

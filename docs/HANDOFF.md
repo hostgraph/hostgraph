@@ -6,7 +6,9 @@ Phase 1 (shell sessions, `show`/`list`, kernel matrix, fsync cost) is in
 progress; its task file `docs/phases/phase-1.md` is approved. Steps 1-5 are
 done, including the maintainer's review fixes to `show`/`list` (path
 classes, fates, user and local time, step 0 for shell startup). Step 6
-(fsync cost measurement and the approved group-commit rule) is next. The
+is measured: fsync counters, benchmarks and the proposal are done; the
+proposal waits for the maintainer's OK before anything that affects
+durability changes. The
 repository is committed locally on `main`; there is no remote yet, so the
 Mac is the only copy.
 
@@ -16,7 +18,7 @@ The whole matrix, `test/remote.sh all` (41 scenarios), passes with clean
 leak checks: hg-sandbox (Ubuntu 26.04, 7.0) 41 pass; hg-u24 (Ubuntu 24.04)
 6.8: 39 pass, 2 skip, and 5.15 mainline: 38 pass, 3 skip; hg-deb13 (Debian
 13, 6.12 cloud) 39 pass, 2 skip. Skips are kernel features missing there.
-`zig build test`: 51 unit tests, on the Mac.
+`zig build test`: 52 unit tests, on the Mac.
 
 - `hostgraph trace -- CMD`: seccomp user-notification supervisor in its own
   cgroup; every exec and mutation logged, originals saved before they change;
@@ -62,6 +64,15 @@ leak checks: hg-sandbox (Ubuntu 26.04, 7.0) 41 pass; hg-u24 (Ubuntu 24.04)
   or 80, ASCII outside UTF-8 locales. Pure code in `src/view/` with golden
   tests; scenario `show-list`. Demo run on hg-sandbox (sed, mv, checkpoint,
   `dpkg -i`) matched the design.
+- Fsync instrumentation: meta.json `stats` counts fsyncs per kind (undo
+  blob, `undo/xx/`, `undo/`, synced event, group commit) and synced events
+  per reason, each with total nanoseconds (`docs/events.md` → meta.json).
+  `test/bench/capture-fsync.sh` (cost per capture by case, plus the
+  `hg-testhelper fsync-pattern` microbenchmark, sequential vs concurrent
+  syncs), `test/bench/sync-reasons.py` (which synced events touch only
+  session-created objects), `test/bench/apt-install.sh` prints both. Numbers
+  for hg-sandbox 7.0, hg-u24 6.8 and 5.15, and the proposal, are in
+  `docs/notes.md` → Measurements.
 - Matrix runner, `boot-kernel.sh`, `provision.sh`, e2e dirs on disk: as in
   `CLAUDE.md` → Testing.
 
@@ -76,7 +87,10 @@ Full list in `docs/notes.md` → Known gaps. Relevant now:
 - Line counts compare with files as they are now (no `after` until phase 2).
 - Path classes only drive `show` so far; capture still copies caches, and
   there is no rollback yet.
-- No fsync counters by kind/reason, no `capture-fsync.sh` (step 6).
+- Overhead of `apt-get install apache2` with `--fsync group` is +57–59%
+  on all three kernels; 93% of its synced events are renames/unlinks of
+  session-created objects (proposal item 1 removes them). Not measured on
+  XFS.
 - Events lack the post-state expectations phase 2 needs; originals lack
   timestamps, all xattrs/ACLs and inode flags; writes by daemons for the
   session are invisible.
@@ -87,15 +101,20 @@ Nothing.
 
 ## Next
 
-1. Step 6 from `docs/phases/phase-1.md`: fsync counters by kind and reason,
-   `capture-fsync.sh`, the apache2 benchmark on 5.15 with `group`, the
-   concurrency microbenchmark, then the proposal in `docs/notes.md`; after
-   the maintainer's OK, implement the approved rule with the invariant 1
-   rewording and one scenario per case.
-2. Push to the private GitHub remote when the maintainer provides it.
+1. After the maintainer's OK on the proposal (`docs/notes.md` → Proposal):
+   group-commit events that touch no pre-session object (invariant 1
+   rewording from `docs/phases/phase-1.md` step 6, one scenario per case,
+   checked through `synced_*` counters), then hash before copy; re-run
+   `apt-install.sh apache2 3` on the three kernels and record the result.
+2. Phase 1 "Done when" review and report (`docs/phases/phase-1.md`).
+3. Push to the private GitHub remote when the maintainer provides it.
 
 ## Questions
 
+- The step 6 proposal in `docs/notes.md`: implement items 1 (group-commit
+  for session-created objects) and 2 (hash before copy) now, defer item 3
+  (concurrent syncs) to phase 2 with the rollback rules it relies on, drop
+  item 4 (flat undo layout)?
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run

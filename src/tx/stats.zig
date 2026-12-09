@@ -1,5 +1,27 @@
 //! Counters written to meta.json, used for the overhead benchmark.
 
+const event = @import("../events/event.zig");
+const sys = @import("../linux/sys.zig");
+
+/// What an fsync/fdatasync was for.
+pub const FsyncKind = enum {
+    /// an undo blob's temp file
+    undo_blob,
+    /// undo/xx/ after a blob was renamed into it
+    undo_blob_dir,
+    /// undo/ after a new undo/xx/ was created
+    undo_dir,
+    /// one event synced before its syscall continued
+    event,
+    /// one fdatasync covering group-committed events
+    group_commit,
+};
+
+pub fn monoNs() u64 {
+    const t = sys.clockMonotonic();
+    return @as(u64, @intCast(t.sec)) * 1_000_000_000 + @as(u64, @intCast(t.nsec));
+}
+
 pub const Stats = struct {
     notifications: u64 = 0,
     events: u64 = 0,
@@ -20,4 +42,68 @@ pub const Stats = struct {
     handle_ns: u64 = 0,
     /// Longest single notification handling time, nanoseconds.
     max_handle_ns: u64 = 0,
+
+    // Per kind: count and total nanoseconds (sum of the kinds = fsyncs).
+    fsync_undo_blob: u64 = 0,
+    fsync_undo_blob_ns: u64 = 0,
+    fsync_undo_blob_dir: u64 = 0,
+    fsync_undo_blob_dir_ns: u64 = 0,
+    fsync_undo_dir: u64 = 0,
+    fsync_undo_dir_ns: u64 = 0,
+    fsync_event: u64 = 0,
+    fsync_event_ns: u64 = 0,
+    fsync_group_commit: u64 = 0,
+    fsync_group_commit_ns: u64 = 0,
+
+    // Synced events (fsync_event) by why they were synced (event.syncReason;
+    // `policy_all`: only because of --fsync all). Count and total ns of the
+    // event's own fdatasync (the blob syncs before it are counted above).
+    synced_original: u64 = 0,
+    synced_original_ns: u64 = 0,
+    synced_unlink: u64 = 0,
+    synced_unlink_ns: u64 = 0,
+    synced_rmdir: u64 = 0,
+    synced_rmdir_ns: u64 = 0,
+    synced_rename: u64 = 0,
+    synced_rename_ns: u64 = 0,
+    synced_setxattr: u64 = 0,
+    synced_setxattr_ns: u64 = 0,
+    synced_uncaptured: u64 = 0,
+    synced_uncaptured_ns: u64 = 0,
+    synced_checkpoint: u64 = 0,
+    synced_checkpoint_ns: u64 = 0,
+    synced_policy_all: u64 = 0,
+    synced_policy_all_ns: u64 = 0,
+
+    pub fn fsync(s: *Stats, kind: FsyncKind, ns: u64) void {
+        s.fsyncs += 1;
+        switch (kind) {
+            inline else => |k| {
+                @field(s, "fsync_" ++ @tagName(k)) += 1;
+                @field(s, "fsync_" ++ @tagName(k) ++ "_ns") += ns;
+            },
+        }
+    }
+
+    pub fn synced(s: *Stats, reason: event.SyncReason, ns: u64) void {
+        switch (reason) {
+            .none => {
+                s.synced_policy_all += 1;
+                s.synced_policy_all_ns += ns;
+            },
+            inline else => |r| {
+                @field(s, "synced_" ++ @tagName(r)) += 1;
+                @field(s, "synced_" ++ @tagName(r) ++ "_ns") += ns;
+            },
+        }
+    }
 };
+
+test "fsync counters" {
+    var s = Stats{};
+    s.fsync(.undo_blob, 5);
+    s.fsync(.event, 7);
+    s.synced(.original, 7);
+    s.synced(.none, 1);
+    try @import("std").testing.expect(s.fsyncs == 2 and s.fsync_undo_blob_ns == 5 and s.fsync_event == 1 and s.synced_original_ns == 7 and s.synced_policy_all == 1);
+}

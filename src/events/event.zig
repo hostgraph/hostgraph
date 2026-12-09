@@ -149,11 +149,26 @@ pub const Event = struct {
 /// Everything else (exec, new names, changes to already-captured paths) can
 /// only leave new files behind if lost, and is group-committed.
 pub fn mustSync(ev: Event) bool {
-    if (ev.before != null or ev.to_before != null) return true;
+    return syncReason(ev) != .none;
+}
+
+/// Why `mustSync` says yes (meta.json stats count synced events by it).
+/// `checkpoint` is synced so that a reported checkpoint is durable.
+pub const SyncReason = enum { none, original, unlink, rmdir, rename, setxattr, uncaptured, checkpoint };
+
+pub fn syncReason(ev: Event) SyncReason {
+    switch (ev.op) {
+        .uncaptured => return .uncaptured,
+        .checkpoint => return .checkpoint,
+        else => {},
+    }
+    if (ev.before != null or ev.to_before != null) return .original;
     return switch (ev.op) {
-        // checkpoint: synced so that a reported checkpoint is durable.
-        .unlink, .rmdir, .rename, .setxattr, .uncaptured, .checkpoint => true,
-        else => false,
+        .unlink => .unlink,
+        .rmdir => .rmdir,
+        .rename => .rename,
+        .setxattr => .setxattr,
+        else => .none,
     };
 }
 
@@ -185,6 +200,14 @@ test "mustSync" {
     try t.expect(!mustSync(e));
     e.op = .step_end;
     try t.expect(!mustSync(e));
+    // Reasons: the op of a removal wins only without an original.
+    e = base;
+    e.op = .unlink;
+    try t.expectEqual(SyncReason.unlink, syncReason(e));
+    e.before = b;
+    try t.expectEqual(SyncReason.original, syncReason(e));
+    e.op = .uncaptured;
+    try t.expectEqual(SyncReason.uncaptured, syncReason(e));
 }
 
 test "encode checkpoint and step" {

@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Estimate what the proposed group-commit rule (phase 1, step 6, candidate 4)
+would save in one transaction: of the events synced today because of their
+op (unlink, rmdir, rename, setxattr), how many touch only objects created
+during the session (`op_new`) and how many a pre-session object (`op_pre`).
+Also prints meta.json's fsync counts and milliseconds per kind.
+
+    test/bench/sync-reasons.py TXDIR
+
+Path-based approximation: an object's pre-session property follows renames
+of the path itself, but not of a parent directory (the real rule follows the
+object and syncs when unsure). Prints one line of counts.
+"""
+import json
+import sys
+
+CREATES = {"create", "mkdir", "symlink", "link", "mknod"}
+pre = {}  # path -> existed before the session (as far as this log tells)
+counts = {"original": 0, "op_pre": 0, "op_new": 0, "uncaptured": 0, "checkpoint": 0}
+for line in open(sys.argv[1] + "/events.jsonl", "rb"):
+    if not line.endswith(b"\n"):
+        break
+    e = json.loads(line)
+    op, p = e["op"], e.get("path")
+    if op in ("exec", "step", "step_end", "denied"):
+        continue
+    if op in ("uncaptured", "checkpoint"):
+        counts[op] += 1
+        if p is not None and p not in pre:
+            pre[p] = True
+        continue
+    if e.get("before") is not None or e.get("to_before") is not None:
+        counts["original"] += 1
+    if p is not None and p not in pre:
+        pre[p] = e.get("before") is not None or op not in CREATES
+    if op in CREATES:
+        pre.setdefault(p, False)
+        continue
+    if op == "rename":
+        to = e.get("to")
+        src_pre = pre.get(p, True)
+        dst_pre = e.get("to_before") is not None or e.get("to_prior") is not None and pre.get(to, True)
+        if e.get("before") is None and e.get("to_before") is None:
+            counts["op_pre" if (src_pre or dst_pre) else "op_new"] += 1
+        if e.get("exchange"):
+            pre[p], pre[to] = pre.get(to, True), src_pre
+        else:
+            pre[to] = src_pre
+            pre.pop(p, None)
+        continue
+    if op in ("unlink", "rmdir", "setxattr"):
+        if e.get("before") is None:
+            counts["op_pre" if pre.get(p, True) else "op_new"] += 1
+        if op != "setxattr":
+            pre.pop(p, None)
+st = json.load(open(sys.argv[1] + "/meta.json"))["stats"]
+kinds = ["undo_blob", "undo_blob_dir", "undo_dir", "event", "group_commit"]
+fs = " ".join(f"{k}={st.get('fsync_' + k, 0)}/{st.get('fsync_' + k + '_ns', 0) / 1e6:.0f}ms" for k in kinds)
+print(" ".join(f"{k}={v}" for k, v in counts.items()) + "  fsync " + fs)
