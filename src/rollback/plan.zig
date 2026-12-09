@@ -13,6 +13,14 @@
 //! | exchange A B | A, B hold the expected objects       | swapped back           |
 //! | remove P X   | P holds X, X equals its final state  | P absent               |
 //! | unlink P O   | P holds O (a name the session added) | P absent               |
+//! | unflag P O f | P holds O                            | O lacks flags f        |
+//! | flag P O f   | P holds O (put back or restored)     | O has its original flags |
+//!
+//! Immutable and append-only (`i`, `a`) block every change to an object
+//! and to the entries of a directory, so they are plan steps of their own:
+//! `unflag` before the first step that changes an object (or a directory's
+//! entries) the session left with them, `flag` at the very end for every
+//! original that had them. Other steps never set `i` or `a`.
 //!
 //! "Holds O" is by identity: O's recorded (dev, ino, btime|gen), or the
 //! object this rollback put there in its place. A step whose done-check
@@ -34,6 +42,8 @@
 const std = @import("std");
 const model = @import("model.zig");
 const pathclass = @import("../pathclass.zig");
+const tz = @import("../view/tz.zig");
+const vmodel = @import("../view/model.zig");
 const Value = model.Value;
 const Model = model.Model;
 
@@ -45,6 +55,11 @@ pub const Kind = enum {
     exchange,
     remove,
     unlink,
+    /// Clear `flags` (i, a) of `obj` at `path`.
+    unflag,
+    /// Set `obj`'s original flags at `path` (its start path), `flags` the
+    /// i/a bits among them.
+    flag,
     /// Internal, never in a finished plan: the pre-session object at
     /// `path` cannot be put back, so the session's object that took its
     /// place stays (cancels the `remove` before it).
@@ -59,6 +74,8 @@ pub const Kind = enum {
             .exchange => "swap back",
             .remove => "remove",
             .unlink => "unlink",
+            .unflag => "clear",
+            .flag => "set",
             .keep => "keep",
         };
     }
@@ -83,7 +100,16 @@ pub const Step = struct {
     step: u32,
     /// Planned but not to be run: the object cannot be identified safely.
     refused: ?[]const u8 = null,
+    /// unflag, flag: the i/a bits (FS_IMMUTABLE_FL | FS_APPEND_FL).
+    flags: u32 = 0,
+    /// Content and metadata phase (restores, their unflags, flags): after
+    /// every structural step.
+    late: bool = false,
 };
+
+pub const FL_IMMUTABLE: u32 = 0x10;
+pub const FL_APPEND: u32 = 0x20;
+pub const FL_IA: u32 = FL_IMMUTABLE | FL_APPEND;
 
 /// A path rollback leaves as it is, with the reason.
 pub const Left = struct {
@@ -312,7 +338,7 @@ const Builder = struct {
             const p = b.where[o] orelse continue;
             if (!try b.mayRestore(o, ob.first_step)) continue;
             if (!try b.haveOriginal(o, ob.first_step, false)) continue;
-            const s = Step{ .kind = .restore, .path = p, .obj = o, .of = ob.first_seq, .step = ob.first_step };
+            const s = Step{ .kind = .restore, .path = p, .obj = o, .of = ob.first_seq, .step = ob.first_step, .late = true };
             if (std.mem.eql(u8, ob.kind, "dir")) try dirs.append(b.a, s) else try files.append(b.a, s);
         }
         std.mem.sort(Step, files.items, {}, byPath);
@@ -357,6 +383,112 @@ const Builder = struct {
         while (i < b.steps.items.len) {
             if (b.steps.items[i].kind == .keep) _ = b.steps.orderedRemove(i) else i += 1;
         }
+    }
+
+    /// i/a flags of each object as the session left it: its `final`
+    /// state, else its last `setattr` (a crashed session), else its
+    /// original's (0 for objects the session created).
+    fn endFlags(b: *Builder) ![]u32 {
+        const m = b.m;
+        const f = try b.a.alloc(u32, m.objs.items.len);
+        for (m.objs.items, f) |ob, *x| {
+            x.* = if (ob.original) |orig| @intCast(Value.int(orig.get("flags")) orelse 0) else 0;
+        }
+        for (m.events) |*e| {
+            if (e.eff != .setattr) continue;
+            const o = e.obj orelse continue;
+            if (Value.int(e.raw.get("flags_new"))) |n| f[o] = @intCast(n);
+        }
+        for (m.objs.items, f) |ob, *x| {
+            if (ob.final) |fin| if (Value.int(fin.get("flags"))) |n| {
+                x.* = @intCast(n);
+            };
+        }
+        for (f) |*x| x.* &= FL_IA;
+        return f;
+    }
+
+    /// Insert `unflag` steps before the first step that changes an object
+    /// (or the entries of a directory) left immutable or append-only, and
+    /// append `flag` steps for originals that had i/a.
+    fn flagSteps(b: *Builder) !void {
+        const m = b.m;
+        const ends = try b.endFlags();
+        const cleared = try b.a.alloc(bool, ends.len);
+        @memset(cleared, false);
+        var out: std.ArrayList(Step) = .empty;
+        const Need = struct { o: u32, path: []const u8 };
+        for (b.steps.items) |s| {
+            var need: [6]?Need = @splat(null);
+            switch (s.kind) {
+                .restore => need[0] = .{ .o = s.obj, .path = s.path },
+                .replace => need[0] = .{ .o = s.displaces.?, .path = s.path },
+                .move => {
+                    need[0] = .{ .o = s.obj, .path = s.from.? };
+                    if (s.displaces) |x| need[1] = .{ .o = x, .path = s.path };
+                },
+                .exchange => {
+                    need[0] = .{ .o = s.obj, .path = s.from.? };
+                    if (s.other) |x| need[1] = .{ .o = x, .path = s.path };
+                },
+                .remove, .unlink => need[0] = .{ .o = s.obj, .path = s.path },
+                else => {},
+            }
+            // Directories whose entries change: named as the session left
+            // them (a parent moved during the rollback is not followed).
+            const structural = switch (s.kind) {
+                .recreate, .replace, .move, .exchange, .remove, .unlink => true,
+                else => false,
+            };
+            if (structural) {
+                var k: usize = 2;
+                for ([_]?[]const u8{ s.path, s.from }) |pp| {
+                    const p = pp orelse continue;
+                    const d = std.fs.path.dirname(p) orelse continue;
+                    if (m.names.get(d)) |o| if (std.mem.eql(u8, m.obj(o).kind, "dir")) {
+                        need[k] = .{ .o = o, .path = d };
+                        k += 1;
+                    };
+                }
+            }
+            for (need) |nn| {
+                const n = nn orelse continue;
+                if (ends[n.o] == 0 or cleared[n.o]) continue;
+                cleared[n.o] = true;
+                try out.append(b.a, .{ .kind = .unflag, .path = n.path, .obj = n.o, .flags = ends[n.o], .of = s.of, .step = s.step, .late = s.late, .refused = s.refused });
+            }
+            try out.append(b.a, s);
+        }
+        // Originals with i/a, where the rollback leaves them: files first,
+        // then directories deepest first (an immutable directory takes no
+        // entries).
+        var files: std.ArrayList(Step) = .empty;
+        var dirs: std.ArrayList(Step) = .empty;
+        const seen = try b.a.alloc(bool, ends.len);
+        @memset(seen, false);
+        for (out.items) |s| {
+            inline for (.{ "obj", "displaces", "other" }) |f| {
+                const x: ?u32 = @field(s, f);
+                if (x) |o| if (!seen[o]) {
+                    seen[o] = true;
+                    const ob = m.obj(o);
+                    if (ob.origin == .pre) if (ob.original) |orig| {
+                        const fl: u32 = @as(u32, @intCast(Value.int(orig.get("flags")) orelse 0)) & FL_IA;
+                        const p = b.where[o];
+                        const back = p != null and std.mem.eql(u8, p.?, ob.original_path);
+                        if (fl != 0 and back) {
+                            const st = Step{ .kind = .flag, .path = p.?, .obj = o, .flags = fl, .of = ob.first_seq, .step = ob.first_step, .late = true };
+                            if (std.mem.eql(u8, ob.kind, "dir")) try dirs.append(b.a, st) else try files.append(b.a, st);
+                        }
+                    };
+                };
+            }
+        }
+        std.mem.sort(Step, files.items, {}, byPath);
+        std.mem.sort(Step, dirs.items, {}, deepestFirst);
+        try out.appendSlice(b.a, files.items);
+        try out.appendSlice(b.a, dirs.items);
+        b.steps = out;
     }
 
     fn refuseUnidentified(b: *Builder) void {
@@ -427,6 +559,7 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
     }
     try b.restores();
     b.merge();
+    try b.flagSteps();
     b.refuseUnidentified();
     // Start paths of the pre-session objects some step puts back.
     const start = try al.alloc(?[]const u8, n);
@@ -449,6 +582,8 @@ pub const Status = struct {
     tag: Tag = .todo,
     /// conflict, skipped, failed: why.
     why: []const u8 = "",
+    /// From a conflict that `--force` does not override.
+    unforceable: bool = false,
 
     pub const Tag = enum { todo, done, conflict, ran, skipped, failed, forced };
 
@@ -478,10 +613,16 @@ pub fn render(gpa: std.mem.Allocator, m: *const Model, p: Plan, status: ?[]const
         return out.toOwnedSlice(gpa);
     }
     try out.print(gpa, "rollback plan for {s}: {d} action{s}\n", .{ txid, p.steps.len, if (p.steps.len == 1) "" else "s" });
+    try body(&out, gpa, m, p, status, &tz.Zone.utc);
+    return out.toOwnedSlice(gpa);
+}
+
+/// The full plan without a header: every step, grouped by session step.
+pub fn body(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p: Plan, status: ?[]const Status, zone: *const tz.Zone) !void {
     var last_step: ?u32 = null;
     var in_restores = false;
     for (p.steps, 0..) |s, idx| {
-        if (s.kind == .restore and !in_restores) {
+        if (s.late and !in_restores) {
             in_restores = true;
             try out.appendSlice(gpa, "then content and metadata:\n");
         }
@@ -490,39 +631,96 @@ pub fn render(gpa: std.mem.Allocator, m: *const Model, p: Plan, status: ?[]const
             const label = m.stepLabel(s.step);
             if (label.len > 0) {
                 try out.print(gpa, "step {d}  ", .{s.step});
-                try oneLine(&out, gpa, label, 100);
+                try oneLine(out, gpa, label, 100);
                 try out.append(gpa, '\n');
             } else try out.print(gpa, "step {d}\n", .{s.step});
         }
-        try out.print(gpa, "  {s: <9} ", .{s.kind.word()});
-        switch (s.kind) {
-            .move => try out.print(gpa, "{s} -> {s}", .{ s.from.?, s.path }),
-            .exchange => try out.print(gpa, "{s} <-> {s}", .{ s.path, s.from.? }),
-            else => try out.appendSlice(gpa, s.path),
-        }
-        switch (s.kind) {
-            .replace => try out.appendSlice(gpa, "  (original back, the session's file goes)"),
-            .recreate => try out.appendSlice(gpa, "  (removed in the session)"),
-            .remove => try out.appendSlice(gpa, "  (new in the session)"),
-            .unlink => try out.appendSlice(gpa, "  (link added in the session)"),
-            .restore => try out.print(gpa, "  (changed in step {d})", .{s.step}),
-            .move => if (s.displaces != null) try out.appendSlice(gpa, "  (over the session's file)"),
-            .exchange, .keep => {},
-        }
-        if (s.refused) |r| try out.print(gpa, "  REFUSED: {s}", .{r});
-        if (status) |st| {
-            const x = st[idx];
-            if (x.tag != .todo) {
-                try out.print(gpa, "  [{s}", .{x.word()});
-                if (x.why.len > 0) try out.print(gpa, ": {s}", .{x.why});
-                try out.append(gpa, ']');
-            }
-        }
+        try out.appendSlice(gpa, "  ");
+        try stepLine(out, gpa, s);
+        if (status) |st| try statusTag(out, gpa, st[idx]);
         try out.append(gpa, '\n');
     }
-    if (p.left.len > 0) {
-        try out.appendSlice(gpa, "left as they are:\n");
-        for (p.left) |l| {
+    try tail(out, gpa, m, p, false, zone);
+}
+
+/// The default report: only steps that conflict, were forced, skipped or
+/// failed, then what the rollback leaves although the user may expect it
+/// back (originals not saved, unidentified objects) and what it does not
+/// cover. Paths left by design (logs, caches, ...) only in `body`.
+pub fn problems(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p: Plan, status: []const Status, zone: *const tz.Zone) !void {
+    for (p.steps, status) |s, x| {
+        switch (x.tag) {
+            .conflict, .forced, .skipped, .failed => {},
+            else => continue,
+        }
+        try out.appendSlice(gpa, "  ");
+        try stepLine(out, gpa, s);
+        try statusTag(out, gpa, x);
+        try out.append(gpa, '\n');
+    }
+    try tail(out, gpa, m, p, true, zone);
+}
+
+/// An event timestamp (ISO, UTC) as local time with seconds.
+pub fn localTs(buf: []u8, zone: *const tz.Zone, ts: []const u8) []const u8 {
+    const ms = vmodel.parseTsMs(ts) orelse return ts;
+    return tz.format(buf, zone, @divFloor(ms, 1000), true);
+}
+
+/// "i", "a" or "ia" for flag bits.
+pub fn flagLetters(f: u32) []const u8 {
+    if (f & FL_IA == FL_IA) return "ia";
+    if (f & FL_IMMUTABLE != 0) return "i";
+    return "a";
+}
+
+/// One step, without indentation or status: "replace   /etc/x  (...)".
+pub fn stepLine(out: *std.ArrayList(u8), gpa: std.mem.Allocator, s: Step) !void {
+    switch (s.kind) {
+        .unflag, .flag => {
+            const w = try std.fmt.allocPrint(gpa, "{s} +{s}", .{ s.kind.word(), flagLetters(s.flags) });
+            defer gpa.free(w);
+            try out.print(gpa, "{s: <9} ", .{w});
+        },
+        else => try out.print(gpa, "{s: <9} ", .{s.kind.word()}),
+    }
+    switch (s.kind) {
+        .move => try out.print(gpa, "{s} -> {s}", .{ s.from.?, s.path }),
+        .exchange => try out.print(gpa, "{s} <-> {s}", .{ s.path, s.from.? }),
+        else => try out.appendSlice(gpa, s.path),
+    }
+    switch (s.kind) {
+        .replace => try out.appendSlice(gpa, "  (original back, the session's file goes)"),
+        .recreate => try out.appendSlice(gpa, "  (removed in the session)"),
+        .remove => try out.appendSlice(gpa, "  (new in the session)"),
+        .unlink => try out.appendSlice(gpa, "  (link added in the session)"),
+        .restore => try out.print(gpa, "  (changed in step {d})", .{s.step}),
+        .move => if (s.displaces != null) try out.appendSlice(gpa, "  (over the session's file)"),
+        .unflag => try out.appendSlice(gpa, "  (so it can be changed)"),
+        .flag => try out.appendSlice(gpa, "  (as before the session)"),
+        .exchange, .keep => {},
+    }
+    if (s.refused) |r| try out.print(gpa, "  REFUSED: {s}", .{r});
+}
+
+/// "  [CONFLICT: why]" and the like; nothing for a step still to do.
+pub fn statusTag(out: *std.ArrayList(u8), gpa: std.mem.Allocator, x: Status) !void {
+    if (x.tag == .todo) return;
+    try out.print(gpa, "  [{s}", .{x.word()});
+    if (x.unforceable and (x.tag == .conflict or x.tag == .skipped)) try out.appendSlice(gpa, ", cannot be forced");
+    if (x.why.len > 0) try out.print(gpa, ": {s}", .{x.why});
+    try out.append(gpa, ']');
+}
+
+/// What is left as it is, not covered, log anomalies, crashed session.
+/// `brief`: only left paths a user may expect back.
+fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p: Plan, brief: bool, zone: *const tz.Zone) !void {
+    var header = true;
+    for (p.left) |l| {
+        if (brief and (l.why == .class or l.why == .state_dir)) continue;
+        if (header) try out.appendSlice(gpa, "left as they are:\n");
+        header = false;
+        {
             switch (l.why) {
                 .class => try out.print(gpa, "  {s}  ({s}, never restored)\n", .{ l.path, l.detail }),
                 .state_dir => try out.print(gpa, "  {s}  (Hostgraph's state dir)\n", .{l.path}),
@@ -546,8 +744,8 @@ pub fn render(gpa: std.mem.Allocator, m: *const Model, p: Plan, status: ?[]const
         anomalies = false;
         try out.print(gpa, "  seq {d}  {s}: {s}\n", .{ n.seq, n.path orelse "-", n.text });
     };
-    if (!m.has_final) try out.print(gpa, "the session did not end cleanly (no final events): changes after seq {d} ({s}) are judged by identity and ctime\n", .{ m.last_seq, m.last_ts });
-    return out.toOwnedSlice(gpa);
+    var tb: [64]u8 = undefined;
+    if (!m.has_final) try out.print(gpa, "the session did not end cleanly (no final events): changes from seq {d} ({s}) on are judged by identity and ctime\n", .{ m.last_seq, localTs(&tb, zone, m.last_ts) });
 }
 
 /// `s` on one line: line breaks as "; ", other control characters as
@@ -625,7 +823,7 @@ test "plan: the Goal session" {
     const txt = try render(t.allocator, m, p, null);
     defer t.allocator.free(txt);
     try t.expectEqualStrings(
-        \\rollback plan for 20261210T091502.114Z-a1b2c3: 6 actions
+        \\rollback plan for 20261210T091502.114Z-a1b2c3: 7 actions
         \\step 4  setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
         \\  recreate  /e/legacy.conf  (removed in the session)
         \\step 3  mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
@@ -633,6 +831,7 @@ test "plan: the Goal session" {
         \\  remove    /e/conf.d  (new in the session)
         \\  move back /e/conf.d.old -> /e/conf.d
         \\step 1  sed -i s/80/8080/ site.conf
+        \\  clear +i  /e/site.conf  (so it can be changed)
         \\  replace   /e/site.conf  (original back, the session's file goes)
         \\then content and metadata:
         \\  restore   /e/key.pem  (changed in step 4)
@@ -643,7 +842,8 @@ test "plan: the Goal session" {
     , txt);
     // The replace puts site.conf's original (object 0 in first-seen order
     // is the sed temp file) back over the session's file.
-    const r = p.steps[4];
+    const r = p.steps[5];
+    try t.expect(p.steps[4].kind == .unflag and p.steps[4].obj == r.displaces.? and p.steps[4].flags == FL_IMMUTABLE);
     try t.expect(r.kind == .replace and m.obj(r.obj).origin == .pre and m.obj(r.displaces.?).origin == .created);
 }
 
@@ -694,7 +894,7 @@ test "plan: pre-session file moved into a new directory that is renamed" {
         \\  move back /e/m -> /e/n
         \\  move back /e/n/f -> /e/f
         \\  remove    /e/n  (new in the session)
-        \\the session did not end cleanly (no final events): changes after seq 3 (2026-12-10T09:15:03.000Z) are judged by identity and ctime
+        \\the session did not end cleanly (no final events): changes from seq 3 (2026-12-10 09:15:03 UTC) on are judged by identity and ctime
         \\
     , txt);
 }
@@ -763,7 +963,7 @@ test "plan: exchange, mv over a pre-session file, rmdir, uncaptured, edit beneat
         \\  restore   /e/etc/c  (changed in step 5)
         \\left as they are:
         \\  /e/big  (original not saved: file over --max-copy-size)
-        \\the session did not end cleanly (no final events): changes after seq 9 (2026-12-10T09:15:09.000Z) are judged by identity and ctime
+        \\the session did not end cleanly (no final events): changes from seq 9 (2026-12-10 09:15:09 UTC) on are judged by identity and ctime
         \\
     , txt);
 }
@@ -793,4 +993,41 @@ test "plan: a session file over an original that cannot be put back stays" {
     try t.expect(p.steps[0].kind == .remove and std.mem.eql(u8, p.steps[0].path, "/e/g"));
     try t.expectEqual(@as(usize, 3), p.left.len);
     try t.expect(p.left[0].why == .unidentified and std.mem.eql(u8, p.left[0].path, "/e/h"));
+}
+
+test "plan: immutable and append-only flags are steps of their own" {
+    // A pre-session immutable file edited in the session (chattr -i, edit,
+    // chattr +i), and a directory made immutable after a file was created
+    // in it. Crashed session: end flags from the last setattr.
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = TestLog{ .a = a };
+    const bf = try std.mem.replaceOwned(u8, a, try l.before(1, "file", "f0"), "\"xattrs\":{}", "\"xattrs\":{},\"flags\":16");
+    const bd = try std.mem.replaceOwned(u8, a, try l.before(2, "dir", ""), "\"xattrs\":{}", "\"xattrs\":{},\"flags\":0");
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"setattr\",\"path\":\"/e/f\",\"id\":{s},\"flags_before\":16,\"flags_new\":0,\"before\":{s},\"after\":null", .{ try l.id(1, "file"), bf }));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/e/f\",\"id\":{s},\"prior\":0,\"before\":null,\"after\":null", .{try l.id(1, "file")}));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"setattr\",\"path\":\"/e/f\",\"id\":{s},\"flags_before\":0,\"flags_new\":16,\"prior\":0,\"before\":null,\"after\":null", .{try l.id(1, "file")}));
+    try l.ev(2, "\"op\":\"create\",\"path\":\"/e/d/n\",\"flags\":193,\"before\":null,\"after\":null"); // 3
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/d/n\",\"id\":{s},\"of\":3,\"before\":null,\"after\":null", .{try l.id(5, "file")}));
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"setattr\",\"path\":\"/e/d\",\"id\":{s},\"flags_before\":0,\"flags_new\":16,\"before\":{s},\"after\":null", .{ try l.id(2, "dir"), bd }));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    const txt = try render(t.allocator, m, p, null);
+    defer t.allocator.free(txt);
+    try t.expectEqualStrings(
+        \\rollback plan for 20261210T091502.114Z-a1b2c3: 6 actions
+        \\step 2
+        \\  clear +i  /e/d  (so it can be changed)
+        \\  remove    /e/d/n  (new in the session)
+        \\then content and metadata:
+        \\  clear +i  /e/f  (so it can be changed)
+        \\  restore   /e/f  (changed in step 1)
+        \\  restore   /e/d  (changed in step 2)
+        \\  set +i    /e/f  (as before the session)
+        \\the session did not end cleanly (no final events): changes from seq 5 (2026-12-10 09:15:05 UTC) on are judged by identity and ctime
+        \\
+    , txt);
 }

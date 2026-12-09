@@ -53,7 +53,7 @@ fn style(a: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8, all: bool) re
 /// /etc/localtime; TZ empty means UTC; TZ=[:]Area/City (or an absolute
 /// path) names a TZif file; anything else is read as a POSIX TZ string.
 /// Whatever cannot be read falls back to UTC, which the output names.
-fn loadZone(a: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8) *const tz.Zone {
+pub fn loadZone(a: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8) *const tz.Zone {
     const z = a.create(tz.Zone) catch return &tz.Zone.utc;
     const v = getenv(envp, "TZ") orelse {
         z.* = zoneFile(a, "/etc/localtime") orelse return &tz.Zone.utc;

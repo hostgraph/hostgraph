@@ -48,6 +48,15 @@ pub const State = struct {
     xattrs: ?[]const event.Xattr = null,
     flags: ?u32 = null,
     fsx: ?event.Fsx = null,
+    /// Immutable and append-only bits from statx (also without `full`);
+    /// null when the filesystem does not report them.
+    ia: ?u32 = null,
+
+    /// The i/a bits: from the flags if read, else from statx.
+    pub fn iaBits(st: *const State) ?u32 {
+        if (st.flags) |f| return f & 0x30;
+        return st.ia;
+    }
 };
 
 /// An object as rollback expects to find it: by its recorded identity
@@ -158,6 +167,9 @@ pub const Host = struct {
             const lb = try h.a.alloc(u8, 4096);
             st.link = sys.readlinkat(fd, "", lb) catch null;
         }
+        // statx reports immutable and append-only with the same bits as
+        // the inode flags (STATX_ATTR_IMMUTABLE 0x10, STATX_ATTR_APPEND 0x20).
+        if (stx.attributes_mask & 0x30 == 0x30) st.ia = @intCast(stx.attributes & 0x30);
         if (!full) return st;
         var b = event.Before{ .kind = st.kind, .mode = 0, .uid = 0, .gid = 0, .size = 0, .nlink = 0, .ino = 0 };
         meta.fill(h.a, &b, fd, path, &stx);
@@ -287,6 +299,11 @@ pub fn hashOpen(fd: sys.fd_t, buf: []u8) ?[64]u8 {
 /// `mtime` is set. Never atime or ctime. A field the record lacks is not
 /// compared; a content hash the live side lacks (too large) is.
 pub fn differs(a: std.mem.Allocator, st: *const State, rec: Value, mtime: bool) ?[]const u8 {
+    return differsExcept(a, st, rec, mtime, 0);
+}
+
+/// `differs`, not comparing the inode flags in `ignore_flags`.
+pub fn differsExcept(a: std.mem.Allocator, st: *const State, rec: Value, mtime: bool, ignore_flags: u32) ?[]const u8 {
     const kind = Value.str(rec.get("kind")) orelse "file";
     if (!std.mem.eql(u8, kind, @tagName(st.kind))) return "type";
     if (st.kind != .symlink) if (Value.int(rec.get("mode"))) |m| if (m != st.mode) return "mode";
@@ -313,7 +330,8 @@ pub fn differs(a: std.mem.Allocator, st: *const State, rec: Value, mtime: bool) 
     }
     if (Value.int(rec.get("flags"))) |f| {
         const live = st.flags orelse return "flags";
-        if ((@as(u32, @intCast(f)) & FLAGS_MODIFIABLE) != (live & FLAGS_MODIFIABLE)) return "flags";
+        const mask = FLAGS_MODIFIABLE & ~ignore_flags;
+        if ((@as(u32, @intCast(f)) & mask) != (live & mask)) return "flags";
     }
     if (rec.get("fsx")) |fx| if (Value.int(fx.get("projid"))) |p| {
         if (st.fsx == null or st.fsx.?.projid != p) return "project id";
@@ -380,6 +398,10 @@ test differs {
     st.mtime.sec = 7;
     try t.expectEqualStrings("mtime", differs(a, &st, rec, true).?);
     try t.expect(differs(a, &st, rec, false) == null);
+    // Ignored flag bits (i/a handled by their own steps).
+    st.flags = 0x80010;
+    try t.expect(differsExcept(a, &st, rec, false, 0x10) == null);
+    try t.expectEqualStrings("flags", differsExcept(a, &st, rec, false, 0x20).?);
 }
 
 test "Want.fromKey" {

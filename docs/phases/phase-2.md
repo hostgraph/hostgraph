@@ -37,11 +37,14 @@ the maintainer's OK.
 
 ### 2a
 
-On a test machine, as root:
+On a test machine, as root. The output below is real (hg-sandbox, after
+step 3) except the `--to` part, which keeps the same format until step 7
+builds it; its counts are illustrative. Times are local, as in `list`.
 
 ```
 # hostgraph begin
 hostgraph: session 20261210T091502.114Z-a1b2c3 started (short id a1b2c3).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
 [hgr a1b2c3] # cd /etc/hostgraph-test/demo
 [hgr a1b2c3] # sed -i s/80/8080/ site.conf
 [hgr a1b2c3] # hostgraph checkpoint "port changed"
@@ -49,33 +52,64 @@ hostgraph: checkpoint 1 "port changed" (seq 9)
 [hgr a1b2c3] # mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
 [hgr a1b2c3] # setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
 [hgr a1b2c3] # exit
-hostgraph: session a1b2c3 ended: 3 steps with changes, 5 originals saved.
-# hostgraph rollback a1b2c3 --to "port changed"
-hostgraph: rolling back a1b2c3 to checkpoint 1 "port changed" (steps 2-3): 8 changes.
-hostgraph: done: 6 paths verified equal to checkpoint 1. Rollback transaction d4e5f6.
+hostgraph: session a1b2c3 ended: 4 steps with changes, 4 originals saved.
+hostgraph: see 'hostgraph show a1b2c3 --tree'.
+# hostgraph rollback a1b2c3 --to "port changed"              # step 7
+rolling back a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET) to checkpoint 1 "port changed": 5 actions
+rolled back a1b2c3 to checkpoint 1: 5 steps done, 0 already done, 0 skipped, 0 failed; 4 paths verified
+rollback transaction 20261210T102044.310Z-d4e5f6 (hostgraph show d4e5f6)
 # hostgraph rollback a1b2c3
-hostgraph: rolling back a1b2c3 (step 1; steps 2-3 already rolled back by d4e5f6): 1 change.
-hostgraph: done: 1 path verified equal to its original. Rollback transaction 7a8b9c.
+rolling back a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET): 7 actions
+rolled back a1b2c3: 1 step done, 6 already done, 0 skipped, 0 failed; 6 paths verified
+rollback transaction 20261210T102101.022Z-7a8b9c (hostgraph show 7a8b9c)
 ```
 
 After that, `/etc/hostgraph-test/demo` matches its state before the session:
 content, type, mode, owner, symlink targets, all xattrs including ACLs,
-inode flags, and mtimes. A second `rollback` changes nothing and says so.
+inode flags, and the mtimes of everything the session changed (parent
+directories: see Known limits). A second `rollback` changes nothing and
+says so (`nothing to do: every step is already done`, exit 0, no new
+transaction).
+
+By default only the header, the steps that conflict, were forced,
+skipped or failed, and the summary are printed; `-v` and `--dry-run`
+print every step:
+
+```
+# hostgraph rollback a1b2c3 --dry-run
+rollback plan for a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET): 7 actions
+step 5  setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
+  recreate  /etc/hostgraph-test/demo/legacy.conf  (removed in the session)
+step 4  mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
+  remove    /etc/hostgraph-test/demo/conf.d/a.conf  (new in the session)
+  remove    /etc/hostgraph-test/demo/conf.d  (new in the session)
+  move back /etc/hostgraph-test/demo/conf.d.old -> /etc/hostgraph-test/demo/conf.d
+step 2  sed -i s/80/8080/ site.conf
+  clear +i  /etc/hostgraph-test/demo/site.conf  (so it can be changed)
+  replace   /etc/hostgraph-test/demo/site.conf  (original back, the session's file goes)
+then content and metadata:
+  restore   /etc/hostgraph-test/demo/key.pem  (changed in step 5)
+left as they are:
+  /root/.bash_history  (shell-history, never restored)
+dry run: 7 to do, 0 already done, 0 conflicts; nothing changed
+```
 
 Conflicts stop the rollback before it changes anything:
 
 ```
-# echo '# local' >> /etc/hostgraph-test/demo/site.conf        # outside any session
+# echo '# local' >> /etc/hostgraph-test/demo/conf.d/a.conf     # outside any session
 # hostgraph rollback a1b2c3
-hostgraph: 1 conflict; nothing was changed.
-  M /etc/hostgraph-test/demo/site.conf   changed after the session ended (outside Hostgraph, 10:21:07)
-hostgraph: '--skip-conflicts' rolls back everything else; '--force' also overwrites the conflicts.
+rolling back a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET): 7 actions
+  remove    /etc/hostgraph-test/demo/conf.d/a.conf  (new in the session)  [CONFLICT: content changed after the session (ctime 2026-12-10 10:21:07 CET)]
+  remove    /etc/hostgraph-test/demo/conf.d  (new in the session)  [CONFLICT, cannot be forced: depends on the conflict at /etc/hostgraph-test/demo/conf.d/a.conf]
+  move back /etc/hostgraph-test/demo/conf.d.old -> /etc/hostgraph-test/demo/conf.d  [CONFLICT, cannot be forced: depends on the conflict at /etc/hostgraph-test/demo/conf.d]
+stopped before changing anything: 3 conflicts, 1 can be forced.
+  --skip-conflicts runs every step that does not depend on a conflict; --force also overwrites the one that can be forced
 # echo $?
 3
 ```
 
-`hostgraph rollback a1b2c3 --dry-run` prints the plan and the conflicts and
-changes nothing. `sh /var/lib/hostgraph/tx/<txid>/rollback.sh` gives the
+`sh /var/lib/hostgraph/tx/<txid>/rollback.sh` (step 5) gives the
 same result as `hostgraph rollback`, with the `hostgraph` binary deleted.
 
 ### 2b
@@ -408,6 +442,10 @@ directories; never inode numbers or ctime. `hgcheck.py` gets `treefp`):
   rollback, a dpkg-db transaction (until 2b), a pre-phase-2 log.
 - `rb-crashed`: supervisor killed with `kill -9` mid-session, rollback of
   the crashed transaction (D4).
+- `rb-sighup` (added): the terminal hangs up after the rollback has done
+  some of its steps and before the last; it finishes and verifies.
+- `rb-goal` (added): the Goal session, `--dry-run`, rollback, second
+  rollback, the rollback transaction's log.
 
 **As built** (where the code is more specific than the plan above, or
 differs from it):
@@ -455,17 +493,51 @@ differs from it):
   Rollback transactions are never named.
 - **Crashed sessions** (D4): a transaction whose `meta.json` says
   `running` and whose supervisor pid is not a hostgraph process. With no
-  `final` events, a step is a conflict when the object's ctime is later
-  than the last event. To make the filesystem map available after a
-  crash, the supervisor rewrites `meta.json` whenever it first sees a
-  device.
+  `final` events, a step is a conflict when the object's ctime is no
+  earlier than the last event (any op) minus 3 coarse-clock ticks + 1
+  ms: file timestamps come from the coarse clock and lag the event clock
+  by up to about two ticks (`docs/notes.md` → Kernel quirks), so the same
+  millisecond, and a little before it, counts as after. When that
+  object's own last change falls in the window, the reason says the two
+  cannot be told apart ("--force if it was the session"). To make the filesystem map
+  available after a crash, the supervisor rewrites `meta.json` whenever
+  it first sees a device.
+- **Immutable and append-only flags are plan steps** (`clear +i`,
+  `set +i`): `unflag` before the first step that changes an object, or
+  the entries of a directory, that the session left with `i`/`a` (end
+  flags from `final`, else the last `setattr`, else the original);
+  `flag` at the very end, files then directories deepest first, after
+  recreated directories got their times. No other step sets `i`/`a`, and
+  the other steps' comparisons leave out the bits these steps own, so a
+  run interrupted between them resumes. Flags are read from statx
+  attributes. A flag set outside the plan (after the session) is a
+  conflict ("flags changed after the session"); `--force` clears it and
+  the step says "immutable/append-only cleared". Both steps log `setattr`
+  with `flags_before`/`flags_new` and the object's `before`.
 - **`--to`** is refused with exit 2 until step 7.
-- **Text output**: the plan with a status per step (`[already done]`,
-  `[CONFLICT: why]`, `[done]`, `[SKIPPED: why]`, `[FAILED: why]`,
-  `[forced]`), then mismatches as `verify: PATH: why`, then
-  `rolled back X: N steps done, M already done, K skipped, F failed; V
-  paths verified` and the rollback's own id. A dry run ends with `dry
-  run: N to do, M already done, K conflicts; nothing changed`.
+- **Not forceable** (`[CONFLICT, cannot be forced: ...]`): a symlink on
+  the path, a path that cannot be examined, a step refused by the plan
+  (unknown device), a missing parent directory, an object not where a
+  move expects it, an exchange whose names no longer hold the swapped
+  objects, a directory holding entries that did not come from the
+  session, a flag step whose object is not the restored original, and
+  any step that depends on another conflict. Forcing them would mean
+  acting on an object rollback cannot identify, or deleting something
+  that is not the session's. Under `--force` they are skipped (exit 4).
+  The stop line counts them: "4 conflicts, 1 can be forced".
+- **Text output** (times in local time, as `list`): a header line
+  (`rolling back ID (kind, user, started TIME): N actions`, printed
+  before the first change), then only steps that conflict, were forced,
+  skipped or failed, as `  KIND PATH (why planned)  [STATUS: reason]`,
+  paths left that the user may expect back (original not saved,
+  identity unknown), not covered steps, mismatches as `verify: PATH:
+  why`, then `rolled back ID: N steps done, M already done, K skipped, F
+  failed; V paths verified` and the rollback's own id. `-v` and
+  `--dry-run` print every step with its status, grouped by session
+  step, and every path left. A dry run ends with `dry run: N to do, M
+  already done, K conflicts[, F can be forced]; nothing changed`.
+- **Nothing to do** (every step done) prints so, exits 0 and creates no
+  rollback transaction.
 
 ### 4. Resume after a crash: `hostgraph recover` and the boot unit
 
@@ -529,6 +601,13 @@ by the script with `hostgraph` removed from `PATH`, compared with the
 binary's result; the script run twice; `sh -n` with dash.
 
 ### 6. Crash tests on the matrix
+
+**First** (decision after review stop 2): time an uninterrupted rollback
+of the crash workload on every target, 5.15 especially, against the
+session it undoes (the reference fingerprint run gives it anyway). If it
+is clearly slower than the session, batch the write-ahead (step 3's
+plan) before the first `sysrq` run, so the crash tests test the final
+design. Record the timings in `docs/notes.md`.
 
 `test/crash/rollback-crash.sh <target>[,<target>...]|all [iterations]`,
 run from the Mac like `remote.sh`. Per iteration:
@@ -594,6 +673,15 @@ rollback refused; the same through `rollback.sh`. The crash tests of step
   the pending dir); code layout; commands; pitfalls (`chown` clears caps
   and setuid, `dev_t` is not stable across reboots, atomic replace vs in
   place).
+
+- `list` and `show` for rollback transactions (after review stop 2):
+  the plan's action count instead of session steps and changes, a
+  command column that fits ("rollback a1b2c3"), and directories moved
+  back shown as "moved back from" rather than "changed".
+- Hard links broken by a rename-over: if the other name still holds the
+  original inode unchanged (same identity and content hash), put the
+  original back with `link()` instead of a copy, so the two names are one
+  inode again.
 
 **Known limits, printed by `rollback --dry-run` and documented**: inode
 numbers and ctime change; mtimes of parent directories the session did not

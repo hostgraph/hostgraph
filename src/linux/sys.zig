@@ -523,6 +523,14 @@ pub fn clockRealtime() timespec {
     return ts;
 }
 
+/// Resolution of CLOCK_REALTIME_COARSE (5), the clock file timestamps
+/// come from: one jiffy. 0 if unknown.
+pub fn coarseResolutionNs() i64 {
+    var ts: timespec = .{ .sec = 0, .nsec = 0 };
+    if (errnoOf(linux.syscall2(.clock_getres, 5, @intFromPtr(&ts))) != 0) return 0;
+    return ts.sec * 1_000_000_000 + ts.nsec;
+}
+
 pub fn clockMonotonic() timespec {
     var ts: timespec = undefined;
     _ = linux.syscall2(.clock_gettime, 1, @intFromPtr(&ts));

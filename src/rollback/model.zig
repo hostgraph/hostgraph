@@ -131,7 +131,8 @@ pub const Model = struct {
     partial_tail: bool = false,
     /// The session ended cleanly: there are `final` events.
     has_final: bool = false,
-    /// Seq and timestamp of the last event before the `final` events.
+    /// Seq and timestamp of the last event before the `final` events (any
+    /// op: exec and step markers count).
     last_seq: u64 = 0,
     last_ts: []const u8 = "",
     /// Typed line or command per session step (labels for the plan text).
@@ -355,6 +356,12 @@ const Replay = struct {
 
     fn event(r: *Replay, e: *Ev) !void {
         const m = r.m;
+        // Every event before the `final` ones shows the supervisor alive
+        // then: a crashed session is judged from the last of them.
+        if (e.op != .final and !m.has_final) {
+            m.last_seq = e.seq;
+            m.last_ts = e.str("ts") orelse "";
+        }
         switch (e.op) {
             .checkpoint, .step_end, .held, .denied, .unknown, .rb_done, .rb_skipped => return,
             .step => {
@@ -409,10 +416,6 @@ const Replay = struct {
                 return;
             },
             else => {},
-        }
-        if (!m.has_final) {
-            m.last_seq = e.seq;
-            m.last_ts = e.str("ts") orelse "";
         }
         if (e.op == .uncaptured) {
             if (e.str("ioctl")) |name| {
