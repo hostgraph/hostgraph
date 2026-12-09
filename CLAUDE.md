@@ -309,7 +309,8 @@ src/
   capture/
     capture.zig         # per-syscall handlers: resolve, snapshot, emit event, respond
     resolve.zig         # path resolution from the tracee's view via /proc/<pid>/{root,cwd,fd}
-    undo.zig            # content-addressed undo store (copy, sha256, fsync, rename)
+    undo.zig            # content-addressed undo store (hash, copy, fsync, rename)
+    objset.zig          # objects created in the session (dev, ino, btime): group-commit rule
     pathutil.zig        # pure path helpers
   events/               # event types + encoder, JSON writer, JSONL writer with fsync
   view/                 # pure, unit-tested: jsonread (exact bytes back), model (replay,
@@ -329,6 +330,7 @@ test/
   e2e/scenarios/*.sh    # one scenario per file
   bench/apt-install.sh  # overhead benchmark (changes the host; test machines only)
   bench/capture-fsync.sh  # fsync cost per capture by kind + concurrent-sync microbenchmark
+  bench/sync-reasons.py   # why a transaction's events were synced (used by apt-install.sh)
   matrix/targets        # the full matrix: alias or alias@kernel per line
   matrix/boot-kernel.sh # one-shot boot into a kernel (grub-reboot), verified
   machines/provision.sh # bring a freshly created test machine to a known state

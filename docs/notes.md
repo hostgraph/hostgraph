@@ -95,21 +95,21 @@ Observed by the maintainer:
 | pidfd_open | yes | yes | yes | yes |
 | CAP_SYS_ADMIN | yes | yes | yes | yes |
 
-Suite results (31 scenarios, `--fsync group` default): hg-sandbox 7.0 31
-pass; hg-u24 6.8 29 pass, 2 skip (`xattrat`, `file-setattr`: syscalls
-absent); hg-u24 5.15 28 pass, 3 skip (same two plus `landlock`: ABI 1);
-hg-deb13 6.12 29 pass, 2 skip (`xattrat`, `file-setattr`). Leak check clean
-on all.
+Suite results (43 scenarios, end of phase 1, `--fsync group` default):
+hg-sandbox 7.0 43 pass; hg-u24 6.8 41 pass, 2 skip (`xattrat`,
+`file-setattr`: syscalls absent); hg-u24 5.15 40 pass, 3 skip (same two
+plus `landlock`: ABI 1); hg-deb13 6.12 41 pass, 2 skip (`xattrat`,
+`file-setattr`). Leak check clean on all.
 
-Matrix run (`test/remote.sh all`, 1m09s wall; the 5.15 target includes a
-~21 s reboot, the return to 6.8 another ~20 s):
+Matrix run (`test/remote.sh all`; the 5.15 target includes a ~20 s reboot,
+the return to 6.8 another ~20 s):
 
 ```
 target           kernel                      pass fail skip  leak          time
-hg-sandbox       7.0.0-38-generic              31    0    0  clean        0m13s
-hg-u24@default   6.8.0-151-generic             29    0    2  clean        0m13s
-hg-u24@5.15      5.15.227-0515227-generic      28    0    3  clean        0m35s
-hg-deb13         6.12.118+deb13-cloud-amd64    29    0    2  clean        0m11s
+hg-sandbox       7.0.0-38-generic              43    0    0  clean        0m18s
+hg-u24@default   6.8.0-151-generic             41    0    2  clean        0m18s
+hg-u24@5.15      5.15.227-0515227-generic      40    0    3  clean        0m39s
+hg-deb13         6.12.118+deb13-cloud-amd64    41    0    2  clean        0m16s
 ```
 
 E2E scratch and state dirs are in `/var/tmp/hg-e2e` (disk-backed on every
@@ -176,9 +176,30 @@ Findings from `hostgraph begin` (bash 5.3 on Ubuntu 26.04; scenarios
 
 `test/bench/apt-install.sh apache2 3`: packages pre-downloaded, one warm-up,
 plain and traced runs alternate, purge with autoremove after each. State dir on
-the root ext4 fs. Median wall time, current policies:
+the root ext4 fs. Median wall time, current code (group-commit of
+session-created objects and hash before copy, step 6):
 
 | Machine | plain | `--fsync group` (default) | `--fsync all` |
+|---|---|---|---|
+| hg-sandbox 7.0 | 9.21 s | 10.55 s (+15%) | 23.37 s (+154%) |
+| hg-u24 6.8 | 8.41 s | 10.67 s (+27%) | 22.85 s (+172%) |
+| hg-u24 5.15 | 8.95 s | 10.70 s (+20%) | 24.11 s (+169%) |
+
+`group` per run now: ~215 fsyncs (was ~1505): 20 undo blobs (was 51; 31
+duplicates no longer written), 20 `undo/xx/`, 58–60 synced events (55
+originals, 1 rename over a pre-session file, 1 unlink of a hard link to
+the pre-session dpkg `status`, 2 uncaptured), ~100 group commits; 1294–1300
+events deferred (`deferred_rename` ~1004, `deferred_unlink` ~282,
+`deferred_rmdir` ~11). Time inside notification handling ~1.2 s (was
+~4.5 s). The plain baseline varies by ±0.5 s between runs on the same VM,
+so the percentages are rough; the traced wall times are within 0.15 s on
+all three kernels. Every deferral was checked against a replay of the log
+(`sync-reasons.py`, existence-aware): it agrees on all but the hard-link
+case, where the path-based replay is wrong and the supervisor syncs.
+
+Before step 6 (same method):
+
+| Machine | plain | `--fsync group` | `--fsync all` |
 |---|---|---|---|
 | hg-sandbox 7.0 | 8.85 s | 14.08 s (+59%) | 23.70 s (+168%) |
 | hg-u24 6.8 | 8.86 s | 14.04 s (+58%) | 23.43 s (+164%) |
@@ -197,8 +218,8 @@ first-touch events synced, no timer), same method:
 | hg-sandbox 7.0 | 9.34 s | 23.84 s (+155%) | 15.55 s (+66%) |
 | hg-u24 5.15 | 8.84 s | 23.90 s (+170%) | 15.95 s (+80%) |
 
-Where `group`'s fsyncs go (one run per machine, identical within ±1% on all
-three; `test/bench/sync-reasons.py`):
+Where `group`'s fsyncs went before step 6 (one run per machine, identical
+within ±1% on all three; `test/bench/sync-reasons.py`):
 
 | | count | fsync time |
 |---|---|---|
@@ -248,6 +269,11 @@ calls (meta.json `fsync_*_ns`), "wall" the whole session divided by N:
 | same, `undo/xx/` mostly exists | 1 + 1 + 0.3 + 1 = 3.3 | 5.5 / 5.7 | 6.6 / 6.9 | 6.0 / 6.2 |
 | overwrite with content already in the store | 1 + 0 + 0 + 1 = 2.0 | 4.5 / 4.8 | 4.7 / 5.1 | 5.0 / 5.3 |
 | rename a file created in the session to a new name | 0 + 0 + 0 + 1 = 1.0 | 2.2 / 2.5 | 2.5 / 3.0 | 3.0 / 3.6 |
+
+After step 6 (same runs): content already in the store 1.02 fsyncs,
+2.3–2.7 ms (was 2.0, 4.5–5.0 ms); rename of a session-created file 0.01
+fsyncs, 0.04 ms (was 1.0, 2.2–3.0 ms); distinct originals unchanged
+(3.3–3.7 fsyncs, 6.5–8.4 ms).
 
 This confirms the expected table in `docs/phases/phase-1.md` step 6 except
 for one thing: the `undo/` fsync after a new `undo/xx/` costs ~0 ms, because
