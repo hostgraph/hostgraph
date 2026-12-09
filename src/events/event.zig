@@ -249,7 +249,7 @@ pub fn mustSync(ev: Event) bool {
 
 /// Why `mustSync` says yes (meta.json stats count synced events by it).
 /// `checkpoint` is synced so that a reported checkpoint is durable.
-pub const SyncReason = enum { none, original, unlink, rmdir, rename, setxattr, uncaptured, checkpoint };
+pub const SyncReason = enum { none, original, unlink, rmdir, rename, setxattr, setattr, uncaptured, checkpoint };
 
 pub fn syncReason(ev: Event) SyncReason {
     switch (ev.op) {
@@ -263,6 +263,7 @@ pub fn syncReason(ev: Event) SyncReason {
         .rmdir => .rmdir,
         .rename => .rename,
         .setxattr => .setxattr,
+        .setattr => .setattr,
         else => .none,
     };
 }
@@ -288,6 +289,14 @@ test "mustSync" {
     try t.expect(mustSync(e));
     e = base;
     e.op = .link;
+    try t.expect(!mustSync(e));
+    e.op = .setattr; // chattr of an already-captured path: still synced
+    try t.expect(mustSync(e));
+    e.op = .utimes;
+    try t.expect(!mustSync(e));
+    e.op = .identity;
+    try t.expect(!mustSync(e));
+    e.op = .final;
     try t.expect(!mustSync(e));
     e.op = .checkpoint;
     try t.expect(mustSync(e));
@@ -443,7 +452,7 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
     try w.fieldStr("op", @tagName(e.op));
     try w.fieldOptStr("path", e.path);
     if (e.sys) |s| try w.fieldStr("sys", s);
-    if (e.id) |id| try writeId(&w, "id", id);
+    if (e.id) |id| try writeId(&w, "id", id) else if (e.op == .identity) try w.fieldNull("id");
     if (e.of) |o| try w.fieldInt("of", o);
     if (e.fd) |f| try w.fieldInt("fd", f);
     if (e.argv) |argv| {

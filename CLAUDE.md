@@ -131,8 +131,8 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 1. **Write-ahead.** An event must be durable before the syscall continues
    if losing it could make rollback lose, overwrite or misplace anything
    that existed before the session: captured originals, and
-   unlink/rename/rmdir/setxattr whose source or destination existed before
-   the session. Events that only touch objects created during the session
+   unlink/rename/rmdir/setxattr/setattr (inode flags) whose source or
+   destination existed before the session. Events that only touch objects created during the session
    (e.g. foo.dpkg-new -> foo when foo did not exist; unlink of a file
    created in the session) are group-committed; losing them can only leave
    leftover objects after rollback.
@@ -145,8 +145,8 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
      in the session counts as pre-session once a pre-session object is
      moved or linked beneath it. When in doubt, sync
      (`src/capture/objset.zig`).
-   - Group-committed events (also `exec`, creates, changes to paths whose
-     original is already saved): one fdatasync at most every
+   - Group-committed events (also `exec`, creates, `identity`, `final`,
+     changes to paths whose original is already saved): one fdatasync at most every
      `--fsync-interval` ms (default 50) and at session end. `--fsync all`
      syncs every event before its syscall continues. After a crash the log
      is always a prefix.

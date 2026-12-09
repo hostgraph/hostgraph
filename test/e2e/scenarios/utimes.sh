@@ -37,3 +37,15 @@ assert tx.final(f'{E}/lnk')['kind'] == 'symlink'
 PY
 "$HG_BIN" show --state-dir "$STATE" "$(basename "$(txdir)")" --all > "$S/show.txt"
 grep -q 't1' "$S/show.txt" || die "show does not list t1"
+# Capturing an original and the final pass read the file with O_NOATIME:
+# atime 100 <= mtime 100 would make any other read update it (relatime).
+printf 'eight\n' > "$E/t8"
+touch -d @100 "$E/t8"
+hg -- chmod 600 "$E/t8"
+[ "$(stat -c %X "$E/t8")" = 100 ] || die "capture changed the atime of t8: $(stat -c %X "$E/t8")"
+pycheck <<'PY'
+p = env('E') + '/t8'
+e = tx.one(op='chmod', path=p)
+assert e['before']['sha256'] and e['before']['atime'] == '100.000000000', e
+assert tx.final(p)['atime'] == '100.000000000' and tx.final(p)['sha256'], tx.final(p)
+PY

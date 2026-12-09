@@ -89,9 +89,11 @@ pub const Set = struct {
 
 /// Paths created by the session whose identity is not known yet: the event
 /// is written before the syscall runs, so the object is stat'ed at the next
-/// notification. An entry that still does not exist after `max_age`
-/// notifications is dropped (the create failed, or the object is gone);
-/// its object is then never in the set (synced).
+/// notification (before that notification's own event). An entry that
+/// still does not exist after `max_age` notifications is dropped (the
+/// create failed, or the object is gone); its object is then never in the
+/// set (synced). Every entry gets exactly one lookup with `last` set or a
+/// `.found` result, so the caller can record each create's outcome once.
 pub const Pending = struct {
     gpa: std.mem.Allocator,
     items: std.ArrayList(Item) = .empty,
@@ -107,8 +109,11 @@ pub const Pending = struct {
         p.items.deinit(p.gpa);
     }
 
-    pub fn add(p: *Pending, path: []const u8, of: u64, pid: i32, step: u32) void {
+    /// `ctx`, `lookup`: see `resolve`; called with `last` for the oldest
+    /// entry when the list is full.
+    pub fn add(p: *Pending, ctx: anytype, comptime lookup: fn (@TypeOf(ctx), *const Item, bool) Lookup, path: []const u8, of: u64, pid: i32, step: u32) void {
         if (p.items.items.len >= max_items) {
+            _ = lookup(ctx, &p.items.items[0], true);
             const old = p.items.orderedRemove(0);
             p.gpa.free(old.path);
         }
@@ -116,16 +121,18 @@ pub const Pending = struct {
         p.items.append(p.gpa, .{ .path = owned, .of = of, .pid = pid, .step = step }) catch p.gpa.free(owned);
     }
 
-    /// Call `lookup(ctx, item)` for each entry: `.found` and `.gone` remove
-    /// it, `.missing` keeps it until it is `max_age` notifications old
-    /// (`final`: resolve now, nothing is kept).
-    pub fn resolve(p: *Pending, ctx: anytype, comptime lookup: fn (@TypeOf(ctx), *const Item) Lookup, final: bool) void {
+    /// Call `lookup(ctx, item, last)` for each entry: `.found` and `.gone`
+    /// remove it, `.missing` keeps it until it is `max_age` notifications
+    /// old (`final`: resolve now, nothing is kept). `last` tells the lookup
+    /// that the entry is removed whatever it finds.
+    pub fn resolve(p: *Pending, ctx: anytype, comptime lookup: fn (@TypeOf(ctx), *const Item, bool) Lookup, final: bool) void {
         var i: usize = 0;
         while (i < p.items.items.len) {
             const it = &p.items.items[i];
-            const r = lookup(ctx, it);
+            const last = final or it.age + 1 >= max_age;
+            const r = lookup(ctx, it, last);
             it.age += 1;
-            if (r == .missing and it.age < max_age and !final) {
+            if (r == .missing and !last) {
                 i += 1;
                 continue;
             }
@@ -172,20 +179,40 @@ test "pending: found, missing until max_age" {
     const t = std.testing;
     var p = Pending{ .gpa = t.allocator };
     defer p.deinit();
-    p.add("/a", 1, 10, 1);
-    p.add("/b", 2, 10, 1);
     const Ctx = struct {
-        fn look(_: void, it: *const Pending.Item) Lookup {
-            return if (std.mem.eql(u8, it.path, "/a")) .found else .missing;
+        /// Count of lookups with `last` set, per create seq.
+        lasts: [8]u32 = @splat(0),
+        found: [8]u32 = @splat(0),
+        fn look(c: *@This(), it: *const Pending.Item, last: bool) Lookup {
+            if (std.mem.eql(u8, it.path, "/a")) {
+                c.found[it.of] += 1;
+                return .found;
+            }
+            if (last) c.lasts[it.of] += 1;
+            return .missing;
         }
     };
-    p.resolve({}, Ctx.look, false);
+    var c = Ctx{};
+    p.add(&c, Ctx.look, "/a", 1, 10, 1);
+    p.add(&c, Ctx.look, "/b", 2, 10, 1);
+    p.resolve(&c, Ctx.look, false);
     try t.expectEqual(@as(usize, 1), p.items.items.len);
     try t.expectEqual(@as(u64, 2), p.items.items[0].of);
     var i: usize = 1;
-    while (i < Pending.max_age) : (i += 1) p.resolve({}, Ctx.look, false);
+    while (i < Pending.max_age) : (i += 1) p.resolve(&c, Ctx.look, false);
     try t.expectEqual(@as(usize, 0), p.items.items.len);
-    p.add("/c", 3, 10, 1);
-    p.resolve({}, Ctx.look, true);
+    p.add(&c, Ctx.look, "/c", 3, 10, 1);
+    p.resolve(&c, Ctx.look, true);
     try t.expectEqual(@as(usize, 0), p.items.items.len);
+    // Every create resolved exactly once: found, or a last lookup.
+    try t.expectEqual(@as(u32, 1), c.found[1]);
+    try t.expectEqual(@as(u32, 1), c.lasts[2]);
+    try t.expectEqual(@as(u32, 1), c.lasts[3]);
+    // A full list looks up its oldest entry for the last time before
+    // dropping it.
+    var j: u64 = 0;
+    while (j < Pending.max_items) : (j += 1) p.add(&c, Ctx.look, "/d", 4, 10, 1);
+    p.add(&c, Ctx.look, "/e", 5, 10, 1);
+    try t.expectEqual(@as(u32, 1), c.lasts[4]);
+    try t.expectEqual(@as(usize, Pending.max_items), p.items.items.len);
 }

@@ -68,6 +68,8 @@ pub const Stats = struct {
     synced_rename_ns: u64 = 0,
     synced_setxattr: u64 = 0,
     synced_setxattr_ns: u64 = 0,
+    synced_setattr: u64 = 0,
+    synced_setattr_ns: u64 = 0,
     synced_uncaptured: u64 = 0,
     synced_uncaptured_ns: u64 = 0,
     synced_checkpoint: u64 = 0,
@@ -76,12 +78,13 @@ pub const Stats = struct {
     synced_policy_all_ns: u64 = 0,
 
     // Events that would be synced by their op (unlink, rmdir, rename,
-    // setxattr) but were group-committed because every object they touch
+    // setxattr, setattr) but were group-committed because every object they touch
     // was created in the session (invariant 1, capture/objset.zig).
     deferred_unlink: u64 = 0,
     deferred_rmdir: u64 = 0,
     deferred_rename: u64 = 0,
     deferred_setxattr: u64 = 0,
+    deferred_setattr: u64 = 0,
     /// Objects created in the session whose identity was learned (tracked),
     /// or could not be (no birth time or generation, born before the
     /// session per its birth time, stat failed): their events are synced.
@@ -106,6 +109,7 @@ pub const Stats = struct {
             .rmdir => s.deferred_rmdir += 1,
             .rename => s.deferred_rename += 1,
             .setxattr => s.deferred_setxattr += 1,
+            .setattr => s.deferred_setattr += 1,
             else => {},
         }
     }

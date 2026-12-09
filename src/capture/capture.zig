@@ -107,9 +107,10 @@ pub const Handler = struct {
     /// Every path the session touched (all capture intervals): the paths
     /// that get a `final` event at session end.
     all_paths: std.StringHashMapUnmanaged(void) = .empty,
-    /// Devices (major << 32 | minor) named by an `id`: meta.json maps them
-    /// to filesystems.
-    devs: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Devices (major << 32 | minor) named by an `id`, each with the first
+    /// path seen on it: meta.json maps them to filesystems (fsmap.zig needs
+    /// a path to find a nested btrfs subvolume and its id).
+    devs: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     /// The session cgroup's directory (for `held` captures at checkpoints).
     cgroup: []const u8 = "",
 
@@ -187,32 +188,31 @@ pub const Handler = struct {
 
     /// A created path: learn its object's identity (objset.Pending) and
     /// record it as an `identity` event (group-committed: losing it can only
-    /// make rollback unable to prove the object is the session's).
-    fn lookupPending(h: *Handler, it: *const objset.Pending.Item) objset.Lookup {
+    /// make rollback unable to prove the object is the session's). Every
+    /// create gets exactly one `identity` event: with `id` once the object
+    /// is found, or, on the last lookup, with `id: null` and a reason.
+    fn lookupPending(h: *Handler, it: *const objset.Pending.Item, last: bool) objset.Lookup {
         const path = it.path;
         var zb: [PATH_MAX + 1]u8 = undefined;
-        if (path.len >= zb.len) return .gone;
+        if (path.len >= zb.len) {
+            h.identityEvent(it, null, "path too long to look up");
+            return .gone;
+        }
         @memcpy(zb[0..path.len], path);
         zb[path.len] = 0;
         const pz: [*:0]const u8 = @ptrCast(&zb);
         var stx: sys.Statx = undefined;
-        sys.statx(sys.AT_FDCWD, pz, sys.AT_SYMLINK_NOFOLLOW, &stx) catch
-            return if (sys.last_errno == sys.ENOENT) .missing else .gone;
+        sys.statx(sys.AT_FDCWD, pz, sys.AT_SYMLINK_NOFOLLOW, &stx) catch {
+            if (sys.last_errno == sys.ENOENT or sys.last_errno == sys.ENOTDIR) {
+                if (last) h.identityEvent(it, null, "absent: the create failed, or the object was removed or moved before it was seen");
+                return .missing;
+            }
+            var rb: [64]u8 = undefined;
+            h.identityEvent(it, null, std.fmt.bufPrint(&rb, "unreadable: errno {d}", .{sys.last_errno}) catch "unreadable");
+            return .gone;
+        };
         const gen = if (stx.mask & sys.STATX_BTIME == 0) meta.generationOf(pz, stx.mode) else null;
-        var cb: [64][]const u8 = undefined;
-        _ = h.emit(.{
-            .seq = 0,
-            .ts_sec = 0,
-            .ts_nsec = 0,
-            .step = it.step,
-            .pid = it.pid,
-            .chain = h.procs.chain(it.pid, &cb),
-            .op = .identity,
-            .path = path,
-            .of = it.of,
-            .id = meta.idOf(&stx, if (gen != null) pz else null),
-        }, false) catch {};
-        h.stats.identity_events += 1;
+        h.identityEvent(it, meta.idOf(&stx, if (gen != null) pz else null), null);
         const k = objset.keyOf(&stx, gen);
         if (k) |key| {
             if (objset.bornAfter(key, h.start)) {
@@ -223,6 +223,24 @@ pub const Handler = struct {
         }
         h.stats.created_untracked += 1;
         return .found;
+    }
+
+    fn identityEvent(h: *Handler, it: *const objset.Pending.Item, id: ?event.Id, reason: ?[]const u8) void {
+        var cb: [64][]const u8 = undefined;
+        _ = h.emit(.{
+            .seq = 0,
+            .ts_sec = 0,
+            .ts_nsec = 0,
+            .step = it.step,
+            .pid = it.pid,
+            .chain = h.procs.chain(it.pid, &cb),
+            .op = .identity,
+            .path = it.path,
+            .of = it.of,
+            .id = id,
+            .reason = reason,
+        }, false) catch {};
+        h.stats.identity_events += 1;
     }
 
     /// Identity of an existing target (objset.Key), null if not provable.
@@ -268,12 +286,18 @@ pub const Handler = struct {
         h.paths.put(h.gpa, owned, seq) catch h.gpa.free(owned);
     }
 
+    fn noteDev(h: *Handler, id: event.Id, path: []const u8) void {
+        const g = h.devs.getOrPut(h.gpa, devKey(id)) catch return;
+        if (g.found_existing) return;
+        g.value_ptr.* = h.gpa.dupe(u8, path) catch "";
+    }
+
     /// A path written through an inherited fd (recorded as `uncaptured` at
     /// session start, outside `emit`): its device goes into meta.json and it
     /// gets a `final` event. Not marked as captured: a later open of the
     /// path still saves its original.
     pub fn noteInherited(h: *Handler, path: []const u8, id: event.Id) void {
-        h.devs.put(h.gpa, devKey(id), {}) catch {};
+        h.noteDev(id, path);
         if (h.all_paths.contains(path)) return;
         const owned = h.gpa.dupe(u8, path) catch return;
         h.all_paths.put(h.gpa, owned, {}) catch h.gpa.free(owned);
@@ -294,8 +318,8 @@ pub const Handler = struct {
         if (ev.ppid == null) {
             if (h.procs.get(ev.pid)) |p| ev.ppid = p.ppid;
         }
-        if (ev.id) |id| h.devs.put(h.gpa, devKey(id), {}) catch {};
-        if (ev.to_id) |id| h.devs.put(h.gpa, devKey(id), {}) catch {};
+        if (ev.id) |id| if (ev.path) |p| h.noteDev(id, p);
+        if (ev.to_id) |id| if (ev.to) |p| h.noteDev(id, p);
         const seq = h.writer.append(ev, sync) catch |e| {
             if (!h.warned_log_failure) {
                 sys.stderrPrint("hostgraph: cannot write event log (errno {d}); failing mutating syscalls with EIO\n", .{sys.last_errno});
@@ -659,13 +683,14 @@ const Call = struct {
     }
 
     /// Invariant 1 under the group policy: event.syncReason, except that a
-    /// removal, rename or xattr change of objects that were all created in
-    /// the session is group-committed (losing it can only leave leftovers).
+    /// removal, rename, xattr or inode flag change of objects that were all
+    /// created in the session is group-committed (losing it can only leave
+    /// leftovers).
     fn mustSyncNow(c: *Call, ev: Event) bool {
         const r = event.syncReason(ev);
         switch (r) {
             .none => return false,
-            .unlink, .rmdir, .rename, .setxattr => if (c.only_new) {
+            .unlink, .rmdir, .rename, .setxattr, .setattr => if (c.only_new) {
                 c.h.stats.deferred(r);
                 return false;
             },
@@ -720,7 +745,7 @@ const Call = struct {
         if (c.h.priorOf(path)) |p| ev.prior = p;
         const seq = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
         c.h.mark(path, seq);
-        if (new_object) c.h.pending.add(path, seq, c.tgid, c.h.procs.stepOf(c.tgid));
+        if (new_object) c.h.pending.add(c.h, Handler.lookupPending, path, seq, c.tgid, c.h.procs.stepOf(c.tgid));
         return .cont;
     }
 
@@ -1182,6 +1207,7 @@ const Call = struct {
         var ev = c.base(.setattr, t.path);
         ev.fsx_new = new;
         ev.fsx_before = currentFlags(&t).fsx;
+        c.only_new = c.h.created.onlyNew(c.h.targetKey(&t));
         return c.touch(ev, &t);
     }
 
@@ -1216,6 +1242,7 @@ const Call = struct {
             ev.fsx_before = cur.fsx;
             ev.fsx_new = ev_fsx;
         }
+        c.only_new = c.h.created.onlyNew(c.h.targetKey(&t));
         return c.touch(ev, &t);
     }
 
@@ -1294,7 +1321,10 @@ pub fn readStartKey(tgid: i32) ?procs_mod.Key {
 
 fn dirIsEmpty(opath_fd: sys.fd_t) bool {
     var pb: [48]u8 = undefined;
-    const fd = sys.open(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{opath_fd}), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return true;
+    // O_NOATIME: reading a directory updates its atime otherwise.
+    const p = sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{opath_fd});
+    const fd = sys.open(p, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOATIME | sys.O_CLOEXEC, 0) catch
+        sys.open(p, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return true;
     defer sys.close(fd);
     var buf: [1024]u8 align(8) = undefined;
     var it = sys.DirIter{ .buf = &buf, .fd = fd };

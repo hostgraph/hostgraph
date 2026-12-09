@@ -168,8 +168,10 @@ fields, and transactions recorded before it cannot be rolled back
   link target, a hash of all xattrs, and flags. They are synced with the
   last group commit, before `meta.json` says `finished`. `show` still
   counts lines against the current files (the content at session end is
-  hashed, not saved), and marks a file whose content differs from its
-  `final` hash as "edited later" (`changed_since_session` in JSON). A
+  hashed, not saved); per change, `lines_against` says `"session end"`
+  when the file still has its `final` content and `"current file"`
+  otherwise, and a file that differs is marked "edited later"
+  (`changed_since_session` in JSON). A
   transaction without `final` events is crashed or still running.
 - **Checkpoints start a new capture interval** (D2). The data is captured
   here because it cannot be recovered later; `--to` execution is built
@@ -200,6 +202,10 @@ and the rollback transactions already done for this tx, and produce a plan.
 They do no I/O, are unit-tested on fixture logs (`zig build test` on the
 Mac), and get golden tests for the plan text.
 
+A transaction whose `meta.json` has no `rollback_data` (written before
+step 1) or a version this binary does not know is refused with a message
+saying so; nothing is planned from partial data.
+
 **Model: forward replay by object.** An object is its identity, not its
 path. The replay keeps name → object for every path the log mentions. A
 directory rename moves every tracked name beneath it, which is why
@@ -207,8 +213,12 @@ path-based restore is wrong. Each object is either:
 
 - **pre-session** (pre-checkpoint for `--to`): its original state is its
   first `before`, under whatever name it had then; or
-- **session-created**: its create event, and the identity from `identity`
-  or `final`.
+- **session-created**: its create event, and the identity from its
+  `identity` event. One rule: every event that creates an object has
+  exactly one `identity` event, before any later event on that path. With
+  `id: null` the object was never seen; removing "it" later is planned
+  only after a check against `final` (or, without `final`, skipped and
+  reported).
 
 The end state of each name comes from `final`.
 
@@ -475,6 +485,13 @@ Built last in 2a, on the capture from step 1.
 - `rollback.sh --to N` runs the script's steps down to checkpoint N's
   marker.
 
+- A path whose state at the checkpoint was not saved (`uncaptured` after
+  it, e.g. over `--max-copy-size`) is refused by `--to` (a conflict with
+  that reason), never guessed from an earlier state.
+- The output marks files restored from a `held` event: their state was
+  copied while a process held them open for writing, so it can contain
+  part of a write that was in progress.
+
 Scenario `rb-checkpoint`: `--to N` and `--to LABEL`, then full; a fd held
 across the checkpoint (`exec 3>>f` in bash); `--to` behind a partial
 rollback refused; the same through `rollback.sh`. The crash tests of step
@@ -500,6 +517,13 @@ touch itself are not restored; a hard link broken by a rename-over comes
 back as a separate copy; running processes keep the old files open and
 mapped (restarts are 2b); writes through fds inherited from outside the
 session, and through `mmap` after the fd is closed, are not seen.
+State changed through ioctls the supervisor is not notified of is not
+recorded (list in `docs/notes.md` → Known gaps: btrfs subvolume create,
+snapshot, delete and read-only flag, default subvolume, filesystem label,
+fs-verity, encryption policy, ext4 swap-boot, ...); when the session's
+`exec` events show `btrfs`, `fsverity`, `e4defrag` or `tune2fs`-like tools,
+the output names those steps. Files restored from `held` events can hold
+part of a concurrent write (step 7).
 Kernel modules, mounts and tc qdiscs are not rolled back. When the session
 ran `modprobe`, `insmod`, `rmmod`, `mount`, `umount` or `tc` (seen in its
 `exec` events), the rollback output names those steps as not covered.
@@ -535,6 +559,11 @@ ran `modprobe`, `insmod`, `rmmod`, `mount`, `umount` or `tc` (seen in its
   `docs/path-classes.md` what was checked and the verdict for each.
 - `app-data` is **excluded from capture by default**: record-only too,
   which implements invariant 6 as written ("recorded, never restored").
+- **`final` of record-only paths** (decided at review stop 1): no content
+  hash, only stat fields, identity and `record_only`; the class is taken
+  from the path at session end. `show` then never reports them as "edited
+  later". This removes most of the ~0.35 s `final` pass on apt runs
+  (`pkgcache.bin`). Lands after the D5 moves and the cache/runtime audit.
 - Their events are group-committed (D8). This changes the wording of
   invariant 1, so it needs approval. An event that also involves a
   restorable path (a rename between classes) is still synced, and the

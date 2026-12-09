@@ -30,13 +30,14 @@ written again.
 
 - synced (`fdatasync`) before the syscall continues: every event with a
   non-null `before` or `to_before` (an original); every `unlink`, `rmdir`,
-  `rename` and `setxattr` event unless every object it touches was created
-  in the session (see below); every `uncaptured`, `checkpoint` and `held`
+  `rename`, `setxattr` and `setattr` event unless every object it touches
+  was created in the session (see below); every `uncaptured`, `checkpoint` and `held`
   event (a checkpoint the user was told about must survive a crash, and so
   must the states saved with it);
-- group-committed: everything else (`exec`, creates, `identity`, changes to
-  paths whose original is already in the log, and removals, renames and
-  xattr changes of objects created in the session, e.g.
+- group-committed: everything else (`exec`, creates, `identity`, `utimes`
+  and other changes to paths whose original is already in the log, and
+  removals, renames, xattr and inode flag changes of objects created in the
+  session, e.g.
   `foo.dpkg-new -> foo` when `foo` did not exist). One `fdatasync` at most
   `--fsync-interval` ms (default 50) after the oldest pending event, and at
   session end. The `final` events are written once the session's processes
@@ -53,7 +54,7 @@ anywhere beneath it. An object whose last name is removed leaves the set,
 so a reused inode number is not mistaken for it. Anything the supervisor
 cannot prove to be session-created is synced. `meta.json` `stats` counts
 the group-committed ones (`deferred_unlink`, `deferred_rmdir`,
-`deferred_rename`, `deferred_setxattr`).
+`deferred_rename`, `deferred_setxattr`, `deferred_setattr`).
 
 A crash can lose only group-committed events; their loss can leave leftover
 objects after rollback, never lose, overwrite or misplace a pre-session
@@ -120,7 +121,11 @@ bytes) are escaped as `\udc80`–`\udcff` (Python's `surrogateescape`):
   path too. Not copied again (its current content may already be modified).
 - `atime`, `mtime`, `ctime`: `"<sec>.<9-digit nsec>"` (seconds since the
   epoch; `ctime` cannot be restored and is there to recognise the object's
-  state). On pseudo-filesystems only these times are read.
+  state). On pseudo-filesystems only these times are read. Originals, the `final`
+  pass and directory listings read with `O_NOATIME`, so capturing does not
+  change a file's atime. Reading a symlink's target does update the
+  symlink's atime (no way around it); its `before` holds the value from
+  before the read.
 - `xattrs`: every extended attribute, name to base64 value, including
   `security.*` (capabilities, SELinux/IMA labels), `trusted.*` (root only)
   and POSIX ACLs (`system.posix_acl_access`, `system.posix_acl_default`, in
@@ -168,18 +173,27 @@ everything beneath it). Events name the object they act on:
   (the source). `rename`: `id` is the source, `to_id` the destination when
   one is replaced or exchanged.
 - Objects the session creates do not exist yet when their event is written
-  (`create`, `mkdir`, `mknod`, `symlink`, `O_TMPFILE` links). Their
-  identity is looked up at the next notification after the create, or at
-  session end, and written as an `identity` event: `path`, `id`, and `of`
-  (the `seq` of the create). An object renamed or removed before the lookup
-  gets none; a rename's `id` names it instead.
+  (`create`, `mkdir`, `mknod`, `symlink`, and `link` of an `O_TMPFILE`,
+  the one `link` without `id`). Their identity is looked up at the start
+  of the next notification after the create, or at session end, and
+  written as an `identity` event: `path`, `id`, and `of` (the `seq` of the
+  create). Rule: every such event has exactly one `identity` event, and it
+  comes before any later event on that path (a rename or removal of the
+  new object included, since every rename and removal is itself a
+  notification). When the object is never found (the create failed, or it
+  was removed or moved by something outside the session before the
+  lookup), `id` is `null` and `reason` says why. A session that did not
+  end cleanly can lack the `identity` events of its last creates.
 
 ## Checkpoints and capture intervals
 
 `hostgraph checkpoint` writes the `checkpoint` event, then starts a new
 capture interval: the first touch of each path after it saves that path's
 state again (so a rollback to the checkpoint has it), and hardlinks are
-deduplicated per interval. Files held open for writing across the
+deduplicated per interval. This includes objects the session created
+before the checkpoint: their content is saved and the event is synced like
+any original. Where that state could not be saved (`uncaptured`: too
+large, unreadable), `rollback --to` refuses the path rather than guess. Files held open for writing across the
 checkpoint are never notified again (writes through an open fd are not
 syscalls the filter sees), so at the checkpoint the supervisor walks the
 open fds of every session process (`/proc/<pid>/fd`, the session cgroup's
@@ -300,12 +314,22 @@ across `sudo` and `su`; null when unset, e.g. started from a service), and
 caller's word, not proof. Also records the
 host (`hostname`, `os`, `kernel`), the full `hostgraph probe` result, and
 supervisor settings (`no_new_privs` and why, fsync policy, max copy size,
-state dir, Landlock ABI and decision). `host.boot_id` is the kernel's boot
+state dir, Landlock ABI and decision). `rollback_data` (an int, written at
+start) is the version of the data rollback relies on: object identities,
+full metadata, `identity`, `final` and `held` events, capture intervals.
+`1` is the first; a transaction without the field predates that data and
+rollback refuses it, as it refuses a version it does not know.
+`host.boot_id` is the kernel's boot
 id (`/proc/sys/kernel/random/boot_id`): whether the host rebooted since.
 At the end, `filesystems` maps each `dev` that appears in an `id` to
 `{"mount_point","fstype","source","uuid"}` (from `/proc/self/mountinfo`
-and `/dev/disk/by-uuid`; `uuid` null when there is none), so identities
-can be matched after a reboot renumbers devices. `stats` also counts
+and `/dev/disk/by-uuid`; `uuid` null when there is none), plus
+`subvol_id` on btrfs. Device numbers are not stable across reboots, so a
+recorded `dev` is matched to a device by (`uuid`, `subvol_id`) on btrfs,
+where every subvolume has its own device number but all share the UUID;
+by `uuid` elsewhere; by `mount_point` when there is no UUID (tmpfs,
+overlay). On btrfs the device number of a file never matches the
+mountinfo line, so `mount_point` is the mount that contains the path. `stats` also counts
 `identity_events`, `held_events` (and `held_ns`), `final_events`,
 `final_ns` and `final_bytes_hashed`.
 
@@ -335,7 +359,10 @@ A change: `path`, `to` (renames), `change` (`created`, `changed`,
 now: lock files, `touch`), `changed_since_session` (the file now differs
 from the content its `final` event recorded: it was edited after the
 session, and the line counts include that; false without a `final`
-event), `hidden_by_default` (unchanged now or in a
+event), `lines_against` (what the line counts in `lines` or `detail`
+compare the original with: `"session end"` when the file now has the
+content its `final` event recorded, `"current file"` when it differs or
+there is no `final` hash; null without counts), `hidden_by_default` (unchanged now or in a
 hidden class; text output leaves it out unless `--all`),
 `original_saved`, `uncaptured` (reason or null), `lines` (`added`,
 `removed`, `approximate`, or null when not computed: not text, over 1 MiB,

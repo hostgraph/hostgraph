@@ -236,18 +236,29 @@ pub const Detail = struct {
     /// The file now differs from what the session left there (its `final`
     /// event): the line counts include changes made after the session.
     changed_since: bool = false,
+    /// What the line counts compare with (null: no counts): "session end"
+    /// when the file now has the content its `final` event recorded,
+    /// "current file" when it differs or there is no `final` hash.
+    lines_against: ?[]const u8 = null,
 };
 
-/// Whether `cur` (the file at `path` now) differs from the content the
-/// session's `final` event recorded for it. False when there is no such
-/// record (older logs, crashed sessions) or `cur` is not readable content.
-fn changedSince(m: *const Model, path: []const u8, cur: Blob) bool {
-    const want = m.finalSha(path) orelse return false;
-    if (cur != .data) return false;
+const EndMatch = enum { no_final, same, differs };
+
+/// Whether `cur` (the file at `path` now) has the content the session's
+/// `final` event recorded for it. `no_final` when there is no such record
+/// (older logs, crashed sessions, content not hashed) or `cur` is not
+/// readable content.
+fn endMatch(m: *const Model, path: []const u8, cur: Blob) EndMatch {
+    const want = m.finalSha(path) orelse return .no_final;
+    if (cur != .data) return .no_final;
     var h: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(cur.data, &h, .{});
     const hex = std.fmt.bytesToHex(h, .lower);
-    return !std.mem.eql(u8, &hex, want);
+    return if (std.mem.eql(u8, &hex, want)) .same else .differs;
+}
+
+fn againstText(e: EndMatch) []const u8 {
+    return if (e == .same) "session end" else "current file";
 }
 
 fn plural(n: usize) []const u8 {
@@ -310,8 +321,10 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
                         try parts.append(a, "new");
                     } else switch (files.current(files.ctx, final_path)) {
                         .data => |data| {
-                            d.changed_since = changedSince(m, final_path, .{ .data = data });
+                            const em = endMatch(m, final_path, .{ .data = data });
+                            d.changed_since = em == .differs;
                             if (diff.isText(data)) {
+                                d.lines_against = againstText(em);
                                 const n = diff.lineCount(data);
                                 try parts.append(a, try std.fmt.allocPrint(a, "new, {d} line{s}", .{ n, plural(n) }));
                             } else try parts.append(a, try std.fmt.allocPrint(a, "new, {s}", .{fmtSize(&sb, data.len)}));
@@ -331,7 +344,8 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
                 if (c.content and c.kind == .changed) try parts.append(a, "changed");
             } else if (c.content and std.mem.eql(u8, kind, "file")) {
                 const cur = files.current(files.ctx, final_path);
-                d.changed_since = changedSince(m, final_path, cur);
+                const em = endMatch(m, final_path, cur);
+                d.changed_since = em == .differs;
                 const old: Blob = if (sha) |h| files.blob(files.ctx, h) else .missing;
                 const only_content = c.mode_to == null and c.uid_to == null and c.gid_to == null and !c.xattr;
                 if (c.kind == .changed and only_content and cur == .data and old == .data and std.mem.eql(u8, cur.data, old.data)) {
@@ -340,6 +354,7 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
                 } else if (cur == .data and old == .data and diff.isText(cur.data) and diff.isText(old.data)) {
                     const cnt = try diff.count(a, old.data, cur.data, 4096);
                     d.lines = .{ .added = cnt.added, .removed = cnt.removed, .approximate = cnt.approximate };
+                    d.lines_against = againstText(em);
                     const approx = if (cnt.approximate) " (approx.)" else "";
                     if (cnt.added == 0 and cnt.removed == 0) {
                         if (c.kind == .changed) try parts.append(a, "same lines");
@@ -1013,6 +1028,7 @@ fn writeShown(w: *jw.W, s: Shown) !void {
     try w.fieldStr("detail", d.text);
     try w.fieldBool("unchanged_now", d.unchanged);
     try w.fieldBool("changed_since_session", d.changed_since);
+    try w.fieldOptStr("lines_against", d.lines_against);
     try w.fieldBool("hidden_by_default", d.unchanged or pathclass.policy(s.class).show == .hidden);
     try w.fieldBool("original_saved", d.original_saved);
     try w.fieldOptStr("uncaptured", c.uncaptured);
@@ -1334,6 +1350,9 @@ test "show: final events mark files edited after the session" {
     defer std.testing.allocator.free(js);
     try std.testing.expect(std.mem.find(u8, js, "\"changed_since_session\":true") != null);
     try std.testing.expect(std.mem.find(u8, js, "\"changed_since_session\":false") != null);
+    try std.testing.expect(std.mem.find(u8, js, "\"path\":\"/etc/pkg.conf\",\"change\":\"created\"") != null);
+    try std.testing.expect(std.mem.find(u8, js, "\"changed_since_session\":false,\"lines_against\":\"session end\"") != null);
+    try std.testing.expect(std.mem.find(u8, js, "\"changed_since_session\":true,\"lines_against\":\"current file\"") != null);
 }
 
 test "tree: ASCII and a narrow terminal" {

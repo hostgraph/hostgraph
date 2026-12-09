@@ -3,17 +3,17 @@
 ## Phase
 
 Phase 2 (rollback), part 2a. The task file is `docs/phases/phase-2.md`
-(approved, decisions D1–D11). Step 1 (event data for rollback) is
-implemented and verified on the whole matrix; it is at review stop 1, waiting
-for the maintainer's OK before step 2. Rollback itself does not exist yet.
+(approved, decisions D1–D11). Step 1 (event data for rollback) is done,
+reviewed, and its review follow-ups are in; step 2 (rollback model and
+plan) is next and approved. Rollback itself does not exist yet.
 
 ## Works
 
-`test/remote.sh all` (48 scenarios) passes with clean leak checks:
-hg-sandbox (Ubuntu 26.04, 7.0) 48 pass; hg-u24 (Ubuntu 24.04) 6.8: 46 pass,
-2 skip; 5.15 mainline: 45 pass, 3 skip; hg-deb13 (Debian 13, 6.12) 46 pass,
-2 skip. Skips are kernel features missing there. `zig build test` passes on
-the Mac.
+`test/remote.sh all` (49 scenarios) passes with clean leak checks:
+hg-sandbox (Ubuntu 26.04, 7.0) 49 pass; hg-u24 (Ubuntu 24.04) 6.8:
+47 pass, 2 skip; 5.15 mainline: 46 pass, 3 skip; hg-deb13 (Debian 13,
+6.12) 46 pass, 3 skip. Skips are kernel features missing there, and `btrfs-subvol`
+on hg-deb13 (no `mkfs.btrfs`). `zig build test` passes on the Mac.
 
 - Phase 1 as reviewed: `hostgraph trace`, `begin`/`end`/`checkpoint`,
   `list`, `show` (flat, `--tree`, `--json`), path classes for display,
@@ -23,27 +23,34 @@ the Mac.
   capture intervals, End state):
   - `id` (dev, ino, btime or inode generation, kind) on every event whose
     object existed; `to_id` on renames over an existing destination; the
-    linked inode's `id` on `link`; `identity` events for created objects
-    (`src/capture/objset.zig` `Pending`).
+    linked inode's `id` on `link`; exactly one `identity` event per
+    created object, before any later event on its path (`id: null` with a
+    reason if it never showed up; `src/capture/objset.zig` `Pending`).
   - Full metadata in every `before`: atime/mtime/ctime, every xattr
     (base64; `security.*`, `trusted.*`, ACLs), inode flags and
     xflags/project id (`src/capture/meta.zig`).
   - New notified syscalls: `utime`, `utimes`, `futimesat`, `utimensat`
     (`utimes` events); `ioctl` only for `FS_IOC_SETFLAGS` and
     `FS_IOC_FSSETXATTR`, matched in BPF on the low 32 bits of the request
-    (`setattr` with old and new flags). `file_setattr` records old flags;
-    `setxattr` records the new value's size and sha256.
+    (`setattr` with old and new flags, synced for pre-session objects
+    like `setxattr`). `file_setattr` records old flags; `setxattr` records
+    the new value's size and sha256. Originals, `final` and directory
+    reads use `O_NOATIME`.
   - `final` events at session end (one per touched path, also paths of
     inherited writable fds), group-committed and flushed before
     `meta.json` says `finished`. `show` marks files whose content differs
-    from their `final` hash as "edited later".
+    from their `final` hash as "edited later"; per change `lines_against`
+    is `"session end"` or `"current file"`.
   - Checkpoints start a new capture interval (first touch after it records
     `before` again) and write `held` events for files open for writing.
-  - `meta.json`: `host.boot_id`, `filesystems` (dev → mount point, fstype,
-    source, UUID; `src/tx/fsmap.zig`), new `stats` counters.
+  - `meta.json`: `rollback_data: 1` (rollback refuses transactions
+    without it), `host.boot_id`, `filesystems` (dev → mount point, fstype,
+    source, UUID, btrfs `subvol_id`; matched by (uuid, subvol_id);
+    `src/tx/fsmap.zig`), new `stats` counters.
   - Scenarios `utimes`, `chattr`, `xattr-full`, `identity`,
-    `checkpoint-recapture`; `test/e2e/hgcheck.py` checks ids, the
-    filesystems map and `final` coverage for every scenario.
+    `checkpoint-recapture`, `btrfs-subvol`; `test/e2e/hgcheck.py` checks
+    ids, the filesystems map, the identity rule and `final` coverage for
+    every scenario.
 - Cost (`test/bench/apt-install.sh apache2 3`): `--fsync group` 11.0–11.5 s
   vs ~9 s plain (+23–28% on 7.0, 6.8, 5.15; 10.6–10.7 s before step 1). The `final` pass is
   320–360 ms of that. Details: `docs/notes.md` → Measurements.
@@ -58,11 +65,12 @@ Full list in `docs/notes.md` → Known gaps. Relevant now:
   excluded (step 9).
 - A crashed session has no `final` events; rollback will have only
   identities to compare.
-- A created object renamed or removed before its next notification gets no
-  `identity` event (the rename's `id` names it, an early removal leaves
-  nothing to name).
+- A created object moved or removed by something outside the session
+  before its lookup gets `identity` with `id: null`.
 - `held` copies race with a concurrent writer.
-- Filesystem-specific flag ioctls (btrfs properties) are not notified.
+- State changed through ioctls that are not notified (btrfs subvolume
+  create/delete/read-only, fs-verity, labels, ...; list in notes.md) is not
+  recorded. A symlink's atime changes when its target is read.
 - Packages, systemd, sysctl and network state are not recorded (2b).
 - Only ext4 measured.
 
@@ -72,21 +80,20 @@ Nothing. Step 1 is complete; step 2 has not started.
 
 ## Next
 
-1. Maintainer reviews step 1 (review stop 1).
-2. Step 2: `src/rollback/model.zig` and `plan.zig`, pure code with fixture
+1. Step 2: `src/rollback/model.zig` and `plan.zig`, pure code with fixture
    logs and golden plan tests (`docs/phases/phase-2.md` → step 2).
-3. Step 3: executing the plan, `hostgraph rollback TX [--dry-run]`; review
+2. Step 3: executing the plan, `hostgraph rollback TX [--dry-run]`; review
    stop 2 with real output of the Goal session, a conflict and `--dry-run`.
-4. Steps 4–8 (recovery and boot unit, `rollback.sh`, crash tests,
+3. Steps 4–8 (recovery and boot unit, `rollback.sh`, crash tests,
    `--to` last), then 2b. Firewall scenarios run on hg-deb13 first, and
    only after telling the maintainer.
 
 ## Questions
 
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
-- Proposal from the step 1 measurement: skip hashing in `final` for paths
-  whose class is never restored (cache), once step 9 makes them
-  record-only. Saves most of the ~0.35 s `final` pass on apt runs.
+- Notify the unnotified state-changing ioctls (notes.md list) and record
+  them as `uncaptured`? Cheap with the existing request matching.
+- `btrfs-progs` on hg-deb13 (provision.sh) so `btrfs-subvol` runs there.
 
 ## Run
 
