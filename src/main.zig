@@ -55,7 +55,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (std.mem.eql(u8, cmd, "_step")) return client.step(gpa, rest);
     if (std.mem.eql(u8, cmd, "list")) return view.list(gpa, rest, envp);
     if (std.mem.eql(u8, cmd, "show")) return view.show(gpa, rest, envp);
-    if (std.mem.eql(u8, cmd, "rollback")) return rollback.main(gpa, rest);
+    if (std.mem.eql(u8, cmd, "rollback")) return rollback.main(gpa, rest, envp);
     _ = sys.write(2, usage) catch {};
     return 2;
 }

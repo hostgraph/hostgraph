@@ -28,8 +28,9 @@ const live = @import("../rollback/live.zig");
 const Value = model.Value;
 
 pub const usage_rollback =
-    \\  hostgraph rollback TX [--dry-run] [--skip-conflicts | --force] [--json]
-    \\                                 undo a transaction (TX: id, short id, prefix)
+    \\  hostgraph rollback TX [--dry-run] [-v] [--skip-conflicts | --force] [--json]
+    \\                                 undo a transaction (TX: id, short id, prefix);
+    \\                                 -v and --dry-run print every step
     \\
 ;
 
@@ -45,6 +46,7 @@ const Opts = struct {
     dry_run: bool = false,
     mode: exec.Mode = .stop,
     json: bool = false,
+    verbose: bool = false,
     to: ?[]const u8 = null,
 };
 
@@ -74,6 +76,8 @@ fn parse(args: []const [*:0]const u8) ?Opts {
             modes += 1;
         } else if (std.mem.eql(u8, a, "--json")) {
             o.json = true;
+        } else if (std.mem.eql(u8, a, "-v") or std.mem.eql(u8, a, "--verbose")) {
+            o.verbose = true;
         } else if (std.mem.eql(u8, a, "--to")) {
             i += 1;
             if (i >= args.len) return null;
@@ -126,7 +130,7 @@ fn readMeta(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?Value 
     return if (v == .object) v else null;
 }
 
-pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
+pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -167,6 +171,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     }
     const max_hash: u64 = if (m.meta.get("supervisor")) |s| @intCast(@max(0, Value.int(s.get("max_copy_size")) orelse 256 << 20)) else 256 << 20;
     var r = exec.Run.init(a, m, p, txdir, o.mode, max_hash) catch return EXIT_ERROR;
+    r.zone = view.loadZone(a, envp);
     loadEarlierRuns(a, &r, o.state_dir, ids, id);
     loadSuccessors(a, &r, o.state_dir, ids, id);
 
@@ -183,21 +188,49 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         const code: u8 = if (conflicts > 0) EXIT_CONFLICTS else EXIT_OK;
         if (o.json) {
             emitJson(a, m, p, r.status, id, null, conflicts, null, &.{}, code);
-        } else {
-            out(planmod.render(a, m, p, r.status) catch return EXIT_ERROR);
-            const done = p.steps.len - todo - conflicts;
-            if (conflicts > 0 and !o.dry_run) {
-                out(std.fmt.allocPrint(a, "rollback of {s} stopped before changing anything: {d} conflict{s}.\n" ++
-                    "  --skip-conflicts runs every step that does not depend on them; --force restores over the changes that can be forced\n", .{ id, conflicts, plural(conflicts) }) catch "");
-            } else if (todo == 0 and !o.dry_run) {
-                out(std.fmt.allocPrint(a, "nothing to do: {s}\n", .{if (done == p.steps.len) "every step is already done" else "no step can run"}) catch "");
-            } else {
-                out(std.fmt.allocPrint(a, "dry run: {d} to do, {d} already done, {d} conflict{s}; nothing changed\n", .{ todo, done, conflicts, plural(conflicts) }) catch "");
-            }
+            return code;
         }
+        var txt: std.ArrayList(u8) = .empty;
+        header(&txt, a, m, p, id, r.zone, o.dry_run) catch return EXIT_ERROR;
+        if (o.dry_run or o.verbose) {
+            planmod.body(&txt, a, m, p, r.status, r.zone) catch return EXIT_ERROR;
+        } else planmod.problems(&txt, a, m, p, r.status, r.zone) catch return EXIT_ERROR;
+        const done = p.steps.len - todo - conflicts;
+        var forceable: usize = 0;
+        for (r.status) |st| if (st.tag == .conflict and !st.unforceable) {
+            forceable += 1;
+        };
+        const can = if (conflicts == 0) "" else if (forceable == conflicts)
+            (if (conflicts == 1) ", it can be forced" else ", all can be forced")
+        else if (forceable == 0)
+            (if (conflicts == 1) ", it cannot be forced" else ", none can be forced")
+        else
+            std.fmt.allocPrint(a, ", {d} can be forced", .{forceable}) catch "";
+        if (conflicts > 0 and !o.dry_run) {
+            txt.print(a, "stopped before changing anything: {d} conflict{s}{s}.\n", .{ conflicts, plural(conflicts), can }) catch {};
+            txt.appendSlice(a, "  --skip-conflicts runs every step that does not depend on a conflict") catch {};
+            if (forceable > 0) txt.print(a, "; --force also overwrites {s}", .{if (forceable == 1) "the one that can be forced" else "those that can be forced"}) catch {};
+            txt.append(a, '\n') catch {};
+        } else if (todo == 0 and !o.dry_run) {
+            txt.print(a, "nothing to do: {s}\n", .{if (done == p.steps.len) "every step is already done" else "no step can run"}) catch {};
+        } else {
+            txt.print(a, "dry run: {d} to do, {d} already done, {d} conflict{s}{s}; nothing changed\n", .{ todo, done, conflicts, plural(conflicts), can }) catch {};
+        }
+        out(txt.items);
         return code;
     }
     return execute(gpa, a, o, m, p, &r, id, conflicts);
+}
+
+/// "rolling back bbbf5b (shell, root, started 2026-12-09 17:10 CET): 7 actions"
+fn header(txt: *std.ArrayList(u8), a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, id: []const u8, zone: anytype, dry: bool) !void {
+    const kind = Value.str(m.meta.get("kind")) orelse "session";
+    const user = if (m.meta.get("user")) |u| Value.str(u.get("name")) orelse "?" else "?";
+    var tb: [64]u8 = undefined;
+    const started = if (Value.str(m.meta.get("start"))) |st| planmod.localTs(&tb, zone, st) else "?";
+    try txt.print(a, "{s} {s} ({s}, {s}, started {s}): {d} action{s}\n", .{
+        if (dry) "rollback plan for" else "rolling back", control.shortId(id), kind, user, started, p.steps.len, plural(p.steps.len),
+    });
 }
 
 fn plural(n: usize) []const u8 {
@@ -419,6 +452,11 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     // From here on the rollback must finish or be resumable: a lost
     // terminal must not stop it.
     for ([_]u32{ sys.SIGHUP, sys.SIGINT, sys.SIGQUIT, sys.SIGTSTP, sys.SIGTTIN, sys.SIGTTOU, sys.SIGPIPE }) |sg| sys.setSignal(sg, sys.SIG_IGN) catch {};
+    if (!o.json) {
+        var hl: std.ArrayList(u8) = .empty;
+        header(&hl, a, m, p, id, r.zone, false) catch {};
+        out(hl.items);
+    }
 
     var uts: sys.Utsname = undefined;
     sys.uname(&uts);
@@ -484,7 +522,11 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         emitJson(a, m, p, r.status, id, rtx.id, 0, verified, mism.items, code);
         return code;
     }
-    out(planmod.render(a, m, p, r.status) catch "");
+    var txt: std.ArrayList(u8) = .empty;
+    if (o.verbose) {
+        planmod.body(&txt, a, m, p, r.status, r.zone) catch {};
+    } else planmod.problems(&txt, a, m, p, r.status, r.zone) catch {};
+    out(txt.items);
     for (mism.items) |x| out(std.fmt.allocPrint(a, "verify: {s}: {s}\n", .{ x.path, x.why }) catch "");
     const word = switch (code) {
         EXIT_OK => "rolled back",
@@ -493,9 +535,8 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     };
     out(std.fmt.allocPrint(a, "{s} {s}: {d} step{s} done, {d} already done, {d} skipped, {d} failed; {d} path{s} verified{s}\n" ++
         "rollback transaction {s} (hostgraph show {s})\n", .{
-        word,                 id,                 sum.ran, plural(sum.ran), sum.done, sum.skipped, sum.failed, verified, plural(verified),
-        if (mism.items.len > 0) std.fmt.allocPrint(a, ", {d} mismatch{s}", .{ mism.items.len, if (mism.items.len == 1) "" else "es" }) catch "" else "",
-        rtx.id,               control.shortId(rtx.id),
+        word,                                                                                                                                            control.shortId(id), sum.ran,                 plural(sum.ran), sum.done, sum.skipped, sum.failed, verified, plural(verified),
+        if (mism.items.len > 0) std.fmt.allocPrint(a, ", {d} mismatch{s}", .{ mism.items.len, if (mism.items.len == 1) "" else "es" }) catch "" else "", rtx.id,              control.shortId(rtx.id),
     }) catch "");
     if (code == EXIT_ERROR) {
         out(std.fmt.allocPrint(a, "{s}\nrun 'hostgraph rollback {s}' again to resume\n", .{ r.failure orelse "", control.shortId(id) }) catch "");
@@ -526,9 +567,11 @@ fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const plan
         try w.fieldOptStr("from", s.from);
         try w.fieldInt("session_step", s.step);
         try w.fieldInt("of", s.of);
+        if (s.kind == .unflag or s.kind == .flag) try w.fieldStr("flags", planmod.flagLetters(s.flags));
         if (status) |st| {
             try w.fieldStr("status", @tagName(st[i].tag));
             if (st[i].why.len > 0) try w.fieldStr("why", st[i].why) else try w.fieldNull("why");
+            try w.fieldBool("forceable", !st[i].unforceable);
         }
         try w.endObject();
     }

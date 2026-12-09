@@ -385,7 +385,10 @@ it inverts):
   `to_before`;
 - removing a session object: `unlink` or `rmdir` with `id` and `before`
   (content saved);
-- a recreated directory: `mkdir` of the target, then `identity`.
+- a recreated directory: `mkdir` of the target, then `identity`;
+- clearing or setting immutable/append-only (`clear +i`, `set +i` plan
+  steps): `setattr` with `id`, `before` (captured) and
+  `flags_before`/`flags_new`.
 
 Mutations of names that existed are synced before the action (invariant
 1); creates of new names are group-committed. After the action is

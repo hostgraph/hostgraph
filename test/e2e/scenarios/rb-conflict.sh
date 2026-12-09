@@ -28,7 +28,8 @@ rc=0; rb "$TX" > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 3 ] || die "expected exit 3, got $rc"
 grep -q "/f  (changed in step .*)  \[CONFLICT: content changed after the session (ctime " "$S/out" || die "conflict line"
-grep -q "stopped before changing anything: 1 conflict" "$S/out" || die "stop line"
+grep -q "stopped before changing anything: 1 conflict, it can be forced." "$S/out" || die "stop line"
+grep -q -- "--force also overwrites the one that can be forced" "$S/out" || die "force hint"
 treefp "$D" | cmp -s - "$S/changed.fp" || die "a stopped rollback changed the tree"
 [ "$(ls "$STATE/tx" | wc -l)" = 1 ] || die "a stopped rollback created a transaction"
 
@@ -86,10 +87,27 @@ rc=0; rb "$TX" > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 3 ] || die "expected exit 3, got $rc"
 grep -q "c.d/a .*\[CONFLICT: content changed after the session" "$S/out" || die "the edit is not the conflict"
-grep -q "remove .*/c.d  (new in the session)  \[CONFLICT: depends on the conflict at $D/c.d/a\]" "$S/out" || die "directory removal not attributed"
-grep -q "move back .*\[CONFLICT: depends on the conflict at $D/c.d\]" "$S/out" || die "move back not attributed"
+grep -q "remove .*/c.d  (new in the session)  \[CONFLICT, cannot be forced: depends on the conflict at $D/c.d/a\]" "$S/out" || die "directory removal not attributed"
+grep -q "move back .*\[CONFLICT, cannot be forced: depends on the conflict at $D/c.d\]" "$S/out" || die "move back not attributed"
+grep -q "stopped before changing anything: 3 conflicts, 1 can be forced." "$S/out" || die "stop line names what can be forced"
 grep -q "created after the session\|not from the session" "$S/out" && die "a leftover blamed on an outside change"
 rc=0; rb "$TX" --force > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 0 ] || die "--force: expected exit 0, got $rc"
 treefp "$D" | diff "$S/before.fp" - || die "--force did not restore the tree"
+
+echo "--- an outside chattr +i: a conflict; --force clears it and says so"
+base
+treefp "$D" > "$S/before.fp"
+hg -- bash -c "printf f1 >> $D/f"
+TX=$(newest)
+chattr +i "$D/f"
+rc=0; rb "$TX" > "$S/out" || rc=$?
+cat "$S/out"
+[ $rc = 3 ] || { chattr -i "$D/f"; die "expected exit 3, got $rc"; }
+grep -q "/f  (changed in step .*)  \[CONFLICT: flags changed after the session" "$S/out" || { chattr -i "$D/f"; die "flag conflict not reported"; }
+rc=0; rb "$TX" --force > "$S/out" || rc=$?
+cat "$S/out"
+[ $rc = 0 ] || { chattr -i "$D/f"; die "--force: expected exit 0, got $rc"; }
+grep -q "/f  (changed in step .*)  \[forced: flags changed after the session .*; immutable/append-only cleared\]" "$S/out" || die "--force does not say it cleared the flag"
+treefp "$D" | diff "$S/before.fp" - || die "--force did not restore f"

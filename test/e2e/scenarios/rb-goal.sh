@@ -42,7 +42,10 @@ cat "$S/dry.out"
 [ $rc = 0 ] || die "dry run exit $rc"
 fp | cmp -s - "$S/session.fp" || die "--dry-run changed the tree"
 [ "$(ls "$STATE/tx" | wc -l)" = 1 ] || die "--dry-run created a transaction"
-grep -q 'dry run: 6 to do, 0 already done, 0 conflicts' "$S/dry.out" || die "dry run summary"
+grep -q 'dry run: 7 to do, 0 already done, 0 conflicts; nothing changed' "$S/dry.out" || die "dry run summary"
+grep -q "^rollback plan for ${TX##*-} (trace, root, started .*): 7 actions" "$S/dry.out" || die "dry run header"
+# The session's site.conf is immutable: clearing it is a step of its own.
+grep -q "^  clear +i  $D/site.conf  (so it can be changed)" "$S/dry.out" || die "no clear +i step"
 
 echo "--- rollback"
 rc=0; rb "$TX" > "$S/rb.out" || rc=$?
@@ -50,7 +53,10 @@ cat "$S/rb.out"
 [ $rc = 0 ] || die "rollback exit $rc"
 fp > "$S/after.fp"
 diff "$S/before.fp" "$S/after.fp" || die "tree differs from before the session"
-grep -q "^rolled back $TX: 6 steps done, 0 already done, 0 skipped, 0 failed" "$S/rb.out" || die "summary line"
+grep -q "^rolled back ${TX##*-}: 7 steps done, 0 already done, 0 skipped, 0 failed; 6 paths verified" "$S/rb.out" || die "summary line"
+# Default output: header, problems (none), summary; no step lines.
+grep -q "^rolling back ${TX##*-} (" "$S/rb.out" || die "header"
+grep -Eq '^  (recreate|remove|move back|replace|clear|restore|set) ' "$S/rb.out" && die "default output lists steps"
 
 "$HG_BIN" list --state-dir "$STATE"
 "$HG_BIN" list --state-dir "$STATE" --json | python3 -c '
@@ -68,6 +74,7 @@ rc=0; rb "$TX" > "$S/rb2.out" || rc=$?
 cat "$S/rb2.out"
 [ $rc = 0 ] || die "second rollback exit $rc"
 grep -q 'nothing to do: every step is already done' "$S/rb2.out" || die "second rollback did something"
+rb "$TX" -v --dry-run | grep -c '\[already done\]' | grep -qx 7 || die "-v does not list every step as done"
 [ "$(ls "$STATE/tx" | wc -l)" = 2 ] || die "expected the session and one rollback transaction"
 fp | cmp -s - "$S/before.fp" || die "second rollback changed the tree"
 
@@ -78,20 +85,25 @@ m = tx.meta
 assert m['kind'] == 'rollback' and m['rolls_back'] == env('TX'), m
 assert m['status'] == 'finished' and m['exit_code'] == 0, m
 s = m['summary']
-assert s['ran'] == 6 and s['skipped'] == 0 and s['failed'] == 0 and s['mismatches'] == 0, s
+assert s['ran'] == 7 and s['skipped'] == 0 and s['failed'] == 0 and s['mismatches'] == 0, s
 done = tx.find(op='rb_done')
-assert sorted(e['rb_step'] for e in done) == list(range(6)), done
+assert sorted(e['rb_step'] for e in done) == list(range(7)), done
 # Every mutation is logged before its rb_done, with the plan step it serves.
 for e in tx.events:
     if e['op'] in ('rename', 'unlink', 'rmdir', 'setattr', 'write', 'create', 'mkdir'):
         assert 'rb_step' in e and 'rb_of' in e, e
         d = [x for x in done if x['rb_step'] == e['rb_step']][0]
         assert e['seq'] < d['seq'], (e, d)
-# What the rollback overwrote is saved: the session's site.conf (with +i).
+# The immutable flag of the session's site.conf is cleared by a step of
+# its own (setattr, logged first), then the original replaces the file,
+# whose content is saved.
 D = env('D')
+u = tx.one(op='setattr', path=f'{D}/site.conf')
+assert u['flags_before'] & 0x10 and not u['flags_new'] & 0x10, u
 r = tx.one(op='rename', to=f'{D}/site.conf')
+assert u['seq'] < r['seq'] and u['rb_step'] < r['rb_step'], (u, r)
 tb = r['to_before']
-assert tb is not None and tb.get('flags', 0) & 0x10, r
+assert tb is not None and not tb.get('flags', 0) & 0x10, r
 tx.check_blob(tb['sha256'])
 # The rollback's own created objects have identities with rb_obj.
 for e in tx.find(op='identity'):

@@ -17,7 +17,8 @@ printf 'conf\n' > "$E/conf"
 hg -- bash -c "printf l1 >> $L/app.log; printf new > $L/new.log; printf c1 > $C/old.bin
 printf n > $C/new.bin; printf 2 > $R/pid; printf x > $E/x.lock; printf y >> $E/conf; mv $E/conf $C/conf"
 TX=$(basename "$(txdir)")
-rc=0; rb "$TX" > "$S/out" || rc=$?
+# -v: paths left by design are listed only in the full plan.
+rc=0; rb "$TX" -v > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 0 ] || die "rollback exit $rc"
 [ "$(cat "$L/app.log")" = "$(printf 'l0\nl1')" ] || die "log was restored"

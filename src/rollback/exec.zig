@@ -29,8 +29,11 @@ const fsmap = @import("../tx/fsmap.zig");
 const model = @import("model.zig");
 const planmod = @import("plan.zig");
 const live = @import("live.zig");
+const tz = @import("../view/tz.zig");
+const vmodel = @import("../view/model.zig");
 const Value = model.Value;
 const Step = planmod.Step;
+const FL_IA = planmod.FL_IA;
 const Status = planmod.Status;
 
 pub const Mode = enum { stop, skip_conflicts, force };
@@ -79,8 +82,24 @@ pub const Run = struct {
     /// transaction knows may now be such a replacement.
     successors: std.ArrayList(struct { o: u32, w: live.Want }) = .empty,
 
+    /// Per object: i/a bits handled by `unflag` / `flag` steps of the
+    /// plan, so the other steps' comparisons leave them out.
+    ia_end: []u32,
+    ia_orig: []u32,
+    /// Per object: timestamp of its last event in the session.
+    last_ts_of: [][]const u8,
+    /// Crashed sessions: how far before the last event a ctime still counts
+    /// as "at or after" it (file times come from the coarse clock).
+    ctime_window_ns: i64 = 0,
+    /// verify compares every flag.
+    strict: bool = false,
+    /// Times in reasons (ctime of a conflict).
+    zone: *const tz.Zone = &tz.Zone.utc,
+
     // Execution (run) only.
     log: ?*Log = null,
+    /// The last action cleared i/a that no `unflag` step had (forced).
+    cleared_ia: bool = false,
     /// Error text of the step that stopped the run.
     failure: ?[]const u8 = null,
 
@@ -89,7 +108,23 @@ pub const Run = struct {
         @memset(want, null);
         const st = try a.alloc(Status, p.steps.len);
         @memset(st, .{});
-        return .{ .a = a, .m = m, .p = p, .host = try live.Host.init(a, max_hash), .mode = mode, .txdir = txdir, .want = want, .status = st };
+        const ia_end = try a.alloc(u32, m.objs.items.len);
+        const ia_orig = try a.alloc(u32, m.objs.items.len);
+        @memset(ia_end, 0);
+        @memset(ia_orig, 0);
+        for (p.steps) |s| switch (s.kind) {
+            .unflag => ia_end[s.obj] |= s.flags,
+            .flag => ia_orig[s.obj] |= s.flags,
+            else => {},
+        };
+        const last_ts_of = try a.alloc([]const u8, m.objs.items.len);
+        @memset(last_ts_of, "");
+        for (m.events) |*e| {
+            const ts = e.str("ts") orelse continue;
+            if (e.obj) |o| last_ts_of[o] = ts;
+            if (e.to_obj) |o| last_ts_of[o] = ts;
+        }
+        return .{ .a = a, .m = m, .p = p, .host = try live.Host.init(a, max_hash), .mode = mode, .txdir = txdir, .want = want, .status = st, .ia_end = ia_end, .ia_orig = ia_orig, .last_ts_of = last_ts_of, .ctime_window_ns = ctimeWindow(sys.coarseResolutionNs()) };
     }
 
     fn wantOf(r: *Run, o: u32) ?live.Want {
@@ -163,7 +198,7 @@ pub const Run = struct {
         return switch (l) {
             .absent => "missing",
             .virt => |v| if (v == o) null else "another object",
-            .live => |x| live.differs(r.a, &x.st, orig, true),
+            .live => |x| live.differsExcept(r.a, &x.st, orig, true, if (r.strict) 0 else r.ia_orig[o]),
         };
     }
 
@@ -175,14 +210,19 @@ pub const Run = struct {
         };
         const ob = r.m.obj(o);
         if (ob.final) |f| {
-            if (live.differs(r.a, &x.st, f, true)) |d| return d;
+            if (live.differsExcept(r.a, &x.st, f, true, r.ia_end[o])) |d| return d;
             return null;
         }
         if (!r.m.has_final) {
-            // A crashed session (D4): anything changed after its last event.
-            var tb: [24]u8 = undefined;
-            const ct = json.formatTs(&tb, x.st.ctime.sec, x.st.ctime.nsec);
-            if (std.mem.order(u8, ct, r.m.last_ts) == .gt) return "changed after the session's last event";
+            // A crashed session (D4): anything changed at or after its last
+            // event.
+            if (changedSince(x.st.ctime, r.m.last_ts, r.ctime_window_ns)) {
+                // Its own last change was about the session's last event:
+                // the two cannot be told apart.
+                if (atEnd(r.last_ts_of[o], r.m.last_ts, r.ctime_window_ns))
+                    return "changed at or after the session's last event, which changed it too (cannot tell which; --force if it was the session)";
+                return "changed after the session's last event";
+            }
         }
         return null;
     }
@@ -192,10 +232,17 @@ pub const Run = struct {
             .live => |x| x,
             else => return what,
         };
-        var tb: [24]u8 = undefined;
-        const ct = json.formatTs(&tb, x.st.ctime.sec, x.st.ctime.nsec);
-        if (std.mem.startsWith(u8, what, "changed after")) return std.fmt.allocPrint(r.a, "{s} (ctime {s})", .{ what, ct });
+        var tb: [64]u8 = undefined;
+        const ct = tz.format(&tb, r.zone, x.st.ctime.sec, true);
+        if (std.mem.startsWith(u8, what, "changed ")) return std.fmt.allocPrint(r.a, "{s} (ctime {s})", .{ what, ct });
         return std.fmt.allocPrint(r.a, "{s} changed after the session (ctime {s})", .{ what, ct });
+    }
+
+    /// The i/a bits of a live object (statx, else its flags).
+    fn iaOf(r: *Run, x: anytype) Error!u32 {
+        if (x.st.iaBits()) |b| return b;
+        const st = try r.host.lookup(x.path, true) orelse return 0;
+        return (st.flags orelse 0) & FL_IA;
     }
 
     fn parentMissing(r: *Run, path: []const u8) Error!bool {
@@ -361,6 +408,34 @@ pub const Run = struct {
                 return conflict("the two names no longer hold the swapped objects", false);
             },
             .keep => return .{ .done = "" },
+            .unflag => {
+                const l = try r.look(s.path, false);
+                // Not the session's object (gone, replaced): nothing to clear
+                // here; the step that needs it decides.
+                if (!r.holds(l, s.obj)) return .{ .done = "" };
+                return switch (l) {
+                    .live => |x| if ((try r.iaOf(x)) & s.flags == 0) .{ .done = "" } else .ready,
+                    else => .{ .done = "" },
+                };
+            },
+            .flag => {
+                const l = try r.look(s.path, false);
+                if (!r.holds(l, s.obj)) {
+                    const lf = try r.look(s.path, true);
+                    if (lf == .live and r.vsOriginal(lf, s.obj) == null) {
+                        // A copy of the original (an earlier run put it
+                        // there); its flags decide.
+                        if ((try r.iaOf(lf.live)) == s.flags) return .{ .done = "" };
+                        return .ready;
+                    }
+                    if (r.blockedBy(i, s.path)) |j| return r.dependsOn(j);
+                    return conflict("not the original put back by this rollback", false);
+                }
+                return switch (l) {
+                    .live => |x| if ((try r.iaOf(x)) == s.flags) .{ .done = "" } else .ready,
+                    else => .ready,
+                };
+            },
             .remove, .unlink => {
                 const l = try r.look(s.path, s.kind == .remove);
                 if (l == .absent) return .{ .done = "" };
@@ -392,7 +467,7 @@ pub const Run = struct {
             .move => .{ .move = .{ .from = s.from.?, .to = s.path } },
             .exchange => .{ .swap = .{ .a = s.path, .b = s.from.? } },
             .remove, .unlink => .{ .gone = s.path },
-            .keep => return,
+            .keep, .unflag, .flag => return,
         });
     }
 
@@ -419,7 +494,7 @@ pub const Run = struct {
                         r.status[i] = .{ .tag = .forced, .why = c.why };
                         try r.applyVirtual(s);
                     } else {
-                        r.status[i] = .{ .tag = .conflict, .why = c.why };
+                        r.status[i] = .{ .tag = .conflict, .why = c.why, .unforceable = !c.forceable };
                         conflicts += 1;
                     }
                 },
@@ -437,7 +512,13 @@ pub const Run = struct {
         r.log = lg;
         r.ops.clearRetainingCapacity();
         var dirs: std.ArrayList(u32) = .empty;
+        var times_done = false;
         for (r.p.steps, 0..) |s, i| {
+            if (s.kind == .flag and !times_done) {
+                // An immutable directory takes no times: those first.
+                r.dirTimes(dirs.items);
+                times_done = true;
+            }
             const v = try r.evaluate(i);
             switch (v) {
                 .done => |why| {
@@ -445,12 +526,13 @@ pub const Run = struct {
                     continue;
                 },
                 .conflict => |c| if (!r.overrides(c)) {
-                    r.status[i] = .{ .tag = .skipped, .why = c.why };
+                    r.status[i] = .{ .tag = .skipped, .why = c.why, .unforceable = !c.forceable };
                     try lg.skipped(i, s, c.why);
                     continue;
                 },
                 .ready => {},
             }
+            r.cleared_ia = false;
             r.act(i, s, v) catch |e| switch (e) {
                 error.BlobCorrupt, error.BlobMissing => {
                     const why = if (e == error.BlobCorrupt) "saved original is corrupted (hash mismatch); nothing written" else "saved original is missing";
@@ -466,18 +548,24 @@ pub const Run = struct {
                 },
                 else => return e,
             };
-            r.status[i] = .{ .tag = if (v == .conflict) .forced else .ran, .why = if (v == .conflict) v.conflict.why else "" };
+            var why: []const u8 = if (v == .conflict) v.conflict.why else "";
+            if (r.cleared_ia) why = try std.fmt.allocPrint(r.a, "{s}; immutable/append-only cleared", .{why});
+            r.status[i] = .{ .tag = if (v == .conflict) .forced else .ran, .why = why };
             if ((s.kind == .recreate or s.kind == .replace) and std.mem.eql(u8, r.m.obj(s.obj).kind, "dir")) try dirs.append(r.a, s.obj);
             try lg.done(i, s);
         }
-        // Directories recreated before their entries: their times again,
-        // deepest first.
-        std.mem.sort(u32, dirs.items, r, struct {
+        if (!times_done) r.dirTimes(dirs.items);
+    }
+
+    /// Directories recreated before their entries: their times (and
+    /// flags other than i/a) again, deepest first.
+    fn dirTimes(r: *Run, dirs: []u32) void {
+        std.mem.sort(u32, dirs, r, struct {
             fn deeper(rr: *Run, x: u32, y: u32) bool {
                 return std.mem.count(u8, rr.p.start[x] orelse "", "/") > std.mem.count(u8, rr.p.start[y] orelse "", "/");
             }
         }.deeper);
-        for (dirs.items) |o| {
+        for (dirs) |o| {
             const p = r.p.start[o] orelse continue;
             const orig = r.m.obj(o).original orelse continue;
             const pd = r.openParent(p) catch continue;
@@ -563,8 +651,34 @@ pub const Run = struct {
                     return r.fail("remove {s}: errno {d}", .{ s.path, sys.last_errno });
                 try r.syncDir(pd.fd);
             },
+            .unflag => {
+                const pd = try r.openParent(s.path);
+                defer sys.close(pd.fd);
+                try r.setIA(i, s, pd, null);
+            },
+            .flag => {
+                const pd = try r.openParent(s.path);
+                defer sys.close(pd.fd);
+                try r.setIA(i, s, pd, s.flags);
+            },
             .keep => {},
         }
+    }
+
+    /// Clear i/a (`on` null) or set them to `on`, keeping every other
+    /// flag; logged as `setattr` with the old and new flags, synced first.
+    fn setIA(r: *Run, i: usize, s: Step, pd: Parent, on: ?u32) Error!void {
+        const lg = r.log.?;
+        const fd = sys.openat(pd.fd, pd.name, sys.O_RDONLY | sys.O_NONBLOCK | sys.O_NOFOLLOW | sys.O_NOCTTY | sys.O_CLOEXEC, 0) catch
+            return r.fail("open {s} for flags: errno {d}", .{ s.path, sys.last_errno });
+        defer sys.close(fd);
+        const have = meta.getFlags(fd) orelse return r.fail("read flags of {s}", .{s.path});
+        const want = (have & ~FL_IA) | (on orelse 0);
+        if (want == have) return;
+        try lg.flags(i, s, s.path, have, want);
+        var v: u64 = want;
+        _ = sys.ioctl(fd, sys.FS_IOC_SETFLAGS, @intFromPtr(&v)) catch return r.fail("set flags of {s}: errno {d}", .{ s.path, sys.last_errno });
+        sys.fsync(fd) catch return r.fail("fsync {s}: errno {d}", .{ s.path, sys.last_errno });
     }
 
     /// Write object o's original next to `pd.name` under a temp name and
@@ -747,7 +861,9 @@ pub const Run = struct {
             _ = sys.ioctl(fd, sys.FS_IOC_FSSETXATTR, @intFromPtr(&x)) catch return r.fail("set project id of {s}: errno {d}", .{ name, sys.last_errno });
         };
         if (want_flags) |wf| if (meta.getFlags(fd)) |have| {
-            const nf = (have & ~live.FLAGS_MODIFIABLE) | (@as(u32, @intCast(wf)) & live.FLAGS_MODIFIABLE);
+            // i/a only through `flag` steps, at the end.
+            const mod = live.FLAGS_MODIFIABLE & ~FL_IA;
+            const nf = (have & ~mod) | (@as(u32, @intCast(wf)) & mod);
             if (nf != have) {
                 var v: u64 = nf;
                 _ = sys.ioctl(fd, sys.FS_IOC_SETFLAGS, @intFromPtr(&v)) catch return r.fail("set flags of {s}: errno {d}", .{ name, sys.last_errno });
@@ -783,14 +899,16 @@ pub const Run = struct {
     }
 
     /// Clear immutable/append-only on `name` (they block every change).
+    /// Only ever does something when a conflict is forced: otherwise an
+    /// `unflag` step cleared them, or the flags were checked unchanged.
     fn clearIA(r: *Run, dirfd: sys.fd_t, name: [:0]const u8) bool {
-        _ = r;
         const fd = sys.openat(dirfd, name, sys.O_RDONLY | sys.O_NONBLOCK | sys.O_NOFOLLOW | sys.O_NOCTTY | sys.O_CLOEXEC, 0) catch return false;
         defer sys.close(fd);
         const f = meta.getFlags(fd) orelse return false;
         if (f & (live.FS_IMMUTABLE_FL | live.FS_APPEND_FL) == 0) return false;
         var v: u64 = f & ~(live.FS_IMMUTABLE_FL | live.FS_APPEND_FL);
         _ = sys.ioctl(fd, sys.FS_IOC_SETFLAGS, @intFromPtr(&v)) catch return false;
+        r.cleared_ia = true;
         return true;
     }
 
@@ -819,6 +937,8 @@ pub const Run = struct {
     /// were already done count; a skipped step's objects are not checked.
     pub fn verify(r: *Run, out: *std.ArrayList(Mismatch)) Error!usize {
         r.ops.clearRetainingCapacity();
+        r.strict = true;
+        defer r.strict = false;
         const n = r.m.objs.items.len;
         const ok = try r.a.alloc(bool, n);
         const check_content = try r.a.alloc(bool, n);
@@ -872,6 +992,50 @@ pub const Run = struct {
 /// One path is at, beneath or above the other.
 fn related(x: []const u8, y: []const u8) bool {
     return atOrBeneath(x, y) or atOrBeneath(y, x);
+}
+
+/// File timestamps come from CLOCK_REALTIME_COARSE and lag the event
+/// clock by up to about two of its ticks (measured: 6.4 ms with 4 ms ticks
+/// on 6.12, 1.8 ms with 1 ms ticks on 7.0; docs/notes.md). The window is
+/// three ticks plus the log's millisecond.
+fn ctimeWindow(res_ns: i64) i64 {
+    const tick = if (res_ns > 0) res_ns else 10_000_000;
+    return 3 * tick + 1_000_000;
+}
+
+/// A crashed session (D4): `ctime` is at or after the last event's
+/// timestamp, give or take the coarse clock's lag (`window_ns`). A ctime
+/// in that window cannot be told from the session's own last change, so
+/// it counts as changed after it.
+fn changedSince(ctime: event.Time, last_ts: []const u8, window_ns: i64) bool {
+    const last_ms = vmodel.parseTsMs(last_ts) orelse return true;
+    const c = ctime.sec * 1_000_000_000 + @as(i64, ctime.nsec);
+    return c >= last_ms * 1_000_000 - window_ns;
+}
+
+/// An event at `ts` is within the window before the last event.
+fn atEnd(ts: []const u8, last_ts: []const u8, window_ns: i64) bool {
+    const a = vmodel.parseTsMs(ts) orelse return false;
+    const b = vmodel.parseTsMs(last_ts) orelse return false;
+    return a * 1_000_000 >= b * 1_000_000 - window_ns;
+}
+
+test changedSince {
+    const t = std.testing;
+    // last event 2026-12-10T09:15:03.120Z = 1796894103.120
+    const last = "2026-12-10T09:15:03.120Z";
+    // No window: the same millisecond counts as after.
+    try t.expect(!changedSince(.{ .sec = 1796894103, .nsec = 119_999_999 }, last, 0));
+    try t.expect(changedSince(.{ .sec = 1796894103, .nsec = 120_000_000 }, last, 0));
+    try t.expect(changedSince(.{ .sec = 1796894103, .nsec = 120_999_999 }, last, 0));
+    try t.expect(changedSince(.{ .sec = 1796894104, .nsec = 0 }, last, 0));
+    // 4 ms ticks: 13 ms window.
+    const w = ctimeWindow(4_000_000);
+    try t.expectEqual(@as(i64, 13_000_000), w);
+    try t.expect(changedSince(.{ .sec = 1796894103, .nsec = 107_000_000 }, last, w));
+    try t.expect(!changedSince(.{ .sec = 1796894103, .nsec = 106_999_999 }, last, w));
+    try t.expect(atEnd("2026-12-10T09:15:03.110Z", last, w));
+    try t.expect(!atEnd("2026-12-10T09:15:03.100Z", last, w));
 }
 
 fn atOrBeneath(p: []const u8, dir: []const u8) bool {
@@ -1016,6 +1180,29 @@ pub const Log = struct {
         e.id = try l.idOf(path);
         if (e.id == null) e.reason = "absent right after it was created";
         try l.emit(e, false);
+    }
+
+    /// Inode flags of `path` change from `old` to `new` (unflag, flag).
+    /// The object's state is captured like any other first touch: a
+    /// rollback of this rollback needs it as the original.
+    pub fn flags(l: *Log, i: usize, s: Step, path: []const u8, old: u32, new: u32) Error!void {
+        var e = l.base(.setattr, path, i, s);
+        try l.touch(path);
+        var unc: ?[]const u8 = null;
+        try l.capture(path, &e.before, &e.id, &unc);
+        if (unc) |why| {
+            var u = l.base(.uncaptured, path, i, s);
+            u.for_op = .setattr;
+            u.reason = why;
+            u.id = e.id;
+            u.before = e.before;
+            try l.emit(u, true);
+            e.before = null;
+            e.prior = l.w.next_seq - 1;
+        }
+        e.flags_before = old;
+        e.flags_new = new;
+        try l.emit(e, true);
     }
 
     pub fn done(l: *Log, i: usize, s: Step) Error!void {

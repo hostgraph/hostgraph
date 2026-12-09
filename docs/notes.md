@@ -180,6 +180,18 @@ Findings from `hostgraph begin` (bash 5.3 on Ubuntu 26.04; scenarios
 - **An immutable file's other flags cannot change**: `chattr +a` on a
   file with `i` set fails with `EPERM` (7.0). The `setattr` event is still
   written (events precede the syscall).
+- **File timestamps lag the realtime clock.** mtime/ctime come from
+  `CLOCK_REALTIME_COARSE` (updated once per tick), so a change made
+  after `clock_gettime(CLOCK_REALTIME)` can carry an earlier time.
+  Measured (write right after reading the clock, 2000 times; then with
+  idle gaps): 6.12 (Debian, 4 ms ticks) every write earlier, by up to
+  6.4–6.7 ms; 7.0 (1 ms ticks) up to 1.8 ms after idle gaps, 0 when the
+  file's ctime was just read (multigrain timestamps give a fine time
+  only to an inode whose time was queried). So ctime cannot order a
+  change against an event timestamp closer than about two ticks.
+  Rollback of a crashed session uses a window of 3 ticks + 1 ms
+  (`clock_getres(CLOCK_REALTIME_COARSE)`, `src/rollback/exec.zig`
+  `ctimeWindow`). Reproducer: scenario `rb-crashed`, last case.
 - **An append-only file cannot be renamed**: `renameat2` of a file with
   `FS_APPEND_FL` (or `FS_IMMUTABLE_FL`) as the source fails with `EPERM`,
   and so does replacing such a file (observed on 7.0). The rollback
@@ -556,14 +568,21 @@ Rollback (phase 2, step 3):
 - **Parent directory mtimes.** Adding or removing an entry changes the
   directory's mtime and ctime. A directory the session itself touched gets
   its saved times back; any other parent keeps the time of the rollback.
+  The log has no times of untouched parents. `hgcheck.py treefp`
+  compares mtimes of non-directories only, so scenarios do not see this.
 - **Write-ahead is per step.** Each step syncs its event, its file and its
   directory before the next step: about 4 fsyncs per step. Not batched;
   fine for config-sized sessions, slow for a dpkg session with thousands
   of paths (measure in step 6).
 - **Crashed sessions** have no `final` events. A step then counts as a
-  conflict when the object's ctime is later than the session's last
-  event; ctime is compared at millisecond resolution, so a change within
-  the same millisecond as the last event is not seen.
+  conflict when the object's ctime is no earlier than the session's last
+  event (any op, `exec` included) minus a window of 3 coarse-clock ticks
+  + 1 ms (Kernel quirks: file timestamps lag). Events precede their
+  syscalls, so an object the session changed within that window before
+  its last event conflicts too: its reason says the two cannot be told
+  apart, and `--force` restores it (scenario `rb-crashed`). A change
+  after the last event is never missed (its ctime lags by less than the
+  window), unless the clock was set back in between.
 - **Successors are followed only through rollbacks.** When a later
   rollback of another transaction replaced an object with a restored copy,
   the copy counts as the object. Any other replacement (a later session's
