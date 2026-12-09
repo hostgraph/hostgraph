@@ -233,7 +233,22 @@ pub const Detail = struct {
     /// Opened for writing, but the file is byte for byte the saved original
     /// now (lock files, `touch`). Hidden in --tree unless --all.
     unchanged: bool = false,
+    /// The file now differs from what the session left there (its `final`
+    /// event): the line counts include changes made after the session.
+    changed_since: bool = false,
 };
+
+/// Whether `cur` (the file at `path` now) differs from the content the
+/// session's `final` event recorded for it. False when there is no such
+/// record (older logs, crashed sessions) or `cur` is not readable content.
+fn changedSince(m: *const Model, path: []const u8, cur: Blob) bool {
+    const want = m.finalSha(path) orelse return false;
+    if (cur != .data) return false;
+    var h: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(cur.data, &h, .{});
+    const hex = std.fmt.bytesToHex(h, .lower);
+    return !std.mem.eql(u8, &hex, want);
+}
 
 fn plural(n: usize) []const u8 {
     return if (n == 1) "" else "s";
@@ -295,6 +310,7 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
                         try parts.append(a, "new");
                     } else switch (files.current(files.ctx, final_path)) {
                         .data => |data| {
+                            d.changed_since = changedSince(m, final_path, .{ .data = data });
                             if (diff.isText(data)) {
                                 const n = diff.lineCount(data);
                                 try parts.append(a, try std.fmt.allocPrint(a, "new, {d} line{s}", .{ n, plural(n) }));
@@ -315,6 +331,7 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
                 if (c.content and c.kind == .changed) try parts.append(a, "changed");
             } else if (c.content and std.mem.eql(u8, kind, "file")) {
                 const cur = files.current(files.ctx, final_path);
+                d.changed_since = changedSince(m, final_path, cur);
                 const old: Blob = if (sha) |h| files.blob(files.ctx, h) else .missing;
                 const only_content = c.mode_to == null and c.uid_to == null and c.gid_to == null and !c.xattr;
                 if (c.kind == .changed and only_content and cur == .data and old == .data and std.mem.eql(u8, cur.data, old.data)) {
@@ -355,6 +372,7 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
             if (parts.items.len == 0) try parts.append(a, "touched");
         },
     }
+    if (d.changed_since) try parts.append(a, "edited later");
     if (c.uncaptured) |r| try parts.append(a, try std.fmt.allocPrint(a, "original not saved: {s}", .{try safe(a, r)}));
     d.text = try std.mem.join(a, ", ", parts.items);
     if (fate) |f| d.text = try std.mem.concat(a, u8, &.{ d.text, "; ", try fateText(a, final_path, f) });
@@ -707,7 +725,9 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
     if (uncaptured > 0) try ch.print(a, ", {d} not saved", .{uncaptured});
     if (m.checkpoints.len > 0) try ch.print(a, ", {d} checkpoint{s}", .{ m.checkpoints.len, plural(m.checkpoints.len) });
     try o.line(&.{ "changes  ", ch.items });
-    try o.line(&.{"lines    counted against the files as they are now"});
+    if (m.finals.count() > 0) {
+        try o.line(&.{"lines    counted against the files now (edited later: changed after the session)"});
+    } else try o.line(&.{"lines    counted against the files as they are now"});
     if (m.partial_tail) try o.line(&.{"log      last line incomplete (still being written, or the supervisor died)"});
     if (m.bad_lines > 0) try o.line(&.{ "log      ", try std.fmt.allocPrint(a, "{d} unreadable line{s} skipped", .{ m.bad_lines, plural(m.bad_lines) }) });
 }
@@ -992,6 +1012,7 @@ fn writeShown(w: *jw.W, s: Shown) !void {
     try w.fieldStr("class", s.class.name());
     try w.fieldStr("detail", d.text);
     try w.fieldBool("unchanged_now", d.unchanged);
+    try w.fieldBool("changed_since_session", d.changed_since);
     try w.fieldBool("hidden_by_default", d.unchanged or pathclass.policy(s.class).show == .hidden);
     try w.fieldBool("original_saved", d.original_saved);
     try w.fieldOptStr("uncaptured", c.uncaptured);
@@ -1282,6 +1303,37 @@ test "tree: golden output, 80 columns, UTF-8" {
         \\what it changes is not recorded.
         \\
     , out);
+}
+
+test "show: final events mark files edited after the session" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // sha256("a=1\nb=2\n"): pkg.conf is as the session left it; pkg.log
+    // was appended to afterwards.
+    var h: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("a=1\nb=2\n", &h, .{});
+    const same = std.fmt.bytesToHex(h, .lower);
+    const head = "{\"v\":1,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":101,\"ppid\":100,\"chain\":[\"bash\"],";
+    const log = try std.mem.concat(a, u8, &.{
+        head, "\"seq\":0,\"op\":\"create\",\"path\":\"/etc/pkg.conf\",\"flags\":193,\"before\":null,\"after\":null}\n",
+        head, "\"seq\":1,\"op\":\"create\",\"path\":\"/var/log/pkg.log\",\"flags\":193,\"before\":null,\"after\":null}\n",
+        head, "\"seq\":2,\"op\":\"final\",\"path\":\"/etc/pkg.conf\",\"state\":{\"kind\":\"file\",\"sha256\":\"", &same, "\"},\"before\":null,\"after\":null}\n",
+        head, "\"seq\":3,\"op\":\"final\",\"path\":\"/var/log/pkg.log\",\"state\":{\"kind\":\"file\",\"sha256\":\"00\"},\"before\":null,\"after\":null}\n",
+    });
+    const m = try model.load(std.testing.allocator, model.testing_meta, log);
+    defer freeModel(m);
+    try std.testing.expectEqual(@as(usize, 2), m.finals.count());
+    const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet, .all = true });
+    defer std.testing.allocator.free(out);
+    try expectWidth(out, 80);
+    try std.testing.expect(std.mem.find(u8, out, "(edited later: changed after the session)") != null);
+    try std.testing.expect(std.mem.find(u8, out, "/etc/pkg.conf  new, 2 lines\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "/var/log/pkg.log  new, 2 lines, edited later\n") != null);
+    const js = try showJson(std.testing.allocator, m, "finished", TestFiles.files());
+    defer std.testing.allocator.free(js);
+    try std.testing.expect(std.mem.find(u8, js, "\"changed_since_session\":true") != null);
+    try std.testing.expect(std.mem.find(u8, js, "\"changed_since_session\":false") != null);
 }
 
 test "tree: ASCII and a narrow terminal" {

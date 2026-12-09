@@ -256,6 +256,40 @@ are regenerated (`/var/cache/apt/*.bin`, man db); size-only capture for files
 opened `O_APPEND` (logs: rollback truncates to the old size); batching the
 synced events of concurrent notifications once handling is multi-threaded.
 
+### Cost of the rollback data (phase 2, step 1)
+
+Same benchmark (`test/bench/apt-install.sh apache2 3`) after phase 2 step 1
+(object identity on every event, full metadata with every original,
+`utimes` and chattr ioctls notified, `identity` and `final` events).
+Median wall time:
+
+| Machine | plain | `--fsync group` | before step 1 | `--fsync all` | before step 1 |
+|---|---|---|---|---|---|
+| hg-sandbox 7.0 | 9.15 s | 11.22 s (+23%) | 10.55 s | 25.52 s | 23.37 s |
+| hg-u24 6.8 | 8.89 s | 11.01 s (+24%) | 10.67 s | 25.07 s | 22.85 s |
+| hg-u24 5.15 | 8.97 s | 11.50 s (+28%) | 10.70 s | 26.84 s | 24.11 s |
+
+Per traced run (identical across runs on each machine):
+
+- Notifications 8955 → ~9750: dpkg sets the times of every file it unpacks
+  (`futimens`), 801–827 `utimes` events. No `setattr`: apt and dpkg do not
+  chattr.
+- Events 5756 → ~9630: + ~810 `utimes`, ~1165 `identity` (each object the
+  session created and that still existed at the next notification), ~1910
+  `final` (one per path touched). `events.jsonl` ~3.2 MB.
+- fsyncs with `group` unchanged (~218): `identity` and `final` are
+  group-committed; `utimes` events touch session-created `.dpkg-new` files
+  (prior set). With `all`, +~770 event fsyncs (the `utimes` events), hence
+  +2 s.
+- The `final` pass at session end: 320–360 ms, hashing 72–76 MB. Most of
+  that is the 56 MB `pkgcache.bin`; once caches are record-only (step 9)
+  their content need not be hashed either.
+- Handling time per run ~1.3 s (was ~1.2 s): full metadata (xattrs, flags,
+  times) of the ~55 originals, `utimes` notifications.
+
+So step 1 costs ~0.3–0.8 s per apache2 install with `group`: about half is
+the `final` pass, the rest the extra notifications.
+
 ### Fsync cost per capture (phase 1, step 6)
 
 `test/bench/capture-fsync.sh 200 3` (state dir on the root ext4 fs, virtio
@@ -359,6 +393,15 @@ notification, ~0.3 s), which the `cache` class stops copying in phase 2.
 - Concurrent syncs (proposal item 3), together with the two rollback rules
   it relies on.
 
+### For phase 3 (decided with phase 2's D4)
+
+- **Unattended rollbacks restore access first.** A user-run rollback stops
+  on any conflict before changing anything (phase 2, D4). An unattended
+  one (the `try --confirm` timer expiring, lost SSH) must not: it skips
+  conflicts and reports them, and network and firewall steps are never
+  blocked by conflicts elsewhere. Getting the operator back in comes
+  before completeness.
+
 ## Landlock spike (step 9)
 
 Goal: the session cannot modify the state dir, enforced by the kernel, even as
@@ -408,11 +451,28 @@ Capture and correctness:
   states or inverse operations.
 - **chroot / per-process root**: resolution uses `/proc/<pid>/root`, but
   `pivot_root` and mount namespaces created inside the session are untested.
-- **Not captured**: `utimensat` (timestamps), `ioctl(FS_IOC_SETFLAGS)`
-  (`chattr`), ACL and xattrs other than the one being changed (a snapshot
-  stores mode/uid/gid, not all xattrs), old flags for `file_setattr`, mounts,
-  kernel modules, sysctl, netfilter/network state (not on the roadmap),
-  `ptrace`/`process_vm_writev` into processes outside the session.
+- **Not captured**: sysctl, netfilter and routing state (phase 2 steps
+  12, 13), `ptrace`/`process_vm_writev` into processes outside the session.
+  Timestamps, `chattr` flags, all xattrs and ACLs of originals, and old
+  flags for `file_setattr` are captured since phase 2 step 1.
+- **chattr through other ioctl numbers**: only `FS_IOC_SETFLAGS`
+  (0x40086602) and `FS_IOC_FSSETXATTR` (0x401c5820) are notified.
+  `FS_IOC32_SETFLAGS` (0x40046602) is the same operation for 32-bit
+  callers; its only route is the compat (i386/x32) syscall entry, which the
+  filter already kills; from the kernel source (`fs/ioctl.c`, ext4), a
+  64-bit caller using it gets `ENOTTY` (not verified on a machine).
+  Filesystem-specific ioctls that change other inode state (btrfs property
+  ioctls, `XFS_IOC_SWAPEXT`, ...) are not notified.
+- **`held` race**: at a checkpoint, a file held open for writing is copied
+  while its holder may be writing; the saved state can contain part of a
+  concurrent write (`docs/events.md` → Checkpoints).
+- **Kernel state outside phase 2** (known gaps, neither recorded nor
+  rolled back): kernel modules loaded or unloaded during the session
+  (`modprobe`, `insmod`, `rmmod`, and modules the kernel autoloads when the
+  session needs them), mounts (`mount`, `umount`, bind mounts, mount
+  namespaces the session creates), tc qdiscs and filters. A rollback must
+  list them as not covered when the session ran `modprobe`, `mount` or
+  `tc`.
 - **Daemons acting for the session**: `systemctl enable` is done by PID 1,
   `hostnamectl` by systemd-hostnamed, and so on. These writes are outside the
   process tree and are not seen.

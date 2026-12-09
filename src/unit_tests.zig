@@ -10,6 +10,7 @@ test {
     _ = @import("events/json.zig");
     _ = @import("events/event.zig");
     _ = @import("tx/stats.zig");
+    _ = @import("tx/fsmap.zig");
     _ = @import("capture/objset.zig");
     _ = @import("capture/pathutil.zig");
     _ = @import("landlock.zig");

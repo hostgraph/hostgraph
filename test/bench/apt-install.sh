@@ -68,10 +68,20 @@ s = json.load(open(sys.argv[1] + "/meta.json"))["stats"]
 print(s["notifications"], s["events"], s["captured_files"], s["deduplicated_files"], s["bytes_copied"], s["fsyncs"], s["group_commits"], s["uncaptured"], round(s["handle_ns"]/1e6), round(s["max_handle_ns"]/1e6, 1))
 ' "$tx")
             reasons=$(python3 "$here/sync-reasons.py" "$tx")
+            p2=$(python3 -c '
+import collections, json, os, sys
+d = sys.argv[1]
+s = json.load(open(d + "/meta.json"))["stats"]
+ops = collections.Counter(json.loads(l)["op"] for l in open(d + "/events.jsonl"))
+print("utimes=%d setattr=%d identity=%d final=%d final_ms=%.0f final_mb_hashed=%.1f log_kb=%d" % (
+    ops["utimes"], ops["setattr"], s["identity_events"], s["final_events"], s["final_ns"] / 1e6,
+    s["final_bytes_hashed"] / 1e6, os.path.getsize(d + "/events.jsonl") // 1024))
+' "$tx")
             rm -rf "$work/state"
         fi
         printf '%-4s %-11s %8s  %s\n' "$i" "$mode" "$wall" "$stats"
         [ "$mode" = plain ] || printf '%-4s %-11s %8s  synced: %s\n' "" "" "" "$reasons"
+        [ "$mode" = plain ] || printf '%-4s %-11s %8s  phase 2: %s\n' "" "" "" "$p2"
         echo "$mode $wall $stats" >> "$work/results"
         purge
     done

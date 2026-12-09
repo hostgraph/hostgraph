@@ -31,13 +31,16 @@ written again.
 - synced (`fdatasync`) before the syscall continues: every event with a
   non-null `before` or `to_before` (an original); every `unlink`, `rmdir`,
   `rename` and `setxattr` event unless every object it touches was created
-  in the session (see below); every `uncaptured` and `checkpoint` event (a
-  checkpoint the user was told about must survive a crash);
-- group-committed: everything else (`exec`, creates, changes to paths whose
-  original is already in the log, and removals, renames and xattr changes
-  of objects created in the session, e.g. `foo.dpkg-new -> foo` when `foo`
-  did not exist). One `fdatasync` at most `--fsync-interval` ms (default
-  50) after the oldest pending event, and at session end.
+  in the session (see below); every `uncaptured`, `checkpoint` and `held`
+  event (a checkpoint the user was told about must survive a crash, and so
+  must the states saved with it);
+- group-committed: everything else (`exec`, creates, `identity`, changes to
+  paths whose original is already in the log, and removals, renames and
+  xattr changes of objects created in the session, e.g.
+  `foo.dpkg-new -> foo` when `foo` did not exist). One `fdatasync` at most
+  `--fsync-interval` ms (default 50) after the oldest pending event, and at
+  session end. The `final` events are written once the session's processes
+  are gone and synced before `meta.json` says `finished`.
 
 "Created in the session" follows the object, not the path. The supervisor
 learns the identity of each object the session creates (dev, ino and birth
@@ -84,13 +87,14 @@ Every event has, in this order:
 | `step` | int | top-level command, see Steps below. 0 is the session root itself outside any step |
 | `pid` | int | thread group id of the acting process |
 | `ppid` | int or null | its parent's tgid as the supervisor knew it (null if unknown); exact process trees for `show` |
+| ... | | `sys`, then `id`, `of`, `fd` when present (see Object identity) |
 | `chain` | [string] | process names from the session root to the acting process (`exec` events: up to the parent). An ancestor that was never observed is `"?"` |
 | `op` | string | see below |
 | `path` | string or null | canonical absolute path (symlinks in directories resolved; the last component is resolved only if the syscall follows it) |
 | ... | | op-specific fields |
 | `prior` | int | present instead of `before` when the path was already touched in this transaction: the `seq` of the event that holds its original state |
 | `before` | object or null | state of `path` before the session first touched it; `null` = did not exist (or not applicable, see op) |
-| `after` | null | filled at commit time (phase 2); always `null` in phase 0 |
+| `after` | null | always `null`. The log is append-only, so the state at the end of the session is recorded in `final` events instead |
 
 `sys` (string) names the syscall, for diagnostics.
 
@@ -114,11 +118,92 @@ bytes) are escaped as `\udc80`–`\udcff` (Python's `surrogateescape`):
 - `same_inode_as`: hardlinks. The inode was already captured under another
   name by event `seq` N; the content saved there is the original for this
   path too. Not copied again (its current content may already be modified).
+- `atime`, `mtime`, `ctime`: `"<sec>.<9-digit nsec>"` (seconds since the
+  epoch; `ctime` cannot be restored and is there to recognise the object's
+  state). On pseudo-filesystems only these times are read.
+- `xattrs`: every extended attribute, name to base64 value, including
+  `security.*` (capabilities, SELinux/IMA labels), `trusted.*` (root only)
+  and POSIX ACLs (`system.posix_acl_access`, `system.posix_acl_default`, in
+  the kernel's binary format). `{}` when there are none. A name whose value
+  could not be read is in `xattrs_unreadable` (name to errno); when the list
+  itself could not be read, `xattrs_error` is the errno and `xattrs` is
+  missing. Filesystems without xattr support give `{}`.
+- `flags`: inode flags (`FS_IOC_GETFLAGS`, what `lsattr` shows: immutable
+  `0x10`, append-only `0x20`, nodump `0x40`, noatime `0x80`, ...); `fsx`:
+  `{"xflags","projid"}` from `FS_IOC_FSGETXATTR`. Regular files and
+  directories only (other kinds are not opened), and only where the
+  filesystem supports the ioctl.
+- In `final` states: `xattrs_sha256` replaces `xattrs`: sha256 (hex) over
+  the xattrs sorted by name, each as name, a NUL byte, the value length as
+  4 bytes little-endian, and the value. Enough to tell whether the set
+  changed after the session; the values themselves are not needed there.
 
-First-touch rule: per canonical path, the first event records `before`
-(including `null` for "did not exist"). Every later event on that path carries
-`prior` instead. So for rollback, the original state of each path is in
-exactly one event.
+First-touch rule: per canonical path and capture interval, the first event
+records `before` (including `null` for "did not exist"). Every later event
+on that path in the same interval carries `prior` instead. A session without
+checkpoints is one interval, so the original state of each path is in
+exactly one event. A checkpoint starts a new interval (see Checkpoints and
+capture intervals): the first touch after it records `before` again, the
+state at the checkpoint.
+
+## Object identity
+
+Rollback works on objects, not only paths (a renamed directory moves
+everything beneath it). Events name the object they act on:
+
+```json
+"id":{"dev":"259:1","ino":5521,"btime":"1796755212.000000005","kind":"file"}
+```
+
+- `dev`: `major:minor` of the filesystem, as `statx` reports it. Device
+  numbers can change across reboots; `meta.json` `filesystems` maps each
+  one to its mount point, filesystem type, source and UUID.
+- `ino`, `kind` (as in `before`).
+- `btime`: birth time, where the filesystem has one; otherwise `gen`, the
+  inode generation (`FS_IOC_GETVERSION`, regular files and directories);
+  neither when the filesystem offers neither. (dev, ino, btime or gen) does
+  not repeat when an inode number is reused.
+- `id`: the object at `path` as seen before the syscall, on every event
+  whose path existed then (also with `prior`). `link`: the linked inode
+  (the source). `rename`: `id` is the source, `to_id` the destination when
+  one is replaced or exchanged.
+- Objects the session creates do not exist yet when their event is written
+  (`create`, `mkdir`, `mknod`, `symlink`, `O_TMPFILE` links). Their
+  identity is looked up at the next notification after the create, or at
+  session end, and written as an `identity` event: `path`, `id`, and `of`
+  (the `seq` of the create). An object renamed or removed before the lookup
+  gets none; a rename's `id` names it instead.
+
+## Checkpoints and capture intervals
+
+`hostgraph checkpoint` writes the `checkpoint` event, then starts a new
+capture interval: the first touch of each path after it saves that path's
+state again (so a rollback to the checkpoint has it), and hardlinks are
+deduplicated per interval. Files held open for writing across the
+checkpoint are never notified again (writes through an open fd are not
+syscalls the filter sees), so at the checkpoint the supervisor walks the
+open fds of every session process (`/proc/<pid>/fd`, the session cgroup's
+processes) and, for each regular file opened for writing (`fdinfo` flags),
+writes a `held` event with its state saved now: `path`, `id`, `pid` (the
+holder), `fd`, `flags`, `before`. Synced. A process writing through that fd
+at the same moment races with the copy; the saved state can contain part
+of that write. Files beneath the state dir, unlinked files and non-regular
+files are skipped; a file whose state cannot be saved gets an `uncaptured`
+event with `for: "held"`.
+
+## End state (`final`)
+
+When the session's processes are gone, the supervisor writes one `final`
+event per path the session touched (including paths written through
+inherited fds), sorted by path: `path`, `id` (the object there now),
+`state` (a `before`-style object with the hash of the current content,
+`xattrs_sha256` instead of `xattrs`, and the full metadata; `null` when
+nothing is there), `reason` when the path could not be examined. Content
+over `--max-copy-size` and pseudo-filesystem files have no `sha256`.
+Nothing is copied. Rollback compares the host with these states to find
+changes made after the session (conflicts); `show` uses them to say when a
+file was edited after the session. A session that did not end cleanly (the
+supervisor died) has no `final` events.
 
 ## Ops
 
@@ -133,8 +218,12 @@ exactly one event.
 | `mkdir` / `rmdir` | | |
 | `chmod` / `chown` | `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `chown` family | `new_mode`; `new_uid`, `new_gid` (`-1` = unchanged) |
 | `link` / `symlink` | `link*`, `symlink*` | `path` is the new name, `target` what it points to. For `linkat(fd, "", ..., AT_EMPTY_PATH)` of an `O_TMPFILE`, `target` is the fd's description |
-| `setxattr` | set or remove an xattr (all variants incl. `setxattrat`) | `xattr` (name), `xattr_remove`, `xattr_before` (base64 of the old value, or null), `xattr_before_state` (`absent`, `too large ...`, `unreadable: errno N`) |
-| `setattr` | `file_setattr` (6.17+) | old flags are **not** recorded |
+| `setxattr` | set or remove an xattr (all variants incl. `setxattrat`) | `xattr` (name), `xattr_remove`, `xattr_before` (base64 of the old value, or null), `xattr_before_state` (`absent`, `too large ...`, `unreadable: errno N`), `xattr_new_size` and `xattr_new_sha256` (the value being set) |
+| `setattr` | inode flags: `ioctl` `FS_IOC_SETFLAGS` (`chattr`), `FS_IOC_FSSETXATTR`, `file_setattr` (6.17+) | `flags_before` / `flags_new` (`FS_IOC_SETFLAGS`), `fsx_before` / `fsx_new` (`{"xflags","projid"}`; `FS_IOC_FSSETXATTR`, `file_setattr`). Only those two ioctl requests are notified (the filter compares the low 32 bits of the request, as the kernel does) |
+| `utimes` | `utime`, `utimes`, `futimesat`, `utimensat` (incl. `futimens`, a null path with an fd) | `new_atime`, `new_mtime`: `"now"`, `"omit"` (unchanged) or `"<sec>.<nsec>"`. A call that omits both is not recorded |
+| `identity` | the identity of an object created earlier, learned now | `id`, `of` (see Object identity). Group-committed |
+| `held` | at a checkpoint, a file held open for writing | `fd`, `flags`, `before` (see Checkpoints). Synced |
+| `final` | at session end, once per touched path | `state` (see End state) |
 | `denied` | the supervisor refused the syscall with `EACCES` (writes beneath the state dir) | `for` (the op that was refused), `reason` |
 | `uncaptured` | the mutation happened (or may happen) but the original could not be saved | `for` (the op), `reason`; `before` with metadata when known |
 | `checkpoint` | `hostgraph checkpoint LABEL` inside the session | `n` (1, 2, ... per session), `label` (at most 256 bytes). `path: null`, `pid` and `step` are the caller's. Synced |
@@ -144,7 +233,7 @@ exactly one event.
 `uncaptured` reasons include: file over `--max-copy-size`; unreadable; block
 device; pseudo-filesystem (`/proc`, `/sys`, `cgroup2`, ...) path; inherited
 writable fd (at session start, `seq` 0..n, `chain: []`); open-by-handle that
-could not be resolved.
+could not be resolved; a file held open at a checkpoint (`for: "held"`).
 
 An event is written before the syscall runs, so a syscall that then fails
 (e.g. `ENOENT`, `EACCES`) still has an event.
@@ -211,7 +300,14 @@ across `sudo` and `su`; null when unset, e.g. started from a service), and
 caller's word, not proof. Also records the
 host (`hostname`, `os`, `kernel`), the full `hostgraph probe` result, and
 supervisor settings (`no_new_privs` and why, fsync policy, max copy size,
-state dir, Landlock ABI and decision).
+state dir, Landlock ABI and decision). `host.boot_id` is the kernel's boot
+id (`/proc/sys/kernel/random/boot_id`): whether the host rebooted since.
+At the end, `filesystems` maps each `dev` that appears in an `id` to
+`{"mount_point","fstype","source","uuid"}` (from `/proc/self/mountinfo`
+and `/dev/disk/by-uuid`; `uuid` null when there is none), so identities
+can be matched after a reboot renumbers devices. `stats` also counts
+`identity_events`, `held_events` (and `held_ns`), `final_events`,
+`final_ns` and `final_bytes_hashed`.
 
 ## Derived views (`hostgraph show --json`, `hostgraph list --json`)
 
@@ -225,7 +321,7 @@ use the same escaping as the log (`\udc80`–`\udcff` for non-UTF-8 bytes).
 |---|---|
 | `v`, `view` | `1`, `"show"` |
 | `txid`, `status` | `status` is meta's, except `crashed`: meta says `running` but the supervisor pid no longer runs a `hostgraph` binary |
-| `lines_against` | `"current files"`: line counts compare the saved original with the file as it is now (there is no `after` until phase 2) |
+| `lines_against` | `"current files"`: line counts compare the saved original with the file as it is now; `changed_since_session` on a change says the file differs from its `final` state |
 | `log_partial_tail`, `log_bad_lines` | the log ended without a newline (ignored); lines that did not parse (skipped) |
 | `meta` | `meta.json` as is |
 | `checkpoints` | `n`, `label`, `seq`, `ts`, `step` |
@@ -236,7 +332,10 @@ A change: `path`, `to` (renames), `change` (`created`, `changed`,
 `removed`, `renamed`, `denied`), `detail` (the text `show` prints),
 `class` (path class of the final name, see `docs/path-classes.md`),
 `unchanged_now` (opened for writing, but byte for byte the saved original
-now: lock files, `touch`), `hidden_by_default` (unchanged now or in a
+now: lock files, `touch`), `changed_since_session` (the file now differs
+from the content its `final` event recorded: it was edited after the
+session, and the line counts include that; false without a `final`
+event), `hidden_by_default` (unchanged now or in a
 hidden class; text output leaves it out unless `--all`),
 `original_saved`, `uncaptured` (reason or null), `lines` (`added`,
 `removed`, `approximate`, or null when not computed: not text, over 1 MiB,

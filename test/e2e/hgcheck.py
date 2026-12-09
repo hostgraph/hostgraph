@@ -13,7 +13,10 @@ import stat
 REQUIRED = ("v", "seq", "ts", "step", "pid", "chain", "op", "path", "before", "after")
 OPS = {"exec", "create", "write", "truncate", "unlink", "rename", "mkdir", "rmdir",
        "chmod", "chown", "link", "symlink", "setxattr", "setattr", "denied", "uncaptured",
-       "checkpoint", "step", "step_end"}
+       "checkpoint", "step", "step_end", "utimes", "identity", "held", "final"}
+# Ops that are not changes made by the session.
+MARKERS = {"exec", "denied", "checkpoint", "step", "step_end", "identity", "held", "final"}
+CREATES = {"create", "mkdir", "symlink", "link"}
 
 
 def env(name):
@@ -51,6 +54,61 @@ class Tx:
                 if b and b.get("sha256"):
                     self.check_blob(b["sha256"], b.get("size"))
             self.events.append(ev)
+        self.check_phase2()
+
+    def check_phase2(self):
+        """Rollback data (phase 2 step 1), checked for every scenario:
+        identities are well formed and their devices are in meta.json's
+        filesystems; `identity` points back at the create it completes; a
+        cleanly finished session has a `final` event for every path it
+        touched, after all other events."""
+        import re
+        fs = self.meta.get("filesystems")
+        finished = self.meta.get("status") == "finished"
+        for e in self.events:
+            for k in ("id", "to_id"):
+                i = e.get(k)
+                if i is None:
+                    continue
+                assert re.fullmatch(r"\d+:\d+", i["dev"]), e
+                assert isinstance(i["ino"], int) and i["kind"], e
+                assert not ("btime" in i and "gen" in i), e
+                if "btime" in i:
+                    assert re.fullmatch(r"-?\d+\.\d{9}", i["btime"]), e
+                if finished:
+                    assert fs is not None and i["dev"] in fs, f"{i['dev']} not in meta filesystems {fs}"
+            if e["op"] == "identity":
+                c = self.events[e["of"]]
+                assert c["op"] in CREATES | {"rename", "uncaptured"} or c.get("flags", 0) & 0o100, (e, c)
+                assert c["path"] == e["path"] or c.get("to") == e["path"], (e, c)
+                assert "id" in e, e
+        if not finished:
+            return
+        finals = {}
+        first_final = None
+        for e in self.events:
+            if e["op"] == "final":
+                if first_final is None:
+                    first_final = e["seq"]
+                assert e["path"] not in finals, f"two final events for {e['path']}"
+                finals[e["path"]] = e
+                assert "state" in e, e
+                st = e["state"]
+                if st and st["kind"] == "file" and "sha256" in st:
+                    assert re.fullmatch(r"[0-9a-f]{64}", st["sha256"]), e
+            elif first_final is not None:
+                raise AssertionError(f"event after the first final event: {e}")
+        for e in self.events:
+            if e["op"] in MARKERS or e["op"] == "uncaptured" and e.get("for") is None:
+                continue
+            for p in (e.get("path"), e.get("to")):
+                sd = self.meta.get("supervisor", {}).get("state_dir_canonical") or "\0"
+                if p is not None and not p.startswith(sd):
+                    assert p in finals, f"no final event for {p} ({e['op']} seq {e['seq']})"
+
+    def final(self, path):
+        """The state the session left at path (None: nothing there)."""
+        return self.one(op="final", path=path)["state"]
 
     # ---------------------------------------------------------------- queries
     def find(self, **kw):

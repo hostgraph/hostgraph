@@ -34,6 +34,10 @@ pub const Op = enum {
     checkpoint,
     step,
     step_end,
+    utimes,
+    identity,
+    held,
+    final,
     unknown,
 };
 
@@ -145,6 +149,10 @@ pub const Model = struct {
     steps: []Step = &.{},
     checkpoints: []Checkpoint = &.{},
     originals: std.StringHashMapUnmanaged(Original) = .empty,
+    /// path -> `state` of its `final` event (the object at the path when the
+    /// session ended; `.null`: nothing there). Empty for logs written before
+    /// `final` events existed, or when the session did not end cleanly.
+    finals: std.StringHashMapUnmanaged(Value) = .empty,
 
     pub fn deinit(m: *Model) void {
         m.arena.deinit();
@@ -162,6 +170,14 @@ pub const Model = struct {
     /// `.before == .null`: did not exist).
     pub fn original(m: *const Model, path: []const u8) ?Original {
         return m.originals.get(path);
+    }
+
+    /// The sha256 the file at `path` had when the session ended, if a
+    /// `final` event recorded it.
+    pub fn finalSha(m: *const Model, path: []const u8) ?[]const u8 {
+        const st = m.finals.get(path) orelse return null;
+        if (st != .object) return null;
+        return Value.str(st.get("sha256"));
     }
 
     pub fn stepByN(m: *const Model, n: u32) ?*const Step {
@@ -288,7 +304,11 @@ fn replay(m: *Model) !void {
     for (m.events) |*e| {
         const p = e.path orelse continue;
         switch (e.op) {
-            .exec, .checkpoint, .step, .step_end, .unknown => continue,
+            .final => {
+                try m.finals.put(a, p, e.raw.get("state") orelse .null);
+                continue;
+            },
+            .exec, .checkpoint, .step, .step_end, .unknown, .identity, .held => continue,
             else => {},
         }
         // Existence of `path` before the event.
@@ -313,7 +333,7 @@ fn replay(m: *Model) !void {
         e.post = e.pre;
         e.to_post = e.to_pre;
         if (e.op != .denied) switch (e.eff) {
-            .create, .mkdir, .link, .symlink, .write, .truncate, .chmod, .chown, .setxattr, .setattr => e.post = true,
+            .create, .mkdir, .link, .symlink, .write, .truncate, .chmod, .chown, .setxattr, .setattr, .utimes => e.post = true,
             .unlink, .rmdir => e.post = false,
             .rename => {
                 if (Value.boolean(e.raw.get("exchange"))) {
@@ -382,6 +402,13 @@ fn buildProcsAndSteps(m: *Model) !void {
     var steps: std.AutoArrayHashMapUnmanaged(u32, Step) = .empty;
     var cps: std.ArrayList(Checkpoint) = .empty;
     for (m.events, 0..) |*e, idx| {
+        // Records written by the supervisor itself (end state, identities
+        // learned later, files held at a checkpoint) are not activity of a
+        // process or a step.
+        switch (e.op) {
+            .identity, .final, .held => continue,
+            else => {},
+        }
         const g = try m.procs.getOrPut(a, e.pid);
         if (!g.found_existing) {
             g.value_ptr.* = .{
@@ -473,7 +500,7 @@ pub fn changes(m: *const Model, a: std.mem.Allocator, idxs: []const u32) ![]Chan
     for (idxs) |i| {
         const e = &m.events[i];
         switch (e.op) {
-            .exec, .checkpoint, .step, .step_end, .unknown => continue,
+            .exec, .checkpoint, .step, .step_end, .unknown, .identity, .held, .final => continue,
             else => {},
         }
         const p = e.path orelse continue;
@@ -516,6 +543,7 @@ pub fn changes(m: *const Model, a: std.mem.Allocator, idxs: []const u32) ![]Chan
                 ag.mutated = true;
                 ag.xattr = true;
             },
+            .utimes => ag.mutated = true,
             .unlink, .rmdir => ag.mutated = true,
             .rename => {
                 ag.mutated = true;
@@ -623,7 +651,7 @@ pub fn fateAfter(m: *const Model, path: []const u8, seq: u64, step: u32) ?Fate {
     for (m.events) |*e| {
         if (e.seq <= seq) continue;
         switch (e.op) {
-            .exec, .checkpoint, .step, .step_end, .unknown, .denied => continue,
+            .exec, .checkpoint, .step, .step_end, .unknown, .denied, .identity, .held, .final => continue,
             else => {},
         }
         if (e.path) |p| if (std.mem.eql(u8, p, path)) {

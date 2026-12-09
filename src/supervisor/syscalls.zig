@@ -46,7 +46,20 @@ pub const Kind = enum {
     setxattrat,
     removexattrat,
     file_setattr,
+    utime,
+    utimes,
+    futimesat,
+    utimensat,
+    ioctl,
 };
+
+/// ioctl requests that change inode flags (chattr). Only these reach the
+/// supervisor; every other ioctl is allowed in the kernel. The request is
+/// an `unsigned int` in the kernel, so the filter compares the low 32 bits
+/// of the argument, as the kernel does.
+pub const FS_IOC_SETFLAGS: u32 = 0x40086602;
+pub const FS_IOC_FSSETXATTR: u32 = 0x401c5820;
+pub const ioctl_requests = [_]u32{ FS_IOC_SETFLAGS, FS_IOC_FSSETXATTR };
 
 pub const Entry = struct {
     kind: Kind,
@@ -55,6 +68,10 @@ pub const Entry = struct {
     /// contains one of the open write flags; otherwise the syscall is allowed
     /// in the kernel without a round trip to the supervisor.
     flags_arg: ?u3 = null,
+    /// If set, the filter notifies only when this argument (low 32 bits)
+    /// equals one of `match_values`.
+    match_arg: ?u3 = null,
+    match_values: []const u32 = &.{},
 };
 
 fn nr(comptime s: X64) u32 {
@@ -103,6 +120,11 @@ pub const entries = [_]Entry{
     .{ .kind = .setxattrat, .nr = nr(.setxattrat) }, // 6.13+
     .{ .kind = .removexattrat, .nr = nr(.removexattrat) }, // 6.13+
     .{ .kind = .file_setattr, .nr = nr(.file_setattr) }, // 6.17+
+    .{ .kind = .utime, .nr = nr(.utime) },
+    .{ .kind = .utimes, .nr = nr(.utimes) },
+    .{ .kind = .futimesat, .nr = nr(.futimesat) },
+    .{ .kind = .utimensat, .nr = nr(.utimensat) },
+    .{ .kind = .ioctl, .nr = nr(.ioctl), .match_arg = 1, .match_values = &ioctl_requests },
 };
 
 /// Syscalls denied with an errno, never notified.

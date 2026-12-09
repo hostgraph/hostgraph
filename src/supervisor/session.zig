@@ -38,6 +38,8 @@ const control = @import("control.zig");
 const shellrc = @import("shellrc.zig");
 const procs_mod = @import("procs.zig");
 const userinfo = @import("../userinfo.zig");
+const fsmap = @import("../tx/fsmap.zig");
+const capmeta = @import("../capture/meta.zig");
 
 pub const VERSION = "0.0.0-phase1";
 
@@ -143,6 +145,10 @@ const Meta = struct {
     end_reason: ?[]const u8 = null,
     checkpoints: u32 = 0,
     user: User = .{},
+    boot_id: []const u8 = "",
+    /// Devices named by event ids (capture.Handler.devs), mapped to
+    /// filesystems in meta.json once the session has ended.
+    devs: ?*const std.AutoHashMapUnmanaged(u64, void) = null,
 
     fn write(m: *const Meta, gpa: std.mem.Allocator) void {
         var buf: std.ArrayList(u8) = .empty;
@@ -185,7 +191,15 @@ const Meta = struct {
         try w.fieldStr("hostname", m.hostname);
         try w.fieldStr("os", m.os);
         try w.fieldStr("kernel", m.probe.kernelStr());
+        try w.fieldStr("boot_id", m.boot_id);
         try w.endObject();
+        if (m.devs) |d| {
+            var keys: std.ArrayList(u64) = .empty;
+            defer keys.deinit(gpa);
+            var it = d.keyIterator();
+            while (it.next()) |k| try keys.append(gpa, k.*);
+            try fsmap.write(&w, gpa, keys.items);
+        }
         try w.key("supervisor");
         try w.beginObject();
         try w.fieldStr("version", VERSION);
@@ -253,6 +267,11 @@ fn readUser(gpa: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8) User {
         if (std.mem.startsWith(u8, s, "SUDO_USER=") and s.len > "SUDO_USER=".len) u.sudo_user = s["SUDO_USER=".len..];
     }
     return u;
+}
+
+fn readBootId(buf: []u8) []const u8 {
+    const s = sys.readFile("/proc/sys/kernel/random/boot_id", buf) catch return "";
+    return std.mem.trim(u8, s, " \n");
 }
 
 fn readOsName(buf: []u8) []const u8 {
@@ -326,6 +345,9 @@ const Ctl = struct {
                 ev.label = label;
                 const seq = ctl.handler.emit(ev, true) catch return .{ .text = "err cannot write the event log" };
                 ctl.meta.checkpoints += 1;
+                // A new capture interval, and the files held open for
+                // writing right now (synced before the reply).
+                capture.checkpointCapture(ctl.handler);
                 return .{ .text = std.fmt.bufPrint(out, "ok {d} {d}", .{ ctl.meta.checkpoints, seq }) catch "ok" };
             },
             .end => {
@@ -490,6 +512,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     var uts: sys.Utsname = undefined;
     sys.uname(&uts);
     var os_buf: [128]u8 = undefined;
+    var boot_buf: [64]u8 = undefined;
     var meta = Meta{
         .tx = &tx,
         .opts = &opts,
@@ -504,6 +527,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         .os = readOsName(&os_buf),
         .state_canon = state_canon,
         .user = readUser(gpa, opts.envp),
+        .boot_id = readBootId(&boot_buf),
     };
     if (ruleset) |r| {
         meta.landlock_rules = r.rules;
@@ -527,6 +551,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
             .for_op = .write,
             .flags = f.flags,
             .reason = reason,
+            .id = capmeta.idOf(&f.stx, null),
             .before = .{
                 .kind = .file,
                 .mode = f.stx.mode & 0o7777,
@@ -603,7 +628,11 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         .created = .{ .gpa = gpa },
         .pending = .{ .gpa = gpa },
         .start = meta.start,
+        .cgroup = cg_path,
     };
+    // Inherited writable fds can change their files during the session:
+    // their state at the end goes into `final` events too.
+    for (inherited[0..n_inherited]) |*f| handler.noteInherited(f.path[0..f.path_len], capmeta.idOf(&f.stx, null));
     var ctl = Ctl{ .gpa = gpa, .kind = opts.kind, .handler = &handler, .procs = &procs, .meta = &meta, .root_pid = pid };
 
     var root_done = false;
@@ -678,7 +707,12 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     }
 
     sys.close(listener);
+    // The end state of every touched path (rollback's expectations), then
+    // one fdatasync for everything group-committed, before meta.json says
+    // `finished`: a finished transaction always has its `final` events.
+    handler.writeFinal();
     writer.flush();
+    meta.devs = &handler.devs;
     meta.end = sys.clockRealtime();
     meta.status = "finished";
     meta.exit_code = root_status;

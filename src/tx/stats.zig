@@ -88,6 +88,18 @@ pub const Stats = struct {
     created_tracked: u64 = 0,
     created_untracked: u64 = 0,
 
+    // Phase 2 capture data.
+    /// `identity` events (objects created in the session, identity learned).
+    identity_events: u64 = 0,
+    /// `held` events (files open for writing at a checkpoint) and time spent.
+    held_events: u64 = 0,
+    held_ns: u64 = 0,
+    /// `final` events at session end, time for the whole pass, and bytes
+    /// read to hash file contents for them.
+    final_events: u64 = 0,
+    final_ns: u64 = 0,
+    final_bytes_hashed: u64 = 0,
+
     pub fn deferred(s: *Stats, reason: event.SyncReason) void {
         switch (reason) {
             .unlink => s.deferred_unlink += 1,

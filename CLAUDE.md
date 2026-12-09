@@ -91,13 +91,22 @@ One JSON object per line, schema versioned (`"v":1`). Minimum fields:
 - `chain`: process ancestry from the session root, built from execve events.
 - `op`: `exec`, `create`, `write`, `truncate`, `unlink`, `rename`, `mkdir`,
   `rmdir`, `chmod`, `chown`, `link`, `symlink`, `setxattr`, `setattr`,
-  `denied`, `uncaptured` (we saw it but could not save the original, with a
-  reason); session markers `checkpoint`, `step` (with the typed line),
-  `step_end`.
-- `before` is recorded on the first touch of a path only; later events on the
-  same path carry `prior` (the seq of that first event), so each path's
-  original state is in exactly one event.
-- `after` is filled at commit time (hash of the final state), not at syscall time.
+  `utimes`, `denied`, `uncaptured` (we saw it but could not save the
+  original, with a reason); session markers `checkpoint`, `step` (with the
+  typed line), `step_end`; rollback data `identity` (a created object's
+  identity, learned after the create), `held` (a file open for writing
+  across a checkpoint, saved then), `final` (per touched path, its state at
+  session end).
+- `id`: the object an event touches, as (dev, ino, btime or inode
+  generation); `meta.json` `filesystems` maps each dev to a mount point and
+  UUID so identities survive a reboot.
+- `before` is recorded on the first touch of a path per capture interval;
+  later events on the same path carry `prior` (the seq of that first
+  event). A checkpoint starts a new interval, so without checkpoints each
+  path's original state is in exactly one event. `before` carries full
+  metadata: times, every xattr (incl. `security.*`, ACLs), inode flags.
+- `after` stays `null`: the log is append-only, the end state is in the
+  `final` events (phase 2, D1).
 
 The full schema (all fields, escaping of non-UTF-8 paths, fsync policies) is in
 `docs/events.md`. Change it there and here together.
@@ -239,26 +248,17 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
   size/hash); otherwise it is skipped and reported. This handles syscalls
   that failed after their event was logged, and makes rollback idempotent
   after a crash in the middle of it (invariant 5).
-- **Events must carry those post-state expectations.** Missing today:
-  - object identity: `before` has `ino` but no `dev` and no `btime`, and
-    events with `prior` carry no identity at all. Every event needs the
-    (dev, ino, btime) of each object it touches, as seen before the syscall;
-  - renames: the source's identity when the source has `prior`; the
-    destination's identity when it is replaced or exchanged;
-  - creates (`create`, `mkdir`, `mknod`, `symlink`, `link`, `O_TMPFILE`
-    links): the new object's identity is unknown when the event is written
-    (before the syscall); it must be learned afterwards (next notification
-    on that path, or at session end) and recorded;
-  - `link`: the identity of the linked inode;
-  - content changes (`write`, `truncate`, fd writes after open): no
-    post-state until commit (`after`); a crashed session has only identity
-    to compare;
-  - `setxattr`: the new value (or its hash); `setattr`: old and new flags;
-  - `unlink`/`rmdir` with `prior`: what was removed (identity, kind).
-- **Full metadata with every original**: atime/mtime (ctime cannot be
-  restored), all xattrs including `security.*` and POSIX ACLs
-  (`system.posix_acl_*`), and inode flags (`FS_IOC_GETFLAGS` /
-  `file_getattr`).
+- **Events carry those post-state expectations** (implemented,
+  `docs/events.md` → Object identity, End state): `id` on every event
+  whose object existed (also with `prior`), `to_id` for replaced rename
+  destinations, `identity` events for created objects, the linked inode's
+  `id` on `link`, the new value's hash on `setxattr`, old and new flags on
+  `setattr`, requested times on `utimes`, and `final` events with the end
+  state of every touched path. A crashed session has no `final` events,
+  only identities to compare.
+- **Full metadata with every original** (implemented): atime/mtime/ctime
+  (ctime cannot be restored), all xattrs including `security.*` and POSIX
+  ACLs, inode flags and xflags/project id.
 - **Regenerable paths are recorded but never copied**: apt's
   `/var/cache/apt/pkgcache.bin` and `srcpkgcache.bin`, `/var/lib/apt/lists/`.
   Their events say so explicitly; rollback does not restore them.
@@ -311,12 +311,13 @@ src/
     resolve.zig         # path resolution from the tracee's view via /proc/<pid>/{root,cwd,fd}
     undo.zig            # content-addressed undo store (hash, copy, fsync, rename)
     objset.zig          # objects created in the session (dev, ino, btime): group-commit rule
+    meta.zig            # full metadata (times, xattrs, flags) and object identity (dev, ino, btime|gen)
     pathutil.zig        # pure path helpers
   events/               # event types + encoder, JSON writer, JSONL writer with fsync
   view/                 # pure, unit-tested: jsonread (exact bytes back), model (replay,
                         #   steps, net changes), diff (Myers line counts), render (text, JSON),
                         #   tz (TZif and POSIX TZ, local time without libc)
-  tx/                   # transaction dir, meta.json, stats
+  tx/                   # transaction dir, meta.json, stats, fsmap (dev -> mount point, UUID)
 bpf/                    # C BPF programs (later)
 test/
   remote.sh             # build here, run the e2e suite on one or more targets (matrix)
