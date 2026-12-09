@@ -8,6 +8,7 @@ const sys = @import("../linux/sys.zig");
 const model = @import("../view/model.zig");
 const render = @import("../view/render.zig");
 const diff = @import("../view/diff.zig");
+const tz = @import("../view/tz.zig");
 
 pub const usage_view =
     \\  hostgraph list [--state-dir DIR] [--json]
@@ -42,9 +43,43 @@ fn utf8Locale(envp: [*:null]const ?[*:0]const u8) bool {
     return false;
 }
 
-fn style(envp: [*:null]const ?[*:0]const u8, all: bool) render.Style {
+fn style(a: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8, all: bool) render.Style {
     const w: usize = if (sys.termCols(1)) |c| c else 80;
-    return .{ .utf8 = utf8Locale(envp), .width = @max(w, 20), .all = all };
+    return .{ .utf8 = utf8Locale(envp), .width = @max(w, 20), .all = all, .zone = loadZone(a, envp) };
+}
+
+/// The local time zone, as libc would pick it: TZ unset means
+/// /etc/localtime; TZ empty means UTC; TZ=[:]Area/City (or an absolute
+/// path) names a TZif file; anything else is read as a POSIX TZ string.
+/// Whatever cannot be read falls back to UTC, which the output names.
+fn loadZone(a: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8) *const tz.Zone {
+    const z = a.create(tz.Zone) catch return &tz.Zone.utc;
+    const v = getenv(envp, "TZ") orelse {
+        z.* = zoneFile(a, "/etc/localtime") orelse return &tz.Zone.utc;
+        return z;
+    };
+    const name = if (v.len > 0 and v[0] == ':') v[1..] else v;
+    if (name.len == 0) return &tz.Zone.utc;
+    if (name[0] == '/') {
+        z.* = zoneFile(a, name) orelse return &tz.Zone.utc;
+        return z;
+    }
+    if (std.mem.find(u8, name, "..") == null) {
+        if (std.fmt.allocPrint(a, "/usr/share/zoneinfo/{s}", .{name})) |path| {
+            if (zoneFile(a, path)) |zf| {
+                z.* = zf;
+                return z;
+            }
+        } else |_| {}
+    }
+    const p = tz.parsePosix(name) catch return &tz.Zone.utc;
+    z.* = .{ .posix = p };
+    return z;
+}
+
+fn zoneFile(a: std.mem.Allocator, path: []const u8) ?tz.Zone {
+    const data = readAll(a, path, 1 << 20) catch return null;
+    return tz.parseTzif(a, data) catch null;
 }
 
 /// Whole file, up to `max` bytes.
@@ -233,6 +268,7 @@ pub fn list(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
     const a = arena.allocator();
     const ids = txids(a, o.state_dir) catch return fail(1, "cannot read {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
     var rows: std.ArrayList(render.Row) = .empty;
+    const lst = style(a, envp, false);
     for (ids) |id| {
         const m = loadTx(gpa, o.state_dir, id) catch {
             rows.append(a, .{ .txid = id, .kind = "?", .status = "unreadable", .steps = 0, .changes = 0, .command = "" }) catch return 1;
@@ -240,17 +276,19 @@ pub fn list(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
         };
         defer freeTx(gpa, m);
         const st = render.status(m, supervisorAlive(m));
-        var row = render.rowOf(a, m, st) catch return 1;
+        var row = render.rowOf(a, m, st, lst) catch return 1;
         // The row outlives the model: copy its strings.
         row.txid = a.dupe(u8, row.txid) catch return 1;
         row.kind = a.dupe(u8, row.kind) catch return 1;
         row.status = a.dupe(u8, row.status) catch return 1;
         row.command = a.dupe(u8, row.command) catch return 1;
+        row.user = a.dupe(u8, row.user) catch return 1;
+        row.started = a.dupe(u8, row.started) catch return 1;
         if (row.start) |s| row.start = a.dupe(u8, s) catch return 1;
         if (row.end) |s| row.end = a.dupe(u8, s) catch return 1;
         rows.append(a, row) catch return 1;
     }
-    const out = (if (o.json) render.listJson(a, rows.items) else render.list(a, rows.items, style(envp, false))) catch return 1;
+    const out = (if (o.json) render.listJson(a, rows.items) else render.list(a, rows.items, lst)) catch return 1;
     sys.writeAll(1, out) catch {};
     return 0;
 }
@@ -279,9 +317,9 @@ pub fn show(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
     const out = (if (o.json)
         render.showJson(a, m, st, files)
     else if (o.tree)
-        render.tree(a, m, st, files, style(envp, o.all))
+        render.tree(a, m, st, files, style(a, envp, o.all))
     else
-        render.show(a, m, st, files, style(envp, o.all))) catch return fail(1, "out of memory", .{});
+        render.show(a, m, st, files, style(a, envp, o.all))) catch return fail(1, "out of memory", .{});
     sys.writeAll(1, out) catch {};
     return 0;
 }

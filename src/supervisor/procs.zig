@@ -8,6 +8,10 @@
 //!   belongs to that line's step, with all its descendants, even if it first
 //!   acts after the line ended (`cmd &`). What the root does itself belongs to
 //!   the open line, or to step 0 between lines.
+//! - Startup (bash with hooks, `startup`): everything the shell starts before
+//!   the first typed line (~/.bashrc: lesspipe, dircolors, ...; the first
+//!   prompt's PROMPT_COMMAND and PS1 substitutions) is step 0, so typed lines
+//!   start at step 1. Startup ends with the first line-start report.
 //! - Process rule (no line covers it: sh, `trace`, bash without hooks, prompt
 //!   command substitutions): each direct child of the root gets its own step.
 //!   That step is allocated lazily, when the first event needs it, so
@@ -60,6 +64,11 @@ pub const Procs = struct {
     supervisor: i32,
     next_step: u32 = 1,
     lines: std.ArrayList(Line) = .empty,
+    /// bash with step hooks: children created before the first prompt are
+    /// step 0 (see the module comment).
+    startup: bool = false,
+    /// Key of the first hook report; null while the shell starts up.
+    startup_end: ?Key = null,
 
     pub fn deinit(p: *Procs) void {
         var it = p.map.valueIterator();
@@ -87,7 +96,7 @@ pub const Procs = struct {
             step = 0;
         } else if (ppid == p.root) {
             anchor = tgid;
-            step = if (start) |k| p.lineFor(k) else null;
+            step = if (start) |k| p.lineFor(k) orelse p.startupStep(k) else null;
         } else if (p.map.getPtr(ppid)) |parent| {
             anchor = parent.anchor;
             step = parent.step;
@@ -109,6 +118,12 @@ pub const Procs = struct {
         return null;
     }
 
+    fn startupStep(p: *const Procs, k: Key) ?u32 {
+        if (!p.startup) return null;
+        const e = p.startup_end orelse return 0;
+        return if (Key.lessThan(k, e)) 0 else null;
+    }
+
     fn openLine(p: *Procs) ?*Line {
         if (p.lines.items.len == 0) return null;
         const l = &p.lines.items[p.lines.items.len - 1];
@@ -125,6 +140,7 @@ pub const Procs = struct {
     /// line's commands). Closes a line left open (hook removed). Returns the
     /// new step.
     pub fn startLine(p: *Procs, start: Key) !u32 {
+        if (p.startup_end == null) p.startup_end = start;
         if (p.openLine()) |l| l.end = start;
         const step = p.next_step;
         p.next_step += 1;
@@ -278,6 +294,35 @@ test "typed lines: creation order decides, not activity time" {
     const s3 = try p.startLine(.{ .ticks = 90, .pid = 130 });
     try std.testing.expectEqual(@as(?Key, Key{ .ticks = 90, .pid = 130 }), p.lines.items[1].end);
     try std.testing.expectEqual(s3, p.currentLineStep());
+}
+
+test "startup up to the first typed line is step 0" {
+    const gpa = std.testing.allocator;
+    var p = Procs{ .gpa = gpa, .root = 100, .supervisor = 99, .startup = true };
+    defer p.deinit();
+    _ = try p.observe(100, 99, "bash", null);
+    _ = try p.observe(101, 100, "lesspipe", .{ .ticks = 10, .pid = 101 });
+    try std.testing.expectEqual(@as(u32, 0), p.stepOf(101));
+    // First PROMPT_COMMAND report (before the first prompt): no line open.
+    try std.testing.expectEqual(@as(?u32, null), p.endLine(.{ .ticks = 20, .pid = 102 }));
+    // The first prompt's PS1 substitution: still startup.
+    _ = try p.observe(104, 100, "git", .{ .ticks = 21, .pid = 104 });
+    try std.testing.expectEqual(@as(u32, 0), p.stepOf(104));
+    // The first typed line is step 1.
+    try std.testing.expectEqual(@as(u32, 1), try p.startLine(.{ .ticks = 30, .pid = 105 }));
+    // A child that was created during startup but acts later: still step 0.
+    _ = try p.observe(103, 101, "sh", null);
+    try std.testing.expectEqual(@as(u32, 0), p.stepOf(103));
+    // A PS1 substitution between lines: process rule.
+    try std.testing.expectEqual(@as(?u32, 1), p.endLine(.{ .ticks = 40, .pid = 106 }));
+    _ = try p.observe(107, 100, "git", .{ .ticks = 41, .pid = 107 });
+    try std.testing.expectEqual(@as(u32, 2), p.stepOf(107));
+    // Without `startup` the same child gets a process-rule step.
+    var q = Procs{ .gpa = gpa, .root = 100, .supervisor = 99 };
+    defer q.deinit();
+    _ = try q.observe(100, 99, "bash", null);
+    _ = try q.observe(101, 100, "lesspipe", .{ .ticks = 10, .pid = 101 });
+    try std.testing.expectEqual(@as(u32, 1), q.stepOf(101));
 }
 
 test "orphans and pid reuse" {

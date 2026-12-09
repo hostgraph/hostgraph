@@ -116,6 +116,8 @@ pub const Change = struct {
     to: ?[]const u8 = null,
     kind: Kind,
     first_seq: u64,
+    /// Last event on the path (renamed: on the final name) in the scope.
+    last_seq: u64,
     /// The process that left the path this way (last event on it).
     pid: i32,
     uncaptured: ?[]const u8 = null,
@@ -443,6 +445,7 @@ fn buildProcsAndSteps(m: *Model) !void {
 const Agg = struct {
     path: []const u8,
     first_seq: u64,
+    last_seq: u64,
     pre: bool,
     post: bool,
     last_pid: i32,
@@ -560,6 +563,7 @@ pub fn changes(m: *const Model, a: std.mem.Allocator, idxs: []const u32) ![]Chan
                 g.kind = .renamed;
                 g.rename_to = t;
                 g.last_pid = tg.last_pid;
+                g.last_seq = tg.last_seq;
                 g.content = g.content or tg.content;
                 if (tg.mode_to) |x| g.mode_to = x;
                 if (tg.uid_to) |x| g.uid_to = x;
@@ -579,6 +583,7 @@ pub fn changes(m: *const Model, a: std.mem.Allocator, idxs: []const u32) ![]Chan
             .to = if (k == .renamed) g.rename_to else null,
             .kind = k,
             .first_seq = g.first_seq,
+            .last_seq = g.last_seq,
             .pid = g.last_pid,
             .uncaptured = g.uncaptured,
             .created_by = g.created_by,
@@ -596,10 +601,45 @@ pub fn changes(m: *const Model, a: std.mem.Allocator, idxs: []const u32) ![]Chan
 
 fn touch(aggs: *std.StringArrayHashMapUnmanaged(Agg), a: std.mem.Allocator, p: []const u8, seq: u64, pre: bool, post: bool, pid: i32) !*Agg {
     const g = try aggs.getOrPut(a, p);
-    if (!g.found_existing) g.value_ptr.* = .{ .path = p, .first_seq = seq, .pre = pre, .post = post, .last_pid = pid };
+    if (!g.found_existing) g.value_ptr.* = .{ .path = p, .first_seq = seq, .last_seq = seq, .pre = pre, .post = post, .last_pid = pid };
     g.value_ptr.post = post;
+    g.value_ptr.last_seq = seq;
     g.value_ptr.last_pid = pid;
     return g.value_ptr;
+}
+
+pub const Fate = struct {
+    kind: enum { removed, renamed, changed_again },
+    to: ?[]const u8 = null,
+    step: u32,
+};
+
+/// What happened to `path` after the event `seq`, in later steps: the first
+/// removal or rename away (why it may be gone now), otherwise the first
+/// later step that changed it again (line counts are against the current
+/// file). null: nothing later touched it.
+pub fn fateAfter(m: *const Model, path: []const u8, seq: u64, step: u32) ?Fate {
+    var again: ?u32 = null;
+    for (m.events) |*e| {
+        if (e.seq <= seq) continue;
+        switch (e.op) {
+            .exec, .checkpoint, .step, .step_end, .unknown, .denied => continue,
+            else => {},
+        }
+        if (e.path) |p| if (std.mem.eql(u8, p, path)) {
+            switch (e.eff) {
+                .unlink, .rmdir => return .{ .kind = .removed, .step = e.step },
+                .rename => if (!Value.boolean(e.raw.get("exchange"))) return .{ .kind = .renamed, .to = e.to, .step = e.step },
+                else => {},
+            }
+            if (again == null and e.step != step) again = e.step;
+        };
+        if (e.to) |t| if (std.mem.eql(u8, t, path) and again == null and e.step != step) {
+            again = e.step;
+        };
+    }
+    if (again) |s| return .{ .kind = .changed_again, .step = s };
+    return null;
 }
 
 /// Indexes of every event (whole-session scope).
@@ -612,7 +652,7 @@ pub fn allEvents(m: *const Model, a: std.mem.Allocator) ![]u32 {
 // ----------------------------------------------------------------- tests
 
 pub const testing_meta =
-    \\{"v":1,"txid":"20261209T101512.031Z-a1b2c3","mode":"transact","kind":"shell","status":"finished","command":["bash","--rcfile","/s/tx/x/shellrc","-i"],"shell":"/usr/bin/bash","start":"2026-12-09T10:15:12.031Z","end":"2026-12-09T10:16:24.500Z","exit_code":0,"end_reason":"exit","checkpoints":1,"host":{"hostname":"box","os":"Ubuntu 26.04.1 LTS","kernel":"7.0.0"},"supervisor":{"pid":100,"root_pid":101}}
+    \\{"v":1,"txid":"20261209T101512.031Z-a1b2c3","mode":"transact","kind":"shell","status":"finished","command":["bash","--rcfile","/s/tx/x/shellrc","-i"],"shell":"/usr/bin/bash","start":"2026-12-09T10:15:12.031Z","end":"2026-12-09T10:16:24.500Z","exit_code":0,"end_reason":"exit","checkpoints":1,"user":{"uid":0,"name":"root","login_uid":1000,"login_name":"alice","sudo_user":"alice"},"host":{"hostname":"box","os":"Ubuntu 26.04.1 LTS","kernel":"7.0.0"},"supervisor":{"pid":100,"root_pid":101}}
 ;
 
 /// A fixture log: a bash session with typed lines (see render.zig tests).
@@ -724,6 +764,14 @@ test "replay and net changes" {
     try t.expect(m.proc(202).?.internal);
     try t.expect(m.proc(302).?.daemon);
     try t.expectEqualStrings("pkg.postinst", m.proc(301).?.name);
+    // Fates: a.conf changed in step 1 is renamed to b.conf in step 3.
+    const s1 = try changes(m, a, m.steps[0].events.items);
+    const f = fateAfter(m, s1[0].path, s1[0].last_seq, 1).?;
+    // (sed's rename over it in step 2 is not a removal: the rename away wins)
+    try t.expect(f.kind == .renamed and f.step == 3);
+    try t.expectEqualStrings("/etc/demo/b.conf", f.to.?);
+    // /var/log/pkg.log: nothing later.
+    try t.expect(fateAfter(m, "/var/log/pkg.log", 0, 5) == null or fateAfter(m, "/var/log/pkg.log", 1000, 5) == null);
     // Original of a path touched first with `prior` elsewhere.
     try t.expect(m.original("/etc/demo/a.conf").?.before == .object);
     try t.expect(m.original("/etc/demo/b.conf").?.before == .null);

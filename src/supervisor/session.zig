@@ -37,6 +37,7 @@ const landlock = @import("../landlock.zig");
 const control = @import("control.zig");
 const shellrc = @import("shellrc.zig");
 const procs_mod = @import("procs.zig");
+const userinfo = @import("../userinfo.zig");
 
 pub const VERSION = "0.0.0-phase1";
 
@@ -141,6 +142,7 @@ const Meta = struct {
     os: []const u8,
     end_reason: ?[]const u8 = null,
     checkpoints: u32 = 0,
+    user: User = .{},
 
     fn write(m: *const Meta, gpa: std.mem.Allocator) void {
         var buf: std.ArrayList(u8) = .empty;
@@ -170,6 +172,14 @@ const Meta = struct {
         if (m.exit_code) |c| try w.fieldInt("exit_code", c) else try w.fieldNull("exit_code");
         try w.fieldOptStr("end_reason", m.end_reason);
         try w.fieldInt("checkpoints", m.checkpoints);
+        try w.key("user");
+        try w.beginObject();
+        try w.fieldInt("uid", m.user.uid);
+        try w.fieldOptStr("name", m.user.name);
+        if (m.user.login_uid) |u| try w.fieldInt("login_uid", u) else try w.fieldNull("login_uid");
+        try w.fieldOptStr("login_name", m.user.login_name);
+        try w.fieldOptStr("sudo_user", m.user.sudo_user);
+        try w.endObject();
         try w.key("host");
         try w.beginObject();
         try w.fieldStr("hostname", m.hostname);
@@ -218,6 +228,32 @@ const Meta = struct {
         try buf.append(gpa, '\n');
     }
 };
+
+/// Who started the session (see userinfo.zig).
+const User = struct {
+    uid: u32 = 0,
+    name: ?[]const u8 = null,
+    login_uid: ?u32 = null,
+    login_name: ?[]const u8 = null,
+    sudo_user: ?[]const u8 = null,
+};
+
+fn readUser(gpa: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8) User {
+    var u = User{ .uid = sys.geteuid() };
+    var lb: [32]u8 = undefined;
+    if (sys.readFile("/proc/self/loginuid", &lb)) |b| u.login_uid = userinfo.parseLoginUid(b) else |_| {}
+    const pw = gpa.alloc(u8, 1 << 20) catch return u;
+    if (sys.readFile("/etc/passwd", pw)) |b| {
+        u.name = userinfo.nameForUid(b, u.uid);
+        if (u.login_uid) |l| u.login_name = userinfo.nameForUid(b, l);
+    } else |_| {}
+    var i: usize = 0;
+    while (envp[i]) |e| : (i += 1) {
+        const s = std.mem.span(e);
+        if (std.mem.startsWith(u8, s, "SUDO_USER=") and s.len > "SUDO_USER=".len) u.sudo_user = s["SUDO_USER=".len..];
+    }
+    return u;
+}
 
 fn readOsName(buf: []u8) []const u8 {
     var b: [4096]u8 = undefined;
@@ -410,6 +446,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     const stdin_tty = sys.isatty(0);
     var argv: []const [*:0]const u8 = opts.argv;
     var ps1: ?[]const u8 = null;
+    var bash_hooks = false;
     if (opts.shell) |sh| {
         var list: std.ArrayList([*:0]const u8) = .empty;
         const base = @import("../capture/pathutil.zig").basename(sh.path);
@@ -423,6 +460,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
                 };
                 const rcpath = std.fmt.allocPrintSentinel(gpa, "{s}/shellrc", .{tx.dir}, 0) catch return EXIT_INTERNAL;
                 list.appendSlice(gpa, &.{ "--rcfile", rcpath.ptr, "-i" }) catch return EXIT_INTERNAL;
+                bash_hooks = true;
             },
             .posix_sh => if (stdin_tty) {
                 const m = shellrc.marker(&marker_buf, short_id);
@@ -463,6 +501,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         .hostname = std.mem.sliceTo(&uts.nodename, 0),
         .os = readOsName(&os_buf),
         .state_canon = state_canon,
+        .user = readUser(gpa, opts.envp),
     };
     if (ruleset) |r| {
         meta.landlock_rules = r.rules;
@@ -547,7 +586,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
 
     const sigfd = sys.signalfd(&chld, sys.SFD_NONBLOCK | sys.SFD_CLOEXEC) catch return EXIT_INTERNAL;
 
-    var procs = Procs{ .gpa = gpa, .root = pid, .supervisor = self_pid };
+    var procs = Procs{ .gpa = gpa, .root = pid, .supervisor = self_pid, .startup = bash_hooks };
     var handler = capture.Handler{
         .gpa = gpa,
         .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
