@@ -883,6 +883,15 @@ pub const Run = struct {
 
     /// Write object o's original next to `pd.name` under a temp name and
     /// rename it into place (over what is there when `over`).
+    ///
+    /// Log order: the temp's create (carrying `parent_before` when it is
+    /// the directory's first entry change) and the rename's write-ahead
+    /// event go first, synced together, before the temp exists: the
+    /// directory's times record is durable before the directory changes,
+    /// with no fsync of its own. The temp's identity follows group-
+    /// committed (the rename event has no `id`); a lost one costs nothing:
+    /// a resumed step finds a copy of the original at the path and counts
+    /// it done, and `final` records what is there.
     fn putOriginal(r: *Run, i: usize, s: Step, pd: Parent, over: bool) Error!void {
         const lg = r.log.?;
         const tmp = try r.tmpName(i);
@@ -890,21 +899,25 @@ pub const Run = struct {
         const ob = r.m.obj(s.obj);
         const orig = ob.original.?;
         const kind = std.meta.stringToEnum(event.FileKind, ob.kind) orelse .file;
+        // A missing or damaged blob skips the step before anything is
+        // logged (no rename in the log that never happened).
+        if (kind == .file) try r.checkBlob(Value.str(orig.get("sha256")) orelse return error.BlobMissing);
         try lg.mutation(i, s, switch (kind) {
             .dir => .mkdir,
             .symlink => .symlink,
             else => .create,
         }, tmp_path, .{ .node = if (kind == .fifo) .fifo else null, .target = if (kind == .symlink) Value.str(orig.get("link")) else null });
+        const created = lg.w.next_seq - 1;
+        try lg.rename(i, s, tmp_path, s.path, false);
+        r.failpoint(.after_wal, i);
         r.writeOriginal(s.obj, pd.fd, tmp) catch |e| {
             sys.unlinkat(pd.fd, tmp, if (kind == .dir) sys.AT_REMOVEDIR else 0) catch {};
             // One identity per create, also for one that is gone again.
-            lg.identity(i, s, tmp_path, s.obj) catch {};
+            lg.identity(i, s, tmp_path, s.obj, created) catch {};
             return e;
         };
-        try r.noteNew(i, s, tmp_path, s.obj);
+        try r.noteNew(i, s, tmp_path, s.obj, created);
         r.failpoint(.after_temp_write, i);
-        try lg.rename(i, s, tmp_path, s.path, false);
-        r.failpoint(.after_wal, i);
         if (over) _ = r.clearIA(pd.fd, pd.name);
         sys.renameat2(pd.fd, tmp, pd.fd, pd.name, if (over) 0 else sys.RENAME_NOREPLACE) catch {
             const e = sys.last_errno;
@@ -915,6 +928,14 @@ pub const Run = struct {
         r.failpoint(.after_rename, i);
         if (kind != .dir) try r.setFlags(pd.fd, pd.name, s.obj); // directories: at the end
         try r.learn(s.path, s.obj);
+    }
+
+    /// The undo blob `sha` exists and has that hash.
+    fn checkBlob(r: *Run, sha: []const u8) Error!void {
+        const blob = try r.openBlob(sha);
+        defer sys.close(blob);
+        const got = live.hashOpen(blob, r.host.buf) orelse return error.BlobMissing;
+        if (!std.mem.eql(u8, &got, sha)) return error.BlobCorrupt;
     }
 
     fn restore(r: *Run, i: usize, s: Step, v: Verdict) Error!void {
@@ -1127,9 +1148,9 @@ pub const Run = struct {
         r.want[o] = live.Want.ofState(&st);
     }
 
-    fn noteNew(r: *Run, i: usize, s: Step, path: []const u8, o: u32) Error!void {
+    fn noteNew(r: *Run, i: usize, s: Step, path: []const u8, o: u32, of: u64) Error!void {
         try r.learn(path, o);
-        try r.log.?.identity(i, s, path, o);
+        try r.log.?.identity(i, s, path, o, of);
     }
 
     // ---------------------------------------------------------- verify
@@ -1477,9 +1498,10 @@ pub const Log = struct {
         return id;
     }
 
-    pub fn identity(l: *Log, i: usize, s: Step, path: []const u8, o: u32) Error!void {
+    /// The identity of the object `of` (the seq of its create) made.
+    pub fn identity(l: *Log, i: usize, s: Step, path: []const u8, o: u32, of: u64) Error!void {
         var e = l.base(.identity, path, i, s);
-        e.of = l.w.next_seq - 1;
+        e.of = of;
         e.rb_obj = o;
         e.id = try l.idOf(path);
         if (e.id == null) e.reason = "absent right after it was created";

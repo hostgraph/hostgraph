@@ -588,8 +588,13 @@ Rollback (phase 2, step 3):
   and logging the rollback's own `utimes` made the directory "touched" in
   the rollback transaction, whose rollback then wanted a metadata restore
   with no original (a directory `utimes` is now a times record only).
-  A crash can lose the times of the directories changed last
-  (group-committed events).
+  A session crash can lose the times of the directories changed last
+  (group-committed events; the same crash leaves their new names behind).
+  The rollback's own records are durable at no extra fsync: an original
+  put back through a temp logs the temp's create (with `parent_before`)
+  and the rename's WAL event, synced together, before the temp exists;
+  the temp's identity follows group-committed (a resumed step judges a
+  copy of the original at the path as done, and `final` has the id).
 - **Write-ahead is per step.** Each step syncs its event, its file and its
   directory before the next step: about 4 fsyncs per step. Not batched;
   fine for config-sized sessions, slow for a dpkg session with thousands

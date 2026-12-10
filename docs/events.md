@@ -221,7 +221,9 @@ times back when the directory is unchanged since the session ended
 (`docs/phases/phase-2.md` step 4b). Not a reason to sync: an event that
 carries only this is group-committed, so a crash can lose the times of
 the last directories changed (they then keep the time of the rollback).
-Since `rollback_data` 2.
+Such an event only adds or removes session-created names, so the same
+crash leaves those names behind too. A rollback's own records are
+durable (Rollback transaction below). Since `rollback_data` 2.
 
 ## End state (`final`)
 
@@ -399,10 +401,13 @@ it inverts):
 - putting an original back (`recreate`, `replace`, an atomic `restore`):
   `create` (or `mkdir`, `symlink` with `target`, `create` with `node`) of a
   temp name `.hostgraph-rb-<step>-<hex>` in the target's directory, then
-  `identity` of the new object with `rb_obj` (the plan's object number in
-  TX), then `rename` of the temp name over the target with `to_before` and
-  `to_id` (what it replaces, its content saved in this transaction's
-  `undo/`) or `to_before: null`;
+  `rename` of the temp name over the target with `to_before` and `to_id`
+  (what it replaces, its content saved in this transaction's `undo/`) or
+  `to_before: null`, both written and synced before the temp exists (the
+  rename has no `id`), then `identity` of the new object with `of` (the
+  create) and `rb_obj` (the plan's object number in TX). The one
+  exception to the identity rule above: this rename comes between the
+  create and its identity;
 - a restore in place (metadata only, or content when other hard links
   share the inode): `setattr` or `write` with `id` and `before` (content
   saved);
@@ -413,7 +418,7 @@ it inverts):
 - removing a session object: `unlink` or `rmdir` with `id` and `before`
   (content saved);
 - a recreated directory: like any original put back, `mkdir` of a temp
-  name, `identity`, `rename` into place;
+  name, `rename` into place, `identity`;
 - clearing or setting immutable/append-only (`clear +i`, `set +i` plan
   steps): `setattr` with `id`, `before` (captured) and
   `flags_before`/`flags_new`;
@@ -421,7 +426,9 @@ it inverts):
   `id` and `before`.
 
 Its own entry changes carry `parent_before`/`to_parent_before` like a
-session's. After the last entry change, every directory recorded that
+session's, but durably: the times record is on the step's write-ahead
+event or on a create synced with it (the temp's create and its rename's
+WAL event), so it is on disk before the directory changes. After the last entry change, every directory recorded that
 way and not restored by a `times` step gets the times it had then (a
 restore through a temp file changes its directory too): a `utimes` event
 without `rb_step`, group-committed. Recreated directories get their
@@ -449,8 +456,9 @@ A later `hostgraph rollback TX` reads earlier rollbacks of TX (their
 `identity` events with `rb_obj`) to recognise objects they created (a
 temp's identity counts only if its `rename` was logged, the temp name is
 gone and no resume removed it), and
-rollbacks of other transactions (`rename` events with `to_id` and `id`)
-to follow an object that a rollback replaced with a restored copy.
+rollbacks of other transactions (`rename` events with `to_id`, and the
+temp's `identity`, or the rename's `id` in older logs) to follow an
+object that a rollback replaced with a restored copy.
 
 ## Derived views (`hostgraph show --json`, `hostgraph list --json`)
 

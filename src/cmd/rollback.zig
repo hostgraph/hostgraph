@@ -389,13 +389,28 @@ fn loadSuccessors(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, ids
         const fs = rm.get("filesystems") orelse continue;
         const evp = std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, rid }) catch continue;
         const evs = view.readAll(a, evp, 4 << 30) catch continue;
+        // The new object is the temp file renamed over the name; its
+        // identity is the `identity` event of the temp (a rename logged
+        // before the temp existed has no `id`).
+        var temp_ids: std.StringHashMapUnmanaged(Value) = .empty;
+        var it0 = std.mem.splitScalar(u8, evs, '\n');
+        while (it0.next()) |line| {
+            if (std.mem.indexOf(u8, line, "\"op\":\"identity\"") == null) continue;
+            const v = J.parse(a, line) catch continue;
+            const p = Value.str(v.get("path")) orelse continue;
+            if (v.get("id")) |x| temp_ids.put(a, p, x) catch {};
+        }
         var it = std.mem.splitScalar(u8, evs, '\n');
         while (it.next()) |line| {
             if (std.mem.indexOf(u8, line, "\"to_id\"") == null or std.mem.indexOf(u8, line, "\"op\":\"rename\"") == null) continue;
             const v = J.parse(a, line) catch continue;
             if (Value.boolean(v.get("exchange"))) continue;
             const old_key = (model.idKey(a, v.get("to_id")) catch null) orelse continue;
-            const new_key = (model.idKey(a, v.get("id")) catch null) orelse continue;
+            const new_id = blk: {
+                if (v.get("id")) |x| if (x == .object) break :blk x;
+                break :blk temp_ids.get(Value.str(v.get("path")) orelse "");
+            };
+            const new_key = (model.idKey(a, new_id) catch null) orelse continue;
             const old = live.Want.fromKey(old_key, fs) orelse continue;
             const new = live.Want.fromKey(new_key, fs) orelse continue;
             for (0..r.m.objs.items.len) |o| {
