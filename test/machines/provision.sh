@@ -62,15 +62,17 @@ remote_main() {
     log "apt-get update"
     apt_get update >/dev/null
     # command:package. btrfs-progs: scenario btrfs-subvol (loop image).
+    # attr (getfattr, setfattr): rollback.sh restores xattrs with them
+    # (scenario rb-script; Ubuntu 26.04 does not install it by default).
     local pkgs=() t
-    for t in rsync:rsync python3:python3 mkfs.btrfs:btrfs-progs; do
+    for t in rsync:rsync python3:python3 mkfs.btrfs:btrfs-progs setfattr:attr; do
         command -v "${t%%:*}" >/dev/null 2>&1 || pkgs+=("${t#*:}")
     done
     if [ ${#pkgs[@]} -gt 0 ]; then
         log "installing ${pkgs[*]}"
         apt_get install -y --no-install-recommends "${pkgs[@]}" >/dev/null
     else
-        log "rsync, python3, btrfs-progs: present"
+        log "rsync, python3, btrfs-progs, attr: present"
     fi
 
     # --- floor: mainline 5.15.227 as a one-shot boot entry

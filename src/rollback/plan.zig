@@ -746,7 +746,7 @@ pub fn statusTag(out: *std.ArrayList(u8), gpa: std.mem.Allocator, x: Status) !vo
 
 /// What is left as it is, not covered, log anomalies, crashed session.
 /// `brief`: only left paths a user may expect back.
-fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p: Plan, brief: bool, zone: *const tz.Zone) !void {
+pub fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p: Plan, brief: bool, zone: *const tz.Zone) !void {
     var header = true;
     for (p.left) |l| {
         if (brief and (l.why == .class or l.why == .state_dir)) continue;

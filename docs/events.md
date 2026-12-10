@@ -12,6 +12,10 @@ tx/<txid>/
   events.jsonl     mode 0600
   undo/ab/ab3f...  original contents, named by sha256, mode 0600, never hardlinks
   shellrc          bash sessions only: the rcfile with the prompt marker and step hooks
+  rollback.sh      mode 0700, written after meta.json at session end (`rollback TX
+                   --script` rewrites it): the rollback plan as POSIX sh, reading
+                   only `undo/` (invariant 4). Not part of the log: regenerated
+                   from it, never read by Hostgraph
 ```
 
 `txid` is `YYYYMMDDTHHMMSS.mmmZ-xxxxxx` (UTC start time + 6 random hex), so
@@ -443,7 +447,10 @@ path the rollback touched and a sync, then `meta.json`.
 **Resuming.** While a rollback runs, `/var/lib/hostgraph/pending/<its
 txid>` exists (`key=value` lines: `v`, `rollback`, `rolls_back`,
 `state_dir`, `conflicts`, `rollback_sh`); it is removed after
-verification. A resumed run (`hostgraph recover`, the boot unit, or
+verification. The transaction's `rollback.sh` refuses to run while a
+marker names its transaction, unless given `--pending MARKER` (the boot
+unit's fallback when the binary is gone), which removes the marker when
+it finishes; the script writes nothing to the rollback transaction. A resumed run (`hostgraph recover`, the boot unit, or
 `rollback TX` again) appends to the same log: `seq` continues after the
 last complete line (a torn last line is cut off). It first removes
 leftover temp names (a logged create whose name still exists) with

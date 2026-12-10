@@ -126,7 +126,7 @@ reads events. Never add a feature that bypasses the event log.
   meta.json          # txid, start/end, mode, command, host info, kernel
   events.jsonl       # append-only; synced per invariant 1 (originals before the mutation, the rest group-committed)
   undo/ab/ab3f...    # original file contents, content-addressed by sha256
-  rollback.sh        # (phase 2) POSIX sh, coreutils + dpkg only
+  rollback.sh        # POSIX sh, coreutils (+ dpkg in 2b); written at session end
 /var/lib/hostgraph/pending/<rollback txid>   # marker of a running rollback, whatever --state-dir is;
                                              # resumed by `hostgraph recover` / hostgraph-recover.service
 ```
@@ -332,6 +332,8 @@ src/
     plan.zig            # pure: objects -> ordered conditional steps; render
     live.zig            # live host state of a path (no symlinks followed), identity matching
     exec.zig            # evaluate steps (overlay for dry run), run them with a WAL, verify
+    script.zig          # pure: plan -> rollback.sh (data per step and object)
+    script.sh           # rollback.sh's logic, embedded verbatim: exec.zig ported to POSIX sh
 bpf/                    # C BPF programs (later)
 test/
   remote.sh             # build here, run the e2e suite on one or more targets (matrix)
@@ -343,6 +345,7 @@ test/
   e2e/fingerprint.sh    # host state fingerprint for leak detection (+ .ignore)
   e2e/pkg/              # sources of hostgraph-testpkg, built with dpkg-deb
   e2e/scenarios/*.sh    # one scenario per file
+  e2e/cases/*.sh        # case lists shared by scenarios (rb-ops, rb-dirrename -> rb-script)
   bench/apt-install.sh  # overhead benchmark (changes the host; test machines only)
   bench/capture-fsync.sh  # fsync cost per capture by kind + concurrent-sync microbenchmark
   bench/sync-reasons.py   # why a transaction's events were synced (used by apt-install.sh)
@@ -473,6 +476,8 @@ hostgraph end                    # inside a shell session: end it (from any proc
 hostgraph list [--json]          # transactions, newest first (--state-dir DIR, default /var/lib/hostgraph)
 hostgraph show TX [--tree] [--all] [--json]   # TX: full txid, short id, or a unique prefix
 hostgraph rollback TX [--dry-run] [-v] [--skip-conflicts|--force] [--json]   # exit 3: conflicts, nothing changed
+hostgraph rollback TX --script   # (re)write TX's rollback.sh, e.g. for a crashed session
+sh /var/lib/hostgraph/tx/TX/rollback.sh [--dry-run] [--skip-conflicts|--force]   # without the binary
 hostgraph recover [--boot] [--install-unit]   # resume interrupted rollbacks (hostgraph-recover.service runs it at boot)
 ```
 

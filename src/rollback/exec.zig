@@ -133,6 +133,8 @@ pub const Run = struct {
 
     /// Failpoint for the crash tests.
     crash: ?Crash = null,
+    /// Start path -> the object the plan puts there (atStart).
+    start_of: std.StringHashMapUnmanaged(u32) = .empty,
     /// `times` steps: whether the directory was unchanged since the session
     /// ended when this rollback started ("" yes, else why its times are
     /// kept; null: not decided yet). Decided once, before any action (a
@@ -173,7 +175,9 @@ pub const Run = struct {
             if (e.obj) |o| last_ts_of[o] = ts;
             if (e.to_obj) |o| last_ts_of[o] = ts;
         }
-        return .{ .a = a, .m = m, .p = p, .host = try live.Host.init(a, max_hash), .mode = mode, .txdir = txdir, .want = want, .status = st, .ia_end = ia_end, .ia_orig = ia_orig, .last_ts_of = last_ts_of, .times_why = times_why, .ctime_window_ns = ctimeWindow(recordedResolution(m) orelse sys.coarseResolutionNs()) };
+        var start_of: std.StringHashMapUnmanaged(u32) = .empty;
+        for (p.start, 0..) |sp, o| if (sp) |path| try start_of.put(a, path, @intCast(o));
+        return .{ .a = a, .m = m, .p = p, .host = try live.Host.init(a, max_hash), .mode = mode, .txdir = txdir, .want = want, .status = st, .ia_end = ia_end, .ia_orig = ia_orig, .last_ts_of = last_ts_of, .times_why = times_why, .ctime_window_ns = ctimeWindow(recordedResolution(m) orelse sys.coarseResolutionNs()), .start_of = start_of };
     }
 
     fn wantOf(r: *Run, o: u32) ?live.Want {
@@ -372,6 +376,56 @@ pub const Run = struct {
         return false;
     }
 
+    /// The last step after i that moves or removes object o finds o where
+    /// it puts it (or gone).
+    fn laterDone(r: *Run, i: usize, o: u32) Error!bool {
+        var j = r.p.steps.len;
+        while (j > i + 1) {
+            j -= 1;
+            const s = r.p.steps[j];
+            if (s.obj != o) continue;
+            switch (s.kind) {
+                .move, .exchange => return r.holds(try r.look(s.path, false), o),
+                .remove, .unlink => return !r.holds(try r.look(s.path, false), o),
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    /// Object o, and every directory above it that the plan puts back,
+    /// are where they were when the session started (the same object or a
+    /// copy of its original): the plan's structural steps for o are done.
+    /// The plan replays the session backwards, so a rerun finds an object
+    /// that went back through several steps neither where an intermediate
+    /// step takes it from nor where it puts it.
+    fn atStart(r: *Run, o: u32) Error!bool {
+        const p = r.p.start[o] orelse return false;
+        if (!try r.isBack(p, o)) return false;
+        var d = p;
+        while (std.fs.path.dirname(d)) |up| : (d = up) {
+            if (r.start_of.get(up)) |a| if (!try r.isBack(up, a)) return false;
+        }
+        return true;
+    }
+
+    /// o is at path: the object itself, or a copy of its original that no
+    /// step of the plan knows as another object (a directory the session
+    /// created there with the same mode is not a copy of the original).
+    fn isBack(r: *Run, path: []const u8, o: u32) Error!bool {
+        const l = try r.look(path, true);
+        if (r.holds(l, o)) return true;
+        if (l == .absent or r.vsOriginal(l, o) != null) return false;
+        for (r.p.steps) |s| {
+            const at_from = if (s.from) |f| std.mem.eql(u8, f, path) else false;
+            if (!at_from and !std.mem.eql(u8, s.path, path)) continue;
+            if (s.obj != o and r.holds(l, s.obj)) return false;
+            if (s.displaces) |x| if (r.holds(l, x)) return false;
+            if (s.other) |x| if (x != o and r.holds(l, x)) return false;
+        }
+        return true;
+    }
+
     /// Entries of directory `path` (looked up as `l`) that no earlier step
     /// removes or moves away: what keeps it from being removed.
     fn foreignEntry(r: *Run, path: []const u8, l: Look) Error!?[]const u8 {
@@ -472,6 +526,7 @@ pub const Run = struct {
                     if (r.blockedBy(i, s.path)) |j| return r.dependsOn(j);
                     return conflict("exists (created after the session)", true);
                 }
+                if (try r.atStart(s.obj)) return .{ .done = "" };
                 if (try r.parentMissing(s.path)) return r.missingParent(i, s.path);
                 return .ready;
             },
@@ -484,6 +539,7 @@ pub const Run = struct {
                 }
                 if (l != .absent and r.vsOriginal(l, s.obj) == null) return .{ .done = "" };
                 if (l == .absent) {
+                    if (try r.atStart(s.obj)) return .{ .done = "" };
                     if (try r.parentMissing(s.path)) return r.missingParent(i, s.path);
                     return conflict("missing (removed after the session)", true);
                 }
@@ -493,13 +549,26 @@ pub const Run = struct {
                 const to = try r.look(s.path, false);
                 const from = try r.look(s.from.?, false);
                 if (r.holds(to, s.obj) and !r.holds(from, s.obj)) return .{ .done = "" };
-                if (!r.holds(from, s.obj)) return conflict(try std.fmt.allocPrint(r.a, "not found at {s} (moved or replaced after the session)", .{s.from.?}), false);
+                if (!r.holds(from, s.obj)) {
+                    // On its way back through several steps (or out: a
+                    // session object moved back, then removed): the last
+                    // later step that moves or removes it is done, or it is
+                    // back where it started (an earlier run).
+                    if (!r.holds(to, s.obj) and try r.laterDone(i, s.obj)) return .{ .done = "" };
+                    if (try r.atStart(s.obj)) return .{ .done = "" };
+                    return conflict(try std.fmt.allocPrint(r.a, "not found at {s} (moved or replaced after the session)", .{s.from.?}), false);
+                }
                 if (to != .absent) {
                     if (s.displaces) |x| if (r.holds(to, x)) return .ready;
                     if (r.blockedBy(i, s.path)) |j| return r.dependsOn(j);
                     return conflict("the destination exists (created after the session)", true);
                 }
-                if (try r.parentMissing(s.path)) return r.missingParent(i, s.path);
+                if (try r.parentMissing(s.path)) {
+                    // An intermediate directory an earlier run already
+                    // moved back (and o with it, to its start).
+                    if (try r.atStart(s.obj)) return .{ .done = "" };
+                    return r.missingParent(i, s.path);
+                }
                 return .ready;
             },
             .exchange => {
@@ -509,6 +578,7 @@ pub const Run = struct {
                 const other_ok_b = if (s.other) |o| r.holds(pb, o) else pb != .absent;
                 if (r.holds(pa, s.obj) and other_ok_b) return .{ .done = "" };
                 if (r.holds(pb, s.obj) and other_ok_a) return .ready;
+                if (try r.atStart(s.obj)) if (s.other) |o| if (try r.atStart(o)) return .{ .done = "" };
                 return conflict("the two names no longer hold the swapped objects", false);
             },
             .keep => return .{ .done = "" },
@@ -1236,7 +1306,7 @@ fn related(x: []const u8, y: []const u8) bool {
 /// The coarse clock's resolution where the session ran (meta.json
 /// `clock.coarse_res_ns`, rollback_data 2): a crashed session rolled back
 /// after a reboot into a kernel with another HZ still uses its own tick.
-fn recordedResolution(m: *const model.Model) ?i64 {
+pub fn recordedResolution(m: *const model.Model) ?i64 {
     const c = m.meta.get("clock") orelse return null;
     const n = Value.int(c.get("coarse_res_ns")) orelse return null;
     return if (n > 0) n else null;
@@ -1246,7 +1316,7 @@ fn recordedResolution(m: *const model.Model) ?i64 {
 /// clock by up to about two of its ticks (measured: 6.4 ms with 4 ms ticks
 /// on 6.12, 1.8 ms with 1 ms ticks on 7.0; docs/notes.md). The window is
 /// three ticks plus the log's millisecond.
-fn ctimeWindow(res_ns: i64) i64 {
+pub fn ctimeWindow(res_ns: i64) i64 {
     const tick = if (res_ns > 0) res_ns else 10_000_000;
     return 3 * tick + 1_000_000;
 }
