@@ -619,10 +619,21 @@ Rollback (phase 2, step 3):
   apart, and `--force` restores it (scenario `rb-crashed`). A change
   after the last event is never missed (its ctime lags by less than the
   window), unless the clock was set back in between.
-- **Successors are followed only through rollbacks.** When a later
-  rollback of another transaction replaced an object with a restored copy,
-  the copy counts as the object. Any other replacement (a later session's
-  `sed -i`) is a conflict naming that transaction.
+- **Successors are followed only through rollbacks, and only
+  replacements.** When a later rollback of another transaction replaced an
+  object with a restored copy (a rename over it), the copy counts as the
+  object. A copy it *recreated* (the later session had removed the name)
+  is not followed: B removes A's new file, B's rollback recreates it, A's
+  rollback finds another object. Such a step is a conflict, never
+  skipped: a restore or move as usual; a remove, when what is there equals
+  the session's end state and its directory is the one the session left
+  it in, "another object, the same as the session left it (put back by
+  another rollback?)", forceable. Before, a remove counted as "already
+  done (kept)", left the copy and could exit 0 (found by `rb-script`). Following recreations is possible (the later session's
+  `unlink` has the object's `id`, its rollback's `identity` has `rb_obj`);
+  `rollback.sh` reads no other transaction and keeps the conflicts. A
+  later session's other replacements (`sed -i`) are conflicts naming that
+  transaction, or saying it was rolled back since.
 
 Rollback resume (phase 2, step 4):
 

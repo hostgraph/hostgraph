@@ -12,7 +12,7 @@
 source "$E2E/lib.sh"
 setup rb-script
 MARKER=/var/lib/hostgraph/pending/rb-script-test
-CLEANUP_HOOK="rm -f $MARKER; for c in /sys/fs/cgroup/hostgraph/*/; do [ -d \"\$c\" ] && echo 1 > \"\$c/cgroup.kill\" 2>/dev/null; sleep 0.2; rmdir \"\$c\" 2>/dev/null; done"
+CLEANUP_HOOK="rm -f $MARKER; grep -l \"^state_dir=$S/\" /var/lib/hostgraph/pending/* 2>/dev/null | xargs -r rm -f; for c in /sys/fs/cgroup/hostgraph/*/; do [ -d \"\$c\" ] && echo 1 > \"\$c/cgroup.kill\" 2>/dev/null; sleep 0.2; rmdir \"\$c\" 2>/dev/null; done"
 command -v getfattr >/dev/null && command -v setfattr >/dev/null || die "getfattr/setfattr missing (test/machines/provision.sh installs attr)"
 
 # mkbin DIR [COMMAND...]: a PATH directory with every command of the usual
@@ -37,12 +37,15 @@ BIN=$S/bin
 SH=dash
 
 # rbsh TX [ARGS...]: run TX's rollback.sh as a fresh root shell would,
-# without hostgraph; output in $S/sh.out, exit status in RC.
+# without hostgraph (RBENV: more environment, e.g. TZ); output in
+# $S/sh.out, exit status in RC.
+RBENV=
 rbsh() {
     local tx=$1
     shift
     RC=0
-    env -i PATH="$BIN" "$SH" "$STATE/tx/$tx/rollback.sh" "$@" > "$S/sh.out" 2>&1 || RC=$?
+    # shellcheck disable=SC2086
+    env -i PATH="$BIN" $RBENV "$SH" "$STATE/tx/$tx/rollback.sh" "$@" > "$S/sh.out" 2>&1 || RC=$?
 }
 
 # scheck DIR CMD: CMD in a session, then its rollback.sh twice.
@@ -119,6 +122,15 @@ os.rename(j("do$ll"), j("b\\s"))
 EOF
 scheck "$D" "python3 $S/names.py $D"
 
+echo "--- a copy in a new directory, the original directory moved back over it"
+# The rerun finds the original a.conf where the session's copy was: not a
+# copy left by another rollback (the directory is not the session's).
+D=$E/cp
+rm -rf "$D"
+mkdir -p "$D/conf.d"
+printf 'a\n' > "$D/conf.d/a.conf"
+scheck "$D" "cd $D && mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/"
+
 echo "--- exchange without exch (through a temp name)"
 mkbin "$S/bin-noexch" exch
 BIN=$S/bin-noexch
@@ -127,6 +139,59 @@ base_ops
 scheck "$D" "$H rename-exchange $D/f $D/g"
 base_ops
 scheck "$D" "$H rename-exchange $D/f $D/sub"
+
+echo "--- exchange without exch, interrupted between the renames"
+# A mv that kills rollback.sh (its parent) during an exchange through the
+# temp name: right after the first rename (hop 1), or before the last
+# (hop 2). A rerun finds the objects where the killed run left them and
+# finishes the exchange.
+REALMV=$(command -v mv)
+for hop in 1 2; do
+    mkbin "$S/bin-xkill" exch mv
+    sed -e "s|REALMV|$REALMV|g" -e "s|HOP|$hop|g" > "$S/bin-xkill/mv" <<'EOF'
+#!/bin/sh
+last=
+for a in "$@"; do last=$a; done
+case "$*" in
+*.hostgraph-rb-xchg-*)
+	case $last in
+	*.hostgraph-rb-xchg-*)
+		REALMV "$@" || exit 1
+		[ HOP = 1 ] && kill -KILL $PPID
+		exit 0
+		;;
+	*) [ HOP = 2 ] && { kill -KILL $PPID; exit 1; } ;;
+	esac
+	;;
+esac
+exec REALMV "$@"
+EOF
+    chmod 755 "$S/bin-xkill/mv"
+    base_ops
+    treefp "$D" --no-mtime . > "$S/xk-before-nm.fp"
+    hg -- bash -c "$H rename-exchange $D/f $D/g" || die "session failed"
+    TX=$(basename "$(txdir)")
+    BIN=$S/bin-xkill
+    rbsh "$TX"
+    [ $RC = 137 ] || { cat "$S/sh.out"; die "hop $hop: the killed run exited $RC"; }
+    ls -A "$D" | grep -q '^\.hostgraph-rb-xchg-' || die "hop $hop: no temp name left"
+    BIN=$S/bin-noexch
+    rbsh "$TX" --dry-run
+    cat "$S/sh.out"
+    [ $RC = 0 ] || die "hop $hop: dry run after the interruption: exit $RC"
+    grep -q 'CONFLICT' "$S/sh.out" && die "hop $hop: a conflict after the interruption"
+    grep -q 'dry run: 1 to do' "$S/sh.out" || die "hop $hop: the exchange is not to do"
+    rbsh "$TX"
+    cat "$S/sh.out"
+    [ $RC = 0 ] || die "hop $hop: rerun after the interruption: exit $RC"
+    ls -A "$D" | grep -q '^\.hostgraph-rb-xchg-' && die "hop $hop: temp name left after the rerun"
+    # The killed run changed the directory after the session; the rerun
+    # keeps its times (no log of its own).
+    treefp "$D" --no-mtime . | diff "$S/xk-before-nm.fp" - >&2 \
+        || die "hop $hop: tree differs after the rerun"
+    rbsh "$TX"
+    grep -q 'nothing to do: every step is already done' "$S/sh.out" || { cat "$S/sh.out"; die "hop $hop: third run did something"; }
+done
 BIN=$S/bin
 
 echo "--- conflicts"
@@ -161,25 +226,123 @@ cat "$S/sh.out"
 grep -q '/c/f  (changed in step 0)  \[forced: content changed after the session' "$S/sh.out" || die "f not forced"
 treefp "$D" | diff "$S/c-before.fp" - >&2 || die "tree differs after --force"
 
-echo "--- pending marker"
+echo "--- pending marker: finishing a rollback the binary did not"
+# The binary rolls back with --force and is killed after writing its
+# first temp file. The script refuses without --pending; with it, it
+# takes --force from the marker, removes the binary's temp, finishes,
+# records the end in the rollback's transaction and removes the marker.
 D=$E/p
 rm -rf "$D"
 mkdir -p "$D"
 printf 'one\n' > "$D/f"
-treefp "$D" > "$S/p-before.fp"
-hg -- bash -c "printf x >> $D/f" || die "session failed"
+printf 'two\n' > "$D/g"
+treefp "$D" --no-mtime . > "$S/p-before-nm.fp"
+hg -- bash -c "printf x >> $D/f; printf y >> $D/g" || die "session failed"
 TX=$(basename "$(txdir)")
-mkdir -p /var/lib/hostgraph/pending
-printf 'v=1\nrollback=fake\nrolls_back=%s\nstate_dir=%s\nconflicts=stop\nrollback_sh=%s/tx/%s/rollback.sh\n' "$TX" "$STATE" "$STATE" "$TX" > "$MARKER"
+printf 'later\n' >> "$D/g"
+rc=0; rb "$TX" --force --test-crash-at after-temp-write:0 --test-crash-mode kill > "$S/out" 2>&1 || rc=$?
+[ $rc = 137 ] || { cat "$S/out"; die "the binary's crash: exit $rc"; }
+RID=$(basename "$(txdir)")
+[ "$RID" != "$TX" ] || die "no rollback transaction"
+M=/var/lib/hostgraph/pending/$RID
+[ -f "$M" ] || die "no pending marker after the crash"
+grep -qx 'conflicts=force' "$M" || { cat "$M"; die "marker without conflicts=force"; }
+cp "$M" "$S/marker.copy"
+ls -A "$D" | grep -q '^\.hostgraph-rb-0-' || die "the crash left no temp file"
 rbsh "$TX"
 cat "$S/sh.out"
 [ $RC = 2 ] || die "rollback.sh ran beside a pending rollback: exit $RC"
-grep -q "a rollback of ${TX##*-} by hostgraph did not finish ($MARKER): run 'hostgraph recover'" "$S/sh.out" || die "no pending message"
-rbsh "$TX" --pending "$MARKER"
+grep -q "a rollback of ${TX##*-} by hostgraph did not finish ($M): run 'hostgraph recover'" "$S/sh.out" || die "no pending message"
+rbsh "$TX" --pending "$M"
 cat "$S/sh.out"
 [ $RC = 0 ] || die "--pending: exit $RC"
-[ -e "$MARKER" ] && die "--pending left the marker"
-treefp "$D" | diff "$S/p-before.fp" - >&2 || die "tree differs after --pending"
+grep -q 'conflicts: as the interrupted rollback started (--force)' "$S/sh.out" || die "--force not taken from the marker"
+grep -q "^removed $D/\.hostgraph-rb-0-.* (left by an interrupted rollback)" "$S/sh.out" || die "the binary's temp not removed"
+[ -e "$M" ] && die "--pending left the marker"
+ls -A "$D" | grep -q '^\.hostgraph-rb-' && die "temp left after --pending"
+# The binary's run changed the directory before the script took over.
+treefp "$D" --no-mtime . | diff "$S/p-before-nm.fp" - >&2 \
+    || die "tree differs after --pending"
+grep -qx 'status=finished' "$STATE/tx/$RID/completed" || { cat "$STATE/tx/$RID/completed"; die "no completion record"; }
+grep -qx 'by=rollback.sh' "$STATE/tx/$RID/completed" || die "completion record: by"
+[ -e "$STATE/tx/$TX/completed" ] && die "completion record in the session's transaction"
+"$HG_BIN" list --state-dir "$STATE" > "$S/list.out"
+grep "${TX##*-}" "$S/list.out" | grep -q 'rolled back' || { cat "$S/list.out"; die "list: the session not shown rolled back"; }
+grep "${RID##*-}" "$S/list.out" | grep -q 'finished' || { cat "$S/list.out"; die "list: the rollback not shown finished"; }
+"$HG_BIN" show --state-dir "$STATE" "$RID" > "$S/show.out"
+grep -q 'rollback, finished by rollback.sh' "$S/show.out" || { head -5 "$S/show.out"; die "show: not finished by rollback.sh"; }
+rb "$TX" > "$S/out" || { cat "$S/out"; die "rollback TX after the script: exit $?"; }
+grep -q 'nothing to do: every step is already done' "$S/out" || { cat "$S/out"; die "rollback TX after the script did something"; }
+# The script's end recorded, its marker removal lost: recover only
+# removes the marker.
+cp "$S/marker.copy" "$M"
+"$HG_BIN" recover > "$S/out" 2>&1 || { cat "$S/out"; die "recover: exit $?"; }
+grep -q "rollback ${RID##*-} had finished (finished, by rollback.sh); marker removed" "$S/out" || { cat "$S/out"; die "recover output"; }
+[ -e "$M" ] && die "recover left the marker"
+
+echo "--- objects another transaction's rollback put back"
+# A creates new and nd, modifies f and moves g to h; B removes all four
+# names; the binary rolls B back (copies: new inodes). A's rollback.sh
+# cannot read B's rollback: every one is a conflict, never skipped. The
+# binary does not follow them either (see below).
+D=$E/o
+rm -rf "$D"
+mkdir -p "$D"
+printf 'one\n' > "$D/f"
+printf 'two\n' > "$D/g"
+hg -- bash -c "printf n > $D/new; mkdir $D/nd; printf x >> $D/f; mv $D/g $D/h" || die "session A failed"
+TXA=$(basename "$(txdir)")
+treefp "$D" --no-mtime . > "$S/o-a-nm.fp"
+hg -- bash -c "rm $D/new $D/f $D/h; rmdir $D/nd" || die "session B failed"
+TXB=$(basename "$(txdir)")
+rb "$TXB" > "$S/out" || { cat "$S/out"; die "rollback of B failed"; }
+treefp "$D" --no-mtime . | diff "$S/o-a-nm.fp" - >&2 || die "rollback of B: not A's end state"
+treefp "$D" > "$S/o-ab.fp"
+rbsh "$TXA"
+cat "$S/sh.out"
+[ $RC = 3 ] || die "rollback.sh of A after B's rollback: exit $RC, expected 3"
+for n in new nd f h; do
+    grep -q "$D/$n .*\[CONFLICT" "$S/sh.out" || die "$n: not a conflict"
+done
+treefp "$D" | diff "$S/o-ab.fp" - >&2 || die "rollback.sh changed something despite conflicts"
+# The binary follows copies that replaced an object, not ones recreated
+# after their name was gone: the same four conflicts.
+rc=0; rb "$TXA" > "$S/out" || rc=$?
+cat "$S/out"
+[ $rc = 3 ] || die "the binary's rollback of A after B's rollback: exit $rc, expected 3"
+for n in new nd f h; do
+    grep -q "$D/$n .*\[CONFLICT" "$S/out" || die "binary: $n not a conflict"
+done
+grep -q "changed by later transaction ${TXB##*-}, rolled back since" "$S/out" || die "binary: B's rollback not named"
+treefp "$D" | diff "$S/o-ab.fp" - >&2 || die "the binary changed something despite conflicts"
+rbsh "$TXA" --force
+cat "$S/sh.out"
+[ $RC = 4 ] || die "rollback.sh --force of A: exit $RC, expected 4 (the move cannot be forced)"
+[ -e "$D/new" ] || [ -e "$D/nd" ] && die "--force left the copies of new, nd"
+[ "$(cat "$D/f")" = one ] || die "--force did not restore f"
+[ -e "$D/h" ] && [ ! -e "$D/g" ] || die "--force moved h, which cannot be forced"
+
+echo "--- another time zone than the session's"
+# %y prints local time: the script runs with TZ=UTC0 whatever it inherits,
+# so a run from another zone (the boot unit, a DST change) compares the
+# same strings: the directory's times come back to the nanosecond.
+D=$E/tz
+rm -rf "$D"
+mkdir -p "$D/sub"
+printf 'f\n' > "$D/sub/f"
+printf 'x\n' > "$D/sub/x"
+touch -d '2021-01-02 03:04:05.123456789' "$D/sub/f" "$D/sub/x" "$D/sub"
+treefp "$D" > "$S/tz-before.fp"
+TZ=America/New_York hg -- bash -c "rm $D/sub/x; printf more >> $D/sub/f" || die "session failed"
+TX=$(basename "$(txdir)")
+RBENV="TZ=Pacific/Chatham LANG=de_DE.UTF-8 LC_TIME=de_DE.UTF-8"
+rbsh "$TX"
+RBENV=
+cat "$S/sh.out"
+[ $RC = 0 ] || die "rollback.sh in another time zone: exit $RC"
+grep -q 'nanoseconds' "$S/sh.out" && die "nanosecond test failed in another time zone"
+grep -q "times     $D/sub  (changed in step [0-9]*)  \[done\]" "$S/sh.out" || die "directory times not put back in another time zone"
+treefp "$D" | diff "$S/tz-before.fp" - >&2 || die "tree differs after rollback.sh in another time zone"
 
 echo "--- no getfattr, setfattr, lsattr, chattr"
 mkbin "$S/bin-notools" getfattr setfattr lsattr chattr

@@ -708,6 +708,7 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
     var desc: std.ArrayList(u8) = .empty;
     try desc.print(a, "{s}, {s}", .{ try safe(a, mt.kind), try safe(a, stat) });
     if (mt.end_reason) |r| try desc.print(a, " ({s})", .{try safe(a, r)});
+    if (mt.finished_by) |b| try desc.print(a, " by {s}", .{try safe(a, b)});
     if (mt.exit_code) |c| try desc.print(a, ", status {d}", .{c});
     try o.line(&.{ "session  ", try safe(a, mt.txid), "  ", desc.items });
     if (try userText(a, mt.raw)) |u| try o.line(&.{ "user     ", try fitMiddle(a, u, o.st.width - 9, o.st) });
@@ -1069,6 +1070,7 @@ pub fn showJson(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files
     try w.fieldStr("view", "show");
     try w.fieldStr("txid", m.meta.txid);
     try w.fieldStr("status", stat);
+    if (m.meta.finished_by) |b| try w.fieldStr("finished_by", b);
     try w.fieldStr("lines_against", "current files");
     try w.fieldBool("log_partial_tail", m.partial_tail);
     try w.fieldInt("log_bad_lines", m.bad_lines);

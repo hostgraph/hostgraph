@@ -16,6 +16,8 @@ tx/<txid>/
                    --script` rewrites it): the rollback plan as POSIX sh, reading
                    only `undo/` (invariant 4). Not part of the log: regenerated
                    from it, never read by Hostgraph
+  completed        rollback transactions only: written by `rollback.sh --pending`
+                   when it finished a rollback the binary did not (see Resuming)
 ```
 
 `txid` is `YYYYMMDDTHHMMSS.mmmZ-xxxxxx` (UTC start time + 6 random hex), so
@@ -449,8 +451,18 @@ txid>` exists (`key=value` lines: `v`, `rollback`, `rolls_back`,
 `state_dir`, `conflicts`, `rollback_sh`); it is removed after
 verification. The transaction's `rollback.sh` refuses to run while a
 marker names its transaction, unless given `--pending MARKER` (the boot
-unit's fallback when the binary is gone), which removes the marker when
-it finishes; the script writes nothing to the rollback transaction. A resumed run (`hostgraph recover`, the boot unit, or
+unit's fallback when the binary is gone). Then it takes the conflict
+choice from the marker (unless given), removes the binary's leftover
+temps (`.hostgraph-rb-<step>-<hex>` next to a step's path), and when it
+finishes (exit 0 or 4) writes `completed` into the rollback's transaction
+directory (the marker's `rollback`; never the session's), synced and
+renamed into place, then removes the marker. `completed` is `key=value`
+lines: `v=1`, `by=rollback.sh`, `status` (`finished` or `incomplete`),
+`exit_code`, `end` (UTC, seconds), `done`, `already`, `skipped`,
+`verified`. The script appends nothing to `events.jsonl`, and
+`meta.json` keeps the binary's `running` or `interrupted`; `list`,
+`show` (`finished by rollback.sh`, JSON `finished_by`), `recover` and
+`rollback TX` take `completed` as the rollback's end. A resumed run (`hostgraph recover`, the boot unit, or
 `rollback TX` again) appends to the same log: `seq` continues after the
 last complete line (a torn last line is cut off). It first removes
 leftover temp names (a logged create whose name still exists) with
