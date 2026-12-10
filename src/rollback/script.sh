@@ -50,7 +50,7 @@ usage() {
 
 tools() {
 	for _t_c in stat touch sha256sum readlink mv rm chown chmod mkdir mkfifo ln cat sync \
-		base64 mktemp cut tr fold sort sed grep wc id; do
+		base64 mktemp cut tr fold sort sed grep wc id date; do
 		has "$_t_c" || refuse "needs $_t_c"
 	done
 	HAVE_XA=0
@@ -615,20 +615,43 @@ chk_exchange() {
 	_cx_bo=0 _cx_by=0
 	holds "$O" && _cx_bo=1
 	if [ -n "$Y" ]; then holds "$Y" && _cx_by=1; elif [ "$L" != absent ]; then _cx_by=1; fi
+	_cx_fa=0
+	[ "$L" = absent ] && _cx_fa=1
+	# Where the objects bound for P and F are now (the overlay, ov_N).
+	eval "XS_$1=0 XA_$1=\$F XB_$1=\$P"
 	if [ $_cx_ao = 1 ] && [ $_cx_by = 1 ]; then done_ ""; return 0; fi
 	if [ $_cx_bo = 1 ] && [ $_cx_ay = 1 ]; then ready_; return 0; fi
-	if [ -n "$Y" ] && at_start "$1" "$O" && at_start "$1" "$Y"; then done_ ""; return 0; fi
-	dirof "$P"
-	set +f
-	for _cx_t in "$DIR"/.hostgraph-rb-xchg-"$1"-*; do
-		if [ -e "$_cx_t" ] || [ -L "$_cx_t" ]; then
-			set -f
-			conflict_ "the two names no longer hold the swapped objects; an interrupted run left one of them at $_cx_t (move it back by hand)" 0
+	# An exchange through the temp name (no exch) that an earlier run did
+	# not finish: P's object went to the temp first, then F's to P.
+	xchg_temp "$1"
+	look "$XT" "$1" || return 0
+	_cx_ty=0
+	if [ -n "$Y" ]; then holds "$Y" && _cx_ty=1; elif [ "$L" != absent ]; then _cx_ty=1; fi
+	if [ $_cx_ty = 1 ]; then
+		look "$P" "$1" || return 0
+		if [ "$L" = absent ] && [ $_cx_bo = 1 ]; then
+			eval "XS_$1=1 XA_$1=\$F XB_$1=\$XT"
+			ready_
 			return 0
 		fi
-	done
-	set -f
+		if [ $_cx_ao = 1 ] && [ $_cx_fa = 1 ]; then
+			eval "XS_$1=2 XA_$1=\$P XB_$1=\$XT"
+			ready_
+			return 0
+		fi
+	fi
+	if [ -n "$Y" ] && at_start "$1" "$O" && at_start "$1" "$Y"; then done_ ""; return 0; fi
+	if [ -e "$XT" ] || [ -L "$XT" ]; then
+		conflict_ "the two names no longer hold the swapped objects; $XT is left from an interrupted run" 0
+		return 0
+	fi
 	conflict_ "the two names no longer hold the swapped objects" 0
+}
+
+# xchg_temp N: XT, the temp name step N's exchange goes through (no exch).
+xchg_temp() {
+	dirof "$P"
+	XT=$DIR/.hostgraph-rb-xchg-$1
 }
 
 chk_remove() {
@@ -639,6 +662,11 @@ chk_remove() {
 		# is never removed.
 		if later_put_holds "$1" "$P"; then
 			done_ ""
+		elif ob "$O" && [ "$FS" = 1 ] && look "$P" "$1" && ! final_differs "$O" && same_dir_as_left "$1"; then
+			# Hostgraph knows the copies rollbacks of other transactions put
+			# back; this script does not read them. A copy of what the
+			# session left is likely one: never skipped without a word.
+			conflict_ "another object, the same as the session left it (put back by another rollback?); --force removes it" 1
 		else
 			done_ "the session's object is gone; another one is there now (kept)"
 		fi
@@ -662,6 +690,17 @@ chk_remove() {
 	ready_
 }
 chk_unlink() { chk_remove "$@"; }
+
+# same_dir_as_left N: the directory holding step N's name is the one that
+# held it when the session ended (PD_N), or the session did not know it. A
+# directory moved back in its place holds its own entries.
+same_dir_as_left() {
+	eval "_sd=\$PD_$1"
+	[ -n "$_sd" ] || return 0
+	dirof "$P"
+	look "$DIR" "$1" || return 0
+	holds "$_sd"
+}
 
 chk_keep() { done_ ""; }
 
@@ -990,14 +1029,24 @@ act_exchange() {
 	_ax_d2=$DIR
 	keep_dir "$_ax_d1"
 	keep_dir "$_ax_d2"
-	if has exch; then
+	xchg_temp "$1"
+	eval "_ax_s=\$XS_$1"
+	if [ "$_ax_s" = 0 ] && has exch; then
 		exch -- "$P" "$F" || { ACT_ERR="exchange $P <-> $F: failed"; return 1; }
 	else
-		# No atomic exchange in coreutils: through a temp name.
-		_ax_t=$_ax_d1/.hostgraph-rb-xchg-$1-$$
-		mv -T -- "$P" "$_ax_t" || { ACT_ERR="exchange $P <-> $F: failed"; return 1; }
-		mv -T -- "$F" "$P" || { ACT_ERR="exchange $P <-> $F: failed; $P is at $_ax_t"; return 1; }
-		mv -T -- "$_ax_t" "$F" || { ACT_ERR="exchange $P <-> $F: failed; $F is at $_ax_t"; return 1; }
+		# No atomic exchange in coreutils: through a temp name, the same
+		# for every run, so a rerun finds an interrupted exchange (XS_N:
+		# 1, the first rename done; 2, the second too).
+		if [ "$_ax_s" = 0 ]; then
+			mv -T -- "$P" "$XT" || { ACT_ERR="exchange $P <-> $F: failed"; return 1; }
+			sync -- "$_ax_d1"
+		fi
+		if [ "$_ax_s" != 2 ]; then
+			mv -T -- "$F" "$P" || { ACT_ERR="exchange $P <-> $F: failed; what was at $P is at $XT (run it again)"; return 1; }
+			sync -- "$_ax_d1"
+			sync -- "$_ax_d2"
+		fi
+		mv -T -- "$XT" "$F" || { ACT_ERR="exchange $P <-> $F: failed; what goes to $F is at $XT (run it again)"; return 1; }
 	fi
 	sync -- "$_ax_d1"
 	sync -- "$_ax_d2"
@@ -1163,6 +1212,15 @@ main() {
 	if [ -n "$PENDING" ]; then
 		[ -f "$PENDING" ] && grep -qx "rolls_back=$TX" "$PENDING" ||
 			refuse "$PENDING is not a pending rollback of $TX"
+		# Go on as the interrupted rollback started, unless told otherwise
+		# (like `hostgraph rollback TX` again).
+		if [ $_m_modes = 0 ]; then
+			case $(sed -n 's/^conflicts=//p' "$PENDING") in
+			skip_conflicts) MODE=skip ;;
+			force) MODE=force ;;
+			esac
+			[ "$MODE" = stop ] || say "conflicts: as the interrupted rollback started (--$([ "$MODE" = skip ] && echo skip-conflicts || echo force))"
+		fi
 	else
 		set +f
 		for _m_p in "$PENDING_DIR"/*; do
@@ -1183,7 +1241,7 @@ main() {
 
 	_m_n=0
 	while [ $_m_n -lt "$NSTEPS" ]; do
-		eval "V_$_m_n= T_$_m_n= RW_$_m_n="
+		eval "V_$_m_n= T_$_m_n= RW_$_m_n= XS_$_m_n=0"
 		_m_n=$((_m_n + 1))
 	done
 	KN=0 NOTREST= CLEARED=0 ENDED=0 STRICT=0
@@ -1234,7 +1292,7 @@ main() {
 			exit 0
 		fi
 		say "nothing to do: every step is already done"
-		finish_pending
+		finish_pending finished 0 0 "$_m_done" 0 0
 		exit 0
 	fi
 
@@ -1311,7 +1369,8 @@ main() {
 		_m_rc=4
 	fi
 	say "$_m_w $SHORT: $_m_ran step$(plural $_m_ran) done, $_m_already already done, $_m_skipped skipped; $VER path$(plural $VER) verified"
-	finish_pending
+	if [ $_m_rc = 0 ]; then _m_st=finished; else _m_st=incomplete; fi
+	finish_pending $_m_st $_m_rc "$_m_ran" "$_m_already" "$_m_skipped" "$VER"
 	exit $_m_rc
 }
 
@@ -1372,9 +1431,37 @@ verify() {
 bad() { BAD="$BAD  $1: $2
 "; }
 
-# finish_pending: the rollback the marker stands for is finished.
+# finish_pending STATUS EXIT DONE ALREADY SKIPPED VERIFIED: the rollback
+# the marker stands for is finished. Its transaction (never the session's)
+# gets a `completed` record, so Hostgraph shows it finished, then the
+# marker goes. Without the record the marker stays: `hostgraph recover`
+# (or this script again) finishes it.
 finish_pending() {
 	[ -n "$PENDING" ] || return 0
+	_fp_r=$(sed -n 's/^rollback=//p' "$PENDING")
+	_fp_s=$(sed -n 's/^state_dir=//p' "$PENDING")
+	_fp_d=$_fp_s/tx/$_fp_r
+	case $_fp_r in
+	"" | */* | . | .. | "$TX") _fp_d= ;;
+	esac
+	if [ -z "$_fp_d" ] || [ ! -f "$_fp_d/meta.json" ] ||
+		! grep -Eq '"kind": ?"rollback"' "$_fp_d/meta.json" ||
+		! grep -Eq "\"rolls_back\": ?\"$TX\"" "$_fp_d/meta.json"; then
+		warn "$PENDING names no rollback transaction of $TX; marker kept"
+		return 0
+	fi
+	if ! {
+		printf 'v=1\nby=rollback.sh\nstatus=%s\nexit_code=%s\nend=%s\ndone=%s\nalready=%s\nskipped=%s\nverified=%s\n' \
+			"$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$3" "$4" "$5" "$6" > "$_fp_d/.completed.tmp" &&
+			sync -- "$_fp_d/.completed.tmp" &&
+			mv -f -T -- "$_fp_d/.completed.tmp" "$_fp_d/completed" &&
+			sync -- "$_fp_d"
+	}; then
+		rm -f -- "$_fp_d/.completed.tmp"
+		warn "cannot write $_fp_d/completed; marker kept"
+		return 0
+	fi
+	say "recorded the end in $_fp_d/completed"
 	rm -f -- "$PENDING" && sync -- "${PENDING%/*}" && say "removed the pending marker $PENDING"
 	return 0
 }

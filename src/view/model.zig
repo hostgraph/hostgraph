@@ -73,6 +73,9 @@ pub const Meta = struct {
     end: ?[]const u8 = null,
     exit_code: ?i64 = null,
     end_reason: ?[]const u8 = null,
+    /// A rollback that `rollback.sh --pending` finished (its `completed`
+    /// record; meta.json still says how the binary left it).
+    finished_by: ?[]const u8 = null,
     hostname: []const u8 = "",
     os: []const u8 = "",
     kernel: []const u8 = "",

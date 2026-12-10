@@ -195,6 +195,8 @@ fn findUnfinished(a: std.mem.Allocator, state_dir: []const u8, ids: []const []co
         if (!std.mem.eql(u8, Value.str(rm.get("kind")) orelse "", "rollback")) continue;
         if (!std.mem.eql(u8, Value.str(rm.get("rolls_back")) orelse "", id)) continue;
         const st = Value.str(rm.get("status")) orelse "";
+        var cb: [1024]u8 = undefined;
+        if (view.completedStatus(state_dir, rid, &cb) != null) return null; // rollback.sh finished it
         if (std.mem.eql(u8, st, "running")) {
             if (runningPid(rm) != null) return error.Alive;
             return .{ .id = rid, .meta = rm };
@@ -465,8 +467,27 @@ fn nameLaterTransactions(a: std.mem.Allocator, r: *exec.Run, state_dir: []const 
             }
             if (hit) break x;
         } else null;
-        if (later) |x| st.why = std.fmt.allocPrint(a, "{s}; changed by later transaction {s}: roll that back first", .{ st.why, control.shortId(x) }) catch st.why;
+        if (later) |x| st.why = (if (rolledBack(a, state_dir, ids, x))
+            std.fmt.allocPrint(a, "{s}; changed by later transaction {s}, rolled back since (its rollback put back a copy)", .{ st.why, control.shortId(x) })
+        else
+            std.fmt.allocPrint(a, "{s}; changed by later transaction {s}: roll that back first", .{ st.why, control.shortId(x) })) catch st.why;
     }
+}
+
+/// The newest rollback of transaction `x` finished (by the binary or by
+/// rollback.sh).
+fn rolledBack(a: std.mem.Allocator, state_dir: []const u8, ids: []const []const u8, x: []const u8) bool {
+    for (ids) |rid| { // newest first
+        if (std.mem.order(u8, rid, x) != .gt) return false;
+        const rm = readMeta(a, state_dir, rid) orelse continue;
+        if (!std.mem.eql(u8, Value.str(rm.get("kind")) orelse "", "rollback")) continue;
+        if (!std.mem.eql(u8, Value.str(rm.get("rolls_back")) orelse "", x)) continue;
+        const st = Value.str(rm.get("status")) orelse "";
+        if (std.mem.eql(u8, st, "finished") or std.mem.eql(u8, st, "incomplete")) return true;
+        var cb: [1024]u8 = undefined;
+        return view.completedStatus(state_dir, rid, &cb) != null;
+    }
+    return false;
 }
 
 const MetaW = struct {
@@ -896,7 +917,7 @@ pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
         \\Type=oneshot
         \\TimeoutStartSec=0
         \\StandardOutput=journal+console
-        \\ExecStart=/bin/sh -c 'B="{s}"; if [ -x "$$B" ]; then exec "$$B" recover --boot; fi; rc=0; for m in {s}/*; do [ -f "$$m" ] || continue; s=$$(sed -n "s/^rollback_sh=//p" "$$m"); c=$$(sed -n "s/^conflicts=//p" "$$m"); f=; [ "$$c" = skip_conflicts ] && f=--skip-conflicts; [ "$$c" = force ] && f=--force; if [ -f "$$s" ]; then sh "$$s" $$f --pending "$$m" || rc=1; else echo "hostgraph-recover: $$m: no hostgraph binary and no rollback.sh" >&2; rc=1; fi; done; exit $$rc'
+        \\ExecStart=/bin/sh -c 'B="{s}"; if [ -x "$$B" ]; then exec "$$B" recover --boot; fi; rc=0; for m in {s}/*; do [ -f "$$m" ] || continue; s=$$(sed -n "s/^rollback_sh=//p" "$$m"); if [ -f "$$s" ]; then sh "$$s" --pending "$$m" || rc=1; else echo "hostgraph-recover: $$m: no hostgraph binary and no rollback.sh" >&2; rc=1; fi; done; exit $$rc'
         \\
         \\[Install]
         \\WantedBy=sysinit.target
@@ -1046,6 +1067,12 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
                 removeMarker(a, name);
                 continue;
             }
+        }
+        var cb: [1024]u8 = undefined;
+        if (view.completedStatus(state_dir.?, name, &cb)) |st| {
+            out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} had finished ({s}, by rollback.sh); marker removed\n", .{ control.shortId(name), st }) catch "");
+            removeMarker(a, name);
+            continue;
         }
         out(std.fmt.allocPrint(a, "hostgraph: recover: resuming rollback {s} of {s} (state dir {s}, {s})\n", .{ control.shortId(name), control.shortId(tx.?), state_dir.?, @tagName(mode) }) catch "");
         const o = Opts{ .state_dir = a.dupe(u8, state_dir.?) catch continue, .tx = a.dupe(u8, tx.?) catch continue, .mode = mode, .resume_only = true };

@@ -230,7 +230,8 @@ const Gen = struct {
         try g.print("O_{d}={d} ", .{ i, s.obj });
         if (s.displaces) |x| try g.print("X_{d}={d} ", .{ i, x }) else try g.print("X_{d}= ", .{i});
         if (s.other) |x| try g.print("Y_{d}={d} ", .{ i, x }) else try g.print("Y_{d}= ", .{i});
-        try g.print("G_{d}={d}\n", .{ i, s.flags });
+        try g.print("G_{d}={d} ", .{ i, s.flags });
+        if (parentAtEnd(m, s)) |d| try g.print("PD_{d}={d}\n", .{ i, d }) else try g.print("PD_{d}=\n", .{i});
         try g.assign(try std.fmt.bufPrint(&buf, "RF_{d}", .{i}), s.refused orelse "", " ");
         const end = if (s.kind == .times) model.endPath(m, s.obj) orelse "" else "";
         try g.assign(try std.fmt.bufPrint(&buf, "E_{d}", .{i}), end, "\n");
@@ -269,17 +270,16 @@ const Gen = struct {
                 try g.w(") R=absent ;; esac; ");
             },
             .exchange => {
+                // What will be at P is at XA_i now (F, or P itself when an
+                // interrupted run got that far), what will be at F at XB_i
+                // (P, or the temp name); chk_exchange sets them.
                 try g.w("case $RP in ");
                 try g.atOrBeneath(s.path);
-                try g.w(") RP=");
-                try g.q(s.from.?);
-                try g.w("${RP#");
+                try g.print(") RP=$XA_{d}${{RP#", .{i});
                 try g.q(s.path);
                 try g.w("} ;; ");
                 try g.atOrBeneath(s.from.?);
-                try g.w(") RP=");
-                try g.q(s.path);
-                try g.w("${RP#");
+                try g.print(") RP=$XB_{d}${{RP#", .{i});
                 try g.q(s.from.?);
                 try g.w("} ;; esac; ");
             },
@@ -291,6 +291,14 @@ const Gen = struct {
             .keep, .unflag, .flag, .times => try g.w(": ; "),
         }
         try g.w("}\n");
+    }
+
+    /// For a remove: the object at its directory's name when the session
+    /// ended (PD_N; exec.Run.sameDirAsLeft).
+    fn parentAtEnd(m: *const model.Model, s: Step) ?u32 {
+        if (s.kind != .remove and s.kind != .unlink) return null;
+        const d = std.fs.path.dirname(s.path) orelse return null;
+        return m.names.get(d);
     }
 
     /// The case pattern `'P' | 'P'/*` (the caller closes it).
@@ -343,6 +351,7 @@ const Gen = struct {
             used[s.obj] = true;
             if (s.displaces) |x| used[x] = true;
             if (s.other) |x| used[x] = true;
+            if (parentAtEnd(m, s)) |x| used[x] = true;
         }
         // Per object: timestamp of its last event (crashed sessions).
         const last_ts_of = try g.a.alloc([]const u8, n);
@@ -633,7 +642,7 @@ test "render: data, overlay functions and quoting" {
     try t.expect(std.mem.indexOf(u8, s, "ov_0() { case $RP in '/e/new' | '/e/new'/*) R=absent ;; esac; }\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "K_1=move P_1='/e/it'\\''s' F_1='/e/n' ") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_1() { case $RP in '/e/it'\\''s' | '/e/it'\\''s'/*) RP='/e/n'${RP#'/e/it'\\''s'} ;; '/e/n' | '/e/n'/*) R=absent ;; esac; }\n") != null);
-    try t.expect(std.mem.indexOf(u8, s, "K_2=unflag P_2='/e/g' F_2='' O_2=1 X_2= Y_2= G_2=16\n") != null);
+    try t.expect(std.mem.indexOf(u8, s, "K_2=unflag P_2='/e/g' F_2='' O_2=1 X_2= Y_2= G_2=16 PD_2=\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_2() { : ; }\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "K_3=restore P_3='/e/g' ") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_3() { case $RP in '/e/g') R=virt RO=1 ;; esac; }\n") != null);

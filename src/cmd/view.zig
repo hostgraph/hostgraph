@@ -221,7 +221,38 @@ fn loadTx(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) !*model
     // The directory name is what `show` resolves; meta.json may disagree
     // (a copied or damaged transaction).
     m.meta.txid = try m.alloc().dupe(u8, id);
+    if (std.mem.eql(u8, m.meta.kind, "rollback") and unfinishedStatus(m.meta.status)) {
+        var cb: [1024]u8 = undefined;
+        if (completedStatus(state_dir, id, &cb)) |st| {
+            m.meta.status = try m.alloc().dupe(u8, st);
+            m.meta.finished_by = "rollback.sh";
+            // The binary's exit code (or none) says nothing about the end.
+            m.meta.exit_code = null;
+        }
+    }
     return m;
+}
+
+fn unfinishedStatus(st: []const u8) bool {
+    return std.mem.eql(u8, st, "running") or std.mem.eql(u8, st, "interrupted");
+}
+
+/// The status in a rollback transaction's `completed` record, which
+/// `rollback.sh --pending` writes when it finishes a rollback the binary
+/// did not (docs/events.md -> Rollback transactions): `finished` or
+/// `incomplete`; null without a valid record.
+pub fn completedStatus(state_dir: []const u8, id: []const u8, buf: []u8) ?[]const u8 {
+    var pb: [4096]u8 = undefined;
+    const p = std.fmt.bufPrintSentinel(&pb, "{s}/tx/{s}/completed", .{ state_dir, id }, 0) catch return null;
+    const body = sys.readFile(p, buf) catch return null;
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |l| if (std.mem.startsWith(u8, l, "status=")) {
+        const v = l["status=".len..];
+        if (std.mem.eql(u8, v, "finished")) return "finished";
+        if (std.mem.eql(u8, v, "incomplete")) return "incomplete";
+        return null;
+    };
+    return null;
 }
 
 fn freeTx(gpa: std.mem.Allocator, m: *model.Model) void {

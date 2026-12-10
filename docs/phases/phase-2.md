@@ -630,8 +630,9 @@ transaction's log shows exactly one action per step.
   and console, `Conflicts=shutdown.target` and `Before=shutdown.target`
   besides the above. `ExecStart` is `/bin/sh -c`: the binary's `recover
   --boot` if it is executable, else each marker's `rollback_sh` with
-  `--skip-conflicts`/`--force` as recorded and `--pending MARKER`
-  (step 5 generates it; the script removes the marker when it finishes). A
+  `--pending MARKER`, which takes the conflict choice from the marker
+  (step 5 generates it; the script records the end and removes the
+  marker). A
   binary path with quotes, `$`, `%`, backslash or newline is refused
   (the rollback still runs, without the unit, and says so).
   `systemd-analyze verify` is clean on hg-sandbox; `rb-resume` resumes
@@ -780,7 +781,9 @@ As built:
   when present. An object the script itself put back is known by its new
   identity for the rest of the run.
 - **Times, to the nanosecond or not at all.** Compared as `stat -c
-  %y/%z/%w` strings (`TZ=UTC0`) against strings the generator computes;
+  %y/%z/%w` strings against strings the generator computes, with
+  `LC_ALL=C TZ=UTC0` exported at the top whatever the caller's zone (the
+  boot unit, a DST change);
   set with `touch -d @SEC.NSEC`. uutils 0.10 `%.9Y` loses the last digits
   (`docs/notes.md`), `%y` is exact in both. A self-test at start (`touch
   -d @1600000000.123456789`, read back with `%y`) decides: without
@@ -796,22 +799,39 @@ As built:
   cannot be forced ("needs chattr"). Each missing capability is a `note:`
   line at the top.
 - **Exchange** uses `exch` (util-linux 2.40+) when present, else three
-  renames through `.hostgraph-rb-xchg-N-PID` (not atomic). An interrupted
-  exchange leaves that name; the script never removes it and its conflict
-  names it. Other `.hostgraph-rb-*` temps of the script are removed by
-  the next run before acting.
+  renames through `.hostgraph-rb-xchg-N` next to P (not atomic; N the
+  step), each directory synced. The name is the same in every run: a
+  rerun finds P's object there after the first rename (F's object still
+  at F) or after the second (F's object at P) and does the rest; the dry
+  run's overlay follows the objects to where they are. Any other state
+  with that name is a conflict naming it. The script's own temps for
+  originals (`.hostgraph-rb-N-shPID`) and the binary's are removed by the
+  next run before acting.
 - **Pending marker**: a marker naming this transaction makes the script
   refuse (exit 2, naming `hostgraph recover` and the fallback command),
-  unless it runs as `--pending MARKER`, which removes the marker after
-  verification. The boot unit's fallback (no binary) runs it that way.
-- **Limits** (`docs/rollback.md`, step 8): the script leaves no record in
-  the state dir (no rollback transaction to show, resume or roll back);
-  it does not read other rollbacks, so it cannot follow an object a
-  rollback of another transaction moved; directories whose entries it
+  unless it runs as `--pending MARKER`: it then goes on with the marker's
+  conflict choice (an option given overrides it), removes the binary's
+  temps, and when it finishes writes a `completed` record into the
+  rollback's transaction directory, then removes the marker
+  (`docs/events.md` → Rollback transactions). `list`, `show`, `recover`
+  and `rollback TX` read the record. The boot unit's fallback (no binary)
+  runs `sh rollback.sh --pending MARKER`.
+- **Objects another rollback put back** as copies: the script reads no
+  other transaction, so such a step is a conflict; a remove whose name
+  holds what the session left, in the directory it left it in, is the
+  forceable conflict "another object, the same as the session left it
+  (put back by another rollback?)". The binary has the same rule for the
+  copies it does not follow (recreations, `docs/notes.md` → Successors).
+- **Limits** (`docs/rollback.md`, step 8): run on its own, the script
+  leaves no record in the state dir (no rollback transaction to show,
+  resume or roll back; `--pending` writes only `completed`); it does not
+  read other rollbacks (conflicts, above); directories whose entries it
   changes get the times they had at its first change to them, which an
-  interrupted run forgets (the rerun keeps the times it finds); a chain of
-  moves of one directory (d -> e -> d) is replayed again on a rerun, to no
-  effect.
+  interrupted run forgets (the rerun keeps the times it finds), and with
+  `--pending` it decides directory times afresh, so a directory the
+  binary's interrupted run already changed keeps its current times; a
+  chain of moves of one directory (d -> e -> d) is replayed again on a
+  rerun, to no effect.
 - **Found on the way, fixed in the binary too**: a rerun (or a resume)
   stopped with a conflict when an object went back through several steps
   (an intermediate move found it neither at its source nor at its
@@ -827,10 +847,20 @@ As built:
   -n`, run with `env -i` and a `PATH` without `hostgraph`, compared with
   the tree before the session (what the binary leaves, `rb-ops`), and run
   again (exit 0, tree unchanged); names with quotes, spaces, a newline,
-  `*`, `$`, a leading `-`; the exchange without `exch`; conflicts (dry
-  run and run exit 3 with nothing changed, `--skip-conflicts` 4,
-  `--force` 0); the pending marker; no xattr or flag tools; a `stat`
-  without nanoseconds; a crashed session through `--script`. The case
+  `*`, `$`, a leading `-`; a copy in a new directory with the original
+  directory moved back over it (rerun); the exchange without `exch`, and
+  killed after its first and before its last rename (a `mv` wrapper),
+  then rerun; conflicts (dry run and run exit 3 with nothing changed,
+  `--skip-conflicts` 4, `--force` 0); the binary killed after its first
+  temp under `--force`, then the script refusing, then `--pending`
+  (force from the marker, the binary's temp removed, `completed` written,
+  `list`/`show`/`rollback TX`/`recover` after it); objects another
+  rollback recreated (four conflicts in the script and the binary,
+  `--force`); a run with `TZ=Pacific/Chatham` after a session in
+  `America/New_York` (directory times back to the nanosecond); no xattr
+  or flag tools (a `PATH` without `getfattr`, `setfattr`, `lsattr`,
+  `chattr`); a `stat` without nanoseconds; a crashed session through
+  `--script`. The case
   lists live in `test/e2e/cases/` and are shared with `rb-ops` and
   `rb-dirrename`. `provision.sh` installs `attr` (`setfattr`) everywhere.
 

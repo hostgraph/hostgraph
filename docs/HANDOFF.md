@@ -52,20 +52,26 @@ test` passes on the Mac.
   object); `src/rollback/script.sh`, embedded verbatim, is exec.zig's
   evaluate/act/verify in POSIX sh, without a WAL (a rerun is the resume).
   Same conflicts, exit codes and summary as the binary. Times compared to
-  the nanosecond via `stat -c %y`, or left alone and said so. Missing
-  getfattr/setfattr or lsattr/chattr: listed as not restored. Refuses
-  while a pending marker names the transaction, except with `--pending
-  MARKER` (the boot unit's fallback). Binary and script both treat an
-  object that is back at its start as done on a rerun (multi-hop moves, a
-  directory recreated at an intermediate name).
+  the nanosecond via `stat -c %y` under `TZ=UTC0`, or left alone and said
+  so. Missing getfattr/setfattr or lsattr/chattr: listed as not restored.
+  Without `exch`, an exchange interrupted between its renames is finished
+  by the rerun (fixed temp name). Refuses while a pending marker names the
+  transaction, except with `--pending MARKER` (the boot unit's fallback):
+  then it uses the marker's conflict choice, removes the binary's temps
+  and writes a `completed` record into the rollback's transaction, which
+  `list`, `show`, `recover` and `rollback TX` read. Binary and script
+  both treat an object back at its start as done on a rerun, and a
+  remove whose name holds a copy of what the session left (put back by
+  another rollback) as a forceable conflict.
 - Scenarios `rb-goal`, `rb-ops`, `rb-dirrename`, `rb-hardlink`,
   `rb-metadata`, `rb-conflict`, `rb-idempotent`, `rb-failed-syscall`,
   `rb-blob`, `rb-classes`, `rb-refuse`, `rb-crashed`, `rb-sighup`,
   `rb-resume` (crash points × kill, resumed three ways), `rb-script`
   (every rb-ops case under dash and rb-dirrename case under bash through
   `rollback.sh` without the binary, each run twice; odd names, exchange
-  without `exch`, conflicts, pending marker, missing tools, a coarse
-  `stat`, a crashed session). Fingerprints include directory mtimes; the
+  without `exch` and interrupted between renames, conflicts, finishing a
+  killed binary rollback with `--pending`, copies from another rollback,
+  another time zone, missing tools, a coarse `stat`, a crashed session). Fingerprints include directory mtimes; the
   leak check lists the pending dir.
 - Cost of capture (`test/bench/apt-install.sh apache2 3`): `--fsync
   group` 11.0–11.5 s vs ~9 s plain (`docs/notes.md` → Measurements).
@@ -81,11 +87,16 @@ Relevant now:
   run (step 6); resume is tested with `kill` only.
 - Write-ahead is per step (about 4 fsyncs per step); step 6 times it
   first and batches it if it is clearly slower than the session.
-- `rollback.sh` leaves no record in the state dir (nothing to show,
-  resume or roll back), does not follow objects moved by rollbacks of
-  other transactions, exchanges non-atomically without `exch`
-  (util-linux 2.40+; hg-u24 has none), and replays a d -> e -> d chain
-  on a rerun (no effect).
+- `rollback.sh` on its own leaves no record in the state dir (nothing to
+  show, resume or roll back; `--pending` writes `completed` only),
+  exchanges non-atomically without `exch` (util-linux 2.40+; hg-u24 has
+  none), replays a d -> e -> d chain on a rerun (no effect), and with
+  `--pending` decides directory times afresh (a directory the binary's
+  interrupted run changed keeps its current times).
+- Copies that a rollback of another transaction recreated (its session
+  had removed the name) are not followed, by the binary or the script:
+  conflicts (`docs/notes.md` → Successors). Following them is possible
+  from the later session's `unlink` `id` and its rollback's `rb_obj`.
 - Directory times: a session crash can lose the times of the directories
   changed last (group-committed, like the new names that crash leaves
   behind); a directory moved by an ancestor's rename has no `final` and

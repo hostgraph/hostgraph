@@ -393,6 +393,16 @@ pub const Run = struct {
         return false;
     }
 
+    /// The directory holding `path` is the one that held it when the
+    /// session ended (or the session did not know it): a name there is
+    /// where the session left its object. A directory moved back in its
+    /// place holds its own entries.
+    fn sameDirAsLeft(r: *Run, path: []const u8) Error!bool {
+        const d = std.fs.path.dirname(path) orelse return true;
+        const o = r.m.names.get(d) orelse return true;
+        return r.holds(try r.look(d, false), o);
+    }
+
     /// Object o, and every directory above it that the plan puts back,
     /// are where they were when the session started (the same object or a
     /// copy of its original): the plan's structural steps for o are done.
@@ -628,8 +638,16 @@ pub const Run = struct {
                 if (l == .absent) return .{ .done = "" };
                 if (!r.holds(l, s.obj)) {
                     // The session's object is gone from this name: nothing
-                    // to remove. What is there now is never removed.
-                    if (r.laterPutHolds(i, l, s.path) or r.earlier_runs) return .{ .done = "" };
+                    // to remove. What is there now is never removed without
+                    // --force.
+                    if (r.laterPutHolds(i, l, s.path)) return .{ .done = "" };
+                    // A copy of what the session left: likely put back by a
+                    // rollback of another transaction that recreated it
+                    // (only replacements are followed, loadSuccessors).
+                    // Never skipped without a word.
+                    if (l == .live and r.m.obj(s.obj).final != null and r.vsFinal(l, s.obj) == null and try r.sameDirAsLeft(s.path))
+                        return conflict("another object, the same as the session left it (put back by another rollback?); --force removes it", true);
+                    if (r.earlier_runs) return .{ .done = "" };
                     return .{ .done = "the session's object is gone; another one is there now (kept)" };
                 }
                 if (s.kind == .unlink) return .ready;
