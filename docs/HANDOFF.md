@@ -99,9 +99,11 @@ resume. Relevant now:
   every boot until someone removes it.
 - Hard links broken by an atomic replace come back as copies (`link()`
   planned, step 8).
-- Directory times: a crash can lose the times of the directories changed
-  last (their events are group-committed); a directory moved by an
-  ancestor's rename has no `final` and keeps its times.
+- Directory times: a session crash can lose the times of the directories
+  changed last (group-committed, like the new names that crash leaves
+  behind; a rollback's own records are synced with its step's WAL); a
+  directory moved by an ancestor's rename has no `final` and keeps its
+  times.
 - `list`/`show` of rollback transactions count session steps, cut the
   command column, show a moved-back directory as "changed" (step 8).
 - Path classes do not drive capture yet; invariant 6 paths not excluded

@@ -100,7 +100,11 @@ class Tx:
             i = ident.get(c["seq"])
             assert i is not None, f"no identity event for {c['op']} seq {c['seq']} {c['path']}"
             for e in self.events[c["seq"] + 1:i["seq"]]:
-                assert c["path"] not in (e.get("path"), e.get("to")) or e["op"] == "identity", \
+                # A rollback logs the rename of its temp file (write-ahead,
+                # synced) before the temp exists, so before its identity.
+                wal = (self.meta.get("kind") == "rollback" and e["op"] == "rename"
+                       and e["path"] == c["path"] and e.get("rb_step") == c.get("rb_step"))
+                assert wal or c["path"] not in (e.get("path"), e.get("to")) or e["op"] == "identity", \
                     f"seq {e['seq']} touches {c['path']} before its identity (seq {i['seq']})"
         assert len(ident) == sum(1 for c in self.events if self.is_new_object(c))
         finals = {}

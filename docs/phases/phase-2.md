@@ -640,8 +640,9 @@ transaction's log shows exactly one action per step.
 - **Failpoints**: `--test-crash-at POINT[:N] [--test-crash-mode
   kill|sysrq]`, N the plan step (0-based, the events' `rb_step`).
   Points: `after-wal` (the step's WAL event is synced, before its
-  syscall; the first such event of the step), `after-temp-write` (temp
-  written, synced and identified, before the rename's WAL event),
+  syscall; the first such event of the step; for an original put back
+  through a temp, before the temp exists), `after-temp-write` (temp
+  written, synced and identified, before the rename),
   `after-rename` (after the rename into place and the directory fsync),
   `before-rb-done`, and `before-pending-removal` (no N: verified, before
   the marker goes). `kill` is SIGKILL to itself; `sysrq` writes `b` to
@@ -692,7 +693,11 @@ Before `rollback.sh`, so the script has it from the start.
   change to it, in a pass after the last entry change (also the
   directories the session never changed). The rollback records these
   with `parent_before` like a session, so a resumed run and a rollback of
-  the rollback have them.
+  the rollback have them, and durably: the record is on the step's WAL
+  event or on the temp's create, which is logged with the rename's WAL
+  event and synced with it before the temp exists (no extra fsync; the
+  temp's identity follows, group-committed). A blob is checked before
+  anything is logged, so a missing blob leaves no rename in the log.
 - **Verify** checks each `times` step's mtime; directory mtimes are left
   out of the "unchanged since the session" comparison of other steps
   (earlier steps of the same run change them).
