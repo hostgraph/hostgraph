@@ -630,7 +630,8 @@ transaction's log shows exactly one action per step.
   and console, `Conflicts=shutdown.target` and `Before=shutdown.target`
   besides the above. `ExecStart` is `/bin/sh -c`: the binary's `recover
   --boot` if it is executable, else each marker's `rollback_sh` with
-  `--skip-conflicts`/`--force` as recorded (step 5 generates it). A
+  `--skip-conflicts`/`--force` as recorded and `--pending MARKER`
+  (step 5 generates it; the script removes the marker when it finishes). A
   binary path with quotes, `$`, `%`, backslash or newline is refused
   (the rollback still runs, without the unit, and says so).
   `systemd-analyze verify` is clean on hg-sandbox; `rb-resume` resumes
@@ -751,6 +752,87 @@ transaction.
 Scenario `rb-script`: every `rb-ops` and `rb-dirrename` case rolled back
 by the script with `hostgraph` removed from `PATH`, compared with the
 binary's result; the script run twice; `sh -n` with dash.
+
+As built:
+
+- **Generator** `src/rollback/script.zig` (pure; unit tests on times,
+  flag letters and a rendered plan with quoted names) writes data only:
+  a header (command, version, the plan as `rollback --dry-run` prints it),
+  then per step `K_n P_n F_n O_n X_n Y_n G_n RF_n E_n D_n` and an overlay
+  function `ov_n` (what the step does to names, for pass 1), with a
+  comment `# n: undoes seq S, step N (command line)`; per object `o_N()`
+  with its original, its identity and its `final`. Every name is
+  single-quoted. The logic is one library, `src/rollback/script.sh`,
+  embedded verbatim: the same in every script, a port of `exec.zig`
+  (evaluate, act, verify) without the WAL.
+- **Written** at session end (after `meta.json`; a failure is reported
+  with the `--script` command, the session's result is unchanged) and by
+  `hostgraph rollback TX --script` (alone: no other mode or flag), to a
+  temp (0700, `O_NOFOLLOW`), fsynced, renamed, directory fsynced.
+- **Run**: `sh rollback.sh [--dry-run] [--skip-conflicts | --force]`,
+  root only, exit codes as the binary (0, 1, 2 refused, 3 conflicts and
+  nothing changed, 4 with exceptions). Blobs come from
+  `STATE_DIR/tx/TX/undo`, or from `undo/` next to the script if that
+  exists (a copied tx dir); each blob's sha256 is checked before use.
+  The summary line is the binary's.
+- **Identity**: inode and mount point (`stat -c %i %m`), birth time
+  (`%w`) when the nanosecond test passes, inode generation (`lsattr -dv`)
+  when present. An object the script itself put back is known by its new
+  identity for the rest of the run.
+- **Times, to the nanosecond or not at all.** Compared as `stat -c
+  %y/%z/%w` strings (`TZ=UTC0`) against strings the generator computes;
+  set with `touch -d @SEC.NSEC`. uutils 0.10 `%.9Y` loses the last digits
+  (`docs/notes.md`), `%y` is exact in both. A self-test at start (`touch
+  -d @1600000000.123456789`, read back with `%y`) decides: without
+  nanoseconds, directory times are left alone and every `times` step says
+  "left alone: this stat does not print nanoseconds", file mtimes and
+  birth times are not compared, and a crashed session's ctime test is a
+  conflict (forceable). Never whole seconds.
+- **Missing tools**: without `getfattr`/`setfattr`, xattrs (ACLs and
+  security labels are xattrs; no `setfacl` needed) are neither compared
+  nor restored, and each original that had some is listed under "not
+  fully restored" (exit 4); without `lsattr`/`chattr`, flags and project
+  ids the same; a file left immutable or append-only is a conflict that
+  cannot be forced ("needs chattr"). Each missing capability is a `note:`
+  line at the top.
+- **Exchange** uses `exch` (util-linux 2.40+) when present, else three
+  renames through `.hostgraph-rb-xchg-N-PID` (not atomic). An interrupted
+  exchange leaves that name; the script never removes it and its conflict
+  names it. Other `.hostgraph-rb-*` temps of the script are removed by
+  the next run before acting.
+- **Pending marker**: a marker naming this transaction makes the script
+  refuse (exit 2, naming `hostgraph recover` and the fallback command),
+  unless it runs as `--pending MARKER`, which removes the marker after
+  verification. The boot unit's fallback (no binary) runs it that way.
+- **Limits** (`docs/rollback.md`, step 8): the script leaves no record in
+  the state dir (no rollback transaction to show, resume or roll back);
+  it does not read other rollbacks, so it cannot follow an object a
+  rollback of another transaction moved; directories whose entries it
+  changes get the times they had at its first change to them, which an
+  interrupted run forgets (the rerun keeps the times it finds); a chain of
+  moves of one directory (d -> e -> d) is replayed again on a rerun, to no
+  effect.
+- **Found on the way, fixed in the binary too**: a rerun (or a resume)
+  stopped with a conflict when an object went back through several steps
+  (an intermediate move found it neither at its source nor at its
+  destination; a directory recreated at an intermediate name, then moved
+  back). Such a step is now done when the last later step that moves or
+  removes the object is done, or when the object and every directory
+  above it that the plan puts back are at their start: the object itself,
+  or a copy of its original that no plan step knows as another object (a
+  directory the session created there with the same mode is not one).
+  `rb-idempotent` covers three such cases.
+- **Tests**: `rb-script` on every matrix target: every `rb-ops` case
+  under dash, every `rb-dirrename` case under bash, each passing `dash
+  -n`, run with `env -i` and a `PATH` without `hostgraph`, compared with
+  the tree before the session (what the binary leaves, `rb-ops`), and run
+  again (exit 0, tree unchanged); names with quotes, spaces, a newline,
+  `*`, `$`, a leading `-`; the exchange without `exch`; conflicts (dry
+  run and run exit 3 with nothing changed, `--skip-conflicts` 4,
+  `--force` 0); the pending marker; no xattr or flag tools; a `stat`
+  without nanoseconds; a crashed session through `--script`. The case
+  lists live in `test/e2e/cases/` and are shared with `rb-ops` and
+  `rb-dirrename`. `provision.sh` installs `attr` (`setfattr`) everywhere.
 
 ### 6. Crash tests on the matrix
 

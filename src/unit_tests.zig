@@ -27,4 +27,5 @@ test {
     _ = @import("rollback/plan.zig");
     _ = @import("rollback/live.zig");
     _ = @import("rollback/exec.zig");
+    _ = @import("rollback/script.zig");
 }

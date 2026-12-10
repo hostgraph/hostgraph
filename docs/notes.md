@@ -49,6 +49,17 @@ Observed by the maintainer:
   `gnucp`, `gnurm` in `/usr/bin`; `touch`, `ls`, `truncate`, `sleep`, ... resolve
   to `/usr/lib/cargo/bin/coreutils/<name>`. Event `path` for exec is the
   canonical target, so scenarios must not hard-code `/usr/bin/mv`.
+- **uutils `stat` (0.10.0) `%.9Y`/`%.9Z` are not exact**: they go
+  through a float and lose the last digits; `%y`/`%z`/`%w` print the
+  exact nanoseconds, as GNU does. Reproducer: `touch -d
+  @1600000000.123456789 f; TZ=UTC0 stat -c '%.9Y|%y' f` prints
+  `1600000000.123456700|2020-09-13 12:26:40.123456789 +0000` (GNU:
+  `.123456789` both). `rollback.sh` therefore compares `%y` strings and
+  tests that at start (`docs/phases/phase-2.md` step 5). `touch -d
+  @SEC.NSEC` is exact in both.
+- **uutils `sort -t=` means an empty separator** (clap reads `-t=X` as
+  `-t X`, so `-t=` gives `""`), not `=`. Write `sort -t '='`, which both
+  accept.
 
 ### hg-u24
 

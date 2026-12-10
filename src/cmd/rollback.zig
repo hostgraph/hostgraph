@@ -26,12 +26,14 @@ const model = @import("../rollback/model.zig");
 const planmod = @import("../rollback/plan.zig");
 const exec = @import("../rollback/exec.zig");
 const live = @import("../rollback/live.zig");
+const script = @import("../rollback/script.zig");
 const Value = model.Value;
 
 pub const usage_rollback =
     \\  hostgraph rollback TX [--dry-run] [-v] [--skip-conflicts | --force] [--json]
     \\                                 undo a transaction (TX: id, short id, prefix);
     \\                                 -v and --dry-run print every step
+    \\  hostgraph rollback TX --script  write TX's rollback.sh again (sh, no hostgraph needed)
     \\
 ;
 
@@ -58,6 +60,8 @@ const Opts = struct {
     test_crash: ?exec.Crash = null,
     /// `recover`: only resume an unfinished rollback of `tx`.
     resume_only: bool = false,
+    /// `--script`: (re)write the transaction's rollback.sh, nothing else.
+    script: bool = false,
 };
 
 /// Pending rollbacks, whatever the state dir: what `hostgraph recover`
@@ -92,6 +96,8 @@ fn parse(args: []const [*:0]const u8) ?Opts {
             modes += 1;
         } else if (std.mem.eql(u8, a, "--json")) {
             o.json = true;
+        } else if (std.mem.eql(u8, a, "--script")) {
+            o.script = true;
         } else if (std.mem.eql(u8, a, "-v") or std.mem.eql(u8, a, "--verbose")) {
             o.verbose = true;
         } else if (std.mem.eql(u8, a, "--to")) {
@@ -115,6 +121,7 @@ fn parse(args: []const [*:0]const u8) ?Opts {
         } else return null;
     }
     if (modes > 1 or o.tx == null) return null;
+    if (o.script and (modes > 0 or o.dry_run or o.json or o.to != null or crash_at != null)) return null;
     o.mode_given = modes == 1;
     if (crash_at) |c| o.test_crash = exec.Crash.parse(c, crash_mode) orelse return null;
     if (o.state_dir.len == 0 or o.state_dir[0] != '/') return null;
@@ -226,6 +233,14 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     };
     defer m.deinit();
     if (runningPid(m.meta)) |pid| return refuse("{s} is still running (pid {d}); end it first", .{ id, pid });
+    if (o.script) {
+        const path = writeScript(gpa, o.state_dir, id) catch |e| {
+            sys.stderrPrint("hostgraph: cannot write {s}/rollback.sh: {s}\n", .{ txdir, @errorName(e) });
+            return EXIT_ERROR;
+        };
+        out(std.fmt.allocPrint(a, "wrote {s}\n  run it as root: sh {s} [--dry-run] [--skip-conflicts | --force]\n", .{ path, path }) catch "");
+        return EXIT_OK;
+    }
 
     const p = planmod.plan(m, .{}) catch return EXIT_ERROR;
     if (p.refused) |why| {
@@ -721,6 +736,39 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     return code;
 }
 
+/// Write `rollback.sh` into transaction `id`'s directory (0700, atomic):
+/// its rollback plan as a script that needs no Hostgraph (invariant 4).
+/// Returns its path. Sessions call it when they end; `rollback TX
+/// --script` writes it again (a crashed session has none).
+pub fn writeScript(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const txdir = try std.fmt.allocPrint(a, "{s}/tx/{s}", .{ state_dir, id });
+    const meta_bytes = try view.readAll(a, try std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}), 64 << 20);
+    const ev_bytes = try view.readAll(a, try std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}), 16 << 30);
+    const m = try model.load(gpa, meta_bytes, ev_bytes);
+    defer m.deinit();
+    const p = try planmod.plan(m, .{});
+    const text = try script.render(a, m, p, .{
+        .version = session.VERSION,
+        .window_ns = exec.ctimeWindow(exec.recordedResolution(m) orelse sys.coarseResolutionNs()),
+    });
+    const dz = try a.dupeSentinel(u8, txdir, 0);
+    const dirfd = try sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+    defer sys.close(dirfd);
+    {
+        const fd = try sys.openat(dirfd, "rollback.sh.tmp", sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0o700);
+        defer sys.close(fd);
+        try sys.writeAll(fd, text);
+        try sys.fsync(fd);
+    }
+    try sys.fchmodat(dirfd, "rollback.sh.tmp", 0o700);
+    try sys.renameat(dirfd, "rollback.sh.tmp", dirfd, "rollback.sh");
+    try sys.fsync(dirfd);
+    return gpa.dupe(u8, try std.fmt.allocPrint(a, "{s}/rollback.sh", .{txdir}));
+}
+
 /// Continue an interrupted rollback's log: the next seq after its last
 /// event; which steps it acted on and which it finished (`rb_done`); and
 /// its temp files that never got renamed into place, removed (logged).
@@ -848,7 +896,7 @@ pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
         \\Type=oneshot
         \\TimeoutStartSec=0
         \\StandardOutput=journal+console
-        \\ExecStart=/bin/sh -c 'B="{s}"; if [ -x "$$B" ]; then exec "$$B" recover --boot; fi; rc=0; for m in {s}/*; do [ -f "$$m" ] || continue; s=$$(sed -n "s/^rollback_sh=//p" "$$m"); c=$$(sed -n "s/^conflicts=//p" "$$m"); f=; [ "$$c" = skip_conflicts ] && f=--skip-conflicts; [ "$$c" = force ] && f=--force; if [ -f "$$s" ]; then sh "$$s" $$f || rc=1; else echo "hostgraph-recover: $$m: no hostgraph binary and no rollback.sh" >&2; rc=1; fi; done; exit $$rc'
+        \\ExecStart=/bin/sh -c 'B="{s}"; if [ -x "$$B" ]; then exec "$$B" recover --boot; fi; rc=0; for m in {s}/*; do [ -f "$$m" ] || continue; s=$$(sed -n "s/^rollback_sh=//p" "$$m"); c=$$(sed -n "s/^conflicts=//p" "$$m"); f=; [ "$$c" = skip_conflicts ] && f=--skip-conflicts; [ "$$c" = force ] && f=--force; if [ -f "$$s" ]; then sh "$$s" $$f --pending "$$m" || rc=1; else echo "hostgraph-recover: $$m: no hostgraph binary and no rollback.sh" >&2; rc=1; fi; done; exit $$rc'
         \\
         \\[Install]
         \\WantedBy=sysinit.target

@@ -39,6 +39,7 @@ const capture = @import("../capture/capture.zig");
 const Tx = @import("../tx/tx.zig").Tx;
 const Stats = @import("../tx/stats.zig").Stats;
 const landlock = @import("../landlock.zig");
+const rollback_cmd = @import("../cmd/rollback.zig");
 const control = @import("control.zig");
 const shellrc = @import("shellrc.zig");
 const procs_mod = @import("procs.zig");
@@ -752,6 +753,11 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     else
         "exit";
     meta.write(gpa);
+    // rollback.sh: the plan as a script that needs no Hostgraph
+    // (invariant 4). The session's record is complete without it.
+    if (rollback_cmd.writeScript(gpa, opts.state_dir, tx.id)) |path| {
+        gpa.free(path);
+    } else |e| sys.stderrPrint("hostgraph: rollback.sh not written ({s}); 'hostgraph rollback {s} --script' writes it\n", .{ @errorName(e), short_id });
     if (opts.kind == .shell) {
         // An interactive shell gives the terminal back when it exits; one that
         // was killed may not. Take it back before printing (SIGTTOU is ignored).
