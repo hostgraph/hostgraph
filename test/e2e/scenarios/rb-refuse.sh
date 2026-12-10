@@ -55,6 +55,6 @@ PY
 expect_refused "dpkg-db" "package rollback comes in phase 2b" rb d9b0b0
 D2=$STATE/tx/${TX%-*}-a9a9a9
 cp -a "$STATE/tx/$TX" "$D2"
-sed -i 's/"rollback_data":1,//' "$D2/meta.json"
+sed -i 's/"rollback_data":[0-9]*,//' "$D2/meta.json"
 expect_refused "pre-phase-2 log" "without rollback data" rb a9a9a9
 rm -rf "$D1" "$D2"

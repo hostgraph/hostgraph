@@ -10,8 +10,12 @@
 source "$E2E/lib.sh"
 setup rb-resume
 PENDING=/var/lib/hostgraph/pending
-# A failed case may leave its marker; it names this scenario's state dirs.
-CLEANUP_HOOK='grep -l "^state_dir=$S/" $PENDING/* 2>/dev/null | xargs -r rm -f'
+UNIT=/etc/systemd/system/hostgraph-recover.service
+WANTS=/etc/systemd/system/sysinit.target.wants/hostgraph-recover.service
+# A failed case may leave its marker (it names this scenario's state dirs),
+# or the boot unit moved aside.
+CLEANUP_HOOK='grep -l "^state_dir=$S/" $PENDING/* 2>/dev/null | xargs -r rm -f
+if [ -f "$S/unit.bak" ] && [ ! -f "$UNIT" ]; then cp "$S/unit.bak" "$UNIT"; ln -sf "$UNIT" "$WANTS"; systemctl daemon-reload; fi'
 D=$E/demo
 mkdir -p "$D/conf.d"
 printf 'listen 80\n' > "$D/site.conf"
@@ -90,7 +94,19 @@ session plan
 rb "$TX" --dry-run --json > "$S/plan.json" || die "dry run failed"
 N=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["steps"]))' "$S/plan.json")
 [ "$N" -ge 8 ] || die "plan has only $N steps"
-rb "$TX" > /dev/null || die "plain rollback failed"
+if [ -f "$UNIT" ]; then
+    # The first rollback installs the boot unit and says so (D7).
+    cp "$UNIT" "$S/unit.bak"
+    rm -f "$UNIT" "$WANTS"
+    systemctl daemon-reload
+    rb "$TX" > "$S/plain.out" || { cat "$S/plain.out"; die "plain rollback failed"; }
+    grep -q "^hostgraph: installed hostgraph-recover.service" "$S/plain.out" || { cat "$S/plain.out"; die "unit installation not reported"; }
+    cmp -s "$UNIT" "$S/unit.bak" || die "the reinstalled unit differs"
+    [ "$(readlink "$WANTS")" = "$UNIT" ] || die "the unit is not enabled"
+    rm "$S/unit.bak"
+else
+    rb "$TX" > "$S/plain.out" || { cat "$S/plain.out"; die "plain rollback failed"; }
+fi
 check plain 0
 echo "plan: $N steps, uninterrupted rollback ok"
 
@@ -145,6 +161,21 @@ check before-pending-removal 0
 
 out=$("$HG_BIN" recover)
 [ "$out" = "hostgraph: recover: no interrupted rollback" ] || die "recover with nothing pending: $out"
+
+# A resumed rollback keeps the conflict choice it started with: a plain
+# rerun after a crashed --skip-conflicts run skips the conflict (exit 4)
+# instead of stopping (exit 3).
+session keep-mode
+printf 'local\n' >> "$D/app.conf"   # outside change: a conflict
+rc=0; rb "$TX" --skip-conflicts --test-crash-at after-wal:0 > "$S/runs/km.out" 2>&1 || rc=$?
+[ $rc = 137 ] || { cat "$S/runs/km.out"; die "keep-mode: exit $rc"; }
+rc=0; rb "$TX" > "$S/runs/km.resume" 2>&1 || rc=$?
+cat "$S/runs/km.resume"
+[ $rc = 4 ] || die "keep-mode: rerun exit $rc, expected 4 (skipped conflict)"
+grep -q "(as it started: --skip-conflicts)" "$S/runs/km.resume" || die "keep-mode: not said"
+grep -q '^local$' "$D/app.conf" || die "keep-mode: the conflicting file was overwritten"
+rb "$TX" --force > /dev/null || die "keep-mode: --force failed"
+treefp "$D" | diff "$S/before.fp" - >&2 || die "keep-mode: tree differs after --force"
 
 # The interrupted rollback's transaction was deleted: nothing to resume,
 # recover drops the marker (last: the tree stays half rolled back).

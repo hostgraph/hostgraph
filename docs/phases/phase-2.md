@@ -38,7 +38,7 @@ the maintainer's OK.
 ### 2a
 
 On a test machine, as root. The output below is real (hg-sandbox, after
-step 3) except the `--to` part, which keeps the same format until step 7
+step 4b) except the `--to` part, which keeps the same format until step 7
 builds it; its counts are illustrative. Times are local, as in `list`.
 
 ```
@@ -59,15 +59,16 @@ rolling back a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET) to checkpoint
 rolled back a1b2c3 to checkpoint 1: 5 steps done, 0 already done, 0 skipped, 0 failed; 4 paths verified
 rollback transaction 20261210T102044.310Z-d4e5f6 (hostgraph show d4e5f6)
 # hostgraph rollback a1b2c3
-rolling back a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET): 7 actions
-rolled back a1b2c3: 1 step done, 6 already done, 0 skipped, 0 failed; 6 paths verified
+rolling back a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET): 8 actions
+rolled back a1b2c3: 2 steps done, 6 already done, 0 skipped, 0 failed; 7 paths verified
 rollback transaction 20261210T102101.022Z-7a8b9c (hostgraph show 7a8b9c)
 ```
 
 After that, `/etc/hostgraph-test/demo` matches its state before the session:
 content, type, mode, owner, symlink targets, all xattrs including ACLs,
-inode flags, and the mtimes of everything the session changed (parent
-directories: see Known limits). A second `rollback` changes nothing and
+inode flags, the mtimes of everything the session changed, and the times
+of the directories whose entries it changed (`demo/` itself, step 4b). A
+second `rollback` changes nothing and
 says so (`nothing to do: every step is already done`, exit 0, no new
 transaction).
 
@@ -77,7 +78,7 @@ print every step:
 
 ```
 # hostgraph rollback a1b2c3 --dry-run
-rollback plan for a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET): 7 actions
+rollback plan for a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET): 8 actions
 step 5  setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
   recreate  /etc/hostgraph-test/demo/legacy.conf  (removed in the session)
 step 4  mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
@@ -89,9 +90,10 @@ step 2  sed -i s/80/8080/ site.conf
   replace   /etc/hostgraph-test/demo/site.conf  (original back, the session's file goes)
 then content and metadata:
   restore   /etc/hostgraph-test/demo/key.pem  (changed in step 5)
+  times     /etc/hostgraph-test/demo  (changed in step 2)
 left as they are:
   /root/.bash_history  (shell-history, never restored)
-dry run: 7 to do, 0 already done, 0 conflicts; nothing changed
+dry run: 8 to do, 0 already done, 0 conflicts; nothing changed
 ```
 
 Conflicts stop the rollback before it changes anything:
@@ -99,7 +101,7 @@ Conflicts stop the rollback before it changes anything:
 ```
 # echo '# local' >> /etc/hostgraph-test/demo/conf.d/a.conf     # outside any session
 # hostgraph rollback a1b2c3
-rolling back a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET): 7 actions
+rolling back a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET): 8 actions
   remove    /etc/hostgraph-test/demo/conf.d/a.conf  (new in the session)  [CONFLICT: content changed after the session (ctime 2026-12-10 10:21:07 CET)]
   remove    /etc/hostgraph-test/demo/conf.d  (new in the session)  [CONFLICT, cannot be forced: depends on the conflict at /etc/hostgraph-test/demo/conf.d/a.conf]
   move back /etc/hostgraph-test/demo/conf.d.old -> /etc/hostgraph-test/demo/conf.d  [CONFLICT, cannot be forced: depends on the conflict at /etc/hostgraph-test/demo/conf.d]
@@ -654,6 +656,70 @@ transaction's log shows exactly one action per step.
   unit, the rest by `recover`), plus `before-pending-removal` and a
   deleted rollback transaction.
 
+### 4b. Directory times (decided after review stop 3)
+
+Before `rollback.sh`, so the script has it from the start.
+
+- **Capture** (`rollback_data: 2`): `parent_before` on the first entry
+  change of a directory per capture interval (D2), like `before`, with the
+  directory's identity and atime/mtime/ctime; `to_parent_before` for a
+  rename's destination directory. Not for directories created in the
+  session or under the state dir. Each such directory gets a `final`.
+  Group-committed (`docs/events.md` → Directory times).
+- **meta.json `clock.coarse_res_ns`**, sessions and rollbacks: the
+  crashed-session ctime window uses the tick of the kernel that recorded
+  the session, not the one that rolls it back (another HZ after a reboot).
+  Version 1 transactions fall back to the running kernel's.
+- **Plan**: a `times` step (`times  DIR  (changed in step N)`) per
+  pre-session directory with recorded times that is not recreated, after
+  every restore, deepest first, before `set +i`; `clear +i` before it
+  when the session left the directory immutable. The times are the
+  earliest record: `parent_before`, or the directory's own `before` when
+  that came first. A `utimes` of a directory is a times record too (no
+  metadata `restore` for it). Recreated directories get those times in
+  the run's directory pass. A directory known only as a parent gets
+  `set +i` from its end flags (it was not changed itself).
+- **"Unchanged since session end"**: its mtime and ctime equal its
+  `final`; a crashed session uses the ctime window. Decided once, at the
+  directory's session-end location, before any step runs (the dry run's
+  overlay would hide it), and stored in the rollback's `meta.json`
+  `dir_times`, which a resumed run reads back. Not a conflict: a changed
+  directory's step is "already done" with "changed after the session;
+  its times are kept (ctime ...)", printed by default.
+- **The rollback changes entries too** (a restore through a temp file,
+  a recreate): every directory whose entries it changes and that no
+  `times` step restores gets the times it had at the rollback's first
+  change to it, in a pass after the last entry change (also the
+  directories the session never changed). The rollback records these
+  with `parent_before` like a session, so a resumed run and a rollback of
+  the rollback have them.
+- **Verify** checks each `times` step's mtime; directory mtimes are left
+  out of the "unchanged since the session" comparison of other steps
+  (earlier steps of the same run change them).
+- **Version 1 transactions** roll back as before, with "recorded without
+  directory times (rollback_data 1): directories whose entries changed
+  keep the time of the rollback".
+- **Tests**: `hgcheck.py treefp` includes directory mtimes
+  (`--no-mtime REL` to exclude one; no scenario needs it); every rb-*
+  scenario passes with it. `rb-conflict`: a directory changed after the
+  session keeps its times, reported. `rb-crashed`: the window follows
+  `clock.coarse_res_ns` (set to 1 s, the session's own changes
+  conflict). Unit tests: times steps from the first record, the
+  version-1 note, a directory `utimes`.
+
+Also from review stop 3:
+
+- **Resume keeps the conflict choice**: `recover` uses the marker's;
+  `rollback TX` again uses the unfinished rollback's `conflicts` unless
+  `--skip-conflicts`/`--force` is given, and says "(as it started:
+  --force)". `rb-resume` covers it.
+- The pending marker is written after the conflict check (exit 3 leaves
+  none: `rb-conflict` checks) and the pending dir and
+  `/var/lib/hostgraph` are fsynced after it.
+- The unit installation is reported on the first rollback (stderr with
+  `--json`); `rb-resume` removes the unit, rolls back, and checks the
+  message and that the reinstalled unit is identical.
+
 ### 5. `rollback.sh`
 
 Invariant 4. Generated at session end into the tx dir (0700), from the
@@ -765,8 +831,10 @@ rollback refused; the same through `rollback.sh`. The crash tests of step
   inode again.
 
 **Known limits, printed by `rollback --dry-run` and documented**: inode
-numbers and ctime change; mtimes of parent directories the session did not
-touch itself are not restored; a hard link broken by a rename-over comes
+numbers and ctime change; directory times are put back only when the
+directory is unchanged since the session ended (else kept as they were
+when the rollback started), and not at all for `rollback_data` 1
+transactions; a hard link broken by a rename-over comes
 back as a separate copy; running processes keep the old files open and
 mapped (restarts are 2b); writes through fds inherited from outside the
 session, and through `mmap` after the fd is closed, are not seen.

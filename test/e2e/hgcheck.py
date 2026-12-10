@@ -222,10 +222,13 @@ def inode_flags(path):
         os.close(fd)
 
 
-def treefp(root):
+def treefp(root, no_mtime=()):
     """Fingerprint of a tree for rollback scenarios: per path (relative)
     type, mode, owner, size, sha256, link target, every xattr, inode flags,
-    and the mtime of non-directories. Never inode numbers or ctime."""
+    and the mtime (directories included: rollback puts back the times of
+    directories whose entries the session changed). Never inode numbers,
+    atime or ctime. `no_mtime`: relative paths whose mtime rollback does
+    not promise to restore (e.g. a directory changed after the session)."""
     out = {}
     paths = [root]
     for d, dirs, files in os.walk(root):
@@ -241,7 +244,7 @@ def treefp(root):
             fp["sha256"] = sha256_file(p)
         if stat.S_ISLNK(st.st_mode):
             fp["link"] = os.readlink(p)
-        if not stat.S_ISDIR(st.st_mode):
+        if rel not in no_mtime:
             fp["mtime_ns"] = st.st_mtime_ns
         fp["xattrs"] = {x: os.getxattr(p, x, follow_symlinks=False).hex()
                         for x in sorted(os.listxattr(p, follow_symlinks=False))}
@@ -253,8 +256,9 @@ def treefp(root):
 
 if __name__ == "__main__":
     import sys
-    if len(sys.argv) == 3 and sys.argv[1] == "treefp":
-        for k, v in sorted(treefp(sys.argv[2]).items()):
+    a = sys.argv[1:]
+    if len(a) >= 2 and a[0] == "treefp" and all(x == "--no-mtime" for x in a[2::2]) and len(a) % 2 == 0:
+        for k, v in sorted(treefp(a[1], set(a[3::2])).items()):
             print(k, json.dumps(v, sort_keys=True))
     else:
-        sys.exit("usage: hgcheck.py treefp DIR")
+        sys.exit("usage: hgcheck.py treefp DIR [--no-mtime RELPATH]...")

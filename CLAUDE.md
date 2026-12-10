@@ -106,6 +106,10 @@ One JSON object per line, schema versioned (`"v":1`). Minimum fields:
   event). A checkpoint starts a new interval, so without checkpoints each
   path's original state is in exactly one event. `before` carries full
   metadata: times, every xattr (incl. `security.*`, ACLs), inode flags.
+- `parent_before` / `to_parent_before`: on the first entry change of a
+  directory per capture interval, its identity and times, so rollback
+  puts directory times back (`meta.json` `rollback_data: 2`, which also
+  records `clock.coarse_res_ns` for the crashed-session ctime window).
 - `after` stays `null`: the log is append-only, the end state is in the
   `final` events (phase 2, D1).
 

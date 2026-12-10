@@ -14,7 +14,9 @@
 #                    STATE, HG, txdirs(), events(txdir), meta(txdir)
 #   sha FILE         sha256 of a file
 #   rb ARGS...       hostgraph rollback --state-dir $STATE ARGS...
-#   treefp DIR       tree fingerprint for rollback checks (hgcheck.py treefp)
+#   treefp DIR [--no-mtime REL]...
+#                    tree fingerprint for rollback checks (hgcheck.py treefp);
+#                    directory mtimes included unless excluded
 #   rbcheck DIR SCRIPT
 #                    fingerprint DIR, run SCRIPT (bash) in a session, roll it
 #                    back, and require DIR to be as before; $RBTX is the
@@ -112,7 +114,7 @@ exec(compile(code, "<scenario>", "exec"))
 }
 
 rb() { "$HG_BIN" rollback --state-dir "$STATE" "$@"; }
-treefp() { python3 "$E2E/hgcheck.py" treefp "$1"; }
+treefp() { python3 "$E2E/hgcheck.py" treefp "$@"; }
 
 rbcheck() {
     local dir=$1 script=$2 rc=0

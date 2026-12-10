@@ -63,6 +63,16 @@ pub const Time = struct {
     }
 };
 
+/// A directory's times before the session first changed its entries in a
+/// capture interval (`parent_before`, `to_parent_before`), with its
+/// identity: rollback puts the times back (rollback_data 2).
+pub const ParentTimes = struct {
+    id: Id,
+    atime: Time,
+    mtime: Time,
+    ctime: Time,
+};
+
 /// A time argument of utime*/utimensat.
 pub const SetTime = union(enum) { now, omit, at: Time };
 
@@ -173,6 +183,12 @@ pub const Event = struct {
     /// Destination did not exist before the rename.
     to_absent: bool = false,
     exchange: bool = false,
+
+    /// Name-changing ops (create, mkdir, mknod, symlink, link, unlink,
+    /// rmdir, rename): the times of the directory holding `path` (and,
+    /// for renames, `to`), on its first entry change per capture interval.
+    parent_before: ?ParentTimes = null,
+    to_parent_before: ?ParentTimes = null,
 
     // link / symlink: what the new name points to
     target: ?[]const u8 = null,
@@ -329,6 +345,16 @@ test "mustSync" {
     try t.expectEqual(SyncReason.uncaptured, syncReason(e));
 }
 
+test "encode parent_before" {
+    const gpa = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    const pt = ParentTimes{ .id = .{ .dev_major = 253, .dev_minor = 1, .ino = 7, .btime = .{ .sec = 1, .nsec = 2 }, .kind = .dir }, .atime = .{ .sec = 3, .nsec = 4 }, .mtime = .{ .sec = 5, .nsec = 6 }, .ctime = .{ .sec = 7, .nsec = 8 } };
+    try encode(&buf, gpa, .{ .seq = 1, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 7, .chain = &.{}, .op = .create, .path = "/e/n", .parent_before = pt });
+    try std.testing.expect(std.mem.find(u8, buf.items, "\"parent_before\":{\"id\":{\"dev\":\"253:1\",\"ino\":7,\"btime\":\"1.000000002\",\"kind\":\"dir\"},\"atime\":\"3.000000004\",\"mtime\":\"5.000000006\",\"ctime\":\"7.000000008\"},\"before\":null") != null);
+    try std.testing.expect(!mustSync(.{ .seq = 1, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 7, .chain = &.{}, .op = .create, .path = "/e/n", .parent_before = pt }));
+}
+
 test "encode checkpoint and step" {
     const gpa = std.testing.allocator;
     var buf: std.ArrayList(u8) = .empty;
@@ -372,6 +398,16 @@ pub fn writeId(w: *json.W, k: []const u8, id: Id) json.W.Error!void {
     if (id.btime) |t| try w.fieldStr("btime", t.format(&b));
     if (id.gen) |g| try w.fieldInt("gen", g);
     try w.fieldStr("kind", @tagName(id.kind));
+    try w.endObject();
+}
+
+fn writeParent(w: *json.W, k: []const u8, p: ParentTimes) json.W.Error!void {
+    try w.key(k);
+    try w.beginObject();
+    try writeId(w, "id", p.id);
+    try writeTime(w, "atime", p.atime);
+    try writeTime(w, "mtime", p.mtime);
+    try writeTime(w, "ctime", p.ctime);
     try w.endObject();
 }
 
@@ -527,6 +563,8 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
     if (e.fstype) |x| try w.fieldStr("fstype", x);
     if (e.for_op) |o| try w.fieldStr("for", @tagName(o));
     if (e.reason) |r| try w.fieldStr("reason", r);
+    if (e.parent_before) |p| try writeParent(&w, "parent_before", p);
+    if (e.to_parent_before) |p| try writeParent(&w, "to_parent_before", p);
     if (e.prior) |p| try w.fieldInt("prior", p);
     if (e.rb_step) |x| try w.fieldInt("rb_step", x);
     if (e.rb_of) |x| try w.fieldInt("rb_of", x);

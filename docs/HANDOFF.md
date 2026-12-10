@@ -4,8 +4,9 @@
 
 Phase 2 (rollback), part 2a. The task file is `docs/phases/phase-2.md`
 (approved, decisions D1–D11). Steps 1 (event data), 2 (model and plan),
-3 (`hostgraph rollback`, reviewed) and 4 (resume: `hostgraph recover`,
-boot unit) are done. Step 5 (`rollback.sh`) is next.
+3 (`hostgraph rollback`), 4 (resume: `hostgraph recover`, boot unit) and
+4b (directory times, after review stop 3) are done. Step 5
+(`rollback.sh`) is next.
 
 ## Works
 
@@ -58,12 +59,25 @@ passes on the Mac.
   - All objects a rollback creates, directories included, go through a
     temp name; temp identities count for later runs only if the rename
     happened.
+- Step 4b (phase-2.md step 4b): `rollback_data: 2`. Sessions record a
+  directory's times on its first entry change per capture interval
+  (`parent_before`, `to_parent_before`) and give it a `final`; meta.json
+  records `clock.coarse_res_ns` (crashed-session window from the
+  recording kernel). Rollback plans a `times` step per such directory,
+  run only if it is unchanged since the session ended (decided once
+  before any action, kept in the rollback's `dir_times` for resume;
+  otherwise reported as kept). Directories the rollback itself changes
+  get their times from before its first change. Resume keeps the
+  `--skip-conflicts`/`--force` choice. Version 1 transactions roll back
+  with a note.
 - Scenarios `rb-goal`, `rb-ops`, `rb-dirrename`, `rb-hardlink`,
   `rb-metadata`, `rb-conflict`, `rb-idempotent`, `rb-failed-syscall`,
   `rb-blob`, `rb-classes`, `rb-refuse`, `rb-crashed`, `rb-sighup`,
-  `rb-resume` (23 crash points × kill on an 8-step plan, resumed by
-  `recover`, by a rerun and through the unit). The leak check lists the
-  pending dir.
+  `rb-resume` (crash points × kill on a 9-step plan, resumed by
+  `recover`, by a rerun and through the unit; kept conflict choice; unit
+  installation reported). Every rollback fingerprint (`hgcheck.py
+  treefp`) includes directory mtimes. The leak check lists the pending
+  dir.
 - Cost of capture (`test/bench/apt-install.sh apache2 3`): `--fsync
   group` 11.0–11.5 s vs ~9 s plain (`docs/notes.md` → Measurements).
   Rollback speed is not measured yet.
@@ -84,8 +98,10 @@ resume. Relevant now:
 - A marker whose state dir is gone for good makes the boot unit fail
   every boot until someone removes it.
 - Hard links broken by an atomic replace come back as copies (`link()`
-  planned, step 8). Parent directories the session did not touch itself
-  keep the rollback's mtime (question below).
+  planned, step 8).
+- Directory times: a crash can lose the times of the directories changed
+  last (their events are group-committed); a directory moved by an
+  ancestor's rename has no `final` and keeps its times.
 - `list`/`show` of rollback transactions count session steps, cut the
   command column, show a moved-back directory as "changed" (step 8).
 - Path classes do not drive capture yet; invariant 6 paths not excluded
@@ -108,10 +124,6 @@ Nothing.
 
 ## Questions
 
-- Parent directory times: record a directory's times on the first change
-  of its entries per capture interval (an event field, `parent_before`),
-  and restore them at the end of a rollback when the directory is
-  unchanged since the session? Changes the event format.
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run

@@ -42,10 +42,12 @@ cat "$S/dry.out"
 [ $rc = 0 ] || die "dry run exit $rc"
 fp | cmp -s - "$S/session.fp" || die "--dry-run changed the tree"
 [ "$(ls "$STATE/tx" | wc -l)" = 1 ] || die "--dry-run created a transaction"
-grep -q 'dry run: 7 to do, 0 already done, 0 conflicts; nothing changed' "$S/dry.out" || die "dry run summary"
-grep -q "^rollback plan for ${TX##*-} (trace, root, started .*): 7 actions" "$S/dry.out" || die "dry run header"
+grep -q 'dry run: 8 to do, 0 already done, 0 conflicts; nothing changed' "$S/dry.out" || die "dry run summary"
+grep -q "^rollback plan for ${TX##*-} (trace, root, started .*): 8 actions" "$S/dry.out" || die "dry run header"
 # The session's site.conf is immutable: clearing it is a step of its own.
 grep -q "^  clear +i  $D/site.conf  (so it can be changed)" "$S/dry.out" || die "no clear +i step"
+# demo/'s entries changed: its times are a step of their own, last.
+grep -q "^  times     $D  (changed in step 1)" "$S/dry.out" || die "no times step for $D"
 
 echo "--- rollback"
 rc=0; rb "$TX" > "$S/rb.out" || rc=$?
@@ -53,10 +55,10 @@ cat "$S/rb.out"
 [ $rc = 0 ] || die "rollback exit $rc"
 fp > "$S/after.fp"
 diff "$S/before.fp" "$S/after.fp" || die "tree differs from before the session"
-grep -q "^rolled back ${TX##*-}: 7 steps done, 0 already done, 0 skipped, 0 failed; 6 paths verified" "$S/rb.out" || die "summary line"
+grep -q "^rolled back ${TX##*-}: 8 steps done, 0 already done, 0 skipped, 0 failed; 7 paths verified" "$S/rb.out" || die "summary line"
 # Default output: header, problems (none), summary; no step lines.
 grep -q "^rolling back ${TX##*-} (" "$S/rb.out" || die "header"
-grep -Eq '^  (recreate|remove|move back|replace|clear|restore|set) ' "$S/rb.out" && die "default output lists steps"
+grep -Eq '^  (recreate|remove|move back|replace|clear|restore|set|times) ' "$S/rb.out" && die "default output lists steps"
 
 "$HG_BIN" list --state-dir "$STATE"
 "$HG_BIN" list --state-dir "$STATE" --json | python3 -c '
@@ -74,7 +76,7 @@ rc=0; rb "$TX" > "$S/rb2.out" || rc=$?
 cat "$S/rb2.out"
 [ $rc = 0 ] || die "second rollback exit $rc"
 grep -q 'nothing to do: every step is already done' "$S/rb2.out" || die "second rollback did something"
-rb "$TX" -v --dry-run | grep -c '\[already done\]' | grep -qx 7 || die "-v does not list every step as done"
+rb "$TX" -v --dry-run | grep -c '\[already done\]' | grep -qx 8 || die "-v does not list every step as done"
 [ "$(ls "$STATE/tx" | wc -l)" = 2 ] || die "expected the session and one rollback transaction"
 fp | cmp -s - "$S/before.fp" || die "second rollback changed the tree"
 
@@ -85,9 +87,9 @@ m = tx.meta
 assert m['kind'] == 'rollback' and m['rolls_back'] == env('TX'), m
 assert m['status'] == 'finished' and m['exit_code'] == 0, m
 s = m['summary']
-assert s['ran'] == 7 and s['skipped'] == 0 and s['failed'] == 0 and s['mismatches'] == 0, s
+assert s['ran'] == 8 and s['skipped'] == 0 and s['failed'] == 0 and s['mismatches'] == 0, s
 done = tx.find(op='rb_done')
-assert sorted(e['rb_step'] for e in done) == list(range(7)), done
+assert sorted(e['rb_step'] for e in done) == list(range(8)), done
 # Every mutation is logged before its rb_done, with the plan step it serves.
 for e in tx.events:
     if e['op'] in ('rename', 'unlink', 'rmdir', 'setattr', 'write', 'create', 'mkdir'):

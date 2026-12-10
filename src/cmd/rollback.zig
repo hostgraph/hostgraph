@@ -12,6 +12,7 @@
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const json = @import("../events/json.zig");
+const event = @import("../events/event.zig");
 const writer_mod = @import("../events/writer.zig");
 const stats_mod = @import("../tx/stats.zig");
 const txmod = @import("../tx/tx.zig");
@@ -47,6 +48,9 @@ const Opts = struct {
     tx: ?[]const u8 = null,
     dry_run: bool = false,
     mode: exec.Mode = .stop,
+    /// --skip-conflicts or --force was given (else a resumed rollback
+    /// keeps the choice it started with).
+    mode_given: bool = false,
     json: bool = false,
     verbose: bool = false,
     to: ?[]const u8 = null,
@@ -111,6 +115,7 @@ fn parse(args: []const [*:0]const u8) ?Opts {
         } else return null;
     }
     if (modes > 1 or o.tx == null) return null;
+    o.mode_given = modes == 1;
     if (crash_at) |c| o.test_crash = exec.Crash.parse(c, crash_mode) orelse return null;
     if (o.state_dir.len == 0 or o.state_dir[0] != '/') return null;
     while (o.state_dir.len > 1 and o.state_dir[o.state_dir.len - 1] == '/') o.state_dir = o.state_dir[0 .. o.state_dir.len - 1];
@@ -193,7 +198,8 @@ fn findUnfinished(a: std.mem.Allocator, state_dir: []const u8, ids: []const []co
     return null;
 }
 
-fn runOne(gpa: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8) u8 {
+fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8) u8 {
+    var o = o_in;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -237,6 +243,22 @@ fn runOne(gpa: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8) u
     const unfinished = findUnfinished(a, o.state_dir, ids, id) catch
         return refuse("another rollback of {s} is running", .{id});
     if (o.resume_only and unfinished == null) return EXIT_NOTHING_PENDING;
+    if (unfinished) |u| {
+        // A resumed rollback keeps the conflict choice it started with,
+        // unless this run names one.
+        if (!o.mode_given) if (std.meta.stringToEnum(exec.Mode, Value.str(u.meta.get("conflicts")) orelse "")) |md| {
+            o.mode = md;
+        };
+        r.mode = o.mode;
+        // Directory times: decided before the first run's first action.
+        for (p.steps, 0..) |s, i| if (s.kind == .times) {
+            r.times_why[i] = "changed after the session (decided when this rollback started); its times are kept";
+        };
+        if (u.meta.get("dir_times")) |arr| if (arr == .array) for (arr.array) |x| {
+            const n = Value.int(x) orelse continue;
+            if (n >= 0 and n < p.steps.len and p.steps[@intCast(n)].kind == .times) r.times_why[@intCast(n)] = "";
+        };
+    }
 
     const conflicts = r.check() catch |e| {
         sys.stderrPrint("hostgraph: checking the plan failed: {s}\n", .{@errorName(e)});
@@ -438,6 +460,9 @@ const MetaW = struct {
     state_canon: []const u8 = "",
     boot_id: []const u8 = "",
     user_name: ?[]const u8 = null,
+    /// `times` steps whose directory was unchanged since the session
+    /// ended when the rollback started (resume reads them back).
+    dir_times: []const usize = &.{},
 
     const Summary = struct { steps: usize, ran: usize, done: usize, skipped: usize, failed: usize, verified: usize, mismatches: usize };
 
@@ -454,6 +479,10 @@ const MetaW = struct {
         try w.fieldStr("txid", mw.rtx.id);
         try w.fieldStr("mode", "rollback");
         try w.fieldInt("rollback_data", model.ROLLBACK_DATA);
+        try w.key("clock");
+        try w.beginObject();
+        try w.fieldInt("coarse_res_ns", sys.coarseResolutionNs());
+        try w.endObject();
         try w.fieldStr("kind", "rollback");
         try w.fieldStr("rolls_back", mw.rolls_back);
         try w.key("command");
@@ -472,6 +501,10 @@ const MetaW = struct {
         try w.fieldStr("status", mw.status);
         try w.fieldStr("start", mw.start_str orelse json.formatTs(&tb, mw.start.sec, mw.start.nsec));
         try w.fieldInt("resumes", mw.resumes);
+        try w.key("dir_times");
+        try w.beginArray();
+        for (mw.dir_times) |n| try w.int(n);
+        try w.endArray();
         if (mw.end) |e| try w.fieldStr("end", json.formatTs(&tb, e.sec, e.nsec)) else try w.fieldNull("end");
         if (mw.exit_code) |c| try w.fieldInt("exit_code", c) else try w.fieldNull("exit_code");
         try w.key("user");
@@ -551,9 +584,10 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         var hl: std.ArrayList(u8) = .empty;
         if (unfinished) |u| hl.print(a, "resuming rollback {s}: ", .{control.shortId(u.id)}) catch {};
         header(&hl, a, m, p, id, r.zone, false) catch {};
+        if (unfinished != null and !o.mode_given and o.mode != .stop) hl.print(a, "  (as it started: --{s})\n", .{if (o.mode == .force) "force" else "skip-conflicts"}) catch {};
         if (installUnit(a)) |msg| hl.print(a, "{s}\n", .{msg}) catch {};
         out(hl.items);
-    } else _ = installUnit(a);
+    } else if (installUnit(a)) |msg| sys.stderrPrint("{s}\n", .{msg});
 
     var uts: sys.Utsname = undefined;
     sys.uname(&uts);
@@ -579,6 +613,11 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     if (a.alloc(u8, 1 << 20)) |pw| {
         if (sys.readFile("/etc/passwd", pw)) |b| mw.user_name = userinfo.nameForUid(b, sys.geteuid()) else |_| {}
     } else |_| {}
+    var dt: std.ArrayList(usize) = .empty;
+    for (p.steps, 0..) |s, i| if (s.kind == .times) if (r.times_why[i]) |w| if (w.len == 0) {
+        dt.append(a, i) catch {};
+    };
+    mw.dir_times = dt.items;
     mw.write();
 
     // The pending marker is durable before the first action (invariant 5).
@@ -685,6 +724,15 @@ fn resumeLog(a: std.mem.Allocator, r: *exec.Run, lg: *exec.Log, w: *writer_mod.W
         const v = J.parse(a, line) catch continue;
         if (Value.int(v.get("seq"))) |sq| w.next_seq = @as(u64, @intCast(sq)) + 1;
         const op = Value.str(v.get("op")) orelse continue;
+        // Directory times the earlier run recorded (the first record wins),
+        // and where its moves took them.
+        if (Value.str(v.get("path"))) |path| {
+            if (v.get("parent_before")) |pb| try keepRecorded(a, lg, std.fs.path.dirname(path) orelse "/", pb);
+            if (Value.str(v.get("to"))) |to| {
+                if (v.get("to_parent_before")) |pb| try keepRecorded(a, lg, std.fs.path.dirname(to) orelse "/", pb);
+                if (std.mem.eql(u8, op, "rename")) try lg.rebaseKept(path, to, Value.boolean(v.get("exchange")));
+            }
+        }
         const st = Value.int(v.get("rb_step")) orelse continue;
         if (st < 0 or st >= n) continue;
         const i: usize = @intCast(st);
@@ -706,6 +754,29 @@ fn resumeLog(a: std.mem.Allocator, r: *exec.Run, lg: *exec.Log, w: *writer_mod.W
     // A temp file still there was never renamed into place: its step
     // starts over with a new one.
     for (temps.items) |t| try r.removeLeftover(t.step, t.path, t.dir);
+}
+
+/// A `parent_before` of an earlier run's log into `lg.kept`.
+fn keepRecorded(a: std.mem.Allocator, lg: *exec.Log, dir: []const u8, pb: Value) !void {
+    _ = a;
+    if (pb != .object) return;
+    const idv = pb.get("id") orelse return;
+    const dev = Value.str(idv.get("dev")) orelse return;
+    const colon = std.mem.findScalar(u8, dev, ':') orelse return;
+    const maj = std.fmt.parseInt(u64, dev[0..colon], 10) catch return;
+    const min = std.fmt.parseInt(u64, dev[colon + 1 ..], 10) catch return;
+    const ino: u64 = @intCast(Value.int(idv.get("ino")) orelse return);
+    const at = parseEvTime(Value.str(pb.get("atime")) orelse return) orelse return;
+    const mt = parseEvTime(Value.str(pb.get("mtime")) orelse return) orelse return;
+    _ = try lg.keep(dir, .{ (maj << 32) | min, ino }, at, mt);
+}
+
+fn parseEvTime(x: []const u8) ?event.Time {
+    const dot = std.mem.findScalar(u8, x, '.') orelse return null;
+    return .{
+        .sec = std.fmt.parseInt(i64, x[0..dot], 10) catch return null,
+        .nsec = std.fmt.parseInt(u32, x[dot + 1 ..], 10) catch return null,
+    };
 }
 
 /// The marker of a running rollback in PENDING_DIR: plain `key=value`

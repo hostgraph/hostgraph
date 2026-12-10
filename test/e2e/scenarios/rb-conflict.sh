@@ -32,6 +32,7 @@ grep -q "stopped before changing anything: 1 conflict, it can be forced." "$S/ou
 grep -q -- "--force also overwrites the one that can be forced" "$S/out" || die "force hint"
 treefp "$D" | cmp -s - "$S/changed.fp" || die "a stopped rollback changed the tree"
 [ "$(ls "$STATE/tx" | wc -l)" = 1 ] || die "a stopped rollback created a transaction"
+[ -z "$(ls -A /var/lib/hostgraph/pending 2>/dev/null)" ] || die "a stopped rollback left a pending marker"
 
 echo "--- --skip-conflicts"
 rc=0; rb "$TX" --skip-conflicts > "$S/out" || rc=$?
@@ -46,6 +47,25 @@ rc=0; rb "$TX" --force > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 0 ] || die "expected exit 0, got $rc"
 treefp "$D" | diff "$S/before.fp" - || die "--force did not restore f"
+
+echo "--- a directory changed after the session keeps its times"
+# The session adds an entry to D; an outside change adds another. D's
+# times are not the session's to put back: they stay as they were when
+# the rollback started (not a conflict), and the output says so.
+base
+hg -- bash -c "printf n > $D/new"
+TX=$(newest)
+sleep 0.05
+printf 'o\n' > "$D/outside"
+mt() { python3 -c 'import os,sys; print(os.lstat(sys.argv[1]).st_mtime_ns)' "$1"; }
+pre=$(mt "$D")
+rc=0; rb "$TX" > "$S/out" || rc=$?
+cat "$S/out"
+[ $rc = 0 ] || die "expected exit 0, got $rc"
+[ ! -e "$D/new" ] && [ -e "$D/outside" ] || die "entries"
+[ "$(mt "$D")" = "$pre" ] || die "D's times not as before the rollback: $(mt "$D") vs $pre"
+grep -q "^  times     $D  (changed in step .*)  \[already done: changed after the session; its times are kept (ctime " "$S/out" || die "kept times not reported"
+rm -f "$D/outside"
 
 echo "--- a later session on the same path is named"
 base
