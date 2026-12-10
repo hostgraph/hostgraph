@@ -13,6 +13,7 @@
 //! | exchange A B | A, B hold the expected objects       | swapped back           |
 //! | remove P X   | P holds X, X equals its final state  | P absent               |
 //! | unlink P O   | P holds O (a name the session added) | P absent               |
+//! | times P O    | P holds O, unchanged since session end | O's mtime is original |
 //! | unflag P O f | P holds O                            | O lacks flags f        |
 //! | flag P O f   | P holds O (put back or restored)     | O has its original flags |
 //!
@@ -55,6 +56,10 @@ pub const Kind = enum {
     exchange,
     remove,
     unlink,
+    /// Put back the atime and mtime of directory `obj` at `path`, whose
+    /// entries the session changed (rollback_data 2), if it is unchanged
+    /// since the session ended.
+    times,
     /// Clear `flags` (i, a) of `obj` at `path`.
     unflag,
     /// Set `obj`'s original flags at `path` (its start path), `flags` the
@@ -74,6 +79,7 @@ pub const Kind = enum {
             .exchange => "swap back",
             .remove => "remove",
             .unlink => "unlink",
+            .times => "times",
             .unflag => "clear",
             .flag => "set",
             .keep => "keep",
@@ -347,6 +353,25 @@ const Builder = struct {
         try b.steps.appendSlice(b.a, dirs.items);
     }
 
+    /// Directories whose entries the session changed get their times back
+    /// after every other change to their entries (restores included),
+    /// deepest first. Recreated directories get theirs in the run's
+    /// directory pass instead (they did not exist at session end).
+    fn times(b: *Builder) !void {
+        const m = b.m;
+        var dirs: std.ArrayList(Step) = .empty;
+        for (m.objs.items, 0..) |ob, i| {
+            const o: u32 = @intCast(i);
+            if (ob.origin != .pre or ob.times == null or b.recreated[o]) continue;
+            if (!std.mem.eql(u8, ob.kind, "dir")) continue;
+            const p = b.where[o] orelse continue;
+            if (!b.mayRemove(p)) continue; // logs, caches, the state dir: left alone, silently
+            try dirs.append(b.a, .{ .kind = .times, .path = p, .obj = o, .of = ob.times_seq, .step = ob.times_step, .late = true });
+        }
+        std.mem.sort(Step, dirs.items, {}, deepestFirst);
+        try b.steps.appendSlice(b.a, dirs.items);
+    }
+
     /// `remove P X` followed by `recreate P O` or `move S -> P` (nothing in
     /// between touching P, its parents or anything beneath it) becomes one
     /// atomic step: P is never missing.
@@ -431,7 +456,7 @@ const Builder = struct {
                     need[0] = .{ .o = s.obj, .path = s.from.? };
                     if (s.other) |x| need[1] = .{ .o = x, .path = s.path };
                 },
-                .remove, .unlink => need[0] = .{ .o = s.obj, .path = s.path },
+                .remove, .unlink, .times => need[0] = .{ .o = s.obj, .path = s.path },
                 else => {},
             }
             // Directories whose entries change: named as the session left
@@ -472,15 +497,17 @@ const Builder = struct {
                 if (x) |o| if (!seen[o]) {
                     seen[o] = true;
                     const ob = m.obj(o);
-                    if (ob.origin == .pre) if (ob.original) |orig| {
-                        const fl: u32 = @as(u32, @intCast(Value.int(orig.get("flags")) orelse 0)) & FL_IA;
+                    // A directory known only as a parent was not touched
+                    // itself: its flags at the end are its original ones.
+                    if (ob.origin == .pre and (ob.original != null or ob.parent_only)) {
+                        const fl: u32 = if (ob.original) |orig| @as(u32, @intCast(Value.int(orig.get("flags")) orelse 0)) & FL_IA else ends[o];
                         const p = b.where[o];
                         const back = p != null and std.mem.eql(u8, p.?, ob.original_path);
                         if (fl != 0 and back) {
                             const st = Step{ .kind = .flag, .path = p.?, .obj = o, .flags = fl, .of = ob.first_seq, .step = ob.first_step, .late = true };
                             if (std.mem.eql(u8, ob.kind, "dir")) try dirs.append(b.a, st) else try files.append(b.a, st);
                         }
-                    };
+                    }
                 };
             }
         }
@@ -558,6 +585,7 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
         try b.event(&m.events[i]);
     }
     try b.restores();
+    try b.times();
     b.merge();
     try b.flagSteps();
     b.refuseUnidentified();
@@ -565,6 +593,7 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
     const start = try al.alloc(?[]const u8, n);
     @memset(start, null);
     for (b.steps.items) |s| {
+        if (s.kind == .times) continue; // verified on their own
         inline for (.{ "obj", "other" }) |f| {
             const x: ?u32 = @field(s, f);
             if (x) |o| if (m.obj(o).origin == .pre) {
@@ -644,13 +673,15 @@ pub fn body(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p:
 }
 
 /// The default report: only steps that conflict, were forced, skipped or
-/// failed, then what the rollback leaves although the user may expect it
+/// failed, and directories whose times are kept, then what the rollback leaves although the user may expect it
 /// back (originals not saved, unidentified objects) and what it does not
 /// cover. Paths left by design (logs, caches, ...) only in `body`.
 pub fn problems(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p: Plan, status: []const Status, zone: *const tz.Zone) !void {
     for (p.steps, status) |s, x| {
         switch (x.tag) {
             .conflict, .forced, .skipped, .failed => {},
+            // Directory times not put back (changed after the session).
+            .done => if (s.kind != .times or x.why.len == 0) continue,
             else => continue,
         }
         try out.appendSlice(gpa, "  ");
@@ -698,6 +729,7 @@ pub fn stepLine(out: *std.ArrayList(u8), gpa: std.mem.Allocator, s: Step) !void 
         .move => if (s.displaces != null) try out.appendSlice(gpa, "  (over the session's file)"),
         .unflag => try out.appendSlice(gpa, "  (so it can be changed)"),
         .flag => try out.appendSlice(gpa, "  (as before the session)"),
+        .times => try out.print(gpa, "  (changed in step {d})", .{s.step}),
         .exchange, .keep => {},
     }
     if (s.refused) |r| try out.print(gpa, "  REFUSED: {s}", .{r});
@@ -744,6 +776,7 @@ fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p: Pla
         anomalies = false;
         try out.print(gpa, "  seq {d}  {s}: {s}\n", .{ n.seq, n.path orelse "-", n.text });
     };
+    if (m.data_version < 2) try out.appendSlice(gpa, "recorded without directory times (rollback_data 1): directories whose entries changed keep the time of the rollback\n");
     var tb: [64]u8 = undefined;
     if (!m.has_final) try out.print(gpa, "the session did not end cleanly (no final events): changes from seq {d} ({s}) on are judged by identity and ctime\n", .{ m.last_seq, localTs(&tb, zone, m.last_ts) });
 }
@@ -1030,4 +1063,83 @@ test "plan: immutable and append-only flags are steps of their own" {
         \\the session did not end cleanly (no final events): changes from seq 5 (2026-12-10 09:15:05 UTC) on are judged by identity and ctime
         \\
     , txt);
+}
+
+test "plan: directory times are steps of their own, from the first record" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = TestLog{ .a = a };
+    const pb = struct {
+        fn f(al: std.mem.Allocator, ll: *TestLog, n: u32, mt: u32) ![]const u8 {
+            return std.fmt.allocPrint(al, "{{\"id\":{s},\"atime\":\"{d}.000000000\",\"mtime\":\"{d}.000000000\",\"ctime\":\"{d}.000000000\"}}", .{ try ll.id(n, "dir"), mt, mt, mt });
+        }
+    }.f;
+    // step 1: touch /e/d/n (d first changed: mtime 100); step 2: mv
+    // /e/x /e/d/x (d already recorded; /e first: 200); then chmod /e/d
+    // (its own before has the changed mtime 150).
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"create\",\"path\":\"/e/d/n\",\"flags\":193,\"parent_before\":{s},\"before\":null,\"after\":null", .{try pb(a, &l, 2, 100)})); // 0
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/d/n\",\"id\":{s},\"of\":0,\"before\":null,\"after\":null", .{try l.id(5, "file")}));
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/x\",\"to\":\"/e/d/x\",\"id\":{s},\"to_before\":null,\"parent_before\":{s},\"before\":{s},\"after\":null", .{ try l.id(3, "file"), try pb(a, &l, 1, 200), try l.before(3, "file", "x0") }));
+    const bd = try std.mem.replaceOwned(u8, a, try l.before(2, "dir", ""), "\"mtime\":\"5.000000000\"", "\"mtime\":\"150.000000000\"");
+    try l.ev(3, try std.fmt.allocPrint(a, "\"op\":\"chmod\",\"path\":\"/e/d\",\"id\":{s},\"new_mode\":448,\"before\":{s},\"after\":null", .{ try l.id(2, "dir"), bd }));
+    try l.ev(0, try std.fmt.allocPrint(a, "\"op\":\"final\",\"path\":\"/e\",\"id\":{s},\"state\":{{\"kind\":\"dir\"}},\"before\":null,\"after\":null", .{try l.id(1, "dir")}));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const d = m.obj(m.names.get("/e/d").?);
+    try t.expect(!d.parent_only and d.touched and d.times != null);
+    try t.expectEqualStrings("100.000000000", Value.str(d.origTimes().?.get("mtime")).?);
+    const e = m.obj(m.names.get("/e").?);
+    try t.expect(e.parent_only and e.final != null);
+    try t.expectEqualStrings("200.000000000", Value.str(e.origTimes().?.get("mtime")).?);
+    const p = try plan(m, .{});
+    const txt = try render(t.allocator, m, p, null);
+    defer t.allocator.free(txt);
+    try t.expectEqualStrings(
+        \\rollback plan for 20261210T091502.114Z-a1b2c3: 5 actions
+        \\step 2
+        \\  move back /e/d/x -> /e/x
+        \\step 1
+        \\  remove    /e/d/n  (new in the session)
+        \\then content and metadata:
+        \\  restore   /e/d  (changed in step 3)
+        \\  times     /e/d  (changed in step 1)
+        \\  times     /e  (changed in step 2)
+        \\
+    , txt);
+}
+
+test "plan: transactions without directory times say so" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = TestLog{ .a = a };
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"/e/f\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.before(1, "file", "f0") }));
+    try l.ev(0, "\"op\":\"final\",\"path\":\"/e/f\",\"state\":null,\"before\":null,\"after\":null");
+    const v1 = try std.mem.replaceOwned(u8, a, model.test_meta, "\"rollback_data\":2", "\"rollback_data\":1");
+    const m = try model.load(t.allocator, v1, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    const txt = try render(t.allocator, m, p, null);
+    defer t.allocator.free(txt);
+    try t.expect(std.mem.find(u8, txt, "recorded without directory times (rollback_data 1)") != null);
+}
+
+test "plan: a directory's utimes is a times step, not a restore" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = TestLog{ .a = a };
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"utimes\",\"path\":\"/e/d\",\"id\":{s},\"new_atime\":\"now\",\"new_mtime\":\"now\",\"before\":{s},\"after\":null", .{ try l.id(2, "dir"), try l.before(2, "dir", "") }));
+    try l.ev(0, try std.fmt.allocPrint(a, "\"op\":\"final\",\"path\":\"/e/d\",\"id\":{s},\"state\":{{\"kind\":\"dir\"}},\"before\":null,\"after\":null", .{try l.id(2, "dir")}));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const d = m.obj(m.names.get("/e/d").?);
+    try t.expect(!d.touched and d.times != null);
+    const p = try plan(m, .{});
+    try t.expectEqual(@as(usize, 1), p.steps.len);
+    try t.expect(p.steps[0].kind == .times);
 }

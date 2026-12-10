@@ -118,6 +118,9 @@ pub const Handler = struct {
     new_devs: bool = false,
     /// The session cgroup's directory (for `held` captures at checkpoints).
     cgroup: []const u8 = "",
+    /// Directories (dev, ino) whose times were recorded in this capture
+    /// interval (`parent_before`).
+    parents: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
 
     pub fn handle(h: *Handler, n: *const sys.SeccompNotif) void {
         const t0 = sys.clockMonotonic();
@@ -319,6 +322,15 @@ pub const Handler = struct {
         while (it.next()) |k| h.gpa.free(k.*);
         h.paths.clearRetainingCapacity();
         h.inodes.clearRetainingCapacity();
+        h.parents.clearRetainingCapacity();
+    }
+
+    /// `path` gets a `final` event at session end (a directory whose times
+    /// were recorded: rollback compares it with its end state).
+    fn noteFinalPath(h: *Handler, path: []const u8) void {
+        if (h.all_paths.contains(path)) return;
+        const owned = h.gpa.dupe(u8, path) catch return;
+        h.all_paths.put(h.gpa, owned, {}) catch h.gpa.free(owned);
     }
 
     pub fn emit(h: *Handler, ev_in: Event, sync: bool) !u64 {
@@ -720,6 +732,31 @@ const Call = struct {
         return .{ .fail = sys.EACCES };
     }
 
+    /// The times of the directory holding `path`, on its first entry
+    /// change in this capture interval (phase 2: rollback_data 2). Not for
+    /// directories created in the session (rollback removes them) or the
+    /// state dir. Read before the syscall runs, like `before`.
+    fn parentTimes(c: *Call, path: []const u8) ?event.ParentTimes {
+        const dir = pathutil.splitParent(path).dir;
+        if (dir.len == 0 or dir[0] != '/') return null;
+        if (c.h.state_dir.len > 0 and pathutil.isUnder(dir, c.h.state_dir)) return null;
+        const dz = c.arena().dupeSentinel(u8, dir, 0) catch return null;
+        const fd = sys.open(dz, sys.O_PATH | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch return null;
+        defer sys.close(fd);
+        var stx: sys.Statx = undefined;
+        sys.fstatx(fd, &stx) catch return null;
+        const k = [2]u64{ (@as(u64, stx.dev_major) << 32) | stx.dev_minor, stx.ino };
+        const g = c.h.parents.getOrPut(c.h.gpa, k) catch return null;
+        if (g.found_existing) return null;
+        var pb: [48]u8 = undefined;
+        const gen = if (stx.mask & sys.STATX_BTIME == 0) meta.generationOf(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{fd}), stx.mode) else null;
+        if (c.h.created.contains(objset.keyOf(&stx, gen))) return null;
+        const id = meta.idOfFd(fd, &stx);
+        c.h.noteDev(id, dir);
+        c.h.noteFinalPath(dir);
+        return .{ .id = id, .atime = event.Time.of(&stx.atime), .mtime = event.Time.of(&stx.mtime), .ctime = event.Time.of(&stx.ctime) };
+    }
+
     /// Event for an existing object: first touch records `before`.
     fn touch(c: *Call, ev_in: Event, t: *Target) Verdict {
         if (c.guard(ev_in.op, t.path)) |v| return v;
@@ -754,6 +791,7 @@ const Call = struct {
         var ev = ev_in;
         ev.path = path;
         if (c.h.priorOf(path)) |p| ev.prior = p;
+        ev.parent_before = c.parentTimes(path);
         const seq = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
         c.h.mark(path, seq);
         if (new_object) c.h.pending.add(c.h, Handler.lookupPending, path, seq, c.tgid, c.h.procs.stepOf(c.tgid));
@@ -955,14 +993,20 @@ const Call = struct {
         const is_dir = t.isKind(sys.S_IFDIR);
         const key = c.h.targetKey(&t);
         c.only_new = c.h.created.onlyNew(key);
+        const op: Op = if (flags & sys.AT_REMOVEDIR != 0) .rmdir else .unlink;
+        // Guarded before the parent's times are read (touch guards too).
+        if (c.guard(op, t.path)) |v| return v;
+        var ev = c.base(op, t.path);
         if (flags & sys.AT_REMOVEDIR != 0) {
             if (!is_dir or !dirIsEmpty(t.fd)) return .cont; // ENOTDIR / ENOTEMPTY
-            const v = c.touch(c.base(.rmdir, t.path), &t);
+            ev.parent_before = c.parentTimes(t.path);
+            const v = c.touch(ev, &t);
             if (v == .cont) c.h.created.remove(key);
             return v;
         }
         if (is_dir) return .cont; // EISDIR
-        const v = c.touch(c.base(.unlink, t.path), &t);
+        ev.parent_before = c.parentTimes(t.path);
+        const v = c.touch(ev, &t);
         // Last name gone: the inode number may be reused by another object.
         if (v == .cont and t.stx.nlink <= 1) c.h.created.remove(key);
         return v;
@@ -1023,6 +1067,8 @@ const Call = struct {
         } else {
             ev.to_absent = true;
         }
+        ev.parent_before = c.parentTimes(src.path);
+        ev.to_parent_before = c.parentTimes(dst.path);
         const seq = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
         if (src_snap) |s| s.commit(c.h, seq);
         if (dst_snap) |s| s.commit(c.h, seq);

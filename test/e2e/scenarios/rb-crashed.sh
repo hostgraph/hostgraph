@@ -35,6 +35,19 @@ rc=0; rb "$TX" --dry-run > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 0 ] || die "dry run exit $rc"
 grep -q 'the session did not end cleanly (no final events)' "$S/out" || die "crash not reported"
+# The window comes from the clock resolution recorded at session start
+# (meta.json clock.coarse_res_ns), not the rollback's kernel: with a 1 s
+# tick (window 3 s) the session's own changes 0.1 s before its last event
+# fall inside it and conflict.
+M=$(txdir)/meta.json
+cp "$M" "$S/meta.bak"
+grep -Eq '"clock":\{"coarse_res_ns":[1-9][0-9]*\}' "$M" || die "no clock resolution in meta.json"
+sed -i -E 's/"coarse_res_ns":[0-9]+/"coarse_res_ns":1000000000/' "$M"
+rc=0; rb "$TX" --dry-run > "$S/out1s" || rc=$?
+cp "$S/meta.bak" "$M"
+cat "$S/out1s"
+[ $rc = 3 ] || die "1 s tick: expected exit 3, got $rc"
+grep -q "cannot tell which" "$S/out1s" || die "1 s tick: no window conflict"
 rc=0; rb "$TX" > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 0 ] || die "rollback exit $rc"

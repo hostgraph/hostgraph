@@ -22,8 +22,9 @@
 //! same time. Documented in docs/notes.md.
 
 /// meta.json `rollback_data`: bump when the data rollback relies on changes
-/// incompatibly (docs/events.md → meta.json).
-pub const ROLLBACK_DATA = 1;
+/// incompatibly (docs/events.md → meta.json). 2: directory times
+/// (`parent_before`), the coarse clock's resolution.
+pub const ROLLBACK_DATA = 2;
 
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
@@ -174,6 +175,12 @@ const Meta = struct {
         // `final` events, capture intervals; docs/events.md). Transactions
         // without it predate that data: rollback refuses them.
         try w.fieldInt("rollback_data", ROLLBACK_DATA);
+        // File timestamps come from this clock: rollback of a crashed
+        // session sizes its ctime window by it, whatever kernel runs then.
+        try w.key("clock");
+        try w.beginObject();
+        try w.fieldInt("coarse_res_ns", sys.coarseResolutionNs());
+        try w.endObject();
         try w.fieldStr("kind", @tagName(m.opts.kind));
         try w.fieldStr("status", m.status);
         try w.key("command");

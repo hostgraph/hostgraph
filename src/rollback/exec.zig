@@ -60,7 +60,7 @@ const Look = union(enum) {
     live: struct { st: live.State, path: []const u8 },
 };
 
-pub const Error = live.Error || error{ BlobCorrupt, BlobMissing, Action, Log };
+pub const Error = live.Error || error{ BlobCorrupt, BlobMissing, TimesRefused, Action, Log };
 
 /// Test failpoints (`--test-crash-at POINT:N --test-crash-mode kill|sysrq`):
 /// the process dies at POINT of plan step N, as a crash or power loss
@@ -133,6 +133,11 @@ pub const Run = struct {
 
     /// Failpoint for the crash tests.
     crash: ?Crash = null,
+    /// `times` steps: whether the directory was unchanged since the session
+    /// ended when this rollback started ("" yes, else why its times are
+    /// kept; null: not decided yet). Decided once, before any action (a
+    /// resumed run takes the first run's decisions from its meta.json).
+    times_why: []?[]const u8 = &.{},
     /// Resuming: per step, whether the log already has actions of it, and
     /// its `rb_done`. A step found done that has actions ran here.
     acted: ?[]const bool = null,
@@ -150,6 +155,8 @@ pub const Run = struct {
         @memset(want, null);
         const st = try a.alloc(Status, p.steps.len);
         @memset(st, .{});
+        const times_why = try a.alloc(?[]const u8, p.steps.len);
+        @memset(times_why, null);
         const ia_end = try a.alloc(u32, m.objs.items.len);
         const ia_orig = try a.alloc(u32, m.objs.items.len);
         @memset(ia_end, 0);
@@ -166,7 +173,7 @@ pub const Run = struct {
             if (e.obj) |o| last_ts_of[o] = ts;
             if (e.to_obj) |o| last_ts_of[o] = ts;
         }
-        return .{ .a = a, .m = m, .p = p, .host = try live.Host.init(a, max_hash), .mode = mode, .txdir = txdir, .want = want, .status = st, .ia_end = ia_end, .ia_orig = ia_orig, .last_ts_of = last_ts_of, .ctime_window_ns = ctimeWindow(sys.coarseResolutionNs()) };
+        return .{ .a = a, .m = m, .p = p, .host = try live.Host.init(a, max_hash), .mode = mode, .txdir = txdir, .want = want, .status = st, .ia_end = ia_end, .ia_orig = ia_orig, .last_ts_of = last_ts_of, .times_why = times_why, .ctime_window_ns = ctimeWindow(recordedResolution(m) orelse sys.coarseResolutionNs()) };
     }
 
     fn wantOf(r: *Run, o: u32) ?live.Want {
@@ -240,7 +247,16 @@ pub const Run = struct {
         return switch (l) {
             .absent => "missing",
             .virt => |v| if (v == o) null else "another object",
-            .live => |x| live.differsExcept(r.a, &x.st, orig, true, if (r.strict) 0 else r.ia_orig[o]),
+            .live => |x| blk: {
+                // A directory's mtime: the earliest record (its entries may
+                // have changed before its own `before` was taken).
+                const dir = x.st.kind == .dir;
+                if (live.differsExcept(r.a, &x.st, orig, !dir, if (r.strict) 0 else r.ia_orig[o])) |d| break :blk d;
+                if (dir) if (r.m.obj(o).origTimes()) |t| if (Value.str(t.get("mtime"))) |mt| {
+                    if (!sameTime(x.st.mtime, mt)) break :blk "mtime";
+                };
+                break :blk null;
+            },
         };
     }
 
@@ -252,7 +268,9 @@ pub const Run = struct {
         };
         const ob = r.m.obj(o);
         if (ob.final) |f| {
-            if (live.differsExcept(r.a, &x.st, f, true, r.ia_end[o])) |d| return d;
+            // Not a directory's mtime: earlier steps of this rollback change
+            // entries; `times` steps judge directory times (at the start).
+            if (live.differsExcept(r.a, &x.st, f, x.st.kind != .dir, r.ia_end[o])) |d| return d;
             return null;
         }
         if (!r.m.has_final) {
@@ -267,6 +285,50 @@ pub const Run = struct {
             }
         }
         return null;
+    }
+
+    /// For every `times` step not decided yet: is its directory, where the
+    /// session left it, unchanged since then? Judged on the live host
+    /// before any step runs (`check` calls it first).
+    pub fn decideTimes(r: *Run) Error!void {
+        for (r.p.steps, 0..) |s, i| {
+            if (s.kind != .times or r.times_why[i] != null) continue;
+            const p = model.endPath(r.m, s.obj) orelse {
+                r.times_why[i] = "not found where the session left it; its times are kept";
+                continue;
+            };
+            const found = r.host.lookup(p, false) catch |e| switch (e) {
+                error.Symlink, error.Unreadable => {
+                    r.times_why[i] = "cannot be examined; its times are kept";
+                    continue;
+                },
+                else => return e,
+            };
+            const st = found orelse {
+                r.times_why[i] = "not found where the session left it; its times are kept";
+                continue;
+            };
+            const l = Look{ .live = .{ .st = st, .path = p } };
+            if (!r.holds(l, s.obj)) {
+                r.times_why[i] = "not the directory the session changed; its times are kept";
+                continue;
+            }
+            r.times_why[i] = try r.unchangedSinceEnd(l.live, s.obj);
+        }
+    }
+
+    /// "" if directory `o` (live `x`) is as the session left it, judged
+    /// against its `final` (mtime and ctime), else why its times are kept.
+    fn unchangedSinceEnd(r: *Run, x: anytype, o: u32) Error![]const u8 {
+        const ob = r.m.obj(o);
+        if (ob.final) |f| {
+            if (sameTime(x.st.mtime, Value.str(f.get("mtime"))) and sameTime(x.st.ctime, Value.str(f.get("ctime")))) return "";
+            return try r.changedAfter(.{ .live = x }, "changed after the session; its times are kept");
+        }
+        if (r.m.has_final) return "its state at session end is not recorded; its times are kept";
+        if (changedSince(x.st.ctime, r.m.last_ts, r.ctime_window_ns))
+            return try r.changedAfter(.{ .live = x }, "changed at or after the session's last event; its times are kept");
+        return "";
     }
 
     fn changedAfter(r: *Run, l: Look, what: []const u8) ![]const u8 {
@@ -450,6 +512,19 @@ pub const Run = struct {
                 return conflict("the two names no longer hold the swapped objects", false);
             },
             .keep => return .{ .done = "" },
+            .times => {
+                const l = try r.look(s.path, false);
+                if (!r.holds(l, s.obj)) return .{ .done = "not the directory the session changed; its times are kept" };
+                const x = switch (l) {
+                    .live => |x| x,
+                    else => return .ready,
+                };
+                const want = r.m.obj(s.obj).origTimes() orelse return .{ .done = "times not recorded" };
+                if (sameTime(x.st.mtime, Value.str(want.get("mtime")))) return .{ .done = "" };
+                if (r.times_why[i] == null) try r.decideTimes();
+                if (r.times_why[i].?.len > 0) return .{ .done = r.times_why[i].? };
+                return .ready;
+            },
             .unflag => {
                 const l = try r.look(s.path, false);
                 // Not the session's object (gone, replaced): nothing to clear
@@ -509,7 +584,7 @@ pub const Run = struct {
             .move => .{ .move = .{ .from = s.from.?, .to = s.path } },
             .exchange => .{ .swap = .{ .a = s.path, .b = s.from.? } },
             .remove, .unlink => .{ .gone = s.path },
-            .keep, .unflag, .flag => return,
+            .keep, .unflag, .flag, .times => return,
         });
     }
 
@@ -523,6 +598,7 @@ pub const Run = struct {
     /// would not run.
     pub fn check(r: *Run) Error!usize {
         r.ops.clearRetainingCapacity();
+        try r.decideTimes();
         var conflicts: usize = 0;
         for (r.p.steps, 0..) |s, i| {
             switch (try r.evaluate(i)) {
@@ -572,12 +648,11 @@ pub const Run = struct {
     pub fn run(r: *Run, lg: *Log) Error!void {
         r.log = lg;
         r.ops.clearRetainingCapacity();
-        var dirs: std.ArrayList(u32) = .empty;
         var times_done = false;
         for (r.p.steps, 0..) |s, i| {
             if (s.kind == .flag and !times_done) {
                 // An immutable directory takes no times: those first.
-                r.dirTimes(dirs.items);
+                try r.endTimes(lg);
                 times_done = true;
             }
             const v = try r.evaluate(i);
@@ -601,8 +676,12 @@ pub const Run = struct {
             }
             r.cleared_ia = false;
             r.act(i, s, v) catch |e| switch (e) {
-                error.BlobCorrupt, error.BlobMissing => {
-                    const why = if (e == error.BlobCorrupt) "saved original is corrupted (hash mismatch); nothing written" else "saved original is missing";
+                error.BlobCorrupt, error.BlobMissing, error.TimesRefused => {
+                    const why = switch (e) {
+                        error.BlobCorrupt => "saved original is corrupted (hash mismatch); nothing written",
+                        error.BlobMissing => "saved original is missing",
+                        else => "the directory is immutable or append-only (not planned to be cleared); its times are kept",
+                    };
                     r.status[i] = .{ .tag = .skipped, .why = why };
                     try lg.skipped(i, s, why);
                     continue;
@@ -618,11 +697,48 @@ pub const Run = struct {
             var why: []const u8 = if (v == .conflict) v.conflict.why else "";
             if (r.cleared_ia) why = try std.fmt.allocPrint(r.a, "{s}; immutable/append-only cleared", .{why});
             r.status[i] = .{ .tag = if (v == .conflict) .forced else .ran, .why = why };
-            if ((s.kind == .recreate or s.kind == .replace) and std.mem.eql(u8, r.m.obj(s.obj).kind, "dir")) try dirs.append(r.a, s.obj);
             r.failpoint(.before_rb_done, i);
             try lg.done(i, s);
         }
-        if (!times_done) r.dirTimes(dirs.items);
+        if (!times_done) try r.endTimes(lg);
+    }
+
+    /// After every entry change, before i/a are set again: directories
+    /// whose entries this rollback changed but no `times` step restored
+    /// get the times they had when the rollback first changed them
+    /// (`Log.kept`, from its `parent_before` records: a restore through a
+    /// temp file changes its directory too); then recreated directories
+    /// get their original times. Idempotent (a resumed run repeats it).
+    fn endTimes(r: *Run, lg: *Log) Error!void {
+        var dirs: std.ArrayList(u32) = .empty;
+        var skip: std.StringHashMapUnmanaged(void) = .empty;
+        for (r.p.steps, r.status) |s, st| {
+            const good = st.tag == .ran or st.tag == .forced or st.tag == .done;
+            if (!good) continue;
+            if ((s.kind == .recreate or s.kind == .replace) and std.mem.eql(u8, r.m.obj(s.obj).kind, "dir")) {
+                try dirs.append(r.a, s.obj);
+                try skip.put(r.a, s.path, {});
+            }
+            if (s.kind == .times and st.tag != .done) try skip.put(r.a, s.path, {});
+        }
+        for (lg.kept.items) |k| {
+            if (skip.contains(k.path)) continue;
+            const pd = r.openParent(k.path) catch {
+                r.failure = null;
+                continue;
+            };
+            defer sys.close(pd.fd);
+            const st = (r.host.lookup(k.path, false) catch null) orelse continue;
+            if (st.dev != k.key[0] or st.ino != k.key[1]) continue; // not the directory recorded
+            if (st.mtime.sec == k.mtime.sec and st.mtime.nsec == k.mtime.nsec) continue;
+            try lg.keptTimes(k.path);
+            const ts = [2]sys.timespec{ .{ .sec = k.atime.sec, .nsec = k.atime.nsec }, .{ .sec = k.mtime.sec, .nsec = k.mtime.nsec } };
+            sys.utimensat(pd.fd, pd.name, &ts, sys.AT_SYMLINK_NOFOLLOW) catch continue;
+            const fd = sys.openat(pd.fd, pd.name, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch continue;
+            defer sys.close(fd);
+            sys.fsync(fd) catch {};
+        }
+        r.dirTimes(dirs.items);
     }
 
     /// Directories recreated before their entries: their times (and
@@ -635,10 +751,10 @@ pub const Run = struct {
         }.deeper);
         for (dirs) |o| {
             const p = r.p.start[o] orelse continue;
-            const orig = r.m.obj(o).original orelse continue;
+            const times = r.m.obj(o).origTimes() orelse continue;
             const pd = r.openParent(p) catch continue;
             defer sys.close(pd.fd);
-            setTimes(pd.fd, pd.name, orig) catch {};
+            setTimes(pd.fd, pd.name, times) catch {};
             r.setFlags(pd.fd, pd.name, o) catch {
                 r.failure = null;
             };
@@ -727,6 +843,22 @@ pub const Run = struct {
                 const pd = try r.openParent(s.path);
                 defer sys.close(pd.fd);
                 try r.setIA(i, s, pd, s.flags);
+            },
+            .times => {
+                const pd = try r.openParent(s.path);
+                defer sys.close(pd.fd);
+                const want = r.m.obj(s.obj).origTimes().?;
+                try lg.mutation(i, s, .utimes, s.path, .{ .capture = true });
+                r.failpoint(.after_wal, i);
+                setTimes(pd.fd, pd.name, want) catch {
+                    if (sys.last_errno == sys.EPERM) return error.TimesRefused;
+                    return r.fail("set times of {s}: errno {d}", .{ s.path, sys.last_errno });
+                };
+                const fd = sys.openat(pd.fd, pd.name, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch
+                    return r.fail("open {s}: errno {d}", .{ s.path, sys.last_errno });
+                defer sys.close(fd);
+                sys.fsync(fd) catch return r.fail("fsync {s}: errno {d}", .{ s.path, sys.last_errno });
+                r.failpoint(.after_rename, i);
             },
             .keep => {},
         }
@@ -1048,6 +1180,19 @@ pub const Run = struct {
             };
             verified += 1;
         }
+        // Directory times put back (or found as the original already).
+        for (r.p.steps, r.status) |s, st| {
+            if (s.kind != .times) continue;
+            if (!(st.tag == .ran or st.tag == .forced or (st.tag == .done and st.why.len == 0))) continue;
+            const want = r.m.obj(s.obj).origTimes() orelse continue;
+            const st_now = (r.host.lookup(s.path, false) catch null) orelse {
+                try out.append(r.a, .{ .path = s.path, .why = "missing" });
+                continue;
+            };
+            if (!sameTime(st_now.mtime, Value.str(want.get("mtime")))) {
+                try out.append(r.a, .{ .path = s.path, .why = "mtime differs from the original" });
+            } else verified += 1;
+        }
         // Removed names: the session's object is no longer there (the name
         // itself may hold an original again, e.g. a directory moved back).
         for (r.p.steps, r.status) |s, st| {
@@ -1065,6 +1210,15 @@ pub const Run = struct {
 /// One path is at, beneath or above the other.
 fn related(x: []const u8, y: []const u8) bool {
     return atOrBeneath(x, y) or atOrBeneath(y, x);
+}
+
+/// The coarse clock's resolution where the session ran (meta.json
+/// `clock.coarse_res_ns`, rollback_data 2): a crashed session rolled back
+/// after a reboot into a kernel with another HZ still uses its own tick.
+fn recordedResolution(m: *const model.Model) ?i64 {
+    const c = m.meta.get("clock") orelse return null;
+    const n = Value.int(c.get("coarse_res_ns")) orelse return null;
+    return if (n > 0) n else null;
 }
 
 /// File timestamps come from CLOCK_REALTIME_COARSE and lag the event
@@ -1130,6 +1284,12 @@ fn rebase(a: std.mem.Allocator, p: []const u8, from: []const u8, to: []const u8)
     return std.mem.concat(a, u8, &.{ to, p[from.len..] });
 }
 
+/// A live time equals a recorded "sec.nsec".
+fn sameTime(t: event.Time, rec: ?[]const u8) bool {
+    const ts = parseTime(rec orelse return false) orelse return false;
+    return ts.sec == t.sec and ts.nsec == t.nsec;
+}
+
 fn parseTime(s: []const u8) ?sys.timespec {
     const dot = std.mem.findScalar(u8, s, '.') orelse return null;
     return .{
@@ -1157,9 +1317,45 @@ pub const Log = struct {
     touched: std.StringArrayHashMapUnmanaged(void) = .empty,
     /// Devices of the objects it logged (for its `filesystems`).
     devs: std.AutoArrayHashMapUnmanaged(u64, []const u8) = .empty,
+    /// Directories (dev, ino) whose times are recorded (`parent_before`).
+    parents: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
+    /// The same, with the times and the directory's current path (moves
+    /// by this rollback follow it): what `Run.endTimes` puts back.
+    kept: std.ArrayList(Kept) = .empty,
     /// Called when a device is seen for the first time (meta.json rewrite).
     on_new_dev: ?*const fn (*Log) void = null,
     ctx: ?*anyopaque = null,
+
+    pub const Kept = struct { path: []const u8, key: [2]u64, atime: event.Time, mtime: event.Time };
+
+    /// A recorded directory, from this log or (resuming) an earlier run's.
+    pub fn keep(l: *Log, path: []const u8, key: [2]u64, atime: event.Time, mtime: event.Time) !bool {
+        const g = try l.parents.getOrPut(l.a, key);
+        if (g.found_existing) return false;
+        try l.kept.append(l.a, .{ .path = try l.a.dupe(u8, path), .key = key, .atime = atime, .mtime = mtime });
+        return true;
+    }
+
+    /// Paths of recorded directories at or beneath `from` now live
+    /// beneath `to` (and the reverse, for an exchange).
+    pub fn rebaseKept(l: *Log, from: []const u8, to: []const u8, exchange: bool) !void {
+        for (l.kept.items) |*k| {
+            if (atOrBeneath(k.path, from)) {
+                k.path = try rebase(l.a, k.path, from, to);
+            } else if (exchange and atOrBeneath(k.path, to)) k.path = try rebase(l.a, k.path, to, from);
+        }
+    }
+
+    /// A directory's times put back by `Run.endTimes`: logged (its state
+    /// captured) like any mutation, outside the plan's steps.
+    pub fn keptTimes(l: *Log, path: []const u8) Error!void {
+        var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .utimes, .path = path };
+        try l.touch(path);
+        var unc: ?[]const u8 = null;
+        try l.capture(path, &e.before, &e.id, &unc);
+        if (unc != null) e.before = null;
+        try l.emit(e, false);
+    }
 
     const Opts = struct {
         capture: bool = false,
@@ -1189,6 +1385,24 @@ pub const Log = struct {
         b.* = try l.host.snapshot(fd, path, l.store, unc);
     }
 
+    /// The times of the directory holding `path` on its first entry change
+    /// (as a session records them), so a rollback of this rollback puts
+    /// them back. The directory gets a `final` event.
+    fn parentTimes(l: *Log, path: []const u8) Error!?event.ParentTimes {
+        const dir = std.fs.path.dirname(path) orelse return null;
+        const fd = try l.host.openPath(dir) orelse return null;
+        defer sys.close(fd);
+        var stx: sys.Statx = undefined;
+        sys.fstatx(fd, &stx) catch return null;
+        const at = event.Time.of(&stx.atime);
+        const mt = event.Time.of(&stx.mtime);
+        if (!try l.keep(dir, .{ (@as(u64, stx.dev_major) << 32) | stx.dev_minor, stx.ino }, at, mt)) return null;
+        const id = meta.idOfFd(fd, &stx);
+        try l.noteDev(id, dir);
+        try l.touch(dir);
+        return .{ .id = id, .atime = event.Time.of(&stx.atime), .mtime = event.Time.of(&stx.mtime), .ctime = event.Time.of(&stx.ctime) };
+    }
+
     fn emit(l: *Log, e: event.Event, sync: bool) Error!void {
         _ = l.w.append(e, sync) catch return error.Log;
     }
@@ -1203,6 +1417,10 @@ pub const Log = struct {
         e.node = o.node;
         e.target = o.target;
         try l.touch(path);
+        switch (op) {
+            .create, .mkdir, .symlink, .unlink, .rmdir => e.parent_before = try l.parentTimes(path),
+            else => {},
+        }
         if (o.capture) {
             var unc: ?[]const u8 = null;
             try l.capture(path, &e.before, &e.id, &unc);
@@ -1228,6 +1446,9 @@ pub const Log = struct {
         e.exchange = exchange;
         try l.touch(from);
         try l.touch(to);
+        e.parent_before = try l.parentTimes(from);
+        e.to_parent_before = try l.parentTimes(to);
+        try l.rebaseKept(from, to, exchange);
         // The moved object keeps its content and metadata: its identity
         // is enough. What it replaces (or exchanges with) is captured.
         e.id = try l.idOf(from);

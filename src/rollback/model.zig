@@ -20,8 +20,9 @@ const J = @import("../view/jsonread.zig");
 const pathclass = @import("../pathclass.zig");
 pub const Value = J.Value;
 
-/// meta.json `rollback_data` versions this code understands.
-pub const ROLLBACK_DATA = 1;
+/// meta.json `rollback_data` this code writes; it reads 1 and 2.
+/// 2 adds directory times (`parent_before`) and `clock.coarse_res_ns`.
+pub const ROLLBACK_DATA = 2;
 
 pub const Op = enum {
     exec,
@@ -106,6 +107,23 @@ pub const Obj = struct {
     final_seen: bool = false,
     /// Created objects: `identity` said it was never seen (`id: null`).
     identity_null: ?[]const u8 = null,
+    /// Directories: times before the session first changed their entries
+    /// (the first `parent_before` / `to_parent_before`), and that event.
+    times: ?Value = null,
+    times_seq: u64 = 0,
+    times_step: u32 = 0,
+    /// Known only as a parent so far: a later event with a `before` gives
+    /// it its original state.
+    parent_only: bool = false,
+
+    /// The times to put back: whichever was recorded first, the
+    /// directory's own `before` or its `parent_before`.
+    pub fn origTimes(o: *const Obj) ?Value {
+        if (o.times) |t| {
+            if (o.original == null or o.times_seq < o.first_seq) return t;
+        }
+        return o.original;
+    }
 };
 
 /// Something the planner must report: steps that changed state rollback
@@ -138,6 +156,8 @@ pub const Model = struct {
     /// Typed line or command per session step (labels for the plan text).
     step_labels: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
     state_dir: []const u8 = "",
+    /// meta.json `rollback_data` (1: no directory times).
+    data_version: u32 = ROLLBACK_DATA,
 
     pub fn alloc(m: *Model) std.mem.Allocator {
         return m.arena.allocator();
@@ -187,6 +207,16 @@ pub const Model = struct {
     }
 };
 
+/// Where the session left object `o`: its `final` path, else (a crashed
+/// session) its name at the end of the replay.
+pub fn endPath(m: *const Model, o: u32) ?[]const u8 {
+    const ob = m.obj(o);
+    if (ob.final_path) |p| return p;
+    var it = m.names.iterator();
+    while (it.next()) |kv| if (kv.value_ptr.* == o) return kv.key_ptr.*;
+    return null;
+}
+
 pub const LoadError = error{ OutOfMemory, NoRollbackData, UnknownRollbackData, BadMeta };
 
 /// Load and replay. The model keeps its own copies of both inputs.
@@ -199,7 +229,8 @@ pub fn load(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const u8) 
     m.meta = J.parse(a, meta_src) catch return error.BadMeta;
     if (m.meta != .object) return error.BadMeta;
     const rd = Value.int(m.meta.get("rollback_data")) orelse return error.NoRollbackData;
-    if (rd != ROLLBACK_DATA) return error.UnknownRollbackData;
+    if (rd < 1 or rd > ROLLBACK_DATA) return error.UnknownRollbackData;
+    m.data_version = @intCast(rd);
     if (m.meta.get("supervisor")) |s| m.state_dir = Value.str(s.get("state_dir_canonical")) orelse "";
 
     const src = try a.dupe(u8, events_in);
@@ -297,6 +328,7 @@ const Replay = struct {
         const dev = if (e.raw.get(id_field)) |v| Value.str(v.get("dev")) else null;
         if (r.m.names.get(path)) |i| {
             const o = r.m.obj(i);
+            if (o.parent_only and (key == null or o.id == null or std.mem.eql(u8, o.id.?, key.?))) r.adopt(i, e, path, before);
             if (key) |k| {
                 if (o.id) |have| {
                     if (!std.mem.eql(u8, have, k)) {
@@ -311,6 +343,7 @@ const Replay = struct {
             return i;
         }
         if (key) |k| if (r.by_id.get(k)) |i| {
+            if (r.m.obj(i).parent_only) r.adopt(i, e, path, before);
             try r.m.names.put(r.a, path, i);
             return i;
         };
@@ -327,6 +360,43 @@ const Replay = struct {
         });
         try r.m.names.put(r.a, path, i);
         return i;
+    }
+
+    /// A directory first seen as a parent is now touched itself: this
+    /// event's `before` is its original.
+    fn adopt(r: *Replay, i: u32, e: *const Ev, path: []const u8, before: ?Value) void {
+        const o = r.m.obj(i);
+        o.parent_only = false;
+        o.original = before;
+        o.original_path = path;
+        o.first_seq = e.seq;
+        o.first_step = e.step;
+    }
+
+    /// `parent_before` (or `to_parent_before`) of event `e`: the times of
+    /// directory `dir` before the session changed its entries.
+    fn parentTimes(r: *Replay, e: *const Ev, dir: []const u8, pb: Value) !void {
+        if (pb != .object) return;
+        const idv = pb.get("id");
+        const key = try idKey(r.a, idv);
+        const dev = if (idv) |v| Value.str(v.get("dev")) else null;
+        var found: ?u32 = null;
+        if (key) |k| found = r.by_id.get(k);
+        if (found == null) if (r.m.names.get(dir)) |j| {
+            const have = r.m.obj(j).id;
+            if (have == null or key == null or std.mem.eql(u8, have.?, key.?)) found = j;
+        };
+        const i = found orelse blk: {
+            const j = try r.newObj(.{ .origin = .pre, .id = key, .dev = dev, .original_path = dir, .first_seq = e.seq, .first_step = e.step, .kind = "dir", .parent_only = true });
+            try r.m.names.put(r.a, dir, j);
+            break :blk j;
+        };
+        if (key) |k| try r.setId(i, k, dev);
+        const o = r.m.obj(i);
+        if (o.origin != .pre or o.times != null) return;
+        o.times = pb;
+        o.times_seq = e.seq;
+        o.times_step = e.step;
     }
 
     /// Move every name at or beneath `from` to the same place beneath `to`.
@@ -424,6 +494,9 @@ const Replay = struct {
             }
         }
         const path = e.path orelse return;
+        // Directory times, as they were before this event changed entries.
+        if (e.raw.get("parent_before")) |pb| try r.parentTimes(e, std.fs.path.dirname(path) orelse "/", pb);
+        if (e.to) |to| if (e.raw.get("to_parent_before")) |pb| try r.parentTimes(e, std.fs.path.dirname(to) orelse "/", pb);
         switch (e.eff) {
             .create, .mkdir, .symlink => try r.created(e, path),
             .link => {
@@ -437,6 +510,17 @@ const Replay = struct {
                 const i = try r.objAt(e, path, e.before(), "id");
                 e.obj = i;
                 const o = m.obj(i);
+                if (e.eff == .utimes and std.mem.eql(u8, o.kind, "dir")) {
+                    // Only a directory's times changed: a `times` step puts
+                    // them back (from its earliest record), not a restore.
+                    if (o.origin == .pre and o.times == null) if (e.before()) |b| {
+                        o.times = b;
+                        o.times_seq = e.seq;
+                        o.times_step = e.step;
+                    };
+                    r.markUncaptured(e, i);
+                    return;
+                }
                 if (o.origin == .pre) o.touched = true;
                 r.markUncaptured(e, i);
             },
@@ -544,7 +628,7 @@ pub const TestLog = struct {
 };
 
 pub const test_meta =
-    \\{"v":1,"txid":"20261210T091502.114Z-a1b2c3","mode":"transact","rollback_data":1,"kind":"shell","status":"finished",
+    \\{"v":1,"txid":"20261210T091502.114Z-a1b2c3","mode":"transact","rollback_data":2,"kind":"shell","status":"finished",
     \\"filesystems":{"253:1":{"mount_point":"/","fstype":"ext4","source":"/dev/vda1","uuid":"u-1"}},
     \\"supervisor":{"state_dir":"/var/lib/hostgraph","state_dir_canonical":"/var/lib/hostgraph"}}
 ;

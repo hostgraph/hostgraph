@@ -112,14 +112,15 @@ hg-u24@5.15      5.15.227-0515227-generic      40    0    3  clean        0m39s
 hg-deb13         6.12.118+deb13-cloud-amd64    41    0    2  clean        0m16s
 ```
 
-Phase 2 after step 4 (64 scenarios, the same skips):
+Phase 2 after step 4b (64 scenarios, the same skips; directory mtimes in
+every rollback fingerprint):
 
 ```
 target           kernel                      pass fail skip  leak          time
-hg-sandbox       7.0.0-38-generic              64    0    0  clean        1m05s
-hg-u24@default   6.8.0-151-generic             62    0    2  clean        1m05s
-hg-u24@5.15      5.15.227-0515227-generic      61    0    3  clean        1m24s
-hg-deb13         6.12.118+deb13-cloud-amd64    62    0    2  clean        1m02s
+hg-sandbox       7.0.0-38-generic              64    0    0  clean        1m06s
+hg-u24@default   6.8.0-151-generic             62    0    2  clean        1m06s
+hg-u24@5.15      5.15.227-0515227-generic      61    0    3  clean        1m26s
+hg-deb13         6.12.118+deb13-cloud-amd64    62    0    2  clean        1m01s
 ```
 
 E2E scratch and state dirs are in `/var/tmp/hg-e2e` (disk-backed on every
@@ -575,11 +576,20 @@ Capture and correctness:
 
 Rollback (phase 2, step 3):
 
-- **Parent directory mtimes.** Adding or removing an entry changes the
-  directory's mtime and ctime. A directory the session itself touched gets
-  its saved times back; any other parent keeps the time of the rollback.
-  The log has no times of untouched parents. `hgcheck.py treefp`
-  compares mtimes of non-directories only, so scenarios do not see this.
+- **Directory mtimes** (rollback_data 2, phase-2.md step 4b). Adding or
+  removing an entry changes the directory's mtime and ctime, and so does
+  the rollback's own atomic restore (temp file + rename) in a directory
+  the session never changed: the first version restored only the
+  session's directories, and with directory mtimes in `treefp` 9 of 14
+  rb-* scenarios failed on exactly that. Hence the end pass over every
+  directory the rollback changed. Two traps found on the way: the dry
+  run's overlay hides the live directory from the "unchanged since the
+  session" check (so it is decided up front, at the session-end path);
+  and logging the rollback's own `utimes` made the directory "touched" in
+  the rollback transaction, whose rollback then wanted a metadata restore
+  with no original (a directory `utimes` is now a times record only).
+  A crash can lose the times of the directories changed last
+  (group-committed events).
 - **Write-ahead is per step.** Each step syncs its event, its file and its
   directory before the next step: about 4 fsyncs per step. Not batched;
   fine for config-sized sessions, slow for a dpkg session with thousands

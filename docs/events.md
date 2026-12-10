@@ -205,11 +205,29 @@ of that write. Files beneath the state dir, unlinked files and non-regular
 files are skipped; a file whose state cannot be saved gets an `uncaptured`
 event with `for: "held"`.
 
+## Directory times (`parent_before`)
+
+Every op that adds, removes or moves a name (`create`, `mkdir`,
+`symlink`, `link`, `unlink`, `rmdir`, `rename`) changes the mtime and
+ctime of the directory holding it. On the first such change of a
+directory in a capture interval, the event carries `parent_before`:
+`{"id": {...}, "atime", "mtime", "ctime"}`, the directory's identity and
+times read before the syscall runs. A `rename` carries `to_parent_before`
+for the directory of `to` too (when it is another directory, first
+changed by this rename). Not recorded for directories created in the
+session (rollback removes them) or beneath the state dir. Each such
+directory also gets a `final` event at session end. Rollback puts the
+times back when the directory is unchanged since the session ended
+(`docs/phases/phase-2.md` step 4b). Not a reason to sync: an event that
+carries only this is group-committed, so a crash can lose the times of
+the last directories changed (they then keep the time of the rollback).
+Since `rollback_data` 2.
+
 ## End state (`final`)
 
 When the session's processes are gone, the supervisor writes one `final`
 event per path the session touched (including paths written through
-inherited fds), sorted by path: `path`, `id` (the object there now),
+inherited fds, and directories with a `parent_before`), sorted by path: `path`, `id` (the object there now),
 `state` (a `before`-style object with the hash of the current content,
 `xattrs_sha256` instead of `xattrs`, and the full metadata; `null` when
 nothing is there), `reason` when the path could not be examined. Content
@@ -234,7 +252,7 @@ supervisor died) has no `final` events.
 | `link` / `symlink` | `link*`, `symlink*` | `path` is the new name, `target` what it points to. For `linkat(fd, "", ..., AT_EMPTY_PATH)` of an `O_TMPFILE`, `target` is the fd's description |
 | `setxattr` | set or remove an xattr (all variants incl. `setxattrat`) | `xattr` (name), `xattr_remove`, `xattr_before` (base64 of the old value, or null), `xattr_before_state` (`absent`, `too large ...`, `unreadable: errno N`), `xattr_new_size` and `xattr_new_sha256` (the value being set) |
 | `setattr` | inode flags: `ioctl` `FS_IOC_SETFLAGS` (`chattr`), `FS_IOC_FSSETXATTR`, `file_setattr` (6.17+) | `flags_before` / `flags_new` (`FS_IOC_SETFLAGS`), `fsx_before` / `fsx_new` (`{"xflags","projid"}`; `FS_IOC_FSSETXATTR`, `file_setattr`). Only those two ioctl requests are notified (the filter compares the low 32 bits of the request, as the kernel does) |
-| `utimes` | `utime`, `utimes`, `futimesat`, `utimensat` (incl. `futimens`, a null path with an fd) | `new_atime`, `new_mtime`: `"now"`, `"omit"` (unchanged) or `"<sec>.<nsec>"`. A call that omits both is not recorded |
+| `utimes` | `utime`, `utimes`, `futimesat`, `utimensat` (incl. `futimens`, a null path with an fd) | `new_atime`, `new_mtime`: `"now"`, `"omit"` (unchanged) or `"<sec>.<nsec>"`. A call that omits both is not recorded. On a directory, rollback treats its `before` like a `parent_before` (a `times` step) |
 | `identity` | the identity of an object created earlier, learned now | `id`, `of` (see Object identity). Group-committed |
 | `held` | at a checkpoint, a file held open for writing | `fd`, `flags`, `before` (see Checkpoints). Synced |
 | `final` | at session end, once per touched path | `state` (see End state) |
@@ -328,8 +346,13 @@ supervisor settings (`no_new_privs` and why, fsync policy, max copy size,
 state dir, Landlock ABI and decision). `rollback_data` (an int, written at
 start) is the version of the data rollback relies on: object identities,
 full metadata, `identity`, `final` and `held` events, capture intervals.
-`1` is the first; a transaction without the field predates that data and
-rollback refuses it, as it refuses a version it does not know.
+`1` is the first; `2` adds directory times (`parent_before`) and `clock`
+(`{"coarse_res_ns"}`: the resolution of `CLOCK_REALTIME_COARSE`, which
+file timestamps come from, so the rollback of a crashed session sizes
+its ctime window by the kernel that recorded it). Version 1 still rolls
+back, with a note that directory times are not restored. A transaction
+without the field predates that data and rollback refuses it, as it
+refuses a version it does not know.
 `host.boot_id` is the kernel's boot
 id (`/proc/sys/kernel/random/boot_id`): whether the host rebooted since.
 `filesystems` (rewritten whenever the session first sees a device, so a
@@ -362,8 +385,11 @@ seen), `status` (`running`, then `finished`: done and verified,
 `incomplete`: steps skipped or verification failed, `interrupted`: an
 error stopped it, rerun to resume) with `end` and `exit_code`,
 `summary` (`steps`, `ran`, `done` (found already done), `skipped`,
-`failed`, `verified`, `mismatches`), and `resumes` (how many times a
-later run continued it; `start` stays the first run's).
+`failed`, `verified`, `mismatches`), `resumes` (how many times a
+later run continued it; `start` stays the first run's), `dir_times` (the
+plan steps, `times` kind, whose directory was unchanged since the session
+ended when the rollback started: decided once, before the first action,
+and read back on resume), and `clock` as in a session.
 
 Its `events.jsonl` is the rollback's write-ahead log. Each plan step logs
 its mutation in the ops a session uses, before the action, with `rb_step`
@@ -390,7 +416,16 @@ it inverts):
   name, `identity`, `rename` into place;
 - clearing or setting immutable/append-only (`clear +i`, `set +i` plan
   steps): `setattr` with `id`, `before` (captured) and
-  `flags_before`/`flags_new`.
+  `flags_before`/`flags_new`;
+- putting a directory's times back (`times` plan step): `utimes` with
+  `id` and `before`.
+
+Its own entry changes carry `parent_before`/`to_parent_before` like a
+session's. After the last entry change, every directory recorded that
+way and not restored by a `times` step gets the times it had then (a
+restore through a temp file changes its directory too): a `utimes` event
+without `rb_step`, group-committed. Recreated directories get their
+original times in the same pass.
 
 Mutations of names that existed are synced before the action (invariant
 1); creates of new names are group-committed. After the action is
