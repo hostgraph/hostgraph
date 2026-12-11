@@ -4,7 +4,7 @@ How `hostgraph rollback` and `rollback.sh` undo a transaction, and how an
 interrupted rollback is finished. The event formats are in
 `docs/events.md`; the design and its history in `docs/phases/phase-2.md`.
 
-This document is started in phase 2 step 6 with the two parts below; the
+This document is started in phase 2 step 6 with the parts below; the
 full user documentation (plans, conflicts, `--skip-conflicts` and
 `--force`, `rollback.sh`, failpoints) follows in step 8.
 
@@ -41,9 +41,54 @@ interrupted rollback left it: partly rolled back. Finish it later with:
 hostgraph recover
 ```
 
-or, without the binary, `sh <state dir>/tx/<txid>/rollback.sh --pending
-/var/lib/hostgraph/pending/<rollback txid>`. `hostgraph list` shows the
-rollback as interrupted until then.
+or, without the binary, `sh SCRIPT --pending
+/var/lib/hostgraph/pending/<rollback txid>`, where SCRIPT is the marker's
+`rollback_sh=` line (the session's `rollback.sh` for a full rollback,
+`rollback-to-N.sh` for `--to N`, the rollback's own `rollback.sh` for a
+full rollback after a `--to`). `hostgraph list` shows the rollback as
+interrupted until then.
+
+## Back to a checkpoint (`--to`)
+
+`hostgraph checkpoint LABEL` inside a session numbers a point (1, 2, ...)
+and saves, from then on, the state of each path again at its first
+change, and of every file a session process holds open for writing.
+
+```
+hostgraph rollback TX --to N|LABEL [--dry-run] [-v] [--skip-conflicts|--force]
+sh <state dir>/tx/TX/rollback.sh --to N|LABEL [...]      # without the binary
+```
+
+undoes only what the session did after checkpoint N; digits are a
+checkpoint number, anything else a label that exactly one checkpoint
+has. `hostgraph show TX --tree` shows where each checkpoint falls.
+
+- **Then further back.** After `--to 2`, `--to 1` or a full rollback
+  undoes the rest. It starts from the state the first rollback left (its
+  `final` events), so it only finds conflicts where something changed
+  since then.
+- **Never forward.** A rollback to a later point than an earlier
+  rollback of the session reached is refused: rollback does not redo
+  changes. So is any rollback while one of the session's rollbacks is
+  running or did not finish (resume it first: `hostgraph recover`, or
+  the same command again), and one further back while the latest
+  rollback to a later point is incomplete.
+- **Not saved at the checkpoint.** A path whose state at the checkpoint
+  could not be saved (larger than `--max-copy-size`, unreadable) is a
+  conflict that cannot be forced: `--to` never guesses it from an
+  earlier state. `--skip-conflicts` rolls back the rest (exit 4).
+- **Files held open across the checkpoint** are restored from the copy
+  made at the checkpoint. A process writing at that moment can have left
+  part of a write in it; such steps say "saved while held open for
+  writing". A file the session inherited open for writing (a redirect
+  of the command that started it) is left as it is.
+- **`rollback.sh` knows only the session.** `rollback.sh --to N` gives
+  the same result as the binary, but leaves no record of what it did. A
+  later rollback by the binary further back than it is refused; a later
+  `rollback.sh` further back finds the first one's changes as changed
+  after the session (conflicts).
+- **Directories created before the checkpoint**: if the session changed
+  their entries after it, `--to` leaves them the rollback's times.
 
 ## Batches
 

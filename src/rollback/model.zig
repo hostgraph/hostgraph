@@ -13,6 +13,13 @@
 //!     `identity` event (exactly one per create, docs/events.md).
 //! The end state of each object is its `final` event.
 //!
+//! A range (`--to`, docs/phases/phase-2.md step 7) replays only the events
+//! after a checkpoint: what existed then counts as pre-existing, and its
+//! state at the checkpoint (the first `before` after it, or a `held`
+//! event) as its original. An earlier rollback of the transaction that
+//! went back to a checkpoint ends the range there, and its `final` events
+//! replace the session's as the state to expect.
+//!
 //! plan.zig walks the same events backwards to build the rollback steps.
 
 const std = @import("std");
@@ -115,6 +122,9 @@ pub const Obj = struct {
     /// Known only as a parent so far: a later event with a `before` gives
     /// it its original state.
     parent_only: bool = false,
+    /// Its original was saved from a `held` event: copied while a process
+    /// held it open for writing, so it can contain part of a write.
+    held: bool = false,
 
     /// The times to put back: whichever was recorded first, the
     /// directory's own `before` or its `parent_before`.
@@ -134,6 +144,32 @@ pub const Note = struct {
     step: u32,
     path: ?[]const u8,
     text: []const u8,
+};
+
+pub const Checkpoint = struct {
+    n: u32,
+    label: []const u8,
+    seq: u64,
+    step: u32,
+};
+
+/// Which events a model replays (step 7).
+pub const Range = struct {
+    /// Only events after this seq: a checkpoint's (`--to`).
+    after: ?u64 = null,
+    /// ...and not after this one: the checkpoint an earlier rollback of
+    /// the transaction went back to (it undid every later event).
+    until: ?u64 = null,
+    /// Event logs of earlier rollbacks of the transaction, oldest first:
+    /// their `final` events are the state they left, expected instead of
+    /// the session's.
+    later: []const []const u8 = &.{},
+
+    pub fn has(r: Range, seq: u64) bool {
+        if (r.after) |x| if (seq <= x) return false;
+        if (r.until) |x| if (seq > x) return false;
+        return true;
+    }
 };
 
 pub const Model = struct {
@@ -158,6 +194,13 @@ pub const Model = struct {
     state_dir: []const u8 = "",
     /// meta.json `rollback_data` (1: no directory times).
     data_version: u32 = ROLLBACK_DATA,
+    /// Every checkpoint of the session, in order.
+    checkpoints: std.ArrayList(Checkpoint) = .empty,
+    range: Range = .{},
+    /// `--to`: files held open at a checkpoint that were open for writing
+    /// since before the session (an inherited fd): not the session's to
+    /// restore, as in a full rollback.
+    inherited_held: std.ArrayList([]const u8) = .empty,
 
     pub fn alloc(m: *Model) std.mem.Allocator {
         return m.arena.allocator();
@@ -221,8 +264,14 @@ pub const LoadError = error{ OutOfMemory, NoRollbackData, UnknownRollbackData, B
 
 /// Load and replay. The model keeps its own copies of both inputs.
 pub fn load(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const u8) LoadError!*Model {
+    return loadRange(gpa, meta_in, events_in, .{});
+}
+
+/// Load and replay the events of `range` (the logs in `range.later` are
+/// read, not copied: they must outlive the call only).
+pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const u8, range: Range) LoadError!*Model {
     const m = try gpa.create(Model);
-    m.* = .{ .arena = std.heap.ArenaAllocator.init(gpa), .meta = .null };
+    m.* = .{ .arena = std.heap.ArenaAllocator.init(gpa), .meta = .null, .range = .{ .after = range.after, .until = range.until } };
     errdefer m.deinit();
     const a = m.alloc();
     const meta_src = try a.dupe(u8, meta_in);
@@ -255,8 +304,28 @@ pub fn load(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const u8) 
         try evs.append(a, ev);
     }
     m.events = evs.items;
-    try replay(m);
+    try replay(m, range.later);
     return m;
+}
+
+/// The checkpoints of a log, without a replay.
+pub fn checkpoints(a: std.mem.Allocator, events_in: []const u8) ![]Checkpoint {
+    var out: std.ArrayList(Checkpoint) = .empty;
+    var it = std.mem.splitScalar(u8, events_in, '\n');
+    while (it.next()) |line| {
+        if (std.mem.indexOf(u8, line, "\"op\":\"checkpoint\"") == null) continue;
+        const v = J.parse(a, line) catch continue;
+        const e = toEv(v) orelse continue;
+        if (e.op != .checkpoint) continue;
+        if (checkpointOf(&e)) |c| try out.append(a, c);
+    }
+    return out.items;
+}
+
+fn checkpointOf(e: *const Ev) ?Checkpoint {
+    const n = Value.int(e.raw.get("n")) orelse return null;
+    if (n < 1) return null;
+    return .{ .n = @intCast(n), .label = e.str("label") orelse "", .seq = e.seq, .step = e.step };
 }
 
 fn toEv(v: Value) ?Ev {
@@ -266,6 +335,8 @@ fn toEv(v: Value) ?Ev {
     if (op == .uncaptured or op == .denied) {
         eff = std.meta.stringToEnum(Op, Value.str(v.get("for")) orelse "") orelse .unknown;
     }
+    // A file held open for writing at a checkpoint: its state then.
+    if (eff == .held) eff = .write;
     return .{
         .seq = @intCast(Value.int(v.get("seq")) orelse return null),
         .step = @intCast(@max(0, Value.int(v.get("step")) orelse 0)),
@@ -295,6 +366,8 @@ const not_covered_cmds = [_][]const u8{ "modprobe", "insmod", "rmmod", "mount", 
 const Replay = struct {
     m: *Model,
     a: std.mem.Allocator,
+    /// Identities of files open for writing since before the session.
+    inherited: std.StringHashMapUnmanaged(void) = .empty,
     by_id: std.StringHashMapUnmanaged(u32) = .empty,
     /// Created objects by the seq of their create event (for `identity`).
     by_create: std.AutoHashMapUnmanaged(u64, u32) = .empty,
@@ -432,8 +505,32 @@ const Replay = struct {
             m.last_seq = e.seq;
             m.last_ts = e.str("ts") orelse "";
         }
+        if (e.op == .checkpoint) if (checkpointOf(e)) |c| try m.checkpoints.append(r.a, c);
+        // Identities at session start may lack the birth time the held
+        // event's has: match the path too.
+        if (e.op == .uncaptured and std.mem.startsWith(u8, e.str("reason") orelse "", "inherited writable fd")) {
+            if (try idKey(r.a, e.raw.get("id"))) |k| try r.inherited.put(r.a, k, {});
+            if (e.path) |p| try r.inherited.put(r.a, p, {});
+        }
+        // Events outside the range: labels only (and `final`, `identity`
+        // below, which belong to objects of any range).
+        const in = m.range.has(e.seq);
+        if (!in and e.op != .final and e.op != .identity and e.op != .step and e.op != .exec) return;
+        // A file held open for writing at a checkpoint (its state then,
+        // or why it could not be saved): `--to` takes it as the original
+        // when it is the object's first event in the range; a full
+        // rollback has the original from before the checkpoint.
+        const from_held = e.op == .held or (e.op == .uncaptured and std.mem.eql(u8, e.str("for") orelse "", "held"));
+        if (from_held and m.range.after == null) return;
+        if (from_held and in) {
+            const k = try idKey(r.a, e.raw.get("id"));
+            if ((k != null and r.inherited.contains(k.?)) or (e.path != null and r.inherited.contains(e.path.?))) {
+                if (e.path) |p| try m.inherited_held.append(r.a, p);
+                return;
+            }
+        }
         switch (e.op) {
-            .checkpoint, .step_end, .held, .denied, .unknown, .rb_done, .rb_skipped => return,
+            .checkpoint, .step_end, .denied, .unknown, .rb_done, .rb_skipped => return,
             .step => {
                 if (e.str("line")) |l| try m.step_labels.put(r.a, e.step, l);
                 return;
@@ -442,7 +539,7 @@ const Replay = struct {
                 const argv = try Value.strings(e.raw.get("argv"), r.a);
                 if (!m.step_labels.contains(e.step) and argv.len > 0)
                     try m.step_labels.put(r.a, e.step, try std.mem.join(r.a, " ", argv));
-                if (argv.len > 0) {
+                if (in and argv.len > 0) {
                     const base = std.fs.path.basename(argv[0]);
                     for (not_covered_cmds) |c| if (std.mem.eql(u8, base, c)) {
                         try r.note(.not_covered, e, null, try std.fmt.allocPrint(r.a, "ran {s}: kernel modules, mounts and traffic control are not rolled back", .{base}));
@@ -453,7 +550,8 @@ const Replay = struct {
             .identity => {
                 const of: u64 = @intCast(Value.int(e.raw.get("of")) orelse return);
                 const i = r.by_create.get(of) orelse {
-                    try r.note(.anomaly, e, e.path, "identity event for an unknown create");
+                    // A create outside the range: not this model's object.
+                    if (m.range.has(of)) try r.note(.anomaly, e, e.path, "identity event for an unknown create");
                     return;
                 };
                 if (try idKey(r.a, e.raw.get("id"))) |k| {
@@ -522,6 +620,10 @@ const Replay = struct {
                     return;
                 }
                 if (o.origin == .pre) o.touched = true;
+                if (from_held) {
+                    if (o.first_seq != e.seq) return; // saved earlier in the range
+                    o.held = true;
+                }
                 r.markUncaptured(e, i);
             },
             .unlink, .rmdir => {
@@ -569,6 +671,55 @@ const Replay = struct {
         }
     }
 
+    /// The `final` events of an earlier rollback of the transaction: the
+    /// state it left replaces the session's. Objects are matched by
+    /// identity, else by their name at the end of the range; a different
+    /// identity there is a copy the rollback put back in the object's
+    /// place, expected from now on.
+    fn laterFinals(r: *Replay, log: []const u8) !void {
+        const m = r.m;
+        var covered: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var gone: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, log, '\n');
+        while (it.next()) |line| {
+            if (std.mem.indexOf(u8, line, "\"op\":\"final\"") == null) continue;
+            const v = J.parse(r.a, line) catch continue;
+            if (!std.mem.eql(u8, Value.str(v.get("op")) orelse "", "final")) continue;
+            const p = Value.str(v.get("path")) orelse continue;
+            const st = v.get("state") orelse Value.null;
+            if (st == .null) {
+                try gone.append(r.a, p);
+                continue;
+            }
+            const key = try idKey(r.a, v.get("id"));
+            const dev = if (v.get("id")) |x| Value.str(x.get("dev")) else null;
+            var i: ?u32 = null;
+            if (key) |k| i = r.by_id.get(k);
+            if (i == null) {
+                i = m.names.get(p) orelse continue;
+                if (key) |k| {
+                    const o = m.obj(i.?);
+                    o.id = k;
+                    o.dev = dev;
+                    try r.by_id.put(r.a, k, i.?);
+                }
+            }
+            const o = m.obj(i.?);
+            o.final = st;
+            o.final_path = p;
+            o.final_seen = true;
+            try covered.put(r.a, i.?, {});
+        }
+        for (gone.items) |p| {
+            const i = m.names.get(p) orelse continue;
+            if (covered.contains(i)) continue;
+            const o = m.obj(i);
+            o.final = null;
+            o.final_path = null;
+            o.final_seen = true;
+        }
+    }
+
     fn markUncaptured(r: *Replay, e: *const Ev, i: u32) void {
         const o = r.m.obj(i);
         if (e.op == .uncaptured and o.origin == .pre and o.uncaptured == null)
@@ -599,9 +750,10 @@ pub fn isBeneath(p: []const u8, dir: []const u8) bool {
     return p.len > dir.len and std.mem.startsWith(u8, p, dir) and p[dir.len] == '/';
 }
 
-fn replay(m: *Model) !void {
+fn replay(m: *Model, later: []const []const u8) !void {
     var r = Replay{ .m = m, .a = m.alloc() };
     for (m.events) |*e| try r.event(e);
+    for (later) |log| try r.laterFinals(log);
 }
 
 // ------------------------------------------------------------------ tests
@@ -680,4 +832,90 @@ test "created objects get their identity; ioctls and modprobe are noted" {
     try t.expect(m.notes.items[0].kind == .not_covered and m.notes.items[1].kind == .not_covered);
     try t.expect(!m.has_final);
     try t.expect(m.deviceProblem("253:1") == null and m.deviceProblem("0:61") != null);
+}
+
+/// A session with a checkpoint: /e/a written before and after it, /e/n
+/// created before and written after, /e/h held open across it, /e/old
+/// removed after it, /e/m created after it.
+pub fn checkpointLog(l: *TestLog) !void {
+    const a = l.a;
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/e/a\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.before(1, "file", "a0") }));
+    try l.ev(1, "\"op\":\"create\",\"path\":\"/e/n\",\"flags\":577,\"before\":null,\"after\":null");
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/n\",\"id\":{s},\"of\":1,\"before\":null,\"after\":null", .{try l.id(2, "file")}));
+    try l.ev(1, "\"op\":\"checkpoint\",\"n\":1,\"label\":\"port changed\",\"path\":null,\"before\":null,\"after\":null"); // seq 3
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"held\",\"path\":\"/e/h\",\"fd\":3,\"flags\":1025,\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(3, "file"), try l.before(3, "file", "h1") }));
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/e/a\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.before(1, "file", "a1") }));
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/e/n\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(2, "file"), try l.before(2, "file", "n1") }));
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"/e/old\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(4, "file"), try l.before(4, "file", "o0") }));
+    try l.ev(3, "\"op\":\"create\",\"path\":\"/e/m\",\"flags\":577,\"before\":null,\"after\":null"); // seq 8
+    try l.ev(3, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/m\",\"id\":{s},\"of\":8,\"before\":null,\"after\":null", .{try l.id(5, "file")}));
+    try l.ev(3, "\"op\":\"checkpoint\",\"n\":2,\"label\":\"later\",\"path\":null,\"before\":null,\"after\":null"); // seq 10
+    try l.ev(0, try std.fmt.allocPrint(a, "\"op\":\"final\",\"path\":\"/e/a\",\"id\":{s},\"state\":{{\"kind\":\"file\",\"sha256\":\"a2\"}},\"before\":null,\"after\":null", .{try l.id(1, "file")}));
+}
+
+test "a range starts at a checkpoint: state then is the original" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var l = TestLog{ .a = arena.allocator() };
+    try checkpointLog(&l);
+    const cps = try checkpoints(arena.allocator(), l.buf.items);
+    try t.expectEqual(@as(usize, 2), cps.len);
+    try t.expectEqualStrings("port changed", cps[0].label);
+    try t.expectEqual(@as(u64, 3), cps[0].seq);
+
+    // Full: /e/n is the session's, /e/h is not known (held is ignored).
+    const full = try load(t.allocator, test_meta, l.buf.items);
+    defer full.deinit();
+    try t.expect(full.obj(full.names.get("/e/n").?).origin == .created);
+    try t.expect(full.names.get("/e/h") == null);
+    try t.expectEqualStrings("a0", Value.str(full.obj(full.names.get("/e/a").?).original.?.get("sha256")).?);
+    try t.expectEqual(@as(usize, 2), full.checkpoints.items.len);
+
+    // --to 1: everything first seen after seq 3 existed at the checkpoint.
+    const to = try loadRange(t.allocator, test_meta, l.buf.items, .{ .after = 3 });
+    defer to.deinit();
+    const a = to.obj(to.names.get("/e/a").?);
+    try t.expect(a.origin == .pre and a.touched and !a.held);
+    try t.expectEqualStrings("a1", Value.str(a.original.?.get("sha256")).?);
+    try t.expectEqualStrings("a2", Value.str(a.final.?.get("sha256")).?);
+    const n = to.obj(to.names.get("/e/n").?);
+    try t.expect(n.origin == .pre and n.id != null);
+    try t.expectEqualStrings("n1", Value.str(n.original.?.get("sha256")).?);
+    const h = to.obj(to.names.get("/e/h").?);
+    try t.expect(h.origin == .pre and h.touched and h.held);
+    try t.expectEqualStrings("h1", Value.str(h.original.?.get("sha256")).?);
+    try t.expect(to.names.get("/e/old") == null);
+    try t.expect(to.obj(to.names.get("/e/m").?).origin == .created);
+    try t.expectEqual(@as(usize, 0), to.notes.items.len);
+    try t.expect(to.has_final);
+}
+
+test "after a rollback to a checkpoint: the range ends there, its finals are expected" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var l = TestLog{ .a = arena.allocator() };
+    try checkpointLog(&l);
+    // The rollback to checkpoint 1 left /e/a as a1, put a copy (id 9) of
+    // /e/n back, removed /e/m, recreated /e/old.
+    var rb = TestLog{ .a = arena.allocator() };
+    try rb.ev(0, try std.fmt.allocPrint(rb.a, "\"op\":\"final\",\"path\":\"/e/a\",\"id\":{s},\"state\":{{\"kind\":\"file\",\"sha256\":\"a1\"}},\"before\":null,\"after\":null", .{try rb.id(1, "file")}));
+    try rb.ev(0, "\"op\":\"final\",\"path\":\"/e/m\",\"id\":null,\"state\":null,\"before\":null,\"after\":null");
+    try rb.ev(0, try std.fmt.allocPrint(rb.a, "\"op\":\"final\",\"path\":\"/e/n\",\"id\":{s},\"state\":{{\"kind\":\"file\",\"sha256\":\"n1\"}},\"before\":null,\"after\":null", .{try rb.id(9, "file")}));
+    try rb.ev(0, try std.fmt.allocPrint(rb.a, "\"op\":\"final\",\"path\":\"/e/old\",\"id\":{s},\"state\":{{\"kind\":\"file\",\"sha256\":\"o0\"}},\"before\":null,\"after\":null", .{try rb.id(10, "file")}));
+    const m = try loadRange(t.allocator, test_meta, l.buf.items, .{ .until = 3, .later = &.{rb.buf.items} });
+    defer m.deinit();
+    const a = m.obj(m.names.get("/e/a").?);
+    try t.expectEqualStrings("a0", Value.str(a.original.?.get("sha256")).?);
+    try t.expectEqualStrings("a1", Value.str(a.final.?.get("sha256")).?);
+    const n = m.obj(m.names.get("/e/n").?);
+    try t.expect(n.origin == .created);
+    try t.expectEqualStrings("253:1 1009 1000.000000009", n.id.?);
+    try t.expectEqualStrings("n1", Value.str(n.final.?.get("sha256")).?);
+    // Neither /e/m nor /e/old existed at the checkpoint for this range's
+    // events: not objects of this model.
+    try t.expect(m.names.get("/e/m") == null and m.names.get("/e/old") == null);
+    try t.expectEqual(@as(usize, 2), m.objs.items.len);
+    try t.expectEqual(@as(usize, 0), m.notes.items.len);
 }

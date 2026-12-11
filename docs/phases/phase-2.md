@@ -37,9 +37,9 @@ the maintainer's OK.
 
 ### 2a
 
-On a test machine, as root. The output below is real (hg-sandbox, after
-step 4b) except the `--to` part, which keeps the same format until step 7
-builds it; its counts are illustrative. Times are local, as in `list`.
+On a test machine, as root. The output below is real (hg-sandbox after
+step 4b; the session's end and the two rollbacks on hg-deb13 after step
+7). Times are local, as in `list`.
 
 ```
 # hostgraph begin
@@ -52,17 +52,26 @@ hostgraph: checkpoint 1 "port changed" (seq 9)
 [hgr a1b2c3] # mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
 [hgr a1b2c3] # setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
 [hgr a1b2c3] # exit
-hostgraph: session a1b2c3 ended: 4 steps with changes, 4 originals saved.
+hostgraph: session a1b2c3 ended: 4 steps with changes, 5 originals saved.
 hostgraph: see 'hostgraph show a1b2c3 --tree'.
-# hostgraph rollback a1b2c3 --to "port changed"              # step 7
-rolling back a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET) to checkpoint 1 "port changed": 5 actions
-rolled back a1b2c3 to checkpoint 1: 5 steps done, 0 already done, 0 skipped, 0 failed; 4 paths verified
+# hostgraph rollback a1b2c3 --to "port changed"
+rolling back a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET) to checkpoint 1 "port changed": 8 actions
+rolled back a1b2c3 to checkpoint 1: 7 steps done, 1 already done, 0 skipped, 0 failed; 7 paths verified
 rollback transaction 20261210T102044.310Z-d4e5f6 (hostgraph show d4e5f6)
 # hostgraph rollback a1b2c3
-rolling back a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET): 8 actions
-rolled back a1b2c3: 2 steps done, 6 already done, 0 skipped, 0 failed; 7 paths verified
+rolling back a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET): 2 actions
+rolled back a1b2c3: 2 steps done, 0 already done, 0 skipped, 0 failed; 2 paths verified
 rollback transaction 20261210T102101.022Z-7a8b9c (hostgraph show 7a8b9c)
 ```
+
+The first rollback undoes steps 4 and 5 (the checkpoint's state of
+`site.conf` is the one after `sed`, saved again at its first touch after
+the checkpoint); the second plans only steps 1 and 2 and reads what the
+first one left from its `final` events. Five originals: `site.conf`
+twice, once per capture interval. (The step already done: `restore
+site.conf`, whose only change after the checkpoint was `chattr +i`; once
+`clear +i` has run there is nothing left to restore. A dry run cannot see
+that and counts it as to do.)
 
 After that, `/etc/hostgraph-test/demo` matches its state before the session:
 content, type, mode, owner, symlink targets, all xattrs including ACLs,
@@ -340,9 +349,8 @@ Rules:
   no saved content is never recreated), sockets,
   writes through inherited fds, and changes made by daemons for the
   session (2b closes part of this).
-- **`--to N|LABEL`** is built in step 7, after full rollback and the
-  crash tests pass. Steps 2–6 keep the model ready for it (a checkpoint is
-  a start point like the session start) but reject `--to`.
+- **`--to N|LABEL`** is built in step 7 (As built there), after full
+  rollback and the crash tests pass.
 
 **Conflicts.** A conflict is anything the precondition check finds changed
 since the session ended (by an outside process, a later session or a
@@ -514,7 +522,7 @@ differs from it):
   conflict ("flags changed after the session"); `--force` clears it and
   the step says "immutable/append-only cleared". Both steps log `setattr`
   with `flags_before`/`flags_new` and the object's `before`.
-- **`--to`** is refused with exit 2 until step 7.
+- **`--to`**: step 7.
 - **Not forceable** (`[CONFLICT, cannot be forced: ...]`): a symlink on
   the path, a path that cannot be examined, a step refused by the plan
   (unknown device), a missing parent directory, an object not where a
@@ -644,8 +652,9 @@ transaction's log shows exactly one action per step.
   through a temp, before the temp exists), `after-temp-write` (temp
   written, synced and identified, before the rename),
   `after-rename` (after the rename into place and the directory fsync),
-  `before-rb-done`, and `before-pending-removal` (no N: verified, before
-  the marker goes). `kill` is SIGKILL to itself; `sysrq` writes `b` to
+  `before-rb-done`, `after-end-times` (no N: the end pass put directory
+  times back, before the `final` events; step 7) and
+  `before-pending-removal` (no N: verified, before the marker goes). `kill` is SIGKILL to itself; `sysrq` writes `b` to
   `/proc/sysrq-trigger` first. `after-wal-batch` is not a separate
   point: `after-wal:N` of a batch's first step is that moment. Under
   batching (step 6) the points keep their order within a step, with
@@ -1038,6 +1047,108 @@ Scenario `rb-checkpoint`: `--to N` and `--to LABEL`, then full; a fd held
 across the checkpoint (`exec 3>>f` in bash); `--to` behind a partial
 rollback refused; the same through `rollback.sh`. The crash tests of step
 6 are re-run with a `--to` rollback in the workload.
+
+**As built:**
+
+- **Range** (`model.Range`): `after` is the `--to` checkpoint's seq; an
+  object first seen after it counts as existing before, and its first
+  `before` (or `held`) after the checkpoint is its original. `until` is
+  the checkpoint an earlier finished rollback went back to: a full
+  rollback after `--to N` replays only events up to checkpoint N.
+  `later` are the event logs of the earlier rollbacks of the session;
+  their `final` events replace the session's as the expected state. They
+  are matched to the session's objects by identity, else by name at the
+  end of the range; a different identity there is the rollback's copy
+  (restores are copies), so the object takes that identity. Events
+  outside the range only feed step labels, checkpoints and identities.
+- **`held`** counts only under `--to`, and only as an object's first
+  touch after the checkpoint; a full rollback ignores it (the session
+  original comes earlier). Its steps say "(saved while held open for
+  writing: may contain part of a write)", JSON `"held": true`. A `held`
+  event on an fd inherited from outside the session (stdout redirected to
+  a file, `uncaptured` "inherited writable fd" at session start, matched
+  by identity or path) is not restored: "left as they are: ... (open for
+  writing since before the session, never restored)".
+- **Not saved at the checkpoint** (`uncaptured` after it, e.g. over
+  `--max-copy-size`): a `keep` step, `[CONFLICT, cannot be forced: its
+  state at the checkpoint was not saved: <reason>]`. Exit 3;
+  `--skip-conflicts` and `--force` run the rest and exit 4.
+- **Checkpoint**: `--to N` (digits are always a number, so a label made
+  of digits is reached by its number) or `--to LABEL` (exact, unique
+  among the session's checkpoints). A session without checkpoints, an
+  unknown or ambiguous one: exit 2, the same in `rollback.sh`.
+- **Chaining** (`cmd/rollback.zig` `chainFor`, the session's earlier
+  rollbacks, oldest first). Refused with exit 2: another rollback of the
+  session running; an unfinished rollback to another point ("resume it
+  first"); any earlier rollback that went further back than the target,
+  a full one included ("going to a later checkpoint would redo changes,
+  which rollback does not do"); a rollback finished by `rollback.sh` to a
+  later point (it records nothing a rollback further back could plan
+  from); the latest rollback to a later point not finished (incomplete,
+  skipped conflicts: "a rollback further back needs the state it left").
+  A rollback to the same point is a rerun: it resumes or reruns that
+  plan (objects the earlier run created are known by identity).
+- **Scripts**. At session end, beside `rollback.sh`, one
+  `rollback-to-N.sh` per checkpoint (the plan of `--to N`). `rollback.sh
+  --to N|LABEL` resolves the checkpoint and runs `rollback-to-N.sh` with
+  the same options (`exec`, before the root check); `rollback-to-N.sh`
+  rolls back to N, and refuses `--to` naming another checkpoint. A binary rollback whose plan is not the
+  session's (`--to`, or a full rollback after one) writes its own
+  `rollback.sh` into its transaction directory (`BLOBS=../<session
+  txid>`: it uses the session's undo store) before the pending marker,
+  which then names it (`rollback_sh=`) and the target (`to=N`). `rollback.sh
+  --pending` runs a marker only when the marker names that very file
+  (same device and inode). Scripts plan from the session alone: after
+  `rollback.sh --to 2`, `rollback.sh --to 1` sees the changes of the
+  first run as made after the session (conflicts, exit 3), and the
+  binary refuses to chain onto a rollback `rollback.sh` finished.
+- **Records**: meta.json `to_checkpoint` (`{"n","label","seq"}`, null for
+  a full rollback), `command` ends in `--to N`; JSON output has
+  `to_checkpoint`. `list` shows the session as "rolled back to checkpoint
+  N" and the rollback's command as `rollback <id> --to N`; headers and
+  summaries name the checkpoint.
+- **`rollback.sh --pending` and directory times** (found by the first
+  `--to` crash run, nobin-after-wal: one directory off). A directory
+  with no `times` step whose entries the rollback changes (a restore
+  through a temp file) gets back, at the end, the times it had before
+  the rollback's first change to it. The binary takes them from its log
+  (`parent_before`), also when it resumes; the script kept them only
+  from its own run, so after the binary had changed such a directory the
+  script kept the binary's time. It now reads the binary's
+  `parent_before` records (`pending_kept`, `docs/events.md` ->
+  Resuming), except for directories of `times` steps that run. The
+  step 6 workload never hit it (every directory there had a `times`
+  step); `rb-script`'s `--pending` case now checks the directory's times
+  instead of ignoring them.
+- **`final` for every directory whose times a rollback keeps** (found by
+  the matrix `--to` crash run on hg-u24, a random crash: a chained full
+  rollback kept the times of 3 directories). The end pass's `utimes` are
+  group-committed; a crash right after it can lose them while the times
+  are already back. The resumed run then found nothing to do for those
+  directories and recorded no `final`, so the full rollback compared
+  them with the session's `final` (their ctime is the first run's) and
+  judged them changed after the session. The end pass now records every
+  directory it kept (same device and inode) as touched, so its state at
+  the end is in a `final` whether or not this run changed its times.
+  `rb-checkpoint` reproduces it with the failpoint `after-end-times`
+  and the log cut before the pass's first `utimes`.
+- **A resumed rollback** (`recover`, or a rerun) records `final` events
+  for the paths of every earlier run too, so its log alone describes
+  the state it left.
+- **Known gap**: a directory the session created before the checkpoint
+  and changed after it keeps the rollback's times after `--to` (capture
+  records `parent_before` only for directories that existed before the
+  session; `docs/notes.md` -> Known gaps).
+- **Crash test** (`CRASH_TO=1 test/crash/rollback-crash.sh`): the
+  workload sets checkpoint 1 after its writes and half its removals, with
+  a file held open across it, prints the trees' fingerprint at that
+  moment, then changes files written before again (appends, unlinks,
+  renames over them, xattrs, flags). Each crashed rollback is `--to 1`;
+  after recovery the trees must equal that run's checkpoint fingerprint
+  (directories without a `final` aside, `no_final_to`), then a full
+  rollback must give the state before the session (`chained`; after a
+  `--to` finished by `rollback.sh` it must be refused). Results:
+  `docs/notes.md` -> Rollback crash test.
 
 ### 8. Docs
 

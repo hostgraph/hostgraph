@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# Rollback crash test (phase 2, step 6). Run from the Mac.
+# Rollback crash test (phase 2, steps 6 and 7). Run from the Mac.
 #
-#   test/crash/rollback-crash.sh <target>[,<target>...]|all [RANDOM [NOBIN [FAILPOINTS]]]
+#   [CRASH_TO=1] test/crash/rollback-crash.sh <target>[,<target>...]|all [RANDOM [NOBIN [FAILPOINTS]]]
+#
+# CRASH_TO=1: the crashed rollback is a rollback --to 1 (the workload's
+# checkpoint), and after each recovery a full rollback follows it
+# (test/crash/node.sh, column `chained`).
 #
 # Targets as in test/remote.sh (alias or alias@kernel; `all` reads
 # test/matrix/targets). Per target: an uninterrupted reference rollback,
@@ -42,6 +46,9 @@ ROOT=$(pwd)
 LOGS=$ROOT/test/crash/logs
 NODE=/root/hostgraph/test/crash/node.sh
 WAIT=${CRASH_WAIT:-1200}
+TO=${CRASH_TO:-}
+case $TO in "" | 1) ;; *) echo "CRASH_TO must be 1 or empty" >&2; exit 2 ;; esac
+NODE="CRASH_TO=$TO bash $NODE"
 PROVIDER_WAIT=${CRASH_PROVIDER_WAIT:-3600}
 
 usage() { echo "usage: test/crash/rollback-crash.sh <target>[,<target>...]|all [RANDOM [NOBIN [FAILPOINTS]]]" >&2; exit 2; }
@@ -135,7 +142,7 @@ crash_once() {
             test/matrix/boot-kernel.sh "$alias" "$kernel" --arm-only > /dev/null || { echo "result fail mode=$mode reasons=\"grub arm failed\""; return; }
         fi
         boot=$(rssh "$alias" cat /proc/sys/kernel/random/boot_id) || { echo "result fail mode=$mode reasons=\"boot_id unreadable\""; return; }
-        armed=$(rssh "$alias" "bash $NODE arm $mode" 2>&1 | tail -n 1)
+        armed=$(rssh "$alias" "$NODE arm $mode" 2>&1 | tail -n 1)
         case $armed in
         armed*) ;;
         *) echo "result fail mode=$mode reasons=\"arm: $armed\""; return ;;
@@ -150,16 +157,16 @@ crash_once() {
                 continue
             fi
             if [ "$now" != "$boot" ]; then
-                line=$(rssh "$alias" "bash $NODE check $mode" 2>&1 | grep '^result ') || line="result fail mode=$mode reasons=\"check printed no result\""
+                line=$(rssh "$alias" "$NODE check $mode" 2>&1 | grep '^result ') || line="result fail mode=$mode reasons=\"check printed no result\""
                 [ "$OUTAGE" = 0 ] || line="$line outage_s=$OUTAGE"
                 echo "$line"
                 return
             fi
-            st=$(rssh "$alias" "bash $NODE status" 2>/dev/null | head -n 1)
+            st=$(rssh "$alias" "$NODE status" 2>/dev/null | head -n 1)
             case $st in
             ended*)
                 echo "  no crash ($st); again" >&2
-                rssh "$alias" "bash $NODE status" >&2 || true
+                rssh "$alias" "$NODE status" >&2 || true
                 break ;;
             esac
         done
@@ -174,7 +181,7 @@ run_target() {
     if [ -n "$kernel" ]; then
         test/matrix/boot-kernel.sh "$alias" "$kernel" || { echo "target $target: boot failed"; return 1; }
     fi
-    ref=$(rssh "$alias" "bash $NODE reference" 2>&1 | tail -n 1)
+    ref=$(rssh "$alias" "$NODE reference" 2>&1 | tail -n 1)
     echo "$ref"
     case $ref in reference*) ;; *) echo "target $target: no reference"; return 1 ;; esac
     i=0 extra=0 queue=$PLAN
@@ -218,7 +225,7 @@ run_alias() {
         run_target "$t" > "$LOGS/$t.results" 2> "$LOGS/$t.log"
         echo "== target $t done"
     done
-    rssh "$alias" "bash $NODE cleanup" || echo "$alias: cleanup failed"
+    rssh "$alias" "$NODE cleanup" || echo "$alias: cleanup failed"
     [ $uses_kernel = 0 ] || test/matrix/boot-kernel.sh "$alias" default
 }
 
@@ -235,7 +242,9 @@ wait
 # rollback ended. nobin: crashes without the binary, nobin-rec finished
 # by rollback.sh from the boot unit, nobin-ident identical. unreachable:
 # every test machine unreachable (provider), not counted as failed.
-printf '\n%-14s %9s %6s %9s %9s %6s %11s %5s %9s %11s %11s %4s\n' target failpoint random recovered identical reruns ended-first nobin nobin-rec nobin-ident unreachable fail
+# chained (CRASH_TO=1): the full rollback after the recovered --to gave
+# the reference's state, or was refused after rollback.sh finished it.
+printf '\n%-14s %9s %6s %9s %9s %6s %11s %5s %9s %11s %11s %7s %4s\n' target failpoint random recovered identical reruns ended-first nobin nobin-rec nobin-ident unreachable chained fail
 rc=0
 for t in $targets; do
     f=$LOGS/$t.results
@@ -249,6 +258,7 @@ for t in $targets; do
             if (res == "unreachable") { unr++; delete v; next }
             ok = (res == "ok")
             if (!ok) fail++
+            if (ok && (v["chained"] == "ok" || v["chained"] == "refused")) ch++
             if (mode ~ /^nobin-/) {
                 nb++
                 if (ok && v["unit_ran"] == "yes" && v["by"] == "rollback.sh") nbrec++
@@ -264,7 +274,7 @@ for t in $targets; do
             }
             delete v
         }
-        END { printf "%-14s %9d %6d %9d %9d %6d %11d %5d %9d %11d %11d %4d\n", t, fp, rnd, rec, ident, rer, ef, nb, nbrec, nbid, unr, fail; exit (fail > 0 || n == 0) }
+        END { printf "%-14s %9d %6d %9d %9d %6d %11d %5d %9d %11d %11d %7d %4d\n", t, fp, rnd, rec, ident, rer, ef, nb, nbrec, nbid, unr, ch, fail; exit (fail > 0 || n == 0) }
     ' "$f" || rc=1
 done
 grep -hE 'result (fail|unreachable)' "$LOGS"/*.results 2>/dev/null | sed 's/^/  /'

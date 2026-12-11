@@ -65,9 +65,10 @@ pub const Kind = enum {
     /// Set `obj`'s original flags at `path` (its start path), `flags` the
     /// i/a bits among them.
     flag,
-    /// Internal, never in a finished plan: the pre-session object at
-    /// `path` cannot be put back, so the session's object that took its
-    /// place stays (cancels the `remove` before it).
+    /// While planning: the pre-session object at `path` cannot be put
+    /// back, so the session's object that took its place stays (cancels
+    /// the `remove` before it). In a finished plan only with `refused`:
+    /// `--to` cannot put back a state the checkpoint did not save.
     keep,
 
     pub fn word(k: Kind) []const u8 {
@@ -111,6 +112,10 @@ pub const Step = struct {
     /// Content and metadata phase (restores, their unflags, flags): after
     /// every structural step.
     late: bool = false,
+    /// The original was saved from a `held` event (`--to`): copied while a
+    /// process held the file open for writing, it can contain part of a
+    /// write.
+    held: bool = false,
 };
 
 pub const FL_IMMUTABLE: u32 = 0x10;
@@ -123,6 +128,8 @@ pub const Left = struct {
     step: u32,
     why: Why,
     detail: []const u8 = "",
+    /// uncaptured, no_original: the object.
+    obj: ?u32 = null,
 
     pub const Why = enum {
         /// Its class is never restored (log, cache, ...); detail = class.
@@ -137,6 +144,10 @@ pub const Left = struct {
         /// and no `final` id): removing by name alone could remove
         /// something else; detail = reason.
         unidentified,
+        /// `--to`: held open for writing at the checkpoint through an fd
+        /// the session inherited (open before it), like a redirected
+        /// output file: a full rollback does not restore it either.
+        inherited,
     };
 };
 
@@ -151,12 +162,9 @@ pub const Plan = struct {
     refused: ?[]const u8 = null,
 };
 
-pub const Options = struct {
-    /// `--to`: not before step 7.
-    to_checkpoint: ?u32 = null,
-};
+pub const Options = struct {};
 
-pub const Error = error{ OutOfMemory, ToNotSupported };
+pub const Error = error{OutOfMemory};
 
 const Builder = struct {
     m: *const Model,
@@ -199,9 +207,13 @@ const Builder = struct {
     }
 
     fn leave(b: *Builder, path: []const u8, step: u32, why: Left.Why, detail: []const u8) !void {
+        return b.leaveObj(path, step, why, detail, null);
+    }
+
+    fn leaveObj(b: *Builder, path: []const u8, step: u32, why: Left.Why, detail: []const u8, o: ?u32) !void {
         const g = try b.left_seen.getOrPut(b.a, path);
         if (g.found_existing) return;
-        try b.left.append(b.a, .{ .path = path, .step = step, .why = why, .detail = detail });
+        try b.left.append(b.a, .{ .path = path, .step = step, .why = why, .detail = detail, .obj = o });
     }
 
     /// Whether rollback may act on pre-session object `o`, judged by its
@@ -226,7 +238,7 @@ const Builder = struct {
     fn haveOriginal(b: *Builder, o: u32, step: u32, create: bool) !bool {
         const ob = b.m.obj(o);
         if (ob.original == null) {
-            try b.leave(ob.original_path, step, .no_original, "");
+            try b.leaveObj(ob.original_path, step, .no_original, "", o);
             return false;
         }
         if (create) {
@@ -238,11 +250,11 @@ const Builder = struct {
             }
         }
         if (ob.uncaptured) |r| {
-            try b.leave(ob.original_path, step, .uncaptured, r);
+            try b.leaveObj(ob.original_path, step, .uncaptured, r, o);
             return false;
         }
         if (std.mem.eql(u8, ob.kind, "file") and Value.str(ob.original.?.get("sha256")) == null) {
-            try b.leave(ob.original_path, step, .uncaptured, "content not saved");
+            try b.leaveObj(ob.original_path, step, .uncaptured, "content not saved", o);
             return false;
         }
         return true;
@@ -253,7 +265,12 @@ const Builder = struct {
         return pathclass.policy(pathclass.classify(p)).restore != .never;
     }
 
-    fn add(b: *Builder, s: Step) !void {
+    fn add(b: *Builder, s_in: Step) !void {
+        var s = s_in;
+        switch (s.kind) {
+            .restore, .recreate, .replace => s.held = b.m.obj(s.obj).held,
+            else => {},
+        }
         try b.steps.append(b.a, s);
     }
 
@@ -344,7 +361,7 @@ const Builder = struct {
             const p = b.where[o] orelse continue;
             if (!try b.mayRestore(o, ob.first_step)) continue;
             if (!try b.haveOriginal(o, ob.first_step, false)) continue;
-            const s = Step{ .kind = .restore, .path = p, .obj = o, .of = ob.first_seq, .step = ob.first_step, .late = true };
+            const s = Step{ .kind = .restore, .path = p, .obj = o, .of = ob.first_seq, .step = ob.first_step, .late = true, .held = ob.held };
             if (std.mem.eql(u8, ob.kind, "dir")) try dirs.append(b.a, s) else try files.append(b.a, s);
         }
         std.mem.sort(Step, files.items, {}, byPath);
@@ -565,7 +582,7 @@ fn refusal(m: *const Model) ?[]const u8 {
 
 /// The plan lives in the model's arena (freed by `Model.deinit`).
 pub fn plan(m: *Model, opts: Options) Error!Plan {
-    if (opts.to_checkpoint != null) return error.ToNotSupported;
+    _ = opts;
     const al = m.alloc();
     const n = m.objs.items.len;
     var b = Builder{
@@ -589,6 +606,14 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
     b.merge();
     try b.flagSteps();
     b.refuseUnidentified();
+    for (m.inherited_held.items) |path| try b.leave(path, 0, .inherited, "");
+    // `--to`: a state the checkpoint did not save is never guessed from an
+    // earlier one; such a path is a conflict --force does not override.
+    if (m.range.after != null) for (b.left.items) |l| {
+        if (l.why != .uncaptured and l.why != .no_original) continue;
+        const why = if (l.why == .no_original) "its state at the checkpoint was not recorded" else try std.fmt.allocPrint(al, "its state at the checkpoint was not saved: {s}", .{l.detail});
+        try b.steps.append(al, .{ .kind = .keep, .path = l.path, .obj = l.obj.?, .of = m.obj(l.obj.?).first_seq, .step = l.step, .late = true, .refused = why });
+    };
     // Start paths of the pre-session objects some step puts back.
     const start = try al.alloc(?[]const u8, n);
     @memset(start, null);
@@ -732,6 +757,7 @@ pub fn stepLine(out: *std.ArrayList(u8), gpa: std.mem.Allocator, s: Step) !void 
         .times => try out.print(gpa, "  (changed in step {d})", .{s.step}),
         .exchange, .keep => {},
     }
+    if (s.held) try out.appendSlice(gpa, "  (saved while held open for writing: may contain part of a write)");
     if (s.refused) |r| try out.print(gpa, "  REFUSED: {s}", .{r});
 }
 
@@ -750,6 +776,8 @@ pub fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p:
     var header = true;
     for (p.left) |l| {
         if (brief and (l.why == .class or l.why == .state_dir)) continue;
+        // `--to` refuses these as steps.
+        if (m.range.after != null and (l.why == .uncaptured or l.why == .no_original)) continue;
         if (header) try out.appendSlice(gpa, "left as they are:\n");
         header = false;
         {
@@ -759,6 +787,7 @@ pub fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p:
                 .uncaptured => try out.print(gpa, "  {s}  (original not saved: {s})\n", .{ l.path, l.detail }),
                 .no_original => try out.print(gpa, "  {s}  (original state not recorded)\n", .{l.path}),
                 .unidentified => try out.print(gpa, "  {s}  (created in the session, identity unknown: {s})\n", .{ l.path, l.detail }),
+                .inherited => try out.print(gpa, "  {s}  (open for writing since before the session, never restored)\n", .{l.path}),
             }
         }
     }
@@ -943,7 +972,6 @@ test "plan: refusals" {
     defer m.deinit();
     const p = try plan(m, .{});
     try t.expect(p.refused != null and p.steps.len == 0);
-    try t.expectError(error.ToNotSupported, plan(m, .{ .to_checkpoint = 1 }));
     // A device the filesystem map does not know: steps refused.
     var l2 = TestLog{ .a = a };
     try l2.ev(1, "\"op\":\"write\",\"path\":\"/srv/x\",\"id\":{\"dev\":\"0:61\",\"ino\":5,\"btime\":\"1.0\",\"kind\":\"file\"},\"before\":{\"kind\":\"file\",\"sha256\":\"x0\"},\"after\":null");
@@ -1142,4 +1170,31 @@ test "plan: a directory's utimes is a times step, not a restore" {
     const p = try plan(m, .{});
     try t.expectEqual(@as(usize, 1), p.steps.len);
     try t.expect(p.steps[0].kind == .times);
+}
+
+test "plan --to: the checkpoint's state, held files marked, unsaved states refused" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = TestLog{ .a = a };
+    try model.checkpointLog(&l);
+    try l.ev(4, try std.fmt.allocPrint(a, "\"op\":\"uncaptured\",\"for\":\"write\",\"path\":\"/e/big\",\"id\":{s},\"reason\":\"file over --max-copy-size\",\"before\":{{\"kind\":\"file\"}},\"after\":null", .{try l.id(8, "file")}));
+    const m = try model.loadRange(t.allocator, model.test_meta, l.buf.items, .{ .after = 3 });
+    defer m.deinit();
+    const p = try plan(m, .{});
+    const txt = try render(t.allocator, m, p, null);
+    defer t.allocator.free(txt);
+    try t.expect(std.mem.indexOf(u8, txt, "remove    /e/m  (new in the session)") != null);
+    try t.expect(std.mem.indexOf(u8, txt, "recreate  /e/old  (removed in the session)") != null);
+    try t.expect(std.mem.indexOf(u8, txt, "restore   /e/h  (changed in step 1)  (saved while held open for writing: may contain part of a write)") != null);
+    try t.expect(std.mem.indexOf(u8, txt, "restore   /e/n  (changed in step 2)\n") != null);
+    try t.expect(std.mem.indexOf(u8, txt, "keep      /e/big  REFUSED: its state at the checkpoint was not saved: file over --max-copy-size") != null);
+    try t.expect(std.mem.indexOf(u8, txt, "left as they are") == null);
+    // A full rollback leaves /e/big as it is, no refusal.
+    const f = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer f.deinit();
+    const pf = try plan(f, .{});
+    for (pf.steps) |st| try t.expect(st.refused == null and !st.held);
+    try t.expectEqual(@as(usize, 1), pf.left.len);
 }

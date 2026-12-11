@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # On a test machine, as root: one step of the rollback crash test (phase 2,
-# step 6). Driven from the Mac by test/crash/rollback-crash.sh.
+# steps 6 and 7). Driven from the Mac by test/crash/rollback-crash.sh.
+#
+# With CRASH_TO=1 in the environment, every rollback below is a rollback
+# --to 1 (the workload's checkpoint "mid"; rollback.sh --to 1 for
+# `script`), compared with the state at the checkpoint; then a full
+# rollback follows it (reference, and check after the binary finished the
+# --to), compared with the reference's.
 #
 #   node.sh reference          workload session + uninterrupted rollback:
 #                              timings, the reference fingerprint
@@ -25,7 +31,10 @@
 #   node.sh check MODE         after the reboot: recovery ran, nothing
 #                              pending, fingerprint against the reference;
 #                              one `result ...` line (ended_first=1: the
-#                              random crash came after the rollback ended)
+#                              random crash came after the rollback ended;
+#                              with CRASH_TO, chained=ok|refused: the full
+#                              rollback after it, refused as it must be
+#                              after a --to finished by rollback.sh)
 #   node.sh cleanup            remove the workload, state and reference;
 #                              point the boot unit at the real binary
 #
@@ -44,6 +53,14 @@ STATE=$W/state
 REF=/var/tmp/hg-crash-ref
 NOBIN=/var/tmp/hg-crash-bin
 PENDING=/var/lib/hostgraph/pending
+TO=${CRASH_TO:-}
+case $TO in "" | 1) ;; *) echo "node.sh: CRASH_TO must be 1 or empty" >&2; exit 2 ;; esac
+TOARGS=()
+[ -z "$TO" ] || TOARGS=(--to "$TO")
+# The workload's list of directories without a `final` that the rollback
+# touches (workload.py): no_final for a full rollback, no_final_to for --to.
+NF=no_final
+[ -z "$TO" ] || NF=no_final_to
 
 die() { echo "node.sh: $*" >&2; exit 1; }
 now() { date +%s.%N; }
@@ -54,8 +71,9 @@ fp() { python3 "$E2E/hgcheck.py" treefp "$T1"; echo "== $T2"; python3 "$E2E/hgch
 # `final` for, whose times the rollback keeps) may differ in mtime only.
 # Prints "<exempt> <other>": exempt mtime-only differences on those
 # directories, every other difference (directory mtimes elsewhere too).
+# Each other difference goes to $W/fpdiff (path, then A's and B's entry).
 fpcmp() {
-    python3 - "$1" "$2" "$3" "$T1" "$T2" <<'EOF'
+    python3 - "$1" "$2" "$3" "$T1" "$T2" "$W/fpdiff" <<'EOF'
 import json, sys
 def load(p):
     out, sect = {}, ""
@@ -74,7 +92,8 @@ for path in json.load(open(sys.argv[3])):
         if path.startswith(root + "/"):
             exempt_keys.add((sect, path[len(root) + 1:]))
 exempt = other = 0
-for k in set(a) | set(b):
+diffs = open(sys.argv[6], "a")
+for k in sorted(set(a) | set(b)):
     x, y = a.get(k), b.get(k)
     if x == y:
         continue
@@ -85,12 +104,32 @@ for k in set(a) | set(b):
             exempt += 1
             continue
     other += 1
+    diffs.write("%s %s\n  %s\n  %s\n" % (sys.argv[1].rsplit("/", 1)[-1] + " vs " + sys.argv[2].rsplit("/", 1)[-1], "/".join(p for p in k if p), json.dumps(x, sort_keys=True), json.dumps(y, sort_keys=True)))
 print(exempt, other)
 EOF
 }
 
-# The workload's no_final list (its session's output) as a JSON file.
-no_final() { sed -n 's/^no_final //p' "$W/session.out" > "$1"; [ -s "$1" ] || die "the workload printed no no_final list"; }
+# A list of the workload's directories without a `final` (its session's
+# output) as a JSON file: no_final FILE [KEY] (KEY: no_final, no_final_to).
+no_final() { sed -n "s/^${2:-$NF} //p" "$W/session.out" > "$1"; [ -s "$1" ] || die "the workload printed no ${2:-$NF} list"; }
+# The state a rollback of this run must leave, as a fingerprint file: the
+# reference's; with CRASH_TO, the state at this run's checkpoint (as its
+# session printed it): files written before the checkpoint carry this
+# run's times, so no other run's state compares.
+expected() {
+    if [ -n "$TO" ]; then
+        sed -n 's/^cpfp //p' "$W/session.out" > "$W/checkpoint.fp"
+        [ -s "$W/checkpoint.fp" ] || die "the workload printed no checkpoint fingerprint"
+        echo "$W/checkpoint.fp"
+    else
+        echo "$REF/reference.fp"
+    fi
+}
+# Both lists together: the directories whose times a full rollback after a
+# --to leaves at a rollback's run time.
+no_final_both() {
+    python3 -c "import json,sys; print(json.dumps(sorted(set(json.load(open(sys.argv[1]))) | set(json.load(open(sys.argv[2]))))))" "$2" "$3" > "$1"
+}
 
 newest_tx() { ls -d "$STATE"/tx/* 2>/dev/null | LC_ALL=C sort | tail -n 1 | xargs -r basename; }
 our_markers() { grep -ls "^state_dir=$STATE\$" "$PENDING"/* 2>/dev/null || true; }
@@ -109,36 +148,53 @@ prepare() {
     sync
     local t0 t1
     t0=$(now)
-    "$HG" trace --state-dir "$STATE" -- python3 "$HERE/workload.py" mutate "$T1" "$T2" > "$W/session.out" 2>&1 ||
-        { cat "$W/session.out"; die "session failed"; }
+    CRASH_HG=$HG CRASH_HGCHECK=$E2E/hgcheck.py "$HG" trace --state-dir "$STATE" -- python3 "$HERE/workload.py" mutate "$T1" "$T2" > "$W/session.out" 2>&1 ||
+        { tail -n 30 "$W/session.out"; die "session failed"; }
     t1=$(now)
     secs "$t0" "$t1" > "$W/session_s"
     newest_tx > "$W/tx"
-    "$HG" rollback --state-dir "$STATE" "$(cat "$W/tx")" --dry-run --json > "$W/plan.json" ||
+    "$HG" rollback --state-dir "$STATE" "$(cat "$W/tx")" "${TOARGS[@]}" --dry-run --json > "$W/plan.json" ||
         die "dry run failed"
     sync
 }
 
 cmd_reference() {
     prepare
-    local tx t0 t1
+    local tx t0 t1 base="before the session"
     tx=$(cat "$W/tx")
+    [ -z "$TO" ] || base="at the checkpoint"
     t0=$(now)
-    "$HG" rollback --state-dir "$STATE" "$tx" > "$W/rb.out" 2>&1 || { tail -n 30 "$W/rb.out"; die "reference rollback failed"; }
+    "$HG" rollback --state-dir "$STATE" "$tx" "${TOARGS[@]}" > "$W/rb.out" 2>&1 || { tail -n 30 "$W/rb.out"; die "reference rollback failed"; }
     t1=$(now)
     secs "$t0" "$t1" > "$REF/rollback_s"
     fp > "$REF/reference.fp"
     cp "$W/session_s" "$REF/session_s"
     no_final "$REF/no_final.json"
-    # The reference differs from the state before the session exactly in
-    # the mtimes of the directories without a `final`, nowhere else.
+    # The reference differs from the state before the session (with
+    # CRASH_TO: at the checkpoint) exactly in the mtimes of the
+    # directories without a `final`, nowhere else.
     local exempt other
-    read -r exempt other < <(fpcmp "$REF/before.fp" "$REF/reference.fp" "$REF/no_final.json")
+    local want_fp=$REF/before.fp
+    [ -z "$TO" ] || want_fp=$(expected)
+    read -r exempt other < <(fpcmp "$want_fp" "$REF/reference.fp" "$REF/no_final.json")
     local want
     want=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))))" "$REF/no_final.json")
-    [ "$other" = 0 ] || die "reference: $other differences from the state before the session other than the expected directory mtimes"
+    [ "$other" = 0 ] || die "reference: $other differences from the state $base other than the expected directory mtimes"
     [ "$exempt" = "$want" ] || die "reference: $exempt of the $want directories without a final differ (the times of the others were restored: rule wrong?)"
-    echo "reference kernel=$(uname -r) session_s=$(cat "$REF/session_s") rollback_s=$(cat "$REF/rollback_s") steps=$(steps_of any | wc -l) no_final=$want $(tail -n 1 "$W/session.out")"
+    local chained=""
+    if [ -n "$TO" ]; then
+        # Then a full rollback: back to the state before the session, the
+        # directories without a `final` in either rollback aside.
+        "$HG" rollback --state-dir "$STATE" "$tx" > "$W/full.out" 2>&1 || { tail -n 30 "$W/full.out"; die "reference full rollback after --to failed"; }
+        fp > "$W/full.fp"
+        no_final "$W/nf_full.json" no_final
+        no_final_both "$W/nf_both.json" "$W/nf_full.json" "$REF/no_final.json"
+        local e2 o2
+        read -r e2 o2 < <(fpcmp "$REF/before.fp" "$W/full.fp" "$W/nf_both.json")
+        [ "$o2" = 0 ] || die "reference: the full rollback after --to: $o2 differences from the state before the session other than the expected directory mtimes"
+        chained=" chained_no_final_mtimes=$e2"
+    fi
+    echo "reference kernel=$(uname -r) to=${TO:-full} session_s=$(cat "$REF/session_s") rollback_s=$(cat "$REF/rollback_s") steps=$(steps_of any | wc -l) no_final=$want$chained $(tail -n 1 "$W/session.out")"
 }
 
 # Plan steps (indices) that reach failpoint $1.
@@ -189,7 +245,7 @@ cmd_arm() {
         cp "$HG" "$NOBIN/hostgraph"
         bin=$NOBIN/hostgraph
     fi
-    local args=(rollback --state-dir "$STATE" "$tx")
+    local args=(rollback --state-dir "$STATE" "$tx" "${TOARGS[@]}")
     [ -z "$at" ] || args+=(--test-crash-at "$at" --test-crash-mode sysrq)
     rm -f "$W/rb.exit" "$W/nobin.removed"
     # Detached from this ssh session; the exit code lands in rb.exit if the
@@ -227,12 +283,12 @@ cmd_script() {
     local tx t0 t1 rc=0
     tx=$(cat "$W/tx")
     t0=$(now)
-    sh "$STATE/tx/$tx/rollback.sh" > "$W/sh.out" 2>&1 || rc=$?
+    sh "$STATE/tx/$tx/rollback.sh" "${TOARGS[@]}" > "$W/sh.out" 2>&1 || rc=$?
     t1=$(now)
     fp > "$W/after.fp"
     local exempt other
-    read -r exempt other < <(fpcmp "$REF/reference.fp" "$W/after.fp" "$REF/no_final.json")
-    echo "script kernel=$(uname -r) rollback_sh_s=$(secs "$t0" "$t1") exit=$rc steps=$(steps_of any | wc -l) no_final_mtimes=$exempt other_diffs=$other"
+    read -r exempt other < <(fpcmp "$(expected)" "$W/after.fp" "$REF/no_final.json")
+    echo "script kernel=$(uname -r) to=${TO:-full} rollback_sh_s=$(secs "$t0" "$t1") exit=$rc steps=$(steps_of any | wc -l) no_final_mtimes=$exempt other_diffs=$other"
 }
 
 cmd_status() {
@@ -275,7 +331,7 @@ cmd_check() {
         if [ -n "$rid" ] && grep -q '"rb_step"' "$STATE/tx/$rid/events.jsonl" 2>/dev/null; then
             reasons+="actions logged but no marker at boot; "
         fi
-        "$HG" rollback --state-dir "$STATE" "$tx" > "$W/rerun.out" 2>&1 || reasons+="rerun exit $?; "
+        "$HG" rollback --state-dir "$STATE" "$tx" "${TOARGS[@]}" > "$W/rerun.out" 2>&1 || reasons+="rerun exit $?; "
         rerun=1
         rid=$(newest_tx)
     fi
@@ -305,12 +361,46 @@ cmd_check() {
     local same=yes exempt other
     no_final "$W/no_final.json"
     cmp -s "$W/no_final.json" "$REF/no_final.json" || reasons+="no_final differs from the reference's; "
-    read -r exempt other < <(fpcmp "$REF/reference.fp" "$W/after.fp" "$REF/no_final.json")
+    read -r exempt other < <(fpcmp "$(expected)" "$W/after.fp" "$REF/no_final.json")
     [ "$other" = 0 ] || same=no
     [ "$other" = 0 ] || reasons+="fingerprint: $other paths differ from the reference; "
+    local chained=""
+    if [ -n "$TO" ]; then
+        # A full rollback after the recovered --to: from the state the
+        # --to left, by its `final` events. After a --to finished by
+        # rollback.sh there is no record of what it did: refused.
+        local rc=0
+        "$HG" rollback --state-dir "$STATE" "$tx" > "$W/full.out" 2>&1 || rc=$?
+        if [ $by = rollback.sh ]; then
+            chained=refused
+            [ $rc = 2 ] && grep -q 'finished by rollback.sh' "$W/full.out" ||
+                { chained=fail; reasons+="full rollback after a --to by rollback.sh: exit $rc, not refused; "; }
+        elif [ $rc != 0 ]; then
+            chained=fail
+            reasons+="full rollback after --to: exit $rc; "
+        else
+            fp > "$W/full.fp"
+            no_final "$W/nf_full.json" no_final
+            no_final_both "$W/nf_both.json" "$W/nf_full.json" "$W/no_final.json"
+            local e2 o2
+            read -r e2 o2 < <(fpcmp "$REF/before.fp" "$W/full.fp" "$W/nf_both.json")
+            chained=ok
+            [ "$o2" = 0 ] || { chained=fail; reasons+="full rollback after --to: $o2 paths differ from the state before the session; "; }
+        fi
+        chained=" chained=$chained"
+    fi
     local result=ok
     [ -z "$reasons" ] || result=fail
-    echo "result $result mode=$mode unit_ran=$unit_ran by=$by rerun=$rerun ended_first=$ended_first identical=$same no_final_mtimes=$exempt other_diffs=$other unit_s=$unit_s kernel=$(uname -r) ${reasons:+reasons=\"${reasons%; }\"}"
+    if [ $result = fail ]; then
+        # Evidence that cleanup and the next iteration leave alone.
+        local keep
+        keep=/var/tmp/hg-crash-fail/$(date -u +%Y%m%dT%H%M%S)-$mode
+        mkdir -p "$keep"
+        cp -a "$W"/*.out "$W"/*.fp "$W"/*.json "$W"/fpdiff "$W"/unit.log "$W"/tx "$keep"/ 2>/dev/null || true
+        cp -a "$STATE" "$keep"/state 2>/dev/null || true
+        reasons+="evidence in $keep; "
+    fi
+    echo "result $result mode=$mode unit_ran=$unit_ran by=$by rerun=$rerun ended_first=$ended_first identical=$same no_final_mtimes=$exempt other_diffs=$other unit_s=$unit_s$chained kernel=$(uname -r) ${reasons:+reasons=\"${reasons%; }\"}"
 }
 
 cmd_cleanup() {

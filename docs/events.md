@@ -15,7 +15,13 @@ tx/<txid>/
   rollback.sh      mode 0700, written after meta.json at session end (`rollback TX
                    --script` rewrites it): the rollback plan as POSIX sh, reading
                    only `undo/` (invariant 4). Not part of the log: regenerated
-                   from it, never read by Hostgraph
+                   from it, never read by Hostgraph. In a rollback transaction
+                   whose plan is not the session's (`--to`, or a full rollback
+                   after one): that plan, with `BLOBS=../<session txid>` (the
+                   session's `undo/`), written before its pending marker
+  rollback-to-N.sh sessions only, one per checkpoint N, written with rollback.sh:
+                   the plan of `rollback --to N`; `rollback.sh --to N|LABEL`
+                   runs it
   dir_times        rollback transactions only: which `times` steps the rollback
                    applies, decided before its first action (see Resuming)
   completed        rollback transactions only: written by `rollback.sh --pending`
@@ -213,6 +219,14 @@ of that write. Files beneath the state dir, unlinked files and non-regular
 files are skipped; a file whose state cannot be saved gets an `uncaptured`
 event with `for: "held"`.
 
+`rollback --to N` uses the events after checkpoint N's seq: a path's
+first `before` there, or its `held` event if that comes first, is the
+state it restores. A full rollback ignores `held` events (the session
+original comes earlier). A `held` event for a file the session inherited
+open for writing (its `uncaptured` "inherited writable fd" event at
+session start, same identity or path) is not restored by `--to`: writes
+to it before the checkpoint were not seen either.
+
 ## Directory times (`parent_before`)
 
 Every op that adds, removes or moves a name (`create`, `mkdir`,
@@ -387,7 +401,9 @@ not be learned; rollback refuses paths on that device. `stats` also counts
 `hostgraph rollback TX` is itself a transaction (phase 2, D3) in the same
 state dir, with the same files, so it can be shown, resumed and rolled
 back. Its `meta.json` has `kind: "rollback"`, `mode: "rollback"`,
-`rolls_back` (the full txid), `to_checkpoint` (null until `--to`),
+`rolls_back` (the full txid), `to_checkpoint` (`{"n", "label",
+"seq"}` of `--to N`, the checkpoint event's number, label and seq in TX;
+null for a full rollback; `command` then ends in `--to N`),
 `conflicts` (`stop`, `skip_conflicts` or `force`), `rollback_data`,
 `user`, `host` (with `boot_id`), `supervisor` (`pid`, `state_dir`,
 `state_dir_canonical`), `filesystems` (rewritten when a new device is
@@ -454,19 +470,31 @@ is renamed into place; after the actions those filesystems are synced
 again, then come the `rb_done` events. So within a batch a step's events
 may precede the actions of steps logged after it, and a crash can leave
 several logged steps without their action; a resumed run redoes them. At the end come `final` events for every
-path the rollback touched and a sync, then `meta.json`.
+path the rollback touched (every directory whose times it put back as
+they were before its first entry change counts, also when they were
+already back) and a sync, then `meta.json`.
 
 **Resuming.** While a rollback runs, `/var/lib/hostgraph/pending/<its
 txid>` exists (`key=value` lines: `v`, `rollback`, `rolls_back`,
-`state_dir`, `conflicts`, `rollback_sh`); it is removed after
-verification. The transaction's `rollback.sh` refuses to run while a
+`state_dir`, `conflicts`, `rollback_sh`, and `to` for `--to N`); it is
+removed after verification. `rollback_sh` is the script with this
+rollback's plan: the session's `rollback.sh` or `rollback-to-N.sh`, or the
+rollback's own `rollback.sh` when its plan is not one of those (a full
+rollback after a `--to`). The transaction's scripts refuse to run while a
 marker names its transaction, unless given `--pending MARKER` (the boot
-unit's fallback when the binary is gone). Then it takes the conflict
+unit's fallback when the binary is gone), and then only the script the
+marker names (same device and inode). Then it takes the conflict
 choice from the marker (unless given), the directory-times decision from
 the rollback's `dir_times` (`key=value` lines: `v=1`, `steps` the plan's
 step count, `times` the plan's `times` steps, `run` those it applies;
 written and synced before the marker; used only if `steps` and `times`
-match the script's plan, otherwise it decides again and says so), removes the binary's leftover
+match the script's plan, otherwise it decides again and says so), keeps
+the times of the directories the binary's run changed entries in as that
+run recorded them (the first `parent_before` or `to_parent_before` per
+device and inode in the rollback's `events.jsonl`, matched to the
+directories of the plan's steps; it relies on the writer's field order
+`"id":{"dev":"MAJ:MIN","ino":N,...},"atime":"S.N","mtime":"S.N"`), so
+its end puts those back as the binary's would, removes the binary's leftover
 temps (`.hostgraph-rb-<step>-<hex>` next to a step's path), and when it
 finishes (exit 0 or 4) writes `completed` into the rollback's transaction
 directory (the marker's `rollback`; never the session's), synced and
@@ -484,6 +512,21 @@ leftover temp names (a logged create whose name still exists) with
 and that is found done gets its `rb_done` if the crash lost it, so every
 step with actions has exactly one `rb_done`. A step interrupted between
 its WAL event and the syscall logs its action again when it is redone.
+
+A resumed run's `final` events cover the paths of every earlier run of
+the same rollback too, so the last run's log describes the state the
+rollback left.
+
+**Chained rollbacks.** After `rollback TX --to N` finished, a rollback of
+TX to an earlier checkpoint (or a full one) replays TX's events only up
+to checkpoint N, and takes the expected state of each object from the
+`final` events of the earlier rollbacks (matched by identity, else by
+path at the end of that range: a different identity there is the
+rollback's restored copy). Refused (exit 2): a rollback of TX to a later
+point than an earlier one went to; one further back than a rollback that
+`rollback.sh` finished (it appends no `final`); one further back while
+the latest rollback to a later point is not `finished`
+(`docs/phases/phase-2.md` step 7 has every rule).
 
 A later `hostgraph rollback TX` reads earlier rollbacks of TX (their
 `identity` events with `rb_obj`) to recognise objects they created (a

@@ -70,7 +70,7 @@ pub const Crash = struct {
     n: usize = 0,
     mode: How = .kill,
 
-    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, before_pending_removal };
+    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal };
     pub const How = enum { kill, sysrq };
 
     /// "after-rename:17", "before-pending-removal".
@@ -1102,6 +1102,12 @@ pub const Run = struct {
             defer sys.close(pd.fd);
             const st = (r.host.lookup(k.path, false) catch null) orelse continue;
             if (st.dev != k.key[0] or st.ino != k.key[1]) continue; // not the directory recorded
+            // Its entries changed in this rollback: its state at the end
+            // goes into a `final`, also when its times are already back (a
+            // run interrupted after putting them back, whose group-committed
+            // `utimes` the crash lost). A later rollback of the session
+            // (after `--to`) expects the directory as that `final` says.
+            try lg.touch(k.path);
             if (st.mtime.sec == k.mtime.sec and st.mtime.nsec == k.mtime.nsec) continue;
             try lg.keptTimes(k.path);
             const ts = [2]sys.timespec{ .{ .sec = k.atime.sec, .nsec = k.atime.nsec }, .{ .sec = k.mtime.sec, .nsec = k.mtime.nsec } };
@@ -1111,6 +1117,7 @@ pub const Run = struct {
             sys.fsync(fd) catch {};
         }
         r.dirTimes(dirs.items);
+        r.failpoint(.after_end_times, 0);
     }
 
     /// Directories recreated before their entries: their times (and
@@ -1849,7 +1856,7 @@ pub const Log = struct {
         _ = l.w.append(e, sync) catch return error.Log;
     }
 
-    fn touch(l: *Log, p: []const u8) !void {
+    pub fn touch(l: *Log, p: []const u8) !void {
         try l.touched.put(l.a, try l.a.dupe(u8, p), {});
     }
 

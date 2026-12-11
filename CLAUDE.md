@@ -127,6 +127,7 @@ reads events. Never add a feature that bypasses the event log.
   events.jsonl       # append-only; synced per invariant 1 (originals before the mutation, the rest group-committed)
   undo/ab/ab3f...    # original file contents, content-addressed by sha256
   rollback.sh        # POSIX sh, coreutils (+ dpkg in 2b); written at session end
+  rollback-to-N.sh   # one per checkpoint N: the plan of `rollback --to N`
 /var/lib/hostgraph/pending/<rollback txid>   # marker of a running rollback, whatever --state-dir is;
                                              # resumed by `hostgraph recover` / hostgraph-recover.service
 ```
@@ -300,7 +301,7 @@ src/
   cmd/client.zig        # `checkpoint`, `end`, `_step` (bash hooks): talk to the supervisor
   cmd/view.zig          # `list`, `show`: find transactions, read files, terminal width and locale
   cmd/rollback.zig      # `rollback`: refusals, lock, dry run, the rollback transaction, report;
-                        #   resume, pending markers, `recover`, the boot unit
+                        #   resume, pending markers, `recover`, the boot unit; `--to` and chains
   probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
   landlock.zig          # Landlock ruleset for state-dir protection (std only)
   pathclass.zig         # path classes (system, dpkg-db, log, ...): show and rollback policy
@@ -480,7 +481,7 @@ test/remote.sh hg-u24 goal dpkg  # selected scenarios
 test/remote.sh all               # the whole kernel matrix (test/matrix/targets), summary table
 test/remote.sh hg-u24@5.15,hg-deb13 goal   # chosen targets; @kernel boots it first
 test/matrix/boot-kernel.sh hg-u24 5.15|default [--arm-only]   # switch a machine's kernel, verified
-test/crash/rollback-crash.sh all [RANDOM [NOBIN [FAILPOINTS]]]   # rollback crash test: sysrq b, boot recovery (crashes the machines)
+[CRASH_TO=1] test/crash/rollback-crash.sh all [RANDOM [NOBIN [FAILPOINTS]]]   # rollback crash test: sysrq b, boot recovery (crashes the machines); CRASH_TO=1: rollback --to 1, then full
 test/machines/provision.sh ALIAS ROLE        # bring a recreated machine to a known state
 sudo test/e2e/run.sh [name...]   # the same, when already on a test machine
 test/bench/apt-install.sh [PKG] [RUNS]  # overhead benchmark, on a test machine only
@@ -492,9 +493,9 @@ hostgraph checkpoint LABEL       # inside a session: numbered, synced checkpoint
 hostgraph end                    # inside a shell session: end it (from any process in it)
 hostgraph list [--json]          # transactions, newest first (--state-dir DIR, default /var/lib/hostgraph)
 hostgraph show TX [--tree] [--all] [--json]   # TX: full txid, short id, or a unique prefix
-hostgraph rollback TX [--dry-run] [-v] [--skip-conflicts|--force] [--json]   # exit 3: conflicts, nothing changed
-hostgraph rollback TX --script   # (re)write TX's rollback.sh, e.g. for a crashed session
-sh /var/lib/hostgraph/tx/TX/rollback.sh [--dry-run] [--skip-conflicts|--force]   # without the binary
+hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts|--force] [--json]   # exit 3: conflicts, nothing changed
+hostgraph rollback TX --script   # (re)write TX's rollback.sh and rollback-to-N.sh, e.g. for a crashed session
+sh /var/lib/hostgraph/tx/TX/rollback.sh [--to N|LABEL] [--dry-run] [--skip-conflicts|--force]   # without the binary
 hostgraph recover [--boot] [--install-unit]   # resume interrupted rollbacks (hostgraph-recover.service runs it at boot)
 ```
 
