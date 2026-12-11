@@ -330,6 +330,12 @@ pub fn fdatasync(fd: fd_t) Error!void {
     _ = try check(linux.syscall1(.fdatasync, @bitCast(@as(isize, fd))));
 }
 
+/// Write back and commit everything of the filesystem holding `fd`.
+/// Reports writeback errors since 5.8 (our floor is 5.15).
+pub fn syncfs(fd: fd_t) Error!void {
+    _ = try check(linux.syscall1(.syncfs, @bitCast(@as(isize, fd))));
+}
+
 pub fn statx(dirfd: fd_t, path: [*:0]const u8, flags: u32, buf: *Statx) Error!void {
     _ = try check(linux.syscall5(.statx, @bitCast(@as(isize, dirfd)), @intFromPtr(path), flags, STATX_BASIC_STATS | STATX_BTIME, @intFromPtr(buf)));
 }

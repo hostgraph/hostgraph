@@ -388,8 +388,8 @@ hostgraph rollback TX [--to N|LABEL] [--dry-run] [--skip-conflicts | --force]
     the next batch of steps are durable before the first action of the
     batch. Each action is made durable (file fsync, then its directory)
     before the step's `rb_done`. Batching keeps the ~4 fsyncs per step
-    from making a package rollback slower than the install.
-    **Not built yet** (see "As built"): write-ahead is per step.
+    from making a package rollback slower than the install. Built in
+    step 6 (see step 6, As built).
   - The rolled-back transaction's directory is never modified (evidence).
     `list` and `show` find rollbacks through the `rolls_back` field of
     rollback transactions: status `rolled back`, `rolled back to 1`,
@@ -452,10 +452,8 @@ directories; never inode numbers or ctime. `hgcheck.py` gets `treefp`):
 **As built** (where the code is more specific than the plan above, or
 differs from it):
 
-- **Write-ahead is per step, not batched.** Each step syncs its event
-  (and any blob it captured) before its action, then the file and its
-  directory before `rb_done`: about 4 fsyncs per step. Batching is left
-  until step 6 measures a package-sized rollback.
+- **Write-ahead** was per step here (about 4 fsyncs per step); step 6
+  batched it (step 6, As built).
 - **Evaluation** (`src/rollback/exec.zig`): each step is `done`, `ready`
   or a `conflict` (forceable or not). `--dry-run` and the pre-check run
   against an overlay of the steps before (virtual put, gone, move, swap)
@@ -648,9 +646,11 @@ transaction's log shows exactly one action per step.
   `after-rename` (after the rename into place and the directory fsync),
   `before-rb-done`, and `before-pending-removal` (no N: verified, before
   the marker goes). `kill` is SIGKILL to itself; `sysrq` writes `b` to
-  `/proc/sysrq-trigger` first. `after-wal-batch` is not built: the
-  write-ahead is per step (see step 6, First). `docs/rollback.md` (step
-  8) documents them.
+  `/proc/sysrq-trigger` first. `after-wal-batch` is not a separate
+  point: `after-wal:N` of a batch's first step is that moment. Under
+  batching (step 6) the points keep their order within a step, with
+  shared syncs between them (step 6, As built). `docs/rollback.md`
+  (step 8) documents them.
 - **Leak check**: the e2e fingerprint lists the pending dir, so a marker
   left behind fails the run.
 - `rb-resume` on hg-sandbox: 8 plan steps; `after-wal` hit at 8,
@@ -828,8 +828,10 @@ As built:
   read other rollbacks (conflicts, above); directories whose entries it
   changes get the times they had at its first change to them, which an
   interrupted run forgets (the rerun keeps the times it finds), and with
-  `--pending` it decides directory times afresh, so a directory the
-  binary's interrupted run already changed keeps its current times; a
+  `--pending` it uses the binary's `dir_times` decision (step 6), or
+  decides afresh when that file is missing or for another plan, so a
+  directory the binary's interrupted run already changed keeps its
+  current times; a
   chain of moves of one directory (d -> e -> d) is replayed again on a
   rerun, to no effect.
 - **Found on the way, fixed in the binary too**: a rerun (or a resume)
@@ -899,6 +901,119 @@ again before every crash, otherwise recovery runs on 6.8. The summary
 table (target, iterations, by failpoint and random, recovered, identical,
 reruns) goes to `docs/notes.md`.
 
+**As built:**
+
+- **Timing first** (`test/crash/node.sh reference`, 3373 steps): with
+  per-step write-ahead the rollback took 33-37 s against a 21-22 s
+  session on every target (about 4.2 syncs per step, ~2 ms each). So the
+  write-ahead is batched; the rollback now takes 2.4-3.3 s. Numbers in
+  `docs/notes.md` -> Rollback timing.
+- **Batches** (`src/rollback/exec.zig`, `Run.flush`): up to 256
+  consecutive steps that are ready (or forced) and unrelated: no shared
+  path, ancestor or descendant (a directory rename and a step beneath
+  it), object (hard links of one inode are one object) or live inode (a
+  link made after the session). The rule: `docs/rollback.md` -> Batches. A step that is not
+  independent, a `flag` step that needs the directory times done first,
+  or a full batch ends it. Per batch:
+  1. each step decided and logged: events held in the writer, blobs of
+     what it overwrites written without fsync;
+  2. `syncfs` of the state dir's filesystem (the blobs), then the events
+     in one write and one fdatasync: write-ahead before any action
+     (invariant 1);
+  3. temp files of originals written (identity events group-committed),
+     then `syncfs` of every filesystem the batch's directories are on;
+  4. the actions (renames, removes, setattr, ...), without per-file
+     fsyncs, then `syncfs` of those filesystems again;
+  5. `rb_done` per step (group-committed).
+  A step that fails stops the run after the steps before it in the batch
+  finished; the ones after it are logged but not acted on, and a resume
+  redoes them. A failed `syncfs` stops the run without any `rb_done` of
+  the batch. A restore that meets a mount point (EBUSY) falls back to an
+  in-place write with its own synced write-ahead, as before. Directory
+  times and leftovers (`endTimes`) keep their per-step syncs.
+- **Failpoints under batching**: `after-wal:N` is before step N's action,
+  with the whole batch logged and synced and the steps before N in the
+  batch acted but not yet synced; `after-temp-write:N` after N's temp is
+  written, before the temps are synced; `after-rename:N` after N's
+  rename, before the actions are synced; `before-rb-done:N` after the
+  batch's actions are synced.
+- **`dir_times`** in the rollback transaction (key=value: `v`, `steps`,
+  `times` the plan's `times` steps, `run` those this rollback applies),
+  written and synced before the pending marker. `rollback.sh --pending`
+  uses it when `steps` and `times` match its own plan, so the boot
+  unit's fallback restores directory times as the interrupted binary
+  decided; otherwise (missing, another plan) it decides again and says
+  so. Covered in `rb-script`.
+- **Driver**: `test/crash/rollback-crash.sh <target>[,...]|all [RANDOM
+  [NOBIN [FAILPOINTS]]]` (defaults 20, 3, 1: "Done when"); on the
+  machine `test/crash/node.sh` (`reference`, `arm MODE`, `status`,
+  `check MODE`, `cleanup`), the workload `test/crash/workload.py`. Per
+  target each of the five failpoints once (FAILPOINTS 0 skips them),
+  then RANDOM crashes at a random delay; NOBIN crashes run the rollback from
+  a copy of the binary that is deleted (and synced) once the pending
+  marker exists, so the boot unit falls back to `rollback.sh --pending`;
+  they are counted apart. `boot-kernel.sh --arm-only` sets GRUB's
+  one-shot entry before every crash on `alias@kernel` targets. A random
+  crash that lands before the rollback was durably started (`rerun`) or
+  after it ended (`ended-first`) recovers nothing: it is counted apart
+  and another random crash follows (at most RANDOM more), so RANDOM
+  counts recovered random crashes. A failpoint never reached (no crash)
+  is retried. Results: `docs/notes.md` → Rollback crash test.
+- **Reference vs. before**: the reference differs from the state before
+  the session in the mtimes of 15 directories. They are the known limit
+  (`docs/notes.md` -> Known gaps): a directory whose entries the session
+  changed, and whose path at session end is none of the paths the
+  session touched it under (an ancestor was renamed later), has no
+  `final`, so the rollback keeps its times ("its state at session end is
+  not recorded"). `workload.py` computes that set itself, following its
+  own renames, and prints it (`no_final`); `node.sh reference` fails
+  unless the reference differs from the state before exactly there, in
+  mtime only, and `check` exempts exactly those directories' mtimes. Any
+  other difference fails.
+- **Boot unit** (D7, decided at this step): boot waits for recovery with
+  no limit (`TimeoutStartSec=infinity`; services must not start on a
+  half-restored `/etc`); `recover` and `rollback.sh --pending` print
+  `step N/M` about every 5 seconds to the console
+  (`StandardOutput=journal+console`); `hostgraph.norecover` on the kernel
+  command line skips the unit for one boot, the marker stays
+  (`ConditionKernelCommandLine=!hostgraph.norecover`). `docs/rollback.md`
+  -> Recovery at boot.
+- **rollback.sh is linear in the plan, and a few minutes on 3373 steps.**
+  Found on the first no-binary crash: the boot unit's `rollback.sh
+  --pending` took 32 minutes (boot blocked) for the last 650 of 3373
+  steps. The generator does the plan scans once (`script.zig` `indexes`):
+  per step the earlier steps whose overlay can change what it looks up
+  (`JRL`, following renames and exchanges, also beneath a directory for
+  `foreign_entry`), `JLP`, `JLD`, `JFB`; per object `JST`, `JSA`, `JIB`;
+  the distinct directories `TD_I`; steps not run are a list (`NOTRUN`);
+  kept directories are indexed by inode. The plan's data are shell
+  functions (`s_N`, `i_N`, `a_O`, `o_N`), not variables: dash walks every
+  variable on each program it starts (`docs/notes.md` -> Rollback timing).
+  Pass 2 runs a step on pass 1's verdict (`trusted`) when pass 1's check
+  saw only the live host, unchanged for a second, every earlier step went
+  as pass 1 decided, and one `stat` finds the same inode, ctime, mtime and
+  size at P (and F); otherwise, and for exchanges, it checks the step
+  again after finishing the current batch. Originals go back in batches
+  of up to 64 unrelated steps (`flush`, the binary's relation rule): each
+  temp written, then owners, modes, xattrs (`setfattr --restore`), times
+  and flags with one program per distinct value, one `sync` of the temps,
+  the renames, one `sync` of their directories; if a group fails, each
+  entry is finished on its own. Verify reads 100 paths per `stat`,
+  `sha256sum`, `getfattr` and `lsattr` (`prefetch`); the saved originals
+  are hashed 100 per `sha256sum` before pass 2 (`blobs_check`). Measured:
+  228 s on hg-sandbox, 140-152 s on hg-u24 (6.8, 5.15) and hg-deb13, all
+  equal to the binary's result. `rb-script` checks the growth: `--dry-run` of a
+  10 times larger plan must take less than 30 times longer (measured 9).
+- **Driver outcomes**: a machine that refuses SSH (up, boot not done) or
+  is unreachable while another test machine answers fails after
+  `CRASH_WAIT` (1200 s); while every test machine is unreachable it is
+  the provider: the driver waits up to `CRASH_PROVIDER_WAIT` (3600 s) and
+  counts the iteration as `unreachable`, not as a failed recovery.
+- **Boot unit durability**: `installUnit` fsyncs
+  `/etc/systemd/system/sysinit.target.wants` and `/etc/systemd/system`
+  after creating the link, so the unit is enabled durably before the
+  marker exists.
+
 ### 7. `rollback --to N|LABEL` (D2)
 
 Built last in 2a, on the capture from step 1.
@@ -938,6 +1053,10 @@ rollback refused; the same through `rollback.sh`. The crash tests of step
   and setuid, `dev_t` is not stable across reboots, atomic replace vs in
   place).
 
+- Directories without a `final` (an ancestor renamed after their last
+  touch, step 6 "Reference vs before"): at session end, find their end
+  path by replaying the later renames of their ancestors and record
+  their `final` there (step 8 or later; `docs/notes.md` → Known gaps).
 - `list` and `show` for rollback transactions (after review stop 2):
   the plan's action count instead of session steps and changes, a
   command column that fits ("rollback a1b2c3"), and directories moved
@@ -1389,7 +1508,12 @@ Moving `show` onto the rollback model is worth doing later, but not here.
   numbers are not unique across drivers), never denied. Rollback lists the
   steps that ran them as not covered, like `modprobe` and `mount`.
 - **D10. Concurrent syncs** are not in phase 2; revisit after step 9's
-  measurements.
+  measurements. Also deferred here: the binary's rollback batches use
+  `syncfs` barriers (step 6), which flush every dirty page of each
+  filesystem involved, other processes' too; on a busy host one barrier
+  can take seconds. The replacement is fsync of exactly the files and
+  directories a batch wrote, issued concurrently (`docs/rollback.md` →
+  Why `syncfs`).
 - **D11. Exact attribution of nf_tables changes** from the generation
   messages, matched against the session pids the supervisor already
   knows (step 13).

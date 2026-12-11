@@ -4,7 +4,10 @@
 # what the binary leaves (rb-ops, rb-dirrename). Each script passes `dash
 # -n`, runs under dash (rb-ops) or bash (rb-dirrename), and runs a second
 # time, changing nothing. Then: names with quotes, spaces, a newline and
-# glob characters; the exchange without `exch`; a crashed session
+# glob characters; grouped reads and writes with odd names (newline,
+# backslash, leading dash, not UTF-8) and a file removed while a group is
+# read; forced over a file made immutable after the session; the
+# exchange without `exch`; a crashed session
 # (`rollback TX --script`); conflicts (exit 3, nothing changed;
 # --skip-conflicts; --force); the pending-marker refusal and --pending; no
 # getfattr/setfattr/lsattr/chattr; a stat that cannot print nanoseconds
@@ -121,6 +124,101 @@ os.chmod(j("-dash"), 0o600)
 os.rename(j("do$ll"), j("b\\s"))
 EOF
 scheck "$D" "python3 $S/names.py $D"
+
+# Grouped reads and writes. verify reads 100 paths per stat, sha256sum,
+# getfattr and lsattr; a batch puts up to 64 originals back with one
+# program per metadata value. Names with a newline, a backslash, a
+# leading dash, bytes that are not UTF-8, in a plain directory and in
+# directories whose names make the temps' names odd too.
+cat > "$S/grp-base.py" <<'EOF'
+import os, sys
+d = os.fsencode(sys.argv[1])
+T = 1609556645_000000000
+names = [b"nl\nx", b"b\\s", b"-dash", b"bad\xff", b"sp ace"] + [b"p%02d" % i for i in range(10)]
+for sub in [b"", b"d\nnl", b"d\\bs", b"d\xfe"]:
+    dd = os.path.join(d, sub) if sub else d
+    os.makedirs(dd, exist_ok=True)
+    for n in names:
+        p = os.path.join(dd, n)
+        with open(p, "wb") as f:
+            f.write(p + b"\n")
+        os.chmod(p, 0o640)
+        os.setxattr(p, "user.a", n)
+        os.utime(p, ns=(T, T))
+    os.mkfifo(os.path.join(dd, b"fi"), 0o600)
+    os.utime(os.path.join(dd, b"fi"), ns=(T, T))
+for sub in [b"d\nnl", b"d\\bs", b"d\xfe", b""]:
+    os.utime(os.path.join(d, sub) if sub else d, ns=(T, T))
+EOF
+cat > "$S/grp.py" <<'EOF'
+import os, sys
+d = os.fsencode(sys.argv[1])
+for dd, dirs, files in os.walk(d):
+    for n in files:
+        p = os.path.join(dd, n)
+        if n == b"fi":
+            os.unlink(p)
+            continue
+        with open(p, "ab") as f:
+            f.write(b"more\n")
+        os.chmod(p, 0o600)
+        os.setxattr(p, "user.a", b"changed")
+        os.setxattr(p, "user.b", b"new")
+EOF
+grp_base() { rm -rf "$D"; mkdir -p "$D"; python3 "$S/grp-base.py" "$D"; }
+
+echo "--- grouped reads and writes: odd names"
+D=$E/grp
+grp_base
+scheck "$D" "python3 $S/grp.py $D"
+# How many paths a complete run verifies (scheck's last run had nothing
+# to do).
+grp_base
+hg -- python3 "$S/grp.py" "$D" || die "session failed"
+rbsh "$(basename "$(txdir)")"
+VER_ALL=$(sed -n 's/.*; \([0-9]*\) paths verified$/\1/p' "$S/sh.out")
+# 60 files and 4 fifos put back, 4 directories' times.
+[ "$VER_ALL" = 68 ] || { cat "$S/sh.out"; die "grouped: $VER_ALL paths verified, expected 68"; }
+
+# A file gone between verify's check of a group's paths and the group's
+# stat (or sha256sum): the lines after it must not shift onto the wrong
+# files. Exactly that file (and its directory's mtime, which the removal
+# changed) is reported, everything else verified.
+for tool in stat sha256sum; do
+    echo "--- grouped reads: a file removed while verify's $tool reads its group"
+    grp_base
+    hg -- python3 "$S/grp.py" "$D" || die "session failed"
+    V=$D/p05
+    mkbin "$S/bin-vanish" "$tool"
+    cat > "$S/bin-vanish/$tool" <<EOF
+#!/bin/sh
+# The first $tool over many paths that include $V removes it first.
+if [ \$# -gt 5 ] && [ -e "$S/vanish.arm" ]; then
+    for a in "\$@"; do
+        if [ "\$a" = "$V" ]; then rm -f "$S/vanish.arm" "$V"; break; fi
+    done
+fi
+exec $(command -v "$tool") "\$@"
+EOF
+    chmod 755 "$S/bin-vanish/$tool"
+    touch "$S/vanish.arm"
+    BIN=$S/bin-vanish
+    rbsh "$(basename "$(txdir)")"
+    BIN=$S/bin
+    cat "$S/sh.out"
+    [ ! -e "$S/vanish.arm" ] || die "$tool: the group read never included $V"
+    [ $RC = 4 ] || die "$tool: exit $RC, expected 4 (paths not verified)"
+    # Reported: the file, and its directory's mtime (the removal changed
+    # it); nothing else.
+    sed -n '/^verification found differences:$/,/^rolled back/p' "$S/sh.out" | grep -a '^  ' > "$S/bad"
+    [ "$(wc -l < "$S/bad")" = 2 ] || { cat "$S/bad"; die "$tool: $(wc -l < "$S/bad") paths reported, expected $V and its directory"; }
+    case $tool in
+    stat) grep -aqx "  $V: missing" "$S/bad" || die "stat: $V not reported missing" ;;
+    sha256sum) grep -aq "^  $V: " "$S/bad" || die "sha256sum: $V not reported" ;;
+    esac
+    grep -aqx "  $D: mtime differs from the original" "$S/bad" || die "$tool: its directory's mtime not reported"
+    grep -aq "; $((VER_ALL - 2)) paths verified\$" "$S/sh.out" || die "$tool: not every other path verified (expected $((VER_ALL - 2)))"
+done
 
 echo "--- a copy in a new directory, the original directory moved back over it"
 # The rerun finds the original a.conf where the session's copy was: not a
@@ -280,6 +378,98 @@ cp "$S/marker.copy" "$M"
 grep -q "rollback ${RID##*-} had finished (finished, by rollback.sh); marker removed" "$S/out" || { cat "$S/out"; die "recover output"; }
 [ -e "$M" ] && die "recover left the marker"
 
+echo "--- pending: directory times as the binary decided them"
+# The binary is killed after it removed the session's file: the directory's
+# mtime is now the rollback's own. Its dir_times (decided before its first
+# action) still restores the directory's times; without that file the
+# script decides again and keeps them.
+for variant in file missing; do
+    D=$E/t
+    rm -rf "$D"
+    mkdir -p "$D"
+    printf 'one\n' > "$D/f"
+    touch -d '2021-01-02 03:04:05.123456789' "$D"
+    treefp "$D" > "$S/t-before.fp"
+    treefp "$D" --no-mtime . > "$S/t-before-nm.fp"
+    hg -- bash -c "printf n > $D/new" || die "session failed"
+    TX=$(basename "$(txdir)")
+    rc=0; rb "$TX" --test-crash-at before-rb-done:0 --test-crash-mode kill > "$S/out" 2>&1 || rc=$?
+    [ $rc = 137 ] || { cat "$S/out"; die "the binary's crash: exit $rc"; }
+    RID=$(basename "$(txdir)")
+    M=/var/lib/hostgraph/pending/$RID
+    [ -f "$M" ] || die "no pending marker after the crash"
+    [ ! -e "$D/new" ] || die "the binary did not remove new before its crash"
+    DT=$STATE/tx/$RID/dir_times
+    grep -qx 'v=1' "$DT" && grep -qx 'steps=2' "$DT" && grep -qx 'times=1' "$DT" && grep -qx 'run=1' "$DT" \
+        || { cat "$DT"; die "dir_times"; }
+    [ $variant = file ] || rm -f "$DT"
+    rbsh "$TX" --pending "$M"
+    cat "$S/sh.out"
+    [ $RC = 0 ] || die "--pending ($variant): exit $RC"
+    [ -e "$M" ] && die "--pending left the marker"
+    if [ $variant = file ]; then
+        grep -q "directory times: as the interrupted rollback decided ($DT)" "$S/sh.out" || die "dir_times not used"
+        treefp "$D" | diff "$S/t-before.fp" - >&2 || die "directory times not restored from dir_times"
+    else
+        grep -q "directory times: $DT is missing; decided again now" "$S/sh.out" || die "missing dir_times not reported"
+        treefp "$D" | diff "$S/t-before.fp" - > /dev/null && die "directory times restored without dir_times"
+        treefp "$D" --no-mtime . | diff "$S/t-before-nm.fp" - >&2 || die "tree differs after --pending ($variant)"
+    fi
+done
+# dir_times for another plan is not used.
+D=$E/t
+rm -rf "$D"
+mkdir -p "$D"
+hg -- bash -c "printf n > $D/new" || die "session failed"
+TX=$(basename "$(txdir)")
+rc=0; rb "$TX" --test-crash-at before-rb-done:0 --test-crash-mode kill > "$S/out" 2>&1 || rc=$?
+[ $rc = 137 ] || { cat "$S/out"; die "the binary's crash: exit $rc"; }
+RID=$(basename "$(txdir)")
+printf 'v=1\nsteps=7\ntimes=1\nrun=1\n' > "$STATE/tx/$RID/dir_times"
+rbsh "$TX" --pending "/var/lib/hostgraph/pending/$RID"
+[ $RC = 0 ] || { cat "$S/sh.out"; die "--pending (other plan): exit $RC"; }
+grep -q "directory times: .*/dir_times is for another plan; decided again now" "$S/sh.out" || { cat "$S/sh.out"; die "other plan's dir_times not refused"; }
+
+echo "--- a large plan: the script's work grows linearly with it"
+# The check pass (--dry-run) of a plan 10 times larger takes about 10
+# times longer; a scan of the whole plan per step would make it about 100
+# (rollback.sh took 32 minutes at boot for 3373 steps that way). Files
+# beneath directories the session renamed: their checks resolve through
+# the renames (RL_N).
+lin() {
+    D=$E/lin$1
+    rm -rf "$D"
+    mkdir -p "$D"
+    python3 - "$D" "$1" <<'EOF'
+import os, sys
+d, n = sys.argv[1], int(sys.argv[2])
+for i in range(n):
+    sub = os.path.join(d, "a%02d" % (i % 20), "b%d" % (i % 3))
+    os.makedirs(sub, exist_ok=True)
+    with open(os.path.join(sub, "f%05d" % i), "w") as fh:
+        fh.write("x\n")
+EOF
+    hg -- bash -c "find $D -type f -exec sh -c 'for f; do echo y >> \"\$f\"; done' sh {} +; for k in 00 01 02; do mv $D/a\$k $D/a\$k.old; done" ||
+        die "session ($1 files) failed"
+    LTX=$(basename "$(txdir)")
+    t0=$(date +%s%N)
+    rbsh "$LTX" --dry-run
+    t1=$(date +%s%N)
+    [ $RC = 0 ] || { tail -n 5 "$S/sh.out"; die "dry run ($1 files): exit $RC"; }
+    grep -q '^dry run: [0-9]* to do, 0 already done, 0 conflicts; nothing changed' "$S/sh.out" || { tail -n 3 "$S/sh.out"; die "dry run ($1 files): not all to do"; }
+    LMS=$(((t1 - t0) / 1000000))
+    echo "  $1 files: $(grep -c '^  ' "$S/sh.out") steps listed, ${LMS} ms"
+}
+lin 100
+small=$LMS
+lin 1000
+large=$LMS
+[ "$small" -gt 0 ] || small=1
+ratio=$((large / small))
+echo "  ratio $ratio (linear about 10)"
+[ "$ratio" -lt 30 ] || die "rollback.sh --dry-run grows faster than the plan: ${small} ms for 100 files, ${large} ms for 1000"
+rm -rf "$E/lin100" "$E/lin1000"
+
 echo "--- objects another transaction's rollback put back"
 # A creates new and nd, modifies f and moves g to h; B removes all four
 # names; the binary rolls B back (copies: new inodes). A's rollback.sh
@@ -366,6 +556,20 @@ cat "$S/sh.out"
 grep -q 'CONFLICT, cannot be forced: immutable or append-only: needs chattr to clear it' "$S/sh.out" || die "no chattr conflict"
 chattr -i "$D/f"
 BIN=$S/bin
+
+echo "--- forced over a file made immutable after the session: cleared first"
+# The original goes back through a temp renamed over the file (a batch:
+# its immutable flag is read and cleared with the batch's other targets).
+base_ops
+hg -- bash -c "printf more >> $D/f; printf more >> $D/g" || die "session failed"
+TX=$(basename "$(txdir)")
+chattr +i "$D/f"
+rbsh "$TX" --force
+cat "$S/sh.out"
+[ $RC = 0 ] || { chattr -i "$D/f"; die "forced over an immutable file: exit $RC, expected 0"; }
+grep -q "$D/f .*\[forced: .*immutable/append-only cleared\]" "$S/sh.out" || die "clearing not said"
+[ "$(cat "$D/f")" = one ] || die "content not restored over an immutable file"
+lsattr -d "$D/f" | awk '{ exit ($1 ~ /i/) }' || die "the restored file is immutable"
 
 echo "--- a stat without nanoseconds"
 mkbin "$S/bin-coarse" stat

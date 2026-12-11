@@ -60,6 +60,15 @@ Observed by the maintainer:
 - **uutils `sort -t=` means an empty separator** (clap reads `-t=X` as
   `-t X`, so `-t=` gives `""`), not `=`. Write `sort -t '='`, which both
   accept.
+- **uutils `sync` and `mkfifo` (0.10.0) reject arguments that are not
+  UTF-8**: `sync -- "$(printf 'bad\377')"` fails with "invalid UTF-8 was
+  detected" (exit 1), as does `mkfifo`. `stat`, `sha256sum`, `cat`,
+  `chown`, `chmod`, `touch`, `ln`, `readlink`, `mkdir`, `mv`, `rm`,
+  `rmdir`, `mktemp`, `getfattr`, `lsattr`, `chattr`, `setfattr` accept
+  them. Workaround in `rollback.sh` (`syncp`, the fifo branch of
+  `put_orig`): `cd` into the parent directory and pass the plain last
+  component (`.` for a directory itself); if that fails too, a full
+  `sync`. Found by rb-script's odd-names case (`d\376/bad\377`).
 
 ### hg-u24
 
@@ -433,6 +442,141 @@ After 1 and 2, the remaining apt overhead is mostly notification handling
 outside fsync (~0.5–1 s) and the 56 MB `pkgcache.bin` copy (the slowest
 notification, ~0.3 s), which the `cache` class stops copying in phase 2.
 
+### Rollback timing (phase 2, step 6)
+
+`test/crash/node.sh reference`: the crash workload (`test/crash/workload.py`:
+2000 originals written, 500 removed, 300 renamed, 11 directory renames,
+xattrs, flags, 310 created; 3373 plan steps) as a `trace` session, then an
+uninterrupted `hostgraph rollback`. ext4, state dir on the root fs.
+
+| Target | Session | Rollback, per-step write-ahead | Rollback, batched |
+|---|---|---|---|
+| hg-sandbox (7.0) | 21.3 s | 34.6 s | 2.6 s |
+| hg-u24 (6.8) | 21.0 s | 36.7 s | 2.8 s |
+| hg-u24 (5.15) | 22.2 s | 35.7 s | 3.3 s |
+| hg-deb13 (6.12) | 22.1 s | 32.8 s | 2.8 s |
+
+Per-step write-ahead, `strace -f -w -c` on hg-sandbox: 10950 `fsync`
+(~21.8 s, ~2 ms each) and 3330 `fdatasync` (~8 s), about 4.2 syncs per
+step. Batched (up to 256 independent steps, `syncfs` barriers, step 6 As
+built): a 3373-step rollback is 8-13x faster and well under the session.
+
+**`rollback.sh` on the same plan** (`node.sh script`: the same session,
+then `sh rollback.sh` instead of the binary; phases from its output):
+
+| Target | First linear version | Data as functions, trusted pass 2, grouped verify | + batched writes | pass 1 / pass 2 / verify |
+|---|---|---|---|---|
+| hg-sandbox (7.0, uutils) | 931 s | 339 s | 228 s | 75 / 141 / 12 s |
+| hg-u24 (6.8) | | | 140 s | 38 / 91 / 11 s |
+| hg-u24 (5.15) | | 188 s | 149 s | 44 / 94 / 12 s |
+| hg-deb13 (6.12) | | 178 s | 152 s | 51 / 92 / 10 s |
+
+Every run: the host equal to the binary's rollback except the 15
+directories without a `final` (their mtimes, Known gaps), 3301 paths
+verified. hg-sandbox is slowest because uutils' multi-call binary starts
+slower than GNU coreutils' programs. Measured before the batch also read
+and cleared immutable/append-only on its targets (one `lsattr` more per
+batch).
+
+**dash: every program it starts costs more the more variables it holds.**
+dash keeps variables in a 39-bucket hash table and walks all of them to
+build the environment of every program it runs; lookups scan a bucket's
+chain. Measured on hg-sandbox (dash, Ubuntu 26.04), `x=$(stat -c %i
+/etc/hostname)` 200 times after defining N variables, and one `eval`
+read:
+
+| N variables | per `$(stat)` | per variable read |
+|---|---|---|
+| 0 | 2.9 ms | 4 µs |
+| 20 000 | 3.5 ms | 11 µs |
+| 50 000 | 3.9 ms | 13 µs |
+| 100 000 | 13.8 ms | 71 µs |
+
+Reproducer: `i=0; while [ $i -lt N ]; do eval "V_$i=abcdefgh_$i";
+i=$((i+1)); done`, then time the loop. Functions do not count (50 000
+functions, no variables: 3.4 ms). The first linear `rollback.sh` held
+~11 variables per step plus per-step runtime state (~90 000 for 3373
+steps), so each of its ~10 programs per step cost ~12 ms; the plan's
+data are now functions (`s_N`, `i_N`, `a_O`, like the objects' `o_N`),
+and runtime state is a few variables per step.
+
+**What the passes start, per step, `strace -f -e trace=execve` (30 s
+samples, first linear version):** pass 1 ~6 `stat` and one each of
+`sha256sum`, `getfattr`, `lsattr`; pass 2 ~12.6 (stat, touch x2, lsattr
+x2, cat, sync, chown, chmod, getfattr, mv; syncs 0.8 s of 30 s); verify 4
+per path. Now pass 2 runs per original put back `cat`, `mv` and about one
+`stat`; owners, modes, xattrs, times, flags, identities and syncs are one
+program per batch (64 steps) and distinct value; verify reads 100 paths
+per program. Pass 1 is unchanged (reads one path at a time).
+
+### Rollback crash test (phase 2, step 6)
+
+`test/crash/rollback-crash.sh all [RANDOM [NOBIN [FAILPOINTS]]]` from the
+Mac: per target an uninterrupted reference rollback of the Rollback
+timing workload (3373 steps), then rollbacks of the same session crashed
+with sysrq b (no sync), at a failpoint or after a random delay.
+`hostgraph-recover.service` finishes each at boot; the host's fingerprint
+must equal the reference, except the mtimes of the 15 directories
+without a `final` (Known gaps). Nobin iterations remove the binary
+first, so the boot unit falls back to `rollback.sh --pending`.
+
+A random crash that lands before the rollback was durably started
+(nothing pending at boot: `rerun`) or after it ended (`ended-first`)
+recovers nothing and is not counted as one; the driver adds another
+random crash for each.
+
+**Two runs, combined.** Run 1 at 4d9aa79 (every failpoint twice, 4
+random, 3 nobin per target), run 2 at 9b8e9ac (`all 18 3 0`: 18
+recovered random, 3 nobin); both are WIP commits on branch `step6-wip`,
+kept after the squash into step 6 on `main`. Between them only `rollback.sh`'s logic
+changed, which the binary embeds to write `rollback.sh` and never runs;
+the binary's rollback (exec, WAL, recovery) is the same:
+
+```
+$ git diff --stat 4d9aa79 1447a62 -- src/rollback src/cmd/rollback.zig
+ src/rollback/script.sh | 98 ++++++++++++++++++++++++++++++++++++++------------
+ 1 file changed, 76 insertions(+), 22 deletions(-)
+$ git diff --stat 4d9aa79 9b8e9ac -- src/rollback src/cmd/rollback.zig
+ src/rollback/script.sh | 137 +++++++++++++++++++++++++++++++++++++------------
+ 1 file changed, 103 insertions(+), 34 deletions(-)
+```
+
+(Hunks in `gen`, `pf_t_la`, `pf_lines`, `pf_sha`, `settimes`/`syncp`,
+`put_orig`, `finish_one`, `act_exchange`, `flush_grouped`, `q_clear_ia`,
+`q_flags`, `q_identities`, `q_dirs_sync`, `finish_pending`: grouped reads
+checked record by record, non-UTF-8 names for `sync` and `mkfifo`.)
+
+Combined, per target (every iteration recovered and identical; none
+failed, none unreachable):
+
+| Target | Failpoints (5 x 2) | Random, recovered | Random, missed (run 1 + 2) | Nobin, current script |
+|---|---|---|---|---|
+| hg-sandbox (7.0) | 10 | 21 (3 + 18) | 1 + 0 | 3 |
+| hg-u24 (6.8) | 10 | 20 (2 + 18) | 2 + 3 | 3 |
+| hg-u24 (5.15) | 10 | 21 (3 + 18) | 1 + 1 | 3 |
+| hg-deb13 (6.12) | 10 | 22 (4 + 18) | 0 + 0 | 3 |
+
+Phase 2's "Done when" (at least 20 random sysrq crashes plus every
+failpoint once, per target) is met on every target. Failpoints are
+`after-wal`, `after-temp-write`, `after-rename`, `before-rb-done`,
+`before-pending-removal`; the nobin ones `after-wal`, `after-rename`,
+`before-rb-done`.
+
+Nobin, boot unit time (s) for after-wal / after-rename / before-rb-done:
+
+| Target | Run 2 (counted) | Run 1, old script (listed, not counted) |
+|---|---|---|
+| hg-sandbox | 82.1 / 162.5 / 129.0 | 159.4 / 92.0 / 135.5 |
+| hg-u24 (6.8) | 75.2 / 108.2 / 86.7 | 92.6 / 63.7 / 97.4 |
+| hg-u24 (5.15) | 102.5 / 102.6 / 74.8 | 90.4 / 100.9 / 88.9 |
+| hg-deb13 | 68.8 / 67.3 / 96.9 | 79.9 / 108.6 / 91.4 |
+
+Run 1's 12 nobin iterations ran `rollback.sh` from 4d9aa79, before the
+record checks of the grouped reads; all were identical, but they test
+a script that no longer exists. Times vary a lot between iterations
+(how much of the rollback the crash left to do), so they say nothing
+about the two scripts' speed. With the binary, the boot unit took 0-8 s.
+
 ### For phase 2 (not now)
 
 - XFS and btrfs numbers: loop-mounted filesystems on hg-sandbox for the state
@@ -502,6 +646,19 @@ Capture and correctness:
 - **Directory renames** record the directory, not the subtree. Rollback is
   a reverse replay of objects, not of paths, so it handles them (scenario
   `rb-dirrename`); `show` still lists paths as they were named.
+- **No `final` beneath a later-renamed directory.** A session records a
+  directory's state at its end (`final`) at the paths it touched it
+  under: as the parent of an entry it changed, or as a rename's
+  destination. A directory whose path at session end is none of those
+  (an ancestor was renamed after the last touch; e.g. files changed in
+  `d00/s0`, then `d00` renamed to `d00.old`) has no `final`, so rollback
+  cannot tell whether it changed after the session and keeps its times
+  ("its state at session end is not recorded"): they become the time of
+  the rollback. Accepted (best effort, phase 2 step 4b). In the crash
+  workload: 15 directories, computed independently by
+  `test/crash/workload.py` (`no_final`). Fix, for step 8 or later: at
+  session end, find such a directory's end path by replaying the later
+  renames of its ancestors, and record its `final` there.
 - **chroot / per-process root**: resolution uses `/proc/<pid>/root`, but
   `pivot_root` and mount namespaces created inside the session are untested.
 - **Not captured**: sysctl, netfilter and routing state (phase 2 steps

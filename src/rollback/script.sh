@@ -7,12 +7,19 @@
 # the session left (or it is already done). Pass 1 checks every step as
 # the steps before it would leave the host, changing nothing; with a
 # conflict it stops there (exit 3) unless --skip-conflicts or --force.
-# Pass 2 checks each step again right before it runs it. A rerun after an
-# interruption finds the steps already done and goes on (no log of its
-# own). Then every step that ran is checked again (verified).
+# Pass 2 runs the steps: on pass 1's verdict when what the step acts on is
+# as pass 1 saw it (one stat, `trusted`), else checked again first;
+# originals go back through temp files in batches (`flush`). A rerun
+# after an interruption finds the steps already done and goes on (no log
+# of its own). Then every step that ran is checked again (verified).
 #
-# Conventions: POSIX sh (dash, bash); GNU coreutils or uutils; sed, grep,
-# sort; getfattr/setfattr and lsattr/chattr when present. Helper
+# Speed: a program start is the cost (a few ms each, more the more
+# variables the shell holds), so the plan's data are functions, not
+# variables, and reads and metadata changes of many paths are done with
+# one program each where that stays simple (`prefetch`, `flush`).
+#
+# Conventions: POSIX sh (dash, bash; `test` with string `<`); GNU coreutils
+# or uutils; sed, grep; getfattr/setfattr and lsattr/chattr when present. Helper
 # variables carry a per-function prefix (POSIX sh has no local variables).
 # ===================================================================
 
@@ -50,7 +57,7 @@ usage() {
 
 tools() {
 	for _t_c in stat touch sha256sum readlink mv rm chown chmod mkdir mkfifo ln cat sync \
-		base64 mktemp cut tr fold sort sed grep wc id date; do
+		base64 mktemp sed grep id date; do
 		has "$_t_c" || refuse "needs $_t_c"
 	done
 	HAVE_XA=0
@@ -82,23 +89,38 @@ tool_notes() {
 
 # st PATH: the object at PATH itself (a symlink is not followed); false if
 # there is none. Sets S_KIND S_MODE S_UID S_GID S_SIZE S_NLINK S_INO, the
-# times S_MT S_CT S_BT as `stat -c %y` prints them, and S_MNT.
+# times S_MT S_CT S_BT S_AT as `stat -c %y` prints them, and S_MNT.
 st() {
+	if [ -n "${PFP-}" ] && [ "$1" = "$PFP" ] && [ -n "$PFS" ]; then
+		[ "$PFS" = absent ] && return 1
+		st_parse "$PFS"
+		return 0
+	fi
 	[ -e "$1" ] || [ -L "$1" ] || return 1
-	_st=$(stat -c '%f %u %g %s %h %i|%y|%z|%w|%m' -- "$1" 2>/dev/null) || return 1
-	_st_a=${_st%%|*}
-	_st=${_st#*|}
-	S_MT=${_st%%|*}
-	_st=${_st#*|}
-	S_CT=${_st%%|*}
-	_st=${_st#*|}
-	S_BT=${_st%%|*}
-	S_MNT=${_st#*|}
-	set -- $_st_a
-	_st_m=$((0x$1))
+	_st=$(stat -c "$STFMT" -- "$1" 2>/dev/null) || return 1
+	st_parse "$_st"
+}
+
+# The stat format st parses (one line per path).
+STFMT='%f %u %g %s %h %i|%y|%z|%w|%x|%m'
+
+st_parse() {
+	_sp=$1
+	_sp_a=${_sp%%|*}
+	_sp=${_sp#*|}
+	S_MT=${_sp%%|*}
+	_sp=${_sp#*|}
+	S_CT=${_sp%%|*}
+	_sp=${_sp#*|}
+	S_BT=${_sp%%|*}
+	_sp=${_sp#*|}
+	S_AT=${_sp%%|*}
+	S_MNT=${_sp#*|}
+	set -- $_sp_a
+	_sp_m=$((0x$1))
 	S_UID=$2 S_GID=$3 S_SIZE=$4 S_NLINK=$5 S_INO=$6
-	S_MODE=$((_st_m & 4095))
-	case $((_st_m & 61440)) in
+	S_MODE=$((_sp_m & 4095))
+	case $((_sp_m & 61440)) in
 	32768) S_KIND=file ;;
 	16384) S_KIND=dir ;;
 	40960) S_KIND=symlink ;;
@@ -121,7 +143,47 @@ nosym() {
 	return 0
 }
 
-sha() { sha256sum < "$1" 2>/dev/null | cut -c1-64; }
+NL='
+'
+# Hash of no bytes: the xattrs hash of an object without xattrs.
+SHA_EMPTY=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+
+# Reads of the live object (content hash, xattrs, lsattr) are cached:
+# `look` sets LP's stamp (LSTAMP: inode, ctime, mtime, size, mount) when
+# its ctime is older than RTHR, a second before pass 1 started; any change
+# after that moves the ctime past RTHR, so an equal stamp is the same
+# object unchanged. Content hashes are kept per step (pass 2 reuses pass
+# 1's), the rest for the last object read. Every helper that changes the
+# host clears LSTAMP and PFP (mut) before it does.
+mut() { LSTAMP= PFP=; }
+
+# cslot PATH KIND: SLOT, the cache entry's name.
+cslot() {
+	[ -n "$LSTAMP" ] && [ "$1" = "$LP" ] || return 1
+	if [ "$2" = sha ] && [ -n "${CUR-}" ]; then SLOT=CC_s${CUR}_$2; else SLOT=CC_x_$2; fi
+}
+
+# cget PATH KIND: CV, a valid cached read (an entry is "stamp NL value").
+cget() {
+	cslot "$1" "$2" || return 1
+	eval "_cg=\${$SLOT-}"
+	[ -n "$_cg" ] && [ "${_cg%%"$NL"*}" = "$LSTAMP" ] || return 1
+	CV=${_cg#*"$NL"}
+}
+
+cput() {
+	cslot "$1" "$2" || return 0
+	eval "$SLOT=\$LSTAMP\$NL\$3"
+}
+
+# sha_of PATH: SHA, the sha256 of its content.
+sha_of() {
+	cget "$1" sha && { SHA=$CV; return 0; }
+	if [ -n "${PFP-}" ] && [ "$1" = "$PFP" ] && [ -n "${PFH-}" ]; then SHA=$PFH; return 0; fi
+	_sh=$(sha256sum < "$1" 2>/dev/null) || _sh=
+	SHA=${_sh%% *}
+	cput "$1" sha "$SHA"
+}
 
 # lnk PATH: LNK, the target of symlink PATH (exact, newlines included).
 lnk() {
@@ -129,40 +191,103 @@ lnk() {
 	LNK=${_l%x}
 }
 
-# xa_lines PATH: its xattrs as "name=base64" lines, sorted by name.
+# xa_lines PATH: XAL, its xattrs as "name=base64" lines, sorted by name
+# (byte order), one per line, no newline at the end.
 xa_lines() {
-	getfattr -h -d -m - -e base64 --absolute-names -- "$1" 2>/dev/null |
-		sed -n 's/^\([^=]*\)=0s\(.*\)$/\1=\2/p' | sort -t '=' -k1,1
+	if cget "$1" xa; then XAL=$CV; return 0; fi
+	if [ -n "${PFP-}" ] && [ "$1" = "$PFP" ] && [ "${PFXR-}" = 1 ]; then XAL=$PFX; return 0; fi
+	_xr=$(getfattr -h -d -m - -e base64 --absolute-names -- "$1" 2>/dev/null) || _xr=
+	xa_parse "$_xr"
+	cput "$1" xa "$XAL"
 }
 
-# xa_list PATH SKIP: xa_lines without the names in SKIP (one per line).
-xa_list() {
-	xa_lines "$1" | while IFS= read -r _xl; do
-		if [ -n "$2" ] && printf '%s\n' "$2" | grep -Fqx -- "${_xl%%=*}"; then continue; fi
-		printf '%s\n' "$_xl"
+# xa_parse TEXT: XAL from getfattr's lines for one file.
+xa_parse() {
+	_xr=$1
+	XAL=
+	while [ -n "$_xr" ]; do
+		_xl=${_xr%%"$NL"*}
+		if [ "$_xl" = "$_xr" ]; then _xr=; else _xr=${_xr#*"$NL"}; fi
+		case $_xl in "#"* | "") continue ;; *=0s*) ;; *) continue ;; esac
+		_xl=${_xl%%=0s*}=${_xl#*=0s}
+		# Insert in order (few lines: insertion sort).
+		_xs= _xd=0 _xt=$XAL
+		while [ -n "$_xt" ]; do
+			_xo=${_xt%%"$NL"*}
+			if [ "$_xo" = "$_xt" ]; then _xt=; else _xt=${_xt#*"$NL"}; fi
+			if [ $_xd = 0 ] && [ "${_xl%%=*}" \< "${_xo%%=*}" ]; then
+				_xs=$_xs${_xs:+$NL}$_xl
+				_xd=1
+			fi
+			_xs=$_xs${_xs:+$NL}$_xo
+		done
+		[ $_xd = 1 ] || _xs=$_xs${_xs:+$NL}$_xl
+		XAL=$_xs
 	done
 }
 
-# xa_hash PATH: sha256 over its xattrs as Hostgraph hashes them for
+# xa_list PATH SKIP: XA, xa_lines without the names in SKIP (one per line).
+xa_list() {
+	xa_lines "$1"
+	if [ -z "$2" ]; then XA=$XAL; return 0; fi
+	XA= _xa_t=$XAL
+	while [ -n "$_xa_t" ]; do
+		_xa_l=${_xa_t%%"$NL"*}
+		if [ "$_xa_l" = "$_xa_t" ]; then _xa_t=; else _xa_t=${_xa_t#*"$NL"}; fi
+		case "$NL$2$NL" in *"$NL${_xa_l%%=*}$NL"*) continue ;; esac
+		XA=$XA${XA:+$NL}$_xa_l
+	done
+}
+
+# xa_hash PATH: XAH, sha256 over its xattrs as Hostgraph hashes them for
 # `final` (sorted by name: name, NUL, length as 4 bytes little-endian,
 # value).
 xa_hash() {
-	xa_lines "$1" | while IFS= read -r _xh; do
+	xa_lines "$1"
+	if [ -z "$XAL" ]; then XAH=$SHA_EMPTY; return 0; fi
+	_xh=$(printf '%s\n' "$XAL" | while IFS= read -r _xh; do
 		_xh_v=${_xh#*=}
-		_xh_n=$(printf '%s' "$_xh_v" | base64 -d | wc -c)
-		_xh_n=$((_xh_n))
+		# The value's length from its base64 form.
+		_xh_n=$((${#_xh_v} / 4 * 3))
+		case $_xh_v in *==) _xh_n=$((_xh_n - 2)) ;; *=) _xh_n=$((_xh_n - 1)) ;; esac
 		printf '%s' "${_xh%%=*}"
 		printf '\000'
 		printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $((_xh_n & 255)) $((_xh_n >> 8 & 255)) $((_xh_n >> 16 & 255)) $((_xh_n >> 24 & 255)))"
 		printf '%s' "$_xh_v" | base64 -d
-	done | sha256sum | cut -c1-64
+	done | sha256sum)
+	XAH=${_xh%% *}
+}
+
+# la_read PATH: LA_PROJ and LA_FL (lsattr's letters field), one lsattr.
+la_read() {
+	if cget "$1" la; then
+		_la=$CV
+	elif [ -n "${PFP-}" ] && [ "$1" = "$PFP" ] && [ -n "${PFL-}" ]; then
+		_la=$PFL
+	else
+		_la=$(lsattr -dp -- "$1" 2>/dev/null) || return 1
+		cput "$1" la "$_la"
+	fi
+	set -- $_la
+	LA_PROJ=$1 LA_FL=$2
+}
+
+# letters STR MASK: LTR, the letters of STR within MASK, in MASK's order
+# (the masks are sorted, so the result is too).
+letters() {
+	LTR= _lt_m=$2
+	while [ -n "$_lt_m" ]; do
+		_lt_c=${_lt_m%"${_lt_m#?}"}
+		_lt_m=${_lt_m#?}
+		case $1 in *"$_lt_c"*) LTR=$LTR$_lt_c ;; esac
+	done
 }
 
 # fl PATH MASK: FL, its flags as lsattr letters within MASK, sorted.
 fl() {
-	_fl=$(lsattr -d -- "$1" 2>/dev/null) || { FL=; return 1; }
-	_fl=${_fl%% *}
-	FL=$(printf '%s' "$_fl" | tr -cd "$2" | fold -w1 | sort | tr -d '\n')
+	la_read "$1" || { FL=; return 1; }
+	letters "$LA_FL" "$2"
+	FL=$LTR
 	return 0
 }
 
@@ -176,15 +301,207 @@ ia() {
 }
 
 proj() {
-	_pj=$(lsattr -dp -- "$1" 2>/dev/null) || { PROJ=; return 1; }
-	set -- $_pj
-	PROJ=$1
+	la_read "$1" || { PROJ=; return 1; }
+	PROJ=$LA_PROJ
 }
 
 gen() {
 	_gn=$(lsattr -dv -- "$1" 2>/dev/null) || { GEN=; return 1; }
 	set -- $_gn
 	GEN=$1
+}
+
+# ------------------------------------------------------------ reads in groups
+# Starting a program is what costs (a few ms each), so where many paths
+# are read at one point (verify, the saved originals), they are read in
+# groups: one stat, sha256sum, getfattr and lsattr per group of paths.
+# prefetch OBJ...: the start paths of the objects, kept per object until
+# pf_drop: PFS_O (st's line, or "absent"), PFH_O (content hash), PFX_O
+# (xattrs, as xa_lines makes them; PFXR_O 1 if read), PFL_O (lsattr -dp).
+# pf_use OBJ PATH makes them the reads of PATH (PFP) for st, sha_of,
+# xa_lines and la_read.
+#
+# Session paths are untrusted bytes, so a group's output is never matched
+# to paths by name (except getfattr's, below): stat's format has no name,
+# of sha256sum's and lsattr's lines only the fields before the name are
+# read. Each path gives exactly one line: paths with a newline are read
+# one by one, never in a group. A group's output is used only if its
+# program succeeded (a path gone meanwhile makes it fail: the lines after
+# it would shift), it has one line per path and every line has the
+# expected form (lines_ok); else the whole group is read one by one.
+# getfattr prints nothing for a file without xattrs, so its blocks are
+# matched by name, and only for names it prints as they are (printable
+# ASCII, no backslash); any block left over drops the group.
+prefetch() {
+	_pf_all=$*
+	pf_stat
+	pf_sha
+	[ $HAVE_XA = 1 ] && pf_xa
+	[ $HAVE_FL = 1 ] && pf_la
+	return 0
+}
+
+# pf_args: PFO, the objects of _pf_all whose path passes PF_TEST (a
+# function of OBJ, with JST its path), and PFA, the output of PF_TEST's
+# program run once over their paths (PFA_STAT its exit status).
+pf_args() {
+	PFO=
+	set --
+	for _pa_o in $_pf_all; do
+		ann "$_pa_o"
+		case $JST in *"$NL"* | "") continue ;; esac
+		$PF_TEST "$_pa_o" || continue
+		PFO="$PFO $_pa_o"
+		set -- "$@" "$JST"
+	done
+	PFN=$#
+	PFA_STAT= PFA=
+	[ $# -gt 0 ] || return 0
+	case $PF_TEST in
+	pf_t_stat) PFA=$(stat -c "$STFMT" -- "$@" 2>/dev/null) ;;
+	pf_t_sha) PFA=$(sha256sum -- "$@" 2>/dev/null) ;;
+	pf_t_xa) PFA=$(getfattr -h -d -m - -e base64 --absolute-names -- "$@" 2>/dev/null) ;;
+	pf_t_la) PFA=$(lsattr -dp -- "$@" 2>/dev/null) ;;
+	esac
+	PFA_STAT=$?
+}
+
+pf_t_stat() {
+	[ -e "$JST" ] || [ -L "$JST" ] && return 0
+	eval "PFS_$1=absent"
+	return 1
+}
+pf_t_sha() {
+	[ -f "$JST" ] && [ ! -L "$JST" ] || return 1
+	eval "_pt_c=\$VCC_$1"
+	ob "$1"
+	[ "$_pt_c" = 1 ] && [ -n "$OSHA" ]
+}
+pf_t_xa() {
+	eval "_pt_c=\$VCC_$1"
+	ob "$1"
+	[ "$_pt_c" = 1 ] && [ "$OXAR" = 1 ] || return 1
+	# getfattr prints the name escaped (\ooo) unless it is printable ASCII.
+	case $JST in *[!\ -~]* | *\\*) return 1 ;; esac
+	[ -e "$JST" ] || [ -L "$JST" ]
+}
+pf_t_la() {
+	[ -L "$JST" ] && return 1
+	[ -f "$JST" ] || [ -d "$JST" ] || return 1
+	eval "_pt_c=\$VCC_$1"
+	[ "$_pt_c" = 1 ]
+}
+
+# lines_ok TEXT N CHECK: TEXT is exactly N lines, each passing CHECK (a
+# function of the line).
+lines_ok() {
+	_lo_t=$1 _lo_n=0
+	while [ -n "$_lo_t" ]; do
+		_lo_l=${_lo_t%%"$NL"*}
+		case $_lo_t in *"$NL"*) _lo_t=${_lo_t#*"$NL"} ;; *) _lo_t= ;; esac
+		$3 "$_lo_l" || return 1
+		_lo_n=$((_lo_n + 1))
+	done
+	[ "$_lo_n" = "$2" ]
+}
+
+# The forms of the lines: st's format, "HASH  NAME" (sha256sum; "\HASH"
+# when it escapes the name), "PROJECT FLAGS NAME" (lsattr -dp) or "FLAGS
+# NAME" (lsattr -d).
+ok_stat() {
+	case $1 in *"|"*"|"*"|"*"|"*"|"*) ;; *) return 1 ;; esac
+	set -- ${1%%|*}
+	[ $# = 6 ] || return 1
+	case $1 in "" | *[!0-9a-f]*) return 1 ;; esac
+	case "$2$3$4$5$6" in *[!0-9]*) return 1 ;; esac
+}
+ok_sha() {
+	_ok=${1#\\}
+	case $_ok in *"  "*) ;; *) return 1 ;; esac
+	_ok=${_ok%%" "*}
+	[ ${#_ok} = 64 ] || return 1
+	case $_ok in *[!0-9a-f]*) return 1 ;; esac
+}
+ok_lap() {
+	set -- $1
+	[ $# -ge 3 ] || return 1
+	case $1 in "" | *[!0-9]*) return 1 ;; esac
+	case $2 in "" | *[!A-Za-z-]*) return 1 ;; esac
+}
+ok_la() {
+	set -- $1
+	[ $# -ge 2 ] || return 1
+	case $1 in "" | *[!A-Za-z-]*) return 1 ;; esac
+}
+
+# pf_lines VAR CHECK: line I of PFA as VAR_O for the I-th object of PFO,
+# if the program succeeded and its output is one CHECK line per path.
+pf_lines() {
+	[ "$PFN" -gt 0 ] && [ "$PFA_STAT" = 0 ] || return 1
+	lines_ok "$PFA" "$PFN" "$2" || return 1
+	_pl_t=$PFA
+	for _pl_o in $PFO; do
+		_pl_l=${_pl_t%%"$NL"*}
+		_pl_t=${_pl_t#*"$NL"}
+		eval "$1_$_pl_o=\$_pl_l"
+	done
+}
+
+pf_stat() { PF_TEST=pf_t_stat; pf_args; pf_lines PFS ok_stat; }
+
+pf_sha() {
+	PF_TEST=pf_t_sha
+	pf_args
+	pf_lines PFH ok_sha || return 0
+	# The hash: the first field ("\HASH" when the name is escaped).
+	for _ph_o in $PFO; do
+		eval "_ph=\$PFH_$_ph_o"
+		_ph=${_ph#\\}
+		eval "PFH_$_ph_o=\${_ph%% *}"
+	done
+}
+
+pf_la() {
+	PF_TEST=pf_t_la
+	pf_args
+	pf_lines PFL ok_lap
+}
+
+# getfattr prints a block ("# file: PATH", lines, empty line) per file
+# that has xattrs, in the order of its arguments.
+pf_xa() {
+	PF_TEST=pf_t_xa
+	pf_args
+	[ "$PFN" -gt 0 ] && [ "$PFA_STAT" = 0 ] || return 0
+	_px_t=$PFA$NL
+	for _px_o in $PFO; do
+		ann "$_px_o"
+		_px_b=
+		case $_px_t in
+		"# file: $JST$NL"*)
+			_px_t=${_px_t#"# file: $JST$NL"}
+			_px_b=${_px_t%%"$NL$NL"*}
+			case $_px_t in *"$NL$NL"*) _px_t=${_px_t#*"$NL$NL"} ;; *) _px_t= ;; esac
+			;;
+		esac
+		xa_parse "$_px_b"
+		eval "PFX_$_px_o=\$XAL PFXR_$_px_o=1"
+	done
+	# Blocks left over: the output was not what the paths gave; drop it.
+	if [ -n "${_px_t#"$NL"}" ]; then
+		for _px_o in $PFO; do unset "PFX_$_px_o" "PFXR_$_px_o"; done
+	fi
+}
+
+# pf_use OBJ PATH: the reads prefetched for OBJ are PATH's.
+pf_use() {
+	PFP=$2
+	eval "PFS=\${PFS_$1-} PFH=\${PFH_$1-} PFX=\${PFX_$1-} PFXR=\${PFXR_$1-} PFL=\${PFL_$1-}"
+}
+
+pf_drop() {
+	for _pd in "$@"; do unset "PFS_$_pd" "PFH_$_pd" "PFX_$_pd" "PFXR_$_pd" "PFL_$_pd"; done
+	PFP=
 }
 
 # ------------------------------------------------------------ the plan's view
@@ -196,9 +513,11 @@ res() {
 	R=live
 	RP=$1
 	[ "$OVERLAY" = 1 ] || return 0
-	_r=$2
-	while [ "$_r" -gt 0 ]; do
-		_r=$((_r - 1))
+	# Only the earlier steps whose overlay can change a path step N looks
+	# up (RL_N, most recent first; the generator follows the renames).
+	i_$2
+	_rl=$JRL
+	for _r in $_rl; do
 		eval "_r_v=\$V_$_r"
 		case $_r_v in ready | forced) ov_$_r ;; esac
 		[ "$R" = live ] || return 0
@@ -211,15 +530,40 @@ res() {
 look() {
 	res "$1" "$2"
 	case $R in
-	absent) L=absent; return 0 ;;
-	virt) L=virt; LO=$RO; return 0 ;;
+	absent) L=absent; TRUST=0; return 0 ;;
+	virt) L=virt; LO=$RO; TRUST=0; return 0 ;;
 	esac
+	[ "$RP" = "$1" ] || TRUST=0
 	LP=$RP
+	LSTAMP=
 	if ! nosym "$LP"; then
 		conflict_ "a directory on the path is now a symlink" 0
 		return 1
 	fi
-	if st "$LP"; then L=live; else L=absent; fi
+	if st "$LP"; then
+		L=live
+		if [ $HAVE_NS = 1 ] && [ -n "$RTHR" ] && [ "$S_CT" \< "$RTHR" ]; then
+			LSTAMP="$S_INO|$S_CT|$S_MT|$S_SIZE|$S_MNT"
+		fi
+	else
+		L=absent
+	fi
+	[ "$OVERLAY" = 1 ] && seen "$1"
+	return 0
+}
+
+# seen PATH: pass 1 looked at live PATH. Its verdict stands in pass 2
+# (TRUST stays 1) only if every look saw the live host, unchanged for a
+# second or more (LSTAMP); PST and FST keep what was at P and F.
+seen() {
+	if [ "$L" = live ]; then
+		_sn=$LSTAMP
+		[ -n "$_sn" ] || TRUST=0
+	else
+		_sn=absent
+	fi
+	[ "$1" = "$P" ] && PST=$_sn
+	[ -n "$F" ] && [ "$1" = "$F" ] && FST=$_sn
 	return 0
 }
 
@@ -264,7 +608,8 @@ differs() {
 	if [ -n "$E_UID" ] && [ "$E_UID" != "$S_UID" ]; then WHY=owner; return 0; fi
 	if [ -n "$E_GID" ] && [ "$E_GID" != "$S_GID" ]; then WHY=group; return 0; fi
 	if [ -n "$E_SHA" ]; then
-		[ "$(sha "$LP")" = "$E_SHA" ] || { WHY=content; return 0; }
+		sha_of "$LP"
+		[ "$SHA" = "$E_SHA" ] || { WHY=content; return 0; }
 	elif [ "$S_KIND" = file ] && [ -n "$E_SIZE" ] && [ "$E_SIZE" != "$S_SIZE" ]; then
 		WHY=size
 		return 0
@@ -274,13 +619,20 @@ differs() {
 		[ "$LNK" = "$E_LINK" ] || { WHY="link target"; return 0; }
 	fi
 	if [ $HAVE_XA = 1 ]; then
-		if [ "$E_XAR" = 1 ] && [ "$(xa_list "$LP" "$E_XAU")" != "$E_XA" ]; then WHY=xattrs; return 0; fi
-		if [ -n "$E_XAH" ] && [ "$(xa_hash "$LP")" != "$E_XAH" ]; then WHY=xattrs; return 0; fi
+		if [ "$E_XAR" = 1 ]; then
+			xa_list "$LP" "$E_XAU"
+			[ "$XA" = "$E_XA" ] || { WHY=xattrs; return 0; }
+		fi
+		if [ -n "$E_XAH" ]; then
+			xa_hash "$LP"
+			[ "$XAH" = "$E_XAH" ] || { WHY=xattrs; return 0; }
+		fi
 	fi
 	if [ $HAVE_FL = 1 ]; then
 		if [ "$E_FLR" = 1 ]; then
 			fl "$LP" "$2" || { WHY=flags; return 0; }
-			[ "$FL" = "$(printf '%s' "$E_FL" | tr -cd "$2")" ] || { WHY=flags; return 0; }
+			letters "$E_FL" "$2"
+			[ "$FL" = "$LTR" ] || { WHY=flags; return 0; }
 		fi
 		if [ -n "$E_PROJ" ]; then
 			proj "$LP"
@@ -357,7 +709,16 @@ done_() { V=done; WHY=$1; }
 ready_() { V=ready; WHY=; }
 conflict_() { V=conflict; WHY=$1; FC=$2; }
 
-load() { eval "K=\$K_$1 P=\$P_$1 F=\$F_$1 O=\$O_$1 X=\$X_$1 Y=\$Y_$1 G=\$G_$1 RF=\$RF_$1"; }
+# load N: step N's data as K P F O X Y G RF (s_N sets them as J*; other
+# steps' data is read the same way, through J*, right after s_J).
+load() { s_$1; K=$JK P=$JP F=$JF O=$JO X=$JX Y=$JY G=$JG RF=$JRF; }
+
+# ann OBJ: JST JSA JIB of an object (a_O).
+ann() {
+	JST= JSA= JIB=
+	[ "$1" -lt "$NANN" ] && a_$1
+	return 0
+}
 
 related() {
 	[ "$1" = "$2" ] && return 0
@@ -369,21 +730,30 @@ related() {
 # blocked_by N PATH: BLK, an earlier step at, above or beneath PATH that
 # does not run: what blocks step N is its leftover.
 blocked_by() {
-	_bb=$1
-	while [ "$_bb" -gt 0 ]; do
-		_bb=$((_bb - 1))
-		eval "_bb_v=\$V_$_bb _bb_p=\$P_$_bb _bb_f=\$F_$_bb"
+	BLK=
+	# NOTRUN: every step that got conflict, skipped or failed (its V now
+	# decides); empty when everything runs.
+	for _bb in $NOTRUN; do
+		[ "$_bb" -lt "$1" ] || continue
+		[ -n "$BLK" ] && [ "$_bb" -le "$BLK" ] && continue
+		eval "_bb_v=\$V_$_bb"
+		s_$_bb
+		_bb_p=$JP _bb_f=$JF
 		case $_bb_v in conflict | skipped | failed) ;; *) continue ;; esac
 		if related "$_bb_p" "$2" || { [ -n "$_bb_f" ] && related "$_bb_f" "$2"; }; then
 			BLK=$_bb
-			return 0
 		fi
 	done
-	return 1
+	[ -n "$BLK" ]
 }
 
+# notrun N: step N did not run (conflict, skipped, failed): for blocked_by.
+notrun() { NOTRUN="$NOTRUN $1"; }
+
 depends_on() {
-	eval "_do_v=\$V_$1 _do_p=\$P_$1"
+	eval "_do_v=\$V_$1"
+	s_$1
+	_do_p=$JP
 	if [ "$_do_v" = conflict ]; then
 		conflict_ "depends on the conflict at $_do_p" 0
 	else
@@ -408,10 +778,11 @@ need_parent() {
 # later_put_holds N PATH: a later step puts its object at PATH, and that
 # object is already there (an earlier run did it).
 later_put_holds() {
-	_lp=$(($1 + 1))
-	while [ "$_lp" -lt "$NSTEPS" ]; do
-		eval "_lp_k=\$K_$_lp _lp_p=\$P_$_lp _lp_o=\$O_$_lp _lp_y=\$Y_$_lp"
-		_lp=$((_lp + 1))
+	i_$1
+	_lps=$JLP
+	for _lp in $_lps; do
+		s_$_lp
+		_lp_k=$JK _lp_p=$JP _lp_o=$JO _lp_y=$JY
 		[ "$_lp_p" = "$2" ] || continue
 		case $_lp_k in
 		recreate | replace | move)
@@ -445,10 +816,12 @@ foreign_entry() {
 	done
 	set -f
 	# Objects earlier steps put beneath it.
-	_fe_j=0
-	while [ "$_fe_j" -lt "$2" ]; do
-		eval "_fe_v=\$V_$_fe_j _fe_k=\$K_$_fe_j _fe_p=\$P_$_fe_j"
-		_fe_j=$((_fe_j + 1))
+	i_$2
+	_fe_l=$JFB
+	for _fe_j in $_fe_l; do
+		eval "_fe_v=\$V_$_fe_j"
+		s_$_fe_j
+		_fe_k=$JK _fe_p=$JP
 		case $_fe_v in ready | forced) ;; *) continue ;; esac
 		case $_fe_k in restore | recreate | replace | move) ;; *) continue ;; esac
 		case $_fe_p in "$1"/*) ;; *) continue ;; esac
@@ -539,24 +912,24 @@ chk_move() {
 # later_done N OBJ: the last step after N that moves or removes OBJ finds
 # it where it puts it (or gone).
 later_done() {
-	_gl=$NSTEPS
-	while [ "$_gl" -gt $(($1 + 1)) ]; do
-		_gl=$((_gl - 1))
-		eval "_gl_k=\$K_$_gl _gl_o=\$O_$_gl _gl_p=\$P_$_gl"
-		[ "$_gl_o" = "$2" ] || continue
-		case $_gl_k in
-		move | exchange)
-			look "$_gl_p" "$1" || return 1
-			holds "$2"
-			return
-			;;
-		remove | unlink)
-			look "$_gl_p" "$1" || return 1
-			holds "$2" && return 1
-			return 0
-			;;
-		esac
-	done
+	i_$1
+	_gl=$JLD
+	[ -n "$_gl" ] || return 1
+	s_$_gl
+	_gl_k=$JK _gl_o=$JO _gl_p=$JP
+	[ "$_gl_o" = "$2" ] || return 1
+	case $_gl_k in
+	move | exchange)
+		look "$_gl_p" "$1" || return 1
+		holds "$2"
+		return
+		;;
+	remove | unlink)
+		look "$_gl_p" "$1" || return 1
+		holds "$2" && return 1
+		return 0
+		;;
+	esac
 	return 1
 }
 
@@ -566,21 +939,15 @@ later_done() {
 # several steps neither where an intermediate step takes it from nor where
 # it puts it.
 at_start() {
-	eval "_as_p=\${ST_$2-}"
+	ann "$2"
+	_as_p=$JST _as_l=$JSA
 	[ -n "$_as_p" ] || return 1
 	is_back "$1" "$_as_p" "$2" || return 1
-	_as_d=$_as_p
-	while :; do
-		case $_as_d in
-		*/?*) _as_d=${_as_d%/*} ;;
-		*) break ;;
-		esac
-		[ -n "$_as_d" ] || break
-		for _as_o in $STARTS; do
-			eval "_as_q=\$ST_$_as_o"
-			[ "$_as_q" = "$_as_d" ] || continue
-			is_back "$1" "$_as_d" "$_as_o" || return 1
-		done
+	# The objects put back above it (JSA, nearest first).
+	for _as_o in $_as_l; do
+		ann "$_as_o"
+		_as_q=$JST
+		is_back "$1" "$_as_q" "$_as_o" || return 1
 	done
 	return 0
 }
@@ -594,10 +961,12 @@ is_back() {
 	holds "$3" && return 0
 	[ "$L" = absent ] && return 1
 	orig_differs "$3" && return 1
-	_ib=0
-	while [ $_ib -lt $NSTEPS ]; do
-		eval "_ib_p=\$P_$_ib _ib_f=\$F_$_ib _ib_o=\$O_$_ib _ib_x=\$X_$_ib _ib_y=\$Y_$_ib"
-		_ib=$((_ib + 1))
+	# PATH is OBJ's start: the steps there are its JIB.
+	ann "$3"
+	_ib_l=$JIB
+	for _ib in $_ib_l; do
+		s_$_ib
+		_ib_p=$JP _ib_f=$JF _ib_o=$JO _ib_x=$JX _ib_y=$JY
 		[ "$_ib_p" = "$2" ] || [ "$_ib_f" = "$2" ] || continue
 		if [ "$_ib_o" != "$3" ] && holds "$_ib_o"; then return 1; fi
 		if [ -n "$_ib_x" ] && holds "$_ib_x"; then return 1; fi
@@ -695,7 +1064,8 @@ chk_unlink() { chk_remove "$@"; }
 # held it when the session ended (PD_N), or the session did not know it. A
 # directory moved back in its place holds its own entries.
 same_dir_as_left() {
-	eval "_sd=\$PD_$1"
+	s_$1
+	_sd=$JPD
 	[ -n "$_sd" ] || return 0
 	dirof "$P"
 	look "$DIR" "$1" || return 0
@@ -712,7 +1082,7 @@ chk_times() {
 	[ -n "$OTMT" ] || { done_ "times not recorded"; return 0; }
 	[ $HAVE_NS = 1 ] || { done_ "left alone: this stat does not print nanoseconds"; return 0; }
 	[ "$S_MT" = "$OTMTS" ] && { done_ ""; return 0; }
-	eval "_ct=\$T_$1"
+	eval "_ct=\${T_$1-}"
 	[ -n "$_ct" ] && { done_ "$_ct"; return 0; }
 	ready_
 }
@@ -749,9 +1119,57 @@ chk_flag() {
 
 check() {
 	load "$1"
-	V= WHY= FC=0
+	CUR=$1
+	V= WHY= FC=0 TRUST=1 PST= FST=
+	# An exchange's verdict also sets where its objects are (XS_N).
+	[ "$K" = exchange ] && TRUST=0
 	if [ -n "$RF" ]; then conflict_ "$RF" 0; return 0; fi
 	chk_$K "$1"
+}
+
+# r1 N: pass 1's record of step N (R1_N): FC TRUST PST FST WHY.
+r1() {
+	eval "_r1=\${R1_$1-}"
+	FC=${_r1%"${_r1#?}"}
+	_r1=${_r1#?}
+	TRUST=${_r1%"${_r1#?}"}
+	_r1=${_r1#?}
+	PST=${_r1%%"$NL"*}
+	_r1=${_r1#*"$NL"}
+	FST=${_r1%%"$NL"*}
+	WHY=${_r1#*"$NL"}
+}
+
+# trusted N: pass 1's verdict on step N still holds, as V (and WHY, FC):
+# its check saw only the live host (TRUST), every step before it went as
+# pass 1 decided (DEV 0), and what is at P (and F) is what pass 1 saw: the
+# same inode, ctime, mtime and size, one stat. Else N is checked again.
+trusted() {
+	[ "$DEV" = 0 ] || return 1
+	eval "_tr_v=\$V_$1"
+	r1 "$1"
+	[ "$TRUST" = 1 ] || return 1
+	case $_tr_v in
+	done | conflict) V=$_tr_v; return 0 ;;
+	ready) V=ready ;;
+	forced) V=conflict ;; # act_* treat a forced step as the conflict it is
+	*) return 1 ;;
+	esac
+	same_as "$P" "$PST" || return 1
+	[ -z "$F" ] || same_as "$F" "$FST"
+}
+
+# same_as PATH STAMP: PATH is as pass 1 saw it (STAMP; absent). Its stat
+# is reused by the step's own first look (PFP).
+same_as() {
+	case $2 in
+	"") return 1 ;;
+	absent) ! [ -e "$1" ] && ! [ -L "$1" ]; return ;;
+	esac
+	PFP=
+	st "$1" || return 1
+	[ "$S_INO|$S_CT|$S_MT|$S_SIZE|$S_MNT" = "$2" ] || return 1
+	PFP=$1 PFS=$_st
 }
 
 # decide_times: for every `times` step, whether its directory is, where the
@@ -760,7 +1178,7 @@ check() {
 decide_times() {
 	for _dt in $TIMES_STEPS; do
 		load "$_dt"
-		eval "_dt_e=\$E_$_dt"
+		_dt_e=$JE
 		_dt_why=
 		if [ $HAVE_NS = 0 ]; then
 			_dt_why="left alone: this stat does not print nanoseconds"
@@ -787,6 +1205,59 @@ decide_times() {
 	done
 }
 
+# pending_times: in --pending mode, the interrupted rollback's own
+# directory-times decision (its dir_times), if it is for this plan.
+pending_times() {
+	pending_rtx || return 1
+	_pt_f=$RTX_DIR/dir_times
+	if [ ! -f "$_pt_f" ]; then
+		say "directory times: $_pt_f is missing; decided again now"
+		return 1
+	fi
+	_pt_t=$(sed -n 's/^times=//p' "$_pt_f")
+	if [ "$(sed -n 's/^v=//p' "$_pt_f")" != 1 ] ||
+		[ "$(sed -n 's/^steps=//p' "$_pt_f")" != "$NSTEPS" ] ||
+		[ "$(echo $_pt_t)" != "$(echo $TIMES_STEPS)" ]; then
+		say "directory times: $_pt_f is for another plan; decided again now"
+		return 1
+	fi
+	for _pt_n in $TIMES_STEPS; do
+		eval "T_$_pt_n=\"its times are kept, as decided when this rollback started\""
+	done
+	for _pt_n in $(sed -n 's/^run=//p' "$_pt_f"); do
+		case " $_pt_t " in *" $_pt_n "*) eval "T_$_pt_n=" ;; esac
+	done
+	say "directory times: as the interrupted rollback decided ($_pt_f)"
+}
+
+# progress WHAT N: with --pending (the boot unit; console), "WHAT N/M"
+# every 5 seconds or so (the clock is read every 50 steps).
+progress() {
+	[ -n "$PENDING" ] || return 0
+	[ $(($2 % 50)) = 0 ] || return 0
+	_pg_t=$(date +%s)
+	if [ -z "$PROG_NEXT" ]; then
+		PROG_NEXT=$((_pg_t + 5))
+	elif [ "$_pg_t" -ge "$PROG_NEXT" ]; then
+		PROG_NEXT=$((_pg_t + 5))
+		say "$1 $(($2 + 1))/$NSTEPS"
+	fi
+}
+
+# pending_rtx: RTX_DIR, the rollback transaction the --pending marker names
+# (a rollback of $TX), or false.
+pending_rtx() {
+	_pr_r=$(sed -n 's/^rollback=//p' "$PENDING")
+	_pr_s=$(sed -n 's/^state_dir=//p' "$PENDING")
+	RTX_DIR=$_pr_s/tx/$_pr_r
+	case $_pr_r in
+	"" | */* | . | .. | "$TX") RTX_DIR= ;;
+	esac
+	[ -n "$RTX_DIR" ] && [ -f "$RTX_DIR/meta.json" ] &&
+		grep -Eq '"kind": ?"rollback"' "$RTX_DIR/meta.json" &&
+		grep -Eq "\"rolls_back\": ?\"$TX\"" "$RTX_DIR/meta.json"
+}
+
 # ------------------------------------------------------------ actions
 # Each returns 0 (done), 1 (error: stop; ACT_ERR) or 2 (skip; ACT_ERR).
 
@@ -797,28 +1268,80 @@ not_restored() { NOTREST="$NOTREST  $1  ($2)
 blob() {
 	BLOB=$UNDO/${1%"${1#??}"}/$1
 	[ -f "$BLOB" ] || { ACT_ERR="saved original is missing"; return 2; }
-	[ "$(sha "$BLOB")" = "$1" ] || { ACT_ERR="saved original is corrupted (hash mismatch); nothing written"; return 2; }
+	# Hashed once per run (BV_<sha> 1; blobs_check hashes them in groups).
+	eval "_bv=\${BV_$1-}"
+	if [ "$_bv" != 1 ]; then
+		sha_of "$BLOB"
+		[ "$SHA" = "$1" ] || { ACT_ERR="saved original is corrupted (hash mismatch); nothing written"; return 2; }
+		eval "BV_$1=1"
+	fi
 	return 0
+}
+
+# blobs_check: the saved originals the steps to run copy back, hashed in
+# groups of 100 (BV_<sha> 1: its content has its name's hash).
+blobs_check() {
+	set --
+	_bk_n=0
+	while [ "$_bk_n" -lt "$NSTEPS" ]; do
+		eval "_bk_v=\$V_$_bk_n"
+		s_$_bk_n
+		_bk_n=$((_bk_n + 1))
+		case $_bk_v in ready | forced) ;; *) continue ;; esac
+		case $JK in restore | recreate | replace) ;; *) continue ;; esac
+		ob "$JO"
+		[ "$OK" = file ] && [ -n "$OSHA" ] || continue
+		eval "_bk=\${BV_$OSHA-}"
+		[ -z "$_bk" ] || continue
+		eval "BV_$OSHA=0"
+		_bk=$UNDO/${OSHA%"${OSHA#??}"}/$OSHA
+		[ -f "$_bk" ] || continue
+		set -- "$@" "$_bk"
+		[ $# -lt 100 ] && continue
+		blobs_hash "$@"
+		set --
+	done
+	blobs_hash "$@"
+}
+
+# blobs_hash FILE...: BV_<sha> 1 for each whose hash is its name.
+blobs_hash() {
+	[ $# -gt 0 ] || return 0
+	# Lines "HASH  NAME" ("\HASH  NAME" when sha256sum escapes the name).
+	_bh_t=$(sha256sum -- "$@" 2>/dev/null)
+	while [ -n "$_bh_t" ]; do
+		_bh=${_bh_t%%"$NL"*}
+		case $_bh_t in *"$NL"*) _bh_t=${_bh_t#*"$NL"} ;; *) _bh_t= ;; esac
+		_bh=${_bh#\\}
+		_bh_h=${_bh%% *}
+		[ "$_bh_h" = "${_bh##*/}" ] || continue
+		case $_bh_h in *[!0-9a-f]* | "") continue ;; esac
+		eval "BV_$_bh_h=1"
+	done
 }
 
 # keep_dir DIR: the directory's times before this run first changes it,
 # put back after the last change (KN records: path, inode, mount, times).
 keep_dir() {
 	[ $HAVE_NS = 1 ] || return 0
+	# KLAST: the path just kept (cleared when a directory moves, goes or
+	# comes: the path may hold another one then).
+	[ "$1" = "$KLAST" ] && return 0
 	nosym "$1" && st "$1" || return 0
-	_kd=0
-	while [ "$_kd" -lt "$KN" ]; do
-		eval "_kd_i=\$KI_$_kd _kd_m=\$KD_$_kd"
-		[ "$_kd_i" = "$S_INO" ] && [ "$_kd_m" = "$S_MNT" ] && return 0
-		_kd=$((_kd + 1))
+	KLAST=$1
+	# Already kept: KX_<inode> lists the records with that inode.
+	eval "_kd_l=\${KX_$S_INO-}"
+	for _kd in $_kd_l; do
+		eval "_kd_m=\$KD_$_kd"
+		[ "$_kd_m" = "$S_MNT" ] && return 0
 	done
-	_kd_a=$(stat -c %x -- "$1" 2>/dev/null) || return 0
-	eval "KP_$KN=\$1 KI_$KN=\$S_INO KD_$KN=\$S_MNT KM_$KN=\$S_MT KA_$KN=\$_kd_a"
+	eval "KP_$KN=\$1 KI_$KN=\$S_INO KD_$KN=\$S_MNT KM_$KN=\$S_MT KA_$KN=\$S_AT KX_$S_INO=\"\$_kd_l $KN\""
 	KN=$((KN + 1))
 }
 
 # rebase_kept FROM TO [swap]: kept directories moved with a rename.
 rebase_kept() {
+	KLAST=
 	_rk=0
 	while [ "$_rk" -lt "$KN" ]; do
 		eval "_rk_p=\$KP_$_rk"
@@ -838,6 +1361,7 @@ clear_ia() {
 	[ -f "$1" ] || [ -d "$1" ] || return 0
 	ia "$1"
 	[ "$IA" = 0 ] && return 0
+	mut
 	chattr -i -a -- "$1" 2>/dev/null && CLEARED=1
 	return 0
 }
@@ -852,13 +1376,14 @@ set_xattrs() {
 		return 0
 	fi
 	# Remove what the original did not have.
-	if ! xa_list "$1" "$OXAU" | while IFS= read -r _sx; do
-		printf '%s\n' "$OXAN" | grep -Fqx -- "${_sx%%=*}" && continue
-		setfattr -h -x "${_sx%%=*}" -- "$1" || exit 1
-	done; then
-		ACT_ERR="remove an extended attribute of $1: failed"
-		return 1
-	fi
+	xa_list "$1" "$OXAU"
+	_sx_t=$XA
+	while [ -n "$_sx_t" ]; do
+		_sx=${_sx_t%%"$NL"*}
+		if [ "$_sx" = "$_sx_t" ]; then _sx_t=; else _sx_t=${_sx_t#*"$NL"}; fi
+		case "$NL$OXAN$NL" in *"$NL${_sx%%=*}$NL"*) continue ;; esac
+		setfattr -h -x "${_sx%%=*}" -- "$1" || { ACT_ERR="remove an extended attribute of $1: failed"; return 1; }
+	done
 	if [ -n "$OXA" ] && ! printf '%s\n' "$OXA" | while IFS= read -r _sx; do
 		setfattr -h -n "${_sx%%=*}" -v "0s${_sx#*=}" -- "$1" || exit 1
 	done; then
@@ -874,38 +1399,53 @@ set_flags() {
 	ob "$2"
 	case $OK in file | dir) ;; *) return 0 ;; esac
 	if [ $HAVE_FL = 0 ]; then
-		if [ -n "$(printf '%s' "$OFL" | tr -cd "$FLMASK_NOIA")" ] || { [ -n "$OPROJ" ] && [ "$OPROJ" != 0 ]; }; then
+		letters "$OFL" "$FLMASK_NOIA"
+		if [ -n "$LTR" ] || { [ -n "$OPROJ" ] && [ "$OPROJ" != 0 ]; }; then
 			not_restored "$1" "inode flags or project id: no chattr"
 		fi
 		return 0
 	fi
-	if [ -n "$OPROJ" ] && proj "$1" && [ "$PROJ" != "$OPROJ" ]; then
+	la_read "$1" || return 0
+	if [ -n "$OPROJ" ] && [ "$LA_PROJ" != "$OPROJ" ]; then
 		chattr -p "$OPROJ" -- "$1" || { ACT_ERR="set project id of $1: failed"; return 1; }
 	fi
-	[ "$OFLR" = 1 ] || return 0
-	fl "$1" "$FLMASK_NOIA" || return 0
-	_sf_want=$(printf '%s' "$OFL" | tr -cd "$FLMASK_NOIA")
-	[ "$FL" = "$_sf_want" ] && return 0
-	_sf_args= _sf_l=$FLMASK_NOIA
-	while [ -n "$_sf_l" ]; do
-		_sf_c=${_sf_l%"${_sf_l#?}"}
-		_sf_l=${_sf_l#?}
-		case $_sf_want in *"$_sf_c"*) _sf_w=1 ;; *) _sf_w=0 ;; esac
-		case $FL in *"$_sf_c"*) _sf_h=1 ;; *) _sf_h=0 ;; esac
-		[ $_sf_w = $_sf_h ] && continue
-		if [ $_sf_w = 1 ]; then _sf_args="$_sf_args +$_sf_c"; else _sf_args="$_sf_args -$_sf_c"; fi
-	done
-	chattr $_sf_args -- "$1" || { ACT_ERR="set flags of $1: failed"; return 1; }
+	flag_args "$LA_FL"
+	[ -n "$FLARGS" ] || return 0
+	chattr $FLARGS -- "$1" || { ACT_ERR="set flags of $1: failed"; return 1; }
 	return 0
+}
+
+# flag_args LETTERS: FLARGS, the chattr arguments that turn flags LETTERS
+# (lsattr's field) into the original's (ob), other than immutable and
+# append-only; empty if nothing to change or not recorded.
+flag_args() {
+	FLARGS=
+	[ "$OFLR" = 1 ] || return 0
+	letters "$1" "$FLMASK_NOIA"
+	_fa_has=$LTR
+	letters "$OFL" "$FLMASK_NOIA"
+	_fa_want=$LTR
+	[ "$_fa_has" = "$_fa_want" ] && return 0
+	_fa_l=$FLMASK_NOIA
+	while [ -n "$_fa_l" ]; do
+		_fa_c=${_fa_l%"${_fa_l#?}"}
+		_fa_l=${_fa_l#?}
+		case $_fa_want in *"$_fa_c"*) _fa_w=1 ;; *) _fa_w=0 ;; esac
+		case $_fa_has in *"$_fa_c"*) _fa_h=1 ;; *) _fa_h=0 ;; esac
+		[ $_fa_w = $_fa_h ] && continue
+		if [ $_fa_w = 1 ]; then FLARGS="$FLARGS +$_fa_c"; else FLARGS="$FLARGS -$_fa_c"; fi
+	done
 }
 
 # apply_meta PATH OBJ FLAGS [NAME]: owner, mode, xattrs, times of OBJ's
 # original; then (FLAGS 1) its flags. NAME: what PATH (a temp) becomes.
 apply_meta() {
+	mut
 	ob "$2"
 	chown -h -- "$OUID:$OGID" "$1" || { ACT_ERR="chown $1: failed"; return 1; }
 	if [ "$OK" != symlink ] && [ -n "$OMODE" ]; then
-		chmod -- "$(printf '0%04o' "$OMODE")" "$1" || { ACT_ERR="chmod $1: failed"; return 1; }
+		octal "$OMODE"
+		chmod -- "$OCT" "$1" || { ACT_ERR="chmod $1: failed"; return 1; }
 	fi
 	set_xattrs "$1" "$2" "${4:-$1}" || return 1
 	ob "$2"
@@ -914,19 +1454,44 @@ apply_meta() {
 	return 0
 }
 
+# octal MODE: OCT, MODE as chmod takes it (0NNNN).
+octal() { OCT=0$(($1 >> 9 & 7))$(($1 >> 6 & 7))$(($1 >> 3 & 7))$(($1 & 7)); }
+
 # settimes PATH ATIME MTIME: (epoch seconds, as recorded) on PATH itself;
 # an empty time is left as it is.
 settimes() {
+	if [ -n "$2" ] && [ "$2" = "$3" ]; then touch -h -d "@$2" -- "$1"; return; fi
 	if [ -n "$2" ]; then touch -h -a -d "@$2" -- "$1" || return 1; fi
 	if [ -n "$3" ]; then touch -h -m -d "@$3" -- "$1" || return 1; fi
 	return 0
+}
+
+# syncp PATH...: the files' and directories' data and metadata on disk.
+# uutils' sync (0.10) rejects names that are not UTF-8 (so does its
+# mkfifo): such a path is synced from inside its directory under a plain
+# name ("." for a directory itself), or else everything is synced.
+syncp() {
+	sync -- "$@" 2>/dev/null && return 0
+	for _sy in "$@"; do
+		if [ -d "$_sy" ] && [ ! -L "$_sy" ]; then
+			(cd -- "$_sy" && sync -- .) 2>/dev/null && continue
+		else
+			(cd -- "${_sy%/*}/" && sync -- "${_sy##*/}") 2>/dev/null && continue
+		fi
+		sync
+		return
+	done
 }
 
 rm_temp() { [ -d "$1" ] && [ ! -L "$1" ] && rmdir -- "$1" 2>/dev/null || rm -f -- "$1" 2>/dev/null; }
 
 # put_orig N PATH OBJ OVER: OBJ's original, written next to PATH under a
 # temp name and renamed into place (over what is there when OVER is 1).
+# put_orig N PATH OBJ OVER: OBJ's original, written next to PATH under a
+# temp name, staged (returns 3): the batch renames it into place (over
+# what is there when OVER is 1).
 put_orig() {
+	mut
 	ob "$3"
 	if [ "$OK" = file ]; then blob "$OSHA" || return; fi
 	dirof "$2"
@@ -935,31 +1500,40 @@ put_orig() {
 	_po_t=$_po_d/.hostgraph-rb-$1-sh$$
 	ob "$3"
 	case $OK in
-	file) (set -C && cat -- "$BLOB" > "$_po_t") 2>/dev/null && sync -- "$_po_t" ;;
+	file) (set -C && cat -- "$BLOB" > "$_po_t") 2>/dev/null ;;
 	symlink) ln -s -- "$OLINK" "$_po_t" ;;
-	fifo) mkfifo -m 600 -- "$_po_t" ;;
+	fifo) mkfifo -m 600 -- "$_po_t" 2>/dev/null || (cd -- "$_po_d/" && mkfifo -m 600 -- "${_po_t##*/}") ;;
 	dir) mkdir -m 700 -- "$_po_t" ;;
 	*) false ;;
 	esac || { ACT_ERR="cannot create $_po_t (a $OK)"; rm_temp "$_po_t"; return 1; }
-	apply_meta "$_po_t" "$3" 0 "$2" || { rm_temp "$_po_t"; return 1; }
-	[ "$4" = 1 ] && clear_ia "$2"
-	if [ "$4" = 1 ]; then mv -f -T -- "$_po_t" "$2"; else mv -T -- "$_po_t" "$2"; fi ||
-		{ ACT_ERR="rename into $2: failed"; rm_temp "$_po_t"; return 1; }
-	sync -- "$_po_d"
-	ob "$3"
-	if [ "$OK" != dir ]; then set_flags "$2" "$3" || return 1; fi # directories: at the end
-	learn "$2" "$3"
-	return 0
+	stage "$1" "$2" "$3" "$4" "$_po_t"
+	return 3
+}
+
+# finish_one I: batch entry I on its own: the temp's metadata, its content
+# synced, renamed into place, its flags, its identity learned.
+finish_one() {
+	q_load "$1"
+	CLEARED=0
+	apply_meta "$_q_t" "$_q_o" 0 "$_q_p" || return 1
+	ob "$_q_o"
+	if [ "$OK" = file ]; then syncp "$_q_t" || { ACT_ERR="sync $_q_t: failed"; return 1; }; fi
+	[ "$_q_v" = 1 ] && clear_ia "$_q_p"
+	eval "QC_$1=\$CLEARED"
+	q_rename || return 1
+	ob "$_q_o"
+	if [ "$OK" != dir ]; then set_flags "$_q_p" "$_q_o" || return 1; fi # directories: at the end
+	learn "$_q_p" "$_q_o"
 }
 
 # in_place N PATH OBJ: OBJ's original content written into the file at
 # PATH (other hard links share it, or it is a mount point).
 in_place() {
+	mut
 	ob "$3"
 	blob "$OSHA" || return
 	clear_ia "$2"
 	cat -- "$BLOB" > "$2" || { ACT_ERR="write $2: failed"; return 1; }
-	sync -- "$2"
 	apply_meta "$2" "$3" 1
 }
 
@@ -974,11 +1548,13 @@ act_restore() {
 		lnk "$LP"
 		[ "$LNK" = "$OLINK" ] || _ar_cd=1
 	elif [ "$S_KIND" = file ] && [ -n "$OSHA" ]; then
-		[ "$(sha "$LP")" = "$OSHA" ] || _ar_cd=1
+		sha_of "$LP"
+		[ "$SHA" = "$OSHA" ] || _ar_cd=1
 	fi
 	_ar_fo=0
 	[ "$V" = conflict ] && ! holds "$O" && _ar_fo=1
 	if [ $_ar_cd = 0 ] && [ $_ar_fo = 0 ]; then
+		flush
 		clear_ia "$P"
 		apply_meta "$P" "$O" 1
 		return
@@ -988,6 +1564,7 @@ act_restore() {
 		# Other names share the inode (they get the content back too), or
 		# a mount point (cannot be renamed over): in place.
 		if { [ "$_ar_n" -gt 1 ] && [ $_ar_fo = 0 ]; } || [ "$_ar_mnt" = "$P" ]; then
+			flush
 			in_place "$1" "$P" "$O"
 			return
 		fi
@@ -1017,9 +1594,10 @@ act_move() {
 	else
 		mv -T -- "$F" "$P"
 	fi || { ACT_ERR="rename $F -> $P: failed"; return 1; }
-	sync -- "$_am_d1"
-	sync -- "$_am_d2"
-	rebase_kept "$F" "$P"
+	# Kept directories move only with a directory.
+	ob "$O"
+	[ "$OK" = dir ] && rebase_kept "$F" "$P"
+	return 0
 }
 
 act_exchange() {
@@ -1030,7 +1608,7 @@ act_exchange() {
 	keep_dir "$_ax_d1"
 	keep_dir "$_ax_d2"
 	xchg_temp "$1"
-	eval "_ax_s=\$XS_$1"
+	eval "_ax_s=\${XS_$1-0}"
 	if [ "$_ax_s" = 0 ] && has exch; then
 		exch -- "$P" "$F" || { ACT_ERR="exchange $P <-> $F: failed"; return 1; }
 	else
@@ -1039,18 +1617,21 @@ act_exchange() {
 		# 1, the first rename done; 2, the second too).
 		if [ "$_ax_s" = 0 ]; then
 			mv -T -- "$P" "$XT" || { ACT_ERR="exchange $P <-> $F: failed"; return 1; }
-			sync -- "$_ax_d1"
+			syncp "$_ax_d1"
 		fi
 		if [ "$_ax_s" != 2 ]; then
 			mv -T -- "$F" "$P" || { ACT_ERR="exchange $P <-> $F: failed; what was at $P is at $XT (run it again)"; return 1; }
-			sync -- "$_ax_d1"
-			sync -- "$_ax_d2"
+			syncp "$_ax_d1" "$_ax_d2"
 		fi
 		mv -T -- "$XT" "$F" || { ACT_ERR="exchange $P <-> $F: failed; what goes to $F is at $XT (run it again)"; return 1; }
 	fi
-	sync -- "$_ax_d1"
-	sync -- "$_ax_d2"
-	rebase_kept "$P" "$F" swap
+	syncp "$_ax_d1" "$_ax_d2"
+	_ax_dir=0
+	ob "$O"
+	[ "$OK" = dir ] && _ax_dir=1
+	if [ -z "$Y" ]; then _ax_dir=1; else ob "$Y"; [ "$OK" = dir ] && _ax_dir=1; fi
+	[ $_ax_dir = 1 ] && rebase_kept "$P" "$F" swap
+	return 0
 }
 
 act_remove() {
@@ -1062,13 +1643,11 @@ act_remove() {
 	clear_ia "$P"
 	if [ "$K" = remove ] && [ "$_ae_k" = dir ]; then rmdir -- "$P"; else rm -f -- "$P"; fi ||
 		{ ACT_ERR="remove $P: failed"; return 1; }
-	sync -- "$_ae_d"
 }
 act_unlink() { act_remove "$@"; }
 
 act_unflag() {
 	chattr -i -a -- "$P" || { ACT_ERR="clear flags of $P: failed"; return 1; }
-	sync -- "$P"
 }
 
 act_flag() {
@@ -1076,7 +1655,6 @@ act_flag() {
 	if [ $((G & 16)) != 0 ]; then _af="+i"; else _af="-i"; fi
 	if [ $((G & 32)) != 0 ]; then _af="$_af +a"; else _af="$_af -a"; fi
 	chattr $_af -- "$P" || { ACT_ERR="set flags of $P: failed"; return 1; }
-	sync -- "$P"
 }
 
 act_times() {
@@ -1085,14 +1663,19 @@ act_times() {
 		ACT_ERR="the directory is immutable or append-only (not planned to be cleared); its times are kept"
 		return 2
 	fi
-	sync -- "$P"
 }
 
 act_keep() { return 0; }
 
+# act N: run step N: 0 done, 1 error (ACT_ERR), 2 skip (ACT_ERR), 3
+# staged (the batch finishes it). Anything but a staged original runs
+# after the batch.
 act() {
 	load "$1"
+	CUR=$1
 	ACT_ERR=
+	case $K in restore | recreate | replace) ;; *) flush ;; esac
+	case $K in remove | move | exchange) KLAST= ;; esac
 	act_$K "$1"
 }
 
@@ -1101,8 +1684,10 @@ act() {
 # then recreated directories get their original times (and flags other
 # than immutable/append-only), deepest first.
 end_times() {
+	flush
 	[ "$ENDED" = 1 ] && return 0
 	ENDED=1
+	skip_times_init
 	_et=0
 	while [ "$_et" -lt "$KN" ]; do
 		eval "_et_p=\$KP_$_et _et_i=\$KI_$_et _et_d=\$KD_$_et _et_m=\$KM_$_et _et_a=\$KA_$_et"
@@ -1111,11 +1696,12 @@ end_times() {
 		nosym "$_et_p" && st "$_et_p" || continue
 		[ "$S_INO" = "$_et_i" ] && [ "$S_MNT" = "$_et_d" ] || continue
 		[ "$S_MT" = "$_et_m" ] && continue
-		touch -h -a -d "$_et_a" -- "$_et_p" 2>/dev/null && touch -h -m -d "$_et_m" -- "$_et_p" 2>/dev/null &&
-			sync -- "$_et_p"
+		touch -h -a -d "$_et_a" -- "$_et_p" 2>/dev/null && touch -h -m -d "$_et_m" -- "$_et_p" 2>/dev/null
 	done
 	for _et_n in $RECDIRS; do
-		eval "_et_v=\$V_$_et_n _et_p=\$P_$_et_n _et_o=\$O_$_et_n"
+		eval "_et_v=\$V_$_et_n"
+		s_$_et_n
+		_et_p=$JP _et_o=$JO
 		case $_et_v in ran | forced | done) ;; *) continue ;; esac
 		ob "$_et_o"
 		[ -n "$OTMT" ] || continue
@@ -1125,27 +1711,41 @@ end_times() {
 	return 0
 }
 
-# skip_times PATH: a recreated directory or one a times step restored.
+# skip_times PATH: a recreated directory or one a times step restored
+# (SKT: their paths, one per line, built once by skip_times_init).
 skip_times() {
+	case $SKT in *"
+$1
+"*) return 0 ;; esac
+	return 1
+}
+
+skip_times_init() {
+	SKT="
+"
 	for _st_n in $RECDIRS; do
-		eval "_st_v=\$V_$_st_n _st_p=\$P_$_st_n"
-		case $_st_v in ran | forced | done) [ "$_st_p" = "$1" ] && return 0 ;; esac
+		eval "_st_v=\$V_$_st_n"
+		s_$_st_n
+		_st_p=$JP
+		case $_st_v in ran | forced | done) SKT="$SKT$_st_p
+" ;; esac
 	done
 	for _st_n in $TIMES_STEPS; do
-		eval "_st_v=\$V_$_st_n _st_p=\$P_$_st_n"
-		case $_st_v in ran | forced) [ "$_st_p" = "$1" ] && return 0 ;; esac
+		eval "_st_v=\$V_$_st_n"
+		s_$_st_n
+		_st_p=$JP
+		case $_st_v in ran | forced) SKT="$SKT$_st_p
+" ;; esac
 	done
-	return 1
 }
 
 # clean_temps: temp names an interrupted rollback left in the directories
 # of the plan's steps (originals not yet renamed into place: copies).
 clean_temps() {
 	_ct_n=0
-	while [ "$_ct_n" -lt "$NSTEPS" ]; do
-		eval "_ct_p=\$P_$_ct_n"
+	while [ "$_ct_n" -lt "$NTD" ]; do
+		eval "DIR=\$TD_$_ct_n"
 		_ct_n=$((_ct_n + 1))
-		dirof "$_ct_p"
 		set +f
 		for _ct in "$DIR"/.hostgraph-rb-[0-9]*; do
 			set -f
@@ -1155,6 +1755,391 @@ clean_temps() {
 		done
 		set -f
 	done
+}
+
+# ------------------------------------------------------------ batches
+# Pass 2 puts originals back through temp files in batches of up to 64
+# steps. put_orig writes a step's temp and stages it; flush finishes the
+# batch: owners, modes, xattrs and times of all its temps with one program
+# per distinct value, their flags, one sync of their contents, the
+# renames, one sync of their directories, then each step's line. A staged
+# step changes nothing but its temp until then, so the steps after it are
+# decided as without it; only steps unrelated to every staged one share
+# its batch (batch_related, as the binary's batches: docs/rollback.md),
+# and a step checked again (not trusted) sees the host after the batch.
+# Anything else that changes the host runs after the batch (act). A rerun
+# after an interruption is the resume: temps left are removed
+# (clean_temps) and their steps decided again.
+QN=0 QB=0 BATCH_MAX=64 KLAST=
+
+# stage N PATH OBJ OVER TEMP: entry QN of the batch (QS step, QP path, QO
+# object, QX the object it displaces, QV over, QT temp, QW verdict, QY
+# why). V and _m_y are the step's, from main.
+stage() {
+	eval "QS_$QN=\$1 QP_$QN=\$2 QO_$QN=\$3 QV_$QN=\$4 QT_$QN=\$5 QX_$QN=\$X QW_$QN=\$V QY_$QN=\$_m_y QC_$QN=0"
+	QN=$((QN + 1))
+	[ "$QN" -lt "$BATCH_MAX" ] || flush
+}
+
+# q_load I: entry I as _q_s _q_p _q_o _q_v _q_t.
+q_load() { eval "_q_s=\$QS_$1 _q_p=\$QP_$1 _q_o=\$QO_$1 _q_v=\$QV_$1 _q_t=\$QT_$1"; }
+
+# batch_related: the step loaded (P F O X Y) is on a path at, above or
+# beneath a staged one's, or on one of the objects.
+batch_related() {
+	_br=0
+	while [ "$_br" -lt "$QN" ]; do
+		eval "_br_p=\$QP_$_br _br_o=\$QO_$_br _br_x=\$QX_$_br"
+		_br=$((_br + 1))
+		related "$_br_p" "$P" && return 0
+		[ -n "$F" ] && related "$_br_p" "$F" && return 0
+		for _br_j in $O $X $Y; do
+			[ "$_br_j" = "$_br_o" ] || [ "$_br_j" = "$_br_x" ] && return 0
+		done
+	done
+	return 1
+}
+
+flush() {
+	[ "$QN" -gt 0 ] || return 0
+	QB=$QN QN=0
+	mut
+	if flush_grouped; then
+		_fl=0
+		while [ "$_fl" -lt "$QB" ]; do
+			q_load "$_fl"
+			q_rename || flush_fail "$_fl"
+			_fl=$((_fl + 1))
+		done
+		q_dirs_sync
+	else
+		# A group failed: each entry on its own, in order (redoing what
+		# the groups did is harmless).
+		_fl=0
+		while [ "$_fl" -lt "$QB" ]; do
+			finish_one "$_fl" || flush_fail "$_fl"
+			_fl=$((_fl + 1))
+		done
+	fi
+	q_lines "$QB"
+	QB=0
+}
+
+# q_rename: the temp of the entry loaded renamed into place.
+q_rename() {
+	if [ "$_q_v" = 1 ]; then mv -f -T -- "$_q_t" "$_q_p"; else mv -T -- "$_q_t" "$_q_p"; fi ||
+		{ ACT_ERR="rename into $_q_p: failed"; return 1; }
+	ob "$_q_o"
+	[ "$OK" = dir ] && KLAST=
+	return 0
+}
+
+# q_lines N: the lines of the first N entries, as done.
+q_lines() {
+	_ql=0
+	while [ "$_ql" -lt "$1" ]; do
+		eval "_ql_s=\$QS_$_ql _ql_w=\$QW_$_ql _ql_y=\$QY_$_ql _ql_c=\$QC_$_ql"
+		_ql=$((_ql + 1))
+		[ "$_ql_c" = 1 ] && _ql_y="$_ql_y${_ql_y:+; }immutable/append-only cleared"
+		if [ "$_ql_w" = forced ]; then
+			eval "V_$_ql_s=forced"
+			line "$_ql_s" forced "$_ql_y"
+		else
+			eval "V_$_ql_s=ran"
+			line "$_ql_s" ran "$_ql_y"
+		fi
+		RAN=$((RAN + 1))
+	done
+}
+
+# flush_fail I: entry I failed (ACT_ERR): the entries before it are done,
+# the temps after it removed; stop.
+flush_fail() {
+	q_lines "$1"
+	q_load "$1"
+	rm_temp "$_q_t"
+	eval "V_$_q_s=failed"
+	notrun "$_q_s"
+	line "$_q_s" failed "${ACT_ERR:-error}"
+	_ff=$(($1 + 1))
+	while [ "$_ff" -lt "$QB" ]; do
+		q_load "$_ff"
+		rm_temp "$_q_t"
+		_ff=$((_ff + 1))
+	done
+	say "stopped at a failed step: $RAN done, $ALREADY already done, $SKIPPED skipped; run it again to go on"
+	exit 1
+}
+
+# q_exec FIELD VALUE CMD...: CMD run once with the temps of the entries
+# whose Q<FIELD>_I is VALUE appended (none: not run).
+q_exec() {
+	_qe_f=$1 _qe_v=$2
+	shift 2
+	_qe_c=$# _qe_i=0
+	while [ "$_qe_i" -lt "$QB" ]; do
+		eval "_qe_x=\${Q${_qe_f}_$_qe_i-} _qe_t=\$QT_$_qe_i"
+		[ "$_qe_x" = "$_qe_v" ] && set -- "$@" "$_qe_t"
+		_qe_i=$((_qe_i + 1))
+	done
+	[ $# -gt "$_qe_c" ] || return 0
+	"$@"
+}
+
+# q_values FIELD: QVALS, the distinct non-empty Q<FIELD>_I (no spaces).
+q_values() {
+	QVALS= _qv_i=0
+	while [ "$_qv_i" -lt "$QB" ]; do
+		eval "_qv=\${Q$1_$_qv_i-}"
+		_qv_i=$((_qv_i + 1))
+		[ -n "$_qv" ] || continue
+		case " $QVALS " in *" $_qv "*) continue ;; esac
+		QVALS="$QVALS $_qv"
+	done
+}
+
+# q_each FIELD CMD...: q_exec for each distinct value, the value as CMD's
+# last argument before the temps ("@" prefixed for touch's -d: CMD ends
+# in -d).
+q_each() {
+	_qa_f=$1
+	shift
+	q_values "$_qa_f"
+	for _qa_v in $QVALS; do
+		case $* in *" -d") _qa_a=@$_qa_v ;; *) _qa_a=$_qa_v ;; esac
+		q_exec "$_qa_f" "$_qa_v" "$@" "$_qa_a" -- || return 1
+	done
+}
+
+# flush_grouped: the batch's temps made ready to rename, a program per
+# distinct value; false if one fails (then each on its own).
+flush_grouped() {
+	# Per entry: owner (QU), mode (QM), times (QB: both the same, else
+	# QA, QT2), files to sync (QF), flag and project values (from one
+	# lsattr, below).
+	_fg=0
+	while [ "$_fg" -lt "$QB" ]; do
+		q_load "$_fg"
+		ob "$_q_o"
+		_fg_m=
+		if [ "$OK" != symlink ] && [ -n "$OMODE" ]; then octal "$OMODE"; _fg_m=$OCT; fi
+		_fg_b= _fg_a= _fg_t=
+		if [ -n "$OAT" ] && [ "$OAT" = "$OMT" ]; then _fg_b=$OAT; else _fg_a=$OAT _fg_t=$OMT; fi
+		_fg_f=
+		[ "$OK" = file ] && _fg_f=1
+		eval "QU_$_fg=\$OUID:\$OGID QM_$_fg=\$_fg_m QTB_$_fg=\$_fg_b QTA_$_fg=\$_fg_a QTM_$_fg=\$_fg_t QF_$_fg=\$_fg_f"
+		_fg=$((_fg + 1))
+	done
+	q_each U chown -h || return 1
+	q_each M chmod || return 1
+	q_xattrs || return 1
+	q_each TB touch -h -d || return 1
+	q_each TA touch -h -a -d || return 1
+	q_each TM touch -h -m -d || return 1
+	q_flags || return 1
+	q_identities
+	q_clear_ia || return 1
+	# Contents and metadata durable before the renames.
+	q_exec F 1 syncp || return 1
+	return 0
+}
+
+# q_clear_ia: immutable/append-only cleared on what the temps replace
+# (clear_ia), from one lsattr over them.
+q_clear_ia() {
+	[ $HAVE_FL = 1 ] || return 0
+	_qc=0 _qc_o=
+	set --
+	while [ "$_qc" -lt "$QB" ]; do
+		q_load "$_qc"
+		_qc=$((_qc + 1))
+		[ "$_q_v" = 1 ] || continue
+		[ -L "$_q_p" ] && continue
+		[ -f "$_q_p" ] || [ -d "$_q_p" ] || continue
+		case $_q_p in
+		*"$NL"*)
+			CLEARED=0
+			clear_ia "$_q_p"
+			eval "QC_$((_qc - 1))=\$CLEARED"
+			continue
+			;;
+		esac
+		set -- "$@" "$_q_p"
+		_qc_o="$_qc_o $((_qc - 1))"
+	done
+	[ $# -gt 0 ] || return 0
+	_qc_r=$(lsattr -d -- "$@" 2>/dev/null) || return 1
+	lines_ok "$_qc_r" $# ok_la || return 1
+	for _qc in $_qc_o; do
+		_qc_l=${_qc_r%%"$NL"*}
+		case $_qc_r in *"$NL"*) _qc_r=${_qc_r#*"$NL"} ;; *) _qc_r= ;; esac
+		set -- $_qc_l
+		letters "$1" ai
+		[ -n "$LTR" ] || continue
+		q_load "$_qc"
+		chattr -i -a -- "$_q_p" 2>/dev/null && eval "QC_$_qc=1"
+	done
+	return 0
+}
+
+# q_xattrs: each temp gets its original's xattrs: one getfattr over the
+# temps, a removal for any it has that the original had not (inherited
+# ACLs), one setfattr --restore for all values. Names getfattr would
+# print escaped are done one by one (set_xattrs).
+q_xattrs() {
+	_qx=0 _qx_d=
+	set --
+	while [ "$_qx" -lt "$QB" ]; do
+		q_load "$_qx"
+		_qx=$((_qx + 1))
+		ob "$_q_o"
+		[ "$OXAR" = 1 ] || continue
+		if [ $HAVE_XA = 0 ]; then
+			[ -n "$OXA" ] && not_restored "$_q_p" "extended attributes: no setfattr"
+			continue
+		fi
+		case $_q_t in
+		*[!\ -~]* | *\\*) set_xattrs "$_q_t" "$_q_o" "$_q_p" || return 1; continue ;;
+		esac
+		set -- "$@" "$_q_t"
+	done
+	[ $# -gt 0 ] || return 0
+	_qx_r=$(getfattr -h -d -m - -e base64 --absolute-names -- "$@" 2>/dev/null) || return 1
+	_qx_r=$_qx_r$NL
+	_qx=0
+	while [ "$_qx" -lt "$QB" ]; do
+		q_load "$_qx"
+		_qx=$((_qx + 1))
+		ob "$_q_o"
+		[ "$OXAR" = 1 ] || continue
+		case $_q_t in *[!\ -~]* | *\\*) continue ;; esac
+		# What the temp has (its block, if any).
+		_qx_b=
+		case $_qx_r in
+		"# file: $_q_t$NL"*)
+			_qx_r=${_qx_r#"# file: $_q_t$NL"}
+			_qx_b=${_qx_r%%"$NL$NL"*}
+			case $_qx_r in *"$NL$NL"*) _qx_r=${_qx_r#*"$NL$NL"} ;; *) _qx_r= ;; esac
+			;;
+		esac
+		xa_parse "$_qx_b"
+		_qx_t=$XAL
+		while [ -n "$_qx_t" ]; do
+			_qx_l=${_qx_t%%"$NL"*}
+			case $_qx_t in *"$NL"*) _qx_t=${_qx_t#*"$NL"} ;; *) _qx_t= ;; esac
+			_qx_n=${_qx_l%%=*}
+			case "$NL$OXAN$NL$OXAU$NL" in *"$NL$_qx_n$NL"*) continue ;; esac
+			setfattr -h -x "$_qx_n" -- "$_q_t" || return 1
+		done
+		# Its original's values, as getfattr's dump.
+		[ -n "$OXA" ] || continue
+		_qx_d="$_qx_d# file: $_q_t$NL"
+		_qx_t=$OXA
+		while [ -n "$_qx_t" ]; do
+			_qx_l=${_qx_t%%"$NL"*}
+			case $_qx_t in *"$NL"*) _qx_t=${_qx_t#*"$NL"} ;; *) _qx_t= ;; esac
+			_qx_d="$_qx_d${_qx_l%%=*}=0s${_qx_l#*=}$NL"
+		done
+		_qx_d="$_qx_d$NL"
+	done
+	[ -z "$_qx_d" ] || printf '%s' "$_qx_d" | setfattr -h --restore=-
+}
+
+# q_flags: flags and project ids (files; directories get theirs at the
+# end) from one lsattr over the temps, then a chattr per distinct change.
+q_flags() {
+	[ $HAVE_FL = 1 ] || {
+		_qf=0
+		while [ "$_qf" -lt "$QB" ]; do
+			q_load "$_qf"
+			_qf=$((_qf + 1))
+			ob "$_q_o"
+			[ "$OK" = file ] && set_flags "$_q_p" "$_q_o"
+		done
+		return 0
+	}
+	_qf=0 _qf_o=
+	set --
+	while [ "$_qf" -lt "$QB" ]; do
+		q_load "$_qf"
+		eval "QG_$_qf= QJ_$_qf="
+		ob "$_q_o"
+		if [ "$OK" = file ] && { [ "$OFLR" = 1 ] || [ -n "$OPROJ" ]; }; then
+			case $_q_t in *"$NL"*) return 1 ;; esac
+			set -- "$@" "$_q_t"
+			_qf_o="$_qf_o $_qf"
+		fi
+		_qf=$((_qf + 1))
+	done
+	[ $# -gt 0 ] || return 0
+	_qf_r=$(lsattr -dp -- "$@" 2>/dev/null) || return 1
+	lines_ok "$_qf_r" $# ok_lap || return 1
+	for _qf in $_qf_o; do
+		_qf_l=${_qf_r%%"$NL"*}
+		case $_qf_r in *"$NL"*) _qf_r=${_qf_r#*"$NL"} ;; *) _qf_r= ;; esac
+		q_load "$_qf"
+		ob "$_q_o"
+		set -- $_qf_l
+		flag_args "$2"
+		# Spaces in the arguments: as one value, "_" for each.
+		_qf_a=
+		[ -z "$FLARGS" ] || { _qf_a=${FLARGS# }; _qf_a=$(printf '%s' "$_qf_a" | sed 's/ /_/g'); }
+		_qf_j=
+		[ -n "$OPROJ" ] && [ "$1" != "$OPROJ" ] && _qf_j=$OPROJ
+		eval "QG_$_qf=\$_qf_a QJ_$_qf=\$_qf_j"
+	done
+	q_values J
+	for _qf_v in $QVALS; do q_exec J "$_qf_v" chattr -p "$_qf_v" -- || return 1; done
+	q_values G
+	for _qf_v in $QVALS; do
+		_qf_a=$(printf '%s' "$_qf_v" | sed 's/_/ /g')
+		q_exec G "$_qf_v" chattr $_qf_a -- || return 1
+	done
+	return 0
+}
+
+# q_identities: what each temp is (a rename keeps it), from one stat: the
+# object a later step finds at its path (learn). One by one if that
+# stat's output does not match the temps.
+q_identities() {
+	_qi=0 _qi_r=
+	set --
+	while [ "$_qi" -lt "$QB" ]; do
+		eval "_qi_t=\$QT_$_qi"
+		case $_qi_t in *"$NL"*) set --; break ;; esac
+		set -- "$@" "$_qi_t"
+		_qi=$((_qi + 1))
+	done
+	[ $# -gt 0 ] && _qi_r=$(stat -c "$STFMT" -- "$@" 2>/dev/null) || _qi_r=
+	[ -n "$_qi_r" ] && ! lines_ok "$_qi_r" "$QB" ok_stat && _qi_r=
+	_qi=0
+	while [ "$_qi" -lt "$QB" ]; do
+		q_load "$_qi"
+		_qi=$((_qi + 1))
+		if [ -n "$_qi_r" ]; then
+			_qi_l=${_qi_r%%"$NL"*}
+			case $_qi_r in *"$NL"*) _qi_r=${_qi_r#*"$NL"} ;; *) _qi_r= ;; esac
+			st_parse "$_qi_l"
+			eval "W_$_q_o=\$S_INO'|'\$S_BT'|'\$S_MNT"
+		else
+			learn "$_q_t" "$_q_o"
+		fi
+	done
+}
+
+# q_dirs_sync: the directories the batch renamed into, synced at once.
+q_dirs_sync() {
+	_qd=0 _qd_l=$NL
+	set --
+	while [ "$_qd" -lt "$QB" ]; do
+		eval "_qd_p=\$QP_$_qd"
+		_qd=$((_qd + 1))
+		dirof "$_qd_p"
+		case $_qd_l in *"$NL$DIR$NL"*) continue ;; esac
+		_qd_l=$_qd_l$DIR$NL
+		set -- "$@" "$DIR"
+	done
+	syncp "$@"
 }
 
 # ------------------------------------------------------------ output
@@ -1172,7 +2157,8 @@ tag() {
 }
 
 line() { # N STATUS WHY [unforceable]
-	eval "_ln=\$D_$1"
+	s_$1
+	_ln=$JD
 	tag "$2" "$3" "${4-}"
 	say "  $_ln$TAG"
 }
@@ -1241,16 +2227,23 @@ main() {
 
 	_m_n=0
 	while [ $_m_n -lt "$NSTEPS" ]; do
-		eval "V_$_m_n= T_$_m_n= RW_$_m_n= XS_$_m_n=0"
+		eval "V_$_m_n="
 		_m_n=$((_m_n + 1))
 	done
-	KN=0 NOTREST= CLEARED=0 ENDED=0 STRICT=0
-	decide_times
+	KN=0 NOTREST= CLEARED=0 ENDED=0 STRICT=0 NOTRUN=
+	if [ -z "$PENDING" ] || ! pending_times; then decide_times; fi
+	PROG_NEXT=
+
+	# Reads are cached for objects older than this (see mut).
+	RTHR=
+	[ $HAVE_NS = 1 ] && RTHR=$(date -u -d '-1 second' '+%Y-%m-%d %H:%M:%S.%N +0000' 2>/dev/null)
+	LSTAMP= CUR= PFP= PFS=
 
 	# Pass 1: every step as the steps before it would leave the host.
 	OVERLAY=1
 	_m_conf=0 _m_forceable=0 _m_todo=0 _m_done=0 _m_n=0
 	while [ $_m_n -lt "$NSTEPS" ]; do
+		progress checking $_m_n
 		check $_m_n
 		case $V in
 		done) _m_done=$((_m_done + 1)) ;;
@@ -1265,13 +2258,16 @@ main() {
 			fi
 			;;
 		esac
-		eval "V_$_m_n=\$V W1_$_m_n=\$WHY FC_$_m_n=\$FC"
+		eval "V_$_m_n=\$V R1_$_m_n=\$FC\$TRUST\$PST\$NL\$FST\$NL\$WHY"
+		[ "$V" = conflict ] && notrun $_m_n
 		_m_n=$((_m_n + 1))
 	done
 	if [ $DRY = 1 ] || { [ $_m_conf -gt 0 ] && [ $MODE = stop ]; } || [ $_m_todo = 0 ]; then
 		_m_n=0
 		while [ $_m_n -lt "$NSTEPS" ]; do
-			eval "_m_v=\$V_$_m_n _m_y=\$W1_$_m_n _m_f=\$FC_$_m_n"
+			eval "_m_v=\$V_$_m_n"
+			r1 $_m_n
+			_m_y=$WHY _m_f=$FC
 			_m_u=
 			[ "$_m_f" = 1 ] || _m_u=1
 			if [ $DRY = 1 ]; then
@@ -1296,27 +2292,39 @@ main() {
 		exit 0
 	fi
 
-	# Pass 2: each step checked again against the host, then run.
+	# Pass 2: each step run, on pass 1's verdict if it still holds
+	# (trusted), else checked again against the host first. DEV: a step
+	# went otherwise than pass 1 decided; every later one is checked again.
 	OVERLAY=0
 	clean_temps
-	_m_ran=0 _m_already=0 _m_skipped=0 _m_n=0
+	blobs_check
+	RAN=0 ALREADY=0 SKIPPED=0 _m_n=0 DEV=0 KLAST=
 	while [ $_m_n -lt "$NSTEPS" ]; do
+		progress step $_m_n
+		PFP=
 		load $_m_n
+		# A step related to a staged one sees the host after the batch.
+		batch_related && flush
 		[ "$K" = flag ] && end_times
-		check $_m_n
+		eval "_m_p1=\$V_$_m_n"
+		CUR=$_m_n
+		trusted $_m_n || { flush; load $_m_n; check $_m_n; }
 		_m_v=$V _m_y=$WHY
 		case $V in
 		done)
+			flush
 			eval "V_$_m_n=done RW_$_m_n=\$_m_y"
-			_m_already=$((_m_already + 1))
+			ALREADY=$((ALREADY + 1))
 			line $_m_n done "$_m_y"
 			;;
 		conflict)
 			if [ $MODE = force ] && [ "$FC" = 1 ]; then
 				_m_v=forced
 			else
+				flush
 				eval "V_$_m_n=skipped"
-				_m_skipped=$((_m_skipped + 1))
+				notrun $_m_n
+				SKIPPED=$((SKIPPED + 1))
 				_m_u=
 				[ "$FC" = 1 ] || _m_u=1
 				line $_m_n skipped "$_m_y" $_m_u
@@ -1328,6 +2336,9 @@ main() {
 			CLEARED=0
 			act $_m_n
 			_m_rc=$?
+			# Staged: the batch prints its line.
+			[ $_m_rc = 3 ] && { _m_n=$((_m_n + 1)); continue; }
+			flush
 			if [ $_m_rc = 0 ]; then
 				[ $CLEARED = 1 ] && _m_y="$_m_y${_m_y:+; }immutable/append-only cleared"
 				if [ "$_m_v" = forced ]; then
@@ -1337,21 +2348,35 @@ main() {
 					eval "V_$_m_n=ran"
 					line $_m_n ran "$_m_y"
 				fi
-				_m_ran=$((_m_ran + 1))
+				RAN=$((RAN + 1))
 			elif [ $_m_rc = 2 ]; then
+				DEV=1
 				eval "V_$_m_n=skipped"
-				_m_skipped=$((_m_skipped + 1))
+				notrun $_m_n
+				SKIPPED=$((SKIPPED + 1))
 				line $_m_n skipped "$ACT_ERR" 1
 			else
 				eval "V_$_m_n=failed"
+				notrun $_m_n
 				line $_m_n failed "${ACT_ERR:-error}"
-				say "stopped at a failed step: $_m_ran done, $_m_already already done, $_m_skipped skipped; run it again to go on"
+				say "stopped at a failed step: $RAN done, $ALREADY already done, $SKIPPED skipped; run it again to go on"
 				exit 1
 			fi
 		fi
+		eval "_m_st=\$V_$_m_n"
+		case "$_m_p1:$_m_st" in
+		ready:ran | forced:forced | done:done | conflict:skipped) ;;
+		*) DEV=1 ;;
+		esac
 		_m_n=$((_m_n + 1))
 	done
+	PFP=
 	end_times
+	# Durable before verify and the completion record: only the batches'
+	# temps and directories are synced as they go. A rerun after a crash
+	# checks every step again.
+	sync
+	CUR=
 
 	verify
 	if [ -n "$NOTREST" ]; then
@@ -1364,13 +2389,13 @@ main() {
 	fi
 	_m_w="rolled back"
 	_m_rc=0
-	if [ $_m_skipped -gt 0 ] || [ -n "$BAD" ] || [ -n "$NOTREST" ]; then
+	if [ $SKIPPED -gt 0 ] || [ -n "$BAD" ] || [ -n "$NOTREST" ]; then
 		_m_w="rolled back with exceptions"
 		_m_rc=4
 	fi
-	say "$_m_w $SHORT: $_m_ran step$(plural $_m_ran) done, $_m_already already done, $_m_skipped skipped; $VER path$(plural $VER) verified"
+	say "$_m_w $SHORT: $RAN step$(plural $RAN) done, $ALREADY already done, $SKIPPED skipped; $VER path$(plural $VER) verified"
 	if [ $_m_rc = 0 ]; then _m_st=finished; else _m_st=incomplete; fi
-	finish_pending $_m_st $_m_rc "$_m_ran" "$_m_already" "$_m_skipped" "$VER"
+	finish_pending $_m_st $_m_rc "$RAN" "$ALREADY" "$SKIPPED" "$VER"
 	exit $_m_rc
 }
 
@@ -1383,32 +2408,32 @@ verify() {
 	for _vf_o in $STARTS; do eval "VOK_$_vf_o=1 VCC_$_vf_o=0"; done
 	_vf_n=0
 	while [ "$_vf_n" -lt "$NSTEPS" ]; do
-		eval "_vf_v=\$V_$_vf_n _vf_k=\$K_$_vf_n _vf_o=\$O_$_vf_n _vf_y=\$Y_$_vf_n"
+		eval "_vf_v=\$V_$_vf_n"
+		s_$_vf_n
+		_vf_k=$JK _vf_o=$JO _vf_y=$JY
 		_vf_n=$((_vf_n + 1))
 		for _vf_x in $_vf_o $_vf_y; do
 			case $_vf_v in ran | done | forced) ;; *) eval "VOK_$_vf_x=0" ;; esac
 			case $_vf_k in restore | recreate | replace) eval "VCC_$_vf_x=1" ;; esac
 		done
 	done
+	# In groups of 100, their paths read at once (prefetch).
+	_vf_g= _vf_c=0
 	for _vf_o in $STARTS; do
-		eval "_vf_ok=\$VOK_$_vf_o _vf_cc=\$VCC_$_vf_o _vf_p=\$ST_$_vf_o"
+		eval "_vf_ok=\$VOK_$_vf_o"
 		[ "$_vf_ok" = 1 ] || continue
-		if ! look "$_vf_p" 0; then bad "$_vf_p" "cannot examine"; continue; fi
-		if ! holds "$_vf_o"; then
-			if ! { [ "$_vf_cc" = 1 ] && [ "$L" != absent ] && ! orig_differs "$_vf_o"; }; then
-				if [ "$L" = absent ]; then bad "$_vf_p" missing; else bad "$_vf_p" "another object is there"; fi
-				continue
-			fi
-		fi
-		if [ "$_vf_cc" = 1 ] && orig_differs "$_vf_o"; then
-			bad "$_vf_p" "$WHY differs from the original"
-			continue
-		fi
-		VER=$((VER + 1))
+		_vf_g="$_vf_g $_vf_o"
+		_vf_c=$((_vf_c + 1))
+		[ $_vf_c = 100 ] || continue
+		verify_objs $_vf_g
+		_vf_g= _vf_c=0
 	done
+	verify_objs $_vf_g
 	# Directory times put back (or found as the original already).
 	for _vf_n in $TIMES_STEPS; do
-		eval "_vf_v=\$V_$_vf_n _vf_w=\$RW_$_vf_n _vf_p=\$P_$_vf_n _vf_o=\$O_$_vf_n"
+		eval "_vf_v=\$V_$_vf_n _vf_w=\${RW_$_vf_n-}"
+		s_$_vf_n
+		_vf_p=$JP _vf_o=$JO
 		case $_vf_v in ran | forced) ;; done) [ -z "$_vf_w" ] || continue ;; *) continue ;; esac
 		[ $HAVE_NS = 1 ] || continue
 		ob "$_vf_o"
@@ -1419,13 +2444,41 @@ verify() {
 	# Removed names: the session's object is no longer there.
 	_vf_n=0
 	while [ "$_vf_n" -lt "$NSTEPS" ]; do
-		eval "_vf_v=\$V_$_vf_n _vf_k=\$K_$_vf_n _vf_o=\$O_$_vf_n _vf_p=\$P_$_vf_n"
+		eval "_vf_v=\$V_$_vf_n"
+		s_$_vf_n
+		_vf_k=$JK _vf_o=$JO _vf_p=$JP
 		_vf_n=$((_vf_n + 1))
 		case $_vf_k in remove | unlink) ;; *) continue ;; esac
 		case $_vf_v in ran | done | forced) ;; *) continue ;; esac
 		look "$_vf_p" 0 || continue
 		if holds "$_vf_o"; then bad "$_vf_p" "still there"; else VER=$((VER + 1)); fi
 	done
+}
+
+# verify_objs OBJ...: each object is at its start path (and, if a step
+# restored it, equals its original).
+verify_objs() {
+	[ $# -gt 0 ] || return 0
+	prefetch "$@"
+	for _vo in "$@"; do
+		ann "$_vo"
+		_vo_p=$JST
+		eval "_vo_cc=\$VCC_$_vo"
+		pf_use "$_vo" "$_vo_p"
+		if ! look "$_vo_p" 0; then bad "$_vo_p" "cannot examine"; continue; fi
+		if ! holds "$_vo"; then
+			if ! { [ "$_vo_cc" = 1 ] && [ "$L" != absent ] && ! orig_differs "$_vo"; }; then
+				if [ "$L" = absent ]; then bad "$_vo_p" missing; else bad "$_vo_p" "another object is there"; fi
+				continue
+			fi
+		fi
+		if [ "$_vo_cc" = 1 ] && orig_differs "$_vo"; then
+			bad "$_vo_p" "$WHY differs from the original"
+			continue
+		fi
+		VER=$((VER + 1))
+	done
+	pf_drop "$@"
 }
 
 bad() { BAD="$BAD  $1: $2
@@ -1438,31 +2491,24 @@ bad() { BAD="$BAD  $1: $2
 # (or this script again) finishes it.
 finish_pending() {
 	[ -n "$PENDING" ] || return 0
-	_fp_r=$(sed -n 's/^rollback=//p' "$PENDING")
-	_fp_s=$(sed -n 's/^state_dir=//p' "$PENDING")
-	_fp_d=$_fp_s/tx/$_fp_r
-	case $_fp_r in
-	"" | */* | . | .. | "$TX") _fp_d= ;;
-	esac
-	if [ -z "$_fp_d" ] || [ ! -f "$_fp_d/meta.json" ] ||
-		! grep -Eq '"kind": ?"rollback"' "$_fp_d/meta.json" ||
-		! grep -Eq "\"rolls_back\": ?\"$TX\"" "$_fp_d/meta.json"; then
+	if ! pending_rtx; then
 		warn "$PENDING names no rollback transaction of $TX; marker kept"
 		return 0
 	fi
+	_fp_d=$RTX_DIR
 	if ! {
 		printf 'v=1\nby=rollback.sh\nstatus=%s\nexit_code=%s\nend=%s\ndone=%s\nalready=%s\nskipped=%s\nverified=%s\n' \
 			"$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$3" "$4" "$5" "$6" > "$_fp_d/.completed.tmp" &&
-			sync -- "$_fp_d/.completed.tmp" &&
+			syncp "$_fp_d/.completed.tmp" &&
 			mv -f -T -- "$_fp_d/.completed.tmp" "$_fp_d/completed" &&
-			sync -- "$_fp_d"
+			syncp "$_fp_d"
 	}; then
 		rm -f -- "$_fp_d/.completed.tmp"
 		warn "cannot write $_fp_d/completed; marker kept"
 		return 0
 	fi
 	say "recorded the end in $_fp_d/completed"
-	rm -f -- "$PENDING" && sync -- "${PENDING%/*}" && say "removed the pending marker $PENDING"
+	rm -f -- "$PENDING" && syncp "${PENDING%/*}" && say "removed the pending marker $PENDING"
 	return 0
 }
 

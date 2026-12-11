@@ -16,6 +16,8 @@ tx/<txid>/
                    --script` rewrites it): the rollback plan as POSIX sh, reading
                    only `undo/` (invariant 4). Not part of the log: regenerated
                    from it, never read by Hostgraph
+  dir_times        rollback transactions only: which `times` steps the rollback
+                   applies, decided before its first action (see Resuming)
   completed        rollback transactions only: written by `rollback.sh --pending`
                    when it finished a rollback the binary did not (see Resuming)
 ```
@@ -442,8 +444,16 @@ original times in the same pass.
 
 Mutations of names that existed are synced before the action (invariant
 1); creates of new names are group-committed. After the action is
-durable (file and directory fsynced), `rb_done`; a step not run gets
-`rb_skipped` with the reason. At the end come `final` events for every
+durable, `rb_done`; a step not run gets `rb_skipped` with the reason.
+Steps run in batches of up to 256 independent steps (none touches a path
+at, above or beneath another's): the batch's blobs are made durable
+(`syncfs` of the state dir's filesystem), then its events are written
+and synced together, all before the batch's first action; the temp
+files of originals are written and their filesystems synced before any
+is renamed into place; after the actions those filesystems are synced
+again, then come the `rb_done` events. So within a batch a step's events
+may precede the actions of steps logged after it, and a crash can leave
+several logged steps without their action; a resumed run redoes them. At the end come `final` events for every
 path the rollback touched and a sync, then `meta.json`.
 
 **Resuming.** While a rollback runs, `/var/lib/hostgraph/pending/<its
@@ -452,7 +462,11 @@ txid>` exists (`key=value` lines: `v`, `rollback`, `rolls_back`,
 verification. The transaction's `rollback.sh` refuses to run while a
 marker names its transaction, unless given `--pending MARKER` (the boot
 unit's fallback when the binary is gone). Then it takes the conflict
-choice from the marker (unless given), removes the binary's leftover
+choice from the marker (unless given), the directory-times decision from
+the rollback's `dir_times` (`key=value` lines: `v=1`, `steps` the plan's
+step count, `times` the plan's `times` steps, `run` those it applies;
+written and synced before the marker; used only if `steps` and `times`
+match the script's plan, otherwise it decides again and says so), removes the binary's leftover
 temps (`.hostgraph-rb-<step>-<hex>` next to a step's path), and when it
 finishes (exit 0 or 4) writes `completed` into the rollback's transaction
 directory (the marker's `rollback`; never the session's), synced and

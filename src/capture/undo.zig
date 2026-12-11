@@ -34,6 +34,23 @@ pub const Store = struct {
     /// transaction. A hit here may skip the copy: the blob was durable
     /// before the syscall of the capture that wrote it continued.
     durable: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
+    /// Deferred sync (a rollback's batch): blobs are written and renamed
+    /// without fsync; the caller makes them durable with one syncfs, then
+    /// calls `commitPending`, before any event naming them is written.
+    defer_sync: bool = false,
+    pending: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
+
+    /// The deferred blobs are durable now (the caller synced the
+    /// filesystem): they count for deduplication like any other.
+    pub fn commitPending(s: *Store) void {
+        var it = s.pending.keyIterator();
+        while (it.next()) |k| s.durable.put(s.gpa, k.*, {}) catch {};
+        s.pending.clearRetainingCapacity();
+    }
+
+    fn known(s: *Store, d: [32]u8) bool {
+        return s.durable.contains(d) or (s.defer_sync and s.pending.contains(d));
+    }
 
     fn reason(s: *Store, comptime fmt: []const u8, args: anytype) Result {
         const r = std.fmt.bufPrint(&s.reason_buf, fmt, args) catch "error";
@@ -68,7 +85,7 @@ pub const Store = struct {
         if (whole) {
             var digest: [32]u8 = undefined;
             Sha256.hash(s.buf[0..first], &digest, .{});
-            if (s.durable.contains(digest)) {
+            if (s.known(digest)) {
                 s.stats.deduplicated_files += 1;
                 s.stats.captured_files += 1;
                 return .{ .saved = .{ .sha256 = std.fmt.bytesToHex(digest, .lower), .size = first } };
@@ -97,9 +114,11 @@ pub const Store = struct {
             h.update(s.buf[0..n]);
             sys.writeAll(tmp, s.buf[0..n]) catch return s.reason("undo store: write failed: errno {d}", .{sys.last_errno});
         }
-        const t0 = stats_mod.monoNs();
-        sys.fsync(tmp) catch return s.reason("undo store: fsync failed: errno {d}", .{sys.last_errno});
-        s.stats.fsync(.undo_blob, stats_mod.monoNs() - t0);
+        if (!s.defer_sync) {
+            const t0 = stats_mod.monoNs();
+            sys.fsync(tmp) catch return s.reason("undo store: fsync failed: errno {d}", .{sys.last_errno});
+            s.stats.fsync(.undo_blob, stats_mod.monoNs() - t0);
+        }
         sys.close(tmp);
         tmp_open = false;
 
@@ -121,7 +140,9 @@ pub const Store = struct {
         const e = sys.errnoOf(rc);
         if (e == sys.EEXIST) {
             s.stats.deduplicated_files += 1;
-            if (!s.durable.contains(digest)) {
+            if (s.defer_sync) {
+                if (!s.known(digest)) s.pending.put(s.gpa, digest, {}) catch {};
+            } else if (!s.durable.contains(digest)) {
                 // Left by a capture that failed after its rename: make the
                 // directory entry durable before relying on it.
                 const t1 = stats_mod.monoNs();
@@ -131,6 +152,9 @@ pub const Store = struct {
             }
         } else if (e != 0) {
             return s.reason("undo store: rename failed: errno {d}", .{e});
+        } else if (s.defer_sync) {
+            keep_tmp = true;
+            s.pending.put(s.gpa, digest, {}) catch {};
         } else {
             keep_tmp = true;
             const t1 = stats_mod.monoNs();
