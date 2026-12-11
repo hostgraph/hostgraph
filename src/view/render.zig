@@ -1154,7 +1154,10 @@ pub const Row = struct {
 pub fn rowCommand(a: std.mem.Allocator, m: *const Model) ![]const u8 {
     if (std.mem.eql(u8, m.meta.kind, "rollback")) {
         const t = Value.str(m.meta.raw.get("rolls_back")) orelse "?";
-        return std.fmt.allocPrint(a, "rollback {s}", .{if (std.mem.findScalarLast(u8, t, '-')) |i| t[i + 1 ..] else t});
+        const short = if (std.mem.findScalarLast(u8, t, '-')) |i| t[i + 1 ..] else t;
+        if (m.meta.raw.get("to_checkpoint")) |tc| if (tc == .object) if (Value.int(tc.get("n"))) |n|
+            return std.fmt.allocPrint(a, "rollback {s} --to {d}", .{ short, n });
+        return std.fmt.allocPrint(a, "rollback {s}", .{short});
     }
     if (std.mem.eql(u8, m.meta.kind, "shell")) {
         if (m.meta.shell) |sh| return std.fmt.allocPrint(a, "{s} (shell)", .{base(sh)});

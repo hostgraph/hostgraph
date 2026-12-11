@@ -43,11 +43,13 @@ has() { command -v "$1" >/dev/null 2>&1; }
 dirof() { DIR=${1%/*}; [ -n "$DIR" ] || DIR=/; }
 
 usage() {
-	say "usage: sh rollback.sh [--dry-run] [--skip-conflicts | --force]"
-	say "  undo Hostgraph transaction $SHORT ($TX) without Hostgraph"
+	say "usage: sh ${0##*/} [--dry-run] [--skip-conflicts | --force] [--to N|LABEL]"
+	say "  undo Hostgraph transaction $SHORT ($TX)$TO_SHOW without Hostgraph"
 	say "  --dry-run         check every step, change nothing"
 	say "  --skip-conflicts  run every step that does not depend on a conflict"
 	say "  --force           also overwrite changes made after the session where that is safe"
+	say "  --to N|LABEL      only back to checkpoint N (number or label): runs rollback-to-N.sh"
+	say "                    next to rollback.sh"
 	say "  --pending MARKER  finish an interrupted 'hostgraph rollback' (the boot unit's fallback)"
 	say "exit: 0 done, 1 error (run it again), 2 refused, 3 conflicts (nothing changed),"
 	say "      4 finished with steps skipped, not verified or not fully restored"
@@ -1230,6 +1232,73 @@ pending_times() {
 	say "directory times: as the interrupted rollback decided ($_pt_f)"
 }
 
+# pending_kept: --pending, after the binary was interrupted. The binary
+# records the times of each directory before its first entry change to
+# it (parent_before in its log) and puts them back at its end (endTimes);
+# a directory it already changed shows the binary's change now, so this
+# run's keep_dir would keep the wrong times. So each directory of the
+# plan's steps that the log records (same device and inode, its first
+# record) is kept now with the logged times. Not the paths of times steps
+# that run: the plan sets their times (the binary may have run the step,
+# which this run then finds done).
+pending_kept() {
+	[ $HAVE_NS = 1 ] && pending_rtx && [ -f "$RTX_DIR/events.jsonl" ] || return 0
+	_pk_r=$(sed -n 's/"\(to_\)\{0,1\}parent_before":{"id":{"dev":"\([0-9]*\):\([0-9]*\)","ino":\([0-9]*\),[^{}]*},"atime":"\([0-9][0-9.]*\)","mtime":"\([0-9][0-9.]*\)"/\
+@K \2 \3 \4 \5 \6\
+/gp' "$RTX_DIR/events.jsonl" | sed -n 's/^@K //p') || return 0
+	[ -n "$_pk_r" ] || return 0
+	while read -r _pk_ma _pk_mi _pk_i _pk_a _pk_m; do
+		# st_dev as stat %d prints it (the kernel's new_encode_dev).
+		_pk_d=$(((_pk_mi & 255) | (_pk_ma << 8) | ((_pk_mi >> 8) << 20)))
+		eval "_pk_v=\${PK_${_pk_d}_$_pk_i-}"
+		[ -n "$_pk_v" ] || eval "PK_${_pk_d}_$_pk_i=\"\$_pk_a \$_pk_m\""
+	done <<EOF
+$_pk_r
+EOF
+	_pk_t=$NL
+	for _pk_s in $TIMES_STEPS; do
+		eval "_pk_w=\$T_$_pk_s"
+		[ -n "$_pk_w" ] && continue
+		s_$_pk_s
+		_pk_t=$_pk_t$JP$NL
+	done
+	_pk_c=0
+	while [ "$_pk_c" -lt "$NTD" ]; do
+		eval "_pk_p=\$TD_$_pk_c"
+		_pk_c=$((_pk_c + 1))
+		pk_seed "$_pk_p"
+	done
+	_pk_c=0
+	while [ "$_pk_c" -lt "$NSTEPS" ]; do
+		s_$_pk_c
+		_pk_c=$((_pk_c + 1))
+		[ -n "$JF" ] || continue
+		dirof "$JF"
+		pk_seed "$DIR"
+	done
+}
+
+# pk_seed DIR: DIR kept with the times the binary's log recorded for it.
+pk_seed() {
+	case $_pk_t in *"$NL$1$NL"*) return 0 ;; esac
+	nosym "$1" || return 0
+	_ps=$(stat -c '%d %i' -- "$1" 2>/dev/null) || return 0
+	set -- "$1" $_ps
+	[ $# = 3 ] || return 0
+	eval "_ps_v=\${PK_$2_$3-}"
+	[ -n "$_ps_v" ] || return 0
+	st "$1" || return 0
+	[ "$S_INO" = "$3" ] || return 0
+	eval "_kd_l=\${KX_$S_INO-}"
+	for _kd in $_kd_l; do
+		eval "_kd_m=\$KD_$_kd"
+		[ "$_kd_m" = "$S_MNT" ] && return 0
+	done
+	_ps_a=${_ps_v% *} _ps_m=${_ps_v#* }
+	eval "KP_$KN=\$1 KI_$KN=\$S_INO KD_$KN=\$S_MNT KM_$KN=@\$_ps_m KA_$KN=@\$_ps_a KX_$S_INO=\"\$_kd_l $KN\""
+	KN=$((KN + 1))
+}
+
 # progress WHAT N: with --pending (the boot unit; console), "WHAT N/M"
 # every 5 seconds or so (the clock is read every 50 steps).
 progress() {
@@ -2165,10 +2234,37 @@ line() { # N STATUS WHY [unforceable]
 
 plural() { [ "$1" = 1 ] || printf s; }
 
+# cp_find ARG: CPN, the checkpoint ARG names: its number (digits), else
+# its label (exactly one checkpoint must have it).
+cp_find() {
+	CPN=
+	case $1 in
+	'' | *[!0-9]*) ;;
+	*)
+		_cf_n=${1#"${1%%[!0]*}"}
+		for _cf_i in $CPNS; do
+			[ "$_cf_i" = "$_cf_n" ] && { CPN=$_cf_i; return 0; }
+		done
+		refuse "$SHORT has no checkpoint $1 (checkpoints: ${CPNS:-none})"
+		;;
+	esac
+	_cf_hit=0
+	for _cf_i in $CPNS; do
+		cp_$_cf_i
+		if [ "$CPL" = "$1" ]; then
+			CPN=$_cf_i
+			_cf_hit=$((_cf_hit + 1))
+		fi
+	done
+	[ $_cf_hit = 1 ] && return 0
+	[ $_cf_hit = 0 ] && refuse "$SHORT has no checkpoint labelled '$1'"
+	refuse "$_cf_hit checkpoints of $SHORT are labelled '$1': give its number"
+}
+
 # ------------------------------------------------------------ main
 
 main() {
-	DRY=0 MODE=stop PENDING= _m_modes=0
+	DRY=0 MODE=stop PENDING= _m_modes=0 _m_to=0 _m_toarg=
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--dry-run) DRY=1 ;;
@@ -2179,18 +2275,42 @@ main() {
 			shift
 			PENDING=$1
 			;;
-		--to) refuse "--to is not available yet (phase 2, step 7); only a full rollback is" ;;
+		--to)
+			[ $# -gt 1 ] || { usage >&2; exit 2; }
+			shift
+			_m_to=1 _m_toarg=$1
+			;;
 		-h | --help) usage; exit 0 ;;
 		*) usage >&2; exit 2 ;;
 		esac
 		shift
 	done
 	[ $_m_modes -le 1 ] || { usage >&2; exit 2; }
+	case $0 in */*) _m_here=${0%/*} ;; *) _m_here=. ;; esac
+	# --to: rollback.sh hands over to the checkpoint's own script (its
+	# plan starts at the checkpoint); that script takes only its own.
+	if [ $_m_to = 1 ]; then
+		cp_find "$_m_toarg"
+		if [ -z "$TO_N" ]; then
+			[ -f "$_m_here/rollback-to-$CPN.sh" ] ||
+				refuse "no rollback-to-$CPN.sh next to $0 ('hostgraph rollback $SHORT --script' writes it)"
+			set --
+			[ $DRY = 1 ] && set -- --dry-run
+			case $MODE in
+			skip) set -- "$@" --skip-conflicts ;;
+			force) set -- "$@" --force ;;
+			esac
+			[ -n "$PENDING" ] && set -- "$@" --pending "$PENDING"
+			exec sh "$_m_here/rollback-to-$CPN.sh" "$@"
+		fi
+		[ "$CPN" = "$TO_N" ] || refuse "${0##*/} rolls back to checkpoint $TO_N only; for checkpoint $CPN run rollback.sh --to $CPN"
+	fi
 	[ "$(id -u)" = 0 ] || refuse "must run as root"
 	tools
-	case $0 in */*) _m_here=${0%/*} ;; *) _m_here=. ;; esac
+	# The session's saved originals: next to the script (or where BLOBS
+	# says, for a rollback's own script), else in the state dir.
 	UNDO=$STATE_DIR/tx/$TX/undo
-	[ -n "$_m_here" ] && [ -d "$_m_here/undo" ] && UNDO=$_m_here/undo
+	[ -n "$_m_here" ] && [ -d "$_m_here/$BLOBS/undo" ] && UNDO=$_m_here/$BLOBS/undo
 
 	# A Hostgraph rollback of this transaction that did not finish has a
 	# pending marker; `hostgraph recover` finishes it (or this script with
@@ -2198,6 +2318,11 @@ main() {
 	if [ -n "$PENDING" ]; then
 		[ -f "$PENDING" ] && grep -qx "rolls_back=$TX" "$PENDING" ||
 			refuse "$PENDING is not a pending rollback of $TX"
+		# The marker names the script of its plan (a rollback to a
+		# checkpoint has another plan than rollback.sh).
+		_m_rs=$(sed -n 's/^rollback_sh=//p' "$PENDING")
+		[ -n "$_m_rs" ] && [ "$(stat -L -c '%d %i' -- "$0" 2>/dev/null)" = "$(stat -L -c '%d %i' -- "$_m_rs" 2>/dev/null)" ] ||
+			refuse "$PENDING is for $_m_rs, not $0"
 		# Go on as the interrupted rollback started, unless told otherwise
 		# (like `hostgraph rollback TX` again).
 		if [ $_m_modes = 0 ]; then
@@ -2213,7 +2338,7 @@ main() {
 			[ -f "$_m_p" ] || continue
 			if grep -qx "rolls_back=$TX" "$_m_p"; then
 				set -f
-				refuse "a rollback of $SHORT by hostgraph did not finish ($_m_p): run 'hostgraph recover'; without the hostgraph binary: sh $0 --pending $_m_p"
+				refuse "a rollback of $SHORT by hostgraph did not finish ($_m_p): run 'hostgraph recover'; without the hostgraph binary: sh $(sed -n 's/^rollback_sh=//p' "$_m_p") --pending $_m_p"
 			fi
 		done
 		set -f
@@ -2221,7 +2346,7 @@ main() {
 
 	if [ -n "$REFUSED" ]; then refuse "rollback of $TX refused: $REFUSED"; fi
 	if [ $DRY = 1 ]; then _m_w="rollback plan for"; else _m_w="rolling back"; fi
-	say "$_m_w $SHORT ($TITLE): $NSTEPS action$(plural "$NSTEPS"), by rollback.sh"
+	say "$_m_w $SHORT ($TITLE)$TO_SHOW: $NSTEPS action$(plural "$NSTEPS"), by rollback.sh"
 	tool_notes
 	left
 
@@ -2232,6 +2357,7 @@ main() {
 	done
 	KN=0 NOTREST= CLEARED=0 ENDED=0 STRICT=0 NOTRUN=
 	if [ -z "$PENDING" ] || ! pending_times; then decide_times; fi
+	[ -n "$PENDING" ] && [ $DRY = 0 ] && pending_kept
 	PROG_NEXT=
 
 	# Reads are cached for objects older than this (see mut).
@@ -2288,6 +2414,8 @@ main() {
 			exit 0
 		fi
 		say "nothing to do: every step is already done"
+		# The binary may have ended its steps but not its directory times.
+		[ -n "$PENDING" ] && end_times
 		finish_pending finished 0 0 "$_m_done" 0 0
 		exit 0
 	fi
@@ -2393,7 +2521,7 @@ main() {
 		_m_w="rolled back with exceptions"
 		_m_rc=4
 	fi
-	say "$_m_w $SHORT: $RAN step$(plural $RAN) done, $ALREADY already done, $SKIPPED skipped; $VER path$(plural $VER) verified"
+	say "$_m_w $SHORT$TO_AT: $RAN step$(plural $RAN) done, $ALREADY already done, $SKIPPED skipped; $VER path$(plural $VER) verified"
 	if [ $_m_rc = 0 ]; then _m_st=finished; else _m_st=incomplete; fi
 	finish_pending $_m_st $_m_rc "$RAN" "$ALREADY" "$SKIPPED" "$VER"
 	exit $_m_rc

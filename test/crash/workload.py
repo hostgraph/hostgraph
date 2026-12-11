@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""Crash-test workload (phase 2, step 6). Deterministic: the same tree and
-the same changes on every run, so fingerprints compare across runs.
+"""Crash-test workload (phase 2, steps 6 and 7). Deterministic: the same
+tree and the same changes on every run, so fingerprints compare across runs.
 
   workload.py setup ROOT...    build the tree under each ROOT (removed first)
-  workload.py mutate ROOT...   the session's changes (run under hostgraph);
+  workload.py mutate ROOT...   the session's changes (run under hostgraph,
+                               with CRASH_HG the hostgraph binary and
+                               CRASH_HGCHECK test/e2e/hgcheck.py);
                                prints what it changed
+
+mutate sets checkpoint 1 ("mid") after the writes and half the removals,
+with a file open for appending across it (a `held` event), and prints the
+trees' fingerprint at that moment (lines `cpfp ...`, as node.sh's fp).
+After it, files written before are changed again (appended, unlinked,
+renamed over, xattrs, flags), so a rollback --to 1 restores the state at
+the checkpoint, not before the session.
 
 The first ROOT gets the big tree, every other ROOT a small one (e.g.
 /etc/hostgraph-test/crash). mutate writes about 2000 originals, removes
@@ -133,6 +142,7 @@ class Dirs:
             for d, _, _ in os.walk(root):
                 self.cur[d] = d
         self.touched = {}  # original path -> paths touched under
+        self.after = None  # touched after the checkpoint (original paths)
 
     def orig(self, path):
         for o, c in self.cur.items():
@@ -144,6 +154,8 @@ class Dirs:
         o = self.orig(parent)
         if o is not None:
             self.touched.setdefault(o, set()).add(parent)
+            if self.after is not None:
+                self.after.add(o)
 
     def renamed(self, src, dst):
         self.entry(os.path.dirname(src))
@@ -154,15 +166,42 @@ class Dirs:
                 self.cur[o] = dst + c[len(src):]
         if moved is not None:
             self.touched.setdefault(moved, set()).add(dst)
+            if self.after is not None:
+                self.after.add(moved)
+
+    def checkpoint(self):
+        self.after = set()
 
     def no_final(self):
         return sorted(o for o, ps in self.touched.items() if self.cur[o] not in ps)
+
+    def no_final_to(self):
+        """As no_final, among the directories a rollback --to the
+        checkpoint touches: those touched after it. Their `final` comes
+        from the whole session (the paths touched before count too)."""
+        return sorted(o for o in self.after if self.cur[o] not in self.touched[o])
+
+
+def checkpoint(roots):
+    """Checkpoint 1 "mid", then the fingerprint of the trees (node.sh's fp
+    format), printed with the prefix `cpfp `: the state a rollback --to 1
+    restores. Reading changes nothing the fingerprint covers."""
+    subprocess.run([os.environ["CRASH_HG"], "checkpoint", "mid"], check=True,
+                   stdout=subprocess.DEVNULL)
+    for i, root in enumerate(roots):
+        if i:
+            print("cpfp == %s" % root)
+        out = subprocess.run([sys.executable, "-I", os.environ["CRASH_HGCHECK"], "treefp", root],
+                             check=True, stdout=subprocess.PIPE).stdout
+        for line in out.decode("utf-8", "surrogateescape").splitlines():
+            print("cpfp " + line)
 
 
 def mutate(roots):
     dirs = Dirs(roots)
     stats = dict(written=0, removed=0, renamed=0, renamed_over=0, dir_renames=0,
-                 xattrs=0, flags=0, meta=0, created=0)
+                 xattrs=0, flags=0, meta=0, created=0, after_cp_appended=0,
+                 after_cp_removed=0)
     big = roots[0]
     _, files = big_layout()
     files = [os.path.join(big, f) for f in files]
@@ -191,10 +230,30 @@ def mutate(roots):
             os.rename(tmp, p)
             dirs.entry(os.path.dirname(p))
         stats["written"] += 1
-    for p in removed:
+    def unlink(p):
         os.unlink(p)
         dirs.entry(os.path.dirname(p))
         stats["removed"] += 1
+    for p in removed[:250]:
+        unlink(p)
+
+    # Open for appending across the checkpoint: saved then (`held`).
+    held = open(written[-1], "ab", buffering=0)
+    held.write(b"# before the checkpoint\n")
+    checkpoint(roots)
+    dirs.checkpoint()
+    held.write(b"# after the checkpoint\n")
+
+    for p in removed[250:]:
+        unlink(p)
+    # Changed before the checkpoint and again after it.
+    for p in written[1000:1100]:
+        with open(p, "ab") as fh:
+            fh.write(b"# after the checkpoint\n")
+        stats["after_cp_appended"] += 1
+    for p in written[1500:1550]:
+        unlink(p)
+        stats["after_cp_removed"] += 1
     for i, p in enumerate(renamed):
         if i < 50:  # over an existing (written) file
             q = written[i * 7]
@@ -273,7 +332,9 @@ def mutate(roots):
                 fh.write(b"added\n")
             dirs.entry(os.path.join(root, "c%d" % i))
             stats["created"] += 1
-    return stats, dirs.no_final()
+    held.write(b"# at the end\n")
+    held.close()
+    return stats, dirs.no_final(), dirs.no_final_to()
 
 
 def main():
@@ -284,9 +345,10 @@ def main():
         for i, root in enumerate(roots):
             setup(root, i == 0)
     else:
-        s, no_final = mutate(roots)
+        s, no_final, no_final_to = mutate(roots)
         # Printed, not written: a file written in the session is rolled back.
         print("no_final " + json.dumps(no_final))
+        print("no_final_to " + json.dumps(no_final_to))
         print(" ".join("%s=%d" % kv for kv in s.items()))
 
 

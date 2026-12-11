@@ -311,7 +311,7 @@ pub fn list(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
         defer freeTx(gpa, m);
         const st = render.status(m, supervisorAlive(m));
         if (rollbackOf(m)) |target| if (!rolled.contains(target)) {
-            rolled.put(a, a.dupe(u8, target) catch return 1, rollbackState(st)) catch return 1;
+            rolled.put(a, a.dupe(u8, target) catch return 1, rollbackState(a, st, m.meta.raw)) catch return 1;
         };
         var row = render.rowOf(a, m, st, lst) catch return 1;
         // The row outlives the model: copy its strings.
@@ -340,12 +340,16 @@ fn rollbackOf(m: *const model.Model) ?[]const u8 {
 }
 
 /// How a transaction stands after its newest rollback, from that
-/// rollback's own status.
-fn rollbackState(st: []const u8) []const u8 {
-    if (std.mem.eql(u8, st, "finished")) return "rolled back";
-    if (std.mem.eql(u8, st, "incomplete")) return "rolled back, with exceptions";
-    if (std.mem.eql(u8, st, "running")) return "rolling back";
-    return "rollback interrupted";
+/// rollback's own status and target ("rolled back to checkpoint 2").
+fn rollbackState(a: std.mem.Allocator, st: []const u8, raw: Value) []const u8 {
+    var to: []const u8 = "";
+    if (raw.get("to_checkpoint")) |tc| if (tc == .object) if (Value.int(tc.get("n"))) |n| {
+        to = std.fmt.allocPrint(a, " to checkpoint {d}", .{n}) catch "";
+    };
+    if (std.mem.eql(u8, st, "finished")) return std.fmt.allocPrint(a, "rolled back{s}", .{to}) catch "rolled back";
+    if (std.mem.eql(u8, st, "incomplete")) return std.fmt.allocPrint(a, "rolled back{s}, with exceptions", .{to}) catch "rolled back, with exceptions";
+    if (std.mem.eql(u8, st, "running")) return std.fmt.allocPrint(a, "rolling back{s}", .{to}) catch "rolling back";
+    return std.fmt.allocPrint(a, "rollback{s} interrupted", .{to}) catch "rollback interrupted";
 }
 
 pub fn show(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) u8 {
@@ -384,7 +388,7 @@ pub fn show(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
             defer freeTx(gpa, rm);
             const target = rollbackOf(rm) orelse continue;
             if (!std.mem.eql(u8, target, id)) continue;
-            const line = std.fmt.allocPrint(a, "{s} by {s} (hostgraph show {s})\n", .{ rollbackState(render.status(rm, supervisorAlive(rm))), x, shortOf(x) }) catch break;
+            const line = std.fmt.allocPrint(a, "{s} by {s} (hostgraph show {s})\n", .{ rollbackState(a, render.status(rm, supervisorAlive(rm)), rm.meta.raw), x, shortOf(x) }) catch break;
             sys.writeAll(1, line) catch {};
         }
     }

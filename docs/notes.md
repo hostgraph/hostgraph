@@ -577,6 +577,46 @@ a script that no longer exists. Times vary a lot between iterations
 (how much of the rollback the crash left to do), so they say nothing
 about the two scripts' speed. With the binary, the boot unit took 0-8 s.
 
+### Rollback crash test with `--to` (phase 2, step 7)
+
+`CRASH_TO=1 test/crash/rollback-crash.sh all` (defaults: every failpoint
+once, 20 recovered random crashes, 3 nobin) at fea2214 (branch
+`step7-wip`). The workload (`test/crash/workload.py`) sets checkpoint 1
+after its writes and half its removals, with a file held open across it,
+prints the trees' fingerprint there, then changes files written before
+again. The crashed rollback is `rollback --to 1` (1778 plan steps);
+after recovery the trees must equal that run's checkpoint fingerprint
+(except the mtimes of the 15 directories without a `final`,
+`no_final_to`), then a full rollback must give the state before the
+session (`chained`); after a nobin iteration, where `rollback.sh`
+finished the `--to`, it must be refused (it records nothing to plan
+from). Every iteration passed, none unreachable:
+
+| Target | Failpoints | Random (recovered) | Missed (rerun + ended first) | Nobin (by rollback.sh) | Chained ok / refused | Reference `--to` |
+|---|---|---|---|---|---|---|
+| hg-sandbox (7.0) | 5 | 22 (20) | 2 + 0 | 3 (3) | 27 / 3 | 1.73 s |
+| hg-u24 (6.8) | 5 | 23 (20) | 1 + 2 | 3 (3) | 28 / 3 | 1.99 s |
+| hg-u24 (5.15) | 5 | 28 (20) | 3 + 5 | 3 (3) | 33 / 3 | 2.18 s |
+| hg-deb13 (6.12) | 5 | 22 (20) | 2 + 0 | 3 (3) | 27 / 3 | 1.83 s |
+
+Nobin, boot unit time (s) for after-wal / after-rename / before-rb-done:
+hg-sandbox 61.3 / 66.6 / 44.9, hg-u24 (6.8) 14.2 / 13.3 / 24.6, hg-u24
+(5.15) 19.5 / 35.5 / 32.4, hg-deb13 34.0 / 35.3 / 20.4. The reference's
+chained full rollback restored every directory's times
+(`chained_no_final_mtimes=0`): before the checkpoint no directory had
+been renamed, so each has a `final` within the range.
+
+Two bugs found on the way, fixed before this run (phase-2.md step 7, As
+built): `rollback.sh --pending` kept the interrupted binary's time on a
+directory without a `times` step (first sandbox trial, nobin-after-wal);
+a resumed rollback recorded no `final` for directories whose times its
+interrupted run had already put back, the `utimes` lost with the crash
+(first matrix run, hg-u24 random; that run was stopped, its logs are not
+counted). Logs, on the maintainer's Mac only: `test/crash/logs.run-step7-fea2214`
+(this run), `logs.try-step7-c3e` and `logs.stopped-step7-6a8790c` (the
+two that found the bugs). `step7-wip` is kept after the squash, as
+`step6-wip` is.
+
 ### For phase 2 (not now)
 
 - XFS and btrfs numbers: loop-mounted filesystems on hg-sandbox for the state
@@ -656,7 +696,8 @@ Capture and correctness:
   ("its state at session end is not recorded"): they become the time of
   the rollback. Accepted (best effort, phase 2 step 4b). In the crash
   workload: 15 directories, computed independently by
-  `test/crash/workload.py` (`no_final`). Fix, for step 8 or later: at
+  `test/crash/workload.py` (`no_final`; for `rollback --to 1`, also 15,
+  `no_final_to`). Fix, for step 8 or later: at
   session end, find such a directory's end path by replaying the later
   renames of its ancestors, and record its `final` there.
 - **chroot / per-process root**: resolution uses `/proc/<pid>/root`, but
@@ -717,7 +758,21 @@ Capture and correctness:
   session replaced and leaves the other name on the old inode, so the two
   names are no longer linked. Restores in place (nlink > 1) keep links.
 - **Inherited writable fds** are recorded as `uncaptured` (regular files only);
-  writes through them are not seen.
+  writes through them are not seen. At a checkpoint they are saved like
+  any held file, but `rollback --to` leaves them as they are (listed:
+  "open for writing since before the session, never restored").
+- **Directory times after `--to`** for directories the session created
+  before the checkpoint: capture records `parent_before` (a directory's
+  times before an entry change) only for directories that existed before
+  the session, so when such a directory's entries change after the
+  checkpoint, `rollback --to` cannot put its times back and it keeps the
+  rollback's. Fix: record `parent_before` for every directory on its
+  first entry change of a capture interval after the first one.
+- **`rollback.sh` leaves no record a later rollback can plan from.** It
+  appends nothing to the rollback's log (only `completed`), so after
+  `rollback.sh --to N` the binary refuses to go further back, and a
+  script further back sees the first run's changes as conflicts
+  (phase 2 step 7, `docs/rollback.md` -> Back to a checkpoint).
 - **Orphans**: a process reparented to the supervisor before its first
   filtered syscall has unknown ancestry: `chain` is `[root, "?", ...]`.
 - **Step labels are hooks, not enforcement**: a bash session can remove or

@@ -329,12 +329,16 @@ echo "--- pending marker: finishing a rollback the binary did not"
 # first temp file. The script refuses without --pending; with it, it
 # takes --force from the marker, removes the binary's temp, finishes,
 # records the end in the rollback's transaction and removes the marker.
+# The binary's temp changed the directory (which has no times step: the
+# session changed no entries in it); the script puts back the times the
+# binary's log recorded before that change (pending_kept).
 D=$E/p
 rm -rf "$D"
 mkdir -p "$D"
 printf 'one\n' > "$D/f"
 printf 'two\n' > "$D/g"
-treefp "$D" --no-mtime . > "$S/p-before-nm.fp"
+touch -d '2021-01-02 03:04:05.123456789' "$D"
+treefp "$D" > "$S/p-before.fp"
 hg -- bash -c "printf x >> $D/f; printf y >> $D/g" || die "session failed"
 TX=$(basename "$(txdir)")
 printf 'later\n' >> "$D/g"
@@ -358,9 +362,8 @@ grep -q 'conflicts: as the interrupted rollback started (--force)' "$S/sh.out" |
 grep -q "^removed $D/\.hostgraph-rb-0-.* (left by an interrupted rollback)" "$S/sh.out" || die "the binary's temp not removed"
 [ -e "$M" ] && die "--pending left the marker"
 ls -A "$D" | grep -q '^\.hostgraph-rb-' && die "temp left after --pending"
-# The binary's run changed the directory before the script took over.
-treefp "$D" --no-mtime . | diff "$S/p-before-nm.fp" - >&2 \
-    || die "tree differs after --pending"
+treefp "$D" | diff "$S/p-before.fp" - >&2 \
+    || die "tree differs after --pending (the directory's times too)"
 grep -qx 'status=finished' "$STATE/tx/$RID/completed" || { cat "$STATE/tx/$RID/completed"; die "no completion record"; }
 grep -qx 'by=rollback.sh' "$STATE/tx/$RID/completed" || die "completion record: by"
 [ -e "$STATE/tx/$TX/completed" ] && die "completion record in the session's transaction"

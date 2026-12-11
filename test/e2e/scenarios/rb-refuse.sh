@@ -2,7 +2,7 @@
 # transaction that is still running, while another session runs, while
 # another rollback holds the lock, a transaction that changed the package
 # database (until 2b), a log without rollback data (before phase 2), --to
-# (step 7).
+# a checkpoint the transaction does not have (rb-checkpoint has the rest).
 source "$E2E/lib.sh"
 setup rb-refuse
 CLEANUP_HOOK='pkill -KILL -f "sleep 31.5" ; for c in /sys/fs/cgroup/hostgraph/*/; do [ -d "$c" ] && [ "$(sed -n "s/populated //p" $c/cgroup.events)" = 0 ] && rmdir "$c"; done'
@@ -19,7 +19,7 @@ expect_refused() { # what pattern ARGS...
     [ "$(cat "$E/f")" = "$(printf 'f0\nf1')" ] || die "$what: the file changed"
 }
 expect_refused "inside a session" "rollback must run outside any session" hg -- "$HG_BIN" rollback --state-dir "$STATE" "$TX"
-expect_refused "--to" "rollback --to is not available yet" rb "$TX" --to 1
+expect_refused "--to" "has no checkpoints" rb "$TX" --to 1
 
 "$HG_BIN" trace --state-dir "$STATE" -- sleep 31.5 > /dev/null 2>&1 &
 bg=$!
