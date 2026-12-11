@@ -241,7 +241,7 @@ const Gen = struct {
             \\
             \\# ------------------------------------------------------------ objects
             \\# o_N: OK kind; OR 1 if its original state is recorded: OMODE OUID OGID
-            \\# OSHA OSIZE OLINK, OXA its xattrs (name=base64, sorted; OXAR 1 if
+            \\# OSHA OSIZE ONL (link count) OLINK, OXA its xattrs (name=base64, sorted; OXAR 1 if
             \\# recorded, OXAN the names, OXAU names not readable then), OFL its
             \\# flags (lsattr letters; OFLR 1 if recorded), OPROJ, OAT/OMT atime and
             \\# mtime (epoch, for touch), OMTS the mtime as `stat -c %y` prints it;
@@ -542,6 +542,7 @@ const Gen = struct {
             try g.num("OGID", r.get("gid"));
             try g.assign("OSHA", Value.str(r.get("sha256")) orelse "", " ");
             try g.num("OSIZE", r.get("size"));
+            try g.num("ONL", r.get("nlink"));
             try g.assign("OLINK", Value.str(r.get("link")) orelse "", "\n\t");
             try g.xattrs(r);
             try g.flags("OFLR", "OFL", r);
@@ -551,7 +552,7 @@ const Gen = struct {
             try g.assign("OMTS", try statTimeOf(g.a, Value.str(r.get("mtime"))), "\n\t");
         } else {
             try g.assign("OK", ob.kind, " ");
-            try g.w("OR=0 OMODE= OUID= OGID= OSHA= OSIZE= OLINK=\n\tOXAR=0 OXA= OXAN= OXAU= OFLR=0 OFL= OPROJ= OAT= OMT= OMTS=\n\t");
+            try g.w("OR=0 OMODE= OUID= OGID= OSHA= OSIZE= ONL= OLINK=\n\tOXAR=0 OXA= OXAN= OXAU= OFLR=0 OFL= OPROJ= OAT= OMT= OMTS=\n\t");
         }
         const t = ob.origTimes();
         try g.assign("OTAT", try epoch(g.a, if (t) |x| Value.str(x.get("atime")) else null), " ");
@@ -962,7 +963,7 @@ test "render: data, overlay functions and quoting" {
     try t.expect(std.mem.indexOf(u8, s, "s_3() { JK=restore JP='/e/g' ") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_3() { case $RP in '/e/g') R=virt RO=1 ;; esac; }\n") != null);
     // Objects: original, identity, final with flags (i and e: only i compared).
-    try t.expect(std.mem.indexOf(u8, s, "OK='file' OR=1 OMODE=420 OUID=0 OGID=0 OSHA='bb' OSIZE=3 OLINK=''\n\tOXAR=1 OXA='' OXAN='' OXAU=''\n") != null);
+    try t.expect(std.mem.indexOf(u8, s, "OK='file' OR=1 OMODE=420 OUID=0 OGID=0 OSHA='bb' OSIZE=3 ONL=1 OLINK=''\n\tOXAR=1 OXA='' OXAN='' OXAU=''\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "OMTS='1970-01-01 00:00:05.000000000 +0000'") != null);
     try t.expect(std.mem.indexOf(u8, s, "IINO='1002' IMNT='/' IBT='1970-01-01 00:16:40.000000002 +0000' IGEN=''") != null);
     try t.expect(std.mem.indexOf(u8, s, "FS=1 FK='file' FMODE=420 FUID=0 FGID=0 FSHA='cc' FSIZE=1 FLINK=''") != null);

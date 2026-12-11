@@ -1177,6 +1177,56 @@ rollback refused; the same through `rollback.sh`. The crash tests of step
   original back with `link()` instead of a copy, so the two names are one
   inode again.
 
+**As built:**
+
+- **Further back after `rollback.sh` finished a rollback** (asked for
+  with step 8; was refused in step 7). A rollback that the boot unit's
+  `rollback.sh --pending` finished has a `completed` record and no
+  `final` events. `chainFor` (`src/cmd/rollback.zig`) now plans from it:
+  `ChainSource.scriptLeft` rebuilds that rollback's plan (same session
+  events, checkpoint and chain before it), checks it against the host
+  (`exec.Run.check`), and `Run.endState` turns the steps found done
+  (`why` empty) into `final` events: the step's path, and for structural
+  steps the source and both parents, with their live state, unless the
+  path's ctime is after `completed`'s `end`. Those stand in for the
+  missing log in `model.Range.later`. Refused as before when `completed`
+  says `incomplete`, or the record or plan cannot be read. The header
+  of the new rollback says it ("rebuilt from its plan and the host
+  now"). `rb-checkpoint` (crash after the WAL of `--to 1`, script
+  finishes, full binary rollback ok; and with a later local edit, a
+  conflict on that file) and the crash test's nobin iterations
+  (`chained=ok` now required).
+- **Not done: a full `rollback.sh` after its own `--to`** (the second
+  request; not cheap, `docs/notes.md` -> Known gaps has the design).
+- **Hard links broken by a rename-over** come back as one inode: a
+  `recreate`/`replace` of a file whose original had `nlink` > 1 looks
+  in the same directory for a name holding the original inode with its
+  identity, content and metadata unchanged and puts the original back
+  as a `link` of it (WAL: a `link` event for the temp name instead of a
+  `create`; the rename and `identity` as usual). If the temp's identity
+  is not the original's, it falls back to a copy. `rollback.sh` does the
+  same (`link_src`, object data `ONL`). Found on the way: the planner
+  put an original with two names in the log back under one name only
+  (the `where` of the object; the other name stayed missing). Fixed with
+  per-object name counts (`nnames`) and objects put back anew
+  (`fresh`); unit test "an object with two names in the log is restored
+  under both". `holds` accepts the recorded identity as well as a copy's
+  (a name still holding the original next to one replaced by a copy).
+  Cases in `test/e2e/cases/rb-hardlink.sh`, run by `rb-hardlink` and
+  `rb-script`.
+- **`list` / `show` of rollback transactions**: STEPS is the plan's
+  action count (meta `summary.steps`, else the highest `rb_step` + 1),
+  `list --json` adds `actions`; the command column is never cut for a
+  rollback; moves back are `R a → b  moved back` (a `rename` with no
+  `before` and no `prior` has an existing source); `show` says "N paths
+  by M actions, K states saved first"; `--tree` labels groups "undoing
+  step N of <short id>".
+- **`--dry-run` prints the general limits** (`plan.limits_text`)
+  before its summary line.
+- **Deferred: `final` for directories moved by an ancestor** (session
+  end in the supervisor; crash workload counts). `docs/notes.md` ->
+  Known gaps.
+
 **Known limits, printed by `rollback --dry-run` and documented**: inode
 numbers and ctime change; directory times are put back only when the
 directory is unchanged since the session ended (else kept as they were

@@ -243,7 +243,7 @@ wait
 # by rollback.sh from the boot unit, nobin-ident identical. unreachable:
 # every test machine unreachable (provider), not counted as failed.
 # chained (CRASH_TO=1): the full rollback after the recovered --to gave
-# the reference's state, or was refused after rollback.sh finished it.
+# the state before the session (also after rollback.sh finished the --to).
 printf '\n%-14s %9s %6s %9s %9s %6s %11s %5s %9s %11s %11s %7s %4s\n' target failpoint random recovered identical reruns ended-first nobin nobin-rec nobin-ident unreachable chained fail
 rc=0
 for t in $targets; do
@@ -258,7 +258,7 @@ for t in $targets; do
             if (res == "unreachable") { unr++; delete v; next }
             ok = (res == "ok")
             if (!ok) fail++
-            if (ok && (v["chained"] == "ok" || v["chained"] == "refused")) ch++
+            if (ok && v["chained"] == "ok") ch++
             if (mode ~ /^nobin-/) {
                 nb++
                 if (ok && v["unit_ran"] == "yes" && v["by"] == "rollback.sh") nbrec++

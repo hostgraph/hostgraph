@@ -255,6 +255,18 @@ pub fn completedStatus(state_dir: []const u8, id: []const u8, buf: []u8) ?[]cons
     return null;
 }
 
+/// The `end` in a rollback transaction's `completed` record (UTC,
+/// seconds), as milliseconds since the epoch; null without one.
+pub fn completedEndMs(state_dir: []const u8, id: []const u8) ?i64 {
+    var pb: [4096]u8 = undefined;
+    const p = std.fmt.bufPrintSentinel(&pb, "{s}/tx/{s}/completed", .{ state_dir, id }, 0) catch return null;
+    var buf: [1024]u8 = undefined;
+    const body = sys.readFile(p, &buf) catch return null;
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |l| if (std.mem.startsWith(u8, l, "end=")) return model.parseTsMs(l["end=".len..]);
+    return null;
+}
+
 fn freeTx(gpa: std.mem.Allocator, m: *model.Model) void {
     m.deinit();
     gpa.destroy(m);

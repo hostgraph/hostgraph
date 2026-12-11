@@ -431,7 +431,11 @@ it inverts):
   rename has no `id`), then `identity` of the new object with `of` (the
   create) and `rb_obj` (the plan's object number in TX). The one
   exception to the identity rule above: this rename comes between the
-  create and its identity;
+  create and its identity. When the original inode is still under
+  another name in the same directory, unchanged (a file that had other
+  hard links), the temp name is a `link` of it instead (`target`: that
+  name; no content to save), group-committed like a create, with the
+  same rename and `identity` (the original's own identity);
 - a restore in place (metadata only, or content when other hard links
   share the inode): `setattr` or `write` with `id` and `before` (content
   saved);
@@ -500,8 +504,9 @@ finishes (exit 0 or 4) writes `completed` into the rollback's transaction
 directory (the marker's `rollback`; never the session's), synced and
 renamed into place, then removes the marker. `completed` is `key=value`
 lines: `v=1`, `by=rollback.sh`, `status` (`finished` or `incomplete`),
-`exit_code`, `end` (UTC, seconds), `done`, `already`, `skipped`,
-`verified`. The script appends nothing to `events.jsonl`, and
+`exit_code`, `end` (UTC, seconds, written after the script's last
+change: a later rollback of the session trusts paths with a ctime up to
+that second), `done`, `already`, `skipped`, `verified`. The script appends nothing to `events.jsonl`, and
 `meta.json` keeps the binary's `running` or `interrupted`; `list`,
 `show` (`finished by rollback.sh`, JSON `finished_by`), `recover` and
 `rollback TX` take `completed` as the rollback's end. A resumed run (`hostgraph recover`, the boot unit, or
@@ -522,10 +527,14 @@ TX to an earlier checkpoint (or a full one) replays TX's events only up
 to checkpoint N, and takes the expected state of each object from the
 `final` events of the earlier rollbacks (matched by identity, else by
 path at the end of that range: a different identity there is the
-rollback's restored copy). Refused (exit 2): a rollback of TX to a later
-point than an earlier one went to; one further back than a rollback that
-`rollback.sh` finished (it appends no `final`); one further back while
-the latest rollback to a later point is not `finished`
+rollback's restored copy). An earlier rollback that `rollback.sh
+--pending` finished has no `final` events: its plan is rebuilt from TX's
+events and checked against the host, and the paths of its steps found
+done, unchanged (ctime) since the `completed` record's `end`, stand in
+for them with their state now (`docs/rollback.md` -> Chains). Refused
+(exit 2): a rollback of TX to a later point than an earlier one went to;
+one further back while the latest rollback to a later point is not
+finished (`incomplete`, or a `completed` with `status=incomplete`)
 (`docs/phases/phase-2.md` step 7 has every rule).
 
 A later `hostgraph rollback TX` reads earlier rollbacks of TX (their
@@ -586,5 +595,13 @@ final name. Directory renames are recorded as one path (see
 
 `list --json` is an array of `txid`, `kind`, `status`, `user` (the login
 name, else login uid, else `SUDO_USER`, else the effective user),
-`steps_with_changes`,
-`paths_changed`, `command`, `start`, `end`, newest first.
+`steps_with_changes` (a rollback's: the session steps it undid),
+`actions` (rollback transactions only: the plan's action count, meta
+`summary.steps`, else the highest `rb_step` + 1 so far; the text table's
+STEPS column shows it), `paths_changed`, `command` (a rollback:
+`rollback <short id>[ --to N]`), `start`, `end`, newest first.
+
+In a rollback transaction's log a move back is a `rename` without a
+`before` (no state is saved for a move): a `rename`'s source with no
+earlier event and no `prior` counts as existing, so the move is one
+`renamed` change (`show`: "moved back").

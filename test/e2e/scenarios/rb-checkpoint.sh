@@ -11,7 +11,9 @@
 # held at the checkpoint, and left alone by --to as by a full rollback.
 # rollback.sh --to N and rollback-to-N.sh do the same without the binary.
 # An interrupted --to is resumed by recover, or finished by the script its
-# pending marker names (the boot unit's fallback without the binary).
+# pending marker names (the boot unit's fallback without the binary); a
+# full rollback after that plans from the state the script left (and
+# finds a change made after it).
 source "$E2E/lib.sh"
 setup rb-checkpoint
 
@@ -106,7 +108,11 @@ rows = {r["txid"]: r for r in json.load(sys.stdin)}
 tx, r1 = os.environ["TX"], os.environ["R1"]
 assert rows[tx]["status"] == "rolled back to checkpoint 2", rows[tx]
 assert rows[r1]["command"] == "rollback " + tx.rsplit("-", 1)[1] + " --to 2", rows[r1]
+assert rows[r1]["actions"] > 0, rows[r1]
 ' || die "list after --to 2"
+# The table: the plan's actions, the whole command.
+n=$(sed -n 's/.*"summary":{"steps":\([0-9]*\).*/\1/p' "$STATE/tx/$R1/meta.json")
+"$HG_BIN" list --state-dir "$STATE" | grep -q "^${R1##*-} .* $n  *[0-9]*  rollback ${TX##*-} --to 2\$" || die "list row of $R1 (actions $n)"
 "$HG_BIN" show --state-dir "$STATE" "$TX" | grep -q "^rolled back to checkpoint 2 by $R1" || die "show after --to 2"
 rc=0; rb "$TX" --to second > "$S/o" || rc=$?
 cat "$S/o"; [ $rc = 0 ] && grep -q 'nothing to do: every step is already done' "$S/o" || die "--to second again: exit $rc"
@@ -123,6 +129,10 @@ R2=$(basename "$(txdir)")
 dash -n "$STATE/tx/$R2/rollback.sh" || die "dash -n rejects $R2's rollback.sh"
 rc=0; sh "$STATE/tx/$R2/rollback.sh" --dry-run > "$S/o" 2>&1 || rc=$?
 cat "$S/o"; [ $rc = 0 ] && grep -q 'dry run: 0 to do, [0-9]* already done, 0 conflicts' "$S/o" || die "$R2's rollback.sh: exit $rc"
+
+# Forward again (to checkpoint 2) is refused behind the --to 1.
+rc=0; rb "$TX" --to 2 > "$S/o" 2>&1 || rc=$?
+cat "$S/o"; [ $rc = 2 ] && grep -q "was already rolled back to checkpoint 1 \"port changed\" (rollback ${R2##*-}); going to a later checkpoint would redo changes" "$S/o" || die "--to 2 after --to 1: exit $rc"
 
 echo "--- full (after --to 1)"
 rc=0; rb "$TX" > "$S/o" || rc=$?
@@ -217,8 +227,36 @@ cat "$S/o"; [ $rc = 0 ] || die "$SH --pending: exit $rc"
 same "$D4" "$D4.cp1"
 [ -z "$(marker)" ] || die "marker left after rollback.sh --pending"
 [ -f "$(dirname "$SH")/completed" ] || die "no completed record"
+# The script records nothing; the binary rebuilds the --to 1 plan, finds
+# its steps done and plans the full rollback from the state it left
+# (after --to 2 by the binary: a mixed chain).
+rc=0; rb "$T4" --dry-run -v > "$S/o" 2>&1 || rc=$?
+cat "$S/o"; [ $rc = 0 ] && grep -q "dry run: [1-9][0-9]* to do, [0-9]* already done, 0 conflicts" "$S/o" || die "full --dry-run after a --to finished by rollback.sh: exit $rc"
+grep -q "^  from the state rollback [0-9a-f]* (to checkpoint 1 \"port changed\") left: finished by rollback.sh, which records nothing; rebuilt from its plan" "$S/o" || die "no note on the rebuilt state"
+same "$D4" "$D4.cp1"
 rc=0; rb "$T4" > "$S/o" 2>&1 || rc=$?
-cat "$S/o"; [ $rc = 2 ] && grep -q "was finished by rollback.sh, which does not record the state it left" "$S/o" || die "full after a --to finished by rollback.sh: exit $rc"
+cat "$S/o"; [ $rc = 0 ] || die "full after a --to finished by rollback.sh: exit $rc"
+same "$D4" "$D4.before"
+rc=0; rb "$T4" > "$S/o" 2>&1 || rc=$?
+[ $rc = 0 ] && grep -q 'nothing to do' "$S/o" || { cat "$S/o"; die "full again (four): exit $rc"; }
+
+echo "=== a --to finished by rollback.sh, then changed: the full rollback finds the change"
+D6=$E/six
+cpsession "$D6"
+T6=$TX
+marker() { grep -lx "rolls_back=$T6" /var/lib/hostgraph/pending/* 2>/dev/null | head -n 1; }
+rc=0; rb "$T6" --to 1 --test-crash-at after-wal:0 > "$S/o" 2>&1 || rc=$?
+[ $rc = 137 ] || { cat "$S/o"; die "--to 1 with a failpoint (six): exit $rc, expected a kill"; }
+M=$(marker); [ -n "$M" ] || die "no pending marker (six)"
+SH=$(sed -n 's/^rollback_sh=//p' "$M")
+rc=0; sh "$SH" --pending "$M" > "$S/o" 2>&1 || rc=$?
+cat "$S/o"; [ $rc = 0 ] || die "$SH --pending (six): exit $rc"
+same "$D6" "$D6.cp1"
+# The --to 1 plan's step for site.conf is no longer done: site.conf keeps
+# the state the session left as expected, which it does not have.
+echo local >> "$D6/site.conf"
+rc=0; rb "$T6" > "$S/o" 2>&1 || rc=$?
+cat "$S/o"; [ $rc = 3 ] && grep -q "^  [a-z]* *$D6/site.conf  .*CONFLICT" "$S/o" || die "full after a changed --to by rollback.sh: exit $rc, expected a conflict on site.conf"
 echo "=== a --to interrupted after its end pass, its utimes lost: the next rollback still finds its finals"
 # x/f is appended to after the checkpoint (no entry change in x): --to
 # puts f back through a temp file, which changes x, and its end pass puts

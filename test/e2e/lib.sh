@@ -21,6 +21,8 @@
 #                    fingerprint DIR, run SCRIPT (bash) in a session, roll it
 #                    back, and require DIR to be as before; $RBTX is the
 #                    session's txid, $S/rb.out the rollback's output
+#   linked DIR NAME...
+#                    the names (relative to DIR) are one inode
 #   die MSG          fail the scenario
 #   skip MSG         skip the scenario (exit 77)
 set -euo pipefail
@@ -115,6 +117,15 @@ exec(compile(code, "<scenario>", "exec"))
 
 rb() { "$HG_BIN" rollback --state-dir "$STATE" "$@"; }
 treefp() { python3 "$E2E/hgcheck.py" treefp "$@"; }
+
+linked() {
+    local dir=$1 n first=
+    shift
+    for n in "$@"; do
+        [ -n "$first" ] || first=$(stat -c %d:%i "$dir/$n")
+        [ "$(stat -c %d:%i "$dir/$n")" = "$first" ] || die "$dir: $* are not one inode ($n: $(stat -c %d:%i "$dir/$n"), $1: $first)"
+    done
+}
 
 rbcheck() {
     local dir=$1 script=$2 rc=0

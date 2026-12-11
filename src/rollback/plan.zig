@@ -169,25 +169,67 @@ pub const Error = error{OutOfMemory};
 const Builder = struct {
     m: *const Model,
     a: std.mem.Allocator,
-    /// The reverse replay's view: path -> object and object -> a path.
+    /// The reverse replay's view: path -> object, and per object one of
+    /// its names (`where`: its original name when it has that one, else the
+    /// one it got last) and how many it has (hard links the log names).
     cur: std.StringHashMapUnmanaged(u32) = .empty,
     where: []?[]const u8,
+    nnames: []u32,
     recreated: []bool,
+    /// Paths where a step puts an original anew (recreate, replace): the
+    /// object's other names, if any, still need their own restore.
+    fresh: std.StringHashMapUnmanaged(u32) = .empty,
     steps: std.ArrayList(Step) = .empty,
     left: std.ArrayList(Left) = .empty,
     left_seen: std.StringHashMapUnmanaged(void) = .empty,
 
     fn set(b: *Builder, p: []const u8, o: u32) !void {
-        try b.cur.put(b.a, p, o);
+        const g = try b.cur.getOrPut(b.a, p);
+        if (g.found_existing) {
+            const old = g.value_ptr.*;
+            if (old != o) {
+                g.value_ptr.* = o;
+                b.nnames[old] -= 1;
+                b.nnames[o] += 1;
+                b.lost(old, p);
+            }
+        } else {
+            g.value_ptr.* = o;
+            b.nnames[o] += 1;
+        }
+        // An object keeps its original name as `where` while it has it.
+        if (b.where[o]) |w| if (!std.mem.eql(u8, w, p) and std.mem.eql(u8, w, b.m.obj(o).original_path) and b.cur.get(w) == o) return;
         b.where[o] = p;
     }
 
     fn clear(b: *Builder, p: []const u8) void {
         if (b.cur.fetchRemove(p)) |kv| {
-            if (b.where[kv.value]) |w| if (std.mem.eql(u8, w, p)) {
-                b.where[kv.value] = null;
-            };
+            b.nnames[kv.value] -= 1;
+            b.lost(kv.value, p);
         }
+    }
+
+    /// Object o no longer has name p: if that was its `where`, another of
+    /// its names (its original one, else the first in byte order) or null.
+    fn lost(b: *Builder, o: u32, p: []const u8) void {
+        const w = b.where[o] orelse return;
+        if (!std.mem.eql(u8, w, p)) return;
+        b.where[o] = b.anyName(o, null);
+    }
+
+    fn anyName(b: *Builder, o: u32, skip: ?*const std.StringHashMapUnmanaged(u32)) ?[]const u8 {
+        if (b.nnames[o] == 0) return null;
+        const orig = b.m.obj(o).original_path;
+        var best: ?[]const u8 = null;
+        var it = b.cur.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.* != o) continue;
+            const k = kv.key_ptr.*;
+            if (skip) |sk| if (sk.get(k) == o) continue;
+            if (std.mem.eql(u8, k, orig)) return k;
+            if (best == null or std.mem.order(u8, k, best.?) == .lt) best = k;
+        }
+        return best;
     }
 
     fn moveTree(b: *Builder, from: []const u8, to: []const u8) !void {
@@ -202,8 +244,11 @@ const Builder = struct {
                 try moved.append(b.a, .{ .old = p, .new = try std.mem.concat(b.a, u8, &.{ to, p[from.len..] }), .obj = kv.value_ptr.* });
             }
         }
-        for (moved.items) |mv| _ = b.cur.remove(mv.old);
+        var fr: std.ArrayList(Mv) = .empty;
+        for (moved.items) |mv| if (b.fresh.fetchRemove(mv.old)) |kv| try fr.append(b.a, .{ .old = mv.old, .new = mv.new, .obj = kv.value });
+        for (moved.items) |mv| b.clear(mv.old);
         for (moved.items) |mv| try b.set(mv.new, mv.obj);
+        for (fr.items) |f| try b.fresh.put(b.a, f.new, f.obj);
     }
 
     fn leave(b: *Builder, path: []const u8, step: u32, why: Left.Why, detail: []const u8) !void {
@@ -297,6 +342,7 @@ const Builder = struct {
                 try b.add(.{ .kind = .recreate, .path = path, .obj = o, .of = e.seq, .step = e.step });
                 try b.set(path, o);
                 b.recreated[o] = true;
+                try b.fresh.put(b.a, path, o);
             },
             .rename => {
                 const to = e.to orelse return;
@@ -333,6 +379,7 @@ const Builder = struct {
                 }
                 try b.set(to, r);
                 b.recreated[r] = true;
+                try b.fresh.put(b.a, to, r);
             },
             else => {},
         }
@@ -357,8 +404,10 @@ const Builder = struct {
         var dirs: std.ArrayList(Step) = .empty;
         for (m.objs.items, 0..) |ob, i| {
             const o: u32 = @intCast(i);
-            if (ob.origin != .pre or !ob.touched or b.recreated[o]) continue;
-            const p = b.where[o] orelse continue;
+            if (ob.origin != .pre or !ob.touched) continue;
+            // Put back anew at one name: its other names (hard links the
+            // log names) still hold the session's object.
+            const p = (if (b.recreated[o]) b.anyName(o, &b.fresh) else b.where[o]) orelse continue;
             if (!try b.mayRestore(o, ob.first_step)) continue;
             if (!try b.haveOriginal(o, ob.first_step, false)) continue;
             const s = Step{ .kind = .restore, .path = p, .obj = o, .of = ob.first_seq, .step = ob.first_step, .late = true, .held = ob.held };
@@ -589,12 +638,23 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
         .m = m,
         .a = al,
         .where = try al.alloc(?[]const u8, n),
+        .nnames = try al.alloc(u32, n),
         .recreated = try al.alloc(bool, n),
     };
     @memset(b.where, null);
+    @memset(b.nnames, 0);
     @memset(b.recreated, false);
-    var it = m.names.iterator();
-    while (it.next()) |kv| try b.set(kv.key_ptr.*, kv.value_ptr.*);
+    // In byte order, so an object with several names starts with the same
+    // `where` on every run (its original name wins anyway).
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = m.names.keyIterator();
+    while (it.next()) |k| try names.append(al, k.*);
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .gt;
+        }
+    }.lt);
+    for (names.items) |k| try b.set(k, m.names.get(k).?);
     if (refusal(m)) |r| return .{ .steps = &.{}, .left = &.{}, .refused = r };
     var i = m.events.len;
     while (i > 0) {
@@ -810,6 +870,19 @@ pub fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p:
     if (!m.has_final) try out.print(gpa, "the session did not end cleanly (no final events): changes from seq {d} ({s}) on are judged by identity and ctime\n", .{ m.last_seq, localTs(&tb, zone, m.last_ts) });
 }
 
+/// What every rollback leaves different from before the session, printed
+/// by `rollback --dry-run` (docs/rollback.md -> Limits). Per-path limits
+/// (left as they are, not covered, held files, kept directory times) are
+/// in the plan itself.
+pub const limits_text =
+    \\limits: what a step puts back is a new inode (inode number and ctime change; a
+    \\  hard link whose other name is elsewhere or changed too comes back as a copy);
+    \\  directory times only for directories unchanged since the session; running
+    \\  processes keep the old files open; writes through fds open since before the
+    \\  session, or through mmap after close, were not recorded (docs/rollback.md)
+    \\
+;
+
 /// `s` on one line: line breaks as "; ", other control characters as
 /// "?", cut at `max` bytes with "...".
 fn oneLine(out: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8, max: usize) !void {
@@ -931,6 +1004,32 @@ test "plan: unlink then create at the same path is one replace" {
     const txt = try render(t.allocator, m, p, null);
     defer t.allocator.free(txt);
     try t.expect(std.mem.find(u8, txt, "did not end cleanly") != null);
+}
+
+test "plan: an object with two names in the log is restored under both" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // f and f2 are one inode: `echo b >> f`, then `sed -i ... f2` (a new
+    // file renamed over f2). f2 gets the original back anew; f, still
+    // the original inode with the session's write, gets its own restore.
+    var l = TestLog{ .a = a };
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/e/f\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.before(1, "file", "f0") }));
+    try l.ev(2, "\"op\":\"create\",\"path\":\"/e/sedX\",\"flags\":194,\"before\":null,\"after\":null");
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/sedX\",\"id\":{s},\"of\":1,\"before\":null,\"after\":null", .{try l.id(2, "file")}));
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/sedX\",\"to\":\"/e/f2\",\"id\":{s},\"prior\":1,\"to_id\":{s},\"to_prior\":0,\"before\":null,\"after\":null", .{ try l.id(2, "file"), try l.id(1, "file") }));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    const txt = try render(t.allocator, m, p, null);
+    defer t.allocator.free(txt);
+    try t.expectEqual(@as(usize, 2), p.steps.len);
+    try t.expect(p.steps[0].kind == .replace and std.mem.eql(u8, p.steps[0].path, "/e/f2"));
+    try t.expect(p.steps[1].kind == .restore and std.mem.eql(u8, p.steps[1].path, "/e/f"));
+    try t.expectEqual(p.steps[0].obj, p.steps[1].obj);
+    // Verified at its original name.
+    try t.expectEqualStrings("/e/f", p.start[p.steps[1].obj].?);
 }
 
 test "plan: pre-session file moved into a new directory that is renamed" {

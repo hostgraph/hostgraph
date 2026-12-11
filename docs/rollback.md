@@ -1,12 +1,192 @@
 # Rollback
 
-How `hostgraph rollback` and `rollback.sh` undo a transaction, and how an
-interrupted rollback is finished. The event formats are in
-`docs/events.md`; the design and its history in `docs/phases/phase-2.md`.
+How `hostgraph rollback` and `rollback.sh` undo a transaction, what they
+refuse, and how an interrupted rollback is finished. Part of the rollback
+contract, like `docs/events.md` (the formats); the design and its history
+are in `docs/phases/phase-2.md`. Phase 2a: files, directories, links and
+their metadata. Packages, systemd units, sysctl and network state are
+phase 2b.
 
-This document is started in phase 2 step 6 with the parts below; the
-full user documentation (plans, conflicts, `--skip-conflicts` and
-`--force`, `rollback.sh`, failpoints) follows in step 8.
+## Commands
+
+```
+hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts | --force] [--json]
+hostgraph rollback TX --script      # write TX's rollback.sh and rollback-to-N.sh again
+hostgraph recover [--boot] [--install-unit]
+sh <state dir>/tx/TX/rollback.sh [--to N|LABEL] [--dry-run] [--skip-conflicts | --force]
+```
+
+TX is a full txid, the short id `hostgraph list` shows, or a unique
+prefix. `--dry-run` prints the plan with what the check against the host
+found, changes nothing and creates no transaction; `-v` prints every step
+of a real run (by default only conflicts, skipped and failed steps).
+`--json` prints one object (plan, statuses, summary).
+
+| Exit | Meaning |
+|---|---|
+| 0 | done and verified, or nothing to do |
+| 1 | error: the rollback stopped and stays pending; the same command (or `hostgraph recover`) resumes it |
+| 2 | usage, or refused (running session, running or unfinished rollback, a chain rule, damaged files) |
+| 3 | conflicts: nothing was changed |
+| 4 | finished with exceptions: steps skipped (`--skip-conflicts`), or verification found a mismatch |
+
+A rollback refuses to run inside a session, while a session of the same
+state dir runs (it would race the rollback), while another rollback of
+the state dir runs (`<state dir>/rollback.lock`), and on a
+transaction recorded without rollback data (before phase 2) or with a
+newer `rollback_data` than this binary reads. A session that changed the
+package database is refused as a whole until 2b.
+
+## The model
+
+A rollback reads the transaction's `meta.json` and `events.jsonl` and
+nothing else about the session (invariant 4: `rollback.sh` carries the
+same data). `src/rollback/model.zig` replays the log forwards **by object,
+not by path**: an object is what an event acted on, identified by (dev,
+inode, birth time), or inode generation where the filesystem has no birth
+time. The replay keeps name -> object for every path the log mentions and
+moves every name beneath a renamed directory with it, so a change made
+under a new name still belongs to the object that existed before.
+
+- **Pre-session objects** existed when the session started; their
+  original is their first `before` (content in `undo/`, full metadata).
+- **Session-created objects** got their identity from the `identity`
+  event that follows each create.
+- **End state**: each object's `final` event. A session that crashed has
+  none; then everything changed at or after its last logged event
+  (ctime, within the coarse clock's window) counts as changed after the
+  session.
+- An object can have several names (hard links): all names the log
+  mentions are tracked.
+
+## The plan
+
+`src/rollback/plan.zig` walks the replay backwards and emits
+**conditional steps**. A step runs only when the host is in the state the
+session left (its precondition); a step whose result is already there is
+"already done" (a resumed or repeated rollback, or a logged syscall that
+failed); anything else is a conflict.
+
+| Step | Precondition | Done when |
+|---|---|---|
+| `restore P O` | P holds O, O equals its `final` state | P equals O's original |
+| `recreate P O` | P absent | P equals O's original |
+| `replace P O X` | P holds X (a session object) | P equals O's original |
+| `move B -> A O` ("move back") | B holds O, A absent (or holds the object it displaces) | A holds O, B absent |
+| `exchange A B` | A and B hold the expected objects | swapped back |
+| `remove P X` | P holds X, X equals its `final` state (a directory: empty but for what later steps remove) | P absent |
+| `unlink P O` | P holds O (a name the session added) | P absent |
+| `times P O` | P holds O, unchanged since the session ended | O's mtime is the original |
+| `unflag P O f` | P holds O | O lacks i/a flags f |
+| `flag P O f` | P holds O (put back or restored) | O has its original i/a flags |
+| `keep P` | (never runs) | a path left as it is (reported) |
+
+"Holds O" is by identity: O's recorded identity, or the copy this
+rollback (or an earlier run of it) put back in O's place. The order:
+
+1. **Structure**, newest event first: session-created files are removed
+   where they are at the end (no moves for them); session-created
+   directories are moved back like originals and removed, empty, at
+   their create; renamed originals are moved back; removed originals are
+   recreated. "Remove X at P, then put O back at P" (nothing in between
+   touching P) becomes one atomic `replace`, so P is never missing.
+2. **Content and metadata** of originals still in place (`restore`):
+   files by path, then directories deepest first.
+3. **Directory times** (`times`), deepest first: after every other change
+   to their entries.
+4. **Flags**: `unflag` before the first step that changes an object (or
+   a directory's entries) the session left immutable or append-only;
+   `flag` at the very end for every original that had them.
+
+Rules:
+
+- **Path classes** (`src/pathclass.zig`, `docs/path-classes.md`): `log`,
+  `runtime`, `shell-history`, `cache`, `app-data` and Hostgraph's state
+  dir are never restored, judged by an object's original name; they are
+  listed as "left as they are".
+- An original whose content was not saved (`uncaptured`: over
+  `--max-copy-size`, unreadable, a special file) is left as it is and
+  listed; the session's object stays where the original was.
+- A session-created object whose identity was never learned is not
+  removed by name alone (listed).
+- A step on an object whose filesystem cannot be trusted (not in the
+  filesystem map, a btrfs subvolume not identified) is refused (a
+  conflict that cannot be forced).
+- **Putting an original back** writes it under a temp name
+  `.hostgraph-rb-<step>-<hex>` next to the path and renames it into place,
+  so a crash never leaves half a file at the path. A `restore` whose
+  content is unchanged sets metadata only; one whose inode has other
+  names is written in place (they get the content too). A `recreate` or
+  `replace` of a file that had other names, when another name in the
+  same directory still holds the original inode exactly as it was
+  (identity, content, metadata), is a hard link of it, not a copy: the
+  names are one inode again.
+- Commands rollback does not cover (`modprobe`, `insmod`, `rmmod`,
+  `mount`, `umount`, `tc`, seen in `exec` events) and record-only ioctls
+  are listed as "not covered", with their steps.
+
+## Conflicts
+
+A conflict is a step whose object is neither as the session left it nor
+already as the rollback wants it: something changed after the session.
+By default (D4) **nothing is changed** when any step conflicts (exit 3);
+`--dry-run` shows every verdict. Then:
+
+- `--skip-conflicts` runs every step that does not depend on a conflict
+  (a step at, above or beneath a conflict's path, or on its object, is
+  reported as depending on it); exit 4.
+- `--force` also runs the conflicts that can be forced: it overwrites
+  what changed after the session (the overwritten state is saved in the
+  rollback's own `undo/`, so the rollback can be rolled back). Exit 4 if
+  anything was still skipped, else 0.
+
+Forceable: content or metadata changed after the session, a file
+removed or replaced after it, a destination created after it, another
+object equal to what the session left (put back by another rollback?).
+Not forceable: an object moved away (not found where the session left
+it), an exchange whose names no longer hold the swapped objects, a
+directory to remove that holds entries from outside the session, a
+directory on the path replaced by a symlink, a path that cannot be
+examined, a refused step, a state a checkpoint did not save, and every
+step that depends on a conflict.
+
+A resumed rollback keeps the conflict choice it started with unless the
+new run names one. Conflicts name the time of the change (ctime) and, if
+a later transaction of this state dir touched the path, that transaction.
+
+## Directory times
+
+When the session changed a directory's entries, rollback puts the
+directory's atime and mtime back (`times` steps, from the earliest record:
+its own `before` or the first `parent_before`), but only if the directory
+is unchanged since the session ended (its `final` mtime and ctime); else
+it keeps them and says why. Decided once, before the first action, and
+kept by a resume (meta.json `dir_times`). Directories the rollback itself
+changes on the way (a restore through a temp file) get, at the end, the
+times they had before the rollback's first change to them. Recreated
+directories get their original times. Transactions recorded with
+`rollback_data` 1 have no directory times: those directories keep the
+time of the rollback.
+
+## The rollback transaction
+
+A rollback is itself a transaction in the same state dir (D3):
+`meta.json` with `kind: "rollback"` and `rolls_back`, and an
+`events.jsonl` that is its **write-ahead log**: every step logs its
+mutation, in the ops a session uses, with `rb_step` and `rb_of`, durable
+before the action (invariant 1); what it overwrites is saved in its own
+`undo/` first. After the action, `rb_done`; a step not run, `rb_skipped`.
+At the end, `final` events for every path it touched, then verification
+(every object a step put back is at its path and equals its original;
+every removed name is gone). Formats: `docs/events.md` -> Rollback
+transactions. `hostgraph show` shows it like a session: moves as "moved
+back", counts as actions; `--tree` groups its changes by the session step
+they undo.
+
+While it runs, `/var/lib/hostgraph/pending/<rollback txid>` names it
+(whatever `--state-dir`), with the script that can finish it without the
+binary. The marker is durable before the first action and removed after
+verification.
 
 ## Recovery at boot
 
@@ -66,7 +246,7 @@ has. `hostgraph show TX --tree` shows where each checkpoint falls.
 - **Then further back.** After `--to 2`, `--to 1` or a full rollback
   undoes the rest. It starts from the state the first rollback left (its
   `final` events), so it only finds conflicts where something changed
-  since then.
+  since then (see Chains).
 - **Never forward.** A rollback to a later point than an earlier
   rollback of the session reached is refused: rollback does not redo
   changes. So is any rollback while one of the session's rollbacks is
@@ -82,13 +262,78 @@ has. `hostgraph show TX --tree` shows where each checkpoint falls.
   part of a write in it; such steps say "saved while held open for
   writing". A file the session inherited open for writing (a redirect
   of the command that started it) is left as it is.
-- **`rollback.sh` knows only the session.** `rollback.sh --to N` gives
-  the same result as the binary, but leaves no record of what it did. A
-  later rollback by the binary further back than it is refused; a later
-  `rollback.sh` further back finds the first one's changes as changed
-  after the session (conflicts).
 - **Directories created before the checkpoint**: if the session changed
   their entries after it, `--to` leaves them the rollback's times.
+
+## Chains
+
+Each rollback of a session after the first plans from the state the
+earlier ones left: the session's events only up to the checkpoint the
+latest earlier rollback reached, with the expected state of each object
+taken from the earlier rollbacks' `final` events (matched by identity,
+else by name: a different identity there is the copy that rollback put
+back). Rules (exit 2 when refused):
+
+| Earlier rollback of the session | A new rollback to ... |
+|---|---|
+| running | anything: refused |
+| unfinished (crashed, interrupted) | the same point: resumes it; elsewhere: refused, resume it first |
+| finished to checkpoint N | N again: a rerun (usually nothing to do); further back: planned from its state; a later point: refused |
+| incomplete (skipped steps) to N | N again: a rerun; further back: refused until it is finished |
+| full | anything else: refused |
+
+**After a rollback that `rollback.sh` finished.** When the boot unit
+finishes a rollback without the binary (`rollback.sh --pending`), the
+script writes only a `completed` record: no `final` events. The binary
+then rebuilds that rollback's plan exactly as it made it (the same
+session events, checkpoint and chain), checks it against the host, and
+takes the state it left from the host now: for every step found done as
+planned, its paths (and the parents of steps that change directory
+entries), except paths whose ctime is after the script's end (the
+`completed` record's `end`, whole seconds). A path that does not
+qualify keeps the state the session left as its expectation, so a later
+step there is a conflict (or keeps a directory's times) rather than
+overwriting a change. The rollback says so in its header: "from the
+state rollback X (...) left: finished by rollback.sh, which records
+nothing; rebuilt from its plan and the host now". An incomplete
+`completed` (exit 4) is refused like an incomplete rollback.
+
+**`rollback.sh` alone knows only the session.** `rollback.sh --to N`
+without the binary (no rollback transaction at all) leaves no record; a
+later `rollback.sh` further back sees the first run's changes as changed
+after the session (conflicts, exit 3), and so does the binary, which
+does not know that run happened.
+
+## `rollback.sh`
+
+Every session leaves `rollback.sh` in its transaction directory (and
+`rollback-to-N.sh` per checkpoint), written at session end, or with
+`hostgraph rollback TX --script` (e.g. for a crashed session). It is
+invariant 4: POSIX sh and coreutils (GNU or uutils), sed, grep;
+getfattr/setfattr and lsattr/chattr when present. It carries the plan
+and the data the checks need (identities, original and end states,
+hashes) as shell functions, and the undo blobs stay in `undo/`.
+
+- Pass 1 checks every step as the steps before it would leave the host,
+  changing nothing: with a conflict it stops (exit 3) unless
+  `--skip-conflicts` or `--force`. Pass 2 runs the steps; pass 3
+  verifies. Options and exit codes as the binary's.
+- It has no log: a rerun after an interruption finds what is done and
+  goes on; temp names left in the plan's directories are removed first.
+- `--to N|LABEL` runs `rollback-to-N.sh`. `--pending MARKER` is the boot
+  unit's fallback for a rollback the binary started: it runs only if the
+  marker names this very script (same device and inode), takes the
+  conflict choice from the marker and the directory-times decision from
+  the rollback's `dir_times`, keeps the times the binary recorded for
+  directories it changed, and at the end writes `completed` into the
+  rollback's transaction directory and removes the marker.
+- A binary rollback whose plan is not the session's (a `--to`, or a full
+  rollback after one) writes its own `rollback.sh` into its transaction
+  directory (`BLOBS=../<session txid>`) before the marker, which names it.
+- Same result as the binary in every `rb-script` case, on uutils
+  (hg-sandbox) and GNU coreutils; the cost is time (seconds for small
+  plans, minutes for thousands of steps: `docs/notes.md` -> Rollback
+  timing).
 
 ## Batches
 
@@ -162,3 +407,45 @@ A step that fails stops the rollback after the steps before it in the
 batch have finished; the steps after it are logged but not acted on, and
 `hostgraph recover` (or `rollback TX` again) redoes them. A failed `syncfs`
 stops it without any `rb_done` for the batch.
+
+## Failpoints (tests only)
+
+`--test-crash-at POINT[:N]` (and `--test-crash-mode kill|sysrq`) stops
+the rollback at POINT of plan step N, as a crash would: `kill` sends
+itself SIGKILL (exit 137), `sysrq` triggers an immediate reboot without
+sync (`/proc/sysrq-trigger`). Points: `after-wal` (the step's events are
+durable, nothing done), `after-temp-write` (an original's temp written),
+`after-rename` (the action done, no `rb_done`), `before-rb-done`,
+`after-end-times` (the end pass put directory times back),
+`before-pending-removal` (verified, marker still there). Used by
+`rb-resume`, `rb-checkpoint` and the crash test
+(`test/crash/rollback-crash.sh`, results in `docs/notes.md`). Never use
+them on a machine you care about.
+
+## Limits
+
+`rollback --dry-run` prints the general ones; the plan lists per path
+what it leaves as it is and what it does not cover.
+
+- What a step puts back is a new inode: inode numbers and ctime change.
+  ctime cannot be restored at all.
+- Hard links: an original put back anew is a hard link of another name
+  only when that name is in the same directory and holds the original
+  inode unchanged; otherwise (the other name is elsewhere, or it changed
+  too) it is a separate copy with the right content.
+- Directory times are put back only for directories unchanged since the
+  session ended; directories created before a checkpoint keep the
+  rollback's times after `--to`; a directory moved only by an ancestor's
+  rename has no `final` and keeps the rollback's times.
+- Running processes keep the old files open and mapped; restarting
+  services is 2b.
+- Writes through fds opened before the session (inherited) and through
+  `mmap` after the fd is closed are not seen; files restored from a
+  `held` copy can contain part of a write.
+- Record-only ioctls (btrfs subvolumes and snapshots, labels, fs-verity,
+  encryption policy, ...), kernel modules, mounts and traffic control are
+  recorded, not rolled back.
+- `syncfs` barriers make a rollback slow on a host with heavy unrelated
+  writes (Batches).
+- After a rollback `rollback.sh` finished, a later rollback trusts paths
+  changed in the same second as the script's end (Chains).

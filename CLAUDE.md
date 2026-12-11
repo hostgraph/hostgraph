@@ -97,7 +97,9 @@ One JSON object per line, schema versioned (`"v":1`). Minimum fields:
   identity, learned after the create), `held` (a file open for writing
   across a checkpoint, saved then), `final` (per touched path, its state at
   session end); in rollback transactions `rb_done` / `rb_skipped` (a plan
-  step's outcome), with `rb_step`, `rb_of` on every event of a step.
+  step's outcome), with `rb_step`, `rb_of` on every event of a step (a
+  rollback logs its own mutations in the session ops: a temp `create` or
+  `link`, `rename` into place, `unlink`, `rmdir`, `setattr`, `utimes`).
 - `id`: the object an event touches, as (dev, ino, btime or inode
   generation); `meta.json` `filesystems` maps each dev to a mount point and
   UUID so identities survive a reboot.
@@ -123,14 +125,23 @@ reads events. Never add a feature that bypasses the event log.
 
 ```
 /var/lib/hostgraph/tx/<txid>/
-  meta.json          # txid, start/end, mode, command, host info, kernel
-  events.jsonl       # append-only; synced per invariant 1 (originals before the mutation, the rest group-committed)
+  meta.json          # txid, start/end, mode, kind, command, host info, kernel, filesystems
+  events.jsonl       # append-only; synced per invariant 1 (originals before the mutation,
+                     #   the rest group-committed); ends with `final` events (end state per path)
   undo/ab/ab3f...    # original file contents, content-addressed by sha256
   rollback.sh        # POSIX sh, coreutils (+ dpkg in 2b); written at session end
   rollback-to-N.sh   # one per checkpoint N: the plan of `rollback --to N`
+/var/lib/hostgraph/tx/<rollback txid>/       # a rollback is a transaction too (kind "rollback", rolls_back):
+  meta.json, events.jsonl, undo/             #   its log is the WAL, undo/ holds what it overwrote
+  rollback.sh        # only when its plan is not the session's (--to, chains); BLOBS=../<session txid>
+  completed          # written by `rollback.sh --pending` when the script finished it (no binary)
 /var/lib/hostgraph/pending/<rollback txid>   # marker of a running rollback, whatever --state-dir is;
                                              # resumed by `hostgraph recover` / hostgraph-recover.service
+<state dir>/rollback.lock                     # one rollback at a time per state dir
 ```
+
+Formats: `docs/events.md` (log, meta.json, rollback transactions,
+`completed`); how rollback uses them: `docs/rollback.md`.
 
 State dir is configurable (`--state-dir`) so tests can use a temp dir.
 
@@ -158,6 +169,12 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
      `--fsync-interval` ms (default 50) and at session end. `--fsync all`
      syncs every event before its syscall continues. After a crash the log
      is always a prefix.
+   - Rollback transactions follow the same rule (D3): a step's mutation of
+     a name that existed when the rollback started is durable, with what
+     it overwrites saved in the rollback's `undo/`, before the action;
+     creates of temp names, `rb_done` and `final` are group-committed.
+     Batches make a batch's events durable together, before its first
+     action (`docs/rollback.md` → Batches).
 2. **Fail closed.** If the supervisor dies, filtered syscalls in the session must
    fail (the kernel returns ENOSYS when the listener is gone). Never "fall back"
    to letting the session run unsupervised.
@@ -166,7 +183,14 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 4. **Rollback must not depend on Hostgraph working.** Plain files, documented
    formats, and (from phase 2) a generated `rollback.sh` a human can read and run.
 5. **Rollback steps are idempotent** and recorded in a WAL so an interrupted
-   rollback (power loss) resumes after reboot.
+   rollback (power loss) resumes after reboot. The WAL is the rollback
+   transaction's own `events.jsonl` (D3); every step is conditional (runs
+   only if the host is as the session left it, counts as done if it is
+   already as the rollback wants it), so a rerun finds what is done. A
+   pending marker (`/var/lib/hostgraph/pending/`) is durable before the
+   first action; `hostgraph recover` (boot unit `hostgraph-recover.service`)
+   resumes it, or the same unit runs `rollback.sh --pending` when the
+   binary is gone. `rollback.sh` itself keeps no log: idempotence alone.
 6. **Application data is not ours.** `/var/lib/postgresql`, `/var/lib/mysql`,
    etc. are excluded by default; changes there are recorded, never restored.
 7. **The supervisor records; only the kernel enforces.** seccomp CONTINUE is
@@ -247,7 +271,7 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
     sandbox), so never make it a requirement. Debian 13 enables it by
     default (hg-deb13).
 
-## Phase 2 direction (decided, not implemented)
+## Phase 2 direction (decided; files implemented in 2a, packages and system state follow in 2b)
 
 - **Rollback is a reverse replay of the event log**, not "restore each path
   from its first event". Directory renames make path-based restore wrong.
@@ -302,6 +326,7 @@ src/
   cmd/view.zig          # `list`, `show`: find transactions, read files, terminal width and locale
   cmd/rollback.zig      # `rollback`: refusals, lock, dry run, the rollback transaction, report;
                         #   resume, pending markers, `recover`, the boot unit; `--to` and chains
+                        #   (incl. the state a rollback.sh-finished rollback left, rebuilt from its plan)
   probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
   landlock.zig          # Landlock ruleset for state-dir protection (std only)
   pathclass.zig         # path classes (system, dpkg-db, log, ...): show and rollback policy
@@ -332,7 +357,8 @@ src/
     model.zig           # pure: replay a transaction's events into objects and their histories
     plan.zig            # pure: objects -> ordered conditional steps; render
     live.zig            # live host state of a path (no symlinks followed), identity matching
-    exec.zig            # evaluate steps (overlay for dry run), run them with a WAL, verify
+    exec.zig            # evaluate steps (overlay for dry run), run them with a WAL (batches,
+                        #   temps, link of an unchanged other name), verify; end state of a plan
     script.zig          # pure: plan -> rollback.sh (data per step and object)
     script.sh           # rollback.sh's logic, embedded verbatim: exec.zig ported to POSIX sh
                         #   (plan data as shell functions; reads and metadata in groups)
@@ -347,7 +373,7 @@ test/
   e2e/fingerprint.sh    # host state fingerprint for leak detection (+ .ignore)
   e2e/pkg/              # sources of hostgraph-testpkg, built with dpkg-deb
   e2e/scenarios/*.sh    # one scenario per file
-  e2e/cases/*.sh        # case lists shared by scenarios (rb-ops, rb-dirrename -> rb-script)
+  e2e/cases/*.sh        # case lists shared by scenarios (rb-ops, rb-dirrename, rb-hardlink -> rb-script)
   crash/rollback-crash.sh  # rollback crash test (sysrq b) on the matrix, run from the Mac
   crash/node.sh         # its steps on the machine (reference, arm, check, cleanup)
   crash/workload.py     # the crash test's tree and session workload
@@ -361,7 +387,8 @@ docs/
   HANDOFF.md            # current project state, rewritten at the end of every task
   events.md             # event log format (part of the rollback contract)
   path-classes.md       # path classes: what show hides, what rollback restores
-  rollback.md           # rollback for operators: recovery at boot, batches
+  rollback.md           # rollback: model, plan and steps, conflicts, WAL, recovery,
+                        #   --to and chains, rollback.sh, failpoints, limits
   phases/               # one task file per phase
   notes.md              # durable findings: machines, kernel quirks, measurements, gaps
 ```
@@ -416,6 +443,23 @@ docs/
   Generated shell (`rollback.sh`) keeps bulk data in functions, not
   variables, and reads many paths with one program (`docs/notes.md` →
   Rollback timing).
+- **`chown` clears setuid/setgid and `security.capability`.** Restoring
+  metadata: content, `chown`, `chmod`, xattrs, times, flags last; a
+  target with `i`/`a` set has them cleared first and set again at the end.
+- **`dev_t` is not stable across reboots** (and on btrfs every subvolume
+  has its own). Never compare a recorded `dev` with a live one directly:
+  map it through `meta.json` `filesystems` (UUID, subvolume id, mount
+  point), as `src/tx/fsmap.zig` does; a resumed rollback after a reboot
+  depends on it.
+- **Atomic replace vs in place.** Rollback puts an original back through
+  a temp name in the same directory and `rename`, so a crash never leaves
+  half a file at the path and the path never goes missing (a missing
+  `libc.so.6` for a moment breaks every new process). In place (truncate
+  and write) only when the inode has other names that must get the
+  content too, or the file is a mount point (`EBUSY` on rename). A rename
+  over a hard-linked file breaks the link: put back anew, it is a copy,
+  unless another name in the same directory still holds the original
+  inode unchanged (then `link`).
 - **Session paths are untrusted bytes** in anything that parses tool
   output (`rollback.sh`): never match a multi-file tool's lines to paths
   by name, keep paths with a newline out of such calls, and use the
@@ -493,7 +537,7 @@ hostgraph checkpoint LABEL       # inside a session: numbered, synced checkpoint
 hostgraph end                    # inside a shell session: end it (from any process in it)
 hostgraph list [--json]          # transactions, newest first (--state-dir DIR, default /var/lib/hostgraph)
 hostgraph show TX [--tree] [--all] [--json]   # TX: full txid, short id, or a unique prefix
-hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts|--force] [--json]   # exit 3: conflicts, nothing changed
+hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts|--force] [--json]   # exit 3: conflicts, nothing changed; 4: with exceptions
 hostgraph rollback TX --script   # (re)write TX's rollback.sh and rollback-to-N.sh, e.g. for a crashed session
 sh /var/lib/hostgraph/tx/TX/rollback.sh [--to N|LABEL] [--dry-run] [--skip-conflicts|--force]   # without the binary
 hostgraph recover [--boot] [--install-unit]   # resume interrupted rollbacks (hostgraph-recover.service runs it at boot)

@@ -183,6 +183,22 @@ pub const Model = struct {
         return Value.str(st.get("sha256"));
     }
 
+    pub fn isRollback(m: *const Model) bool {
+        return std.mem.eql(u8, m.meta.kind, "rollback");
+    }
+
+    /// A rollback transaction: its plan's action count (meta.json
+    /// `summary.steps`; while it runs or after a crash, the actions its
+    /// log has so far).
+    pub fn actions(m: *const Model) usize {
+        if (m.meta.raw.get("summary")) |sm| if (Value.int(sm.get("steps"))) |n| return @intCast(@max(0, n));
+        var hi: i64 = -1;
+        for (m.events) |*e| if (Value.int(e.raw.get("rb_step"))) |n| {
+            hi = @max(hi, n);
+        };
+        return @intCast(hi + 1);
+    }
+
     pub fn stepByN(m: *const Model, n: u32) ?*const Step {
         for (m.steps) |*s| if (s.n == n) return s;
         return null;
@@ -320,7 +336,10 @@ fn replay(m: *Model) !void {
             if (!g.found_existing) g.value_ptr.* = .{ .before = b, .seq = e.seq };
         }
         e.pre = state.get(p) orelse blk: {
-            if (e.raw.get("before")) |b| break :blk b != .null;
+            if (e.raw.get("before")) |b| if (b != .null) break :blk true;
+            // A rename's source exists. A rollback logs its moves without
+            // the state (`before` null): not "created" by the move.
+            if (e.eff == .rename and e.raw.get("prior") == null) break :blk true;
             break :blk false;
         };
         if (e.to) |t| {

@@ -173,6 +173,9 @@ pub const Run = struct {
         /// if the rename meets a mount point (EBUSY).
         over: bool = false,
         in_place_ok: bool = false,
+        /// recreate, replace: a name that holds the original inode,
+        /// unchanged; the temp is a hard link of it, not a copy.
+        link_src: ?[:0]const u8 = null,
         tmp: ?[:0]u8 = null,
         /// seq of the temp's create (its identity event points at it).
         created: u64 = 0,
@@ -223,6 +226,10 @@ pub const Run = struct {
 
     fn wantOf(r: *Run, o: u32) ?live.Want {
         if (r.want[o]) |w| return w;
+        return r.recordedWant(o);
+    }
+
+    fn recordedWant(r: *Run, o: u32) ?live.Want {
         const key = r.m.obj(o).id orelse return null;
         return live.Want.fromKey(key, r.m.meta.get("filesystems") orelse .null);
     }
@@ -271,7 +278,11 @@ pub const Run = struct {
             .absent => false,
             .virt => |v| v == o,
             .live => |x| {
+                // The copy this rollback (or an earlier run) put back, or
+                // the recorded object: an original with several names put
+                // back anew at one is still itself at the others.
                 if (r.wantOf(o)) |w| if (r.host.holds(&x.st, x.path, w)) return true;
+                if (r.want[o] != null) if (r.recordedWant(o)) |w| if (r.host.holds(&x.st, x.path, w)) return true;
                 for (r.successors.items) |sc| if (sc.o == o and r.host.holds(&x.st, x.path, sc.w)) return true;
                 return false;
             },
@@ -1294,15 +1305,24 @@ pub const Run = struct {
         const orig = ob.original.?;
         const kind = std.meta.stringToEnum(event.FileKind, ob.kind) orelse .file;
         if (r.logs()) {
+            pe.link_src = null;
+            // The original inode still under another name, unchanged: a
+            // hard link of it (the names stay one inode). A restore puts
+            // a copy only where the original is gone.
+            if (kind == .file and s.kind != .restore) if (try r.linkSource(s)) |src| {
+                pe.link_src = try r.a.dupeSentinel(u8, src, 0);
+            };
             // A missing or damaged blob skips the step before anything is
             // logged (no rename in the log that never happened).
-            if (kind == .file) try r.checkBlob(Value.str(orig.get("sha256")) orelse return error.BlobMissing);
+            if (kind == .file and pe.link_src == null) try r.checkBlob(Value.str(orig.get("sha256")) orelse return error.BlobMissing);
             pe.tmp = try r.tmpName(i);
         }
         const tmp = pe.tmp.?;
         const tmp_path = try std.fs.path.join(r.a, &.{ std.fs.path.dirname(s.path).?, tmp });
         if (r.logs()) {
-            try lg.mutation(i, s, switch (kind) {
+            if (pe.link_src) |src| {
+                try lg.mutation(i, s, .link, tmp_path, .{ .target = src });
+            } else try lg.mutation(i, s, switch (kind) {
                 .dir => .mkdir,
                 .symlink => .symlink,
                 else => .create,
@@ -1311,7 +1331,26 @@ pub const Run = struct {
             try lg.rename(i, s, tmp_path, s.path, false);
         }
         if (r.temps()) {
-            r.writeOriginal(s.obj, pd.fd, tmp) catch |e| {
+            var linked = false;
+            if (pe.link_src) |src| {
+                if (sys.linkat(sys.AT_FDCWD, src, pd.fd, tmp, 0)) |_| {
+                    linked = true;
+                    // Still the original (not replaced since it was chosen)?
+                    const st = try r.host.lookup(tmp_path, false);
+                    const w = live.Want.fromKey(r.m.obj(s.obj).id.?, r.m.meta.get("filesystems") orelse .null);
+                    if (st == null or w == null or !r.host.holds(&st.?, tmp_path, w.?)) {
+                        sys.unlinkat(pd.fd, tmp, 0) catch {};
+                        linked = false;
+                    }
+                } else |_| {}
+                if (!linked) {
+                    // A copy after all, logged as one (a leftover either way).
+                    try lg.mutation(i, s, .create, tmp_path, .{});
+                    pe.created = lg.w.next_seq - 1;
+                    try r.checkBlob(Value.str(orig.get("sha256")) orelse return error.BlobMissing);
+                }
+            }
+            if (!linked) r.writeOriginal(s.obj, pd.fd, tmp) catch |e| {
                 sys.unlinkat(pd.fd, tmp, if (kind == .dir) sys.AT_REMOVEDIR else 0) catch {};
                 // One identity per create, also for one that is gone again.
                 lg.identity(i, s, tmp_path, s.obj, pe.created) catch {};
@@ -1333,6 +1372,50 @@ pub const Run = struct {
             if (kind != .dir) try r.setFlags(pd.fd, pd.name, s.obj); // directories: at the end
             try r.learn(s.path, s.obj);
         }
+    }
+
+    /// A name in step s's directory, other than its path, that holds s's
+    /// object, the original inode, exactly as it was before the session
+    /// (content, metadata, mtime); the first in byte order. Only for files
+    /// that had other names (`nlink`) and no immutable or append-only
+    /// flag. Names in other directories are not searched for (rollback.sh
+    /// does the same: `link_src`).
+    fn linkSource(r: *Run, s: Step) Error!?[]const u8 {
+        const ob = r.m.obj(s.obj);
+        const orig = ob.original orelse return null;
+        if ((Value.int(orig.get("nlink")) orelse 1) < 2) return null;
+        if (@as(u32, @intCast(Value.int(orig.get("flags")) orelse 0)) & FL_IA != 0) return null;
+        const key = ob.id orelse return null;
+        const w = live.Want.fromKey(key, r.m.meta.get("filesystems") orelse .null) orelse return null;
+        var cands: std.ArrayList([]const u8) = .empty;
+        const dir = std.fs.path.dirname(s.path) orelse "/";
+        if (r.a.dupeSentinel(u8, dir, 0)) |z| {
+            if (sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0)) |fd| {
+                defer sys.close(fd);
+                var buf: [4096]u8 align(8) = undefined;
+                var di = sys.DirIter{ .buf = &buf, .fd = fd };
+                while (di.next() catch null) |e| {
+                    if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
+                    if (e.kind != 0 and e.kind != 8) continue; // DT_UNKNOWN or DT_REG
+                    try cands.append(r.a, try std.fs.path.join(r.a, &.{ dir, e.name }));
+                }
+            } else |_| {}
+        } else |_| {}
+        std.mem.sort([]const u8, cands.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        for (cands.items) |c| {
+            if (std.mem.eql(u8, c, s.path)) continue;
+            if (std.mem.startsWith(u8, std.fs.path.basename(c), ".hostgraph-rb-")) continue;
+            const st0 = r.host.lookup(c, false) catch continue orelse continue;
+            if (!r.host.holds(&st0, c, w)) continue;
+            const st = r.host.lookup(c, true) catch continue orelse continue;
+            if (r.vsOriginal(.{ .live = .{ .st = st, .path = c } }, s.obj) != null) continue;
+            return c;
+        }
+        return null;
     }
 
     /// The undo blob `sha` exists and has that hash.
@@ -1582,6 +1665,45 @@ pub const Run = struct {
     }
 
     // ---------------------------------------------------------- verify
+
+    /// The state this plan left, as `final` event lines, for a rollback
+    /// that `rollback.sh` finished: it records nothing, so a later rollback
+    /// of the session cannot read the state from its log (docs/rollback.md
+    /// -> Chains). `check` must have run. Taken from the host now, for the
+    /// paths of the steps found done as planned (and the parents of those
+    /// that change directory entries), except paths changed (ctime) after
+    /// the script's end (`end_ms`, whole seconds): those keep the state the
+    /// session left, so a later step finds them changed (a conflict, or a
+    /// directory's times kept).
+    pub fn endState(r: *Run, end_ms: i64) Error![]const u8 {
+        var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for (r.p.steps, r.status) |s, st| {
+            if (st.tag != .done or st.why.len > 0) continue;
+            switch (s.kind) {
+                .keep => continue,
+                .times, .flag, .unflag => try paths.put(r.a, s.path, {}),
+                .restore, .recreate, .replace, .move, .exchange, .remove, .unlink => {
+                    try paths.put(r.a, s.path, {});
+                    try paths.put(r.a, std.fs.path.dirname(s.path) orelse "/", {});
+                    if (s.from) |f| {
+                        try paths.put(r.a, f, {});
+                        try paths.put(r.a, std.fs.path.dirname(f) orelse "/", {});
+                    }
+                },
+            }
+        }
+        const end_sec = @divFloor(end_ms, 1000);
+        var out: std.ArrayList(u8) = .empty;
+        for (paths.keys()) |p| {
+            var id: ?event.Id = null;
+            const st = r.host.finalState(p, &id) catch continue;
+            if (st) |b| if (b.ctime) |ct| if (ct.sec > end_sec) continue;
+            const e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 0, .chain = &.{}, .op = .final, .path = p, .state = st, .id = id };
+            try event.encode(&out, r.a, e);
+            try out.append(r.a, '\n');
+        }
+        return out.items;
+    }
 
     pub const Mismatch = struct { path: []const u8, why: []const u8 };
 
@@ -1867,7 +1989,7 @@ pub const Log = struct {
         e.target = o.target;
         try l.touch(path);
         switch (op) {
-            .create, .mkdir, .symlink, .unlink, .rmdir => e.parent_before = try l.parentTimes(path),
+            .create, .mkdir, .symlink, .link, .unlink, .rmdir => e.parent_before = try l.parentTimes(path),
             else => {},
         }
         if (o.capture) {
@@ -1886,7 +2008,7 @@ pub const Log = struct {
         }
         // Creates of new names only leave leftovers if lost; the rest is
         // write-ahead (invariant 1).
-        try l.emit(e, !(op == .create or op == .mkdir or op == .symlink));
+        try l.emit(e, !(op == .create or op == .mkdir or op == .symlink or op == .link));
     }
 
     pub fn rename(l: *Log, i: usize, s: Step, from: []const u8, to: []const u8, exchange: bool) Error!void {

@@ -1,5 +1,5 @@
-# rollback.sh (phase 2, step 5; invariant 4): every rb-ops and rb-dirrename
-# case rolled back by the transaction's generated script instead of the
+# rollback.sh (phase 2, step 5; invariant 4): every rb-ops, rb-dirrename
+# and rb-hardlink case rolled back by the transaction's generated script instead of the
 # binary, with hostgraph out of PATH; the tree must be as before, which is
 # what the binary leaves (rb-ops, rb-dirrename). Each script passes `dash
 # -n`, runs under dash (rb-ops) or bash (rb-dirrename), and runs a second
@@ -89,6 +89,14 @@ SH=bash
 D=$E/dirs
 source "$E2E/cases/rb-dirrename.sh"
 SH=dash
+case_() {
+    base
+    echo "--- $1"
+    scheck "$D" "$1"
+    [ -z "${2:-}" ] || linked "$D" $2
+}
+D=$E/hard
+source "$E2E/cases/rb-hardlink.sh"
 
 echo "--- names with quotes, spaces, a newline, glob characters"
 D=$E/names

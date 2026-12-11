@@ -617,6 +617,31 @@ counted). Logs, on the maintainer's Mac only: `test/crash/logs.run-step7-fea2214
 two that found the bugs). `step7-wip` is kept after the squash, as
 `step6-wip` is.
 
+Step 8 reran the no-binary iterations (`CRASH_TO=1
+test/crash/rollback-crash.sh all 0 3 0`): the full rollback after the
+`--to` that `rollback.sh` finished is now planned from the state rebuilt
+from that rollback's plan, and must succeed (`chained=ok`). Every
+iteration recovered by `rollback.sh`, identical to the reference, and
+the chained full rollback was ok:
+
+| Target | Nobin (by rollback.sh) | Identical | Chained ok |
+|---|---|---|---|
+| hg-sandbox (7.0) | 3 (3) | 3 | 3 |
+| hg-u24 (6.8) | 3 (3) | 3 | 3 |
+| hg-u24 (5.15) | 3 (3) | 3 | 3 |
+| hg-deb13 (6.12) | 3 (3) | 3 | 3 |
+
+hg-sandbox's numbers are from a second run: in the first,
+`nobin-before-rb-done` never crashed in 3 tries. The failpoint fires only
+for a step that acts, and the harness armed any step of a kind that
+reaches it; about a third of the plan's second half are restores already
+done (the workload's `removexattr` of `user.a` on files that never had
+it: logged, failed in the kernel). `node.sh` now arms only steps the dry
+run found to do. Sandbox boot unit times (s): after-wal 51.3,
+after-rename 29.7, before-rb-done 56.4. The first run's logs of the
+other targets were overwritten by the second (the logs directory is per
+run); their table is above.
+
 ### For phase 2 (not now)
 
 - XFS and btrfs numbers: loop-mounted filesystems on hg-sandbox for the state
@@ -754,9 +779,16 @@ Capture and correctness:
 - **Hardlinks**: the first touch of an inode records `same_inode_as` for later
   paths of the same inode. A link the session added or removed is undone
   (`rb-hardlink`). An atomic replace in the session (`sed -i`, editors)
-  breaks a hard link; rollback restores the original under the name the
-  session replaced and leaves the other name on the old inode, so the two
-  names are no longer linked. Restores in place (nlink > 1) keep links.
+  breaks a hard link; rollback puts the original back with `link()` of
+  another name **in the same directory** that still holds the original
+  inode unchanged (identity, content, metadata), so the names are one
+  inode again (binary and `rollback.sh`). Still a separate copy: when the
+  other name is in another directory (the plan only scans the target's
+  directory; a name the log never mentions cannot be found otherwise),
+  or when every name was changed. Restores in place (nlink > 1) keep
+  links. Fix for other directories: record the inode's other names at
+  capture (a `find -inum` is too slow on a real host), or scan the
+  directories of every name the log mentions for the inode.
 - **Inherited writable fds** are recorded as `uncaptured` (regular files only);
   writes through them are not seen. At a checkpoint they are saved like
   any held file, but `rollback --to` leaves them as they are (listed:
@@ -768,11 +800,32 @@ Capture and correctness:
   checkpoint, `rollback --to` cannot put its times back and it keeps the
   rollback's. Fix: record `parent_before` for every directory on its
   first entry change of a capture interval after the first one.
-- **`rollback.sh` leaves no record a later rollback can plan from.** It
-  appends nothing to the rollback's log (only `completed`), so after
-  `rollback.sh --to N` the binary refuses to go further back, and a
-  script further back sees the first run's changes as conflicts
-  (phase 2 step 7, `docs/rollback.md` -> Back to a checkpoint).
+- **After `rollback.sh` alone, nobody plans further back.** When the
+  boot unit's `rollback.sh --pending` finished a rollback the binary
+  started, the binary rebuilds that rollback's end state from its plan
+  and the host (`docs/rollback.md` -> Chains), so going further back
+  works. Without the binary, `rollback.sh --to N` and then `rollback.sh`
+  (full) is still a dead end: the full script sees the first run's
+  changes as conflicts (exit 3; `--force` would put the session
+  originals back over them, which is right here, but `--force` also
+  overwrites anything else changed). Not cheap: the full script would
+  need, per post-checkpoint step, the checkpoint state as an accepted
+  "already done" (the `rollback-to-N.sh` objects' identities are those
+  of copies it made, unknown when the script was written), i.e. a record
+  written by the first run (identities of what it put back) that the
+  second reads. Design sketch: `rollback-to-N.sh` appends `ident` lines
+  (step, dev, ino, btime) to its `completed`; `rollback.sh` reads the
+  latest `completed` of each `--to` and accepts those identities as the
+  session's end state for that step's object.
+- **Rebuilt end state trusts the second of the script's end.** The
+  binary takes a path's state from the host when its ctime is not after
+  the `completed` record's `end` (whole seconds): a change in the same
+  second as the script's end, or after a clock step backwards, counts as
+  the script's. Content changes are still caught (a done step's check
+  compares content); directory times and metadata are not.
+- **`final` for directories moved by an ancestor** (below) is still
+  missing: deferred, it changes the supervisor's session end and the
+  crash workload's expected counts (`no_final`), so it is its own change.
 - **Orphans**: a process reparented to the supervisor before its first
   filtered syscall has unknown ancestry: `chain` is `[root, "?", ...]`.
 - **Step labels are hooks, not enforcement**: a bash session can remove or

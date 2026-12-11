@@ -32,9 +32,9 @@
 #                              pending, fingerprint against the reference;
 #                              one `result ...` line (ended_first=1: the
 #                              random crash came after the rollback ended;
-#                              with CRASH_TO, chained=ok|refused: the full
-#                              rollback after it, refused as it must be
-#                              after a --to finished by rollback.sh)
+#                              with CRASH_TO, chained=ok|fail: the full
+#                              rollback after it, also after a --to
+#                              finished by rollback.sh)
 #   node.sh cleanup            remove the workload, state and reference;
 #                              point the boot unit at the real binary
 #
@@ -197,7 +197,10 @@ cmd_reference() {
     echo "reference kernel=$(uname -r) to=${TO:-full} session_s=$(cat "$REF/session_s") rollback_s=$(cat "$REF/rollback_s") steps=$(steps_of any | wc -l) no_final=$want$chained $(tail -n 1 "$W/session.out")"
 }
 
-# Plan steps (indices) that reach failpoint $1.
+# Plan steps (indices) that reach failpoint $1: of a kind that does, and
+# (but for `any`) found to do by the dry run. A step already done (e.g. the
+# workload's removexattr of an xattr a file never had: logged, failed)
+# acts on nothing, and the failpoints after the action never fire for it.
 steps_of() {
     python3 - "$W/plan.json" "$1" <<'EOF'
 import json, sys
@@ -210,7 +213,7 @@ kinds = {
     "before-rb-done": {"restore", "recreate", "replace", "move", "exchange", "remove", "unlink", "unflag", "flag", "times"},
 }.get(point)
 for i, s in enumerate(plan["steps"]):
-    if kinds is None or s["kind"] in kinds:
+    if kinds is None or (s["kind"] in kinds and s.get("status") == "todo"):
         print(i)
 EOF
 }
@@ -367,14 +370,14 @@ cmd_check() {
     local chained=""
     if [ -n "$TO" ]; then
         # A full rollback after the recovered --to: from the state the
-        # --to left, by its `final` events. After a --to finished by
-        # rollback.sh there is no record of what it did: refused.
+        # --to left, by its `final` events; after a --to finished by
+        # rollback.sh (which records nothing), by its plan rebuilt and
+        # checked against the host.
         local rc=0
         "$HG" rollback --state-dir "$STATE" "$tx" > "$W/full.out" 2>&1 || rc=$?
-        if [ $by = rollback.sh ]; then
-            chained=refused
-            [ $rc = 2 ] && grep -q 'finished by rollback.sh' "$W/full.out" ||
-                { chained=fail; reasons+="full rollback after a --to by rollback.sh: exit $rc, not refused; "; }
+        if [ $by = rollback.sh ] && ! grep -q 'finished by rollback.sh, which records nothing; rebuilt from its plan' "$W/full.out"; then
+            chained=fail
+            reasons+="full rollback after a --to by rollback.sh: not planned from the rebuilt state; "
         elif [ $rc != 0 ]; then
             chained=fail
             reasons+="full rollback after --to: exit $rc; "

@@ -571,7 +571,10 @@ seen() {
 
 ob() { o_$1; }
 
-# holds OBJ: L is object OBJ (its identity: inode, birth time, mount point).
+# holds OBJ: L is object OBJ (its identity: inode, birth time, mount
+# point): the copy this rollback put back (W_OBJ), or the recorded object
+# (an original with several names put back anew at one is still itself
+# at the others).
 holds() {
 	case $L in
 	virt) [ "$LO" = "$1" ]; return ;;
@@ -579,10 +582,12 @@ holds() {
 	*) return 1 ;;
 	esac
 	eval "_h=\${W_$1-}"
-	if [ -n "$_h" ]; then
-		[ "$_h" = "$S_INO|$S_BT|$S_MNT" ]
-		return
-	fi
+	[ -n "$_h" ] && [ "$_h" = "$S_INO|$S_BT|$S_MNT" ] && return 0
+	orig_id "$1"
+}
+
+# orig_id OBJ: the live object (S_*, LP) is OBJ's recorded identity.
+orig_id() {
 	ob "$1"
 	[ -n "$IINO" ] || return 1
 	[ "$S_INO" = "$IINO" ] && [ "$S_MNT" = "$IMNT" ] || return 1
@@ -1561,15 +1566,24 @@ rm_temp() { [ -d "$1" ] && [ ! -L "$1" ] && rmdir -- "$1" 2>/dev/null || rm -f -
 # what is there when OVER is 1).
 put_orig() {
 	mut
+	LSRC=
+	[ "$K" = restore ] || link_src "$2" "$3"
 	ob "$3"
-	if [ "$OK" = file ]; then blob "$OSHA" || return; fi
+	if [ "$OK" = file ] && [ -z "$LSRC" ]; then blob "$OSHA" || return; fi
 	dirof "$2"
 	_po_d=$DIR
 	keep_dir "$_po_d"
 	_po_t=$_po_d/.hostgraph-rb-$1-sh$$
 	ob "$3"
 	case $OK in
-	file) (set -C && cat -- "$BLOB" > "$_po_t") 2>/dev/null ;;
+	file)
+		if [ -n "$LSRC" ] && ln -- "$LSRC" "$_po_t" 2>/dev/null && st "$_po_t" && orig_id "$3"; then
+			:
+		else
+			[ -z "$LSRC" ] || { rm -f -- "$_po_t"; blob "$OSHA" || return; }
+			(set -C && cat -- "$BLOB" > "$_po_t") 2>/dev/null
+		fi
+		;;
 	symlink) ln -s -- "$OLINK" "$_po_t" ;;
 	fifo) mkfifo -m 600 -- "$_po_t" 2>/dev/null || (cd -- "$_po_d/" && mkfifo -m 600 -- "${_po_t##*/}") ;;
 	dir) mkdir -m 700 -- "$_po_t" ;;
@@ -1577,6 +1591,36 @@ put_orig() {
 	esac || { ACT_ERR="cannot create $_po_t (a $OK)"; rm_temp "$_po_t"; return 1; }
 	stage "$1" "$2" "$3" "$4" "$_po_t"
 	return 3
+}
+
+# link_src PATH OBJ: LSRC, a name in PATH's directory other than PATH
+# that holds OBJ's original inode exactly as it was before the session
+# (identity, content, metadata, mtime); empty if none. Only for files
+# that had other names and no immutable or append-only flag. Their put
+# is then a hard link of that name, not a copy, so the names stay one
+# inode (the binary's linkSource). Every candidate is the same inode,
+# so which one does not matter.
+link_src() {
+	LSRC=
+	ob "$2"
+	[ "$OK" = file ] && [ "$OR" = 1 ] && [ -n "$ONL" ] && [ "$ONL" -gt 1 ] && [ -n "$IINO" ] || return 0
+	case $OFL in *[ia]*) return 0 ;; esac
+	dirof "$1"
+	set +f
+	for _ls in "$DIR"/* "$DIR"/.[!.]* "$DIR"/..?*; do
+		set -f
+		[ "$_ls" != "$1" ] || continue
+		case ${_ls##*/} in .hostgraph-rb-*) continue ;; esac
+		[ -f "$_ls" ] && [ ! -L "$_ls" ] || continue
+		st "$_ls" || continue
+		L=live LP=$_ls
+		orig_id "$2" || continue
+		orig_differs "$2" && continue
+		LSRC=$_ls
+		break
+	done
+	set -f
+	return 0
 }
 
 # finish_one I: batch entry I on its own: the temp's metadata, its content

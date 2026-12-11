@@ -382,6 +382,10 @@ pub fn renameat2(olddir: fd_t, old: [*:0]const u8, newdir: fd_t, new: [*:0]const
     _ = try check(linux.syscall5(.renameat2, @bitCast(@as(isize, olddir)), @intFromPtr(old), @bitCast(@as(isize, newdir)), @intFromPtr(new), flags));
 }
 
+pub fn linkat(olddir: fd_t, old: [*:0]const u8, newdir: fd_t, new: [*:0]const u8, flags: u32) Error!void {
+    _ = try check(linux.syscall5(.linkat, @bitCast(@as(isize, olddir)), @intFromPtr(old), @bitCast(@as(isize, newdir)), @intFromPtr(new), flags));
+}
+
 pub fn symlinkat(target: [*:0]const u8, dirfd: fd_t, path: [*:0]const u8) Error!void {
     _ = try check(linux.syscall3(.symlinkat, @intFromPtr(target), @bitCast(@as(isize, dirfd)), @intFromPtr(path)));
 }

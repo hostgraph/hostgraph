@@ -337,7 +337,7 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
             }
         },
         .changed, .renamed => {
-            if (c.kind == .renamed) try parts.append(a, "renamed");
+            if (c.kind == .renamed) try parts.append(a, if (m.isRollback()) "moved back" else "renamed");
             const kind = if (before) |b| Value.str(b.get("kind")) orelse "" else "";
             const sha = if (before) |b| Value.str(b.get("sha256")) else null;
             if (gone_later) {
@@ -737,7 +737,10 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
         }
     }
     var ch: std.ArrayList(u8) = .empty;
-    try ch.print(a, "{d} path{s} in {d} step{s}, {d} original{s} saved", .{ all_changes.len, plural(all_changes.len), steps_with_changes, plural(steps_with_changes), saved, plural(saved) });
+    if (m.isRollback()) {
+        const n = m.actions();
+        try ch.print(a, "{d} path{s} by {d} action{s}, {d} state{s} saved first", .{ all_changes.len, plural(all_changes.len), n, plural(n), saved, plural(saved) });
+    } else try ch.print(a, "{d} path{s} in {d} step{s}, {d} original{s} saved", .{ all_changes.len, plural(all_changes.len), steps_with_changes, plural(steps_with_changes), saved, plural(saved) });
     if (uncaptured > 0) try ch.print(a, ", {d} not saved", .{uncaptured});
     if (m.checkpoints.len > 0) try ch.print(a, ", {d} checkpoint{s}", .{ m.checkpoints.len, plural(m.checkpoints.len) });
     try o.line(&.{ "changes  ", ch.items });
@@ -852,6 +855,12 @@ fn isTop(m: *const Model, p: *const model.Proc) bool {
 }
 
 fn stepLabel(a: std.mem.Allocator, m: *const Model, s: *const model.Step) ![]const u8 {
+    // A rollback's events carry the step of the session they undo.
+    if (m.isRollback()) {
+        const t = Value.str(m.meta.raw.get("rolls_back")) orelse "?";
+        const short = if (std.mem.findScalarLast(u8, t, '-')) |i| t[i + 1 ..] else t;
+        return std.fmt.allocPrint(a, "undoing step {d} of {s}", .{ s.n, try safe(a, short) });
+    }
     if (s.typed) return if (s.line) |l| safe(a, l) else "(line not in history)";
     if (s.n == 0) {
         if (std.mem.eql(u8, m.meta.kind, "shell")) return "(session shell)";
@@ -1140,9 +1149,12 @@ pub const Row = struct {
     txid: []const u8,
     kind: []const u8,
     status: []const u8,
+    /// Steps with changes (a rollback's: the session steps it undid).
     steps: usize,
     changes: usize,
     command: []const u8,
+    /// Rollback transactions: the actions of the plan (the table's STEPS).
+    actions: ?usize = null,
     user: []const u8 = "?",
     /// local time, for the table
     started: []const u8 = "?",
@@ -1173,6 +1185,7 @@ pub fn rowOf(a: std.mem.Allocator, m: *const Model, stat: []const u8, st: Style)
         .status = stat,
         .steps = try stepCounts(m, a),
         .changes = all.len,
+        .actions = if (m.isRollback()) m.actions() else null,
         .command = try rowCommand(a, m),
         .user = try listUser(a, m.meta.raw),
         .started = if (m.meta.start) |s| try localTime(a, s, st, false) else "?",
@@ -1215,9 +1228,18 @@ pub fn list(gpa: std.mem.Allocator, rows: []const Row, st: Style) ![]u8 {
             try padRight(a, try fitMiddle(a, try safe(a, r.user), uw, st), uw),
             try padRight(a, try safe(a, r.kind), kw),
             try padRight(a, try safe(a, r.status), stw),
-            r.steps,
+            r.actions orelse r.steps,
             r.changes,
         });
+        // A rollback's command ("rollback a1b2c3 --to 2") names what it
+        // rolled back: never cut, even past the width.
+        const roll = std.mem.eql(u8, r.kind, "rollback");
+        if (roll) {
+            try o.buf.appendSlice(a, left);
+            try o.buf.appendSlice(a, try safe(a, r.command));
+            try o.buf.append(a, '\n');
+            continue;
+        }
         const cmd = try fitCommand(a, try safe(a, r.command), st.width -| cols(left), st);
         try o.line(&.{ left, cmd });
     }
@@ -1239,6 +1261,7 @@ pub fn listJson(gpa: std.mem.Allocator, rows: []const Row) ![]u8 {
         try w.fieldStr("status", r.status);
         try w.fieldStr("user", r.user);
         try w.fieldInt("steps_with_changes", r.steps);
+        if (r.actions) |n| try w.fieldInt("actions", n);
         try w.fieldInt("paths_changed", r.changes);
         try w.fieldStr("command", r.command);
         try w.fieldOptStr("start", r.start);
@@ -1435,6 +1458,38 @@ test "list" {
         \\a1b2c3  2026-12-09 11:15 CET  alice  shell finished      5      12  bash (shell)
         \\
     , l);
+}
+
+test "rollback transactions: actions, moves back, labels, the command never cut" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const meta =
+        \\{"v":1,"txid":"20261209T111500.000Z-d4e5f6","mode":"rollback","kind":"rollback","rolls_back":"20261209T101512.031Z-a1b2c3","to_checkpoint":{"n":2,"label":"x","seq":9},"status":"finished","command":["hostgraph","rollback","20261209T101512.031Z-a1b2c3","--to","2"],"start":"2026-12-09T11:15:00.000Z","end":"2026-12-09T11:15:01.000Z","exit_code":0,"user":{"uid":0,"name":"root"},"host":{"hostname":"box","os":"Ubuntu 26.04.1 LTS","kernel":"7.0.0"},"summary":{"steps":3}}
+    ;
+    // A directory moved back (no `before`: rollback saves no state for
+    // moves), a file removed.
+    const log =
+        \\{"v":1,"seq":0,"ts":"2026-12-09T11:15:00.100Z","step":4,"pid":7,"chain":[],"op":"rename","path":"/etc/demo/d2","id":{"dev":"253:1","ino":5,"btime":"1.0","kind":"dir"},"to":"/etc/demo/d","to_before":null,"rb_step":0,"rb_of":30,"before":null,"after":null}
+        \\{"v":1,"seq":1,"ts":"2026-12-09T11:15:00.200Z","step":3,"pid":7,"chain":[],"op":"unlink","path":"/etc/demo/n","id":{"dev":"253:1","ino":6,"btime":"1.0","kind":"file"},"rb_step":1,"rb_of":20,"before":{"kind":"file","mode":420,"uid":0,"gid":0,"size":2},"after":null}
+        \\
+    ;
+    const m = try model.load(std.testing.allocator, meta, log);
+    defer freeModel(m);
+    try std.testing.expectEqual(@as(usize, 3), m.actions());
+    const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{});
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "changes  2 paths by 3 actions, 1 state saved first\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "  R  /etc/demo/d2 → d  moved back\n") != null);
+    const tr = try tree(std.testing.allocator, m, "finished", TestFiles.files(), .{});
+    defer std.testing.allocator.free(tr);
+    try std.testing.expect(std.mem.indexOf(u8, tr, "step 4  undoing step 4 of a1b2c3") != null);
+    const rows = [_]Row{try rowOf(a, m, "finished", .{})};
+    try std.testing.expectEqual(@as(usize, 3), rows[0].actions.?);
+    const l = try list(std.testing.allocator, &rows, .{ .width = 60 });
+    defer std.testing.allocator.free(l);
+    try std.testing.expect(std.mem.indexOf(u8, l, " finished      3       2  rollback") != null);
+    try std.testing.expect(std.mem.indexOf(u8, l, "  rollback a1b2c3 --to 2\n") != null);
 }
 
 test "json view parses and keeps raw bytes" {
