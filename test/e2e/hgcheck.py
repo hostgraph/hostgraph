@@ -262,6 +262,8 @@ if __name__ == "__main__":
     import sys
     a = sys.argv[1:]
     if len(a) >= 2 and a[0] == "treefp" and all(x == "--no-mtime" for x in a[2::2]) and len(a) % 2 == 0:
+        # Names that are not UTF-8 are printed as their bytes.
+        sys.stdout.reconfigure(errors="surrogateescape")
         for k, v in sorted(treefp(a[1], set(a[3::2])).items()):
             print(k, json.dumps(v, sort_keys=True))
     else:

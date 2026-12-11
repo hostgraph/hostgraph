@@ -255,6 +255,11 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     var r = exec.Run.init(a, m, p, txdir, o.mode, max_hash) catch return EXIT_ERROR;
     r.zone = view.loadZone(a, envp);
     r.crash = o.test_crash;
+    if (o.resume_only) {
+        // `recover`, also at boot (console): show that it is working.
+        r.progress_s = 5;
+        r.progress_label = std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: ", .{control.shortId(id)}) catch "";
+    }
     loadEarlierRuns(a, &r, o.state_dir, ids, id);
     loadSuccessors(a, &r, o.state_dir, ids, id);
     const unfinished = findUnfinished(a, o.state_dir, ids, id) catch
@@ -269,7 +274,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         r.mode = o.mode;
         // Directory times: decided before the first run's first action.
         for (p.steps, 0..) |s, i| if (s.kind == .times) {
-            r.times_why[i] = "changed after the session (decided when this rollback started); its times are kept";
+            r.times_why[i] = "its times are kept, as decided when this rollback started";
         };
         if (u.meta.get("dir_times")) |arr| if (arr == .array) for (arr.array) |x| {
             const n = Value.int(x) orelse continue;
@@ -670,6 +675,10 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     };
     mw.dir_times = dt.items;
     mw.write();
+    // The same decision for rollback.sh --pending (the boot unit without
+    // the binary), durable before the marker that sends it there.
+    writeDirTimes(a, rtx.dirfd, p, dt.items) catch
+        sys.stderrPrint("hostgraph: cannot write {s}/dir_times (errno {d}); rollback.sh --pending would decide directory times again\n", .{ rtx.dir, sys.last_errno });
 
     // The pending marker is durable before the first action (invariant 5).
     writeMarker(a, rtx.id, id, mw.state_canon, o.mode) catch {
@@ -865,6 +874,30 @@ fn parseEvTime(x: []const u8) ?event.Time {
 
 /// The marker of a running rollback in PENDING_DIR: plain `key=value`
 /// lines, so the boot unit's fallback can read it with sed.
+/// `dir_times` in the rollback transaction: which `times` steps of the plan
+/// (`times`) this rollback runs (`run`), decided before its first action.
+/// key=value, read by rollback.sh --pending (docs/events.md).
+fn writeDirTimes(a: std.mem.Allocator, dirfd: sys.fd_t, p: planmod.Plan, run: []const usize) !void {
+    var body: std.ArrayList(u8) = .empty;
+    try body.print(a, "v=1\nsteps={d}\ntimes=", .{p.steps.len});
+    var first = true;
+    for (p.steps, 0..) |s, i| if (s.kind == .times) {
+        try body.print(a, "{s}{d}", .{ if (first) "" else " ", i });
+        first = false;
+    };
+    try body.appendSlice(a, "\nrun=");
+    for (run, 0..) |n, k| try body.print(a, "{s}{d}", .{ if (k == 0) "" else " ", n });
+    try body.append(a, '\n');
+    const fd = try sys.openat(dirfd, ".dir_times.tmp", sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600);
+    {
+        defer sys.close(fd);
+        try sys.writeAll(fd, body.items);
+        try sys.fsync(fd);
+    }
+    try sys.renameat(dirfd, ".dir_times.tmp", dirfd, "dir_times");
+    try sys.fsync(dirfd);
+}
+
 fn writeMarker(a: std.mem.Allocator, rid: []const u8, id: []const u8, state_dir: []const u8, mode: exec.Mode) !void {
     if (std.mem.findAny(u8, state_dir, "\n") != null) return error.Sys;
     txmod.mkdirP(PENDING_DIR, 0o700) catch return error.Sys;
@@ -912,11 +945,18 @@ pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
         \\Before=sysinit.target shutdown.target
         \\Conflicts=shutdown.target
         \\ConditionDirectoryNotEmpty={s}
+        \\# Boot with hostgraph.norecover on the kernel command line (GRUB: e,
+        \\# append it to the linux line) to skip this; the marker stays, run
+        \\# 'hostgraph recover' later. docs/rollback.md.
+        \\ConditionKernelCommandLine=!hostgraph.norecover
         \\
         \\[Service]
         \\Type=oneshot
-        \\TimeoutStartSec=0
+        \\# Boot waits until the rollback is done: services must not start on
+        \\# a half-restored system. Progress goes to the console.
+        \\TimeoutStartSec=infinity
         \\StandardOutput=journal+console
+        \\StandardError=journal+console
         \\ExecStart=/bin/sh -c 'B="{s}"; if [ -x "$$B" ]; then exec "$$B" recover --boot; fi; rc=0; for m in {s}/*; do [ -f "$$m" ] || continue; s=$$(sed -n "s/^rollback_sh=//p" "$$m"); if [ -f "$$s" ]; then sh "$$s" --pending "$$m" || rc=1; else echo "hostgraph-recover: $$m: no hostgraph binary and no rollback.sh" >&2; rc=1; fi; done; exit $$rc'
         \\
         \\[Install]
@@ -948,6 +988,13 @@ pub fn installUnit(a: std.mem.Allocator) ?[]const u8 {
         sys.mkdirat(etc, "sysinit.target.wants", 0o755) catch {};
         sys.unlinkat(sys.AT_FDCWD, UNIT_WANTS, 0) catch {};
         sys.symlinkat(UNIT_PATH, sys.AT_FDCWD, UNIT_WANTS) catch return std.fmt.allocPrint(a, "hostgraph: cannot enable {s} (errno {d})", .{ UNIT_PATH, sys.last_errno }) catch null;
+        // Durable before the marker: a power loss must not lose the unit's
+        // enabling link (it is what resumes the rollback at boot).
+        if (sys.openat(etc, "sysinit.target.wants", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0)) |wd| {
+            sys.fsync(wd) catch {};
+            sys.close(wd);
+        } else |_| {}
+        sys.fsync(etc) catch {};
         changed = true;
     }
     if (!changed) return null;

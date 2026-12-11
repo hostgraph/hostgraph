@@ -1,3 +1,4 @@
 zig-out/
 .zig-cache/
 test/matrix/logs/
+test/crash/logs/

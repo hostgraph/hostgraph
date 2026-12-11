@@ -51,6 +51,8 @@ const Gen = struct {
     m: *const model.Model,
     p: planmod.Plan,
     o: Options,
+    /// Start path -> objects (startAncestors).
+    starts_at: ?std.StringHashMapUnmanaged(std.ArrayList(u32)) = null,
 
     fn w(g: *Gen, s: []const u8) !void {
         try g.out.appendSlice(g.gpa, s);
@@ -152,18 +154,14 @@ const Gen = struct {
         };
         try g.assign("TIMES_STEPS", times.items, "\n");
         try g.assign("RECDIRS", try g.recDirs(), "\n");
-        // Objects the plan puts back and where (verify), as ST_N.
+        // Objects the plan puts back (verify); a_O has where.
         var starts: std.ArrayList(u8) = .empty;
-        var st_vars: std.ArrayList(u8) = .empty;
-        for (p.start, 0..) |sp, o| if (sp) |path| {
+        for (p.start, 0..) |sp, o| if (sp != null) {
             if (starts.items.len > 0) try starts.append(g.a, ' ');
             try starts.print(g.a, "{d}", .{o});
-            try st_vars.print(g.a, "ST_{d}=", .{o});
-            try qInto(&st_vars, g.a, path);
-            try st_vars.append(g.a, '\n');
         };
         try g.assign("STARTS", starts.items, "\n");
-        try g.w(st_vars.items);
+        try g.print("NANN={d}\n", .{p.start.len});
 
         var left: std.ArrayList(u8) = .empty;
         try planmod.tail(&left, g.a, m, p, true, &tz.Zone.utc);
@@ -183,14 +181,19 @@ const Gen = struct {
         try g.w(
             \\
             \\# ------------------------------------------------------------ steps
-            \\# K kind, P path, F the other path (move: from), O object, X the
-            \\# session's object it displaces, Y the other object (exchange), G
-            \\# flags (16 immutable, 32 append-only), RF why it must not run, D how it
-            \\# is printed, E where the session left the directory (times). ov_N:
-            \\# how the step changes the plan's view of a path (pass 1).
+            \\# s_N sets step N's data (functions, not variables: dash looks
+            \\# variables up in a small hash table, and every program it starts
+            \\# walks all of them): JK kind, JP path, JF the other path (move:
+            \\# from), JO object, JX the session's object it displaces, JY the
+            \\# other object (exchange), JG flags (16 immutable, 32 append-only),
+            \\# JPD the directory object at JP's parent when the session ended,
+            \\# JRF why it must not run, JE where the session left the directory
+            \\# (times), JD how it is printed. ov_N: how the step changes the
+            \\# plan's view of a path (pass 1).
             \\
         );
         for (p.steps, 0..) |s, i| try g.step(i, s);
+        try g.indexes();
 
         try g.w(
             \\
@@ -223,25 +226,24 @@ const Gen = struct {
             try g.print(" ({s})", .{t.items});
         }
         try g.w("\n");
-        var buf: [16]u8 = undefined;
-        try g.print("K_{d}={s} ", .{ i, @tagName(s.kind) });
-        try g.assign(try std.fmt.bufPrint(&buf, "P_{d}", .{i}), s.path, " ");
-        try g.assign(try std.fmt.bufPrint(&buf, "F_{d}", .{i}), s.from orelse "", " ");
-        try g.print("O_{d}={d} ", .{ i, s.obj });
-        if (s.displaces) |x| try g.print("X_{d}={d} ", .{ i, x }) else try g.print("X_{d}= ", .{i});
-        if (s.other) |x| try g.print("Y_{d}={d} ", .{ i, x }) else try g.print("Y_{d}= ", .{i});
-        try g.print("G_{d}={d} ", .{ i, s.flags });
-        if (parentAtEnd(m, s)) |d| try g.print("PD_{d}={d}\n", .{ i, d }) else try g.print("PD_{d}=\n", .{i});
-        try g.assign(try std.fmt.bufPrint(&buf, "RF_{d}", .{i}), s.refused orelse "", " ");
+        try g.print("s_{d}() {{ JK={s} ", .{ i, @tagName(s.kind) });
+        try g.assign("JP", s.path, " ");
+        try g.assign("JF", s.from orelse "", " ");
+        try g.print("JO={d} ", .{s.obj});
+        if (s.displaces) |x| try g.print("JX={d} ", .{x}) else try g.w("JX= ");
+        if (s.other) |x| try g.print("JY={d} ", .{x}) else try g.w("JY= ");
+        try g.print("JG={d} ", .{s.flags});
+        if (parentAtEnd(m, s)) |d| try g.print("JPD={d}\n\t", .{d}) else try g.w("JPD=\n\t");
+        try g.assign("JRF", s.refused orelse "", " ");
         const end = if (s.kind == .times) model.endPath(m, s.obj) orelse "" else "";
-        try g.assign(try std.fmt.bufPrint(&buf, "E_{d}", .{i}), end, "\n");
+        try g.assign("JE", end, "\n\t");
         var d: std.ArrayList(u8) = .empty;
         try planmod.stepLine(&d, g.a, s);
         // One line in the output: control characters as '?'.
         for (d.items) |*c| if (c.* < 0x20 or c.* == 0x7f) {
             c.* = '?';
         };
-        try g.assign(try std.fmt.bufPrint(&buf, "D_{d}", .{i}), d.items, "\n");
+        try g.assign("JD", d.items, "; }\n");
         try g.print("ov_{d}() {{ ", .{i});
         switch (s.kind) {
             .restore => {
@@ -291,6 +293,122 @@ const Gen = struct {
             .keep, .unflag, .flag, .times => try g.w(": ; "),
         }
         try g.w("}\n");
+    }
+
+    /// The plan scans the library would otherwise repeat per step, done
+    /// here once, so the script's work grows linearly with the plan. i_N
+    /// sets, for step N:
+    ///   JRL  earlier steps whose overlay (ov_J) can change a path step N
+    ///        looks up in the check pass, most recent first;
+    ///   JLP  later steps that put an object at JP (later_put_holds);
+    ///   JLD  the last later step that moves or removes JO (later_done);
+    ///   JFB  earlier steps that put an object beneath JP (foreign_entry).
+    /// a_O sets, for object O: JST its path when the session started (empty
+    /// if none), JSA the objects the plan puts back at an ancestor of it
+    /// (at_start), nearest first, JIB the steps at it (is_back).
+    /// TD_I: the distinct directories of the steps' paths (clean_temps).
+    fn indexes(g: *Gen) !void {
+        const a = g.a;
+        const steps = g.p.steps;
+        var x = try Index.init(a, steps);
+        try g.w(
+            \\
+            \\# ------------------------------------------------------------ indexes
+            \\# Plan scans done by the generator (see script.zig, indexes): i_N
+            \\# per step (JRL JLP JLD JFB), a_O per object (JST JSA JIB).
+            \\
+        );
+        var lists: std.ArrayList(u8) = .empty;
+        for (steps, 0..) |s, n| {
+            // JRL: every path the checks of step N look up.
+            var set: std.AutoArrayHashMapUnmanaged(usize, void) = .empty;
+            var seen: std.StringHashMapUnmanaged(usize) = .empty;
+            try x.closure(s.path, n, &set, &seen);
+            if (s.from) |f| try x.closure(f, n, &set, &seen);
+            if (std.fs.path.dirname(s.path)) |d| try x.closure(d, n, &set, &seen);
+            if (s.kind == .exchange) try x.closure(try xchgTemp(a, s.path, n), n, &set, &seen);
+            if (lastLater(steps, n)) |j| try x.closure(steps[j].path, n, &set, &seen);
+            for ([2]?u32{ s.obj, s.other }) |oo| if (oo) |o| {
+                if (o < g.p.start.len) if (g.p.start[o]) |sp| try x.closure(sp, n, &set, &seen);
+                for (try g.startAncestors(o)) |o2| try x.closure(g.p.start[o2].?, n, &set, &seen);
+            };
+            // Entries of P, whatever their names (foreign_entry).
+            var seen_b: std.StringHashMapUnmanaged(usize) = .empty;
+            try x.closureBeneath(s.path, n, &set, &seen, &seen_b);
+            const rl = set.keys();
+            std.mem.sort(usize, rl, {}, std.sort.desc(usize));
+            try lists.print(a, "i_{d}() {{ JRL='", .{n});
+            for (rl, 0..) |j, k| try lists.print(a, "{s}{d}", .{ if (k == 0) "" else " ", j });
+            try lists.appendSlice(a, "'");
+
+            try lists.appendSlice(a, " JLP='");
+            var first = true;
+            for (x.at(s.path)) |j| if (j > n and std.mem.eql(u8, steps[j].path, s.path)) switch (steps[j].kind) {
+                .recreate, .replace, .move, .exchange => {
+                    try lists.print(a, "{s}{d}", .{ if (first) "" else " ", j });
+                    first = false;
+                },
+                else => {},
+            };
+            try lists.appendSlice(a, "'");
+            if (lastLater(steps, n)) |j| try lists.print(a, " JLD={d}", .{j}) else try lists.appendSlice(a, " JLD=");
+
+            try lists.appendSlice(a, " JFB='");
+            first = true;
+            for (x.beneath(s.path)) |j| if (j < n) switch (steps[j].kind) {
+                .restore, .recreate, .replace, .move => {
+                    try lists.print(a, "{s}{d}", .{ if (first) "" else " ", j });
+                    first = false;
+                },
+                else => {},
+            };
+            try lists.appendSlice(a, "'; }\n");
+        }
+        try g.w(lists.items);
+
+        // Per object: a_O.
+        for (g.p.start, 0..) |sp, o| {
+            const path = sp orelse {
+                try g.print("a_{d}() {{ JST= JSA= JIB=; }}\n", .{o});
+                continue;
+            };
+            try g.print("a_{d}() {{ ", .{o});
+            try g.assign("JST", path, " JSA='");
+            for (try g.startAncestors(@intCast(o)), 0..) |o2, k| try g.print("{s}{d}", .{ if (k == 0) "" else " ", o2 });
+            try g.w("' JIB='");
+            for (x.at(path), 0..) |j, k| try g.print("{s}{d}", .{ if (k == 0) "" else " ", j });
+            try g.w("'; }\n");
+        }
+
+        // TD_I: distinct directories, in step order.
+        var dirs: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for (steps) |s| try dirs.put(a, std.fs.path.dirname(s.path) orelse "/", {});
+        for (dirs.keys(), 0..) |d, i| {
+            var buf: [24]u8 = undefined;
+            try g.assign(try std.fmt.bufPrint(&buf, "TD_{d}", .{i}), d, "\n");
+        }
+        try g.print("NTD={d}\n", .{dirs.count()});
+    }
+
+    /// Objects whose start path is a proper ancestor of o's, nearest first.
+    fn startAncestors(g: *Gen, o: u32) ![]const u32 {
+        if (o >= g.p.start.len) return &.{};
+        const sp = g.p.start[o] orelse return &.{};
+        if (g.starts_at == null) {
+            var m: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
+            for (g.p.start, 0..) |sp2, o2| if (sp2) |q2| {
+                const e = try m.getOrPut(g.a, q2);
+                if (!e.found_existing) e.value_ptr.* = .empty;
+                try e.value_ptr.append(g.a, @intCast(o2));
+            };
+            g.starts_at = m;
+        }
+        var out: std.ArrayList(u32) = .empty;
+        var d = sp;
+        while (std.fs.path.dirname(d)) |up| : (d = up) {
+            if (g.starts_at.?.get(up)) |l| try out.appendSlice(g.a, l.items);
+        }
+        return out.items;
     }
 
     /// For a remove: the object at its directory's name when the session
@@ -502,6 +620,161 @@ const Gen = struct {
     }
 };
 
+/// The temp name step n's exchange goes through (script.sh xchg_temp).
+fn xchgTemp(a: std.mem.Allocator, path: []const u8, n: usize) ![]const u8 {
+    const d = std.fs.path.dirname(path) orelse "";
+    return std.fmt.allocPrint(a, "{s}/.hostgraph-rb-xchg-{d}", .{ d, n });
+}
+
+/// The last step after n that moves or removes O_n (script.sh later_done).
+fn lastLater(steps: []const Step, n: usize) ?usize {
+    var j = steps.len;
+    while (j > n + 1) {
+        j -= 1;
+        if (steps[j].obj != steps[n].obj) continue;
+        switch (steps[j].kind) {
+            .move, .exchange, .remove, .unlink => return j,
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn atOrBeneath(x: []const u8, p: []const u8) bool {
+    return std.mem.startsWith(u8, x, p) and (x.len == p.len or x[p.len] == '/');
+}
+
+/// Steps by path (P or F), for the indexes.
+const Index = struct {
+    a: std.mem.Allocator,
+    steps: []const Step,
+    by_path: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty,
+    /// (path, step) for every P and F, sorted by path: ranges beneath a dir.
+    sorted: []const Entry = &.{},
+
+    const Entry = struct { path: []const u8, step: usize };
+
+    fn init(a: std.mem.Allocator, steps: []const Step) !Index {
+        var x = Index{ .a = a, .steps = steps };
+        var all: std.ArrayList(Entry) = .empty;
+        for (steps, 0..) |s, j| {
+            const ps = [2]?[]const u8{ s.path, s.from };
+            for (ps) |pp| if (pp) |path| {
+                const e = try x.by_path.getOrPut(a, path);
+                if (!e.found_existing) e.value_ptr.* = .empty;
+                const l = e.value_ptr;
+                if (l.items.len == 0 or l.items[l.items.len - 1] != j) try l.append(a, j);
+                try all.append(a, .{ .path = path, .step = j });
+            };
+        }
+        std.mem.sort(Entry, all.items, {}, struct {
+            fn lt(_: void, u: Entry, v: Entry) bool {
+                return std.mem.order(u8, u.path, v.path) == .lt;
+            }
+        }.lt);
+        x.sorted = all.items;
+        return x;
+    }
+
+    /// Steps whose P or F is `path`, ascending.
+    fn at(x: *const Index, path: []const u8) []const usize {
+        return if (x.by_path.get(path)) |l| l.items else &.{};
+    }
+
+    /// Steps whose P or F is strictly beneath `dir` (may repeat).
+    fn beneath(x: *const Index, dir: []const u8) []const usize {
+        const pre = std.fmt.allocPrint(x.a, "{s}/", .{dir}) catch return &.{};
+        var lo: usize = 0;
+        var hi: usize = x.sorted.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (std.mem.order(u8, x.sorted[mid].path, pre) == .lt) lo = mid + 1 else hi = mid;
+        }
+        var out: std.ArrayList(usize) = .empty;
+        var k = lo;
+        while (k < x.sorted.len and std.mem.startsWith(u8, x.sorted[k].path, pre)) : (k += 1) out.append(x.a, x.sorted[k].step) catch return out.items;
+        return out.items;
+    }
+
+    /// Every step before n whose overlay can change a path strictly
+    /// beneath `dir` (names known only when the script runs): the steps
+    /// on paths beneath it, and through the renames of `dir` or an
+    /// ancestor, those beneath where it came from.
+    fn closureBeneath(x: *Index, dir: []const u8, n: usize, set: *std.AutoArrayHashMapUnmanaged(usize, void), seen: *std.StringHashMapUnmanaged(usize), seen_b: *std.StringHashMapUnmanaged(usize)) !void {
+        const e = try seen_b.getOrPut(x.a, dir);
+        if (e.found_existing and e.value_ptr.* >= n) return;
+        e.value_ptr.* = n;
+        for (x.beneath(dir)) |j| if (j < n) {
+            try x.closure(x.steps[j].path, n, set, seen);
+            if (x.steps[j].from) |f| try x.closure(f, n, set, seen);
+        };
+        var d: ?[]const u8 = dir;
+        while (d) |anc| : (d = std.fs.path.dirname(anc)) {
+            for (x.at(anc)) |j| {
+                if (j >= n) break;
+                try set.put(x.a, j, {});
+                const s = x.steps[j];
+                switch (s.kind) {
+                    .move => if (atOrBeneath(dir, s.path)) {
+                        try x.closureBeneath(try std.fmt.allocPrint(x.a, "{s}{s}", .{ s.from.?, dir[s.path.len..] }), j, set, seen, seen_b);
+                    },
+                    .exchange => {
+                        const t = try xchgTemp(x.a, s.path, j);
+                        if (atOrBeneath(dir, s.path)) {
+                            const rest = dir[s.path.len..];
+                            try x.closureBeneath(try std.fmt.allocPrint(x.a, "{s}{s}", .{ s.from.?, rest }), j, set, seen, seen_b);
+                            try x.closureBeneath(try std.fmt.allocPrint(x.a, "{s}{s}", .{ t, rest }), j, set, seen, seen_b);
+                        }
+                        if (atOrBeneath(dir, s.from.?)) {
+                            const rest = dir[s.from.?.len..];
+                            try x.closureBeneath(try std.fmt.allocPrint(x.a, "{s}{s}", .{ s.path, rest }), j, set, seen, seen_b);
+                            try x.closureBeneath(try std.fmt.allocPrint(x.a, "{s}{s}", .{ t, rest }), j, set, seen, seen_b);
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+
+    /// Every step before n whose overlay can change `path`, following the
+    /// renames back (a move's destination resolves to its source, an
+    /// exchange's sides to each other or the temp name), into `set`.
+    /// `seen` skips a path already explored with at least that bound.
+    fn closure(x: *Index, path: []const u8, n: usize, set: *std.AutoArrayHashMapUnmanaged(usize, void), seen: *std.StringHashMapUnmanaged(usize)) !void {
+        const e = try seen.getOrPut(x.a, path);
+        if (e.found_existing and e.value_ptr.* >= n) return;
+        e.value_ptr.* = n;
+        var d: ?[]const u8 = path;
+        while (d) |anc| : (d = std.fs.path.dirname(anc)) {
+            for (x.at(anc)) |j| {
+                if (j >= n) break;
+                try set.put(x.a, j, {});
+                const s = x.steps[j];
+                switch (s.kind) {
+                    .move => if (atOrBeneath(path, s.path)) {
+                        try x.closure(try std.fmt.allocPrint(x.a, "{s}{s}", .{ s.from.?, path[s.path.len..] }), j, set, seen);
+                    },
+                    .exchange => {
+                        const t = try xchgTemp(x.a, s.path, j);
+                        if (atOrBeneath(path, s.path)) {
+                            const rest = path[s.path.len..];
+                            try x.closure(try std.fmt.allocPrint(x.a, "{s}{s}", .{ s.from.?, rest }), j, set, seen);
+                            try x.closure(try std.fmt.allocPrint(x.a, "{s}{s}", .{ t, rest }), j, set, seen);
+                        }
+                        if (atOrBeneath(path, s.from.?)) {
+                            const rest = path[s.from.?.len..];
+                            try x.closure(try std.fmt.allocPrint(x.a, "{s}{s}", .{ s.path, rest }), j, set, seen);
+                            try x.closure(try std.fmt.allocPrint(x.a, "{s}{s}", .{ t, rest }), j, set, seen);
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+};
+
 /// `s` single-quoted for sh (any bytes but NUL).
 fn qInto(out: *std.ArrayList(u8), a: std.mem.Allocator, s: []const u8) !void {
     try out.append(a, '\'');
@@ -638,13 +911,13 @@ test "render: data, overlay functions and quoting" {
     try t.expect(std.mem.startsWith(u8, s, "#!/bin/sh\n# rollback.sh: undo Hostgraph transaction 20261210T091502.114Z-a1b2c3 without Hostgraph.\n"));
     try t.expect(std.mem.indexOf(u8, s, "TX='20261210T091502.114Z-a1b2c3'\nSHORT='a1b2c3'\n") != null);
     // The move back: what is at /e/n was at /e/it's.
-    try t.expect(std.mem.indexOf(u8, s, "K_0=remove P_0='/e/new' ") != null);
+    try t.expect(std.mem.indexOf(u8, s, "s_0() { JK=remove JP='/e/new' ") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_0() { case $RP in '/e/new' | '/e/new'/*) R=absent ;; esac; }\n") != null);
-    try t.expect(std.mem.indexOf(u8, s, "K_1=move P_1='/e/it'\\''s' F_1='/e/n' ") != null);
+    try t.expect(std.mem.indexOf(u8, s, "s_1() { JK=move JP='/e/it'\\''s' JF='/e/n' ") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_1() { case $RP in '/e/it'\\''s' | '/e/it'\\''s'/*) RP='/e/n'${RP#'/e/it'\\''s'} ;; '/e/n' | '/e/n'/*) R=absent ;; esac; }\n") != null);
-    try t.expect(std.mem.indexOf(u8, s, "K_2=unflag P_2='/e/g' F_2='' O_2=1 X_2= Y_2= G_2=16 PD_2=\n") != null);
+    try t.expect(std.mem.indexOf(u8, s, "s_2() { JK=unflag JP='/e/g' JF='' JO=1 JX= JY= JG=16 JPD=\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_2() { : ; }\n") != null);
-    try t.expect(std.mem.indexOf(u8, s, "K_3=restore P_3='/e/g' ") != null);
+    try t.expect(std.mem.indexOf(u8, s, "s_3() { JK=restore JP='/e/g' ") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_3() { case $RP in '/e/g') R=virt RO=1 ;; esac; }\n") != null);
     // Objects: original, identity, final with flags (i and e: only i compared).
     try t.expect(std.mem.indexOf(u8, s, "OK='file' OR=1 OMODE=420 OUID=0 OGID=0 OSHA='bb' OSIZE=3 OLINK=''\n\tOXAR=1 OXA='' OXAN='' OXAU=''\n") != null);

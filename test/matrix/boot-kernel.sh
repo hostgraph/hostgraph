@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Boot a test machine into a given kernel and verify it. Run from the Mac.
 #
-#   test/matrix/boot-kernel.sh <alias> <default|VERSION-PREFIX>
+#   test/matrix/boot-kernel.sh <alias> <default|VERSION-PREFIX> [--arm-only]
+#
+# --arm-only sets GRUB's one-shot entry (or clears it, for `default`) and
+# does not reboot: the next reboot of any kind (e.g. the crash tests' sysrq)
+# boots that kernel.
 #
 # VERSION-PREFIX (e.g. 5.15) must match exactly one kernel among the GRUB
 # menu entries (recovery entries ignored); the machine boots it once via
@@ -15,9 +19,9 @@
 # Compatible with macOS's bash 3.2.
 set -euo pipefail
 
-usage() { echo "usage: test/matrix/boot-kernel.sh <alias> <default|VERSION-PREFIX>" >&2; exit 2; }
-[ $# -eq 2 ] || usage
-alias=$1 want=$2
+usage() { echo "usage: test/matrix/boot-kernel.sh <alias> <default|VERSION-PREFIX> [--arm-only]" >&2; exit 2; }
+[ $# -eq 2 ] || [ $# -eq 3 ] && [ "${3:---arm-only}" = --arm-only ] || usage
+alias=$1 want=$2 arm_only=${3:+1}
 TIMEOUT=${BOOT_TIMEOUT:-300}
 
 say() { echo "boot-kernel: $alias: $*"; }
@@ -111,7 +115,7 @@ else
     [ -n "$entry" ] || entry=$(printf '%s\n' "$entries" | awk -v k="$target" '$2 == k {print $1; exit}')
 fi
 
-if [ "$running" = "$target" ]; then
+if [ "$running" = "$target" ] && [ -z "$arm_only" ]; then
     say "already on $running"
     exit 0
 fi
@@ -124,6 +128,10 @@ else
     rssh "grub-editenv - unset next_entry" || fail "grub-editenv failed"
 fi
 
+if [ -n "$arm_only" ]; then
+    say "the next boot: $target"
+    exit 0
+fi
 say "$running -> $target, rebooting"
 start=$(date +%s)
 rssh "systemctl reboot" >/dev/null 2>&1 || true

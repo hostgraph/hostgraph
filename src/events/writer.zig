@@ -27,6 +27,10 @@ pub const Writer = struct {
     /// Group-commit fdatasync failures (the events stay in the page cache;
     /// they are lost only if the machine also crashes).
     flush_errors: u64 = 0,
+    /// Held events (a rollback's batched write-ahead): numbered and
+    /// encoded by `append`, written and synced together by `release`.
+    hold: bool = false,
+    held: std.ArrayList(u8) = .empty,
 
     pub fn nextSeq(w: *Writer) u64 {
         return w.next_seq;
@@ -41,6 +45,13 @@ pub const Writer = struct {
         ev.ts_nsec = ts.nsec;
         w.buf.clearRetainingCapacity();
         try event.encode(&w.buf, w.gpa, ev);
+        if (w.hold) {
+            // `sync` waits for release, which syncs everything held.
+            try w.held.appendSlice(w.gpa, w.buf.items);
+            w.next_seq += 1;
+            w.stats.events += 1;
+            return ev.seq;
+        }
         try sys.writeAll(w.fd, w.buf.items);
         w.next_seq += 1;
         w.stats.events += 1;
@@ -55,6 +66,19 @@ pub const Writer = struct {
             w.dirty_since_ms = monoMs();
         }
         return ev.seq;
+    }
+
+    /// Write the held events (one write: a crash leaves a prefix) and
+    /// fdatasync them, with everything appended before.
+    pub fn release(w: *Writer) !void {
+        w.hold = false;
+        if (w.held.items.len == 0) return;
+        try sys.writeAll(w.fd, w.held.items);
+        w.held.clearRetainingCapacity();
+        const t0 = stats_mod.monoNs();
+        try sys.fdatasync(w.fd);
+        w.stats.fsync(.event, stats_mod.monoNs() - t0);
+        w.dirty_since_ms = null;
     }
 
     /// Milliseconds until the pending group commit is due; null if nothing

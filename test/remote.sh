@@ -54,7 +54,7 @@ fmt_dur() { printf '%dm%02ds' $(($1 / 60)) $(($1 % 60)); }
 sync_host() {
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" 'mkdir -p /root/hostgraph/zig-out/bin /root/hostgraph/test' &&
         rsync -a --delete zig-out/bin/ "$1:/root/hostgraph/zig-out/bin/" &&
-        rsync -a --delete --exclude '__pycache__' --exclude '/matrix/logs/' test/ "$1:/root/hostgraph/test/"
+        rsync -a --delete --exclude '__pycache__' --exclude '/matrix/logs/' --exclude '/crash/logs/' test/ "$1:/root/hostgraph/test/"
 }
 run_suite() { ssh -o BatchMode=yes "$1" "cd /root/hostgraph && test/e2e/run.sh$args"; }
 

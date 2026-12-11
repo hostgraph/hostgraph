@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# Rollback crash test (phase 2, step 6). Run from the Mac.
+#
+#   test/crash/rollback-crash.sh <target>[,<target>...]|all [RANDOM [NOBIN [FAILPOINTS]]]
+#
+# Targets as in test/remote.sh (alias or alias@kernel; `all` reads
+# test/matrix/targets). Per target: an uninterrupted reference rollback,
+# then crashes of a rollback of the workload session with sysrq b (no
+# sync): each failpoint once (after-wal, after-temp-write, after-rename,
+# before-rb-done, before-pending-removal; FAILPOINTS 0 skips them), then
+# RANDOM (default 20) at a random delay; then NOBIN (default 3) at a
+# failpoint after the hostgraph binary was removed, so the boot unit
+# falls back to rollback.sh --pending. The defaults are phase 2's "Done
+# when" (at least 20 random sysrq crashes plus every failpoint once). A
+# random crash that misses the rollback (a rerun or ended-first below)
+# recovers nothing, so another follows (at most RANDOM more): RANDOM
+# counts random crashes the boot unit recovered. After each crash:
+# hostgraph-recover.service ran, nothing is pending, the fingerprint
+# equals the reference (test/crash/node.sh check).
+#
+# A crash before the rollback was durably started is rerun and counted
+# separately; a failpoint that was never reached (no crash) is retried.
+#
+# Not coming back: while sshd refuses (the machine is up, boot is not
+# done: recovery runs before sysinit) or the machine is unreachable while
+# another test machine answers, that is the machine's own failure after
+# CRASH_WAIT seconds (default 1200). While every test machine is
+# unreachable, that is the provider: the wait goes on up to
+# CRASH_PROVIDER_WAIT seconds (default 3600) and does not count as a
+# failed recovery; such an iteration is `unreachable` in the table. A
+# machine that comes back after an outage is checked as usual.
+# Targets on one machine run one after the other, machines in parallel. On
+# alias@kernel targets GRUB's one-shot entry is set before every crash, so
+# the machine comes back on that kernel. Machines end on their default
+# kernel. Logs: test/crash/logs/. Compatible with macOS's bash 3.2.
+#
+# The machines crash many times: test machines only.
+set -uo pipefail
+
+cd "$(dirname "$0")/../.."
+ROOT=$(pwd)
+LOGS=$ROOT/test/crash/logs
+NODE=/root/hostgraph/test/crash/node.sh
+WAIT=${CRASH_WAIT:-1200}
+PROVIDER_WAIT=${CRASH_PROVIDER_WAIT:-3600}
+
+usage() { echo "usage: test/crash/rollback-crash.sh <target>[,<target>...]|all [RANDOM [NOBIN [FAILPOINTS]]]" >&2; exit 2; }
+[ $# -ge 1 ] && [ $# -le 4 ] || usage
+RANDOM_N=${2:-20}
+NOBIN=${3:-3}
+FAILPOINTS=${4:-1}
+case $RANDOM_N$NOBIN$FAILPOINTS in *[!0-9]*) usage ;; esac
+
+if [ "$1" = all ]; then
+    targets=$(grep -v '^[[:space:]]*#' test/matrix/targets | awk 'NF {print $1}')
+else
+    targets=$(printf '%s\n' "$1" | tr ',' '\n' | awk 'NF')
+fi
+[ -n "$targets" ] || usage
+aliases=$(printf '%s\n' "$targets" | sed 's/@.*//' | awk '!seen[$0]++')
+# Every test machine (for telling a provider outage from one machine's).
+all_machines=$( { printf '%s\n' "$aliases"; grep -v '^[[:space:]]*#' test/matrix/targets | awk 'NF {print $1}' | sed 's/@.*//'; } | awk 'NF && !seen[$0]++')
+
+FAILPOINT_MODES="after-wal after-temp-write after-rename before-rb-done before-pending-removal"
+NOBIN_MODES="nobin-after-wal nobin-after-rename nobin-before-rb-done"
+# The modes of one target, in order.
+PLAN=
+[ "$FAILPOINTS" = 0 ] || PLAN=$FAILPOINT_MODES
+i=0
+while [ $i -lt "$RANDOM_N" ]; do PLAN="$PLAN random"; i=$((i + 1)); done
+i=0
+while [ $i -lt "$NOBIN" ]; do PLAN="$PLAN $(set -- $NOBIN_MODES; shift $((i % $#)); echo "$1")"; i=$((i + 1)); done
+
+rssh() { local a=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 "$a" "$@"; }
+
+# probe ALIAS: up, refused (the machine answers, sshd does not) or
+# unreachable.
+probe() {
+    local e
+    e=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$1" true 2>&1) && { echo up; return; }
+    case $e in *"Connection refused"*) echo refused ;; *) echo unreachable ;; esac
+}
+
+# peers_down ALIAS: every other test machine is unreachable too.
+peers_down() {
+    local p
+    for p in $all_machines; do
+        [ "$p" = "$1" ] && continue
+        [ "$(probe "$p")" = unreachable ] || return 1
+    done
+    return 0
+}
+
+echo "building (release)"
+zig build -Drelease || exit 1
+rm -rf "$LOGS"
+mkdir -p "$LOGS"
+
+# wait_up ALIAS: until it answers; false (and OUT, a result's reasons)
+# when it does not (see the header for the budgets). Sets OUTAGE, the
+# seconds every machine was unreachable.
+wait_up() {
+    local alias=$1 own=0 prov=0 t0 t1 pr
+    OUT= OUTAGE=0
+    while :; do
+        t0=$(date +%s)
+        pr=$(probe "$alias")
+        [ "$pr" = up ] && return 0
+        sleep 5
+        t1=$(date +%s)
+        if [ "$pr" = unreachable ] && peers_down "$alias"; then
+            prov=$((prov + t1 - t0))
+            OUTAGE=$prov
+        else
+            own=$((own + t1 - t0))
+        fi
+        if [ $own -ge "$WAIT" ]; then
+            OUT="fail reasons=\"did not come back: $pr after ${own}s while other machines answer\""
+            return 1
+        fi
+        if [ $prov -ge "$PROVIDER_WAIT" ]; then
+            OUT="unreachable reasons=\"every test machine unreachable for ${prov}s (provider)\""
+            return 1
+        fi
+    done
+}
+
+# One crash of MODE on ALIAS; KERNEL (or empty) armed in GRUB first.
+# Prints one `result ok|fail|unreachable ...` line.
+crash_once() {
+    local alias=$1 kernel=$2 mode=$3 try boot armed now st line
+    for try in 1 2 3; do
+        wait_up "$alias" || { echo "result $OUT mode=$mode"; return; }
+        if [ -n "$kernel" ]; then
+            test/matrix/boot-kernel.sh "$alias" "$kernel" --arm-only > /dev/null || { echo "result fail mode=$mode reasons=\"grub arm failed\""; return; }
+        fi
+        boot=$(rssh "$alias" cat /proc/sys/kernel/random/boot_id) || { echo "result fail mode=$mode reasons=\"boot_id unreadable\""; return; }
+        armed=$(rssh "$alias" "bash $NODE arm $mode" 2>&1 | tail -n 1)
+        case $armed in
+        armed*) ;;
+        *) echo "result fail mode=$mode reasons=\"arm: $armed\""; return ;;
+        esac
+        echo "  $armed" >&2
+        while :; do
+            sleep 3
+            now=$(rssh "$alias" cat /proc/sys/kernel/random/boot_id 2>/dev/null) || now=""
+            if [ -z "$now" ]; then
+                # Rebooting, or not coming back (wait_up decides which).
+                wait_up "$alias" || { echo "result $OUT mode=$mode"; return; }
+                continue
+            fi
+            if [ "$now" != "$boot" ]; then
+                line=$(rssh "$alias" "bash $NODE check $mode" 2>&1 | grep '^result ') || line="result fail mode=$mode reasons=\"check printed no result\""
+                [ "$OUTAGE" = 0 ] || line="$line outage_s=$OUTAGE"
+                echo "$line"
+                return
+            fi
+            st=$(rssh "$alias" "bash $NODE status" 2>/dev/null | head -n 1)
+            case $st in
+            ended*)
+                echo "  no crash ($st); again" >&2
+                rssh "$alias" "bash $NODE status" >&2 || true
+                break ;;
+            esac
+        done
+    done
+    echo "result fail mode=$mode reasons=\"no crash in 3 tries\""
+}
+
+run_target() {
+    local target=$1 alias kernel="" i mode line got ref extra queue
+    alias=${target%@*}
+    [ "$alias" = "$target" ] || kernel=${target#*@}
+    if [ -n "$kernel" ]; then
+        test/matrix/boot-kernel.sh "$alias" "$kernel" || { echo "target $target: boot failed"; return 1; }
+    fi
+    ref=$(rssh "$alias" "bash $NODE reference" 2>&1 | tail -n 1)
+    echo "$ref"
+    case $ref in reference*) ;; *) echo "target $target: no reference"; return 1 ;; esac
+    i=0 extra=0 queue=$PLAN
+    while [ -n "$queue" ]; do
+        set -- $queue
+        mode=$1
+        shift
+        queue="$*"
+        i=$((i + 1))
+        echo "iteration $i: $mode" >&2
+        line=$(crash_once "$alias" "$kernel" "$mode")
+        if [ -n "$kernel" ] && [ "$kernel" != default ]; then
+            got=$(printf '%s\n' "$line" | sed -n 's/.* kernel=\([^ ]*\).*/\1/p')
+            case $got in "$kernel"* | "") ;; *) line="result fail mode=$mode reasons=\"came back on $got, not $kernel\"" ;; esac
+        fi
+        echo "$line"
+        echo "  $line" >&2
+        # A random crash that missed the rollback (before it was durably
+        # started, or after it ended) tested no recovery: one more.
+        case $mode:$line in
+        "random:result ok "*" rerun=1 "* | "random:result ok "*" ended_first=1 "*)
+            if [ $extra -lt "$RANDOM_N" ]; then
+                extra=$((extra + 1))
+                queue="random $queue"
+                echo "  the crash missed the rollback; one more random crash" >&2
+            fi ;;
+        esac
+    done
+}
+
+run_alias() {
+    local alias=$1 t uses_kernel=0
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$alias" 'mkdir -p /root/hostgraph/zig-out/bin /root/hostgraph/test' &&
+        rsync -a --delete zig-out/bin/ "$alias:/root/hostgraph/zig-out/bin/" &&
+        rsync -a --delete --exclude '__pycache__' --exclude '/matrix/logs/' --exclude '/crash/logs/' test/ "$alias:/root/hostgraph/test/" ||
+        { echo "$alias: sync failed"; return 1; }
+    for t in $targets; do
+        [ "${t%@*}" = "$alias" ] || continue
+        [ "$t" = "$alias" ] || uses_kernel=1
+        echo "== target $t"
+        run_target "$t" > "$LOGS/$t.results" 2> "$LOGS/$t.log"
+        echo "== target $t done"
+    done
+    rssh "$alias" "bash $NODE cleanup" || echo "$alias: cleanup failed"
+    [ $uses_kernel = 0 ] || test/matrix/boot-kernel.sh "$alias" default
+}
+
+for a in $aliases; do
+    run_alias "$a" > "$LOGS/$a.driver" 2>&1 &
+done
+wait
+
+# Summary: one row per target. Columns up to nobin count crashes with
+# the binary present; recovered: the boot unit finished the rollback;
+# identical: the fingerprint equals the reference (directories without a
+# `final` aside, test/crash/workload.py); reruns: crashed before the
+# rollback was durably started; ended-first: a random crash after the
+# rollback ended. nobin: crashes without the binary, nobin-rec finished
+# by rollback.sh from the boot unit, nobin-ident identical. unreachable:
+# every test machine unreachable (provider), not counted as failed.
+printf '\n%-14s %9s %6s %9s %9s %6s %11s %5s %9s %11s %11s %4s\n' target failpoint random recovered identical reruns ended-first nobin nobin-rec nobin-ident unreachable fail
+rc=0
+for t in $targets; do
+    f=$LOGS/$t.results
+    [ -f "$f" ] || { printf '%-14s (no results)\n' "$t"; rc=1; continue; }
+    awk -v t="$t" '
+        /^result / {
+            n++
+            for (i = 3; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
+            mode = v["mode"]
+            res = $2
+            if (res == "unreachable") { unr++; delete v; next }
+            ok = (res == "ok")
+            if (!ok) fail++
+            if (mode ~ /^nobin-/) {
+                nb++
+                if (ok && v["unit_ran"] == "yes" && v["by"] == "rollback.sh") nbrec++
+                if (ok && v["identical"] == "yes") nbid++
+            } else {
+                if (mode == "random") rnd++; else fp++
+                if (ok) {
+                    if (v["unit_ran"] == "yes") rec++
+                    if (v["identical"] == "yes") ident++
+                    if (v["rerun"] == "1") rer++
+                    if (v["ended_first"] == "1") ef++
+                }
+            }
+            delete v
+        }
+        END { printf "%-14s %9d %6d %9d %9d %6d %11d %5d %9d %11d %11d %4d\n", t, fp, rnd, rec, ident, rer, ef, nb, nbrec, nbid, unr, fail; exit (fail > 0 || n == 0) }
+    ' "$f" || rc=1
+done
+grep -hE 'result (fail|unreachable)' "$LOGS"/*.results 2>/dev/null | sed 's/^/  /'
+echo "logs: $LOGS"
+exit $rc

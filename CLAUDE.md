@@ -334,6 +334,7 @@ src/
     exec.zig            # evaluate steps (overlay for dry run), run them with a WAL, verify
     script.zig          # pure: plan -> rollback.sh (data per step and object)
     script.sh           # rollback.sh's logic, embedded verbatim: exec.zig ported to POSIX sh
+                        #   (plan data as shell functions; reads and metadata in groups)
 bpf/                    # C BPF programs (later)
 test/
   remote.sh             # build here, run the e2e suite on one or more targets (matrix)
@@ -346,6 +347,9 @@ test/
   e2e/pkg/              # sources of hostgraph-testpkg, built with dpkg-deb
   e2e/scenarios/*.sh    # one scenario per file
   e2e/cases/*.sh        # case lists shared by scenarios (rb-ops, rb-dirrename -> rb-script)
+  crash/rollback-crash.sh  # rollback crash test (sysrq b) on the matrix, run from the Mac
+  crash/node.sh         # its steps on the machine (reference, arm, check, cleanup)
+  crash/workload.py     # the crash test's tree and session workload
   bench/apt-install.sh  # overhead benchmark (changes the host; test machines only)
   bench/capture-fsync.sh  # fsync cost per capture by kind + concurrent-sync microbenchmark
   bench/sync-reasons.py   # why a transaction's events were synced (used by apt-install.sh)
@@ -356,6 +360,7 @@ docs/
   HANDOFF.md            # current project state, rewritten at the end of every task
   events.md             # event log format (part of the rollback contract)
   path-classes.md       # path classes: what show hides, what rollback restores
+  rollback.md           # rollback for operators: recovery at boot, batches
   phases/               # one task file per phase
   notes.md              # durable findings: machines, kernel quirks, measurements, gaps
 ```
@@ -404,6 +409,17 @@ docs/
 - **Benchmarks and durability tests on tmpfs are meaningless** (fsync is
   free). `/tmp` is tmpfs on the sandbox and on Debian 13; keep state dirs on
   the root fs (e2e uses `/var/tmp/hg-e2e`, and refuses tmpfs).
+- **dash slows down every program it starts as its variable count grows**
+  (it walks all variables to build each child's environment; lookups scan
+  a 39-bucket table): ~3 ms per `$(stat)` with none, ~14 ms with 100 000.
+  Generated shell (`rollback.sh`) keeps bulk data in functions, not
+  variables, and reads many paths with one program (`docs/notes.md` →
+  Rollback timing).
+- **Session paths are untrusted bytes** in anything that parses tool
+  output (`rollback.sh`): never match a multi-file tool's lines to paths
+  by name, keep paths with a newline out of such calls, and use the
+  output only if the tool succeeded, gave one well-formed line per path;
+  else read path by path.
 
 ## Testing
 
@@ -463,7 +479,8 @@ test/remote.sh hg-sandbox        # all e2e scenarios + leak check on a test mach
 test/remote.sh hg-u24 goal dpkg  # selected scenarios
 test/remote.sh all               # the whole kernel matrix (test/matrix/targets), summary table
 test/remote.sh hg-u24@5.15,hg-deb13 goal   # chosen targets; @kernel boots it first
-test/matrix/boot-kernel.sh hg-u24 5.15|default   # switch a machine's kernel, verified
+test/matrix/boot-kernel.sh hg-u24 5.15|default [--arm-only]   # switch a machine's kernel, verified
+test/crash/rollback-crash.sh all [RANDOM [NOBIN [FAILPOINTS]]]   # rollback crash test: sysrq b, boot recovery (crashes the machines)
 test/machines/provision.sh ALIAS ROLE        # bring a recreated machine to a known state
 sudo test/e2e/run.sh [name...]   # the same, when already on a test machine
 test/bench/apt-install.sh [PKG] [RUNS]  # overhead benchmark, on a test machine only

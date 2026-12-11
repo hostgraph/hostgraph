@@ -149,8 +149,49 @@ pub const Run = struct {
     log: ?*Log = null,
     /// The last action cleared i/a that no `unflag` step had (forced).
     cleared_ia: bool = false,
+    /// Which part of a step's action `act` does (run's batches): `log`
+    /// decides it and writes its write-ahead events, `temp` writes the
+    /// temp file of an original put back, `act` does the rest; `all` does
+    /// everything with its own fsyncs (outside batches).
+    phase: Phase = .all,
+    /// Per step: what its log phase decided, for its later phases.
+    pend: []Pend = &.{},
+    /// `recover` (the boot unit): "step N/M" on stdout every this many
+    /// seconds (0: off), prefixed with `progress_label`.
+    progress_s: u64 = 0,
+    progress_label: []const u8 = "",
+    progress_next_ns: u64 = 0,
     /// Error text of the step that stopped the run.
     failure: ?[]const u8 = null,
+
+    pub const Phase = enum { all, log, temp, act };
+
+    pub const Pend = struct {
+        /// restore: metadata only, content in place, or through a temp.
+        how: enum { none, meta, in_place, put } = .none,
+        /// A put over an existing object; restore: in place is possible
+        /// if the rename meets a mount point (EBUSY).
+        over: bool = false,
+        in_place_ok: bool = false,
+        tmp: ?[:0]u8 = null,
+        /// seq of the temp's create (its identity event points at it).
+        created: u64 = 0,
+    };
+
+    fn logs(r: *const Run) bool {
+        return r.phase == .all or r.phase == .log;
+    }
+    fn temps(r: *const Run) bool {
+        return r.phase == .all or r.phase == .temp;
+    }
+    fn acts(r: *const Run) bool {
+        return r.phase == .all or r.phase == .act;
+    }
+    /// Per-file fsyncs: outside batches only (a batch syncs the whole
+    /// filesystem at its barriers).
+    fn syncsEach(r: *const Run) bool {
+        return r.phase == .all;
+    }
 
     pub fn init(a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, txdir: []const u8, mode: Mode, max_hash: u64) !Run {
         const want = try a.alloc(?live.Want, m.objs.items.len);
@@ -733,12 +774,30 @@ pub const Run = struct {
         if (c.point == p and c.n == i) c.now();
     }
 
+    /// Steps run in batches of up to this many independent steps.
+    pub const BATCH_MAX = 256;
+
     pub fn run(r: *Run, lg: *Log) Error!void {
         r.log = lg;
         r.ops.clearRetainingCapacity();
+        if (r.pend.len != r.p.steps.len) {
+            r.pend = try r.a.alloc(Pend, r.p.steps.len);
+            @memset(r.pend, .{});
+        }
         var times_done = false;
-        for (r.p.steps, 0..) |s, i| {
-            if (s.kind == .flag and !times_done) {
+        var b = Batch{};
+        var i: usize = 0;
+        while (i < r.p.steps.len) {
+            r.tick(i);
+            const s = r.p.steps[i];
+            const needs_times = s.kind == .flag and !times_done;
+            // A step related to one of the batch's (docs/rollback.md ->
+            // Batches) waits for the batch: judged after its actions.
+            if (b.items.items.len > 0 and (needs_times or b.items.items.len >= BATCH_MAX or try b.touches(r, s))) {
+                if (!try r.flush(lg, &b)) return;
+                continue;
+            }
+            if (needs_times) {
                 // An immutable directory takes no times: those first.
                 try r.endTimes(lg);
                 times_done = true;
@@ -753,42 +812,267 @@ pub const Run = struct {
                         if (!(r.done_logged.?[i])) try lg.done(i, s);
                         r.status[i] = .{ .tag = .ran };
                     } else r.status[i] = .{ .tag = .done, .why = why };
+                    i += 1;
                     continue;
                 },
                 .conflict => |c| if (!r.overrides(c)) {
                     r.status[i] = .{ .tag = .skipped, .why = c.why, .unforceable = !c.forceable };
                     try lg.skipped(i, s, c.why);
+                    i += 1;
                     continue;
                 },
                 .ready => {},
             }
-            r.cleared_ia = false;
-            r.act(i, s, v) catch |e| switch (e) {
-                error.BlobCorrupt, error.BlobMissing, error.TimesRefused => {
-                    const why = switch (e) {
-                        error.BlobCorrupt => "saved original is corrupted (hash mismatch); nothing written",
-                        error.BlobMissing => "saved original is missing",
-                        else => "the directory is immutable or append-only (not planned to be cleared); its times are kept",
-                    };
-                    r.status[i] = .{ .tag = .skipped, .why = why };
-                    try lg.skipped(i, s, why);
-                    continue;
-                },
-                error.Action => {
-                    const why = r.failure orelse "error";
-                    r.status[i] = .{ .tag = .failed, .why = why };
-                    try lg.skipped(i, s, why);
-                    return;
-                },
-                else => return e,
-            };
-            var why: []const u8 = if (v == .conflict) v.conflict.why else "";
-            if (r.cleared_ia) why = try std.fmt.allocPrint(r.a, "{s}; immutable/append-only cleared", .{why});
-            r.status[i] = .{ .tag = if (v == .conflict) .forced else .ran, .why = why };
-            r.failpoint(.before_rb_done, i);
-            try lg.done(i, s);
+            try b.add(r, i, v, s);
+            i += 1;
         }
+        if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
         if (!times_done) try r.endTimes(lg);
+    }
+
+    fn tick(r: *Run, i: usize) void {
+        if (r.progress_s == 0) return;
+        const now = stats_mod.monoNs();
+        if (r.progress_next_ns == 0) {
+            r.progress_next_ns = now + r.progress_s * std.time.ns_per_s;
+            return;
+        }
+        if (now < r.progress_next_ns) return;
+        r.progress_next_ns = now + r.progress_s * std.time.ns_per_s;
+        var b: [256]u8 = undefined;
+        const line = std.fmt.bufPrint(&b, "{s}step {d}/{d}\n", .{ r.progress_label, i + 1, r.p.steps.len }) catch return;
+        sys.writeAll(1, line) catch {};
+    }
+
+    /// Steps run together: no two are related, so each one's evaluation is
+    /// what the steps before the batch left, and their actions commute.
+    /// Two steps are related when a path of one (`path` or `from`) is a
+    /// path of the other, an ancestor or a descendant of one (a directory
+    /// rename and a step beneath it), or when they share an object
+    /// (`obj`, `displaces`, `other`: hard links of one inode are one
+    /// object) or the live inode at one of their paths (a link made after
+    /// the session).
+    const Batch = struct {
+        items: std.ArrayList(Item) = .empty,
+        paths: std.StringHashMapUnmanaged(void) = .empty,
+        above: std.StringHashMapUnmanaged(void) = .empty,
+        objs: std.AutoHashMapUnmanaged(u32, void) = .empty,
+        inodes: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
+
+        const Item = struct {
+            i: usize,
+            v: Verdict,
+            out: enum { todo, skipped, failed, acted } = .todo,
+            why: []const u8 = "",
+            cleared_ia: bool = false,
+        };
+
+        fn related(b: *const Batch, p: []const u8) bool {
+            if (b.paths.contains(p) or b.above.contains(p)) return true;
+            var d = p;
+            while (std.fs.path.dirname(d)) |up| : (d = up) if (b.paths.contains(up)) return true;
+            return false;
+        }
+
+        fn objects(s: Step) [3]?u32 {
+            return .{ s.obj, s.displaces, s.other };
+        }
+
+        /// The live inode at `p` (not a directory: those are not linked;
+        /// their relations are the paths'), if any.
+        fn inode(r: *Run, p: []const u8) Error!?[2]u64 {
+            const st = try r.host.lookup(p, false) orelse return null;
+            if (st.kind == .dir) return null;
+            return .{ st.dev, st.ino };
+        }
+
+        fn touches(b: *const Batch, r: *Run, s: Step) Error!bool {
+            if (b.related(s.path)) return true;
+            if (s.from) |f| if (b.related(f)) return true;
+            for (objects(s)) |o| if (o) |x| if (b.objs.contains(x)) return true;
+            const paths = [2]?[]const u8{ s.path, s.from };
+            for (paths) |pp| if (pp) |p| if (try inode(r, p)) |k| if (b.inodes.contains(k)) return true;
+            return false;
+        }
+
+        fn note(b: *Batch, a: std.mem.Allocator, p: []const u8) !void {
+            try b.paths.put(a, p, {});
+            var d = p;
+            while (std.fs.path.dirname(d)) |up| : (d = up) try b.above.put(a, up, {});
+        }
+
+        fn add(b: *Batch, r: *Run, i: usize, v: Verdict, s: Step) Error!void {
+            const a = r.a;
+            try b.items.append(a, .{ .i = i, .v = v });
+            try b.note(a, s.path);
+            if (s.from) |f| try b.note(a, f);
+            for (objects(s)) |o| if (o) |x| try b.objs.put(a, x, {});
+            const paths = [2]?[]const u8{ s.path, s.from };
+            for (paths) |pp| if (pp) |p| if (try inode(r, p)) |k| try b.inodes.put(a, k, {});
+        }
+
+        fn clear(b: *Batch) void {
+            b.items.clearRetainingCapacity();
+            b.paths.clearRetainingCapacity();
+            b.above.clearRetainingCapacity();
+            b.objs.clearRetainingCapacity();
+            b.inodes.clearRetainingCapacity();
+        }
+    };
+
+    /// One phase of step `it`; an error the step survives (skipped) or
+    /// that stops the run (failed) is recorded in `it`.
+    fn attempt(r: *Run, it: *Batch.Item) Error!void {
+        const s = r.p.steps[it.i];
+        r.cleared_ia = false;
+        r.act(it.i, s, it.v) catch |e| switch (e) {
+            error.BlobCorrupt, error.BlobMissing, error.TimesRefused => {
+                it.out = .skipped;
+                it.why = switch (e) {
+                    error.BlobCorrupt => "saved original is corrupted (hash mismatch); nothing written",
+                    error.BlobMissing => "saved original is missing",
+                    else => "the directory is immutable or append-only (not planned to be cleared); its times are kept",
+                };
+                return;
+            },
+            error.Action => {
+                it.out = .failed;
+                it.why = r.failure orelse "error";
+                return;
+            },
+            else => return e,
+        };
+        if (r.cleared_ia) it.cleared_ia = true;
+    }
+
+    /// Run a batch with its write-ahead batched (invariant 1 kept: every
+    /// ordering a step had alone still holds, with shared syncs):
+    ///   1. each step decided and logged: events held, blobs of what it
+    ///      overwrites written unsynced;
+    ///   2. the state dir's filesystem synced (blobs durable), then the
+    ///      events written and synced: write-ahead before any action;
+    ///   3. temp files of originals written, then their filesystems synced
+    ///      (never a half-written object renamed into place);
+    ///   4. the actions, then their filesystems synced;
+    ///   5. `rb_done` per step (group-committed).
+    /// A step that fails stops the run after the steps before it in the
+    /// batch finished; the ones after it are logged but not done (a
+    /// resume redoes them). Returns false when the run stops.
+    fn flush(r: *Run, lg: *Log, b: *Batch) Error!bool {
+        defer b.clear();
+        defer r.phase = .all;
+        const items = b.items.items;
+        var limit = items.len;
+
+        lg.store.defer_sync = true;
+        lg.w.hold = true;
+        // Stopped before the barrier: write what is held anyway (seq stays
+        // contiguous). None of those steps acted, so a blob that is not
+        // durable loses nothing; a resume captures again.
+        errdefer abortHold(lg);
+        r.phase = .log;
+        for (items, 0..) |*it, k| {
+            try r.attempt(it);
+            if (it.out == .failed) {
+                limit = k + 1;
+                break;
+            }
+        }
+        lg.store.defer_sync = false;
+        r.phase = .all;
+        sys.syncfs(lg.store.dirfd) catch {
+            r.failure = try std.fmt.allocPrint(r.a, "syncfs of the state directory: errno {d}", .{sys.last_errno});
+            abortHold(lg);
+            return false;
+        };
+        lg.store.commitPending();
+        lg.w.release() catch return error.Log;
+
+        var any_temp = false;
+        r.phase = .temp;
+        for (items[0..limit], 0..) |*it, k| {
+            if (it.out != .todo) continue;
+            try r.attempt(it);
+            if (r.pend[it.i].tmp != null) any_temp = true;
+            if (it.out == .failed) {
+                limit = k + 1;
+                break;
+            }
+        }
+        r.phase = .all;
+        if (any_temp) if (!try r.syncTargets(items[0..limit])) return false;
+
+        r.phase = .act;
+        for (items[0..limit], 0..) |*it, k| {
+            if (it.out != .todo) continue;
+            try r.attempt(it);
+            if (it.out == .todo) it.out = .acted;
+            if (it.out == .failed) {
+                limit = k + 1;
+                break;
+            }
+        }
+        r.phase = .all;
+        if (!try r.syncTargets(items[0..limit])) return false;
+
+        var stop = false;
+        for (items[0..limit]) |*it| {
+            const s = r.p.steps[it.i];
+            switch (it.out) {
+                .acted => {
+                    var why: []const u8 = if (it.v == .conflict) it.v.conflict.why else "";
+                    if (it.cleared_ia) why = try std.fmt.allocPrint(r.a, "{s}; immutable/append-only cleared", .{why});
+                    r.status[it.i] = .{ .tag = if (it.v == .conflict) .forced else .ran, .why = why };
+                    r.failpoint(.before_rb_done, it.i);
+                    try lg.done(it.i, s);
+                },
+                .skipped => {
+                    r.status[it.i] = .{ .tag = .skipped, .why = it.why };
+                    try lg.skipped(it.i, s, it.why);
+                },
+                .failed => {
+                    r.status[it.i] = .{ .tag = .failed, .why = it.why };
+                    try lg.skipped(it.i, s, it.why);
+                    r.failure = it.why;
+                    stop = true;
+                },
+                .todo => {},
+            }
+        }
+        return !stop;
+    }
+
+    fn abortHold(lg: *Log) void {
+        lg.store.defer_sync = false;
+        lg.store.pending.clearRetainingCapacity();
+        lg.w.release() catch {};
+    }
+
+    /// syncfs every filesystem the steps' directories are on. False (and
+    /// `failure`) if one fails: their actions may not be durable, so none
+    /// of them gets its rb_done (a resume finds them done).
+    fn syncTargets(r: *Run, items: []const Batch.Item) Error!bool {
+        var devs: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        for (items) |it| {
+            const s = r.p.steps[it.i];
+            const paths = [2]?[]const u8{ s.path, s.from };
+            for (paths) |pp| {
+                const p = pp orelse continue;
+                const d = std.fs.path.dirname(p) orelse continue;
+                const z = try r.a.dupeSentinel(u8, d, 0);
+                const fd = sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch continue;
+                defer sys.close(fd);
+                var stx: sys.Statx = undefined;
+                sys.fstatx(fd, &stx) catch continue;
+                const dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor;
+                if ((try devs.getOrPut(r.a, dev)).found_existing) continue;
+                sys.syncfs(fd) catch {
+                    r.failure = try std.fmt.allocPrint(r.a, "syncfs of {s}: errno {d}", .{ d, sys.last_errno });
+                    return false;
+                };
+            }
+        }
+        return true;
     }
 
     /// After every entry change, before i/a are set again: directories
@@ -880,47 +1164,56 @@ pub const Run = struct {
                 // Directories too go through a temp name: a crash leaves a
                 // leftover the resume recognises, never a half-made object
                 // at the path.
-                const exists = (try r.host.lookup(s.path, false)) != null;
-                try r.putOriginal(i, s, pd, exists);
+                if (r.logs()) r.pend[i].over = (try r.host.lookup(s.path, false)) != null;
+                try r.putOriginal(i, s, pd, r.pend[i].over);
             },
             .move => {
                 const to = try r.openParent(s.path);
                 defer sys.close(to.fd);
                 const from = try r.openParent(s.from.?);
                 defer sys.close(from.fd);
-                const over = (try r.host.lookup(s.path, false)) != null;
-                try lg.rename(i, s, s.from.?, s.path, false);
-                r.failpoint(.after_wal, i);
-                if (over) _ = r.clearIA(to.fd, to.name);
-                sys.renameat2(from.fd, from.name, to.fd, to.name, if (over) 0 else sys.RENAME_NOREPLACE) catch
-                    return r.fail("rename {s} -> {s}: errno {d}", .{ s.from.?, s.path, sys.last_errno });
-                try r.syncDir(to.fd);
-                try r.syncDir(from.fd);
-                r.failpoint(.after_rename, i);
+                if (r.logs()) {
+                    r.pend[i].over = (try r.host.lookup(s.path, false)) != null;
+                    try lg.rename(i, s, s.from.?, s.path, false);
+                }
+                if (r.acts()) {
+                    const over = r.pend[i].over;
+                    r.failpoint(.after_wal, i);
+                    if (over) _ = r.clearIA(to.fd, to.name);
+                    sys.renameat2(from.fd, from.name, to.fd, to.name, if (over) 0 else sys.RENAME_NOREPLACE) catch
+                        return r.fail("rename {s} -> {s}: errno {d}", .{ s.from.?, s.path, sys.last_errno });
+                    try r.syncDir(to.fd);
+                    try r.syncDir(from.fd);
+                    r.failpoint(.after_rename, i);
+                }
             },
             .exchange => {
                 const pa = try r.openParent(s.path);
                 defer sys.close(pa.fd);
                 const pb = try r.openParent(s.from.?);
                 defer sys.close(pb.fd);
-                try lg.rename(i, s, s.path, s.from.?, true);
-                r.failpoint(.after_wal, i);
-                sys.renameat2(pa.fd, pa.name, pb.fd, pb.name, sys.RENAME_EXCHANGE) catch
-                    return r.fail("exchange {s} <-> {s}: errno {d}", .{ s.path, s.from.?, sys.last_errno });
-                try r.syncDir(pa.fd);
-                try r.syncDir(pb.fd);
-                r.failpoint(.after_rename, i);
+                if (r.logs()) try lg.rename(i, s, s.path, s.from.?, true);
+                if (r.acts()) {
+                    r.failpoint(.after_wal, i);
+                    sys.renameat2(pa.fd, pa.name, pb.fd, pb.name, sys.RENAME_EXCHANGE) catch
+                        return r.fail("exchange {s} <-> {s}: errno {d}", .{ s.path, s.from.?, sys.last_errno });
+                    try r.syncDir(pa.fd);
+                    try r.syncDir(pb.fd);
+                    r.failpoint(.after_rename, i);
+                }
             },
             .remove, .unlink => {
                 const pd = try r.openParent(s.path);
                 defer sys.close(pd.fd);
                 const dir = s.kind == .remove and std.mem.eql(u8, r.m.obj(s.obj).kind, "dir");
-                try lg.mutation(i, s, if (dir) .rmdir else .unlink, s.path, .{ .capture = true });
-                r.failpoint(.after_wal, i);
-                _ = r.clearIA(pd.fd, pd.name);
-                sys.unlinkat(pd.fd, pd.name, if (dir) sys.AT_REMOVEDIR else 0) catch
-                    return r.fail("remove {s}: errno {d}", .{ s.path, sys.last_errno });
-                try r.syncDir(pd.fd);
+                if (r.logs()) try lg.mutation(i, s, if (dir) .rmdir else .unlink, s.path, .{ .capture = true });
+                if (r.acts()) {
+                    r.failpoint(.after_wal, i);
+                    _ = r.clearIA(pd.fd, pd.name);
+                    sys.unlinkat(pd.fd, pd.name, if (dir) sys.AT_REMOVEDIR else 0) catch
+                        return r.fail("remove {s}: errno {d}", .{ s.path, sys.last_errno });
+                    try r.syncDir(pd.fd);
+                }
             },
             .unflag => {
                 const pd = try r.openParent(s.path);
@@ -936,17 +1229,21 @@ pub const Run = struct {
                 const pd = try r.openParent(s.path);
                 defer sys.close(pd.fd);
                 const want = r.m.obj(s.obj).origTimes().?;
-                try lg.mutation(i, s, .utimes, s.path, .{ .capture = true });
-                r.failpoint(.after_wal, i);
-                setTimes(pd.fd, pd.name, want) catch {
-                    if (sys.last_errno == sys.EPERM) return error.TimesRefused;
-                    return r.fail("set times of {s}: errno {d}", .{ s.path, sys.last_errno });
-                };
-                const fd = sys.openat(pd.fd, pd.name, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch
-                    return r.fail("open {s}: errno {d}", .{ s.path, sys.last_errno });
-                defer sys.close(fd);
-                sys.fsync(fd) catch return r.fail("fsync {s}: errno {d}", .{ s.path, sys.last_errno });
-                r.failpoint(.after_rename, i);
+                if (r.logs()) try lg.mutation(i, s, .utimes, s.path, .{ .capture = true });
+                if (r.acts()) {
+                    r.failpoint(.after_wal, i);
+                    setTimes(pd.fd, pd.name, want) catch {
+                        if (sys.last_errno == sys.EPERM) return error.TimesRefused;
+                        return r.fail("set times of {s}: errno {d}", .{ s.path, sys.last_errno });
+                    };
+                    if (r.syncsEach()) {
+                        const fd = sys.openat(pd.fd, pd.name, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch
+                            return r.fail("open {s}: errno {d}", .{ s.path, sys.last_errno });
+                        defer sys.close(fd);
+                        sys.fsync(fd) catch return r.fail("fsync {s}: errno {d}", .{ s.path, sys.last_errno });
+                    }
+                    r.failpoint(.after_rename, i);
+                }
             },
             .keep => {},
         }
@@ -956,17 +1253,20 @@ pub const Run = struct {
     /// flag; logged as `setattr` with the old and new flags, synced first.
     fn setIA(r: *Run, i: usize, s: Step, pd: Parent, on: ?u32) Error!void {
         const lg = r.log.?;
+        if (r.phase == .temp) return;
         const fd = sys.openat(pd.fd, pd.name, sys.O_RDONLY | sys.O_NONBLOCK | sys.O_NOFOLLOW | sys.O_NOCTTY | sys.O_CLOEXEC, 0) catch
             return r.fail("open {s} for flags: errno {d}", .{ s.path, sys.last_errno });
         defer sys.close(fd);
         const have = meta.getFlags(fd) orelse return r.fail("read flags of {s}", .{s.path});
         const want = (have & ~FL_IA) | (on orelse 0);
         if (want == have) return;
-        try lg.flags(i, s, s.path, have, want);
-        r.failpoint(.after_wal, i);
-        var v: u64 = want;
-        _ = sys.ioctl(fd, sys.FS_IOC_SETFLAGS, @intFromPtr(&v)) catch return r.fail("set flags of {s}: errno {d}", .{ s.path, sys.last_errno });
-        sys.fsync(fd) catch return r.fail("fsync {s}: errno {d}", .{ s.path, sys.last_errno });
+        if (r.logs()) try lg.flags(i, s, s.path, have, want);
+        if (r.acts()) {
+            r.failpoint(.after_wal, i);
+            var v: u64 = want;
+            _ = sys.ioctl(fd, sys.FS_IOC_SETFLAGS, @intFromPtr(&v)) catch return r.fail("set flags of {s}: errno {d}", .{ s.path, sys.last_errno });
+            if (r.syncsEach()) sys.fsync(fd) catch return r.fail("fsync {s}: errno {d}", .{ s.path, sys.last_errno });
+        }
     }
 
     /// Write object o's original next to `pd.name` under a temp name and
@@ -982,40 +1282,50 @@ pub const Run = struct {
     /// it done, and `final` records what is there.
     fn putOriginal(r: *Run, i: usize, s: Step, pd: Parent, over: bool) Error!void {
         const lg = r.log.?;
-        const tmp = try r.tmpName(i);
-        const tmp_path = try std.fs.path.join(r.a, &.{ std.fs.path.dirname(s.path).?, tmp });
+        const pe = &r.pend[i];
         const ob = r.m.obj(s.obj);
         const orig = ob.original.?;
         const kind = std.meta.stringToEnum(event.FileKind, ob.kind) orelse .file;
-        // A missing or damaged blob skips the step before anything is
-        // logged (no rename in the log that never happened).
-        if (kind == .file) try r.checkBlob(Value.str(orig.get("sha256")) orelse return error.BlobMissing);
-        try lg.mutation(i, s, switch (kind) {
-            .dir => .mkdir,
-            .symlink => .symlink,
-            else => .create,
-        }, tmp_path, .{ .node = if (kind == .fifo) .fifo else null, .target = if (kind == .symlink) Value.str(orig.get("link")) else null });
-        const created = lg.w.next_seq - 1;
-        try lg.rename(i, s, tmp_path, s.path, false);
-        r.failpoint(.after_wal, i);
-        r.writeOriginal(s.obj, pd.fd, tmp) catch |e| {
-            sys.unlinkat(pd.fd, tmp, if (kind == .dir) sys.AT_REMOVEDIR else 0) catch {};
-            // One identity per create, also for one that is gone again.
-            lg.identity(i, s, tmp_path, s.obj, created) catch {};
-            return e;
-        };
-        try r.noteNew(i, s, tmp_path, s.obj, created);
-        r.failpoint(.after_temp_write, i);
-        if (over) _ = r.clearIA(pd.fd, pd.name);
-        sys.renameat2(pd.fd, tmp, pd.fd, pd.name, if (over) 0 else sys.RENAME_NOREPLACE) catch {
-            const e = sys.last_errno;
-            sys.unlinkat(pd.fd, tmp, if (kind == .dir) sys.AT_REMOVEDIR else 0) catch {};
-            return r.fail("rename into {s}: errno {d}", .{ s.path, e });
-        };
-        try r.syncDir(pd.fd);
-        r.failpoint(.after_rename, i);
-        if (kind != .dir) try r.setFlags(pd.fd, pd.name, s.obj); // directories: at the end
-        try r.learn(s.path, s.obj);
+        if (r.logs()) {
+            // A missing or damaged blob skips the step before anything is
+            // logged (no rename in the log that never happened).
+            if (kind == .file) try r.checkBlob(Value.str(orig.get("sha256")) orelse return error.BlobMissing);
+            pe.tmp = try r.tmpName(i);
+        }
+        const tmp = pe.tmp.?;
+        const tmp_path = try std.fs.path.join(r.a, &.{ std.fs.path.dirname(s.path).?, tmp });
+        if (r.logs()) {
+            try lg.mutation(i, s, switch (kind) {
+                .dir => .mkdir,
+                .symlink => .symlink,
+                else => .create,
+            }, tmp_path, .{ .node = if (kind == .fifo) .fifo else null, .target = if (kind == .symlink) Value.str(orig.get("link")) else null });
+            pe.created = lg.w.next_seq - 1;
+            try lg.rename(i, s, tmp_path, s.path, false);
+        }
+        if (r.temps()) {
+            r.writeOriginal(s.obj, pd.fd, tmp) catch |e| {
+                sys.unlinkat(pd.fd, tmp, if (kind == .dir) sys.AT_REMOVEDIR else 0) catch {};
+                // One identity per create, also for one that is gone again.
+                lg.identity(i, s, tmp_path, s.obj, pe.created) catch {};
+                return e;
+            };
+            try r.noteNew(i, s, tmp_path, s.obj, pe.created);
+            r.failpoint(.after_temp_write, i);
+        }
+        if (r.acts()) {
+            r.failpoint(.after_wal, i);
+            if (over) _ = r.clearIA(pd.fd, pd.name);
+            sys.renameat2(pd.fd, tmp, pd.fd, pd.name, if (over) 0 else sys.RENAME_NOREPLACE) catch {
+                const e = sys.last_errno;
+                sys.unlinkat(pd.fd, tmp, if (kind == .dir) sys.AT_REMOVEDIR else 0) catch {};
+                return r.fail("rename into {s}: errno {d}", .{ s.path, e });
+            };
+            try r.syncDir(pd.fd);
+            r.failpoint(.after_rename, i);
+            if (kind != .dir) try r.setFlags(pd.fd, pd.name, s.obj); // directories: at the end
+            try r.learn(s.path, s.obj);
+        }
     }
 
     /// The undo blob `sha` exists and has that hash.
@@ -1030,11 +1340,41 @@ pub const Run = struct {
         const lg = r.log.?;
         const pd = try r.openParent(s.path);
         defer sys.close(pd.fd);
-        const ob = r.m.obj(s.obj);
-        const orig = ob.original.?;
+        const pe = &r.pend[i];
+        if (r.logs()) try r.restoreHow(s, v, pe);
+        switch (pe.how) {
+            .meta => {
+                if (r.logs()) try lg.mutation(i, s, .setattr, s.path, .{ .capture = true });
+                if (r.acts()) {
+                    r.failpoint(.after_wal, i);
+                    _ = r.clearIA(pd.fd, pd.name);
+                    try r.applyMeta(pd.fd, pd.name, s.obj, true);
+                }
+            },
+            .in_place => try r.writeInPlace(i, s, pd),
+            .put => r.putOriginal(i, s, pd, pe.over) catch |e| {
+                if (e == error.Action and std.mem.endsWith(u8, r.failure orelse "", "errno 16") and pe.in_place_ok) {
+                    // A mount point (EBUSY on rename): restore in place,
+                    // with its own write-ahead.
+                    r.failure = null;
+                    const saved = r.phase;
+                    r.phase = .all;
+                    defer r.phase = saved;
+                    return r.writeInPlace(i, s, pd);
+                }
+                return e;
+            },
+            .none => unreachable,
+        }
+    }
+
+    /// How a restore puts the original back, from the live object now.
+    fn restoreHow(r: *Run, s: Step, v: Verdict, pe: *Pend) Error!void {
+        const orig = r.m.obj(s.obj).original.?;
         const cur = try r.host.lookup(s.path, true) orelse {
             // Forced over a missing file: put the original back.
-            return r.putOriginal(i, s, pd, false);
+            pe.* = .{ .how = .put, .over = false };
+            return;
         };
         const kind = Value.str(orig.get("kind")) orelse "file";
         const same_kind = std.mem.eql(u8, kind, @tagName(cur.kind));
@@ -1047,45 +1387,37 @@ pub const Run = struct {
         };
         const foreign = v == .conflict and !r.holds(.{ .live = .{ .st = cur, .path = s.path } }, s.obj);
         if (!content_differs and !foreign) {
-            try lg.mutation(i, s, .setattr, s.path, .{ .capture = true });
-            r.failpoint(.after_wal, i);
-            _ = r.clearIA(pd.fd, pd.name);
-            try r.applyMeta(pd.fd, pd.name, s.obj, true);
+            pe.* = .{ .how = .meta };
             return;
         }
         // In place when other names share the inode (they get the content
         // back too) and it is still the original object; else atomic.
         if (cur.kind == .file and same_kind and cur.nlink > 1 and !foreign) {
-            try r.writeInPlace(i, s, pd);
+            pe.* = .{ .how = .in_place };
             return;
         }
-        r.putOriginal(i, s, pd, true) catch |e| {
-            if (e == error.Action and std.mem.endsWith(u8, r.failure orelse "", "errno 16") and cur.kind == .file and same_kind) {
-                // A mount point (EBUSY on rename): restore in place.
-                r.failure = null;
-                return r.writeInPlace(i, s, pd);
-            }
-            return e;
-        };
+        pe.* = .{ .how = .put, .over = true, .in_place_ok = cur.kind == .file and same_kind };
     }
 
     fn writeInPlace(r: *Run, i: usize, s: Step, pd: Parent) Error!void {
         const lg = r.log.?;
+        if (r.phase == .temp) return;
         const sha = Value.str(r.m.obj(s.obj).original.?.get("sha256")).?;
         const blob = try r.openBlob(sha);
         defer sys.close(blob);
-        // Verify before truncating anything.
+        // Verify before truncating anything (and before logging it).
         const got = live.hashOpen(blob, r.host.buf) orelse return error.BlobMissing;
         if (!std.mem.eql(u8, &got, sha)) return error.BlobCorrupt;
         _ = sys.lseek(blob, 0, 0) catch return error.BlobMissing;
-        try lg.mutation(i, s, .write, s.path, .{ .capture = true });
+        if (r.logs()) try lg.mutation(i, s, .write, s.path, .{ .capture = true });
+        if (!r.acts()) return;
         r.failpoint(.after_wal, i);
         _ = r.clearIA(pd.fd, pd.name);
         const fd = sys.openat(pd.fd, pd.name, sys.O_WRONLY | sys.O_TRUNC | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch
             return r.fail("open {s} for writing: errno {d}", .{ s.path, sys.last_errno });
         defer sys.close(fd);
         try r.copy(blob, fd, s.path);
-        sys.fsync(fd) catch return r.fail("fsync {s}: errno {d}", .{ s.path, sys.last_errno });
+        if (r.syncsEach()) sys.fsync(fd) catch return r.fail("fsync {s}: errno {d}", .{ s.path, sys.last_errno });
         try r.applyMeta(pd.fd, pd.name, s.obj, true);
     }
 
@@ -1126,7 +1458,7 @@ pub const Run = struct {
             var d: [32]u8 = undefined;
             hs.final(&d);
             if (!std.mem.eql(u8, &std.fmt.bytesToHex(d, .lower), sha)) return error.BlobCorrupt;
-            sys.fsync(fd) catch return r.fail("fsync temp file: errno {d}", .{sys.last_errno});
+            if (r.syncsEach()) sys.fsync(fd) catch return r.fail("fsync temp file: errno {d}", .{sys.last_errno});
         } else if (std.mem.eql(u8, kind, "symlink")) {
             const target = try r.a.dupeSentinel(u8, Value.str(orig.get("link")) orelse return error.BlobMissing, 0);
             sys.symlinkat(target, dirfd, name) catch return r.fail("symlink: errno {d}", .{sys.last_errno});
@@ -1227,6 +1559,7 @@ pub const Run = struct {
     }
 
     fn syncDir(r: *Run, fd: sys.fd_t) Error!void {
+        if (!r.syncsEach()) return;
         sys.fsync(fd) catch return r.fail("fsync of a directory: errno {d}", .{sys.last_errno});
     }
 
