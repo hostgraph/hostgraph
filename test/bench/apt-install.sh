@@ -23,7 +23,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 HG=${HG_BIN:-$here/../../zig-out/bin/hostgraph}
 [ "$(id -u)" = 0 ] || { echo "must run as root on a test machine" >&2; exit 2; }
 export DEBIAN_FRONTEND=noninteractive
-work=/var/lib/hostgraph-bench
+# BENCH_DIR: the directory that holds the work dir (and so the state dir),
+# e.g. a loop-mounted XFS or btrfs filesystem (default /var/lib).
+work=${BENCH_DIR:-/var/lib}/hostgraph-bench
 rm -rf "$work"
 mkdir -p "$work"
 [ "$(findmnt -n -o FSTYPE -T "$work")" != tmpfs ] || { echo "$work is on tmpfs" >&2; exit 2; }
@@ -73,9 +75,10 @@ import collections, json, os, sys
 d = sys.argv[1]
 s = json.load(open(d + "/meta.json"))["stats"]
 ops = collections.Counter(json.loads(l)["op"] for l in open(d + "/events.jsonl"))
-print("utimes=%d setattr=%d identity=%d final=%d final_ms=%.0f final_mb_hashed=%.1f log_kb=%d" % (
+print("utimes=%d setattr=%d identity=%d final=%d final_ms=%.0f final_mb_hashed=%.1f log_kb=%d record_only=%d record_only_mb=%.1f final_record_only=%d" % (
     ops["utimes"], ops["setattr"], s["identity_events"], s["final_events"], s["final_ns"] / 1e6,
-    s["final_bytes_hashed"] / 1e6, os.path.getsize(d + "/events.jsonl") // 1024))
+    s["final_bytes_hashed"] / 1e6, os.path.getsize(d + "/events.jsonl") // 1024,
+    s.get("record_only", 0), s.get("record_only_bytes", 0) / 1e6, s.get("final_record_only", 0)))
 ' "$tx")
             rm -rf "$work/state"
         fi

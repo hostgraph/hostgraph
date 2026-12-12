@@ -27,7 +27,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 HG=${HG_BIN:-$here/../../zig-out/bin/hostgraph}
 H=${HG_HELPER:-$here/../../zig-out/bin/hg-testhelper}
 [ "$(id -u)" = 0 ] || { echo "must run as root on a test machine" >&2; exit 2; }
-work=/var/lib/hostgraph-bench
+# BENCH_DIR: the directory that holds the work dir (and so the state dir),
+# e.g. a loop-mounted XFS or btrfs filesystem (default /var/lib).
+work=${BENCH_DIR:-/var/lib}/hostgraph-bench
 rm -rf "$work"
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT

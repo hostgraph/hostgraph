@@ -364,6 +364,71 @@ Per traced run (identical across runs on each machine):
 So step 1 costs ~0.3–0.8 s per apache2 install with `group`: about half is
 the `final` pass, the rest the extra notifications.
 
+### Record-only classes (phase 2, step 9)
+
+`test/bench/apt-install.sh apache2 3` after step 9 (log, runtime,
+shell-history, cache and app-data no longer copied; `final` of those paths
+not hashed). State dir on the root ext4. Median wall time:
+
+| Machine | plain | `--fsync group` | after step 1 | `--fsync all` | after step 1 |
+|---|---|---|---|---|---|
+| hg-sandbox 7.0 | 8.75 s | 10.63 s (+21%) | 11.22 s (+23%) | 26.06 s | 25.52 s |
+| hg-u24 6.8 | 8.64 s | 10.56 s (+22%) | 11.01 s (+24%) | 28.10 s | 25.07 s |
+
+Per traced run (identical across runs):
+
+- Copied: 13 files, 6.4 MB (was 52 files plus 32 deduplicated, ~65 MB).
+  Not copied: 40–41 first touches of record-only objects, 58.7–62.8 MB
+  (`pkgcache.bin`, `srcpkgcache.bin`, logs, `/var/cache/man`, ...). The
+  debconf database is `dpkg-db` now and is still copied (`templates.dat`,
+  2.4 MB).
+- `final` pass: 79–108 ms, hashing 14 MB (was 320–360 ms, 72–76 MB); 78–80
+  of ~1985 `final` events are record-only.
+- Slowest notification 39–48 ms (was 300–340 ms, the `pkgcache.bin` copy);
+  time handling notifications 0.89–0.97 s (was ~1.3 s).
+- fsyncs unchanged in kind: record-only events are still synced (58–59
+  synced events, 54–55 of them originals: 40–41 are record-only). `--fsync
+  all` is dominated by its ~6130 event fsyncs, as before.
+
+**D8** (record-only events group-committed; code ready, waiting for the
+invariant 1 wording): same benchmark on hg-u24 6.8 with that build: plain
+8.52 s, `group` 10.09 s (+18%), synced events 58 -> 18 (fsync time in
+synced events 187 -> 59 ms), 71 events deferred as record-only. About
+0.13 s of fsync per install; the rest of the difference is within the
+±0.5 s noise of the plain baseline.
+
+**State dir on XFS and btrfs** (hg-sandbox 7.0; `test/bench/loopfs.sh`: an
+8 GiB image on the root ext4, `mkfs.xfs`/`mkfs.btrfs` defaults, mounted
+with `-o loop`, `BENCH_DIR=/mnt/hg-bench-<fs>`). Every fsync goes through
+the loop device into the ext4 image file, so these compare the state
+dir's filesystem under the same disk, not bare-metal XFS or btrfs.
+`apt-install.sh apache2 3` (only the state dir moves; apt writes to the
+root ext4):
+
+| State dir | plain | `--fsync group` | `--fsync all` | handle ms (`group`) |
+|---|---|---|---|---|
+| ext4 (root) | 8.75 s | 10.63 s (+21%) | 26.06 s (+198%) | 927 |
+| XFS (loop) | 9.18 s | 10.99 s (+20%) | 41.00 s (+347%) | 1066 |
+| btrfs (loop) | 8.82 s | 11.17 s (+27%) | 44.01 s (+399%) | 1281 |
+
+`capture-fsync.sh 200 3` (work dir and state dir on the filesystem),
+`--fsync group`, per operation, fsync ms / wall ms:
+
+| Case | fsyncs | ext4 | XFS (loop) | btrfs (loop) |
+|---|---|---|---|---|
+| distinct originals, fresh store | 3.71 | 6.4 / 6.9 | 11.6 / 12.2 | 21.9 / 22.7 |
+| content already in the store | 1.03 | 2.5 / 3.0 | 4.5 / 5.0 | 5.4 / 6.1 |
+| distinct, `undo/xx/` mostly exists | 3.29–3.33 | 8.8 / 9.6 | 12.2 / 12.4 | 15.3 / 15.5 |
+| rename of a session-created file | 0.01–0.02 | 0.08 / 0.66 | 0.11 / 0.66 | 0.12 / 0.89 |
+
+`hg-testhelper fsync-pattern` (median µs per capture, 3 runs): `event`
+2.0–2.6 ms ext4, 4.3–5.3 ms XFS, 4.7–4.8 ms btrfs; `seq` 5.9–7.7, 10.9–11.1,
+14.8–15.6 ms; `conc` 3.3–3.5, 6.7–6.9, 7.2–10.1 ms. With `group` the
+default stays within 6 points of ext4 on all three, because few events are
+synced; `--fsync all` costs about twice as much on XFS and btrfs, whose
+single fdatasync is about twice ext4's here. Concurrent syncs (D10) would
+save about 40% per new original on every filesystem (`conc` vs `seq`).
+
 ### Fsync cost per capture (phase 1, step 6)
 
 `test/bench/capture-fsync.sh 200 3` (state dir on the root ext4 fs, virtio
@@ -398,7 +463,7 @@ supervisor, 4 KiB blobs, 3 runs each), median latency per capture:
 | `conc`: rename + append, then the three syncs at once | 3.4–3.5 ms | 3.3–3.4 ms | 3.2–3.3 ms |
 
 Concurrent syncs cost ~1.4 journal commits instead of ~3 (p99 6–8 ms vs
-9–12 ms). No XFS machine was measured.
+9–12 ms). XFS and btrfs (loop-mounted): phase 2 step 9 section above.
 
 ### Proposal (approved: items 1 and 2 implemented, 3 deferred to phase 2, 4 dropped)
 
@@ -686,8 +751,6 @@ run above finished a `--to` (18–61 s). Sessions 26.6–30.0 s.
 
 ### For phase 2 (not now)
 
-- XFS and btrfs numbers: loop-mounted filesystems on hg-sandbox for the state
-  dir, `capture-fsync.sh` and `apt-install.sh` on each (only ext4 measured).
 - Concurrent syncs (proposal item 3), together with the two rollback rules
   it relies on.
 - **The boot unit owns its binary** (backlog from the 2a review). When

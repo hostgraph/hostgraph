@@ -10,6 +10,10 @@ Also prints meta.json's fsync counts and milliseconds per kind.
 Path-based approximation: an object's pre-session property follows renames
 of the path itself, but not of a parent directory (the real rule follows the
 object and syncs when unsure). Prints one line of counts.
+
+`record_only`: events (also counted in the other columns) whose paths are
+all in record-only classes and that a sync rule applies to (an original, or
+an unlink, rmdir, rename, setxattr, setattr): what D8 (phase 2) group-commits.
 """
 import json
 import sys
@@ -18,7 +22,7 @@ LIST = "--list-pre" in sys.argv  # print the events counted as op_pre
 
 CREATES = {"create", "mkdir", "symlink", "link", "mknod"}
 pre = {}  # path -> existed before the session (as far as this log tells)
-counts = {"original": 0, "op_pre": 0, "op_new": 0, "uncaptured": 0, "checkpoint": 0}
+counts = {"original": 0, "op_pre": 0, "op_new": 0, "uncaptured": 0, "checkpoint": 0, "record_only": 0}
 for line in open(sys.argv[1] + "/events.jsonl", "rb"):
     if not line.endswith(b"\n"):
         break
@@ -31,6 +35,9 @@ for line in open(sys.argv[1] + "/events.jsonl", "rb"):
         if p is not None and p not in pre:
             pre[p] = True
         continue
+    if e.get("record_only") and (e.get("before") is not None or e.get("to_before") is not None
+                                 or op in ("unlink", "rmdir", "rename", "setxattr", "setattr")):
+        counts["record_only"] += 1
     if e.get("before") is not None or e.get("to_before") is not None:
         counts["original"] += 1
     if p is not None and p not in pre:
@@ -64,5 +71,5 @@ for line in open(sys.argv[1] + "/events.jsonl", "rb"):
 st = json.load(open(sys.argv[1] + "/meta.json"))["stats"]
 kinds = ["undo_blob", "undo_blob_dir", "undo_dir", "event", "group_commit"]
 fs = " ".join(f"{k}={st.get('fsync_' + k, 0)}/{st.get('fsync_' + k + '_ns', 0) / 1e6:.0f}ms" for k in kinds)
-dfr = " ".join(f"{k[9:]}={st.get(k, 0)}" for k in ("deferred_unlink", "deferred_rename", "deferred_rmdir", "deferred_setxattr"))
+dfr = " ".join(f"{k[9:]}={st.get(k, 0)}" for k in ("deferred_unlink", "deferred_rename", "deferred_rmdir", "deferred_setxattr", "deferred_record_only"))
 print(" ".join(f"{k}={v}" for k, v in counts.items()) + "  fsync " + fs + "  deferred " + dfr)

@@ -1296,6 +1296,31 @@ ran `modprobe`, `insmod`, `rmmod`, `mount`, `umount` or `tc` (seen in its
 Scenario `classes-capture`: no blob for any record-only path, events still
 present, `show` unchanged, rollback leaves those paths as they are.
 
+As built (step 9):
+- D5 moves landed first (debconf, `extended_states` -> `dpkg-db`). Audit
+  verdicts in `docs/path-classes.md`; two changes beyond D5: project
+  dependency lock files (`Cargo.lock`, `composer.lock`, ...) are `system`
+  (the `*.lock` rule had made them runtime), and tree rules now come before
+  name rules (a lock name inside `/var/cache` or `/var/log` takes the
+  tree's class). Proposed, not done: ucf's state and
+  `deb-systemd-helper-*` to `dpkg-db` (steps 10, 11); runtime
+  configuration in `/run` restored while `boot_id` is unchanged (11, 13).
+- Record-only capture is decided in `Handler.snap` by the object's path,
+  with the exceptions in `docs/events.md` -> Record-only paths (nlink > 1,
+  directories whose subtree may hold restorable paths, renames between
+  classes, objects moved there from a restorable path).
+- Found on the way: the planner judged a pre-session object by the path
+  it was first seen at; a file edited after its directory moved from
+  `/etc` into a never-restored tree was left as "cache". It now maps that
+  path back through the session's renames (`model.zig` `unmoved`).
+- "`show` unchanged" holds for what is listed and where; a record-only
+  file's detail is now its size before and after (`changed, 3B → 5B
+  (content not copied)`) instead of line counts, and it is not counted as
+  a saved original.
+- D8 (group commit) is implemented on a separate branch and measured
+  (`docs/notes.md` -> Record-only classes); `main` still syncs record-only
+  events until the invariant 1 wording is approved.
+
 ### 10. Packages
 
 - **Snapshot.** The dpkg state before is the saved original of

@@ -66,15 +66,16 @@ remote_main() {
     # attr (getfattr, setfattr): rollback.sh restores xattrs with them
     # (scenario rb-script; Ubuntu 26.04 does not install it by default).
     # acl (setfacl): the phase 2a Goal (test/e2e/goal-2a.py).
+    # xfsprogs: benchmarks with the state dir on loop-mounted XFS (BENCH_DIR).
     local pkgs=() t
-    for t in rsync:rsync python3:python3 mkfs.btrfs:btrfs-progs setfattr:attr setfacl:acl; do
+    for t in rsync:rsync python3:python3 mkfs.btrfs:btrfs-progs setfattr:attr setfacl:acl mkfs.xfs:xfsprogs; do
         command -v "${t%%:*}" >/dev/null 2>&1 || pkgs+=("${t#*:}")
     done
     if [ ${#pkgs[@]} -gt 0 ]; then
         log "installing ${pkgs[*]}"
         apt_get install -y --no-install-recommends "${pkgs[@]}" >/dev/null
     else
-        log "rsync, python3, btrfs-progs, attr, acl: present"
+        log "rsync, python3, btrfs-progs, attr, acl, xfsprogs: present"
     fi
 
     # --- floor: mainline 5.15.227 as a one-shot boot entry

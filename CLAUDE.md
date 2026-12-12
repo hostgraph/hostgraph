@@ -389,6 +389,7 @@ test/
   crash/workload.py     # the crash test's tree and session workload
   bench/apt-install.sh  # overhead benchmark (changes the host; test machines only)
   bench/capture-fsync.sh  # fsync cost per capture by kind + concurrent-sync microbenchmark
+  bench/loopfs.sh       # loop-mounted XFS/btrfs for the benchmarks' state dir (BENCH_DIR)
   bench/sync-reasons.py   # why a transaction's events were synced (used by apt-install.sh)
   matrix/targets        # the full matrix: alias or alias@kernel per line
   matrix/boot-kernel.sh # one-shot boot into a kernel (grub-reboot), verified
@@ -546,6 +547,7 @@ test/machines/provision.sh ALIAS ROLE        # bring a recreated machine to a kn
 sudo test/e2e/run.sh [name...]   # the same, when already on a test machine
 test/bench/apt-install.sh [PKG] [RUNS]  # overhead benchmark, on a test machine only
 test/bench/capture-fsync.sh [N] [RUNS]  # fsync cost per capture, on a test machine only
+BENCH_DIR=$(test/bench/loopfs.sh up xfs) test/bench/apt-install.sh   # state dir on XFS (or btrfs); loopfs.sh down xfs after
 hostgraph probe [--json]         # what the running kernel offers
 hostgraph trace [--state-dir DIR] [--max-copy-size N] [--fsync group|all] [--fsync-interval MS] [--landlock] -- CMD...
 hostgraph begin [same options]   # supervised $SHELL with prompt marker [hgr <short id>]; `exit` ends it
