@@ -2,3 +2,4 @@ zig-out/
 .zig-cache/
 test/matrix/logs/
 test/crash/logs/
+__pycache__/

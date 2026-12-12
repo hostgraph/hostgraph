@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # On a test machine, as root: one step of the rollback crash test (phase 2,
-# steps 6 and 7). Driven from the Mac by test/crash/rollback-crash.sh.
+# steps 6 and 7). Driven by test/crash/rollback-crash.sh on the driver.
 #
 # With CRASH_TO=1 in the environment, every rollback below is a rollback
 # --to 1 (the workload's checkpoint "mid"; rollback.sh --to 1 for

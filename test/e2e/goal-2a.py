@@ -13,9 +13,7 @@ Three sessions, each the Goal session (with the checkpoint):
      PATH deleted, zig-out/bin/hostgraph moved aside and put back after).
 After each, the demo tree must equal its state before the session.
 
-Deviation from the Goal text: `setfacl` is not installed on the test machines
-(the `acl` package), so the ACL `u:nobody:r` is written as the raw
-`system.posix_acl_access` value with hg-testhelper (what setfacl writes), with the helper linked as `hgt` in PATH.
+Needs `setfacl` (the `acl` package, installed by test/machines/provision.sh).
 """
 
 import fcntl
@@ -34,15 +32,11 @@ from hgpty import Pty  # noqa: E402
 
 ROOT = sys.argv[1]
 E2E = os.path.join(ROOT, "test", "e2e")
-HELPER = os.path.join(ROOT, "zig-out", "bin", "hg-testhelper")
 D = "/etc/hostgraph-test/demo"
 W = "/var/tmp/hg-goal"
 BIN = os.path.join(W, "bin")  # a copy of the binary, deleted for part 3
 STATE = "/var/lib/hostgraph"
 ENV = dict(os.environ, PATH=BIN + ":" + os.environ["PATH"], TERM="dumb", HISTFILE="/root/.bash_history")
-# user::rw- user:65534:r-- group::--- mask::r-- other::---
-ACL = ("02000000" "01000600ffffffff" "02000400feff0000"
-       "04000000ffffffff" "10000400ffffffff" "20000000ffffffff")
 failed = []
 
 
@@ -100,8 +94,7 @@ def session(checkpoint):
     if checkpoint:
         lines.append('hostgraph checkpoint "port changed"')
     lines += ["mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/",
-              # setfacl -m u:nobody:r key.pem  (no setfacl here: the same xattr, raw)
-              "hgt setxattr-hex key.pem system.posix_acl_access %s; chattr +i site.conf; rm legacy.conf" % ACL]
+              "setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf"]
     for ln in lines:
         p.line(ln)
         p.expect(PROMPT)
@@ -124,7 +117,8 @@ def main():
         shutil.rmtree(W)
     os.makedirs(BIN)
     shutil.copy2(os.path.join(ROOT, "zig-out", "bin", "hostgraph"), os.path.join(BIN, "hostgraph"))
-    os.symlink(HELPER, os.path.join(BIN, "hgt"))
+    if shutil.which("setfacl") is None:
+        sys.exit("goal-2a: setfacl not found (package acl; test/machines/provision.sh installs it)")
     if os.path.exists(os.path.join(STATE, "tx")):
         sys.exit("goal-2a: %s/tx exists; move it away first" % STATE)
 

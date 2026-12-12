@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rollback crash test (phase 2, steps 6 and 7). Run from the Mac.
+# Rollback crash test (phase 2, steps 6 and 7). Run from the driver (or a Mac).
 #
 #   [CRASH_TO=1] test/crash/rollback-crash.sh <target>[,<target>...]|all [RANDOM [NOBIN [FAILPOINTS]]]
 #

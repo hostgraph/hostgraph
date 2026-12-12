@@ -1719,11 +1719,9 @@ done. Part 2b (steps 9–15) has not started. Operators' documentation:
 | `rollback.sh` = binary in every `rb-script` case, on uutils (hg-sandbox) and GNU coreutils | met | `rb-script` passes on hg-sandbox (uutils 0.10) and on hg-u24 and hg-deb13 (GNU coreutils) in every matrix run |
 | `docs/rollback.md`, `docs/events.md`, `CLAUDE.md` updated together; HANDOFF rewritten | met | `docs/rollback.md` (every section; Chains and Limits for the `end_ns` window), `docs/events.md` (rollback transactions, `completed` with `end_ns`), `CLAUDE.md` (the parts listed under CLAUDE.md below), `docs/HANDOFF.md` |
 
-Goal deviations, all in the transcript:
-- `setfacl` is not installed on the test machines (the `acl` package;
-  installing it would change `provision.sh`), so the session writes
-  the same `system.posix_acl_access` value with `hg-testhelper`
-  (`hgt setxattr-hex`).
+Goal deviations, all in the transcript (the first run wrote the ACL
+with `hg-testhelper`; after the review `provision.sh` installs `acl`
+and the transcript is from a run with `setfacl` as written):
 - The conflict and `rollback.sh` cases need the session not yet rolled
   back, so the script runs the same session three times: 1. `--dry-run`,
   `--to`, the full rollback, the second one; 2. the conflict, then
@@ -1814,12 +1812,12 @@ window): no false conflict.
 ### Rollback times
 
 - **Goal session** (hg-sandbox, `goal-2a.py`; real output in
-  `docs/phases/goal-2a-transcript.txt`): `--to "port changed"` 0.181 s (8 actions), the full
-  rollback after it 0.119 s (2 actions), the second rollback changes
-  nothing and makes no transaction; `--force` over the conflict 0.081 s
-  (8 actions); `rollback.sh` with no binary 0.659 s wall clock (8
-  actions). Times from `meta.json` start/end; the shell sessions
-  themselves took 0.09–0.17 s (typing is scripted).
+  `docs/phases/goal-2a-transcript.txt`): `--to "port changed"` 0.193 s
+  (8 actions), the full rollback after it 0.051 s (2 actions), the
+  second rollback changes nothing and makes no transaction; `--force`
+  over the conflict 0.087 s (8 actions); `rollback.sh` with no binary
+  0.476 s wall clock (8 actions). Times from `meta.json` start/end; the
+  shell sessions themselves took 0.14–0.16 s (typing is scripted).
 - **Crash workload, full rollback** (3373 steps: 2000 originals written,
   550 removed, 300 renamed, 11 directory renames, xattrs, flags, 310
   created): binary 2.61–3.01 s on the four targets in the final crash
@@ -1927,8 +1925,8 @@ Still pending, not wrong yet:
   its originals (`copy_original = true`); step 9 decides whether that
   stays, and the wording follows.
 
-Possibly wrong, for the maintainer to say: **Testing** and **Commands**
-say code and git live on the maintainer's Mac and the crash test runs
-"from the Mac"; this work ran from a Linux workstation (`zig build`,
-`test/remote.sh`, the crash driver), which works the same. If that is
-the setup now, the wording should say "the workstation".
+Fixed after the review: **Testing**, **Commands** and the code layout
+said code and git live on the maintainer's Mac and the crash test runs
+"from the Mac"; the main copy is now a bare repository on the driver
+server, and builds, the matrix and the crash test run from there (a Mac
+is optional).

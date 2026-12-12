@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Boot a test machine into a given kernel and verify it. Run from the Mac.
+# Boot a test machine into a given kernel and verify it. Run from the driver
+# (or a Mac).
 #
 #   test/matrix/boot-kernel.sh <alias> <default|VERSION-PREFIX> [--arm-only]
 #

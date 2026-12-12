@@ -8,10 +8,11 @@ Each entry says where and on which kernel it was observed.
 All test machines are disposable VMs (cattle). The provider has no
 snapshots: a dirty or broken machine is deleted, recreated from the
 provider's image and provisioned with `test/machines/provision.sh <alias>
-<role>`, run from the Mac. A recreated machine gets a new IP and host key
+<role>`, run from the driver. A recreated machine gets a new IP and host key
 (update `~/.ssh/config` and `known_hosts`). Code and git live on the
-maintainer's Mac; `test/remote.sh <alias>` builds there and runs the suite on
-the machine. `provision.sh` disables unattended-upgrades and the apt timers,
+driver server (`driver`, Linux; the main copy is a bare repository there,
+a Mac clone is optional); `test/remote.sh <alias>` builds there and runs
+the suite on the machine. `provision.sh` disables unattended-upgrades and the apt timers,
 so background package changes do not trip the leak check. Updates are
 applied manually, or the machine is recreated.
 
@@ -524,7 +525,7 @@ per program. Pass 1 is unchanged (reads one path at a time).
 ### Rollback crash test (phase 2, step 6)
 
 `test/crash/rollback-crash.sh all [RANDOM [NOBIN [FAILPOINTS]]]` from the
-Mac: per target an uninterrupted reference rollback of the Rollback
+driver (the Mac at steps 6 and 7): per target an uninterrupted reference rollback of the Rollback
 timing workload (3373 steps), then rollbacks of the same session crashed
 with sysrq b (no sync), at a failpoint or after a random delay.
 `hostgraph-recover.service` finishes each at boot; the host's fingerprint
@@ -692,6 +693,20 @@ run above finished a `--to` (18–61 s). Sessions 26.6–30.0 s.
   if cheap) so `show` can report the change.
 - Concurrent syncs (proposal item 3), together with the two rollback rules
   it relies on.
+- **The boot unit owns its binary** (backlog from the 2a review). When
+  `hostgraph-recover.service` is installed, copy the binary to a stable
+  place the unit owns (e.g. `/var/lib/hostgraph/bin/hostgraph`) and point
+  the unit there, instead of following whichever binary ran the last
+  rollback (today a copy deleted later leaves the unit to fall back to
+  `rollback.sh`). Mind invariant 10 (the state dir is never rolled back)
+  and upgrades (replace the copy atomically when a newer binary installs
+  the unit).
+- **Conflict wording for dependent steps** (backlog from the 2a review).
+  A step that depends on a conflict prints "CONFLICT, cannot be forced:
+  depends on the conflict at …", yet `--force` runs it once its root
+  conflict is forced (the Goal's `conf.d` and `conf.d.old`). Say
+  "follows the conflict at …" instead (binary and `rollback.sh`; the
+  Goal text and the scenarios that grep for it change with it).
 
 ### For phase 3 (decided with phase 2's D4)
 

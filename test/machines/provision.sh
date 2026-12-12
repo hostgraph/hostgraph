@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Bring a freshly created test machine to a known state. Run from the Mac.
+# Bring a freshly created test machine to a known state. Run from the driver
+# (or a Mac).
 #
 #   test/machines/provision.sh <ssh-alias> <role>
 #
@@ -64,15 +65,16 @@ remote_main() {
     # command:package. btrfs-progs: scenario btrfs-subvol (loop image).
     # attr (getfattr, setfattr): rollback.sh restores xattrs with them
     # (scenario rb-script; Ubuntu 26.04 does not install it by default).
+    # acl (setfacl): the phase 2a Goal (test/e2e/goal-2a.py).
     local pkgs=() t
-    for t in rsync:rsync python3:python3 mkfs.btrfs:btrfs-progs setfattr:attr; do
+    for t in rsync:rsync python3:python3 mkfs.btrfs:btrfs-progs setfattr:attr setfacl:acl; do
         command -v "${t%%:*}" >/dev/null 2>&1 || pkgs+=("${t#*:}")
     done
     if [ ${#pkgs[@]} -gt 0 ]; then
         log "installing ${pkgs[*]}"
         apt_get install -y --no-install-recommends "${pkgs[@]}" >/dev/null
     else
-        log "rsync, python3, btrfs-progs, attr: present"
+        log "rsync, python3, btrfs-progs, attr, acl: present"
     fi
 
     # --- floor: mainline 5.15.227 as a one-shot boot entry

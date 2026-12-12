@@ -2,10 +2,10 @@
 
 ## Phase
 
-Phase 2 (rollback). Part 2a (steps 1–8, file rollback) is done and its
-report is written (`docs/phases/phase-2.md` → Report (part 2a)); it
-waits for the maintainer's review. Part 2b (steps 9–15) has not started
-and must not start before that review.
+Phase 2 (rollback). Part 2a (steps 1–8, file rollback) is done and
+accepted by the maintainer (`docs/phases/phase-2.md` → Report (part
+2a)). Part 2b (steps 9–15) is next, starting with step 9; nothing of it
+exists yet.
 
 ## Works
 
@@ -45,8 +45,9 @@ of phase 2a".
   - `list` / `show` of rollback transactions; `--dry-run` prints the
     general limits.
 - The 2a Goal runs end to end with real output: `test/e2e/goal-2a.py`
-  (on a test machine, as root; default state dir). Last run on
-  hg-sandbox: all checks passed.
+  (on a test machine, as root; default state dir; `setfacl` from the
+  `acl` package, which `provision.sh` installs). Last run on hg-sandbox:
+  all checks passed.
 - Crash tests (`test/crash/rollback-crash.sh`, sysrq b): on the final
   2a code, every target recovered at boot and was identical after the
   6 failpoints, 20 random crashes and 3 crashes without the binary; with
@@ -84,12 +85,13 @@ Relevant now:
   state dir is gone for good makes the boot unit fail every boot.
 - The boot unit points at the binary that last ran a rollback; if that
   copy is deleted later, recovery falls back to `rollback.sh`
-  (`recover --install-unit` points it back).
+  (`recover --install-unit` points it back). Backlog: the unit owns a
+  copy (`docs/notes.md` → For phase 2).
+- Dependent conflicts say "cannot be forced" though `--force` runs them
+  once their root is forced. Backlog: "follows the conflict at …".
 - Path classes do not drive capture yet (step 9): caches and app data
   are copied, only not restored. Packages, systemd, sysctl, network:
   2b. Only ext4 measured.
-- `setfacl` is not installed on the test machines; the Goal script
-  writes the same ACL xattr with `hg-testhelper`.
 
 ## Half-done
 
@@ -97,28 +99,26 @@ Nothing.
 
 ## Next
 
-1. Maintainer review of part 2a (phase-2.md → Report (part 2a)). Do not
-   start 2b before it.
-2. Step 9: path classes drive capture; then invariant 1's wording per D8
+1. Step 9: path classes drive capture; then invariant 1's wording per D8
    in `CLAUDE.md`.
-3. Steps 10–15 (packages, systemd, sysctl, network, risk zone, crash
+2. Steps 10–15 (packages, systemd, sysctl, network, risk zone, crash
    tests part 2). Firewall scenarios run on hg-deb13 first, and only
    after telling the maintainer. The roadmap row gets network state
    with step 13.
-4. When convenient: `final` for directories moved by an ancestor; a
-   record from `rollback-to-N.sh` so a full `rollback.sh` can follow it.
+3. When convenient: `final` for directories moved by an ancestor; a
+   record from `rollback-to-N.sh` so a full `rollback.sh` can follow it;
+   the two backlog items from the 2a review (boot unit's own binary copy,
+   "follows the conflict at …"), `docs/notes.md` → For phase 2.
 
 ## Questions
 
-- Install the `acl` package in `provision.sh`, so the Goal can use
-  `setfacl` as written?
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run
 
 ```
 zig build                     # zig-out/bin/{hostgraph,hgr,hg-testhelper}
-zig build test                # unit tests (Mac or Linux, no root)
+zig build test                # unit tests (on the driver, no root)
 test/remote.sh hg-sandbox     # full e2e suite + leak check, live output
 test/remote.sh hg-sandbox rb-checkpoint rb-hardlink   # selected scenarios
 test/remote.sh all            # whole matrix, summary table
