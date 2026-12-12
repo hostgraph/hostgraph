@@ -331,6 +331,35 @@ pub fn reinstall(a: std.mem.Allocator, its: []const Item, locks: *Locks, boot: b
     return out.items;
 }
 
+/// Package files a rollback skipped (conflicts left as they are, as
+/// `--skip-conflicts` means): the package they belong to before the
+/// session, by its info/*.list as the rollback put it back, and the
+/// command that repairs them.
+pub const Skipped = struct {
+    pkg: dpkg.Pkg,
+    paths: []const []const u8,
+
+    pub fn command(s: Skipped, a: std.mem.Allocator) []const u8 {
+        return std.fmt.allocPrint(a, "apt-get install --reinstall {s}={s}", .{ s.pkg.name, s.pkg.version }) catch "";
+    }
+};
+
+pub fn skippedFiles(a: std.mem.Allocator, changes: []const dpkg.Change, skipped: []const []const u8) []Skipped {
+    var out: std.ArrayList(Skipped) = .empty;
+    if (skipped.len == 0) return out.items;
+    for (changes) |c| {
+        const p = c.from orelse continue;
+        if (!p.hasFiles() or !dpkg.validName(p.name) or !dpkg.validArch(p.arch) or !dpkg.validVersion(p.version)) continue;
+        var set: std.StringHashMapUnmanaged(void) = .empty;
+        readList(a, std.fmt.allocPrint(a, "{s}{s}.list", .{ info_dir, p.name }) catch continue, &set);
+        readList(a, std.fmt.allocPrint(a, "{s}{s}:{s}.list", .{ info_dir, p.name, p.arch }) catch continue, &set);
+        var paths: std.ArrayList([]const u8) = .empty;
+        for (skipped) |path| if (set.contains(path)) paths.append(a, path) catch {};
+        if (paths.items.len > 0) out.append(a, .{ .pkg = p, .paths = paths.items }) catch {};
+    }
+    return out.items;
+}
+
 // -------------------------------------------------------------- reports
 
 /// Maintainer scripts the session ran that wrote to app-data (never

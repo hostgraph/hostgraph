@@ -42,8 +42,10 @@ the binary per target, all recovered at boot and identical
     of maintainer scripts and processes still using removed files (by
     dev and inode). dpkg's locks are held for the whole run; refused
     (exit 2) while dpkg or apt runs. A database conflict stops the whole
-    rollback in every mode (exit 3). `rollback.sh` does the same
-    (`/proc/locks`, reinstall with sha256 check).
+    rollback in every mode (exit 3); a skipped package file
+    (`--skip-conflicts`) stays, with the repair command per package.
+    `rollback.sh` does the same (`/proc/locks`, reinstall with sha256
+    check, skipped files by `info/*.list`).
   - Linked files are captured lazily: the first change through a linked
     name of a pre-session inode carries `before` (closes a 2a hole:
     `ln f g; echo x >> g` lost f's original).
@@ -95,24 +97,25 @@ Nothing.
 
 ## Next
 
-1. Maintainer: review step 10 (report in the conversation; Questions).
-2. Step 11 (units: stop what the session started, enablement), 12
-   (sysctl), 13 (network: hg-deb13 first, only at a time agreed with the
+1. Step 11 (units: stop what the session started, enablement; with it
+   ucf and `deb-systemd-helper-*` to `dpkg-db` and `/run/systemd/system`
+   restored while `boot_id` is unchanged), 12 (sysctl; `/run/sysctl.d`),
+   13 (network: hg-deb13 first, only at a time agreed with the
    maintainer, who must be at the provider's console; `SIOCADDRT`,
-   `SIOCDELRT`, `SIOCSIF*` as `net` events with `via: "ioctl"`), 14
-   (risk zone: measure and propose only), 15 (crash tests part 2).
-3. When convenient: `final` for directories moved by an ancestor; a
-   record from `rollback-to-N.sh`; boot unit's own binary copy
-   (`docs/notes.md` → For phase 2).
+   `SIOCDELRT`, `SIOCSIF*` as `net` events with `via: "ioctl"`;
+   `/run/systemd/network`), 14 (risk zone: measure and propose only), 15
+   (crash tests part 2).
+2. When convenient: `final` for directories moved by an ancestor; a
+   record from `rollback-to-N.sh`; boot unit's own binary copy; rollback
+   batches that end at every removed directory (`docs/notes.md` → For
+   phase 2).
 
 ## Questions
 
-- The fallback `dpkg -i` (unsupervised, not reversible, never at boot):
-  acceptable as is, or run it inside a supervised session (D3, invariant
-  5)?
-- The step 9 audit's proposals: ucf (`/var/lib/ucf`) and
-  `deb-systemd-helper-*` state to `dpkg-db`; `/run` configuration
-  restored while `boot_id` is unchanged.
+- The reinstall from a kept `.deb` inside a supervised transaction that
+  belongs to the rollback (approved in principle): its cost (about a
+  day: a `trace --part-of` child, a rollback of the rollback rolls back
+  its parts first) is with the maintainer; not built.
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run

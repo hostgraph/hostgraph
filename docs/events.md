@@ -519,7 +519,10 @@ changes, after its file steps: `changes` as in the session, `reinstall`:
 one object per package whose files were not all saved, with `name`,
 `arch`, `version`, `path`, `outcome` (`reinstalled`, `not_needed`: the
 file is as the package has it, `failed`, `no_deb`, `at_boot`: not done
-at boot), `detail` and `command` (the repair, by hand); `dpkg_query`
+at boot), `detail` and `command` (the repair, by hand); `skipped`: one
+object per package with files the rollback skipped (conflicts), with
+`name`, `arch`, `version` (before the session), `paths` and `command`;
+`dpkg_query`
 (`as before`, or the differences from the saved state), `dpkg_audit`
 (`clean` or its output), `dpkg_verify_problems` (lines on paths the
 rollback did not put back), `dpkg_verify_as_before` (a count: lines on

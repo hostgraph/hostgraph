@@ -497,7 +497,12 @@ Services a postinst started keep running (they are step 11's).
   `dpkg --verify` of the changed packages reports nothing on paths the
   rollback put back (it may report what was already so before the
   session, counted as "as they were"); paths not put back (skipped, not
-  saved and not reinstalled) are listed.
+  saved and not reinstalled) are listed. A package file skipped as a
+  conflict (`--skip-conflicts`) stays as it is, and is not reinstalled:
+  the report names it per package with the repair, as for a file
+  without a `.deb` ("packages: P V: 1 file skipped, not put back (PATH);
+  to repair: apt-get install --reinstall P=V"; exit 4). `rollback.sh`
+  finds the package by its `info/*.list` and prints the same line.
 - **Reports**: what maintainer scripts wrote to application data (by
   their exec chain: "package P wrote N paths under /var/lib/X (app-data),
   not restored"), and processes that still map or hold open a file the

@@ -19,6 +19,7 @@ const tz = @import("../view/tz.zig");
 const vmodel = @import("../view/model.zig");
 const pathclass = @import("../pathclass.zig");
 const dpkg = @import("../pkg/dpkg.zig");
+const txpkg = @import("../pkg/txpkg.zig");
 const Value = model.Value;
 const Step = planmod.Step;
 
@@ -182,6 +183,16 @@ const Gen = struct {
             n += 1;
         };
         try g.print("NPK={d}\n", .{n});
+        // Packages that had files before the session: a skipped file of
+        // one gets the repair command.
+        var c: usize = 0;
+        if (g.m.meta.get("packages")) |pk| for (try txpkg.readChanges(g.a, pk)) |ch| {
+            const f = ch.from orelse continue;
+            if (!f.hasFiles() or !dpkg.validName(f.name) or !dpkg.validArch(f.arch) or !dpkg.validVersion(f.version)) continue;
+            try g.print("pc_{d}() {{ PCN={s} PCA={s} PCV={s}; }}\n", .{ c, f.name, f.arch, f.version });
+            c += 1;
+        };
+        try g.print("NPC={d}\n", .{c});
     }
 
     /// "trace, root, started 2026-12-10 19:18:42 UTC"

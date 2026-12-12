@@ -2790,12 +2790,46 @@ pkg_after() {
 			PK_BAD=1
 		fi
 	done
+	pkg_skipped
 	_pk_a=$(dpkg --audit 2>&1)
 	if [ -n "$_pk_a" ]; then
 		say "packages: dpkg --audit:"
 		printf '%s\n' "$_pk_a"
 		PK_BAD=1
 	fi
+}
+
+# pkg_skipped: package files the rollback skipped (conflicts left as
+# they are), per package they belonged to before the session (its
+# info/*.list as the rollback put it back), with the repair command.
+pkg_skipped() {
+	[ -n "$NOTRUN" ] || return 0
+	_ps_n=0
+	while [ $_ps_n -lt "$NPC" ]; do
+		pc_$_ps_n
+		_ps_n=$((_ps_n + 1))
+		_ps_c=0 _ps_f= _ps_seen=' '
+		for _ps in $NOTRUN; do
+			# NOTRUN names a step once per pass that did not run it.
+			case $_ps_seen in *" $_ps "*) continue ;; esac
+			_ps_seen="$_ps_seen$_ps "
+			eval "_ps_v=\$V_$_ps"
+			[ "$_ps_v" = skipped ] || continue
+			load "$_ps"
+			case $P in *"$NL"* | '') continue ;; esac
+			for _ps_l in "/var/lib/dpkg/info/$PCN.list" "/var/lib/dpkg/info/$PCN:$PCA.list"; do
+				[ -f "$_ps_l" ] && grep -Fxq -- "$P" "$_ps_l" 2> /dev/null || continue
+				_ps_c=$((_ps_c + 1))
+				[ -n "$_ps_f" ] || _ps_f=$P
+				break
+			done
+		done
+		[ $_ps_c -gt 0 ] || continue
+		_ps_more=
+		[ $_ps_c -gt 1 ] && _ps_more=", +$((_ps_c - 1))"
+		say "packages: $PCN $PCV: $_ps_c file$(plural $_ps_c) skipped, not put back ($_ps_f$_ps_more); to repair: apt-get install --reinstall $PCN=$PCV"
+		PK_BAD=1
+	done
 }
 
 # finish_pending STATUS EXIT DONE ALREADY SKIPPED VERIFIED: the rollback

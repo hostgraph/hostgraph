@@ -404,7 +404,9 @@ After each: `dpkg --audit` clean, `dpkg-query -W` identical, `dpkg
 `/usr/sbin/apache2.dpkg-new (deleted)`: the kernel keeps a deleted file's
 last name, and rollback moved the session's file back to dpkg's temp name
 before removing it. Debian 13's apache2 pulls in more (perl modules: 3108
-paths), hence the longer rollback. Saving the end content of
+paths, 397 directories), hence the longer rollback: most of it is
+batch barriers ("For phase 2 (not now)": rollback batches end at every
+directory a rollback removes). Saving the end content of
 `/var/lib/dpkg/status` costs one copy per session (`final_saved`).
 `hostgraph-testpkg` 1.0 -> 2.0 and back: 0.25-0.65 s; with big.bin over
 `--max-copy-size`, + ~0.6 s for the `dpkg -i` of the kept `.deb`.
@@ -841,7 +843,19 @@ package database too.
 ### For phase 2 (not now)
 
 - Concurrent syncs (proposal item 3), together with the two rollback rules
-  it relies on.
+  it relies on. Revisited at steps 9 and 10 (D10): not needed.
+- **Rollback batches end at every directory a rollback removes.** The
+  apache2 rollback on hg-deb13 (3493 steps) ran 788 batches of 4.4 steps
+  on average (447 of one step); 9.3 s of its 10.1 s are batch barriers
+  (gaps of 5 ms or more between events), the steps themselves 0.6 s.
+  dpkg creates each directory as `<dir>.dpkg-new` and renames it, so its
+  rollback moves the directory back and removes it, and both steps are
+  related to the files beneath it (Batches). Debian's apache2 pulls in
+  perl's module trees: 397 directories removed against 41 on hg-u24
+  (110 barriers, 1.7 s of 1.9 s). Ordering the removals of a tree that
+  goes entirely (files, then directories bottom-up, a level per batch)
+  would cut the barriers to the tree's depth. A plan-order change, so it
+  needs the crash tests again; not done.
 - **The boot unit owns its binary** (backlog from the 2a review). When
   `hostgraph-recover.service` is installed, copy the binary to a stable
   place the unit owns (e.g. `/var/lib/hostgraph/bin/hostgraph`) and point

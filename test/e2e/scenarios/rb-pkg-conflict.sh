@@ -29,3 +29,26 @@ for mode in "" --skip-conflicts --force; do
     pkgstate > "$S/after"
     diff "$S/before" "$S/after" || die "$mode: package state changed"
 done
+
+# A package file changed after the session (not the database):
+# --skip-conflicts leaves it as it is and names the command that repairs
+# it, like a file without a .deb (binary, then rollback.sh).
+for how in bin sh; do
+    dpkg -i --force-confold "$PKGS/hostgraph-testpkg_1.0_all.deb" > /dev/null
+    systemctl stop hostgraph-testpkg.service
+    hg -- dpkg -i --force-confold "$PKGS/hostgraph-testpkg_2.0_all.deb" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "$how: session failed"; }
+    systemctl stop hostgraph-testpkg.service
+    echo "changed after the session" >> /usr/share/hostgraph-testpkg/one.txt
+    rc=0
+    if [ $how = bin ]; then
+        rb "$(basename "$(txdir)")" --skip-conflicts > "$S/rb.out" 2>&1 || rc=$?
+    else
+        sh "$(txdir)/rollback.sh" --skip-conflicts > "$S/rb.out" 2>&1 || rc=$?
+    fi
+    [ $rc = 4 ] || { cat "$S/rb.out"; die "$how: exit $rc, want 4"; }
+    grep -qx 'packages: hostgraph-testpkg 1.0: 1 file skipped, not put back (/usr/share/hostgraph-testpkg/one.txt); to repair: apt-get install --reinstall hostgraph-testpkg=1.0' "$S/rb.out" ||
+        { cat "$S/rb.out"; die "$how: no repair line for the skipped file"; }
+    grep -q 'changed after the session' /usr/share/hostgraph-testpkg/one.txt || die "$how: the skipped file was changed"
+    [ "$(dpkg-query -W -f '${Version}' hostgraph-testpkg)" = 1.0 ] || die "$how: not back at 1.0"
+    systemctl stop hostgraph-testpkg.service 2> /dev/null || true
+done

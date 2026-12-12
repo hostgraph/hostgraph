@@ -625,6 +625,20 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
         else => {},
     };
     for (mism) |mm| not_back.put(a, mm.path, {}) catch {};
+    // Skipped package files: left as they are, with the repair command.
+    var skipped: std.ArrayList([]const u8) = .empty;
+    for (p.steps, 0..) |s, i| switch (r.status[i].tag) {
+        .skipped, .conflict => skipped.append(a, s.path) catch {},
+        else => {},
+    };
+    const sk = pkgrb.skippedFiles(a, x.changes orelse &.{}, skipped.items);
+    for (sk) |q| {
+        ok = false;
+        txt.print(a, "packages: {s} {s}: {d} file{s} skipped, not put back ({s}{s}); to repair: {s}\n", .{
+            q.pkg.name, q.pkg.version, q.paths.len, plural(q.paths.len), q.paths[0],
+            if (q.paths.len > 1) (std.fmt.allocPrint(a, ", +{d}", .{q.paths.len - 1}) catch "") else "", q.command(a),
+        }) catch {};
+    }
     for (re) |q| {
         const name = q.item.pkg.name;
         const ver = q.item.pkg.version;
@@ -677,6 +691,21 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
             w.fieldStr("path", q.item.path) catch break :blk;
             w.fieldStr("outcome", @tagName(q.outcome)) catch break :blk;
             w.fieldStr("detail", q.detail) catch break :blk;
+            w.fieldStr("command", q.command(a)) catch break :blk;
+            w.endObject() catch break :blk;
+        }
+        w.endArray() catch break :blk;
+        w.key("skipped") catch break :blk;
+        w.beginArray() catch break :blk;
+        for (sk) |q| {
+            w.beginObject() catch break :blk;
+            w.fieldStr("name", q.pkg.name) catch break :blk;
+            w.fieldStr("arch", q.pkg.arch) catch break :blk;
+            w.fieldStr("version", q.pkg.version) catch break :blk;
+            w.key("paths") catch break :blk;
+            w.beginArray() catch break :blk;
+            for (q.paths) |sp| w.str(sp) catch break :blk;
+            w.endArray() catch break :blk;
             w.fieldStr("command", q.command(a)) catch break :blk;
             w.endObject() catch break :blk;
         }
