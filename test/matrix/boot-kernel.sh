@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Boot a test machine into a given kernel and verify it. Run from the driver
-# (or a Mac).
+# Boot a test machine into a given kernel and verify it. Run from
+# the clone /home/dev/hostgraph on the driver server.
 #
 #   test/matrix/boot-kernel.sh <alias> <default|VERSION-PREFIX> [--arm-only]
 #

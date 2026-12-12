@@ -116,6 +116,9 @@ Nothing.
 
 ## Run
 
+From `/home/dev/hostgraph` on the driver server, the main and only copy
+(no remote; nothing is pushed anywhere yet):
+
 ```
 zig build                     # zig-out/bin/{hostgraph,hgr,hg-testhelper}
 zig build test                # unit tests (on the driver, no root)

@@ -377,7 +377,7 @@ test/
   e2e/pkg/              # sources of hostgraph-testpkg, built with dpkg-deb
   e2e/scenarios/*.sh    # one scenario per file
   e2e/cases/*.sh        # case lists shared by scenarios (rb-ops, rb-dirrename, rb-hardlink -> rb-script)
-  crash/rollback-crash.sh  # rollback crash test (sysrq b) on the matrix, run from the driver;
+  crash/rollback-crash.sh  # rollback crash test (sysrq b) on the matrix, run from the driver's clone;
                         #   logs in test/crash/logs/<run>/ (one per run, logs/latest)
   crash/node.sh         # its steps on the machine (reference, arm, check, cleanup)
   crash/workload.py     # the crash test's tree and session workload
@@ -479,10 +479,11 @@ they would test Docker rather than Hostgraph.
 1. **Unit tests** (`zig build test`): no root, run anywhere.
 2. **E2E on the sandbox VM** (main dev loop). Root, run directly on the host, no
    containers. Environment facts are in `docs/notes.md`. Code and git live on
-   the driver server (`driver`, Linux): the main copy is a bare repository
-   there, work happens in a clone on it, and builds, `test/remote.sh`,
-   the crash test and `provision.sh` run from it (a Mac clone is optional;
-   the scripts stay compatible with macOS's bash 3.2).
+   the driver server (`driver`, Linux): the clone `/home/dev/hostgraph`
+   is the main and only copy. It has no remote; nothing is pushed
+   anywhere yet. Builds, `test/remote.sh`, the crash test and
+   `provision.sh` run from it (the scripts stay compatible with macOS's
+   bash 3.2).
    `test/remote.sh <alias> [scenario...]` builds for
    x86_64-linux-none, rsyncs `zig-out/bin` and `test/` to `/root/hostgraph/` on
    the machine, runs the runner there as root and propagates its exit code.
@@ -527,7 +528,7 @@ they would test Docker rather than Hostgraph.
 ```
 zig build                        # build zig-out/bin/{hostgraph,hg-testhelper} (x86_64-linux-none)
 zig build -Drelease              # ReleaseSafe build (what remote.sh uses)
-zig build test                   # unit tests, no root needed, run on the driver (or a Mac)
+zig build test                   # unit tests, no root needed, run on the driver
 test/remote.sh hg-sandbox        # all e2e scenarios + leak check on a test machine
 test/remote.sh hg-u24 goal dpkg  # selected scenarios
 test/remote.sh all               # the whole kernel matrix (test/matrix/targets), summary table

@@ -1927,6 +1927,6 @@ Still pending, not wrong yet:
 
 Fixed after the review: **Testing**, **Commands** and the code layout
 said code and git live on the maintainer's Mac and the crash test runs
-"from the Mac"; the main copy is now a bare repository on the driver
-server, and builds, the matrix and the crash test run from there (a Mac
-is optional).
+"from the Mac"; the main copy is now the clone `/home/dev/hostgraph` on
+the driver server (no remote, nothing pushed yet), and builds, the
+matrix and the crash test run from there.

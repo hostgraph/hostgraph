@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Bring a freshly created test machine to a known state. Run from the driver
-# (or a Mac).
+# Bring a freshly created test machine to a known state. Run from
+# the clone /home/dev/hostgraph on the driver server.
 #
 #   test/machines/provision.sh <ssh-alias> <role>
 #
