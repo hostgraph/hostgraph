@@ -119,6 +119,11 @@ pub const Run = struct {
     /// an object: rollback restores by replacing, so the object this
     /// transaction knows may now be such a replacement.
     successors: std.ArrayList(struct { o: u32, w: live.Want }) = .empty,
+    /// Every copy of an object this rollback (or an earlier run of it) put
+    /// back, `want` holding the newest: an object put back at several
+    /// names in turn (dpkg's status rotated twice: at `status-old`, then at
+    /// `status`) is itself at each of them until a step removes the name.
+    copies: std.ArrayList(struct { o: u32, w: live.Want }) = .empty,
 
     /// Per object: i/a bits handled by `unflag` / `flag` steps of the
     /// plan, so the other steps' comparisons leave them out.
@@ -287,8 +292,18 @@ pub const Run = struct {
                 if (r.wantOf(o)) |w| if (r.host.holds(&x.st, x.path, w)) return true;
                 if (r.want[o] != null) if (r.recordedWant(o)) |w| if (r.host.holds(&x.st, x.path, w)) return true;
                 for (r.successors.items) |sc| if (sc.o == o and r.host.holds(&x.st, x.path, sc.w)) return true;
+                // Only with a birth time or generation: a copy a later step
+                // removed may have its inode number reused.
+                for (r.copies.items) |cp| if (cp.o == o and stamped(cp.w) and r.host.holds(&x.st, x.path, cp.w)) return true;
                 return false;
             },
+        };
+    }
+
+    fn stamped(w: live.Want) bool {
+        return switch (w) {
+            .cur => |c| c.btime != null or c.gen != null,
+            .rec => |c| !std.mem.eql(u8, c.stamp, "-"),
         };
     }
 
@@ -578,6 +593,8 @@ pub const Run = struct {
                 if (l == .absent) return conflict("missing (removed after the session)", true);
                 if (!r.holds(l, s.obj)) {
                     if (r.vsOriginal(l, s.obj) == null) return .{ .done = "" };
+                    // An earlier step that should have put it here did not.
+                    if (r.blockedBy(i, s.path)) |j| return r.dependsOn(j);
                     return conflict("replaced by another file after the session", true);
                 }
                 if (r.vsOriginal(l, s.obj) == null) return .{ .done = "" };
@@ -588,6 +605,9 @@ pub const Run = struct {
                 const l = try r.look(s.path, true);
                 if (l != .absent) {
                     if (r.vsOriginal(l, s.obj) == null) return .{ .done = "" };
+                    // An earlier run put it here, a later step moved it on
+                    // (back to where it started) and put its own object here.
+                    if (r.laterPutHolds(i, l, s.path) and try r.atStart(s.obj)) return .{ .done = "" };
                     if (r.blockedBy(i, s.path)) |j| return r.dependsOn(j);
                     return conflict("exists (created after the session)", true);
                 }
@@ -603,6 +623,7 @@ pub const Run = struct {
                     return .ready;
                 }
                 if (l != .absent and r.vsOriginal(l, s.obj) == null) return .{ .done = "" };
+                if (l != .absent and r.laterPutHolds(i, l, s.path) and try r.atStart(s.obj)) return .{ .done = "" };
                 if (l == .absent) {
                     if (try r.atStart(s.obj)) return .{ .done = "" };
                     if (try r.parentMissing(s.path)) return r.missingParent(i, s.path);
@@ -611,7 +632,9 @@ pub const Run = struct {
                 return conflict("replaced by another file after the session", true);
             },
             .move => {
-                const to = try r.look(s.path, false);
+                // Over a session file: it goes, so it must be as the session
+                // left it (its content too, as for `replace`).
+                const to = try r.look(s.path, s.displaces != null);
                 const from = try r.look(s.from.?, false);
                 if (r.holds(to, s.obj) and !r.holds(from, s.obj)) return .{ .done = "" };
                 if (!r.holds(from, s.obj)) {
@@ -624,7 +647,10 @@ pub const Run = struct {
                     return conflict(try std.fmt.allocPrint(r.a, "not found at {s} (moved or replaced after the session)", .{s.from.?}), false);
                 }
                 if (to != .absent) {
-                    if (s.displaces) |x| if (r.holds(to, x)) return .ready;
+                    if (s.displaces) |x| if (r.holds(to, x)) {
+                        if (r.vsFinal(to, x)) |d| return conflict(try r.changedAfter(to, d), true);
+                        return .ready;
+                    };
                     if (r.blockedBy(i, s.path)) |j| return r.dependsOn(j);
                     return conflict("the destination exists (created after the session)", true);
                 }
@@ -1694,7 +1720,13 @@ pub const Run = struct {
     /// Object o now lives at `path` as a new inode: expect that identity.
     fn learn(r: *Run, path: []const u8, o: u32) Error!void {
         const st = try r.host.lookup(path, false) orelse return;
-        r.want[o] = live.Want.ofState(&st);
+        try r.addCopy(o, live.Want.ofState(&st));
+    }
+
+    /// Object o is (also) the object `w`, put back by this rollback.
+    pub fn addCopy(r: *Run, o: u32, w: live.Want) Error!void {
+        if (r.want[o]) |old| try r.copies.append(r.a, .{ .o = o, .w = old });
+        r.want[o] = w;
     }
 
     fn noteNew(r: *Run, i: usize, s: Step, path: []const u8, o: u32, of: u64) Error!void {

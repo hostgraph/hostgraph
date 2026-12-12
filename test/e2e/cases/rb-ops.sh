@@ -39,3 +39,14 @@ case_ "rm -r $D/sub $D/empty"
 case_ "ln -sfn g $D/lnk"
 case_ "rm $D/f; printf again > $D/f"
 case_ "chmod 700 $D/sub; mv $D/sub/x $D/x; rm -r $D/sub; mv $D/x $D/sub"
+# Writes through a new hard link name of a pre-session file: the write
+# saves the original.
+case_ "ln $D/f $D/hard; printf more >> $D/hard"
+# dpkg's status rotation: unlink f-old, link f f-old, new file renamed over
+# f (the original lives on as f-old until rollback).
+case_ "rm $D/g; ln $D/f $D/g; printf n > $D/f.new; mv $D/f.new $D/f"
+# debconf's rotation, twice: f -> g (over g), f.new -> f, then again.
+case_ "printf y >> $D/f; mv $D/f $D/g; printf n > $D/f.new; mv $D/f.new $D/f; printf z >> $D/f; mv $D/f $D/g; printf m > $D/f.new; mv $D/f.new $D/f"
+# ... twice in one session (apt: one rotation per dpkg run): the original
+# goes back twice (at g, then at f); the copy at g must go again.
+case_ "rm $D/g; ln $D/f $D/g; printf n > $D/f.new; mv $D/f.new $D/f; rm $D/g; ln $D/f $D/g; printf m > $D/f.new; mv $D/f.new $D/f"

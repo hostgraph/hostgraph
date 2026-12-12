@@ -443,10 +443,12 @@ const Replay = struct {
                     }
                 } else try r.setId(i, k, dev);
             }
+            r.fill(i, before);
             return i;
         }
         if (key) |k| if (r.by_id.get(k)) |i| {
             if (r.m.obj(i).parent_only) try r.adopt(i, e, path, before);
+            r.fill(i, before);
             try r.m.names.put(r.a, path, i);
             return i;
         };
@@ -463,6 +465,21 @@ const Replay = struct {
         });
         try r.m.names.put(r.a, path, i);
         return i;
+    }
+
+    /// A pre-session object first seen where no original could be recorded
+    /// (the source of a `link`: capture saves it at its first change) takes the
+    /// first `before` a later event records for it, if nothing changed it
+    /// in between (dpkg: `link status status-old`, then a rename over
+    /// `status` saves the original as `to_before`).
+    fn fill(r: *Replay, i: u32, before: ?Value) void {
+        const o = r.m.obj(i);
+        const b = before orelse return;
+        if (o.origin != .pre or o.original != null or o.touched or o.uncaptured != null or o.parent_only) return;
+        // Not a directory: changes to its entries change its times without
+        // touching it, so a later `before` is not what it was.
+        if (std.mem.eql(u8, o.kind, "dir") or std.mem.eql(u8, Value.str(b.get("kind")) orelse "", "dir")) return;
+        o.original = b;
     }
 
     /// A directory first seen as a parent is now touched itself: this

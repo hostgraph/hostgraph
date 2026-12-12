@@ -165,3 +165,25 @@ cat "$S/out"
 grep -q "move back $D/g.moved -> $D/g  \[done\]  (moved back with changes made after the session: content, ctime " "$S/out" || die "rollback.sh: no note"
 [ "$(cat "$D/g")" = "$(printf 'g0\nlater')" ] || die "rollback.sh: not moved back with the edit"
 echo "rb-conflict ok"
+
+echo "--- a move back over the session's file, that file changed after the session"
+# debconf's rotation leaves the session's file at f; the move back of the
+# original displaces it, so it must be as the session left it.
+for tool in binary sh; do
+    base
+    treefp "$D" > "$S/before.fp"
+    hg -- bash -c "printf f1 >> $D/f; mv $D/f $D/g; printf n > $D/f.new; mv $D/f.new $D/f"
+    TX=$(newest)
+    printf 'later\n' >> "$D/f"
+    if [ $tool = binary ]; then run() { rb "$TX" "$@"; }; else run() { env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin sh "$STATE/tx/$TX/rollback.sh" "$@" 2>&1; }; fi
+    rc=0; run > "$S/out" || rc=$?
+    cat "$S/out"
+    [ $rc = 3 ] || die "$tool: expected exit 3, got $rc"
+    grep -q "move back $D/g -> $D/f  (over the session's file)  \[CONFLICT: content changed after the session (ctime " "$S/out" || die "$tool: no conflict on the displaced file"
+    grep -q "restore   $D/f  (changed in step 0)  \[CONFLICT, cannot be forced: depends on the conflict at $D/f\]" "$S/out" || die "$tool: the restore does not name the conflict it depends on"
+    [ "$(cat "$D/f")" = "$(printf 'nlater')" ] || die "$tool: changed something"
+    rc=0; run --force > "$S/out" || rc=$?
+    cat "$S/out"
+    [ $rc = 0 ] || die "$tool --force: expected exit 0, got $rc"
+    treefp "$D" | diff "$S/before.fp" - || die "$tool --force: not the original state"
+done

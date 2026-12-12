@@ -72,6 +72,22 @@ const Status = struct { tgid: i32, ppid: i32, name: []const u8 };
 /// against inode number reuse; without it we never deduplicate (safe side).
 pub const InodeKey = struct { dev_major: u32, dev_minor: u32, ino: u64, btime_sec: i64, btime_nsec: u32 };
 
+/// A file given a new name in the session (`link`) whose original is not
+/// saved yet. Without a birth time, 0: a reused inode number then only
+/// costs an extra copy.
+pub const LinkKey = struct { dev_major: u32, dev_minor: u32, ino: u64, btime_sec: i64, btime_nsec: u32 };
+
+fn linkKey(stx: *const sys.Statx) LinkKey {
+    const bt = stx.mask & sys.STATX_BTIME != 0;
+    return .{
+        .dev_major = stx.dev_major,
+        .dev_minor = stx.dev_minor,
+        .ino = stx.ino,
+        .btime_sec = if (bt) std.mem.readInt(i64, stx.btime[0..8], .little) else 0,
+        .btime_nsec = if (bt) std.mem.readInt(u32, stx.btime[8..12], .little) else 0,
+    };
+}
+
 fn inodeKey(stx: *const sys.Statx) ?InodeKey {
     if (stx.mask & sys.STATX_BTIME == 0) return null;
     return .{
@@ -102,6 +118,8 @@ pub const Handler = struct {
     paths: std.StringHashMapUnmanaged(u64) = .empty,
     /// Inodes whose original content is saved -> seq of that event.
     inodes: std.AutoHashMapUnmanaged(InodeKey, u64) = .empty,
+    /// Files linked in this interval whose original is not saved yet.
+    linked: std.AutoHashMapUnmanaged(LinkKey, void) = .empty,
     /// Objects created in the session (group-commit rule, invariant 1).
     created: objset.Set,
     /// Created paths whose object is stat'ed at the next notification.
@@ -403,6 +421,7 @@ pub const Handler = struct {
         while (it.next()) |k| h.gpa.free(k.*);
         h.paths.clearRetainingCapacity();
         h.inodes.clearRetainingCapacity();
+        h.linked.clearRetainingCapacity();
         h.parents.clearRetainingCapacity();
     }
 
@@ -886,9 +905,14 @@ const Call = struct {
         const ro = c.h.recordOnlyAt(t.path, &t.stx);
         if (ro) |cl| ev.record_only = cl.name();
         if (c.h.priorOf(t.path)) |p| {
-            ev.prior = p;
-            _ = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
-            return .cont;
+            if (!c.firstChangeOfLinked(ev.op, t, ro)) {
+                ev.prior = p;
+                _ = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
+                return .cont;
+            }
+            // The path is a name the session linked to a pre-session file
+            // that is changed now for the first time: its original, saved
+            // now, goes with this event (`before`, no `prior`).
         }
         const s = c.snapshot(t, ro == null);
         ev.before = s.before;
@@ -903,6 +927,16 @@ const Call = struct {
         c.h.mark(t.path, seq);
         s.commit(c.h, seq);
         return .cont;
+    }
+
+    /// `t` is a file the session gave a new name (`link`) whose original
+    /// is not saved yet, and `op` changes it.
+    fn firstChangeOfLinked(c: *Call, op: Op, t: *Target, ro: ?pathclass.Class) bool {
+        if (op == .unlink or op == .rmdir or ro != null) return false;
+        if (!t.isKind(sys.S_IFREG)) return false;
+        if (!c.h.linked.remove(linkKey(&t.stx))) return false;
+        if (inodeKey(&t.stx)) |k| if (c.h.inodes.contains(k)) return false;
+        return true;
     }
 
     /// Event for a path that does not exist yet (create, mkdir, link, ...).
@@ -1275,9 +1309,17 @@ const Call = struct {
         if (!src.exists) return .cont;
         ev.target = src.path;
         ev.id = meta.idOfFd(src.fd, &src.stx);
-        if (c.h.recordOnlyAt(src.path, &src.stx)) |cl| ev.record_only = cl.name();
+        const src_ro = c.h.recordOnlyAt(src.path, &src.stx);
+        if (src_ro) |cl| ev.record_only = cl.name();
+        const pre = !c.h.created.onlyNew(c.h.targetKey(&src));
         const v = c.create(ev, dst.path, false);
-        if (v == .cont and !c.h.created.onlyNew(c.h.targetKey(&src))) c.h.markAncestors(dst.path);
+        // A pre-session file gets a name the session may change it through:
+        // the first such change finds that name already touched (the link),
+        // so remember the inode, and that change saves its original
+        // (`touch`). Not now: `cp -al` would copy every file it links.
+        if (v == .cont and pre and src_ro == null and src.isKind(sys.S_IFREG))
+            c.h.linked.put(c.h.gpa, linkKey(&src.stx), {}) catch {};
+        if (v == .cont and pre) c.h.markAncestors(dst.path);
         return v;
     }
 

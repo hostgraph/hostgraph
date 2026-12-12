@@ -624,7 +624,7 @@ fn loadEarlierRuns(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, sa
                 if ((r.host.lookup(path, false) catch null) != null) continue;
             };
             const key = (model.idKey(a, v.get("id")) catch null) orelse continue;
-            r.want[@intCast(ob)] = live.Want.fromKey(key, fs);
+            if (live.Want.fromKey(key, fs)) |w| r.addCopy(@intCast(ob), w) catch {};
             r.earlier_runs = true;
         }
     }

@@ -581,8 +581,16 @@ holds() {
 	live) ;;
 	*) return 1 ;;
 	esac
+	# W_OBJ: every copy of OBJ this run put back, one per line, the newest
+	# last. Older ones only with a birth time: a copy a later step removed
+	# may have its inode number reused.
 	eval "_h=\${W_$1-}"
-	[ -n "$_h" ] && [ "$_h" = "$S_INO|$S_BT|$S_MNT" ] && return 0
+	if [ -n "$_h" ]; then
+		[ "${_h##*"$NL"}" = "$S_INO|$S_BT|$S_MNT" ] && return 0
+		if [ $HAVE_NS = 1 ] && [ "$S_BT" != - ]; then
+			case "$NL$_h$NL" in *"$NL$S_INO|$S_BT|$S_MNT$NL"*) return 0 ;; esac
+		fi
+	fi
 	orig_id "$1"
 }
 
@@ -602,7 +610,12 @@ orig_id() {
 # learn PATH OBJ: OBJ is now the new object at PATH.
 learn() {
 	st "$1" || return 0
-	eval "W_$2=\$S_INO'|'\$S_BT'|'\$S_MNT"
+	add_copy "$2"
+}
+
+# add_copy OBJ: the live object (S_*) is a copy of OBJ put back by this run.
+add_copy() {
+	eval "W_$1=\${W_$1:+\$W_$1\$NL}\$S_INO'|'\$S_BT'|'\$S_MNT"
 }
 
 # differs MTIME MASK: true (WHY says what) if the live object (S_*, LP)
@@ -845,7 +858,14 @@ chk_restore() {
 	look "$P" "$1" || return 0
 	if [ "$L" = absent ]; then conflict_ "missing (removed after the session)" 1; return 0; fi
 	if ! holds "$O"; then
-		if orig_differs "$O"; then conflict_ "replaced by another file after the session" 1; else done_ ""; fi
+		if ! orig_differs "$O"; then
+			done_ ""
+		elif blocked_by "$1" "$P"; then
+			# An earlier step that should have put it here did not.
+			depends_on "$BLK"
+		else
+			conflict_ "replaced by another file after the session" 1
+		fi
 		return 0
 	fi
 	orig_differs "$O" || { done_ ""; return 0; }
@@ -857,6 +877,10 @@ chk_recreate() {
 	look "$P" "$1" || return 0
 	if [ "$L" != absent ]; then
 		orig_differs "$O" || { done_ ""; return 0; }
+		# An earlier run put it here, a later step moved it on (back to
+		# where it started) and put its own object here.
+		if later_put_holds "$1" "$P" && at_start "$1" "$O"; then done_ ""; return 0; fi
+		look "$P" "$1" || return 0
 		if blocked_by "$1" "$P"; then depends_on "$BLK"; return 0; fi
 		conflict_ "exists (created after the session)" 1
 		return 0
@@ -874,6 +898,7 @@ chk_replace() {
 	fi
 	if [ "$L" != absent ]; then
 		orig_differs "$O" || { done_ ""; return 0; }
+		if later_put_holds "$1" "$P" && at_start "$1" "$O"; then done_ ""; return 0; fi
 		conflict_ "replaced by another file after the session" 1
 		return 0
 	fi
@@ -884,9 +909,11 @@ chk_replace() {
 
 chk_move() {
 	look "$P" "$1" || return 0
-	_cm_to=$L _cm_toh=0 _cm_tox=0
+	_cm_to=$L _cm_toh=0 _cm_tox=0 _cm_xc=
 	holds "$O" && _cm_toh=1
 	[ -n "$X" ] && holds "$X" && _cm_tox=1
+	# Over a session file: it goes, so it must be as the session left it.
+	if [ $_cm_tox = 1 ] && final_differs "$X"; then _cm_xc=$(changed_after "$WHY"); fi
 	look "$F" "$1" || return 0
 	_cm_fromh=0
 	holds "$O" && _cm_fromh=1
@@ -912,7 +939,10 @@ chk_move() {
 		return 0
 	fi
 	if [ "$_cm_to" != absent ]; then
-		[ $_cm_tox = 1 ] && { ready_; return 0; }
+		if [ $_cm_tox = 1 ]; then
+			if [ -n "$_cm_xc" ]; then conflict_ "$_cm_xc" 1; else ready_; fi
+			return 0
+		fi
 		if blocked_by "$1" "$P"; then depends_on "$BLK"; return 0; fi
 		conflict_ "the destination exists (created after the session)" 1
 		return 0
@@ -2243,7 +2273,7 @@ q_identities() {
 			_qi_l=${_qi_r%%"$NL"*}
 			case $_qi_r in *"$NL"*) _qi_r=${_qi_r#*"$NL"} ;; *) _qi_r= ;; esac
 			st_parse "$_qi_l"
-			eval "W_$_q_o=\$S_INO'|'\$S_BT'|'\$S_MNT"
+			add_copy "$_q_o"
 		else
 			learn "$_q_t" "$_q_o"
 		fi

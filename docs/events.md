@@ -174,6 +174,16 @@ exactly one event. A checkpoint starts a new interval (see Checkpoints and
 capture intervals): the first touch after it records `before` again, the
 state at the checkpoint.
 
+One exception: a `link` gives a pre-session file a name the session
+created, so the link is that name's first event (`before: null`), and the
+file's original is not saved by it (`cp -al` would copy every file). The
+first change of the file through such a name (a write, `truncate`,
+`chmod`, ...; not `unlink`) saves the original then: that event carries
+`before` and no `prior`, unless the original is already saved through
+another name in the interval. A rename over its other name, if that comes
+first, saves it as `to_before` as always. Rollback takes the first
+`before` it meets for such an object (`docs/rollback.md` -> The model).
+
 ## Object identity
 
 Rollback works on objects, not only paths (a renamed directory moves

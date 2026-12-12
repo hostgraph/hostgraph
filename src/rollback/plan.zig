@@ -354,7 +354,10 @@ const Builder = struct {
                 if (ob.origin == .created) return;
                 if (!try b.mayRestore(o, e.step) or !try b.haveOriginal(o, e.step, true))
                     return b.add(.{ .kind = .keep, .path = path, .obj = o, .of = e.seq, .step = e.step });
-                try b.add(.{ .kind = .recreate, .path = path, .obj = o, .of = e.seq, .step = e.step });
+                if (b.displaceable(path, o)) |x| {
+                    try b.add(.{ .kind = .replace, .path = path, .obj = o, .displaces = x, .of = e.seq, .step = e.step });
+                    b.clear(path);
+                } else try b.add(.{ .kind = .recreate, .path = path, .obj = o, .of = e.seq, .step = e.step });
                 try b.set(path, o);
                 b.recreated[o] = true;
                 try b.fresh.put(b.a, path, o);
@@ -375,7 +378,9 @@ const Builder = struct {
                     try b.mayRestore(o, e.step);
                 if (back) {
                     const src = if (b.cur.get(to) == o) to else (b.where[o] orelse to);
-                    try b.add(.{ .kind = .move, .path = path, .from = src, .obj = o, .of = e.seq, .step = e.step });
+                    const x = b.displaceable(path, o);
+                    try b.add(.{ .kind = .move, .path = path, .from = src, .obj = o, .displaces = x, .of = e.seq, .step = e.step });
+                    if (x != null) b.clear(path);
                     try b.moveTree(src, path);
                 }
                 const r = e.to_obj orelse return;
@@ -389,6 +394,9 @@ const Builder = struct {
                 if (!back and b.cur.get(to) == o) {
                     try b.add(.{ .kind = .replace, .path = to, .obj = r, .displaces = o, .of = e.seq, .step = e.step });
                     b.clear(to);
+                } else if (b.displaceable(to, r)) |x| {
+                    try b.add(.{ .kind = .replace, .path = to, .obj = r, .displaces = x, .of = e.seq, .step = e.step });
+                    b.clear(to);
                 } else {
                     try b.add(.{ .kind = .recreate, .path = to, .obj = r, .of = e.seq, .step = e.step });
                 }
@@ -398,6 +406,21 @@ const Builder = struct {
             },
             else => {},
         }
+    }
+
+    /// The session-created file at `p` that a step putting pre-session
+    /// object `o` back at `p` goes over: a file (not a directory: it may
+    /// hold pre-session objects) the session left there that rollback
+    /// removes anyway (debconf's `x-new -> x` after `x -> x-old`: the new
+    /// `x` would otherwise be removed only at its create, after the step
+    /// that needs its name). Null when `p` is free or holds anything else.
+    fn displaceable(b: *Builder, p: []const u8, o: u32) ?u32 {
+        const x = b.cur.get(p) orelse return null;
+        if (x == o) return null;
+        const xo = b.m.obj(x);
+        if (xo.origin != .created or std.mem.eql(u8, xo.kind, "dir") or xo.id == null) return null;
+        if (!b.mayRemove(p)) return null;
+        return x;
     }
 
     fn undoCreate(b: *Builder, e: *const model.Ev, o: u32) !void {
@@ -1082,6 +1105,74 @@ test "plan: a file first touched after its directory moved into a cache tree is 
     try t.expect(p.steps[0].kind == .move and std.mem.eql(u8, p.steps[0].path, "/e/app"));
     try t.expect(p.steps[1].kind == .restore and std.mem.eql(u8, p.steps[1].path, "/e/app/x"));
     try t.expectEqualStrings("/e/app/x", m.obj(p.steps[1].obj).original_path);
+}
+
+fn stepsText(t: anytype, m: *Model, p: Plan) ![]u8 {
+    _ = t;
+    var out: std.ArrayList(u8) = .empty;
+    for (p.steps) |s| {
+        try stepLine(&out, std.testing.allocator, s);
+        try out.append(std.testing.allocator, '\n');
+    }
+    _ = m;
+    return out.toOwnedSlice(std.testing.allocator);
+}
+
+test "plan: dpkg's status rotation (link to -old, rename -new over it)" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // unlink status-old (X); link status status-old (A); create status-new
+    // (N); rename status-new -> status (to_before: A's original, which the
+    // link did not save). A's original comes from the rename; status gets
+    // it back over N, status-old is X again.
+    var l = TestLog{ .a = a };
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"/e/status-old\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.before(1, "file", "x0") }));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"link\",\"path\":\"/e/status-old\",\"id\":{s},\"target\":\"/e/status\",\"prior\":0,\"before\":null,\"after\":null", .{try l.id(2, "file")}));
+    try l.ev(1, "\"op\":\"create\",\"path\":\"/e/status-new\",\"before\":null,\"after\":null");
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/status-new\",\"id\":{s},\"of\":2,\"before\":null,\"after\":null", .{try l.id(3, "file")}));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/status-new\",\"to\":\"/e/status\",\"id\":{s},\"prior\":2,\"to_before\":{s},\"to_id\":{s},\"before\":null,\"after\":null", .{ try l.id(3, "file"), try l.before(2, "file", "a0"), try l.id(2, "file") }));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    const txt = try stepsText(t, m, p);
+    defer t.allocator.free(txt);
+    try t.expectEqualStrings(
+        \\replace   /e/status  (original back, the session's file goes)
+        \\unlink    /e/status-old  (link added in the session)
+        \\recreate  /e/status-old  (removed in the session)
+        \\
+    , txt);
+    try t.expectEqual(@as(usize, 0), p.left.len);
+}
+
+test "plan: debconf's rotation (x -> x-old, x-new -> x): the original moves back over the session's file" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // write c (A); create c.new (N); rename c -> c.old over C (pre); rename
+    // c.new -> c (c was empty); write c (N). Back: A from c.old over N at
+    // c, C recreated at c.old, A's content restored.
+    var l = TestLog{ .a = a };
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/e/c\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.before(1, "file", "a0") }));
+    try l.ev(1, "\"op\":\"create\",\"path\":\"/e/c.new\",\"before\":null,\"after\":null");
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/c.new\",\"id\":{s},\"of\":1,\"before\":null,\"after\":null", .{try l.id(2, "file")}));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/c\",\"to\":\"/e/c.old\",\"id\":{s},\"prior\":0,\"to_before\":{s},\"to_id\":{s},\"before\":null,\"after\":null", .{ try l.id(1, "file"), try l.before(3, "file", "c0"), try l.id(3, "file") }));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/c.new\",\"to\":\"/e/c\",\"id\":{s},\"prior\":1,\"to_prior\":0,\"before\":null,\"after\":null", .{try l.id(2, "file")}));
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/e/c\",\"id\":{s},\"prior\":0,\"before\":null,\"after\":null", .{try l.id(2, "file")}));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    const txt = try stepsText(t, m, p);
+    defer t.allocator.free(txt);
+    try t.expectEqualStrings(
+        \\move back /e/c.old -> /e/c  (over the session's file)
+        \\recreate  /e/c.old  (removed in the session)
+        \\restore   /e/c  (changed in step 1)
+        \\
+    , txt);
 }
 
 test "plan: a file created after its directory moved into a cache tree is removed" {

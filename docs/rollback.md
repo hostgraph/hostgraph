@@ -49,7 +49,11 @@ moves every name beneath a renamed directory with it, so a change made
 under a new name still belongs to the object that existed before.
 
 - **Pre-session objects** existed when the session started; their
-  original is their first `before` (content in `undo/`, full metadata).
+  original is their first `before` (content in `undo/`, full metadata),
+  or, for a file first seen as a `link`'s source, the first `before` (or
+  `to_before`) a later event records for it, if nothing changed it in
+  between (dpkg: `link status status-old`, then `status-new` renamed
+  over `status`; a write through the new name carries the original).
 - **Session-created objects** got their identity from the `identity`
   event that follows each create.
 - **End state**: each object's `final` event. A session that crashed has
@@ -72,7 +76,7 @@ failed); anything else is a conflict.
 | `restore P O` | P holds O, O equals its `final` state | P equals O's original |
 | `recreate P O` | P absent | P equals O's original |
 | `replace P O X` | P holds X (a session object) | P equals O's original |
-| `move B -> A O` ("move back") | B holds O, A absent (or holds the object it displaces) | A holds O, B absent |
+| `move B -> A O` ("move back") | B holds O, A absent (or holds the session object X it displaces, X equal to its `final` state) | A holds O, B absent |
 | `exchange A B` | A and B hold the expected objects | swapped back |
 | `remove P X` | P holds X, X equals its `final` state (a directory: empty but for what later steps remove) | P absent |
 | `unlink P O` | P holds O (a name the session added) | P absent |
@@ -81,15 +85,24 @@ failed); anything else is a conflict.
 | `flag P O f` | P holds O (put back or restored) | O has its original i/a flags |
 | `keep P` | (never runs) | a path left as it is (reported) |
 
-"Holds O" is by identity: O's recorded identity, or the copy this
-rollback (or an earlier run of it) put back in O's place. The order:
+"Holds O" is by identity: O's recorded identity, or a copy this
+rollback (or an earlier run of it) put back in O's place (an original
+put back at several names in turn, as dpkg's `status` rotated twice in
+one session, is O at each of them until a step removes the name). The
+order:
 
 1. **Structure**, newest event first: session-created files are removed
    where they are at the end (no moves for them); session-created
    directories are moved back like originals and removed, empty, at
    their create; renamed originals are moved back; removed originals are
    recreated. "Remove X at P, then put O back at P" (nothing in between
-   touching P) becomes one atomic `replace`, so P is never missing.
+   touching P) becomes one atomic `replace`, so P is never missing. So
+   does putting O back at P where a session-created file X ended up
+   that rollback removes anyway (a move back displaces X): debconf's
+   `x.dat -> x.dat-old`, `x.dat-new -> x.dat` leaves the new file at
+   `x.dat`, which is removed only at its create, after the step that
+   needs the name. A directory is never displaced (it may hold
+   originals).
 2. **Content and metadata** of originals still in place (`restore`):
    files by path, then directories deepest first.
 3. **Directory times** (`times`), deepest first: after every other change
