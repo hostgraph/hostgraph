@@ -5,16 +5,17 @@ Prints a transcript of the real output; exits non-zero when a check fails.
 
     python3 test/e2e/goal-2a.py /root/hostgraph
 
-Three sessions, each the Goal session with the same commands:
-  1. `--to "port changed"`, then the full rollback, then a second one that
-     changes nothing;
-  2. `--dry-run`, then the conflict case (exit 3), then `--force`;
-  3. `sh rollback.sh` with the hostgraph binary deleted.
+Three sessions, each the Goal session (with the checkpoint):
+  1. `--dry-run`, `--to "port changed"`, then the full rollback, then a
+     second one that changes nothing;
+  2. the conflict case (exit 3), then `--force`;
+  3. `sh rollback.sh` with no hostgraph binary on the machine (the copy in
+     PATH deleted, zig-out/bin/hostgraph moved aside and put back after).
 After each, the demo tree must equal its state before the session.
 
 Deviation from the Goal text: `setfacl` is not installed on the test machines
 (the `acl` package), so the ACL `u:nobody:r` is written as the raw
-`system.posix_acl_access` value with hg-testhelper (what setfacl writes).
+`system.posix_acl_access` value with hg-testhelper (what setfacl writes), with the helper linked as `hgt` in PATH.
 """
 
 import fcntl
@@ -93,14 +94,14 @@ def session(checkpoint):
     """The Goal session, typed into `hostgraph begin` through a pty."""
     p = Pty(["hostgraph", "begin"], env=ENV, cwd="/root", timeout=60)
     # A wide terminal, so bash does not scroll long lines horizontally.
-    fcntl.ioctl(p.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
+    fcntl.ioctl(p.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 400, 0, 0))
     p.expect(PROMPT)
     lines = ["cd " + D, "sed -i s/80/8080/ site.conf"]
     if checkpoint:
         lines.append('hostgraph checkpoint "port changed"')
     lines += ["mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/",
               # setfacl -m u:nobody:r key.pem  (no setfacl here: the same xattr, raw)
-              "%s setxattr-hex key.pem system.posix_acl_access %s; chattr +i site.conf; rm legacy.conf" % (HELPER, ACL)]
+              "hgt setxattr-hex key.pem system.posix_acl_access %s; chattr +i site.conf; rm legacy.conf" % ACL]
     for ln in lines:
         p.line(ln)
         p.expect(PROMPT)
@@ -123,6 +124,7 @@ def main():
         shutil.rmtree(W)
     os.makedirs(BIN)
     shutil.copy2(os.path.join(ROOT, "zig-out", "bin", "hostgraph"), os.path.join(BIN, "hostgraph"))
+    os.symlink(HELPER, os.path.join(BIN, "hgt"))
     if os.path.exists(os.path.join(STATE, "tx")):
         sys.exit("goal-2a: %s/tx exists; move it away first" % STATE)
 
@@ -132,6 +134,9 @@ def main():
     sh("ls -la --time-style=full-iso %s %s/conf.d; lsattr -d %s/site.conf; getfattr -d -m - %s/key.pem 2>/dev/null || true" % (D, D, D, D), show=False)
     tx = session(checkpoint=True)
     sh("hostgraph show %s --tree" % tx)
+    n = ntx()
+    rc, out = sh("hostgraph rollback %s --dry-run" % tx)
+    check(fp() != before and ntx() == n and "nothing changed" in out, "--dry-run: nothing changed, no transaction")
     rc, out = sh('hostgraph rollback %s --to "port changed"' % tx)
     with open(os.path.join(D, "site.conf")) as f:
         check(f.read() == "listen 8080\n", "after --to: site.conf has the checkpoint's content (listen 8080)")
@@ -154,9 +159,8 @@ def main():
     sh("hostgraph list")
 
     say()
-    say("=== 2. the same session again: --dry-run, a conflict, --force")
-    tx = session(checkpoint=False)
-    rc, out = sh("hostgraph rollback %s --dry-run" % tx)
+    say("=== 2. the same session again: a conflict, then --force")
+    tx = session(checkpoint=True)
     sh("echo '# local' >> %s/conf.d/a.conf     # outside any session" % D)
     rc, out = sh("hostgraph rollback %s; echo \"exit $?\"" % tx, rc_ok=(0,))
     check(out.rstrip().endswith("exit 3") and "stopped before changing anything" in out, "conflict: exit 3, nothing changed")
@@ -166,12 +170,19 @@ def main():
 
     say()
     say("=== 3. the same session again, rolled back by rollback.sh with the binary deleted")
-    tx = session(checkpoint=False)
+    tx = session(checkpoint=True)
     txid = [t for t in os.listdir(os.path.join(STATE, "tx")) if t.endswith("-" + tx)][0]
-    sh("rm %s/hostgraph; command -v hostgraph || echo 'no hostgraph in PATH'" % BIN)
-    t0 = time.monotonic()
-    rc, out = sh("sh %s/tx/%s/rollback.sh; echo \"exit $?\"" % (STATE, txid))
-    script_s = time.monotonic() - t0
+    real = os.path.join(ROOT, "zig-out", "bin", "hostgraph")
+    away = os.path.join(W, "hostgraph.away")
+    os.rename(real, away)  # put back below, whatever happens
+    try:
+        sh("rm %s/hostgraph; command -v hostgraph || echo 'no hostgraph in PATH'; "
+           "find / -xdev -name hostgraph -type f -perm -u+x 2>/dev/null | grep -v '^%s$' || echo 'no hostgraph binary on the machine (but %s, out of PATH)'" % (BIN, away, away))
+        t0 = time.monotonic()
+        rc, out = sh("sh %s/tx/%s/rollback.sh; echo \"exit $?\"" % (STATE, txid))
+        script_s = time.monotonic() - t0
+    finally:
+        os.rename(away, real)
     check(out.rstrip().endswith("exit 0"), "rollback.sh: exit 0")
     check(fp() == before, "after rollback.sh: the demo tree equals its state before the session, as after the binary's rollback")
 

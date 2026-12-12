@@ -149,10 +149,10 @@ takes ~2.4 min, uutils):
 
 ```
 target           kernel                      pass fail skip  leak          time
-hg-sandbox       7.0.0-38-generic              66    0    0  clean        3m26s
+hg-sandbox       7.0.0-38-generic              66    0    0  clean        3m29s
 hg-u24@default   6.8.0-151-generic             64    0    2  clean        2m11s
-hg-u24@5.15      5.15.227-0515227-generic      63    0    3  clean        2m28s
-hg-deb13         6.12.118+deb13-cloud-amd64    64    0    2  clean        2m05s
+hg-u24@5.15      5.15.227-0515227-generic      63    0    3  clean        2m34s
+hg-deb13         6.12.118+deb13-cloud-amd64    64    0    2  clean        2m08s
 ```
 
 E2E scratch and state dirs are in `/var/tmp/hg-e2e` (disk-backed on every
@@ -629,30 +629,58 @@ counted). Logs, on the maintainer's Mac only: `test/crash/logs.run-step7-fea2214
 two that found the bugs). `step7-wip` is kept after the squash, as
 `step6-wip` is.
 
-Step 8 reran the no-binary iterations (`CRASH_TO=1
-test/crash/rollback-crash.sh all 0 3 0`): the full rollback after the
-`--to` that `rollback.sh` finished is now planned from the state rebuilt
-from that rollback's plan, and must succeed (`chained=ok`). Every
-iteration recovered by `rollback.sh`, identical to the reference, and
-the chained full rollback was ok:
+After step 8 (chains after `rollback.sh`, with the ctime window at the
+script's end), `CRASH_TO=1 test/crash/rollback-crash.sh all 0 3 0` at
+2c13dd3's code (logs `test/crash/logs/20261212T081346Z-to-17372`): the
+full rollback after the `--to` that `rollback.sh` finished is planned
+from the state rebuilt from that rollback's plan and must succeed
+(`chained=ok`; refused before step 8). Every iteration recovered by
+`rollback.sh`, identical to the reference, chained full rollback ok:
 
-| Target | Nobin (by rollback.sh) | Identical | Chained ok |
-|---|---|---|---|
-| hg-sandbox (7.0) | 3 (3) | 3 | 3 |
-| hg-u24 (6.8) | 3 (3) | 3 | 3 |
-| hg-u24 (5.15) | 3 (3) | 3 | 3 |
-| hg-deb13 (6.12) | 3 (3) | 3 | 3 |
+| Target | Nobin (by rollback.sh) | Identical | Chained ok | Boot unit s (after-wal / after-rename / before-rb-done) | Reference `--to` |
+|---|---|---|---|---|---|
+| hg-sandbox (7.0) | 3 (3) | 3 | 3 | 60.9 / 35.2 / 33.1 | 1.71 s |
+| hg-u24 (6.8) | 3 (3) | 3 | 3 | 35.4 / 37.2 / 28.2 | 1.97 s |
+| hg-u24 (5.15) | 3 (3) | 3 | 3 | 25.2 / 20.4 / 18.6 | 1.95 s |
+| hg-deb13 (6.12) | 3 (3) | 3 | 3 | 36.1 / 20.3 / 33.4 | 1.70 s |
 
-hg-sandbox's numbers are from a second run: in the first,
-`nobin-before-rb-done` never crashed in 3 tries. The failpoint fires only
-for a step that acts, and the harness armed any step of a kind that
-reaches it; about a third of the plan's second half are restores already
-done (the workload's `removexattr` of `user.a` on files that never had
-it: logged, failed in the kernel). `node.sh` now arms only steps the dry
-run found to do. Sandbox boot unit times (s): after-wal 51.3,
-after-rename 29.7, before-rb-done 56.4. The first run's logs of the
-other targets were overwritten by the second (the logs directory is per
-run); their table is above.
+The same iterations had passed on step 8's first build (before the
+window). In that run hg-sandbox's `nobin-before-rb-done` first never
+crashed in 3 tries: the failpoint fires only for a step that acts, and
+the harness armed any step of a kind that reaches it; about a third of
+the plan's second half are restores already done (the workload's
+`removexattr` of `user.a` on files that never had it: logged, failed in
+the kernel). `node.sh` now arms only steps the dry run found to do.
+
+**`after-end-times` with sysrq** was not in the crash test's failpoints
+until step 8 (it was added in step 7 and tested with `kill` in
+`rb-checkpoint` only). `CRASH_FAILPOINTS=after-end-times
+test/crash/rollback-crash.sh all 0 0 1` (full rollback; logs
+`20261212T081006Z-16537`): recovered by the binary at boot, identical,
+on every target (boot unit 2.1–2.6 s; reference rollback of the 3373
+steps 2.57–2.87 s, session 25–27 s: the workload grew in step 7, so not
+comparable with step 6's 21–22 s).
+
+### Rollback crash test at the end of phase 2a
+
+`test/crash/rollback-crash.sh all` with the defaults (6 failpoints: the
+five of step 6 and `after-end-times`; 20 recovered random crashes; 3
+nobin) at c0db9cd, the final 2a rollback code (logs
+`test/crash/logs/20261212T082749Z-19795`, `run.txt` names the commit).
+Every iteration recovered at boot and identical to the uninterrupted
+rollback; none failed, none unreachable:
+
+| Target | Failpoints | Random (recovered) | Missed (rerun + ended first) | Nobin (by rollback.sh, identical) | Boot unit s: failpoints | random mean / max | nobin (after-wal / after-rename / before-rb-done) | Reference rollback |
+|---|---|---|---|---|---|---|---|---|
+| hg-sandbox (7.0) | 6 | 25 (20) | 4 + 1 | 3 (3, 3) | 0.1–6.5 | 4.6 / 5.9 | 138.2 / 93.2 / 106.9 | 2.77 s |
+| hg-u24 (6.8) | 6 | 22 (20) | 1 + 1 | 3 (3, 3) | 0.1–5.9 | 4.8 / 6.5 | 75.7 / 109.3 / 93.4 | 2.61 s |
+| hg-u24 (5.15) | 6 | 25 (20) | 3 + 2 | 3 (3, 3) | 0.1–6.3 | 4.9 / 6.7 | 69.5 / 100.7 / 69.4 | 3.01 s |
+| hg-deb13 (6.12) | 6 | 21 (20) | 1 + 0 | 3 (3, 3) | 0.1–7.0 | 4.6 / 6.6 | 77.7 / 116.7 / 77.6 | 2.66 s |
+
+The boot unit times include unit start and the final verification;
+`before-pending-removal` (0.1 s) only removes the marker. `rollback.sh`
+here finishes a full 3373-step rollback (70–138 s); the step 8 nobin
+run above finished a `--to` (18–61 s). Sessions 26.6–30.0 s.
 
 ### For phase 2 (not now)
 
@@ -845,8 +873,10 @@ Capture and correctness:
 - **Step labels are hooks, not enforcement**: a bash session can remove or
   fake the `PS0`/`PROMPT_COMMAND` hooks. Removing both within one line leaves
   that line open, and every later command is attributed to it.
-- **Application data** (`/var/lib/postgresql` etc.) is not excluded yet
-  (invariant 6 is not implemented in phase 0).
+- **Application data** (`/var/lib/postgresql` etc., `src/pathclass.zig`
+  `app_data_dirs`): recorded and never restored by rollback (invariant
+  6); its originals are still copied at capture (`copy_original = true`,
+  on purpose: an operator may want them by hand; revisit with step 9).
 - **Group-commit loss window** (`--fsync group`, the default): up to
   `--fsync-interval` ms (50) of exec/create/change-of-captured-path events,
   and removals/renames/xattr changes of session-created objects, can be

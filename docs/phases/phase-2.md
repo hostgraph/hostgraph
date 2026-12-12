@@ -1188,7 +1188,9 @@ rollback refused; the same through `rollback.sh`. The crash tests of step
   (`exec.Run.check`), and `Run.endState` turns the steps found done
   (`why` empty) into `final` events: the step's path, and for structural
   steps the source and both parents, with their live state, unless the
-  path's ctime is after `completed`'s `end`. Those stand in for the
+  path's ctime is not clearly before the script's end (`completed`'s
+  `end_ns` minus the coarse-clock window of crashed sessions: when in
+  doubt, a conflict; added after review). Those stand in for the
   missing log in `model.Range.later`. Refused as before when `completed`
   says `incomplete`, or the record or plan cannot be read. The header
   of the new rollback says it ("rebuilt from its plan and the host
@@ -1699,3 +1701,217 @@ For each part:
 - what surprised you: kernels, filesystems, dpkg, systemd, uutils in
   `rollback.sh`;
 - anything in `CLAUDE.md` that is now wrong.
+
+## Report (part 2a)
+
+Part 2a (steps 1–8: files, directories, links and their metadata) is
+done. Part 2b (steps 9–15) has not started. Operators' documentation:
+`docs/rollback.md`; formats: `docs/events.md`; measurements and gaps:
+`docs/notes.md`.
+
+### "Done when (2a)", item by item
+
+| Item | Status | Where it is shown |
+|---|---|---|
+| `test/remote.sh all` on the four targets, leak checks clean, every scenario above | met | `docs/notes.md` → hg-sandbox → "End of phase 2a" (table below). Every scenario named in steps 1–8 exists in `test/e2e/scenarios/` and runs in it |
+| The 2a Goal works as shown | met, deviations below | `test/e2e/goal-2a.py` on hg-sandbox; transcript in the report message |
+| Crash tests: per target ≥ 20 random sysrq crashes + every failpoint once with sysrq, all recovered and identical | met: 26 recovered and identical per target (6 failpoints + 20 random), plus 3 without the binary, run on the final rollback code | `docs/notes.md` → Rollback crash test at the end of phase 2a (this run), and the step 6, 7 sections; table below |
+| `rollback.sh` = binary in every `rb-script` case, on uutils (hg-sandbox) and GNU coreutils | met | `rb-script` passes on hg-sandbox (uutils 0.10) and on hg-u24 and hg-deb13 (GNU coreutils) in every matrix run |
+| `docs/rollback.md`, `docs/events.md`, `CLAUDE.md` updated together; HANDOFF rewritten | met | this commit |
+
+Goal deviations, all in the transcript:
+- `setfacl` is not installed on the test machines (the `acl` package;
+  installing it would change `provision.sh`), so the session writes
+  the same `system.posix_acl_access` value with `hg-testhelper`
+  (`hgt setxattr-hex`).
+- The conflict and `rollback.sh` cases need the session not yet rolled
+  back, so the script runs the same session three times: 1. `--dry-run`,
+  `--to`, the full rollback, the second one; 2. the conflict, then
+  `--force`; 3. `rollback.sh` with no binary.
+- "The binary deleted": the copy the session used is deleted; the real
+  build (`/root/hostgraph/zig-out/bin/hostgraph`) is moved out of PATH
+  for part 3 and put back after it, and `find /` shows no other
+  `hostgraph` binary. Deleting the build would also break the boot unit,
+  which points at it.
+- `--dry-run` prints a `limits:` block that the Goal text predates
+  (step 8). `--to` prints `installed hostgraph-recover.service` once,
+  because the session's binary is a copy (the unit follows the binary
+  that ran a rollback; the script points it back at the end).
+- Times are UTC (the sandbox's zone), and seq numbers differ: the
+  checkpoint is seq 23, not 9, because `cd` and the bash hooks come
+  first.
+
+### What works
+
+- **Rollback of files** as a reverse replay of the event log into
+  conditional steps (`docs/rollback.md` → The plan): restore, recreate,
+  atomic replace, move back, exchange back, remove, unlink, directory
+  times, `i`/`a` flags; full metadata (owner, mode, every xattr incl.
+  ACLs and `security.*`, inode flags, xflags, times but ctime).
+- **Conflicts** stop the rollback before any change (exit 3);
+  `--skip-conflicts`, `--force` (what it overwrites is saved). Crashed
+  sessions are judged by identity and ctime.
+- **The rollback is a transaction** (D3): its log is the WAL, batched
+  (up to 256 independent steps per sync barrier), with `final` events,
+  so it can be shown, resumed and rolled back itself.
+- **Resume after a crash**: `hostgraph recover`, the boot unit before
+  `sysinit.target`, or the same command again; without the binary the
+  boot unit runs `rollback.sh --pending`.
+- **`rollback.sh`** per session (POSIX sh, coreutils), same result as
+  the binary.
+- **Checkpoints and `--to`** (D2), chains of rollbacks further back,
+  also after `rollback.sh` finished one (step 8, rebuilt from the plan).
+- **Hard links** broken by a rename-over come back as one inode when an
+  unchanged name in the same directory holds the original.
+
+Matrix at the end of 2a (`test/remote.sh all`):
+
+```
+target           kernel                      pass fail skip  leak          time
+hg-sandbox       7.0.0-38-generic              66    0    0  clean        3m29s
+hg-u24@default   6.8.0-151-generic             64    0    2  clean        2m11s
+hg-u24@5.15      5.15.227-0515227-generic      63    0    3  clean        2m34s
+hg-deb13         6.12.118+deb13-cloud-amd64    64    0    2  clean        2m08s
+```
+
+Skips: `xattrat` and `file-setattr` where the kernel lacks the syscalls
+(6.8, 6.12, 5.15), `landlock` on ABI 1 (5.15).
+
+Crash tests (sysrq b, no sync; each iteration recovered at boot and
+compared with an uninterrupted rollback; `docs/notes.md` has the runs,
+logs and per-iteration times):
+
+```
+target         failpoint random recovered identical reruns ended-first nobin nobin-rec nobin-ident unreachable chained fail
+hg-sandbox             6     25        26        31      4           1     3         3           3           0       0    0
+hg-u24@default         6     22        26        28      1           1     3         3           3           0       0    0
+hg-u24@5.15            6     25        26        31      3           2     3         3           3           0       0    0
+hg-deb13               6     21        26        27      1           0     3         3           3           0       0    0
+```
+
+Each target: the 6 failpoints (after-wal, after-temp-write,
+after-rename, before-rb-done, after-end-times, before-pending-removal)
+and 20 random crashes recovered by the boot unit, every one identical
+to the uninterrupted rollback. "random" counts every random crash: those
+that hit before the rollback was durably started (reruns) or after it
+ended (ended-first) recover nothing, so another one followed; their
+host was identical too. nobin: 3 more per target with the binary
+removed, finished by `rollback.sh --pending` from the boot unit, all
+identical. Boot unit time for a crashed 3373-step rollback: 2.6–7.0 s
+with the binary (random: mean 4.6–4.9 s), 69–138 s with `rollback.sh`.
+With `CRASH_TO=1` (`--to 1` crashed, then the full rollback chained
+on it): 3 nobin crashes per target, 12/12 recovered, identical and
+chained ok. Logs: `test/crash/logs/` (not in git), runs listed in
+`docs/notes.md`.
+
+### Rollback times
+
+- **Goal session** (hg-sandbox, `goal-2a.py`, the transcript is in the
+  report message): `--to "port changed"` 0.181 s (8 actions), the full
+  rollback after it 0.119 s (2 actions), the second rollback changes
+  nothing and makes no transaction; `--force` over the conflict 0.081 s
+  (8 actions); `rollback.sh` with no binary 0.659 s wall clock (8
+  actions). Times from `meta.json` start/end; the shell sessions
+  themselves took 0.09–0.17 s (typing is scripted).
+- **Crash workload, full rollback** (3373 steps: 2000 originals written,
+  550 removed, 300 renamed, 11 directory renames, xattrs, flags, 310
+  created): binary 2.61–3.01 s on the four targets in the final crash
+  run (step 6's per-step write-ahead took 33–37 s; batches made it
+  8–13x faster); the session itself 27–30 s. After a crash the boot
+  unit finishes it in 4.6–4.9 s on average (at most 7.0 s), or in
+  69–138 s with `rollback.sh --pending` (no binary; hg-sandbox slowest:
+  uutils). `rollback.sh` reads one path per program in its first pass;
+  a full uninterrupted run took 140–228 s at step 6.
+- **Crash workload, `--to 1`** (1778 steps): 1.70–1.97 s.
+- **apache2**: a package rollback is 2b (step 10); not measured.
+- **Capture cost of step 1's fields and syscalls** (`apt-install.sh
+  apache2 3`, `--fsync group`): +23–28% over an unsupervised install
+  (was +15–20% before step 1), about 0.3–0.8 s per install: half the
+  `final` pass (hashing 72–76 MB, mostly `pkgcache.bin`, which step 9
+  stops copying), half the extra notifications (~810 `utimes` from
+  dpkg). `docs/notes.md` → Cost of the rollback data.
+- **Risk zone**: 2b (step 14).
+
+### What surprised
+
+Kernels:
+- File timestamps lag the realtime clock: mtime/ctime come from the
+  coarse clock, up to ~6.5 ms behind on 6.12 (4 ms ticks), ~2 ms on 7.0
+  (multigrain timestamps make it exact once a time was read). So ctime
+  cannot order a change against a logged timestamp closer than two
+  ticks; crashed sessions and the rebuilt state after `rollback.sh` use
+  a 3-tick + 1 ms window, erring toward conflict.
+- Immutable and append-only files: an append-only file cannot be renamed
+  or replaced, and an immutable file's other flags cannot change (EPERM),
+  so flags are cleared before and set after everything else.
+- `struct file_attr` is 24 bytes (7.0); 16 or 20 give EINVAL.
+
+Filesystems:
+- btrfs: a file's `st_dev` never matches mountinfo's `major:minor`, not
+  even in the top-level subvolume; every subvolume has its own. And
+  `dev_t` is not stable across reboots anyway. Identities are mapped
+  through UUID + subvolume id (`meta.json` `filesystems`).
+- ext4 with `syncfs` barriers: fast here, but a barrier flushes every
+  dirty page of the filesystem, other processes' too (D10, deferred).
+
+Hostgraph's own design, found by tests:
+- A WAL event is intent, not fact: the first resume took a logged
+  rename that never happened for done (`rb-resume`, after-wal).
+- Directory times: the rollback's own temp files change the mtime of
+  directories the session never touched (9 of 14 scenarios failed on it
+  once directory mtimes were in the fingerprint), hence the end pass.
+- The planner put back an object with two names in the log under one
+  name only (step 8, unit test); a rename with no `before` showed as
+  "+ new" in `show` (rollback logs).
+- The crash harness armed failpoints at steps already done (where they
+  never fire), and `after-end-times` was missing from its sysrq list
+  until step 8: "every failpoint once with sysrq" was not true before.
+- The boot unit is (re)installed pointing at whichever binary ran the
+  rollback; a copy deleted later leaves the unit to fall back to
+  `rollback.sh` (works, but slower). Documented; `recover
+  --install-unit` points it back.
+
+dpkg: nothing new in 2a (packages are 2b); dpkg creates directories as
+`<dir>.dpkg-new` and renames them (phase 1).
+
+systemd: the boot unit must run before `sysinit.target` with no start
+timeout, or services read a half-restored `/etc`; `ConditionKernelCommandLine=!hostgraph.norecover`
+gives the operator a way out for one boot.
+
+uutils (Ubuntu 26.04) in `rollback.sh`:
+- `stat %.9Y` goes through a float and loses nanoseconds (`%y` is exact);
+- `sort -t=` means an empty separator;
+- `sync` and `mkfifo` reject non-UTF-8 arguments;
+- its multi-call binary starts slower than GNU's programs: the same
+  `rollback.sh` takes 228 s there vs 140–152 s on GNU coreutils.
+- And dash: every program it starts costs more the more variables the
+  shell holds (3 ms with none, 14 ms with 100 000), so the plan's data
+  are functions.
+
+### CLAUDE.md
+
+Was wrong, fixed in step 8 and with this report:
+- **Transaction directory** listed only the session's files: rollback
+  transactions (`kind: "rollback"`, `undo/`, their own `rollback.sh`),
+  `completed`, and the rollback lock are added; the lock is per state
+  dir, not per host.
+- **Invariant 5** said only "recorded in a WAL": now the rollback
+  transaction's log (D3), conditional steps, the pending marker, the
+  boot unit (one unit, `hostgraph-recover.service`, also the fallback to
+  `rollback.sh`), `rollback.sh` idempotent without a log.
+- **Invariant 1** did not cover rollback transactions: added (D3).
+- **"Phase 2 direction (decided, not implemented)"**: implemented for
+  files; the bullets "regenerable paths never copied" and "`cache`
+  originals not copied" stated as fact what step 9 will do (caches are
+  copied today, only not restored): marked.
+- **Commands**: rollback exit 4; crash test `CRASH_FAILPOINTS` and the
+  per-run log directories; `goal-2a.py`.
+- **Pitfalls** added: `chown` clears setuid/setgid and capabilities,
+  `dev_t` not stable across reboots, atomic replace vs in place (and
+  hard links).
+- **Code layout**: `exec.zig` (link, end state), `cmd/rollback.zig`
+  (chains), `docs/rollback.md`, `cases/rb-hardlink.sh`.
+
+Still pending, not wrong: invariant 1's wording per D8 (record-only
+classes group-committed) lands with step 9; the roadmap row gets
+network state with step 13.
