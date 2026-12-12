@@ -864,7 +864,10 @@ Capture and correctness:
   as changed after it (a possible conflict, never an overwrite). A clock
   stepped backwards after the script ran makes later changes look like
   the script's; content changes are still caught then (a done step's
-  check compares content), directory times and metadata are not.
+  check compares content), directory times and metadata are not. On a
+  small plan the script ends milliseconds after its last change; the
+  binary's dry run and plan still found every step done:
+  `rb-checkpoint` 20/20 on hg-deb13 (13 ms window).
 - **`final` for directories moved by an ancestor** (below) is still
   missing: deferred, it changes the supervisor's session end and the
   crash workload's expected counts (`no_final`), so it is its own change.

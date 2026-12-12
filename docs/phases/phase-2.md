@@ -1714,10 +1714,10 @@ done. Part 2b (steps 9–15) has not started. Operators' documentation:
 | Item | Status | Where it is shown |
 |---|---|---|
 | `test/remote.sh all` on the four targets, leak checks clean, every scenario above | met | `docs/notes.md` → hg-sandbox → "End of phase 2a" (table below). Every scenario named in steps 1–8 exists in `test/e2e/scenarios/` and runs in it |
-| The 2a Goal works as shown | met, deviations below | `test/e2e/goal-2a.py` on hg-sandbox; transcript in the report message |
+| The 2a Goal works as shown | met, deviations below | `test/e2e/goal-2a.py` on hg-sandbox; real output in `docs/phases/goal-2a-transcript.txt` |
 | Crash tests: per target ≥ 20 random sysrq crashes + every failpoint once with sysrq, all recovered and identical | met: 26 recovered and identical per target (6 failpoints + 20 random), plus 3 without the binary, run on the final rollback code | `docs/notes.md` → Rollback crash test at the end of phase 2a (this run), and the step 6, 7 sections; table below |
 | `rollback.sh` = binary in every `rb-script` case, on uutils (hg-sandbox) and GNU coreutils | met | `rb-script` passes on hg-sandbox (uutils 0.10) and on hg-u24 and hg-deb13 (GNU coreutils) in every matrix run |
-| `docs/rollback.md`, `docs/events.md`, `CLAUDE.md` updated together; HANDOFF rewritten | met | this commit |
+| `docs/rollback.md`, `docs/events.md`, `CLAUDE.md` updated together; HANDOFF rewritten | met | `docs/rollback.md` (every section; Chains and Limits for the `end_ns` window), `docs/events.md` (rollback transactions, `completed` with `end_ns`), `CLAUDE.md` (the parts listed under CLAUDE.md below), `docs/HANDOFF.md` |
 
 Goal deviations, all in the transcript:
 - `setfacl` is not installed on the test machines (the `acl` package;
@@ -1797,17 +1797,24 @@ that hit before the rollback was durably started (reruns) or after it
 ended (ended-first) recover nothing, so another one followed; their
 host was identical too. nobin: 3 more per target with the binary
 removed, finished by `rollback.sh --pending` from the boot unit, all
-identical. Boot unit time for a crashed 3373-step rollback: 2.6–7.0 s
-with the binary (random: mean 4.6–4.9 s), 69–138 s with `rollback.sh`.
+identical. Boot unit time for a crashed 3373-step rollback: 2.2–7.0 s
+with the binary (`before-pending-removal`, 0.1 s, only removes the
+marker and is left out) (random: mean 4.6–4.9 s), 69–138 s with `rollback.sh`.
 With `CRASH_TO=1` (`--to 1` crashed, then the full rollback chained
 on it): 3 nobin crashes per target, 12/12 recovered, identical and
 chained ok. Logs: `test/crash/logs/` (not in git), runs listed in
 `docs/notes.md`.
 
+The `end_ns` window on a small plan, where the script's last change is
+only milliseconds before its end: `rb-checkpoint` (a full rollback
+chained on a `--to` that `rollback.sh --pending` finished, a plan of a
+few steps) passed 20 times in a row on hg-deb13 (4 ms ticks, a 13 ms
+window): no false conflict.
+
 ### Rollback times
 
-- **Goal session** (hg-sandbox, `goal-2a.py`, the transcript is in the
-  report message): `--to "port changed"` 0.181 s (8 actions), the full
+- **Goal session** (hg-sandbox, `goal-2a.py`; real output in
+  `docs/phases/goal-2a-transcript.txt`): `--to "port changed"` 0.181 s (8 actions), the full
   rollback after it 0.119 s (2 actions), the second rollback changes
   nothing and makes no transaction; `--force` over the conflict 0.081 s
   (8 actions); `rollback.sh` with no binary 0.659 s wall clock (8
@@ -1912,6 +1919,16 @@ Was wrong, fixed in step 8 and with this report:
 - **Code layout**: `exec.zig` (link, end state), `cmd/rollback.zig`
   (chains), `docs/rollback.md`, `cases/rb-hardlink.sh`.
 
-Still pending, not wrong: invariant 1's wording per D8 (record-only
-classes group-committed) lands with step 9; the roadmap row gets
-network state with step 13.
+Still pending, not wrong yet:
+- invariant 1's wording per D8 (record-only classes group-committed)
+  lands with step 9; the roadmap row gets network state with step 13;
+- **invariant 6** says application data is "excluded by default":
+  true for rollback (recorded, never restored), but capture still copies
+  its originals (`copy_original = true`); step 9 decides whether that
+  stays, and the wording follows.
+
+Possibly wrong, for the maintainer to say: **Testing** and **Commands**
+say code and git live on the maintainer's Mac and the crash test runs
+"from the Mac"; this work ran from a Linux workstation (`zig build`,
+`test/remote.sh`, the crash driver), which works the same. If that is
+the setup now, the wording should say "the workstation".
