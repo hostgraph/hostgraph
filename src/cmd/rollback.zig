@@ -522,7 +522,15 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     };
     const pk_items: []pkgrb.Item = if (pk) |x| pkgrb.items(a, txdir, m.meta, x.need) else &.{};
     // Units: the session's start and end snapshots against the live state.
-    var up = unitsrb.prepare(a, m, p, txdir, .{ .no_units = o.no_units, .at_boot = o.boot });
+    // The units an earlier finished rollback to the same point left.
+    var prev_dir: ?[]const u8 = null;
+    for (priors) |pr| switch (pr.state) {
+        .finished, .incomplete => if (pr.target == (if (cp) |c| c.seq else 0)) {
+            prev_dir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, pr.id }) catch null;
+        },
+        else => {},
+    };
+    var up = unitsrb.prepare(a, m, p, txdir, .{ .no_units = o.no_units, .at_boot = o.boot, .prev_dir = prev_dir });
     r.boot_changed = !up.same_boot;
     r.crash = o.test_crash;
     if (o.resume_only) {
@@ -634,7 +642,7 @@ fn touchesDpkgDb(p: planmod.Plan) bool {
 /// be put back as files, check the database against the saved one, name
 /// app-data writes and processes using replaced files. Appends the report
 /// to `txt`, the JSON to `mw.packages`. False: not as before the session.
-fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *model.Model, p: planmod.Plan, r: *exec.Run, x: txpkg.Result, its: []const pkgrb.Item, locks: ?*pkgrb.Locks, boot: bool, mism: []const exec.Run.Mismatch) bool {
+fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *model.Model, p: planmod.Plan, r: *exec.Run, x: txpkg.Result, its: []const pkgrb.Item, locks: ?*pkgrb.Locks, boot: bool, mism: []const exec.Run.Mismatch, up: *unitsrb.Prep) bool {
     var ok = true;
     var none = pkgrb.Locks{};
     const re = pkgrb.reinstall(a, its, locks orelse &none, boot);
@@ -665,6 +673,7 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
         const ver = q.item.pkg.version;
         switch (q.outcome) {
             .reinstalled => {
+                up.noteReinstalled(name, q.item.pkg.arch);
                 txt.print(a, "packages: {s} {s} reinstalled from {s} ({s} was not saved)\n", .{ name, ver, q.item.deb.?, q.item.path }) catch {};
                 _ = not_back.remove(q.item.path);
             },
@@ -1198,6 +1207,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     if (unfinished == null and up.sc != null) _ = systemd.save(gpa, rtx.dirfd, "systemd-before.txt");
     // Units the session started (and disables, see Plan.disable): before
     // any file step, so a unit cannot undo what the files put back.
+    if (o.test_crash) |c| if (c.point == .before_units) c.now();
     if (code == EXIT_OK) unitsrb.stopPhase(up, &lg);
     if (code == EXIT_OK) r.run(&lg) catch |e| {
         sys.stderrPrint("hostgraph: rollback stopped: {s}\n", .{@errorName(e)});
@@ -1214,7 +1224,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     var pkg_txt: std.ArrayList(u8) = .empty;
     var pkg_ok = true;
     if (code == EXIT_OK) if (pk) |x| {
-        pkg_ok = packagesAfter(a, &pkg_txt, &mw, m, p, r, x, pk_items, if (locks) |*l| l else null, o.boot, mism.items);
+        pkg_ok = packagesAfter(a, &pkg_txt, &mw, m, p, r, x, pk_items, if (locks) |*l| l else null, o.boot, mism.items, up);
     };
     // Units after the files: reload, enablement, starts, restarts.
     var units_txt: std.ArrayList(u8) = .empty;
@@ -1298,18 +1308,19 @@ pub fn writeScript(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8
     const dz = try a.dupeSentinel(u8, txdir, 0);
     const dirfd = try sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     defer sys.close(dirfd);
+    var cache = unitsrb.ShowCache{ .a = a };
     const cps = blk: {
         const m = try model.load(gpa, meta_bytes, ev_bytes);
         defer m.deinit();
         const p = try planmod.plan(m, .{});
-        try writeScriptFile(gpa, dirfd, "rollback.sh", m, p, ".", txdir);
+        try writeScriptFile(gpa, dirfd, "rollback.sh", m, p, ".", txdir, &cache);
         break :blk try a.dupe(model.Checkpoint, m.checkpoints.items);
     };
     for (cps) |c| {
         const m = try model.loadRange(gpa, meta_bytes, ev_bytes, .{ .after = c.seq });
         defer m.deinit();
         const p = try planmod.plan(m, .{});
-        try writeScriptFile(gpa, dirfd, try std.fmt.allocPrint(a, "rollback-to-{d}.sh", .{c.n}), m, p, ".", txdir);
+        try writeScriptFile(gpa, dirfd, try std.fmt.allocPrint(a, "rollback-to-{d}.sh", .{c.n}), m, p, ".", txdir, &cache);
     }
     try sys.fsync(dirfd);
     return gpa.dupe(u8, try std.fmt.allocPrint(a, "{s}/rollback.sh", .{txdir}));
@@ -1319,13 +1330,13 @@ pub fn writeScript(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8
 /// into its transaction directory; the saved originals stay in the
 /// session's (`../TXID`).
 fn writeOwnScript(gpa: std.mem.Allocator, a: std.mem.Allocator, dirfd: sys.fd_t, m: *const model.Model, p: planmod.Plan, id: []const u8) !void {
-    try writeScriptFile(gpa, dirfd, "rollback.sh", m, p, try std.fmt.allocPrint(a, "../{s}", .{id}), try std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, id }));
+    try writeScriptFile(gpa, dirfd, "rollback.sh", m, p, try std.fmt.allocPrint(a, "../{s}", .{id}), try std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, id }), null);
     try sys.fsync(dirfd);
 }
 
 /// One script, written to `name`.tmp, synced, renamed (the directory is
 /// the caller's to sync).
-fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m: *const model.Model, p: planmod.Plan, blobs: []const u8, txdir: []const u8) !void {
+fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m: *const model.Model, p: planmod.Plan, blobs: []const u8, txdir: []const u8, cache: ?*unitsrb.ShowCache) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const text = try script.render(gpa, m, p, .{
@@ -1333,7 +1344,7 @@ fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m:
         .window_ns = exec.ctimeWindow(exec.recordedResolution(m) orelse sys.coarseResolutionNs()),
         .name = name,
         .blobs = blobs,
-        .units = unitsrb.scriptUnits(arena.allocator(), m, p, txdir),
+        .units = unitsrb.scriptUnits(arena.allocator(), m, p, txdir, cache),
     });
     defer gpa.free(text);
     var nb: [64]u8 = undefined;

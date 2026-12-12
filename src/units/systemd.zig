@@ -283,6 +283,12 @@ pub const Inputs = struct {
     /// The host has not rebooted since the session: active states are
     /// comparable.
     same_boot: bool,
+    /// The base is a checkpoint (`--to`), not the state before the session.
+    checkpoint: bool = false,
+    /// The state an earlier, finished rollback of the same range left
+    /// (its `systemd-after.txt`): a unit it put back that differs now was
+    /// changed after it, and is left as it is.
+    prev: ?Snapshot = null,
 };
 
 pub const Plan = struct {
@@ -368,6 +374,11 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
         }
         // Stops are planned whatever the live state: each is checked when
         // it runs, and again after the files (a reinstall may start it).
+        // An earlier rollback had it as wanted: changed after that one.
+        if (in.prev) |pv| if (pv.active(u) == b and n != b) {
+            try left.append(a, .{ .unit = u, .what = if (n) "started after an earlier rollback of the session" else "stopped after an earlier rollback of the session", .why = "left as it is" });
+            continue;
+        };
         if (in.removed.contains(u)) {
             if (n or e) try stop.append(a, .{ .kind = .stop, .unit = u, .reason = "its unit file goes" });
             continue;
@@ -382,7 +393,7 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
         } else if (b and !e) {
             if (n) {
                 try left.append(a, .{ .unit = u, .what = "stopped by the session", .why = "active again now: left as it is" });
-            } else try start.append(a, .{ .kind = .start, .unit = u, .reason = "active before the session" });
+            } else try start.append(a, .{ .kind = .start, .unit = u, .reason = if (in.checkpoint) "active at the checkpoint" else "active before the session" });
         }
     }
 
@@ -402,6 +413,10 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
         }
         const live = try linksOf(a, now, u, in.covered);
         if (sameLinks(live, had)) continue; // already back
+        if (in.prev) |pv| if (sameLinks(try linksOf(a, pv, u, in.covered), had)) {
+            try left.append(a, .{ .unit = u, .what = "enablement", .why = "changed after an earlier rollback of the session: left as it is" });
+            continue;
+        };
         if (!sameLinks(live, got)) {
             try left.append(a, .{ .unit = u, .what = "enablement", .why = "changed after the session: left as it is" });
             continue;

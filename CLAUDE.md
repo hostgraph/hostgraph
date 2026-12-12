@@ -420,6 +420,7 @@ test/
   crash/rollback-crash.sh  # rollback crash test (sysrq b) on the matrix, run from the driver's clone;
                         #   logs in test/crash/logs/<run>/ (one per run, logs/latest)
   crash/node.sh         # its steps on the machine (reference, arm, check, cleanup)
+  crash/reboot-units.sh # units across a real reboot (sysrq b, boot unit), manual, on the machine
   crash/workload.py     # the crash test's tree and session workload
   bench/apt-install.sh  # overhead benchmark (changes the host; test machines only)
   bench/capture-fsync.sh  # fsync cost per capture by kind + concurrent-sync microbenchmark

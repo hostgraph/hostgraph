@@ -109,6 +109,14 @@ systemctl show -p Environment --value $U-h.service | grep -q HGT && die "h still
 RTX=$(ls -d "$STATE"/tx/* | LC_ALL=C sort | tail -n 1)
 grep -q '"op":"exec","path":"[^"]*systemctl","argv":\["[^"]*systemctl","stop","'$U-d.service'"\]' "$RTX/events.jsonl" || die "the rollback did not log its stop"
 [ -s "$RTX/systemd-before.txt" ] && [ -s "$RTX/systemd-after.txt" ] || die "the rollback transaction has no unit snapshots"
+# Started by hand after the rollback: a rerun leaves it.
+systemctl start $U-d.service
+rc=0
+rb "$TX" > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb.out"; die "rerun: exit $rc"; }
+grep -qF "units: $U-d.service: started after an earlier rollback of the session, left as it is" "$S/rb.out" || { cat "$S/rb.out"; die "rerun: no line for d"; }
+systemctl is-active --quiet $U-d.service || die "rerun: d was stopped again"
+systemctl stop $U-d.service
 
 # 2. --no-units: listed, nothing done to units (the files go back).
 prepare
@@ -173,4 +181,63 @@ grep -q "^units: restarted" "$S/rb.out" && { cat "$S/rb.out"; die "boot: restart
 for i in $(seq 50); do systemctl is-active --quiet $U-e.service && break; sleep 0.1; done
 state f > "$S/after"
 grep -v "^f " "$S/before" | diff - "$S/after" || die "boot: units not as before"
+true
+
+# 5. Another boot (faked: the session's boot id in meta.json, S_BOOT in a
+# copy of rollback.sh): no unit is started or stopped for its state, the
+# enablement goes back and its unit follows it; the drop-in in /run counts
+# as gone with the boot (left here, as /run was not really emptied).
+for how in binary sh; do
+    prepare
+    session
+    T=$(txdir)
+    if [ $how = binary ]; then
+        python3 - "$T/meta.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p))
+m['host']['boot_id'] = '00000000-0000-0000-0000-000000000000'
+json.dump(m, open(p, 'w'))
+PY
+        rb "$(basename "$T")" --dry-run > "$S/dry.out" 2>&1 || { cat "$S/dry.out"; die "reboot: dry run failed"; }
+        grep -qF "units: the host rebooted since the session" "$S/dry.out" || { cat "$S/dry.out"; die "reboot: no reboot line in the dry run"; }
+        rc=0; rb "$(basename "$T")" > "$S/rb.out" 2>&1 || rc=$?
+    else
+        sed 's/^S_BOOT=.*/S_BOOT=00000000-0000-0000-0000-000000000000/' "$T/rollback.sh" > "$T/rollback-reboot.sh"
+        rc=0; sh "$T/rollback-reboot.sh" > "$S/rb.out" 2>&1 || rc=$?
+    fi
+    [ $rc = 0 ] || { cat "$S/rb.out"; die "reboot $how: exit $rc"; }
+    expect "units: disabled $U-a.service (enabled by the session)" "reboot $how"
+    expect "units: enabled $U-b.service (disabled by the session)" "reboot $how"
+    expect "units: started $U-b.service (its enablement went back)" "reboot $how"
+    expect "units: unmasked $U-c.service (masked by the session)" "reboot $how"
+    # h's drop-in in /etc went back: restarted; d's in /run did not.
+    expect "units: restarted $U-h.service (its unit file or a drop-in changed)" "reboot $how"
+    grep -q "^units: restarted $U-d" "$S/rb.out" && { cat "$S/rb.out"; die "reboot $how: d restarted for a drop-in in /run"; }
+    grep -q "^units: \(stopped $U-d\|started $U-e\)" "$S/rb.out" && { cat "$S/rb.out"; die "reboot $how: acted on an active state"; }
+    systemctl is-active --quiet $U-d.service || die "reboot $how: d was stopped"
+    systemctl is-active --quiet $U-e.service && die "reboot $how: e was started"
+    [ -e /run/systemd/system/$U-d.service.d/run.conf ] || die "reboot $how: the /run drop-in was removed"
+    rm -f "$T/rollback-reboot.sh"
+done
+
+# 6. --to: units as at the checkpoint (systemd-cp-1.txt), then the rest;
+# rollback.sh --to forwards --no-units to rollback-to-1.sh.
+prepare
+hg -- bash -c "systemctl start $U-d.service && $HG_BIN checkpoint one && systemctl enable $U-a.service 2> /dev/null && systemctl stop $U-e.service" > "$S/session.out" 2>&1 ||
+    { cat "$S/session.out"; die "--to session failed"; }
+T=$(txdir)
+[ -f "$T/systemd-cp-1.txt" ] || die "--to: no checkpoint snapshot"
+sh "$T/rollback.sh" --to 1 --no-units --dry-run > "$S/dry.out" 2>&1 || { cat "$S/dry.out"; die "--to: rollback.sh dry run failed"; }
+grep -qxF "  units: disable $U-a.service (enabled by the session)" "$S/dry.out" || { cat "$S/dry.out"; die "--to: rollback-to-1.sh dry run has no disable"; }
+grep -q "stop $U-d" "$S/dry.out" && { cat "$S/dry.out"; die "--to: d is stopped at checkpoint 1"; }
+rc=0; rb "$(basename "$T")" --to 1 > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb.out"; die "--to 1: exit $rc"; }
+expect "units: disabled $U-a.service (enabled by the session)" "--to 1"
+expect "units: started $U-e.service (active at the checkpoint)" "--to 1"
+systemctl is-active --quiet $U-d.service || die "--to 1: d stopped"
+rc=0; rb "$(basename "$T")" > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb.out"; die "full after --to 1: exit $rc"; }
+expect "units: stopped $U-d.service (started by the session)" "full after --to 1"
+state f > "$S/after"
+grep -v "^f " "$S/before" | diff - "$S/after" || die "full after --to 1: units not as before"
 true

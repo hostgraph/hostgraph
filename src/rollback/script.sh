@@ -2718,6 +2718,8 @@ verify() {
 		_vf_n=$((_vf_n + 1))
 		case $_vf_k in remove | unlink) ;; *) continue ;; esac
 		case $_vf_v in ran | done | forced) ;; *) continue ;; esac
+		# run-config after a reboot: not put back, not checked.
+		[ "$BOOT_CHANGED" = 1 ] && case " $RCSTEPS " in *" $((_vf_n - 1)) "*) continue ;; esac
 		look "$_vf_p" 0 || continue
 		if holds "$_vf_o"; then bad "$_vf_p" "still there"; else VER=$((VER + 1)); fi
 	done
@@ -2780,6 +2782,7 @@ dpkg_busy() {
 # at boot (--pending: maintainer scripts expect a running system), then
 # runs dpkg --audit. PK_BAD: something is not as before the session.
 pkg_after() {
+	PK_REIN=
 	command -v dpkg > /dev/null 2>&1 || return 0
 	_pk_n=0
 	while [ $_pk_n -lt "$NPK" ]; do
@@ -2812,6 +2815,7 @@ pkg_after() {
 		fi
 		if DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold --force-confdef "$_pk_deb" > /dev/null 2>&1 < /dev/null; then
 			say "packages: $PKN $PKV reinstalled from $_pk_deb ($PKP was not saved)"
+			PK_REIN="$PK_REIN $PKN:$PKA"
 		else
 			say "packages: $PKN $PKV: reinstall failed; to repair: $_pk_cmd"
 			PK_BAD=1
@@ -2913,6 +2917,23 @@ unit_do() {
 	return 1
 }
 
+# reinstall_started: units of a package reinstalled from debs/ that its
+# maintainer scripts started, inactive in the state rolled back to: stopped.
+reinstall_started() {
+	for _rs_p in ${PK_REIN-}; do
+		for _rs_l in "/var/lib/dpkg/info/${_rs_p%%:*}.list" "/var/lib/dpkg/info/$_rs_p.list"; do
+			[ -f "$_rs_l" ] || continue
+			for _rs_u in $(sed -n 's#^\(/usr\)\{0,1\}/lib/systemd/system/\([A-Za-z0-9@_.:-]*\.\(service\|socket\|timer\|path\)\)$#\2#p' "$_rs_l"); do
+				case " $U_BASE $U_STARTED " in *" $_rs_u "*) continue ;; esac
+				systemctl is-active --quiet -- "$_rs_u" 2>/dev/null < /dev/null || continue
+				UN=$_rs_u UR="started by the reinstall, inactive before the session"
+				unit_do stop
+				U_STARTED="$U_STARTED $_rs_u "
+			done
+		done
+	done
+}
+
 # units_list PHASE: the actions of PHASE (pre, post), as the dry run shows them.
 units_list() {
 	_ul_n=0
@@ -2952,6 +2973,7 @@ units_run() {
 			unit_do stop
 		done
 	fi
+	[ "$1" = post ] && [ "$NO_UNITS" = 0 ] && [ "$BOOT_CHANGED" = 0 ] && reinstall_started
 	_ur_n=0
 	while [ $_ur_n -lt "$NUA" ]; do
 		ua_$_ur_n
@@ -2973,9 +2995,12 @@ units_run() {
 			unit_do start && U_STARTED="$U_STARTED $UN "
 			;;
 		restart)
-			[ "$BOOT_CHANGED" = 1 ] || [ -n "$PENDING" ] && continue
+			# Not at boot: services start after it, with the files back.
+			[ -n "$PENDING" ] && continue
 			# Only after file steps of this run (a rerun restarts nothing).
 			[ "${RAN:-0}" -gt 0 ] || continue
+			# Only for configuration in /run, which a reboot discarded.
+			[ "$UT" = 1 ] && [ "$BOOT_CHANGED" = 1 ] && continue
 			case " $U_STARTED " in *" $UN "*) continue ;; esac
 			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || continue
 			unit_do restart
@@ -2994,7 +3019,9 @@ units_run() {
 			_ur_r=$UR
 			UR="its enablement went back"
 			case $UV in
-			disable | mask) systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null && unit_do stop ;;
+			# At boot a start job the boot queued from the session's links
+			# may be pending while the unit is inactive: the stop cancels it.
+			disable | mask) { [ -n "$PENDING" ] || systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null; } && unit_do stop ;;
 			enable) systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || unit_do start ;;
 			esac
 			UR=$_ur_r

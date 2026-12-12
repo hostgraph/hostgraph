@@ -11,7 +11,12 @@ pkgstate > "$S/before"
 
 for how in binary sh; do
     cp "$PKGS/hostgraph-testpkg_1.0_all.deb" /var/cache/apt/archives/
-    hg --max-copy-size 1048576 -- bash -c "echo '# local' >> /etc/hostgraph-testpkg/testpkg.conf; dpkg -i --force-confold $PKGS/hostgraph-testpkg_2.0_all.deb" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "upgrade failed"; }
+    # The service starts and stops many times here: systemd's start limit
+    # (5 in 10 s) would fail it.
+    systemctl reset-failed hostgraph-testpkg.service > /dev/null 2>&1 || true
+    # The session stops the service after the upgrade: inactive before and
+    # after it, so only the 1.0 reinstall's postinst starts it.
+    hg --max-copy-size 1048576 -- bash -c "echo '# local' >> /etc/hostgraph-testpkg/testpkg.conf; dpkg -i --force-confold $PKGS/hostgraph-testpkg_2.0_all.deb && systemctl stop hostgraph-testpkg.service" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "upgrade failed"; }
     rm -f /var/cache/apt/archives/hostgraph-testpkg_1.0_all.deb
     TX=$(basename "$(txdir)")
     [ "$(dpkg-query -W -f '${Version}' hostgraph-testpkg)" = 2.0 ] || die "not upgraded"
@@ -39,7 +44,7 @@ r = json.load(open(sys.argv[1]))
 assert q['outcome'] == 'reinstalled' and q['path'] == '/usr/share/hostgraph-testpkg/big.bin', q
 assert r['packages']['dpkg_query'] == 'as before' and r['exit'] == 0, r['packages']
 acts = [(x['action'], x['unit'], x['reason'], x['outcome']) for x in r['units']['actions']]
-assert ('stop', 'hostgraph-testpkg.service', 'started by the session', 'done') in acts, acts
+assert ('stop', 'hostgraph-testpkg.service', 'started by the reinstall, inactive before the session', 'done') in acts, acts
 PY
     else
         sh "$(txdir)/rollback.sh" > "$S/rb.out" 2>&1 || rc=$?
@@ -47,11 +52,10 @@ PY
         grep -q '^packages: hostgraph-testpkg 1.0 reinstalled from .*/debs/hostgraph-testpkg_1.0_all.deb (/usr/share/hostgraph-testpkg/big.bin was not saved)$' "$S/rb.out" ||
             { cat "$S/rb.out"; die "sh: no reinstall line"; }
     fi
-    # Stopped before the session, restarted by the upgrade's postinst:
-    # stopped again (also after the 1.0 reinstall's postinst started it).
+    # Started by the 1.0 reinstall's postinst: stopped.
     ! systemctl is-active --quiet hostgraph-testpkg.service || { cat "$S/rb.out"; die "$how: the service still runs after the rollback"; }
     if [ $how = sh ]; then
-        grep -qx 'units: stopped hostgraph-testpkg.service (started by the session)' "$S/rb.out" || { cat "$S/rb.out"; die "sh: no stop line"; }
+        grep -qx 'units: stopped hostgraph-testpkg.service (started by the reinstall, inactive before the session)' "$S/rb.out" || { cat "$S/rb.out"; die "sh: no stop line"; }
     fi
     pkgstate > "$S/after"
     diff "$S/before" "$S/after" || { cat "$S/rb.out"; die "$how: package state differs after the rollback"; }
@@ -63,6 +67,7 @@ done
 # (maintainer scripts expect a running system) and says how to do it; the
 # next rollback reinstalls.
 cp "$PKGS/hostgraph-testpkg_1.0_all.deb" /var/cache/apt/archives/
+systemctl reset-failed hostgraph-testpkg.service > /dev/null 2>&1 || true
 hg --max-copy-size 1048576 -- dpkg -i --force-confold "$PKGS/hostgraph-testpkg_2.0_all.deb" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "upgrade failed"; }
 rm -f /var/cache/apt/archives/hostgraph-testpkg_1.0_all.deb
 TX=$(basename "$(txdir)")

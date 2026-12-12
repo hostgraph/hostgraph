@@ -74,7 +74,7 @@ pub const Crash = struct {
     /// until FILE exists (the crash test removes the binary first).
     wait: ?[*:0]const u8 = null,
 
-    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal };
+    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal, before_units };
     pub const How = enum { kill, sysrq };
 
     /// "after-rename:17", "before-pending-removal".
@@ -1928,6 +1928,7 @@ pub const Run = struct {
         // Directory times put back (or found as the original already).
         for (r.p.steps, r.status) |s, st| {
             if (s.kind != .times) continue;
+            if (r.boot_changed and isRunConfig(s)) continue;
             if (!(st.tag == .ran or st.tag == .forced or (st.tag == .done and st.why.len == 0))) continue;
             const want = r.m.obj(s.obj).origTimes() orelse continue;
             const st_now = (r.host.lookup(s.path, false) catch null) orelse {
@@ -1942,6 +1943,7 @@ pub const Run = struct {
         // itself may hold an original again, e.g. a directory moved back).
         for (r.p.steps, r.status) |s, st| {
             if (s.kind != .remove and s.kind != .unlink) continue;
+            if (r.boot_changed and isRunConfig(s)) continue;
             if (st.tag != .ran and st.tag != .done and st.tag != .forced) continue;
             const l = r.look(s.path, false) catch continue;
             if (r.holds(l, s.obj)) {

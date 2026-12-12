@@ -26,6 +26,7 @@ const planmod = @import("../rollback/plan.zig");
 const exec = @import("../rollback/exec.zig");
 const script = @import("../rollback/script.zig");
 const view = @import("../cmd/view.zig");
+const pathclass = @import("../pathclass.zig");
 const json = @import("../events/json.zig");
 const Value = @import("../view/jsonread.zig").Value;
 
@@ -34,10 +35,21 @@ pub const Opts = struct {
     /// For rollback.sh: plan against the session's end, not the live state
     /// (the script checks the live state itself).
     against_end: bool = false,
+    /// The newest earlier finished rollback of the same range (its
+    /// transaction directory): units it put back and that changed since
+    /// are left as they are.
+    prev_dir: ?[]const u8 = null,
+    /// The scripts written at one session end share one `systemctl show`.
+    show_cache: ?*ShowCache = null,
     /// `recover --boot`: early in boot, before sysinit.target. Nothing
     /// may wait for a job there (`--no-block`), and no restart (the
     /// services start later, from the restored files).
     at_boot: bool = false,
+};
+
+pub const ShowCache = struct {
+    a: std.mem.Allocator,
+    out: ?[]const u8 = null,
 };
 
 pub const Outcome = enum { done, failed, not_needed, skipped, listed };
@@ -64,6 +76,20 @@ pub const Prep = struct {
     results: std.ArrayList(Result) = .empty,
     started: std.StringHashMapUnmanaged(void) = .empty,
     ok: bool = true,
+    /// The state the rollback goes back to (before the session, or the
+    /// checkpoint's).
+    base: ?systemd.Snapshot = null,
+    at_checkpoint: bool = false,
+    /// The snapshot the plan was judged against (the session's end for
+    /// rollback.sh, else live).
+    now: ?systemd.Snapshot = null,
+    /// Packages the rollback reinstalled from a kept .deb (name, arch):
+    /// their maintainer scripts may start units.
+    reinstalled: std.ArrayList([2][]const u8) = .empty,
+
+    pub fn noteReinstalled(pp: *Prep, name: []const u8, arch: []const u8) void {
+        pp.reinstalled.append(pp.a, .{ name, arch }) catch {};
+    }
 
     fn add(pp: *Prep, r: Result) void {
         pp.results.append(pp.a, r) catch {};
@@ -113,16 +139,20 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         pp.why_not = "no unit snapshot in the transaction (taken from phase 2 step 11 on)";
         return pp;
     };
+    pp.base = before;
+    pp.at_checkpoint = cp != null;
     // The session's end; after an earlier rollback to a checkpoint, the
     // state it left is not in a snapshot here: judged from the live one.
     const end: ?systemd.Snapshot = if (m.range.until != null) null else readSnap(a, txdir, "systemd-after.txt");
     var named: std.StringHashMapUnmanaged(void) = .empty;
     for (m.systemctl.items) |argv| systemd.namedUnits(a, argv, &named) catch {};
-    const live = systemd.take(a) catch {
+    // rollback.sh is written against the session's end (the script checks
+    // the live state itself): no live snapshot then.
+    const now = (if (o.against_end) end else null) orelse systemd.take(a) catch {
         pp.why_not = "systemctl list-units failed";
         return pp;
     };
-    const now = if (o.against_end) (end orelse live) else live;
+    if (o.against_end) pp.now = now;
     pp.plan = systemd.plan(a, .{
         .before = before,
         .end = end,
@@ -132,6 +162,8 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         .covered = &pp.covered,
         .reload = reload,
         .same_boot = pp.same_boot,
+        .checkpoint = cp != null,
+        .prev = if (o.prev_dir) |d| readSnap(a, d, "systemd-after.txt") else null,
     }, now) catch {
         pp.why_not = "out of memory";
         return pp;
@@ -343,6 +375,7 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
         const r = if (pp.o.at_boot) systemctl(pp, lg, &.{ "stop", "--no-block", x.unit }, true) else systemctl(pp, lg, &.{ "stop", x.unit }, true);
         pp.add(.{ .verb = "stop", .unit = x.unit, .reason = "active again after the files", .outcome = if (r.ok) .done else .failed, .detail = r.out });
     };
+    if (!pp.o.no_units) reinstallStarted(pp, lg);
     for (pp.plan.enablement) |x| enablement(pp, lg, x);
     for (pp.plan.start) |x| {
         if (pp.o.no_units) {
@@ -386,13 +419,43 @@ fn enablement(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {
     const on = x.kind == .enable or (x.kind == .unmask and x.want.len > 0);
     const off = x.kind == .disable or x.kind == .mask;
     const active = isActive(pp, x.unit);
-    if (off and active) {
+    // At boot a unit the session enabled may have a start job queued by
+    // the boot transaction (computed from the links then) while it is
+    // still inactive: the stop cancels it.
+    if (off and (active or pp.o.at_boot)) {
         const s = if (pp.o.at_boot) systemctl(pp, lg, &.{ "stop", "--no-block", x.unit }, true) else systemctl(pp, lg, &.{ "stop", x.unit }, true);
         pp.add(.{ .verb = "stop", .unit = x.unit, .reason = "its enablement went back", .outcome = if (s.ok) .done else .failed, .detail = s.out });
     } else if (on and !active) {
         const s = if (pp.o.at_boot) systemctl(pp, lg, &.{ "start", "--no-block", x.unit }, true) else systemctl(pp, lg, &.{ "start", x.unit }, true);
         pp.started.put(pp.a, x.unit, {}) catch {};
         pp.add(.{ .verb = "start", .unit = x.unit, .reason = "its enablement went back", .outcome = if (s.ok) .done else .failed, .detail = s.out });
+    }
+}
+
+/// Units of a reinstalled package that its maintainer scripts started,
+/// inactive in the state the rollback goes back to: stopped.
+fn reinstallStarted(pp: *Prep, lg: ?*exec.Log) void {
+    if (pp.reinstalled.items.len == 0 or !pp.same_boot) return;
+    const base = pp.base orelse return;
+    const a = pp.a;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (pp.plan.stop) |x| seen.put(a, x.unit, {}) catch {};
+    for (pp.reinstalled.items) |pk| {
+        for ([_][]const u8{
+            std.fmt.allocPrint(a, "/var/lib/dpkg/info/{s}.list", .{pk[0]}) catch continue,
+            std.fmt.allocPrint(a, "/var/lib/dpkg/info/{s}:{s}.list", .{ pk[0], pk[1] }) catch continue,
+        }) |lp| {
+            const text = view.readAll(a, lp, 256 << 20) catch continue;
+            var it = std.mem.splitScalar(u8, text, '\n');
+            while (it.next()) |line| {
+                const u = topUnitFile(line) orelse continue;
+                if (seen.contains(u) or pp.started.contains(u) or base.active(u)) continue;
+                seen.put(a, u, {}) catch {};
+                if (!isActive(pp, u)) continue;
+                const r = if (pp.o.at_boot) systemctl(pp, lg, &.{ "stop", "--no-block", u }, true) else systemctl(pp, lg, &.{ "stop", u }, true);
+                pp.add(.{ .verb = "stop", .unit = u, .reason = if (pp.at_checkpoint) "started by the reinstall, inactive at the checkpoint" else "started by the reinstall, inactive before the session", .outcome = if (r.ok) .done else .failed, .detail = r.out });
+            }
+        }
     }
 }
 
@@ -457,9 +520,9 @@ fn restarts(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmod.Stat
         // Put back by this run, or by an interrupted earlier one (its
         // restarts may not have happened).
         const by_earlier = acted.len > i and acted[i];
-        if (st[i].tag == .ran or st[i].tag == .forced or (by_earlier and st[i].tag == .done)) restored.put(a, s.path, {}) catch {};
+        if (st[i].tag == .ran or st[i].tag == .forced or (by_earlier and st[i].tag == .done)) putPaths(a, &restored, null, s);
     }
-    for (restartCandidates(pp, &restored)) |c| {
+    for (restartCandidates(pp, &restored, null)) |c| {
         if (pp.o.no_units) {
             pp.add(.{ .verb = "restart", .unit = c.unit, .reason = c.why, .outcome = .listed });
             continue;
@@ -469,15 +532,32 @@ fn restarts(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmod.Stat
     }
 }
 
-const Candidate = struct { unit: []const u8, why: []const u8 };
+const Candidate = struct {
+    unit: []const u8,
+    why: []const u8,
+    /// Only paths in run-config affect it (none of `outside`).
+    rc_only: bool = false,
+};
+
+/// A step's paths (its path and where it moves from) into `all`, and
+/// those outside run-config into `outside`.
+fn putPaths(a: std.mem.Allocator, all: *std.StringHashMapUnmanaged(void), outside: ?*std.StringHashMapUnmanaged(void), s: planmod.Step) void {
+    for ([_]?[]const u8{ s.path, s.from }) |maybe| {
+        const path = maybe orelse continue;
+        all.put(a, path, {}) catch {};
+        if (outside) |o| if (pathclass.classify(path) != .run_config) o.put(a, path, {}) catch {};
+    }
+}
 
 /// Active services (not started by this rollback) that the restored
 /// paths affect, with why.
-fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void)) []const Candidate {
+/// With `outside` (the restored paths outside run-config), each is also
+/// marked when only run-config paths affect it.
+fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void), outside: ?*const std.StringHashMapUnmanaged(void)) []const Candidate {
     const a = pp.a;
     var out: std.ArrayList(Candidate) = .empty;
     if (restored.count() == 0) return out.items;
-    const now = systemd.take(a) catch return out.items;
+    const now = pp.now orelse systemd.take(a) catch return out.items;
     var services: std.ArrayList([]const u8) = .empty;
     for (now.units) |u| {
         if (!std.mem.endsWith(u8, u.name, ".service") or !u.isActive() or !std.mem.eql(u8, u.load, "loaded")) continue;
@@ -498,13 +578,19 @@ fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void
     for (args.items) |x| argv.append(a, (a.dupeSentinel(u8, x, 0) catch return out.items).ptr) catch return out.items;
     const z = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch return out.items;
     @memcpy(z, argv.items);
-    const ob = a.alloc(u8, 16 << 20) catch return out.items;
-    const r = sys.runCapture(z, &env, null, ob, 60_000) catch return out.items;
-    if (r.status != 0) return out.items;
+    const cache = pp.o.show_cache;
+    const shown: []const u8 = if (cache) |c| (c.out orelse "") else "";
+    const show_out = if (shown.len > 0) shown else blk: {
+        const ob = a.alloc(u8, 16 << 20) catch return out.items;
+        const r = sys.runCapture(z, &env, null, ob, 60_000) catch return out.items;
+        if (r.status != 0) return out.items;
+        if (cache) |c| c.out = c.a.dupe(u8, r.out) catch null;
+        break :blk r.out;
+    };
     // Blocks separated by an empty line, in the order asked.
     var blocks: std.ArrayList(std.StringHashMapUnmanaged([]const u8)) = .empty;
     var cur: std.StringHashMapUnmanaged([]const u8) = .empty;
-    var li = std.mem.splitScalar(u8, r.out, '\n');
+    var li = std.mem.splitScalar(u8, show_out, '\n');
     while (li.next()) |line| {
         if (line.len == 0) {
             if (cur.count() > 0) blocks.append(a, cur) catch {};
@@ -516,19 +602,24 @@ fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void
     }
     if (cur.count() > 0) blocks.append(a, cur) catch {};
     const pkg_files = packageFiles(a, blocks.items, restored);
+    // Units whose own files (unit file, drop-ins) were put back.
+    const own = ownUnits(a, restored);
+    const own_out = if (outside) |o| ownUnits(a, o) else own;
     for (blocks.items) |*b| {
         const id = b.get("Id") orelse continue;
-        const why = (if (pp.files.contains(id)) "its unit file or a drop-in changed" else null) orelse
+        const why = (if (own.contains(id)) "its unit file or a drop-in changed" else null) orelse
             affected(a, b, restored, &pkg_files) orelse continue;
-        out.append(a, .{ .unit = id, .why = why }) catch {};
+        // Paths in /run are no package's files: pkg_files serves both.
+        const rc_only = if (outside) |o| !own_out.contains(id) and affected(a, b, o, &pkg_files) == null else false;
+        out.append(a, .{ .unit = id, .why = why, .rc_only = rc_only }) catch {};
     }
     return out.items;
 }
 
 /// rollback.sh's unit actions, decided when it is written (at session
 /// end: against the session's end state); null: none, not even a reload.
-pub fn scriptUnits(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txdir: []const u8) ?script.Units {
-    var pp = prepare(a, m, p, txdir, .{ .against_end = true });
+pub fn scriptUnits(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txdir: []const u8, cache: ?*ShowCache) ?script.Units {
+    var pp = prepare(a, m, p, txdir, .{ .against_end = true, .show_cache = cache });
     var acts: std.ArrayList(script.UnitAct) = .empty;
     var left: std.ArrayList([]const u8) = .empty;
     const boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
@@ -538,12 +629,16 @@ pub fn scriptUnits(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan,
         for (pp.plan.enablement) |x| acts.append(a, linkAct(a, x, false)) catch {};
         for (pp.plan.start) |x| acts.append(a, .{ .verb = "start", .unit = x.unit, .reason = x.reason, .pre = false }) catch {};
         var restored: std.StringHashMapUnmanaged(void) = .empty;
-        for (p.steps) |s| if (s.kind != .times) restored.put(a, s.path, {}) catch {};
-        for (restartCandidates(&pp, &restored)) |c| acts.append(a, .{ .verb = "restart", .unit = c.unit, .reason = c.why, .pre = false }) catch {};
+        var outside_run: std.StringHashMapUnmanaged(void) = .empty;
+        for (p.steps) |s| if (s.kind != .times) putPaths(a, &restored, &outside_run, s);
+        // Restarts only for configuration in /run (`runtime`): none after
+        // a reboot, which discarded it (rollback.sh skips them then).
+        for (restartCandidates(&pp, &restored, &outside_run)) |c| acts.append(a, .{ .verb = "restart", .unit = c.unit, .reason = c.why, .pre = false, .runtime = c.rc_only }) catch {};
         for (pp.plan.left) |l| left.append(a, std.fmt.allocPrint(a, "units: {s}: {s}, {s}", .{ l.unit, l.what, l.why }) catch continue) catch {};
     }
-    if (acts.items.len == 0 and !pp.plan.reload and left.items.len == 0) return .{ .boot_id = boot };
-    return .{ .boot_id = boot, .reload = pp.plan.reload, .acts = acts.items, .left = left.items };
+    var ba: std.ArrayList([]const u8) = .empty;
+    if (pp.base) |b| for (b.units) |u| if (systemd.actedType(u.name) and u.isActive()) ba.append(a, u.name) catch {};
+    return .{ .boot_id = boot, .reload = pp.plan.reload, .acts = acts.items, .left = left.items, .base_active = ba.items };
 }
 
 fn linkAct(a: std.mem.Allocator, x: systemd.Action, pre: bool) script.UnitAct {
@@ -648,4 +743,12 @@ test "top unit files" {
     try T.expectEqualStrings("x.service", topUnitFile("/usr/lib/systemd/system/x.service").?);
     try T.expect(topUnitFile("/etc/systemd/system/multi-user.target.wants/x.service") == null);
     try T.expect(topUnitFile("/etc/systemd/system/x.service.d") == null);
+}
+
+/// Units whose own files (unit file, drop-ins) are among `paths`.
+fn ownUnits(a: std.mem.Allocator, paths: *const std.StringHashMapUnmanaged(void)) std.StringHashMapUnmanaged(void) {
+    var own: std.StringHashMapUnmanaged(void) = .empty;
+    var ri = paths.keyIterator();
+    while (ri.next()) |k| if (systemd.unitOfPath(k.*)) |u| own.put(a, u, {}) catch {};
+    return own;
 }

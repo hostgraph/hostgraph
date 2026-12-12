@@ -453,11 +453,14 @@ sync (`/proc/sysrq-trigger`). Points: `after-wal` (the step's events are
 durable, nothing done), `after-temp-write` (an original's temp written),
 `after-rename` (the action done, no `rb_done`), `before-rb-done`,
 `after-end-times` (the end pass put directory times back),
-`before-pending-removal` (verified, marker still there).
+`before-pending-removal` (verified, marker still there), `before-units`
+(the marker and the rollback's snapshot are durable, no unit or file
+acted on).
 `--test-crash-wait FILE` waits (up to 60 s) at the point until FILE
 exists (the crash test removes the binary first). Used by
-`rb-resume`, `rb-checkpoint` and the crash test
-(`test/crash/rollback-crash.sh`, results in `docs/notes.md`). Never use
+`rb-resume`, `rb-checkpoint`, the crash test
+(`test/crash/rollback-crash.sh`, results in `docs/notes.md`) and the
+units reboot test (`test/crash/reboot-units.sh`). Never use
 them on a machine you care about.
 
 ## Packages
@@ -530,11 +533,12 @@ starting a unit is no file change at all. So a session records the
 state of the units instead (`docs/events.md` -> Transaction directory):
 `systemd-before.txt` at its start, `systemd-after.txt` at its end and
 `systemd-cp-N.txt` at each checkpoint, each the output of `systemctl
-list-units --all` (8-17 ms) and the unit links in `/etc/systemd/system`
+list-units --all` and the unit links in `/etc/systemd/system`
 and `/run/systemd/system` (top level and `*.wants`, `*.requires`,
 `*.upholds`), read as symlinks. Enablement is these links, not
 `systemctl list-unit-files` (0.3-0.6 s: PID 1 scans every unit
-directory).
+directory). A snapshot costs 25-29 ms on the matrix machines
+(`docs/notes.md` -> Units).
 
 **Which units (D6).** Only `.service`, `.socket`, `.timer` and `.path`
 units are started or stopped. A unit whose active state changed is
@@ -557,7 +561,10 @@ units when it stops on a conflict) and after the pending marker:
    disable fails once the unit file is gone, `docs/notes.md`);
 3. the file steps, then packages (reinstall, checks);
 4. stop again units of 1. that are active again (a reinstall's
-   postinst started them: "active again after the files");
+   postinst started them: "active again after the files"), and units of
+   a package reinstalled from `debs/` that its maintainer scripts
+   started and that were inactive in the state rolled back to ("started
+   by the reinstall, inactive before the session");
 5. `daemon-reload` when unit files or links changed;
 6. the rest of the enablement: enable, unmask, mask, `--runtime`
    variants; each only while the live links are as the session left
@@ -571,11 +578,20 @@ units when it stops on a conflict) and after the pending marker:
    `RootDirectory`, a file below its `ConfigurationDirectory` or
    `StateDirectory` (and the other `*Directory` settings), or a file of
    the package that ships its unit file (`dpkg-query -S`, `info/*.list`).
-   One `systemctl show` of every active service gives these. Units this
-   run started are not restarted again.
+   One `systemctl show` of every active service gives these (about 4 ms
+   per service). Units this run started are not restarted again. A path
+   counts when a step of this run (or of an interrupted earlier one)
+   put it back: after a reboot, configuration in `/run` was not put
+   back and restarts nothing.
 
 Each action is checked against the live state just before it, so a rerun
-(or a resume) does what is left and nothing twice. The rollback logs each
+(or a resume) does what is left and nothing twice. A unit an earlier,
+finished rollback of the same range had put back, and that differs now
+(started or enabled by hand after it), was changed after that rollback:
+the binary leaves it and says so ("units: U: started after an earlier
+rollback of the session, left as it is"), judged from that rollback's
+`systemd-after.txt`. `rollback.sh` keeps no record: a rerun of it acts on
+such a unit again. The rollback logs each
 `systemctl` it runs as an `exec` event (synced, step 0) before running it,
 and takes its own `systemd-before.txt` and `systemd-after.txt`: a
 rollback of the rollback sees what it did (D3). Report lines: "units:
@@ -599,13 +615,18 @@ done ("the reboot since the session discarded its changes in /run").
 **At boot** (`recover --boot`, `rollback.sh --pending`): the boot unit runs
 before `sysinit.target`; starts and stops are queued with `--no-block`
 (the jobs run after it), and nothing is restarted (services start after
-it, with the files put back).
+it, with the files put back). A unit whose enablement goes off is
+stopped even while inactive: the boot transaction, computed from the
+session's links, may have queued its start, and the stop job replaces it.
+After a reboot but not at boot, affected services are restarted: they
+started with the session's files.
 
 **`rollback.sh`** does the same with data decided when it is written (at
 session end, against the session's end state): the actions in order, the
 links each enablement expects (checked with `readlink`), the restart
 candidates (services active at session end that a restored file
-affects), the session's boot id and the `run-config` steps. It restarts
+affects; those only a `run-config` path affects are skipped after a
+reboot), the session's boot id and the `run-config` steps. It restarts
 only after it ran file steps itself. It needs `systemctl` and PID 1 to be
 systemd, else it says "units: not handled".
 
@@ -613,13 +634,17 @@ Limits:
 
 - A chain (a rollback after an earlier one, `--to` then full) has no end
   snapshot to compare with: units are judged by their state now.
+- A unit the rollback's own reinstall starts is stopped only if its
+  package ships it (its `info/*.list`); a reinstall that starts a unit of
+  another package leaves it running.
 - Units named only through `Also=` of an enabled unit, or started as a
   dependency of a named unit, count as not named.
 - Template instances (`foo@bar.service`) are handled by name like other
   units; a session that changed only the template's drop-in restarts
   only the instances that are active.
 - A `systemctl daemon-reexec`, `isolate` or a change of the default
-  target is not rolled back.
+  target is not rolled back. User units (`systemctl --user`,
+  `--global`, `/etc/systemd/user`) are not covered.
 - `systemctl edit` writes its drop-in itself: captured and restored like
   any file (in `/run` as `run-config`), with a restart of the unit.
 

@@ -444,6 +444,25 @@ snapshot reads them as symlinks. Not covered: user units
 (`systemctl --user`, `--global`: `/etc/systemd/user`), which step 11 does
 not handle.
 
+**What step 11 costs a session** (release builds, median of 10-15 runs,
+the binary before step 11 against the one after, state dir on the root
+fs):
+
+| Machine (active services / units) | `trace -- true` | 3 checkpoints | one file written | `rollback TX --script` alone | one snapshot |
+|---|---|---|---|---|---|
+| hg-sandbox (60 / 448) | 29 -> 99 ms | 48 -> 225 ms | 44-55 -> 447-470 ms | 15.7 -> 351 ms | 29 ms |
+| hg-u24 (55 / 430) | 25-31 -> 93 ms | 59 -> 212 ms | 48-50 -> 349-381 ms | 10.5 -> 258 ms | 27 ms |
+| hg-deb13 (36 / 284) | 23-33 -> 82-84 ms | 56 -> 184 ms | 46-48 -> 317-337 ms | 9.4 -> 228 ms | 25 ms |
+
+A snapshot (start, end, each checkpoint) is `list-units --all` (17-24 ms
+here) plus reading the links and two fsyncs. The session end of a session
+that changed files pays for rollback.sh's restart list: one
+`systemctl show` of every active service, about 4 ms per service whatever
+properties are asked (sandbox, 60 services: 0.25-0.27 s for one property
+or all of them), plus one `dpkg-query -S` of their unit files (56 ms).
+So it grows with the host's services. Waiting for the maintainer
+(options in HANDOFF -> Questions).
+
 **systemd 255 cannot disable a unit whose file is gone.** On hg-u24
 (Ubuntu 24.04, systemd 255.4):
 
@@ -465,10 +484,27 @@ rollback): `apache2.service` and `apache-htcacheclean.service` stopped
 `packagekit.service`, started by apt's D-Bus hook during the session on
 the Ubuntu machines, is reported and left running (D6).
 
+**Units across a real reboot** (`test/crash/reboot-units.sh`, sysrq b
+during the rollback, the boot unit finishes it): `late` crashes at the
+20th file step (stops and disables done), `early` before any unit
+action (the boot starts unit a from the session's enabling link; the
+recovery disables it and stops it, which cancels that start). bin early,
+nobin early and bin late pass on hg-sandbox, hg-u24 and hg-deb13; nobin
+late passed on all three with the code before the run-config verify
+fix. Each time: a disabled and inactive, b enabled and started ("its
+enablement went back"), c unmasked, d inactive, the drop-in in /run gone
+with the boot and not counted as a mismatch, 40 files restored.
+
 A unit the session started that did not stay up (inactive before,
-`failed` at the end; e.g. systemd's start rate limit, 5 starts in 10 s)
-counts as started by the session: a reinstall that starts it again is
-followed by a stop.
+`failed` at the end) counts as started by the session: a reinstall that
+starts it again is followed by a stop. Seen in `rb-pkg-upgrade`, whose
+loop of sessions restarts the test package's service: systemd's start
+rate limit (default 5 starts in 10 s) fails the 6th start. Reproducer
+(hg-sandbox, systemd 259): a unit in `/run/systemd/system`, seven
+`systemctl restart` in a row: the 6th and 7th fail ("start of the
+service was attempted too often"), `ActiveState=failed`,
+`Result=start-limit-hit`. The scenario runs `systemctl reset-failed`
+before each session so it does not depend on it.
 
 `systemctl enable` and friends make their links through PID 1 (D-Bus),
 so seccomp does not see them; `deb-systemd-helper` (maintainer scripts)
@@ -888,6 +924,27 @@ here (every file of the testpkg is saved, so its `debs/` stays empty).
 `nobin-pkg-after-rename` waits for the binary to be removed
 (`--test-crash-wait`) before it crashes, so `rollback.sh` finishes the
 package database too.
+
+### Rollback crash test with units (phase 2, step 11)
+
+The same test (9 failpoints, 20 random, 3 nobin; no units in its
+workload: the rollback takes its unit snapshots and plans nothing),
+logs `test/crash/logs/20261212T181102Z-71927`, on the step 11 commit,
+before the follow-ups that changed `rollback.sh`'s unit code and
+verify's run-config checks. Every iteration recovered at boot and
+identical, none failed:
+
+| Target | Failpoints | Random (recovered) | Missed (rerun + ended first) | Nobin (identical) | Boot unit s: pkg failpoints | random mean / max | nobin (after-wal / pkg-after-rename / after-rename) | Reference rollback |
+|---|---|---|---|---|---|---|---|---|
+| hg-sandbox (7.0) | 9 | 22 (20) | 0 + 2 | 3 (3) | 6.8–7.1 | 4.7 / 7.1 | 131.1 / 245.2 / 163.6 | 3.82 s |
+| hg-u24 (6.8) | 9 | 23 (20) | 3 + 0 | 3 (3) | 6.9–8.5 | 5.3 / 7.8 | 102.7 / 63.9 / 69.5 | 3.90 s |
+| hg-u24 (5.15) | 9 | 25 (20) | 3 + 2 | 3 (3) | 3.1–7.6 | 5.0 / 6.7 | 94.4 / 142.2 / 100.6 | 4.19 s |
+| hg-deb13 (6.12) | 9 | 23 (20) | 3 + 0 | 3 (3) | 2.6–8.9 | 4.1 / 6.7 | 85.6 / 74.8 / 113.4 | 3.69 s |
+
+The reference rollback takes 0.5-0.9 s more than at step 10 (2.9-3.4 s):
+its unit work: two snapshots and the restart check that every
+rollback with file steps runs (`systemctl show` of every active service,
+`dpkg-query -S`; see the cost table above).
 
 ### For phase 2 (not now)
 
