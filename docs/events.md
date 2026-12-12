@@ -16,6 +16,12 @@ tx/<txid>/
                    whose files were not all saved, in the version before the
                    session (meta.json `packages.debs`), mode 0600
   shellrc          bash sessions only: the rcfile with the prompt marker and step hooks
+  systemd-before.txt  the units' state at the start (PID 1 is systemd only): written
+                   and synced before the command starts; also in rollback
+                   transactions, before their first unit action
+  systemd-after.txt   the same at the end (before the `final` events), when there is
+                   a before; in rollback transactions after their last unit action
+  systemd-cp-N.txt    at checkpoint N (before its event), the state `--to N` goes back to
   rollback.sh      mode 0700, written after meta.json at session end (`rollback TX
                    --script` rewrites it): the rollback plan as POSIX sh, reading
                    only `undo/` (invariant 4). Not part of the log: regenerated
@@ -31,6 +37,14 @@ tx/<txid>/
   completed        rollback transactions only: written by `rollback.sh --pending`
                    when it finished a rollback the binary did not (see Resuming)
 ```
+
+The `systemd-*.txt` files are text, one item per line (`src/units/systemd.zig`):
+the header `hostgraph systemd snapshot 1`, then `unit NAME LOAD ACTIVE SUB`
+for every unit `systemctl list-units --all` shows (with `LC_ALL=C`), and
+`link PATH<TAB>TARGET` for every symlink in `/etc/systemd/system` and
+`/run/systemd/system`, top level and in `*.wants`, `*.requires`,
+`*.upholds`. Rollback reads them (`docs/rollback.md` -> Units); a missing
+or unreadable file means units are not rolled back, and says so.
 
 `txid` is `YYYYMMDDTHHMMSS.mmmZ-xxxxxx` (UTC start time + 6 random hex), so
 txids sort by start time. The 6 hex digits are the short id shown in the
@@ -477,6 +491,11 @@ not be learned; rollback refuses paths on that device. `stats` also counts
 `final_ns` and `final_bytes_hashed`, and for record-only paths
 `record_only`, `record_only_bytes` and `final_record_only`.
 
+`systemd` (when PID 1 is systemd): `{"before", "after"}`, each `"saved"`
+or why that snapshot is missing (`systemctl` failed or timed out after
+20 s, the write failed). `stats` counts `systemd_snapshots` and
+`systemd_snapshot_ns`.
+
 `packages` (only when the session changed packages; written by a second
 atomic rewrite of `meta.json` after the `finished` one, so a crash between
 the two leaves a finished transaction without it, and the rollback
@@ -529,7 +548,15 @@ rollback did not put back), `dpkg_verify_as_before` (a count: lines on
 paths put back as they were, which differed from the package before the
 session already), `app_data` (what maintainer scripts wrote to
 application data, not restored) and `processes` (processes that still
-map or hold a file the rollback removed or replaced)), `resumes` (how many times a
+map or hold a file the rollback removed or replaced)), `units` (always:
+`not_handled`, only when units were not rolled back, says why, e.g. "PID
+1 is not systemd" or a missing snapshot;
+`same_boot`, `actions`: one object per action with `action` (`stop`,
+`start`, `restart`, `enable`, `disable`, `mask`, `unmask`,
+`daemon-reload`), `unit`, `reason`, `outcome` (`done`, `failed`,
+`not_needed`, `skipped`, `listed`: not done, `--no-units`) and `detail`;
+`left`: unit changes left as they are, with `unit`, `what`, `why`),
+`resumes` (how many times a
 later run continued it; `start` stays the first run's), `dir_times` (the
 plan steps, `times` kind, whose directory was unchanged since the session
 ended when the rollback started: decided once, before the first action,
@@ -570,6 +597,11 @@ it inverts):
   `flags_before`/`flags_new`;
 - putting a directory's times back (`times` plan step): `utimes` with
   `id` and `before`.
+
+Unit actions (`docs/rollback.md` -> Units) are logged as `exec` events
+with `step: 0`, the `systemctl` path and its `argv`, synced before the
+command runs; they carry no `rb_step`. `daemon-reload` and `is-active`
+are not logged.
 
 Its own entry changes carry `parent_before`/`to_parent_before` like a
 session's, but durably: the times record is on the step's write-ahead

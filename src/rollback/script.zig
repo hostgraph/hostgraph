@@ -37,7 +37,43 @@ pub const Options = struct {
     /// script's: "." for the session's own scripts, "../TXID" for a
     /// rollback's (docs/events.md -> Rollback transactions).
     blobs: []const u8 = ".",
+    /// The unit actions (src/units/rb.zig decides them when the script is
+    /// written; the script checks the live state before each).
+    units: ?Units = null,
 };
+
+/// A unit action of rollback.sh. `had_only`, `want_only` (enablement):
+/// "PATH TARGET" links the session left and the state before it has,
+/// beyond the other: the action runs while the former are there and the
+/// latter are not.
+pub const UnitAct = struct {
+    verb: []const u8,
+    unit: []const u8,
+    reason: []const u8,
+    runtime: bool = false,
+    /// Before the file steps (stops, disables) or after.
+    pre: bool,
+    had_only: []const []const u8 = &.{},
+    want_only: []const []const u8 = &.{},
+};
+
+pub const Units = struct {
+    /// The session's boot (`meta.json` host.boot_id): active states are
+    /// compared only within it.
+    boot_id: []const u8 = "",
+    /// `daemon-reload` after the files.
+    reload: bool = false,
+    acts: []const UnitAct = &.{},
+    /// Report lines: unit changes left as they are (D6).
+    left: []const []const u8 = &.{},
+};
+
+/// A unit name safe unquoted in the script (systemd escapes the rest).
+fn unitName(s: []const u8) bool {
+    if (s.len == 0 or s[0] == '-') return false;
+    for (s) |c| if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '-' or c == '_' or c == '@' or c == ':' or c == '\\')) return false;
+    return true;
+}
 
 /// The checkpoint a model's range starts at (`--to`), if any.
 pub fn checkpointOf(m: *const model.Model) ?model.Checkpoint {
@@ -195,6 +231,44 @@ const Gen = struct {
         try g.print("NPC={d}\n", .{c});
     }
 
+    /// Unit actions and run-config steps (docs/rollback.md -> Units).
+    fn units(g: *Gen) !void {
+        var rc: std.ArrayList(u8) = .empty;
+        for (g.p.steps, 0..) |s, i| {
+            const on = pathclass.classify(s.path) == .run_config or (if (s.from) |f| pathclass.classify(f) == .run_config else false);
+            if (!on) continue;
+            if (rc.items.len > 0) try rc.append(g.a, ' ');
+            try rc.print(g.a, "{d}", .{i});
+        }
+        try g.assign("RCSTEPS", rc.items, "\n");
+        const boot = if (g.m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
+        const u = g.o.units orelse Units{ .boot_id = boot };
+        try g.assign("S_BOOT", if (u.boot_id.len > 0) u.boot_id else boot, "\n");
+        try g.print("U_RELOAD={d}\n", .{@intFromBool(u.reload)});
+        var lines: std.ArrayList(u8) = .empty;
+        for (u.left) |l| try lines.print(g.a, "{s}\n", .{l});
+        try g.assign("U_LEFT", lines.items, "\n");
+        var n: usize = 0;
+        for (u.acts) |x| {
+            if (!unitName(x.unit)) continue;
+            try g.print("ua_{d}() {{ UV={s} UT={d} UP={s} UN=", .{ n, x.verb, @intFromBool(x.runtime), if (x.pre) "pre" else "post" });
+            try g.q(x.unit);
+            try g.w(" UR=");
+            try g.q(x.reason);
+            var hl: std.ArrayList(u8) = .empty;
+            for (x.had_only) |l| try hl.print(g.a, "{s}\n", .{l});
+            var wl: std.ArrayList(u8) = .empty;
+            for (x.want_only) |l| try wl.print(g.a, "{s}\n", .{l});
+            try g.w(" UH=");
+            try g.q(hl.items);
+            try g.w(" UW=");
+            try g.q(wl.items);
+            try g.w("; }\n");
+            n += 1;
+        }
+        try g.print("NUA={d}\n", .{n});
+    }
+
     /// "trace, root, started 2026-12-10 19:18:42 UTC"
     fn title(g: *Gen) ![]const u8 {
         const m = g.m;
@@ -234,6 +308,7 @@ const Gen = struct {
         }
         try g.assign("REFUSED", p.refused orelse "", "\n");
         try g.packages();
+        try g.units();
         try g.print("NSTEPS={d}\n", .{p.steps.len});
         try g.print("HAS_FINAL={d}\n", .{@intFromBool(m.has_final)});
         // Crashed sessions: a ctime at or after this changed after the

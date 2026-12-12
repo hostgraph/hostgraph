@@ -10,10 +10,10 @@ see Packages); systemd units, sysctl and network state follow.
 ## Commands
 
 ```
-hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts | --force] [--json]
+hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts | --force] [--no-units] [--json]
 hostgraph rollback TX --script      # write TX's rollback.sh and rollback-to-N.sh again
 hostgraph recover [--boot] [--install-unit]
-sh <state dir>/tx/TX/rollback.sh [--to N|LABEL] [--dry-run] [--skip-conflicts | --force]
+sh <state dir>/tx/TX/rollback.sh [--to N|LABEL] [--dry-run] [--skip-conflicts | --force] [--no-units]
 ```
 
 TX is a full txid, the short id `hostgraph list` shows, or a unique
@@ -28,7 +28,7 @@ of a real run (by default only conflicts, skipped and failed steps).
 | 1 | error: the rollback stopped and stays pending; the same command (or `hostgraph recover`) resumes it |
 | 2 | usage, or refused (running session, running or unfinished rollback, a chain rule, damaged files) |
 | 3 | conflicts: nothing was changed |
-| 4 | finished with exceptions: steps skipped (`--skip-conflicts`), verification found a mismatch, or packages are not as they were (a reinstall not done or failed, `dpkg --audit` or `dpkg-query` not clean) |
+| 4 | finished with exceptions: steps skipped (`--skip-conflicts`), verification found a mismatch, packages are not as they were (a reinstall not done or failed, `dpkg --audit` or `dpkg-query` not clean), or a unit action failed |
 
 A rollback refuses to run inside a session, while a session of the same
 state dir runs (it would race the rollback), while another rollback of
@@ -469,7 +469,8 @@ system user, unit links). dpkg renames each new file over the old one, so
 every old file is in the undo store, and the rollback puts them all back
 as files, the database with them, as one unit (phase 2, D5). No
 maintainer script runs, so no package has to support a downgrade.
-Services a postinst started keep running (they are step 11's).
+Services a postinst started are stopped (Units: "started by the
+session", or "its unit file goes" for an install).
 
 - **What changed** comes from the saved original of
   `/var/lib/dpkg/status` and its end content (saved at session end):
@@ -520,6 +521,108 @@ Services a postinst started keep running (they are step 11's).
   on a database conflict in every mode, reinstalls from `debs/` with the
   sha256 checked (not with `--pending`), and runs `dpkg --audit`.
 
+## Units
+
+What the session did to systemd units goes back with the files (phase
+2, step 11). `systemctl enable`, `disable`, `mask` and `start` act
+through PID 1: the links PID 1 makes are not seen by capture, and
+starting a unit is no file change at all. So a session records the
+state of the units instead (`docs/events.md` -> Transaction directory):
+`systemd-before.txt` at its start, `systemd-after.txt` at its end and
+`systemd-cp-N.txt` at each checkpoint, each the output of `systemctl
+list-units --all` (8-17 ms) and the unit links in `/etc/systemd/system`
+and `/run/systemd/system` (top level and `*.wants`, `*.requires`,
+`*.upholds`), read as symlinks. Enablement is these links, not
+`systemctl list-unit-files` (0.3-0.6 s: PID 1 scans every unit
+directory).
+
+**Which units (D6).** Only `.service`, `.socket`, `.timer` and `.path`
+units are started or stopped. A unit whose active state changed is
+acted on when the session named it: an argument of a `systemctl` the
+session ran (after the verb; a name without a type is a `.service`), or
+a unit whose file or drop-in the rollback changes. Others (pulled in by
+a target the session started, started by socket activation, by a timer
+or by another host process) are reported, not touched: "units: U:
+started during the session, not by the session (no daemon client of it
+named it)". Enablement follows the links: any link the session changed
+goes back, whoever made it.
+
+**Order.** In one rollback, after the conflict check (nothing is done to
+units when it stops on a conflict) and after the pending marker:
+
+1. stop units the session started (inactive before it; active at its
+   end, or failed: started, did not stay up), and units whose unit file
+   the rollback removes ("its unit file goes"), while they are active;
+2. disable what the session enabled (before the files: on systemd 255 a
+   disable fails once the unit file is gone, `docs/notes.md`);
+3. the file steps, then packages (reinstall, checks);
+4. stop again units of 1. that are active again (a reinstall's
+   postinst started them: "active again after the files");
+5. `daemon-reload` when unit files or links changed;
+6. the rest of the enablement: enable, unmask, mask, `--runtime`
+   variants; each only while the live links are as the session left
+   them (as before the session already: nothing to do; otherwise "not
+   done: its links changed after the session");
+7. start units the session stopped ("active before the session"), if
+   inactive;
+8. restart active services a restored file affects: its unit file or a
+   drop-in ("its unit file or a drop-in changed"), its `ExecStart*`,
+   `ExecReload`, `EnvironmentFiles`, `WorkingDirectory`,
+   `RootDirectory`, a file below its `ConfigurationDirectory` or
+   `StateDirectory` (and the other `*Directory` settings), or a file of
+   the package that ships its unit file (`dpkg-query -S`, `info/*.list`).
+   One `systemctl show` of every active service gives these. Units this
+   run started are not restarted again.
+
+Each action is checked against the live state just before it, so a rerun
+(or a resume) does what is left and nothing twice. The rollback logs each
+`systemctl` it runs as an `exec` event (synced, step 0) before running it,
+and takes its own `systemd-before.txt` and `systemd-after.txt`: a
+rollback of the rollback sees what it did (D3). Report lines: "units:
+stopped U (reason)", "units: V U failed: ..." (exit 4); `--json`: `units`
+(`docs/events.md` -> Rollback transactions); `--dry-run` lists the
+actions, restarts as "decided after the files".
+
+**`--no-units`** does none of 1, 2, 4, 6, 7, 8: the report lists each
+("units: not done (--no-units): stop U (reason)"). `daemon-reload` still
+runs (files changed under PID 1).
+
+**Another boot.** Active states are compared only in the session's boot
+(`meta.json` `host.boot_id`). After a reboot no unit is started or
+stopped for its state then: only the enablement goes back, and a unit
+whose enablement went back follows it (stopped when disabled or masked,
+started when enabled: "its enablement went back"). Configuration the
+session wrote in `/run` (the `run-config` class, `docs/path-classes.md`)
+is put back only in the same boot: after a reboot its steps count as
+done ("the reboot since the session discarded its changes in /run").
+
+**At boot** (`recover --boot`, `rollback.sh --pending`): the boot unit runs
+before `sysinit.target`; starts and stops are queued with `--no-block`
+(the jobs run after it), and nothing is restarted (services start after
+it, with the files put back).
+
+**`rollback.sh`** does the same with data decided when it is written (at
+session end, against the session's end state): the actions in order, the
+links each enablement expects (checked with `readlink`), the restart
+candidates (services active at session end that a restored file
+affects), the session's boot id and the `run-config` steps. It restarts
+only after it ran file steps itself. It needs `systemctl` and PID 1 to be
+systemd, else it says "units: not handled".
+
+Limits:
+
+- A chain (a rollback after an earlier one, `--to` then full) has no end
+  snapshot to compare with: units are judged by their state now.
+- Units named only through `Also=` of an enabled unit, or started as a
+  dependency of a named unit, count as not named.
+- Template instances (`foo@bar.service`) are handled by name like other
+  units; a session that changed only the template's drop-in restarts
+  only the instances that are active.
+- A `systemctl daemon-reexec`, `isolate` or a change of the default
+  target is not rolled back.
+- `systemctl edit` writes its drop-in itself: captured and restored like
+  any file (in `/run` as `run-config`), with a restart of the unit.
+
 ## Limits
 
 `rollback --dry-run` prints the general ones; the plan lists per path
@@ -536,7 +639,8 @@ what it leaves as it is and what it does not cover.
   rollback's times after `--to`; a directory moved only by an ancestor's
   rename has no `final` and keeps the rollback's times.
 - Running processes keep the old files open and mapped; a package
-  rollback names them (Packages), restarting services is step 11.
+  rollback names them (Packages). Services are restarted only when they
+  are tied to a restored file (Units).
 - Writes through fds opened before the session (inherited) and through
   `mmap` after the fd is closed are not seen; files restored from a
   `held` copy can contain part of a write.

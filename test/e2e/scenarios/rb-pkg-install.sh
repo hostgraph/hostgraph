@@ -83,7 +83,10 @@ assert pk['dpkg_query'] == 'as before' and pk['dpkg_audit'] == 'clean', pk
 assert pk['dpkg_verify_problems'] == [] and pk['reinstall'] == [], pk
 PY
     fi
-    systemctl stop hostgraph-testpkg.service > /dev/null 2>&1 || true
+    # The postinst started the service: the rollback stops it before its
+    # unit file goes.
+    grep -qx 'units: stopped hostgraph-testpkg.service (its unit file goes)' "$S/rb.out" || { cat "$S/rb.out"; die "$how: no stop line"; }
+    ! systemctl is-active --quiet hostgraph-testpkg.service || die "$how: the service still runs after the rollback"
     pkgstate > "$S/after"
     diff "$S/before" "$S/after" || { cat "$S/rb.out"; die "$how: package state differs after the rollback"; }
 done
@@ -102,6 +105,6 @@ grep -q '^packages: dpkg-query -W: as at checkpoint 1$' "$S/rb.out" || { cat "$S
 rc=0
 rb "$TX" > "$S/rb.out" 2>&1 || rc=$?
 [ $rc = 0 ] || { cat "$S/rb.out"; die "full rollback after --to 1: exit $rc"; }
-systemctl stop hostgraph-testpkg.service > /dev/null 2>&1 || true
+! systemctl is-active --quiet hostgraph-testpkg.service || die "full rollback after --to 1: the service still runs"
 pkgstate > "$S/after"
 diff "$S/before" "$S/after" || { cat "$S/rb.out"; die "full rollback after --to 1: package state differs"; }

@@ -38,6 +38,8 @@ r = json.load(open(sys.argv[1]))
 [q] = r['packages']['reinstall']
 assert q['outcome'] == 'reinstalled' and q['path'] == '/usr/share/hostgraph-testpkg/big.bin', q
 assert r['packages']['dpkg_query'] == 'as before' and r['exit'] == 0, r['packages']
+acts = [(x['action'], x['unit'], x['reason'], x['outcome']) for x in r['units']['actions']]
+assert ('stop', 'hostgraph-testpkg.service', 'started by the session', 'done') in acts, acts
 PY
     else
         sh "$(txdir)/rollback.sh" > "$S/rb.out" 2>&1 || rc=$?
@@ -45,7 +47,12 @@ PY
         grep -q '^packages: hostgraph-testpkg 1.0 reinstalled from .*/debs/hostgraph-testpkg_1.0_all.deb (/usr/share/hostgraph-testpkg/big.bin was not saved)$' "$S/rb.out" ||
             { cat "$S/rb.out"; die "sh: no reinstall line"; }
     fi
-    systemctl stop hostgraph-testpkg.service > /dev/null 2>&1 || true
+    # Stopped before the session, restarted by the upgrade's postinst:
+    # stopped again (also after the 1.0 reinstall's postinst started it).
+    ! systemctl is-active --quiet hostgraph-testpkg.service || { cat "$S/rb.out"; die "$how: the service still runs after the rollback"; }
+    if [ $how = sh ]; then
+        grep -qx 'units: stopped hostgraph-testpkg.service (started by the session)' "$S/rb.out" || { cat "$S/rb.out"; die "sh: no stop line"; }
+    fi
     pkgstate > "$S/after"
     diff "$S/before" "$S/after" || { cat "$S/rb.out"; die "$how: package state differs after the rollback"; }
     grep -qx 'setting = 1' /etc/hostgraph-testpkg/testpkg.conf || die "$how: conffile not back"
@@ -70,6 +77,6 @@ rc=0
 rb "$TX" > "$S/rb.out" 2>&1 || rc=$?
 [ $rc = 0 ] || { cat "$S/rb.out"; die "boot: the rollback after recover: exit $rc"; }
 grep -q '^packages: hostgraph-testpkg 1.0 reinstalled from ' "$S/rb.out" || { cat "$S/rb.out"; die "boot: no reinstall after recover"; }
-systemctl stop hostgraph-testpkg.service > /dev/null 2>&1 || true
+! systemctl is-active --quiet hostgraph-testpkg.service || { cat "$S/rb.out"; grep -H testpkg "$S"/state/tx/*/systemd-*.txt; die "boot: the service still runs"; }
 pkgstate > "$S/after"
 diff "$S/before" "$S/after" || die "boot: package state differs"

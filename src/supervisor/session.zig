@@ -41,6 +41,7 @@ const Stats = @import("../tx/stats.zig").Stats;
 const landlock = @import("../landlock.zig");
 const rollback_cmd = @import("../cmd/rollback.zig");
 const pkgend = @import("../pkg/end.zig");
+const units = @import("../units/systemd.zig");
 const control = @import("control.zig");
 const shellrc = @import("shellrc.zig");
 const procs_mod = @import("procs.zig");
@@ -158,6 +159,10 @@ const Meta = struct {
     devs: ?*const std.AutoHashMapUnmanaged(u64, capture.DevSeen) = null,
     /// `packages` (src/pkg/end.zig), raw JSON, once the session ended.
     packages_json: ?[]const u8 = null,
+    /// Why a systemd snapshot is missing (src/units/systemd.zig), if one is.
+    systemd_before: ?[]const u8 = null,
+    systemd_after: ?[]const u8 = null,
+    systemd_taken: bool = false,
 
     fn write(m: *const Meta, gpa: std.mem.Allocator) void {
         var buf: std.ArrayList(u8) = .empty;
@@ -251,6 +256,14 @@ const Meta = struct {
         try w.beginObject();
         inline for (@typeInfo(Stats).@"struct".field_names) |name| try w.fieldInt(name, @field(m.stats.*, name));
         try w.endObject();
+        if (m.systemd_taken) {
+            // Unit snapshots: "saved", or why not.
+            try w.key("systemd");
+            try w.beginObject();
+            try w.fieldStr("before", m.systemd_before orelse "saved");
+            if (m.end != null) try w.fieldStr("after", m.systemd_after orelse "saved");
+            try w.endObject();
+        }
         if (m.packages_json) |pj| {
             try w.key("packages");
             try w.rawValue(pj);
@@ -371,6 +384,13 @@ const Ctl = struct {
                 // A new capture interval, and the files held open for
                 // writing right now (synced before the reply).
                 capture.checkpointCapture(ctl.handler);
+                // Units at the checkpoint (`rollback --to N` goes back to them).
+                if (ctl.meta.systemd_before == null) {
+                    var nb: [40]u8 = undefined;
+                    const name = sys.bufPrintZ(&nb, "systemd-cp-{d}.txt", .{ctl.meta.checkpoints});
+                    if (snapshotUnits(ctl.gpa, ctl.meta.tx, ctl.handler.stats, name)) |why|
+                        sys.stderrPrint("hostgraph: checkpoint {d}: no unit snapshot ({s})\n", .{ ctl.meta.checkpoints, why });
+                }
                 return .{ .text = std.fmt.bufPrint(out, "ok {d} {d}", .{ ctl.meta.checkpoints, seq }) catch "ok" };
             },
             .end => {
@@ -556,6 +576,10 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         meta.landlock_rules = r.rules;
         meta.landlock_build_ns = r.build_ns;
     }
+    // Units before the session (active state, enablement links): durable
+    // before the session runs; its absence is recorded, never fatal.
+    meta.systemd_taken = true;
+    meta.systemd_before = snapshotUnits(gpa, &tx, &stats, "systemd-before.txt");
     meta.write(gpa);
 
     // Writable inherited fds: writes through them are never seen.
@@ -741,6 +765,8 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     }
 
     sys.close(listener);
+    // Units at the end, before `finished`.
+    meta.systemd_after = if (meta.systemd_before == null) snapshotUnits(gpa, &tx, &stats, "systemd-after.txt") else meta.systemd_before;
     // The end state of every touched path (rollback's expectations), then
     // one fdatasync for everything group-committed, before meta.json says
     // `finished`: a finished transaction always has its `final` events.
@@ -797,6 +823,16 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     sys.close(cgfd);
     removeCgroup(cg_path);
     return root_status;
+}
+
+fn snapshotUnits(gpa: std.mem.Allocator, tx: *Tx, stats: *Stats, name: [*:0]const u8) ?[]const u8 {
+    const t0 = @import("../tx/stats.zig").monoNs();
+    const why = units.save(gpa, tx.dirfd, name);
+    if (why == null) {
+        stats.systemd_snapshots += 1;
+        stats.systemd_snapshot_ns += @import("../tx/stats.zig").monoNs() - t0;
+    }
+    return why;
 }
 
 fn monoMs() i64 {

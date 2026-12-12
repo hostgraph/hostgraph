@@ -1,0 +1,176 @@
+# Units (docs/rollback.md -> Units). What the session did through
+# systemctl (PID 1 makes the links, starts and stops units) goes back:
+# enable, disable, mask, enable --runtime, start, stop. A drop-in the
+# session added goes and its unit is restarted; a file it wrote in
+# /run/systemd/system goes (run-config, same boot). A unit started during
+# the session but not named by it (pulled in by a target) is reported and
+# left. --no-units lists the unit actions and does none.
+source "$E2E/lib.sh"
+setup rb-units
+[ -d /run/systemd/system ] || skip "PID 1 is not systemd"
+U=hgt-rbu
+UD=/usr/local/lib/systemd/system
+UNITS="a b c d e f g h"
+# Remove on exit only what the scenario made.
+made_ud= made_parent=
+[ -d $UD ] || made_ud=1
+[ -d ${UD%/*} ] || made_parent=1
+units_cleanup() {
+    for x in $UNITS; do
+        systemctl stop $U-$x.service > /dev/null 2>&1 || true
+        systemctl disable $U-$x.service > /dev/null 2>&1 || true
+        systemctl disable --runtime $U-$x.service > /dev/null 2>&1 || true
+        systemctl unmask $U-$x.service > /dev/null 2>&1 || true
+    done
+    systemctl stop $U.target > /dev/null 2>&1 || true
+    rm -f $UD/$U-*.service $UD/$U.target
+    rm -rf /etc/systemd/system/$U-*.service.d /run/systemd/system/$U-*
+    [ -z "$made_ud" ] || rmdir $UD 2> /dev/null || true
+    [ -z "$made_parent" ] || rmdir ${UD%/*} 2> /dev/null || true
+    systemctl daemon-reload || true
+    systemctl reset-failed > /dev/null 2>&1 || true
+    return 0
+}
+CLEANUP_HOOK=units_cleanup
+
+# The units' state: active, enabled, and every link or file of theirs in
+# the unit directories.
+state() {
+    for x in $UNITS; do
+        [ "${1:-}" = "$x" ] && continue
+        printf '%s %s %s\n' $x "$(systemctl is-active $U-$x.service)" "$(systemctl is-enabled $U-$x.service 2>&1)"
+    done
+    find /etc/systemd/system /run/systemd/system -name "$U*" -printf '%p %l\n' | sort
+}
+pidof_unit() { systemctl show -p MainPID --value "$1"; }
+
+session() {
+    hg -- bash -c "
+        systemctl enable $U-a.service 2> /dev/null &&
+        systemctl disable $U-b.service 2> /dev/null &&
+        systemctl mask $U-c.service 2> /dev/null &&
+        systemctl start $U-d.service &&
+        systemctl stop $U-e.service &&
+        systemctl enable --runtime $U-g.service 2> /dev/null &&
+        systemctl start $U.target &&
+        mkdir -p /etc/systemd/system/$U-h.service.d &&
+        printf '[Service]\nEnvironment=HGT=1\n' > /etc/systemd/system/$U-h.service.d/override.conf &&
+        mkdir -p /run/systemd/system/$U-d.service.d &&
+        printf '[Service]\nEnvironment=HGT=2\n' > /run/systemd/system/$U-d.service.d/run.conf &&
+        systemctl daemon-reload && systemctl restart $U-h.service" > "$S/session.out" 2>&1 ||
+        { cat "$S/session.out"; die "session failed"; }
+}
+
+prepare() {
+    units_cleanup
+    mkdir -p $UD
+    for x in $UNITS; do
+        printf '[Unit]\nDescription=Hostgraph e2e %s\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' $x > $UD/$U-$x.service
+    done
+    printf '[Unit]\nDescription=Hostgraph e2e target\nWants=%s-f.service\n' $U > $UD/$U.target
+    systemctl daemon-reload
+    systemctl enable $U-b.service 2> /dev/null
+    systemctl start $U-e.service $U-h.service
+    state > "$S/before"
+}
+
+expect() {
+    grep -qxF -- "$1" "$S/rb.out" || { cat "$S/rb.out"; die "$2: no line: $1"; }
+}
+
+# 1. The binary.
+prepare
+H_PID=$(pidof_unit $U-h.service)
+session
+TX=$(basename "$(txdir)")
+for f in systemd-before.txt systemd-after.txt; do [ -s "$(txdir)/$f" ] || die "no $f"; done
+grep -q "^link /etc/systemd/system/multi-user.target.wants/$U-a.service	" "$(txdir)/systemd-after.txt" || die "systemd-after.txt has no link of a"
+rb "$TX" --dry-run > "$S/dry.out" 2>&1 || { cat "$S/dry.out"; die "dry run failed"; }
+grep -qxF "  units: stop $U-d.service (started by the session)" "$S/dry.out" || { cat "$S/dry.out"; die "dry run: no stop line"; }
+grep -qxF "  units: disable $U-a.service (enabled by the session)" "$S/dry.out" || { cat "$S/dry.out"; die "dry run: no disable line"; }
+rc=0
+rb "$TX" > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb.out"; die "rollback: exit $rc"; }
+expect "units: stopped $U-d.service (started by the session)" binary
+expect "units: disabled $U-a.service (enabled by the session)" binary
+expect "units: disabled $U-g.service (enabled by the session)" binary
+expect "units: enabled $U-b.service (disabled by the session)" binary
+expect "units: unmasked $U-c.service (masked by the session)" binary
+expect "units: started $U-e.service (active before the session)" binary
+expect "units: restarted $U-h.service (its unit file or a drop-in changed)" binary
+expect "units: $U-f.service: started during the session, not by the session (no daemon client of it named it)" binary
+systemctl is-active --quiet $U-f.service || die "f was stopped (not the session's to stop)"
+state f > "$S/after"
+grep -v "^f " "$S/before" | diff - "$S/after" || die "binary: units not as before"
+systemctl show -p Environment --value $U-h.service | grep -q HGT && die "h still has the session's drop-in"
+[ "$(pidof_unit $U-h.service)" != "$H_PID" ] || die "h was not restarted"
+[ ! -e /run/systemd/system/$U-d.service.d ] || die "the session's run-config drop-in is still there"
+# The rollback transaction logs its systemctl calls and has its own snapshots.
+RTX=$(ls -d "$STATE"/tx/* | LC_ALL=C sort | tail -n 1)
+grep -q '"op":"exec","path":"[^"]*systemctl","argv":\["[^"]*systemctl","stop","'$U-d.service'"\]' "$RTX/events.jsonl" || die "the rollback did not log its stop"
+[ -s "$RTX/systemd-before.txt" ] && [ -s "$RTX/systemd-after.txt" ] || die "the rollback transaction has no unit snapshots"
+
+# 2. --no-units: listed, nothing done to units (the files go back).
+prepare
+session
+TX=$(basename "$(txdir)")
+rc=0
+rb "$TX" --no-units > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb.out"; die "--no-units: exit $rc"; }
+expect "units: not done (--no-units): stop $U-d.service (started by the session)" --no-units
+expect "units: not done (--no-units): enable $U-b.service (disabled by the session)" --no-units
+systemctl is-active --quiet $U-d.service || die "--no-units stopped d"
+systemctl is-enabled --quiet $U-a.service || die "--no-units disabled a"
+[ ! -e /etc/systemd/system/$U-h.service.d ] || die "--no-units: the drop-in (a file) is still there"
+
+# 3. rollback.sh: the same, without the binary's live plan.
+prepare
+H_PID=$(pidof_unit $U-h.service)
+session
+sh -n "$(txdir)/rollback.sh" || die "rollback.sh: syntax"
+sh "$(txdir)/rollback.sh" --dry-run > "$S/dry.out" 2>&1 || { cat "$S/dry.out"; die "rollback.sh --dry-run failed"; }
+grep -qxF "  units: stop $U-d.service (started by the session)" "$S/dry.out" || { cat "$S/dry.out"; die "rollback.sh dry run: no stop line"; }
+rc=0
+sh "$(txdir)/rollback.sh" > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb.out"; die "rollback.sh: exit $rc"; }
+expect "units: stopped $U-d.service (started by the session)" rollback.sh
+expect "units: disabled $U-a.service (enabled by the session)" rollback.sh
+expect "units: disabled $U-g.service (enabled by the session)" rollback.sh
+expect "units: enabled $U-b.service (disabled by the session)" rollback.sh
+expect "units: unmasked $U-c.service (masked by the session)" rollback.sh
+expect "units: started $U-e.service (active before the session)" rollback.sh
+expect "units: restarted $U-h.service (its unit file or a drop-in changed)" rollback.sh
+expect "units: $U-f.service: started during the session, not by the session (no daemon client of it named it)" rollback.sh
+state f > "$S/after"
+grep -v "^f " "$S/before" | diff - "$S/after" || die "rollback.sh: units not as before"
+[ "$(pidof_unit $U-h.service)" != "$H_PID" ] || die "rollback.sh: h was not restarted"
+[ ! -e /run/systemd/system/$U-d.service.d ] || die "rollback.sh: the run-config drop-in is still there"
+# A second run finds everything done.
+rc=0
+sh "$(txdir)/rollback.sh" > "$S/rb2.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb2.out"; die "rollback.sh again: exit $rc"; }
+grep -q '^units: \(stopped\|started\|enabled\|disabled\|restarted\)' "$S/rb2.out" && { cat "$S/rb2.out"; die "rollback.sh again acted on units"; }
+true
+
+# 4. At boot: the rollback is killed after its file steps (its stops and
+# disables are done); `recover --boot` finishes it: the rest of the
+# enablement, starts without waiting
+# for the job (--no-block), no restarts.
+prepare
+session
+TX=$(basename "$(txdir)")
+rc=0
+rb "$TX" --test-crash-at after-end-times > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 137 ] || { cat "$S/rb.out"; die "boot: rollback exit $rc, want the kill (137)"; }
+systemctl is-active --quiet $U-d.service && die "boot: d not stopped before the files"
+[ "$(systemctl is-enabled $U-a.service 2>&1)" = disabled ] || die "boot: a not disabled before the files"
+rc=0
+"$HG_BIN" recover --boot > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb.out"; die "boot: recover exit $rc"; }
+expect "units: enabled $U-b.service (disabled by the session)" boot
+expect "units: started $U-e.service (active before the session)" boot
+grep -q "^units: restarted" "$S/rb.out" && { cat "$S/rb.out"; die "boot: restarted at boot"; }
+for i in $(seq 50); do systemctl is-active --quiet $U-e.service && break; sleep 0.1; done
+state f > "$S/after"
+grep -v "^f " "$S/before" | diff - "$S/after" || die "boot: units not as before"
+true

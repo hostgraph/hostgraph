@@ -425,6 +425,55 @@ every link) 30.7 s.
 `rollback.sh` of the crash workload with the package install (3412
 steps) on hg-sandbox: 242 s (3373 steps without it: 228 s).
 
+### Units (phase 2, step 11)
+
+Cost of the unit snapshot each session takes at start, end and every
+checkpoint (`src/units/systemd.zig`), against the alternative phase-2.md
+named (`systemctl list-unit-files`), per call, warm, five runs:
+
+| Machine | `list-unit-files` | `list-units --all` | `systemctl show` of every active service (rollback restarts) |
+|---|---|---|---|
+| hg-sandbox (systemd 259) | 595-617 ms | 13-17 ms | 190 ms |
+| hg-u24 (systemd 255) | 479-508 ms | 8-13 ms | 196 ms |
+| hg-deb13 (systemd 257) | 289-315 ms | 15 ms | 164 ms |
+
+`list-unit-files` makes PID 1 scan every unit directory; the links in
+`/etc/systemd/system` and `/run/systemd/system` say the same about
+enablement (what a session can change) at a fraction of the cost, so the
+snapshot reads them as symlinks. Not covered: user units
+(`systemctl --user`, `--global`: `/etc/systemd/user`), which step 11 does
+not handle.
+
+**systemd 255 cannot disable a unit whose file is gone.** On hg-u24
+(Ubuntu 24.04, systemd 255.4):
+
+```
+printf '[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/x.service
+systemctl enable x.service; rm /etc/systemd/system/x.service
+systemctl disable x.service   # "Unit file x.service does not exist.", rc 1, the link stays
+```
+
+systemd 257 (hg-deb13) and 259 (hg-sandbox) remove the dangling link
+(rc 0). So a rollback disables before its file steps remove unit files
+(`docs/rollback.md` -> Units, order).
+
+`apt-get install apache2` in a session, rolled back with nothing stopped
+by hand (hg-sandbox 2.69 s, hg-u24 2.39 s, hg-deb13 10.87 s for the whole
+rollback): `apache2.service` and `apache-htcacheclean.service` stopped
+("its unit file goes"), no apache2 process left, port 80 free,
+`dpkg-query -W` and `dpkg --verify` as before, fingerprints identical.
+`packagekit.service`, started by apt's D-Bus hook during the session on
+the Ubuntu machines, is reported and left running (D6).
+
+A unit the session started that did not stay up (inactive before,
+`failed` at the end; e.g. systemd's start rate limit, 5 starts in 10 s)
+counts as started by the session: a reinstall that starts it again is
+followed by a stop.
+
+`systemctl enable` and friends make their links through PID 1 (D-Bus),
+so seccomp does not see them; `deb-systemd-helper` (maintainer scripts)
+makes its links itself, so those are captured as file changes too.
+
 ### Record-only classes (phase 2, step 9)
 
 `test/bench/apt-install.sh apache2 3` after step 9 (log, runtime,

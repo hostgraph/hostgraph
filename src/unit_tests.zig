@@ -3,6 +3,8 @@
 
 test {
     _ = @import("supervisor/filter.zig");
+    _ = @import("units/systemd.zig");
+    _ = @import("units/rb.zig");
     _ = @import("supervisor/syscalls.zig");
     _ = @import("supervisor/procs.zig");
     _ = @import("supervisor/control.zig");

@@ -150,6 +150,9 @@ pub const Run = struct {
     /// whatever the mode (maintainer scripts changed files no package
     /// lists, /etc/passwd, unit links: no mode can split them from it).
     pkg_conflict: ?usize = null,
+    /// The host rebooted since the session: steps on run-config paths
+    /// count as done (src/pathclass.zig).
+    boot_changed: bool = false,
     /// Regular files this run unlinked or renamed over (their last name
     /// gone): a process may still map or hold one (packages: reported).
     gone: std.ArrayList(Gone) = .empty,
@@ -607,11 +610,20 @@ pub const Run = struct {
     /// Evaluate step i (see the table in plan.zig).
     pub fn evaluate(r: *Run, i: usize) Error!Verdict {
         if (r.blocked.len > 0) if (r.blocked[i]) |why| return conflict(why, false);
+        // Configuration in /run after a reboot: the boot rebuilt /run, the
+        // session's changes there are gone (docs/path-classes.md).
+        if (r.boot_changed and isRunConfig(r.p.steps[i])) return .{ .done = "the reboot since the session discarded its changes in /run" };
         const v = try r.evaluateStep(i);
         // The package database changed after the session: overwriting it
         // would corrupt it for that change (docs/rollback.md -> Packages).
         if (v == .conflict and isDpkgDb(r.p.steps[i])) return conflict(v.conflict.why, false);
         return v;
+    }
+
+    fn isRunConfig(s: Step) bool {
+        if (pathclass.classify(s.path) == .run_config) return true;
+        if (s.from) |f| if (pathclass.classify(f) == .run_config) return true;
+        return false;
     }
 
     fn isDpkgDb(s: Step) bool {
@@ -1882,7 +1894,8 @@ pub const Run = struct {
         @memset(ok, true);
         @memset(check_content, false);
         for (r.p.steps, r.status) |s, st| {
-            const good = st.tag == .ran or st.tag == .done or st.tag == .forced;
+            // run-config after a reboot: not put back, not checked.
+            const good = (st.tag == .ran or st.tag == .done or st.tag == .forced) and !(r.boot_changed and isRunConfig(s));
             inline for (.{ "obj", "other" }) |f| {
                 const x: ?u32 = @field(s, f);
                 if (x) |o| {
@@ -2151,6 +2164,15 @@ pub const Log = struct {
         try l.noteDev(id, dir);
         try l.touch(dir);
         return .{ .id = id, .atime = event.Time.of(&stx.atime), .mtime = event.Time.of(&stx.mtime), .ctime = event.Time.of(&stx.ctime) };
+    }
+
+    /// A command the rollback runs that changes the host outside files
+    /// (`systemctl stop x`): an `exec` event, synced before it runs, so a
+    /// rollback of this rollback knows which units are its (D6).
+    pub fn command(l: *Log, path: []const u8, argv: []const []const u8) Error!void {
+        var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .exec, .path = path };
+        e.argv = argv;
+        try l.emit(e, true);
     }
 
     fn emit(l: *Log, e: event.Event, sync: bool) Error!void {

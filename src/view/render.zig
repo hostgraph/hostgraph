@@ -590,6 +590,7 @@ fn classTag(class: pathclass.Class) []const u8 {
         .dpkg_db => " [dpkg-db]",
         .log => " [log]",
         .runtime => " [runtime]",
+        .run_config => " [run-config]",
         .shell_history => " [shell-history]",
         .cache => " [cache]",
     };

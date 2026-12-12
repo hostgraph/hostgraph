@@ -13,6 +13,9 @@ pub const Class = enum {
     dpkg_db,
     log,
     runtime,
+    /// Configuration in /run (`systemctl --runtime`, generated units):
+    /// restored only while the host has not rebooted since the session.
+    run_config,
     shell_history,
     cache,
     app_data,
@@ -23,6 +26,7 @@ pub const Class = enum {
             .dpkg_db => "dpkg-db",
             .log => "log",
             .runtime => "runtime",
+            .run_config => "run-config",
             .shell_history => "shell-history",
             .cache => "cache",
             .app_data => "app-data",
@@ -45,6 +49,9 @@ pub const Restore = enum {
     yes,
     /// restored together with the packages that own it (phase 2)
     with_packages,
+    /// restored while the boot is the session's (`boot_id`); after a
+    /// reboot the boot rebuilt it
+    same_boot,
     never,
 };
 
@@ -61,6 +68,7 @@ pub fn policy(c: Class) Policy {
         .dpkg_db => .{ .show = .collapsed, .restore = .with_packages, .note = "restored with its packages" },
         .log => .{ .show = .collapsed, .restore = .never, .note = "never restored" },
         .runtime => .{ .show = .hidden, .restore = .never, .note = "never restored" },
+        .run_config => .{ .show = .shown, .restore = .same_boot, .note = "restored within the same boot" },
         .shell_history => .{ .show = .hidden, .restore = .never, .note = "never restored" },
         .cache => .{ .show = .hidden, .restore = .never, .note = "never restored" },
         .app_data => .{ .show = .marked, .restore = .never, .note = "application data, never restored" },
@@ -102,6 +110,16 @@ pub const app_data_dirs = [_][]const u8{
 pub const package_state = [_][]const u8{
     "/var/cache/debconf", // the debconf database (config.dat, templates.dat, passwords.dat)
     "/var/lib/apt/extended_states", // apt's automatically-installed marks
+    "/var/lib/ucf", // ucf's registry and hashes of the conffiles it manages
+    "/var/lib/systemd/deb-systemd-helper-enabled", // what maintainer scripts enabled
+    "/var/lib/systemd/deb-systemd-helper-masked", // and masked
+};
+
+/// Configuration in /run that rollback restores within the same boot
+/// (docs/path-classes.md -> run-config). Daemon state in /run (pid files,
+/// sockets, generated units) is not configuration and stays runtime.
+pub const run_config_dirs = [_][]const u8{
+    "/run/systemd/system", // `systemctl --runtime`, runtime unit files and drop-ins
 };
 
 /// Dependency lock files of software projects (`<name>.lock`): content,
@@ -119,6 +137,7 @@ pub const rules = blk: {
     // Trees first, then names: a lock file in a cache or log tree belongs
     // to that tree, and a name rule never decides a path inside a
     // record-only tree (capture relies on it: subtreeRecordOnly).
+    for (run_config_dirs) |d| r = r ++ [_]Rule{.{ .class = .run_config, .match = .{ .tree = d } }};
     r = r ++ [_]Rule{
         .{ .class = .runtime, .match = .{ .tree = "/run" } },
         .{ .class = .runtime, .match = .{ .tree = "/var/run" } },
@@ -256,6 +275,18 @@ test classify {
     try t.expectEqual(Class.log, classify("/var/log/x.lock"));
     try t.expectEqual(Class.runtime, classify("/run/x/Cargo.lock"));
     try t.expectEqual(Class.cache, classify("/var/cache/x/Cargo.lock"));
+    // Step 11: ucf and deb-systemd-helper state are package state; runtime
+    // unit configuration is restored within the same boot.
+    try t.expectEqual(Class.dpkg_db, classify("/var/lib/ucf/hashfile"));
+    try t.expectEqual(Class.dpkg_db, classify("/var/lib/systemd/deb-systemd-helper-enabled/multi-user.target.wants/x.service"));
+    try t.expectEqual(Class.dpkg_db, classify("/var/lib/systemd/deb-systemd-helper-masked/x.service"));
+    try t.expectEqual(Class.system, classify("/var/lib/systemd/timers/stamp-x.timer"));
+    try t.expectEqual(Class.run_config, classify("/run/systemd/system/x.service.d/override.conf"));
+    try t.expectEqual(Class.runtime, classify("/run/systemd/transient/run-x.service"));
+    try t.expectEqual(Class.runtime, classify("/run/systemd/generator/x.mount"));
+    try t.expect(!recordOnly(.run_config));
+    try t.expect(!subtreeRecordOnly("/run"));
+    try t.expect(subtreeRecordOnly("/run/user"));
 }
 
 test subtreeRecordOnly {

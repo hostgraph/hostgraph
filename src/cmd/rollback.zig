@@ -31,13 +31,17 @@ const pathclass = @import("../pathclass.zig");
 const exec = @import("../rollback/exec.zig");
 const live = @import("../rollback/live.zig");
 const script = @import("../rollback/script.zig");
+const unitsrb = @import("../units/rb.zig");
+const systemd = @import("../units/systemd.zig");
 const Value = model.Value;
 
 pub const usage_rollback =
-    \\  hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts | --force] [--json]
+    \\  hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts | --force] [--no-units] [--json]
     \\                                 undo a transaction (TX: id, short id, prefix),
     \\                                 or only back to checkpoint N;
-    \\                                 -v and --dry-run print every step
+    \\                                 -v and --dry-run print every step;
+    \\                                 --no-units: no unit is stopped, started,
+    \\                                 restarted, enabled or disabled (listed)
     \\  hostgraph rollback TX --script  write TX's rollback.sh (and rollback-to-N.sh) again
     \\                                 (sh, no hostgraph needed)
     \\
@@ -70,6 +74,8 @@ const Opts = struct {
     script: bool = false,
     /// `recover --boot`: no package is reinstalled (the report says how).
     boot: bool = false,
+    /// `--no-units`: unit actions are listed, not done (docs/rollback.md -> Units).
+    no_units: bool = false,
 };
 
 /// Pending rollbacks, whatever the state dir: what `hostgraph recover`
@@ -105,6 +111,8 @@ fn parse(args: []const [*:0]const u8) ?Opts {
             modes += 1;
         } else if (std.mem.eql(u8, a, "--json")) {
             o.json = true;
+        } else if (std.mem.eql(u8, a, "--no-units")) {
+            o.no_units = true;
         } else if (std.mem.eql(u8, a, "--script")) {
             o.script = true;
         } else if (std.mem.eql(u8, a, "-v") or std.mem.eql(u8, a, "--verbose")) {
@@ -500,7 +508,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     const p = planmod.plan(m, .{}) catch return EXIT_ERROR;
     if (p.refused) |why| {
         if (o.json) {
-            emitJson(a, m, p, null, id, null, 0, null, &.{}, null, EXIT_USAGE);
+            emitJson(a, m, p, null, id, null, 0, null, &.{}, null, null, EXIT_USAGE);
         } else sys.stderrPrint("hostgraph: rollback of {s} refused: {s}\n", .{ id, why });
         return EXIT_USAGE;
     }
@@ -513,6 +521,9 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         r.pkg_paths = pkgrb.ownedPaths(a, m, txdir, ch);
     };
     const pk_items: []pkgrb.Item = if (pk) |x| pkgrb.items(a, txdir, m.meta, x.need) else &.{};
+    // Units: the session's start and end snapshots against the live state.
+    var up = unitsrb.prepare(a, m, p, txdir, .{ .no_units = o.no_units, .at_boot = o.boot });
+    r.boot_changed = !up.same_boot;
     r.crash = o.test_crash;
     if (o.resume_only) {
         // `recover`, also at boot (console): show that it is working.
@@ -547,17 +558,20 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // A resumed rollback is finished even when nothing is left to do.
     // Nothing to do but a package to reinstall (a run that ended with it
     // not reinstalled): the run goes on to the packages.
-    const nothing = todo == 0 and unfinished == null and (pk_items.len == 0 or conflicts > 0);
+    // So are unit actions without any file step (`systemctl enable x`).
+    const units_todo = unitsrb.pending(&up);
+    const nothing = todo == 0 and unfinished == null and ((pk_items.len == 0 and !units_todo) or conflicts > 0);
     if (o.dry_run or nothing or (conflicts > 0 and (o.mode == .stop or r.pkg_conflict != null))) {
         const code: u8 = if (conflicts > 0) EXIT_CONFLICTS else EXIT_OK;
         if (o.json) {
-            emitJson(a, m, p, r.status, id, null, conflicts, null, &.{}, null, code);
+            emitJson(a, m, p, r.status, id, null, conflicts, null, &.{}, null, unitsJson(a, &up), code);
             return code;
         }
         var txt: std.ArrayList(u8) = .empty;
         header(&txt, a, m, p, id, r.zone, o.dry_run) catch return EXIT_ERROR;
         txt.appendSlice(a, chain.rebuilt) catch {};
         packagesHeader(&txt, a, m, pk, pk_items);
+        unitsrb.planText(&up, &txt, o.dry_run);
         if (o.dry_run or o.verbose) {
             planmod.body(&txt, a, m, p, r.status, r.zone) catch return EXIT_ERROR;
             if (o.dry_run) txt.appendSlice(a, planmod.limits_text) catch {};
@@ -592,7 +606,14 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         out(txt.items);
         return code;
     }
-    return execute(gpa, a, o, m, p, &r, id, unfinished, chain.rebuilt, pk, pk_items);
+    return execute(gpa, a, o, m, p, &r, id, unfinished, chain.rebuilt, pk, pk_items, &up);
+}
+
+fn unitsJson(a: std.mem.Allocator, up: *const unitsrb.Prep) ?[]const u8 {
+    var jb: std.ArrayList(u8) = .empty;
+    var w = json.W{ .buf = &jb, .gpa = a };
+    unitsrb.writeJson(up, &w) catch return null;
+    return jb.items;
 }
 
 /// "before the session", or "at checkpoint 1" (`--to`).
@@ -938,6 +959,8 @@ const MetaW = struct {
     to: ?model.Checkpoint = null,
     /// `packages`: reinstalls and checks after a package rollback (raw JSON).
     packages: ?[]const u8 = null,
+    /// Unit actions (src/units/rb.zig), raw JSON.
+    units: ?[]const u8 = null,
 
     const Summary = struct { steps: usize, ran: usize, done: usize, skipped: usize, failed: usize, verified: usize, mismatches: usize };
 
@@ -1017,6 +1040,10 @@ const MetaW = struct {
             try w.key("packages");
             try w.rawValue(pj);
         }
+        if (mw.units) |uj| {
+            try w.key("units");
+            try w.rawValue(uj);
+        }
         if (mw.summary) |s| {
             try w.key("summary");
             try w.beginObject();
@@ -1044,7 +1071,7 @@ fn cstr(b: []const u8) []const u8 {
     return b[0 .. std.mem.findScalar(u8, b, 0) orelse b.len];
 }
 
-fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, unfinished: ?Unfinished, rebuilt: []const u8, pk: ?txpkg.Result, pk_items: []pkgrb.Item) u8 {
+fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, unfinished: ?Unfinished, rebuilt: []const u8, pk: ?txpkg.Result, pk_items: []pkgrb.Item, up: *unitsrb.Prep) u8 {
     txmod.mkdirP(o.state_dir, 0o700) catch return refuse("cannot create {s}", .{o.state_dir});
     const lockp = std.fmt.allocPrintSentinel(a, "{s}/rollback.lock", .{o.state_dir}, 0) catch return EXIT_ERROR;
     const lockfd = sys.open(lockp, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o600) catch return refuse("cannot open {s}", .{lockp});
@@ -1089,6 +1116,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         header(&hl, a, m, p, id, r.zone, false) catch {};
         hl.appendSlice(a, rebuilt) catch {};
         packagesHeader(&hl, a, m, pk, pk_items);
+        unitsrb.planText(up, &hl, false);
         if (unfinished != null and !o.mode_given and o.mode != .stop) hl.print(a, "  (as it started: --{s})\n", .{if (o.mode == .force) "force" else "skip-conflicts"}) catch {};
         if (installUnit(a)) |msg| hl.print(a, "{s}\n", .{msg}) catch {};
         out(hl.items);
@@ -1165,6 +1193,12 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
             code = EXIT_ERROR;
         };
     }
+    // This rollback's own unit snapshots (D3: a rollback of it acts on
+    // the units it stopped and started); the first run's start stays.
+    if (unfinished == null and up.sc != null) _ = systemd.save(gpa, rtx.dirfd, "systemd-before.txt");
+    // Units the session started (and disables, see Plan.disable): before
+    // any file step, so a unit cannot undo what the files put back.
+    if (code == EXIT_OK) unitsrb.stopPhase(up, &lg);
     if (code == EXIT_OK) r.run(&lg) catch |e| {
         sys.stderrPrint("hostgraph: rollback stopped: {s}\n", .{@errorName(e)});
         code = EXIT_ERROR;
@@ -1182,6 +1216,14 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     if (code == EXIT_OK) if (pk) |x| {
         pkg_ok = packagesAfter(a, &pkg_txt, &mw, m, p, r, x, pk_items, if (locks) |*l| l else null, o.boot, mism.items);
     };
+    // Units after the files: reload, enablement, starts, restarts.
+    var units_txt: std.ArrayList(u8) = .empty;
+    if (code == EXIT_OK) {
+        unitsrb.afterPhase(up, &lg, p, r.status, r.acted orelse &.{});
+        unitsrb.resultText(up, &units_txt);
+        if (up.sc != null) _ = systemd.save(gpa, rtx.dirfd, "systemd-after.txt");
+    }
+    mw.units = unitsJson(a, up);
     var sum = MetaW.Summary{ .steps = p.steps.len, .ran = 0, .done = 0, .skipped = 0, .failed = 0, .verified = verified, .mismatches = mism.items.len };
     for (r.status) |s| switch (s.tag) {
         .ran, .forced => sum.ran += 1,
@@ -1190,7 +1232,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         .failed => sum.failed += 1,
         .todo => {},
     };
-    if (code == EXIT_OK and (sum.skipped > 0 or mism.items.len > 0 or !pkg_ok)) code = EXIT_INCOMPLETE;
+    if (code == EXIT_OK and (sum.skipped > 0 or mism.items.len > 0 or !pkg_ok or !up.ok)) code = EXIT_INCOMPLETE;
     mw.summary = sum;
     mw.end = sys.clockRealtime();
     mw.exit_code = code;
@@ -1208,7 +1250,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     }
 
     if (o.json) {
-        emitJson(a, m, p, r.status, id, rtx.id, 0, verified, mism.items, mw.packages, code);
+        emitJson(a, m, p, r.status, id, rtx.id, 0, verified, mism.items, mw.packages, mw.units, code);
         return code;
     }
     var txt: std.ArrayList(u8) = .empty;
@@ -1218,6 +1260,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     out(txt.items);
     for (mism.items) |x| out(std.fmt.allocPrint(a, "verify: {s}: {s}\n", .{ x.path, x.why }) catch "");
     out(pkg_txt.items);
+    out(units_txt.items);
     const word = switch (code) {
         EXIT_OK => "rolled back",
         EXIT_INCOMPLETE => "rolled back with exceptions",
@@ -1259,14 +1302,14 @@ pub fn writeScript(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8
         const m = try model.load(gpa, meta_bytes, ev_bytes);
         defer m.deinit();
         const p = try planmod.plan(m, .{});
-        try writeScriptFile(gpa, dirfd, "rollback.sh", m, p, ".");
+        try writeScriptFile(gpa, dirfd, "rollback.sh", m, p, ".", txdir);
         break :blk try a.dupe(model.Checkpoint, m.checkpoints.items);
     };
     for (cps) |c| {
         const m = try model.loadRange(gpa, meta_bytes, ev_bytes, .{ .after = c.seq });
         defer m.deinit();
         const p = try planmod.plan(m, .{});
-        try writeScriptFile(gpa, dirfd, try std.fmt.allocPrint(a, "rollback-to-{d}.sh", .{c.n}), m, p, ".");
+        try writeScriptFile(gpa, dirfd, try std.fmt.allocPrint(a, "rollback-to-{d}.sh", .{c.n}), m, p, ".", txdir);
     }
     try sys.fsync(dirfd);
     return gpa.dupe(u8, try std.fmt.allocPrint(a, "{s}/rollback.sh", .{txdir}));
@@ -1276,18 +1319,21 @@ pub fn writeScript(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8
 /// into its transaction directory; the saved originals stay in the
 /// session's (`../TXID`).
 fn writeOwnScript(gpa: std.mem.Allocator, a: std.mem.Allocator, dirfd: sys.fd_t, m: *const model.Model, p: planmod.Plan, id: []const u8) !void {
-    try writeScriptFile(gpa, dirfd, "rollback.sh", m, p, try std.fmt.allocPrint(a, "../{s}", .{id}));
+    try writeScriptFile(gpa, dirfd, "rollback.sh", m, p, try std.fmt.allocPrint(a, "../{s}", .{id}), try std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, id }));
     try sys.fsync(dirfd);
 }
 
 /// One script, written to `name`.tmp, synced, renamed (the directory is
 /// the caller's to sync).
-fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m: *const model.Model, p: planmod.Plan, blobs: []const u8) !void {
+fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m: *const model.Model, p: planmod.Plan, blobs: []const u8, txdir: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
     const text = try script.render(gpa, m, p, .{
         .version = session.VERSION,
         .window_ns = exec.ctimeWindow(exec.recordedResolution(m) orelse sys.coarseResolutionNs()),
         .name = name,
         .blobs = blobs,
+        .units = unitsrb.scriptUnits(arena.allocator(), m, p, txdir),
     });
     defer gpa.free(text);
     var nb: [64]u8 = undefined;
@@ -1648,15 +1694,15 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     return worst;
 }
 
-fn emitJson(a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, code: u8) void {
+fn emitJson(a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, units: ?[]const u8, code: u8) void {
     var buf: std.ArrayList(u8) = .empty;
     var w = json.W{ .buf = &buf, .gpa = a };
-    jsonInner(&w, m, p, status, id, rid, conflicts, verified, mism, pkgs, code) catch return;
+    jsonInner(&w, m, p, status, id, rid, conflicts, verified, mism, pkgs, units, code) catch return;
     buf.append(a, '\n') catch return;
     out(buf.items);
 }
 
-fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, code: u8) !void {
+fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, units: ?[]const u8, code: u8) !void {
     try w.beginObject();
     try w.fieldStr("txid", id);
     try w.fieldOptStr("rollback_txid", rid);
@@ -1727,6 +1773,10 @@ fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const plan
     if (pkgs) |pj| {
         try w.key("packages");
         try w.rawValue(pj);
+    }
+    if (units) |uj| {
+        try w.key("units");
+        try w.rawValue(uj);
     }
     try w.fieldInt("exit", code);
     try w.endObject();

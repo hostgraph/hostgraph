@@ -3,19 +3,17 @@
 ## Phase
 
 Phase 2 (rollback). Part 2a (steps 1–8, file rollback) is done and
-accepted. Part 2b: step 9 (path classes drive capture) is accepted; step
-10 (packages) is implemented and reported, waiting for the maintainer's
-review; 11–15 not started.
+accepted. Part 2b: steps 9 (path classes drive capture) and 10
+(packages) are accepted; step 11 (units) is implemented and reported,
+waiting for the maintainer's review; 12–15 not started.
 
 ## Works
 
-`test/remote.sh all` passes with clean leak checks (step 10 report:
-numbers per target); skips are kernel features missing there
+`test/remote.sh all` passes with clean leak checks (hg-sandbox 74 pass, hg-u24 72 with 2 skips, 5.15 71 with 3, hg-deb13 72 with 2); skips are kernel features missing there
 (`file_setattr`, `setxattrat`, Landlock ABI 1). `zig build test` passes.
-The rollback crash test (`test/crash/rollback-crash.sh all`) passes with
-the package workload: 9 failpoints, 21–25 random crashes and 3 without
-the binary per target, all recovered at boot and identical
-(`docs/notes.md` → Rollback crash test with packages).
+The rollback crash test (`test/crash/rollback-crash.sh all`) passed with
+the package workload before step 11 (`docs/notes.md` → Rollback crash
+test with packages); not yet rerun since recovery also does units.
 
 - Phase 1 as reviewed: `trace`, `begin`/`end`/`checkpoint`, `list`,
   `show`, invariant 1 with group commit, fail closed, SIGHUP survival,
@@ -28,45 +26,58 @@ the binary per target, all recovered at boot and identical
   `shell-history`, `cache`, `app-data`; D8 group commit);
   `docs/path-classes.md`, `docs/events.md` -> Record-only paths.
 - Step 10, packages (`src/pkg/`, `docs/rollback.md` -> Packages):
-  - Session end: the end content of `/var/lib/dpkg/status` is saved;
-    `meta.json` `packages` has the diff (installed, upgraded, downgraded,
-    removed, purged, state) and, for packages whose files were not all
-    saved, the old `.deb` kept in `debs/` (apt's archive cache, else
-    `apt-get download`, 60 s).
-  - `show`: `packages` line in the header and per step (`--tree`).
-  - Rollback puts package files, the database, debconf and what
-    maintainer scripts wrote (`/etc/passwd`, unit links) back as files,
-    no maintainer script runs. Then reinstall from `debs/` where a file
-    was not saved (not at boot: the next rollback does it), `dpkg-query
-    -W`, `dpkg --audit`, `dpkg --verify` checks; reports app-data writes
-    of maintainer scripts and processes still using removed files (by
-    dev and inode). dpkg's locks are held for the whole run; refused
-    (exit 2) while dpkg or apt runs. A database conflict stops the whole
-    rollback in every mode (exit 3); a skipped package file
-    (`--skip-conflicts`) stays, with the repair command per package.
-    `rollback.sh` does the same (`/proc/locks`, reinstall with sha256
-    check, skipped files by `info/*.list`).
-  - Linked files are captured lazily: the first change through a linked
-    name of a pre-session inode carries `before` (closes a 2a hole:
-    `ln f g; echo x >> g` lost f's original).
-  - dpkg's status/debconf rotations roll back (`replace` displacing the
-    session's file; several copies of one original recognised).
-  - Scenarios `rb-pkg-install` (with `--to`, lock refusal, reports),
-    `rb-pkg-upgrade` (archive `.deb`, binary, `rollback.sh`, boot),
-    `rb-pkg-remove`, `rb-pkg-nodeb`, `rb-pkg-conflict`; test package
-    `hostgraph-testpkg` 1.0/2.0 (conffile, service, system user,
-    app-data, 2 MiB file). apache2 install rolled back on the three
-    machines with identical fingerprints (`docs/notes.md` -> Packages).
-  - `/usr/**` is `system` ahead of the lock-file names
-    (`docs/path-classes.md`).
+  session end saves the end of `/var/lib/dpkg/status`, the package diff
+  (`meta.json` `packages`) and the old `.deb` of packages whose files
+  were not all saved (`debs/`); `show` has `packages` lines. Rollback
+  puts package files, the database, debconf and maintainer-script writes
+  back as files (no maintainer script runs), reinstalls from `debs/`
+  where a file was not saved (not at boot), checks `dpkg-query -W`,
+  `--audit`, `--verify`, reports app-data writes and processes using
+  removed files, holds dpkg's locks; a database conflict stops it in
+  every mode; skipped package files get the repair command.
+  `rollback.sh` does the same. Linked files are captured lazily (a
+  change through another name of a pre-session inode carries `before`).
+  Scenarios `rb-pkg-install`, `-upgrade`, `-remove`, `-nodeb`,
+  `-conflict` with `hostgraph-testpkg` 1.0/2.0; apache2 install rolled
+  back on the three machines with identical fingerprints
+  (`docs/notes.md` -> Packages).
+- Step 11, units (`src/units/`, `docs/rollback.md` -> Units):
+  - Sessions save the units' state (`systemctl list-units --all` and the
+    unit links in `/etc/systemd/system`, `/run/systemd/system`) at start,
+    end and each checkpoint: `systemd-*.txt`, 10–20 ms each.
+  - Rollback, around the file steps: stop what the session started (or
+    whose unit file goes), disable what it enabled; after the files and
+    packages: stop again what a reinstall started, `daemon-reload`, the
+    rest of the enablement (checked against the live links), start what
+    it stopped, restart active services tied to a restored file (unit
+    file, drop-in, `ExecStart*`, `EnvironmentFiles`, `*Directory`, the
+    package's files). Only units the session named in a `systemctl`
+    argv or whose files change are started or stopped (D6); others are
+    reported. Active states only in the session's boot; after a reboot
+    only enablement (and the unit follows it). At boot `--no-block`, no
+    restarts. `--no-units` lists instead. The rollback logs each
+    `systemctl` as an `exec` event and takes its own snapshots.
+  - `rollback.sh` does the same with data decided at session end
+    (actions, expected links, restart candidates, boot id).
+  - Path classes: `run-config` (`/run/systemd/system`, restored only in
+    the same boot; the allow-list for later steps is in
+    `docs/path-classes.md`); ucf and deb-systemd-helper state are
+    `dpkg-db`.
+  - Scenario `rb-units` (binary, `--no-units`, `rollback.sh`, `recover
+    --boot`); the `rb-pkg-*` scenarios no longer stop the test service by
+    hand. apache2 install rolled back on the three machines without a
+    manual stop: both units stopped, no process left, port 80 free,
+    fingerprints identical.
 
 ## Does not work
 
 Full list in `docs/notes.md` → Known gaps, Rollback, Rollback resume.
 Relevant now:
 
-- Services started by a postinst keep running after the rollback
-  (apache2): step 11. The rollback names the processes.
+- Units: a chain (`--to` then full) judges units by their state now;
+  units reached only through `Also=` or as dependencies count as not
+  named; user units, `isolate`, the default target and `daemon-reexec`
+  are not rolled back.
 - The fallback `dpkg -i` runs maintainer scripts outside a session: not
   recorded, not undone by a rollback of the rollback; never at boot.
 - `rollback.sh` cannot hold dpkg's locks: a dpkg run that starts between
@@ -86,8 +97,8 @@ Relevant now:
   and changed after it, after `--to`.
 - `syncfs` barriers flush whole filesystems (D10); `rollback.sh` is slow
   on big plans (242 s for the crash workload on hg-sandbox).
-- systemd, sysctl, network: steps 11–13. Runtime configuration in `/run`
-  is recorded, never restored.
+- sysctl, network: steps 12–13. Configuration in `/run` outside
+  `/run/systemd/system` is recorded, never restored.
 - The boot unit follows the binary that last ran a rollback; a marker
   whose state dir is gone for good fails the unit every boot.
 
@@ -97,10 +108,7 @@ Nothing.
 
 ## Next
 
-1. Step 11 (units: stop what the session started, enablement; with it
-   ucf and `deb-systemd-helper-*` to `dpkg-db` and `/run/systemd/system`
-   restored while `boot_id` is unchanged), 12 (sysctl; `/run/sysctl.d`),
-   13 (network: hg-deb13 first, only at a time agreed with the
+1. Step 12 (sysctl; `/run/sysctl.d` to `run-config`), 13 (network: hg-deb13 first, only at a time agreed with the
    maintainer, who must be at the provider's console; `SIOCADDRT`,
    `SIOCDELRT`, `SIOCSIF*` as `net` events with `via: "ioctl"`;
    `/run/systemd/network`), 14 (risk zone: measure and propose only), 15

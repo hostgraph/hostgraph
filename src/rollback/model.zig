@@ -225,6 +225,9 @@ pub const Model = struct {
     /// since before the session (an inherited fd): not the session's to
     /// restore, as in a full rollback.
     inherited_held: std.ArrayList([]const u8) = .empty,
+    /// argv of every `systemctl` the range ran (daemon clients: the units
+    /// they name are the session's to act on, D6).
+    systemctl: std.ArrayList([]const []const u8) = .empty,
 
     pub fn alloc(m: *Model) std.mem.Allocator {
         return m.arena.allocator();
@@ -588,6 +591,7 @@ const Replay = struct {
                     try m.step_labels.put(r.a, e.step, try std.mem.join(r.a, " ", argv));
                 if (in and argv.len > 0) {
                     const base = std.fs.path.basename(argv[0]);
+                    if (std.mem.eql(u8, base, "systemctl")) try m.systemctl.append(r.a, argv);
                     for (not_covered_cmds) |c| if (std.mem.eql(u8, base, c)) {
                         try r.note(.not_covered, e, null, try std.fmt.allocPrint(r.a, "ran {s}: kernel modules, mounts and traffic control are not rolled back", .{base}));
                     };

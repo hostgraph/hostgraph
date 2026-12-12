@@ -133,7 +133,9 @@ reads events. Never add a feature that bypasses the event log.
   undo/ab/ab3f...    # original file contents, content-addressed by sha256
                      #   (+ the end content of /var/lib/dpkg/status)
   debs/              # .debs (version before the session) of packages whose files were not all saved
-  rollback.sh        # POSIX sh, coreutils (+ dpkg in 2b); written at session end
+  systemd-before.txt # units' state (list-units + unit links) at start; -after.txt at end,
+                     #   systemd-cp-N.txt at checkpoint N (rollback of units, 2b step 11)
+  rollback.sh        # POSIX sh, coreutils (+ dpkg, systemctl in 2b); written at session end
   rollback-to-N.sh   # one per checkpoint N: the plan of `rollback --to N`
 /var/lib/hostgraph/tx/<rollback txid>/       # a rollback is a transaction too (kind "rollback", rolls_back):
   meta.json, events.jsonl, undo/             #   its log is the WAL, undo/ holds what it overwrote
@@ -288,6 +290,12 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 
 - **Rollback is a reverse replay of the event log**, not "restore each path
   from its first event". Directory renames make path-based restore wrong.
+- **Units roll back around the file steps** (2b step 11, D6): stops and
+  disables before, then files and packages, then daemon-reload, the rest
+  of the enablement, starts, restarts of services a restored file
+  affects; only units the session named or whose files change are
+  started or stopped; active states only within the session's boot
+  (`docs/rollback.md` -> Units).
 - **Every inverse step is conditional**: it runs only if the current state
   matches the post-state the event leads us to expect (existence, inode,
   size/hash); otherwise it is skipped and reported. This handles syscalls
@@ -313,8 +321,10 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
   rename between classes, something moved there from a restorable path)
   is copied as before (`docs/events.md` -> Record-only paths).
 - **What rollback restores is decided by path class** (`src/pathclass.zig`,
-  `docs/path-classes.md`): `system` restored, `dpkg-db` (incl. debconf and
-  apt's `extended_states`, D5) restored together with packages (2b),
+  `docs/path-classes.md`): `system` restored, `dpkg-db` (incl. debconf,
+  apt's `extended_states`, ucf and deb-systemd-helper state, D5) restored
+  together with packages (2b), `run-config` (an allow-list of
+  configuration dirs in `/run`) restored only in the session's boot,
   `log`, `runtime`, `shell-history`, `cache` and `app-data` never restored
   and record-only at capture. Capture, `show` and rollback use the same
   table; rollback judges an object by its name before the session's
@@ -389,6 +399,11 @@ src/
     end.zig             # session end: meta.json `packages` (diff + debs)
     rb.zig              # rollback: dpkg locks, reinstall from debs/, dpkg checks, app-data and
                         #   process reports
+  units/
+    systemd.zig         # pure: unit snapshots (list-units + links), unit plan (stop, enablement,
+                        #   start; D6 attribution), unit of a path; take/save the snapshot
+    rb.zig              # rollback: unit actions around the file steps, restarts, report, JSON;
+                        #   rollback.sh's unit data
 bpf/                    # C BPF programs (later)
 test/
   remote.sh             # build here, run the e2e suite on one or more targets (matrix)
@@ -490,6 +505,12 @@ docs/
   over a hard-linked file breaks the link: put back anew, it is a copy,
   unless another name in the same directory still holds the original
   inode unchanged (then `link`).
+- **`systemctl enable/disable/mask/start` act through PID 1**: their
+  links are not seen by seccomp (deb-systemd-helper's are). Units roll
+  back from snapshots (`systemd-*.txt`), not from events. systemd 255
+  fails `disable` once the unit file is gone: disable before removing
+  files. `list-unit-files` costs 0.3-0.6 s (PID 1 scans everything): read
+  the links instead.
 - **dpkg's locks are fcntl (POSIX) locks** on `/var/lib/dpkg/lock-frontend`
   and `lock`; `flock(1)` does not see them. Shell code checks
   `/proc/locks` (major:minor:inode; on btrfs the device differs from
@@ -582,9 +603,9 @@ hostgraph checkpoint LABEL       # inside a session: numbered, synced checkpoint
 hostgraph end                    # inside a shell session: end it (from any process in it)
 hostgraph list [--json]          # transactions, newest first (--state-dir DIR, default /var/lib/hostgraph)
 hostgraph show TX [--tree] [--all] [--json]   # TX: full txid, short id, or a unique prefix
-hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts|--force] [--json]   # exit 3: conflicts, nothing changed; 4: with exceptions
+hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts|--force] [--no-units] [--json]   # exit 3: conflicts, nothing changed; 4: with exceptions
 hostgraph rollback TX --script   # (re)write TX's rollback.sh and rollback-to-N.sh, e.g. for a crashed session
-sh /var/lib/hostgraph/tx/TX/rollback.sh [--to N|LABEL] [--dry-run] [--skip-conflicts|--force]   # without the binary
+sh /var/lib/hostgraph/tx/TX/rollback.sh [--to N|LABEL] [--dry-run] [--skip-conflicts|--force] [--no-units]   # without the binary
 hostgraph recover [--boot] [--install-unit]   # resume interrupted rollbacks (hostgraph-recover.service runs it at boot)
 ```
 

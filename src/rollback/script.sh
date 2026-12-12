@@ -43,11 +43,12 @@ has() { command -v "$1" >/dev/null 2>&1; }
 dirof() { DIR=${1%/*}; [ -n "$DIR" ] || DIR=/; }
 
 usage() {
-	say "usage: sh ${0##*/} [--dry-run] [--skip-conflicts | --force] [--to N|LABEL]"
+	say "usage: sh ${0##*/} [--dry-run] [--skip-conflicts | --force] [--no-units] [--to N|LABEL]"
 	say "  undo Hostgraph transaction $SHORT ($TX)$TO_SHOW without Hostgraph"
 	say "  --dry-run         check every step, change nothing"
 	say "  --skip-conflicts  run every step that does not depend on a conflict"
 	say "  --force           also overwrite changes made after the session where that is safe"
+	say "  --no-units        stop, start, restart, enable or disable no unit (listed)"
 	say "  --to N|LABEL      only back to checkpoint N (number or label): runs rollback-to-N.sh"
 	say "                    next to rollback.sh"
 	say "  --pending MARKER  finish an interrupted 'hostgraph rollback' (the boot unit's fallback)"
@@ -1171,6 +1172,14 @@ check() {
 	# An exchange's verdict also sets where its objects are (XS_N).
 	[ "$K" = exchange ] && TRUST=0
 	if [ -n "$RF" ]; then conflict_ "$RF" 0; return 0; fi
+	# Configuration in /run after a reboot: the boot rebuilt /run.
+	if [ "$BOOT_CHANGED" = 1 ] && [ -n "$RCSTEPS" ]; then
+		case " $RCSTEPS " in *" $1 "*)
+			V=done WHY="the reboot since the session discarded its changes in /run"
+			return 0
+			;;
+		esac
+	fi
 	chk_$K "$1"
 }
 
@@ -2349,10 +2358,11 @@ cp_find() {
 # ------------------------------------------------------------ main
 
 main() {
-	DRY=0 MODE=stop PENDING= _m_modes=0 _m_to=0 _m_toarg=
+	DRY=0 MODE=stop PENDING= _m_modes=0 _m_to=0 _m_toarg= NO_UNITS=0
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--dry-run) DRY=1 ;;
+		--no-units) NO_UNITS=1 ;;
 		--skip-conflicts) MODE=skip _m_modes=$((_m_modes + 1)) ;;
 		--force) MODE=force _m_modes=$((_m_modes + 1)) ;;
 		--pending)
@@ -2381,6 +2391,7 @@ main() {
 				refuse "no rollback-to-$CPN.sh next to $0 ('hostgraph rollback $SHORT --script' writes it)"
 			set --
 			[ $DRY = 1 ] && set -- --dry-run
+			[ $NO_UNITS = 1 ] && set -- "$@" --no-units
 			case $MODE in
 			skip) set -- "$@" --skip-conflicts ;;
 			force) set -- "$@" --force ;;
@@ -2392,6 +2403,10 @@ main() {
 	fi
 	[ "$(id -u)" = 0 ] || refuse "must run as root"
 	tools
+	# The session's boot: active states and /run compare only within it.
+	BOOT_CHANGED=0 U_BAD= U_STARTED=
+	_m_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || _m_boot=
+	{ [ -n "$S_BOOT" ] && [ "$_m_boot" = "$S_BOOT" ]; } || BOOT_CHANGED=1
 	# The session's saved originals: next to the script (or where BLOBS
 	# says, for a rollback's own script), else in the state dir.
 	UNDO=$STATE_DIR/tx/$TX/undo
@@ -2508,6 +2523,9 @@ main() {
 			exit 3
 		fi
 		if [ $DRY = 1 ]; then
+			units_list pre
+			[ "$U_RELOAD" = 1 ] && say "  units: daemon-reload after the files (unit files change)"
+			units_list post
 			say "dry run: $_m_todo to do, $_m_done already done, $_m_conf conflict$(plural $_m_conf); nothing changed"
 			[ $_m_conf -gt 0 ] && exit 3
 			exit 0
@@ -2521,7 +2539,11 @@ main() {
 			[ "$NPK" -gt 0 ] && dpkg_busy && refuse "dpkg or apt is running ($DB_BUSY is locked); roll back when it is done"
 			pkg_after
 		fi
-		[ -n "$PK_BAD" ] && _m_rc=4
+		# Units without file steps (systemctl enable x), or left by a run
+		# that ended before them.
+		units_run pre
+		units_run post
+		[ -n "$PK_BAD" ] || [ -n "$U_BAD" ] && _m_rc=4
 		if [ $_m_rc = 0 ]; then finish_pending finished 0 0 "$_m_done" 0 0; else finish_pending incomplete 4 0 "$_m_done" 0 0; fi
 		exit $_m_rc
 	fi
@@ -2537,6 +2559,8 @@ main() {
 	OVERLAY=0
 	clean_temps
 	blobs_check
+	# Units the session started (and disables): before any file step.
+	units_run pre
 	RAN=0 ALREADY=0 SKIPPED=0 _m_n=0 DEV=0 KLAST=
 	while [ $_m_n -lt "$NSTEPS" ]; do
 		progress step $_m_n
@@ -2628,9 +2652,10 @@ main() {
 	fi
 	PK_BAD=
 	[ "$PKG_DB" = 1 ] && pkg_after
+	units_run post
 	_m_w="rolled back"
 	_m_rc=0
-	if [ $SKIPPED -gt 0 ] || [ -n "$BAD" ] || [ -n "$NOTREST" ] || [ -n "$PK_BAD" ]; then
+	if [ $SKIPPED -gt 0 ] || [ -n "$BAD" ] || [ -n "$NOTREST" ] || [ -n "$PK_BAD" ] || [ -n "$U_BAD" ]; then
 		_m_w="rolled back with exceptions"
 		_m_rc=4
 	fi
@@ -2653,8 +2678,10 @@ verify() {
 		s_$_vf_n
 		_vf_k=$JK _vf_o=$JO _vf_y=$JY
 		_vf_n=$((_vf_n + 1))
+		_vf_rc=0
+		[ "$BOOT_CHANGED" = 1 ] && case " $RCSTEPS " in *" $((_vf_n - 1)) "*) _vf_rc=1 ;; esac
 		for _vf_x in $_vf_o $_vf_y; do
-			case $_vf_v in ran | done | forced) ;; *) eval "VOK_$_vf_x=0" ;; esac
+			case $_vf_v in ran | done | forced) [ $_vf_rc = 0 ] || eval "VOK_$_vf_x=0" ;; *) eval "VOK_$_vf_x=0" ;; esac
 			case $_vf_k in restore | recreate | replace) eval "VCC_$_vf_x=1" ;; esac
 		done
 	done
@@ -2830,6 +2857,155 @@ pkg_skipped() {
 		say "packages: $PCN $PCV: $_ps_c file$(plural $_ps_c) skipped, not put back ($_ps_f$_ps_more); to repair: apt-get install --reinstall $PCN=$PCV"
 		PK_BAD=1
 	done
+}
+
+# ------------------------------------------------------------ units
+
+# Units (docs/rollback.md -> Units): the actions ua_N, decided when this
+# script was written (stops and disables before the file steps, the rest
+# after), each run only if the live state calls for it. Active states
+# are compared only in the session's boot (S_BOOT); after a reboot only
+# the enablement goes back, and its unit follows it.
+units_on() { [ -d /run/systemd/system ] && has systemctl; }
+
+# links_are LIST: every "PATH TARGET" line of LIST is a symlink to TARGET.
+links_are() {
+	_la=$1
+	while [ -n "$_la" ]; do
+		_la_x=${_la%%"$NL"*}
+		_la=${_la#*"$NL"}
+		[ "$(readlink -- "${_la_x%% *}" 2>/dev/null)" = "${_la_x#* }" ] || return 1
+	done
+	return 0
+}
+
+# links_gone LIST: no PATH of LIST is a symlink.
+links_gone() {
+	_lg=$1
+	while [ -n "$_lg" ]; do
+		_lg_x=${_lg%%"$NL"*}
+		_lg=${_lg#*"$NL"}
+		[ -L "${_lg_x%% *}" ] && return 1
+	done
+	return 0
+}
+
+past() {
+	case $1 in
+	stop) printf stopped ;; start) printf started ;; restart) printf restarted ;;
+	enable) printf enabled ;; disable) printf disabled ;; mask) printf masked ;; unmask) printf unmasked ;;
+	*) printf '%s' "$1" ;;
+	esac
+}
+
+# unit_do VERB [OPTION]: systemctl VERB [OPTION] UN, reported. Early in
+# boot (--pending) nothing waits for a job.
+unit_do() {
+	_ud_v=$1
+	shift
+	[ -n "$PENDING" ] && case $_ud_v in stop | start) set -- --no-block "$@" ;; esac
+	if _ud_o=$(systemctl "$_ud_v" "$@" -- "$UN" 2>&1 < /dev/null); then
+		say "units: $(past "$_ud_v") $UN ($UR)"
+		return 0
+	fi
+	say "units: $_ud_v $UN failed: ${_ud_o##*"$NL"}"
+	U_BAD=1
+	return 1
+}
+
+# units_list PHASE: the actions of PHASE (pre, post), as the dry run shows them.
+units_list() {
+	_ul_n=0
+	while [ $_ul_n -lt "$NUA" ]; do
+		ua_$_ul_n
+		_ul_n=$((_ul_n + 1))
+		[ "$UP" = "$1" ] || continue
+		say "  units: $UV $UN ($UR)"
+	done
+}
+
+# units_run PHASE
+units_run() {
+	[ "$NUA" -gt 0 ] || [ "$U_RELOAD" = 1 ] || [ -n "$U_LEFT" ] || return 0
+	if ! units_on; then
+		[ "$1" = pre ] && [ "$NUA" -gt 0 ] && say "units: not handled: PID 1 is not systemd, or no systemctl"
+		return 0
+	fi
+	if [ "$1" = post ] && [ "$U_RELOAD" = 1 ]; then
+		if systemctl daemon-reload > /dev/null 2>&1 < /dev/null; then
+			say "units: daemon-reload done (unit files changed)"
+		else
+			say "units: daemon-reload failed"
+			U_BAD=1
+		fi
+	fi
+	# A unit stopped before the files that runs again (a reinstall's
+	# maintainer script started it).
+	if [ "$1" = post ] && [ "$NO_UNITS" = 0 ] && [ "$BOOT_CHANGED" = 0 ]; then
+		_ur_n=0
+		while [ $_ur_n -lt "$NUA" ]; do
+			ua_$_ur_n
+			_ur_n=$((_ur_n + 1))
+			[ "$UV" = stop ] || continue
+			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || continue
+			UR="active again after the files"
+			unit_do stop
+		done
+	fi
+	_ur_n=0
+	while [ $_ur_n -lt "$NUA" ]; do
+		ua_$_ur_n
+		_ur_n=$((_ur_n + 1))
+		[ "$UP" = "$1" ] || continue
+		if [ "$NO_UNITS" = 1 ]; then
+			say "units: not done (--no-units): $UV $UN ($UR)"
+			continue
+		fi
+		case $UV in
+		stop)
+			[ "$BOOT_CHANGED" = 1 ] && continue
+			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || continue
+			unit_do stop
+			;;
+		start)
+			[ "$BOOT_CHANGED" = 1 ] && continue
+			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null && continue
+			unit_do start && U_STARTED="$U_STARTED $UN "
+			;;
+		restart)
+			[ "$BOOT_CHANGED" = 1 ] || [ -n "$PENDING" ] && continue
+			# Only after file steps of this run (a rerun restarts nothing).
+			[ "${RAN:-0}" -gt 0 ] || continue
+			case " $U_STARTED " in *" $UN "*) continue ;; esac
+			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || continue
+			unit_do restart
+			;;
+		*)
+			# Enablement: the links the session left are there (and those
+			# before it are not): put them back.
+			links_are "$UW" && links_gone "$UH" && continue
+			if ! links_are "$UH" || ! links_gone "$UW"; then
+				say "units: $UV $UN not done: its links changed after the session"
+				continue
+			fi
+			if [ "$UT" = 1 ]; then unit_do "$UV" --runtime; else unit_do "$UV"; fi || continue
+			[ "$BOOT_CHANGED" = 1 ] || continue
+			# Another boot: the unit follows the enablement put back.
+			_ur_r=$UR
+			UR="its enablement went back"
+			case $UV in
+			disable | mask) systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null && unit_do stop ;;
+			enable) systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || unit_do start ;;
+			esac
+			UR=$_ur_r
+			;;
+		esac
+	done
+	if [ "$1" = post ]; then
+		[ -n "$U_LEFT" ] && printf '%s' "$U_LEFT"
+		[ "$BOOT_CHANGED" = 1 ] && [ "$NUA" -gt 0 ] && say "units: the host rebooted since the session: active states were not compared"
+	fi
+	return 0
 }
 
 # finish_pending STATUS EXIT DONE ALREADY SKIPPED VERIFIED: the rollback

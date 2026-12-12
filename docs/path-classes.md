@@ -17,7 +17,8 @@ still records what happened, whatever the class.
 | Class | Paths | `show` | Rollback, capture |
 |---|---|---|---|
 | `system` | everything not matched below: `/etc`, `/usr`, `/boot`, `/opt`, `/var/lib/<other>`, ...; also project dependency lock files anywhere outside the trees below (`Cargo.lock`, `Gemfile.lock`, `composer.lock`, `poetry.lock`, `yarn.lock`, `flake.lock`, `Pipfile.lock`, `mix.lock`, `pubspec.lock`, `Podfile.lock`, `uv.lock`, `pdm.lock`, `bun.lock`, `deno.lock`, `conan.lock`) | one line per path | restored; originals copied |
-| `dpkg-db` | `/var/lib/dpkg/**`, and package state elsewhere (D5): `/var/cache/debconf/**` (the debconf database), `/var/lib/apt/extended_states` | collapsed: one line per step (and one in the flat list) when more than one path | restored together with the packages, never file by file; originals copied |
+| `dpkg-db` | `/var/lib/dpkg/**`, and package state elsewhere (D5): `/var/cache/debconf/**` (the debconf database), `/var/lib/apt/extended_states`, `/var/lib/ucf/**` (ucf's registry and conffile hashes), `/var/lib/systemd/deb-systemd-helper-enabled/**` and `-masked/**` (what maintainer scripts enabled and masked) | collapsed: one line per step (and one in the flat list) when more than one path | restored together with the packages, never file by file; originals copied |
+| `run-config` | configuration in `/run`, an allow-list of directories (below): now `/run/systemd/system/**` | one line per path, marked `[run-config]` | restored only in the session's boot (after a reboot the boot rebuilt `/run`: its steps count as done); originals copied |
 | `log` | `/var/log/**` | collapsed like `dpkg-db` | never restored; record-only |
 | `runtime` | `/run/**`, `/var/run/**`, `/var/lock/**`, `/dev/shm/**`; lock files outside those trees, the cache and log trees and `/usr` (`lock`, `Lock`, `lock-frontend`, `*.lock`, `*.lck`) | hidden | never restored; record-only |
 | `shell-history` | in a home directory (`/root/`, `/home/<user>/`): `.bash_history`, `.lesshst`, `.viminfo`, `.python_history`, `.mysql_history`, `.psql_history`, `.sqlite_history`, `.zsh_history`, `.node_repl_history`, `.rediscli_history`, `.wget-hsts`, `.local/share/fish/fish_history` | hidden | never restored; record-only |
@@ -28,7 +29,7 @@ Rules are tried in this order and the first match wins:
 
 1. `app-data` (so a lock file inside a database directory is still
    application data),
-2. the `runtime` trees,
+2. the `run-config` directories, then the `runtime` trees,
 3. package state in other trees (`dpkg-db`: debconf before `/var/cache`),
 4. the `cache` trees, then `log`,
 5. project dependency lock files (`system`), then `/usr/**` (`system`:
@@ -88,6 +89,51 @@ except for those same objects, which get the full state with the hash.
 - `--json` always contains everything; each change carries `class`,
   `hidden_by_default` and `unchanged_now` (see `docs/events.md` → Derived
   views).
+
+## `run-config`: configuration in `/run`
+
+`/run` is emptied at every boot, so most of it is daemon state (pid
+files, sockets, generated units) that rollback must leave alone. A few
+directories there hold configuration that an administrator (or
+`systemctl --runtime`) writes for the current boot only and that a
+daemon reads like the copy in `/etc`. Rollback restores those within the
+session's boot (`meta.json` `host.boot_id`); after a reboot they are
+gone anyway, and their steps count as done. Only directories in this
+list; never daemon state:
+
+| Directory | What | Step |
+|---|---|---|
+| `/run/systemd/system` | runtime unit files and drop-ins (`systemctl edit --runtime`, `systemctl set-property --runtime`) | 11 (now) |
+| `/run/sysctl.d` | sysctl settings | 12 |
+| `/run/systemd/network` | networkd configuration | 13 |
+| `/run/tmpfiles.d` | tmpfiles.d entries | with the step that needs it |
+| `/run/udev/rules.d` | udev rules | with the step that needs it |
+
+Not configuration, stays `runtime`: `/run/systemd/transient` (units
+created by `systemd-run`, gone when they stop), `/run/systemd/generator*`
+(written by generators at every `daemon-reload`), everything else in
+`/run`. Links PID 1 makes in `/run/systemd/system` (`systemctl enable
+--runtime`) are not seen at capture; they go back with the units
+(`docs/rollback.md` -> Units).
+
+`run-config` is not record-only: originals are copied and events synced
+like `system` paths. Before step 11 `/run/systemd/system` was `runtime`.
+
+## Paths that changed class in step 11
+
+| Path | Before | Now |
+|---|---|---|
+| `/run/systemd/system/**` | `runtime` (record-only, never restored) | `run-config` (copied, restored in the same boot) |
+| `/var/lib/ucf/**` | `system` | `dpkg-db` |
+| `/var/lib/systemd/deb-systemd-helper-enabled/**`, `-masked/**` | `system` | `dpkg-db` |
+
+The `dpkg-db` moves (maintainer scripts write these with the package
+database): such a path is no longer restored file by file but with the
+packages. A conflict on it is a database conflict: it stops the rollback
+in every mode, and `--skip-conflicts` or `--force` cannot split it from
+the packages. A rollback whose plan touches it takes dpkg's locks and
+refuses while dpkg or apt runs, as for `/var/lib/dpkg`. `show`
+collapses these paths with the package database.
 
 ## Paths that changed class in step 9
 
