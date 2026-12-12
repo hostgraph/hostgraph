@@ -370,7 +370,8 @@ Whether `FICLONE`/`FICLONERANGE`/`FIDEDUPERANGE` can change a file through
 an fd whose open Hostgraph did not capture (read-only). Loop-mounted btrfs
 (all three machines) and XFS (hg-sandbox, hg-u24); 64 KiB files, source
 `A`s, destination `B`s; kernels 6.8 (hg-u24), 6.12 (hg-deb13), 7.0
-(hg-sandbox), and 5.15 through the `ficlone` scenario in the matrix:
+(hg-sandbox); on 5.15 only btrfs, through the `ficlone` scenario in the
+matrix (XFS on 5.15 not run):
 
 | ioctl | destination fd | result |
 |---|---|---|

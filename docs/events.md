@@ -354,7 +354,8 @@ undo it and names the step.
 No other file ioctl is notified (D9, settled after step 9): every ioctl
 that changes a file's content needs an fd open for writing, and that open
 is already captured (the original is saved at the open). Checked for the
-reflink ioctls on btrfs and XFS, kernels 5.15 to 7.0 (scenario `ficlone`;
+reflink ioctls on btrfs (kernels 5.15 to 7.0, scenario `ficlone`) and XFS
+(6.8 and 7.0; 
 `docs/notes.md` -> Reflink ioctls): `FICLONE` and `FICLONERANGE` fail with
 `EBADF` unless the destination fd is open for writing and not `O_APPEND`;
 `FIDEDUPERANGE`, which root may run on a read-only destination, shares

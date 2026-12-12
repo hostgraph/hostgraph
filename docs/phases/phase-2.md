@@ -1331,9 +1331,11 @@ As built (step 9):
 - Ioctls: no file ioctls beyond step 1's list (reflink ioctls need a
   writable destination fd, whose open is captured: scenario `ficlone`);
   step 13 adds the route and interface ioctls as `net` events.
-- D10 after the measurements: concurrent syncs are not needed for now
-  (with D8, 18 synced events and ~60 ms of event fsyncs per apache2
-  install; `conc` would save ~40% of that, about 25 ms of 10 s).
+- D10 after the measurements: concurrent syncs are not needed for capture
+  (with D8, ~150 ms of synced fsyncs per apache2 install: blobs, their
+  directories and 18 events; `conc` would save ~40%, about 60 ms of
+  10 s). The other half of D10, replacing the rollback's `syncfs`
+  barriers, stays deferred.
 - "`show` unchanged" holds for what is listed and where; a record-only
   file's detail is now its size before and after (`changed, 3B → 5B
   (content not copied)`) instead of line counts, and it is not counted as
@@ -1723,8 +1725,9 @@ Moving `show` onto the rollback model is worth doing later, but not here.
   numbers are not unique across drivers), never denied. Rollback lists the
   steps that ran them as not covered, like `modprobe` and `mount`.
 - **D10. Concurrent syncs** are not in phase 2; revisit after step 9's
-  measurements. Revisited: not needed (with D8, 18 synced events per
-  apache2 install, ~60 ms of event fsyncs; concurrency would save ~25 ms). Also deferred here: the binary's rollback batches use
+  measurements. Revisited for capture: not needed (with D8, ~150 ms of
+  synced fsyncs per apache2 install; concurrency would save ~60 ms). The
+  `syncfs` barrier replacement below stays deferred. Also deferred here: the binary's rollback batches use
   `syncfs` barriers (step 6), which flush every dirty page of each
   filesystem involved, other processes' too; on a busy host one barrier
   can take seconds. The replacement is fsync of exactly the files and

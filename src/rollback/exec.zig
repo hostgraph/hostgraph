@@ -777,6 +777,12 @@ pub const Run = struct {
         @memset(r.notes, null);
         for (r.p.steps, 0..) |s, i| {
             if (!s.moved_only) continue;
+            // ctime first: unchanged since the session ended means nothing
+            // changed, without reading the file.
+            const l0 = r.look(s.from.?, false) catch continue;
+            if (l0 != .live or !r.holds(l0, s.obj)) continue;
+            const f = r.m.obj(s.obj).final orelse continue;
+            if (sameTime(l0.live.st.ctime, Value.str(f.get("ctime")))) continue;
             const l = r.look(s.from.?, true) catch continue;
             if (!r.holds(l, s.obj)) continue;
             const d = r.vsFinal(l, s.obj) orelse continue;

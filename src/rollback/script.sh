@@ -892,7 +892,11 @@ chk_move() {
 	holds "$O" && _cm_fromh=1
 	# Moved back by identity, with what changed after the session: not a
 	# conflict, but said (pass 1, judged before any step runs).
-	if [ "$NM" = 1 ] && [ $_cm_fromh = 1 ] && [ "$OVERLAY" = 1 ] && final_differs "$O"; then
+	# ctime first: unchanged since the session ended means nothing changed,
+	# without reading the file.
+	[ "$NM" = 1 ] && [ $_cm_fromh = 1 ] && [ "$OVERLAY" = 1 ] && ob "$O"
+	if [ "$NM" = 1 ] && [ $_cm_fromh = 1 ] && [ "$OVERLAY" = 1 ] && [ "$FS" = 1 ] &&
+		[ "$S_CT" != "$FCTS" ] && final_differs "$O"; then
 		NOTE="moved back with changes made after the session: $WHY, ctime ${S_CT%.*} UTC"
 		WHY=
 	fi
@@ -2435,7 +2439,9 @@ main() {
 			fi
 			;;
 		esac
-		eval "V_$_m_n=\$V R1_$_m_n=\$FC\$TRUST\$PST\$NL\$FST\$NL\$WHY NT_$_m_n=\$NOTE"
+		eval "V_$_m_n=\$V R1_$_m_n=\$FC\$TRUST\$PST\$NL\$FST\$NL\$WHY"
+		# Only steps with a note get a variable (dash: every variable costs).
+		[ -n "$NOTE" ] && eval "NT_$_m_n=\$NOTE"
 		[ "$V" = conflict ] && notrun $_m_n
 		_m_n=$((_m_n + 1))
 	done
