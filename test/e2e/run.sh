@@ -54,7 +54,7 @@ echo "host: $(hostname)  kernel: $(uname -r)  $(. /etc/os-release && echo "$PRET
 
 # Test package, built from sources in the repo.
 "$E2E/pkg/build.sh" "$LOGS/pkg" > "$LOGS/pkg-build.log" 2>&1 || { echo "run.sh: building hostgraph-testpkg failed:"; cat "$LOGS/pkg-build.log"; exit 1; }
-export HG_TESTPKG_DEB="$LOGS/pkg/hostgraph-testpkg.deb"
+export HG_TESTPKG_DEB="$LOGS/pkg/hostgraph-testpkg.deb"   # 1.0; 2.0 next to it
 
 pass=0; fail=0; skip=0; failed=()
 for s in "${scenarios[@]}"; do

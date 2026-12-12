@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const J = @import("jsonread.zig");
+const txpkg = @import("../pkg/txpkg.zig");
 const Value = J.Value;
 const model = @import("model.zig");
 const Model = model.Model;
@@ -750,6 +751,10 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
     if (uncaptured > 0) try ch.print(a, ", {d} not saved", .{uncaptured});
     if (m.checkpoints.len > 0) try ch.print(a, ", {d} checkpoint{s}", .{ m.checkpoints.len, plural(m.checkpoints.len) });
     try o.line(&.{ "changes  ", ch.items });
+    if (mt.raw.get("packages")) |pk| {
+        const pc = try txpkg.readChanges(a, pk);
+        if (pc.len > 0) try o.line(&.{ "packages ", try fitMiddle(a, try safe(a, try txpkg.summary(a, pc, 3)), o.st.width - 9, o.st) });
+    }
     if (m.finals.count() > 0) {
         try o.line(&.{"lines    counted against the files now (edited later: changed after the session)"});
     } else try o.line(&.{"lines    counted against the files as they are now"});
@@ -860,6 +865,23 @@ fn isTop(m: *const Model, p: *const model.Proc) bool {
     return q.step != p.step;
 }
 
+/// The packages a step unpacked or removed (meta.json `packages`, matched
+/// by their info/*.list files).
+fn stepPackagesLine(a: std.mem.Allocator, m: *const Model, s: *const model.Step) !?[]const u8 {
+    const pk = m.meta.raw.get("packages") orelse return null;
+    const pc = try txpkg.readChanges(a, pk);
+    if (pc.len == 0) return null;
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (s.events.items) |i| {
+        const e = &m.events[i];
+        if (e.path) |p| try paths.append(a, p);
+        if (e.to) |p| try paths.append(a, p);
+    }
+    const sc = try txpkg.stepPackages(a, paths.items, pc);
+    if (sc.len == 0) return null;
+    return try safe(a, try txpkg.summary(a, sc, 3));
+}
+
 fn stepLabel(a: std.mem.Allocator, m: *const Model, s: *const model.Step) ![]const u8 {
     // A rollback's events carry the step of the session they undo.
     if (m.isRollback()) {
@@ -953,6 +975,7 @@ pub fn tree(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Fi
         if (dur.len == 0) {
             try o.line(&.{ left, label_fit });
         } else try o.pad(try std.mem.concat(a, u8, &.{ left, label_fit }), dur);
+        if (try stepPackagesLine(a, m, s)) |pl| try o.line(&.{ "  packages: ", try fitMiddle(a, pl, st.width -| 12, st) });
         if (shown.len == 0 and daemons.items.len == 0) continue;
 
         // Entries under the step: the inline process's changes, then one

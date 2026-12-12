@@ -12,9 +12,12 @@
 # test/matrix/targets). Per target: an uninterrupted reference rollback,
 # then crashes of a rollback of the workload session with sysrq b (no
 # sync): each failpoint once (after-wal, after-temp-write, after-rename,
-# before-rb-done, after-end-times, before-pending-removal;
+# before-rb-done, after-end-times, before-pending-removal, and pkg-after-wal,
+# pkg-after-rename, pkg-before-rb-done at a step on dpkg's database: the
+# session installs a package after the workload);
 # CRASH_FAILPOINTS="..." runs only those; FAILPOINTS 0 skips them), then
-# RANDOM (default 20) at a random delay; then NOBIN (default 3) at a
+# RANDOM (default 20) at a random delay; then NOBIN (default 3; the second
+# at a step on dpkg's database) at a
 # failpoint after the hostgraph binary was removed, so the boot unit
 # falls back to rollback.sh --pending. The defaults are phase 2's "Done
 # when" (at least 20 random sysrq crashes plus every failpoint once). A
@@ -75,14 +78,14 @@ aliases=$(printf '%s\n' "$targets" | sed 's/@.*//' | awk '!seen[$0]++')
 # Every test machine (for telling a provider outage from one machine's).
 all_machines=$( { printf '%s\n' "$aliases"; grep -v '^[[:space:]]*#' test/matrix/targets | awk 'NF {print $1}' | sed 's/@.*//'; } | awk 'NF && !seen[$0]++')
 
-FAILPOINT_MODES=${CRASH_FAILPOINTS:-after-wal after-temp-write after-rename before-rb-done after-end-times before-pending-removal}
+FAILPOINT_MODES=${CRASH_FAILPOINTS:-after-wal after-temp-write after-rename before-rb-done after-end-times before-pending-removal pkg-after-wal pkg-after-rename pkg-before-rb-done}
 for m in $FAILPOINT_MODES; do
-    case " after-wal after-temp-write after-rename before-rb-done after-end-times before-pending-removal " in
+    case " after-wal after-temp-write after-rename before-rb-done after-end-times before-pending-removal pkg-after-wal pkg-after-temp-write pkg-after-rename pkg-before-rb-done " in
     *" $m "*) ;;
     *) echo "CRASH_FAILPOINTS: unknown failpoint $m" >&2; exit 2 ;;
     esac
 done
-NOBIN_MODES="nobin-after-wal nobin-after-rename nobin-before-rb-done"
+NOBIN_MODES="nobin-after-wal nobin-pkg-after-rename nobin-after-rename nobin-before-rb-done"
 # The modes of one target, in order.
 PLAN=
 [ "$FAILPOINTS" = 0 ] || PLAN=$FAILPOINT_MODES

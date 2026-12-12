@@ -133,6 +133,10 @@ pub const rules = blk: {
         .{ .class = .log, .match = .{ .tree = "/var/log" } },
     };
     for (project_lockfiles) |n| r = r ++ [_]Rule{.{ .class = .system, .match = .{ .basename = n } }};
+    // /usr is read-only shared data (FHS): no lock files there, so the
+    // name rules below never decide a path in it (packages ship e.g. a
+    // directory `.../rcutorture/configs/lock` in linux-headers).
+    r = r ++ [_]Rule{.{ .class = .system, .match = .{ .tree = "/usr" } }};
     r = r ++ [_]Rule{
         // Lock files anywhere (dpkg's lock-frontend, triggers/Lock, *.lock).
         .{ .class = .runtime, .match = .{ .basename = "lock" } },
@@ -244,6 +248,8 @@ test classify {
     try t.expectEqual(Class.system, classify("/srv/app/Cargo.lock"));
     try t.expectEqual(Class.system, classify("/var/www/app/composer.lock"));
     try t.expectEqual(Class.runtime, classify("/etc/.pwd.lock"));
+    try t.expectEqual(Class.system, classify("/usr/src/linux-headers-7.0.0-38/tools/testing/selftests/rcutorture/configs/lock"));
+    try t.expectEqual(Class.system, classify("/usr/lib/x/Lock"));
     try t.expectEqual(Class.runtime, classify("/etc/x.lock"));
     try t.expectEqual(Class.cache, classify("/var/cache/apt/archives/lock"));
     try t.expectEqual(Class.cache, classify("/var/lib/apt/lists/lock"));

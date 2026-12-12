@@ -1,8 +1,7 @@
 # dpkg -i of a local .deb with a conffile and a postinst that writes a file.
 source "$E2E/lib.sh"
 setup dpkg
-CLEANUP_HOOK='dpkg --purge hostgraph-testpkg >/dev/null 2>&1'
-if dpkg-query -W hostgraph-testpkg >/dev/null 2>&1; then die "hostgraph-testpkg already installed"; fi
+pkg_setup
 export H_STATUS=$(sha /var/lib/dpkg/status)
 hg -- dpkg -i "$HG_TESTPKG_DEB"
 [ "$(cat /etc/hostgraph-testpkg/postinst-wrote)" = "written by postinst" ] || die "postinst did not run"
@@ -27,4 +26,3 @@ assert pi, 'postinst exec missing'
 assert 'dpkg' in pi[0]['chain'], pi[0]['chain']
 assert tx.first(op='create', path='/etc/hostgraph-testpkg/postinst-wrote')
 PY
-dpkg --purge hostgraph-testpkg >/dev/null

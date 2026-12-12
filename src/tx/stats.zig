@@ -26,6 +26,9 @@ pub const Stats = struct {
     notifications: u64 = 0,
     events: u64 = 0,
     captured_files: u64 = 0,
+    /// End states kept in undo/ besides the originals (the package
+    /// database's status file, for the package diff).
+    final_saved: u64 = 0,
     deduplicated_files: u64 = 0,
     bytes_copied: u64 = 0,
     /// fdatasync calls on the event log and undo blobs, group commits included.

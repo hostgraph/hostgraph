@@ -1,6 +1,21 @@
 #!/bin/sh
 set -e
+U=hostgraph-testpkg.service
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload >/dev/null || true
+fi
+if [ "$1" = remove ] && [ -x /usr/bin/deb-systemd-helper ]; then
+    deb-systemd-helper mask $U >/dev/null || true
+fi
 if [ "$1" = purge ]; then
+    if [ -x /usr/bin/deb-systemd-helper ]; then
+        deb-systemd-helper purge $U >/dev/null || true
+        deb-systemd-helper unmask $U >/dev/null || true
+    fi
     rm -f /etc/hostgraph-testpkg/postinst-wrote
+    rm -f /var/mail/hostgraph-testpkg
     rmdir /etc/hostgraph-testpkg 2>/dev/null || true
+    # A test package: its user goes too, so the suite leaves no trace.
+    deluser --system --quiet hostgraph-testpkg >/dev/null 2>&1 || true
+    delgroup --system --quiet hostgraph-testpkg >/dev/null 2>&1 || true
 fi

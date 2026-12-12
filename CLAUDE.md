@@ -131,6 +131,8 @@ reads events. Never add a feature that bypasses the event log.
   events.jsonl       # append-only; synced per invariant 1 (originals before the mutation,
                      #   the rest group-committed); ends with `final` events (end state per path)
   undo/ab/ab3f...    # original file contents, content-addressed by sha256
+                     #   (+ the end content of /var/lib/dpkg/status)
+  debs/              # .debs (version before the session) of packages whose files were not all saved
   rollback.sh        # POSIX sh, coreutils (+ dpkg in 2b); written at session end
   rollback-to-N.sh   # one per checkpoint N: the plan of `rollback --to N`
 /var/lib/hostgraph/tx/<rollback txid>/       # a rollback is a transaction too (kind "rollback", rolls_back):
@@ -380,6 +382,13 @@ src/
     script.zig          # pure: plan -> rollback.sh (data per step and object)
     script.sh           # rollback.sh's logic, embedded verbatim: exec.zig ported to POSIX sh
                         #   (plan data as shell functions; reads and metadata in groups)
+  pkg/
+    dpkg.zig            # pure: status file parser, Debian version order, package diff
+    txpkg.zig           # pure: a transaction's package diff (saved status vs its end), per step
+    debs.zig            # session end: keep the .debs of packages whose files were not all saved
+    end.zig             # session end: meta.json `packages` (diff + debs)
+    rb.zig              # rollback: dpkg locks, reinstall from debs/, dpkg checks, app-data and
+                        #   process reports
 bpf/                    # C BPF programs (later)
 test/
   remote.sh             # build here, run the e2e suite on one or more targets (matrix)
@@ -481,6 +490,14 @@ docs/
   over a hard-linked file breaks the link: put back anew, it is a copy,
   unless another name in the same directory still holds the original
   inode unchanged (then `link`).
+- **dpkg's locks are fcntl (POSIX) locks** on `/var/lib/dpkg/lock-frontend`
+  and `lock`; `flock(1)` does not see them. Shell code checks
+  `/proc/locks` (major:minor:inode; on btrfs the device differs from
+  `stat`'s). `DPKG_FRONTEND_LOCKED=1` lets a dpkg run under a frontend
+  lock someone else holds.
+- **A deleted file in `/proc/<pid>/maps` or `fd/` carries its last name**
+  (after a rollback often dpkg's `.dpkg-new`): match by device and inode,
+  never by path.
 - **Session paths are untrusted bytes** in anything that parses tool
   output (`rollback.sh`): never match a multi-file tool's lines to paths
   by name, keep paths with a newline out of such calls, and use the

@@ -2475,6 +2475,18 @@ main() {
 		[ "$V" = conflict ] && notrun $_m_n
 		_m_n=$((_m_n + 1))
 	done
+	# The package database changed after the session: overwriting it
+	# would corrupt it for that change, and maintainer scripts changed
+	# files no package lists (/etc/passwd, unit links): no mode splits
+	# them from it. Stop, whatever the mode (as the binary does).
+	for _m_d in $DBSTEPS; do
+		eval "_m_v=\$V_$_m_d"
+		case $_m_v in conflict | forced) ;; *) continue ;; esac
+		r1 $_m_d
+		line $_m_d conflict "$WHY" 1
+		say "stopped before changing anything: the package database changed after the session; roll that change back first (no mode splits packages from files)"
+		exit 3
+	done
 	if [ $DRY = 1 ] || { [ $_m_conf -gt 0 ] && [ $MODE = stop ]; } || [ $_m_todo = 0 ]; then
 		_m_n=0
 		while [ $_m_n -lt "$NSTEPS" ]; do
@@ -2503,8 +2515,20 @@ main() {
 		say "nothing to do: every step is already done"
 		# The binary may have ended its steps but not its directory times.
 		[ -n "$PENDING" ] && end_times
-		finish_pending finished 0 0 "$_m_done" 0 0
-		exit 0
+		# A run that ended before (or after) its packages' reinstall.
+		PK_BAD= _m_rc=0
+		if [ "$PKG_DB" = 1 ]; then
+			[ "$NPK" -gt 0 ] && dpkg_busy && refuse "dpkg or apt is running ($DB_BUSY is locked); roll back when it is done"
+			pkg_after
+		fi
+		[ -n "$PK_BAD" ] && _m_rc=4
+		if [ $_m_rc = 0 ]; then finish_pending finished 0 0 "$_m_done" 0 0; else finish_pending incomplete 4 0 "$_m_done" 0 0; fi
+		exit $_m_rc
+	fi
+
+	# dpkg and apt must not run while the package database is put back.
+	if [ "$PKG_DB" = 1 ] && dpkg_busy; then
+		refuse "dpkg or apt is running ($DB_BUSY is locked); roll back when it is done"
 	fi
 
 	# Pass 2: each step run, on pass 1's verdict if it still holds
@@ -2602,9 +2626,11 @@ main() {
 		say "verification found differences:"
 		printf '%s' "$BAD"
 	fi
+	PK_BAD=
+	[ "$PKG_DB" = 1 ] && pkg_after
 	_m_w="rolled back"
 	_m_rc=0
-	if [ $SKIPPED -gt 0 ] || [ -n "$BAD" ] || [ -n "$NOTREST" ]; then
+	if [ $SKIPPED -gt 0 ] || [ -n "$BAD" ] || [ -n "$NOTREST" ] || [ -n "$PK_BAD" ]; then
 		_m_w="rolled back with exceptions"
 		_m_rc=4
 	fi
@@ -2698,6 +2724,79 @@ verify_objs() {
 
 bad() { BAD="$BAD  $1: $2
 "; }
+
+# dpkg_busy: a process holds dpkg's frontend lock or database lock (fcntl
+# locks, as dpkg and apt take them; flock(1) does not see them). DB_BUSY:
+# which. /proc/locks names files as major:minor:inode, in hex but the
+# inode; stat's %D is st_dev in hex (glibc's encoding of major and minor).
+dpkg_busy() {
+	[ -r /proc/locks ] || return 1
+	for DB_BUSY in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock; do
+		_db_s=$(stat -c '%D %i' -- "$DB_BUSY" 2>/dev/null) || continue
+		set -- $_db_s
+		case $1 in '' | *[!0-9a-fA-F]*) continue ;; esac
+		_db_d=$((0x$1))
+		_db_k=$(printf '%02x:%02x:%s' $(((_db_d >> 8 & 0xfff) | (_db_d >> 32 & ~0xfff))) $(((_db_d & 0xff) | (_db_d >> 12 & ~0xff))) "$2")
+		grep -q " $_db_k " /proc/locks && return 0
+		# btrfs: st_dev is the subvolume's anonymous device, /proc/locks
+		# names the superblock's. A POSIX lock on the same inode number
+		# counts (a false alarm only delays the rollback).
+		[ "$(stat -f -c %T -- "$DB_BUSY" 2>/dev/null)" = btrfs ] &&
+			grep -q "^[0-9]*: POSIX .* [0-9a-f]*:[0-9a-f]*:$2 " /proc/locks && return 0
+	done
+	return 1
+}
+
+# pkg_after: after the files, a package rollback reinstalls from the .deb
+# session end kept each package whose files could not all be saved (if it
+# is installed at that version and dpkg --verify reports the path), never
+# at boot (--pending: maintainer scripts expect a running system), then
+# runs dpkg --audit. PK_BAD: something is not as before the session.
+pkg_after() {
+	command -v dpkg > /dev/null 2>&1 || return 0
+	_pk_n=0
+	while [ $_pk_n -lt "$NPK" ]; do
+		pk_$_pk_n
+		_pk_n=$((_pk_n + 1))
+		_pk_v=$(dpkg-query -W -f '${Version} ${db:Status-Status}' "$PKN:$PKA" 2> /dev/null) || _pk_v=
+		[ "$_pk_v" = "$PKV installed" ] || continue
+		_pk_l=$(dpkg --verify "$PKN:$PKA" 2> /dev/null)
+		case "$NL$_pk_l$NL" in *" $PKP$NL"*) ;; *) continue ;; esac
+		_pk_deb= _pk_cmd="apt-get install --reinstall $PKN=$PKV"
+		if [ -n "$PKD" ] && [ -n "$_m_here" ] && [ -f "$_m_here/$BLOBS/$PKD" ]; then
+			_pk_deb=$_m_here/$BLOBS/$PKD
+			_pk_cmd="dpkg -i --force-confold $_pk_deb"
+		fi
+		if [ -z "$_pk_deb" ]; then
+			say "packages: $PKN $PKV: $PKP not put back (its original was not saved, no .deb); to repair: $_pk_cmd"
+			PK_BAD=1
+			continue
+		fi
+		if [ -n "$PENDING" ]; then
+			say "packages: $PKN $PKV: not reinstalled at boot ($PKP was not saved); to repair: $_pk_cmd"
+			PK_BAD=1
+			continue
+		fi
+		_pk_s=$(sha256sum < "$_pk_deb" 2> /dev/null) || _pk_s=
+		if [ "${_pk_s%% *}" != "$PKS" ]; then
+			say "packages: $PKN $PKV: the kept .deb changed since the session; to repair: apt-get install --reinstall $PKN=$PKV"
+			PK_BAD=1
+			continue
+		fi
+		if DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold --force-confdef "$_pk_deb" > /dev/null 2>&1 < /dev/null; then
+			say "packages: $PKN $PKV reinstalled from $_pk_deb ($PKP was not saved)"
+		else
+			say "packages: $PKN $PKV: reinstall failed; to repair: $_pk_cmd"
+			PK_BAD=1
+		fi
+	done
+	_pk_a=$(dpkg --audit 2>&1)
+	if [ -n "$_pk_a" ]; then
+		say "packages: dpkg --audit:"
+		printf '%s\n' "$_pk_a"
+		PK_BAD=1
+	fi
+}
 
 # finish_pending STATUS EXIT DONE ALREADY SKIPPED VERIFIED: the rollback
 # the marker stands for is finished. Its transaction (never the session's)

@@ -17,6 +17,8 @@ const model = @import("model.zig");
 const planmod = @import("plan.zig");
 const tz = @import("../view/tz.zig");
 const vmodel = @import("../view/model.zig");
+const pathclass = @import("../pathclass.zig");
+const dpkg = @import("../pkg/dpkg.zig");
 const Value = model.Value;
 const Step = planmod.Step;
 
@@ -141,6 +143,47 @@ const Gen = struct {
         try g.w("\n");
     }
 
+    /// Packages (docs/rollback.md -> Packages): the steps on the package
+    /// database (a conflict there stops the script, whatever the mode),
+    /// and the .debs session end kept (meta.json `packages.debs`) for the
+    /// packages whose files could not all be saved: pk_N sets PKN PKA PKV
+    /// (validated: they reach dpkg's command line), PKP (the path not
+    /// saved), PKD (`debs/<file>` in the session's directory) and PKS.
+    fn packages(g: *Gen) !void {
+        var db: std.ArrayList(u8) = .empty;
+        for (g.p.steps, 0..) |s, i| {
+            const on_db = pathclass.classify(s.path) == .dpkg_db or (if (s.from) |f| pathclass.classify(f) == .dpkg_db else false);
+            if (!on_db) continue;
+            if (db.items.len > 0) try db.append(g.a, ' ');
+            try db.print(g.a, "{d}", .{i});
+        }
+        try g.print("PKG_DB={d}\n", .{@intFromBool(db.items.len > 0)});
+        try g.assign("DBSTEPS", db.items, "\n");
+        var n: usize = 0;
+        if (g.m.meta.get("packages")) |pk| if (pk.get("debs")) |ds| if (ds == .array) for (ds.array) |d| {
+            const name = Value.str(d.get("name")) orelse continue;
+            const arch = Value.str(d.get("arch")) orelse continue;
+            const ver = Value.str(d.get("version")) orelse continue;
+            const path = Value.str(d.get("path")) orelse continue;
+            if (!dpkg.validName(name) or !dpkg.validArch(arch) or !dpkg.validVersion(ver)) continue;
+            if (std.mem.indexOfScalar(u8, path, '\n') != null) continue;
+            // `debs/<file>`, nothing else (it is joined to a directory).
+            var deb = Value.str(d.get("deb")) orelse "";
+            const file = if (std.mem.startsWith(u8, deb, "debs/")) deb[5..] else "";
+            if (file.len == 0 or std.mem.indexOfAny(u8, file, "/\n") != null or file[0] == '.') deb = "";
+            const sha = Value.str(d.get("sha256")) orelse "";
+            try g.print("pk_{d}() {{ PKN={s} PKA={s} PKV={s} PKP=", .{ n, name, arch, ver });
+            try g.q(path);
+            try g.w(" PKD=");
+            try g.q(deb);
+            try g.w(" PKS=");
+            try g.q(sha);
+            try g.w("; }\n");
+            n += 1;
+        };
+        try g.print("NPK={d}\n", .{n});
+    }
+
     /// "trace, root, started 2026-12-10 19:18:42 UTC"
     fn title(g: *Gen) ![]const u8 {
         const m = g.m;
@@ -179,6 +222,7 @@ const Gen = struct {
             try g.w("; }\n");
         }
         try g.assign("REFUSED", p.refused orelse "", "\n");
+        try g.packages();
         try g.print("NSTEPS={d}\n", .{p.steps.len});
         try g.print("HAS_FINAL={d}\n", .{@intFromBool(m.has_final)});
         // Crashed sessions: a ctime at or after this changed after the

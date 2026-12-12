@@ -29,6 +29,7 @@ const fsmap = @import("../tx/fsmap.zig");
 const model = @import("model.zig");
 const planmod = @import("plan.zig");
 const live = @import("live.zig");
+const pathclass = @import("../pathclass.zig");
 const tz = @import("../view/tz.zig");
 const vmodel = @import("../view/model.zig");
 const Value = model.Value;
@@ -69,6 +70,9 @@ pub const Crash = struct {
     point: Point,
     n: usize = 0,
     mode: How = .kill,
+    /// `--test-crash-wait FILE`: at the failpoint, first wait (up to 60 s)
+    /// until FILE exists (the crash test removes the binary first).
+    wait: ?[*:0]const u8 = null,
 
     pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal };
     pub const How = enum { kill, sysrq };
@@ -87,6 +91,14 @@ pub const Crash = struct {
     }
 
     pub fn now(c: Crash) noreturn {
+        if (c.wait) |w| {
+            var k: usize = 0;
+            while (k < 12_000) : (k += 1) {
+                var st: sys.Statx = undefined;
+                if (sys.statx(sys.AT_FDCWD, w, 0, &st)) |_| break else |_| {}
+                sys.sleepMs(5);
+            }
+        }
         if (c.mode == .sysrq) {
             if (sys.open("/proc/sysrq-trigger", sys.O_WRONLY | sys.O_CLOEXEC, 0)) |fd| {
                 _ = sys.writeAll(fd, "b") catch {};
@@ -96,6 +108,10 @@ pub const Crash = struct {
         sys.exit(137);
     }
 };
+
+/// A file a rollback removed, by identity: the kernel names a deleted file
+/// by where it was when it went, which need not be the plan's name.
+pub const Gone = struct { major: u32, minor: u32, ino: u64, path: []const u8 };
 
 pub const Run = struct {
     a: std.mem.Allocator,
@@ -124,6 +140,19 @@ pub const Run = struct {
     /// names in turn (dpkg's status rotated twice: at `status-old`, then at
     /// `status`) is itself at each of them until a step removes the name.
     copies: std.ArrayList(struct { o: u32, w: live.Want }) = .empty,
+    /// Paths the changed packages owned before the session or own now
+    /// (`cmd/rollback.zig` fills it from their info/*.list files).
+    pkg_paths: std.StringHashMapUnmanaged(void) = .empty,
+    /// Per step: why it cannot run (a package step while the package
+    /// database has a conflict); empty when nothing is blocked.
+    blocked: []?[]const u8 = &.{},
+    /// A step on the package database that conflicts: the rollback stops
+    /// whatever the mode (maintainer scripts changed files no package
+    /// lists, /etc/passwd, unit links: no mode can split them from it).
+    pkg_conflict: ?usize = null,
+    /// Regular files this run unlinked or renamed over (their last name
+    /// gone): a process may still map or hold one (packages: reported).
+    gone: std.ArrayList(Gone) = .empty,
 
     /// Per object: i/a bits handled by `unflag` / `flag` steps of the
     /// plan, so the other steps' comparisons leave them out.
@@ -577,6 +606,30 @@ pub const Run = struct {
 
     /// Evaluate step i (see the table in plan.zig).
     pub fn evaluate(r: *Run, i: usize) Error!Verdict {
+        if (r.blocked.len > 0) if (r.blocked[i]) |why| return conflict(why, false);
+        const v = try r.evaluateStep(i);
+        // The package database changed after the session: overwriting it
+        // would corrupt it for that change (docs/rollback.md -> Packages).
+        if (v == .conflict and isDpkgDb(r.p.steps[i])) return conflict(v.conflict.why, false);
+        return v;
+    }
+
+    fn isDpkgDb(s: Step) bool {
+        if (pathclass.classify(s.path) == .dpkg_db) return true;
+        if (s.from) |f| if (pathclass.classify(f) == .dpkg_db) return true;
+        return false;
+    }
+
+    /// A step of the package unit: the package database, or a path a
+    /// changed package owned before the session or owns now.
+    fn isPackageStep(r: *Run, s: Step) bool {
+        if (isDpkgDb(s)) return true;
+        if (r.pkg_paths.contains(s.path)) return true;
+        if (s.from) |f| if (r.pkg_paths.contains(f)) return true;
+        return false;
+    }
+
+    fn evaluateStep(r: *Run, i: usize) Error!Verdict {
         const s = r.p.steps[i];
         if (s.refused) |why| return conflict(why, false);
         return r.evaluateInner(i, s) catch |e| switch (e) {
@@ -766,6 +819,28 @@ pub const Run = struct {
     /// leave it. Fills `status`; returns the number of conflicts that
     /// would not run.
     pub fn check(r: *Run) Error!usize {
+        const n = try r.checkOnce();
+        if (r.blocked.len > 0) return n;
+        // A conflict on the package database stops the whole package unit,
+        // whatever the mode: its files restored without the database (or
+        // the other way round) would not match.
+        var db: ?usize = null;
+        for (r.p.steps, 0..) |s, i| if (r.status[i].tag == .conflict and isDpkgDb(s)) {
+            db = i;
+            break;
+        };
+        const j = db orelse return n;
+        r.pkg_conflict = j;
+        r.blocked = try r.a.alloc(?[]const u8, r.p.steps.len);
+        @memset(r.blocked, null);
+        const why = try std.fmt.allocPrint(r.a, "depends on the conflict at {s} (packages changed after the session: roll that change back first)", .{r.p.steps[j].path});
+        for (r.p.steps, 0..) |s, i| if (i != j and r.isPackageStep(s)) {
+            r.blocked[i] = why;
+        };
+        return r.checkOnce();
+    }
+
+    fn checkOnce(r: *Run) Error!usize {
         r.ops.clearRetainingCapacity();
         try r.decideTimes();
         try r.decideNotes();
@@ -842,6 +917,15 @@ pub const Run = struct {
         sys.unlinkat(pd.fd, pd.name, if (dir) sys.AT_REMOVEDIR else 0) catch
             return r.fail("remove leftover {s}: errno {d}", .{ path, sys.last_errno });
         try r.syncDir(pd.fd);
+    }
+
+    /// Before `name` in `dirfd` is unlinked or renamed over: remember the
+    /// regular file there with its last name (best effort, reporting only).
+    fn noteGone(r: *Run, dirfd: sys.fd_t, name: [*:0]const u8, path: []const u8) void {
+        var st: sys.Statx = undefined;
+        sys.statx(dirfd, name, sys.AT_SYMLINK_NOFOLLOW, &st) catch return;
+        if (st.mode & sys.S_IFMT != sys.S_IFREG or st.nlink != 1) return;
+        r.gone.append(r.a, .{ .major = st.dev_major, .minor = st.dev_minor, .ino = st.ino, .path = path }) catch {};
     }
 
     pub fn failpoint(r: *Run, p: Crash.Point, i: usize) void {
@@ -1262,6 +1346,7 @@ pub const Run = struct {
                     const over = r.pend[i].over;
                     r.failpoint(.after_wal, i);
                     if (over) _ = r.clearIA(to.fd, to.name);
+                    if (over) r.noteGone(to.fd, to.name, s.path);
                     sys.renameat2(from.fd, from.name, to.fd, to.name, if (over) 0 else sys.RENAME_NOREPLACE) catch
                         return r.fail("rename {s} -> {s}: errno {d}", .{ s.from.?, s.path, sys.last_errno });
                     try r.syncDir(to.fd);
@@ -1292,6 +1377,7 @@ pub const Run = struct {
                 if (r.acts()) {
                     r.failpoint(.after_wal, i);
                     _ = r.clearIA(pd.fd, pd.name);
+                    if (!dir) r.noteGone(pd.fd, pd.name, s.path);
                     sys.unlinkat(pd.fd, pd.name, if (dir) sys.AT_REMOVEDIR else 0) catch
                         return r.fail("remove {s}: errno {d}", .{ s.path, sys.last_errno });
                     try r.syncDir(pd.fd);
@@ -1426,6 +1512,7 @@ pub const Run = struct {
         if (r.acts()) {
             r.failpoint(.after_wal, i);
             if (over) _ = r.clearIA(pd.fd, pd.name);
+            if (over) r.noteGone(pd.fd, pd.name, s.path);
             sys.renameat2(pd.fd, tmp, pd.fd, pd.name, if (over) 0 else sys.RENAME_NOREPLACE) catch {
                 const e = sys.last_errno;
                 sys.unlinkat(pd.fd, tmp, if (kind == .dir) sys.AT_REMOVEDIR else 0) catch {};

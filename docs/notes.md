@@ -386,6 +386,43 @@ The kernel's `generic_file_rw_checks` requires `FMODE_WRITE` and no
 (`allow_file_dedupe`) lets root use a read-only fd, but dedupe compares
 the ranges first. Reproducer: the Python in `test/e2e/scenarios/ficlone.sh`.
 
+### Packages (phase 2, step 10)
+
+`apt-get install -y apache2` (debs downloaded first, `--no-download` in
+the session) and its rollback, release build, state dir on the root fs:
+
+| Machine | packages | paths | session | rollback | steps |
+|---|---|---|---|---|---|
+| hg-sandbox (7.0) | 10 installed | 918 | 10.8 s | 1.75 s | 947 done, 2 already |
+| hg-u24 (6.8) | 10 installed | 910 | 10.8 s | 2.15 s | 945 done, 2 already |
+| hg-deb13 (6.12) | 15 installed | 3108 | 11.8 s | 10.74 s | 3493 done, 2 already |
+
+After each: `dpkg --audit` clean, `dpkg-query -W` identical, `dpkg
+--verify` as before, `fingerprint.sh` identical once the apache2 processes
+(left running: step 11) were stopped. The rollback names them ("pid N
+(apache2): /usr/sbin/apache2"); `/proc/<pid>/maps` shows the binary as
+`/usr/sbin/apache2.dpkg-new (deleted)`: the kernel keeps a deleted file's
+last name, and rollback moved the session's file back to dpkg's temp name
+before removing it. Debian 13's apache2 pulls in more (perl modules: 3108
+paths), hence the longer rollback. Saving the end content of
+`/var/lib/dpkg/status` costs one copy per session (`final_saved`).
+`hostgraph-testpkg` 1.0 -> 2.0 and back: 0.25-0.65 s; with big.bin over
+`--max-copy-size`, + ~0.6 s for the `dpkg -i` of the kept `.deb`.
+
+dpkg's database files rotate: per dpkg run, `unlink status-old`, `link
+status status-old`, `rename status-new status` (debconf: `x.dat ->
+x.dat-old`, `x.dat-new -> x.dat`). A rollback puts `status` back over the
+session's file (`replace`, displacing it) and recreates `status-old`.
+Linked files (`ln f g`, then a write through g) are captured lazily: the
+first change through a linked name of a pre-session inode carries its
+`before` (docs/events.md). Measured on hg-sandbox: `cp -al` of 3711 files
+untraced 0.07 s, before this change 0.92 s, with lazy capture 0.93 s; with
+the rejected eager capture at `link` time (the inode's content saved at
+every link) 30.7 s.
+
+`rollback.sh` of the crash workload with the package install (3412
+steps) on hg-sandbox: 242 s (3373 steps without it: 228 s).
+
 ### Record-only classes (phase 2, step 9)
 
 `test/bench/apt-install.sh apache2 3` after step 9 (log, runtime,
@@ -772,6 +809,34 @@ The boot unit times include unit start and the final verification;
 `before-pending-removal` (0.1 s) only removes the marker. `rollback.sh`
 here finishes a full 3373-step rollback (70–138 s); the step 8 nobin
 run above finished a `--to` (18–61 s). Sessions 26.6–30.0 s.
+
+### Rollback crash test with packages (phase 2, step 10)
+
+`test/crash/rollback-crash.sh all` with the defaults, now 9 failpoints
+(the 6 of 2a plus `pkg-after-wal`, `pkg-after-rename`,
+`pkg-before-rb-done`: the crash hits a step on `/var/lib/dpkg/`) and the
+session ending in `dpkg -i` of `hostgraph-testpkg` 2.0 over 1.0; the
+fingerprint has a packages section (dpkg-query, audit, status and
+status-old hashes, package files, the package's user). 3 nobin
+(`nobin-after-wal`, `nobin-pkg-after-rename`, `nobin-after-rename`).
+Logs `test/crash/logs/20261212T152201Z-54563` (step 10 code, before
+its commit). Every iteration recovered at boot and identical to the
+uninterrupted rollback, packages included; none failed, none
+unreachable:
+
+| Target | Failpoints | Random (recovered) | Missed (rerun + ended first) | Nobin (identical) | Boot unit s: pkg failpoints | random mean / max | nobin (after-wal / pkg-after-rename / after-rename) | Reference rollback |
+|---|---|---|---|---|---|---|---|---|
+| hg-sandbox (7.0) | 9 | 22 (20) | 2 + 0 | 3 (3) | 5.9–6.9 | 4.6 / 6.8 | 129.2 / 99.8 / 161.9 | 2.95 s |
+| hg-u24 (6.8) | 9 | 21 (20) | 1 + 0 | 3 (3) | 6.3–6.9 | 4.4 / 6.3 | 94.4 / 70.4 / 107.7 | 2.93 s |
+| hg-u24 (5.15) | 9 | 21 (20) | 0 + 1 | 3 (3) | 6.5–7.5 | 4.6 / 6.6 | 87.8 / 65.8 / 100.9 | 3.42 s |
+| hg-deb13 (6.12) | 9 | 25 (20) | 2 + 3 | 3 (3) | 2.3–6.5 | 4.2 / 6.7 | 114.7 / 72.7 / 78.6 | 3.20 s |
+
+Reference: 3412 steps, sessions 26.9–28.9 s. The package failpoints
+cost no more at boot than the file ones; the reinstall does not run
+here (every file of the testpkg is saved, so its `debs/` stays empty).
+`nobin-pkg-after-rename` waits for the binary to be removed
+(`--test-crash-wait`) before it crashes, so `rollback.sh` finishes the
+package database too.
 
 ### For phase 2 (not now)
 

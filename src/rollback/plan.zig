@@ -656,16 +656,6 @@ fn deepestFirst(_: void, x: Step, y: Step) bool {
 }
 
 /// Why the whole transaction cannot be rolled back yet, or null.
-fn refusal(m: *const Model) ?[]const u8 {
-    for (m.events) |*e| {
-        if (e.obj == null) continue;
-        inline for (.{ "path", "to" }) |f| {
-            if (@field(e, f)) |p| if (pathclass.classify(p) == .dpkg_db)
-                return "the session changed the package database: package rollback comes in phase 2b";
-        }
-    }
-    return null;
-}
 
 /// The plan lives in the model's arena (freed by `Model.deinit`).
 pub fn plan(m: *Model, opts: Options) Error!Plan {
@@ -693,7 +683,6 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
         }
     }.lt);
     for (names.items) |k| try b.set(k, m.names.get(k).?);
-    if (refusal(m)) |r| return .{ .steps = &.{}, .left = &.{}, .refused = r };
     var i = m.events.len;
     while (i > 0) {
         i -= 1;
@@ -1225,7 +1214,7 @@ test "plan: pre-session file moved into a new directory that is renamed" {
     , txt);
 }
 
-test "plan: refusals" {
+test "plan: refusals (none for the package database)" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1235,7 +1224,8 @@ test "plan: refusals" {
     const m = try model.load(t.allocator, model.test_meta, l.buf.items);
     defer m.deinit();
     const p = try plan(m, .{});
-    try t.expect(p.refused != null and p.steps.len == 0);
+    // The package database is restored like any file (step 10).
+    try t.expect(p.refused == null and p.steps.len == 1 and p.steps[0].kind == .restore);
     // A device the filesystem map does not know: steps refused.
     var l2 = TestLog{ .a = a };
     try l2.ev(1, "\"op\":\"write\",\"path\":\"/srv/x\",\"id\":{\"dev\":\"0:61\",\"ino\":5,\"btime\":\"1.0\",\"kind\":\"file\"},\"before\":{\"kind\":\"file\",\"sha256\":\"x0\"},\"after\":null");

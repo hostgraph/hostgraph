@@ -4,8 +4,8 @@ How `hostgraph rollback` and `rollback.sh` undo a transaction, what they
 refuse, and how an interrupted rollback is finished. Part of the rollback
 contract, like `docs/events.md` (the formats); the design and its history
 are in `docs/phases/phase-2.md`. Phase 2a: files, directories, links and
-their metadata. Packages, systemd units, sysctl and network state are
-phase 2b.
+their metadata. Phase 2b: packages (as files, with the package database;
+see Packages); systemd units, sysctl and network state follow.
 
 ## Commands
 
@@ -28,14 +28,18 @@ of a real run (by default only conflicts, skipped and failed steps).
 | 1 | error: the rollback stopped and stays pending; the same command (or `hostgraph recover`) resumes it |
 | 2 | usage, or refused (running session, running or unfinished rollback, a chain rule, damaged files) |
 | 3 | conflicts: nothing was changed |
-| 4 | finished with exceptions: steps skipped (`--skip-conflicts`), or verification found a mismatch |
+| 4 | finished with exceptions: steps skipped (`--skip-conflicts`), verification found a mismatch, or packages are not as they were (a reinstall not done or failed, `dpkg --audit` or `dpkg-query` not clean) |
 
 A rollback refuses to run inside a session, while a session of the same
 state dir runs (it would race the rollback), while another rollback of
 the state dir runs (`<state dir>/rollback.lock`), and on a
 transaction recorded without rollback data (before phase 2) or with a
-newer `rollback_data` than this binary reads. A session that changed the
-package database is refused as a whole until 2b.
+newer `rollback_data` than this binary reads. A rollback whose plan
+touches the package database refuses while dpkg or apt runs: it takes
+dpkg's locks as apt does (fcntl write locks on
+`/var/lib/dpkg/lock-frontend`, then `lock`) before its pending marker and
+holds them to the end ("dpkg or apt is running (pid N holds ...)"); exit
+2.
 
 ## The model
 
@@ -162,6 +166,16 @@ By default (D4) **nothing is changed** when any step conflicts (exit 3);
 Forceable: content or metadata changed after the session, a file
 removed or replaced after it, a destination created after it, another
 object equal to what the session left (put back by another rollback?).
+A conflict on the package database (`dpkg-db` class: `/var/lib/dpkg`,
+debconf, apt's `extended_states`; packages changed after the session)
+stops the whole rollback in every mode, `--skip-conflicts` and `--force`
+included, before anything is changed (exit 3): overwriting the database
+would corrupt it for the later change, and maintainer scripts changed
+files no package lists (`/etc/passwd`, unit links), so no mode can split
+the packages from the rest. The steps on the changed packages' files
+(their saved and current `info/*.list`) are reported as depending on it.
+Roll the later change back first.
+
 Not forceable: an object moved away (not found where the session left
 it), an exchange whose names no longer hold the swapped objects, a
 directory to remove that holds entries from outside the session, a
@@ -439,10 +453,67 @@ sync (`/proc/sysrq-trigger`). Points: `after-wal` (the step's events are
 durable, nothing done), `after-temp-write` (an original's temp written),
 `after-rename` (the action done, no `rb_done`), `before-rb-done`,
 `after-end-times` (the end pass put directory times back),
-`before-pending-removal` (verified, marker still there). Used by
+`before-pending-removal` (verified, marker still there).
+`--test-crash-wait FILE` waits (up to 60 s) at the point until FILE
+exists (the crash test removes the binary first). Used by
 `rb-resume`, `rb-checkpoint` and the crash test
 (`test/crash/rollback-crash.sh`, results in `docs/notes.md`). Never use
 them on a machine you care about.
+
+## Packages
+
+A session that ran dpkg (or apt) changed files: the package's files, the
+database in `/var/lib/dpkg` (status, `info/*.list`, ...), debconf, apt's
+`extended_states`, and what maintainer scripts wrote (`/etc/passwd` for a
+system user, unit links). dpkg renames each new file over the old one, so
+every old file is in the undo store, and the rollback puts them all back
+as files, the database with them, as one unit (phase 2, D5). No
+maintainer script runs, so no package has to support a downgrade.
+Services a postinst started keep running (they are step 11's).
+
+- **What changed** comes from the saved original of
+  `/var/lib/dpkg/status` and its end content (saved at session end):
+  `meta.json` `packages.changes`; `show` prints it in the header and per
+  step (the step that unpacked or removed each package, by its
+  `info/*.list`); the rollback names it in its header ("packages: 1
+  upgraded (hostgraph-testpkg 1.0 -> 2.0): back as before the session",
+  "as at checkpoint N" with `--to`).
+- **Files not saved** (an `uncaptured` original of a path the package
+  listed, e.g. over `--max-copy-size`): session end keeps the package's
+  `.deb` in the version before the session in the transaction's `debs/`
+  (from apt's archive cache, else `apt-get download`, `meta.json`
+  `packages.debs`). After the file steps, the rollback reinstalls it
+  (`dpkg -i --force-confold --force-confdef`, a same-version reinstall,
+  with the locks it holds handed to dpkg) when the package is installed
+  at that version and `dpkg --verify` reports the path, after checking
+  the `.deb`'s sha256. Not at boot (`recover --boot`, `rollback.sh
+  --pending`): maintainer scripts expect a running system; the report
+  gives the command and the next rollback of TX does it. Without a
+  `.deb`: "to repair: apt-get install --reinstall P=V". Either way exit
+  4. The reinstall runs maintainer scripts outside a session: it is not
+  recorded, and a rollback of the rollback does not undo it.
+- **Checks** after the file steps: `dpkg-query -W` (package, arch,
+  version, state) equals the saved state, `dpkg --audit` is clean,
+  `dpkg --verify` of the changed packages reports nothing on paths the
+  rollback put back (it may report what was already so before the
+  session, counted as "as they were"); paths not put back (skipped, not
+  saved and not reinstalled) are listed.
+- **Reports**: what maintainer scripts wrote to application data (by
+  their exec chain: "package P wrote N paths under /var/lib/X (app-data),
+  not restored"), and processes that still map or hold open a file the
+  rollback removed or replaced, matched by device and inode (the kernel
+  names a deleted file by its last name, often dpkg's `.dpkg-new`):
+  "pid 812 (apache2): /usr/sbin/apache2". Restart them.
+- **Conflicts**: see Conflicts (a database conflict stops everything).
+  A conflict on one package file with `--skip-conflicts` leaves that file
+  as it is, and the package is not reinstalled over it (that would undo
+  the change the run was told to keep): `dpkg --verify` lists it.
+- **`rollback.sh`** does the same: it checks dpkg's locks in
+  `/proc/locks` (no `flock(1)`: dpkg's locks are fcntl locks) and
+  refuses while they are held (between its check and its first action a
+  new dpkg run is not excluded: the script cannot hold the locks), stops
+  on a database conflict in every mode, reinstalls from `debs/` with the
+  sha256 checked (not with `--pending`), and runs `dpkg --audit`.
 
 ## Limits
 
@@ -459,8 +530,8 @@ what it leaves as it is and what it does not cover.
   session ended; directories created before a checkpoint keep the
   rollback's times after `--to`; a directory moved only by an ancestor's
   rename has no `final` and keeps the rollback's times.
-- Running processes keep the old files open and mapped; restarting
-  services is 2b.
+- Running processes keep the old files open and mapped; a package
+  rollback names them (Packages), restarting services is step 11.
 - Writes through fds opened before the session (inherited) and through
   `mmap` after the fd is closed are not seen; files restored from a
   `held` copy can contain part of a write.

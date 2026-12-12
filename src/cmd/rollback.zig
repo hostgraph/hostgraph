@@ -21,9 +21,13 @@ const undo = @import("../capture/undo.zig");
 const control = @import("../supervisor/control.zig");
 const session = @import("../supervisor/session.zig");
 const view = @import("view.zig");
+const pkgend = @import("../pkg/end.zig");
+const pkgrb = @import("../pkg/rb.zig");
+const txpkg = @import("../pkg/txpkg.zig");
 const userinfo = @import("../userinfo.zig");
 const model = @import("../rollback/model.zig");
 const planmod = @import("../rollback/plan.zig");
+const pathclass = @import("../pathclass.zig");
 const exec = @import("../rollback/exec.zig");
 const live = @import("../rollback/live.zig");
 const script = @import("../rollback/script.zig");
@@ -64,6 +68,8 @@ const Opts = struct {
     resume_only: bool = false,
     /// `--script`: (re)write the transaction's rollback.sh, nothing else.
     script: bool = false,
+    /// `recover --boot`: no package is reinstalled (the report says how).
+    boot: bool = false,
 };
 
 /// Pending rollbacks, whatever the state dir: what `hostgraph recover`
@@ -86,6 +92,7 @@ fn parse(args: []const [*:0]const u8) ?Opts {
     var modes: usize = 0;
     var crash_at: ?[]const u8 = null;
     var crash_mode: []const u8 = "kill";
+    var crash_wait: ?[*:0]const u8 = null;
     while (i < args.len) : (i += 1) {
         const a = std.mem.span(args[i]);
         if (std.mem.eql(u8, a, "--dry-run")) {
@@ -118,6 +125,10 @@ fn parse(args: []const [*:0]const u8) ?Opts {
             i += 1;
             if (i >= args.len) return null;
             crash_mode = std.mem.span(args[i]);
+        } else if (std.mem.eql(u8, a, "--test-crash-wait")) {
+            i += 1;
+            if (i >= args.len) return null;
+            crash_wait = args[i];
         } else if (o.tx == null and !std.mem.startsWith(u8, a, "-")) {
             o.tx = a;
         } else return null;
@@ -126,6 +137,10 @@ fn parse(args: []const [*:0]const u8) ?Opts {
     if (o.script and (modes > 0 or o.dry_run or o.json or o.to != null or crash_at != null)) return null;
     o.mode_given = modes == 1;
     if (crash_at) |c| o.test_crash = exec.Crash.parse(c, crash_mode) orelse return null;
+    if (crash_wait) |w| {
+        if (o.test_crash == null) return null;
+        o.test_crash.?.wait = w;
+    }
     if (o.state_dir.len == 0 or o.state_dir[0] != '/') return null;
     while (o.state_dir.len > 1 and o.state_dir[o.state_dir.len - 1] == '/') o.state_dir = o.state_dir[0 .. o.state_dir.len - 1];
     return o;
@@ -485,12 +500,19 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     const p = planmod.plan(m, .{}) catch return EXIT_ERROR;
     if (p.refused) |why| {
         if (o.json) {
-            emitJson(a, m, p, null, id, null, 0, null, &.{}, EXIT_USAGE);
+            emitJson(a, m, p, null, id, null, 0, null, &.{}, null, EXIT_USAGE);
         } else sys.stderrPrint("hostgraph: rollback of {s} refused: {s}\n", .{ id, why });
         return EXIT_USAGE;
     }
     var r = exec.Run.init(a, m, p, txdir, o.mode, maxHash(m)) catch return EXIT_ERROR;
     r.zone = view.loadZone(a, envp);
+    // Packages: what changed (from the saved status files), the paths of
+    // the changed packages (one unit with the database), and the .debs.
+    const pk = pkgend.analyze(a, m, txdir) catch null;
+    if (pk) |x| if (x.changes) |ch| {
+        r.pkg_paths = pkgrb.ownedPaths(a, m, txdir, ch);
+    };
+    const pk_items: []pkgrb.Item = if (pk) |x| pkgrb.items(a, txdir, m.meta, x.need) else &.{};
     r.crash = o.test_crash;
     if (o.resume_only) {
         // `recover`, also at boot (console): show that it is working.
@@ -523,15 +545,19 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         todo += 1;
     };
     // A resumed rollback is finished even when nothing is left to do.
-    if (o.dry_run or (todo == 0 and unfinished == null) or (conflicts > 0 and o.mode == .stop)) {
+    // Nothing to do but a package to reinstall (a run that ended with it
+    // not reinstalled): the run goes on to the packages.
+    const nothing = todo == 0 and unfinished == null and (pk_items.len == 0 or conflicts > 0);
+    if (o.dry_run or nothing or (conflicts > 0 and (o.mode == .stop or r.pkg_conflict != null))) {
         const code: u8 = if (conflicts > 0) EXIT_CONFLICTS else EXIT_OK;
         if (o.json) {
-            emitJson(a, m, p, r.status, id, null, conflicts, null, &.{}, code);
+            emitJson(a, m, p, r.status, id, null, conflicts, null, &.{}, null, code);
             return code;
         }
         var txt: std.ArrayList(u8) = .empty;
         header(&txt, a, m, p, id, r.zone, o.dry_run) catch return EXIT_ERROR;
         txt.appendSlice(a, chain.rebuilt) catch {};
+        packagesHeader(&txt, a, m, pk, pk_items);
         if (o.dry_run or o.verbose) {
             planmod.body(&txt, a, m, p, r.status, r.zone) catch return EXIT_ERROR;
             if (o.dry_run) txt.appendSlice(a, planmod.limits_text) catch {};
@@ -551,9 +577,13 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
             if (unfinished) |u|
                 txt.print(a, "the interrupted rollback {s} did part of it; ", .{control.shortId(u.id)}) catch {};
             txt.print(a, "stopped before changing anything: {d} conflict{s}{s}.\n", .{ conflicts, plural(conflicts), can }) catch {};
-            txt.appendSlice(a, "  --skip-conflicts runs every step that does not depend on a conflict") catch {};
-            if (forceable > 0) txt.print(a, "; --force also overwrites {s}", .{if (forceable == 1) "the one that can be forced" else "those that can be forced"}) catch {};
-            txt.append(a, '\n') catch {};
+            if (r.pkg_conflict) |j| {
+                txt.print(a, "  the package database changed after the session ({s}): roll that change back first; no mode splits packages from files\n", .{p.steps[j].path}) catch {};
+            } else {
+                txt.appendSlice(a, "  --skip-conflicts runs every step that does not depend on a conflict") catch {};
+                if (forceable > 0) txt.print(a, "; --force also overwrites {s}", .{if (forceable == 1) "the one that can be forced" else "those that can be forced"}) catch {};
+                txt.append(a, '\n') catch {};
+            }
         } else if (todo == 0 and !o.dry_run) {
             txt.print(a, "nothing to do: {s}\n", .{if (done == p.steps.len) "every step is already done" else "no step can run"}) catch {};
         } else {
@@ -562,7 +592,127 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         out(txt.items);
         return code;
     }
-    return execute(gpa, a, o, m, p, &r, id, unfinished, chain.rebuilt);
+    return execute(gpa, a, o, m, p, &r, id, unfinished, chain.rebuilt, pk, pk_items);
+}
+
+/// "before the session", or "at checkpoint 1" (`--to`).
+fn base(a: std.mem.Allocator, m: *const model.Model) []const u8 {
+    const c = script.checkpointOf(m) orelse return "before the session";
+    return std.fmt.allocPrint(a, "at checkpoint {d}", .{c.n}) catch "at the checkpoint";
+}
+
+fn touchesDpkgDb(p: planmod.Plan) bool {
+    for (p.steps) |s| {
+        if (pathclass.classify(s.path) == .dpkg_db) return true;
+        if (s.from) |f| if (pathclass.classify(f) == .dpkg_db) return true;
+    }
+    return false;
+}
+
+/// After the file steps of a package rollback: reinstall what could not
+/// be put back as files, check the database against the saved one, name
+/// app-data writes and processes using replaced files. Appends the report
+/// to `txt`, the JSON to `mw.packages`. False: not as before the session.
+fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *model.Model, p: planmod.Plan, r: *exec.Run, x: txpkg.Result, its: []const pkgrb.Item, locks: ?*pkgrb.Locks, boot: bool, mism: []const exec.Run.Mismatch) bool {
+    var ok = true;
+    var none = pkgrb.Locks{};
+    const re = pkgrb.reinstall(a, its, locks orelse &none, boot);
+    // Paths whose original is not back: what dpkg --verify may report.
+    var not_back: std.StringHashMapUnmanaged(void) = .empty;
+    for (p.left) |l| not_back.put(a, l.path, {}) catch {};
+    for (p.steps, 0..) |s, i| switch (r.status[i].tag) {
+        .skipped, .conflict, .failed, .todo => not_back.put(a, s.path, {}) catch {},
+        else => {},
+    };
+    for (mism) |mm| not_back.put(a, mm.path, {}) catch {};
+    for (re) |q| {
+        const name = q.item.pkg.name;
+        const ver = q.item.pkg.version;
+        switch (q.outcome) {
+            .reinstalled => {
+                txt.print(a, "packages: {s} {s} reinstalled from {s} ({s} was not saved)\n", .{ name, ver, q.item.deb.?, q.item.path }) catch {};
+                _ = not_back.remove(q.item.path);
+            },
+            .not_needed => {},
+            .failed => txt.print(a, "packages: {s} {s}: reinstall failed: {s}; to repair: {s}\n", .{ name, ver, q.detail, q.command(a) }) catch {},
+            .no_deb => txt.print(a, "packages: {s} {s}: {s} not put back (its original was not saved, no .deb{s}{s}); to repair: {s}\n", .{ name, ver, q.item.path, if (q.detail.len > 0) ": " else "", q.detail, q.command(a) }) catch {},
+            .at_boot => txt.print(a, "packages: {s} {s}: not reinstalled at boot ({s} was not saved); to repair: {s}\n", .{ name, ver, q.item.path, q.command(a) }) catch {},
+        }
+        if (q.outcome != .reinstalled and q.outcome != .not_needed) ok = false;
+    }
+    const ck = pkgrb.check(a, x.before, x.changes orelse &.{}, &not_back);
+    if (ck.query) |q| {
+        if (q.len > 0) {
+            ok = false;
+            txt.print(a, "packages: dpkg-query -W differs from the state {s}:\n{s}", .{ base(a, m), q }) catch {};
+        } else txt.print(a, "packages: dpkg-query -W: as {s}\n", .{base(a, m)}) catch {};
+    }
+    if (ck.audit) |au| if (au.len > 0) {
+        ok = false;
+        txt.print(a, "packages: dpkg --audit:\n{s}\n", .{au}) catch {};
+    };
+    for (ck.verify_problems) |l| txt.print(a, "packages: dpkg --verify: {s}\n", .{l}) catch {};
+    if (ck.verify_problems.len > 0) ok = false;
+    if (ck.verify_as_before > 0) txt.print(a, "packages: dpkg --verify: {d} difference{s} on paths put back as they were {s}\n", .{ ck.verify_as_before, plural(ck.verify_as_before), base(a, m) }) catch {};
+    const app = pkgrb.appDataWrites(a, m);
+    for (app) |l| txt.print(a, "packages: {s}\n", .{l}) catch {};
+    const procs = pkgrb.processesUsing(a, r.gone.items, 20);
+    if (procs.len > 0) {
+        txt.appendSlice(a, "packages: processes still using files the rollback replaced or removed (restart them):\n") catch {};
+        for (procs) |l| txt.print(a, "  {s}\n", .{l}) catch {};
+    }
+
+    var jb: std.ArrayList(u8) = .empty;
+    var w = json.W{ .buf = &jb, .gpa = a };
+    blk: {
+        w.beginObject() catch break :blk;
+        if (x.changes) |ch| txpkg.writeChanges(&w, ch) catch break :blk;
+        w.key("reinstall") catch break :blk;
+        w.beginArray() catch break :blk;
+        for (re) |q| {
+            w.beginObject() catch break :blk;
+            w.fieldStr("name", q.item.pkg.name) catch break :blk;
+            w.fieldStr("arch", q.item.pkg.arch) catch break :blk;
+            w.fieldStr("version", q.item.pkg.version) catch break :blk;
+            w.fieldStr("path", q.item.path) catch break :blk;
+            w.fieldStr("outcome", @tagName(q.outcome)) catch break :blk;
+            w.fieldStr("detail", q.detail) catch break :blk;
+            w.fieldStr("command", q.command(a)) catch break :blk;
+            w.endObject() catch break :blk;
+        }
+        w.endArray() catch break :blk;
+        if (ck.query) |q| w.fieldStr("dpkg_query", if (q.len == 0) "as before" else q) catch break :blk;
+        if (ck.audit) |au| w.fieldStr("dpkg_audit", if (au.len == 0) "clean" else au) catch break :blk;
+        w.key("dpkg_verify_problems") catch break :blk;
+        w.beginArray() catch break :blk;
+        for (ck.verify_problems) |l| w.str(l) catch break :blk;
+        w.endArray() catch break :blk;
+        w.fieldInt("dpkg_verify_as_before", ck.verify_as_before) catch break :blk;
+        w.key("app_data") catch break :blk;
+        w.beginArray() catch break :blk;
+        for (app) |l| w.str(l) catch break :blk;
+        w.endArray() catch break :blk;
+        w.key("processes") catch break :blk;
+        w.beginArray() catch break :blk;
+        for (procs) |l| w.str(l) catch break :blk;
+        w.endArray() catch break :blk;
+        w.endObject() catch break :blk;
+        mw.packages = jb.items;
+    }
+    return ok;
+}
+
+/// "  packages: 1 upgraded (hostgraph-testpkg 1.0 -> 2.0): back as before
+/// the session", and the packages reinstalled from a .deb after the files.
+fn packagesHeader(txt: *std.ArrayList(u8), a: std.mem.Allocator, m: *const model.Model, pk: ?txpkg.Result, its: []const pkgrb.Item) void {
+    const x = pk orelse return;
+    if (x.changes) |ch| {
+        if (ch.len > 0) txt.print(a, "  packages: {s}: back as {s}\n", .{ txpkg.summary(a, ch, 3) catch "", base(a, m) }) catch {};
+    } else txt.print(a, "  packages: the package database goes back as it was {s} (what changed is not known: no end state)\n", .{base(a, m)}) catch {};
+    for (its) |it| txt.print(a, "  packages: {s} {s}: {s} was not saved; {s}\n", .{
+        it.pkg.name, it.pkg.version, it.path,
+        if (it.deb) |d| (std.fmt.allocPrint(a, "reinstalled from {s} after the files", .{d}) catch "") else "no .deb: the report gives the command to repair it",
+    }) catch {};
 }
 
 /// "rolling back bbbf5b (shell, root, started 2026-12-09 17:10 CET): 7 actions",
@@ -757,6 +907,8 @@ const MetaW = struct {
     dir_times: []const usize = &.{},
     /// `--to`: the checkpoint.
     to: ?model.Checkpoint = null,
+    /// `packages`: reinstalls and checks after a package rollback (raw JSON).
+    packages: ?[]const u8 = null,
 
     const Summary = struct { steps: usize, ran: usize, done: usize, skipped: usize, failed: usize, verified: usize, mismatches: usize };
 
@@ -832,6 +984,10 @@ const MetaW = struct {
         try w.fieldStr("state_dir", mw.state_dir);
         try w.fieldStr("state_dir_canonical", mw.state_canon);
         try w.endObject();
+        if (mw.packages) |pj| {
+            try w.key("packages");
+            try w.rawValue(pj);
+        }
         if (mw.summary) |s| {
             try w.key("summary");
             try w.beginObject();
@@ -859,7 +1015,7 @@ fn cstr(b: []const u8) []const u8 {
     return b[0 .. std.mem.findScalar(u8, b, 0) orelse b.len];
 }
 
-fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, unfinished: ?Unfinished, rebuilt: []const u8) u8 {
+fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, unfinished: ?Unfinished, rebuilt: []const u8, pk: ?txpkg.Result, pk_items: []pkgrb.Item) u8 {
     txmod.mkdirP(o.state_dir, 0o700) catch return refuse("cannot create {s}", .{o.state_dir});
     const lockp = std.fmt.allocPrintSentinel(a, "{s}/rollback.lock", .{o.state_dir}, 0) catch return EXIT_ERROR;
     const lockfd = sys.open(lockp, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o600) catch return refuse("cannot open {s}", .{lockp});
@@ -875,6 +1031,18 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         if (runningPid(mm)) |pid| running.print(a, "\n  {s} (pid {d})", .{ x, pid }) catch {};
     }
     if (running.items.len > 0) return refuse("sessions are running; end them before a rollback:{s}", .{running.items});
+    // The package database is put back: dpkg and apt must not run (held
+    // until the end, as apt holds them).
+    var locks: ?pkgrb.Locks = null;
+    defer if (locks) |*l| l.deinit();
+    if (pk != null or touchesDpkgDb(p)) switch (pkgrb.lock()) {
+        .ok => |l| locks = l,
+        .held => |h| return if (h.pid > 0)
+            refuse("dpkg or apt is running (pid {d} holds {s}); roll back when it is done", .{ h.pid, h.path })
+        else
+            refuse("dpkg or apt is running ({s} is locked); roll back when it is done", .{h.path}),
+        .failed => |path| return refuse("cannot open {s} (errno {d})", .{ path, sys.last_errno }),
+    };
 
     var rtx = txmod.Tx{};
     var log_bytes: []const u8 = "";
@@ -891,6 +1059,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         if (unfinished) |u| hl.print(a, "resuming rollback {s}: ", .{control.shortId(u.id)}) catch {};
         header(&hl, a, m, p, id, r.zone, false) catch {};
         hl.appendSlice(a, rebuilt) catch {};
+        packagesHeader(&hl, a, m, pk, pk_items);
         if (unfinished != null and !o.mode_given and o.mode != .stop) hl.print(a, "  (as it started: --{s})\n", .{if (o.mode == .force) "force" else "skip-conflicts"}) catch {};
         if (installUnit(a)) |msg| hl.print(a, "{s}\n", .{msg}) catch {};
         out(hl.items);
@@ -977,6 +1146,13 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
 
     var mism: std.ArrayList(exec.Run.Mismatch) = .empty;
     const verified = if (code == EXIT_OK) (r.verify(&mism) catch 0) else 0;
+    // Packages: reinstall what could not be put back as files, then check
+    // the database against the saved one (docs/rollback.md -> Packages).
+    var pkg_txt: std.ArrayList(u8) = .empty;
+    var pkg_ok = true;
+    if (code == EXIT_OK) if (pk) |x| {
+        pkg_ok = packagesAfter(a, &pkg_txt, &mw, m, p, r, x, pk_items, if (locks) |*l| l else null, o.boot, mism.items);
+    };
     var sum = MetaW.Summary{ .steps = p.steps.len, .ran = 0, .done = 0, .skipped = 0, .failed = 0, .verified = verified, .mismatches = mism.items.len };
     for (r.status) |s| switch (s.tag) {
         .ran, .forced => sum.ran += 1,
@@ -985,7 +1161,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         .failed => sum.failed += 1,
         .todo => {},
     };
-    if (code == EXIT_OK and (sum.skipped > 0 or mism.items.len > 0)) code = EXIT_INCOMPLETE;
+    if (code == EXIT_OK and (sum.skipped > 0 or mism.items.len > 0 or !pkg_ok)) code = EXIT_INCOMPLETE;
     mw.summary = sum;
     mw.end = sys.clockRealtime();
     mw.exit_code = code;
@@ -1003,7 +1179,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     }
 
     if (o.json) {
-        emitJson(a, m, p, r.status, id, rtx.id, 0, verified, mism.items, code);
+        emitJson(a, m, p, r.status, id, rtx.id, 0, verified, mism.items, mw.packages, code);
         return code;
     }
     var txt: std.ArrayList(u8) = .empty;
@@ -1012,6 +1188,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     } else planmod.problems(&txt, a, m, p, r.status, r.zone) catch {};
     out(txt.items);
     for (mism.items) |x| out(std.fmt.allocPrint(a, "verify: {s}: {s}\n", .{ x.path, x.why }) catch "");
+    out(pkg_txt.items);
     const word = switch (code) {
         EXIT_OK => "rolled back",
         EXIT_INCOMPLETE => "rolled back with exceptions",
@@ -1428,7 +1605,7 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             continue;
         }
         out(std.fmt.allocPrint(a, "hostgraph: recover: resuming rollback {s} of {s} (state dir {s}, {s})\n", .{ control.shortId(name), control.shortId(tx.?), state_dir.?, @tagName(mode) }) catch "");
-        const o = Opts{ .state_dir = a.dupe(u8, state_dir.?) catch continue, .tx = a.dupe(u8, tx.?) catch continue, .mode = mode, .resume_only = true };
+        const o = Opts{ .state_dir = a.dupe(u8, state_dir.?) catch continue, .tx = a.dupe(u8, tx.?) catch continue, .mode = mode, .resume_only = true, .boot = boot };
         const code = runOne(gpa, o, envp);
         if (code == EXIT_NOTHING_PENDING) {
             out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} is not unfinished; marker removed\n", .{control.shortId(name)}) catch "");
@@ -1442,15 +1619,15 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     return worst;
 }
 
-fn emitJson(a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, code: u8) void {
+fn emitJson(a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, code: u8) void {
     var buf: std.ArrayList(u8) = .empty;
     var w = json.W{ .buf = &buf, .gpa = a };
-    jsonInner(&w, m, p, status, id, rid, conflicts, verified, mism, code) catch return;
+    jsonInner(&w, m, p, status, id, rid, conflicts, verified, mism, pkgs, code) catch return;
     buf.append(a, '\n') catch return;
     out(buf.items);
 }
 
-fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, code: u8) !void {
+fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, code: u8) !void {
     try w.beginObject();
     try w.fieldStr("txid", id);
     try w.fieldOptStr("rollback_txid", rid);
@@ -1517,6 +1694,11 @@ fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const plan
         try w.endObject();
     }
     try w.endArray();
+    // Packages after the file steps (the rollback's meta.json `packages`).
+    if (pkgs) |pj| {
+        try w.key("packages");
+        try w.rawValue(pj);
+    }
     try w.fieldInt("exit", code);
     try w.endObject();
 }

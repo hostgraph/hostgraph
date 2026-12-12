@@ -1,0 +1,11 @@
+Package: hostgraph-testpkg
+Version: @VERSION@
+Architecture: all
+Depends: adduser
+Maintainer: Hostgraph e2e tests <noreply@invalid>
+Section: misc
+Priority: optional
+Description: Hostgraph e2e test package
+ Installed, upgraded and purged by the package scenarios of the Hostgraph
+ e2e suite. Ships a conffile, data files, a big file, a systemd service
+ (enabled and started as debhelper does it) and creates a system user.

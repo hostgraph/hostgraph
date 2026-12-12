@@ -23,6 +23,12 @@
 #                    session's txid, $S/rb.out the rollback's output
 #   linked DIR NAME...
 #                    the names (relative to DIR) are one inode
+#   pkg_setup        package scenarios: hostgraph-testpkg must not be
+#                    installed; $PKGS holds hostgraph-testpkg_{1.0,2.0}_all.deb;
+#                    the account files its maintainer scripts rewrite are
+#                    put back on exit, after the package is purged
+#   pkgstate         the test package's state: dpkg-query, --verify, --audit,
+#                    its files, its user and group, its unit's enablement
 #   die MSG          fail the scenario
 #   skip MSG         skip the scenario (exit 77)
 set -euo pipefail
@@ -125,6 +131,49 @@ linked() {
         [ -n "$first" ] || first=$(stat -c %d:%i "$dir/$n")
         [ "$(stat -c %d:%i "$dir/$n")" = "$first" ] || die "$dir: $* are not one inode ($n: $(stat -c %d:%i "$dir/$n"), $1: $first)"
     done
+}
+
+pkg_setup() {
+    dpkg-query -W -f '${db:Status-Status}' hostgraph-testpkg 2>/dev/null | grep -q . && die "hostgraph-testpkg is known to dpkg; purge it first"
+    PKGS=$(dirname "$HG_TESTPKG_DEB")
+    export PKGS
+    mkdir -p "$S/accounts"
+    local f
+    for f in passwd group shadow gshadow passwd- group- shadow- gshadow- subuid subgid; do
+        [ -e "/etc/$f" ] && cp -a "/etc/$f" "$S/accounts/$f"
+    done
+    CLEANUP_HOOK=pkg_cleanup
+}
+
+# adduser and deluser rewrite the account files and their -backups: put
+# the contents back (the leak check compares /etc).
+pkg_cleanup() {
+    systemctl stop hostgraph-testpkg.service >/dev/null 2>&1 || true
+    dpkg --purge hostgraph-testpkg >/dev/null 2>&1 || true
+    rm -f /var/cache/apt/archives/hostgraph-testpkg_*.deb
+    rm -f /var/mail/hostgraph-testpkg   # app-data the postinst writes: rollback leaves it
+    local f
+    for f in "$S"/accounts/*; do
+        [ -e "$f" ] && cat "$f" > "/etc/${f##*/}"
+    done
+    systemctl daemon-reload || true
+    systemctl reset-failed hostgraph-testpkg.service >/dev/null 2>&1 || true
+}
+
+pkgstate() {
+    systemctl daemon-reload
+    dpkg-query -W -f '${Package} ${Version} ${db:Status-Abbrev}\n' hostgraph-testpkg 2>&1 || true
+    echo "verify: $(dpkg --verify hostgraph-testpkg 2>&1 | tr '\n' ' ')"
+    echo "audit: $(dpkg --audit 2>&1 | tr '\n' ' ')"
+    local p
+    for p in /etc/hostgraph-testpkg /usr/share/hostgraph-testpkg /usr/lib/systemd/system/hostgraph-testpkg.service \
+        /etc/systemd/system/multi-user.target.wants/hostgraph-testpkg.service /var/lib/dpkg/info/hostgraph-testpkg.*; do
+        [ -e "$p" ] || [ -L "$p" ] || continue
+        find "$p" -printf '%p %m %u %g %y %l\n'
+        find "$p" -type f -exec sha256sum {} +
+    done | LC_ALL=C sort
+    echo "user: $(getent passwd hostgraph-testpkg | cut -d: -f1,6,7) group: $(getent group hostgraph-testpkg | cut -d: -f1)"
+    echo "unit: $(systemctl is-enabled hostgraph-testpkg.service 2>&1)"
 }
 
 rbcheck() {

@@ -11,6 +11,10 @@ tx/<txid>/
   meta.json        written at start (status "running"), rewritten atomically at the end
   events.jsonl     mode 0600
   undo/ab/ab3f...  original contents, named by sha256, mode 0600, never hardlinks
+                   (also the end content of /var/lib/dpkg/status, see End state)
+  debs/            sessions that changed packages only: the .deb of each package
+                   whose files were not all saved, in the version before the
+                   session (meta.json `packages.debs`), mode 0600
   shellrc          bash sessions only: the rcfile with the prompt marker and step hooks
   rollback.sh      mode 0700, written after meta.json at session end (`rollback TX
                    --script` rewrites it): the rollback plan as POSIX sh, reading
@@ -315,10 +319,15 @@ nothing is there), `reason` when the path could not be examined. Content
 over `--max-copy-size` and pseudo-filesystem files have no `sha256`;
 record-only paths have stat fields only, except objects capture would
 copy there (see Record-only paths).
-Nothing is copied. Rollback compares the host with these states to find
-changes made after the session (conflicts); `show` uses them to say when a
-file was edited after the session. A session that did not end cleanly (the
-supervisor died) has no `final` events.
+Nothing is copied, with one exception: the end content of
+`/var/lib/dpkg/status` is saved in `undo/` under its `sha256` (as an
+original would be; counted in `stats.final_saved`, not in
+`captured_files`), so the package diff (`meta.json` `packages`) can be
+computed again from the transaction alone. Rollback compares the host
+with these states to find changes made after the session (conflicts);
+`show` uses them to say when a file was edited after the session. A
+session that did not end cleanly (the supervisor died) has no `final`
+events.
 
 ## Ops
 
@@ -468,6 +477,28 @@ not be learned; rollback refuses paths on that device. `stats` also counts
 `final_ns` and `final_bytes_hashed`, and for record-only paths
 `record_only`, `record_only_bytes` and `final_record_only`.
 
+`packages` (only when the session changed packages; written by a second
+atomic rewrite of `meta.json` after the `finished` one, so a crash between
+the two leaves a finished transaction without it, and the rollback
+computes the diff again): the package diff between the saved original
+of `/var/lib/dpkg/status` and its `final` content (`src/pkg/dpkg.zig`).
+`changes` lists one object per package and architecture: `kind`
+(`installed`, `upgraded`, `downgraded`, `removed` (to config-files),
+`purged`, or `state`: same version, another dpkg state such as
+half-configured), `name`, `arch`, `from` / `to` (the version before and
+after, null when not known to dpkg then) with `from_state` / `to_state`
+(dpkg's `db:Status-Status`). `debs` lists the packages whose files were
+not all saved (an `uncaptured` original of a path the package listed
+before the session, e.g. over `--max-copy-size`), one entry per package:
+`name`, `arch`, `version` (before the session), `path` and `why` (the
+first such path and why it was not saved), `deb` (`debs/<file>` in this
+directory, or null), `sha256` of that file, `source` (`archives`: copied
+from `/var/cache/apt/archives`, matched by name, version and
+architecture and checked with `dpkg-deb -f`; `download`: fetched with
+`apt-get download P:A=V` within 60 s; null: none) and `error` (why there
+is none). Rollback reinstalls these packages from their `.deb` after the
+files (`docs/rollback.md` -> Packages).
+
 ## Rollback transactions
 
 `hostgraph rollback TX` is itself a transaction (phase 2, D3) in the same
@@ -483,7 +514,19 @@ seen), `status` (`running`, then `finished`: done and verified,
 `incomplete`: steps skipped or verification failed, `interrupted`: an
 error stopped it, rerun to resume) with `end` and `exit_code`,
 `summary` (`steps`, `ran`, `done` (found already done), `skipped`,
-`failed`, `verified`, `mismatches`), `resumes` (how many times a
+`failed`, `verified`, `mismatches`), `packages` (a rollback of package
+changes, after its file steps: `changes` as in the session, `reinstall`:
+one object per package whose files were not all saved, with `name`,
+`arch`, `version`, `path`, `outcome` (`reinstalled`, `not_needed`: the
+file is as the package has it, `failed`, `no_deb`, `at_boot`: not done
+at boot), `detail` and `command` (the repair, by hand); `dpkg_query`
+(`as before`, or the differences from the saved state), `dpkg_audit`
+(`clean` or its output), `dpkg_verify_problems` (lines on paths the
+rollback did not put back), `dpkg_verify_as_before` (a count: lines on
+paths put back as they were, which differed from the package before the
+session already), `app_data` (what maintainer scripts wrote to
+application data, not restored) and `processes` (processes that still
+map or hold a file the rollback removed or replaced)), `resumes` (how many times a
 later run continued it; `start` stays the first run's), `dir_times` (the
 plan steps, `times` kind, whose directory was unchanged since the session
 ended when the rollback started: decided once, before the first action,

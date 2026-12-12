@@ -40,6 +40,7 @@ const Tx = @import("../tx/tx.zig").Tx;
 const Stats = @import("../tx/stats.zig").Stats;
 const landlock = @import("../landlock.zig");
 const rollback_cmd = @import("../cmd/rollback.zig");
+const pkgend = @import("../pkg/end.zig");
 const control = @import("control.zig");
 const shellrc = @import("shellrc.zig");
 const procs_mod = @import("procs.zig");
@@ -155,6 +156,8 @@ const Meta = struct {
     /// Devices named by event ids (capture.Handler.devs), mapped to
     /// filesystems in meta.json, rewritten when a new one appears.
     devs: ?*const std.AutoHashMapUnmanaged(u64, capture.DevSeen) = null,
+    /// `packages` (src/pkg/end.zig), raw JSON, once the session ended.
+    packages_json: ?[]const u8 = null,
 
     fn write(m: *const Meta, gpa: std.mem.Allocator) void {
         var buf: std.ArrayList(u8) = .empty;
@@ -248,6 +251,10 @@ const Meta = struct {
         try w.beginObject();
         inline for (@typeInfo(Stats).@"struct".field_names) |name| try w.fieldInt(name, @field(m.stats.*, name));
         try w.endObject();
+        if (m.packages_json) |pj| {
+            try w.key("packages");
+            try w.rawValue(pj);
+        }
         if (m.leftover_pids.len > 0) {
             try w.key("leftover_pids");
             try w.beginArray();
@@ -753,6 +760,13 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     else
         "exit";
     meta.write(gpa);
+    // The packages it changed (from the saved status files), and the old
+    // .debs of those whose files were not all saved. After `finished`: a
+    // crash here loses only what show and rollback compute again.
+    if (pkgend.packagesJson(gpa, opts.state_dir, tx.id)) |pj| {
+        meta.packages_json = pj;
+        meta.write(gpa);
+    }
     // rollback.sh: the plan as a script that needs no Hostgraph
     // (invariant 4). The session's record is complete without it.
     if (rollback_cmd.writeScript(gpa, opts.state_dir, tx.id)) |path| {

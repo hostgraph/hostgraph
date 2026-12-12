@@ -1,8 +1,8 @@
 # Rollback refuses (exit 2, nothing changed): inside a session, a
 # transaction that is still running, while another session runs, while
-# another rollback holds the lock, a transaction that changed the package
-# database (until 2b), a log without rollback data (before phase 2), --to
-# a checkpoint the transaction does not have (rb-checkpoint has the rest).
+# another rollback holds the lock, a log without rollback data (before
+# phase 2), --to a checkpoint the transaction does not have (rb-checkpoint
+# has the rest). While dpkg or apt runs: rb-pkg-install.
 source "$E2E/lib.sh"
 setup rb-refuse
 CLEANUP_HOOK='pkill -KILL -f "sleep 31.5" ; for c in /sys/fs/cgroup/hostgraph/*/; do [ -d "$c" ] && [ "$(sed -n "s/populated //p" $c/cgroup.events)" = 0 ] && rmdir "$c"; done'
@@ -40,23 +40,7 @@ sleep 0.3
 expect_refused "concurrent rollback" "another rollback is running" rb "$TX"
 wait $lk
 
-# Transactions made by hand from TX: ones that changed the package
-# database (/var/lib/dpkg, and debconf and apt's extended_states, which are
-# package state too: D5), one from before rollback data existed.
-for pkgpath in /var/lib/dpkg/status /var/cache/debconf/config.dat /var/lib/apt/extended_states; do
-    D1=$STATE/tx/${TX%-*}-d9b0b0
-    cp -a "$STATE/tx/$TX" "$D1"
-    python3 - "$D1" "$pkgpath" <<'PY'
-import json, sys
-p = sys.argv[1] + "/events.jsonl"
-evs = [json.loads(l) for l in open(p)]
-w = [e for e in evs if e["op"] == "write"][0]
-w = dict(w, path=sys.argv[2], seq=len(evs))
-open(p, "a").write(json.dumps(w) + "\n")
-PY
-    expect_refused "dpkg-db: $pkgpath" "package rollback comes in phase 2b" rb d9b0b0
-    rm -rf "$D1"
-done
+# A transaction made by hand from TX, from before rollback data existed.
 D2=$STATE/tx/${TX%-*}-a9a9a9
 cp -a "$STATE/tx/$TX" "$D2"
 sed -i 's/"rollback_data":[0-9]*,//' "$D2/meta.json"

@@ -20,10 +20,12 @@
 #                              before-pending-removal (once per rollback)
 #     random                   after a random delay within the reference
 #                              rollback's duration
+#     pkg-POINT                as POINT, at a step on dpkg's database
+#                              (/var/lib/dpkg/...: status, status-old, info/)
 #     nobin-POINT              as POINT, run from a copy of the binary that
 #                              is deleted (durably) once the pending marker
 #                              exists: the boot unit must fall back to
-#                              rollback.sh --pending
+#                              rollback.sh --pending (nobin-pkg-POINT too)
 #   node.sh script             after reference: the workload session again,
 #                              rolled back by its rollback.sh (no binary):
 #                              time, result against the reference
@@ -38,6 +40,9 @@
 #                              finished by rollback.sh)
 #   node.sh cleanup            remove the workload, state and reference;
 #                              point the boot unit at the real binary
+#
+# The session also installs hostgraph-testpkg (after the checkpoint): every
+# rollback removes it again, dpkg's status files back exactly.
 #
 # Paths: the trees /var/tmp/hg-e2e/crash/tree and /etc/hostgraph-test/crash,
 # state dir /var/tmp/hg-e2e/crash/state, reference data in
@@ -66,7 +71,48 @@ NF=no_final
 die() { echo "node.sh: $*" >&2; exit 1; }
 now() { date +%s.%N; }
 secs() { python3 -c "import sys; print('%.2f' % (float(sys.argv[2]) - float(sys.argv[1])))" "$1" "$2"; }
-fp() { python3 "$E2E/hgcheck.py" treefp "$T1"; echo "== $T2"; python3 "$E2E/hgcheck.py" treefp "$T2"; }
+fp() { python3 "$E2E/hgcheck.py" treefp "$T1"; echo "== $T2"; python3 "$E2E/hgcheck.py" treefp "$T2"; pkgfp; }
+# The package the session installs (after the checkpoint): its state,
+# dpkg's status files (put back exactly), its files, its user.
+pkgfp() {
+    echo "== packages"
+    python3 - <<'PY'
+import glob, hashlib, json, pwd, subprocess
+def h(p):
+    try:
+        return hashlib.sha256(open(p, "rb").read()).hexdigest()
+    except OSError as e:
+        return "error %d" % e.errno
+q = subprocess.run(["dpkg-query", "-W", "-f", "${db:Status-Abbrev}${Version}", "hostgraph-testpkg"], capture_output=True, text=True)
+out = {
+    "dpkg-query": q.stdout if q.returncode == 0 else "unknown",
+    "audit": subprocess.run(["dpkg", "--audit"], capture_output=True, text=True).stdout,
+    "status": h("/var/lib/dpkg/status"),
+    "status-old": h("/var/lib/dpkg/status-old"),
+    "files": sorted(p for g in ("/etc/hostgraph-testpkg*", "/usr/share/hostgraph-testpkg*", "/usr/lib/systemd/system/hostgraph-testpkg*",
+                                "/etc/systemd/system/multi-user.target.wants/hostgraph-testpkg*", "/var/lib/dpkg/info/hostgraph-testpkg*")
+                    for p in glob.glob(g)),
+}
+try:
+    out["user"] = pwd.getpwnam("hostgraph-testpkg").pw_uid
+except KeyError:
+    out["user"] = None
+for k in sorted(out):
+    print(k, json.dumps(out[k]))
+PY
+}
+# The test package: no service left running, nothing installed (a run
+# that failed may leave it; its purge rewrites the account files, as any
+# deluser does).
+pkg_reset() {
+    systemctl stop hostgraph-testpkg.service > /dev/null 2>&1 || true
+    if dpkg-query -W -f '${db:Status-Status}' hostgraph-testpkg 2> /dev/null | grep -q .; then
+        dpkg --purge hostgraph-testpkg > /dev/null 2>&1 || true
+    fi
+    rm -f /var/mail/hostgraph-testpkg
+    systemctl daemon-reload
+    systemctl reset-failed hostgraph-testpkg.service > /dev/null 2>&1 || true
+}
 # fpcmp A B NO_FINAL: compare fingerprints A and B. Paths in the JSON
 # list NO_FINAL (absolute; workload.py: directories the session has no
 # `final` for, whose times the rollback keeps) may differ in mtime only.
@@ -121,6 +167,8 @@ expected() {
     if [ -n "$TO" ]; then
         sed -n 's/^cpfp //p' "$W/session.out" > "$W/checkpoint.fp"
         [ -s "$W/checkpoint.fp" ] || die "the workload printed no checkpoint fingerprint"
+        # Packages at the checkpoint: as before the session.
+        sed -n '/^== packages$/,$p' "$REF/before.fp" >> "$W/checkpoint.fp"
         echo "$W/checkpoint.fp"
     else
         echo "$REF/reference.fp"
@@ -144,12 +192,17 @@ prepare() {
     [ ! -e "$T2" ] || chattr -R -i -a "$T2" 2>/dev/null || true
     rm -rf "$W" "$T2"
     mkdir -p "$W" "$REF" "$(dirname "$T2")"
+    pkg_reset
+    "$E2E/pkg/build.sh" "$W/pkg" > "$W/pkg-build.log" 2>&1 || { cat "$W/pkg-build.log"; die "building hostgraph-testpkg failed"; }
     python3 "$HERE/workload.py" setup "$T1" "$T2"
     fp > "$REF/before.fp"
     sync
     local t0 t1
     t0=$(now)
-    CRASH_HG=$HG CRASH_HGCHECK=$E2E/hgcheck.py "$HG" trace --state-dir "$STATE" -- python3 "$HERE/workload.py" mutate "$T1" "$T2" > "$W/session.out" 2>&1 ||
+    # The workload, then a package install (after its checkpoint).
+    CRASH_HG=$HG CRASH_HGCHECK=$E2E/hgcheck.py "$HG" trace --state-dir "$STATE" -- bash -c \
+        'python3 "$1" mutate "$2" "$3" && dpkg -i "$4" > /dev/null 2>&1 < /dev/null' sh \
+        "$HERE/workload.py" "$T1" "$T2" "$W/pkg/hostgraph-testpkg_1.0_all.deb" > "$W/session.out" 2>&1 ||
         { tail -n 30 "$W/session.out"; die "session failed"; }
     t1=$(now)
     secs "$t0" "$t1" > "$W/session_s"
@@ -202,11 +255,15 @@ cmd_reference() {
 # (but for `any`) found to do by the dry run. A step already done (e.g. the
 # workload's removexattr of an xattr a file never had: logged, failed)
 # acts on nothing, and the failpoints after the action never fire for it.
+# $2 = pkg: only steps on dpkg's database.
 steps_of() {
-    python3 - "$W/plan.json" "$1" <<'EOF'
+    python3 - "$W/plan.json" "$1" "${2:-}" <<'EOF'
 import json, sys
 plan = json.load(open(sys.argv[1]))
 point = sys.argv[2]
+pkg = sys.argv[3] == "pkg"
+def on_db(s):
+    return any((p or "").startswith("/var/lib/dpkg/") for p in (s["path"], s.get("from")))
 kinds = {
     "after-wal": {"restore", "recreate", "replace", "move", "exchange", "remove", "unlink", "times"},
     "after-temp-write": {"recreate", "replace"},
@@ -214,13 +271,15 @@ kinds = {
     "before-rb-done": {"restore", "recreate", "replace", "move", "exchange", "remove", "unlink", "unflag", "flag", "times"},
 }.get(point)
 for i, s in enumerate(plan["steps"]):
+    if pkg and not on_db(s):
+        continue
     if kinds is None or (s["kind"] in kinds and s.get("status") == "todo"):
         print(i)
 EOF
 }
 
 cmd_arm() {
-    local mode=$1 point bin=$HG n="" at
+    local mode=$1 point bin=$HG n="" at only=""
     prepare
     local tx
     tx=$(cat "$W/tx")
@@ -228,6 +287,7 @@ cmd_arm() {
     nobin-*) point=${mode#nobin-} ;;
     *) point=$mode ;;
     esac
+    case $point in pkg-*) point=${point#pkg-} only=pkg ;; esac
     if [ "$point" = random ]; then
         at=""
     elif [ "$point" = before-pending-removal ] || [ "$point" = after-end-times ]; then
@@ -235,9 +295,9 @@ cmd_arm() {
         at=$point
     else
         local cand
-        cand=$(steps_of "$point")
-        [ -n "$cand" ] || die "no step reaches $point"
-        if [ "${mode#nobin-}" != "$mode" ]; then
+        cand=$(steps_of "$point" $only)
+        [ -n "$cand" ] || die "no step${only:+ on the package database} reaches $point"
+        if [ "${mode#nobin-}" != "$mode" ] && [ -z "$only" ]; then
             # Late enough that the binary is gone before the crash.
             cand=$(printf '%s\n' "$cand" | awk -v m="$(steps_of any | wc -l)" '$1 >= m / 2')
         fi
@@ -252,6 +312,9 @@ cmd_arm() {
     fi
     local args=(rollback --state-dir "$STATE" "$tx" "${TOARGS[@]}")
     [ -z "$at" ] || args+=(--test-crash-at "$at" --test-crash-mode sysrq)
+    # Package steps come early in the plan: the failpoint waits until the
+    # binary is gone.
+    [ "${mode#nobin-}" = "$mode" ] || [ -z "$only" ] || args+=(--test-crash-wait "$W/nobin.removed")
     rm -f "$W/rb.exit" "$W/nobin.removed"
     # Detached from this ssh session; the exit code lands in rb.exit if the
     # machine does not crash.
@@ -412,6 +475,7 @@ cmd_cleanup() {
     for m in $(our_markers); do rm -f "$m"; done
     [ ! -e "$T1" ] || chattr -R -i -a "$T1" 2>/dev/null || true
     [ ! -e "$T2" ] || chattr -R -i -a "$T2" 2>/dev/null || true
+    pkg_reset
     rm -rf "$W" "$T2" "$REF" "$NOBIN"
     rmdir /etc/hostgraph-test 2>/dev/null || true
     "$HG" recover --install-unit > /dev/null

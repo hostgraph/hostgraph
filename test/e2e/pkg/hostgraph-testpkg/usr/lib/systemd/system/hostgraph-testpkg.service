@@ -1,0 +1,9 @@
+[Unit]
+Description=Hostgraph e2e test service
+
+[Service]
+ExecStart=/bin/sleep infinity
+User=hostgraph-testpkg
+
+[Install]
+WantedBy=multi-user.target

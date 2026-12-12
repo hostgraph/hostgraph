@@ -530,6 +530,82 @@ pub fn runWait(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]con
     return @intCast(128 + @as(u32, @intCast(info.status & 0x7f)));
 }
 
+pub const RunResult = struct {
+    /// Exit status, 128+signal when killed.
+    status: u8,
+    /// What it wrote to stdout and stderr, up to the buffer's size.
+    out: []u8,
+    /// Killed (with its process group) at the deadline.
+    timed_out: bool,
+};
+
+/// Run `argv` (absolute path in argv[0]) with `envp` in its own process
+/// group: stdin from /dev/null, stdout and stderr into `out` (what does
+/// not fit is read and dropped), in directory `cwd` if given. After
+/// `timeout_ms` (0: none) the whole group is killed (apt-get's download
+/// methods are its children). Error if it cannot be started.
+pub fn runCapture(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, cwd: ?[*:0]const u8, out: []u8, timeout_ms: u64) Error!RunResult {
+    var p: [2]fd_t = undefined;
+    _ = try check(linux.syscall2(.pipe2, @intFromPtr(&p), O_CLOEXEC));
+    const pid = fork() catch |e| {
+        close(p[0]);
+        close(p[1]);
+        return e;
+    };
+    if (pid == 0) {
+        _ = linux.syscall2(.setpgid, 0, 0);
+        if (open("/dev/null", O_RDONLY | O_CLOEXEC, 0)) |n| {
+            _ = linux.syscall2(.dup2, @bitCast(@as(isize, n)), 0);
+        } else |_| {}
+        _ = linux.syscall2(.dup2, @bitCast(@as(isize, p[1])), 1);
+        _ = linux.syscall2(.dup2, @bitCast(@as(isize, p[1])), 2);
+        if (cwd) |d| if (errnoOf(linux.syscall1(.chdir, @intFromPtr(d))) != 0) exit(126);
+        execve(argv[0].?, argv, envp) catch {};
+        exit(127);
+    }
+    _ = linux.syscall2(.setpgid, @bitCast(@as(isize, pid)), @bitCast(@as(isize, pid)));
+    close(p[1]);
+    const t0 = clockMonotonic();
+    const start_ms: u64 = @as(u64, @intCast(t0.sec)) * 1000 + @as(u64, @intCast(t0.nsec)) / 1_000_000;
+    var n: usize = 0;
+    var timed_out = false;
+    var drop: [4096]u8 = undefined;
+    while (true) {
+        var wait: i32 = -1;
+        if (timeout_ms > 0) {
+            const t = clockMonotonic();
+            const now: u64 = @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
+            if (now - start_ms >= timeout_ms) {
+                timed_out = true;
+                break;
+            }
+            wait = @intCast(@min(timeout_ms - (now - start_ms), 1 << 30));
+        }
+        var pf = [1]pollfd{.{ .fd = p[0], .events = POLLIN, .revents = 0 }};
+        const r = poll(&pf, wait) catch break;
+        if (r == 0) continue;
+        const dst = if (n < out.len) out[n..] else drop[0..];
+        const k = read(p[0], dst) catch break;
+        if (k == 0) break;
+        if (n < out.len) n += k;
+    }
+    close(p[0]);
+    if (timed_out) {
+        kill(-pid, SIGKILL) catch {};
+        kill(pid, SIGKILL) catch {};
+    }
+    var info: SigInfo = undefined;
+    while (true) {
+        waitid(P_PID, pid, &info, WEXITED) catch |e| {
+            if (last_errno == EINTR) continue;
+            return e;
+        };
+        break;
+    }
+    const status: u8 = if (info.code == 1) @intCast(info.status & 0xff) else @intCast(128 + @as(u32, @intCast(info.status & 0x7f)));
+    return .{ .status = status, .out = out[0..n], .timed_out = timed_out };
+}
+
 pub const PR_SET_NO_NEW_PRIVS = 38;
 pub const PR_SET_CHILD_SUBREAPER = 36;
 pub const PR_SET_PDEATHSIG = 1;
@@ -542,6 +618,12 @@ pub fn processVmRead(pid: i32, local: []u8, remote: usize) Error!usize {
     const l = iovec{ .base = @intFromPtr(local.ptr), .len = local.len };
     const r = iovec{ .base = remote, .len = local.len };
     return check(linux.syscall6(.process_vm_readv, @bitCast(@as(isize, pid)), @intFromPtr(&l), 1, @intFromPtr(&r), 1, 0));
+}
+
+/// Sleep (poll with no fds).
+pub fn sleepMs(ms: i32) void {
+    var none: [0]pollfd = .{};
+    _ = poll(&none, ms) catch {};
 }
 
 pub fn poll(fds: []pollfd, timeout_ms: i32) Error!usize {

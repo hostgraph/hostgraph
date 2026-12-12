@@ -599,7 +599,25 @@ pub const Handler = struct {
         }
         switch (k) {
             .file => if (!resolve.isPseudoFs(fstype) and stx.size <= h.store.max_copy_size) {
-                b.sha256 = h.hashFile(fd);
+                // The package database's end state is kept too (the
+                // package diff, docs/events.md -> End state), under the
+                // hash `final` records; not counted as an original.
+                if (std.mem.eql(u8, path, @import("../pkg/txpkg.zig").status_path)) {
+                    const cf = h.stats.captured_files;
+                    const df = h.stats.deduplicated_files;
+                    const bc = h.stats.bytes_copied;
+                    const r = h.store.save(fd, stx.size);
+                    h.stats.captured_files = cf;
+                    h.stats.deduplicated_files = df;
+                    h.stats.bytes_copied = bc;
+                    switch (r) {
+                        .saved => |s| {
+                            b.sha256 = s.sha256;
+                            h.stats.final_saved += 1;
+                        },
+                        .uncaptured => b.sha256 = h.hashFile(fd),
+                    }
+                } else b.sha256 = h.hashFile(fd);
             },
             .symlink => {
                 const buf: []u8 = a.alloc(u8, PATH_MAX) catch return;

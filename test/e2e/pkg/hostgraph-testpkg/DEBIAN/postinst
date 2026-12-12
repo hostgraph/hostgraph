@@ -1,5 +1,24 @@
 #!/bin/sh
 set -e
+U=hostgraph-testpkg.service
 if [ "$1" = configure ]; then
     echo "written by postinst" > /etc/hostgraph-testpkg/postinst-wrote
+    # Application data, as a database package's postinst creates it
+    # (never restored by a rollback: its report names it).
+    echo "hostgraph-testpkg data" > /var/mail/hostgraph-testpkg
+    adduser --system --group --no-create-home --home /nonexistent --quiet hostgraph-testpkg
+fi
+# As debhelper's dh_installsystemd writes it.
+if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigure ] || [ "$1" = abort-remove ]; then
+    deb-systemd-helper unmask $U >/dev/null || true
+    if deb-systemd-helper --quiet was-enabled $U; then
+        deb-systemd-helper enable $U >/dev/null || true
+    else
+        deb-systemd-helper update-state $U >/dev/null || true
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+        if [ -n "$2" ]; then a=restart; else a=start; fi
+        deb-systemd-invoke $a $U >/dev/null || true
+    fi
 fi
