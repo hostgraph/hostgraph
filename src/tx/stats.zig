@@ -85,6 +85,9 @@ pub const Stats = struct {
     deferred_rename: u64 = 0,
     deferred_setxattr: u64 = 0,
     deferred_setattr: u64 = 0,
+    /// Events that would be synced (an original, or by their op) but were
+    /// group-committed because all their paths are record-only (D8).
+    deferred_record_only: u64 = 0,
     /// Objects created in the session whose identity was learned (tracked),
     /// or could not be (no birth time or generation, born before the
     /// session per its birth time, stat failed): their events are synced.

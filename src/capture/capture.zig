@@ -486,7 +486,9 @@ pub const Handler = struct {
             ev.reason = r;
             ev.before.?.sha256 = null;
         }
-        const seq = h.emit(ev, true) catch return;
+        // Record-only: group-committed (D8); the checkpoint event after the
+        // held ones is synced anyway.
+        const seq = h.emit(ev, ro == null or h.fsync_policy == .all) catch return;
         h.stats.held_events += 1;
         h.mark(t.path, seq);
         s.commit(h, seq);
@@ -813,7 +815,9 @@ const Call = struct {
     /// Invariant 1 under the group policy: event.syncReason, except that a
     /// removal, rename, xattr or inode flag change of objects that were all
     /// created in the session is group-committed (losing it can only leave
-    /// leftovers).
+    /// leftovers), and so is every event whose paths are all record-only
+    /// (D8: rollback never restores them; losing the event loses only the
+    /// record of a change rollback leaves as it is).
     fn mustSyncNow(c: *Call, ev: Event) bool {
         const r = event.syncReason(ev);
         switch (r) {
@@ -824,6 +828,13 @@ const Call = struct {
             },
             else => {},
         }
+        if (ev.record_only != null) switch (r) {
+            .original, .unlink, .rmdir, .rename, .setxattr, .setattr => {
+                c.h.stats.deferred_record_only += 1;
+                return false;
+            },
+            else => {},
+        };
         return true;
     }
 

@@ -81,6 +81,8 @@ assert blobs == {env("H_LINKED"), env("H_CONF"), env("H_X")}, blobs
 st = tx.meta["stats"]
 assert st["captured_files"] == 3, st
 assert st["record_only"] == 9, st  # app.log big.log old.log old.bin a empty pid mail history
+# D8: those nine events are group-committed; the restorable ones synced.
+assert st["deferred_record_only"] == 9 and st["synced_original"] == 4, st  # linked.log, conf, dir, dir/x
 # final: record-only by the path at session end, stat fields only.
 for p in (f"{L}/app.log", f"{C}/conf", f"{C}/dir/x", f"{C}/b", A):
     f = tx.one(op="final", path=p)
