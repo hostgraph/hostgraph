@@ -14,17 +14,12 @@ cost, Questions); 12–15 not started.
 hg-u24 72 with 2 skips, 5.15 71 with 3, hg-deb13 72 with 2); skips are
 kernel features missing there (`file_setattr`, `setxattrat`, Landlock
 ABI 1). `zig build test` passes. The rollback crash test passed on every
-target with the step 11 code before its follow-ups (`docs/notes.md` ->
-Rollback crash test with units); a shorter rerun on the current code
-is next.
+target (full run on step 11, a shorter one on its follow-ups:
+`docs/notes.md` -> Rollback crash test with units).
 
-- Phase 1 as reviewed: `trace`, `begin`/`end`/`checkpoint`, `list`,
-  `show`, invariant 1 with group commit, fail closed, SIGHUP survival,
-  leftovers. Formats: `docs/events.md`.
-- Part 2a, file rollback: `docs/rollback.md` (model, plan, conflicts,
-  WAL, boot recovery, `--to` and chains, `rollback.sh`, batches,
-  failpoints, limits); as-built notes and the 2a report in
-  `docs/phases/phase-2.md`.
+- Phase 1 (`trace`, `begin`/`end`/`checkpoint`, `list`, `show`;
+  `docs/events.md`) and part 2a, file rollback (`docs/rollback.md`; the
+  2a report in `docs/phases/phase-2.md`).
 - Step 9: path classes drive capture (record-only `log`, `runtime`,
   `shell-history`, `cache`, `app-data`; D8 group commit);
   `docs/path-classes.md`, `docs/events.md` -> Record-only paths.
@@ -76,27 +71,19 @@ Relevant now:
 - Units: each session that changes files pays 0.2–0.35 s at its end for
   rollback.sh's restart list (`systemctl show` of every active service,
   ~4 ms each; `docs/notes.md` -> Units); a rollback pays the same.
-  A chain (`--to` then full) judges units by their state now; units
-  reached only through `Also=` or as dependencies count as not named;
-  user units, `isolate`, the default target and `daemon-reexec` are not
-  rolled back; a reinstall's stop covers only the package's own units;
-  a `rollback.sh` rerun acts on units changed after it again.
+  Other limits (chains, `Also=`, user units, `isolate`, reinstalls,
+  `rollback.sh` reruns): `docs/rollback.md` -> Units.
 - The fallback `dpkg -i` runs maintainer scripts outside a session: not
   recorded, not undone by a rollback of the rollback; never at boot.
 - `rollback.sh` cannot hold dpkg's locks: a dpkg run that starts between
   its check and its end is not excluded.
 - A conflict on one package file with `--skip-conflicts` leaves the file;
   the package is not reinstalled over it (`dpkg --verify` lists it).
-- `.deb`s are kept only for packages with files not saved.
-- A file's other names that the session never named are neither
-  recorded nor restored; a hard link whose other name is in another
-  directory comes back as a copy.
+- A hard link's other names the session never named are not restored;
+  one in another directory comes back as a copy.
 - Without the binary, `rollback.sh --to N` then a full `rollback.sh` is a
-  dead end (conflicts). The rebuilt state after a `rollback.sh` finish
-  trusts the clock.
-- A directory moved by an ancestor's rename has no `final` and keeps the
-  rollback's times; same for directories created before a checkpoint
-  and changed after it, after `--to`.
+  dead end (conflicts). Directory times: gaps listed in `docs/rollback.md`
+  -> Limits.
 - `syncfs` barriers flush whole filesystems (D10); `rollback.sh` is slow
   on big plans (minutes for the crash workload).
 - sysctl, network: steps 12–13. Configuration in `/run` outside

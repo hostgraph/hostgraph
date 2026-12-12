@@ -461,7 +461,10 @@ that changed files pays for rollback.sh's restart list: one
 properties are asked (sandbox, 60 services: 0.25-0.27 s for one property
 or all of them), plus one `dpkg-query -S` of their unit files (56 ms).
 So it grows with the host's services. Waiting for the maintainer
-(options in HANDOFF -> Questions).
+(options in HANDOFF -> Questions). On a big session it is small:
+`test/bench/apt-install.sh apache2 3` on hg-u24 6.8 after step 11: plain
+8.94 s, `--fsync group` 10.72 s (+1.78 s, +20%; D8 build: 8.52 -> 10.09
+s, +1.57 s), `--fsync all` 28.87 s; the session's own counts unchanged.
 
 **systemd 255 cannot disable a unit whose file is gone.** On hg-u24
 (Ubuntu 24.04, systemd 255.4):
@@ -940,6 +943,12 @@ identical, none failed:
 | hg-u24 (6.8) | 9 | 23 (20) | 3 + 0 | 3 (3) | 6.9–8.5 | 5.3 / 7.8 | 102.7 / 63.9 / 69.5 | 3.90 s |
 | hg-u24 (5.15) | 9 | 25 (20) | 3 + 2 | 3 (3) | 3.1–7.6 | 5.0 / 6.7 | 94.4 / 142.2 / 100.6 | 4.19 s |
 | hg-deb13 (6.12) | 9 | 23 (20) | 3 + 0 | 3 (3) | 2.6–8.9 | 4.1 / 6.7 | 85.6 / 74.8 / 113.4 | 3.69 s |
+
+Rerun with fewer crashes on the follow-ups (9 failpoints, 5 random,
+1 nobin; logs `test/crash/logs/20261212T201734Z-85866`): every iteration
+recovered and identical on the four targets (hg-u24 5.15: 10 random for
+5 recovered, 4 reruns, 1 ended first), nobin after-wal 83-133 s,
+reference rollback 3.58-4.15 s.
 
 The reference rollback takes 0.5-0.9 s more than at step 10 (2.9-3.4 s):
 its unit work: two snapshots and the restart check that every
