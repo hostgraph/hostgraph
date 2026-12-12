@@ -718,7 +718,7 @@ conflict_() { V=conflict; WHY=$1; FC=$2; }
 
 # load N: step N's data as K P F O X Y G RF (s_N sets them as J*; other
 # steps' data is read the same way, through J*, right after s_J).
-load() { s_$1; K=$JK P=$JP F=$JF O=$JO X=$JX Y=$JY G=$JG RF=$JRF; }
+load() { s_$1; K=$JK P=$JP F=$JF O=$JO X=$JX Y=$JY G=$JG RF=$JRF NM=$JNM; }
 
 # ann OBJ: JST JSA JIB of an object (a_O).
 ann() {
@@ -890,6 +890,12 @@ chk_move() {
 	look "$F" "$1" || return 0
 	_cm_fromh=0
 	holds "$O" && _cm_fromh=1
+	# Moved back by identity, with what changed after the session: not a
+	# conflict, but said (pass 1, judged before any step runs).
+	if [ "$NM" = 1 ] && [ $_cm_fromh = 1 ] && [ "$OVERLAY" = 1 ] && final_differs "$O"; then
+		NOTE="moved back with changes made after the session: $WHY, ctime ${S_CT%.*} UTC"
+		WHY=
+	fi
 	if [ $_cm_toh = 1 ] && [ $_cm_fromh = 0 ]; then done_ ""; return 0; fi
 	if [ $_cm_fromh = 0 ]; then
 		# On its way back through several steps (or out: a session object
@@ -1127,7 +1133,7 @@ chk_flag() {
 check() {
 	load "$1"
 	CUR=$1
-	V= WHY= FC=0 TRUST=1 PST= FST=
+	V= WHY= FC=0 TRUST=1 PST= FST= NOTE=
 	# An exchange's verdict also sets where its objects are (XS_N).
 	[ "$K" = exchange ] && TRUST=0
 	if [ -n "$RF" ]; then conflict_ "$RF" 0; return 0; fi
@@ -2273,7 +2279,8 @@ line() { # N STATUS WHY [unforceable]
 	s_$1
 	_ln=$JD
 	tag "$2" "$3" "${4-}"
-	say "  $_ln$TAG"
+	eval "_ln_nt=\${NT_$1-}"
+	say "  $_ln$TAG${_ln_nt:+  ($_ln_nt)}"
 }
 
 plural() { [ "$1" = 1 ] || printf s; }
@@ -2428,7 +2435,7 @@ main() {
 			fi
 			;;
 		esac
-		eval "V_$_m_n=\$V R1_$_m_n=\$FC\$TRUST\$PST\$NL\$FST\$NL\$WHY"
+		eval "V_$_m_n=\$V R1_$_m_n=\$FC\$TRUST\$PST\$NL\$FST\$NL\$WHY NT_$_m_n=\$NOTE"
 		[ "$V" = conflict ] && notrun $_m_n
 		_m_n=$((_m_n + 1))
 	done

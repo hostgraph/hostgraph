@@ -64,7 +64,8 @@ more than one name, a directory whose subtree a restorable rule could
 reach (`/var/cache` holds debconf), both ends of a rename between classes,
 and anything moved from a restorable path to a record-only one in the
 same session (`docs/events.md` -> Record-only paths). `final` events of
-record-only paths (by the path at session end) have stat fields only.
+record-only paths (by the path at session end) have stat fields only,
+except for those same objects, which get the full state with the hash.
 
 ## In `show`
 
@@ -85,6 +86,31 @@ record-only paths (by the path at session end) have stat fields only.
 - `--json` always contains everything; each change carries `class`,
   `hidden_by_default` and `unchanged_now` (see `docs/events.md` → Derived
   views).
+
+## Paths that changed class in step 9
+
+Besides the D5 moves (`/var/cache/debconf/**`, `/var/lib/apt/extended_states`:
+`cache` -> `dpkg-db`), two rule changes moved paths: project lock files are
+`system`, and tree rules come before name rules. Found by running the old and
+the new `classify` over every path of the root filesystem, `/run` and
+`/dev/shm` on hg-sandbox (Ubuntu 26.04), hg-u24 (24.04) and hg-deb13
+(Debian 13):
+
+| Path | Before | Now | Rule | Machines |
+|---|---|---|---|---|
+| `/var/cache/apt/archives/lock` | `runtime` | `cache` | trees before names | all three |
+| `/var/lib/apt/lists/lock` | `runtime` | `cache` | trees before names | all three |
+| `/usr/share/doc/3cpio/Cargo.lock` | `runtime` | `system` | project lock files | hg-sandbox |
+| `/usr/share/doc/git/contrib/libgit-rs/Cargo.lock` | `runtime` | `system` | project lock files | hg-sandbox |
+| `/usr/share/doc/git/contrib/libgit-sys/Cargo.lock` | `runtime` | `system` | project lock files | hg-sandbox |
+| `/usr/share/doc/sudo-rs/Cargo.lock` | `runtime` | `system` | project lock files | hg-sandbox |
+
+The two apt locks stay never restored and hidden (`runtime` and `cache` have
+the same policy). The `Cargo.lock` files are package-owned documentation,
+now restored like the rest of `/usr`. On other hosts the same rules move
+project lock files in application trees (`/srv`, `/opt`, home directories:
+`runtime` -> `system`, restored) and lock names inside `/var/log` or a
+`.cache` directory (`runtime` -> `log` or `cache`, same policy).
 
 ## Audit of `cache` and `runtime` (phase 2, step 9)
 

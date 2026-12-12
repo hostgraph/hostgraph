@@ -47,12 +47,17 @@ written again.
   `rename`, `setxattr` and `setattr` event unless every object it touches
   was created in the session (see below); every `uncaptured`, `checkpoint` and `held`
   event (a checkpoint the user was told about must survive a crash, and so
-  must the states saved with it);
+  must the states saved with it); except, for all of these but
+  `uncaptured` and `checkpoint`, events with `record_only` (D8);
 - group-committed: everything else (`exec`, creates, `identity`, `utimes`
   and other changes to paths whose original is already in the log, and
   removals, renames, xattr and inode flag changes of objects created in the
   session, e.g.
-  `foo.dpkg-new -> foo` when `foo` did not exist). One `fdatasync` at most
+  `foo.dpkg-new -> foo` when `foo` did not exist; and every event whose
+  paths are all record-only (`record_only`, Record-only paths): rollback
+  never restores them, so losing one loses only the record of a change
+  rollback leaves as it is. An event that also involves a restorable
+  object has no `record_only` and is synced as above). One `fdatasync` at most
   `--fsync-interval` ms (default 50) after the oldest pending event, and at
   session end. The `final` events are written once the session's processes
   are gone and synced before `meta.json` says `finished`.
@@ -68,11 +73,13 @@ anywhere beneath it. An object whose last name is removed leaves the set,
 so a reused inode number is not mistaken for it. Anything the supervisor
 cannot prove to be session-created is synced. `meta.json` `stats` counts
 the group-committed ones (`deferred_unlink`, `deferred_rmdir`,
-`deferred_rename`, `deferred_setxattr`, `deferred_setattr`).
+`deferred_rename`, `deferred_setxattr`, `deferred_setattr`), and those
+group-committed only because they are record-only (`deferred_record_only`).
 
 A crash can lose only group-committed events; their loss can leave leftover
-objects after rollback, never lose, overwrite or misplace a pre-session
-object. Since any `fdatasync` makes all
+objects after rollback, or lose the record of a change to a record-only
+path, never lose, overwrite or misplace a pre-session object that rollback
+restores. Since any `fdatasync` makes all
 earlier lines durable, the log after a crash is always a prefix of what was
 written.
 
@@ -272,9 +279,13 @@ before whatever may hold a restorable object:
 
 `final` events of record-only paths, judged by the path at session end,
 carry `record_only` and a `state` with the stat fields, times and `id`
-only: no content hash, no xattrs or flags. Rollback compares such a state
-by type, mode, owner, size and mtime; `show` never calls the file "edited
-later". `meta.json` `stats`: `record_only` (first touches not copied),
+only: no content hash, no xattrs or flags; `show` never calls the file
+"edited later". Excepted by the same rules as capture: an object capture
+would copy at that path (moved there from a restorable path, a file with
+other names, a directory whose subtree may hold restorable paths) gets a
+full `final` with its hash and no `record_only`, so rollback compares its
+content exactly. Rollback restores only such objects, so it never judges
+a restored object by stat fields alone. `meta.json` `stats`: `record_only` (first touches not copied),
 `record_only_bytes` (the size of those files), `final_record_only`.
 
 Rollback judges a pre-session object by the name it had before the
@@ -292,7 +303,8 @@ inherited fds, and directories with a `parent_before`), sorted by path: `path`, 
 `xattrs_sha256` instead of `xattrs`, and the full metadata; `null` when
 nothing is there), `reason` when the path could not be examined. Content
 over `--max-copy-size` and pseudo-filesystem files have no `sha256`;
-record-only paths have stat fields only (see Record-only paths).
+record-only paths have stat fields only, except objects capture would
+copy there (see Record-only paths).
 Nothing is copied. Rollback compares the host with these states to find
 changes made after the session (conflicts); `show` uses them to say when a
 file was edited after the session. A session that did not end cleanly (the
@@ -338,6 +350,17 @@ name, e.g. `BTRFS_IOC_SNAP_DESTROY_V2`), `fstype` (`btrfs`, `ext4`, ...),
 delete, the parent directory). The request is recorded only when the fd
 is on a filesystem that ioctl belongs to; never denied. Rollback does not
 undo it and names the step.
+
+No other file ioctl is notified (D9, settled after step 9): every ioctl
+that changes a file's content needs an fd open for writing, and that open
+is already captured (the original is saved at the open). Checked for the
+reflink ioctls on btrfs and XFS, kernels 5.15 to 7.0 (scenario `ficlone`;
+`docs/notes.md` -> Reflink ioctls): `FICLONE` and `FICLONERANGE` fail with
+`EBADF` unless the destination fd is open for writing and not `O_APPEND`;
+`FIDEDUPERANGE`, which root may run on a read-only destination, shares
+extents only between ranges whose content is already identical, so no
+content changes. Network ioctls (`SIOCADDRT`, `SIOCDELRT`, `SIOCSIF*`) come
+with phase 2 step 13 as `net` events (`via: "ioctl"`), for attribution.
 
 An event is written before the syscall runs, so a syscall that then fails
 (e.g. `ENOENT`, `EACCES`) still has an event.
@@ -392,7 +415,7 @@ files, bytes copied, `fsyncs` in total and per kind with total nanoseconds
 `synced_setxattr`, `synced_uncaptured`, `synced_checkpoint`, and
 `synced_policy_all` for events synced only because of `--fsync all`, each
 also `_ns`), events group-committed because they touch only session-created
-objects (`deferred_*`), session-created objects whose identity was learned
+objects or only record-only paths (`deferred_*`), session-created objects whose identity was learned
 or not (`created_tracked`, `created_untracked`), and time spent handling
 notifications. They describe cost,
 not content, and may grow. `user` says who started the

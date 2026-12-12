@@ -230,7 +230,9 @@ const Gen = struct {
             \\# other object (exchange), JG flags (16 immutable, 32 append-only),
             \\# JPD the directory object at JP's parent when the session ended,
             \\# JRF why it must not run, JE where the session left the directory
-            \\# (times), JD how it is printed. ov_N: how the step changes the
+            \\# (times), JNM 1 on an object's first move back when no step
+            \\# restores it (changes after the session are reported), JD how it
+            \\# is printed. ov_N: how the step changes the
             \\# plan's view of a path (pass 1).
             \\
         );
@@ -278,7 +280,8 @@ const Gen = struct {
         if (parentAtEnd(m, s)) |d| try g.print("JPD={d}\n\t", .{d}) else try g.w("JPD=\n\t");
         try g.assign("JRF", s.refused orelse "", " ");
         const end = if (s.kind == .times) model.endPath(m, s.obj) orelse "" else "";
-        try g.assign("JE", end, "\n\t");
+        try g.assign("JE", end, " ");
+        try g.print("JNM={d}\n\t", .{@intFromBool(s.moved_only)});
         var d: std.ArrayList(u8) = .empty;
         try planmod.stepLine(&d, g.a, s);
         // One line in the output: control characters as '?'.

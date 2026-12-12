@@ -364,6 +364,27 @@ Per traced run (identical across runs on each machine):
 So step 1 costs ~0.3–0.8 s per apache2 install with `group`: about half is
 the `final` pass, the rest the extra notifications.
 
+### Reflink ioctls need a writable destination (phase 2, after step 9)
+
+Whether `FICLONE`/`FICLONERANGE`/`FIDEDUPERANGE` can change a file through
+an fd whose open Hostgraph did not capture (read-only). Loop-mounted btrfs
+(all three machines) and XFS (hg-sandbox, hg-u24); 64 KiB files, source
+`A`s, destination `B`s; kernels 6.8 (hg-u24), 6.12 (hg-deb13), 7.0
+(hg-sandbox), and 5.15 through the `ficlone` scenario in the matrix:
+
+| ioctl | destination fd | result |
+|---|---|---|
+| `FICLONE`, `FICLONERANGE` | `O_RDONLY` | `EBADF`, unchanged |
+| `FICLONE`, `FICLONERANGE` | `O_WRONLY | O_APPEND` | `EBADF`, unchanged |
+| `FICLONE`, `FICLONERANGE` | `O_WRONLY`, `O_RDWR` | cloned |
+| `FIDEDUPERANGE` (as root) | `O_RDONLY` or `O_WRONLY`, same content | deduplicated (status 0), content unchanged |
+| `FIDEDUPERANGE` (as root) | either, different content | status 1 (`FILE_DEDUPE_RANGE_DIFFERS`), unchanged |
+
+The kernel's `generic_file_rw_checks` requires `FMODE_WRITE` and no
+`O_APPEND` on the clone destination; dedupe's permission check
+(`allow_file_dedupe`) lets root use a read-only fd, but dedupe compares
+the ranges first. Reproducer: the Python in `test/e2e/scenarios/ficlone.sh`.
+
 ### Record-only classes (phase 2, step 9)
 
 `test/bench/apt-install.sh apache2 3` after step 9 (log, runtime,
@@ -390,7 +411,7 @@ Per traced run (identical across runs):
   synced events, 54–55 of them originals: 40–41 are record-only). `--fsync
   all` is dominated by its ~6130 event fsyncs, as before.
 
-**D8** (record-only events group-committed; code ready, waiting for the
+**D8** (record-only events group-committed; in effect since step 9, after the
 invariant 1 wording): same benchmark on hg-u24 6.8 with that build: plain
 8.52 s, `group` 10.09 s (+18%), synced events 58 -> 18 (fsync time in
 synced events 187 -> 59 ms): 40 events newly group-committed (of 71

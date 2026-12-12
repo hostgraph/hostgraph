@@ -451,11 +451,12 @@ what it leaves as it is and what it does not cover.
 - Writes through fds opened before the session (inherited) and through
   `mmap` after the fd is closed are not seen; files restored from a
   `held` copy can contain part of a write.
-- An object the session left at a record-only path (an `/etc` file moved
-  into `/var/cache`) has a `final` without content hash, xattrs or flags:
-  a change after the session is found by type, mode, owner, size and
-  mtime only. Same size with the mtime put back (`touch -r`) is not seen
-  as a change, and the rollback overwrites it.
+- An object the session only moved goes back by identity: changes made
+  to it after the session go back with it (not a conflict, nothing is
+  overwritten); the rollback and `--dry-run` say so on its move ("moved
+  back with changes made after the session: content, ctime ..."), and so
+  does `rollback.sh`. Only objects with a `final` are judged: a file
+  moved only as part of its directory has none.
 - Record-only ioctls (btrfs subvolumes and snapshots, labels, fs-verity,
   encryption policy, ...), kernel modules, mounts and traffic control are
   recorded, not rolled back.

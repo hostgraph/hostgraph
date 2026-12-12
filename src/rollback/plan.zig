@@ -116,6 +116,11 @@ pub const Step = struct {
     /// process held the file open for writing, it can contain part of a
     /// write.
     held: bool = false,
+    /// move: the object's first move back, and no step restores its
+    /// content: it goes back by identity with whatever changed after the
+    /// session, which the rollback reports ("moved back with changes made
+    /// after the session"), comparing it with its `final`.
+    moved_only: bool = false,
 };
 
 pub const FL_IMMUTABLE: u32 = 0x10;
@@ -684,6 +689,18 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
         const why = if (l.why == .no_original) "its state at the checkpoint was not recorded" else try std.fmt.allocPrint(al, "its state at the checkpoint was not saved: {s}", .{l.detail});
         try b.steps.append(al, .{ .kind = .keep, .path = l.path, .obj = l.obj.?, .of = m.obj(l.obj.?).first_seq, .step = l.step, .late = true, .refused = why });
     };
+    // The first move back of each object no step restores.
+    const content = try al.alloc(bool, n);
+    @memset(content, false);
+    for (b.steps.items) |s| switch (s.kind) {
+        .restore, .replace, .recreate => content[s.obj] = true,
+        else => {},
+    };
+    for (b.steps.items) |*s| {
+        if (s.kind != .move or content[s.obj]) continue;
+        content[s.obj] = true;
+        s.moved_only = m.obj(s.obj).final != null;
+    }
     // Start paths of the pre-session objects some step puts back.
     const start = try al.alloc(?[]const u8, n);
     @memset(start, null);
@@ -708,6 +725,9 @@ pub const Status = struct {
     why: []const u8 = "",
     /// From a conflict that `--force` does not override.
     unforceable: bool = false,
+    /// Reported with any tag (e.g. a move back that carries changes made
+    /// after the session).
+    note: []const u8 = "",
 
     pub const Tag = enum { todo, done, conflict, ran, skipped, failed, forced };
 
@@ -768,17 +788,18 @@ pub fn body(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p:
 }
 
 /// The default report: only steps that conflict, were forced, skipped or
-/// failed, and directories whose times are kept, then what the rollback leaves although the user may expect it
+/// failed, steps with a note (a move back carrying changes made after the
+/// session), and directories whose times are kept, then what the rollback leaves although the user may expect it
 /// back (originals not saved, unidentified objects) and what it does not
 /// cover. Paths left by design (logs, caches, ...) only in `body`.
 pub fn problems(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p: Plan, status: []const Status, zone: *const tz.Zone) !void {
     for (p.steps, status) |s, x| {
-        switch (x.tag) {
+        if (x.note.len == 0) switch (x.tag) {
             .conflict, .forced, .skipped, .failed => {},
             // Directory times not put back (changed after the session).
             .done => if (s.kind != .times or x.why.len == 0) continue,
             else => continue,
-        }
+        };
         try out.appendSlice(gpa, "  ");
         try stepLine(out, gpa, s);
         try statusTag(out, gpa, x);
@@ -833,11 +854,13 @@ pub fn stepLine(out: *std.ArrayList(u8), gpa: std.mem.Allocator, s: Step) !void 
 
 /// "  [CONFLICT: why]" and the like; nothing for a step still to do.
 pub fn statusTag(out: *std.ArrayList(u8), gpa: std.mem.Allocator, x: Status) !void {
-    if (x.tag == .todo) return;
-    try out.print(gpa, "  [{s}", .{x.word()});
-    if (x.unforceable and (x.tag == .conflict or x.tag == .skipped)) try out.appendSlice(gpa, ", cannot be forced");
-    if (x.why.len > 0) try out.print(gpa, ": {s}", .{x.why});
-    try out.append(gpa, ']');
+    if (x.tag != .todo) {
+        try out.print(gpa, "  [{s}", .{x.word()});
+        if (x.unforceable and (x.tag == .conflict or x.tag == .skipped)) try out.appendSlice(gpa, ", cannot be forced");
+        if (x.why.len > 0) try out.print(gpa, ": {s}", .{x.why});
+        try out.append(gpa, ']');
+    }
+    if (x.note.len > 0) try out.print(gpa, "  ({s})", .{x.note});
 }
 
 /// What is left as it is, not covered, log anomalies, crashed session.

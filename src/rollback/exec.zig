@@ -110,6 +110,9 @@ pub const Run = struct {
     want: []?live.Want,
     ops: std.ArrayList(VOp) = .empty,
     status: []Status,
+    /// Per step: something to report besides its status (`check` fills
+    /// it, `applyNotes` copies it into `status`).
+    notes: []?[]const u8 = &.{},
     /// An earlier run of this rollback exists (its objects are expected).
     earlier_runs: bool = false,
     /// Objects that later rollbacks (of other transactions) put in place of
@@ -739,6 +742,7 @@ pub const Run = struct {
     pub fn check(r: *Run) Error!usize {
         r.ops.clearRetainingCapacity();
         try r.decideTimes();
+        try r.decideNotes();
         var conflicts: usize = 0;
         for (r.p.steps, 0..) |s, i| {
             switch (try r.evaluate(i)) {
@@ -759,7 +763,35 @@ pub const Run = struct {
             }
         }
         r.ops.clearRetainingCapacity();
+        r.applyNotes();
         return conflicts;
+    }
+
+    /// Notes judged on the live host before any step runs: an object the
+    /// session only moved (no step restores its content) is moved back by
+    /// identity, so changes made to it after the session go back with it.
+    /// Not a conflict (nothing is overwritten), but said, on its first
+    /// move step (`moved_only`), where the session left it.
+    fn decideNotes(r: *Run) Error!void {
+        if (r.notes.len != r.p.steps.len) r.notes = try r.a.alloc(?[]const u8, r.p.steps.len);
+        @memset(r.notes, null);
+        for (r.p.steps, 0..) |s, i| {
+            if (!s.moved_only) continue;
+            const l = r.look(s.from.?, true) catch continue;
+            if (!r.holds(l, s.obj)) continue;
+            const d = r.vsFinal(l, s.obj) orelse continue;
+            const x = l.live;
+            var tb: [64]u8 = undefined;
+            const ct = tz.format(&tb, r.zone, x.st.ctime.sec, true);
+            r.notes[i] = try std.fmt.allocPrint(r.a, "moved back with changes made after the session: {s}, ctime {s}", .{ d, ct });
+        }
+    }
+
+    /// Copy the notes into `status` (after `check` and after `run`).
+    pub fn applyNotes(r: *Run) void {
+        for (r.notes, 0..) |n, i| if (n) |t| {
+            if (i < r.status.len) r.status[i].note = t;
+        };
     }
 
     // ---------------------------------------------------------- running

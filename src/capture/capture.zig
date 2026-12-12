@@ -542,9 +542,13 @@ pub const Handler = struct {
         sys.fstatx(fd, &stx) catch return;
         const fstype = sys.fstatfsType(fd) catch 0;
         const k = event.kindFromMode(stx.mode);
-        // Record-only by the path at session end: stat fields and identity
-        // only, no content hash (show never calls it "edited later").
-        const ro = pathclass.classify(path);
+        // Record-only by the path at session end, by the same test as
+        // capture: stat fields and identity only, no content hash (show
+        // never calls it "edited later"). Anything capture would copy there
+        // (moved from a restorable path, a file with other names, a
+        // directory whose subtree may hold restorable paths) gets a full
+        // state, so rollback compares its content by hash.
+        const ro_class = h.recordOnlyAt(path, &stx);
         var b = event.Before{
             .kind = k,
             .mode = stx.mode & 0o7777,
@@ -555,7 +559,7 @@ pub const Handler = struct {
             .ino = stx.ino,
         };
         ev.id = meta.idOfFd(fd, &stx);
-        if (pathclass.recordOnly(ro)) {
+        if (ro_class) |ro| {
             ev.record_only = ro.name();
             b.atime = event.Time.of(&stx.atime);
             b.mtime = event.Time.of(&stx.mtime);

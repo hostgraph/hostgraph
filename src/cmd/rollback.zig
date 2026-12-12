@@ -971,6 +971,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         sys.stderrPrint("hostgraph: rollback stopped: {s}\n", .{@errorName(e)});
         code = EXIT_ERROR;
     };
+    r.applyNotes();
     if (r.failure != null) code = EXIT_ERROR;
     lg.finals() catch {};
 
@@ -1478,6 +1479,7 @@ fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const plan
             try w.fieldStr("status", @tagName(st[i].tag));
             if (st[i].why.len > 0) try w.fieldStr("why", st[i].why) else try w.fieldNull("why");
             try w.fieldBool("forceable", !st[i].unforceable);
+            if (st[i].note.len > 0) try w.fieldStr("note", st[i].note);
         }
         try w.endObject();
     }

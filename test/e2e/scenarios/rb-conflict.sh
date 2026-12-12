@@ -5,6 +5,8 @@
 # A foreign file inside a directory the session created keeps the
 # directory, reported. Steps blocked only by an earlier conflict's leftover
 # name that conflict instead of blaming an outside change.
+# A file the session only moved, edited after it, is moved back with the
+# edit, not a conflict, and the binary and rollback.sh say so.
 source "$E2E/lib.sh"
 setup rb-conflict
 D=$E/t
@@ -131,3 +133,35 @@ cat "$S/out"
 [ $rc = 0 ] || { chattr -i "$D/f"; die "--force: expected exit 0, got $rc"; }
 grep -q "/f  (changed in step .*)  \[forced: flags changed after the session .*; immutable/append-only cleared\]" "$S/out" || die "--force does not say it cleared the flag"
 treefp "$D" | diff "$S/before.fp" - || die "--force did not restore f"
+
+echo "--- moved only, edited after the session: moved back with the edit, said"
+base
+hg -- bash -c "mv $D/f $D/f.moved"
+TX=$(newest)
+printf 'later\n' >> "$D/f.moved"
+rc=0; rb "$TX" --dry-run > "$S/out" || rc=$?
+cat "$S/out"
+[ $rc = 0 ] || die "dry run: expected exit 0, got $rc"
+grep -q "move back $D/f.moved -> $D/f  (moved back with changes made after the session: content, ctime " "$S/out" || die "dry run: no note on the move back"
+rc=0; env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin sh "$STATE/tx/$TX/rollback.sh" --dry-run > "$S/out" 2>&1 || rc=$?
+cat "$S/out"
+[ $rc = 0 ] || die "rollback.sh --dry-run: expected exit 0, got $rc"
+grep -q "move back $D/f.moved -> $D/f  (moved back with changes made after the session: content, ctime " "$S/out" || die "rollback.sh dry run: no note"
+rc=0; rb "$TX" > "$S/out" || rc=$?
+cat "$S/out"
+[ $rc = 0 ] || die "expected exit 0, got $rc"
+grep -q "move back $D/f.moved -> $D/f  \[done\]  (moved back with changes made after the session: content, ctime " "$S/out" || die "rollback: no note"
+[ "$(cat "$D/f")" = "$(printf 'f0\nlater')" ] && [ ! -e "$D/f.moved" ] || die "not moved back with the edit"
+"$HG_BIN" show --state-dir "$STATE" "$TX" > /dev/null || die "show"
+
+echo "--- the same with rollback.sh"
+base
+hg -- bash -c "mv $D/g $D/g.moved"
+TX=$(newest)
+printf 'later\n' >> "$D/g.moved"
+rc=0; env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin sh "$STATE/tx/$TX/rollback.sh" > "$S/out" 2>&1 || rc=$?
+cat "$S/out"
+[ $rc = 0 ] || die "rollback.sh: expected exit 0, got $rc"
+grep -q "move back $D/g.moved -> $D/g  \[done\]  (moved back with changes made after the session: content, ctime " "$S/out" || die "rollback.sh: no note"
+[ "$(cat "$D/g")" = "$(printf 'g0\nlater')" ] || die "rollback.sh: not moved back with the edit"
+echo "rb-conflict ok"

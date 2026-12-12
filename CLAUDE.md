@@ -151,12 +151,18 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 
 1. **Write-ahead.** An event must be durable before the syscall continues
    if losing it could make rollback lose, overwrite or misplace anything
-   that existed before the session: captured originals, and
-   unlink/rename/rmdir/setxattr/setattr (inode flags) whose source or
-   destination existed before the session. Events that only touch objects created during the session
-   (e.g. foo.dpkg-new -> foo when foo did not exist; unlink of a file
-   created in the session) are group-committed; losing them can only leave
-   leftover objects after rollback.
+   that existed before the session and that rollback restores: captured
+   originals, and unlink/rename/rmdir/setxattr/setattr (inode flags) whose
+   source or destination existed before the session. Events that only
+   touch objects created during the session (e.g. foo.dpkg-new -> foo when
+   foo did not exist; unlink of a file created in the session) are
+   group-committed; losing them can only leave leftover objects after
+   rollback. So are events whose paths are all record-only (log, runtime,
+   shell-history, cache, app-data: never restored, no original copied):
+   losing one loses only the record of a change rollback leaves as it is.
+   An event that also involves a restorable object (a rename between
+   classes, a file with another name, a directory whose subtree may hold
+   restorable paths) is synced, and its capture follows the restorable end.
    - A captured original's undo blob (and its directory) is fsynced before
      its event is written.
    - "Existed before the session" follows the object, not the path:
@@ -167,7 +173,8 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
      moved or linked beneath it. When in doubt, sync
      (`src/capture/objset.zig`).
    - Group-committed events (also `exec`, creates, `identity`, `final`,
-     changes to paths whose original is already saved): one fdatasync at most every
+     changes to paths whose original is already saved, events of
+     record-only paths): one fdatasync at most every
      `--fsync-interval` ms (default 50) and at session end. `--fsync all`
      syncs every event before its syscall continues. After a crash the log
      is always a prefix.
@@ -182,6 +189,8 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    to letting the session run unsupervised.
 3. **Never silently lose an original.** If we cannot save it (too large,
    unreadable, special file, race), emit an `uncaptured` event with the reason.
+   Record-only paths are not saved by design; their events say so
+   (`record_only`).
 4. **Rollback must not depend on Hostgraph working.** Plain files, documented
    formats, and (from phase 2) a generated `rollback.sh` a human can read and run.
 5. **Rollback steps are idempotent** and recorded in a WAL so an interrupted
@@ -296,7 +305,8 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 - **Never-restored paths are recorded but never copied** (record-only,
   2b step 9): logs, runtime, shell history, caches (apt's `pkgcache.bin`,
   `/var/lib/apt/lists/`, ...) and application data. Their events say so
-  (`record_only`); `final` has stat fields only; anything that may hold a
+  (`record_only`); `final` has stat fields only (with a hash for what
+  capture copies there); anything that may hold a
   restorable object (a second name, a subtree with restorable paths, a
   rename between classes, something moved there from a restorable path)
   is copied as before (`docs/events.md` -> Record-only paths).

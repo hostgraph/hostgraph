@@ -7,9 +7,10 @@
 # rename between classes, a file beneath a directory moved there from
 # /etc, a record-only path's original over --max-copy-size is not
 # `uncaptured`. A file created beneath that directory goes with it.
-# Then: an /etc file left in the cache tree whose `final` has no hash is
-# still a conflict when changed after the session (binary and
-# rollback.sh), and one made immutable in the session is unflagged.
+# Then: an /etc file changed and left in the cache tree keeps the hash in
+# its `final`, so a change after the session with the same size and mtime
+# is a conflict (binary and rollback.sh), and one made immutable in the
+# session is unflagged.
 source "$E2E/lib.sh"
 setup classes-capture
 L=/var/log/hg-e2e-cc
@@ -83,13 +84,17 @@ assert st["captured_files"] == 3, st
 assert st["record_only"] == 9, st  # app.log big.log old.log old.bin a empty pid mail history
 # D8: those nine events are group-committed; the restorable ones synced.
 assert st["deferred_record_only"] == 9 and st["synced_original"] == 4, st  # linked.log, conf, dir, dir/x
-# final: record-only by the path at session end, stat fields only.
-for p in (f"{L}/app.log", f"{C}/conf", f"{C}/dir/x", f"{C}/b", A):
+# final: record-only by the path at session end, stat fields only...
+for p in (f"{L}/app.log", f"{C}/b", A, f"{U}/.bash_history"):
     f = tx.one(op="final", path=p)
     assert f.get("record_only") and "sha256" not in f["state"] and "xattrs_sha256" not in f["state"], f
     assert f["state"]["size"] >= 0 and "mtime" in f["state"] and f.get("id"), f
-fl = tx.one(op="final", path=f"{L}/linked.log")
-assert fl.get("record_only") == "log", fl
+# ...except what capture copies there: moved from /etc, or with another
+# name. Their final has the hash, so rollback compares content.
+for p in (f"{C}/conf", f"{C}/dir/x", f"{C}/dir/new", f"{L}/linked.log"):
+    f = tx.one(op="final", path=p)
+    assert "record_only" not in f and f["state"].get("sha256") and "xattrs_sha256" in f["state"], f
+assert st["final_record_only"] >= 4, st
 PY
 
 # show: the record-only paths are listed as before (hidden classes in
@@ -131,22 +136,24 @@ cat "$S/rb"
 [ "$(cat "$E/dir/x")" = x0 ] && [ ! -e "$C/dir" ] || die "/etc dir not moved back with its file restored"
 [ ! -e "$E/dir/new" ] || die "a file created in the moved /etc dir was left in /etc"
 
-# An /etc file changed and left in the cache tree: its final has stat
-# fields only, so a change after the session is found by size and mtime
-# (here: size) when the restore step checks it. (A file the session only
-# moved is moved back by identity, post-session edits and all, as for any
-# moved file.)
+# An /etc file changed and left in the cache tree: its final has the
+# hash, so a change after the session is found when the restore step checks
+# it, also with the same size and mtime put back (touch -r). (A file the
+# session only moved is moved back by identity, post-session edits and
+# all, as for any moved file: tested below.)
 printf 'conf\n' > "$E/conf"
 hg -- bash -c "printf y >> $E/conf; mv $E/conf $C/conf"
 TX2=$(basename "$(txdir)")
-printf more >> "$C/conf"
+touch -r "$C/conf" "$S/conf.ref"
+printf 'CONF\ny' > "$C/conf"
+touch -r "$S/conf.ref" "$C/conf"
 rc=0; "$HG_BIN" rollback --state-dir "$STATE" "$TX2" > "$S/rb2" 2>&1 || rc=$?
 cat "$S/rb2"
 [ $rc = 3 ] || die "rollback of a changed record-only end path: exit $rc, want 3 (conflict)"
 rc=0; env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin sh "$STATE/tx/$TX2/rollback.sh" > "$S/sh2" 2>&1 || rc=$?
 cat "$S/sh2"
 [ $rc = 3 ] || die "rollback.sh of a changed record-only end path: exit $rc, want 3 (conflict)"
-[ "$(cat "$C/conf")" = "$(printf 'conf\nymore')" ] && [ ! -e "$E/conf" ] || die "conflict changed something"
+[ "$(cat "$C/conf")" = "$(printf 'CONF\ny')" ] && [ ! -e "$E/conf" ] || die "conflict changed something"
 rm -f "$C/conf"
 
 # Immutable at session end beneath a record-only name: the flag comes from

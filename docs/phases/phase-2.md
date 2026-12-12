@@ -1316,46 +1316,32 @@ As built (step 9):
   path back through the session's renames (`model.zig` `unmovedBefore`);
   a file the session created beneath such a directory is removed by the
   same rule (it would be left in `/etc` once the directory is back).
-- An object left at a never-restored path has a `final` without hash,
-  xattrs or flags: a restore or remove step finds a change after the
-  session by type, mode, owner, size and mtime; i/a flags at session end
-  come from the session's `setattr` events (`classes-capture` checks
-  both). A move-back checks identity only, as for any moved object: a
-  file the session only moved is moved back with edits made after it.
+- After the step 9 review (maintainer): an object capture copies at a
+  never-restored path (moved there from a restorable path, other names,
+  a directory whose subtree may hold restorable paths) keeps its hash in
+  `final` (`recordOnlyAt` decides both), so a change after the session
+  with the same size and mtime (`touch -r`) is a conflict
+  (`classes-capture`, binary and `rollback.sh`); i/a flags at session end
+  come from the session's `setattr` events. A move-back checks identity
+  only, as for any moved object: a file the session only moved goes back
+  with edits made after it, and rollback, `--dry-run` and `rollback.sh`
+  say so on its move (`moved_only`, `rb-conflict`).
+- Lock files as `system` and trees before names: kept (maintainer); the
+  paths that changed class are listed in `docs/path-classes.md`.
+- Ioctls: no file ioctls beyond step 1's list (reflink ioctls need a
+  writable destination fd, whose open is captured: scenario `ficlone`);
+  step 13 adds the route and interface ioctls as `net` events.
+- D10 after the measurements: concurrent syncs are not needed for now
+  (with D8, 18 synced events and ~60 ms of event fsyncs per apache2
+  install; `conc` would save ~40% of that, about 25 ms of 10 s).
 - "`show` unchanged" holds for what is listed and where; a record-only
   file's detail is now its size before and after (`changed, 3B → 5B
   (content not copied)`) instead of line counts, and it is not counted as
   a saved original.
-- D8 (group commit) is implemented on the branch `d8-record-only-sync`,
-  measured (`docs/notes.md` -> Record-only classes) and green on the
-  matrix; `main` still syncs record-only events until the invariant 1
-  wording below is approved.
-
-Proposed invariant 1 (D8), replacing its first paragraph in `CLAUDE.md`
-(the sub-bullets stay; "Group-committed events" gains "events of
-record-only paths"):
-
-> 1. **Write-ahead.** An event must be durable before the syscall
->    continues if losing it could make rollback lose, overwrite or
->    misplace anything that existed before the session and that rollback
->    restores: captured originals, and unlink/rename/rmdir/setxattr/setattr
->    (inode flags) whose source or destination existed before the session.
->    Events that only touch objects created during the session (e.g.
->    foo.dpkg-new -> foo when foo did not exist; unlink of a file created
->    in the session) are group-committed; losing them can only leave
->    leftover objects after rollback. So are events whose paths are all
->    record-only (log, runtime, shell-history, cache, app-data: never
->    restored, no original copied): losing one loses only the record of a
->    change rollback leaves as it is. An event that also involves a
->    restorable object (a rename between classes, a file with another
->    name, a directory whose subtree may hold restorable paths) is
->    synced, and its capture follows the restorable end.
-
-Invariant 3 ("never silently lose an original") would read, with the same
-change: "If we cannot save it (too large, unreadable, special file,
-race), emit an `uncaptured` event with the reason. Record-only paths are
-not saved by design; their events say so (`record_only`)." Not changed
-yet either.
+- D8 (group commit of record-only events) is on `main` since the
+  maintainer approved the invariant 1 wording and the invariant 3 clause
+  after step 9; both are in `CLAUDE.md`. Measured in `docs/notes.md` ->
+  Record-only classes.
 
 ### 10. Packages
 
@@ -1503,6 +1489,11 @@ large docker ruleset, and record it.
 - `setsockopt` at the `IPPROTO_IP`/`IPPROTO_IPV6` level with the
   iptables-legacy replace options (`via: "iptables-legacy"`). Legacy
   iptables does not use netlink.
+- `ioctl` with the route and interface requests (`SIOCADDRT`,
+  `SIOCDELRT`, `SIOCSIF*`: `route`, `ifconfig` and other net-tools), as
+  op `net` with `via: "ioctl"` and the request's name, for attribution
+  only; the network snapshot covers the state itself (maintainer, after
+  step 9). No other ioctls are added (`docs/events.md` -> ioctl).
 - Group-committed: no original is involved.
 
 **Diff at session end** (`src/net/`), three snapshots (start S, end E,
@@ -1723,7 +1714,7 @@ Moving `show` onto the rollback model is worth doing later, but not here.
 - **D8. Invariant 1 for never-restored classes**: events that touch only
   record-only paths are group-committed; anything that also touches a
   restorable path is synced. `CLAUDE.md`'s invariant 1 is reworded when
-  that code lands (step 9).
+  that code lands (step 9). Done: approved and in `CLAUDE.md`.
 - **D9. New notified syscalls**: the `utime*` family and `ioctl` filtered
   to `FS_IOC_SETFLAGS`/`FS_IOC_FSSETXATTR`; cost measured in step 1.
   Extended at review stop 1: the record-only ioctls of step 1 are
@@ -1732,7 +1723,8 @@ Moving `show` onto the rollback model is worth doing later, but not here.
   numbers are not unique across drivers), never denied. Rollback lists the
   steps that ran them as not covered, like `modprobe` and `mount`.
 - **D10. Concurrent syncs** are not in phase 2; revisit after step 9's
-  measurements. Also deferred here: the binary's rollback batches use
+  measurements. Revisited: not needed (with D8, 18 synced events per
+  apache2 install, ~60 ms of event fsyncs; concurrency would save ~25 ms). Also deferred here: the binary's rollback batches use
   `syncfs` barriers (step 6), which flush every dirty page of each
   filesystem involved, other processes' too; on a busy host one barrier
   can take seconds. The replacement is fsync of exactly the files and
