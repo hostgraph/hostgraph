@@ -40,21 +40,25 @@ sleep 0.3
 expect_refused "concurrent rollback" "another rollback is running" rb "$TX"
 wait $lk
 
-# Transactions made by hand from TX: one that changed /var/lib/dpkg, one
-# from before rollback data existed.
-D1=$STATE/tx/${TX%-*}-d9b0b0
-cp -a "$STATE/tx/$TX" "$D1"
-python3 - "$D1" <<'PY'
+# Transactions made by hand from TX: ones that changed the package
+# database (/var/lib/dpkg, and debconf and apt's extended_states, which are
+# package state too: D5), one from before rollback data existed.
+for pkgpath in /var/lib/dpkg/status /var/cache/debconf/config.dat /var/lib/apt/extended_states; do
+    D1=$STATE/tx/${TX%-*}-d9b0b0
+    cp -a "$STATE/tx/$TX" "$D1"
+    python3 - "$D1" "$pkgpath" <<'PY'
 import json, sys
 p = sys.argv[1] + "/events.jsonl"
 evs = [json.loads(l) for l in open(p)]
 w = [e for e in evs if e["op"] == "write"][0]
-w = dict(w, path="/var/lib/dpkg/status", seq=len(evs))
+w = dict(w, path=sys.argv[2], seq=len(evs))
 open(p, "a").write(json.dumps(w) + "\n")
 PY
-expect_refused "dpkg-db" "package rollback comes in phase 2b" rb d9b0b0
+    expect_refused "dpkg-db: $pkgpath" "package rollback comes in phase 2b" rb d9b0b0
+    rm -rf "$D1"
+done
 D2=$STATE/tx/${TX%-*}-a9a9a9
 cp -a "$STATE/tx/$TX" "$D2"
 sed -i 's/"rollback_data":[0-9]*,//' "$D2/meta.json"
 expect_refused "pre-phase-2 log" "without rollback data" rb a9a9a9
-rm -rf "$D1" "$D2"
+rm -rf "$D2"

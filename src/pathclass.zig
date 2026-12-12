@@ -1,7 +1,7 @@
-//! Path classes: what a changed path is, how `show` presents it, and what
-//! rollback (phase 2) does with it. One table, used by `show` now and by
-//! capture and rollback later. Documented in docs/path-classes.md; change
-//! both together.
+//! Path classes: what a changed path is, how `show` presents it, what
+//! rollback does with it, and whether capture copies its original. One
+//! table, used by capture, `show` and rollback. Documented in
+//! docs/path-classes.md; change both together.
 //!
 //! First matching rule wins, in the order of `rules`. Paths are canonical
 //! absolute paths as in the event log.
@@ -51,23 +51,26 @@ pub const Restore = enum {
 pub const Policy = struct {
     show: Show,
     restore: Restore,
-    /// Whether capture saves the original (phase 2 stops copying caches;
-    /// phase 1 copies everything).
-    copy_original: bool,
     /// Short phrase for `show` (headings, markers).
     note: []const u8,
 };
 
 pub fn policy(c: Class) Policy {
     return switch (c) {
-        .system => .{ .show = .shown, .restore = .yes, .copy_original = true, .note = "restored" },
-        .dpkg_db => .{ .show = .collapsed, .restore = .with_packages, .copy_original = true, .note = "restored with its packages" },
-        .log => .{ .show = .collapsed, .restore = .never, .copy_original = true, .note = "never restored" },
-        .runtime => .{ .show = .hidden, .restore = .never, .copy_original = true, .note = "never restored" },
-        .shell_history => .{ .show = .hidden, .restore = .never, .copy_original = true, .note = "never restored" },
-        .cache => .{ .show = .hidden, .restore = .never, .copy_original = false, .note = "never restored, not copied from phase 2" },
-        .app_data => .{ .show = .marked, .restore = .never, .copy_original = true, .note = "application data, never restored" },
+        .system => .{ .show = .shown, .restore = .yes, .note = "restored" },
+        .dpkg_db => .{ .show = .collapsed, .restore = .with_packages, .note = "restored with its packages" },
+        .log => .{ .show = .collapsed, .restore = .never, .note = "never restored" },
+        .runtime => .{ .show = .hidden, .restore = .never, .note = "never restored" },
+        .shell_history => .{ .show = .hidden, .restore = .never, .note = "never restored" },
+        .cache => .{ .show = .hidden, .restore = .never, .note = "never restored" },
+        .app_data => .{ .show = .marked, .restore = .never, .note = "application data, never restored" },
     };
+}
+
+/// Record-only classes (phase 2 step 9): never restored, so capture records
+/// their events (metadata, identity) without copying content.
+pub fn recordOnly(c: Class) bool {
+    return policy(c).restore == .never;
 }
 
 pub const Match = union(enum) {
@@ -94,9 +97,42 @@ pub const app_data_dirs = [_][]const u8{
     "/var/lib/grafana",    "/var/lib/libvirt/images", "/var/mail",
 };
 
+/// Package state that lives outside /var/lib/dpkg (D5): restored with the
+/// packages, never treated as cache.
+pub const package_state = [_][]const u8{
+    "/var/cache/debconf", // the debconf database (config.dat, templates.dat, passwords.dat)
+    "/var/lib/apt/extended_states", // apt's automatically-installed marks
+};
+
+/// Dependency lock files of software projects (`<name>.lock`): content,
+/// not locks. Matched before the runtime `*.lock` rule.
+pub const project_lockfiles = [_][]const u8{
+    "Cargo.lock",   "Gemfile.lock", "composer.lock", "poetry.lock",
+    "yarn.lock",    "flake.lock",   "Pipfile.lock",  "mix.lock",
+    "pubspec.lock", "Podfile.lock", "uv.lock",       "pdm.lock",
+    "bun.lock",     "deno.lock",    "conan.lock",
+};
+
 pub const rules = blk: {
     var r: []const Rule = &.{};
     for (app_data_dirs) |d| r = r ++ [_]Rule{.{ .class = .app_data, .match = .{ .tree = d } }};
+    // Trees first, then names: a lock file in a cache or log tree belongs
+    // to that tree, and a name rule never decides a path inside a
+    // record-only tree (capture relies on it: subtreeRecordOnly).
+    r = r ++ [_]Rule{
+        .{ .class = .runtime, .match = .{ .tree = "/run" } },
+        .{ .class = .runtime, .match = .{ .tree = "/var/run" } },
+        .{ .class = .runtime, .match = .{ .tree = "/var/lock" } },
+        .{ .class = .runtime, .match = .{ .tree = "/dev/shm" } },
+    };
+    for (package_state) |d| r = r ++ [_]Rule{.{ .class = .dpkg_db, .match = .{ .tree = d } }};
+    r = r ++ [_]Rule{
+        .{ .class = .cache, .match = .{ .tree = "/var/cache" } },
+        .{ .class = .cache, .match = .{ .tree = "/var/lib/apt/lists" } },
+        .{ .class = .cache, .match = .{ .home = ".cache" } },
+        .{ .class = .log, .match = .{ .tree = "/var/log" } },
+    };
+    for (project_lockfiles) |n| r = r ++ [_]Rule{.{ .class = .system, .match = .{ .basename = n } }};
     r = r ++ [_]Rule{
         // Lock files anywhere (dpkg's lock-frontend, triggers/Lock, *.lock).
         .{ .class = .runtime, .match = .{ .basename = "lock" } },
@@ -104,16 +140,8 @@ pub const rules = blk: {
         .{ .class = .runtime, .match = .{ .basename = "lock-frontend" } },
         .{ .class = .runtime, .match = .{ .suffix = ".lock" } },
         .{ .class = .runtime, .match = .{ .suffix = ".lck" } },
-        .{ .class = .runtime, .match = .{ .tree = "/run" } },
-        .{ .class = .runtime, .match = .{ .tree = "/var/run" } },
-        .{ .class = .runtime, .match = .{ .tree = "/var/lock" } },
-        .{ .class = .runtime, .match = .{ .tree = "/dev/shm" } },
-        .{ .class = .cache, .match = .{ .tree = "/var/cache" } },
-        .{ .class = .cache, .match = .{ .tree = "/var/lib/apt/lists" } },
         .{ .class = .cache, .match = .{ .basename = "pkgcache.bin" } },
         .{ .class = .cache, .match = .{ .basename = "srcpkgcache.bin" } },
-        .{ .class = .cache, .match = .{ .home = ".cache" } },
-        .{ .class = .log, .match = .{ .tree = "/var/log" } },
         .{ .class = .dpkg_db, .match = .{ .tree = "/var/lib/dpkg" } },
     };
     for ([_][]const u8{
@@ -156,6 +184,32 @@ pub fn classify(p: []const u8) Class {
     return .system;
 }
 
+/// Whether `dir` and every path that is or could be beneath it are in a
+/// record-only class: `dir` is decided by a record-only tree rule (or home
+/// rule), and no restorable rule ahead of it can decide a path beneath it
+/// (first match wins, so rules after it never do). Capture uses this for
+/// removals and renames of directories: a subtree that may hold restorable
+/// objects is captured and synced as before.
+pub fn subtreeRecordOnly(dir: []const u8) bool {
+    const at = for (rules, 0..) |r, i| {
+        if (matches(r.match, dir)) break i;
+    } else return false; // system
+    if (!recordOnly(rules[at].class)) return false;
+    switch (rules[at].match) {
+        .tree, .home => {},
+        .basename, .suffix => return false,
+    }
+    for (rules[0..at]) |r| {
+        if (recordOnly(r.class)) continue;
+        switch (r.match) {
+            // A restorable tree at or beneath dir (debconf in /var/cache).
+            .tree => |t| if (under(t, dir)) return false,
+            else => return false,
+        }
+    }
+    return true;
+}
+
 test classify {
     const t = std.testing;
     try t.expectEqual(Class.system, classify("/etc/nginx/nginx.conf"));
@@ -179,4 +233,49 @@ test classify {
     try t.expectEqual(Class.app_data, classify("/var/lib/postgresql/16/main/base/1"));
     try t.expectEqual(Class.app_data, classify("/var/lib/mysql/ibdata1.lock")); // app data first
     try t.expectEqual(Class.system, classify("/var/lib/postgresql-common/x"));
+    // D5: package state outside /var/lib/dpkg.
+    try t.expectEqual(Class.dpkg_db, classify("/var/cache/debconf/config.dat"));
+    try t.expectEqual(Class.dpkg_db, classify("/var/cache/debconf"));
+    try t.expectEqual(Class.dpkg_db, classify("/var/lib/apt/extended_states"));
+    try t.expectEqual(Class.cache, classify("/var/cache/debconfx"));
+    try t.expectEqual(Class.cache, classify("/var/cache/apt/archives/x.deb"));
+    try t.expectEqual(Class.system, classify("/var/lib/apt/periodic/update-success-stamp"));
+    // Project lock files are content; locks in record-only trees keep the tree's class.
+    try t.expectEqual(Class.system, classify("/srv/app/Cargo.lock"));
+    try t.expectEqual(Class.system, classify("/var/www/app/composer.lock"));
+    try t.expectEqual(Class.runtime, classify("/etc/.pwd.lock"));
+    try t.expectEqual(Class.runtime, classify("/etc/x.lock"));
+    try t.expectEqual(Class.cache, classify("/var/cache/apt/archives/lock"));
+    try t.expectEqual(Class.cache, classify("/var/lib/apt/lists/lock"));
+    try t.expectEqual(Class.log, classify("/var/log/x.lock"));
+    try t.expectEqual(Class.runtime, classify("/run/x/Cargo.lock"));
+    try t.expectEqual(Class.cache, classify("/var/cache/x/Cargo.lock"));
+}
+
+test subtreeRecordOnly {
+    const t = std.testing;
+    try t.expect(subtreeRecordOnly("/var/log"));
+    try t.expect(subtreeRecordOnly("/var/log/apt"));
+    try t.expect(subtreeRecordOnly("/run/x"));
+    try t.expect(subtreeRecordOnly("/var/cache/apt"));
+    try t.expect(subtreeRecordOnly("/var/lib/apt/lists/partial"));
+    try t.expect(subtreeRecordOnly("/root/.cache/pip"));
+    try t.expect(subtreeRecordOnly("/var/lib/mysql/db1"));
+    // debconf (dpkg-db) lives beneath /var/cache.
+    try t.expect(!subtreeRecordOnly("/var/cache"));
+    try t.expect(!subtreeRecordOnly("/var/cache/debconf"));
+    try t.expect(!subtreeRecordOnly("/var/cache/debconf/tmp.ci"));
+    // A directory named like a lock file holds system paths.
+    try t.expect(!subtreeRecordOnly("/etc/x.lock"));
+    try t.expect(!subtreeRecordOnly("/var/lib/dpkg/lock"));
+    // A history rule comes after the name rules: a directory of that name
+    // could hold a project lock file (system).
+    try t.expect(!subtreeRecordOnly("/root/.bash_history"));
+    try t.expect(!subtreeRecordOnly("/etc"));
+    try t.expect(!subtreeRecordOnly("/var/lib/dpkg"));
+    for (rules) |r| switch (r.match) {
+        // No restorable home rule exists (subtreeRecordOnly checks trees only).
+        .home => try t.expect(recordOnly(r.class)),
+        else => {},
+    };
 }

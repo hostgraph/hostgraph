@@ -14,24 +14,32 @@ phase 1 its original is copied too).
 
 | Class | Paths | `show` | Rollback (phase 2) |
 |---|---|---|---|
-| `system` | everything not matched below: `/etc`, `/usr`, `/boot`, `/opt`, `/var/lib/<other>`, ... | one line per path | restored |
-| `dpkg-db` | `/var/lib/dpkg/**` | collapsed: one line per step (and one in the flat list) when more than one path | restored together with the packages, never file by file |
+| `system` | everything not matched below: `/etc`, `/usr`, `/boot`, `/opt`, `/var/lib/<other>`, ...; also project dependency lock files anywhere outside the trees below (`Cargo.lock`, `Gemfile.lock`, `composer.lock`, `poetry.lock`, `yarn.lock`, `flake.lock`, `Pipfile.lock`, `mix.lock`, `pubspec.lock`, `Podfile.lock`, `uv.lock`, `pdm.lock`, `bun.lock`, `deno.lock`, `conan.lock`) | one line per path | restored |
+| `dpkg-db` | `/var/lib/dpkg/**`, and package state elsewhere (D5): `/var/cache/debconf/**` (the debconf database), `/var/lib/apt/extended_states` | collapsed: one line per step (and one in the flat list) when more than one path | restored together with the packages, never file by file |
 | `log` | `/var/log/**` | collapsed like `dpkg-db` | never restored |
-| `runtime` | `/run/**`, `/var/run/**`, `/var/lock/**`, `/dev/shm/**`; lock files anywhere (`lock`, `Lock`, `lock-frontend`, `*.lock`, `*.lck`) | hidden | never restored |
+| `runtime` | `/run/**`, `/var/run/**`, `/var/lock/**`, `/dev/shm/**`; lock files outside those trees and the cache and log trees (`lock`, `Lock`, `lock-frontend`, `*.lock`, `*.lck`) | hidden | never restored |
 | `shell-history` | in a home directory (`/root/`, `/home/<user>/`): `.bash_history`, `.lesshst`, `.viminfo`, `.python_history`, `.mysql_history`, `.psql_history`, `.sqlite_history`, `.zsh_history`, `.node_repl_history`, `.rediscli_history`, `.wget-hsts`, `.local/share/fish/fish_history` | hidden | never restored |
-| `cache` | `/var/cache/**`, `/var/lib/apt/lists/**`, any `pkgcache.bin` or `srcpkgcache.bin`, `~/.cache/**` | hidden | never restored; originals not copied at all |
+| `cache` | `/var/cache/**` (but debconf), `/var/lib/apt/lists/**`, `~/.cache/**`, any `pkgcache.bin` or `srcpkgcache.bin` | hidden | never restored |
 | `app-data` | invariant 6: `/var/lib/{postgresql,mysql,mongodb,redis,docker,containerd,elasticsearch,opensearch,influxdb,rabbitmq,etcd,clickhouse,cassandra,couchdb,prometheus,grafana}/**`, `/var/lib/libvirt/images/**`, `/var/mail/**` | one line per path, marked `[app-data: never restored]` | never restored |
 
 Rules are tried in this order and the first match wins:
 
 1. `app-data` (so a lock file inside a database directory is still
    application data),
-2. `runtime` lock-file names, then the runtime trees,
-3. `cache`,
-4. `log`,
-5. `dpkg-db` (so `/var/lib/dpkg/lock` is `runtime`, not `dpkg-db`),
-6. `shell-history`,
-7. `system` (the default).
+2. the `runtime` trees,
+3. package state in other trees (`dpkg-db`: debconf before `/var/cache`),
+4. the `cache` trees, then `log`,
+5. project dependency lock files (`system`),
+6. lock-file names (`runtime`), `pkgcache.bin` and `srcpkgcache.bin`
+   (`cache`),
+7. `dpkg-db` (`/var/lib/dpkg`, after the lock names, so
+   `/var/lib/dpkg/lock` is `runtime`),
+8. `shell-history`,
+9. `system` (the default).
+
+Trees come before names: a lock file in a cache or log tree takes the
+tree's class (never restored either way), and no name rule decides a path
+inside a never-restored tree.
 
 Paths are matched as the canonical absolute paths in the event log. A
 renamed path takes the class of its final name.
@@ -61,3 +69,26 @@ owners, and application data is not ours (invariant 6).
 - `--json` always contains everything; each change carries `class`,
   `hidden_by_default` and `unchanged_now` (see `docs/events.md` → Derived
   views).
+
+## Audit of `cache` and `runtime` (phase 2, step 9)
+
+Before `cache` and `runtime` stopped being copied, every path they held
+was checked for state that rollback should put back (on hg-sandbox,
+hg-u24 and hg-deb13, and from the packages' documentation). Verdicts:
+
+| Path | Was | Verdict |
+|---|---|---|
+| `/var/cache/debconf/**`: `config.dat`, `templates.dat`, `passwords.dat`, their `-old` copies, `tmp.ci/` | `cache` | **`dpkg-db`** (D5). The answers maintainer scripts read; must match the packages. |
+| `/var/lib/apt/extended_states` | `system` | **`dpkg-db`** (D5). apt's automatically-installed marks; must match the package set. |
+| `/var/cache/apt/archives/**` | `cache` | `cache`. Downloaded `.deb` files, downloadable again. Step 10 copies the old `.deb` of each changed package into the transaction at session end; one the session deleted itself (`apt-get clean`, `apt` with `Keep-Downloaded-Packages` false) is gone by then, and step 10 falls back to `apt-get download`. |
+| `/var/cache/apt/*.bin`, `/var/lib/apt/lists/**` | `cache` | `cache`. apt regenerates them. |
+| `/var/cache/{man,ldconfig,apparmor,fontconfig,PackageKit,fwupd,fwupdmgr,snapd,app-info,swcatalog,motd-news,pollinate,adduser,private}` | `cache` | `cache`. Regenerated by their owners (`adduser` is empty; `private` holds `CacheDirectory=` of `DynamicUser=` services). |
+| `/var/cache/bind` (Debian's `named` working directory; not on the test machines) | `cache` | `cache`. Secondary zones and dynamic-zone journals are a DNS server's data: never restored, which is also what `app-data` would do. |
+| `~/.cache/**` | `cache` | `cache` (XDG). |
+| `/run/**`, `/var/run`, `/var/lock`, `/dev/shm` | `runtime` | `runtime`. Gone at reboot. |
+| runtime configuration in `/run`: `/run/systemd/system`, `/run/systemd/network` (`netplan generate` writes both), `/run/modprobe.d`, `/run/tmpfiles.d`, `/run/sysctl.d`, `/run/udev/rules.d` | `runtime` | `runtime` for now. Mostly regenerated from `/etc` (netplan, systemd generators), so restoring `/etc` is the fix; after a reboot a restorable `/run` file would be a regenerated one and every rollback would stop on conflicts there. Proposed for steps 11 and 13: restore them only while the boot is the same (`boot_id`), like network state. |
+| lock names: `lock`, `Lock`, `lock-frontend`, `*.lock`, `*.lck` (`/etc/.pwd.lock`, `/var/lib/dpkg/lock*`, `/var/lib/snapd/state.lock`, ...) | `runtime` | `runtime`, but **project dependency lock files are `system`** (`Cargo.lock`, `composer.lock`, ...: content, not locks). A lock name inside a cache or log tree now takes the tree's class. |
+| `/var/lib/dpkg/alternatives/**`; `/etc/alternatives/**` | `dpkg-db`; `system` | unchanged: both restored. |
+| `/var/lib/ucf/**` (`hashfile`, `registry`: checksums of conffiles that ucf manages) | `system` | `system` (restored file by file). Package state: proposed to join `dpkg-db` with step 10, so it comes back with the conffiles it describes or not at all. |
+| `/var/lib/systemd/deb-systemd-helper-enabled/**`, `deb-systemd-helper-masked/**` | `system` | `system`. The packages' record of unit enablement: proposed for `dpkg-db` with steps 10 and 11. Other `/var/lib/systemd` paths (timer stamps, catalog, `random-seed`, `linger`, `coredump`) stay `system`; `random-seed` is written by `systemd-random-seed.service`, outside sessions. |
+| `/var/lib/apt/{periodic,daily_lock,mirrors,listchanges*}` | `system` | `system`: stamps and apt-listchanges' database, harmless to restore. |
