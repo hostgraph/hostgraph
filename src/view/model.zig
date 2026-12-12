@@ -113,7 +113,9 @@ pub const Step = struct {
 
 pub const Checkpoint = struct { n: i64, label: []const u8, seq: u64, ts: []const u8, step: u32 };
 
-pub const Original = struct { before: Value, seq: u64 };
+/// `record_only`: the event said so (phase 2 step 9): metadata recorded,
+/// content not copied, never restored.
+pub const Original = struct { before: Value, seq: u64, record_only: bool = false };
 
 pub const Kind = enum { created, changed, removed, renamed, denied };
 
@@ -333,7 +335,7 @@ fn replay(m: *Model) !void {
         // Existence of `path` before the event.
         if (e.raw.get("before")) |b| {
             const g = try m.originals.getOrPut(a, p);
-            if (!g.found_existing) g.value_ptr.* = .{ .before = b, .seq = e.seq };
+            if (!g.found_existing) g.value_ptr.* = .{ .before = b, .seq = e.seq, .record_only = e.raw.get("record_only") != null };
         }
         e.pre = state.get(p) orelse blk: {
             if (e.raw.get("before")) |b| if (b != .null) break :blk true;
@@ -345,7 +347,7 @@ fn replay(m: *Model) !void {
         if (e.to) |t| {
             if (e.raw.get("to_before")) |b| {
                 const g = try m.originals.getOrPut(a, t);
-                if (!g.found_existing) g.value_ptr.* = .{ .before = b, .seq = e.seq };
+                if (!g.found_existing) g.value_ptr.* = .{ .before = b, .seq = e.seq, .record_only = e.raw.get("record_only") != null };
             }
             e.to_pre = state.get(t) orelse blk: {
                 if (e.raw.get("to_before")) |b| break :blk b != .null;

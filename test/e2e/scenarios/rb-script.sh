@@ -98,6 +98,21 @@ case_() {
 D=$E/hard
 source "$E2E/cases/rb-hardlink.sh"
 
+echo "--- path classes: a file moved into a cache tree comes back, the cache stays"
+# The moved file's `final` is record-only (class of its end path: no
+# content hash); rollback.sh moves it back judged by its stat fields.
+C=/var/cache/hg-e2e-rb-script
+CLEANUP_HOOK="$CLEANUP_HOOK; rm -rf $C"
+D=$E/cls
+rm -rf "$D" "$C"
+mkdir -p "$D" "$C"
+printf 'conf\n' > "$D/conf"
+printf 'c0\n' > "$C/old"
+scheck "$D" "printf y >> $D/conf; mv $D/conf $C/conf; printf c1 > $C/old"
+[ ! -e "$C/conf" ] || die "rollback.sh left the moved file in the cache tree"
+[ "$(cat "$C/old")" = c1 ] || die "rollback.sh restored a cache file"
+rm -rf "$C"
+
 echo "--- names with quotes, spaces, a newline, glob characters"
 D=$E/names
 rm -rf "$D"

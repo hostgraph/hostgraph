@@ -54,6 +54,10 @@ class Tx:
                 b = ev.get(k)
                 if b and b.get("sha256"):
                     self.check_blob(b["sha256"], b.get("size"))
+            if ev.get("record_only"):
+                # Record-only classes (phase 2 step 9): nothing copied.
+                for k in ("before", "to_before", "state"):
+                    assert not (ev.get(k) or {}).get("sha256"), f"record-only event with a content hash: {ev}"
             self.events.append(ev)
         self.check_phase2()
 

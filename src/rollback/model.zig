@@ -371,6 +371,30 @@ const Replay = struct {
     by_id: std.StringHashMapUnmanaged(u32) = .empty,
     /// Created objects by the seq of their create event (for `identity`).
     by_create: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// Renames replayed so far, in order: a pre-session object first seen
+    /// beneath a renamed directory had the name these give back.
+    moves: std.ArrayList(Move) = .empty,
+
+    const Move = struct { from: []const u8, to: []const u8, exchange: bool };
+
+    /// The name `path` had before the renames replayed so far: a
+    /// pre-session object first seen at `path` was there (for path classes
+    /// and the original name: a file in /etc/app edited after `mv /etc/app
+    /// /var/cache/app` is an /etc file).
+    fn unmoved(r: *Replay, path: []const u8) ![]const u8 {
+        var p = path;
+        var i = r.moves.items.len;
+        while (i > 0) {
+            i -= 1;
+            const mv = r.moves.items[i];
+            if (std.mem.eql(u8, p, mv.to) or isBeneath(p, mv.to)) {
+                p = try std.mem.concat(r.a, u8, &.{ mv.from, p[mv.to.len..] });
+            } else if (mv.exchange and (std.mem.eql(u8, p, mv.from) or isBeneath(p, mv.from))) {
+                p = try std.mem.concat(r.a, u8, &.{ mv.to, p[mv.from.len..] });
+            }
+        }
+        return p;
+    }
 
     fn newObj(r: *Replay, o: Obj) !u32 {
         const i: u32 = @intCast(r.m.objs.items.len);
@@ -401,13 +425,13 @@ const Replay = struct {
         const dev = if (e.raw.get(id_field)) |v| Value.str(v.get("dev")) else null;
         if (r.m.names.get(path)) |i| {
             const o = r.m.obj(i);
-            if (o.parent_only and (key == null or o.id == null or std.mem.eql(u8, o.id.?, key.?))) r.adopt(i, e, path, before);
+            if (o.parent_only and (key == null or o.id == null or std.mem.eql(u8, o.id.?, key.?))) try r.adopt(i, e, path, before);
             if (key) |k| {
                 if (o.id) |have| {
                     if (!std.mem.eql(u8, have, k)) {
                         try r.note(.anomaly, e, path, "the object at this path changed between two events (outside the session?)");
                         if (r.by_id.get(k)) |j| return j;
-                        const j = try r.newObj(.{ .origin = .pre, .id = k, .dev = dev, .original = before, .original_path = path, .first_seq = e.seq, .first_step = e.step, .kind = kindOf(before, e.raw.get(id_field)) });
+                        const j = try r.newObj(.{ .origin = .pre, .id = k, .dev = dev, .original = before, .original_path = try r.unmoved(path), .first_seq = e.seq, .first_step = e.step, .kind = kindOf(before, e.raw.get(id_field)) });
                         try r.m.names.put(r.a, path, j);
                         return j;
                     }
@@ -416,7 +440,7 @@ const Replay = struct {
             return i;
         }
         if (key) |k| if (r.by_id.get(k)) |i| {
-            if (r.m.obj(i).parent_only) r.adopt(i, e, path, before);
+            if (r.m.obj(i).parent_only) try r.adopt(i, e, path, before);
             try r.m.names.put(r.a, path, i);
             return i;
         };
@@ -426,7 +450,7 @@ const Replay = struct {
             .id = key,
             .dev = dev,
             .original = before,
-            .original_path = path,
+            .original_path = try r.unmoved(path),
             .first_seq = e.seq,
             .first_step = e.step,
             .kind = kindOf(before, e.raw.get(id_field)),
@@ -437,11 +461,11 @@ const Replay = struct {
 
     /// A directory first seen as a parent is now touched itself: this
     /// event's `before` is its original.
-    fn adopt(r: *Replay, i: u32, e: *const Ev, path: []const u8, before: ?Value) void {
+    fn adopt(r: *Replay, i: u32, e: *const Ev, path: []const u8, before: ?Value) !void {
         const o = r.m.obj(i);
         o.parent_only = false;
         o.original = before;
-        o.original_path = path;
+        o.original_path = try r.unmoved(path);
         o.first_seq = e.seq;
         o.first_step = e.step;
     }
@@ -460,7 +484,7 @@ const Replay = struct {
             if (have == null or key == null or std.mem.eql(u8, have.?, key.?)) found = j;
         };
         const i = found orelse blk: {
-            const j = try r.newObj(.{ .origin = .pre, .id = key, .dev = dev, .original_path = dir, .first_seq = e.seq, .first_step = e.step, .kind = "dir", .parent_only = true });
+            const j = try r.newObj(.{ .origin = .pre, .id = key, .dev = dev, .original_path = try r.unmoved(dir), .first_seq = e.seq, .first_step = e.step, .kind = "dir", .parent_only = true });
             try r.m.names.put(r.a, dir, j);
             break :blk j;
         };
@@ -653,6 +677,7 @@ const Replay = struct {
                     replaced = try r.objAt(e, to, e.toBefore(), "to_id");
                 }
                 e.to_obj = replaced;
+                try r.moves.append(r.a, .{ .from = path, .to = to, .exchange = exchange });
                 if (exchange) {
                     // Swap the two trees through a temporary name.
                     const tmp = try std.fmt.allocPrint(r.a, "\x00xchg{d}", .{e.seq});

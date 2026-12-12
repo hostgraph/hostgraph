@@ -1032,6 +1032,25 @@ test "plan: an object with two names in the log is restored under both" {
     try t.expectEqualStrings("/e/f", p.start[p.steps[1].obj].?);
 }
 
+test "plan: a file first touched after its directory moved into a cache tree is an /e file" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `mv /e/app /var/cache/app; echo y >> /var/cache/app/x`: x is judged
+    // by its name before the move (system), not by where it was first seen.
+    var l = TestLog{ .a = a };
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/app\",\"to\":\"/var/cache/app\",\"id\":{s},\"before\":{s},\"to_before\":null,\"after\":null", .{ try l.id(1, "dir"), try l.before(1, "dir", "") }));
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/var/cache/app/x\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(2, "file"), try l.before(2, "file", "x0") }));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    try t.expectEqual(@as(usize, 2), p.steps.len);
+    try t.expect(p.steps[0].kind == .move and std.mem.eql(u8, p.steps[0].path, "/e/app"));
+    try t.expect(p.steps[1].kind == .restore and std.mem.eql(u8, p.steps[1].path, "/e/app/x"));
+    try t.expectEqualStrings("/e/app/x", m.obj(p.steps[1].obj).original_path);
+}
+
 test "plan: pre-session file moved into a new directory that is renamed" {
     // mkdir n; mv f n/f; mv n m  -> move m/f back to f, move m back to n,
     // remove n. The new directory is moved back so f's path is right.

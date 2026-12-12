@@ -15,6 +15,12 @@
 //!   rename, setxattr unless every object they touch was created in the
 //!   session (objset.zig); the rest are group-committed. If the event cannot
 //!   be written, the syscall fails with EIO instead of running unrecorded.
+//! - Paths in a record-only class (pathclass.zig: never restored) get
+//!   their metadata and identity recorded but no content copied, and the
+//!   event says `record_only`. Anything that may hold a restorable object
+//!   is captured as usual: a hard-linked file, a directory whose subtree
+//!   could hold restorable paths, either end of a rename between classes,
+//!   and anything moved there from a restorable path in this session.
 //! - Events are written before the syscall runs; a syscall that then fails
 //!   (permissions, ENOTEMPTY, races) still has its event.
 
@@ -33,6 +39,7 @@ const objset = @import("objset.zig");
 const meta = @import("meta.zig");
 const fsmap = @import("../tx/fsmap.zig");
 const Stats = @import("../tx/stats.zig").Stats;
+const pathclass = @import("../pathclass.zig");
 
 const Event = event.Event;
 const Op = event.Op;
@@ -121,6 +128,12 @@ pub const Handler = struct {
     /// Directories (dev, ino) whose times were recorded in this capture
     /// interval (`parent_before`).
     parents: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
+    /// Record-only paths that hold an object moved there from a restorable
+    /// path in this session (a file, or a directory and everything beneath
+    /// it): captured as restorable. Never shrinks (when in doubt, copy).
+    moved: std.ArrayList([]const u8) = .empty,
+    /// `moved` hit its cap: every path counts as restorable from now on.
+    moved_overflow: bool = false,
 
     pub fn handle(h: *Handler, n: *const sys.SeccompNotif) void {
         const t0 = sys.clockMonotonic();
@@ -279,6 +292,74 @@ pub const Handler = struct {
         }
     }
 
+    const moved_cap = 4096;
+
+    /// `path` is, or is beneath, an entry of `moved`; or (`subtree`) an
+    /// entry lies beneath it.
+    fn holdsMoved(h: *const Handler, path: []const u8, subtree: bool) bool {
+        if (h.moved_overflow) return true;
+        for (h.moved.items) |m| {
+            if (pathutil.isUnder(path, m)) return true;
+            if (subtree and pathutil.isUnder(m, path)) return true;
+        }
+        return false;
+    }
+
+    /// A restorable object moved from `from` to record-only `to`; for a
+    /// directory, entries of `moved` beneath `from` move along (the old
+    /// entries stay: when in doubt, copy).
+    fn moveRestorable(h: *Handler, from: []const u8, to: []const u8, is_dir: bool) void {
+        h.addMoved(to);
+        if (!is_dir) return;
+        var i: usize = 0;
+        while (i < h.moved.items.len) : (i += 1) {
+            const m = h.moved.items[i];
+            if (!pathutil.isUnder(m, from) or m.len == from.len) continue;
+            const mapped = std.mem.concat(h.gpa, u8, &.{ to, m[from.len..] }) catch {
+                h.moved_overflow = true;
+                return;
+            };
+            defer h.gpa.free(mapped);
+            h.addMoved(mapped);
+        }
+    }
+
+    fn addMoved(h: *Handler, path: []const u8) void {
+        if (h.moved_overflow) return;
+        for (h.moved.items) |m| if (pathutil.isUnder(path, m)) return;
+        if (h.moved.items.len >= moved_cap) {
+            h.moved_overflow = true;
+            return;
+        }
+        const owned = h.gpa.dupe(u8, path) catch {
+            h.moved_overflow = true;
+            return;
+        };
+        h.moved.append(h.gpa, owned) catch {
+            h.gpa.free(owned);
+            h.moved_overflow = true;
+        };
+    }
+
+    /// The record-only class of the object at `path` (`stx`: its statx;
+    /// null for a path that does not exist), or null when it must be
+    /// captured as restorable: its class is restored; it is a file with
+    /// other names (one may be restorable); a directory whose subtree may
+    /// hold restorable paths; or something moved there from a restorable
+    /// path in this session.
+    pub fn recordOnlyAt(h: *const Handler, path: []const u8, stx: ?*const sys.Statx) ?pathclass.Class {
+        const c = pathclass.classify(path);
+        if (!pathclass.recordOnly(c)) return null;
+        const is_dir = if (stx) |x| x.mode & sys.S_IFMT == sys.S_IFDIR else false;
+        if (h.holdsMoved(path, is_dir)) return null;
+        if (stx) |x| {
+            if (is_dir) {
+                if (!pathclass.subtreeRecordOnly(path)) return null;
+            } else if (x.nlink > 1) return null;
+        }
+        return c;
+    }
+
     pub fn priorOf(h: *Handler, path: []const u8) ?u64 {
         return h.paths.get(path);
     }
@@ -379,7 +460,8 @@ pub const Handler = struct {
         if (h.state_dir.len > 0 and pathutil.isUnder(t.path, h.state_dir)) return;
         t.fstype = sys.fstatfsType(ofd) catch 0;
         if (h.priorOf(t.path) != null) return; // already captured in this interval
-        const s = h.snap(&t);
+        const ro = h.recordOnlyAt(t.path, &t.stx);
+        const s = h.snap(&t, ro == null);
         var cb: [64][]const u8 = undefined;
         var ev = Event{
             .seq = 0,
@@ -395,6 +477,7 @@ pub const Handler = struct {
             .flags = fl,
             .id = meta.idOfFd(ofd, &t.stx),
             .before = s.before,
+            .record_only = if (ro) |c| c.name() else null,
         };
         if (s.uncaptured) |r| {
             h.stats.uncaptured += 1;
@@ -457,6 +540,9 @@ pub const Handler = struct {
         sys.fstatx(fd, &stx) catch return;
         const fstype = sys.fstatfsType(fd) catch 0;
         const k = event.kindFromMode(stx.mode);
+        // Record-only by the path at session end: stat fields and identity
+        // only, no content hash (show never calls it "edited later").
+        const ro = pathclass.classify(path);
         var b = event.Before{
             .kind = k,
             .mode = stx.mode & 0o7777,
@@ -467,6 +553,15 @@ pub const Handler = struct {
             .ino = stx.ino,
         };
         ev.id = meta.idOfFd(fd, &stx);
+        if (pathclass.recordOnly(ro)) {
+            ev.record_only = ro.name();
+            b.atime = event.Time.of(&stx.atime);
+            b.mtime = event.Time.of(&stx.mtime);
+            b.ctime = event.Time.of(&stx.ctime);
+            ev.state = b;
+            h.stats.final_record_only += 1;
+            return;
+        }
         if (resolve.isPseudoFs(fstype)) {
             b.atime = event.Time.of(&stx.atime);
             b.mtime = event.Time.of(&stx.mtime);
@@ -511,8 +606,9 @@ pub const Handler = struct {
 
     /// Original state of an existing object: metadata, full metadata
     /// (meta.zig), and the content saved to the undo store (regular files),
-    /// or the link target (symlinks). Allocations live in the arena.
-    pub fn snap(h: *Handler, t: *Target) Snap {
+    /// or the link target (symlinks). `copy` false: a record-only object,
+    /// whose content is not saved. Allocations live in the arena.
+    pub fn snap(h: *Handler, t: *Target, copy: bool) Snap {
         const a = h.arena.allocator();
         const k = event.kindFromMode(t.stx.mode);
         var s = Snap{ .before = .{
@@ -531,6 +627,15 @@ pub const Handler = struct {
             s.before.mtime = event.Time.of(&t.stx.mtime);
             s.before.ctime = event.Time.of(&t.stx.ctime);
         } else meta.fill(a, &s.before, t.fd, t.path, &t.stx);
+        if (!copy) {
+            h.stats.record_only += 1;
+            if (k == .file) h.stats.record_only_bytes += t.stx.size;
+            if (k == .symlink) {
+                const buf: []u8 = a.alloc(u8, PATH_MAX) catch &.{};
+                s.before.link = sys.readlinkat(t.fd, "", buf) catch null;
+            }
+            return s;
+        }
         switch (k) {
             .file => {
                 const key = inodeKey(&t.stx);
@@ -690,8 +795,8 @@ const Call = struct {
         return c.res.resolveFd(fd, c.pathBuf()) catch null;
     }
 
-    fn snapshot(c: *Call, t: *Target) Snap {
-        return c.h.snap(t);
+    fn snapshot(c: *Call, t: *Target, copy: bool) Snap {
+        return c.h.snap(t, copy);
     }
 
     fn emit(c: *Call, ev_in: Event, sync: bool) ?u64 {
@@ -763,12 +868,14 @@ const Call = struct {
         var ev = ev_in;
         ev.path = t.path;
         ev.id = meta.idOfFd(t.fd, &t.stx);
+        const ro = c.h.recordOnlyAt(t.path, &t.stx);
+        if (ro) |cl| ev.record_only = cl.name();
         if (c.h.priorOf(t.path)) |p| {
             ev.prior = p;
             _ = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
             return .cont;
         }
-        const s = c.snapshot(t);
+        const s = c.snapshot(t, ro == null);
         ev.before = s.before;
         if (s.uncaptured) |r| {
             c.h.stats.uncaptured += 1;
@@ -791,6 +898,11 @@ const Call = struct {
         var ev = ev_in;
         ev.path = path;
         if (c.h.priorOf(path)) |p| ev.prior = p;
+        // A new name for an existing object (link) is record-only only if
+        // that object is too (the caller says so through ev_in).
+        if (ev.op != .link or ev.id == null or ev.record_only != null) {
+            ev.record_only = if (c.h.recordOnlyAt(path, null)) |cl| cl.name() else null;
+        }
         ev.parent_before = c.parentTimes(path);
         const seq = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
         c.h.mark(path, seq);
@@ -1039,13 +1151,23 @@ const Call = struct {
         const dst_new = dst.exists and c.h.created.onlyNew(dst_key);
         c.only_new = src_new and (!dst.exists or dst_new);
 
+        // Record-only only if both ends are; otherwise both sides are
+        // captured as restorable (the object's capture follows its
+        // restorable end). A directory moving keeps its subtree, so the
+        // destination's subtree must be record-only too.
+        const src_ro = c.h.recordOnlyAt(src.path, &src.stx);
+        var dst_ro = c.h.recordOnlyAt(dst.path, if (dst.exists) &dst.stx else null);
+        if (dst_ro != null and src.isKind(sys.S_IFDIR) and !pathclass.subtreeRecordOnly(dst.path)) dst_ro = null;
+        const ro = src_ro != null and dst_ro != null;
+        if (ro) ev.record_only = src_ro.?.name();
+
         // Source: original state at its old name.
         var src_snap: ?Snap = null;
         var dst_snap: ?Snap = null;
         if (c.h.priorOf(src.path)) |p| {
             ev.prior = p;
         } else {
-            const s = c.snapshot(&src);
+            const s = c.snapshot(&src, !ro);
             if (s.uncaptured) |r| {
                 ev.prior = c.uncapturedFor(.rename, src.path, s, r) orelse return .{ .fail = sys.EIO };
             } else {
@@ -1057,7 +1179,7 @@ const Call = struct {
         if (c.h.priorOf(dst.path)) |p| {
             ev.to_prior = p;
         } else if (dst.exists) {
-            const s = c.snapshot(&dst);
+            const s = c.snapshot(&dst, !ro);
             if (s.uncaptured) |r| {
                 ev.to_prior = c.uncapturedFor(.rename, dst.path, s, r) orelse return .{ .fail = sys.EIO };
             } else {
@@ -1074,6 +1196,12 @@ const Call = struct {
         if (dst_snap) |s| s.commit(c.h, seq);
         c.h.mark(src.path, seq);
         c.h.mark(dst.path, seq);
+        // A restorable object now at a record-only path (or the other way
+        // round, for an exchange): later first touches there copy it.
+        if (!ro) {
+            if (src_ro == null and pathclass.recordOnly(pathclass.classify(dst.path))) c.h.moveRestorable(src.path, dst.path, src.isKind(sys.S_IFDIR));
+            if (exchange and dst_ro == null and pathclass.recordOnly(pathclass.classify(src.path))) c.h.moveRestorable(dst.path, src.path, dst.isKind(sys.S_IFDIR));
+        }
         // Pre-session objects moving under session-created directories.
         if (!src_new) c.h.markAncestors(dst.path);
         if (exchange and !dst_new) c.h.markAncestors(src.path);
@@ -1132,6 +1260,7 @@ const Call = struct {
         if (!src.exists) return .cont;
         ev.target = src.path;
         ev.id = meta.idOfFd(src.fd, &src.stx);
+        if (c.h.recordOnlyAt(src.path, &src.stx)) |cl| ev.record_only = cl.name();
         const v = c.create(ev, dst.path, false);
         if (v == .cont and !c.h.created.onlyNew(c.h.targetKey(&src))) c.h.markAncestors(dst.path);
         return v;

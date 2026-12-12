@@ -114,6 +114,8 @@ One JSON object per line, schema versioned (`"v":1`). Minimum fields:
   records `clock.coarse_res_ns` for the crashed-session ctime window).
 - `after` stays `null`: the log is append-only, the end state is in the
   `final` events (phase 2, D1).
+- `record_only`: every path of the event is in a never-restored class;
+  `before` has metadata and identity, no content was copied (2b step 9).
 
 The full schema (all fields, escaping of non-UTF-8 paths, fsync policies) is in
 `docs/events.md`. Change it there and here together.
@@ -291,16 +293,20 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 - **Full metadata with every original** (implemented): atime/mtime/ctime
   (ctime cannot be restored), all xattrs including `security.*` and POSIX
   ACLs, inode flags and xflags/project id.
-- **Regenerable paths are recorded but never copied** (copying stops in
-  2b, step 9; until then they are copied and only not restored): apt's
-  `/var/cache/apt/pkgcache.bin` and `srcpkgcache.bin`, `/var/lib/apt/lists/`.
-  Their events say so explicitly; rollback does not restore them.
+- **Never-restored paths are recorded but never copied** (record-only,
+  2b step 9): logs, runtime, shell history, caches (apt's `pkgcache.bin`,
+  `/var/lib/apt/lists/`, ...) and application data. Their events say so
+  (`record_only`); `final` has stat fields only; anything that may hold a
+  restorable object (a second name, a subtree with restorable paths, a
+  rename between classes, something moved there from a restorable path)
+  is copied as before (`docs/events.md` -> Record-only paths).
 - **What rollback restores is decided by path class** (`src/pathclass.zig`,
-  `docs/path-classes.md`): `system` restored, `dpkg-db` restored together
-  with packages (2b), `log`, `runtime`, `shell-history`, `cache` and
-  `app-data` never restored (implemented), `cache` originals not copied
-  (2b, step 9: capture does not use the classes yet). Rollback uses the
-  same table as `show`; capture will.
+  `docs/path-classes.md`): `system` restored, `dpkg-db` (incl. debconf and
+  apt's `extended_states`, D5) restored together with packages (2b),
+  `log`, `runtime`, `shell-history`, `cache` and `app-data` never restored
+  and record-only at capture. Capture, `show` and rollback use the same
+  table; rollback judges an object by its name before the session's
+  renames.
 
 ## Stack
 
@@ -331,7 +337,7 @@ src/
                         #   (incl. the state a rollback.sh-finished rollback left, rebuilt from its plan)
   probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
   landlock.zig          # Landlock ruleset for state-dir protection (std only)
-  pathclass.zig         # path classes (system, dpkg-db, log, ...): show and rollback policy
+  pathclass.zig         # path classes (system, dpkg-db, log, ...): capture, show and rollback policy
   userinfo.zig          # login uid, /etc/passwd lookup (meta.json `user`)
   unit_tests.zig        # root of `zig build test`
   linux/sys.zig         # raw syscalls, constants and structs we need (no libc)

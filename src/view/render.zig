@@ -293,7 +293,8 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
     var d = Detail{ .text = "" };
     const orig = m.original(c.path);
     const before: ?Value = if (orig) |o| (if (o.before == .object) o.before else null) else null;
-    d.original_saved = before != null and c.uncaptured == null and c.kind != .created and c.kind != .denied;
+    const record_only = if (orig) |o| o.record_only else false;
+    d.original_saved = before != null and !record_only and c.uncaptured == null and c.kind != .created and c.kind != .denied;
     const final_path = c.to orelse c.path;
     const gone_later = if (fate) |f| f.kind != .changed_again else false;
     var sb: [32]u8 = undefined;
@@ -363,6 +364,11 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
                     } else {
                         try parts.append(a, try std.fmt.allocPrint(a, "+{d} -{d} lines{s}", .{ cnt.added, cnt.removed, approx }));
                     }
+                } else if (record_only and blobSize(cur) != null) {
+                    // A record-only class: its content was not copied.
+                    if (if (before) |b| Value.int(b.get("size")) else null) |from| {
+                        try parts.append(a, try std.fmt.allocPrint(a, "changed, {s} {s} {s} (content not copied)", .{ fmtSize(&sb, @intCast(from)), st.arrow(), fmtSize(&sb2, blobSize(cur).?) }));
+                    } else try parts.append(a, "changed (content not copied)");
                 } else if (cur == .missing) {
                     try parts.append(a, "changed (missing now)");
                 } else if (blobSize(old) != null and blobSize(cur) != null) {
@@ -733,7 +739,7 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
         if (c.uncaptured != null) uncaptured += 1;
         if (c.kind == .created or c.kind == .denied or c.uncaptured != null) continue;
         if (m.original(c.path)) |or_| {
-            if (or_.before == .object) saved += 1;
+            if (or_.before == .object and !or_.record_only) saved += 1;
         }
     }
     var ch: std.ArrayList(u8) = .empty;
@@ -1389,6 +1395,24 @@ test "show: final events mark files edited after the session" {
     try std.testing.expect(std.mem.find(u8, js, "\"path\":\"/etc/pkg.conf\",\"change\":\"created\"") != null);
     try std.testing.expect(std.mem.find(u8, js, "\"changed_since_session\":false,\"lines_against\":\"session end\"") != null);
     try std.testing.expect(std.mem.find(u8, js, "\"changed_since_session\":true,\"lines_against\":\"current file\"") != null);
+}
+
+test "show: a record-only file (content not copied)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "{\"v\":1,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":101,\"ppid\":100,\"chain\":[\"bash\"],";
+    const log = try std.mem.concat(a, u8, &.{
+        head, "\"seq\":0,\"op\":\"write\",\"path\":\"/var/log/pkg.log\",\"flags\":1089,\"record_only\":\"log\",\"before\":{\"kind\":\"file\",\"mode\":420,\"uid\":0,\"gid\":0,\"size\":2,\"nlink\":1,\"ino\":5},\"after\":null}\n",
+        head, "\"seq\":1,\"op\":\"final\",\"path\":\"/var/log/pkg.log\",\"record_only\":\"log\",\"state\":{\"kind\":\"file\",\"mode\":420,\"uid\":0,\"gid\":0,\"size\":7,\"nlink\":1,\"ino\":5},\"before\":null,\"after\":null}\n",
+    });
+    const m = try model.load(std.testing.allocator, model.testing_meta, log);
+    defer freeModel(m);
+    const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet, .all = true });
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.find(u8, out, "/var/log/pkg.log  changed, 2B → 7B (content not copied)") != null);
+    try std.testing.expect(std.mem.find(u8, out, ", edited later") == null);
+    try std.testing.expect(std.mem.find(u8, out, "1 path in 1 step, 0 originals saved") != null);
 }
 
 test "tree: ASCII and a narrow terminal" {

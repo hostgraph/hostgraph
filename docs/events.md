@@ -108,6 +108,7 @@ Every event has, in this order:
 | `path` | string or null | canonical absolute path (symlinks in directories resolved; the last component is resolved only if the syscall follows it) |
 | ... | | op-specific fields |
 | `prior` | int | present instead of `before` when the path was already touched in this transaction: the `seq` of the event that holds its original state |
+| `record_only` | string | present when every path of the event is in a record-only class (see Record-only paths): the class of `path`, e.g. `"log"` |
 | `before` | object or null | state of `path` before the session first touched it; `null` = did not exist (or not applicable, see op) |
 | `after` | null | always `null`. The log is append-only, so the state at the end of the session is recorded in `final` events instead |
 
@@ -128,7 +129,8 @@ bytes) are escaped as `\udc80`–`\udcff` (Python's `surrogateescape`):
 - `mode`: permission bits incl. setuid/setgid/sticky (`st_mode & 07777`).
 - `sha256`: regular files only; the original is `undo/<first 2 hex>/<sha256>`.
   Missing when the content could not be saved; the event is then
-  `uncaptured`.
+  `uncaptured`. Missing, without `uncaptured`, on a record-only event
+  (`record_only`): the content was not copied by design.
 - `link`: symlinks only, the original target.
 - `same_inode_as`: hardlinks. The inode was already captured under another
   name by event `seq` N; the content saved there is the original for this
@@ -247,6 +249,38 @@ Such an event only adds or removes session-created names, so the same
 crash leaves those names behind too. A rollback's own records are
 durable (Rollback transaction below). Since `rollback_data` 2.
 
+## Record-only paths
+
+Paths in the classes rollback never restores (`log`, `runtime`,
+`shell-history`, `cache`, `app-data`; `docs/path-classes.md`) are
+record-only (phase 2 step 9). Their events are written as usual, with
+`before` metadata (full metadata, times, xattrs, flags) and `id`, but no
+content is copied: no blob, no `sha256`, never `uncaptured` for size. The
+event carries `record_only` with the class of `path`. Capture copies as
+before whatever may hold a restorable object:
+
+- a regular file with more than one name (another name may be
+  restorable);
+- a directory (removed or renamed) whose subtree a restorable rule could
+  reach (e.g. `/var/cache` holds debconf, which is `dpkg-db`);
+- both ends of a rename between a record-only and a restorable path (the
+  object's capture follows its restorable end);
+- a path beneath (or at) a record-only path that an object was moved to
+  from a restorable path in this session (`mv /etc/app /var/cache/app`,
+  then an edit of `/var/cache/app/conf` copies the original of what is an
+  `/etc` file).
+
+`final` events of record-only paths, judged by the path at session end,
+carry `record_only` and a `state` with the stat fields, times and `id`
+only: no content hash, no xattrs or flags. Rollback compares such a state
+by type, mode, owner, size and mtime; `show` never calls the file "edited
+later". `meta.json` `stats`: `record_only` (first touches not copied),
+`record_only_bytes` (the size of those files), `final_record_only`.
+
+Rollback judges a pre-session object by the name it had before the
+session's renames (an object first seen beneath a renamed directory is
+mapped back through them), so the planner and capture agree.
+
 ## End state (`final`)
 
 When the session's processes are gone, the supervisor writes one `final`
@@ -255,7 +289,8 @@ inherited fds, and directories with a `parent_before`), sorted by path: `path`, 
 `state` (a `before`-style object with the hash of the current content,
 `xattrs_sha256` instead of `xattrs`, and the full metadata; `null` when
 nothing is there), `reason` when the path could not be examined. Content
-over `--max-copy-size` and pseudo-filesystem files have no `sha256`.
+over `--max-copy-size` and pseudo-filesystem files have no `sha256`;
+record-only paths have stat fields only (see Record-only paths).
 Nothing is copied. Rollback compares the host with these states to find
 changes made after the session (conflicts); `show` uses them to say when a
 file was edited after the session. A session that did not end cleanly (the
@@ -394,7 +429,8 @@ mountinfo line, so `mount_point` is the mount that contains the path, and
 (so a subvolume deleted later keeps it). `subvol_id: null` means it could
 not be learned; rollback refuses paths on that device. `stats` also counts
 `identity_events`, `held_events` (and `held_ns`), `final_events`,
-`final_ns` and `final_bytes_hashed`.
+`final_ns` and `final_bytes_hashed`, and for record-only paths
+`record_only`, `record_only_bytes` and `final_record_only`.
 
 ## Rollback transactions
 

@@ -257,6 +257,13 @@ pub const Event = struct {
     fstype: ?[]const u8 = null,
     state: ?Before = null,
 
+    /// Every path of the event is in a record-only class (path classes,
+    /// phase 2 step 9): the class name of `path`. No content was copied
+    /// (`before` has no sha256), and rollback never restores it. On
+    /// `final`: the class of the path at session end, and the state has
+    /// stat fields only (no content hash, xattrs or flags).
+    record_only: ?[]const u8 = null,
+
     // Rollback transactions: the plan step this event belongs to, the
     // event of the rolled-back transaction it inverts, and (identity) the
     // plan's object number the new object stands for.
@@ -563,6 +570,7 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
     if (e.fstype) |x| try w.fieldStr("fstype", x);
     if (e.for_op) |o| try w.fieldStr("for", @tagName(o));
     if (e.reason) |r| try w.fieldStr("reason", r);
+    if (e.record_only) |c| try w.fieldStr("record_only", c);
     if (e.parent_before) |p| try writeParent(&w, "parent_before", p);
     if (e.to_parent_before) |p| try writeParent(&w, "to_parent_before", p);
     if (e.prior) |p| try w.fieldInt("prior", p);

@@ -688,10 +688,6 @@ run above finished a `--to` (18–61 s). Sessions 26.6–30.0 s.
 
 - XFS and btrfs numbers: loop-mounted filesystems on hg-sandbox for the state
   dir, `capture-fsync.sh` and `apt-install.sh` on each (only ext4 measured).
-- Record-only capture (no copy of the original) for the classes that are
-  never restored: `log`, `runtime`, `shell-history`, alongside `cache`
-  (`docs/path-classes.md`). Their events still carry metadata (size, hash
-  if cheap) so `show` can report the change.
 - Concurrent syncs (proposal item 3), together with the two rollback rules
   it relies on.
 - **The boot unit owns its binary** (backlog from the 2a review). When
@@ -894,8 +890,14 @@ Capture and correctness:
   that line open, and every later command is attributed to it.
 - **Application data** (`/var/lib/postgresql` etc., `src/pathclass.zig`
   `app_data_dirs`): recorded and never restored by rollback (invariant
-  6); its originals are still copied at capture (`copy_original = true`,
-  on purpose: an operator may want them by hand; revisit with step 9).
+  6); record-only at capture since phase 2 step 9 (no copy of the
+  original, so nothing to put back by hand either).
+- **Record-only paths and hard links** (phase 2 step 9): a write through a
+  record-only name of a file with other names is copied (nlink > 1), but
+  only the logged name is in the plan: an `/etc` name of the same inode
+  that the session never named is neither recorded nor restored (as
+  before step 9; `classes-capture` shows it). Same fix as Hardlinks
+  below.
 - **Group-commit loss window** (`--fsync group`, the default): up to
   `--fsync-interval` ms (50) of exec/create/change-of-captured-path events,
   and removals/renames/xattr changes of session-created objects, can be

@@ -102,6 +102,13 @@ pub const Stats = struct {
     final_events: u64 = 0,
     final_ns: u64 = 0,
     final_bytes_hashed: u64 = 0,
+    /// `final` events of record-only paths (stat fields only, not hashed).
+    final_record_only: u64 = 0,
+
+    // Record-only classes (phase 2 step 9): first touches of an existing
+    // object whose content was not copied, and the bytes of those files.
+    record_only: u64 = 0,
+    record_only_bytes: u64 = 0,
 
     pub fn deferred(s: *Stats, reason: event.SyncReason) void {
         switch (reason) {
