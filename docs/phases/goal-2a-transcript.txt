@@ -1,25 +1,25 @@
 === 1. the session with a checkpoint, --to, the full rollback, again
 # hostgraph begin
-hostgraph: session 20261212T102455.669Z-06e340 started (short id 06e340).
+hostgraph: session 20261212T113555.765Z-182344 started (short id 182344).
 hostgraph: 'exit' or 'hostgraph end' finishes it.
-[hgr 06e340] root@hg-sandbox:~# cd /etc/hostgraph-test/demo
-[hgr 06e340] root@hg-sandbox:/etc/hostgraph-test/demo# sed -i s/80/8080/ site.conf
-[hgr 06e340] root@hg-sandbox:/etc/hostgraph-test/demo# hostgraph checkpoint "port changed"
+[hgr 182344] root@hg-sandbox:~# cd /etc/hostgraph-test/demo
+[hgr 182344] root@hg-sandbox:/etc/hostgraph-test/demo# sed -i s/80/8080/ site.conf
+[hgr 182344] root@hg-sandbox:/etc/hostgraph-test/demo# hostgraph checkpoint "port changed"
 hostgraph: checkpoint 1 "port changed" (seq 23)
-[hgr 06e340] root@hg-sandbox:/etc/hostgraph-test/demo# mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
-[hgr 06e340] root@hg-sandbox:/etc/hostgraph-test/demo# setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
-[hgr 06e340] root@hg-sandbox:/etc/hostgraph-test/demo# exit
+[hgr 182344] root@hg-sandbox:/etc/hostgraph-test/demo# mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
+[hgr 182344] root@hg-sandbox:/etc/hostgraph-test/demo# setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
+[hgr 182344] root@hg-sandbox:/etc/hostgraph-test/demo# exit
 exit
-hostgraph: session 06e340 ended: 4 steps with changes, 5 originals saved.
-hostgraph: see 'hostgraph show 06e340 --tree'.
+hostgraph: session 182344 ended: 4 steps with changes, 4 originals saved.
+hostgraph: see 'hostgraph show 182344 --tree'.
   [ok] session exited 0
-# hostgraph show 06e340 --tree
-session  20261212T102455.669Z-06e340  shell, finished (exit), status 0
+# hostgraph show 182344 --tree
+session  20261212T113555.765Z-182344  shell, finished (exit), status 0
 user     root
 host     hg-sandbox, Ubuntu 26.04.1 LTS, kernel 7.0.0-38-generic
 command  bash --rcfile …/shellrc -i
-started  2026-12-12 10:24:55 UTC, ran 0.1s
-changes  7 paths in 4 steps, 5 originals saved, 1 checkpoint
+started  2026-12-12 11:35:55 UTC, ran 0.1s
+changes  7 paths in 4 steps, 4 originals saved, 1 checkpoint
 lines    counted against the files now (edited later: changed after the session)
 
 step 2  sed -i s/80/8080/ site.conf                                         0.0s
@@ -40,8 +40,8 @@ step 5  setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf  0.0s
   └─ rm legacy.conf
      └─ /etc/hostgraph-test/demo/legacy.conf  removed
 (hidden: 4 steps without changes, 1 shell-history; --all shows them)
-# hostgraph rollback 06e340 --dry-run
-rollback plan for 06e340 (shell, root, started 2026-12-12 10:24:55 UTC): 8 actions
+# hostgraph rollback 182344 --dry-run
+rollback plan for 182344 (shell, root, started 2026-12-12 11:35:55 UTC): 8 actions
 step 5  setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
   recreate  /etc/hostgraph-test/demo/legacy.conf  (removed in the session)
 step 4  mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
@@ -63,84 +63,84 @@ limits: what a step puts back is a new inode (inode number and ctime change; a
   session, or through mmap after close, were not recorded (docs/rollback.md)
 dry run: 8 to do, 0 already done, 0 conflicts; nothing changed
   [ok] --dry-run: nothing changed, no transaction
-# hostgraph rollback 06e340 --to "port changed"
-rolling back 06e340 (shell, root, started 2026-12-12 10:24:55 UTC) to checkpoint 1 "port changed": 8 actions
+# hostgraph rollback 182344 --to "port changed"
+rolling back 182344 (shell, root, started 2026-12-12 11:35:55 UTC) to checkpoint 1 "port changed": 8 actions
 hostgraph: installed hostgraph-recover.service (resumes interrupted rollbacks at boot)
-rolled back 06e340 to checkpoint 1: 7 steps done, 1 already done, 0 skipped, 0 failed; 7 paths verified
-rollback transaction 20261212T102455.899Z-160d50 (hostgraph show 160d50)
+rolled back 182344 to checkpoint 1: 7 steps done, 1 already done, 0 skipped, 0 failed; 7 paths verified
+rollback transaction 20261212T113555.990Z-a0c17d (hostgraph show a0c17d)
   [ok] after --to: site.conf has the checkpoint's content (listen 8080)
   [ok] after --to: legacy.conf back, conf.d moved back
   [ok] after --to: site.conf not immutable
   [ok] after --to: key.pem has no ACL
-# hostgraph rollback 06e340
-rolling back 06e340 (shell, root, started 2026-12-12 10:24:55 UTC): 2 actions
-rolled back 06e340: 2 steps done, 0 already done, 0 skipped, 0 failed; 2 paths verified
-rollback transaction 20261212T102456.403Z-dcf59a (hostgraph show dcf59a)
+# hostgraph rollback 182344
+rolling back 182344 (shell, root, started 2026-12-12 11:35:55 UTC): 2 actions
+rolled back 182344: 2 steps done, 0 already done, 0 skipped, 0 failed; 2 paths verified
+rollback transaction 20261212T113556.418Z-466cb0 (hostgraph show 466cb0)
   [ok] after the full rollback: the demo tree equals its state before the session (content, type, mode, owner, link targets, xattrs incl. ACLs, flags, mtimes, directory times)
-# hostgraph rollback 06e340; echo "exit $?"
-rolling back 06e340 (shell, root, started 2026-12-12 10:24:55 UTC): 2 actions
+# hostgraph rollback 182344; echo "exit $?"
+rolling back 182344 (shell, root, started 2026-12-12 11:35:55 UTC): 2 actions
 nothing to do: every step is already done
 exit 0
   [ok] second rollback: nothing to do, exit 0, no new transaction
 # hostgraph list
 ID      STARTED               USER  KIND     STATUS      STEPS CHANGES  COMMAND
-dcf59a  2026-12-12 10:24 UTC  root  rollback finished        2       2  rollback 06e340
-160d50  2026-12-12 10:24 UTC  root  rollback finished        8       7  rollback 06e340 --to 1
-06e340  2026-12-12 10:24 UTC  root  shell    rolled back     4       7  bash…ll)
+466cb0  2026-12-12 11:35 UTC  root  rollback finished        2       2  rollback 182344
+a0c17d  2026-12-12 11:35 UTC  root  rollback finished        8       7  rollback 182344 --to 1
+182344  2026-12-12 11:35 UTC  root  shell    rolled back     4       7  bash…ll)
 
 === 2. the same session again: a conflict, then --force
 # hostgraph begin
-hostgraph: session 20261212T102456.498Z-8de0bf started (short id 8de0bf).
+hostgraph: session 20261212T113556.542Z-1ead99 started (short id 1ead99).
 hostgraph: 'exit' or 'hostgraph end' finishes it.
-[hgr 8de0bf] root@hg-sandbox:~# cd /etc/hostgraph-test/demo
-[hgr 8de0bf] root@hg-sandbox:/etc/hostgraph-test/demo# sed -i s/80/8080/ site.conf
-[hgr 8de0bf] root@hg-sandbox:/etc/hostgraph-test/demo# hostgraph checkpoint "port changed"
+[hgr 1ead99] root@hg-sandbox:~# cd /etc/hostgraph-test/demo
+[hgr 1ead99] root@hg-sandbox:/etc/hostgraph-test/demo# sed -i s/80/8080/ site.conf
+[hgr 1ead99] root@hg-sandbox:/etc/hostgraph-test/demo# hostgraph checkpoint "port changed"
 hostgraph: checkpoint 1 "port changed" (seq 23)
-[hgr 8de0bf] root@hg-sandbox:/etc/hostgraph-test/demo# mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
-[hgr 8de0bf] root@hg-sandbox:/etc/hostgraph-test/demo# setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
-[hgr 8de0bf] root@hg-sandbox:/etc/hostgraph-test/demo# exit
+[hgr 1ead99] root@hg-sandbox:/etc/hostgraph-test/demo# mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
+[hgr 1ead99] root@hg-sandbox:/etc/hostgraph-test/demo# setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
+[hgr 1ead99] root@hg-sandbox:/etc/hostgraph-test/demo# exit
 exit
-hostgraph: session 8de0bf ended: 4 steps with changes, 5 originals saved.
-hostgraph: see 'hostgraph show 8de0bf --tree'.
+hostgraph: session 1ead99 ended: 4 steps with changes, 4 originals saved.
+hostgraph: see 'hostgraph show 1ead99 --tree'.
   [ok] session exited 0
 # echo '# local' >> /etc/hostgraph-test/demo/conf.d/a.conf     # outside any session
-# hostgraph rollback 8de0bf; echo "exit $?"
-rolling back 8de0bf (shell, root, started 2026-12-12 10:24:56 UTC): 8 actions
-  remove    /etc/hostgraph-test/demo/conf.d/a.conf  (new in the session)  [CONFLICT: content changed after the session (ctime 2026-12-12 10:24:56 UTC)]
+# hostgraph rollback 1ead99; echo "exit $?"
+rolling back 1ead99 (shell, root, started 2026-12-12 11:35:56 UTC): 8 actions
+  remove    /etc/hostgraph-test/demo/conf.d/a.conf  (new in the session)  [CONFLICT: content changed after the session (ctime 2026-12-12 11:35:56 UTC)]
   remove    /etc/hostgraph-test/demo/conf.d  (new in the session)  [CONFLICT, cannot be forced: depends on the conflict at /etc/hostgraph-test/demo/conf.d/a.conf]
   move back /etc/hostgraph-test/demo/conf.d.old -> /etc/hostgraph-test/demo/conf.d  [CONFLICT, cannot be forced: depends on the conflict at /etc/hostgraph-test/demo/conf.d]
 stopped before changing anything: 3 conflicts, 1 can be forced.
   --skip-conflicts runs every step that does not depend on a conflict; --force also overwrites the one that can be forced
 exit 3
   [ok] conflict: exit 3, nothing changed
-# hostgraph rollback 8de0bf --force; echo "exit $?"
-rolling back 8de0bf (shell, root, started 2026-12-12 10:24:56 UTC): 8 actions
-  remove    /etc/hostgraph-test/demo/conf.d/a.conf  (new in the session)  [forced: content changed after the session (ctime 2026-12-12 10:24:56 UTC)]
-rolled back 8de0bf: 8 steps done, 0 already done, 0 skipped, 0 failed; 7 paths verified
-rollback transaction 20261212T102456.671Z-95eb31 (hostgraph show 95eb31)
+# hostgraph rollback 1ead99 --force; echo "exit $?"
+rolling back 1ead99 (shell, root, started 2026-12-12 11:35:56 UTC): 8 actions
+  remove    /etc/hostgraph-test/demo/conf.d/a.conf  (new in the session)  [forced: content changed after the session (ctime 2026-12-12 11:35:56 UTC)]
+rolled back 1ead99: 8 steps done, 0 already done, 0 skipped, 0 failed; 7 paths verified
+rollback transaction 20261212T113556.739Z-388666 (hostgraph show 388666)
 exit 0
   [ok] after --force: the demo tree equals its state before the session (the local line is gone, saved in the rollback's undo/)
 
 === 3. the same session again, rolled back by rollback.sh with the binary deleted
 # hostgraph begin
-hostgraph: session 20261212T102456.824Z-1c9b16 started (short id 1c9b16).
+hostgraph: session 20261212T113556.901Z-cf17bc started (short id cf17bc).
 hostgraph: 'exit' or 'hostgraph end' finishes it.
-[hgr 1c9b16] root@hg-sandbox:~# cd /etc/hostgraph-test/demo
-[hgr 1c9b16] root@hg-sandbox:/etc/hostgraph-test/demo# sed -i s/80/8080/ site.conf
-[hgr 1c9b16] root@hg-sandbox:/etc/hostgraph-test/demo# hostgraph checkpoint "port changed"
+[hgr cf17bc] root@hg-sandbox:~# cd /etc/hostgraph-test/demo
+[hgr cf17bc] root@hg-sandbox:/etc/hostgraph-test/demo# sed -i s/80/8080/ site.conf
+[hgr cf17bc] root@hg-sandbox:/etc/hostgraph-test/demo# hostgraph checkpoint "port changed"
 hostgraph: checkpoint 1 "port changed" (seq 23)
-[hgr 1c9b16] root@hg-sandbox:/etc/hostgraph-test/demo# mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
-[hgr 1c9b16] root@hg-sandbox:/etc/hostgraph-test/demo# setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
-[hgr 1c9b16] root@hg-sandbox:/etc/hostgraph-test/demo# exit
+[hgr cf17bc] root@hg-sandbox:/etc/hostgraph-test/demo# mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
+[hgr cf17bc] root@hg-sandbox:/etc/hostgraph-test/demo# setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
+[hgr cf17bc] root@hg-sandbox:/etc/hostgraph-test/demo# exit
 exit
-hostgraph: session 1c9b16 ended: 4 steps with changes, 5 originals saved.
-hostgraph: see 'hostgraph show 1c9b16 --tree'.
+hostgraph: session cf17bc ended: 4 steps with changes, 4 originals saved.
+hostgraph: see 'hostgraph show cf17bc --tree'.
   [ok] session exited 0
 # rm /var/tmp/hg-goal/bin/hostgraph; command -v hostgraph || echo 'no hostgraph in PATH'; find / -xdev -name hostgraph -type f -perm -u+x 2>/dev/null | grep -v '^/var/tmp/hg-goal/hostgraph.away$' || echo 'no hostgraph binary on the machine (but /var/tmp/hg-goal/hostgraph.away, out of PATH)'
 no hostgraph in PATH
 no hostgraph binary on the machine (but /var/tmp/hg-goal/hostgraph.away, out of PATH)
-# sh /var/lib/hostgraph/tx/20261212T102456.824Z-1c9b16/rollback.sh; echo "exit $?"
-rolling back 1c9b16 (shell, root, started 2026-12-12 10:24:56 UTC): 8 actions, by rollback.sh
+# sh /var/lib/hostgraph/tx/20261212T113556.901Z-cf17bc/rollback.sh; echo "exit $?"
+rolling back cf17bc (shell, root, started 2026-12-12 11:35:56 UTC): 8 actions, by rollback.sh
   recreate  /etc/hostgraph-test/demo/legacy.conf  (removed in the session)  [done]
   remove    /etc/hostgraph-test/demo/conf.d/a.conf  (new in the session)  [done]
   remove    /etc/hostgraph-test/demo/conf.d  (new in the session)  [done]
@@ -149,19 +149,19 @@ rolling back 1c9b16 (shell, root, started 2026-12-12 10:24:56 UTC): 8 actions, b
   replace   /etc/hostgraph-test/demo/site.conf  (original back, the session's file goes)  [done]
   restore   /etc/hostgraph-test/demo/key.pem  (changed in step 5)  [done]
   times     /etc/hostgraph-test/demo  (changed in step 2)  [done]
-rolled back 1c9b16: 8 steps done, 0 already done, 0 skipped; 7 paths verified
+rolled back cf17bc: 8 steps done, 0 already done, 0 skipped; 7 paths verified
 exit 0
   [ok] rollback.sh: exit 0
   [ok] after rollback.sh: the demo tree equals its state before the session, as after the binary's rollback
 
 === durations (meta.json start/end; rollback.sh: wall clock)
-  06e340  shell session                            0.147 s
-  160d50  rollback 20261212T102455.669Z-06e340 --to 1 0.193 s
-  dcf59a  rollback 20261212T102455.669Z-06e340     0.051 s
-  8de0bf  shell session                            0.138 s
-  95eb31  rollback 20261212T102456.498Z-8de0bf --force 0.087 s
-  1c9b16  shell session                            0.162 s
-  rollback.sh (part 3)                             0.476 s
-hostgraph: installed hostgraph-recover.service (resumes interrupted rollbacks at boot)
+  182344  shell session                            0.152 s
+  a0c17d  rollback 20261212T113555.765Z-182344 --to 1 0.113 s
+  466cb0  rollback 20261212T113555.765Z-182344     0.049 s
+  1ead99  shell session                            0.158 s
+  388666  rollback 20261212T113556.542Z-1ead99 --force 0.092 s
+  cf17bc  shell session                            0.159 s
+  rollback.sh (part 3)                             0.484 s
 
 all checks passed
+hostgraph: installed hostgraph-recover.service (resumes interrupted rollbacks at boot)

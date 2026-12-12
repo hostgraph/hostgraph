@@ -13,7 +13,10 @@ object and syncs when unsure). Prints one line of counts.
 
 `record_only`: events (also counted in the other columns) whose paths are
 all in record-only classes and that a sync rule applies to (an original, or
-an unlink, rmdir, rename, setxattr, setattr): what D8 (phase 2) group-commits.
+an unlink, rmdir, rename, setxattr, setattr), whether or not they are
+already group-committed as session-created objects: an upper bound of what
+D8 (phase 2) newly group-commits; meta.json `deferred_record_only` is the
+exact count.
 """
 import json
 import sys

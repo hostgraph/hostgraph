@@ -310,6 +310,16 @@ const Builder = struct {
         return pathclass.policy(pathclass.classify(p)).restore != .never;
     }
 
+    /// A name the session created at `p` by event `seq`: removable if `p`
+    /// is, or if the name it has before the session's earlier renames is
+    /// (`mv /etc/app /var/cache/app; echo > /var/cache/app/new`: rollback
+    /// moves app back to /etc, so new is an /etc file).
+    fn mayRemoveCreated(b: *Builder, p: []const u8, seq: u64) !bool {
+        if (b.mayRemove(p)) return true;
+        if (b.m.underStateDir(p)) return false;
+        return b.mayRemove(try model.unmovedBefore(b.a, b.m.moves.items, p, seq));
+    }
+
     fn add(b: *Builder, s_in: Step) !void {
         var s = s_in;
         switch (s.kind) {
@@ -329,7 +339,7 @@ const Builder = struct {
             .link => {
                 if (e.raw.get("id") == null) return b.undoCreate(e, o); // O_TMPFILE
                 // A name the session added to an existing object.
-                if (!b.mayRemove(path)) return b.leave(path, e.step, .class, pathclass.classify(path).name());
+                if (!try b.mayRemoveCreated(path, e.seq)) return b.leave(path, e.step, .class, pathclass.classify(path).name());
                 if (b.cur.get(path) != null) {
                     try b.add(.{ .kind = .unlink, .path = path, .obj = o, .of = e.seq, .step = e.step });
                     b.clear(path);
@@ -387,7 +397,7 @@ const Builder = struct {
 
     fn undoCreate(b: *Builder, e: *const model.Ev, o: u32) !void {
         const p = b.where[o] orelse return; // replaced or removed in the session
-        if (!b.mayRemove(p)) {
+        if (!try b.mayRemoveCreated(p, e.seq)) {
             if (b.m.underStateDir(p)) return b.leave(p, e.step, .state_dir, "");
             return b.leave(p, e.step, .class, pathclass.classify(p).name());
         }
@@ -1049,6 +1059,28 @@ test "plan: a file first touched after its directory moved into a cache tree is 
     try t.expect(p.steps[0].kind == .move and std.mem.eql(u8, p.steps[0].path, "/e/app"));
     try t.expect(p.steps[1].kind == .restore and std.mem.eql(u8, p.steps[1].path, "/e/app/x"));
     try t.expectEqualStrings("/e/app/x", m.obj(p.steps[1].obj).original_path);
+}
+
+test "plan: a file created after its directory moved into a cache tree is removed" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `mv /e/app /var/cache/app; echo n > /var/cache/app/new`: rollback
+    // moves app back to /e, so new would be left in /e/app; it is removed.
+    // A file created in /var/cache itself is left.
+    var l = TestLog{ .a = a };
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/app\",\"to\":\"/var/cache/app\",\"id\":{s},\"before\":{s},\"to_before\":null,\"after\":null", .{ try l.id(1, "dir"), try l.before(1, "dir", "") }));
+    try l.ev(2, "\"op\":\"create\",\"path\":\"/var/cache/app/new\",\"before\":null,\"after\":null");
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/var/cache/app/new\",\"id\":{s},\"of\":1,\"before\":null,\"after\":null", .{try l.id(2, "file")}));
+    try l.ev(3, "\"op\":\"create\",\"path\":\"/var/cache/other\",\"before\":null,\"after\":null");
+    try l.ev(3, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/var/cache/other\",\"id\":{s},\"of\":3,\"before\":null,\"after\":null", .{try l.id(3, "file")}));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    try t.expectEqual(@as(usize, 2), p.steps.len);
+    try t.expect(p.steps[0].kind == .remove and std.mem.eql(u8, p.steps[0].path, "/var/cache/app/new"));
+    try t.expect(p.steps[1].kind == .move and std.mem.eql(u8, p.steps[1].path, "/e/app"));
 }
 
 test "plan: pre-session file moved into a new directory that is renamed" {

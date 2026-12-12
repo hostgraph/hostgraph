@@ -39,8 +39,16 @@ kernel features missing there (`file_setattr`, `setxattrat`, Landlock ABI
     `rb-script` has a cross-class case; `hgcheck.py` asserts no hash on
     any record-only event.
   - Rollback judges a pre-session object by its name before the
-    session's renames (fixes a 2a gap: an `/etc` file edited after its
-    directory moved into a cache tree was left as "cache").
+    session's renames, and a session-created name by its path with those
+    renames undone (fixes two 2a gaps: an `/etc` file edited after its
+    directory moved into a cache tree was left as "cache", a file created
+    there was left in `/etc` after the directory came back).
+  - An object left at a record-only path (no hash in its `final`) is
+    still a conflict when changed after the session (size, mtime), in
+    the binary and `rollback.sh`; i/a flags come from `setattr` events
+    (`classes-capture`). The 2a Goal (`goal-2a.py`) runs unchanged except
+    "4 originals saved" (`.bash_history` is record-only); transcript and
+    Goal text updated.
   - `show`: a record-only file shows its size before and after, is not
     an original saved, never "edited later".
   - Measured (`docs/notes.md` -> Record-only classes): apache2 install
@@ -55,6 +63,10 @@ Relevant now:
 
 - Record-only events are still synced (invariant 1 as written). D8's
   change is ready but not on `main` (see Half-done).
+- An object left at a record-only path, changed after the session with
+  its size and mtime put back, is not seen as changed (no hash).
+- The rollback crash test has not run since step 9's planner change
+  (original names through renames); the e2e matrix has.
 - A file's other names that the session never named are neither
   recorded nor restored (e.g. an `/etc` name of a log file's inode); a
   hard link whose other name is in another directory comes back as a
@@ -82,12 +94,12 @@ Relevant now:
   `deferred_record_only`, a `classes-capture` check). Not merged:
   invariant 1 in `CLAUDE.md` still requires those events to be synced,
   and its new wording needs the maintainer's OK. Once approved: merge,
-  reword invariant 1, run `test/remote.sh all`. The proposed wording is
-  in the step 9 report.
+  reword invariants 1 and 3 as proposed in `docs/phases/phase-2.md` ->
+  step 9 (end of "As built"), run `test/remote.sh all`.
 
 ## Next
 
-1. Maintainer: the invariant 1 wording (D8); the audit's proposals
+1. Maintainer: the invariant 1 wording (D8), see Questions; the audit's proposals
    (ucf and `deb-systemd-helper-*` to `dpkg-db` with step 10/11; `/run`
    configuration restored while `boot_id` is unchanged).
 2. Step 10, packages (`src/pkg/dpkg.zig`, `hostgraph-testpkg` 1.0/2.0,
@@ -95,16 +107,23 @@ Relevant now:
    hg-deb13 first, only at a time agreed with the maintainer, who must be
    at the provider's console), 14 (risk zone: measure and propose only), 15.
    State-changing ioctls Hostgraph does not record are recorded as
-   `uncaptured` (D9 extended): socket ioctls for routes and links come
-   with step 13 (`ioctlRecordOnly` matches on the fd's filesystem type,
-   sockets need another match).
+   `uncaptured` (D9 extended; which ones: see Questions).
+4. Crash test (`test/crash/rollback-crash.sh all`) after step 9's
+   planner change, together with step 10's.
 3. When convenient: `final` for directories moved by an ancestor; a
    record from `rollback-to-N.sh`; boot unit's own binary copy; "follows
    the conflict at …" (`docs/notes.md` → For phase 2).
 
 ## Questions
 
-- The invariant 1 wording for D8 (proposed in the step 9 report).
+- The invariant 1 wording for D8 and the matching invariant 3 clause
+  (`docs/phases/phase-2.md` -> step 9, As built).
+- Which state-changing ioctls the D9 extension covers beyond step 1's
+  record-only list, and in which step (e.g. socket ioctls `SIOCADDRT`,
+  `SIOCSIFFLAGS` with step 13? `ioctlRecordOnly` matches the fd's
+  filesystem type, sockets would need another match).
+- Project lock files are `system` (restored) and tree rules come before
+  name rules: implemented in step 9, beyond D5; veto possible.
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run

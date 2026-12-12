@@ -6,7 +6,10 @@
 # restorable object is still copied: a hard-linked file, both ends of a
 # rename between classes, a file beneath a directory moved there from
 # /etc, a record-only path's original over --max-copy-size is not
-# `uncaptured`.
+# `uncaptured`. A file created beneath that directory goes with it.
+# Then: an /etc file left in the cache tree whose `final` has no hash is
+# still a conflict when changed after the session (binary and
+# rollback.sh), and one made immutable in the session is unflagged.
 source "$E2E/lib.sh"
 setup classes-capture
 L=/var/log/hg-e2e-cc
@@ -14,7 +17,7 @@ C=/var/cache/hg-e2e-cc
 R=/run/hg-e2e-cc
 A=/var/mail/hg-e2e-cc
 U=/home/hg-e2e-cc
-CLEANUP_HOOK="rm -rf $L $C $R $A $U"
+CLEANUP_HOOK="chattr -i $C/im 2>/dev/null; rm -rf $L $C $R $A $U"
 rm -rf "$L" "$C" "$R" "$A" "$U"
 mkdir -p "$L" "$C/empty" "$R" "$U" "$E/dir"
 printf 'l0\n' > "$L/app.log"
@@ -35,7 +38,7 @@ printf l1 >> $L/app.log; printf y >> $L/big.log; rm $L/old.log; printf c1 > $C/o
 rmdir $C/empty; printf r1 > $R/pid; printf mail1 >> $A; printf pwd >> $U/.bash_history
 printf more >> $L/linked.log
 mv $E/conf $C/conf
-mv $E/dir $C/dir; printf y >> $C/dir/x"
+mv $E/dir $C/dir; printf y >> $C/dir/x; printf n > $C/dir/new"
 TX=$(basename "$(txdir)")
 export L C R A U TX
 pycheck <<'PY'
@@ -92,8 +95,8 @@ PY
 # "edited later", and not counted as saved originals.
 "$HG_BIN" show --state-dir "$STATE" "$TX" > "$S/show" || die "show"
 cat "$S/show"
-grep -q "^changes  14 paths in 6 steps, 4 originals saved, 1 not saved" "$S/show" || die "show: header"
-grep -q "1 runtime, 1 shell-history, 6 cache" "$S/show" || die "show: footer"
+grep -q "^changes  15 paths in 6 steps, 4 originals saved, 1 not saved" "$S/show" || die "show: header"
+grep -q "1 runtime, 1 shell-history, 7 cache" "$S/show" || die "show: footer"
 "$HG_BIN" show --state-dir "$STATE" "$TX" --json > "$S/show.json" || die "show --json"
 python3 - "$S/show.json" <<'PY'
 import json, os, sys
@@ -124,4 +127,36 @@ cat "$S/rb"
 [ "$(cat "$L/linked.log")" = "$(printf 'linked\nmore')" ] || die "the hard-linked log name was restored"
 [ "$(cat "$E/conf")" = conf ] && [ ! -e "$C/conf" ] || die "/etc file not moved back"
 [ "$(cat "$E/dir/x")" = x0 ] && [ ! -e "$C/dir" ] || die "/etc dir not moved back with its file restored"
+[ ! -e "$E/dir/new" ] || die "a file created in the moved /etc dir was left in /etc"
+
+# An /etc file changed and left in the cache tree: its final has stat
+# fields only, so a change after the session is found by size and mtime
+# (here: size) when the restore step checks it. (A file the session only
+# moved is moved back by identity, post-session edits and all, as for any
+# moved file.)
+printf 'conf\n' > "$E/conf"
+hg -- bash -c "printf y >> $E/conf; mv $E/conf $C/conf"
+TX2=$(basename "$(txdir)")
+printf more >> "$C/conf"
+rc=0; "$HG_BIN" rollback --state-dir "$STATE" "$TX2" > "$S/rb2" 2>&1 || rc=$?
+cat "$S/rb2"
+[ $rc = 3 ] || die "rollback of a changed record-only end path: exit $rc, want 3 (conflict)"
+rc=0; env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin sh "$STATE/tx/$TX2/rollback.sh" > "$S/sh2" 2>&1 || rc=$?
+cat "$S/sh2"
+[ $rc = 3 ] || die "rollback.sh of a changed record-only end path: exit $rc, want 3 (conflict)"
+[ "$(cat "$C/conf")" = "$(printf 'conf\nymore')" ] && [ ! -e "$E/conf" ] || die "conflict changed something"
+rm -f "$C/conf"
+
+# Immutable at session end beneath a record-only name: the flag comes from
+# the session's setattr (final has no flags); cleared, moved back, original
+# flags (none) kept.
+printf 'im\n' > "$E/im"
+hg -- bash -c "mv $E/im $C/im; chattr +i $C/im"
+TX3=$(basename "$(txdir)")
+lsattr "$C/im" | grep -q '^----i' || die "chattr +i in the session did not stick"
+rc=0; "$HG_BIN" rollback --state-dir "$STATE" "$TX3" -v > "$S/rb3" 2>&1 || rc=$?
+cat "$S/rb3"
+[ $rc = 0 ] || die "rollback of an immutable moved file: exit $rc"
+[ "$(cat "$E/im")" = im ] && [ ! -e "$C/im" ] || die "immutable file not moved back"
+lsattr "$E/im" | grep -q '^----i' && die "immutable flag left on the moved-back file"
 echo "classes-capture ok"

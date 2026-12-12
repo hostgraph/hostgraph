@@ -172,6 +172,28 @@ pub const Range = struct {
     }
 };
 
+pub const Move = struct { from: []const u8, to: []const u8, exchange: bool, seq: u64 };
+
+/// The name `path` had before the renames in `moves` with a seq below
+/// `seq` (all of them for maxInt): what a pre-session object first seen
+/// there was called before the session moved it (a file edited after `mv
+/// /etc/app /var/cache/app` is an /etc file).
+pub fn unmovedBefore(a: std.mem.Allocator, moves: []const Move, path: []const u8, seq: u64) ![]const u8 {
+    var p = path;
+    var i = moves.len;
+    while (i > 0) {
+        i -= 1;
+        const mv = moves[i];
+        if (mv.seq >= seq) continue;
+        if (std.mem.eql(u8, p, mv.to) or isBeneath(p, mv.to)) {
+            p = try std.mem.concat(a, u8, &.{ mv.from, p[mv.to.len..] });
+        } else if (mv.exchange and (std.mem.eql(u8, p, mv.from) or isBeneath(p, mv.from))) {
+            p = try std.mem.concat(a, u8, &.{ mv.to, p[mv.from.len..] });
+        }
+    }
+    return p;
+}
+
 pub const Model = struct {
     arena: std.heap.ArenaAllocator,
     meta: Value,
@@ -180,6 +202,8 @@ pub const Model = struct {
     /// Names at the end of the replay: path -> object.
     names: std.StringHashMapUnmanaged(u32) = .empty,
     notes: std.ArrayList(Note) = .empty,
+    /// The session's renames, in log order.
+    moves: std.ArrayList(Move) = .empty,
     /// Lines that could not be parsed; a final line without newline.
     bad_lines: usize = 0,
     partial_tail: bool = false,
@@ -371,29 +395,11 @@ const Replay = struct {
     by_id: std.StringHashMapUnmanaged(u32) = .empty,
     /// Created objects by the seq of their create event (for `identity`).
     by_create: std.AutoHashMapUnmanaged(u64, u32) = .empty,
-    /// Renames replayed so far, in order: a pre-session object first seen
-    /// beneath a renamed directory had the name these give back.
-    moves: std.ArrayList(Move) = .empty,
-
-    const Move = struct { from: []const u8, to: []const u8, exchange: bool };
-
     /// The name `path` had before the renames replayed so far: a
-    /// pre-session object first seen at `path` was there (for path classes
-    /// and the original name: a file in /etc/app edited after `mv /etc/app
-    /// /var/cache/app` is an /etc file).
+    /// pre-session object first seen at `path` was there (path classes and
+    /// the original name judge it by that).
     fn unmoved(r: *Replay, path: []const u8) ![]const u8 {
-        var p = path;
-        var i = r.moves.items.len;
-        while (i > 0) {
-            i -= 1;
-            const mv = r.moves.items[i];
-            if (std.mem.eql(u8, p, mv.to) or isBeneath(p, mv.to)) {
-                p = try std.mem.concat(r.a, u8, &.{ mv.from, p[mv.to.len..] });
-            } else if (mv.exchange and (std.mem.eql(u8, p, mv.from) or isBeneath(p, mv.from))) {
-                p = try std.mem.concat(r.a, u8, &.{ mv.to, p[mv.from.len..] });
-            }
-        }
-        return p;
+        return unmovedBefore(r.a, r.m.moves.items, path, std.math.maxInt(u64));
     }
 
     fn newObj(r: *Replay, o: Obj) !u32 {
@@ -677,7 +683,7 @@ const Replay = struct {
                     replaced = try r.objAt(e, to, e.toBefore(), "to_id");
                 }
                 e.to_obj = replaced;
-                try r.moves.append(r.a, .{ .from = path, .to = to, .exchange = exchange });
+                try m.moves.append(r.a, .{ .from = path, .to = to, .exchange = exchange, .seq = e.seq });
                 if (exchange) {
                     // Swap the two trees through a temporary name.
                     const tmp = try std.fmt.allocPrint(r.a, "\x00xchg{d}", .{e.seq});

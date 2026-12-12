@@ -52,7 +52,7 @@ hostgraph: checkpoint 1 "port changed" (seq 9)
 [hgr a1b2c3] # mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
 [hgr a1b2c3] # setfacl -m u:nobody:r key.pem; chattr +i site.conf; rm legacy.conf
 [hgr a1b2c3] # exit
-hostgraph: session a1b2c3 ended: 4 steps with changes, 5 originals saved.
+hostgraph: session a1b2c3 ended: 4 steps with changes, 4 originals saved.
 hostgraph: see 'hostgraph show a1b2c3 --tree'.
 # hostgraph rollback a1b2c3 --to "port changed"
 rolling back a1b2c3 (shell, root, started 2026-12-10 10:15:02 CET) to checkpoint 1 "port changed": 8 actions
@@ -67,8 +67,9 @@ rollback transaction 20261210T102101.022Z-7a8b9c (hostgraph show 7a8b9c)
 The first rollback undoes steps 4 and 5 (the checkpoint's state of
 `site.conf` is the one after `sed`, saved again at its first touch after
 the checkpoint); the second plans only steps 1 and 2 and reads what the
-first one left from its `final` events. Five originals: `site.conf`
-twice, once per capture interval. (The step already done: `restore
+first one left from its `final` events. Four originals: `site.conf`
+twice, once per capture interval. (Five in 2a: `/root/.bash_history` was
+copied too; since step 9 it is record-only.) (The step already done: `restore
 site.conf`, whose only change after the checkpoint was `chattr +i`; once
 `clear +i` has run there is nothing left to restore. A dry run cannot see
 that and counts it as to do.)
@@ -1305,21 +1306,56 @@ As built (step 9):
   tree's class). Proposed, not done: ucf's state and
   `deb-systemd-helper-*` to `dpkg-db` (steps 10, 11); runtime
   configuration in `/run` restored while `boot_id` is unchanged (11, 13).
-- Record-only capture is decided in `Handler.snap` by the object's path,
+- Record-only capture is decided by `Handler.recordOnlyAt` from the object's path,
   with the exceptions in `docs/events.md` -> Record-only paths (nlink > 1,
   directories whose subtree may hold restorable paths, renames between
   classes, objects moved there from a restorable path).
 - Found on the way: the planner judged a pre-session object by the path
   it was first seen at; a file edited after its directory moved from
   `/etc` into a never-restored tree was left as "cache". It now maps that
-  path back through the session's renames (`model.zig` `unmoved`).
+  path back through the session's renames (`model.zig` `unmovedBefore`);
+  a file the session created beneath such a directory is removed by the
+  same rule (it would be left in `/etc` once the directory is back).
+- An object left at a never-restored path has a `final` without hash,
+  xattrs or flags: a restore or remove step finds a change after the
+  session by type, mode, owner, size and mtime; i/a flags at session end
+  come from the session's `setattr` events (`classes-capture` checks
+  both). A move-back checks identity only, as for any moved object: a
+  file the session only moved is moved back with edits made after it.
 - "`show` unchanged" holds for what is listed and where; a record-only
   file's detail is now its size before and after (`changed, 3B → 5B
   (content not copied)`) instead of line counts, and it is not counted as
   a saved original.
-- D8 (group commit) is implemented on a separate branch and measured
-  (`docs/notes.md` -> Record-only classes); `main` still syncs record-only
-  events until the invariant 1 wording is approved.
+- D8 (group commit) is implemented on the branch `d8-record-only-sync`,
+  measured (`docs/notes.md` -> Record-only classes) and green on the
+  matrix; `main` still syncs record-only events until the invariant 1
+  wording below is approved.
+
+Proposed invariant 1 (D8), replacing its first paragraph in `CLAUDE.md`
+(the sub-bullets stay; "Group-committed events" gains "events of
+record-only paths"):
+
+> 1. **Write-ahead.** An event must be durable before the syscall
+>    continues if losing it could make rollback lose, overwrite or
+>    misplace anything that existed before the session and that rollback
+>    restores: captured originals, and unlink/rename/rmdir/setxattr/setattr
+>    (inode flags) whose source or destination existed before the session.
+>    Events that only touch objects created during the session (e.g.
+>    foo.dpkg-new -> foo when foo did not exist; unlink of a file created
+>    in the session) are group-committed; losing them can only leave
+>    leftover objects after rollback. So are events whose paths are all
+>    record-only (log, runtime, shell-history, cache, app-data: never
+>    restored, no original copied): losing one loses only the record of a
+>    change rollback leaves as it is. An event that also involves a
+>    restorable object (a rename between classes, a file with another
+>    name, a directory whose subtree may hold restorable paths) is
+>    synced, and its capture follows the restorable end.
+
+Invariant 3 ("never silently lose an original") would read, with the same
+change: "If we cannot save it (too large, unreadable, special file,
+race), emit an `uncaptured` event with the reason. Record-only paths are
+not saved by design; their events say so (`record_only`)." Not changed
+yet either.
 
 ### 10. Packages
 

@@ -393,7 +393,9 @@ Per traced run (identical across runs):
 **D8** (record-only events group-committed; code ready, waiting for the
 invariant 1 wording): same benchmark on hg-u24 6.8 with that build: plain
 8.52 s, `group` 10.09 s (+18%), synced events 58 -> 18 (fsync time in
-synced events 187 -> 59 ms), 71 events deferred as record-only. About
+synced events 187 -> 59 ms): 40 events newly group-committed (of 71
+record-only events a sync rule applies to, 31 were already
+group-committed as objects created in the session). About
 0.13 s of fsync per install; the rest of the difference is within the
 ±0.5 s noise of the plain baseline.
 

@@ -102,8 +102,14 @@ Rules:
 
 - **Path classes** (`src/pathclass.zig`, `docs/path-classes.md`): `log`,
   `runtime`, `shell-history`, `cache`, `app-data` and Hostgraph's state
-  dir are never restored, judged by an object's original name; they are
-  listed as "left as they are".
+  dir are never restored, judged by an object's original name: the name
+  it had before the session's renames (a file in `/etc/app` edited after
+  `mv /etc/app /var/cache/app` is an `/etc` file). A name the session
+  created is removed if its path, or that path mapped back through the
+  session's earlier renames, is restorable (a file created in
+  `/var/cache/app` above goes, or it would be left in `/etc/app`). What is
+  not restored is listed as "left as they are". Their originals are not
+  copied (record-only, `docs/events.md` -> Record-only paths).
 - An original whose content was not saved (`uncaptured`: over
   `--max-copy-size`, unreadable, a special file) is left as it is and
   listed; the session's object stays where the original was.
@@ -445,6 +451,11 @@ what it leaves as it is and what it does not cover.
 - Writes through fds opened before the session (inherited) and through
   `mmap` after the fd is closed are not seen; files restored from a
   `held` copy can contain part of a write.
+- An object the session left at a record-only path (an `/etc` file moved
+  into `/var/cache`) has a `final` without content hash, xattrs or flags:
+  a change after the session is found by type, mode, owner, size and
+  mtime only. Same size with the mtime put back (`touch -r`) is not seen
+  as a change, and the rollback overwrites it.
 - Record-only ioctls (btrfs subvolumes and snapshots, labels, fs-verity,
   encryption policy, ...), kernel modules, mounts and traffic control are
   recorded, not rolled back.

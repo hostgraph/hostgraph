@@ -279,7 +279,9 @@ later". `meta.json` `stats`: `record_only` (first touches not copied),
 
 Rollback judges a pre-session object by the name it had before the
 session's renames (an object first seen beneath a renamed directory is
-mapped back through them), so the planner and capture agree.
+mapped back through them), and a name the session created by the path it
+would have once those renames are undone, so the planner and capture
+agree (`docs/rollback.md` -> Rules).
 
 ## End state (`final`)
 
