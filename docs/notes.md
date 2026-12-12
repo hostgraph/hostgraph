@@ -446,13 +446,15 @@ not handle.
 
 **What step 11 costs a session** (release builds, median of 10-15 runs,
 the binary before step 11 against the one after, state dir on the root
-fs):
+fs; "one file written" and the script column with the committed code,
+the other columns partly with the build before rollback.sh's restart
+list reused the end snapshot, which changes neither):
 
 | Machine (active services / units) | `trace -- true` | 3 checkpoints | one file written | `rollback TX --script` alone | one snapshot |
 |---|---|---|---|---|---|
-| hg-sandbox (60 / 448) | 29 -> 99 ms | 48 -> 225 ms | 44-55 -> 447-470 ms | 15.7 -> 351 ms | 29 ms |
-| hg-u24 (55 / 430) | 25-31 -> 93 ms | 59 -> 212 ms | 48-50 -> 349-381 ms | 10.5 -> 258 ms | 27 ms |
-| hg-deb13 (36 / 284) | 23-33 -> 82-84 ms | 56 -> 184 ms | 46-48 -> 317-337 ms | 9.4 -> 228 ms | 25 ms |
+| hg-sandbox (60 / 448) | 29 -> 99 ms | 48 -> 225 ms | 55 -> 447 ms | 15.7 -> 351 ms | 29 ms |
+| hg-u24 (55 / 430) | 25-31 -> 93 ms | 59 -> 212 ms | 48 -> 349 ms | 10.5 -> 258 ms | 27 ms |
+| hg-deb13 (36 / 284) | 23-33 -> 82-84 ms | 56 -> 184 ms | 46 -> 317 ms | 9.4 -> 228 ms | 25 ms |
 
 A snapshot (start, end, each checkpoint) is `list-units --all` (17-24 ms
 here) plus reading the links and two fsyncs. The session end of a session
@@ -492,9 +494,10 @@ during the rollback, the boot unit finishes it): `late` crashes at the
 20th file step (stops and disables done), `early` before any unit
 action (the boot starts unit a from the session's enabling link; the
 recovery disables it and stops it, which cancels that start). bin early,
-nobin early and bin late pass on hg-sandbox, hg-u24 and hg-deb13; nobin
-late passed on all three with the code before the run-config verify
-fix. Each time: a disabled and inactive, b enabled and started ("its
+nobin early and bin late pass on hg-sandbox, hg-u24 and hg-deb13 with
+the committed code; nobin late passed on all three with an earlier
+build (after the run-config verify fix, before the restart-list change
+and the `before-units` failpoint). Each time: a disabled and inactive, b enabled and started ("its
 enablement went back"), c unmasked, d inactive, the drop-in in /run gone
 with the boot and not counted as a mismatch, 40 files restored.
 
@@ -503,7 +506,7 @@ A unit the session started that did not stay up (inactive before,
 starts it again is followed by a stop. Seen in `rb-pkg-upgrade`, whose
 loop of sessions restarts the test package's service: systemd's start
 rate limit (default 5 starts in 10 s) fails the 6th start. Reproducer
-(hg-sandbox, systemd 259): a unit in `/run/systemd/system`, seven
+(hg-sandbox systemd 259, hg-u24 255, hg-deb13 257, same result): a unit in `/run/systemd/system`, seven
 `systemctl restart` in a row: the 6th and 7th fail ("start of the
 service was attempted too often"), `ActiveState=failed`,
 `Result=start-limit-hit`. The scenario runs `systemctl reset-failed`

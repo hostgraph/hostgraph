@@ -112,7 +112,7 @@ Nothing.
 
 - Session-end cost of step 11 (`docs/notes.md` -> Units): `trace --
   true` 25–30 -> 82–99 ms (two snapshots), a session writing one file
-  44–55 -> 317–470 ms, nearly all of it rollback.sh's restart list. Options:
+  46–55 -> 317–447 ms, nearly all of it rollback.sh's restart list. Options:
   (a) keep it; (b) rollback.sh restarts only units whose own files or
   package files it puts back (no `systemctl show` at session end), the
   binary keeps the full check; (c) rollback.sh decides restarts when it
