@@ -5,7 +5,9 @@
 # equals an uninterrupted rollback (the tree as before the session), the
 # same rollback transaction was continued (one, resumes=1), every step that
 # acted has exactly one rb_done, no .hostgraph-rb-* temp is left and the
-# pending marker is gone. Also: `hostgraph rollback TX` resumes too, and a
+# pending marker is gone; h1 and h2, one inode broken by `sed -i` on h1,
+# are one inode again (the original put back as a link of h2, step 8).
+# Also: `hostgraph rollback TX` resumes too, and a
 # crash before the marker's removal leaves recover only the marker to remove.
 source "$E2E/lib.sh"
 setup rb-resume
@@ -22,6 +24,8 @@ printf 'listen 80\n' > "$D/site.conf"
 printf 'app\n' > "$D/app.conf"
 printf 'a\n' > "$D/conf.d/a.conf"
 printf 'legacy\n' > "$D/legacy.conf"
+printf 'shared\n' > "$D/h1"
+ln "$D/h1" "$D/h2"
 touch -h -d '2021-03-04 05:06:07.123456789' "$D"/* "$D"/conf.d/*
 treefp "$D" > "$S/before.fp"
 mkdir -p "$S/runs"
@@ -33,7 +37,8 @@ chmod 600 app.conf
 mv conf.d conf.d.old && mkdir conf.d && cp -p conf.d.old/a.conf conf.d/
 chattr +i site.conf
 rm legacy.conf
-ln -s app.conf link"
+ln -s app.conf link
+sed -i s/shared/x/ h1"
 
 # A fresh state dir per case: session, then (STATE, TX) for the rollback.
 session() {
@@ -49,6 +54,7 @@ session() {
 check() {
     treefp "$D" | diff "$S/before.fp" - >&2 || die "$1: tree differs from an uninterrupted rollback"
     if find "$E" -name '.hostgraph-rb-*' | grep -q .; then find "$E" -name '.hostgraph-rb-*' >&2; die "$1: temp files left"; fi
+    linked "$D" h1 h2 || die "$1: h1 and h2 are not one inode"
     CASE=$1 RESUMES=$2 python3 - <<'PY'
 import json, os
 case = os.environ["CASE"]
@@ -108,6 +114,9 @@ else
     rb "$TX" > "$S/plain.out" || { cat "$S/plain.out"; die "plain rollback failed"; }
 fi
 check plain 0
+# h1's original came back as a link of h2, not as a copy.
+RID=$(ls "$STATE/tx" | LC_ALL=C sort | grep -v "^$TX\$" | tail -n 1)
+grep -q "\"op\":\"link\".*\"target\":\"$D/h2\"" "$STATE/tx/$RID/events.jsonl" || die "no link of h2 in the rollback log"
 echo "plan: $N steps, uninterrupted rollback ok"
 
 crashed=0
