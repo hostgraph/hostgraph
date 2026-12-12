@@ -14,9 +14,9 @@
 #                              in the background so that it crashes the
 #                              machine (sysrq b, no sync):
 #     POINT                    at failpoint POINT (after-wal, after-temp-write,
-#                              after-rename, before-rb-done,
-#                              before-pending-removal) of a random step
-#                              that reaches it
+#                              after-rename, before-rb-done) of a random step
+#                              that reaches it, or at after-end-times or
+#                              before-pending-removal (once per rollback)
 #     random                   after a random delay within the reference
 #                              rollback's duration
 #     nobin-POINT              as POINT, run from a copy of the binary that
@@ -229,7 +229,8 @@ cmd_arm() {
     esac
     if [ "$point" = random ]; then
         at=""
-    elif [ "$point" = before-pending-removal ]; then
+    elif [ "$point" = before-pending-removal ] || [ "$point" = after-end-times ]; then
+        # Once per rollback, not per step.
         at=$point
     else
         local cand

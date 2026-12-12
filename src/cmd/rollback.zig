@@ -356,7 +356,7 @@ const ChainSource = struct {
                 return .{ .refused = std.fmt.allocPrint(aa, "rollback {s} was finished by rollback.sh, which records nothing; the state it left cannot be rebuilt: {s}", .{ r, what }) catch "finished by rollback.sh" };
             }
         }.f;
-        const end_ms = view.completedEndMs(s.state_dir, pr.id) orelse return why(a, rs, "its completed record has no end time");
+        const end_ns = view.completedEndNs(s.state_dir, pr.id) orelse return why(a, rs, "its completed record has no end time");
         const cp = checkpointIn(pr.meta) orelse return why(a, rs, "its meta.json names no checkpoint");
         const m = model.loadRange(a, s.meta, s.events, .{ .after = cp.seq, .until = until, .later = later }) catch return why(a, rs, "the session's log cannot be replayed");
         const p = planmod.plan(m, .{}) catch return why(a, rs, "out of memory");
@@ -366,7 +366,14 @@ const ChainSource = struct {
         loadSuccessors(a, &r, s.state_dir, s.ids, s.id);
         keepTimesDecisions(&r, p, pr.meta);
         _ = r.check() catch |e| return why(a, rs, std.fmt.allocPrint(a, "checking its plan failed: {s}", .{@errorName(e)}) catch "checking its plan failed");
-        const out_b = r.endState(end_ms) catch |e| return why(a, rs, std.fmt.allocPrint(a, "reading its paths failed: {s}", .{@errorName(e)}) catch "reading its paths failed");
+        // The coarser of the ticks that may have stamped the files: the
+        // session's, the rollback's (its binary run) and this kernel's.
+        var res = sys.coarseResolutionNs();
+        if (exec.recordedResolution(m)) |x| res = @max(res, x);
+        if (pr.meta.get("clock")) |c| if (Value.int(c.get("coarse_res_ns"))) |x| {
+            res = @max(res, x);
+        };
+        const out_b = r.endState(end_ns, exec.ctimeWindow(res)) catch |e| return why(a, rs, std.fmt.allocPrint(a, "reading its paths failed: {s}", .{@errorName(e)}) catch "reading its paths failed");
         return .{ .ok = out_b };
     }
 };

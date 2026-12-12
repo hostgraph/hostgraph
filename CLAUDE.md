@@ -291,14 +291,16 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 - **Full metadata with every original** (implemented): atime/mtime/ctime
   (ctime cannot be restored), all xattrs including `security.*` and POSIX
   ACLs, inode flags and xflags/project id.
-- **Regenerable paths are recorded but never copied**: apt's
+- **Regenerable paths are recorded but never copied** (copying stops in
+  2b, step 9; until then they are copied and only not restored): apt's
   `/var/cache/apt/pkgcache.bin` and `srcpkgcache.bin`, `/var/lib/apt/lists/`.
   Their events say so explicitly; rollback does not restore them.
 - **What rollback restores is decided by path class** (`src/pathclass.zig`,
   `docs/path-classes.md`): `system` restored, `dpkg-db` restored together
-  with packages, `log`, `runtime`, `shell-history`, `cache` and `app-data`
-  never restored, `cache` originals not copied. Capture and rollback use the
-  same table as `show`.
+  with packages (2b), `log`, `runtime`, `shell-history`, `cache` and
+  `app-data` never restored (implemented), `cache` originals not copied
+  (2b, step 9: capture does not use the classes yet). Rollback uses the
+  same table as `show`; capture will.
 
 ## Stack
 
@@ -370,11 +372,13 @@ test/
   e2e/lib.sh            # scenario helpers (setup, hg, pycheck, ...)
   e2e/hgcheck.py        # event/undo assertions used by scenarios
   e2e/hgpty.py          # drive interactive sessions through a pty (begin-* scenarios)
+  e2e/goal-2a.py        # the phase 2a Goal end to end with the default state dir (transcript)
   e2e/fingerprint.sh    # host state fingerprint for leak detection (+ .ignore)
   e2e/pkg/              # sources of hostgraph-testpkg, built with dpkg-deb
   e2e/scenarios/*.sh    # one scenario per file
   e2e/cases/*.sh        # case lists shared by scenarios (rb-ops, rb-dirrename, rb-hardlink -> rb-script)
-  crash/rollback-crash.sh  # rollback crash test (sysrq b) on the matrix, run from the Mac
+  crash/rollback-crash.sh  # rollback crash test (sysrq b) on the matrix, run from the Mac;
+                        #   logs in test/crash/logs/<run>/ (one per run, logs/latest)
   crash/node.sh         # its steps on the machine (reference, arm, check, cleanup)
   crash/workload.py     # the crash test's tree and session workload
   bench/apt-install.sh  # overhead benchmark (changes the host; test machines only)
@@ -525,7 +529,8 @@ test/remote.sh hg-u24 goal dpkg  # selected scenarios
 test/remote.sh all               # the whole kernel matrix (test/matrix/targets), summary table
 test/remote.sh hg-u24@5.15,hg-deb13 goal   # chosen targets; @kernel boots it first
 test/matrix/boot-kernel.sh hg-u24 5.15|default [--arm-only]   # switch a machine's kernel, verified
-[CRASH_TO=1] test/crash/rollback-crash.sh all [RANDOM [NOBIN [FAILPOINTS]]]   # rollback crash test: sysrq b, boot recovery (crashes the machines); CRASH_TO=1: rollback --to 1, then full
+[CRASH_TO=1] [CRASH_FAILPOINTS="..."] test/crash/rollback-crash.sh all [RANDOM [NOBIN [FAILPOINTS]]]   # rollback crash test: sysrq b, boot recovery (crashes the machines); CRASH_TO=1: rollback --to 1, then full
+python3 /root/hostgraph/test/e2e/goal-2a.py /root/hostgraph   # on a test machine: the 2a Goal, real output (uses /var/lib/hostgraph, /etc/hostgraph-test/demo)
 test/machines/provision.sh ALIAS ROLE        # bring a recreated machine to a known state
 sudo test/e2e/run.sh [name...]   # the same, when already on a test machine
 test/bench/apt-install.sh [PKG] [RUNS]  # overhead benchmark, on a test machine only

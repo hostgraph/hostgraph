@@ -257,14 +257,38 @@ pub fn completedStatus(state_dir: []const u8, id: []const u8, buf: []u8) ?[]cons
 
 /// The `end` in a rollback transaction's `completed` record (UTC,
 /// seconds), as milliseconds since the epoch; null without one.
-pub fn completedEndMs(state_dir: []const u8, id: []const u8) ?i64 {
+pub fn completedEndNs(state_dir: []const u8, id: []const u8) ?i64 {
     var pb: [4096]u8 = undefined;
     const p = std.fmt.bufPrintSentinel(&pb, "{s}/tx/{s}/completed", .{ state_dir, id }, 0) catch return null;
     var buf: [1024]u8 = undefined;
     const body = sys.readFile(p, &buf) catch return null;
+    return completedEnd(body);
+}
+
+/// The end of a `completed` record in nanoseconds: `end_ns` when the
+/// script's date had %N, else the start of the second `end` names (the
+/// earliest it can mean: a later rollback errs toward conflicts).
+pub fn completedEnd(body: []const u8) ?i64 {
+    var secs: ?i64 = null;
     var it = std.mem.splitScalar(u8, body, '\n');
-    while (it.next()) |l| if (std.mem.startsWith(u8, l, "end=")) return model.parseTsMs(l["end=".len..]);
-    return null;
+    while (it.next()) |l| {
+        if (std.mem.startsWith(u8, l, "end_ns=")) {
+            const v = l["end_ns=".len..];
+            const n = std.fmt.parseInt(i64, v, 10) catch 0;
+            if (n > 0) return n;
+        } else if (std.mem.startsWith(u8, l, "end=")) {
+            if (model.parseTsMs(l["end=".len..])) |ms| secs = @divFloor(ms, 1000);
+        }
+    }
+    return if (secs) |s| s * std.time.ns_per_s else null;
+}
+
+test "completedEnd" {
+    const t = std.testing;
+    try t.expectEqual(@as(?i64, 1_765_400_000_123_456_789), completedEnd("v=1\nend=2025-12-10T20:53:20Z\nend_ns=1765400000123456789\n"));
+    try t.expectEqual(@as(?i64, 1_765_400_000_000_000_000), completedEnd("v=1\nend=2025-12-10T20:53:20Z\nend_ns=\n"));
+    try t.expectEqual(@as(?i64, 1_765_400_000_000_000_000), completedEnd("end=2025-12-10T20:53:20Z\nend_ns=x\n"));
+    try t.expectEqual(@as(?i64, null), completedEnd("v=1\nstatus=finished\n"));
 }
 
 fn freeTx(gpa: std.mem.Allocator, m: *model.Model) void {

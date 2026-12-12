@@ -374,6 +374,9 @@ treefp "$D" | diff "$S/p-before.fp" - >&2 \
     || die "tree differs after --pending (the directory's times too)"
 grep -qx 'status=finished' "$STATE/tx/$RID/completed" || { cat "$STATE/tx/$RID/completed"; die "no completion record"; }
 grep -qx 'by=rollback.sh' "$STATE/tx/$RID/completed" || die "completion record: by"
+# The end in nanoseconds (GNU date and uutils have %N): what a later
+# rollback compares ctimes with.
+grep -qx 'end_ns=[0-9]\{19\}' "$STATE/tx/$RID/completed" || { cat "$STATE/tx/$RID/completed"; die "completion record: end_ns"; }
 [ -e "$STATE/tx/$TX/completed" ] && die "completion record in the session's transaction"
 "$HG_BIN" list --state-dir "$STATE" > "$S/list.out"
 grep "${TX##*-}" "$S/list.out" | grep -q 'rolled back' || { cat "$S/list.out"; die "list: the session not shown rolled back"; }

@@ -289,11 +289,14 @@ then rebuilds that rollback's plan exactly as it made it (the same
 session events, checkpoint and chain), checks it against the host, and
 takes the state it left from the host now: for every step found done as
 planned, its paths (and the parents of steps that change directory
-entries), except paths whose ctime is after the script's end (the
-`completed` record's `end`, whole seconds). A path that does not
+entries), except paths whose ctime is not clearly before the script's
+end. The end is the `completed` record's `end_ns`; file times lag that
+clock by up to about two coarse-clock ticks, so a ctime within 3 ticks
++ 1 ms before the end (the window crashed sessions use) could be a
+change made after the script, and counts as one. A path that does not
 qualify keeps the state the session left as its expectation, so a later
 step there is a conflict (or keeps a directory's times) rather than
-overwriting a change. The rollback says so in its header: "from the
+overwriting a change: when in doubt, a conflict. The rollback says so in its header: "from the
 state rollback X (...) left: finished by rollback.sh, which records
 nothing; rebuilt from its plan and the host now". An incomplete
 `completed` (exit 4) is refused like an incomplete rollback.
@@ -447,5 +450,8 @@ what it leaves as it is and what it does not cover.
   recorded, not rolled back.
 - `syncfs` barriers make a rollback slow on a host with heavy unrelated
   writes (Batches).
-- After a rollback `rollback.sh` finished, a later rollback trusts paths
-  changed in the same second as the script's end (Chains).
+- After a rollback `rollback.sh` finished, a later rollback treats paths
+  the script changed in its last few milliseconds (the coarse-clock
+  window before its end) as changed after it: conflicts there are
+  possible, never an overwrite (Chains). A clock stepped backwards after
+  the script ran defeats the ctime comparison.

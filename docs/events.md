@@ -504,9 +504,14 @@ finishes (exit 0 or 4) writes `completed` into the rollback's transaction
 directory (the marker's `rollback`; never the session's), synced and
 renamed into place, then removes the marker. `completed` is `key=value`
 lines: `v=1`, `by=rollback.sh`, `status` (`finished` or `incomplete`),
-`exit_code`, `end` (UTC, seconds, written after the script's last
-change: a later rollback of the session trusts paths with a ctime up to
-that second), `done`, `already`, `skipped`, `verified`. The script appends nothing to `events.jsonl`, and
+`exit_code`, `end` (UTC, seconds), `end_ns` (the same moment in
+nanoseconds since the epoch, from `date +%s%N`; empty when `date` has no
+`%N`), `done`, `already`, `skipped`, `verified`. Both are taken after the
+script's last change: a later rollback of the session trusts a path's
+state only if its ctime is earlier than `end_ns` minus the coarse clock's
+window (3 ticks + 1 ms, the coarser of the session's, the rollback's and
+the running kernel's tick); without `end_ns`, the start of `end`'s
+second stands for it. The script appends nothing to `events.jsonl`, and
 `meta.json` keeps the binary's `running` or `interrupted`; `list`,
 `show` (`finished by rollback.sh`, JSON `finished_by`), `recover` and
 `rollback TX` take `completed` as the rollback's end. A resumed run (`hostgraph recover`, the boot unit, or
@@ -531,7 +536,8 @@ rollback's restored copy). An earlier rollback that `rollback.sh
 --pending` finished has no `final` events: its plan is rebuilt from TX's
 events and checked against the host, and the paths of its steps found
 done, unchanged (ctime) since the `completed` record's `end`, stand in
-for them with their state now (`docs/rollback.md` -> Chains). Refused
+for them with their state now (`docs/rollback.md` -> Chains; ctimes
+compared with `completed` as described there). Refused
 (exit 2): a rollback of TX to a later point than an earlier one went to;
 one further back while the latest rollback to a later point is not
 finished (`incomplete`, or a `completed` with `status=incomplete`)

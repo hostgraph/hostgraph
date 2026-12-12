@@ -1675,7 +1675,12 @@ pub const Run = struct {
     /// the script's end (`end_ms`, whole seconds): those keep the state the
     /// session left, so a later step finds them changed (a conflict, or a
     /// directory's times kept).
-    pub fn endState(r: *Run, end_ms: i64) Error![]const u8 {
+    /// The state a rollback finished by `rollback.sh` left, as `final`
+    /// events: the paths of the steps found done, as they are now, if
+    /// their ctime is clearly before the script's end (`end_ns`, minus the
+    /// coarse clock's window: a ctime within it may be a change after the
+    /// script; such a path keeps its earlier expectation, a conflict).
+    pub fn endState(r: *Run, end_ns: i64, window_ns: i64) Error![]const u8 {
         var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
         for (r.p.steps, r.status) |s, st| {
             if (st.tag != .done or st.why.len > 0) continue;
@@ -1692,12 +1697,11 @@ pub const Run = struct {
                 },
             }
         }
-        const end_sec = @divFloor(end_ms, 1000);
         var out: std.ArrayList(u8) = .empty;
         for (paths.keys()) |p| {
             var id: ?event.Id = null;
             const st = r.host.finalState(p, &id) catch continue;
-            if (st) |b| if (b.ctime) |ct| if (ct.sec > end_sec) continue;
+            if (st) |b| if (b.ctime) |ct| if (!beforeEnd(ct, end_ns, window_ns)) continue;
             const e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 0, .chain = &.{}, .op = .final, .path = p, .state = st, .id = id };
             try event.encode(&out, r.a, e);
             try out.append(r.a, '\n');
@@ -1809,6 +1813,24 @@ fn changedSince(ctime: event.Time, last_ts: []const u8, window_ns: i64) bool {
     const last_ms = vmodel.parseTsMs(last_ts) orelse return true;
     const c = ctime.sec * 1_000_000_000 + @as(i64, ctime.nsec);
     return c >= last_ms * 1_000_000 - window_ns;
+}
+
+/// A ctime clearly before `end_ns`: earlier than the coarse clock's
+/// window before it. File times lag the clock that took `end_ns`, so a
+/// change after it can carry a ctime up to the window before it.
+fn beforeEnd(ctime: event.Time, end_ns: i64, window_ns: i64) bool {
+    const c = ctime.sec * 1_000_000_000 + @as(i64, ctime.nsec);
+    return c < end_ns - window_ns;
+}
+
+test "beforeEnd: the window errs toward conflict" {
+    const t = std.testing;
+    const w = ctimeWindow(4_000_000); // 13 ms
+    const end: i64 = 100 * 1_000_000_000;
+    try t.expect(beforeEnd(.{ .sec = 99, .nsec = 900_000_000 }, end, w));
+    try t.expect(!beforeEnd(.{ .sec = 99, .nsec = 990_000_000 }, end, w)); // 10 ms before: may be after
+    try t.expect(!beforeEnd(.{ .sec = 100, .nsec = 0 }, end, w));
+    try t.expect(!beforeEnd(.{ .sec = 101, .nsec = 0 }, end, w));
 }
 
 /// An event at `ts` is within the window before the last event.

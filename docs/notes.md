@@ -143,6 +143,18 @@ hg-u24@5.15      5.15.227-0515227-generic      61    0    3  clean        1m26s
 hg-deb13         6.12.118+deb13-cloud-amd64    62    0    2  clean        1m01s
 ```
 
+End of phase 2a (66 scenarios; skips: `xattrat`, `file-setattr` where the
+syscalls are absent, `landlock` on ABI 1; hg-sandbox's `rb-script` alone
+takes ~2.4 min, uutils):
+
+```
+target           kernel                      pass fail skip  leak          time
+hg-sandbox       7.0.0-38-generic              66    0    0  clean        3m26s
+hg-u24@default   6.8.0-151-generic             64    0    2  clean        2m11s
+hg-u24@5.15      5.15.227-0515227-generic      63    0    3  clean        2m28s
+hg-deb13         6.12.118+deb13-cloud-amd64    64    0    2  clean        2m05s
+```
+
 E2E scratch and state dirs are in `/var/tmp/hg-e2e` (disk-backed on every
 machine; `/tmp` is tmpfs on hg-sandbox and hg-deb13). The runner refuses to
 start if that dir is on tmpfs; a scenario can opt in with
@@ -817,12 +829,14 @@ Capture and correctness:
   (step, dev, ino, btime) to its `completed`; `rollback.sh` reads the
   latest `completed` of each `--to` and accepts those identities as the
   session's end state for that step's object.
-- **Rebuilt end state trusts the second of the script's end.** The
-  binary takes a path's state from the host when its ctime is not after
-  the `completed` record's `end` (whole seconds): a change in the same
-  second as the script's end, or after a clock step backwards, counts as
-  the script's. Content changes are still caught (a done step's check
-  compares content); directory times and metadata are not.
+- **Rebuilt end state and the clock.** The binary takes a path's state
+  from the host only when its ctime is earlier than the `completed`
+  record's `end_ns` minus the coarse-clock window (3 ticks + 1 ms, as for
+  crashed sessions): the script's changes in its last milliseconds count
+  as changed after it (a possible conflict, never an overwrite). A clock
+  stepped backwards after the script ran makes later changes look like
+  the script's; content changes are still caught then (a done step's
+  check compares content), directory times and metadata are not.
 - **`final` for directories moved by an ancestor** (below) is still
   missing: deferred, it changes the supervisor's session end and the
   crash workload's expected counts (`no_final`), so it is its own change.

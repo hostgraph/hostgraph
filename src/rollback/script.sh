@@ -2668,9 +2668,13 @@ finish_pending() {
 		return 0
 	fi
 	_fp_d=$RTX_DIR
+	# The end, after the last change: in seconds, and in nanoseconds where
+	# date has %N (a later rollback trusts only ctimes clearly before it).
+	_fp_ns=$(date -u +%s%N 2>/dev/null) || _fp_ns=
+	case $_fp_ns in '' | *[!0-9]*) _fp_ns= ;; esac
 	if ! {
-		printf 'v=1\nby=rollback.sh\nstatus=%s\nexit_code=%s\nend=%s\ndone=%s\nalready=%s\nskipped=%s\nverified=%s\n' \
-			"$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$3" "$4" "$5" "$6" > "$_fp_d/.completed.tmp" &&
+		printf 'v=1\nby=rollback.sh\nstatus=%s\nexit_code=%s\nend=%s\nend_ns=%s\ndone=%s\nalready=%s\nskipped=%s\nverified=%s\n' \
+			"$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$_fp_ns" "$3" "$4" "$5" "$6" > "$_fp_d/.completed.tmp" &&
 			syncp "$_fp_d/.completed.tmp" &&
 			mv -f -T -- "$_fp_d/.completed.tmp" "$_fp_d/completed" &&
 			syncp "$_fp_d"

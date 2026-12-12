@@ -11,7 +11,8 @@
 # test/matrix/targets). Per target: an uninterrupted reference rollback,
 # then crashes of a rollback of the workload session with sysrq b (no
 # sync): each failpoint once (after-wal, after-temp-write, after-rename,
-# before-rb-done, before-pending-removal; FAILPOINTS 0 skips them), then
+# before-rb-done, after-end-times, before-pending-removal;
+# CRASH_FAILPOINTS="..." runs only those; FAILPOINTS 0 skips them), then
 # RANDOM (default 20) at a random delay; then NOBIN (default 3) at a
 # failpoint after the hostgraph binary was removed, so the boot unit
 # falls back to rollback.sh --pending. The defaults are phase 2's "Done
@@ -36,14 +37,19 @@
 # Targets on one machine run one after the other, machines in parallel. On
 # alias@kernel targets GRUB's one-shot entry is set before every crash, so
 # the machine comes back on that kernel. Machines end on their default
-# kernel. Logs: test/crash/logs/. Compatible with macOS's bash 3.2.
+# kernel. Logs: test/crash/logs/<UTC time>-[to-]<pid>/ (one directory per
+# run, with run.txt: arguments and commit; logs/latest is the newest).
+# Compatible with macOS's bash 3.2.
 #
 # The machines crash many times: test machines only.
 set -uo pipefail
 
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
-LOGS=$ROOT/test/crash/logs
+# Every run in its own directory (never overwritten by a rerun), and
+# test/crash/logs/latest pointing at the newest.
+RUN=$(date -u +%Y%m%dT%H%M%SZ)-${CRASH_TO:+to-}$$
+LOGS=$ROOT/test/crash/logs/$RUN
 NODE=/root/hostgraph/test/crash/node.sh
 WAIT=${CRASH_WAIT:-1200}
 TO=${CRASH_TO:-}
@@ -68,7 +74,13 @@ aliases=$(printf '%s\n' "$targets" | sed 's/@.*//' | awk '!seen[$0]++')
 # Every test machine (for telling a provider outage from one machine's).
 all_machines=$( { printf '%s\n' "$aliases"; grep -v '^[[:space:]]*#' test/matrix/targets | awk 'NF {print $1}' | sed 's/@.*//'; } | awk 'NF && !seen[$0]++')
 
-FAILPOINT_MODES="after-wal after-temp-write after-rename before-rb-done before-pending-removal"
+FAILPOINT_MODES=${CRASH_FAILPOINTS:-after-wal after-temp-write after-rename before-rb-done after-end-times before-pending-removal}
+for m in $FAILPOINT_MODES; do
+    case " after-wal after-temp-write after-rename before-rb-done after-end-times before-pending-removal " in
+    *" $m "*) ;;
+    *) echo "CRASH_FAILPOINTS: unknown failpoint $m" >&2; exit 2 ;;
+    esac
+done
 NOBIN_MODES="nobin-after-wal nobin-after-rename nobin-before-rb-done"
 # The modes of one target, in order.
 PLAN=
@@ -100,8 +112,11 @@ peers_down() {
 
 echo "building (release)"
 zig build -Drelease || exit 1
-rm -rf "$LOGS"
-mkdir -p "$LOGS"
+[ ! -e "$LOGS" ] || { echo "rollback-crash.sh: $LOGS exists" >&2; exit 1; }
+mkdir -p "$LOGS" || exit 1
+ln -sfn "$RUN" "$ROOT/test/crash/logs/latest"
+printf 'targets=%s random=%s nobin=%s failpoints=%s to=%s commit=%s\n' "$1" "$RANDOM_N" "$NOBIN" "$FAILPOINTS" "${TO:-full}" \
+    "$(git rev-parse --short HEAD 2>/dev/null)$(git diff --quiet HEAD 2>/dev/null || echo +dirty)" > "$LOGS/run.txt"
 
 # wait_up ALIAS: until it answers; false (and OUT, a result's reasons)
 # when it does not (see the header for the budgets). Sets OUTAGE, the
