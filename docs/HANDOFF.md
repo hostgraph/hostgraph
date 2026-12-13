@@ -3,10 +3,9 @@
 ## Phase
 
 Phase 2 (rollback). Part 2a (steps 1–8, file rollback) is done and
-accepted. Part 2b (steps 9–15 and the supervised reinstall) is done:
-every step is accepted, and every "Done when (2b)" item is met (the
-report is in the conversation with the maintainer; see Works). Waiting
-for the maintainer's acceptance of 2b as a whole before phase 3.
+accepted. Part 2b (steps 9–15 and the supervised reinstall) is done and
+accepted, and with it phase 2. Phase 3 waits for the maintainer's plan;
+what phase 2 deferred to it is listed under Next.
 
 ## Works
 
@@ -58,7 +57,10 @@ The skips are kernel features the target lacks (`file_setattr`,
   targets (`rb-pkg-upgrade`).
 - The lockout Goal (`test/goal/lockout.sh`) passes on all four targets:
   SSH cut by ufw in a session, a new connection works after the rollback
-  (`docs/notes.md` -> The 2b lockout Goal).
+  (`docs/notes.md` -> The 2b lockout Goal). The script now also has a
+  process outside the session add a test table (`inet
+  hg_lockout_outside`) during it and checks that the rollback leaves it;
+  rehearsed on hg-deb13 (passes), not yet run with SSH cut.
 
 ## Does not work
 
@@ -70,17 +72,12 @@ Limits and each section's limits. Relevant now:
   `external` events unrecorded (the rollback reports the zone's
   differences). The first session after a boot pays about 0.5 s (cold
   cache).
-- `lockout.sh` does not add a rule outside the session on the host; that
-  such rules survive is shown by `rb-net-concurrent` in a network
-  namespace only.
 - Network: physical links, multipath, encap and nhid routes, and
   redefined ipset sets are reported, not put back. A crashed session's
   network changes are not known, and nothing is done after a reboot.
 - Supervised reinstall: `rollback.sh` runs the reinstall unsupervised.
   A rollback of a rollback interrupted between its parts and itself is
   not resumed at boot (`recover` prints the command; documented limit).
-- `rollback --state-dir` with a relative path prints only the usage, no
-  reason (it is refused on purpose, `src/cmd/rollback.zig`).
 - `rollback.sh` cannot hold dpkg's locks. A hard link's other names that
   the session never named are not restored. `rollback.sh --to N`
   followed by a full `rollback.sh` is a dead end without the binary.
@@ -94,13 +91,21 @@ Nothing.
 
 ## Next
 
-1. The maintainer's acceptance of 2b; then phase 3 from
-   `docs/phases/` (`try --confirm`, health checks, `blame`), once its
-   task file is given.
-2. Small items when convenient: a clear message for a relative
-   `--state-dir`; an outside rule in `lockout.sh` (needs an agreed
-   window); `final` for directories moved by an ancestor; a copy of the
-   binary for the boot unit (`docs/notes.md` → For phase 2).
+1. Phase 3, from the maintainer's plan (`try --confirm`, health checks,
+   `blame`; `docs/phases/` gets its task file).
+2. Deferred from phase 2 to phase 3 (`docs/notes.md` -> Deferred to
+   phase 3, with the details and measurements):
+   - unattended rollback after lost SSH: skip conflicts, restore access
+     first;
+   - network rollback of a crashed session (no end snapshot today);
+   - the session's snapshots in parallel (`trace -- true` 150–230 ms);
+   - one `syncfs` barrier per removed tree, not per removed directory
+     (9.3 s of the 10.1 s apache2 rollback on hg-deb13);
+   - the boot unit's own copy of the binary;
+   - conflict wording for dependent steps ("follows the conflict at");
+   - `final` for directories whose ancestor was renamed.
+3. The next lockout run with SSH cut shows the outside table surviving
+   on a real host (agreed window only).
 
 ## Questions
 

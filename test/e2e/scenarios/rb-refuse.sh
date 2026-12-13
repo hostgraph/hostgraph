@@ -2,7 +2,7 @@
 # transaction that is still running, while another session runs, while
 # another rollback holds the lock, a log without rollback data (before
 # phase 2), --to a checkpoint the transaction does not have (rb-checkpoint
-# has the rest). While dpkg or apt runs: rb-pkg-install.
+# has the rest), a relative --state-dir (recover resumes from elsewhere). While dpkg or apt runs: rb-pkg-install.
 source "$E2E/lib.sh"
 setup rb-refuse
 CLEANUP_HOOK='pkill -KILL -f "sleep 31.5" ; for c in /sys/fs/cgroup/hostgraph/*/; do [ -d "$c" ] && [ "$(sed -n "s/populated //p" $c/cgroup.events)" = 0 ] && rmdir "$c"; done'
@@ -20,6 +20,8 @@ expect_refused() { # what pattern ARGS...
 }
 expect_refused "inside a session" "rollback must run outside any session" hg -- "$HG_BIN" rollback --state-dir "$STATE" "$TX"
 expect_refused "--to" "has no checkpoints" rb "$TX" --to 1
+expect_refused "relative state dir" "must be an absolute path, not ${STATE#/}: the rollback records it" \
+    bash -c 'cd / && exec "$0" rollback --state-dir "${1#/}" "$2"' "$HG_BIN" "$STATE" "$TX"
 
 "$HG_BIN" trace --state-dir "$STATE" -- sleep 31.5 > /dev/null 2>&1 &
 bg=$!

@@ -405,7 +405,7 @@ After each: `dpkg --audit` clean, `dpkg-query -W` identical, `dpkg
 last name, and rollback moved the session's file back to dpkg's temp name
 before removing it. Debian 13's apache2 pulls in more (perl modules: 3108
 paths, 397 directories), hence the longer rollback: most of it is
-batch barriers ("For phase 2 (not now)": rollback batches end at every
+batch barriers ("Deferred to phase 3": rollback batches end at every
 directory a rollback removes). Saving the end content of
 `/var/lib/dpkg/status` costs one copy per session (`final_saved`).
 `hostgraph-testpkg` 1.0 -> 2.0 and back: 0.25-0.65 s; with big.bin over
@@ -1418,10 +1418,42 @@ target (another process's chains in a table the session changes,
 during and after the session, survive; the same change to a chain the
 session changed is a conflict).
 
-### For phase 2 (not now)
+### Deferred to phase 3
 
-- Concurrent syncs (proposal item 3), together with the two rollback rules
-  it relies on. Revisited at steps 9 and 10 (D10): not needed.
+What phase 2 left for later, decided with the maintainer; HANDOFF's
+Next lists the same items; 1-6 in the order the maintainer named them:
+
+1. Unattended rollback after lost SSH (access first).
+2. Network rollback of a crashed session.
+3. The session's snapshots in parallel.
+4. One `syncfs` barrier per removed tree, not per removed directory.
+5. The boot unit's own copy of the binary.
+6. Conflict wording for dependent steps.
+7. `final` for directories whose ancestor was renamed (Known gaps -> No
+   `final` beneath a later-renamed directory).
+
+The rest of what is not covered is in Known gaps below and in
+`docs/rollback.md` -> Limits.
+
+- **Unattended rollbacks restore access first.** A user-run rollback stops
+  on any conflict before changing anything (phase 2, D4). An unattended
+  one (the `try --confirm` timer expiring, lost SSH) must not: it skips
+  conflicts and reports them, and network and firewall steps are never
+  blocked by conflicts elsewhere. Getting the operator back in comes
+  before completeness.
+- **A crashed session puts nothing back on the network** (after step 13).
+  When the supervisor dies without a reboot there is no end snapshot
+  (`net/after.txt`), so neither the binary nor `rollback.sh` can tell
+  the session's firewall and route changes from later ones, and both
+  leave the network as it is (reported when the log shows network
+  activity). An unattended rollback after lost SSH needs a way to
+  restore access there: e.g. a snapshot taken when the rollback starts
+  stands in for the end one when access is the goal, or a firewall
+  reset to `net/before.txt` with conflicts reported, not blocked.
+- **Take the session's snapshots in parallel** (backlog after step 13).
+  `trace -- true` costs 141–165 ms, mostly the six snapshots (units,
+  sysctl and network, at start and at end, one after another); running
+  each end's three concurrently should take that towards the slowest.
 - **Rollback batches end at every directory a rollback removes**
   (maintainer, after step 11: removing a tree the session created is
   idempotent, so one barrier per tree, or per batch, should do; not now). The
@@ -1444,34 +1476,18 @@ session changed is a conflict).
   `rollback.sh`). Mind invariant 10 (the state dir is never rolled back)
   and upgrades (replace the copy atomically when a newer binary installs
   the unit).
-- **Take the session's snapshots in parallel** (backlog after step 13).
-  `trace -- true` costs 141–165 ms, mostly the six snapshots (units,
-  sysctl and network, at start and at end, one after another); running
-  each end's three concurrently should take that towards the slowest.
 - **Conflict wording for dependent steps** (backlog from the 2a review).
   A step that depends on a conflict prints "CONFLICT, cannot be forced:
   depends on the conflict at …", yet `--force` runs it once its root
   conflict is forced (the Goal's `conf.d` and `conf.d.old`). Say
   "follows the conflict at …" instead (binary and `rollback.sh`; the
   Goal text and the scenarios that grep for it change with it).
+- **`final` beneath a later-renamed directory**: see Known gaps; the
+  fix (replay the ancestors' later renames at session end) is a capture
+  change, so it needs the crash tests again.
 
-### For phase 3 (decided with phase 2's D4)
-
-- **Unattended rollbacks restore access first.** A user-run rollback stops
-  on any conflict before changing anything (phase 2, D4). An unattended
-  one (the `try --confirm` timer expiring, lost SSH) must not: it skips
-  conflicts and reports them, and network and firewall steps are never
-  blocked by conflicts elsewhere. Getting the operator back in comes
-  before completeness.
-- **A crashed session puts nothing back on the network** (after step 13).
-  When the supervisor dies without a reboot there is no end snapshot
-  (`net/after.txt`), so neither the binary nor `rollback.sh` can tell
-  the session's firewall and route changes from later ones, and both
-  leave the network as it is (reported when the log shows network
-  activity). An unattended rollback after lost SSH needs a way to
-  restore access there: e.g. a snapshot taken when the rollback starts
-  stands in for the end one when access is the goal, or a firewall
-  reset to `net/before.txt` with conflicts reported, not blocked.
+Dropped: concurrent syncs (proposal item 3), revisited at steps 9 and 10
+(D10): not needed.
 
 ## Landlock spike (step 9)
 
@@ -1533,7 +1549,7 @@ Capture and correctness:
   the rollback. Accepted (best effort, phase 2 step 4b). In the crash
   workload: 15 directories, computed independently by
   `test/crash/workload.py` (`no_final`; for `rollback --to 1`, also 15,
-  `no_final_to`). Fix, for step 8 or later: at
+  `no_final_to`). Deferred to phase 3. Fix: at
   session end, find such a directory's end path by replaying the later
   renames of its ancestors, and record its `final` there.
 - **chroot / per-process root**: resolution uses `/proc/<pid>/root`, but

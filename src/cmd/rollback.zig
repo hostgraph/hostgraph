@@ -60,6 +60,8 @@ const EXIT_NOTHING_PENDING = 250;
 
 const Opts = struct {
     state_dir: []const u8 = "/var/lib/hostgraph",
+    /// --state-dir was not absolute: refused with its reason (main).
+    relative_state_dir: bool = false,
     tx: ?[]const u8 = null,
     dry_run: bool = false,
     mode: exec.Mode = .stop,
@@ -92,6 +94,12 @@ fn out(s: []const u8) void {
     // Ignore errors: the terminal may be gone (lost SSH is the core case).
     _ = sys.writeAll(1, s) catch {};
 }
+
+/// A rollback records its state dir (its meta.json, the pending marker
+/// when the kernel cannot name the directory) and hands it to the
+/// supervised reinstall's `trace`; `recover` and the boot unit read them
+/// from another working directory.
+const relative_state_dir_msg = "--state-dir must be an absolute path, not {s}: the rollback records it for `hostgraph recover`, which resumes an interrupted rollback from another directory (at boot from /)";
 
 fn refuse(comptime fmt: []const u8, args: anytype) u8 {
     sys.stderrPrint("hostgraph: " ++ fmt ++ "\n", args);
@@ -158,7 +166,7 @@ fn parse(args: []const [*:0]const u8) ?Opts {
         if (o.test_crash == null) return null;
         o.test_crash.?.wait = w;
     }
-    if (o.state_dir.len == 0 or o.state_dir[0] != '/') return null;
+    if (o.state_dir.len == 0 or o.state_dir[0] != '/') o.relative_state_dir = true;
     while (o.state_dir.len > 1 and o.state_dir[o.state_dir.len - 1] == '/') o.state_dir = o.state_dir[0 .. o.state_dir.len - 1];
     return o;
 }
@@ -272,6 +280,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
         sys.stderrPrint("usage:\n{s}", .{usage_rollback});
         return EXIT_USAGE;
     };
+    if (o.relative_state_dir) return refuse(relative_state_dir_msg, .{o.state_dir});
     return runOne(gpa, o, envp);
 }
 

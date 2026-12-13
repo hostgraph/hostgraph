@@ -7,11 +7,17 @@
 #      ufw --force enable` (no rule for SSH; where the provider's image
 #      has an `allow 22/tcp` user rule, Ubuntu, `ufw delete allow 22/tcp`
 #      first), `exit`; `show --tree`;
+#      during the session, a process outside it (a second SSH connection
+#      from the driver) adds a test table, `inet hg_lockout_outside` (a
+#      chain without a hook: no traffic passes it), as docker or fail2ban
+#      would;
 #   3. a new SSH connection from the driver fails (no connection sharing);
 #   4. over the first connection (it survives): `hostgraph rollback`;
 #   5. a new SSH connection works again; ufw inactive; /etc/ufw as before
-#      (the SSH rule back where there was one);
-#   6. disarm the safety net.
+#      (the SSH rule back where there was one); the outside table is still
+#      there (the rollback left it: not the session's change);
+#   6. remove the outside table, disarm the safety net (its heal step
+#      restores the ruleset saved before arming, without the table).
 #
 # Cuts SSH on purpose: run it only at a time agreed with the maintainer.
 # REHEARSAL=1 runs `true` instead of ufw (nothing is cut) to check the
@@ -28,6 +34,7 @@ HOST=${1:?usage: lockout.sh ALIAS}
 REHEARSAL=${REHEARSAL:-0}
 CMD='ufw default deny incoming && ufw --force enable    # no rule for SSH'
 [ "$REHEARSAL" = 1 ] && CMD='true    # rehearsal: nothing is cut'
+OUTSIDE='inet hg_lockout_outside'
 fresh() { ssh -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=8 -o BatchMode=yes "$HOST" "$@"; }
 say() { printf '%s\n' "$*"; }
 
@@ -36,6 +43,7 @@ say() { printf '%s\n' "$*"; }
 if fresh 'ufw show added' | grep -qE '^ufw allow 22/tcp( |$)'; then
     CMD="ufw delete allow 22/tcp && $CMD"
 fi
+fresh 'command -v nft >/dev/null' || { say "no nft on $HOST: cannot add the outside table"; exit 1; }
 say "== $HOST: arming the safety net"
 fresh 'set -e
 W=/var/tmp/hg-goal-lockout; rm -rf $W; mkdir -p $W
@@ -80,6 +88,12 @@ send 'export PATH=/root/hostgraph/zig-out/bin:$PATH PS1="G# " HISTFILE=/root/.ba
 wait_for READY 20 || { say "no shell"; cat "$F/out"; exit 1; }
 send 'hostgraph begin'
 sleep 2
+say "== a process outside the session adds a table (a second SSH connection)"
+if fresh "nft add table $OUTSIDE && nft add chain $OUTSIDE outside && nft add rule $OUTSIDE outside counter"; then
+    say "  [ok] $OUTSIDE added"
+else
+    say "  [FAILED] could not add $OUTSIDE"
+fi
 send "$CMD"
 sleep 4
 send 'exit'
@@ -110,6 +124,12 @@ say "== a new SSH connection from the driver (must work)"
 OK=1
 if fresh 'ufw status | head -1; find /etc/ufw -type f | LC_ALL=C sort | xargs sha256sum | diff -q /var/tmp/hg-goal-lockout/ufw-before.txt - && echo "/etc/ufw as before"'; then
     say "  [ok] connected"
+    if fresh "nft list table $OUTSIDE" > "$F/outside.txt" 2>&1; then
+        say "  [ok] $OUTSIDE, added outside the session, is still there"
+    else
+        say "  [FAILED] $OUTSIDE is gone: the rollback removed a change made outside the session"
+        OK=0
+    fi
 else
     say "  [FAILED] still locked out (the safety net heals at 4 min)"
     OK=0
@@ -121,6 +141,7 @@ say "== transcript of the first connection"
 tr -d '\r' < "$F/out"
 grep -q "RB-EXIT=0" "$F/out" || OK=0
 if [ $OK = 1 ] && [ $LOCK = 1 ]; then
+    fresh "nft delete table $OUTSIDE" && say "== $OUTSIDE removed"
     fresh 'systemctl stop hg-goal-heal.timer hg-goal-reboot.timer; rm -rf /var/tmp/hg-goal-lockout' && say "== safety net disarmed"
     say "lockout Goal: OK"
     rm -rf "$F"
