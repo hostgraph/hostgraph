@@ -565,6 +565,33 @@ reboot, `test/crash/reboot-units.sh`). systemd-sysctl has no ordering
 against `local-fs.target`, so on every boot it now waits for the local
 filesystems.
 
+### Network baseline (phase 2, step 13, before any code)
+
+Tools by default (read-only check): hg-sandbox and hg-u24 have `nft`,
+`iptables` (nft backend, `xtables-nft-multi`), `iptables-legacy-save`,
+`ufw`; no `ipset`. hg-deb13 (Debian 13 cloud) has **no `nft`**, no
+`ufw`, no `ipset`; `iptables` is the nft backend. No machine has legacy
+tables in use (`/proc/net/ip_tables_names` empty) or any ruleset at all.
+
+First run on hg-deb13 (safety net: heal at +5 min, reboot at +10 min,
+both cancelled after): a `trace` session that adds an iptables chain and
+a `tcp/9 DROP` rule in INPUT, a blackhole route to 198.51.100.0/24 and a
+dummy link. Hostgraph records only the seven `exec` events; rollback has
+nothing to do. Snapshots: `iptables-nft-save` + `ip6tables-nft-save` 5
+ms, six `ip -j` calls 16 ms. Findings for the design:
+
+- `iptables-nft` creates the `filter` table on first use; removing the
+  rules and chain leaves the table (empty, policies ACCEPT). Without
+  `nft`, the iptables tools cannot delete a table, so on Debian 13 the
+  exact pre-session state (no table) is reachable only through netlink
+  (the binary) or `nft` (not installed): `rollback.sh` cannot do it.
+  The test reboot cleared it.
+- `iptables-save` prints packet counters (`:INPUT ACCEPT [1:52]`):
+  volatile, they must be ignored when diffing.
+- A new link adds its per-interface sysctl keys (`net.ipv4.conf.hgt13.*`,
+  `net.ipv6.conf.hgt13.*`): the sysctl plan ignores keys that appear, as
+  intended.
+
 ### Record-only classes (phase 2, step 9)
 
 `test/bench/apt-install.sh apache2 3` after step 9 (log, runtime,
