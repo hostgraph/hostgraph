@@ -300,6 +300,13 @@ fn isActive(pp: *Prep, unit: []const u8) bool {
     return r.ok;
 }
 
+/// systemd has no unit file for it (LoadState not-found): an inactive unit
+/// then has no start job pending either, and `stop` fails ("not loaded").
+fn notFound(pp: *Prep, unit: []const u8) bool {
+    const r = systemctl(pp, null, &.{ "show", "-p", "LoadState", "--value", unit }, false);
+    return r.ok and std.mem.eql(u8, r.out, "not-found");
+}
+
 fn liveLinks(pp: *Prep, unit: []const u8) []const systemd.Link {
     const now = systemd.take(pp.a) catch return &.{};
     var out: std.ArrayList(systemd.Link) = .empty;
@@ -343,7 +350,7 @@ pub fn stopPhase(pp: *Prep, lg: ?*exec.Log) void {
         }
         // At boot a start job the boot queued from the session's links
         // may be pending while the unit is inactive: the stop cancels it.
-        if (!pp.o.at_boot and !isActive(pp, x.unit)) {
+        if (!isActive(pp, x.unit) and (!pp.o.at_boot or notFound(pp, x.unit))) {
             pp.add(.{ .verb = "stop", .unit = x.unit, .reason = x.reason, .outcome = .not_needed });
             continue;
         }
@@ -418,7 +425,7 @@ fn enablement(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {
     // At boot a unit the session enabled may have a start job queued by
     // the boot transaction (computed from the links then) while it is
     // still inactive: the stop cancels it.
-    if (off and (active or pp.o.at_boot)) {
+    if (off and (active or (pp.o.at_boot and !notFound(pp, x.unit)))) {
         const s = if (pp.o.at_boot) systemctl(pp, lg, &.{ "stop", "--no-block", x.unit }, true) else systemctl(pp, lg, &.{ "stop", x.unit }, true);
         pp.add(.{ .verb = "stop", .unit = x.unit, .reason = "its enablement went back", .outcome = if (s.ok) .done else .failed, .detail = s.out });
     } else if (on and !active) {

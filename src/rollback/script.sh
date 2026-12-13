@@ -2934,6 +2934,13 @@ past() {
 
 # unit_do VERB [OPTION]: systemctl VERB [OPTION] UN, reported. Early in
 # boot (--pending) nothing waits for a job.
+# unit_absent UNIT: systemd has no unit file for it (LoadState
+# not-found): if inactive, no start job is pending either, and a stop
+# fails ("not loaded").
+unit_absent() {
+	[ "$(systemctl show -p LoadState --value -- "$1" 2>/dev/null < /dev/null)" = not-found ]
+}
+
 unit_do() {
 	_ud_v=$1
 	shift
@@ -3481,7 +3488,7 @@ units_run() {
 			# have started it from the session's links; at boot its start
 			# job may still be queued while it is inactive.
 			[ "$BOOT_CHANGED" = 1 ] && [ "$UA" = 0 ] && continue
-			{ [ "$BOOT_CHANGED" = 1 ] && [ -n "$PENDING" ]; } ||
+			{ [ "$BOOT_CHANGED" = 1 ] && [ -n "$PENDING" ] && ! unit_absent "$UN"; } ||
 				systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || continue
 			unit_do stop
 			;;
@@ -3517,7 +3524,7 @@ units_run() {
 			case $UV in
 			# At boot a start job the boot queued from the session's links
 			# may be pending while the unit is inactive: the stop cancels it.
-			disable | mask) { [ -n "$PENDING" ] || systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null; } && unit_do stop ;;
+			disable | mask) { { [ -n "$PENDING" ] && ! unit_absent "$UN"; } || systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null; } && unit_do stop ;;
 			enable) systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || unit_do start ;;
 			esac
 			UR=$_ur_r

@@ -798,6 +798,13 @@ interleaved runs, state on ext4:
 | rescan at the end (`stats.risk_rescan_ns`) | 10-21 ms | 7 ms |
 | `_risk-zone precopy /etc` to tmpfs / to ext4 (fsync's share) | 48-68 / 77-110 ms | 47-68 / 58-84 ms |
 
+With the start's own counters (`risk_wait_ns`, `risk_load_ns`), hg-u24,
+warm, 5 runs: `trace -- true` 187-234 ms against 152-159 ms with
+`--risk-zone none`; the wait for the pre-copy after the other snapshots
+38-59 ms, loading its manifest 7-9 ms, the rescan at the end 10-21 ms:
+together the difference. The first session after a boot (cold cache):
+pre-copy 569 ms, wait 528 ms.
+
 The pre-copy is on the critical path by 30-60 ms (it outlasts the
 snapshots), the rescan adds 10-20 ms at the end. Of the pre-copy, the
 fsync of the tar and manifest is 10-40 ms: the next saving would be to
@@ -1326,6 +1333,37 @@ all fixed since:
   package's leftovers when dpkg does not know it, and reports an
   iteration whose start differs from the reference run's start ("not
   clean at the start").
+
+A smoke run of the fixed code (hg-deb13: 2 failpoints, 2 random, 1
+nobin) then failed every binary recovery with exit 4: the any-boot stop
+of a unit whose file goes ran `systemctl stop` at boot for a unit whose
+file an earlier file step had already removed, and systemd refused it
+("Unit ... not loaded"). An inactive unit systemd has no file for
+(`LoadState` `not-found`) has no start job either: no stop then (binary
+and `rollback.sh`, also for the stop after a disable or mask in another
+boot). The same smoke run then passed (5 of 5, no dirty start).
+
+### The 2b Goal: apache2 (phase 2, after step 15)
+
+`test/goal/apache2.sh` on each target (default state dir, debs
+downloaded first, risk zone on): `apt-get install -y apache2` in a
+session, then `hostgraph rollback`; afterwards `fingerprint.sh` equal to
+before, no apache2 process, port 80 free, `dpkg-query -W` equal,
+`dpkg --audit` clean.
+
+| Target | packages | session | rollback | steps | paths verified |
+|---|---|---|---|---|---|
+| hg-sandbox (7.0) | 10 | 13.23 s | 2.60 s | 947 done, 2 already | 908 |
+| hg-u24 (6.8) | 10 | 14.06 s | 2.66 s | 945 done, 2 already | 906 |
+| hg-u24 (5.15) | 10 | 13.94 s | 3.03 s | 946 done, 1 already | 906 |
+| hg-deb13 (6.12) | 14 | 12.63 s | 10.90 s | 3475 done, 2 already | 3083 |
+
+The rollback stops `apache2.service` and `apache-htcacheclean.service`
+("its unit file goes"); on Ubuntu `packagekit.service`, started by
+apt's hook through D-Bus, is reported and left running (D6). No
+`external` events in any of the four sessions (the units' links are
+deb-systemd-helper's, seen by seccomp); risk-zone rescan 9-12 ms, wait
+3-39 ms.
 
 ### For phase 2 (not now)
 

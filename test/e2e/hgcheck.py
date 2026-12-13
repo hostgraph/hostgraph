@@ -103,6 +103,12 @@ class Tx:
                 continue
             i = ident.get(c["seq"])
             assert i is not None, f"no identity event for {c['op']} seq {c['seq']} {c['path']}"
+            if i.get("id") is None:
+                # The create never produced an object (failed, e.g. denied
+                # by AppArmor, or gone before it was seen): its identity is
+                # settled only at the end, and later events at the path
+                # (a retry) are about other objects.
+                continue
             for e in self.events[c["seq"] + 1:i["seq"]]:
                 # A rollback logs the rename of its temp file (write-ahead,
                 # synced) before the temp exists, so before its identity.

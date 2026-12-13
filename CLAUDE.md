@@ -313,7 +313,9 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
   disables before, then files and packages, then daemon-reload, the rest
   of the enablement, starts, restarts of services a restored file
   affects; only units the session named or whose files change are
-  started or stopped; active states only within the session's boot
+  started or stopped; active states only within the session's boot,
+  except that a unit whose file the rollback removes is stopped in any
+  boot (the boot may have started it from the session's links)
   (`docs/rollback.md` -> Units).
 - **Network after the unit stops, before the files** (2b step 13):
   firewall (nf_tables per table, iptables per table, legacy), ipset,

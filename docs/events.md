@@ -138,7 +138,11 @@ written again.
 learns the identity of each object the session creates (dev, ino and birth
 time from `statx`, or the inode generation from `FS_IOC_GETVERSION` where
 the filesystem has no birth time) at the next notification after the
-create; an object born before the session started is never counted. A
+create; one not there yet (the create failed, or has not completed in
+another process) is looked for again at each later notification, and
+at session end its `identity` says absent (`id` null), so later events
+at its path may come before that `identity`. An object born before the
+session started is never counted. A
 rename moves the object, so the property moves with it; a directory created
 in the session stops counting once a pre-session object is moved or linked
 anywhere beneath it. An object whose last name is removed leaves the set,

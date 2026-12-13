@@ -36,7 +36,7 @@ mkdir -p "$W"
 DEBIAN_FRONTEND=noninteractive apt-get install -y -q --download-only apache2 > "$W/download.out" 2>&1 ||
     { cat "$W/download.out"; die "downloading apache2 failed"; }
 "$E2E/fingerprint.sh" > "$W/before.fp"
-dpkg-query -W > "$W/pkgs-before"
+dpkg-query -W | LC_ALL=C sort > "$W/pkgs-before"
 last_before=$(ls "$TXD" 2> /dev/null | LC_ALL=C sort | tail -n 1)
 
 echo "# hostgraph trace -- apt-get install -y apache2"
@@ -49,7 +49,7 @@ TX=$(ls "$TXD" | LC_ALL=C sort | tail -n 1)
 [ -n "$TX" ] && [ "$TX" != "$last_before" ] || die "no new transaction in $TXD"
 pgrep -x apache2 > /dev/null || die "no apache2 process after the install"
 ss -Hltn 'sport = :80' | grep -q . || die "nothing listens on port 80 after the install"
-npkg=$(comm -13 "$W/pkgs-before" <(dpkg-query -W) | wc -l)
+npkg=$(LC_ALL=C comm -13 "$W/pkgs-before" <(dpkg-query -W | LC_ALL=C sort) | wc -l)
 echo "(session $(secs "$t0" "$t1") s: $npkg packages installed, apache2 running, port 80 open)"
 
 echo "# hostgraph rollback ${TX##*-}"
@@ -70,7 +70,7 @@ if ! diff -u "$W/before.fp" "$W/after.fp" > "$W/fp.diff"; then
 fi
 pgrep -a -x apache2 && die "an apache2 process runs after the rollback"
 ss -Hltn 'sport = :80' | grep -q . && die "port 80 is still in use after the rollback"
-dpkg-query -W | diff "$W/pkgs-before" - > /dev/null || die "dpkg-query -W differs from before"
+dpkg-query -W | LC_ALL=C sort | diff "$W/pkgs-before" - > /dev/null || die "dpkg-query -W differs from before"
 [ -z "$(dpkg --audit 2>&1)" ] || die "dpkg --audit is not clean"
 paths=$(sed -n 's/.*[ ;]\([0-9][0-9]*\) paths verified.*/\1/p' "$W/rollback.out" | tail -n 1)
 echo "goal-2b result=ok kernel=$(uname -r) packages=$npkg session_s=$(secs "$t0" "$t1") rollback_s=$(secs "$t2" "$t3") paths_verified=${paths:-?} tx=$TX"

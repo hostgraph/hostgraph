@@ -672,7 +672,9 @@ file the rollback removes (the session created it, so it was not active
 before) is stopped in any boot ("its unit file goes"): the boot may have
 started it from the session's links, and a running unit outlives its
 file. At boot that stop is queued even while the unit is inactive (a
-start job may be pending). Configuration the
+start job may be pending), unless systemd has no file for the unit
+(`LoadState` `not-found`, an earlier file step already removed it): then
+no job is pending, and `stop` would fail. Configuration the
 session wrote in `/run` (the `run-config` class, `docs/path-classes.md`)
 is put back only in the same boot: after a reboot its steps count as
 done ("the reboot since the session discarded its changes in /run").
