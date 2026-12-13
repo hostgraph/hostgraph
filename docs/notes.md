@@ -462,8 +462,22 @@ that changed files pays for rollback.sh's restart list: one
 `systemctl show` of every active service, about 4 ms per service whatever
 properties are asked (sandbox, 60 services: 0.25-0.27 s for one property
 or all of them), plus one `dpkg-query -S` of their unit files (56 ms).
-So it grows with the host's services. Waiting for the maintainer
-(options in HANDOFF -> Questions). On a big session it is small:
+So it grows with the host's services. The maintainer chose to narrow
+rollback.sh's restart list instead (`docs/rollback.md` -> Units,
+`rollback.sh`): services whose own unit files it puts back, and those of
+a package whose files it puts back (packages the session changed, the
+owners of restored conffiles from dpkg's status), active at session end.
+After that, same machines and method:
+
+| Machine | `trace -- true` | one file written | `rollback TX --script` alone |
+|---|---|---|---|
+| hg-sandbox | 37 -> 102 ms | 51 -> 114 ms | 14.5 -> 20.7 ms |
+| hg-u24 | 30 -> 94 ms | 43 -> 112 ms | 7.7 -> 13.6 ms |
+| hg-deb13 | 32 -> 83 ms | 46 -> 97 ms | 9.4 -> 12.2 ms |
+
+What is left is the two snapshots (start and end). The binary's
+rollback still runs the full check. Before the change, on a big session
+it was already small:
 `test/bench/apt-install.sh apache2 3` on hg-u24 6.8 after step 11: plain
 8.94 s, `--fsync group` 10.72 s (+1.78 s, +20%; D8 build: 8.52 -> 10.09
 s, +1.57 s), `--fsync all` 28.87 s; the session's own counts unchanged.
@@ -962,7 +976,9 @@ rollback with file steps runs (`systemctl show` of every active service,
 
 - Concurrent syncs (proposal item 3), together with the two rollback rules
   it relies on. Revisited at steps 9 and 10 (D10): not needed.
-- **Rollback batches end at every directory a rollback removes.** The
+- **Rollback batches end at every directory a rollback removes**
+  (maintainer, after step 11: removing a tree the session created is
+  idempotent, so one barrier per tree, or per batch, should do; not now). The
   apache2 rollback on hg-deb13 (3493 steps) ran 788 batches of 4.4 steps
   on average (447 of one step); 9.3 s of its 10.1 s are batch barriers
   (gaps of 5 ms or more between events), the steps themselves 0.6 s.

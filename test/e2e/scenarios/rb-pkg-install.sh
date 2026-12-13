@@ -108,3 +108,24 @@ rb "$TX" > "$S/rb.out" 2>&1 || rc=$?
 ! systemctl is-active --quiet hostgraph-testpkg.service || die "full rollback after --to 1: the service still runs"
 pkgstate > "$S/after"
 diff "$S/before" "$S/after" || { cat "$S/rb.out"; die "full rollback after --to 1: package state differs"; }
+
+# A conffile of an installed package changed in the session: both the
+# binary and rollback.sh restart the service its package ships (the
+# script without `systemctl show`: the conffile's owner in dpkg's status).
+dpkg -i "$PKGS/hostgraph-testpkg_1.0_all.deb" > /dev/null 2>&1 || die "conffile: install failed"
+systemctl start hostgraph-testpkg.service
+for how in binary sh; do
+    pid=$(systemctl show -p MainPID --value hostgraph-testpkg.service)
+    hg -- sed -i 's/^/# /' /etc/hostgraph-testpkg/testpkg.conf > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "conffile session failed"; }
+    T=$(txdir)
+    rc=0
+    if [ $how = binary ]; then rb "$(basename "$T")" > "$S/rb.out" 2>&1 || rc=$?
+    else sh "$T/rollback.sh" > "$S/rb.out" 2>&1 || rc=$?; fi
+    [ $rc = 0 ] || { cat "$S/rb.out"; die "conffile $how: exit $rc"; }
+    grep -qxF "units: restarted hostgraph-testpkg.service (/etc/hostgraph-testpkg/testpkg.conf of its package hostgraph-testpkg put back)" "$S/rb.out" ||
+        { cat "$S/rb.out"; die "conffile $how: no restart line"; }
+    [ "$(systemctl show -p MainPID --value hostgraph-testpkg.service)" != "$pid" ] || die "conffile $how: not restarted"
+    [ -z "$(dpkg --verify hostgraph-testpkg 2>&1)" ] || die "conffile $how: dpkg --verify not clean"
+done
+systemctl stop hostgraph-testpkg.service
+dpkg --purge hostgraph-testpkg > /dev/null 2>&1 || die "conffile: purge failed"

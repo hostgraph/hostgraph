@@ -241,3 +241,24 @@ expect "units: stopped $U-d.service (started by the session)" "full after --to 1
 state f > "$S/after"
 grep -v "^f " "$S/before" | diff - "$S/after" || die "full after --to 1: units not as before"
 true
+
+# 7. A unit that fails to start: reported, exit 4 (binary and rollback.sh).
+# The session stops e; after it, a drop-in (not the session's) makes e's
+# start fail (Type=exec: the start waits for the exec).
+for how in binary sh; do
+    prepare
+    hg -- bash -c "systemctl stop $U-e.service" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "fail session failed"; }
+    T=$(txdir)
+    mkdir -p /etc/systemd/system/$U-e.service.d
+    printf '[Service]\nType=exec\nExecStart=\nExecStart=/nonexistent/hgt-rbu\n' > /etc/systemd/system/$U-e.service.d/zz-broken.conf
+    systemctl daemon-reload
+    rc=0
+    if [ $how = binary ]; then rb "$(basename "$T")" > "$S/rb.out" 2>&1 || rc=$?
+    else sh "$T/rollback.sh" > "$S/rb.out" 2>&1 || rc=$?; fi
+    [ $rc = 4 ] || { cat "$S/rb.out"; die "fail $how: exit $rc, want 4"; }
+    grep -q "^units: start $U-e.service failed: " "$S/rb.out" || { cat "$S/rb.out"; die "fail $how: no failure line"; }
+    rm -rf /etc/systemd/system/$U-e.service.d
+    systemctl daemon-reload
+    systemctl reset-failed $U-e.service > /dev/null 2>&1 || true
+done
+true

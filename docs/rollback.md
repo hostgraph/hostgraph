@@ -495,7 +495,10 @@ session", or "its unit file goes" for an install).
   gives the command and the next rollback of TX does it. Without a
   `.deb`: "to repair: apt-get install --reinstall P=V". Either way exit
   4. The reinstall runs maintainer scripts outside a session: it is not
-  recorded, and a rollback of the rollback does not undo it.
+  recorded, and a rollback of the rollback does not undo it. Planned
+  before 2b ends: the binary runs it in a supervised transaction that
+  belongs to the rollback, so a rollback of the rollback undoes it (D3).
+  `rollback.sh` cannot (it needs the binary): a limit that stays.
 - **Checks** after the file steps: `dpkg-query -W` (package, arch,
   version, state) equals the saved state, `dpkg --audit` is clean,
   `dpkg --verify` of the changed packages reports nothing on paths the
@@ -624,11 +627,21 @@ started with the session's files.
 **`rollback.sh`** does the same with data decided when it is written (at
 session end, against the session's end state): the actions in order, the
 links each enablement expects (checked with `readlink`), the restart
-candidates (services active at session end that a restored file
-affects; those only a `run-config` path affects are skipped after a
-reboot), the session's boot id and the `run-config` steps. It restarts
+candidates, the session's boot id and the `run-config` steps. It restarts
 only after it ran file steps itself. It needs `systemctl` and PID 1 to be
 systemd, else it says "units: not handled".
+
+Its restart candidates are narrower than the binary's (item 8), so that
+writing it at every session end needs no `systemctl show` (about 4 ms
+per active service, `docs/notes.md` -> Units): services active at the
+session's end whose own unit file or drop-in it puts back, and services
+whose unit file a package ships when it puts back a file of that
+package: a package the session changed, or the owner of a restored
+conffile (dpkg's status, `Conffiles:`). A service whose `ExecStart*`,
+`EnvironmentFiles`, `WorkingDirectory` or `*Directory` names a restored
+path, and that neither rule reaches, is restarted by the binary only.
+After a reboot it skips restarts that only configuration in `/run`
+caused. Template units are not restarted by name.
 
 Limits:
 

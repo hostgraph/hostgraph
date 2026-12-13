@@ -4,9 +4,8 @@
 
 Phase 2 (rollback). Part 2a (steps 1–8, file rollback) is done and
 accepted. Part 2b: steps 9 (path classes drive capture) and 10
-(packages) are accepted; step 11 (units) is implemented and reported,
-waiting for the maintainer's review (and a decision on its session-end
-cost, Questions); 12–15 not started.
+(packages) are accepted; step 11 (units) is accepted; step 12 (sysctl) is
+next; 13–15 not started.
 
 ## Works
 
@@ -68,9 +67,10 @@ target (full run on step 11, a shorter one on its follow-ups:
 Full list in `docs/notes.md` → Known gaps, Rollback, Rollback resume.
 Relevant now:
 
-- Units: each session that changes files pays 0.2–0.35 s at its end for
-  rollback.sh's restart list (`systemctl show` of every active service,
-  ~4 ms each; `docs/notes.md` -> Units); a rollback pays the same.
+- Units: a session pays two snapshots (+50–65 ms); a rollback with file
+  steps pays the full restart check (`systemctl show` of every active
+  service, ~4 ms each; `docs/notes.md` -> Units). rollback.sh restarts
+  fewer services than the binary (`docs/rollback.md` -> Units).
   Other limits (chains, `Also=`, user units, `isolate`, reinstalls,
   `rollback.sh` reruns): `docs/rollback.md` -> Units.
 - The fallback `dpkg -i` runs maintainer scripts outside a session: not
@@ -96,31 +96,25 @@ Nothing.
 
 ## Next
 
-1. The maintainer's answer on the session-end cost (Questions), then
-   that change with before/after numbers.
-2. Step 12 (sysctl; `/run/sysctl.d` to `run-config`), 13 (network:
-   hg-deb13 first, only at a time agreed with the maintainer, who must
-   be at the provider's console; `SIOCADDRT`, `SIOCDELRT`, `SIOCSIF*` as
-   `net` events with `via: "ioctl"`; `/run/systemd/network`), 14 (risk
-   zone: measure and propose only), 15 (crash tests part 2).
-3. When convenient: `final` for directories moved by an ancestor; a
-   record from `rollback-to-N.sh`; boot unit's own binary copy; rollback
-   batches that end at every removed directory (`docs/notes.md` → For
-   phase 2).
+1. Step 12 (sysctl; `/run/sysctl.d` to `run-config`). With its matrix:
+   rerun `test/crash/reboot-units.sh` nobin late on the three machines.
+2. Step 13 (network): hg-deb13 first, only at a time agreed with the
+   maintainer, who must be at the provider's console; `SIOCADDRT`,
+   `SIOCDELRT`, `SIOCSIF*` as `net` events with `via: "ioctl"`;
+   `/run/systemd/network` to `run-config`.
+3. Must be done before 2b is done, after step 13 (approved, about a
+   day): the fallback reinstall from `debs/` runs inside a supervised
+   transaction that belongs to the rollback (a `trace --part-of` child;
+   a rollback of the rollback undoes its maintainer scripts, D3).
+   `rollback.sh` cannot do this: a documented limit.
+4. Step 14 (risk zone: measure and propose only), 15 (crash tests
+   part 2).
+5. When convenient: `final` for directories moved by an ancestor; a
+   record from `rollback-to-N.sh`; boot unit's own binary copy; one
+   batch barrier per removed tree (`docs/notes.md` → For phase 2).
 
 ## Questions
 
-- Session-end cost of step 11 (`docs/notes.md` -> Units): `trace --
-  true` 25–30 -> 82–99 ms (two snapshots), a session writing one file
-  46–55 -> 317–447 ms, nearly all of it rollback.sh's restart list. Options:
-  (a) keep it; (b) rollback.sh restarts only units whose own files or
-  package files it puts back (no `systemctl show` at session end), the
-  binary keeps the full check; (c) rollback.sh decides restarts when it
-  runs (`systemctl show` in sh).
-- The reinstall from a kept `.deb` inside a supervised transaction that
-  belongs to the rollback (approved in principle): its cost (about a
-  day: a `trace --part-of` child, a rollback of the rollback rolls back
-  its parts first) is with the maintainer; not built.
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run

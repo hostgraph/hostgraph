@@ -1308,19 +1308,18 @@ pub fn writeScript(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8
     const dz = try a.dupeSentinel(u8, txdir, 0);
     const dirfd = try sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     defer sys.close(dirfd);
-    var cache = unitsrb.ShowCache{ .a = a };
     const cps = blk: {
         const m = try model.load(gpa, meta_bytes, ev_bytes);
         defer m.deinit();
         const p = try planmod.plan(m, .{});
-        try writeScriptFile(gpa, dirfd, "rollback.sh", m, p, ".", txdir, &cache);
+        try writeScriptFile(gpa, dirfd, "rollback.sh", m, p, ".", txdir);
         break :blk try a.dupe(model.Checkpoint, m.checkpoints.items);
     };
     for (cps) |c| {
         const m = try model.loadRange(gpa, meta_bytes, ev_bytes, .{ .after = c.seq });
         defer m.deinit();
         const p = try planmod.plan(m, .{});
-        try writeScriptFile(gpa, dirfd, try std.fmt.allocPrint(a, "rollback-to-{d}.sh", .{c.n}), m, p, ".", txdir, &cache);
+        try writeScriptFile(gpa, dirfd, try std.fmt.allocPrint(a, "rollback-to-{d}.sh", .{c.n}), m, p, ".", txdir);
     }
     try sys.fsync(dirfd);
     return gpa.dupe(u8, try std.fmt.allocPrint(a, "{s}/rollback.sh", .{txdir}));
@@ -1330,13 +1329,13 @@ pub fn writeScript(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8
 /// into its transaction directory; the saved originals stay in the
 /// session's (`../TXID`).
 fn writeOwnScript(gpa: std.mem.Allocator, a: std.mem.Allocator, dirfd: sys.fd_t, m: *const model.Model, p: planmod.Plan, id: []const u8) !void {
-    try writeScriptFile(gpa, dirfd, "rollback.sh", m, p, try std.fmt.allocPrint(a, "../{s}", .{id}), try std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, id }), null);
+    try writeScriptFile(gpa, dirfd, "rollback.sh", m, p, try std.fmt.allocPrint(a, "../{s}", .{id}), try std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, id }));
     try sys.fsync(dirfd);
 }
 
 /// One script, written to `name`.tmp, synced, renamed (the directory is
 /// the caller's to sync).
-fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m: *const model.Model, p: planmod.Plan, blobs: []const u8, txdir: []const u8, cache: ?*unitsrb.ShowCache) !void {
+fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m: *const model.Model, p: planmod.Plan, blobs: []const u8, txdir: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const text = try script.render(gpa, m, p, .{
@@ -1344,7 +1343,7 @@ fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m:
         .window_ns = exec.ctimeWindow(exec.recordedResolution(m) orelse sys.coarseResolutionNs()),
         .name = name,
         .blobs = blobs,
-        .units = unitsrb.scriptUnits(arena.allocator(), m, p, txdir, cache),
+        .units = unitsrb.scriptUnits(arena.allocator(), m, p, txdir),
     });
     defer gpa.free(text);
     var nb: [64]u8 = undefined;

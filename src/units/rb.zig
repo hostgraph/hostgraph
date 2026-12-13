@@ -27,6 +27,7 @@ const exec = @import("../rollback/exec.zig");
 const script = @import("../rollback/script.zig");
 const view = @import("../cmd/view.zig");
 const pathclass = @import("../pathclass.zig");
+const txpkg = @import("../pkg/txpkg.zig");
 const json = @import("../events/json.zig");
 const Value = @import("../view/jsonread.zig").Value;
 
@@ -39,17 +40,10 @@ pub const Opts = struct {
     /// transaction directory): units it put back and that changed since
     /// are left as they are.
     prev_dir: ?[]const u8 = null,
-    /// The scripts written at one session end share one `systemctl show`.
-    show_cache: ?*ShowCache = null,
     /// `recover --boot`: early in boot, before sysinit.target. Nothing
     /// may wait for a job there (`--no-block`), and no restart (the
     /// services start later, from the restored files).
     at_boot: bool = false,
-};
-
-pub const ShowCache = struct {
-    a: std.mem.Allocator,
-    out: ?[]const u8 = null,
 };
 
 pub const Outcome = enum { done, failed, not_needed, skipped, listed };
@@ -522,7 +516,7 @@ fn restarts(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmod.Stat
         const by_earlier = acted.len > i and acted[i];
         if (st[i].tag == .ran or st[i].tag == .forced or (by_earlier and st[i].tag == .done)) putPaths(a, &restored, null, s);
     }
-    for (restartCandidates(pp, &restored, null)) |c| {
+    for (restartCandidates(pp, &restored)) |c| {
         if (pp.o.no_units) {
             pp.add(.{ .verb = "restart", .unit = c.unit, .reason = c.why, .outcome = .listed });
             continue;
@@ -532,32 +526,23 @@ fn restarts(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmod.Stat
     }
 }
 
-const Candidate = struct {
-    unit: []const u8,
-    why: []const u8,
-    /// Only paths in run-config affect it (none of `outside`).
-    rc_only: bool = false,
-};
+const Candidate = struct { unit: []const u8, why: []const u8 };
 
-/// A step's paths (its path and where it moves from) into `all`, and
-/// those outside run-config into `outside`.
-fn putPaths(a: std.mem.Allocator, all: *std.StringHashMapUnmanaged(void), outside: ?*std.StringHashMapUnmanaged(void), s: planmod.Step) void {
+/// A step's paths (its path and where it moves from) into `all`.
+fn putPaths(a: std.mem.Allocator, all: *std.StringHashMapUnmanaged(void), _: ?*std.StringHashMapUnmanaged(void), s: planmod.Step) void {
     for ([_]?[]const u8{ s.path, s.from }) |maybe| {
         const path = maybe orelse continue;
         all.put(a, path, {}) catch {};
-        if (outside) |o| if (pathclass.classify(path) != .run_config) o.put(a, path, {}) catch {};
     }
 }
 
 /// Active services (not started by this rollback) that the restored
 /// paths affect, with why.
-/// With `outside` (the restored paths outside run-config), each is also
-/// marked when only run-config paths affect it.
-fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void), outside: ?*const std.StringHashMapUnmanaged(void)) []const Candidate {
+fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void)) []const Candidate {
     const a = pp.a;
     var out: std.ArrayList(Candidate) = .empty;
     if (restored.count() == 0) return out.items;
-    const now = pp.now orelse systemd.take(a) catch return out.items;
+    const now = systemd.take(a) catch return out.items;
     var services: std.ArrayList([]const u8) = .empty;
     for (now.units) |u| {
         if (!std.mem.endsWith(u8, u.name, ".service") or !u.isActive() or !std.mem.eql(u8, u.load, "loaded")) continue;
@@ -578,15 +563,10 @@ fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void
     for (args.items) |x| argv.append(a, (a.dupeSentinel(u8, x, 0) catch return out.items).ptr) catch return out.items;
     const z = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch return out.items;
     @memcpy(z, argv.items);
-    const cache = pp.o.show_cache;
-    const shown: []const u8 = if (cache) |c| (c.out orelse "") else "";
-    const show_out = if (shown.len > 0) shown else blk: {
-        const ob = a.alloc(u8, 16 << 20) catch return out.items;
-        const r = sys.runCapture(z, &env, null, ob, 60_000) catch return out.items;
-        if (r.status != 0) return out.items;
-        if (cache) |c| c.out = c.a.dupe(u8, r.out) catch null;
-        break :blk r.out;
-    };
+    const ob = a.alloc(u8, 16 << 20) catch return out.items;
+    const r = sys.runCapture(z, &env, null, ob, 60_000) catch return out.items;
+    if (r.status != 0) return out.items;
+    const show_out = r.out;
     // Blocks separated by an empty line, in the order asked.
     var blocks: std.ArrayList(std.StringHashMapUnmanaged([]const u8)) = .empty;
     var cur: std.StringHashMapUnmanaged([]const u8) = .empty;
@@ -604,22 +584,19 @@ fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void
     const pkg_files = packageFiles(a, blocks.items, restored);
     // Units whose own files (unit file, drop-ins) were put back.
     const own = ownUnits(a, restored);
-    const own_out = if (outside) |o| ownUnits(a, o) else own;
     for (blocks.items) |*b| {
         const id = b.get("Id") orelse continue;
         const why = (if (own.contains(id)) "its unit file or a drop-in changed" else null) orelse
             affected(a, b, restored, &pkg_files) orelse continue;
-        // Paths in /run are no package's files: pkg_files serves both.
-        const rc_only = if (outside) |o| !own_out.contains(id) and affected(a, b, o, &pkg_files) == null else false;
-        out.append(a, .{ .unit = id, .why = why, .rc_only = rc_only }) catch {};
+        out.append(a, .{ .unit = id, .why = why }) catch {};
     }
     return out.items;
 }
 
 /// rollback.sh's unit actions, decided when it is written (at session
 /// end: against the session's end state); null: none, not even a reload.
-pub fn scriptUnits(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txdir: []const u8, cache: ?*ShowCache) ?script.Units {
-    var pp = prepare(a, m, p, txdir, .{ .against_end = true, .show_cache = cache });
+pub fn scriptUnits(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txdir: []const u8) ?script.Units {
+    var pp = prepare(a, m, p, txdir, .{ .against_end = true });
     var acts: std.ArrayList(script.UnitAct) = .empty;
     var left: std.ArrayList([]const u8) = .empty;
     const boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
@@ -628,17 +605,124 @@ pub fn scriptUnits(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan,
         for (pp.plan.disable) |x| acts.append(a, linkAct(a, x, true)) catch {};
         for (pp.plan.enablement) |x| acts.append(a, linkAct(a, x, false)) catch {};
         for (pp.plan.start) |x| acts.append(a, .{ .verb = "start", .unit = x.unit, .reason = x.reason, .pre = false }) catch {};
-        var restored: std.StringHashMapUnmanaged(void) = .empty;
-        var outside_run: std.StringHashMapUnmanaged(void) = .empty;
-        for (p.steps) |s| if (s.kind != .times) putPaths(a, &restored, &outside_run, s);
         // Restarts only for configuration in /run (`runtime`): none after
         // a reboot, which discarded it (rollback.sh skips them then).
-        for (restartCandidates(&pp, &restored, &outside_run)) |c| acts.append(a, .{ .verb = "restart", .unit = c.unit, .reason = c.why, .pre = false, .runtime = c.rc_only }) catch {};
+        for (scriptRestarts(&pp, m, p)) |c| acts.append(a, .{ .verb = "restart", .unit = c.unit, .reason = c.why, .pre = false, .runtime = c.rc_only }) catch {};
         for (pp.plan.left) |l| left.append(a, std.fmt.allocPrint(a, "units: {s}: {s}, {s}", .{ l.unit, l.what, l.why }) catch continue) catch {};
     }
     var ba: std.ArrayList([]const u8) = .empty;
     if (pp.base) |b| for (b.units) |u| if (systemd.actedType(u.name) and u.isActive()) ba.append(a, u.name) catch {};
     return .{ .boot_id = boot, .reload = pp.plan.reload, .acts = acts.items, .left = left.items, .base_active = ba.items };
+}
+
+const ScriptRestart = struct { unit: []const u8, why: []const u8, rc_only: bool };
+
+/// rollback.sh's restart list, without `systemctl show` (it would cost
+/// ~4 ms per active service at every session end, docs/notes.md ->
+/// Units): services whose own unit file or drop-in the plan puts back,
+/// and services a package ships whose files it puts back (a package the
+/// session changed, or the owner of a restored conffile). Only those
+/// active at the session's end; rollback.sh checks again when it runs.
+/// The binary's check is wider (ExecStart*, EnvironmentFiles, *Directory).
+fn scriptRestarts(pp: *Prep, m: *const model.Model, p: planmod.Plan) []const ScriptRestart {
+    const a = pp.a;
+    var out: std.ArrayList(ScriptRestart) = .empty;
+    var index: std.StringHashMapUnmanaged(usize) = .empty;
+    const add = struct {
+        fn f(al: std.mem.Allocator, o: *std.ArrayList(ScriptRestart), ix: *std.StringHashMapUnmanaged(usize), pq: *Prep, u: []const u8, why: []const u8, rc: bool) void {
+            if (!std.mem.endsWith(u8, u, ".service") or std.mem.endsWith(u8, u, "@.service")) return;
+            if (pq.now) |n| if (!n.active(u)) return;
+            if (ix.get(u)) |k| {
+                if (!rc) o.items[k].rc_only = false;
+                return;
+            }
+            ix.put(al, u, o.items.len) catch return;
+            o.append(al, .{ .unit = u, .why = why, .rc_only = rc }) catch {};
+        }
+    }.f;
+    // Restored paths outside run-config (package files are never there).
+    var restored: std.StringHashMapUnmanaged(void) = .empty;
+    for (p.steps) |s| {
+        if (s.kind == .times) continue;
+        for ([_]?[]const u8{ s.path, s.from }) |maybe| {
+            const path = maybe orelse continue;
+            const rc = pathclass.classify(path) == .run_config;
+            if (!rc) restored.put(a, path, {}) catch {};
+            if (systemd.unitOfPath(path)) |u| add(a, &out, &index, pp, u, "its unit file or a drop-in changed", rc);
+        }
+    }
+    if (restored.count() == 0) return out.items;
+    // Packages: those the session changed, and owners of restored conffiles.
+    var pkgs: std.ArrayList([3][]const u8) = .empty; // name, arch, why
+    if (m.meta.get("packages")) |pk| for (txpkg.readChanges(a, pk) catch &.{}) |ch|
+        pkgs.append(a, .{ ch.name, ch.arch, std.fmt.allocPrint(a, "its package {s} changed", .{ch.name}) catch continue }) catch {};
+    conffileOwners(a, &restored, &pkgs);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (pkgs.items) |pk| {
+        const key = std.fmt.allocPrint(a, "{s}:{s}", .{ pk[0], pk[1] }) catch continue;
+        if ((seen.getOrPut(a, key) catch continue).found_existing) continue;
+        if (!validPkg(pk[0]) or !validPkg(pk[1])) continue;
+        for ([_][]const u8{
+            std.fmt.allocPrint(a, "/var/lib/dpkg/info/{s}.list", .{pk[0]}) catch continue,
+            std.fmt.allocPrint(a, "/var/lib/dpkg/info/{s}:{s}.list", .{ pk[0], pk[1] }) catch continue,
+        }) |lp| {
+            const text = view.readAll(a, lp, 256 << 20) catch continue;
+            var it = std.mem.splitScalar(u8, text, '\n');
+            while (it.next()) |line| if (topUnitFile(line)) |u| add(a, &out, &index, pp, u, pk[2], false);
+        }
+    }
+    return out.items;
+}
+
+fn validPkg(x: []const u8) bool {
+    if (x.len == 0) return false;
+    for (x) |c| if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '+' or c == '-')) return false;
+    return true;
+}
+
+/// Packages (name, arch, why) whose conffiles (`/var/lib/dpkg/status`,
+/// `Conffiles:`) are among `restored`.
+fn conffileOwners(a: std.mem.Allocator, restored: *const std.StringHashMapUnmanaged(void), out: *std.ArrayList([3][]const u8)) void {
+    const text = view.readAll(a, txpkg.status_path, 256 << 20) catch return;
+    conffileOwnersIn(a, text, restored, out);
+}
+
+fn conffileOwnersIn(a: std.mem.Allocator, text: []const u8, restored: *const std.StringHashMapUnmanaged(void), out: *std.ArrayList([3][]const u8)) void {
+    var name: []const u8 = "";
+    var arch: []const u8 = "";
+    var in_conf = false;
+    var hits: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (true) {
+        const line = it.next();
+        if (line == null or line.?.len == 0) {
+            // End of a stanza: its hits, now that its arch is known.
+            for (hits.items) |h| out.append(a, .{ name, arch, std.fmt.allocPrint(a, "{s} of its package {s} put back", .{ h, name }) catch continue }) catch {};
+            hits.clearRetainingCapacity();
+            name = "";
+            arch = "";
+            in_conf = false;
+            if (line == null) break;
+            continue;
+        }
+        const l = line.?;
+        if (l[0] == ' ') {
+            if (!in_conf) continue;
+            // " /etc/x md5[ obsolete]"
+            const t = std.mem.trimStart(u8, l, " ");
+            const sp = std.mem.lastIndexOfScalar(u8, t, ' ') orelse continue;
+            var path = t[0..sp];
+            if (std.mem.endsWith(u8, t, " obsolete") or std.mem.endsWith(u8, t, " remove-on-upgrade")) {
+                const sp2 = std.mem.lastIndexOfScalar(u8, path, ' ') orelse continue;
+                path = path[0..sp2];
+            }
+            if (restored.contains(path) and hits.items.len == 0) hits.append(a, path) catch {};
+            continue;
+        }
+        in_conf = std.mem.startsWith(u8, l, "Conffiles:");
+        if (std.mem.startsWith(u8, l, "Package: ")) name = l["Package: ".len..];
+        if (std.mem.startsWith(u8, l, "Architecture: ")) arch = l["Architecture: ".len..];
+    }
 }
 
 fn linkAct(a: std.mem.Allocator, x: systemd.Action, pre: bool) script.UnitAct {
@@ -751,4 +835,35 @@ fn ownUnits(a: std.mem.Allocator, paths: *const std.StringHashMapUnmanaged(void)
     var ri = paths.keyIterator();
     while (ri.next()) |k| if (systemd.unitOfPath(k.*)) |u| own.put(a, u, {}) catch {};
     return own;
+}
+
+test "conffile owners" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const status =
+        \\Package: nginx-common
+        \\Status: install ok installed
+        \\Architecture: all
+        \\Conffiles:
+        \\ /etc/nginx/nginx.conf 0123456789abcdef0123456789abcdef
+        \\ /etc/nginx/old.conf 0123456789abcdef0123456789abcdef obsolete
+        \\Description: x
+        \\ /etc/not-a-conffile 0123
+        \\
+        \\Package: other
+        \\Architecture: amd64
+        \\Conffiles:
+        \\ /etc/other.conf 0123456789abcdef0123456789abcdef
+        \\
+    ;
+    var restored: std.StringHashMapUnmanaged(void) = .empty;
+    try restored.put(a, "/etc/nginx/old.conf", {});
+    try restored.put(a, "/etc/not-a-conffile", {});
+    var out: std.ArrayList([3][]const u8) = .empty;
+    conffileOwnersIn(a, status, &restored, &out);
+    try std.testing.expectEqual(@as(usize, 1), out.items.len);
+    try std.testing.expectEqualStrings("nginx-common", out.items[0][0]);
+    try std.testing.expectEqualStrings("all", out.items[0][1]);
+    try std.testing.expectEqualStrings("/etc/nginx/old.conf of its package nginx-common put back", out.items[0][2]);
 }
