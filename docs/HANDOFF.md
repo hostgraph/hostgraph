@@ -4,9 +4,10 @@
 
 Phase 2 (rollback). Part 2a (steps 1–8, file rollback) is done and
 accepted. Part 2b: steps 9–12 are accepted. Step 13 (network) is
-implemented, its deviations accepted, green on the matrix; the lockout
-Goal passed on hg-deb13 and `rb-net-ufw` runs on every target. Steps
-14–15 and the supervised reinstall are not started.
+implemented and green on the matrix, its deviations accepted; the
+lockout Goal passed on hg-deb13 and `rb-net-ufw` runs on every target.
+Step 13 waits for the maintainer's acceptance. Steps 14–15 and the
+supervised reinstall are not started.
 
 ## Works
 
@@ -64,8 +65,9 @@ ABI 1).
   - Host firewall tests run behind a safety net (`net_host_setup` in
     `test/e2e/lib.sh`, `lockout.sh`): heal at +3 min (ufw disabled,
     `/etc/ufw` put back, then the ruleset and ufw's sysctl keys), heal
-    and reboot at +8 min. Both timers were fired on hg-sandbox and left
-    the host as before.
+    and reboot at +8 min. `net_host_setup`'s two timers were fired on
+    hg-sandbox (ufw enabled before each) and left the host as before;
+    `lockout.sh`'s, the same steps, were armed and checked, not fired.
 
 ## Does not work
 
@@ -105,17 +107,18 @@ Limits and each section's limits. Relevant now:
 
 ## Half-done
 
-Nothing in code. Step 13's remaining runs are listed in Next.
+Nothing.
 
 ## Next
 
-1. Supervised reinstall: must be done before 2b is done (approved). The
+1. Maintainer acceptance of step 13.
+2. Supervised reinstall: must be done before 2b is done (approved). The
    fallback reinstall from `debs/` runs inside a supervised transaction
    of the rollback. For `rollback.sh` it stays a documented limit.
-2. Step 14 (risk zone: measure and propose only), step 15 (crash tests
+3. Step 14 (risk zone: measure and propose only), step 15 (crash tests
    part 2, with the `before-net` and `after-net-action` failpoints under
    sysrq; e2e covers them without a reboot).
-3. When convenient: `final` for directories moved by an ancestor; a
+4. When convenient: `final` for directories moved by an ancestor; a
    record from `rollback-to-N.sh`; a copy of the binary for the boot
    unit; one batch barrier per removed tree; the session snapshots in
    parallel (`docs/notes.md` → For phase 2). For phase 3: network access

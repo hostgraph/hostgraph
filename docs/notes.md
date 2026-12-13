@@ -1146,9 +1146,9 @@ rollback with file steps runs (`systemctl show` of every active service,
   and upgrades (replace the copy atomically when a newer binary installs
   the unit).
 - **Take the session's snapshots in parallel** (backlog after step 13).
-  `trace -- true` costs 141–165 ms, mostly the four start/end snapshots
-  (units, sysctl, network, run one after another); running them
-  concurrently should take that towards the slowest one.
+  `trace -- true` costs 141–165 ms, mostly the six snapshots (units,
+  sysctl and network, at start and at end, one after another); running
+  each end's three concurrently should take that towards the slowest.
 - **Conflict wording for dependent steps** (backlog from the 2a review).
   A step that depends on a conflict prints "CONFLICT, cannot be forced:
   depends on the conflict at …", yet `--force` runs it once its root
