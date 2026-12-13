@@ -1343,6 +1343,21 @@ file an earlier file step had already removed, and systemd refused it
 and `rollback.sh`, also for the stop after a disable or mask in another
 boot). The same smoke run then passed (5 of 5, no dirty start).
 
+The full run on the fixed code (13 failpoints, 20 random, 3 nobin; logs
+`test/crash/logs/20261213T162637Z-149778`), with step 14's risk zone on:
+
+| Target | failpoints | random | recovered / identical | nobin (rec / identical) | fail | reference session / rollback |
+|---|---|---|---|---|---|---|
+| hg-sandbox (7.0) | 13 | 22 | 33 / 35 | 3 (3 / 3) | 0 | 29.6 s / 4.06 s |
+| hg-u24 (6.8) | 13 | 23 | 33 / 36 | 3 (3 / 3) | 0 | 34.3 s / 4.00 s |
+| hg-u24 (5.15) | 13 | 22 | 33 / 35 | 3 (3 / 3) | 0 | 32.4 s / 4.12 s |
+| hg-deb13 (6.12) | 13 | 21 | 33 / 34 | 3 (3 / 3) | 0 | 32.3 s / 3.74 s |
+
+Random counts above 20 are reruns (a random crash that came before the
+rollback's marker reruns the iteration). Boot unit up to 7.4-8.5 s
+with the binary, 70-164 s for `rollback.sh` (nobin). No iteration
+started dirty.
+
 ### The 2b Goal: apache2 (phase 2, after step 15)
 
 `test/goal/apache2.sh` on each target (default state dir, debs
