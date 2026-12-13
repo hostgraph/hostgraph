@@ -78,6 +78,10 @@ pub const Options = struct {
     landlock: bool = false,
     /// `trace`: the command. Empty for `begin`.
     argv: []const [*:0]const u8 = &.{},
+    /// `trace --part-of RID`: a supervised command a rollback runs (its
+    /// fallback reinstall); meta.json `part_of`. A rollback of that
+    /// rollback rolls its parts back first (docs/rollback.md -> Packages).
+    part_of: ?[]const u8 = null,
     envp: [*:null]const ?[*:0]const u8,
 };
 
@@ -203,6 +207,7 @@ const Meta = struct {
         try w.fieldInt("coarse_res_ns", sys.coarseResolutionNs());
         try w.endObject();
         try w.fieldStr("kind", @tagName(m.opts.kind));
+        if (m.opts.part_of) |r| try w.fieldStr("part_of", r);
         try w.fieldStr("status", m.status);
         try w.key("command");
         try w.beginArray();

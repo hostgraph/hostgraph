@@ -751,6 +751,12 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
     var cmd = try safe(a, try joinArgv(a, mt.command));
     cmd = try fitCommand(a, cmd, o.st.width - 9, o.st);
     try o.line(&.{ "command  ", cmd });
+    if (Value.str(mt.raw.get("part_of"))) |r| try o.line(&.{ "part of  ", "rollback ", try safe(a, r), " (its supervised reinstall; a rollback of that rollback rolls this back first)" });
+    if (mt.raw.get("parts")) |ps| if (ps == .array and ps.array.len > 0) {
+        var t: std.ArrayList(u8) = .empty;
+        for (ps.array, 0..) |x, i| try t.print(a, "{s}{s}", .{ if (i > 0) ", " else "", try safe(a, Value.str(x) orelse "?") });
+        try o.line(&.{ "parts    ", t.items, " (supervised reinstalls; a rollback of this rollback rolls them back first)" });
+    };
     if (mt.start) |s| {
         var t: std.ArrayList(u8) = .empty;
         try t.appendSlice(a, try localTime(a, s, o.st, true));

@@ -1,7 +1,10 @@
 # Package rollback: an upgrade 1.0 -> 2.0 with the conffile edited in the
 # session and big.bin (2 MiB) over --max-copy-size: its original is not
 # saved, so session end keeps the 1.0 .deb from apt's archive cache and
-# rollback reinstalls it after the files (binary and rollback.sh).
+# rollback reinstalls it after the files (binary and rollback.sh). The
+# binary runs the reinstall supervised, as a transaction of its own that
+# belongs to the rollback (`trace --part-of`); a rollback of the rollback
+# rolls that part back first, then its own steps: the session's end.
 source "$E2E/lib.sh"
 setup rb-pkg-upgrade
 pkg_setup
@@ -42,6 +45,7 @@ import json, sys
 r = json.load(open(sys.argv[1]))
 [q] = r['packages']['reinstall']
 assert q['outcome'] == 'reinstalled' and q['path'] == '/usr/share/hostgraph-testpkg/big.bin', q
+assert q['part'] and q['part'] > r['rollback_txid'], q  # the supervised reinstall's transaction
 assert r['packages']['dpkg_query'] == 'as before' and r['exit'] == 0, r['packages']
 acts = [(x['action'], x['unit'], x['reason'], x['outcome']) for x in r['units']['actions']]
 assert ('stop', 'hostgraph-testpkg.service', 'started by the reinstall, inactive before the session', 'done') in acts, acts
@@ -85,3 +89,92 @@ grep -q '^packages: hostgraph-testpkg 1.0 reinstalled from ' "$S/rb.out" || { ca
 ! systemctl is-active --quiet hostgraph-testpkg.service || { cat "$S/rb.out"; grep -H testpkg "$S"/state/tx/*/systemd-*.txt; die "boot: the service still runs"; }
 pkgstate > "$S/after"
 diff "$S/before" "$S/after" || die "boot: package state differs"
+
+# The supervised reinstall: a part of the rollback, rolled back first by a
+# rollback of the rollback, which brings back the session's end state.
+printf orig > "$E/own"
+cp "$PKGS/hostgraph-testpkg_1.0_all.deb" /var/cache/apt/archives/
+systemctl reset-failed hostgraph-testpkg.service > /dev/null 2>&1 || true
+hg --max-copy-size 1048576 -- bash -c "echo '# local' >> /etc/hostgraph-testpkg/testpkg.conf; printf session > $E/own; dpkg -i --force-confold $PKGS/hostgraph-testpkg_2.0_all.deb && systemctl stop hostgraph-testpkg.service" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "parts: upgrade failed"; }
+rm -f /var/cache/apt/archives/hostgraph-testpkg_1.0_all.deb
+TX=$(basename "$(txdir)")
+pkgstate > "$S/end"
+rc=0
+rb "$TX" > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb.out"; die "parts: rollback exit $rc"; }
+RID=$(sed -n 's/^rollback transaction \([^ ]*\) .*/\1/p' "$S/rb.out")
+PART=$(sed -n 's/^packages: the reinstall of hostgraph-testpkg ran supervised, as transaction \([^ ]*\) .*/\1/p' "$S/rb.out")
+[ -n "$RID" ] && [ -n "$PART" ] || { cat "$S/rb.out"; die "parts: no rollback or part transaction in the report"; }
+pkgstate > "$S/after"
+diff "$S/before" "$S/after" || { cat "$S/rb.out"; die "parts: package state differs after the rollback"; }
+[ "$(cat "$E/own")" = orig ] || die "parts: own file not back"
+RID=$RID PART=$PART pycheck <<'PY'
+import os
+st = os.path.dirname(tx.dir)
+rb = Tx(os.path.join(st, env('RID')))
+pt = Tx(os.path.join(st, env('PART')))
+assert rb.meta['kind'] == 'rollback' and rb.meta['parts'] == [env('PART')], rb.meta.get('parts')
+assert pt.meta['kind'] == 'trace' and pt.meta['part_of'] == env('RID') and pt.meta['status'] == 'finished', pt.meta
+assert pt.meta['command'][:4] == ['/usr/bin/dpkg', '-i', '--force-confold', '--force-confdef'], pt.meta['command']
+# dpkg replaced big.bin (the 2.0 file, left by the rollback): saved this time.
+big = [e for e in pt.events if e.get('path') == '/usr/share/hostgraph-testpkg/big.bin']
+assert big and not [e for e in big if e['op'] == 'uncaptured'], big
+assert [e for e in pt.events if e['op'] == 'exec' and e['chain'][-1] == 'dpkg'], 'no dpkg exec'
+PY
+"$HG_BIN" show --state-dir "$STATE" "$PART" > "$S/show.txt"
+grep -q "^part of  rollback $RID " "$S/show.txt" || { cat "$S/show.txt"; die "parts: show of the part"; }
+nopartrb() { # no rollback of PART has run
+    ! grep -l "\"rolls_back\":\"$PART\"" "$STATE"/tx/*/meta.json > /dev/null 2>&1 || die "parts: $1: the part was rolled back"
+}
+# Refusals come before the parts: --to (a rollback has no checkpoints).
+rc=0
+rb "$RID" --to 1 > "$S/to.out" 2>&1 || rc=$?
+[ $rc = 2 ] || { cat "$S/to.out"; die "parts: --to: exit $rc, want 2"; }
+nopartrb "--to"
+# A conflict outside the parts' paths stops everything before the parts.
+mv "$E/own" "$E/own.x"
+rc=0
+rb "$RID" > "$S/block.out" 2>&1 || rc=$?
+[ $rc = 3 ] || { cat "$S/block.out"; die "parts: blocking conflict: exit $rc, want 3"; }
+grep -q "^  rollback ${RID##*-} has 1 part .* nothing was changed, the parts included$" "$S/block.out" || { cat "$S/block.out"; die "parts: no note on the parts"; }
+nopartrb "blocking conflict"
+mv "$E/own.x" "$E/own"
+# Dry run and --json name the part; neither changes anything.
+rb "$RID" --dry-run > "$S/dry.out" 2>&1 || { cat "$S/dry.out"; die "parts: dry run failed"; }
+grep -q "hostgraph rollback ${PART##*-} --dry-run" "$S/dry.out" || { cat "$S/dry.out"; die "parts: dry run does not name the part"; }
+rc=0
+rb "$RID" --json > "$S/json.out" 2>&1 || rc=$?
+[ $rc = 2 ] || { cat "$S/json.out"; die "parts: --json with parts pending: exit $rc, want 2"; }
+nopartrb "dry run, --json"
+# A second part that changes a file the rollback put back in place (as a
+# maintainer script would: chmod, append).
+"$HG_BIN" trace --state-dir "$STATE" --part-of "$RID" -- sh -c "chmod 640 /etc/hostgraph-testpkg/testpkg.conf && echo '# by a maintainer script' >> /etc/hostgraph-testpkg/testpkg.conf" > "$S/part2.out" 2>&1 || { cat "$S/part2.out"; die "parts: second part failed"; }
+PART2=$(basename "$(txdir)")
+# A change after the dpkg part to a file it replaced: its rollback stops
+# (exit 3) after the newer part went back, and the rollback itself is not
+# touched; --force then goes through.
+echo later >> /usr/share/hostgraph-testpkg/one.txt
+rc=0
+rb "$RID" > "$S/rb2.out" 2>&1 || rc=$?
+[ $rc = 3 ] || { cat "$S/rb2.out"; die "parts: a part's conflict: exit $rc, want 3"; }
+grep -q "^rolling back ${PART2##*-} first: a part of rollback ${RID##*-} " "$S/rb2.out" || { cat "$S/rb2.out"; die "parts: the newest part was not rolled back first"; }
+grep -q "^hostgraph: rollback of ${RID##*-} stopped: the rollback of its part ${PART##*-} ended with exit 3; nothing of ${RID##*-} itself changed$" "$S/rb2.out" || { cat "$S/rb2.out"; die "parts: no stop line"; }
+! grep -q "maintainer script" /etc/hostgraph-testpkg/testpkg.conf || die "parts: the second part is not rolled back"
+grep -q '^later$' /usr/share/hostgraph-testpkg/one.txt || die "parts: one.txt changed by a stopped rollback"
+# The rollback of the rollback: the remaining part first, then itself.
+rc=0
+rb "$RID" --force > "$S/rb3.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb3.out"; die "parts: rollback of the rollback: exit $rc"; }
+cat "$S/rb.out" "$S/rb2.out" "$S/rb3.out"
+grep -q "^rolling back ${PART##*-} first: a part of rollback ${RID##*-} " "$S/rb3.out" || { cat "$S/rb3.out"; die "parts: the part was not rolled back first"; }
+! grep -q "^rolling back ${PART2##*-} first" "$S/rb3.out" || die "parts: the second part again"
+grep -q "^parts of ${RID##*-} rolled back; now ${RID##*-} itself$" "$S/rb3.out" || { cat "$S/rb3.out"; die "parts: no line for the rollback itself"; }
+pkgstate > "$S/after2"
+diff "$S/end" "$S/after2" || { cat "$S/rb3.out"; die "parts: not the session's end state after the rollback of the rollback"; }
+grep -qx '# local' /etc/hostgraph-testpkg/testpkg.conf || die "parts: the session's conffile edit is not back"
+[ "$(cat "$E/own")" = session ] || die "parts: own file not as the session left it"
+! systemctl is-active --quiet hostgraph-testpkg.service || { cat "$S/rb3.out"; die "parts: the service runs (inactive at the session's end)"; }
+# A second run: the parts are rolled back already, nothing to do.
+rc=0
+rb "$RID" > "$S/rb4.out" 2>&1 || rc=$?
+[ $rc = 0 ] && ! grep -q "first: a part of rollback" "$S/rb4.out" || { cat "$S/rb4.out"; die "parts: rerun: exit $rc or a part again"; }

@@ -81,6 +81,7 @@ pub fn main(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
     var fsync_policy: FsyncPolicy = .group;
     var fsync_interval: u32 = 50;
     var use_landlock = false;
+    var part_of: ?[]const u8 = null;
     var cmd_start: ?usize = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -96,6 +97,14 @@ pub fn main(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
             i += 1;
             if (i >= args.len) die("--max-copy-size needs a value", .{});
             max_copy = parseSize(std.mem.span(args[i])) orelse die("bad --max-copy-size", .{});
+        } else if (std.mem.eql(u8, a, "--part-of") and kind == .trace) {
+            // Internal: the supervised reinstall of a rollback (the
+            // rollback's txid). Not in the usage text.
+            i += 1;
+            if (i >= args.len) die("--part-of needs a transaction id", .{});
+            const r = std.mem.span(args[i]);
+            if (!validTxid(r)) die("bad --part-of {s}", .{r});
+            part_of = r;
         } else if (std.mem.eql(u8, a, "--landlock")) {
             use_landlock = true;
         } else if (std.mem.eql(u8, a, "--fsync")) {
@@ -136,7 +145,24 @@ pub fn main(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
         .landlock = use_landlock,
         .argv = argv,
         .envp = envp,
+        .part_of = part_of,
     });
+}
+
+/// A txid as tx.zig makes them: digits, `T`, `Z`, `.` and `-`.
+fn validTxid(s: []const u8) bool {
+    if (s.len < 10 or s.len > 64) return false;
+    for (s) |c| switch (c) {
+        '0'...'9', 'a'...'f', 'T', 'Z', '.', '-' => {},
+        else => return false,
+    };
+    return true;
+}
+
+test validTxid {
+    try std.testing.expect(validTxid("20261213T084100.580Z-885a70"));
+    try std.testing.expect(!validTxid("../x"));
+    try std.testing.expect(!validTxid("2026/x"));
 }
 
 test parseSize {

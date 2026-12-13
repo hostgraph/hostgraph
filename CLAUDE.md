@@ -151,6 +151,8 @@ reads events. Never add a feature that bypasses the event log.
   meta.json, events.jsonl, undo/             #   its log is the WAL, undo/ holds what it overwrote
   rollback.sh        # only when its plan is not the session's (--to, chains); BLOBS=../<session txid>
   completed          # written by `rollback.sh --pending` when the script finished it (no binary)
+                     # meta.json `parts`: its supervised reinstalls, sessions of their own
+                     #   (`trace --part-of`, meta.json `part_of`), rolled back first by its rollback
 /var/lib/hostgraph/pending/<rollback txid>   # marker of a running rollback, whatever --state-dir is;
                                              # resumed by `hostgraph recover` / hostgraph-recover.service
 <state dir>/rollback.lock                     # one rollback at a time per state dir
@@ -418,7 +420,7 @@ src/
     txpkg.zig           # pure: a transaction's package diff (saved status vs its end), per step
     debs.zig            # session end: keep the .debs of packages whose files were not all saved
     end.zig             # session end: meta.json `packages` (diff + debs)
-    rb.zig              # rollback: dpkg locks, reinstall from debs/, dpkg checks, app-data and
+    rb.zig              # rollback: dpkg locks, reinstall from debs/ (supervised: a part), dpkg checks, app-data and
                         #   process reports
   sysctl/
     sysctl.zig          # /proc/sys keys and paths, value read and compare, snapshots (take, save, parse)

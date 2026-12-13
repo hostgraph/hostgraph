@@ -472,6 +472,12 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         return EXIT_OK;
     }
 
+    // A rollback of a rollback: its parts (the supervised reinstalls it
+    // ran after its own steps) go back first, newest first, each as a
+    // rollback of its own; then the rollback's own steps (D3). Only once
+    // every refusal and the conflict check below have passed.
+    const pparts: []const []const u8 = if (o.resume_only) &.{} else pendingParts(a, o.state_dir, id);
+
     // Where to go back to: a checkpoint (`--to`), the one an unfinished
     // rollback was going to (`recover`), else the session's start.
     const cps = model.checkpoints(a, ev_bytes) catch return EXIT_ERROR;
@@ -544,6 +550,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     }
     loadEarlierRuns(a, &r, o.state_dir, chain.same);
     loadSuccessors(a, &r, o.state_dir, ids, id);
+    loadPartCopies(a, &r, o.state_dir, ids, id);
     var unfinished: ?Unfinished = null;
     if (newestUnfinished(priors)) |u| unfinished = .{ .id = u.id, .meta = u.meta };
     if (o.resume_only and unfinished == null) return EXIT_NOTHING_PENDING;
@@ -583,6 +590,25 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // Nothing to do but a package to reinstall (a run that ended with it
     // not reinstalled): the run goes on to the packages.
     // So are unit actions without any file step (`systemctl enable x`).
+    var parts_note: []const u8 = "";
+    if (pparts.len > 0) {
+        // Conflicts at paths a pending part changed may clear once the
+        // parts are rolled back; any other conflict would not: stop now,
+        // before the parts change anything.
+        const blocking = if (o.mode == .stop) blockingConflicts(a, o.state_dir, pparts, p, r.status) + sc_conf else 0;
+        if (blocking == 0) {
+            var part_incomplete = false;
+            const c = rollParts(gpa, a, o, envp, id, pparts, &part_incomplete) orelse {
+                // Parts rolled back: plan this rollback again from scratch.
+                const c2 = runOne(gpa, o_in, envp);
+                return if (c2 == EXIT_OK and part_incomplete) EXIT_INCOMPLETE else c2;
+            };
+            return c;
+        }
+        parts_note = std.fmt.allocPrint(a, "  rollback {s} has {d} part{s} (supervised reinstalls) not rolled back yet; their rollback would come first, but {d} conflict{s} above {s} not at their paths: nothing was changed, the parts included\n", .{
+            control.shortId(id), pparts.len, plural(pparts.len), blocking, plural(blocking), if (blocking == 1) "is" else "are",
+        }) catch "";
+    }
     const units_todo = unitsrb.pending(&up);
     const net_todo = np.todo() > 0;
     const sysctl_todo = sp.todo() > 0 or net_todo;
@@ -632,6 +658,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         } else {
             txt.print(a, "dry run: {d} to do, {d} already done, {d} conflict{s}{s}; nothing changed\n", .{ todo + sp.todo() + np.todo() - sc_conf, done + sp.plan.actions.len - sp.todo(), conflicts, plural(conflicts), can }) catch {};
         }
+        txt.appendSlice(a, parts_note) catch {};
         out(txt.items);
         return code;
     }
@@ -682,7 +709,16 @@ fn touchesDpkgDb(p: planmod.Plan) bool {
 fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *model.Model, p: planmod.Plan, r: *exec.Run, x: txpkg.Result, its: []const pkgrb.Item, locks: ?*pkgrb.Locks, boot: bool, mism: []const exec.Run.Mismatch, up: *unitsrb.Prep) bool {
     var ok = true;
     var none = pkgrb.Locks{};
-    const re = pkgrb.reinstall(a, its, locks orelse &none, boot);
+    const re = pkgrb.reinstall(a, its, locks orelse &none, boot, .{ .state_dir = mw.state_canon, .rid = mw.rtx.id });
+    // Each reinstall ran as a transaction of its own (`trace --part-of`):
+    // the rollback's parts, matched to the reinstall by its .deb.
+    mw.parts = partsOf(a, mw.state_dir, mw.rtx.id);
+    for (re) |*q| if (q.item.deb) |d| for (mw.parts) |pt| {
+        const pm = readMeta(a, mw.state_dir, pt) orelse continue;
+        const cmd = pm.get("command") orelse continue;
+        if (cmd != .array or cmd.array.len == 0) continue;
+        if (std.mem.eql(u8, Value.str(cmd.array[cmd.array.len - 1]) orelse "", d)) q.part = pt;
+    };
     // Paths whose original is not back: what dpkg --verify may report.
     var not_back: std.StringHashMapUnmanaged(void) = .empty;
     for (p.left) |l| not_back.put(a, l.path, {}) catch {};
@@ -719,6 +755,7 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
             .no_deb => txt.print(a, "packages: {s} {s}: {s} not put back (its original was not saved, no .deb{s}{s}); to repair: {s}\n", .{ name, ver, q.item.path, if (q.detail.len > 0) ": " else "", q.detail, q.command(a) }) catch {},
             .at_boot => txt.print(a, "packages: {s} {s}: not reinstalled at boot ({s} was not saved); to repair: {s}\n", .{ name, ver, q.item.path, q.command(a) }) catch {},
         }
+        if (q.part) |pt| txt.print(a, "packages: the reinstall of {s} ran supervised, as transaction {s} (hostgraph show {s}); a rollback of this rollback rolls it back first\n", .{ name, pt, control.shortId(pt) }) catch {};
         if (q.outcome != .reinstalled and q.outcome != .not_needed) ok = false;
     }
     const ck = pkgrb.check(a, x.before, x.changes orelse &.{}, &not_back);
@@ -759,6 +796,7 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
             w.fieldStr("outcome", @tagName(q.outcome)) catch break :blk;
             w.fieldStr("detail", q.detail) catch break :blk;
             w.fieldStr("command", q.command(a)) catch break :blk;
+            w.fieldOptStr("part", q.part) catch break :blk;
             w.endObject() catch break :blk;
         }
         w.endArray() catch break :blk;
@@ -925,6 +963,91 @@ fn loadSuccessors(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, ids
     }
 }
 
+/// A rollback's parts (its supervised reinstalls) replaced objects the
+/// rollback left (dpkg renames a new file over each), and their rollbacks
+/// put copies of those objects back (a temp renamed over the name). Such
+/// an object of this rollback is now the copy: per path, the object the
+/// part replaced or removed first, and the object the part's newest
+/// rollback renamed over the name last.
+fn loadPartCopies(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, ids: []const []const u8, id: []const u8) void {
+    const J = @import("../view/jsonread.zig");
+    for (partsOf(a, state_dir, id)) |pt| {
+        const pm = readMeta(a, state_dir, pt) orelse continue;
+        const pfs = pm.get("filesystems") orelse continue;
+        const pev = view.readAll(a, std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, pt }) catch continue, 4 << 30) catch continue;
+        // Path -> the object there before the part touched it: the first
+        // event at the path (`id`; a rename's destination: `to_id`), in
+        // place (write, chmod, ...) or not (rename over, unlink).
+        var was: std.StringHashMapUnmanaged(live.Want) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var it = std.mem.splitScalar(u8, pev, '\n');
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            const v = J.parse(a, line) catch continue;
+            const op = Value.str(v.get("op")) orelse continue;
+            if (std.mem.eql(u8, op, "exec") or std.mem.eql(u8, op, "final") or std.mem.eql(u8, op, "identity") or
+                std.mem.eql(u8, op, "denied") or std.mem.eql(u8, op, "held") or std.mem.eql(u8, op, "net") or
+                std.mem.eql(u8, op, "netstate") or std.mem.eql(u8, op, "checkpoint") or std.mem.startsWith(u8, op, "step")) continue;
+            if (Value.boolean(v.get("exchange"))) continue;
+            const pairs = [_]struct { p: ?[]const u8, id: ?Value }{
+                .{ .p = Value.str(v.get("path")), .id = v.get("id") },
+                .{ .p = if (std.mem.eql(u8, op, "rename")) Value.str(v.get("to")) else null, .id = v.get("to_id") },
+            };
+            for (pairs) |pr| {
+                const path = pr.p orelse continue;
+                if (seen.contains(path)) continue;
+                seen.put(a, path, {}) catch {};
+                const key = (model.idKey(a, pr.id) catch null) orelse continue;
+                const w = live.Want.fromKey(key, pfs) orelse continue;
+                was.put(a, path, w) catch {};
+            }
+        }
+        if (was.count() == 0) continue;
+        // The part's rollbacks, oldest first: path -> the copy put back.
+        var copy: std.StringHashMapUnmanaged(live.Want) = .empty;
+        var i = ids.len;
+        while (i > 0) {
+            i -= 1;
+            const rid = ids[i];
+            if (std.mem.order(u8, rid, pt) != .gt) continue;
+            const rm = readMeta(a, state_dir, rid) orelse continue;
+            if (!std.mem.eql(u8, Value.str(rm.get("rolls_back")) orelse "", pt)) continue;
+            const fs = rm.get("filesystems") orelse continue;
+            const evs = view.readAll(a, std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, rid }) catch continue, 4 << 30) catch continue;
+            var temp_ids: std.StringHashMapUnmanaged(Value) = .empty;
+            var it0 = std.mem.splitScalar(u8, evs, '\n');
+            while (it0.next()) |line| {
+                if (std.mem.indexOf(u8, line, "\"op\":\"identity\"") == null) continue;
+                const v = J.parse(a, line) catch continue;
+                const p = Value.str(v.get("path")) orelse continue;
+                if (v.get("id")) |x| temp_ids.put(a, p, x) catch {};
+            }
+            var it1 = std.mem.splitScalar(u8, evs, '\n');
+            while (it1.next()) |line| {
+                if (std.mem.indexOf(u8, line, "\"op\":\"rename\"") == null) continue;
+                const v = J.parse(a, line) catch continue;
+                if (Value.boolean(v.get("exchange"))) continue;
+                const to = Value.str(v.get("to")) orelse continue;
+                if (!was.contains(to)) continue;
+                const nid = blk: {
+                    if (v.get("id")) |x| if (x == .object) break :blk x;
+                    break :blk temp_ids.get(Value.str(v.get("path")) orelse "");
+                };
+                const key = (model.idKey(a, nid) catch null) orelse continue;
+                const w = live.Want.fromKey(key, fs) orelse continue;
+                copy.put(a, to, w) catch {};
+            }
+        }
+        var ci = copy.iterator();
+        while (ci.next()) |e| {
+            const old = was.get(e.key_ptr.*).?;
+            for (0..r.m.objs.items.len) |o| {
+                if (r.isObject(@intCast(o), old)) r.successors.append(a, .{ .o = @intCast(o), .w = e.value_ptr.* }) catch {};
+            }
+        }
+    }
+}
+
 /// For each conflict, the newest later Hostgraph transaction (not a
 /// rollback of this one) that changed its path: that one has to be rolled
 /// back first.
@@ -960,6 +1083,134 @@ fn nameLaterTransactions(a: std.mem.Allocator, r: *exec.Run, state_dir: []const 
         else
             std.fmt.allocPrint(a, "{s}; changed by later transaction {s}: roll that back first", .{ st.why, control.shortId(x) })) catch st.why;
     }
+}
+
+/// Roll back the parts of rollback `rid` not rolled back yet (`pending`,
+/// oldest first), newest first. Null: done, plan `rid` itself again;
+/// else the exit code to stop with (nothing of `rid` itself changed).
+/// A part's rollback that finishes with exceptions (exit 4) does not stop
+/// it: `rid`'s own conflict check guards what that left.
+fn rollParts(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8, rid: []const u8, pending: []const []const u8, incomplete: *bool) ?u8 {
+    const short = control.shortId(rid);
+    if (o.json or o.dry_run) {
+        var t: std.ArrayList(u8) = .empty;
+        t.print(a, "rollback {s} ran {d} supervised reinstall{s} after its own steps (its parts); a rollback of it rolls them back first, newest first:\n", .{ short, pending.len, plural(pending.len) }) catch {};
+        var k = pending.len;
+        while (k > 0) {
+            k -= 1;
+            t.print(a, "  hostgraph rollback {s}{s}\n", .{ control.shortId(pending[k]), if (o.dry_run) " --dry-run" else "" }) catch {};
+        }
+        if (o.json) {
+            sys.stderrPrint("hostgraph: {s}hostgraph: --json covers one rollback: roll the parts back first, then {s}\n", .{ t.items, short });
+            return EXIT_USAGE;
+        }
+        t.print(a, "The steps of {s} itself are planned once its parts are rolled back (no conflict outside their paths now).\n", .{short}) catch {};
+        out(t.items);
+        return EXIT_OK;
+    }
+    var k = pending.len;
+    while (k > 0) {
+        k -= 1;
+        const pt = pending[k];
+        out(std.fmt.allocPrint(a, "rolling back {s} first: a part of rollback {s} (a supervised reinstall it ran)\n", .{ control.shortId(pt), short }) catch "");
+        var po = o;
+        po.tx = pt;
+        po.to = null;
+        po.test_crash = null;
+        const c = runOne(gpa, po, envp);
+        if (c == EXIT_INCOMPLETE) incomplete.* = true;
+        if (c != EXIT_OK and c != EXIT_INCOMPLETE) {
+            sys.stderrPrint("hostgraph: rollback of {s} stopped: the rollback of its part {s} ended with exit {d}; nothing of {s} itself changed\n", .{ short, control.shortId(pt), c, short });
+            return c;
+        }
+    }
+    out(std.fmt.allocPrint(a, "parts of {s} rolled back; now {s} itself\n", .{ short, short }) catch "");
+    return null;
+}
+
+/// The parts of rollback `rid` whose rollback has not finished yet
+/// (none unless `rid` is a rollback with parts), oldest first.
+fn pendingParts(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8) []const []const u8 {
+    const rm = readMeta(a, state_dir, rid) orelse return &.{};
+    if (!std.mem.eql(u8, Value.str(rm.get("kind")) orelse "", "rollback")) return &.{};
+    var pending: std.ArrayList([]const u8) = .empty;
+    for (partsOf(a, state_dir, rid)) |pt| if (!partRolledBack(a, state_dir, pt)) pending.append(a, pt) catch {};
+    return pending.items;
+}
+
+/// Conflicts of the plan that rolling back the parts cannot clear: not at
+/// a path a part changed, nor depending on a conflict at one.
+fn blockingConflicts(a: std.mem.Allocator, state_dir: []const u8, parts: []const []const u8, p: planmod.Plan, status: []const planmod.Status) usize {
+    const J = @import("../view/jsonread.zig");
+    var touched: std.StringHashMapUnmanaged(void) = .empty;
+    for (parts) |pt| {
+        const evs = view.readAll(a, std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, pt }) catch continue, 4 << 30) catch continue;
+        var it = std.mem.splitScalar(u8, evs, '\n');
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            const v = J.parse(a, line) catch continue;
+            const op = Value.str(v.get("op")) orelse continue;
+            if (std.mem.eql(u8, op, "exec") or std.mem.eql(u8, op, "final") or std.mem.eql(u8, op, "identity") or
+                std.mem.eql(u8, op, "denied") or std.mem.eql(u8, op, "held") or std.mem.eql(u8, op, "net") or std.mem.eql(u8, op, "netstate")) continue;
+            if (Value.str(v.get("path"))) |x| touched.put(a, x, {}) catch {};
+            if (Value.str(v.get("to"))) |x| touched.put(a, x, {}) catch {};
+        }
+    }
+    var n: usize = 0;
+    for (p.steps, status) |s, st| {
+        if (st.tag != .conflict) continue;
+        if (touched.contains(s.path)) continue;
+        if (s.from) |f| if (touched.contains(f)) continue;
+        if (dependsOn(st.why)) |root| if (touched.contains(root)) continue;
+        n += 1;
+    }
+    return n;
+}
+
+/// The root path of a "depends on the conflict at PATH (...)" reason.
+fn dependsOn(why: []const u8) ?[]const u8 {
+    const k = "depends on the conflict at ";
+    const i = std.mem.indexOf(u8, why, k) orelse return null;
+    const rest = why[i + k.len ..];
+    const e = std.mem.indexOf(u8, rest, " (") orelse std.mem.indexOfScalar(u8, rest, ';') orelse rest.len;
+    return rest[0..e];
+}
+
+test dependsOn {
+    try std.testing.expectEqualStrings("/var/lib/dpkg/info/p.list", dependsOn("depends on the conflict at /var/lib/dpkg/info/p.list (packages changed after the session: x)").?);
+    try std.testing.expect(dependsOn("replaced by another file after the session") == null);
+}
+
+/// The newest rollback of part `pt` ended (finished, or with exceptions:
+/// exit 4), by the binary or rollback.sh.
+fn partRolledBack(a: std.mem.Allocator, state_dir: []const u8, pt: []const u8) bool {
+    const ids = view.txids(a, state_dir) catch return false;
+    for (ids) |x| { // newest first
+        if (std.mem.order(u8, x, pt) != .gt) return false;
+        const rm = readMeta(a, state_dir, x) orelse continue;
+        if (!std.mem.eql(u8, Value.str(rm.get("kind")) orelse "", "rollback")) continue;
+        if (!std.mem.eql(u8, Value.str(rm.get("rolls_back")) orelse "", pt)) continue;
+        const st = Value.str(rm.get("status")) orelse "";
+        if (std.mem.eql(u8, st, "finished") or std.mem.eql(u8, st, "incomplete")) return true;
+        var cb: [1024]u8 = undefined;
+        return view.completedStatus(state_dir, x, &cb) != null;
+    }
+    return false;
+}
+
+/// The transactions that are parts of rollback `rid` (meta.json
+/// `part_of`: its supervised reinstalls), oldest first.
+fn partsOf(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8) []const []const u8 {
+    const ids = view.txids(a, state_dir) catch return &.{};
+    var res: std.ArrayList([]const u8) = .empty;
+    var i = ids.len;
+    while (i > 0) { // ids are newest first
+        i -= 1;
+        if (std.mem.order(u8, ids[i], rid) != .gt) continue;
+        const pm = readMeta(a, state_dir, ids[i]) orelse continue;
+        if (std.mem.eql(u8, Value.str(pm.get("part_of")) orelse "", rid)) res.append(a, ids[i]) catch {};
+    }
+    return res.items;
 }
 
 /// The newest rollback of transaction `x` finished (by the binary or by
@@ -1012,6 +1263,9 @@ const MetaW = struct {
     sysctl: ?[]const u8 = null,
     /// Network (src/net/rb.zig), raw JSON.
     network: ?[]const u8 = null,
+    /// Supervised transactions run as part of this rollback (`trace
+    /// --part-of`: the fallback reinstalls), oldest first.
+    parts: []const []const u8 = &.{},
 
     const Summary = struct { steps: usize, ran: usize, done: usize, skipped: usize, failed: usize, verified: usize, mismatches: usize };
 
@@ -1065,6 +1319,10 @@ const MetaW = struct {
         try w.key("dir_times");
         try w.beginArray();
         for (mw.dir_times) |n| try w.int(n);
+        try w.endArray();
+        try w.key("parts");
+        try w.beginArray();
+        for (mw.parts) |x| try w.str(x);
         try w.endArray();
         if (mw.end) |e| try w.fieldStr("end", json.formatTs(&tb, e.sec, e.nsec)) else try w.fieldNull("end");
         if (mw.exit_code) |c| try w.fieldInt("exit_code", c) else try w.fieldNull("exit_code");

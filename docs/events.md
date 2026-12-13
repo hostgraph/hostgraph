@@ -551,7 +551,10 @@ started (for shells, e.g. `bash --rcfile <txdir>/shellrc -i`), `shell` the
 canonical path of the session shell (or null), `end_reason` one of `exit`
 (the shell or command exited), `end` (`hostgraph end`), `hangup` (the
 terminal went away), `signal N` (the root was killed by signal N);
-`checkpoints` counts checkpoint events. `stats` holds counters
+`checkpoints` counts checkpoint events. `part_of` (only when set): the
+rollback this transaction belongs to, a supervised command that
+rollback ran (`trace --part-of RID`, the fallback reinstall; see
+Rollback transactions). `stats` holds counters
 (`src/tx/stats.zig`): notifications, events, captured and deduplicated
 files, bytes copied, `fsyncs` in total and per kind with total nanoseconds
 (`fsync_undo_blob`, `fsync_undo_blob_dir`, `fsync_undo_dir`, `fsync_event`,
@@ -701,7 +704,12 @@ missing on one side), `resumes` (how many times a
 later run continued it; `start` stays the first run's), `dir_times` (the
 plan steps, `times` kind, whose directory was unchanged since the session
 ended when the rollback started: decided once, before the first action,
-and read back on resume), and `clock` as in a session.
+and read back on resume), `parts` (the transactions it ran supervised
+after its own steps, oldest first: each fallback reinstall `dpkg -i` is
+`hostgraph trace --part-of <this txid> -- dpkg -i ...`, a session of its
+own with `part_of`; a rollback of this rollback rolls them back first,
+newest first; `packages.reinstall[].part` names the one per package),
+and `clock` as in a session.
 
 Its `events.jsonl` is the rollback's write-ahead log. Each plan step logs
 its mutation in the ops a session uses, before the action, with `rb_step`

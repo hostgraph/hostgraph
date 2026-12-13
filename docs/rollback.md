@@ -513,11 +513,37 @@ session", or "its unit file goes" for an install).
   --pending`): maintainer scripts expect a running system; the report
   gives the command and the next rollback of TX does it. Without a
   `.deb`: "to repair: apt-get install --reinstall P=V". Either way exit
-  4. The reinstall runs maintainer scripts outside a session: it is not
-  recorded, and a rollback of the rollback does not undo it. Planned
-  before 2b ends: the binary runs it in a supervised transaction that
-  belongs to the rollback, so a rollback of the rollback undoes it (D3).
-  `rollback.sh` cannot (it needs the binary): a limit that stays.
+  4. The binary runs the reinstall **supervised**: `hostgraph trace
+  --part-of <rollback txid> -- dpkg -i ...`, a transaction of its own
+  (`meta.json` `part_of`) that records what dpkg and the maintainer
+  scripts change, listed as the rollback's `parts` ("packages: the
+  reinstall of P ran supervised, as transaction X"; `show` prints `part
+  of` and `parts`). A **rollback of that rollback** R:
+  - plans R and checks it first, with every refusal (`--to`, chains, a
+    running transaction) and its conflict pass; a conflict at a path no
+    part changed (nor depending on one) stops it there with exit 3, the
+    parts not rolled back either ("nothing was changed, the parts
+    included"): rolling them back could not clear it;
+  - then rolls back its parts, newest first, each as a rollback of its
+    own ("rolling back X first: a part of rollback R"); a part's rollback
+    that ends with exit 2 or 3 stops R with that code ("nothing of R
+    itself changed"; parts rolled back before it stay so); one that ends
+    with exceptions (exit 4) does not, R's own conflict check guards what
+    it left, and R ends with exit 4 at best;
+  - then plans R again from scratch and runs it: objects a part replaced
+    or changed and its rollback put back as copies count as the objects
+    R left. A rerun skips parts already rolled back (exit 0 or 4).
+  `--dry-run` and `--json` of R with parts not rolled back and no
+  conflict outside their paths name the parts and stop (`--json`: exit
+  2): R's own steps can only be planned once the parts are back.
+  Directories a part changed keep their times (R's end values, changed
+  after R). Limits: `rollback.sh` runs the reinstall unsupervised (it has
+  no supervisor), and a `rollback.sh` of a rollback does not know its
+  parts (their changes are conflicts); `recover` resumes an interrupted
+  part's rollback but not the rollback of R that started it (run it
+  again); a reinstall killed by its 10-minute timeout (the supervisor and
+  dpkg with it) leaves a crashed part, rolled back like a crashed session
+  (untested).
 - **Checks** after the file steps: `dpkg-query -W` (package, arch,
   version, state) equals the saved state, `dpkg --audit` is clean,
   `dpkg --verify` of the changed packages reports nothing on paths the
