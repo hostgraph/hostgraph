@@ -49,7 +49,7 @@ cat "$S/rb.out"
 ruleset > "$S/after.txt"
 grep -q "dport 10" "$S/after.txt" && die "the session's rules are still there"
 for p in 1 2 3 4; do grep -q "dport $p accept" "$S/after.txt" || die "rule dport $p is gone"; done
-for p in 3 4; do nsrun iptables -S FORWARD | grep -q "dport $p -j ACCEPT" || die "FORWARD dport $p is gone"; done
+for p in 3 4; do nsrun iptables -S FORWARD | qgrep "dport $p -j ACCEPT" || die "FORWARD dport $p is gone"; done
 grep -q "outside the session" "$S/rb.out" || true
 
 # The same change by an outside process to a chain the session changed.
@@ -99,7 +99,7 @@ cat "$S/sh3.out"
 ruleset > "$S/after3.txt"
 grep -q "dport 30" "$S/after3.txt" && die "rollback.sh: the session's rules are still there"
 for p in 1 2 3 4 5 6; do grep -q "dport $p accept" "$S/after3.txt" || die "rollback.sh: rule dport $p is gone"; done
-for p in 3 4 5 6; do nsrun iptables -S FORWARD | grep -q "dport $p -j ACCEPT" || die "rollback.sh: FORWARD dport $p is gone"; done
+for p in 3 4 5 6; do nsrun iptables -S FORWARD | qgrep "dport $p -j ACCEPT" || die "rollback.sh: FORWARD dport $p is gone"; done
 grep -q "not as before" "$S/sh3.out" && die "rollback.sh reports a failure"
 nsrun sh "$T3/rollback.sh" > "$S/sh3b.out" 2>&1 || { cat "$S/sh3b.out"; die "rollback.sh again failed"; }
 grep -q "nothing to do" "$S/sh3b.out" || { cat "$S/sh3b.out"; die "rollback.sh again: not nothing to do"; }

@@ -30,7 +30,7 @@ OLDPATH=$PATH
 export PATH=$S/bin
 CLEANUP_HOOK="export PATH=$OLDPATH; ${CLEANUP_HOOK:-}"
 ! command -v nft >/dev/null || die "nft is still in PATH"
-iptables -V | grep -q nf_tables || skip "iptables is not iptables-nft"
+iptables -V | qgrep nf_tables || skip "iptables is not iptables-nft"
 
 nshg -- sh -c "
     set -e
@@ -41,7 +41,7 @@ nshg -- sh -c "
     iptables -A HGT -s 192.0.2.0/24 -j DROP
     iptables -A INPUT -j HGT
 " || die "session failed"
-nsrun iptables -S | grep -q "dport 22" || die "the session's rule is not there"
+nsrun iptables -S | qgrep "dport 22" || die "the session's rule is not there"
 TX=$(basename "$(txdir)")
 
 pycheck <<'PY'
@@ -110,7 +110,7 @@ grep -q "did not end cleanly" "$S/sh5.out" && die "rollback.sh: a clean session 
 grep -q "network: firewall ip filter: chain INPUT: put back" "$S/sh5.out" || die "rollback.sh: session 5's chain is not in the plan"
 nsrb "$(basename "$T5")" > "$S/rb5.out" 2>&1 || { cat "$S/rb5.out"; die "rollback 5 failed"; }
 cat "$S/rb5.out"
-nsrun iptables -S INPUT | grep -q "dport 81" && die "session 5's rule is still there"
+nsrun iptables -S INPUT | qgrep "dport 81" && die "session 5's rule is still there"
 
 # A crashed session (supervisor killed): no net/after.txt, its network
 # changes are not known; nothing is put back, by the binary or the script.
@@ -133,13 +133,13 @@ RC=0
 nsrb "$(basename "$T6")" > "$S/rb6.out" 2>&1 || RC=$?
 cat "$S/rb6.out"
 grep -q "no end snapshot of the network" "$S/rb6.out" || die "6: the binary does not say why the network is not put back"
-nsrun iptables -S INPUT | grep -q "dport 82" || die "6: the binary removed the crashed session's rule"
+nsrun iptables -S INPUT | qgrep "dport 82" || die "6: the binary removed the crashed session's rule"
 "$HG_BIN" rollback --state-dir "$STATE" "$(basename "$T6")" --script > /dev/null 2>&1 || die "6: --script failed"
 RC=0
 nsrun sh "$T6/rollback.sh" --force > "$S/sh6.out" 2>&1 || RC=$?
 cat "$S/sh6.out"
 grep -q "no end snapshot of the network" "$S/sh6.out" || die "6: rollback.sh does not say why the network is not put back"
-nsrun iptables -S INPUT | grep -q "dport 82" || die "6: rollback.sh removed the crashed session's rule"
+nsrun iptables -S INPUT | qgrep "dport 82" || die "6: rollback.sh removed the crashed session's rule"
 nsrun iptables -D INPUT -p tcp --dport 82 -j ACCEPT
 
 # rollback.sh without nft: the tables iptables created cannot be deleted
@@ -154,6 +154,6 @@ nsrun sh "$T4/rollback.sh" > "$S/sh.out" 2>&1 || RC=$?
 cat "$S/sh.out"
 [ $RC = 4 ] || die "rollback.sh without nft: exit $RC, want 4"
 grep -q "cannot delete table ip filter" "$S/sh.out" || die "rollback.sh: the limit is not reported"
-! nsrun iptables -S | grep -q -- "-A\|-N" || die "rollback.sh: rules or chains are left: $(nsrun iptables -S)"
+! nsrun iptables -S | qgrep -- "-A\|-N" || die "rollback.sh: rules or chains are left: $(nsrun iptables -S)"
 export PATH=$OLDPATH
 cleanup

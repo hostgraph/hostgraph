@@ -129,6 +129,11 @@ net_host_exit() {
 }
 
 # txids sort in creation order (millisecond timestamp first).
+# grep -q in a pipeline under pipefail: grep stops reading at the first
+# match and the writer may die of SIGPIPE (a false failure, or a false
+# pass under `!`). qgrep reads all input.
+qgrep() { grep "$@" > /dev/null; }
+
 txdir() { ls -d "$STATE"/tx/* | LC_ALL=C sort | tail -n 1; }
 
 pycheck() {

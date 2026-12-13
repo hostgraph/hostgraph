@@ -640,6 +640,15 @@ lists the iptables-nft tables too), `iptables-nft-save` 66 ms, `ipset
 save` 10 ms, `ip -j route show table all` 4 ms. A docker host with that
 many rules pays about 0.6 s per session.
 
+Capture cost after step 13 (six snapshots per session: units, sysctl,
+network at start and end; netlink sockets, legacy replaces and SIOC*
+ioctls notified): `trace -- true`, median of 7: hg-sandbox 165 ms,
+hg-u24 141 ms, hg-deb13 151 ms (72–131 ms after step 12).
+`test/bench/apt-install.sh apache2 3` on hg-u24 6.8: plain 8.66 s,
+`--fsync group` 10.49 s (+21%; +18% after D8 in step 9), `--fsync all`
+24.88 s; 9723 notifications, handling 849 ms. `rb-net-ufw` on hg-deb13:
+the ufw session's rollback 658 ms (binary), 511 ms (`rollback.sh`).
+
 Tools by default before provisioning are listed under Network baseline.
 `provision.sh` now installs `nftables`, `iptables`, `ipset` and `ufw`
 (disabled) on every machine, so `nft` is present on hg-deb13 too.

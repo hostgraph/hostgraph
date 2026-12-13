@@ -183,14 +183,14 @@ nsrb "$TX2" > "$S/rb2.txt" 2>&1; rc=$?
 set -e
 cat "$S/rb2.txt"
 [ $rc = 3 ] || die "a conflict: expected exit 3, got $rc"
-nsrun ip rule show | grep -q 4300 || die "a conflict changed something"
+nsrun ip rule show | qgrep 4300 || die "a conflict changed something"
 set +e
 nsrb "$TX2" --skip-conflicts > "$S/rb3.txt" 2>&1; rc=$?
 set -e
 cat "$S/rb3.txt"
 [ $rc = 4 ] || die "--skip-conflicts: expected exit 4, got $rc"
-! nsrun ip rule show | grep -q 4300 || die "--skip-conflicts: the rule is still there"
-nsrun nft list chain inet hgt mine | grep -q "dport 10" || die "--skip-conflicts changed the table with the conflict"
+! nsrun ip rule show | qgrep 4300 || die "--skip-conflicts: the rule is still there"
+nsrun nft list chain inet hgt mine | qgrep "dport 10" || die "--skip-conflicts changed the table with the conflict"
 grep -q "chain mine: not put back: it changed after the session" "$S/rb3.txt" || die "--skip-conflicts: no report of the conflict"
 grep -q "set s element 10.0.0.3: not put back: inet hgt has a conflict" "$S/rb3.txt" || die "--skip-conflicts: no report of the table left"
 SETS=$(nsrun nft list set inet hgt s)
@@ -200,8 +200,8 @@ nsrb "$TX2" --force > "$S/rb4.txt" 2>&1; rc=$?
 set -e
 cat "$S/rb4.txt"
 [ $rc = 0 ] || die "--force: expected exit 0, got $rc"
-! nsrun nft list chain inet hgt mine | grep -q "dport 1[01]" || die "--force: the rules are still there"
-! nsrun nft list set inet hgt s | grep -q "10.0.0.3" || die "--force: the element is still there"
+! nsrun nft list chain inet hgt mine | qgrep "dport 1[01]" || die "--force: the rules are still there"
+! nsrun nft list set inet hgt s | qgrep "10.0.0.3" || die "--force: the element is still there"
 
 # rollback.sh, without the binary: the first session again.
 echo orig > "$S/conf"

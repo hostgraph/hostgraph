@@ -51,12 +51,13 @@ ABI 1) and `rb-net-ufw` on targets not in `test/e2e/net-allowed`.
   - The boot unit is ordered before `network-pre.target` and the
     firewall loaders.
   - `/run/systemd/network` is `run-config`.
-  - Verified by `rb-net`, `rb-net-iptables` (nft hidden from PATH; a
+  - Verified by `rb-net`, `rb-net-route` (dependency order, `--to`,
+    binary and script), `rb-net-iptables` (nft hidden from PATH; a
     crash after the first network action; a path-less session; a
     crashed session), `rb-net-concurrent` (outside rules in the same
     tables, binary and script), `rb-net-ipset`, `net-state`, and
-    `rb-net-ufw` (the host firewall, hg-deb13 only, behind the safety
-    net). Except `rb-net-ufw`, they run in a private network namespace.
+    `rb-net-ufw` (the host firewall, binary and script, hg-deb13 only,
+    behind the safety net). Except `rb-net-ufw`, they run in a private network namespace.
   - `test/goal/lockout.sh` was rehearsed on hg-deb13 with `REHEARSAL=1`
     (nothing cut).
 
@@ -109,7 +110,8 @@ Nothing in code. Step 13's remaining runs are listed in Next.
    fallback reinstall from `debs/` runs inside a supervised transaction
    of the rollback. For `rollback.sh` it stays a documented limit.
 4. Step 14 (risk zone: measure and propose only), step 15 (crash tests
-   part 2).
+   part 2, with the `before-net` and `after-net-action` failpoints under
+   sysrq; e2e covers them without a reboot).
 5. When convenient: `final` for directories moved by an ancestor; a
    record from `rollback-to-N.sh`; a copy of the binary for the boot
    unit; one batch barrier per removed tree (`docs/notes.md` → For
