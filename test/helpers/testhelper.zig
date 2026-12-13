@@ -248,6 +248,32 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         out("ioctl {x}: errno={d}\n", .{ req, sys.errnoOf(rc) });
         return 0;
     }
+    if (std.mem.eql(u8, cmd, "net-ioctls")) {
+        // net-ioctls: on an AF_INET socket, SIOCADDRT then SIOCDELRT of
+        // 10.77.0.0/16 dev lo, then SIOCGIFFLAGS (not notified) and
+        // SIOCSIFFLAGS of lo with its flags unchanged. Run it in a private
+        // network namespace with lo up.
+        const s = chk(raw(.socket, .{ @as(usize, 2), @as(usize, 2 | 0o2000000), @as(usize, 0) }), "socket");
+        // struct rtentry (x86_64): rt_dst at 8, rt_genmask at 40 (struct
+        // sockaddr_in: family, port, address), rt_flags at 56, rt_dev at 88.
+        var rt: [120]u8 align(8) = @splat(0);
+        rt[8] = 2;
+        rt[12..16].* = .{ 10, 77, 0, 0 };
+        rt[40] = 2;
+        rt[44..48].* = .{ 255, 255, 0, 0 };
+        std.mem.writeInt(u16, rt[56..58], 0x1, .little); // RTF_UP
+        const dev: [*:0]const u8 = "lo";
+        std.mem.writeInt(usize, rt[88..96], @intFromPtr(dev), .little);
+        _ = chk(raw(.ioctl, .{ s, @as(usize, 0x890B), &rt }), "SIOCADDRT");
+        _ = chk(raw(.ioctl, .{ s, @as(usize, 0x890C), &rt }), "SIOCDELRT");
+        // struct ifreq: name[16], then ifr_flags.
+        var ifr: [40]u8 align(8) = @splat(0);
+        @memcpy(ifr[0..2], "lo");
+        _ = chk(raw(.ioctl, .{ s, @as(usize, 0x8913), &ifr }), "SIOCGIFFLAGS");
+        _ = chk(raw(.ioctl, .{ s, @as(usize, 0x8914), &ifr }), "SIOCSIFFLAGS");
+        out("net-ioctls ok\n", .{});
+        return 0;
+    }
     if (std.mem.eql(u8, cmd, "chattr-ioctl")) {
         // chattr-ioctl PATH: FS_IOC_SETFLAGS adds FS_NODUMP_FL (the request
         // with garbage in the upper 32 bits, which the kernel ignores), then

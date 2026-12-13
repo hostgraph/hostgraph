@@ -1,7 +1,9 @@
 # Network attribution events (phase 2 step 13): netlink sockets of the
 # route and netfilter protocols (one `net` event per process and
 # protocol), iptables-legacy's table replace (setsockopt), SIOC* socket
-# ioctls; arptables/ebtables replaces and ARP ioctls are `uncaptured`.
+# ioctls (SIOCSIFMTU from python; SIOCADDRT, SIOCDELRT and SIOCSIFFLAGS
+# from hg-testhelper, SIOCGIFFLAGS not notified); arptables/ebtables
+# replaces and ARP ioctls are `uncaptured`.
 # Everything runs in a private network namespace (`unshare -n`), so the
 # host's network is never touched; the kernel may load nf_tables,
 # ip_tables and ip6_tables for it. Commits in another namespace are not
@@ -50,6 +52,7 @@ printf 'x\n' > "$E/f"
 hg -- unshare -n sh -c "
     ip link set lo up && ip addr add 10.9.9.1/32 dev lo &&
     python3 '$E/net.py' route2 && python3 '$E/net.py' ioctl '$E/f' && python3 '$E/net.py' ebt &&
+    \"\$H\" net-ioctls &&
     if [ $LEGACY = 1 ]; then iptables-legacy -A INPUT -p tcp --dport 9 -j DROP && ip6tables-legacy -A INPUT -p tcp --dport 9 -j DROP; fi &&
     if [ $NFT = 1 ]; then nft add table inet hgt && nft add chain inet hgt c; fi
 " || die "session failed"
@@ -67,6 +70,9 @@ r = [e for e in py if e['via'] == 'netlink-route']
 assert len(r) == 1, py
 io = [e for e in py if e['via'] == 'ioctl']
 assert len(io) == 1 and io[0]['ioctl'] == 'SIOCSIFMTU' and io[0]['sys'] == 'ioctl', io
+th = [e for e in net if e['chain'][-1] == 'hg-testhelper']
+assert [e['ioctl'] for e in th] == ['SIOCADDRT', 'SIOCDELRT', 'SIOCSIFFLAGS'], th
+assert all(e['via'] == 'ioctl' and e['sys'] == 'ioctl' and e['path'] is None for e in th), th
 unc = [e for e in tx.find(op='uncaptured') if e.get('for') == 'net']
 arp = [e for e in unc if e.get('ioctl') == 'SIOCDARP']
 assert len(arp) == 1 and arp[0]['for'] == 'net' and arp[0]['via'] == 'ioctl' and 'ARP' in arp[0]['reason'], unc

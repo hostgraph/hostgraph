@@ -4,15 +4,22 @@
 #
 #   1. arm the safety net on the machine (heal at 4 min, heal and reboot at 10 min);
 #   2. one SSH connection: `hostgraph begin`, `ufw default deny incoming &&
-#      ufw --force enable` (no rule for SSH), `exit`; `show --tree`;
+#      ufw --force enable` (no rule for SSH; where the provider's image
+#      has an `allow 22/tcp` user rule, Ubuntu, `ufw delete allow 22/tcp`
+#      first), `exit`; `show --tree`;
 #   3. a new SSH connection from the driver fails (no connection sharing);
 #   4. over the first connection (it survives): `hostgraph rollback`;
-#   5. a new SSH connection works again; ufw inactive; /etc/ufw as before;
+#   5. a new SSH connection works again; ufw inactive; /etc/ufw as before
+#      (the SSH rule back where there was one);
 #   6. disarm the safety net.
 #
 # Cuts SSH on purpose: run it only at a time agreed with the maintainer.
 # REHEARSAL=1 runs `true` instead of ufw (nothing is cut) to check the
-# script itself; the safety net is armed all the same.
+# script itself (ufw stays inactive; the SSH rule, where there is one, is
+# still deleted and must come back); the safety net is armed all the same.
+# The lockout Goal must pass on every target (hg-sandbox, hg-u24 6.8 and
+# 5.15, hg-deb13); for 5.15 boot it first: test/matrix/boot-kernel.sh
+# hg-u24 5.15 (then default).
 #
 #     test/goal/lockout.sh hg-deb13          # transcript on stdout
 #     REHEARSAL=1 test/goal/lockout.sh hg-deb13
@@ -24,6 +31,11 @@ CMD='ufw default deny incoming && ufw --force enable    # no rule for SSH'
 fresh() { ssh -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=8 -o BatchMode=yes "$HOST" "$@"; }
 say() { printf '%s\n' "$*"; }
 
+# The provider's Ubuntu images allow SSH in ufw: the session removes that
+# rule, as a real lockout would, and the rollback must put it back.
+if fresh 'ufw show added' | grep -qE '^ufw allow 22/tcp( |$)'; then
+    CMD="ufw delete allow 22/tcp && $CMD"
+fi
 say "== $HOST: arming the safety net"
 fresh 'set -e
 W=/var/tmp/hg-goal-lockout; rm -rf $W; mkdir -p $W
