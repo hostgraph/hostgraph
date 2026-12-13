@@ -21,7 +21,7 @@ The current phase and project state live in `docs/HANDOFF.md`, not here.
 |---|---|
 | 0 | Supervisor spike: fork, seccomp user notification, exec; capture writes and execs; copy originals before write. De-risks the core. |
 | 1 | Event model + session commands: `hostgraph trace -- <cmd>`, `hostgraph show --tree`. Shell sessions: `hostgraph begin` / `end` (a supervised `$SHELL` with a prompt marker), `hostgraph checkpoint <label>` from inside the session. Kernel matrix runner on separate VMs (see Testing). |
-| 2 | Rollback (see "Phase 2 direction"): risk-zone pre-copy, dpkg snapshot + .deb cache, systemd and sysctl state, rollback WAL, generated `rollback.sh`, boot-time recovery unit. |
+| 2 | Rollback (see "Phase 2 direction"): risk-zone pre-copy, dpkg snapshot + .deb cache, systemd, sysctl and network state, rollback WAL, generated `rollback.sh`, boot-time recovery unit. |
 | 3 | `hostgraph try --confirm <dur>`, health checks (incl. SSH from outside), `hostgraph blame`. First public release. |
 | 4 | `dry` mode: overlayfs + mount ns, service/sysctl/module stubs, config validators (`nginx -t`, `sshd -t`, ...), plan vs reality. |
 | 5 | Agents: `hostgraph session -- <agent>`, policies (seccomp deny, Landlock, BPF LSM where enabled), review screen, MCP server. |
