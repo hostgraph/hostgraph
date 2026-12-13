@@ -20,6 +20,10 @@
 # are never unloaded or rolled back. Their values are not changed by tests.
 ^net\.netfilter\.nf_conntrack_
 ^net\.nf_conntrack_max =
+# Appeared with the conntrack modules ufw loaded on kernel 7.0 (hg-sandbox).
+^net\.netfilter\.nf_flowtable_
+# And this one on 5.15 (hg-u24@5.15); later kernels have it without conntrack.
+^net\.netfilter\.nf_hooks_lwtunnel =
 # Loading nf_log_syslog (ufw's LOG rules load it, host-wide, also from a
 # scenario's network namespace) fills these slots with its loggers.
 ^net\.netfilter\.nf_log\.[0-9]+ =

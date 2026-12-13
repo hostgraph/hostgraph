@@ -4,6 +4,9 @@
 # longer open an SSH connection, the runner's own connection survives;
 # the rollback opens it again, ufw is inactive and /etc/ufw is as before.
 # Then the same session rolled back by rollback.sh, without the binary.
+# The provider's Ubuntu images ship an `allow 22/tcp` user rule ("in case
+# ufw is enabled without allowing SSH first"): there the session deletes
+# it first, as a real lockout would, and the rollback must put it back.
 # Changes the host's firewall: only on targets in test/e2e/net-allowed,
 # behind the safety net (net_host_setup: heal at 3 min, reboot at 8 min).
 source "$E2E/lib.sh"
@@ -12,13 +15,13 @@ command -v ufw >/dev/null || skip "no ufw"
 command -v nsenter >/dev/null || skip "no nsenter"
 ufw status 2>/dev/null | qgrep "Status: inactive" || skip "ufw is active on this host"
 net_host_setup
-UFWBAK=$S/etc-ufw
-cp -a /etc/ufw "$UFWBAK"
-# The safety net also puts /etc/ufw back (ENABLED=yes there would enable
-# ufw again at boot).
-cat >> "$NETW/heal.sh" <<HEAL
-[ -d "$UFWBAK" ] && rm -rf /etc/ufw && cp -a "$UFWBAK" /etc/ufw
-HEAL
+# The safety net (net_host_setup) puts /etc/ufw and ufw's sysctl keys back
+# too: ENABLED=yes there would enable ufw again at boot.
+UFWCMD="ufw default deny incoming && ufw --force enable"
+if ufw show added | qgrep -E "^ufw allow 22/tcp( |$)"; then
+    UFWCMD="ufw delete allow 22/tcp && $UFWCMD"
+fi
+echo "session: $UFWCMD"
 find /etc/ufw -type f | LC_ALL=C sort | xargs sha256sum > "$S/ufw-before.txt"
 
 # The client: a namespace with a veth to the host.
@@ -45,7 +48,7 @@ except OSError:
 }
 conn || die "the client cannot reach SSH before the session"
 
-hg -- sh -c "ufw default deny incoming && ufw --force enable" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "session failed"; }
+hg -- sh -c "$UFWCMD" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "session failed"; }
 cat "$S/session.out"
 ! conn || die "ufw did not block the client"
 TX=$(basename "$(txdir)")
@@ -65,7 +68,7 @@ find /etc/ufw -type f | LC_ALL=C sort | xargs sha256sum > "$S/ufw-after.txt"
 diff -u "$S/ufw-before.txt" "$S/ufw-after.txt" || die "/etc/ufw is not as before"
 
 # The same with rollback.sh, without the binary.
-hg -- sh -c "ufw default deny incoming && ufw --force enable" > "$S/session2.out" 2>&1 || { cat "$S/session2.out"; die "session 2 failed"; }
+hg -- sh -c "$UFWCMD" > "$S/session2.out" 2>&1 || { cat "$S/session2.out"; die "session 2 failed"; }
 ! conn || die "2: ufw did not block the client"
 T2=$(txdir)
 RC=0

@@ -38,7 +38,9 @@
 #   net_host_setup   scenarios that change the HOST's firewall: skip unless
 #                    this target is in net-allowed (agreed with the maintainer)
 #                    or HG_NET_OK=1; arm the safety net (heal at +3 min,
-#                    reboot at +8 min; heal at once when the scenario fails)
+#                    heal and reboot at +8 min; heal at once when the
+#                    scenario fails). Heal: ufw disabled and /etc/ufw put
+#                    back first, then the ruleset, then ufw's sysctl keys
 #   net_host_pass    the scenario passed: the safety net is cancelled on exit
 #   die MSG          fail the scenario
 #   skip MSG         skip the scenario (exit 77)
@@ -102,22 +104,36 @@ net_host_setup() {
     if [ -d /sys/module/nf_tables ] && command -v nft >/dev/null; then nft list ruleset > "$NETW/nft"; fi
     iptables-save > "$NETW/ipt4" 2>/dev/null || true
     ip6tables-save > "$NETW/ipt6" 2>/dev/null || true
+    # ufw keeps its state in /etc/ufw (ENABLED=yes, user rules): a copy is
+    # put back before anything else, so a reboot cannot load the session's
+    # ufw again; with the kernel parameters ufw sets.
+    if [ -d /etc/ufw ]; then cp -a /etc/ufw "$NETW/etc-ufw"; fi
+    if [ -f /etc/ufw/sysctl.conf ]; then
+        for k in $(grep -v '^#' /etc/ufw/sysctl.conf | grep = | cut -d= -f1 | tr / .); do
+            sysctl -e "$k"
+        done | sed 's/ = /=/' > "$NETW/sysctl"
+    fi
     {
         echo '#!/bin/sh'
         echo "# Safety net of scenario $NAME: the firewall as it was before it."
         echo 'command -v ufw >/dev/null && ufw --force disable >/dev/null 2>&1'
+        echo "if [ -d $NETW/etc-ufw ]; then"
+        echo "    rm -rf /etc/ufw.hg-heal; cp -a $NETW/etc-ufw /etc/ufw.hg-heal && rm -rf /etc/ufw && mv /etc/ufw.hg-heal /etc/ufw"
+        echo 'fi'
         echo 'if command -v nft >/dev/null; then'
         echo '    nft flush ruleset 2>/dev/null'
         echo "    [ -s $NETW/nft ] && nft -f $NETW/nft"
         echo 'else'
         echo "    iptables-restore < $NETW/ipt4; ip6tables-restore < $NETW/ipt6"
         echo 'fi'
+        echo "[ -s $NETW/sysctl ] && sysctl -q -e -p $NETW/sysctl"
         echo "date -u >> $NETW/healed"
     } > "$NETW/heal.sh"
     chmod +x "$NETW/heal.sh"
     systemctl stop "hg-e2e-heal-$NAME.timer" "hg-e2e-reboot-$NAME.timer" 2>/dev/null || true
     systemd-run --quiet --unit="hg-e2e-heal-$NAME" --on-active=3min "$NETW/heal.sh"
-    systemd-run --quiet --unit="hg-e2e-reboot-$NAME" --on-active=8min /bin/systemctl reboot
+    # The reboot heals first: /etc/ufw as before, so the boot loads no lockout.
+    systemd-run --quiet --unit="hg-e2e-reboot-$NAME" --on-active=8min /bin/sh -c "$NETW/heal.sh; /bin/systemctl reboot"
     NET_PASSED=0
     CLEANUP_HOOK="net_host_exit; ${CLEANUP_HOOK:-}"
 }

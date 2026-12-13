@@ -2,7 +2,7 @@
 # The lockout Goal of phase 2b (docs/phases/phase-2.md -> Goal -> 2b), run
 # from the driver against one test machine over SSH:
 #
-#   1. arm the safety net on the machine (heal at 4 min, reboot at 10 min);
+#   1. arm the safety net on the machine (heal at 4 min, heal and reboot at 10 min);
 #   2. one SSH connection: `hostgraph begin`, `ufw default deny incoming &&
 #      ufw --force enable` (no rule for SSH), `exit`; `show --tree`;
 #   3. a new SSH connection from the driver fails (no connection sharing);
@@ -29,16 +29,20 @@ fresh 'set -e
 W=/var/tmp/hg-goal-lockout; rm -rf $W; mkdir -p $W
 cp -a /etc/ufw $W/etc-ufw
 { command -v nft >/dev/null && [ -d /sys/module/nf_tables ] && nft list ruleset; } > $W/nft || true
+for k in $(grep -v "^#" /etc/ufw/sysctl.conf | grep = | cut -d= -f1 | tr / .); do sysctl -e $k; done | sed "s/ = /=/" > $W/sysctl
 cat > $W/heal.sh <<EOF
 #!/bin/sh
+# ufw disabled and /etc/ufw put back first: a reboot must not load the lockout.
 ufw --force disable >/dev/null 2>&1
+rm -rf /etc/ufw.hg-heal; cp -a $W/etc-ufw /etc/ufw.hg-heal && rm -rf /etc/ufw && mv /etc/ufw.hg-heal /etc/ufw
 if command -v nft >/dev/null; then nft flush ruleset; [ -s $W/nft ] && nft -f $W/nft; fi
-rm -rf /etc/ufw && cp -a $W/etc-ufw /etc/ufw
+sysctl -q -e -p $W/sysctl
 date -u >> $W/healed
 EOF
 chmod +x $W/heal.sh
 systemd-run --quiet --unit=hg-goal-heal --on-active=4min $W/heal.sh
-systemd-run --quiet --unit=hg-goal-reboot --on-active=10min /bin/systemctl reboot
+# The reboot heals first: /etc/ufw as before, so the boot loads no lockout.
+systemd-run --quiet --unit=hg-goal-reboot --on-active=10min /bin/sh -c "$W/heal.sh; /bin/systemctl reboot"
 find /etc/ufw -type f | LC_ALL=C sort | xargs sha256sum > $W/ufw-before.txt
 ufw status | head -1' || { say "cannot arm the safety net"; exit 1; }
 
