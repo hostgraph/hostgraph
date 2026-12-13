@@ -124,6 +124,16 @@ pub const Stats = struct {
     record_only: u64 = 0,
     record_only_bytes: u64 = 0,
 
+    // Risk zone (phase 2 step 14): `external` events, originals copied
+    // from the pre-copy into undo/, time in rescans.
+    external_events: u64 = 0,
+    risk_originals: u64 = 0,
+    risk_rescan_ns: u64 = 0,
+    /// Session start: waiting for the pre-copy child after the other
+    /// snapshots (its share of the critical path), then loading its manifest.
+    risk_wait_ns: u64 = 0,
+    risk_load_ns: u64 = 0,
+
     pub fn deferred(s: *Stats, reason: event.SyncReason) void {
         switch (reason) {
             .unlink => s.deferred_unlink += 1,

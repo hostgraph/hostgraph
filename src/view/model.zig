@@ -41,7 +41,20 @@ pub const Op = enum {
     sysctl,
     net,
     netstate,
+    external,
     unknown,
+};
+
+/// A change outside the session in the risk zone that rollback leaves
+/// (an `external` event not attributed to the session, or one whose
+/// original has no copy: `uncaptured` with `found`).
+pub const Outside = struct {
+    seq: u64,
+    path: []const u8,
+    change: []const u8,
+    found: []const u8,
+    reason: []const u8,
+    no_copy: bool,
 };
 
 /// A network object the session changed (or that changed during it), from
@@ -190,6 +203,8 @@ pub const Model = struct {
     sysctl_finals: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Network changes (`netstate`), in log order.
     net: []NetChange = &.{},
+    /// Changes outside the session in the risk zone, left by rollback.
+    outside: []Outside = &.{},
 
     pub fn deinit(m: *Model) void {
         m.arena.deinit();
@@ -309,6 +324,10 @@ fn toEv(a: std.mem.Allocator, v: Value) !Ev {
     if (op == .uncaptured or op == .denied) {
         eff = std.meta.stringToEnum(Op, Value.str(v.get("for")) orelse "") orelse .unknown;
     }
+    // Risk zone: attributed to a step, it is that step's change; else
+    // outside the session.
+    if (op == .external) eff = if (Value.boolean(v.get("attributed"))) std.meta.stringToEnum(Op, Value.str(v.get("for")) orelse "") orelse .unknown else .external;
+    if (op == .uncaptured and v.get("found") != null) eff = .external;
     const ts = Value.str(v.get("ts")) orelse "";
     const ppid_v = Value.int(v.get("ppid"));
     return .{
@@ -464,7 +483,27 @@ fn buildProcsAndSteps(m: *Model) !void {
     var steps: std.AutoArrayHashMapUnmanaged(u32, Step) = .empty;
     var cps: std.ArrayList(Checkpoint) = .empty;
     var nets: std.ArrayList(NetChange) = .empty;
+    var outside: std.ArrayList(Outside) = .empty;
     for (m.events, 0..) |*e, idx| {
+        // Risk zone: no process of the session; a step's change when
+        // attributed to it.
+        if (e.eff == .external) {
+            try outside.append(a, .{
+                .seq = e.seq,
+                .path = e.path orelse "?",
+                .change = Value.str(e.raw.get("change")) orelse "changed",
+                .found = Value.str(e.raw.get("found")) orelse "?",
+                .reason = Value.str(e.raw.get("reason")) orelse "",
+                .no_copy = e.op == .uncaptured,
+            });
+            continue;
+        }
+        if (e.op == .external) {
+            const sg = try steps.getOrPut(a, e.step);
+            if (!sg.found_existing) sg.value_ptr.* = .{ .n = e.step, .first_seq = e.seq, .start_ms = e.ms, .end_ms = e.ms };
+            try sg.value_ptr.events.append(a, @intCast(idx));
+            continue;
+        }
         // Records written by the supervisor itself (end state, identities
         // learned later, files held at a checkpoint) are not activity of a
         // process or a step.
@@ -547,6 +586,7 @@ fn buildProcsAndSteps(m: *Model) !void {
     m.steps = list;
     m.checkpoints = cps.items;
     m.net = nets.items;
+    m.outside = outside.items;
 }
 
 // --------------------------------------------------------------- changes

@@ -4,6 +4,7 @@
 test {
     _ = @import("supervisor/filter.zig");
     _ = @import("units/systemd.zig");
+    _ = @import("risk/zone.zig");
     _ = @import("units/rb.zig");
     _ = @import("sysctl/sysctl.zig");
     _ = @import("sysctl/plan.zig");

@@ -904,6 +904,12 @@ pub fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p:
         if (n.path) |x| try out.print(gpa, " ({s})", .{x});
         try out.append(gpa, '\n');
     };
+    var outside = true;
+    for (m.notes.items) |n| if (n.kind == .outside) {
+        if (outside) try out.appendSlice(gpa, "changed outside the session (risk zone), left as it is:\n");
+        outside = false;
+        try out.print(gpa, "  {s}  ({s})\n", .{ n.path orelse "-", n.text });
+    };
     var anomalies = true;
     for (m.notes.items) |n| if (n.kind == .anomaly) {
         if (anomalies) try out.appendSlice(gpa, "log anomalies:\n");

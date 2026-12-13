@@ -672,7 +672,7 @@ Tools by default before provisioning are listed under Network baseline.
 (disabled) on every machine, so `nft` is present on hg-deb13 too.
 `rb-net-iptables` hides it from PATH to cover the Debian 13 default.
 
-### Risk-zone pre-copy (phase 2, step 14: measured, proposal not approved yet)
+### Risk-zone pre-copy (phase 2, step 14: approved with one change, implemented)
 
 `test/bench/risk-zone.sh 5` (`hg-testhelper risk-bench`, the capture
 code's syscalls: statx, xattrs, read + sha256, write, fsync), median of 5
@@ -710,7 +710,11 @@ packages recommend perl, so autoremove keeps it) and the `ssl-cert`
 group (ssl-cert's postinst adds it, its purge does not remove it):
 both removed by hand after the measurement.
 
-Proposal (waiting for the maintainer's OK; nothing implemented):
+Proposal (approved with one change: under `/etc/systemd/` only unit
+links are left to the unit snapshots; files PID 1 writes there, such as
+`systemctl set-property` drop-ins in `system.control/`, are in the
+pre-copy like any file; implemented as below, the measured cost after
+the list):
 
 - **Scope.** `--risk-zone PATH` (repeatable, default `/etc`;
   `--risk-zone none` turns it off), for every supervised session. The
@@ -779,6 +783,49 @@ Proposal (waiting for the maintainer's OK; nothing implemented):
   ms per checkpoint and at the end. Not measured on XFS/btrfs (one fsync
   of a few MB: the filesystem matters less than for capture),
   nor on hg-u24's 5.15 kernel (its `/etc` is hg-u24's).
+
+As implemented (the pre-copy is a forked child that runs while the
+systemd, sysctl and network snapshots are taken; the session command
+starts when all are done), `trace -- true`, release build, median of 15
+interleaved runs, state on ext4:
+
+| | hg-u24 6.8 | hg-deb13 6.12 |
+|---|---|---|
+| `/etc` files / size | 868 / 6.2 MB | 604 / 4.5 MB |
+| `trace -- true`, default / `--risk-zone none` | 200 ms / 107 ms | 154 ms / 125 ms |
+| pre-copy (meta.json `risk_zone` `ms`) | 75-107 ms | 79 ms |
+| the other start snapshots it runs beside (systemd + sysctl + net) | 41-55 ms | ~50 ms |
+| rescan at the end (`stats.risk_rescan_ns`) | 10-21 ms | 7 ms |
+| `_risk-zone precopy /etc` to tmpfs / to ext4 (fsync's share) | 48-68 / 77-110 ms | 47-68 / 58-84 ms |
+
+The pre-copy is on the critical path by 30-60 ms (it outlasts the
+snapshots), the rescan adds 10-20 ms at the end. Of the pre-copy, the
+fsync of the tar and manifest is 10-40 ms: the next saving would be to
+start the command once the walk is done and sync in the background
+(durable by the session's first rescan; a crash before that loses the
+pre-copy, and the crashed session's rollback says the zone's
+differences could not be determined, where today it lists them). Not
+done: the approved design says durable at start.
+
+Found while testing the implementation (all fixed, each with a test):
+
+- A session's change through another name of an inode (a write via `a`,
+  then a chmod via its hard link `b`) was taken for an outside change at
+  `b`'s first touch: the first-touch check now uses the same ownership
+  test as the rescans (paths, identities, renamed or removed trees).
+- ext4 sets `EXT4_INDEX_FL` (htree) on a directory once it outgrows a
+  block: 1500 files created by the session made their directory look
+  changed outside it. The rescan compares only the flags a process can
+  change (`FS_FL_USER_MODIFIABLE`, as rollback does).
+- A rollback that ended under a second before the next session started
+  counted as running at the same time (`end` compared in whole seconds
+  with one second of slack): now in milliseconds.
+- Every scenario now fails when its own files under
+  `/etc/hostgraph-test/` get a risk-zone record (`hgcheck.py
+  stray-externals` in `lib.sh`'s cleanup; `rb-external` opts out): it
+  found the two bugs above and `rb-checkpoint` writing its own
+  fingerprints next to the tree during the session (a real outside
+  change, moved to the scenario's scratch dir).
 
 ### Record-only classes (phase 2, step 9)
 
@@ -1226,6 +1273,59 @@ The reference rollback takes 0.5-0.9 s more than at step 10 (2.9-3.4 s):
 its unit work: two snapshots and the restart check that every
 rollback with file steps runs (`systemctl show` of every active service,
 `dpkg-query -S`; see the cost table above).
+
+### Rollback crash test, step 15 (phase 2b: packages, units, network, sysctl)
+
+The workload of step 15: the file workload with its checkpoint, then
+hostgraph-testpkg 1.0 and its upgrade to 2.0, `systemctl enable --now`
+of its unit, an nft table (`inet hgcrash`) and two routes in table 177
+(test objects only, a 10-minute self-healing timer removes them should a
+run stop halfway). 13 failpoints (also `before-units`, `before-net`,
+`after-net-action`, `before-sysctl`), 20 random, 3 nobin; logs
+`test/crash/logs/20261213T125432Z-130096`. The binary was the step 13
+commit plus the reinstall work (before step 14's code and the fixes
+below):
+
+| Target | failpoints | random | recovered / identical | nobin (rec / identical) | fail | reference session / rollback |
+|---|---|---|---|---|---|---|
+| hg-sandbox (7.0) | 13 | 20 | 30 / 30 | 3 (3 / 3) | 3 | 33.0 s / 3.68 s |
+| hg-u24 (6.8) | 13 | 20 | 32 / 32 | 3 (1 / 1) | 3 | 34.2 s / 3.80 s |
+| hg-u24 (5.15) | 13 | 21 | 33 / 34 | 3 (3 / 3) | 0 | 29.1 s / 4.12 s |
+| hg-deb13 (6.12) | 13 | 20 | 33 / 33 | 3 (3 / 3) | 0 | 31.3 s / 3.59 s |
+
+Boot unit 0.0-8.3 s at the failpoints; nobin 70-165 s. Three causes,
+all fixed since:
+
+- **A unit the session enabled and started ran on after a reboot**
+  (hg-sandbox: 3 random, hg-u24: 1 random; the crash came before the
+  rollback's marker, the check reran the rollback after the boot): the
+  boot started `hostgraph-testpkg.service` from the session's links;
+  the rollback removed its files and links but stopped units only within
+  the session's boot (step 11). A unit whose file the rollback removes
+  is now stopped in any boot (queued with `--no-block` at boot), by the
+  binary and by `rollback.sh` (`UA=1`); `docs/rollback.md` -> Units.
+- **`rollback.sh` finishing a rollback killed after dpkg's `status` went
+  back** (hg-u24, nobin-pkg-after-rename at plan step 14): dpkg rotates
+  `status` to `status-old` on each run, so the plan puts the first
+  `status` back at `status-old` (step 1), then at `status` (14), then
+  unlinks it from `status-old` (15) and recreates the original
+  `status-old` (16). The script, which keeps no log, took the copy at
+  `status-old` for someone else's (the same original was now also at
+  `status`), kept it, and stopped at step 16 with "exists (created after
+  the session)". Reproduced without a crash (SIGKILL failpoint, then
+  `rollback.sh --pending`); a copy equal to the original at a name where
+  an earlier step of the plan puts that object is now that step's copy
+  (`earlier_put_copy`, `JEP`; the same rule in `exec.zig` for a binary
+  resuming a run the script began). `rb-script` has the case with plain
+  files; it fails without the fix.
+- **The iteration after that one** (hg-u24, nobin-after-rename): the
+  stopped rollback had put dpkg's status back, so the package's
+  remaining files and its system user were unknown to dpkg and survived
+  `dpkg --purge`; the next iteration inherited them (its own rollback
+  was right: 3325 paths verified). `node.sh` now removes the test
+  package's leftovers when dpkg does not know it, and reports an
+  iteration whose start differs from the reference run's start ("not
+  clean at the start").
 
 ### For phase 2 (not now)
 

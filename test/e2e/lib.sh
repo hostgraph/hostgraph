@@ -71,6 +71,12 @@ setup() {
 
 cleanup() {
     local rc=$?
+    # A risk-zone record of the scenario's own files is the session's own
+    # change taken for an outside one (rb-external makes them on purpose:
+    # EXPECT_EXTERNAL=1).
+    if [ $rc = 0 ] && [ -z "${EXPECT_EXTERNAL:-}" ] && [ -d "$S" ]; then
+        python3 "$E2E/hgcheck.py" stray-externals "$S" || rc=1
+    fi
     if [ -n "${CLEANUP_HOOK:-}" ]; then eval "$CLEANUP_HOOK" || true; fi
     chattr -R -i -a "$E" 2>/dev/null || true
     rm -rf "$S" "$E"

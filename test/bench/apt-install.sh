@@ -14,8 +14,10 @@
 # Not part of the e2e suite: it changes the host (apt cache, logs, users or
 # groups some packages create). Run on a test machine only, as root.
 # Packages are downloaded first, so the timing excludes the network. One
-# unmeasured warm-up install, then plain and traced runs alternate; each run
-# is followed by a purge (with autoremove), which must restore the package set.
+# unmeasured warm-up install, then plain and traced runs alternate. A traced
+# install is undone with `hostgraph rollback` (exact: packages, /etc, units;
+# and the tool tests itself); a plain one cannot be, so it is purged (with
+# autoremove). Either must restore the package set.
 set -euo pipefail
 pkg=${1:-apache2}
 runs=${2:-5}
@@ -41,11 +43,21 @@ purge() {
     apt-get purge -y -qq --autoremove "$pkg" > "$work/purge.log" 2>&1
     pkgset | diff -q - "$work/pkgs-before" > /dev/null || { echo "purge did not restore the package set" >&2; exit 1; }
 }
+# undo TX: roll the traced install back (0: done; 4: done, with paths it
+# leaves, e.g. logs), then the package set must be as before.
+undo() {
+    local rc=0
+    "$HG" rollback --state-dir "$work/state" "$1" > "$work/rollback.log" 2>&1 || rc=$?
+    case $rc in 0 | 4) ;; *) cat "$work/rollback.log" >&2; echo "rollback of $1: exit $rc" >&2; exit 1 ;; esac
+    pkgset | diff -q - "$work/pkgs-before" > /dev/null || { echo "rollback did not restore the package set" >&2; exit 1; }
+}
+newest_tx() { ls -d "$work"/state/tx/* | LC_ALL=C sort | tail -n 1; }
 now() { date +%s.%N; }
 
-"${install_cmd[@]}" > /dev/null 2>&1
+"$HG" trace --state-dir "$work/state" -- "${install_cmd[@]}" > /dev/null 2>&1
 nfiles=$(dpkg-query -W -f '${Package}\n' | LC_ALL=C sort | comm -13 <(awk '{print $2}' "$work/pkgs-before") - | xargs dpkg -L 2>/dev/null | wc -l)
-purge
+undo "$(newest_tx)"
+rm -rf "$work/state"
 
 echo "host: $(hostname)  kernel: $(uname -r)  $(. /etc/os-release && echo "$PRETTY_NAME")  cpus: $(nproc)"
 echo "package: $pkg ($(apt-get -s install "$pkg" | grep -c '^Inst') packages, $nfiles paths)  runs: $runs"
@@ -63,7 +75,7 @@ for i in $(seq "$runs"); do
         wall=$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.2f", b-a}')
         stats=""
         if [ "$mode" != plain ]; then
-            tx=$(ls -d "$work"/state/tx/* | LC_ALL=C sort | tail -n 1)
+            tx=$(newest_tx)
             stats=$(python3 -c '
 import json, sys
 s = json.load(open(sys.argv[1] + "/meta.json"))["stats"]
@@ -80,13 +92,14 @@ print("utimes=%d setattr=%d identity=%d final=%d final_ms=%.0f final_mb_hashed=%
     s["final_bytes_hashed"] / 1e6, os.path.getsize(d + "/events.jsonl") // 1024,
     s.get("record_only", 0), s.get("record_only_bytes", 0) / 1e6, s.get("final_record_only", 0)))
 ' "$tx")
+            undo "$tx"
             rm -rf "$work/state"
         fi
         printf '%-4s %-11s %8s  %s\n' "$i" "$mode" "$wall" "$stats"
         [ "$mode" = plain ] || printf '%-4s %-11s %8s  synced: %s\n' "" "" "" "$reasons"
         [ "$mode" = plain ] || printf '%-4s %-11s %8s  phase 2: %s\n' "" "" "" "$p2"
         echo "$mode $wall $stats" >> "$work/results"
-        purge
+        [ "$mode" != plain ] || purge
     done
 done
 

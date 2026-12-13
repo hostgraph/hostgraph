@@ -1072,10 +1072,23 @@ xchg_temp() {
 	XT=$DIR/.hostgraph-rb-xchg-$1
 }
 
+# earlier_put_copy N: the live object (L) at step N's path is a copy of
+# its object's original that an earlier step puts there: an interrupted
+# run's copy (this script keeps no log of what it put back), so the
+# object step N removes; learnt as this run's copy (holds).
+earlier_put_copy() {
+	[ "$L" = live ] || return 1
+	i_$1
+	[ -n "$JEP" ] || return 1
+	orig_differs "$O" && return 1
+	add_copy "$O"
+	return 0
+}
+
 chk_remove() {
 	look "$P" "$1" || return 0
 	[ "$L" = absent ] && { done_ ""; return 0; }
-	if ! holds "$O"; then
+	if ! holds "$O" && ! earlier_put_copy "$1"; then
 		# The session's object is gone from this name; what is there now
 		# is never removed.
 		if later_put_holds "$1" "$P"; then
@@ -3440,12 +3453,13 @@ units_run() {
 	fi
 	# A unit stopped before the files that runs again (a reinstall's
 	# maintainer script started it).
-	if [ "$1" = post ] && [ "$NO_UNITS" = 0 ] && [ "$BOOT_CHANGED" = 0 ]; then
+	if [ "$1" = post ] && [ "$NO_UNITS" = 0 ]; then
 		_ur_n=0
 		while [ $_ur_n -lt "$NUA" ]; do
 			ua_$_ur_n
 			_ur_n=$((_ur_n + 1))
 			[ "$UV" = stop ] || continue
+			[ "$BOOT_CHANGED" = 1 ] && [ "$UA" = 0 ] && continue
 			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || continue
 			UR="active again after the files"
 			unit_do stop
@@ -3463,8 +3477,12 @@ units_run() {
 		fi
 		case $UV in
 		stop)
-			[ "$BOOT_CHANGED" = 1 ] && continue
-			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || continue
+			# After a reboot only a unit whose file goes (UA): the boot may
+			# have started it from the session's links; at boot its start
+			# job may still be queued while it is inactive.
+			[ "$BOOT_CHANGED" = 1 ] && [ "$UA" = 0 ] && continue
+			{ [ "$BOOT_CHANGED" = 1 ] && [ -n "$PENDING" ]; } ||
+				systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || continue
 			unit_do stop
 			;;
 		start)

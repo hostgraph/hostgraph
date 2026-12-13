@@ -14,7 +14,7 @@ REQUIRED = ("v", "seq", "ts", "step", "pid", "chain", "op", "path", "before", "a
 OPS = {"exec", "create", "write", "truncate", "unlink", "rename", "mkdir", "rmdir",
        "chmod", "chown", "link", "symlink", "setxattr", "setattr", "denied", "uncaptured",
        "checkpoint", "step", "step_end", "utimes", "identity", "held", "final",
-       "rb_done", "rb_skipped", "sysctl", "net", "netstate"}
+       "rb_done", "rb_skipped", "sysctl", "net", "netstate", "external"}
 # Ops that are not changes made by the session.
 MARKERS = {"exec", "denied", "checkpoint", "step", "step_end", "identity", "held", "final",
            "rb_done", "rb_skipped", "net", "netstate"}
@@ -274,5 +274,24 @@ if __name__ == "__main__":
         sys.stdout.reconfigure(errors="surrogateescape")
         for k, v in sorted(treefp(a[1], set(a[3::2])).items()):
             print(k, json.dumps(v, sort_keys=True))
+    elif len(a) == 2 and a[0] == "stray-externals":
+        # Risk-zone records (`external`, or `uncaptured` with `found`) of a
+        # scenario's own files: they change only through its sessions, so
+        # one there is the session's own change taken for an outside one.
+        bad = []
+        for root, dirs, files in os.walk(a[1]):
+            if "events.jsonl" not in files:
+                continue
+            for line in open(os.path.join(root, "events.jsonl"), "rb"):
+                try:
+                    ev = json.loads(line.decode("utf-8", "surrogateescape"))
+                except ValueError:
+                    continue
+                if (ev.get("op") == "external" or ev.get("found")) and \
+                        (ev.get("path") or "").startswith("/etc/hostgraph-test/"):
+                    bad.append(f"{root}: {json.dumps(ev)[:400]}")
+        for b in bad:
+            print("stray external event:", b)
+        sys.exit(1 if bad else 0)
     else:
-        sys.exit("usage: hgcheck.py treefp DIR [--no-mtime RELPATH]...")
+        sys.exit("usage: hgcheck.py treefp DIR [--no-mtime RELPATH]... | stray-externals DIR")

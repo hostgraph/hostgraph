@@ -44,6 +44,7 @@ const pkgend = @import("../pkg/end.zig");
 const units = @import("../units/systemd.zig");
 const sysctl = @import("../sysctl/sysctl.zig");
 const netsnap = @import("../net/snapshot.zig");
+const zone = @import("../risk/zone.zig");
 const netlisten = @import("../net/listener.zig");
 const netend = @import("../net/end.zig");
 const control = @import("control.zig");
@@ -82,6 +83,10 @@ pub const Options = struct {
     /// fallback reinstall); meta.json `part_of`. A rollback of that
     /// rollback rolls its parts back first (docs/rollback.md -> Packages).
     part_of: ?[]const u8 = null,
+    /// Risk zones (canonical directories; `--risk-zone`, default /etc,
+    /// none with `--risk-zone none`): pre-copied at start, rescanned at
+    /// checkpoints and at the end (phase 2 step 14, src/risk/zone.zig).
+    risk_zones: []const []const u8 = &.{zone.DEFAULT},
     envp: [*:null]const ?[*:0]const u8,
 };
 
@@ -171,6 +176,8 @@ const Meta = struct {
     systemd_before: ?[]const u8 = null,
     systemd_after: ?[]const u8 = null,
     systemd_taken: bool = false,
+    /// The risk-zone pre-copy (meta.json `risk_zone`), once loaded.
+    risk: ?*const zone.Manifest = null,
     /// Why a sysctl snapshot is missing (src/sysctl/sysctl.zig), if one is.
     sysctl_before: ?[]const u8 = null,
     sysctl_after: ?[]const u8 = null,
@@ -273,6 +280,22 @@ const Meta = struct {
         try w.beginObject();
         inline for (@typeInfo(Stats).@"struct".field_names) |name| try w.fieldInt(name, @field(m.stats.*, name));
         try w.endObject();
+        if (m.risk) |r| {
+            // Per zone: the pre-copy's summary, or why there is none.
+            try w.key("risk_zone");
+            try w.beginArray();
+            for (r.summaries) |sm| {
+                if (sm.raw) |v| {
+                    try writeValue(&w, v);
+                } else {
+                    try w.beginObject();
+                    try w.fieldStr("zone", sm.zone);
+                    try w.fieldStr("error", sm.err orelse "unknown");
+                    try w.endObject();
+                }
+            }
+            try w.endArray();
+        }
         if (m.systemd_taken) {
             // Unit snapshots: "saved", or why not.
             try w.key("systemd");
@@ -422,6 +445,9 @@ const Ctl = struct {
             .checkpoint => |label| {
                 if (label.len == 0) return .{ .text = "err the label is empty" };
                 if (label.len > control.MAX_LABEL) return .{ .text = "err the label is longer than 256 bytes" };
+                // Changes outside the session in the risk zone up to now
+                // belong before the checkpoint (`rollback --to N` keeps them).
+                ctl.handler.riskRescan("checkpoint");
                 var ev = ctl.baseEvent(.checkpoint, peer, ctl.procs.stepOf(peer), &cb);
                 ev.n = ctl.meta.checkpoints + 1;
                 ev.label = label;
@@ -636,6 +662,31 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         meta.landlock_rules = r.rules;
         meta.landlock_build_ns = r.build_ns;
     }
+    // The risk-zone pre-copy runs in a child meanwhile (src/risk/zone.zig):
+    // it is durable before the session starts; a failure is recorded,
+    // never fatal.
+    const risk_start = zone.nowTime();
+    var riskfd: sys.fd_t = -1;
+    var risk_pid: i32 = -1;
+    if (opts.risk_zones.len > 0) {
+        if (sys.mkdirat(tx.dirfd, zone.DIR, 0o700)) |_| {} else |_| {}
+        riskfd = sys.openat(tx.dirfd, zone.DIR, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch -1;
+        if (riskfd >= 0) {
+            sys.fsync(tx.dirfd) catch {};
+            risk_pid = sys.fork() catch -1;
+            if (risk_pid == 0) {
+                var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                for (opts.risk_zones, 0..) |z, i| zone.precopy(ar.allocator(), riskfd, i, z, state_canon);
+                sys.exit(0);
+            }
+            if (risk_pid < 0) {
+                // No child: the same work, in turn.
+                var ar = std.heap.ArenaAllocator.init(gpa);
+                defer ar.deinit();
+                for (opts.risk_zones, 0..) |z, i| zone.precopy(ar.allocator(), riskfd, i, z, state_canon);
+            }
+        }
+    }
     // Units before the session (active state, enablement links): durable
     // before the session runs; its absence is recorded, never fatal.
     meta.systemd_taken = true;
@@ -649,6 +700,24 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     netl.start();
     meta.net_listener = &netl;
     meta.net_before = snapshotNet(gpa, &tx, &stats, "before");
+    const mono = @import("../tx/stats.zig").monoNs;
+    if (risk_pid > 0) {
+        const tw = mono();
+        var info = std.mem.zeroes(sys.SigInfo);
+        sys.waitid(sys.P_PID, risk_pid, &info, sys.WEXITED) catch {};
+        stats.risk_wait_ns += mono() - tw;
+    }
+    var risk_manifest: ?zone.Manifest = null;
+    defer if (risk_manifest) |*rm| rm.deinit();
+    if (riskfd >= 0) {
+        const tl = mono();
+        risk_manifest = zone.load(gpa, riskfd, opts.risk_zones, risk_start, state_canon);
+        stats.risk_load_ns += mono() - tl;
+        meta.risk = &risk_manifest.?;
+        for (risk_manifest.?.summaries) |sm| if (sm.err) |e|
+            sys.stderrPrint("hostgraph: risk zone {s}: no pre-copy ({s}); changes made there outside the session have no original\n", .{ sm.zone, e });
+    } else if (opts.risk_zones.len > 0) sys.stderrPrint("hostgraph: risk zone: cannot create {s}/risk (errno {d}); no pre-copy\n", .{ tx.dir, sys.last_errno });
+    var windows = zone.Windows{ .gpa = gpa };
     meta.write(gpa);
 
     // Writable inherited fds: writes through them are never seen.
@@ -746,6 +815,10 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         .start = meta.start,
         .cgroup = cg_path,
         .net_hook = &netl,
+        .risk = if (risk_manifest) |*rm| rm else null,
+        .windows = &windows,
+        .clock_res_ns = @intCast(@max(sys.coarseResolutionNs(), 1)),
+        .tx_id = tx.id,
     };
     // Inherited writable fds can change their files during the session:
     // their state at the end goes into `final` events too.
@@ -772,7 +845,8 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     var leftovers: std.ArrayList(i32) = .empty;
 
     const NBASE = 4;
-    var fds: [NBASE + control.Server.NFDS]sys.pollfd = undefined;
+    const NWIN = NBASE + control.Server.NFDS;
+    var fds: [NWIN + zone.Windows.SLOTS]sys.pollfd = undefined;
     fds[0] = .{ .fd = listener, .events = sys.POLLIN, .revents = 0 };
     fds[1] = .{ .fd = sigfd, .events = sys.POLLIN, .revents = 0 };
     fds[2] = .{ .fd = evfd, .events = sys.POLLPRI, .revents = 0 };
@@ -781,10 +855,12 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     while (!(root_done and !populated)) {
         var timeout: i64 = if (root_done) 200 else -1;
         if (writer.msUntilDue(interval)) |due| timeout = if (timeout < 0) due else @min(timeout, due);
-        server.fillPoll(fds[NBASE..]);
+        server.fillPoll(fds[NBASE..NWIN]);
+        windows.fillPoll(fds[NWIN..]);
         fds[3].fd = netl.fd; // opened lazily
         _ = sys.poll(&fds, @intCast(timeout)) catch {};
-        server.service(fds[NBASE..], &ctl);
+        server.service(fds[NBASE..NWIN], &ctl);
+        windows.service(fds[NWIN..]);
         if (fds[0].revents & sys.POLLIN != 0) {
             var n = std.mem.zeroes(sys.SeccompNotif);
             if (sys.ioctl(listener, sys.SECCOMP_IOCTL_NOTIF_RECV, @intFromPtr(&n))) |_| {
@@ -854,6 +930,9 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
             _ = netend.write(tx.dirfd, netl.reliability(), &handler);
         }
     };
+    // Changes outside the session in the risk zone (`external`), before
+    // the `final` events, which then cover their paths too.
+    handler.riskRescan("end");
     // The end state of every touched path (rollback's expectations), then
     // one fdatasync for everything group-committed, before meta.json says
     // `finished`: a finished transaction always has its `final` events.
@@ -873,6 +952,13 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     else
         "exit";
     meta.write(gpa);
+    // The pre-copy's tars: what was needed is in undo/ now (the manifests
+    // stay, as the record of the start).
+    if (riskfd >= 0) {
+        var nb: [32]u8 = undefined;
+        for (opts.risk_zones, 0..) |_, i| sys.unlinkat(riskfd, sys.bufPrintZ(&nb, "{d}.tar", .{i}), 0) catch {};
+        sys.fsync(riskfd) catch {};
+    }
     // The packages it changed (from the saved status files), and the old
     // .debs of those whose files were not all saved. After `finished`: a
     // crash here loses only what show and rollback compute again.
@@ -1015,4 +1101,26 @@ fn childMain(sock: sys.fd_t, parent_sock: sys.fd_t, nnp: bool, ruleset_fd: i32, 
     const e = sys.last_errno;
     sys.stderrPrint("hostgraph: exec {s} failed (errno {d})\n", .{ exe, e });
     sys.exit(if (e == sys.ENOENT) 127 else 126);
+}
+
+fn writeValue(w: *json.W, v: @import("../view/jsonread.zig").Value) !void {
+    switch (v) {
+        .null => try w.null_(),
+        .bool => |b| try w.boolean(b),
+        .number => |n| try w.rawValue(n),
+        .string => |x| try w.str(x),
+        .array => |xs| {
+            try w.beginArray();
+            for (xs) |x| try writeValue(w, x);
+            try w.endArray();
+        },
+        .object => |fs| {
+            try w.beginObject();
+            for (fs) |f| {
+                try w.key(f.key);
+                try writeValue(w, f.value);
+            }
+            try w.endObject();
+        },
+    }
 }

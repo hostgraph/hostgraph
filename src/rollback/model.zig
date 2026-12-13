@@ -58,6 +58,7 @@ pub const Op = enum {
     rb_done,
     rb_skipped,
     sysctl,
+    external,
     unknown,
 };
 
@@ -140,7 +141,9 @@ pub const Obj = struct {
 /// Something the planner must report: steps that changed state rollback
 /// does not cover, or inconsistencies in the log.
 pub const Note = struct {
-    kind: enum { not_covered, anomaly },
+    /// outside: a change outside the session in the risk zone that
+    /// rollback leaves (unattributed, or with no copy of its original).
+    kind: enum { not_covered, anomaly, outside },
     seq: u64,
     step: u32,
     path: ?[]const u8,
@@ -395,6 +398,11 @@ fn toEv(v: Value) ?Ev {
     if (op == .uncaptured or op == .denied) {
         eff = std.meta.stringToEnum(Op, Value.str(v.get("for")) orelse "") orelse .unknown;
     }
+    // A change outside the session (risk zone): replayed as its op only
+    // when a daemon client of the session made it; else reported.
+    if (op == .external and Value.boolean(v.get("attributed")))
+        eff = std.meta.stringToEnum(Op, Value.str(v.get("for")) orelse "") orelse .unknown;
+    if (op == .uncaptured and v.get("found") != null) eff = .external;
     // A file held open for writing at a checkpoint: its state then.
     if (eff == .held) eff = .write;
     return .{
@@ -673,6 +681,12 @@ const Replay = struct {
                 return;
             },
             else => {},
+        }
+        if (e.eff == .external) {
+            const what = e.str("change") orelse "changed";
+            const why = e.str("reason") orelse "not attributed to the session";
+            try r.note(.outside, e, e.path, try std.fmt.allocPrint(r.a, "{s} outside the session (found at {s}): {s}", .{ what, e.str("found") orelse "?", why }));
+            return;
         }
         if (e.op == .uncaptured) {
             if (e.str("ioctl")) |name| {

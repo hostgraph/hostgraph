@@ -41,8 +41,15 @@
 #   node.sh cleanup            remove the workload, state and reference;
 #                              point the boot unit at the real binary
 #
-# The session also installs hostgraph-testpkg (after the checkpoint): every
-# rollback removes it again, dpkg's status files back exactly.
+# After the workload (and its checkpoint) the session also installs
+# hostgraph-testpkg 1.0, upgrades it to 2.0, enables and starts its unit,
+# and adds an nft table (inet hgcrash: one input chain, policy accept,
+# dropping tcp port 9 only) and two routes in routing table 177 (no rule
+# uses it): every rollback removes them again, dpkg's status files back
+# exactly. After a reboot the network steps are skipped (the table and
+# the routes went with the boot). A transient timer removes the test
+# table and routes 10 minutes after each session, should a run stop
+# halfway (a reboot removes them too).
 #
 # Paths: the trees /var/tmp/hg-e2e/crash/tree and /etc/hostgraph-test/crash,
 # state dir /var/tmp/hg-e2e/crash/state, reference data in
@@ -97,6 +104,14 @@ try:
     out["user"] = pwd.getpwnam("hostgraph-testpkg").pw_uid
 except KeyError:
     out["user"] = None
+# Its unit, and the test network objects (stdout and exit code only).
+def run(*a):
+    r = subprocess.run(list(a), capture_output=True, text=True)
+    return [r.stdout, r.returncode]
+out["unit-enabled"] = run("systemctl", "is-enabled", "hostgraph-testpkg.service")
+out["unit-active"] = run("systemctl", "is-active", "hostgraph-testpkg.service")
+out["nft-hgcrash"] = run("nft", "list", "table", "inet", "hgcrash")[1] == 0
+out["routes-177"] = run("ip", "-4", "route", "show", "table", "177")[0]
 for k in sorted(out):
     print(k, json.dumps(out[k]))
 PY
@@ -110,8 +125,37 @@ pkg_reset() {
         dpkg --purge hostgraph-testpkg > /dev/null 2>&1 || true
     fi
     rm -f /var/mail/hostgraph-testpkg
+    # A rollback stopped after it put dpkg's status back but before the
+    # package's files went leaves files dpkg no longer knows: remove them,
+    # so the next iteration starts clean (the failed one is reported).
+    if ! dpkg-query -W -f '${db:Status-Status}' hostgraph-testpkg 2> /dev/null | grep -q .; then
+        rm -rf /etc/hostgraph-testpkg /usr/share/hostgraph-testpkg /var/lib/dpkg/info/hostgraph-testpkg.* \
+            /usr/lib/systemd/system/hostgraph-testpkg.service \
+            /etc/systemd/system/multi-user.target.wants/hostgraph-testpkg.service \
+            /var/lib/systemd/deb-systemd-helper-enabled/hostgraph-testpkg.service.dsh-also \
+            /var/lib/systemd/deb-systemd-helper-enabled/multi-user.target.wants/hostgraph-testpkg.service
+        if getent passwd hostgraph-testpkg > /dev/null; then
+            deluser --system --quiet hostgraph-testpkg > /dev/null 2>&1 || true
+        fi
+        if getent group hostgraph-testpkg > /dev/null; then
+            delgroup --system --quiet hostgraph-testpkg > /dev/null 2>&1 || true
+        fi
+    fi
     systemctl daemon-reload
     systemctl reset-failed hostgraph-testpkg.service > /dev/null 2>&1 || true
+    net_reset
+}
+# The test network objects (test table and routing table only).
+net_reset() {
+    nft delete table inet hgcrash > /dev/null 2>&1 || true
+    ip -4 route flush table 177 > /dev/null 2>&1 || true
+}
+NETHEAL=hg-crash-netheal
+net_heal_arm() {
+    systemctl stop "$NETHEAL.timer" "$NETHEAL.service" > /dev/null 2>&1 || true
+    systemctl reset-failed "$NETHEAL.service" > /dev/null 2>&1 || true
+    systemd-run --quiet --unit "$NETHEAL" --on-active=10min /bin/sh -c \
+        'nft delete table inet hgcrash; ip -4 route flush table 177' > /dev/null
 }
 # fpcmp A B NO_FINAL: compare fingerprints A and B. Paths in the JSON
 # list NO_FINAL (absolute; workload.py: directories the session has no
@@ -196,14 +240,26 @@ prepare() {
     "$E2E/pkg/build.sh" "$W/pkg" > "$W/pkg-build.log" 2>&1 || { cat "$W/pkg-build.log"; die "building hostgraph-testpkg failed"; }
     python3 "$HERE/workload.py" setup "$T1" "$T2"
     fp > "$REF/before.fp"
+    printf '%s\n' 'table inet hgcrash {' \
+        '    chain input { type filter hook input priority 10; policy accept; tcp dport 9 counter drop; }' '}' > "$W/hgcrash.nft"
     sync
+    net_heal_arm
     local t0 t1
     t0=$(now)
-    # The workload, then a package install (after its checkpoint).
+    # The workload, then (after its checkpoint) the package, its unit and
+    # the test network objects.
     CRASH_HG=$HG CRASH_HGCHECK=$E2E/hgcheck.py "$HG" trace --state-dir "$STATE" -- bash -c \
-        'python3 "$1" mutate "$2" "$3" && dpkg -i "$4" > /dev/null 2>&1 < /dev/null' sh \
-        "$HERE/workload.py" "$T1" "$T2" "$W/pkg/hostgraph-testpkg_1.0_all.deb" > "$W/session.out" 2>&1 ||
+        'python3 "$1" mutate "$2" "$3" &&
+         dpkg -i "$4" > /dev/null 2>&1 < /dev/null && dpkg -i "$5" > /dev/null 2>&1 < /dev/null &&
+         systemctl enable --now hostgraph-testpkg.service > /dev/null 2>&1 &&
+         nft -f "$6" && ip -4 route add blackhole 198.51.100.0/24 table 177 &&
+         ip -4 route add 203.0.113.0/24 dev lo table 177' sh \
+        "$HERE/workload.py" "$T1" "$T2" "$W/pkg/hostgraph-testpkg_1.0_all.deb" "$W/pkg/hostgraph-testpkg_2.0_all.deb" \
+        "$W/hgcrash.nft" > "$W/session.out" 2>&1 ||
         { tail -n 30 "$W/session.out"; die "session failed"; }
+    [ "$(systemctl is-active hostgraph-testpkg.service)" = active ] || die "the session did not start hostgraph-testpkg"
+    nft list table inet hgcrash > /dev/null || die "the session did not add the test table"
+    [ "$(ip -4 route show table 177 | wc -l)" = 2 ] || die "the session did not add the test routes"
     t1=$(now)
     secs "$t0" "$t1" > "$W/session_s"
     newest_tx > "$W/tx"
@@ -222,6 +278,9 @@ cmd_reference() {
     t1=$(now)
     secs "$t0" "$t1" > "$REF/rollback_s"
     fp > "$REF/reference.fp"
+    # The state before this session: each iteration's start is compared
+    # with it (an earlier iteration's leftovers fail the next one too).
+    cp "$REF/before.fp" "$REF/clean.fp"
     cp "$W/session_s" "$REF/session_s"
     no_final "$REF/no_final.json"
     # The reference differs from the state before the session (with
@@ -290,7 +349,7 @@ cmd_arm() {
     case $point in pkg-*) point=${point#pkg-} only=pkg ;; esac
     if [ "$point" = random ]; then
         at=""
-    elif [ "$point" = before-pending-removal ] || [ "$point" = after-end-times ]; then
+    elif case $point in before-pending-removal | after-end-times | before-units | before-net | after-net-action | before-sysctl) true ;; *) false ;; esac; then
         # Once per rollback, not per step.
         at=$point
     else
@@ -309,6 +368,16 @@ cmd_arm() {
         mkdir -p "$NOBIN"
         cp "$HG" "$NOBIN/hostgraph"
         bin=$NOBIN/hostgraph
+    fi
+    rm -f "$W/dirty_start"
+    if [ -f "$REF/clean.fp" ]; then
+        local de do_
+        echo '[]' > "$W/none.json"
+        read -r de do_ < <(fpcmp "$REF/clean.fp" "$REF/before.fp" "$W/none.json")
+        if [ "$do_" != 0 ]; then
+            echo "$do_" > "$W/dirty_start"
+            cp "$W/fpdiff" "$W/dirty.fpdiff"
+        fi
     fi
     local args=(rollback --state-dir "$STATE" "$tx" "${TOARGS[@]}")
     [ -z "$at" ] || args+=(--test-crash-at "$at" --test-crash-mode sysrq)
@@ -423,6 +492,9 @@ cmd_check() {
         ;;
     *) [ $by = binary ] || reasons+="finished by $by; " ;;
     esac
+    # The late units: jobs the boot unit queued (--no-block) have run.
+    timeout 300 systemctl is-system-running --wait > /dev/null 2>&1 || true
+    ! systemctl list-jobs --no-legend 2>/dev/null | grep -q hostgraph-testpkg || reasons+="a job of hostgraph-testpkg still queued; "
     fp > "$W/after.fp"
     # Exactly as the reference, except the mtimes of the directories
     # without a `final` (both runs give them the time they ran).
@@ -432,6 +504,7 @@ cmd_check() {
     read -r exempt other < <(fpcmp "$(expected)" "$W/after.fp" "$REF/no_final.json")
     [ "$other" = 0 ] || same=no
     [ "$other" = 0 ] || reasons+="fingerprint: $other paths differ from the reference; "
+    [ ! -f "$W/dirty_start" ] || reasons+="the host was not clean at the start: $(cat "$W/dirty_start") paths differed from the reference run's start (an earlier iteration's leftovers; dirty.fpdiff); "
     local chained=""
     if [ -n "$TO" ]; then
         # A full rollback after the recovered --to: from the state the
@@ -464,7 +537,7 @@ cmd_check() {
         local keep
         keep=/var/tmp/hg-crash-fail/$(date -u +%Y%m%dT%H%M%S)-$mode
         mkdir -p "$keep"
-        cp -a "$W"/*.out "$W"/*.fp "$W"/*.json "$W"/fpdiff "$W"/unit.log "$W"/tx "$keep"/ 2>/dev/null || true
+        cp -a "$W"/*.out "$W"/*.fp "$W"/*.json "$W"/fpdiff "$W"/dirty.fpdiff "$W"/unit.log "$W"/tx "$keep"/ 2>/dev/null || true
         cp -a "$STATE" "$keep"/state 2>/dev/null || true
         reasons+="evidence in $keep; "
     fi
@@ -476,6 +549,7 @@ cmd_cleanup() {
     [ ! -e "$T1" ] || chattr -R -i -a "$T1" 2>/dev/null || true
     [ ! -e "$T2" ] || chattr -R -i -a "$T2" 2>/dev/null || true
     pkg_reset
+    systemctl stop "$NETHEAL.timer" "$NETHEAL.service" > /dev/null 2>&1 || true
     rm -rf "$W" "$T2" "$REF" "$NOBIN"
     rmdir /etc/hostgraph-test 2>/dev/null || true
     "$HG" recover --install-unit > /dev/null

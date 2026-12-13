@@ -13,7 +13,8 @@ pub const usage_trace =
     \\  hostgraph trace [OPTIONS] -- COMMAND [ARGS...]
     \\  hostgraph begin [OPTIONS]      supervised interactive $SHELL
     \\      OPTIONS: --state-dir DIR, --max-copy-size BYTES[K|M|G],
-    \\               --fsync group|all, --fsync-interval MS, --landlock
+    \\               --fsync group|all, --fsync-interval MS, --landlock,
+    \\               --risk-zone DIR (repeatable; default /etc; none: no pre-copy)
     \\
 ;
 
@@ -82,6 +83,8 @@ pub fn main(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
     var fsync_interval: u32 = 50;
     var use_landlock = false;
     var part_of: ?[]const u8 = null;
+    var zones: std.ArrayList([]const u8) = .empty;
+    var zones_given = false;
     var cmd_start: ?usize = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -105,6 +108,20 @@ pub fn main(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
             const r = std.mem.span(args[i]);
             if (!validTxid(r)) die("bad --part-of {s}", .{r});
             part_of = r;
+        } else if (std.mem.eql(u8, a, "--risk-zone")) {
+            i += 1;
+            if (i >= args.len) die("--risk-zone needs a directory (or none)", .{});
+            const z = std.mem.span(args[i]);
+            zones_given = true;
+            if (std.mem.eql(u8, z, "none")) {
+                zones.clearRetainingCapacity();
+            } else {
+                const c = canonDir(gpa, z) orelse die("--risk-zone {s}: not an existing directory given by an absolute path", .{z});
+                for (zones.items) |o| {
+                    if (std.mem.eql(u8, o, c) or isUnder(c, o) or isUnder(o, c)) die("--risk-zone {s} overlaps {s}", .{ c, o });
+                }
+                zones.append(gpa, c) catch die("out of memory", .{});
+            }
         } else if (std.mem.eql(u8, a, "--landlock")) {
             use_landlock = true;
         } else if (std.mem.eql(u8, a, "--fsync")) {
@@ -146,7 +163,25 @@ pub fn main(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
         .argv = argv,
         .envp = envp,
         .part_of = part_of,
+        .risk_zones = if (zones_given) zones.items else &.{"/etc"},
     });
+}
+
+/// The directory `p` (absolute) as the kernel names it (no symlinks).
+fn canonDir(gpa: std.mem.Allocator, p: []const u8) ?[]const u8 {
+    if (p.len == 0 or p[0] != '/') return null;
+    const pz = gpa.dupeSentinel(u8, p, 0) catch return null;
+    const fd = sys.open(pz, sys.O_PATH | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return null;
+    defer sys.close(fd);
+    var pb: [48]u8 = undefined;
+    var buf: [4096]u8 = undefined;
+    const r = sys.readlinkat(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{fd}), &buf) catch return null;
+    return gpa.dupe(u8, r) catch null;
+}
+
+fn isUnder(p: []const u8, dir: []const u8) bool {
+    if (std.mem.eql(u8, dir, "/")) return p.len > 1;
+    return p.len > dir.len and std.mem.startsWith(u8, p, dir) and p[dir.len] == '/';
 }
 
 /// A txid as tx.zig makes them: digits, `T`, `Z`, `.` and `-`.

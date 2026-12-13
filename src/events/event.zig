@@ -60,6 +60,15 @@ pub const Op = enum {
     /// and end snapshots (`object`, `source`, `change`) and who changed it
     /// (`by`, `steps`, `outside`).
     netstate,
+    /// A change in the risk zone (`/etc` by default, phase 2 step 14) that
+    /// no session event made: found at the session's first touch of the
+    /// path (`found`: "touch"), at a checkpoint or at session end. `for`:
+    /// the op it stands for (write, chmod, create, mkdir, symlink, unlink,
+    /// rmdir), `change` (modified, created, removed), `before` from the
+    /// pre-copy; `attributed` true when a daemon client of the session
+    /// (`by`, in `step`) ran when it changed: rollback treats it as that
+    /// op; else `reason`, and rollback reports it.
+    external,
 };
 
 /// Timestamp as "sec.nsec" in JSON.
@@ -317,6 +326,13 @@ pub const Event = struct {
     rb_of: ?u64 = null,
     rb_obj: ?u32 = null,
 
+    // external: attribution, where it was found, and `before` / `id` as
+    // the pre-copy's manifest has them (JSON, written as they are).
+    attributed: ?bool = null,
+    found: ?[]const u8 = null,
+    before_raw: ?[]const u8 = null,
+    id_raw: ?[]const u8 = null,
+
     before: ?Before = null,
 };
 
@@ -465,7 +481,7 @@ fn writeParent(w: *json.W, k: []const u8, p: ParentTimes) json.W.Error!void {
     try w.endObject();
 }
 
-fn writeBefore(w: *json.W, b: Before) json.W.Error!void {
+pub fn writeBefore(w: *json.W, b: Before) json.W.Error!void {
     try w.beginObject();
     try w.fieldStr("kind", @tagName(b.kind));
     try w.fieldInt("mode", b.mode);
@@ -557,7 +573,10 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
     try w.fieldStr("op", @tagName(e.op));
     try w.fieldOptStr("path", e.path);
     if (e.sys) |s| try w.fieldStr("sys", s);
-    if (e.id) |id| try writeId(&w, "id", id) else if (e.op == .identity) try w.fieldNull("id");
+    if (e.id_raw) |r| {
+        try w.key("id");
+        try w.rawValue(r);
+    } else if (e.id) |id| try writeId(&w, "id", id) else if (e.op == .identity) try w.fieldNull("id");
     if (e.of) |o| try w.fieldInt("of", o);
     if (e.fd) |f| try w.fieldInt("fd", f);
     if (e.argv) |argv| {
@@ -660,8 +679,10 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
     if (e.rb_step) |x| try w.fieldInt("rb_step", x);
     if (e.rb_of) |x| try w.fieldInt("rb_of", x);
     if (e.rb_obj) |x| try w.fieldInt("rb_obj", x);
+    if (e.attributed) |x| try w.fieldBool("attributed", x);
+    if (e.found) |x| try w.fieldStr("found", x);
     try w.key("before");
-    if (e.before) |b| try writeBefore(&w, b) else try w.null_();
+    if (e.before_raw) |r| try w.rawValue(r) else if (e.before) |b| try writeBefore(&w, b) else try w.null_();
     try w.fieldNull("after");
     try w.endObject();
     try buf.append(gpa, '\n');

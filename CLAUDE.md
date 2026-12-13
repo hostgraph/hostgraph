@@ -95,7 +95,10 @@ One JSON object per line, schema versioned (`"v":1`). Minimum fields:
   and `value_before`), `net` (attribution of network state changes:
   a netlink socket, a legacy iptables replace, a SIOC* ioctl, or an
   nf_tables commit by its process; `via`), `netstate` (at session end,
-  a network object that changed, with its attribution), `denied`, `uncaptured` (we saw it but could not
+  a network object that changed, with its attribution), `external` (a change
+  in the risk zone no session event made: `change`, `for`, `found`,
+  `attributed` to a daemon client's step or `reason`; 2b step 14),
+  `denied`, `uncaptured` (we saw it but could not
   save the original, with a reason); session markers `checkpoint`, `step` (with the
   typed line), `step_end`; rollback data `identity` (a created object's
   identity, learned after the create), `held` (a file open for writing
@@ -141,6 +144,8 @@ reads events. Never add a feature that bypasses the event log.
                      #   systemd-cp-N.txt at checkpoint N (rollback of units, 2b step 11)
   sysctl-before.txt  # /proc/sys values at start; -after.txt at end, sysctl-cp-N.txt at
                      #   checkpoint N (changes outside the tree, 2b step 12)
+  risk/              # risk-zone pre-copy (2b step 14): n.manifest.jsonl, n.tar (pax; deleted at
+                     #   session end, kept by a crashed one), n.done; one set per --risk-zone
   net/before.txt     # network state (nft, iptables, ipset, ip -j link/addr/rule/route) at
                      #   start; after.txt at end, cp-N.txt at checkpoint N (2b step 13);
                      #   net/rollback.sh-N.txt: inputs of rollback.sh's network actions
@@ -155,6 +160,8 @@ reads events. Never add a feature that bypasses the event log.
                      #   (`trace --part-of`, meta.json `part_of`), rolled back first by its rollback
 /var/lib/hostgraph/pending/<rollback txid>   # marker of a running rollback, whatever --state-dir is;
                                              # resumed by `hostgraph recover` / hostgraph-recover.service
+/var/lib/hostgraph/pending-parts/<rollback txid>  # a rollback of that rollback between its parts and its own
+                                             # marker: `recover` prints the command that finishes it
 <state dir>/rollback.lock                     # one rollback at a time per state dir
 ```
 
@@ -343,6 +350,17 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
   restorable object (a second name, a subtree with restorable paths, a
   rename between classes, something moved there from a restorable path)
   is copied as before (`docs/events.md` -> Record-only paths).
+- **Changes outside the session in the risk zone** (2b step 14,
+  `docs/events.md` -> Risk zone): `/etc` (default; `--risk-zone`) is
+  pre-copied at start (a pax tar and a manifest, synced, deleted at
+  the end) and rescanned at checkpoints and at the end; what differs
+  and no session event explains is an `external` event, its original
+  copied from the tar into `undo/` first. Rollback restores it only
+  when a daemon client of the session (`isDaemonClient`) ran when it
+  changed; never a removal, a unit link (the unit step's), a path
+  another transaction logged, or a file over the caps (1 MiB, 64 MiB
+  per session: `uncaptured`). The rest is reported; a crashed session's
+  differences are reported only.
 - **What rollback restores is decided by path class** (`src/pathclass.zig`,
   `docs/path-classes.md`): `system` restored, `dpkg-db` (incl. debconf,
   apt's `extended_states`, ucf and deb-systemd-helper state, D5) restored
@@ -381,6 +399,8 @@ src/
                         #   resume, pending markers, `recover`, the boot unit; `--to` and chains
                         #   (incl. the state a rollback.sh-finished rollback left, rebuilt from its plan)
   probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
+  risk/zone.zig         # risk zone: pre-copy (pax tar + manifest, forked at start), rescan,
+                        #   daemon-client windows (pidfd), concurrent transactions' paths
   landlock.zig          # Landlock ruleset for state-dir protection (std only)
   pathclass.zig         # path classes (system, dpkg-db, log, ...): capture, show and rollback policy
   userinfo.zig          # login uid, /etc/passwd lookup (meta.json `user`)
@@ -468,6 +488,8 @@ test/
   bench/risk-zone.sh    # risk-zone pre-copy cost: manifest, blobs, tar, rescan (step 14)
   goal/lockout.sh       # the 2b lockout Goal over SSH from the driver (cuts SSH: agreed time only;
                         #   REHEARSAL=1 cuts nothing)
+  goal/apache2.sh       # the 2b Goal on a test machine, as root: apt-get install apache2 in a
+                        #   session, its rollback, fingerprint/process/port checks, duration
   bench/sync-reasons.py   # why a transaction's events were synced (used by apt-install.sh)
   matrix/targets        # the full matrix: alias or alias@kernel per line
   matrix/boot-kernel.sh # one-shot boot into a kernel (grub-reboot), verified
@@ -635,13 +657,14 @@ test/remote.sh hg-u24@5.15,hg-deb13 goal   # chosen targets; @kernel boots it fi
 test/matrix/boot-kernel.sh hg-u24 5.15|default [--arm-only]   # switch a machine's kernel, verified
 [CRASH_TO=1] [CRASH_FAILPOINTS="..."] test/crash/rollback-crash.sh all [RANDOM [NOBIN [FAILPOINTS]]]   # rollback crash test: sysrq b, boot recovery (crashes the machines); CRASH_TO=1: rollback --to 1, then full
 python3 /root/hostgraph/test/e2e/goal-2a.py /root/hostgraph   # on a test machine: the 2a Goal, real output (uses /var/lib/hostgraph, /etc/hostgraph-test/demo)
+bash /root/hostgraph/test/goal/apache2.sh   # on a test machine: the 2b Goal (apache2 install + rollback; default state dir)
 test/machines/provision.sh ALIAS ROLE        # bring a recreated machine to a known state
 sudo test/e2e/run.sh [name...]   # the same, when already on a test machine
 test/bench/apt-install.sh [PKG] [RUNS]  # overhead benchmark, on a test machine only
 test/bench/capture-fsync.sh [N] [RUNS]  # fsync cost per capture, on a test machine only
 BENCH_DIR=$(test/bench/loopfs.sh up xfs) test/bench/apt-install.sh   # state dir on XFS (or btrfs); loopfs.sh down xfs after
 hostgraph probe [--json]         # what the running kernel offers
-hostgraph trace [--state-dir DIR] [--max-copy-size N] [--fsync group|all] [--fsync-interval MS] [--landlock] -- CMD...
+hostgraph trace [--state-dir DIR] [--max-copy-size N] [--fsync group|all] [--fsync-interval MS] [--landlock] [--risk-zone DIR|none]... -- CMD...
 hostgraph begin [same options]   # supervised $SHELL with prompt marker [hgr <short id>]; `exit` ends it
 hostgraph checkpoint LABEL       # inside a session: numbered, synced checkpoint event
 hostgraph end                    # inside a shell session: end it (from any process in it)

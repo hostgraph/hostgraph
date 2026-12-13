@@ -479,6 +479,29 @@ pub const Run = struct {
         return false;
     }
 
+    /// A copy of step i's object's original is at its path, and an earlier
+    /// step puts that object there: an interrupted run's copy (the run that
+    /// put it kept no identity this run knows, e.g. rollback.sh), so the
+    /// object step i removes. The plan run in one go removes it too.
+    /// Learnt as this run's copy (`holds` then finds it, as the action
+    /// checks). The look is full: an unlink's own look reads no content.
+    fn earlierPutCopy(r: *Run, i: usize, l: Look, s: Step) Error!bool {
+        if (l != .live) return false;
+        for (r.p.steps[0..i]) |e| {
+            if (e.obj != s.obj or !std.mem.eql(u8, e.path, s.path)) continue;
+            switch (e.kind) {
+                .restore, .recreate, .replace, .move => {
+                    const lf = try r.look(s.path, true);
+                    if (lf != .live or r.vsOriginal(lf, s.obj) != null) return false;
+                    try r.addCopy(s.obj, live.Want.ofState(&lf.live.st));
+                    return true;
+                },
+                else => {},
+            }
+        }
+        return false;
+    }
+
     /// The last step after i that moves or removes object o finds o where
     /// it puts it (or gone).
     fn laterDone(r: *Run, i: usize, o: u32) Error!bool {
@@ -783,10 +806,11 @@ pub const Run = struct {
             .remove, .unlink => {
                 const l = try r.look(s.path, s.kind == .remove);
                 if (l == .absent) return .{ .done = "" };
-                if (!r.holds(l, s.obj)) {
+                if (!r.holds(l, s.obj) and !(try r.earlierPutCopy(i, l, s))) {
                     // The session's object is gone from this name: nothing
                     // to remove. What is there now is never removed without
-                    // --force.
+                    // --force (but an interrupted run's copy of the object,
+                    // earlierPutCopy, which is the object here).
                     if (r.laterPutHolds(i, l, s.path)) return .{ .done = "" };
                     // A copy of what the session left: likely put back by a
                     // rollback of another transaction that recreated it

@@ -14,7 +14,9 @@
 # sync): each failpoint once (after-wal, after-temp-write, after-rename,
 # before-rb-done, after-end-times, before-pending-removal, and pkg-after-wal,
 # pkg-after-rename, pkg-before-rb-done at a step on dpkg's database: the
-# session installs a package after the workload);
+# session installs and upgrades a package after the workload; before-units,
+# before-net, after-net-action, before-sysctl: the session also enables
+# the package's unit and adds an nft table and routes in test tables);
 # CRASH_FAILPOINTS="..." runs only those; FAILPOINTS 0 skips them), then
 # RANDOM (default 20) at a random delay; then NOBIN (default 3; the second
 # at a step on dpkg's database) at a
@@ -24,8 +26,9 @@
 # random crash that misses the rollback (a rerun or ended-first below)
 # recovers nothing, so another follows (at most RANDOM more): RANDOM
 # counts random crashes the boot unit recovered. After each crash:
-# hostgraph-recover.service ran, nothing is pending, the fingerprint
-# equals the reference (test/crash/node.sh check).
+# hostgraph-recover.service ran, nothing is pending, the jobs the boot
+# queued have run, the fingerprint (files, package, unit, test network
+# objects) equals the reference (test/crash/node.sh check).
 #
 # A crash before the rollback was durably started is rerun and counted
 # separately; a failpoint that was never reached (no crash) is retried.
@@ -78,9 +81,9 @@ aliases=$(printf '%s\n' "$targets" | sed 's/@.*//' | awk '!seen[$0]++')
 # Every test machine (for telling a provider outage from one machine's).
 all_machines=$( { printf '%s\n' "$aliases"; grep -v '^[[:space:]]*#' test/matrix/targets | awk 'NF {print $1}' | sed 's/@.*//'; } | awk 'NF && !seen[$0]++')
 
-FAILPOINT_MODES=${CRASH_FAILPOINTS:-after-wal after-temp-write after-rename before-rb-done after-end-times before-pending-removal pkg-after-wal pkg-after-rename pkg-before-rb-done}
+FAILPOINT_MODES=${CRASH_FAILPOINTS:-after-wal after-temp-write after-rename before-rb-done after-end-times before-pending-removal pkg-after-wal pkg-after-rename pkg-before-rb-done before-units before-net after-net-action before-sysctl}
 for m in $FAILPOINT_MODES; do
-    case " after-wal after-temp-write after-rename before-rb-done after-end-times before-pending-removal pkg-after-wal pkg-after-temp-write pkg-after-rename pkg-before-rb-done " in
+    case " after-wal after-temp-write after-rename before-rb-done after-end-times before-pending-removal pkg-after-wal pkg-after-temp-write pkg-after-rename pkg-before-rb-done before-units before-net after-net-action before-sysctl " in
     *" $m "*) ;;
     *) echo "CRASH_FAILPOINTS: unknown failpoint $m" >&2; exit 2 ;;
     esac

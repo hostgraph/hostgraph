@@ -17,7 +17,7 @@
 source "$E2E/lib.sh"
 setup rb-checkpoint
 
-# cpsession DIR: the session; DIR.cp1, DIR.cp2: fingerprints at the
+# cpsession DIR: the session; $S/NAME.cp1, $S/NAME.cp2: fingerprints at the
 # checkpoints, DIR.before before it, DIR.end after it. Sets TX.
 cpsession() {
     local d=$1 n
@@ -63,14 +63,14 @@ exec 3>&-" 2>&1 | cat > "$S/session.out") &
             [ $i -lt 600 ] || { cat "$S/session.out"; die "no checkpoint $n"; }
             sleep 0.05
         done
-        treefp "$d" > "$d.cp$n"
+        treefp "$d" > "$S/${d##*/}.cp$n"
         touch "$S/go$n"
     done
     wait $pid || { cat "$S/session.out"; die "session failed"; }
     TX=$t
     treefp "$d" > "$d.end"
-    cmp -s "$d.cp1" "$d.cp2" && die "nothing changed between the checkpoints"
-    cmp -s "$d.cp2" "$d.end" && die "nothing changed after checkpoint 2"
+    cmp -s "$S/${d##*/}.cp1" "$S/${d##*/}.cp2" && die "nothing changed between the checkpoints"
+    cmp -s "$S/${d##*/}.cp2" "$d.end" && die "nothing changed after checkpoint 2"
     return 0
 }
 
@@ -99,7 +99,7 @@ same "$D" "$D.end"
 rc=0; rb "$TX" --to 2 > "$S/o" || rc=$?
 cat "$S/o"; [ $rc = 0 ] || die "--to 2 exit $rc"
 grep -q "^rolled back $T to checkpoint 2: " "$S/o" || die "--to 2 summary"
-same "$D" "$D.cp2"
+same "$D" "$S/${D##*/}.cp2"
 R1=$(basename "$(txdir)")
 export TX R1
 "$HG_BIN" list --state-dir "$STATE" --json | python3 -c '
@@ -122,7 +122,7 @@ rc=0; rb "$TX" --to 'port changed' -v > "$S/o" || rc=$?
 cat "$S/o"; [ $rc = 0 ] || die "--to 1 exit $rc"
 grep -q "^rolling back $T (trace, root, started .*) to checkpoint 1 \"port changed\": " "$S/o" || die "--to 1 header"
 grep -q "^  restore   $D/held.txt  .*saved while held open for writing" "$S/o" || die "held.txt not marked (--to 1)"
-same "$D" "$D.cp1"
+same "$D" "$S/${D##*/}.cp1"
 R2=$(basename "$(txdir)")
 # Its plan is not the session's rollback.sh: it wrote its own, which finds
 # everything done.
@@ -191,14 +191,14 @@ rc=0; sh "$X/rollback.sh" --to second > "$S/o" 2>&1 || rc=$?
 cat "$S/o"; [ $rc = 0 ] || die "rollback.sh --to second: exit $rc"
 grep -q "to checkpoint 2 \"second\": .*by rollback.sh" "$S/o" || die "rollback.sh --to header"
 grep -q "^rolled back ${T3##*-} to checkpoint 2: " "$S/o" || die "rollback.sh --to summary"
-same "$D3" "$D3.cp2"
+same "$D3" "$S/${D3##*/}.cp2"
 rc=0; sh "$X/rollback-to-2.sh" > "$S/o" 2>&1 || rc=$?
 [ $rc = 0 ] && grep -q 'nothing to do' "$S/o" || { cat "$S/o"; die "rollback-to-2.sh again: exit $rc"; }
 # The script keeps no record: further back from the state it left is a
 # conflict (docs/rollback.md -> Limits).
 rc=0; sh "$X/rollback.sh" --to 1 > "$S/o" 2>&1 || rc=$?
 cat "$S/o"; [ $rc = 3 ] || die "rollback.sh --to 1 after rollback.sh --to 2: exit $rc, expected conflicts"
-same "$D3" "$D3.cp2"
+same "$D3" "$S/${D3##*/}.cp2"
 echo "=== interrupted --to: recover, and the boot unit's fallback without the binary"
 D4=$E/four
 cpsession "$D4"
@@ -213,7 +213,7 @@ rc=0; rb "$T4" --to 1 > "$S/o" 2>&1 || rc=$?
 cat "$S/o"; [ $rc = 2 ] && grep -q "did not finish: resume it first ('hostgraph recover', or 'hostgraph rollback ${T4##*-} --to 2')" "$S/o" || die "--to 1 while --to 2 is unfinished: exit $rc"
 rc=0; "$HG_BIN" recover > "$S/o" 2>&1 || rc=$?
 cat "$S/o"; [ $rc = 0 ] && grep -q "resuming rollback .* to checkpoint 2 \"second\"" "$S/o" || die "recover: exit $rc"
-same "$D4" "$D4.cp2"
+same "$D4" "$S/${D4##*/}.cp2"
 [ -z "$(marker)" ] || die "marker left after recover"
 
 rc=0; rb "$T4" --to 1 --test-crash-at after-wal:0 > "$S/o" 2>&1 || rc=$?
@@ -224,7 +224,7 @@ rc=0; sh "$STATE/tx/$T4/rollback.sh" --pending "$M" > "$S/o" 2>&1 || rc=$?
 cat "$S/o"; [ $rc = 2 ] && grep -q "is for $SH, not" "$S/o" || die "the session's rollback.sh took a --to marker: exit $rc"
 rc=0; sh "$SH" --pending "$M" > "$S/o" 2>&1 || rc=$?
 cat "$S/o"; [ $rc = 0 ] || die "$SH --pending: exit $rc"
-same "$D4" "$D4.cp1"
+same "$D4" "$S/${D4##*/}.cp1"
 [ -z "$(marker)" ] || die "marker left after rollback.sh --pending"
 [ -f "$(dirname "$SH")/completed" ] || die "no completed record"
 # The script records nothing; the binary rebuilds the --to 1 plan, finds
@@ -233,7 +233,7 @@ same "$D4" "$D4.cp1"
 rc=0; rb "$T4" --dry-run -v > "$S/o" 2>&1 || rc=$?
 cat "$S/o"; [ $rc = 0 ] && grep -q "dry run: [1-9][0-9]* to do, [0-9]* already done, 0 conflicts" "$S/o" || die "full --dry-run after a --to finished by rollback.sh: exit $rc"
 grep -q "^  from the state rollback [0-9a-f]* (to checkpoint 1 \"port changed\") left: finished by rollback.sh, which records nothing; rebuilt from its plan" "$S/o" || die "no note on the rebuilt state"
-same "$D4" "$D4.cp1"
+same "$D4" "$S/${D4##*/}.cp1"
 rc=0; rb "$T4" > "$S/o" 2>&1 || rc=$?
 cat "$S/o"; [ $rc = 0 ] || die "full after a --to finished by rollback.sh: exit $rc"
 same "$D4" "$D4.before"
@@ -251,7 +251,7 @@ M=$(marker); [ -n "$M" ] || die "no pending marker (six)"
 SH=$(sed -n 's/^rollback_sh=//p' "$M")
 rc=0; sh "$SH" --pending "$M" > "$S/o" 2>&1 || rc=$?
 cat "$S/o"; [ $rc = 0 ] || die "$SH --pending (six): exit $rc"
-same "$D6" "$D6.cp1"
+same "$D6" "$S/${D6##*/}.cp1"
 # The --to 1 plan's step for site.conf is no longer done: site.conf keeps
 # the state the session left as expected, which it does not have.
 echo local >> "$D6/site.conf"

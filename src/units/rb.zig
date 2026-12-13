@@ -325,8 +325,8 @@ fn sameLinks(x: []const systemd.Link, y: []const systemd.Link) bool {
 pub fn pending(pp: *Prep) bool {
     if (pp.why_not.len > 0 or pp.o.no_units) return false;
     if (pp.plan.disable.len > 0 or pp.plan.enablement.len > 0) return true;
+    for (pp.plan.stop) |x| if ((pp.same_boot or x.any_boot) and isActive(pp, x.unit)) return true;
     if (pp.same_boot) {
-        for (pp.plan.stop) |x| if (isActive(pp, x.unit)) return true;
         for (pp.plan.start) |x| if (!isActive(pp, x.unit)) return true;
     }
     return false;
@@ -341,7 +341,9 @@ pub fn stopPhase(pp: *Prep, lg: ?*exec.Log) void {
             pp.add(.{ .verb = "stop", .unit = x.unit, .reason = x.reason, .outcome = .listed });
             continue;
         }
-        if (!isActive(pp, x.unit)) {
+        // At boot a start job the boot queued from the session's links
+        // may be pending while the unit is inactive: the stop cancels it.
+        if (!pp.o.at_boot and !isActive(pp, x.unit)) {
             pp.add(.{ .verb = "stop", .unit = x.unit, .reason = x.reason, .outcome = .not_needed });
             continue;
         }
@@ -601,7 +603,7 @@ pub fn scriptUnits(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan,
     var left: std.ArrayList([]const u8) = .empty;
     const boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
     if (pp.why_not.len == 0) {
-        for (pp.plan.stop) |x| acts.append(a, .{ .verb = "stop", .unit = x.unit, .reason = x.reason, .pre = true }) catch {};
+        for (pp.plan.stop) |x| acts.append(a, .{ .verb = "stop", .unit = x.unit, .reason = x.reason, .pre = true, .any_boot = x.any_boot }) catch {};
         for (pp.plan.disable) |x| acts.append(a, linkAct(a, x, true)) catch {};
         for (pp.plan.enablement) |x| acts.append(a, linkAct(a, x, false)) catch {};
         for (pp.plan.start) |x| acts.append(a, .{ .verb = "start", .unit = x.unit, .reason = x.reason, .pre = false }) catch {};

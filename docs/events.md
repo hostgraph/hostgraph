@@ -42,6 +42,16 @@ tx/<txid>/
   rollback-to-N.sh sessions only, one per checkpoint N, written with rollback.sh:
                    the plan of `rollback --to N`; `rollback.sh --to N|LABEL`
                    runs it
+  risk/            sessions only (phase 2 step 14): the risk-zone pre-copy, one
+                   set per zone n (`--risk-zone`, default /etc), written by a
+                   child of the supervisor while the other start snapshots are
+                   taken, all synced before the command starts (see Risk zone):
+    n.manifest.jsonl  one line per entry of the zone
+    n.tar          a pax tar of the entries' content (mode 0600); deleted at
+                   session end (what was needed is in undo/ then), kept by a
+                   crashed session
+    n.done         one JSON line: the summary (`meta.json` `risk_zone`) or
+                   `error`
   dir_times        rollback transactions only: which `times` steps the rollback
                    applies, decided before its first action (see Resuming)
   completed        rollback transactions only: written by `rollback.sh --pending`
@@ -411,6 +421,7 @@ events.
 | `sysctl` | a kernel parameter: a file under `/proc/sys` opened for writing (`sysctl -w`, `echo > /proc/sys/...`) | `key` (dotted, `vm.swappiness`), `value_before` (its value when opened, trailing newline removed; `before: null`). Synced, like a captured original. The first open per capture interval; later ones carry `prior`. A write-only key (an action, e.g. `vm.drop_caches`), a value over 4 KiB, or a writer in another net, uts, ipc or user namespace than the supervisor (its value is not the host's) is `uncaptured` with `for: "sysctl"`, `key` and the reason. In rollback transactions: a value the rollback writes, `value_before` the live value it overwrites, `value` what it writes; synced before the write |
 | `net` | a process used an interface that changes network kernel state (step 13). Attribution only, group-committed: the state is in the `net/` snapshots | `via`: `netlink-route` or `netlink-netfilter` (`socket(AF_NETLINK, *, NETLINK_ROUTE / NETLINK_NETFILTER)`, at most once per process and protocol since its last exec: glibc opens route sockets for address lookups, so a socket is not a change), `iptables-legacy` / `ip6tables-legacy` (`setsockopt` table replace at `SOL_IP` / `SOL_IPV6`), `ioctl` (a socket ioctl that changes routes, links or addresses, named in `ioctl`: `SIOCADDRT`, `SIOCDELRT`, `SIOCSIF*`, `SIOCDIFADDR`, `SIOCADDMULTI`, `SIOCDELMULTI`, `SIOCBR*`, `SIOCSIFVLAN`), or `nf_tables` (a committed nf_tables transaction, D11: `gen`, its generation, and `tables`, the tables it touched as `"family name"`; `sys: "nf_tables"`). A commit by a process outside the session has `outside_pid` and `outside_name` (the event's `pid` is then the supervisor's, `step` 0, `chain` empty); `pid_from: "proc"` when the committer was known only through `/proc` (still running, in the session's cgroup). `path: null` |
 | `netstate` | at session end, before the `final` events: a network object that differs between `net/before.txt` and `net/after.txt` (see Network state) | `object` (its key), `source` (`nft`, `iptables_nft`, `legacy`, `ipset`, `link`, `addr`, `route`, `rule`), `change` (`added`, `removed`, `changed`), `by` (`process`, `step`, `steps`, `external`), `steps` (the session steps it is attributed to; none when external), `outside` (names of processes outside the session that also changed it, from nf_tables commits). `pid` is the supervisor's, `step` the single attributed step or 0, `path: null`. Group-committed |
+| `external` | a change in the risk zone no session event made (phase 2 step 14, see Risk zone): found at the session's first touch of the path (before that event), at a checkpoint (before its event) or at session end (before the `final` events) | `change` (`modified`, `created`, `removed`; an object replaced at a path, e.g. by a temp file and a rename, is a `removed` and a `created` event, attributed together), `for` (the op it stands for: `write`, `chmod` for a directory, `create`, `mkdir`, `symlink`, `unlink`, `rmdir`), `found` (`touch`, `checkpoint`, `end`), `attributed` (true: a daemon client of the session ran when it changed; then `step` is that client's step and `by` its argv, up to 4 words; false: `reason`, and `step` 0), `before` and `id` as the pre-copy recorded them (or as the last checkpoint saved them) for `modified` and `removed`, the original's content in `undo/`; `id` of the new object for `created`, followed by its `identity`. `pid` is the supervisor's, `chain` empty. A path with an `external` event gets a `final` event. Group-committed |
 | `denied` | the supervisor refused the syscall with `EACCES` (writes beneath the state dir) | `for` (the op that was refused), `reason` |
 | `uncaptured` | the mutation happened (or may happen) but the original could not be saved | `for` (the op), `reason`; `before` with metadata when known |
 | `checkpoint` | `hostgraph checkpoint LABEL` inside the session | `n` (1, 2, ... per session), `label` (at most 256 bytes). `path: null`, `pid` and `step` are the caller's. Synced |
@@ -418,6 +429,12 @@ events.
 | `step_end` | the shell is back at its prompt after that line | `step` is the step that ended. Missing when the line never returned (`exit`, the hook was removed) |
 | `rb_done` | rollback transactions: a plan step's action is done and durable | `rb_step`, `rb_of`; `path: null` |
 | `rb_skipped` | rollback transactions: a plan step was not run | `rb_step`, `rb_of`, `path`, `reason` (the conflict, a corrupted or missing undo blob, or the error that stopped the rollback) |
+
+A risk-zone change whose original has no copy (a file over the pre-copy's
+caps, or a tar entry that no longer matches its hash) is `uncaptured`
+with the fields of `external` (`for`, `change`, `found`, `before`, `id`)
+and `reason` (`risk-zone cap: over 1 MiB, no copy at session start`,
+`... over 64 MiB in all ...`); never attributed, so rollback reports it.
 
 `uncaptured` reasons include: file over `--max-copy-size`; unreadable; block
 device; pseudo-filesystem (`/proc` outside `/proc/sys`, `/sys`, `cgroup2`, ...) path; inherited
@@ -464,6 +481,53 @@ An event is written before the syscall runs, so a syscall that then fails
 
 Readers must ignore fields they do not know; new optional fields do not
 change `v`.
+
+## Risk zone
+
+What a daemon writes for the session (PID 1 for `systemctl
+set-property`, `edit`; hostnamed, timedated, localed for `*ctl set-*`)
+is not seen by seccomp: the daemon is outside the process tree. The risk
+zone (`--risk-zone DIR`, repeatable, default `/etc`; `--risk-zone none`
+turns it off) is pre-copied at session start, so such changes have an
+original.
+
+The walk does not cross mount points (listed in the summary as
+`not_covered`) and leaves out the state dir and paths of a record-only
+class. Each entry's line in `n.manifest.jsonl`: `path`, `id`, `before`
+(the full metadata, as in events; `sha256` for files), `xattrs_sha256`
+(as in `final` states), `tar` (`off`,
+`size`: where the content is in `n.tar`) for files, symlinks and
+directories, and `capped` (`size`: over 1 MiB; `total`: past 64 MiB for
+the session) for a file whose content was not copied (its hash is).
+The tar is pax: `path`, `linkpath`, `mtime`, `atime` (nanoseconds),
+`uid`, `gid`, `SCHILY.xattr.*`; `tar --xattrs --xattrs-include='*' -xf`
+extracts it (paths relative to `/`).
+
+A rescan (at each checkpoint, before its event, and at session end,
+before the `final` events) compares the zone with the manifest: `statx`
+first, the content only when size, mtime or ctime differ or the ctime
+is within two clock ticks of the pre-copy's start; times alone (and
+directory times) are not a change. A difference becomes an `external`
+event unless the session's own events explain it: a path the session
+touched, an object it touched (by identity), a path beneath a directory
+it renamed or removed. At a checkpoint the changed path's state now is
+saved (content in `undo/`) and replaces its manifest entry: the next
+interval starts from it.
+
+Attribution: a change is the session's when its time (the new object's
+ctime) falls between the exec and the exit of a daemon client of the
+session (`systemctl` with a verb that acts through PID 1, `hostnamectl`,
+`timedatectl`, `localectl` with `set-*`; up to 8 at once are timed by
+pidfd, more stay open to the session end), widened by the clock's
+resolution. Never attributed: a removal (no time says when), a unit
+link (the unit snapshots roll enablement back: `reason` says so), a path
+another transaction of the state dir logged while it ran (`reason` names
+it), and a change with no copy of its original.
+
+Not covered: changes in the zone by an unrelated process while a daemon
+client runs are attributed to the session too (the time window is the
+only evidence); a session that crashed has no rescan: `rollback` reports
+the zone's differences from the pre-copy (kept) and restores none.
 
 ## Network state
 
@@ -551,7 +615,12 @@ started (for shells, e.g. `bash --rcfile <txdir>/shellrc -i`), `shell` the
 canonical path of the session shell (or null), `end_reason` one of `exit`
 (the shell or command exited), `end` (`hostgraph end`), `hangup` (the
 terminal went away), `signal N` (the root was killed by signal N);
-`checkpoints` counts checkpoint events. `part_of` (only when set): the
+`checkpoints` counts checkpoint events. `risk_zone` (sessions with a risk
+zone): per zone the pre-copy's summary, `zone`, `entries`, `files`,
+`bytes` (content copied), `tar_bytes`, `capped` (files with their hash
+only), `not_covered` (mount points beneath it), `ms`; or `zone` and
+`error`. `stats` counts `external_events`, `risk_originals` (originals
+copied from the tar into `undo/`) `risk_rescan_ns`, `risk_wait_ns` (the start waiting for the pre-copy after the other snapshots) and `risk_load_ns` (reading its manifest). `part_of` (only when set): the
 rollback this transaction belongs to, a supervised command that
 rollback ran (`trace --part-of RID`, the fallback reinstall; see
 Rollback transactions). `stats` holds counters

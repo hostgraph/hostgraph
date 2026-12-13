@@ -93,8 +93,12 @@ failed); anything else is a conflict.
 "Holds O" is by identity: O's recorded identity, or a copy this
 rollback (or an earlier run of it) put back in O's place (an original
 put back at several names in turn, as dpkg's `status` rotated twice in
-one session, is O at each of them until a step removes the name). The
-order:
+one session, is O at each of them until a step removes the name).
+Without a log of what an interrupted run put back (`rollback.sh`, or
+the binary resuming a run `rollback.sh` began), a copy equal to O's
+original at a name where an earlier step of the plan puts O counts as
+that step's copy, so a later `unlink` or `remove` of O there removes it.
+The order:
 
 1. **Structure**, newest event first: session-created files are removed
    where they are at the end (no moves for them); session-created
@@ -476,7 +480,9 @@ acted on), `before-net` (units stopped, no network object acted on),
 next), `before-sysctl` (files, packages and units done, no kernel
 parameter other than `net.*` written).
 `--test-crash-wait FILE` waits (up to 60 s) at the point until FILE
-exists (the crash test removes the binary first). Used by
+exists (the crash test removes the binary first). `--test-crash-in-part`
+puts the failpoint in the rollback of the first part a rollback of a
+rollback rolls back (`rb-pkg-upgrade`). Used by
 `rb-resume`, `rb-checkpoint`, the crash test
 (`test/crash/rollback-crash.sh`, results in `docs/notes.md`) and the
 units reboot test (`test/crash/reboot-units.sh`). Never use
@@ -539,9 +545,13 @@ session", or "its unit file goes" for an install).
   Directories a part changed keep their times (R's end values, changed
   after R). Limits: `rollback.sh` runs the reinstall unsupervised (it has
   no supervisor), and a `rollback.sh` of a rollback does not know its
-  parts (their changes are conflicts); `recover` resumes an interrupted
-  part's rollback but not the rollback of R that started it (run it
-  again); a reinstall killed by its 10-minute timeout (the supervisor and
+  parts (their changes are conflicts); an interrupted rollback of R is
+  finished by running it again by hand: before its first part a durable
+  hint (`/var/lib/hostgraph/pending-parts/R`, removed once R's own
+  pending marker exists) makes `recover` (and the boot unit, when it runs
+  the binary) print that command, also when no marker is left; `recover`
+  resumes an interrupted part's rollback first, but does not run R's
+  own rollback by itself; a reinstall killed by its 10-minute timeout (the supervisor and
   dpkg with it) leaves a crashed part, rolled back like a crashed session
   (untested).
 - **Checks** after the file steps: `dpkg-query -W` (package, arch,
@@ -657,7 +667,12 @@ runs (files changed under PID 1).
 (`meta.json` `host.boot_id`). After a reboot no unit is started or
 stopped for its state then: only the enablement goes back, and a unit
 whose enablement went back follows it (stopped when disabled or masked,
-started when enabled: "its enablement went back"). Configuration the
+started when enabled: "its enablement went back"). A unit whose unit
+file the rollback removes (the session created it, so it was not active
+before) is stopped in any boot ("its unit file goes"): the boot may have
+started it from the session's links, and a running unit outlives its
+file. At boot that stop is queued even while the unit is inactive (a
+start job may be pending). Configuration the
 session wrote in `/run` (the `run-config` class, `docs/path-classes.md`)
 is put back only in the same boot: after a reboot its steps count as
 done ("the reboot since the session discarded its changes in /run").
@@ -904,6 +919,38 @@ session's ipset steps and removed with them (one added after the session
 stays). ARP entries, ebtables and arptables are not snapshotted (their
 changes are `uncaptured` events). Only the rollback's network namespace
 is restored.
+
+## Changes outside the session (risk zone)
+
+What a daemon writes for the session in the risk zone (`/etc` by
+default) is recorded as `external` events (`docs/events.md` -> Risk
+zone). Rollback treats one as the op it stands for (`for`) when it is
+attributed to a daemon client of the session: a `systemctl
+set-property` drop-in in `/etc/systemd/system.control` goes (or its
+earlier content comes back), and like any unit file or drop-in it is
+followed by `daemon-reload` and a restart of the active service it
+belongs to (Units). A replace (temp file and
+rename by the daemon) is a removal and a creation attributed together:
+both go back, or neither.
+
+Everything else is reported and left: the report's "changed outside the
+session (risk zone), left as it is" lists each path with why (no daemon
+client of the session ran then; a removal; a unit link, which the unit
+step rolls back from the unit snapshots; a path another transaction
+logged meanwhile, which is that transaction's to roll back; no copy of
+the original, over the pre-copy's caps). `show` lists the same under
+"changed outside the session in the risk zone", `--json` as `outside`.
+`--to N` keeps what was found at or before checkpoint N: the rescan at
+the checkpoint saved the state then.
+
+A session that did not end (no `final` events) had no rescan at its
+end: rollback compares the zone with the pre-copy the session left
+(`risk/n.tar` and the manifest stay) and lists what differs and the
+session's events do not explain, restoring none of it. `external`
+events already in its log (found at a first touch or a checkpoint
+before the crash) are events like the others: an attributed one goes
+back, judged as every change of a crashed session is (identity and
+ctime).
 
 ## Limits
 

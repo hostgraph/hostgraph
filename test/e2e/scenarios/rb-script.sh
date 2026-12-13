@@ -407,6 +407,78 @@ cp "$S/marker.copy" "$M"
 grep -q "rollback ${RID##*-} had finished (finished, by rollback.sh); marker removed" "$S/out" || { cat "$S/out"; die "recover output"; }
 [ -e "$M" ] && die "recover left the marker"
 
+echo "--- pending: a copy an earlier step put back (dpkg's status-old)"
+# dpkg's database checkpoint, twice: unlink status-old, link status to
+# status-old, rename status-new over status. The plan puts the first
+# status back at status-old (undoing the second run), then at status,
+# then unlinks it from status-old and recreates the first status-old.
+# The binary is killed after putting status back. The script keeps no
+# log: the copy at status-old is the one the earlier step put there, so
+# the unlink removes it (found on hg-u24 by the crash test).
+D=$E/d
+rm -rf "$D"
+mkdir -p "$D"
+printf 'db\n' > "$D/status"
+printf 'db\n' > "$D/status-old"
+touch -d '2021-01-02 03:04:05.5' "$D/status-old"
+touch -d '2021-01-02 03:04:06.5' "$D/status"
+touch -d '2021-01-02 03:04:05.123456789' "$D"
+treefp "$D" > "$S/d-before.fp"
+hg -- bash -c "cd $D && for v in 1 2; do rm -f status-old && ln status status-old && printf 'db \$v\n' > status-new && mv status-new status; done" \
+    || die "session failed"
+TX=$(basename "$(txdir)")
+rb "$TX" --dry-run --json > "$S/plan.json" || true
+N=$(python3 - "$S/plan.json" "$D" << 'EOF'
+import json, sys
+p = json.load(open(sys.argv[1]))
+d = sys.argv[2]
+kinds = [(s["kind"], s["path"][len(d) + 1:]) for s in p["steps"] if s["path"].startswith(d + "/")]
+# The shape this section is about (the step numbers vary with the plan).
+want = [("unlink", "status-old"), ("recreate", "status-old"), ("replace", "status"),
+        ("unlink", "status-old"), ("recreate", "status-old")]
+got = [k for k in kinds if k in want]
+assert got == want, kinds
+print([s["n"] for s in p["steps"] if s["kind"] == "replace" and s["path"] == d + "/status"][0])
+EOF
+) || die "plan shape"
+rc=0; rb "$TX" --test-crash-at "after-rename:$N" --test-crash-mode kill > "$S/out" 2>&1 || rc=$?
+[ $rc = 137 ] || { cat "$S/out"; die "the binary's crash: exit $rc"; }
+RID=$(basename "$(txdir)")
+M=/var/lib/hostgraph/pending/$RID
+[ -f "$M" ] || die "no pending marker after the crash"
+[ "$(cat "$D/status-old")" = db ] && [ "$(cat "$D/status")" = db ] || die "the binary did not put both copies back before its crash"
+rbsh "$TX" --pending "$M"
+cat "$S/sh.out"
+[ $RC = 0 ] || die "--pending (status-old): exit $RC"
+[ -e "$M" ] && die "--pending left the marker"
+treefp "$D" | diff "$S/d-before.fp" - >&2 || die "tree differs after --pending (status-old)"
+# The binary in the same place, without a record of the interrupted run
+# (its transaction and marker removed, as after a rollback.sh run that
+# records nothing usable): exec.zig takes the copy the same way.
+rm -rf "$D"
+mkdir -p "$D"
+printf 'db\n' > "$D/status"
+printf 'db\n' > "$D/status-old"
+touch -d '2021-01-02 03:04:05.5' "$D/status-old"
+touch -d '2021-01-02 03:04:06.5' "$D/status"
+touch -d '2021-01-02 03:04:05.123456789' "$D"
+treefp "$D" --no-mtime . > "$S/d-before-nm.fp"
+hg -- bash -c "cd $D && for v in 1 2; do rm -f status-old && ln status status-old && printf 'db \$v\n' > status-new && mv status-new status; done" \
+    || die "session failed (binary variant)"
+TX=$(basename "$(txdir)")
+rc=0; rb "$TX" --test-crash-at "after-rename:$N" --test-crash-mode kill > "$S/out" 2>&1 || rc=$?
+[ $rc = 137 ] || { cat "$S/out"; die "the binary's crash (binary variant): exit $rc"; }
+RID=$(basename "$(txdir)")
+rm -f "/var/lib/hostgraph/pending/$RID"
+rm -rf "${STATE:?}/tx/$RID"
+rc=0; rb "$TX" -v > "$S/out" 2>&1 || rc=$?
+cat "$S/out"
+[ $rc = 0 ] || die "the binary after the interrupted run: exit $rc"
+grep -q "status-old  (link added in the session)  \\[done\\]" "$S/out" || die "the binary did not remove the interrupted run's copy"
+# The directory's times: decided again (the interrupted run's dir_times
+# went with its transaction), so kept.
+treefp "$D" --no-mtime . | diff "$S/d-before-nm.fp" - >&2 || die "tree differs after the binary (status-old)"
+
 echo "--- pending: directory times as the binary decided them"
 # The binary is killed after it removed the session's file: the directory's
 # mtime is now the rollback's own. Its dir_times (decided before its first

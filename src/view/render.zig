@@ -873,6 +873,7 @@ pub fn show(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Fi
         for (members.items) |s| try changeLine(&o, try std.mem.concat(a, u8, &.{ "  ", symbol(s.c), "  " }), s, "");
     }
     try externalNetBlock(&o, m);
+    try outsideBlock(&o, m);
     try o.line(&.{""});
     try hidden.footer(&o);
     try o.line(&.{if (several)
@@ -1125,6 +1126,26 @@ fn stepList(a: std.mem.Allocator, steps: []const u32) ![]const u8 {
     return b.items;
 }
 
+/// Changes outside the session in the risk zone that rollback leaves.
+fn outsideBlock(o: *Out, m: *const Model) !void {
+    const a = o.a;
+    if (m.outside.len == 0) return;
+    try o.line(&.{""});
+    try o.line(&.{"changed outside the session in the risk zone (rollback leaves them):"});
+    for (m.outside) |x| {
+        const sym = if (x.no_copy) "!" else if (std.mem.eql(u8, x.change, "created")) "+" else if (std.mem.eql(u8, x.change, "removed")) "-" else "M";
+        const note = try std.fmt.allocPrint(a, "  ({s})", .{x.reason});
+        const p = try safe(a, x.path);
+        if (4 + cols(p) + cols(note) <= o.st.width) {
+            try o.line(&.{ "  ", sym, " ", p, note });
+        } else {
+            // The path matters more than the reason: the reason goes below.
+            try o.line(&.{ "  ", sym, " ", try fitMiddle(a, p, o.st.width -| 4, o.st) });
+            try o.line(&.{ "     ", try fitMiddle(a, note[2..], o.st.width -| 5, o.st) });
+        }
+    }
+}
+
 /// Network changes nobody in the session made: shown, never rolled back.
 fn externalNetBlock(o: *Out, m: *const Model) !void {
     const a = o.a;
@@ -1271,6 +1292,7 @@ pub fn tree(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Fi
     while (cp_i < m.checkpoints.len) : (cp_i += 1) try checkpointLine(&o, m.checkpoints[cp_i]);
     if (shown_steps == 0 and hidden.steps == 0) try o.line(&.{"no steps"});
     try externalNetBlock(&o, m);
+    try outsideBlock(&o, m);
     try hidden.footer(&o);
     if (daemon_shown) {
         try o.line(&.{"(executed by systemd): a daemon outside the session does the work;"});
@@ -1427,6 +1449,19 @@ pub fn showJson(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files
     try w.key("paths");
     try w.beginArray();
     for (try prepare(m, a, try model.changes(m, a, try model.allEvents(m, a)), files, everything, null, &hidden)) |x| try writeShown(&w, x);
+    try w.endArray();
+    // Risk zone: changes outside the session that rollback leaves.
+    try w.key("outside");
+    try w.beginArray();
+    for (m.outside) |x| {
+        try w.beginObject();
+        try w.fieldStr("path", x.path);
+        try w.fieldStr("change", x.change);
+        try w.fieldStr("found", x.found);
+        try w.fieldStr("reason", x.reason);
+        try w.fieldBool("copied", !x.no_copy);
+        try w.endObject();
+    }
     try w.endArray();
     // Network objects (`netstate`): the session's and those changed
     // outside it (`by: "external"`).

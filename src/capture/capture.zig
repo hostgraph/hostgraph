@@ -41,6 +41,9 @@ const fsmap = @import("../tx/fsmap.zig");
 const Stats = @import("../tx/stats.zig").Stats;
 const pathclass = @import("../pathclass.zig");
 const sysctl = @import("../sysctl/sysctl.zig");
+const zone = @import("../risk/zone.zig");
+const systemd = @import("../units/systemd.zig");
+const isDaemonClient = @import("../view/model.zig").isDaemonClient;
 
 const Event = event.Event;
 const Op = event.Op;
@@ -156,6 +159,22 @@ pub const Handler = struct {
     moved: std.ArrayList([]const u8) = .empty,
     /// `moved` hit its cap: every path counts as restorable from now on.
     moved_overflow: bool = false,
+    /// Risk zone (phase 2 step 14): the pre-copy's manifest, the runs of
+    /// daemon clients, and what the session itself touched beyond
+    /// `all_paths` (renamed or removed directories, objects by identity).
+    risk: ?*zone.Manifest = null,
+    windows: ?*zone.Windows = null,
+    ns_dirs: std.StringHashMapUnmanaged(void) = .empty,
+    touched_ids: std.AutoHashMapUnmanaged([4]u64, void) = .empty,
+    risk_checked: std.StringHashMapUnmanaged(void) = .empty,
+    session_paths: std.StringHashMapUnmanaged(void) = .empty,
+    /// CLOCK_REALTIME_COARSE resolution: a ctime is that coarse.
+    clock_res_ns: u64 = 4_000_000,
+    /// This transaction (concurrent transactions are the others).
+    tx_id: []const u8 = "",
+    cp_cache: ?std.StringHashMapUnmanaged([]const u8) = null,
+    cp_arena: ?std.heap.ArenaAllocator = null,
+    cp_at: u64 = 0,
 
     pub fn handle(h: *Handler, n: *const sys.SeccompNotif) void {
         const t0 = sys.clockMonotonic();
@@ -412,6 +431,11 @@ pub const Handler = struct {
     /// path still saves its original.
     pub fn noteInherited(h: *Handler, path: []const u8, id: event.Id) void {
         h.noteDev(id, path);
+        // Written through by the session (unseen): its own, not external.
+        if (h.risk != null) {
+            h.putStr(&h.session_paths, path);
+            h.touched_ids.put(h.gpa, idKey(id), {}) catch {};
+        }
         if (h.all_paths.contains(path)) return;
         const owned = h.gpa.dupe(u8, path) catch return;
         h.all_paths.put(h.gpa, owned, {}) catch h.gpa.free(owned);
@@ -442,6 +466,7 @@ pub const Handler = struct {
         if (ev.ppid == null) {
             if (h.procs.get(ev.pid)) |p| ev.ppid = p.ppid;
         }
+        if (h.risk != null) h.riskTouch(&ev);
         if (ev.id) |id| if (ev.path) |p| h.noteDev(id, p);
         if (ev.to_id) |id| if (ev.to) |p| h.noteDev(id, p);
         const seq = h.writer.append(ev, sync) catch |e| {
@@ -451,6 +476,12 @@ pub const Handler = struct {
             }
             return e;
         };
+        h.noteOwned(&ev);
+        if (ev.found != null) {
+            // Risk zone: a change of the session's step only when attributed.
+            if (ev.attributed orelse false) h.changed_steps.put(h.gpa, ev.step, {}) catch {};
+            return seq;
+        }
         switch (ev.op) {
             .exec, .denied, .checkpoint, .step, .step_end, .identity, .held, .final => {},
             // Only a commit is a change; a socket is not.
@@ -461,6 +492,340 @@ pub const Handler = struct {
             else => h.changed_steps.put(h.gpa, ev.step, {}) catch {},
         }
         return seq;
+    }
+
+    // -------------------------------------------------------- risk zone
+
+    fn idKey(id: event.Id) [4]u64 {
+        var k: [4]u64 = .{ (@as(u64, id.dev_major) << 32) | id.dev_minor, id.ino, 0, 0 };
+        if (id.btime) |t| {
+            k[2] = @bitCast(t.sec);
+            k[3] = @as(u64, t.nsec) | (1 << 40);
+        } else if (id.gen) |g| k[3] = @as(u64, g) | (2 << 40);
+        return k;
+    }
+
+    /// What the session itself touched, for the risk zone: its paths,
+    /// directories it renamed or removed (their trees), objects by
+    /// identity (another name of a file it wrote). A rescan leaves them
+    /// to the session's events. Not `all_paths`: that holds the paths of
+    /// `external` events too.
+    fn noteOwned(h: *Handler, ev: *const Event) void {
+        if (h.risk == null or ev.found != null) return; // not the session's: a risk-zone record
+        switch (ev.op) {
+            .external, .final, .exec, .checkpoint, .step, .step_end, .identity, .denied, .net, .netstate, .sysctl => return,
+            else => {},
+        }
+        if (ev.op == .uncaptured and ev.for_op == null) return;
+        if (ev.path) |p| h.putStr(&h.session_paths, p);
+        if (ev.to) |p| h.putStr(&h.session_paths, p);
+        const eff = if (ev.op == .uncaptured) (ev.for_op orelse ev.op) else ev.op;
+        if (eff == .rename or eff == .rmdir) {
+            if (ev.path) |p| h.putStr(&h.ns_dirs, p);
+            if (ev.to) |p| h.putStr(&h.ns_dirs, p);
+        }
+        if (ev.id) |id| h.touched_ids.put(h.gpa, idKey(id), {}) catch {};
+        if (ev.to_id) |id| h.touched_ids.put(h.gpa, idKey(id), {}) catch {};
+    }
+
+    fn putStr(h: *Handler, m: *std.StringHashMapUnmanaged(void), p: []const u8) void {
+        if (m.contains(p)) return;
+        const owned = h.gpa.dupe(u8, p) catch return;
+        m.put(h.gpa, owned, {}) catch h.gpa.free(owned);
+    }
+
+    /// Paths other transactions of the state dir logged while this one
+    /// ran (zone.concurrentPaths), read again at most once a second.
+    fn concurrent(h: *Handler) *const std.StringHashMapUnmanaged([]const u8) {
+        const now = PassStats.monoNs();
+        if (h.cp_cache == null or now - h.cp_at > 1_000_000_000) {
+            if (h.cp_arena) |*ar| ar.deinit();
+            h.cp_arena = std.heap.ArenaAllocator.init(h.gpa);
+            h.cp_cache = zone.concurrentPaths(h.cp_arena.?.allocator(), h.state_dir, h.tx_id, .{ .sec = h.start.sec, .nsec = @intCast(h.start.nsec) });
+            h.cp_at = now;
+        }
+        return &h.cp_cache.?;
+    }
+
+    fn owns(ctx: *anyopaque, path: []const u8, id: event.Id) bool {
+        const h: *Handler = @ptrCast(@alignCast(ctx));
+        if (h.session_paths.contains(path)) return true;
+        if (h.touched_ids.contains(idKey(id))) return true;
+        var p = path;
+        while (true) {
+            if (h.ns_dirs.contains(p)) return true;
+            p = std.fs.path.dirname(p) orelse break;
+            if (p.len <= 1) break;
+        }
+        return false;
+    }
+
+    const Attribution = struct { attributed: bool, step: u32 = 0, by: ?[]const u8 = null, reason: ?[]const u8 = null };
+
+    const NO_CLIENT = "no daemon client of the session ran when it changed";
+
+    /// Whether a daemon client of the session made a change: `t` (the new
+    /// object's ctime) falls in the run of one. Never for a unit link (the
+    /// unit step's), nor a path another transaction running meanwhile
+    /// logged.
+    fn attribute(h: *Handler, a: std.mem.Allocator, path: []const u8, link: bool, t: event.Time) Attribution {
+        if (link and systemd.isUnitLinkPath(path)) return .{ .attributed = false, .reason = "a unit link: the unit step rolls it back (unit snapshots)" };
+        if (h.concurrent().get(path)) |other| return .{ .attributed = false, .reason = std.fmt.allocPrint(a, "transaction {s}, running at the same time, logged this path", .{other}) catch "another transaction logged this path" };
+        const w = h.windows orelse return .{ .attributed = false, .reason = NO_CLIENT };
+        const win = w.at(t, h.clock_res_ns) orelse return .{ .attributed = false, .reason = NO_CLIENT };
+        return .{ .attributed = true, .step = win.step, .by = win.label };
+    }
+
+    /// The manifest entry's original into undo/ (from the tar, checked
+    /// against its hash; already there after a checkpoint). Null when
+    /// there is no content to restore from.
+    fn riskOriginal(h: *Handler, a: std.mem.Allocator, e: *const zone.Entry) ?[]const u8 {
+        if (e.kind != .file) return "";
+        if (e.capped != null) return null;
+        if (e.in_undo) return "";
+        const m = h.risk.?;
+        const data = m.content(a, e) orelse return null;
+        const mfd = sys.memfdCreate("hostgraph-risk") catch return null;
+        defer sys.close(mfd);
+        sys.writeAll(mfd, data) catch return null;
+        const cf = h.stats.captured_files;
+        const df = h.stats.deduplicated_files;
+        const bc = h.stats.bytes_copied;
+        const r = h.store.save(mfd, data.len);
+        h.stats.captured_files = cf;
+        h.stats.deduplicated_files = df;
+        h.stats.bytes_copied = bc;
+        h.stats.risk_originals += 1;
+        return switch (r) {
+            .saved => "",
+            .uncaptured => null,
+        };
+    }
+
+    fn valueText(a: std.mem.Allocator, v: @import("../view/jsonread.zig").Value) ?[]const u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        var w = @import("../events/json.zig").W{ .buf = &buf, .gpa = a };
+        writeValue(&w, v) catch return null;
+        return buf.items;
+    }
+
+    fn forOp(change: zone.Change, kind: event.FileKind) Op {
+        return switch (change) {
+            .modified => if (kind == .dir) .chmod else .write,
+            .created => switch (kind) {
+                .dir => .mkdir,
+                .symlink => .symlink,
+                else => .create,
+            },
+            .removed, .replaced => if (kind == .dir) .rmdir else .unlink,
+        };
+    }
+
+    /// One change outside the session in the risk zone, as events:
+    /// `modified` and `removed` with the pre-copy's original copied to
+    /// undo/ first, `created` with an `identity`, `replaced` as a
+    /// removal and a creation attributed together. A change whose
+    /// original has no copy (a cap, an unreadable pre-copy) is
+    /// `uncaptured` (for: its op), and the creation of a replace is then
+    /// unattributed too. Not synced here: the event the session's syscall
+    /// waits for (a first touch), the checkpoint, or the end's flush
+    /// makes it durable with the log prefix before it.
+    fn external(h: *Handler, a: std.mem.Allocator, d: zone.Diff, found: []const u8) void {
+        const e = d.entry;
+        const new_kind: ?event.FileKind = if (d.stx) |st| event.kindFromMode(st.mode) else null;
+        var at: Attribution = if (d.change == .removed)
+            .{ .attributed = false, .reason = "a removal: there is no time to attribute it by" }
+        else
+            h.attribute(a, d.path, (new_kind == .symlink) or (e != null and e.?.kind == .symlink), event.Time.of(&d.stx.?.ctime));
+        var uncaptured: ?[]const u8 = null;
+        if (d.change != .created) {
+            if (h.riskOriginal(a, e.?) == null) {
+                const cap = e.?.capped;
+                uncaptured = if (cap != null and std.mem.eql(u8, cap.?, "size"))
+                    "risk-zone cap: over 1 MiB, no copy at session start"
+                else if (cap != null)
+                    "risk-zone cap: over 64 MiB in all, no copy at session start"
+                else
+                    "risk zone: the pre-copy of it is unreadable";
+            }
+        }
+        if (d.change != .created) {
+            var ev = h.externalEvent(a, d.path, if (d.change == .replaced) .removed else d.change, e.?.kind, at, found);
+            ev.before_raw = valueText(a, e.?.before);
+            ev.id_raw = valueText(a, e.?.id);
+            if (uncaptured) |r| {
+                ev.op = .uncaptured;
+                ev.attributed = null;
+                ev.by = null;
+                ev.reason = r;
+                ev.step = 0;
+                h.stats.uncaptured += 1;
+            }
+            _ = h.emit(ev, false) catch return;
+        }
+        if (d.change == .created or d.change == .replaced) {
+            if (uncaptured != null) at = .{ .attributed = false, .reason = "it replaced a file with no copy (see the uncaptured event before)" };
+            var ev = h.externalEvent(a, d.path, .created, new_kind.?, at, found);
+            ev.id = d.id;
+            const seq = h.emit(ev, false) catch return;
+            if (d.id) |id| _ = h.emit(.{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = ev.step, .pid = h.procs.supervisor, .chain = &.{}, .op = .identity, .path = d.path, .of = seq, .id = id }, false) catch {};
+        }
+        h.noteFinalPath(d.path);
+    }
+
+    fn externalEvent(h: *Handler, a: std.mem.Allocator, path: []const u8, change: zone.Change, kind: event.FileKind, at: Attribution, found: []const u8) Event {
+        _ = a;
+        h.stats.external_events += 1;
+        return .{
+            .seq = 0,
+            .ts_sec = 0,
+            .ts_nsec = 0,
+            .step = if (at.attributed) at.step else 0,
+            .pid = h.procs.supervisor,
+            .chain = &.{},
+            .op = .external,
+            .for_op = forOp(change, kind),
+            .path = path,
+            .change = @tagName(change),
+            .attributed = at.attributed,
+            .by = at.by,
+            .reason = at.reason,
+            .found = found,
+        };
+    }
+
+    /// A first touch by the session of a path in the risk zone: if it is
+    /// no longer as the pre-copy has it, something outside the session
+    /// changed it before: an `external` event first, so the session's
+    /// event finds that state as its `before`.
+    fn riskTouch(h: *Handler, ev: *const Event) void {
+        if (ev.found != null) return; // a risk-zone record itself
+        switch (ev.op) {
+            .external, .final, .exec, .checkpoint, .step, .step_end, .identity, .held, .net, .netstate, .denied, .sysctl => return,
+            else => {},
+        }
+        if (ev.op == .uncaptured and ev.for_op == null) return;
+        if (ev.path) |p| h.riskTouchOne(p);
+        if (ev.to) |p| h.riskTouchOne(p);
+    }
+
+    fn riskTouchOne(h: *Handler, path: []const u8) void {
+        const m = h.risk.?;
+        if (h.session_paths.contains(path) or h.risk_checked.contains(path)) return;
+        if (!m.covered(path)) return;
+        h.putStr(&h.risk_checked, path);
+        var ar = std.heap.ArenaAllocator.init(h.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const pz = a.dupeSentinel(u8, path, 0) catch return;
+        const pfd = sys.open(pz, sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch -1;
+        defer if (pfd >= 0) sys.close(pfd);
+        var stx: sys.Statx = undefined;
+        const exists = pfd >= 0 and (if (sys.fstatx(pfd, &stx)) |_| true else |_| false);
+        // What the session made through another name (an inode it wrote,
+        // a tree it renamed or removed): its own events, as in a rescan.
+        if (m.get(path)) |x| {
+            if (!exists) {
+                if (owns(h, path, zone.entryId(x))) return;
+                return h.external(a, .{ .path = path, .change = .removed, .entry = x }, "touch");
+            }
+            const id = meta.idOfFd(pfd, &stx);
+            if (owns(h, path, id)) return;
+            switch (zone.compare(a, x, pfd, path, &stx, zone.isRacy(m, x, h.clock_res_ns))) {
+                .same => {},
+                .changed => h.external(a, .{ .path = path, .change = .modified, .entry = x, .stx = stx, .id = id }, "touch"),
+                .replaced => h.external(a, .{ .path = path, .change = .replaced, .entry = x, .stx = stx, .id = id }, "touch"),
+            }
+        } else if (exists) {
+            const id = meta.idOfFd(pfd, &stx);
+            if (owns(h, path, id)) return;
+            h.external(a, .{ .path = path, .change = .created, .stx = stx, .id = id }, "touch");
+        }
+    }
+
+    /// Walk the risk zone against the pre-copy (at a checkpoint, before
+    /// its event; at session end, before the `final` events): every
+    /// difference the session did not make becomes an `external` event.
+    /// At a checkpoint the changed paths' state now is saved and replaces
+    /// their manifest entries: the next interval starts from it.
+    pub fn riskRescan(h: *Handler, found: []const u8) void {
+        const m = h.risk orelse return;
+        const t0 = PassStats.monoNs();
+        defer h.stats.risk_rescan_ns += PassStats.monoNs() - t0;
+        var ar = std.heap.ArenaAllocator.init(h.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const diffs = zone.rescan(m, a, .{ .ctx = h, .f = owns }, h.clock_res_ns) catch return;
+        for (diffs) |d| {
+            h.external(a, d, found);
+            if (std.mem.eql(u8, found, "checkpoint")) h.riskAdvance(d);
+        }
+    }
+
+    /// After a checkpoint's rescan: the path's state now becomes its
+    /// manifest entry (content saved to undo/ like a capture).
+    fn riskAdvance(h: *Handler, d: zone.Diff) void {
+        const m = h.risk.?;
+        if (d.change == .removed) {
+            if (m.entries.fetchRemove(d.path)) |_| {}
+            return;
+        }
+        const ma = m.arena.allocator();
+        const pz = ma.dupeSentinel(u8, d.path, 0) catch return;
+        const pfd = sys.open(pz, sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch return;
+        defer sys.close(pfd);
+        var stx: sys.Statx = undefined;
+        sys.fstatx(pfd, &stx) catch return;
+        var b = event.Before{ .kind = event.kindFromMode(stx.mode), .mode = stx.mode & 0o7777, .uid = stx.uid, .gid = stx.gid, .size = stx.size, .nlink = stx.nlink, .ino = stx.ino };
+        meta.fill(ma, &b, pfd, d.path, &stx);
+        var capped: ?[]const u8 = null;
+        switch (b.kind) {
+            .file => switch (h.store.save(pfd, stx.size)) {
+                .saved => |sv| b.sha256 = sv.sha256,
+                .uncaptured => capped = "size",
+            },
+            .symlink => {
+                const lb = ma.alloc(u8, PATH_MAX) catch return;
+                b.link = ma.dupe(u8, sys.readlinkat(pfd, "", lb) catch "") catch null;
+            },
+            else => {},
+        }
+        var bt: std.ArrayList(u8) = .empty;
+        var w = @import("../events/json.zig").W{ .buf = &bt, .gpa = ma };
+        event.writeBefore(&w, b) catch return;
+        var it: std.ArrayList(u8) = .empty;
+        var wi = @import("../events/json.zig").W{ .buf = &it, .gpa = ma };
+        event.writeId(&wi, "x", meta.idOfFd(pfd, &stx)) catch return;
+        const jr = @import("../view/jsonread.zig");
+        const bv = jr.parse(ma, bt.items) catch return;
+        const idv = (jr.parse(ma, std.mem.concat(ma, u8, &.{ "{", it.items, "}" }) catch return) catch return).get("x") orelse return;
+        var tb: [32]u8 = undefined;
+        var db: [32]u8 = undefined;
+        const xs = if (b.xattrs) |x| (event.xattrsHash(ma, x) catch null) else null;
+        const e = zone.Entry{
+            .zone = m.zoneOf(d.path) orelse 0,
+            .kind = b.kind,
+            .mode = b.mode,
+            .uid = b.uid,
+            .gid = b.gid,
+            .size = b.size,
+            .ino = stx.ino,
+            .dev = ma.dupe(u8, std.fmt.bufPrint(&db, "{d}:{d}", .{ stx.dev_major, stx.dev_minor }) catch "") catch "",
+            .mtime = ma.dupe(u8, event.Time.of(&stx.mtime).format(&tb)) catch "",
+            .ctime = ma.dupe(u8, event.Time.of(&stx.ctime).format(&tb)) catch "",
+            .sha256 = if (b.sha256) |hh| (ma.dupe(u8, &hh) catch null) else null,
+            .link = b.link,
+            .xattrs_sha256 = if (xs) |x| (ma.dupe(u8, &x) catch null) else null,
+            .flags = if (b.flags) |f| @intCast(f) else null,
+            .id = idv,
+            .before = bv,
+            .tar_off = null,
+            .tar_size = 0,
+            .capped = capped,
+            .in_undo = true,
+        };
+        const key = if (m.entries.getKey(d.path)) |k| k else (ma.dupe(u8, d.path) catch return);
+        m.entries.put(ma, key, e) catch {};
     }
 
     /// One fd of a session process, for checkpointCapture.
@@ -1213,6 +1578,9 @@ const Call = struct {
         }
         // Not a mutation: no fdatasync; the next synced event flushes it.
         _ = c.emit(ev, false);
+        // A daemon client: what a daemon writes for it until it exits is
+        // attributed to its step (risk zone).
+        if (c.h.windows) |w| if (!internal and isDaemonClient(argv.args)) w.add(c.tgid, c.h.procs.stepOf(c.tgid), argv.args);
         const name = if (argv.args.len > 0 and argv.args[0].len > 0) pathutil.basename(argv.args[0]) else pathutil.basename(t.path);
         c.h.procs.setName(c.tgid, name) catch {};
         // Refresh the chain cache of this call is not needed: exec is the last action.
@@ -1773,4 +2141,26 @@ fn dirIsEmpty(opath_fd: sys.fd_t) bool {
     var it = sys.DirIter{ .buf = &buf, .fd = fd };
     const first = it.next() catch return true;
     return first == null;
+}
+
+fn writeValue(w: *@import("../events/json.zig").W, v: @import("../view/jsonread.zig").Value) !void {
+    switch (v) {
+        .null => try w.null_(),
+        .bool => |b| try w.boolean(b),
+        .number => |n| try w.rawValue(n),
+        .string => |x| try w.str(x),
+        .array => |xs| {
+            try w.beginArray();
+            for (xs) |x| try writeValue(w, x);
+            try w.endArray();
+        },
+        .object => |fs| {
+            try w.beginObject();
+            for (fs) |f| {
+                try w.key(f.key);
+                try writeValue(w, f.value);
+            }
+            try w.endObject();
+        },
+    }
 }

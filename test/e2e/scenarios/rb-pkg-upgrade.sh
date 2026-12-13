@@ -161,14 +161,40 @@ grep -q "^rolling back ${PART2##*-} first: a part of rollback ${RID##*-} " "$S/r
 grep -q "^hostgraph: rollback of ${RID##*-} stopped: the rollback of its part ${PART##*-} ended with exit 3; nothing of ${RID##*-} itself changed$" "$S/rb2.out" || { cat "$S/rb2.out"; die "parts: no stop line"; }
 ! grep -q "maintainer script" /etc/hostgraph-testpkg/testpkg.conf || die "parts: the second part is not rolled back"
 grep -q '^later$' /usr/share/hostgraph-testpkg/one.txt || die "parts: one.txt changed by a stopped rollback"
-# The rollback of the rollback: the remaining part first, then itself.
+# The rollback of the rollback: the remaining part first, killed in the
+# part's rollback (its marker durable, nothing acted on); `recover`
+# finishes the part and prints the command that finishes the rest (from
+# the hint in /var/lib/hostgraph/pending-parts, also when no marker is
+# left), which then rolls back the rollback itself (the part is not
+# rolled back again).
 rc=0
-rb "$RID" --force > "$S/rb3.out" 2>&1 || rc=$?
+rb "$RID" --force --test-crash-in-part --test-crash-at before-units > "$S/rb3a.out" 2>&1 || rc=$?
+[ $rc = 137 ] || { cat "$S/rb3a.out"; die "parts: crash in the part's rollback: exit $rc, want 137"; }
+grep -q "^rolling back ${PART##*-} first: a part of rollback ${RID##*-} " "$S/rb3a.out" || { cat "$S/rb3a.out"; die "parts: the part was not rolled back first"; }
+! grep -q "^rolling back ${PART2##*-} first" "$S/rb3a.out" || die "parts: the second part again"
+rc=0
+"$HG_BIN" recover > "$S/recover2.out" 2>&1 || rc=$?
+cat "$S/recover2.out"
+[ $rc = 0 ] || die "parts: recover: exit $rc"
+CMD=$(sed -n 's/^hostgraph: recover: .* finish it with: //p' "$S/recover2.out")
+[ "$CMD" = "hostgraph rollback --state-dir $STATE ${RID##*-} --force" ] || die "parts: recover printed no command or another one: $CMD"
+grep -q "^hostgraph: recover: resuming rollback .* of ${PART##*-} " "$S/recover2.out" || die "parts: recover did not resume the part's rollback"
+[ -z "$(ls -A /var/lib/hostgraph/pending 2>/dev/null | grep -v '^\.')" ] || die "parts: a pending marker left after recover"
+# No marker now (the part is rolled back, the rollback itself has not
+# started): the durable hint still makes recover print the command.
+rc=0
+"$HG_BIN" recover > "$S/recover2b.out" 2>&1 || rc=$?
+cat "$S/recover2b.out"
+[ $rc = 0 ] && grep -qF "finish it with: $CMD" "$S/recover2b.out" || die "parts: recover without a marker: exit $rc or no command"
+rc=0
+"$HG_BIN" ${CMD#hostgraph } > "$S/rb3.out" 2>&1 || rc=$?
 [ $rc = 0 ] || { cat "$S/rb3.out"; die "parts: rollback of the rollback: exit $rc"; }
-cat "$S/rb.out" "$S/rb2.out" "$S/rb3.out"
-grep -q "^rolling back ${PART##*-} first: a part of rollback ${RID##*-} " "$S/rb3.out" || { cat "$S/rb3.out"; die "parts: the part was not rolled back first"; }
-! grep -q "^rolling back ${PART2##*-} first" "$S/rb3.out" || die "parts: the second part again"
-grep -q "^parts of ${RID##*-} rolled back; now ${RID##*-} itself$" "$S/rb3.out" || { cat "$S/rb3.out"; die "parts: no line for the rollback itself"; }
+cat "$S/rb.out" "$S/rb2.out" "$S/rb3a.out" "$S/rb3.out"
+! grep -q "first: a part of rollback" "$S/rb3.out" || { cat "$S/rb3.out"; die "parts: a part rolled back again"; }
+rc=0
+"$HG_BIN" recover > "$S/recover3.out" 2>&1 || rc=$?
+[ $rc = 0 ] && ! grep -q "finish it with" "$S/recover3.out" || { cat "$S/recover3.out"; die "parts: recover after the rollback finished"; }
+[ ! -e "/var/lib/hostgraph/pending-parts/$RID" ] || die "parts: the hint is left"
 pkgstate > "$S/after2"
 diff "$S/end" "$S/after2" || { cat "$S/rb3.out"; die "parts: not the session's end state after the rollback of the rollback"; }
 grep -qx '# local' /etc/hostgraph-testpkg/testpkg.conf || die "parts: the session's conffile edit is not back"

@@ -26,6 +26,7 @@ const pkgrb = @import("../pkg/rb.zig");
 const txpkg = @import("../pkg/txpkg.zig");
 const userinfo = @import("../userinfo.zig");
 const model = @import("../rollback/model.zig");
+const riskzone = @import("../risk/zone.zig");
 const planmod = @import("../rollback/plan.zig");
 const pathclass = @import("../pathclass.zig");
 const exec = @import("../rollback/exec.zig");
@@ -70,6 +71,9 @@ const Opts = struct {
     to: ?[]const u8 = null,
     /// Hidden: crash tests (docs/phases/phase-2.md step 4).
     test_crash: ?exec.Crash = null,
+    /// Hidden (`--test-crash-in-part`): the failpoint is in the rollback
+    /// of the first part a rollback of a rollback rolls back, not its own.
+    test_crash_part: bool = false,
     /// `recover`: only resume an unfinished rollback of `tx`.
     resume_only: bool = false,
     /// `--script`: (re)write the transaction's rollback.sh, nothing else.
@@ -135,6 +139,8 @@ fn parse(args: []const [*:0]const u8) ?Opts {
             i += 1;
             if (i >= args.len) return null;
             crash_mode = std.mem.span(args[i]);
+        } else if (std.mem.eql(u8, a, "--test-crash-in-part")) {
+            o.test_crash_part = true;
         } else if (std.mem.eql(u8, a, "--test-crash-wait")) {
             i += 1;
             if (i >= args.len) return null;
@@ -147,6 +153,7 @@ fn parse(args: []const [*:0]const u8) ?Opts {
     if (o.script and (modes > 0 or o.dry_run or o.json or o.to != null or crash_at != null)) return null;
     o.mode_given = modes == 1;
     if (crash_at) |c| o.test_crash = exec.Crash.parse(c, crash_mode) orelse return null;
+    if (o.test_crash_part and o.test_crash == null) return null;
     if (crash_wait) |w| {
         if (o.test_crash == null) return null;
         o.test_crash.?.wait = w;
@@ -166,6 +173,68 @@ fn canonicalStateDir(a: std.mem.Allocator, rtx: anytype) ?[]const u8 {
     const y = std.mem.findScalarLast(u8, l[0..x], '/') orelse return null;
     return if (y == 0) "/" else l[0..y];
 }
+
+/// A session that did not end has no rescan of its risk zone: compare
+/// the zone with the pre-copy it left (`risk/<n>.tar` stays) and report
+/// what differs and no event of the session explains. Reported only,
+/// never rolled back: without the session's end nothing says when it
+/// changed (phase 2 step 14).
+fn crashedRiskNotes(a: std.mem.Allocator, m: *model.Model, txdir: []const u8) void {
+    const rz = m.meta.get("risk_zone") orelse return;
+    if (rz != .array) return;
+    var zones: std.ArrayList([]const u8) = .empty;
+    for (rz.array) |z| zones.append(a, Value.str(z.get("zone")) orelse return) catch return;
+    if (zones.items.len == 0) return;
+    const dz = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ txdir, riskzone.DIR }, 0) catch return;
+    const dfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return;
+    defer sys.close(dfd);
+    var start = riskzone.nowTime();
+    if (Value.str(m.meta.get("start"))) |st| if (riskzone.parseRfc3339(st)) |sec| {
+        start = .{ .sec = sec, .nsec = 0 };
+    };
+    const sd = Value.str(m.meta.get("state_dir_canonical")) orelse "";
+    var man = riskzone.load(a, dfd, zones.items, start, sd);
+    defer man.deinit();
+    var ctx = CrashedOwned{ .a = a };
+    for (m.events) |*e| {
+        if (e.path) |p| ctx.paths.put(a, p, {}) catch return;
+        if (e.to) |p| ctx.paths.put(a, p, {}) catch return;
+        if (e.eff == .rename or e.eff == .rmdir) {
+            if (e.path) |p| ctx.dirs.put(a, p, {}) catch return;
+            if (e.to) |p| ctx.dirs.put(a, p, {}) catch return;
+        }
+    }
+    const res: u64 = @intCast(@max(1, sys.coarseResolutionNs()));
+    const diffs = riskzone.rescan(&man, a, .{ .ctx = &ctx, .f = CrashedOwned.owns }, res) catch return;
+    for (diffs) |d| {
+        const what = if (d.change == .replaced) "replaced" else @tagName(d.change);
+        m.notes.append(m.alloc(), .{
+            .kind = .outside,
+            .seq = m.last_seq,
+            .step = 0,
+            .path = m.alloc().dupe(u8, d.path) catch return,
+            .text = std.fmt.allocPrint(m.alloc(), "{s} in the risk zone since the session started; the session did not end, so nothing says who changed it", .{what}) catch return,
+        }) catch return;
+    }
+}
+
+const CrashedOwned = struct {
+    a: std.mem.Allocator,
+    paths: std.StringHashMapUnmanaged(void) = .empty,
+    dirs: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn owns(ctx: *anyopaque, path: []const u8, _: @import("../events/event.zig").Id) bool {
+        const c: *CrashedOwned = @ptrCast(@alignCast(ctx));
+        if (c.paths.contains(path)) return true;
+        var p = path;
+        while (std.fs.path.dirname(p)) |d| {
+            if (d.len <= 1) break;
+            if (c.dirs.contains(d)) return true;
+            p = d;
+        }
+        return false;
+    }
+};
 
 /// The process `pid` from a meta.json runs a hostgraph binary.
 fn hostgraphAlive(pid: i64) bool {
@@ -512,6 +581,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     };
     defer m.deinit();
     if (runningPid(m.meta)) |pid| return refuse("{s} is still running (pid {d}); end it first", .{ id, pid });
+    if (!m.has_final) crashedRiskNotes(a, m, txdir);
 
     const p = planmod.plan(m, .{}) catch return EXIT_ERROR;
     if (p.refused) |why| {
@@ -598,9 +668,15 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         const blocking = if (o.mode == .stop) blockingConflicts(a, o.state_dir, pparts, p, r.status) + sc_conf else 0;
         if (blocking == 0) {
             var part_incomplete = false;
+            if (!o.dry_run and !o.json) writePartsHint(a, id, o.state_dir, o.mode) catch {
+                sys.stderrPrint("hostgraph: cannot write {s}/{s} (errno {d}); nothing was changed\n", .{ PARTS_DIR, id, sys.last_errno });
+                return EXIT_ERROR;
+            };
             const c = rollParts(gpa, a, o, envp, id, pparts, &part_incomplete) orelse {
                 // Parts rolled back: plan this rollback again from scratch.
-                const c2 = runOne(gpa, o_in, envp);
+                var o2 = o_in;
+                if (o2.test_crash_part) o2.test_crash = null;
+                const c2 = runOne(gpa, o2, envp);
                 return if (c2 == EXIT_OK and part_incomplete) EXIT_INCOMPLETE else c2;
             };
             return c;
@@ -1116,7 +1192,8 @@ fn rollParts(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:nul
         var po = o;
         po.tx = pt;
         po.to = null;
-        po.test_crash = null;
+        po.test_crash = if (o.test_crash_part) o.test_crash else null;
+        po.test_crash_part = false;
         const c = runOne(gpa, po, envp);
         if (c == EXIT_INCOMPLETE) incomplete.* = true;
         if (c != EXIT_OK and c != EXIT_INCOMPLETE) {
@@ -1493,6 +1570,9 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         mw.write();
         return EXIT_ERROR;
     };
+    // A rollback of a rollback whose parts went first: its own marker
+    // covers it from now on.
+    removePartsHint(a, id);
 
     var stats = stats_mod.Stats{};
     var w = writer_mod.Writer{ .fd = rtx.eventsfd, .gpa = gpa, .stats = &stats };
@@ -1980,7 +2060,8 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             names.append(a, a.dupe(u8, e.name) catch continue) catch {};
         }
     } else |_| {}
-    if (names.items.len == 0) {
+    const hints = partsHints(a);
+    if (names.items.len == 0 and hints.len == 0) {
         out("hostgraph: recover: no interrupted rollback\n");
         return EXIT_OK;
     }
@@ -2053,8 +2134,107 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         if (code == EXIT_OK or code == EXIT_INCOMPLETE) any_ran = true;
         if (code > worst) worst = code;
     }
+    // Rollbacks of rollbacks that rolled their parts (supervised
+    // reinstalls) back but did not get to their own steps: no pending
+    // marker covers that; running the same rollback again finishes it.
+    for (partsHints(a)) |hn| {
+        if (partRolledBack(a, hn.state_dir, hn.rollback)) {
+            removePartsHint(a, hn.rollback);
+            continue;
+        }
+        out(partsHintLine(a, hn));
+    }
     if (boot and any_ran) daemonReload();
     return worst;
+}
+
+/// Durable hints of rollbacks of rollbacks between their parts and their
+/// own steps (outside PENDING_DIR: the boot unit's fallback reads every
+/// file there as a marker with a rollback.sh).
+pub const PARTS_DIR = "/var/lib/hostgraph/pending-parts";
+
+const PartsHint = struct { state_dir: []const u8, rollback: []const u8, mode: exec.Mode };
+
+/// Written (durably) before the first part of rollback `rid` is rolled
+/// back; removed once the rollback of `rid` has its own pending marker.
+fn writePartsHint(a: std.mem.Allocator, rid: []const u8, state_dir: []const u8, mode: exec.Mode) !void {
+    if (std.mem.findAny(u8, state_dir, "\n") != null) return error.Sys;
+    txmod.mkdirP(PARTS_DIR, 0o700) catch return error.Sys;
+    const body = try std.fmt.allocPrint(a, "v=1\nrollback={s}\nstate_dir={s}\nconflicts={s}\n", .{ rid, state_dir, @tagName(mode) });
+    const dirfd = try sys.open(PARTS_DIR, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+    defer sys.close(dirfd);
+    const tmp = try std.fmt.allocPrintSentinel(a, ".{s}.tmp", .{rid}, 0);
+    const fd = try sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600);
+    {
+        defer sys.close(fd);
+        try sys.writeAll(fd, body);
+        try sys.fsync(fd);
+    }
+    try sys.renameat(dirfd, tmp, dirfd, try a.dupeSentinel(u8, rid, 0));
+    try sys.fsync(dirfd);
+    const parent = try sys.open("/var/lib/hostgraph", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+    defer sys.close(parent);
+    try sys.fsync(parent);
+}
+
+fn removePartsHint(a: std.mem.Allocator, rid: []const u8) void {
+    const p = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ PARTS_DIR, rid }, 0) catch return;
+    sys.unlinkat(sys.AT_FDCWD, p, 0) catch return;
+    if (sys.open(PARTS_DIR, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0)) |fd| {
+        sys.fsync(fd) catch {};
+        sys.close(fd);
+    } else |_| {}
+}
+
+fn partsHints(a: std.mem.Allocator) []const PartsHint {
+    var list: std.ArrayList(PartsHint) = .empty;
+    const fd = sys.open(PARTS_DIR, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return &.{};
+    defer sys.close(fd);
+    var buf: [4096]u8 align(8) = undefined;
+    var it = sys.DirIter{ .buf = &buf, .fd = fd };
+    while (it.next() catch null) |e| {
+        if (e.name.len == 0 or e.name[0] == '.') continue;
+        const path = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ PARTS_DIR, e.name }, 0) catch continue;
+        var mb: [4096]u8 = undefined;
+        const body = sys.readFile(path, &mb) catch continue;
+        var h = PartsHint{ .state_dir = "", .rollback = "", .mode = .stop };
+        var li = std.mem.splitScalar(u8, body, '\n');
+        while (li.next()) |l| {
+            if (std.mem.startsWith(u8, l, "rollback=")) h.rollback = a.dupe(u8, l[9..]) catch "";
+            if (std.mem.startsWith(u8, l, "state_dir=")) h.state_dir = a.dupe(u8, l[10..]) catch "";
+            if (std.mem.startsWith(u8, l, "conflicts=")) h.mode = std.meta.stringToEnum(exec.Mode, l[10..]) orelse .stop;
+        }
+        if (h.rollback.len == 0 or h.state_dir.len == 0) continue;
+        list.append(a, h) catch {};
+    }
+    return list.items;
+}
+
+/// What `recover` prints for a rollback of rollback R that rolled R's
+/// parts back but not R itself: the command that finishes it.
+fn partsHintLine(a: std.mem.Allocator, h: PartsHint) []const u8 {
+    const sd = if (std.mem.eql(u8, h.state_dir, "/var/lib/hostgraph")) "" else std.fmt.allocPrint(a, " --state-dir {s}", .{h.state_dir}) catch "";
+    const flag: []const u8 = switch (h.mode) {
+        .stop => "",
+        .skip_conflicts => " --skip-conflicts",
+        .force => " --force",
+    };
+    const r = control.shortId(h.rollback);
+    return std.fmt.allocPrint(a, "hostgraph: recover: a rollback of rollback {s} rolled back its parts (supervised reinstalls) but not {s} itself; finish it with: hostgraph rollback{s} {s}{s}\n", .{ r, r, sd, r, flag }) catch "";
+}
+
+test partsHintLine {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings(
+        "hostgraph: recover: a rollback of rollback aaaaaaaa rolled back its parts (supervised reinstalls) but not aaaaaaaa itself; finish it with: hostgraph rollback --state-dir /var/tmp/s aaaaaaaa --force\n",
+        partsHintLine(a, .{ .state_dir = "/var/tmp/s", .rollback = "20261213T101000Z-aaaaaaaa", .mode = .force }),
+    );
+    try std.testing.expectEqualStrings(
+        "hostgraph: recover: a rollback of rollback aaaaaaaa rolled back its parts (supervised reinstalls) but not aaaaaaaa itself; finish it with: hostgraph rollback aaaaaaaa\n",
+        partsHintLine(a, .{ .state_dir = "/var/lib/hostgraph", .rollback = "20261213T101000Z-aaaaaaaa", .mode = .stop }),
+    );
 }
 
 fn emitJson(a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, units: ?[]const u8, sctl: ?[]const u8, netj: ?[]const u8, code: u8) void {
@@ -2115,6 +2295,15 @@ fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const plan
     for (m.notes.items) |n| if (n.kind == .not_covered) {
         try w.beginObject();
         try w.fieldInt("session_step", n.step);
+        try w.fieldOptStr("path", n.path);
+        try w.fieldStr("text", n.text);
+        try w.endObject();
+    };
+    try w.endArray();
+    try w.key("outside");
+    try w.beginArray();
+    for (m.notes.items) |n| if (n.kind == .outside) {
+        try w.beginObject();
         try w.fieldOptStr("path", n.path);
         try w.fieldStr("text", n.text);
         try w.endObject();

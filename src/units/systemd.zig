@@ -32,7 +32,33 @@ pub const link_dirs = [_][]const u8{ "/etc/systemd/system", "/run/systemd/system
 pub const unit_dirs = [_][]const u8{
     "/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
     "/usr/local/lib/systemd/system",
+    // `systemctl set-property` drop-ins (PID 1 writes them).
+    "/etc/systemd/system.control", "/run/systemd/system.control",
 };
+
+/// A path where the unit snapshots see links (scanLinks): directly in a
+/// link directory, or in its `*.wants`, `*.requires`, `*.upholds`
+/// directories. A symlink there is enablement (or a mask, an alias): the
+/// unit step rolls it back, not the file steps (phase 2 step 14).
+pub fn isUnitLinkPath(p: []const u8) bool {
+    for (link_dirs) |d| {
+        if (!std.mem.startsWith(u8, p, d) or p.len <= d.len + 1 or p[d.len] != '/') continue;
+        const rel = p[d.len + 1 ..];
+        const slash = std.mem.findScalar(u8, rel, '/') orelse return true;
+        const first = rel[0..slash];
+        if (std.mem.findScalar(u8, rel[slash + 1 ..], '/') != null) return false;
+        return std.mem.endsWith(u8, first, ".wants") or std.mem.endsWith(u8, first, ".requires") or std.mem.endsWith(u8, first, ".upholds");
+    }
+    return false;
+}
+
+test isUnitLinkPath {
+    try std.testing.expect(isUnitLinkPath("/etc/systemd/system/multi-user.target.wants/x.service"));
+    try std.testing.expect(isUnitLinkPath("/etc/systemd/system/x.service"));
+    try std.testing.expect(!isUnitLinkPath("/etc/systemd/system/x.service.d/override.conf"));
+    try std.testing.expect(!isUnitLinkPath("/etc/systemd/system.control/x.service.d/50-CPUWeight.conf"));
+    try std.testing.expect(!isUnitLinkPath("/etc/systemd/system.conf"));
+}
 
 /// Unit types whose active state a rollback changes. Others (devices,
 /// mounts, scopes, slices, targets) follow from these or from the host.
@@ -253,6 +279,9 @@ pub const Action = struct {
     reason: []const u8,
     /// `--runtime` (links in /run).
     runtime: bool = false,
+    /// stop: also after a reboot (the unit's file goes: the unit did not
+    /// exist before the session, so it cannot have been active then).
+    any_boot: bool = false,
     /// enable/disable/mask/unmask: the unit's links the snapshot before
     /// the session had and the session left (both minus links the file
     /// steps put back): the action runs only while the live links are the
@@ -368,6 +397,13 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
         // did not stay up); a reinstall may start it again.
         const ef = !b and !e and (if (end.unit(u)) |x| std.mem.eql(u8, x.active, "failed") else false);
         if (b == e and !ef and !in.removed.contains(u)) continue;
+        // Its unit file goes (the session created it): stopped in any
+        // boot. After a reboot the boot may have started it from the
+        // session's links, and with its file gone nothing else would.
+        if (in.removed.contains(u) and !in.same_boot) {
+            try stop.append(a, .{ .kind = .stop, .unit = u, .reason = "its unit file goes", .any_boot = true });
+            continue;
+        }
         if (!in.same_boot) {
             if (b != e) p.after_reboot = true;
             continue;
@@ -380,7 +416,7 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
             continue;
         };
         if (in.removed.contains(u)) {
-            if (n or e) try stop.append(a, .{ .kind = .stop, .unit = u, .reason = "its unit file goes" });
+            if (n or e) try stop.append(a, .{ .kind = .stop, .unit = u, .reason = "its unit file goes", .any_boot = true });
             continue;
         }
         if (!attributed(in, u)) {
@@ -598,7 +634,10 @@ test "plan: stop what the session started, start what it stopped, D6" {
     try T.expectEqualStrings("b.service", p.start[0].unit);
     try T.expectEqual(@as(usize, 2), p.left.len); // c, d: not by the session
     const p2 = try plan(a, .{ .before = before, .end = end, .named = &named, .files = &files, .removed = &removed, .covered = &covered, .reload = false, .same_boot = false }, end);
-    try T.expect(p2.stop.len == 0 and p2.start.len == 0 and p2.after_reboot);
+    // After a reboot: only the unit whose file goes is stopped.
+    try T.expect(p2.stop.len == 1 and p2.start.len == 0 and p2.after_reboot);
+    try T.expectEqualStrings("new.service", p2.stop[0].unit);
+    try T.expect(p2.stop[0].any_boot);
     // Inactive before, failed at the end: started by the session, it did
     // not stay up (stopped again if a reinstall starts it); not named: no
     // report.

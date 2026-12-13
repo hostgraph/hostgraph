@@ -651,6 +651,16 @@ pub fn poll(fds: []pollfd, timeout_ms: i32) Error!usize {
     }
 }
 
+/// pidfd_open(2) (5.3): readable (POLLIN) when the process exits.
+pub fn pidfdOpen(pid: i32) Error!fd_t {
+    return @intCast(try check(linux.syscall2(.pidfd_open, @bitCast(@as(isize, pid)), 0)));
+}
+
+/// memfd_create(2), MFD_CLOEXEC.
+pub fn memfdCreate(name: [*:0]const u8) Error!fd_t {
+    return @intCast(try check(linux.syscall2(.memfd_create, @intFromPtr(name), 1)));
+}
+
 pub fn ioctl(fd: fd_t, req: u32, arg: usize) Error!usize {
     return check(linux.syscall3(.ioctl, @bitCast(@as(isize, fd)), req, arg));
 }

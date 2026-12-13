@@ -123,6 +123,8 @@ pub const UnitAct = struct {
     runtime: bool = false,
     /// Before the file steps (stops, disables) or after.
     pre: bool,
+    /// stop: also after a reboot (its unit file goes).
+    any_boot: bool = false,
     had_only: []const []const u8 = &.{},
     want_only: []const []const u8 = &.{},
 };
@@ -327,7 +329,7 @@ const Gen = struct {
         var n: usize = 0;
         for (u.acts) |x| {
             if (!unitName(x.unit)) continue;
-            try g.print("ua_{d}() {{ UV={s} UT={d} UP={s} UN=", .{ n, x.verb, @intFromBool(x.runtime), if (x.pre) "pre" else "post" });
+            try g.print("ua_{d}() {{ UV={s} UT={d} UA={d} UP={s} UN=", .{ n, x.verb, @intFromBool(x.runtime), @intFromBool(x.any_boot), if (x.pre) "pre" else "post" });
             try g.q(x.unit);
             try g.w(" UR=");
             try g.q(x.reason);
@@ -632,6 +634,7 @@ const Gen = struct {
     ///        looks up in the check pass, most recent first;
     ///   JLP  later steps that put an object at JP (later_put_holds);
     ///   JLD  the last later step that moves or removes JO (later_done);
+    ///   JEP  remove/unlink: earlier steps that put JO at JP (earlier_put_copy);
     ///   JFB  earlier steps that put an object beneath JP (foreign_entry).
     /// a_O sets, for object O: JST its path when the session started (empty
     /// if none), JSA the objects the plan puts back at an ancestor of it
@@ -645,7 +648,7 @@ const Gen = struct {
             \\
             \\# ------------------------------------------------------------ indexes
             \\# Plan scans done by the generator (see script.zig, indexes): i_N
-            \\# per step (JRL JLP JLD JFB), a_O per object (JST JSA JIB).
+            \\# per step (JRL JLP JLD JEP JFB), a_O per object (JST JSA JIB).
             \\
         );
         var lists: std.ArrayList(u8) = .empty;
@@ -682,6 +685,19 @@ const Gen = struct {
             };
             try lists.appendSlice(a, "'");
             if (lastLater(steps, n)) |j| try lists.print(a, " JLD={d}", .{j}) else try lists.appendSlice(a, " JLD=");
+
+            try lists.appendSlice(a, " JEP='");
+            first = true;
+            if (s.kind == .remove or s.kind == .unlink) {
+                for (x.at(s.path)) |j| if (j < n and steps[j].obj == s.obj and std.mem.eql(u8, steps[j].path, s.path)) switch (steps[j].kind) {
+                    .restore, .recreate, .replace, .move => {
+                        try lists.print(a, "{s}{d}", .{ if (first) "" else " ", j });
+                        first = false;
+                    },
+                    else => {},
+                };
+            }
+            try lists.appendSlice(a, "'");
 
             try lists.appendSlice(a, " JFB='");
             first = true;

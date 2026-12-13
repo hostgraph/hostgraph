@@ -3,6 +3,11 @@
 # test machine, as root:
 #
 #     test/bench/risk-zone.sh [RUNS] [ROOT]      # default 5 runs of /etc
+#     WITH_PKG=apache2 test/bench/risk-zone.sh   # the same with PKG installed
+#
+# WITH_PKG installs the package inside `hostgraph trace` first (a larger
+# /etc) and takes it away again with `hostgraph rollback` at the end:
+# exact (packages, /etc, units), and Hostgraph tests itself.
 #
 # Prints the size of ROOT, then per mode the median of RUNS runs (warm page
 # cache; the first manifest also with a cold cache): the session start's
@@ -19,6 +24,25 @@ H=${HG_HELPER:-$here/zig-out/bin/hg-testhelper}
 W=/var/tmp/hg-risk-bench
 [ "$(stat -f -c %T /var/tmp)" = tmpfs ] && { echo "/var/tmp is tmpfs: meaningless"; exit 1; }
 rm -rf "$W"; mkdir -p "$W"
+HG=${HG_BIN:-$here/zig-out/bin/hostgraph}
+PKG=${WITH_PKG:-}
+if [ -n "$PKG" ]; then
+    dpkg-query -W -f '${db:Status-Abbrev}' "$PKG" 2>/dev/null | grep -q '^ii' && { echo "$PKG is already installed"; exit 2; }
+    pkgset() { dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' | LC_ALL=C sort; }
+    pkgset > "$W/pkgs-before"
+    DEBIAN_FRONTEND=noninteractive "$HG" trace --state-dir "$W/state" -- apt-get install -y -qq "$PKG" > "$W/install.log" 2>&1 ||
+        { cat "$W/install.log"; echo "install of $PKG failed"; exit 1; }
+    PKG_TX=$(basename "$(ls -d "$W"/state/tx/* | LC_ALL=C sort | tail -n 1)")
+    # Taken away on any exit, and the package set must be as before.
+    undo_pkg() {
+        local rc=0
+        "$HG" rollback --state-dir "$W/state" "$PKG_TX" > "$W/rollback.log" 2>&1 || rc=$?
+        [ $rc = 0 ] || [ $rc = 4 ] || { cat "$W/rollback.log"; echo "rollback of the $PKG install: exit $rc"; }
+        pkgset | diff -q - "$W/pkgs-before" > /dev/null || echo "rollback did not restore the package set"
+        rm -rf "$W"
+    }
+    trap undo_pkg EXIT
+fi
 
 echo "host $(hostname)  kernel $(uname -r)  fs $(stat -f -c %T /var/tmp)"
 echo "$ROOT: $(find "$ROOT" -xdev | wc -l) entries, $(find "$ROOT" -xdev -type f | wc -l) files, $(du -sxb "$ROOT" | cut -f1) bytes (du), largest $(find "$ROOT" -xdev -type f -printf '%s %p\n' | sort -n | tail -n 1)"
@@ -45,4 +69,4 @@ echo "rescan (session end, nothing changed): $t ms (median of $RUNS)"
 n=$(tar --xattrs -tf "$W/tar-1/etc.tar" 2>/dev/null | wc -l)
 echo "tar --xattrs -tf: $n entries; size $(stat -c %s "$W/tar-1/etc.tar") bytes"
 du -sb "$W/blobs-seq-1/undo" | awk '{print "blob store: " $1 " bytes"}'
-rm -rf "$W"
+[ -n "$PKG" ] || rm -rf "$W"
