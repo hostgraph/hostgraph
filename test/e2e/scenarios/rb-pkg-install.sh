@@ -127,5 +127,32 @@ for how in binary sh; do
     [ "$(systemctl show -p MainPID --value hostgraph-testpkg.service)" != "$pid" ] || die "conffile $how: not restarted"
     [ -z "$(dpkg --verify hostgraph-testpkg 2>&1)" ] || die "conffile $how: dpkg --verify not clean"
 done
+# The same for a file ucf manages for the package (as sshd_config for
+# openssh-server): its registry names the owner. The registry entry is
+# added here and the registry put back after.
+REG=/var/lib/ucf/registry
+if [ -f $REG ]; then
+    cp -a $REG "$S/ucf-registry"
+    ucf_restore() { cat "$S/ucf-registry" > $REG; rm -f /etc/hostgraph-testpkg/ucf.conf; pkg_cleanup; }
+    CLEANUP_HOOK=ucf_restore
+    echo "a = 1" > /etc/hostgraph-testpkg/ucf.conf
+    printf 'hostgraph-testpkg\t/etc/hostgraph-testpkg/ucf.conf\n' >> $REG
+    for how in binary sh; do
+        pid=$(systemctl show -p MainPID --value hostgraph-testpkg.service)
+        hg -- sed -i 's/1/2/' /etc/hostgraph-testpkg/ucf.conf > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "ucf session failed"; }
+        T=$(txdir)
+        rc=0
+        if [ $how = binary ]; then rb "$(basename "$T")" > "$S/rb.out" 2>&1 || rc=$?
+        else sh "$T/rollback.sh" > "$S/rb.out" 2>&1 || rc=$?; fi
+        [ $rc = 0 ] || { cat "$S/rb.out"; die "ucf $how: exit $rc"; }
+        grep -qxF "units: restarted hostgraph-testpkg.service (/etc/hostgraph-testpkg/ucf.conf of its package hostgraph-testpkg put back)" "$S/rb.out" ||
+            { cat "$S/rb.out"; die "ucf $how: no restart line"; }
+        [ "$(systemctl show -p MainPID --value hostgraph-testpkg.service)" != "$pid" ] || die "ucf $how: not restarted"
+        [ "$(cat /etc/hostgraph-testpkg/ucf.conf)" = "a = 1" ] || die "ucf $how: not put back"
+    done
+    cat "$S/ucf-registry" > $REG
+    rm -f /etc/hostgraph-testpkg/ucf.conf
+    CLEANUP_HOOK=pkg_cleanup
+fi
 systemctl stop hostgraph-testpkg.service
 dpkg --purge hostgraph-testpkg > /dev/null 2>&1 || die "conffile: purge failed"

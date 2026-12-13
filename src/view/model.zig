@@ -38,6 +38,7 @@ pub const Op = enum {
     identity,
     held,
     final,
+    sysctl,
     unknown,
 };
 
@@ -139,6 +140,11 @@ pub const Change = struct {
     gid_to: ?i64 = null,
     xattr: bool = false,
     denied_reason: ?[]const u8 = null,
+    /// A kernel parameter (op `sysctl`): its key and value before.
+    sysctl_key: ?[]const u8 = null,
+    sysctl_before: ?[]const u8 = null,
+    /// Its value at session end (`final`).
+    sysctl_end: ?[]const u8 = null,
 };
 
 pub const Model = struct {
@@ -158,6 +164,8 @@ pub const Model = struct {
     /// session ended; `.null`: nothing there). Empty for logs written before
     /// `final` events existed, or when the session did not end cleanly.
     finals: std.StringHashMapUnmanaged(Value) = .empty,
+    /// path -> value of its `final` event, for kernel parameters.
+    sysctl_finals: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     pub fn deinit(m: *Model) void {
         m.arena.deinit();
@@ -326,6 +334,10 @@ fn replay(m: *Model) !void {
         const p = e.path orelse continue;
         switch (e.op) {
             .final => {
+                if (e.raw.get("key") != null) {
+                    if (Value.str(e.raw.get("value"))) |v| try m.sysctl_finals.put(a, p, v);
+                    continue;
+                }
                 try m.finals.put(a, p, e.raw.get("state") orelse .null);
                 continue;
             },
@@ -338,6 +350,8 @@ fn replay(m: *Model) !void {
             if (!g.found_existing) g.value_ptr.* = .{ .before = b, .seq = e.seq, .record_only = e.raw.get("record_only") != null };
         }
         e.pre = state.get(p) orelse blk: {
+            // A kernel parameter always exists.
+            if (e.eff == .sysctl) break :blk true;
             if (e.raw.get("before")) |b| if (b != .null) break :blk true;
             // A rename's source exists. A rollback logs its moves without
             // the state (`before` null): not "created" by the move.
@@ -357,7 +371,7 @@ fn replay(m: *Model) !void {
         e.post = e.pre;
         e.to_post = e.to_pre;
         if (e.op != .denied) switch (e.eff) {
-            .create, .mkdir, .link, .symlink, .write, .truncate, .chmod, .chown, .setxattr, .setattr, .utimes => e.post = true,
+            .create, .mkdir, .link, .symlink, .write, .truncate, .chmod, .chown, .setxattr, .setattr, .utimes, .sysctl => e.post = true,
             .unlink, .rmdir => e.post = false,
             .rename => {
                 if (Value.boolean(e.raw.get("exchange"))) {
@@ -514,6 +528,8 @@ const Agg = struct {
     xattr: bool = false,
     kind: ?Kind = null,
     hidden: bool = false,
+    sysctl_key: ?[]const u8 = null,
+    sysctl_before: ?[]const u8 = null,
 };
 
 /// Net changes over the events at `idxs` (indexes into m.events, in log
@@ -568,6 +584,13 @@ pub fn changes(m: *const Model, a: std.mem.Allocator, idxs: []const u32) ![]Chan
                 ag.xattr = true;
             },
             .utimes => ag.mutated = true,
+            .sysctl => {
+                ag.mutated = true;
+                if (ag.sysctl_key == null) {
+                    ag.sysctl_key = Value.str(e.raw.get("key")) orelse "?";
+                    ag.sysctl_before = Value.str(e.raw.get("value_before"));
+                }
+            },
             .unlink, .rmdir => ag.mutated = true,
             .rename => {
                 ag.mutated = true;
@@ -646,6 +669,9 @@ pub fn changes(m: *const Model, a: std.mem.Allocator, idxs: []const u32) ![]Chan
             .gid_to = g.gid_to,
             .xattr = g.xattr,
             .denied_reason = g.denied_reason,
+            .sysctl_key = g.sysctl_key,
+            .sysctl_before = g.sysctl_before,
+            .sysctl_end = if (g.sysctl_key != null) m.sysctl_finals.get(g.path) else null,
         });
     }
     return out.toOwnedSlice(a);

@@ -266,6 +266,22 @@ fn plural(n: usize) []const u8 {
     return if (n == 1) "" else "s";
 }
 
+/// A sysctl value for a line: whitespace collapsed, quoted if it has
+/// several fields, cut at 60 bytes.
+fn sysctlShow(a: std.mem.Allocator, v: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, v, " \t\n");
+    var n: usize = 0;
+    while (it.next()) |t| : (n += 1) {
+        if (n > 0) try out.append(a, ' ');
+        try out.appendSlice(a, t);
+    }
+    var r: []const u8 = out.items;
+    if (r.len > 60) r = try std.mem.concat(a, u8, &.{ r[0..57], "..." });
+    r = try safe(a, r);
+    return if (n != 1) try std.fmt.allocPrint(a, "\"{s}\"", .{r}) else r;
+}
+
 fn blobSize(b: Blob) ?u64 {
     return switch (b) {
         .data => |d| d.len,
@@ -300,7 +316,18 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
     const gone_later = if (fate) |f| f.kind != .changed_again else false;
     var sb: [32]u8 = undefined;
     var sb2: [32]u8 = undefined;
-    switch (c.kind) {
+    if (c.sysctl_key) |k| {
+        // A kernel parameter: key and values (the value the session left
+        // is in its `final` event; none in a step's scope that is not the
+        // last to set it, or for a crashed session).
+        const was = if (c.sysctl_before) |v| try sysctlShow(a, v) else "?";
+        if (c.sysctl_before != null and c.uncaptured == null) d.original_saved = true;
+        const now: ?[]const u8 = if (fate != null) null else c.sysctl_end;
+        if (now) |v|
+            try parts.append(a, try std.fmt.allocPrint(a, "sysctl {s}: {s} {s} {s}", .{ try safe(a, k), was, st.arrow(), try sysctlShow(a, v) }))
+        else
+            try parts.append(a, try std.fmt.allocPrint(a, "sysctl {s}, was {s}", .{ try safe(a, k), was }));
+    } else switch (c.kind) {
         .denied => try parts.append(a, try std.fmt.allocPrint(a, "denied ({s})", .{try safe(a, c.denied_reason orelse "?")})),
         .removed => {
             const k = if (before) |b| Value.str(b.get("kind")) orelse "file" else "file";
@@ -740,6 +767,10 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
     for (all_changes) |c| {
         if (c.uncaptured != null) uncaptured += 1;
         if (c.kind == .created or c.kind == .denied or c.uncaptured != null) continue;
+        if (c.sysctl_before != null) {
+            saved += 1;
+            continue;
+        }
         if (m.original(c.path)) |or_| {
             if (or_.before == .object and !or_.record_only) saved += 1;
         }
@@ -1072,6 +1103,14 @@ fn writeShown(w: *jw.W, s: Shown) !void {
     try w.fieldBool("hidden_by_default", d.unchanged or pathclass.policy(s.class).show == .hidden);
     try w.fieldBool("original_saved", d.original_saved);
     try w.fieldOptStr("uncaptured", c.uncaptured);
+    if (c.sysctl_key) |k| {
+        try w.key("sysctl");
+        try w.beginObject();
+        try w.fieldStr("key", k);
+        try w.fieldOptStr("before", c.sysctl_before);
+        try w.fieldOptStr("end", c.sysctl_end);
+        try w.endObject();
+    }
     if (d.lines) |l| {
         try w.key("lines");
         try w.beginObject();

@@ -2446,7 +2446,8 @@ main() {
 
 	if [ -n "$REFUSED" ]; then refuse "rollback of $TX refused: $REFUSED"; fi
 	if [ $DRY = 1 ]; then _m_w="rollback plan for"; else _m_w="rolling back"; fi
-	say "$_m_w $SHORT ($TITLE)$TO_SHOW: $NSTEPS action$(plural "$NSTEPS"), by rollback.sh"
+	_m_na=$((NSTEPS + NSC))
+	say "$_m_w $SHORT ($TITLE)$TO_SHOW: $_m_na action$(plural "$_m_na"), by rollback.sh"
 	tool_notes
 	left
 
@@ -2502,6 +2503,8 @@ main() {
 		say "stopped before changing anything: the package database changed after the session; roll that change back first (no mode splits packages from files)"
 		exit 3
 	done
+	# Kernel parameters: conflicts stop the rollback as a file's do.
+	if [ $DRY = 1 ]; then sysctl_check all; else sysctl_check conflicts; fi
 	if [ $DRY = 1 ] || { [ $_m_conf -gt 0 ] && [ $MODE = stop ]; } || [ $_m_todo = 0 ]; then
 		_m_n=0
 		while [ $_m_n -lt "$NSTEPS" ]; do
@@ -2543,7 +2546,8 @@ main() {
 		# that ended before them.
 		units_run pre
 		units_run post
-		[ -n "$PK_BAD" ] || [ -n "$U_BAD" ] && _m_rc=4
+		sysctl_run
+		[ -n "$PK_BAD" ] || [ -n "$U_BAD" ] || [ -n "$SC_BAD" ] && _m_rc=4
 		if [ $_m_rc = 0 ]; then finish_pending finished 0 0 "$_m_done" 0 0; else finish_pending incomplete 4 0 "$_m_done" 0 0; fi
 		exit $_m_rc
 	fi
@@ -2653,9 +2657,10 @@ main() {
 	PK_BAD=
 	[ "$PKG_DB" = 1 ] && pkg_after
 	units_run post
+	sysctl_run
 	_m_w="rolled back"
 	_m_rc=0
-	if [ $SKIPPED -gt 0 ] || [ -n "$BAD" ] || [ -n "$NOTREST" ] || [ -n "$PK_BAD" ] || [ -n "$U_BAD" ]; then
+	if [ $SKIPPED -gt 0 ] || [ -n "$BAD" ] || [ -n "$NOTREST" ] || [ -n "$PK_BAD" ] || [ -n "$U_BAD" ] || [ -n "$SC_BAD" ]; then
 		_m_w="rolled back with exceptions"
 		_m_rc=4
 	fi
@@ -2935,6 +2940,168 @@ reinstall_started() {
 }
 
 # units_list PHASE: the actions of PHASE (pre, post), as the dry run shows them.
+# ------------------------------------------------------------- sysctl
+# Kernel parameters (docs/rollback.md -> Sysctl): sc_N sets SR (path under
+# /proc/sys), SK (key), SW (value to write back), SE and SN (the value the
+# session left; SN=0: unknown), SX (1: changed outside the session), SY.
+
+# sc_norm VALUE: SNV is VALUE with its whitespace collapsed (globbing is
+# off; the default IFS splits on space, tab and newline).
+sc_norm() {
+	# shellcheck disable=SC2086
+	set -- $1
+	SNV="$*"
+}
+
+# sc_same A B: the same setting.
+sc_same() {
+	sc_norm "$1"
+	_sc_a=$SNV
+	sc_norm "$2"
+	[ "$_sc_a" = "$SNV" ]
+}
+
+# sc_live REL: SL is the live value; fails when it cannot be read.
+sc_live() {
+	case $1 in *..* | /*) return 1 ;; esac
+	SL=$(cat -- "/proc/sys/$1" 2>/dev/null < /dev/null) || return 1
+}
+
+# sc_eval: SCV is done, run, conflict or skipped for the loaded sc_N, SCW why.
+sc_eval() {
+	SCW=
+	if ! sc_live "$SR"; then
+		SCV=skipped SCW="cannot read it now"
+		return
+	fi
+	if sc_same "$SL" "$SW"; then SCV=done; return; fi
+	sc_norm "$SL"
+	_sc_now=$SNV
+	if [ "$SN" = 0 ]; then
+		SCV=conflict SCW="the session crashed: the value it left is unknown (now $_sc_now)"
+		return
+	fi
+	if sc_same "$SL" "$SE"; then SCV=run; return; fi
+	sc_norm "$SE"
+	SCV=conflict SCW="changed after the session: now $_sc_now, the session left $SNV"
+}
+
+# sc_show VALUE: SNV for a report line.
+sc_show() {
+	sc_norm "$1"
+	case $SNV in *" "* | "") SNV="\"$SNV\"" ;; esac
+}
+
+# sysctl_check: pass 1 for the kernel parameters (not after a reboot).
+# Adds to _m_todo, _m_done, _m_conf, _m_forceable; prints with $1 = all
+# (dry run) or conflicts.
+sysctl_check() {
+	[ "$NSC" -gt 0 ] || return 0
+	[ "$BOOT_CHANGED" = 0 ] || return 0
+	_sc_n=0
+	while [ $_sc_n -lt "$NSC" ]; do
+		sc_$_sc_n
+		_sc_n=$((_sc_n + 1))
+		sc_eval
+		case $SCV in
+		done) _m_done=$((_m_done + 1)) ;;
+		run)
+			_m_todo=$((_m_todo + 1))
+			sc_show "$SW"
+			[ "$1" = all ] && say "  sysctl: set $SK back to $SNV ($SY)"
+			;;
+		conflict)
+			# One changed outside the session is judged when it runs.
+			if [ "$SX" = 1 ]; then
+				[ "$1" = all ] && say "  sysctl: $SK: possible conflict: $SCW"
+			elif [ $MODE = force ]; then
+				_m_todo=$((_m_todo + 1))
+				[ "$1" = all ] && say "  sysctl: $SK: a conflict: $SCW (forced)"
+			else
+				_m_conf=$((_m_conf + 1)) _m_forceable=$((_m_forceable + 1))
+				say "  sysctl: $SK: a conflict: $SCW"
+			fi
+			;;
+		skipped) [ "$1" = all ] && say "  sysctl: $SK: skipped: $SCW" ;;
+		esac
+	done
+}
+
+# sysctl_run: write the values back, after the units (a unit started may
+# set parameters itself). SC_BAD: one was not set back.
+sysctl_run() {
+	SC_BAD=
+	[ "$NSC" -gt 0 ] || [ "$NSCL" -gt 0 ] || return 0
+	if [ "$BOOT_CHANGED" = 1 ]; then
+		# At boot (the boot unit's fallback) systemd-sysctl has yet to
+		# apply the files: no values to report.
+		case $(systemctl is-system-running 2> /dev/null) in
+		initializing | starting)
+			say "sysctl: the host rebooted since the session: runtime values were reset; the restored files apply at boot (systemd-sysctl runs after the recovery)"
+			return 0
+			;;
+		esac
+		say "sysctl: the host rebooted since the session: values are not written back; the restored files apply at the next boot ('sysctl --system' applies them now)"
+		_sc_n=0
+		while [ $_sc_n -lt "$NSC" ]; do
+			sc_$_sc_n
+			_sc_n=$((_sc_n + 1))
+			sc_live "$SR" || continue
+			sc_same "$SL" "$SW" && continue
+			sc_show "$SL"
+			_sc_l=$SNV
+			sc_show "$SW"
+			say "sysctl: $SK: now $_sc_l, $SNV before the session (not written back)"
+		done
+		return 0
+	fi
+	_sc_n=0
+	while [ $_sc_n -lt "$NSC" ]; do
+		sc_$_sc_n
+		_sc_n=$((_sc_n + 1))
+		sc_eval
+		sc_show "$SW"
+		case $SCV in
+		done) continue ;;
+		skipped)
+			say "sysctl: $SK: not set back: $SCW"
+			SC_BAD=1
+			continue
+			;;
+		conflict)
+			if [ $MODE != force ]; then
+				say "sysctl: $SK: not set back: $SCW"
+				SC_BAD=1
+				continue
+			fi
+			SY="forced: it had changed after the session"
+			;;
+		esac
+		if ! printf '%s' "$SW" > "/proc/sys/$SR" 2>/dev/null; then
+			say "sysctl: $SK: setting it back failed: the kernel refused it"
+			SC_BAD=1
+			continue
+		fi
+		_sc_w=$SNV
+		if sc_live "$SR" && sc_same "$SL" "$SW"; then
+			say "sysctl: set $SK back to $_sc_w ($SY)"
+		else
+			sc_show "$SL"
+			say "sysctl: $SK: setting it back failed: it reads $SNV after the write"
+			SC_BAD=1
+		fi
+	done
+	# Changes outside the session that are not its own: reported while
+	# they are still there (a side effect of a key put back is back too).
+	_sc_n=0
+	while [ $_sc_n -lt "$NSCL" ]; do
+		scl_$_sc_n
+		_sc_n=$((_sc_n + 1))
+		sc_live "$SR" || continue
+		sc_same "$SL" "$SB" || say "sysctl: $SK: $SY, left as it is"
+	done
+}
+
 units_list() {
 	_ul_n=0
 	while [ $_ul_n -lt "$NUA" ]; do

@@ -530,6 +530,41 @@ before each session so it does not depend on it.
 so seccomp does not see them; `deb-systemd-helper` (maintainer scripts)
 makes its links itself, so those are captured as file changes too.
 
+### Sysctl (phase 2, step 12)
+
+Snapshot of `/proc/sys` (in-process walk, `src/sysctl/sysctl.zig`;
+about 1000 readable keys after the volatile ones: hg-sandbox 1058,
+hg-u24 995, hg-deb13 1007): the two snapshots of a session together
+14-30 ms (hg-u24 14-15 ms warm, one cold run 101 ms; hg-sandbox 16-28
+ms; hg-deb13 29-31 ms), i.e. 7-15 ms each. `sysctl -a` takes 17-25 ms
+for the same. `trace -- true` now takes 72-131 ms (hg-u24 72-74 ms
+warm, hg-deb13 111-114 ms, hg-sandbox 89-131 ms), mostly the four
+snapshots (units 34-60 ms for both).
+
+Namespaces (kernel 6.8, 6.12, 7.0): a value under `/proc/sys/net` is
+the one of the network namespace of the process that opened the file,
+not of the `/proc` mount: the supervisor reading the tracee's file
+through its own fd sees the host's value. So `unshare -n sh -c 'echo 1 >
+/proc/sys/net/ipv4/ip_forward'` changes only the new namespace, and
+capture compares the writer's namespace (`/proc/<tid>/ns/net`) with its
+own before reading. Same for uts (`kernel.hostname`,
+`kernel.domainname`), ipc (`kernel.shm*`, `msg*`, `sem*`,
+`fs.mqueue.*`) and user (`user.*`) keys. Other keys are the host's from
+any namespace: `vm.swappiness` written after `unshare -n` is captured
+and restored (scenario `rb-sysctl` case 6).
+
+Write-only keys (`vm.drop_caches`, `vm.compact_memory`) cannot be read
+(mode 0200: `open` for reading fails with `EACCES`, even for root): recorded as `uncaptured` (an action, nothing to put
+back). `kernel.printk` reads tab-separated (`4\t4\t1\t7`) and is
+written with spaces: values compare with whitespace collapsed.
+
+The boot unit is ordered `Before=systemd-sysctl.service` (restored
+`/etc/sysctl.d` files in place before it applies them). No ordering
+cycle on systemd 255, 257, 259 (`systemd-analyze verify`, and a real
+reboot, `test/crash/reboot-units.sh`). systemd-sysctl has no ordering
+against `local-fs.target`, so on every boot it now waits for the local
+filesystems.
+
 ### Record-only classes (phase 2, step 9)
 
 `test/bench/apt-install.sh apache2 3` after step 9 (log, runtime,
@@ -966,6 +1001,11 @@ Rerun with fewer crashes on the follow-ups (9 failpoints, 5 random,
 recovered and identical on the four targets (hg-u24 5.15: 10 random for
 5 recovered, 4 reruns, 1 ended first), nobin after-wal 83-133 s,
 reference rollback 3.58-4.15 s.
+
+The same reduced run on step 12 (sysctl after the units; logs
+`test/crash/logs/20261213T022820Z-98497`): 0 fail, every iteration
+identical on the four targets (hg-u24 6.8: 1 rerun; 5.15: 2 ended
+first), nobin after-wal 72-163 s, reference rollback 3.41-4.31 s.
 
 The reference rollback takes 0.5-0.9 s more than at step 10 (2.9-3.4 s):
 its unit work: two snapshots and the restart check that every

@@ -14,7 +14,7 @@ REQUIRED = ("v", "seq", "ts", "step", "pid", "chain", "op", "path", "before", "a
 OPS = {"exec", "create", "write", "truncate", "unlink", "rename", "mkdir", "rmdir",
        "chmod", "chown", "link", "symlink", "setxattr", "setattr", "denied", "uncaptured",
        "checkpoint", "step", "step_end", "utimes", "identity", "held", "final",
-       "rb_done", "rb_skipped"}
+       "rb_done", "rb_skipped", "sysctl"}
 # Ops that are not changes made by the session.
 MARKERS = {"exec", "denied", "checkpoint", "step", "step_end", "identity", "held", "final",
            "rb_done", "rb_skipped"}
@@ -123,7 +123,11 @@ class Tx:
                 st = e["state"]
                 if st and st["kind"] == "file" and "sha256" in st:
                     assert re.fullmatch(r"[0-9a-f]{64}", st["sha256"]), e
-            elif first_final is not None:
+            elif first_final is not None and not (
+                    # A rollback's unit commands and kernel parameters come
+                    # after its file finals (docs/events.md -> Rollback
+                    # transactions); a key's final follows its write.
+                    self.meta.get("kind") == "rollback" and e["op"] in ("exec", "sysctl")):
                 raise AssertionError(f"event after the first final event: {e}")
         for e in self.events:
             if e["op"] in MARKERS or e["op"] == "uncaptured" and e.get("for") is None:

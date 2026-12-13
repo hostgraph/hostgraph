@@ -5,16 +5,16 @@
 Phase 2 (rollback). Part 2a (steps 1–8, file rollback) is done and
 accepted. Part 2b: steps 9 (path classes drive capture) and 10
 (packages) are accepted; step 11 (units) is accepted; step 12 (sysctl) is
-next; 13–15 not started.
+done and waiting for review; 13–15 not started.
 
 ## Works
 
-`test/remote.sh all` passes with clean leak checks (hg-sandbox 74 pass,
-hg-u24 72 with 2 skips, 5.15 71 with 3, hg-deb13 72 with 2); skips are
+`test/remote.sh all` passes with clean leak checks (hg-sandbox 75 pass,
+hg-u24 73 with 2 skips, 5.15 72 with 3, hg-deb13 73 with 2); skips are
 kernel features missing there (`file_setattr`, `setxattrat`, Landlock
 ABI 1). `zig build test` passes. The rollback crash test passed on every
-target (full run on step 11, a shorter one on its follow-ups:
-`docs/notes.md` -> Rollback crash test with units).
+target (full run on step 11, shorter ones on its follow-ups and on step
+12: `docs/notes.md` -> Rollback crash test with units).
 
 - Phase 1 (`trace`, `begin`/`end`/`checkpoint`, `list`, `show`;
   `docs/events.md`) and part 2a, file rollback (`docs/rollback.md`; the
@@ -29,50 +29,49 @@ target (full run on step 11, a shorter one on its follow-ups:
   held; a database conflict stops the rollback in every mode; skipped
   package files get the repair command. `rollback.sh` does the same.
   Scenarios `rb-pkg-*` with `hostgraph-testpkg` 1.0/2.0.
-- Step 11, units (`src/units/`, `docs/rollback.md` -> Units):
-  - Sessions save the units' state (`list-units --all` plus the unit
-    links in `/etc/systemd/system`, `/run/systemd/system`) at start, end
-    and each checkpoint: `systemd-*.txt`, 25–29 ms each.
-  - Rollback, around the file steps: stop what the session started (or
-    whose unit file goes), disable what it enabled; after the files and
-    packages: stop again what a reinstall started (the session's units,
-    and units of a reinstalled package that were inactive before),
-    `daemon-reload`, the rest of the enablement (checked against the
-    live links), start what it stopped, restart active services tied to
-    a file this run put back. Only units the session named in a
-    `systemctl` argv or whose files change are started or stopped (D6).
-    A rerun after a finished rollback leaves units changed since then
-    (binary only). Active states only in the session's boot; after a
-    reboot only enablement, the unit follows it, `/run` configuration
-    counts as gone. At boot `--no-block`, no restarts, and a unit whose
-    enablement goes off is stopped even while inactive (cancels the
-    boot's start job). `--no-units` lists instead. The rollback logs
-    each `systemctl` as an `exec` event and takes its own snapshots.
-  - `rollback.sh` does the same with data decided at session end.
-  - Path classes: `run-config` (`/run/systemd/system`, restored only in
-    the same boot; the allow-list for later steps is in
-    `docs/path-classes.md`); ucf and deb-systemd-helper state are
-    `dpkg-db`.
-  - Verified by: scenario `rb-units` (binary with exact report lines,
-    `--no-units`, `rollback.sh` and its rerun, `recover --boot` after a
-    kill, a faked other boot for binary and script, `--to`, a rerun after
-    a finished rollback), `rb-pkg-*` without manual stops;
-    `test/crash/reboot-units.sh` with real reboots on the three machines
-    (crash before any unit action and late, binary and `rollback.sh`);
-    apache2 install rolled back on the three machines without a manual
-    stop (both units stopped, port 80 free, fingerprints identical).
+- Step 11, units (`src/units/`, `docs/rollback.md` -> Units): unit
+  snapshots `systemd-*.txt` at start, end, checkpoints; rollback stops
+  and disables before the files, then `daemon-reload`, enablement,
+  starts and restarts of services tied to restored files; only units
+  the session named or whose files change (D6); active states only in
+  the session's boot; at boot `--no-block`, no restarts. `rollback.sh`
+  does the same with data decided at session end (fewer restarts).
+  `run-config` class; ucf and deb-systemd-helper state are `dpkg-db`.
+  Verified by `rb-units`, `rb-pkg-*`, real reboots
+  (`test/crash/reboot-units.sh`), apache2 install rolled back on the
+  three machines.
+- Step 12, kernel parameters (`src/sysctl/`, `docs/rollback.md` ->
+  Sysctl):
+  - Capture: a `/proc/sys` file opened for writing is op `sysctl` (`key`,
+    `value_before`, synced); write-only keys, values over 4 KiB and a
+    per-namespace key written from another namespace are `uncaptured`;
+    `final` has `key`/`value`. Snapshots `sysctl-before/after/cp-N.txt`
+    (7–15 ms each, ~1000 keys).
+  - Rollback, last (after units): a key goes back when its live value is
+    the one the session left, else a conflict (exit 3, `--skip-conflicts`,
+    `--force`; a crashed session's value is unknown: a conflict); keys
+    changed outside the tree go back only if a step started or reloaded a
+    service, else they are reported. Each write logged (synced), then
+    read back. After a reboot nothing is written; keys still at the
+    session's value are listed. The boot unit is ordered before
+    `systemd-sysctl.service`. `/run/sysctl.d` is `run-config`. `show`
+    renders `sysctl KEY: A → B`. `rollback.sh` does the same.
+  - Verified by `rb-sysctl` (12 cases, binary and script: conflicts in
+    all modes, `/etc/sysctl.d` via `sysctl -p` and via systemd-sysctl,
+    namespaces, write-only keys, `--to`, faked reboot, crashed session,
+    resume after the `before-sysctl` failpoint), `pseudo-fs`; real
+    reboots (`reboot-units.sh` bin late and nobin late on the three
+    machines, with an `/etc/sysctl.d` file, no ordering cycle, recovery
+    done before systemd-sysctl); no key drifted in a minute.
 
 ## Does not work
 
 Full list in `docs/notes.md` → Known gaps, Rollback, Rollback resume.
 Relevant now:
 
-- Units: a session pays two snapshots (+50–65 ms); a rollback with file
-  steps pays the full restart check (`systemctl show` of every active
-  service, ~4 ms each; `docs/notes.md` -> Units). rollback.sh restarts
-  fewer services than the binary (`docs/rollback.md` -> Units).
-  Other limits (chains, `Also=`, user units, `isolate`, reinstalls,
-  `rollback.sh` reruns): `docs/rollback.md` -> Units.
+- A session pays four snapshots (units and sysctl, `trace -- true`
+  72–131 ms). Unit limits (restart check cost, rollback.sh's fewer
+  restarts, chains, `Also=`, user units): `docs/rollback.md` -> Units.
 - The fallback `dpkg -i` runs maintainer scripts outside a session: not
   recorded, not undone by a rollback of the rollback; never at boot.
 - `rollback.sh` cannot hold dpkg's locks: a dpkg run that starts between
@@ -86,8 +85,13 @@ Relevant now:
   -> Limits.
 - `syncfs` barriers flush whole filesystems (D10); `rollback.sh` is slow
   on big plans (minutes for the crash workload).
-- sysctl, network: steps 12–13. Configuration in `/run` outside
-  `/run/systemd/system` is recorded, never restored.
+- Sysctl: systemd-sysctl now waits for `local-fs.target` on every boot
+  (the boot unit's ordering). Net keys from another network namespace,
+  write-only keys, keys set by netlink/ioctl are not covered; after a
+  manual rollback following a reboot, values come back only at the next
+  boot (`docs/rollback.md` -> Sysctl).
+- Network: step 13. Configuration in `/run` outside `/run/systemd/system`
+  and `/run/sysctl.d` is recorded, never restored.
 - The boot unit follows the binary that last ran a rollback.
 
 ## Half-done
@@ -96,8 +100,7 @@ Nothing.
 
 ## Next
 
-1. Step 12 (sysctl; `/run/sysctl.d` to `run-config`). With its matrix:
-   rerun `test/crash/reboot-units.sh` nobin late on the three machines.
+1. Maintainer review of step 12.
 2. Step 13 (network): hg-deb13 first, only at a time agreed with the
    maintainer, who must be at the provider's console; `SIOCADDRT`,
    `SIOCDELRT`, `SIOCSIF*` as `net` events with `via: "ioctl"`;
@@ -116,6 +119,11 @@ Nothing.
 ## Questions
 
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
+- Step 12: sysctl values are synced as captured originals under the
+  existing invariant 1 wording (not reworded); and the boot unit's
+  `Before=systemd-sysctl.service` (systemd-sysctl waits for local
+  filesystems on every boot). Both in the step 12 report.
+- Step 13: a time for the first firewall/route run on hg-deb13.
 
 ## Run
 

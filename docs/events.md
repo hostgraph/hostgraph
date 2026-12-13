@@ -22,6 +22,10 @@ tx/<txid>/
   systemd-after.txt   the same at the end (before the `final` events), when there is
                    a before; in rollback transactions after their last unit action
   systemd-cp-N.txt    at checkpoint N (before its event), the state `--to N` goes back to
+  sysctl-before.txt   kernel parameters (/proc/sys) at the start, synced before the
+                   command starts; sysctl-after.txt at the end (before the `final`
+                   events); sysctl-cp-N.txt at checkpoint N. Sessions only: a
+                   rollback logs each value it writes (op `sysctl`)
   rollback.sh      mode 0700, written after meta.json at session end (`rollback TX
                    --script` rewrites it): the rollback plan as POSIX sh, reading
                    only `undo/` (invariant 4). Not part of the log: regenerated
@@ -45,6 +49,18 @@ for every unit `systemctl list-units --all` shows (with `LC_ALL=C`), and
 `/run/systemd/system`, top level and in `*.wants`, `*.requires`,
 `*.upholds`. Rollback reads them (`docs/rollback.md` -> Units); a missing
 or unreadable file means units are not rolled back, and says so.
+
+The `sysctl-*.txt` files (`src/sysctl/sysctl.zig`): the header
+`hostgraph sysctl snapshot 1`, then `PATH<TAB>VALUE` per readable key,
+sorted, PATH relative to `/proc/sys` (`vm/swappiness`), the value with
+its trailing newline removed and `\`, newline and tab escaped as `\\`,
+`\n`, `\t`. Left out: write-only keys, values over 4 KiB,
+`fs/binfmt_misc`, names with a tab, newline or backslash, and keys that
+change on an idle host (counters, random values: the list in
+`sysctl.zig`, kept in step with `test/e2e/fingerprint.ignore`). Read from
+`/proc/sys` in the supervisor's namespaces, i.e. the host's. Rollback
+uses them for changes made outside the session's tree (`docs/rollback.md`
+-> Sysctl).
 
 `txid` is `YYYYMMDDTHHMMSS.mmmZ-xxxxxx` (UTC start time + 6 random hex), so
 txids sort by start time. The 6 hex digits are the short id shown in the
@@ -332,7 +348,9 @@ inherited fds, and directories with a `parent_before`), sorted by path: `path`, 
 nothing is there), `reason` when the path could not be examined. Content
 over `--max-copy-size` and pseudo-filesystem files have no `sha256`;
 record-only paths have stat fields only, except objects capture would
-copy there (see Record-only paths).
+copy there (see Record-only paths). A kernel parameter (`/proc/sys`) has
+`state: null`, `key` (dotted) and `value` (its value now), or `reason:
+"unreadable"`.
 Nothing is copied, with one exception: the end content of
 `/var/lib/dpkg/status` is saved in `undo/` under its `sha256` (as an
 original would be; counted in `stats.final_saved`, not in
@@ -362,6 +380,7 @@ events.
 | `identity` | the identity of an object created earlier, learned now | `id`, `of` (see Object identity). Group-committed |
 | `held` | at a checkpoint, a file held open for writing | `fd`, `flags`, `before` (see Checkpoints). Synced |
 | `final` | at session end, once per touched path | `state` (see End state) |
+| `sysctl` | a kernel parameter: a file under `/proc/sys` opened for writing (`sysctl -w`, `echo > /proc/sys/...`) | `key` (dotted, `vm.swappiness`), `value_before` (its value when opened, trailing newline removed; `before: null`). Synced, like a captured original. The first open per capture interval; later ones carry `prior`. A write-only key (an action, e.g. `vm.drop_caches`), a value over 4 KiB, or a writer in another net, uts, ipc or user namespace than the supervisor (its value is not the host's) is `uncaptured` with `for: "sysctl"`, `key` and the reason. In rollback transactions: a value the rollback writes, `value_before` the live value it overwrites, `value` what it writes; synced before the write |
 | `denied` | the supervisor refused the syscall with `EACCES` (writes beneath the state dir) | `for` (the op that was refused), `reason` |
 | `uncaptured` | the mutation happened (or may happen) but the original could not be saved | `for` (the op), `reason`; `before` with metadata when known |
 | `checkpoint` | `hostgraph checkpoint LABEL` inside the session | `n` (1, 2, ... per session), `label` (at most 256 bytes). `path: null`, `pid` and `step` are the caller's. Synced |
@@ -371,7 +390,7 @@ events.
 | `rb_skipped` | rollback transactions: a plan step was not run | `rb_step`, `rb_of`, `path`, `reason` (the conflict, a corrupted or missing undo blob, or the error that stopped the rollback) |
 
 `uncaptured` reasons include: file over `--max-copy-size`; unreadable; block
-device; pseudo-filesystem (`/proc`, `/sys`, `cgroup2`, ...) path; inherited
+device; pseudo-filesystem (`/proc` outside `/proc/sys`, `/sys`, `cgroup2`, ...) path; inherited
 writable fd (at session start, `seq` 0..n, `chain: []`); open-by-handle that
 could not be resolved; a file held open at a checkpoint (`for: "held"`).
 An `ioctl` that changes filesystem state Hostgraph does not capture (btrfs
@@ -496,6 +515,10 @@ or why that snapshot is missing (`systemctl` failed or timed out after
 20 s, the write failed). `stats` counts `systemd_snapshots` and
 `systemd_snapshot_ns`.
 
+`sysctl`: `{"before", "after"}`, the kernel parameter snapshots, each
+`"saved"` or why that snapshot is missing (unreadable `/proc/sys`, the
+write failed). `stats` counts `sysctl_snapshots` and `sysctl_snapshot_ns`.
+
 `packages` (only when the session changed packages; written by a second
 atomic rewrite of `meta.json` after the `finished` one, so a crash between
 the two leaves a finished transaction without it, and the rollback
@@ -556,7 +579,13 @@ map or hold a file the rollback removed or replaced)), `units` (always:
 `daemon-reload`), `unit`, `reason`, `outcome` (`done`, `failed`,
 `not_needed`, `skipped`, `listed`: not done, `--no-units`) and `detail`;
 `left`: unit changes left as they are, with `unit`, `what`, `why`),
-`resumes` (how many times a
+`sysctl` (only when the range has kernel parameters to write back,
+report or not cover: `not_handled` after a reboot, `same_boot`,
+`actions`: one object per key with `key`, `value` (to write), `reason`,
+`external` (changed outside the session's tree), `outcome` (`done`,
+`already`, `forced`, `conflict`, `skipped`, `failed`; in a dry run or a
+stop `todo`) and `detail`; `left`: outside changes left as they are,
+with `key`, `why`), `resumes` (how many times a
 later run continued it; `start` stays the first run's), `dir_times` (the
 plan steps, `times` kind, whose directory was unchanged since the session
 ended when the rollback started: decided once, before the first action,
@@ -602,6 +631,13 @@ Unit actions (`docs/rollback.md` -> Units) are logged as `exec` events
 with `step: 0`, the `systemctl` path and its `argv`, synced before the
 command runs; they carry no `rb_step`. `daemon-reload` and `is-active`
 are not logged.
+
+Kernel parameters (`docs/rollback.md` -> Sysctl) are written after the
+units: each write is an op `sysctl` event (`key`, `value_before` the
+live value, `value` the one written, `step: 0`, no `rb_step`), synced
+before the write. So in a rollback transaction the file `final` events
+are followed by the unit `exec` events, the `sysctl` events, and then
+one `final` per key written (`key`, `value`: the value read back).
 
 Its own entry changes carry `parent_before`/`to_parent_before` like a
 session's, but durably: the times record is on the step's write-ahead

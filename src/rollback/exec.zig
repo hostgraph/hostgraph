@@ -18,6 +18,7 @@
 //! done-check), and a finished one can itself be rolled back.
 
 const std = @import("std");
+const sysctlmod = @import("../sysctl/sysctl.zig");
 const sys = @import("../linux/sys.zig");
 const event = @import("../events/event.zig");
 const json = @import("../events/json.zig");
@@ -74,7 +75,7 @@ pub const Crash = struct {
     /// until FILE exists (the crash test removes the binary first).
     wait: ?[*:0]const u8 = null,
 
-    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal, before_units };
+    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal, before_units, before_sysctl };
     pub const How = enum { kill, sysrq };
 
     /// "after-rename:17", "before-pending-removal".
@@ -2171,6 +2172,18 @@ pub const Log = struct {
     /// A command the rollback runs that changes the host outside files
     /// (`systemctl stop x`): an `exec` event, synced before it runs, so a
     /// rollback of this rollback knows which units are its (D6).
+    /// A kernel parameter the rollback writes (step 12): its value now and
+    /// the one written, synced before the write (D3: a rollback of this
+    /// rollback puts `value_before` back).
+    pub fn sysctl(l: *Log, path: []const u8, key: []const u8, now: []const u8, value: []const u8) Error!void {
+        var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .sysctl, .path = path };
+        e.key = key;
+        e.value_before = now;
+        e.value = value;
+        try l.touch(path);
+        try l.emit(e, true);
+    }
+
     pub fn command(l: *Log, path: []const u8, argv: []const []const u8) Error!void {
         var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .exec, .path = path };
         e.argv = argv;
@@ -2295,14 +2308,31 @@ pub const Log = struct {
     }
 
     /// `final` events for every touched path, then a sync.
+    /// `final` events (the value now) of the kernel parameters this
+    /// rollback wrote, then a sync.
+    pub fn sysctlFinals(l: *Log) Error!void {
+        for (l.touched.keys()) |p| {
+            const rel = sysctlmod.relOf(p) orelse continue;
+            var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .final, .path = p };
+            e.key = sysctlmod.keyOf(l.a, rel) catch null;
+            e.value = sysctlmod.readRel(l.a, rel);
+            if (e.value == null) e.reason = "unreadable";
+            try l.emit(e, false);
+        }
+        l.w.flush();
+    }
+
     pub fn finals(l: *Log) Error!void {
-        const keys = l.touched.keys();
+        // A sorted copy: sorting the map's own keys would break its index.
+        const keys = l.a.dupe([]const u8, l.touched.keys()) catch return error.Log;
         std.mem.sort([]const u8, keys, {}, struct {
             fn lt(_: void, x: []const u8, y: []const u8) bool {
                 return std.mem.order(u8, x, y) == .lt;
             }
         }.lt);
         for (keys) |p| {
+            // Kernel parameters: written after the units, see sysctlFinals.
+            if (sysctlmod.relOf(p) != null) continue;
             var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .final, .path = p };
             var id: ?event.Id = null;
             e.state = l.host.finalState(p, &id) catch null;

@@ -47,6 +47,10 @@ pub const Op = enum {
     /// durable) or was skipped (`reason`).
     rb_done,
     rb_skipped,
+    /// A write opened under /proc/sys (phase 2 step 12): `key`, and on the
+    /// first touch per capture interval `value_before`. In rollback
+    /// transactions also `value`, the value it wrote.
+    sysctl,
 };
 
 /// Timestamp as "sec.nsec" in JSON.
@@ -257,6 +261,13 @@ pub const Event = struct {
     fstype: ?[]const u8 = null,
     state: ?Before = null,
 
+    // sysctl: the dotted key, the value before (first touch per capture
+    // interval, without the final newline) and, on `final` of a /proc/sys
+    // path and on a rollback's write, the value.
+    key: ?[]const u8 = null,
+    value_before: ?[]const u8 = null,
+    value: ?[]const u8 = null,
+
     /// Every path of the event is in a record-only class (path classes,
     /// phase 2 step 9): the class name of `path`. No content was copied
     /// (`before` has no sha256), and rollback never restores it. On
@@ -296,6 +307,7 @@ pub fn syncReason(ev: Event) SyncReason {
         else => {},
     }
     if (ev.before != null or ev.to_before != null) return .original;
+    if (ev.op == .sysctl and ev.value_before != null) return .original;
     return switch (ev.op) {
         .unlink => .unlink,
         .rmdir => .rmdir,
@@ -566,6 +578,9 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
         try w.fieldOptStr("line", e.line);
         if (e.line_truncated) try w.fieldBool("line_truncated", true);
     }
+    if (e.key) |x| try w.fieldStr("key", x);
+    if (e.value_before) |x| try w.fieldStr("value_before", x);
+    if (e.value) |x| try w.fieldStr("value", x);
     if (e.ioctl) |x| try w.fieldStr("ioctl", x);
     if (e.fstype) |x| try w.fieldStr("fstype", x);
     if (e.for_op) |o| try w.fieldStr("for", @tagName(o));

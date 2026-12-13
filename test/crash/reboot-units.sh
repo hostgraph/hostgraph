@@ -8,7 +8,11 @@
 #          link, the recovery disables a and stops it (cancels the job).
 # After the boot: a disabled and inactive, b enabled and started (its
 # enablement went back), c unmasked, d inactive, the /run drop-in gone
-# with the boot, the files restored, no pending marker.
+# with the boot, the files restored, no pending marker. The session also
+# wrote /etc/sysctl.d/99-hgt-rbr.conf and set vm.vfs_cache_pressure: the
+# boot unit (Before=systemd-sysctl.service) removes the file before
+# systemd-sysctl applies the files, so the value after the boot is the
+# one before the session; the rollback writes no value after a reboot.
 # Manual (it crashes the machine), from the driver after
 # `test/remote.sh ALIAS <any scenario>` copied the binary and test/:
 #   ssh ALIAS bash /root/hostgraph/test/crash/reboot-units.sh arm bin|nobin [late|early]
@@ -24,6 +28,8 @@ U=hgt-rbr
 UD=/usr/local/lib/systemd/system
 E=/etc/hostgraph-test/rbr
 NOBIN=/var/tmp/hg-rbr-nobin
+CONF=/etc/sysctl.d/99-hgt-rbr.conf
+K=/proc/sys/vm/vfs_cache_pressure
 die() { echo "FAIL: $*"; exit 1; }
 
 cleanup() {
@@ -33,7 +39,9 @@ cleanup() {
         systemctl disable $U-$x.service > /dev/null 2>&1 || true
     done
     rm -f $UD/$U-*.service
-    rm -rf /run/systemd/system/$U-* "$E" "$W" "$NOBIN" /var/tmp/hg-rbr-mode
+    rm -f $CONF
+    [ -f /var/tmp/hg-rbr-sysctl ] && cat /var/tmp/hg-rbr-sysctl > $K
+    rm -rf /run/systemd/system/$U-* "$E" "$W" "$NOBIN" /var/tmp/hg-rbr-mode /var/tmp/hg-rbr-sysctl
     rmdir /etc/hostgraph-test 2> /dev/null || true
     if [ -e /var/tmp/hg-rbr-made-ud ]; then rmdir $UD ${UD%/*} 2> /dev/null; rm -f /var/tmp/hg-rbr-made-ud; fi
     systemctl daemon-reload
@@ -48,6 +56,9 @@ arm)
     cleanup > /dev/null
     [ -d $UD ] || { mkdir -p $UD && touch /var/tmp/hg-rbr-made-ud; }
     echo "$mode $when" > /var/tmp/hg-rbr-mode
+    cat $K > /var/tmp/hg-rbr-sysctl
+    v=137
+    [ "$(cat $K)" = 137 ] && v=138
     for x in a b c d; do
         printf '[Unit]\nDescription=Hostgraph reboot test %s\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' $x > $UD/$U-$x.service
     done
@@ -62,6 +73,7 @@ arm)
         systemctl start $U-d.service &&
         mkdir -p /run/systemd/system/$U-d.service.d &&
         printf '[Service]\nEnvironment=X=1\n' > /run/systemd/system/$U-d.service.d/x.conf &&
+        printf 'vm.vfs_cache_pressure = $v\n' > $CONF && sysctl -q -p $CONF &&
         for i in \$(seq 40); do echo changed > $E/f\$i; done" > "$W/session.out" 2>&1 || { cat "$W/session.out"; die "session"; }
     tx=$(ls "$ST/tx" | sort | tail -n 1)
     echo "$tx" > "$W/tx"
@@ -88,7 +100,7 @@ check)
     read -r mode when < /var/tmp/hg-rbr-mode
     for i in $(seq 60); do [ "$(systemctl is-system-running 2> /dev/null)" = starting ] || break; sleep 1; done
     echo "boot unit: $(systemctl show -p Result --value hostgraph-recover.service), ran: $(systemctl show -p ConditionResult --value hostgraph-recover.service)"
-    journalctl -b -u hostgraph-recover.service --no-pager | grep -E "units|rolled back|by rollback.sh|rollback.sh" | sed 's/^.*\]: //'
+    journalctl -b -u hostgraph-recover.service --no-pager | grep -E "units|sysctl|rolled back|by rollback.sh|rollback.sh" | sed 's/^.*\]: //'
     bad=0
     [ -z "$(ls /var/lib/hostgraph/pending 2> /dev/null)" ] || { echo "pending marker left"; bad=1; }
     [ "$(systemctl is-enabled $U-a.service)" = disabled ] || { echo "a: $(systemctl is-enabled $U-a.service), want disabled"; bad=1; }
@@ -100,6 +112,14 @@ check)
     systemctl is-active --quiet $U-d.service && { echo "d active"; bad=1; }
     [ ! -e /run/systemd/system/$U-d.service.d ] || { echo "/run drop-in back?"; bad=1; }
     for i in $(seq 40); do [ "$(cat "$E/f$i")" = "original $i" ] || { echo "f$i not restored"; bad=1; break; }; done
+    [ ! -e $CONF ] || { echo "$CONF not removed"; bad=1; }
+    # Boot order: no cycle broken, recovery done before systemd-sysctl.
+    journalctl -b --no-pager | grep -iE "ordering cycle|to break ordering cycle" && { echo "ordering cycle at boot"; bad=1; }
+    rd=$(systemctl show -p ExecMainExitTimestampMonotonic --value hostgraph-recover.service)
+    ss=$(systemctl show -p ExecMainStartTimestampMonotonic --value systemd-sysctl.service)
+    echo "recover done at ${rd}us, systemd-sysctl started at ${ss}us (monotonic)"
+    [ -n "$rd" ] && [ -n "$ss" ] && [ "$rd" -gt 0 ] && [ "$ss" -ge "$rd" ] || { echo "systemd-sysctl started before the recovery finished"; bad=1; }
+    [ "$(cat $K)" = "$(cat /var/tmp/hg-rbr-sysctl)" ] || { echo "vm.vfs_cache_pressure $(cat $K), want $(cat /var/tmp/hg-rbr-sysctl) (did systemd-sysctl apply the file before the rollback removed it?)"; bad=1; }
     [ $bad = 0 ] && echo "PASS $mode $when" || echo "FAIL $mode $when"
     ;;
 cleanup) cleanup ;;

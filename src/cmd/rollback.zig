@@ -33,6 +33,7 @@ const live = @import("../rollback/live.zig");
 const script = @import("../rollback/script.zig");
 const unitsrb = @import("../units/rb.zig");
 const systemd = @import("../units/systemd.zig");
+const sysctlrb = @import("../sysctl/rb.zig");
 const Value = model.Value;
 
 pub const usage_rollback =
@@ -508,7 +509,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     const p = planmod.plan(m, .{}) catch return EXIT_ERROR;
     if (p.refused) |why| {
         if (o.json) {
-            emitJson(a, m, p, null, id, null, 0, null, &.{}, null, null, EXIT_USAGE);
+            emitJson(a, m, p, null, id, null, 0, null, &.{}, null, null, null, EXIT_USAGE);
         } else sys.stderrPrint("hostgraph: rollback of {s} refused: {s}\n", .{ id, why });
         return EXIT_USAGE;
     }
@@ -531,6 +532,8 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         else => {},
     };
     var up = unitsrb.prepare(a, m, p, txdir, .{ .no_units = o.no_units, .at_boot = o.boot, .prev_dir = prev_dir });
+    // Kernel parameters: what the range wrote, and changes outside it.
+    var sp = sysctlrb.prepare(a, m, txdir, o.boot);
     r.boot_changed = !up.same_boot;
     r.crash = o.test_crash;
     if (o.resume_only) {
@@ -554,11 +557,16 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         keepTimesDecisions(&r, p, u.meta);
     }
 
-    const conflicts = r.check() catch |e| {
+    const file_conflicts = r.check() catch |e| {
         sys.stderrPrint("hostgraph: checking the plan failed: {s}\n", .{@errorName(e)});
         return EXIT_ERROR;
     };
-    if (conflicts > 0) nameLaterTransactions(a, &r, o.state_dir, ids, id);
+    if (file_conflicts > 0) nameLaterTransactions(a, &r, o.state_dir, ids, id);
+    // A kernel parameter changed after the session is a conflict too
+    // (forceable).
+    // (forced, it is something to do).
+    const sc_conf = if (o.mode == .force) 0 else sp.conflicts;
+    const conflicts = file_conflicts + sc_conf;
     var todo: usize = 0;
     for (r.status) |s| if (s.tag == .todo or s.tag == .forced) {
         todo += 1;
@@ -568,24 +576,26 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // not reinstalled): the run goes on to the packages.
     // So are unit actions without any file step (`systemctl enable x`).
     const units_todo = unitsrb.pending(&up);
-    const nothing = todo == 0 and unfinished == null and ((pk_items.len == 0 and !units_todo) or conflicts > 0);
+    const sysctl_todo = sp.todo() > 0;
+    const nothing = todo == 0 and unfinished == null and ((pk_items.len == 0 and !units_todo and !sysctl_todo) or conflicts > 0);
     if (o.dry_run or nothing or (conflicts > 0 and (o.mode == .stop or r.pkg_conflict != null))) {
         const code: u8 = if (conflicts > 0) EXIT_CONFLICTS else EXIT_OK;
         if (o.json) {
-            emitJson(a, m, p, r.status, id, null, conflicts, null, &.{}, null, unitsJson(a, &up), code);
+            emitJson(a, m, p, r.status, id, null, conflicts, null, &.{}, null, unitsJson(a, &up), sysctlJson(a, &sp), code);
             return code;
         }
         var txt: std.ArrayList(u8) = .empty;
-        header(&txt, a, m, p, id, r.zone, o.dry_run) catch return EXIT_ERROR;
+        header(&txt, a, m, p, id, r.zone, o.dry_run, sp.plan.actions.len) catch return EXIT_ERROR;
         txt.appendSlice(a, chain.rebuilt) catch {};
         packagesHeader(&txt, a, m, pk, pk_items);
         unitsrb.planText(&up, &txt, o.dry_run);
+        sysctlrb.planText(&sp, &txt);
         if (o.dry_run or o.verbose) {
             planmod.body(&txt, a, m, p, r.status, r.zone) catch return EXIT_ERROR;
             if (o.dry_run) txt.appendSlice(a, planmod.limits_text) catch {};
         } else planmod.problems(&txt, a, m, p, r.status, r.zone) catch return EXIT_ERROR;
-        const done = p.steps.len - todo - conflicts;
-        var forceable: usize = 0;
+        const done = p.steps.len - todo - file_conflicts;
+        var forceable: usize = sc_conf;
         for (r.status) |st| if (st.tag == .conflict and !st.unforceable) {
             forceable += 1;
         };
@@ -606,15 +616,23 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
                 if (forceable > 0) txt.print(a, "; --force also overwrites {s}", .{if (forceable == 1) "the one that can be forced" else "those that can be forced"}) catch {};
                 txt.append(a, '\n') catch {};
             }
-        } else if (todo == 0 and !o.dry_run) {
+        } else if (todo == 0 and !sysctl_todo and !o.dry_run) {
             txt.print(a, "nothing to do: {s}\n", .{if (done == p.steps.len) "every step is already done" else "no step can run"}) catch {};
         } else {
-            txt.print(a, "dry run: {d} to do, {d} already done, {d} conflict{s}{s}; nothing changed\n", .{ todo, done, conflicts, plural(conflicts), can }) catch {};
+            txt.print(a, "dry run: {d} to do, {d} already done, {d} conflict{s}{s}; nothing changed\n", .{ todo + sp.todo() - sc_conf, done + sp.plan.actions.len - sp.todo(), conflicts, plural(conflicts), can }) catch {};
         }
         out(txt.items);
         return code;
     }
-    return execute(gpa, a, o, m, p, &r, id, unfinished, chain.rebuilt, pk, pk_items, &up);
+    return execute(gpa, a, o, m, p, &r, id, unfinished, chain.rebuilt, pk, pk_items, &up, &sp);
+}
+
+fn sysctlJson(a: std.mem.Allocator, sp: *const sysctlrb.Prep) ?[]const u8 {
+    if (!sp.any()) return null;
+    var jb: std.ArrayList(u8) = .empty;
+    var w = json.W{ .buf = &jb, .gpa = a };
+    sysctlrb.writeJson(sp, &w) catch return null;
+    return jb.items;
 }
 
 fn unitsJson(a: std.mem.Allocator, up: *const unitsrb.Prep) ?[]const u8 {
@@ -776,14 +794,15 @@ fn packagesHeader(txt: *std.ArrayList(u8), a: std.mem.Allocator, m: *const model
 
 /// "rolling back bbbf5b (shell, root, started 2026-12-09 17:10 CET): 7 actions",
 /// with ` to checkpoint 1 "port changed"` before the colon for `--to`.
-fn header(txt: *std.ArrayList(u8), a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, id: []const u8, zone: anytype, dry: bool) !void {
+/// `extra`: actions beside the file steps (kernel parameters).
+fn header(txt: *std.ArrayList(u8), a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, id: []const u8, zone: anytype, dry: bool, extra: usize) !void {
     const kind = Value.str(m.meta.get("kind")) orelse "session";
     const user = if (m.meta.get("user")) |u| Value.str(u.get("name")) orelse "?" else "?";
     var tb: [64]u8 = undefined;
     const started = if (Value.str(m.meta.get("start"))) |st| planmod.localTs(&tb, zone, st) else "?";
     const to = if (script.checkpointOf(m)) |c| try std.fmt.allocPrint(a, " {s}", .{try script.checkpointText(a, c)}) else "";
     try txt.print(a, "{s} {s} ({s}, {s}, started {s}){s}: {d} action{s}\n", .{
-        if (dry) "rollback plan for" else "rolling back", control.shortId(id), kind, user, started, to, p.steps.len, plural(p.steps.len),
+        if (dry) "rollback plan for" else "rolling back", control.shortId(id), kind, user, started, to, p.steps.len + extra, plural(p.steps.len + extra),
     });
 }
 
@@ -970,6 +989,8 @@ const MetaW = struct {
     packages: ?[]const u8 = null,
     /// Unit actions (src/units/rb.zig), raw JSON.
     units: ?[]const u8 = null,
+    /// Kernel parameters (src/sysctl/rb.zig), raw JSON.
+    sysctl: ?[]const u8 = null,
 
     const Summary = struct { steps: usize, ran: usize, done: usize, skipped: usize, failed: usize, verified: usize, mismatches: usize };
 
@@ -1053,6 +1074,10 @@ const MetaW = struct {
             try w.key("units");
             try w.rawValue(uj);
         }
+        if (mw.sysctl) |sj| {
+            try w.key("sysctl");
+            try w.rawValue(sj);
+        }
         if (mw.summary) |s| {
             try w.key("summary");
             try w.beginObject();
@@ -1080,7 +1105,7 @@ fn cstr(b: []const u8) []const u8 {
     return b[0 .. std.mem.findScalar(u8, b, 0) orelse b.len];
 }
 
-fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, unfinished: ?Unfinished, rebuilt: []const u8, pk: ?txpkg.Result, pk_items: []pkgrb.Item, up: *unitsrb.Prep) u8 {
+fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, unfinished: ?Unfinished, rebuilt: []const u8, pk: ?txpkg.Result, pk_items: []pkgrb.Item, up: *unitsrb.Prep, sp: *sysctlrb.Prep) u8 {
     txmod.mkdirP(o.state_dir, 0o700) catch return refuse("cannot create {s}", .{o.state_dir});
     const lockp = std.fmt.allocPrintSentinel(a, "{s}/rollback.lock", .{o.state_dir}, 0) catch return EXIT_ERROR;
     const lockfd = sys.open(lockp, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o600) catch return refuse("cannot open {s}", .{lockp});
@@ -1122,7 +1147,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     if (!o.json) {
         var hl: std.ArrayList(u8) = .empty;
         if (unfinished) |u| hl.print(a, "resuming rollback {s}: ", .{control.shortId(u.id)}) catch {};
-        header(&hl, a, m, p, id, r.zone, false) catch {};
+        header(&hl, a, m, p, id, r.zone, false, sp.plan.actions.len) catch {};
         hl.appendSlice(a, rebuilt) catch {};
         packagesHeader(&hl, a, m, pk, pk_items);
         unitsrb.planText(up, &hl, false);
@@ -1234,6 +1259,15 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         if (up.sc != null) _ = systemd.save(gpa, rtx.dirfd, "systemd-after.txt");
     }
     mw.units = unitsJson(a, up);
+    // Kernel parameters last: a unit (re)started above may set some.
+    var sysctl_txt: std.ArrayList(u8) = .empty;
+    if (code == EXIT_OK) {
+        if (o.test_crash) |c| if (c.point == .before_sysctl) c.now();
+        sysctlrb.run(sp, &lg, o.mode);
+        lg.sysctlFinals() catch {};
+        sysctlrb.resultText(sp, &sysctl_txt);
+    }
+    mw.sysctl = sysctlJson(a, sp);
     var sum = MetaW.Summary{ .steps = p.steps.len, .ran = 0, .done = 0, .skipped = 0, .failed = 0, .verified = verified, .mismatches = mism.items.len };
     for (r.status) |s| switch (s.tag) {
         .ran, .forced => sum.ran += 1,
@@ -1242,7 +1276,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         .failed => sum.failed += 1,
         .todo => {},
     };
-    if (code == EXIT_OK and (sum.skipped > 0 or mism.items.len > 0 or !pkg_ok or !up.ok)) code = EXIT_INCOMPLETE;
+    if (code == EXIT_OK and (sum.skipped > 0 or mism.items.len > 0 or !pkg_ok or !up.ok or !sp.ok)) code = EXIT_INCOMPLETE;
     mw.summary = sum;
     mw.end = sys.clockRealtime();
     mw.exit_code = code;
@@ -1260,7 +1294,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     }
 
     if (o.json) {
-        emitJson(a, m, p, r.status, id, rtx.id, 0, verified, mism.items, mw.packages, mw.units, code);
+        emitJson(a, m, p, r.status, id, rtx.id, 0, verified, mism.items, mw.packages, mw.units, mw.sysctl, code);
         return code;
     }
     var txt: std.ArrayList(u8) = .empty;
@@ -1271,6 +1305,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     for (mism.items) |x| out(std.fmt.allocPrint(a, "verify: {s}: {s}\n", .{ x.path, x.why }) catch "");
     out(pkg_txt.items);
     out(units_txt.items);
+    out(sysctl_txt.items);
     const word = switch (code) {
         EXIT_OK => "rolled back",
         EXIT_INCOMPLETE => "rolled back with exceptions",
@@ -1344,6 +1379,7 @@ fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m:
         .name = name,
         .blobs = blobs,
         .units = unitsrb.scriptUnits(arena.allocator(), m, p, txdir),
+        .sysctl = sysctlrb.scriptData(arena.allocator(), m, txdir),
     });
     defer gpa.free(text);
     var nb: [64]u8 = undefined;
@@ -1510,7 +1546,9 @@ pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
         \\Description=Hostgraph: resume interrupted rollbacks
         \\DefaultDependencies=no
         \\After=local-fs.target
-        \\Before=sysinit.target shutdown.target
+        \\# Restored /etc/sysctl.d files are in place before systemd-sysctl
+        \\# applies them (docs/rollback.md -> Sysctl).
+        \\Before=sysinit.target shutdown.target systemd-sysctl.service
         \\Conflicts=shutdown.target
         \\ConditionDirectoryNotEmpty={s}
         \\# Boot with hostgraph.norecover on the kernel command line (GRUB: e,
@@ -1704,15 +1742,15 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     return worst;
 }
 
-fn emitJson(a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, units: ?[]const u8, code: u8) void {
+fn emitJson(a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, units: ?[]const u8, sctl: ?[]const u8, code: u8) void {
     var buf: std.ArrayList(u8) = .empty;
     var w = json.W{ .buf = &buf, .gpa = a };
-    jsonInner(&w, m, p, status, id, rid, conflicts, verified, mism, pkgs, units, code) catch return;
+    jsonInner(&w, m, p, status, id, rid, conflicts, verified, mism, pkgs, units, sctl, code) catch return;
     buf.append(a, '\n') catch return;
     out(buf.items);
 }
 
-fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, units: ?[]const u8, code: u8) !void {
+fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, units: ?[]const u8, sctl: ?[]const u8, code: u8) !void {
     try w.beginObject();
     try w.fieldStr("txid", id);
     try w.fieldOptStr("rollback_txid", rid);
@@ -1787,6 +1825,10 @@ fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const plan
     if (units) |uj| {
         try w.key("units");
         try w.rawValue(uj);
+    }
+    if (sctl) |sj| {
+        try w.key("sysctl");
+        try w.rawValue(sj);
     }
     try w.fieldInt("exit", code);
     try w.endObject();

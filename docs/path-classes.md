@@ -103,8 +103,8 @@ list; never daemon state:
 
 | Directory | What | Step |
 |---|---|---|
-| `/run/systemd/system` | runtime unit files and drop-ins (`systemctl edit --runtime`, `systemctl set-property --runtime`) | 11 (now) |
-| `/run/sysctl.d` | sysctl settings | 12 |
+| `/run/systemd/system` | runtime unit files and drop-ins (`systemctl edit --runtime`, `systemctl set-property --runtime`) | 11 (in the list) |
+| `/run/sysctl.d` | sysctl settings (systemd-sysctl reads them) | 12 (in the list) |
 | `/run/systemd/network` | networkd configuration | 13 |
 | `/run/tmpfiles.d` | tmpfiles.d entries | with the step that needs it |
 | `/run/udev/rules.d` | udev rules | with the step that needs it |
@@ -191,7 +191,7 @@ hg-u24 and hg-deb13, and from the packages' documentation). Verdicts:
 | `/var/cache/bind` (Debian's `named` working directory; not on the test machines) | `cache` | `cache`. Secondary zones and dynamic-zone journals are a DNS server's data: never restored, which is also what `app-data` would do. |
 | `~/.cache/**` | `cache` | `cache` (XDG). |
 | `/run/**`, `/var/run`, `/var/lock`, `/dev/shm` | `runtime` | `runtime`. Gone at reboot. |
-| runtime configuration in `/run`: `/run/systemd/system`, `/run/systemd/network` (`netplan generate` writes both), `/run/modprobe.d`, `/run/tmpfiles.d`, `/run/sysctl.d`, `/run/udev/rules.d` | `runtime` | `runtime` for now. Mostly regenerated from `/etc` (netplan, systemd generators), so restoring `/etc` is the fix; after a reboot a restorable `/run` file would be a regenerated one and every rollback would stop on conflicts there. Proposed for steps 11 and 13: restore them only while the boot is the same (`boot_id`), like network state. |
+| runtime configuration in `/run`: `/run/systemd/system`, `/run/systemd/network` (`netplan generate` writes both), `/run/modprobe.d`, `/run/tmpfiles.d`, `/run/sysctl.d`, `/run/udev/rules.d` | `runtime` | `run-config` for `/run/systemd/system` (step 11) and `/run/sysctl.d` (step 12), restored only while the boot is the same (`boot_id`); the rest `runtime` for now (`/run/systemd/network` with step 13). Mostly regenerated from `/etc` (netplan, systemd generators), so restoring `/etc` is the fix; after a reboot a restorable `/run` file would be a regenerated one and every rollback would stop on conflicts there. |
 | lock names: `lock`, `Lock`, `lock-frontend`, `*.lock`, `*.lck` (`/etc/.pwd.lock`, `/var/lib/dpkg/lock*`, `/var/lib/snapd/state.lock`, ...) | `runtime` | `runtime`, but **project dependency lock files are `system`** (`Cargo.lock`, `composer.lock`, ...: content, not locks). A lock name inside a cache or log tree now takes the tree's class. |
 | `/var/lib/dpkg/alternatives/**`; `/etc/alternatives/**` | `dpkg-db`; `system` | unchanged: both restored. |
 | `/var/lib/ucf/**` (`hashfile`, `registry`: checksums of conffiles that ucf manages) | `system` | `system` (restored file by file). Package state: proposed to join `dpkg-db` with step 10, so it comes back with the conffiles it describes or not at all. |

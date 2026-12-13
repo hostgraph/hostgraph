@@ -91,8 +91,9 @@ One JSON object per line, schema versioned (`"v":1`). Minimum fields:
 - `chain`: process ancestry from the session root, built from execve events.
 - `op`: `exec`, `create`, `write`, `truncate`, `unlink`, `rename`, `mkdir`,
   `rmdir`, `chmod`, `chown`, `link`, `symlink`, `setxattr`, `setattr`,
-  `utimes`, `denied`, `uncaptured` (we saw it but could not save the
-  original, with a reason); session markers `checkpoint`, `step` (with the
+  `utimes`, `sysctl` (a kernel parameter under `/proc/sys`, with `key`
+  and `value_before`), `denied`, `uncaptured` (we saw it but could not
+  save the original, with a reason); session markers `checkpoint`, `step` (with the
   typed line), `step_end`; rollback data `identity` (a created object's
   identity, learned after the create), `held` (a file open for writing
   across a checkpoint, saved then), `final` (per touched path, its state at
@@ -135,6 +136,8 @@ reads events. Never add a feature that bypasses the event log.
   debs/              # .debs (version before the session) of packages whose files were not all saved
   systemd-before.txt # units' state (list-units + unit links) at start; -after.txt at end,
                      #   systemd-cp-N.txt at checkpoint N (rollback of units, 2b step 11)
+  sysctl-before.txt  # /proc/sys values at start; -after.txt at end, sysctl-cp-N.txt at
+                     #   checkpoint N (changes outside the tree, 2b step 12)
   rollback.sh        # POSIX sh, coreutils (+ dpkg, systemctl in 2b); written at session end
   rollback-to-N.sh   # one per checkpoint N: the plan of `rollback --to N`
 /var/lib/hostgraph/tx/<rollback txid>/       # a rollback is a transaction too (kind "rollback", rolls_back):
@@ -296,6 +299,12 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
   affects; only units the session named or whose files change are
   started or stopped; active states only within the session's boot
   (`docs/rollback.md` -> Units).
+- **Kernel parameters last** (2b step 12): after the units, each key
+  the session wrote goes back when its live value is the one the
+  session left (else a conflict, as for files); keys changed outside the
+  tree (snapshots) only if a step started or reloaded a service; nothing written
+  after a reboot (the boot unit runs before systemd-sysctl)
+  (`docs/rollback.md` -> Sysctl).
 - **Every inverse step is conditional**: it runs only if the current state
   matches the post-state the event leads us to expect (existence, inode,
   size/hash); otherwise it is skipped and reported. This handles syscalls
@@ -399,6 +408,11 @@ src/
     end.zig             # session end: meta.json `packages` (diff + debs)
     rb.zig              # rollback: dpkg locks, reinstall from debs/, dpkg checks, app-data and
                         #   process reports
+  sysctl/
+    sysctl.zig          # /proc/sys keys and paths, value read and compare, snapshots (take, save, parse)
+    plan.zig            # pure: what a rollback writes back (written keys, outside changes, D6), verdicts
+    rb.zig              # rollback: plan against the live host, write and read back, report, JSON;
+                        #   rollback.sh's sysctl data
   units/
     systemd.zig         # pure: unit snapshots (list-units + links), unit plan (stop, enablement,
                         #   start; D6 attribution), unit of a path; take/save the snapshot

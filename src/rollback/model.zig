@@ -57,6 +57,7 @@ pub const Op = enum {
     final,
     rb_done,
     rb_skipped,
+    sysctl,
     unknown,
 };
 
@@ -154,6 +155,24 @@ pub const Checkpoint = struct {
 };
 
 /// Which events a model replays (step 7).
+/// A kernel parameter the range wrote (op `sysctl`, step 12).
+pub const Sysctl = struct {
+    /// /proc/sys/... and the dotted key.
+    path: []const u8,
+    key: []const u8,
+    /// The value before the range (its first event); null when that
+    /// event is `uncaptured` (`why`).
+    before: ?[]const u8 = null,
+    why: ?[]const u8 = null,
+    /// The value at the range's end: the first `value_before` after
+    /// `until`, an earlier rollback's `final`, or the session's `final`;
+    /// null: unknown (a crashed session).
+    end: ?[]const u8 = null,
+    end_known: bool = false,
+    of: u64,
+    step: u32,
+};
+
 pub const Range = struct {
     /// Only events after this seq: a checkpoint's (`--to`).
     after: ?u64 = null,
@@ -228,6 +247,17 @@ pub const Model = struct {
     /// argv of every `systemctl` the range ran (daemon clients: the units
     /// they name are the session's to act on, D6).
     systemctl: std.ArrayList([]const []const u8) = .empty,
+    /// Session steps that ran a daemon client (systemctl, service,
+    /// invoke-rc.d, deb-systemd-invoke), ascending: what PID 1 changed in
+    /// kernel parameters for them is the session's (D6).
+    daemon_steps: std.ArrayList(u32) = .empty,
+    /// Kernel parameters the range wrote, in the order first written.
+    sysctls: std.ArrayList(Sysctl) = .empty,
+
+    pub fn sysctlAt(m: *Model, path: []const u8) ?*Sysctl {
+        for (m.sysctls.items) |*x| if (std.mem.eql(u8, x.path, path)) return x;
+        return null;
+    }
 
     pub fn alloc(m: *Model) std.mem.Allocator {
         return m.arena.allocator();
@@ -562,9 +592,10 @@ const Replay = struct {
             if (try idKey(r.a, e.raw.get("id"))) |k| try r.inherited.put(r.a, k, {});
             if (e.path) |p| try r.inherited.put(r.a, p, {});
         }
+        const in = m.range.has(e.seq);
+        if (e.eff == .sysctl or (e.op == .final and e.raw.get("key") != null)) return r.sysctlEvent(e, in);
         // Events outside the range: labels only (and `final`, `identity`
         // below, which belong to objects of any range).
-        const in = m.range.has(e.seq);
         if (!in and e.op != .final and e.op != .identity and e.op != .step and e.op != .exec) return;
         // A file held open for writing at a checkpoint (its state then,
         // or why it could not be saved): `--to` takes it as the original
@@ -592,6 +623,10 @@ const Replay = struct {
                 if (in and argv.len > 0) {
                     const base = std.fs.path.basename(argv[0]);
                     if (std.mem.eql(u8, base, "systemctl")) try m.systemctl.append(r.a, argv);
+                    if (startsCode(argv)) {
+                        if (m.daemon_steps.items.len == 0 or m.daemon_steps.items[m.daemon_steps.items.len - 1] < e.step)
+                            try m.daemon_steps.append(r.a, e.step);
+                    }
                     for (not_covered_cmds) |c| if (std.mem.eql(u8, base, c)) {
                         try r.note(.not_covered, e, null, try std.fmt.allocPrint(r.a, "ran {s}: kernel modules, mounts and traffic control are not rolled back", .{base}));
                     };
@@ -730,6 +765,15 @@ const Replay = struct {
     /// place, expected from now on.
     fn laterFinals(r: *Replay, log: []const u8) !void {
         const m = r.m;
+        // Kernel parameters the earlier rollback wrote: the value it left.
+        var sit = std.mem.splitScalar(u8, log, '\n');
+        while (sit.next()) |line| {
+            if (std.mem.indexOf(u8, line, "\"op\":\"final\"") == null or std.mem.indexOf(u8, line, "\"key\":") == null) continue;
+            const v = J.parse(r.a, line) catch continue;
+            const x = m.sysctlAt(Value.str(v.get("path")) orelse continue) orelse continue;
+            x.end = Value.str(v.get("value"));
+            x.end_known = true;
+        }
         var covered: std.AutoHashMapUnmanaged(u32, void) = .empty;
         var gone: std.ArrayList([]const u8) = .empty;
         var it = std.mem.splitScalar(u8, log, '\n');
@@ -772,6 +816,42 @@ const Replay = struct {
         }
     }
 
+    /// A `sysctl` event (or one `uncaptured` for it), or the `final` of a
+    /// /proc/sys path.
+    fn sysctlEvent(r: *Replay, e: *const Ev, in: bool) !void {
+        const m = r.m;
+        const path = e.path orelse return;
+        if (e.op == .final) {
+            m.has_final = true;
+            if (m.sysctlAt(path)) |x| if (!x.end_known) {
+                x.end = e.str("value");
+                x.end_known = true;
+            };
+            return;
+        }
+        if (in) {
+            if (m.sysctlAt(path) != null) return;
+            try m.sysctls.append(r.a, .{
+                .path = path,
+                .key = e.str("key") orelse path,
+                .before = if (e.op == .uncaptured) null else e.str("value_before"),
+                .why = if (e.op == .uncaptured) (e.str("reason") orelse "not captured") else null,
+                .of = e.seq,
+                .step = e.step,
+            });
+            if (e.op == .uncaptured) try r.note(.not_covered, e, path, try std.fmt.allocPrint(r.a, "sysctl {s}: {s}", .{ e.str("key") orelse path, e.str("reason") orelse "not captured" }));
+            return;
+        }
+        // After the range (it ends at a checkpoint an earlier rollback went
+        // back to): the first value recorded then is the one at its end.
+        if (m.range.until) |u| if (e.seq > u) if (m.sysctlAt(path)) |x| if (!x.end_known) {
+            if (e.str("value_before")) |v| {
+                x.end = v;
+                x.end_known = true;
+            }
+        };
+    }
+
     fn markUncaptured(r: *Replay, e: *const Ev, i: u32) void {
         const o = r.m.obj(i);
         if (e.op == .uncaptured and o.origin == .pre and o.uncaptured == null)
@@ -806,6 +886,62 @@ fn replay(m: *Model, later: []const []const u8) !void {
     var r = Replay{ .m = m, .a = m.alloc() };
     for (m.events) |*e| try r.event(e);
     for (later) |log| try r.laterFinals(log);
+    // A crashed session has no `final`: its end values stay unknown.
+}
+
+/// Programs that ask a daemon (PID 1, through D-Bus) to act for them.
+pub const daemon_clients = [_][]const u8{ "systemctl", "service", "invoke-rc.d", "deb-systemd-invoke" };
+
+/// Verbs of a daemon client that start or reload code outside the
+/// session (which may set kernel parameters, e.g. systemd-sysctl).
+const start_verbs = [_][]const u8{ "start", "restart", "reload", "try-restart", "reload-or-restart", "try-reload-or-restart", "force-reload", "condrestart", "isolate" };
+
+fn isStartVerb(x: []const u8) bool {
+    for (start_verbs) |v| if (std.mem.eql(u8, x, v)) return true;
+    return false;
+}
+
+/// An exec of a daemon client that starts or reloads something: a
+/// systemctl start-like verb (or enable/reenable with --now), or
+/// service/invoke-rc.d/deb-systemd-invoke with such an action. Read-only
+/// calls (`systemctl status`, `is-active`, `show`) are not.
+pub fn startsCode(argv: []const []const u8) bool {
+    if (argv.len < 2) return false;
+    const base = std.fs.path.basename(argv[0]);
+    if (std.mem.eql(u8, base, "systemctl")) {
+        var now = false;
+        for (argv[1..]) |x| if (std.mem.eql(u8, x, "--now")) {
+            now = true;
+        };
+        for (argv[1..]) |x| {
+            if (x.len > 0 and x[0] == '-') continue;
+            if (isStartVerb(x)) return true;
+            return now and (std.mem.eql(u8, x, "enable") or std.mem.eql(u8, x, "reenable") or std.mem.eql(u8, x, "unmask"));
+        }
+        return false;
+    }
+    for (daemon_clients[1..]) |dc| if (std.mem.eql(u8, base, dc)) {
+        for (argv[1..]) |x| if (isStartVerb(x)) return true;
+        return false;
+    };
+    return false;
+}
+
+test "startsCode" {
+    const t = std.testing;
+    try t.expect(startsCode(&.{ "/usr/bin/systemctl", "restart", "systemd-sysctl" }));
+    try t.expect(startsCode(&.{ "systemctl", "--no-block", "start", "x" }));
+    try t.expect(startsCode(&.{ "systemctl", "enable", "--now", "x" }));
+    try t.expect(!startsCode(&.{ "systemctl", "enable", "x" }));
+    try t.expect(!startsCode(&.{ "systemctl", "status", "x" }));
+    try t.expect(!startsCode(&.{ "systemctl", "is-active", "--quiet", "x" }));
+    try t.expect(!startsCode(&.{ "systemctl", "show", "-p", "MainPID", "x" }));
+    try t.expect(startsCode(&.{ "service", "nginx", "reload" }));
+    try t.expect(!startsCode(&.{ "service", "nginx", "status" }));
+    try t.expect(startsCode(&.{ "invoke-rc.d", "--quiet", "procps", "restart" }));
+    try t.expect(startsCode(&.{ "deb-systemd-invoke", "start", "x.service" }));
+    try t.expect(!startsCode(&.{ "deb-systemd-invoke", "stop", "x.service" }));
+    try t.expect(!startsCode(&.{"systemctl"}));
 }
 
 // ------------------------------------------------------------------ tests

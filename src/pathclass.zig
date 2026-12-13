@@ -120,6 +120,7 @@ pub const package_state = [_][]const u8{
 /// sockets, generated units) is not configuration and stays runtime.
 pub const run_config_dirs = [_][]const u8{
     "/run/systemd/system", // `systemctl --runtime`, runtime unit files and drop-ins
+    "/run/sysctl.d", // runtime sysctl settings (systemd-sysctl reads them)
 };
 
 /// Dependency lock files of software projects (`<name>.lock`): content,
@@ -282,6 +283,7 @@ test classify {
     try t.expectEqual(Class.dpkg_db, classify("/var/lib/systemd/deb-systemd-helper-masked/x.service"));
     try t.expectEqual(Class.system, classify("/var/lib/systemd/timers/stamp-x.timer"));
     try t.expectEqual(Class.run_config, classify("/run/systemd/system/x.service.d/override.conf"));
+    try t.expectEqual(Class.run_config, classify("/run/sysctl.d/99-x.conf"));
     try t.expectEqual(Class.runtime, classify("/run/systemd/transient/run-x.service"));
     try t.expectEqual(Class.runtime, classify("/run/systemd/generator/x.mount"));
     try t.expect(!recordOnly(.run_config));

@@ -657,15 +657,18 @@ fn scriptRestarts(pp: *Prep, m: *const model.Model, p: planmod.Plan) []const Scr
     if (m.meta.get("packages")) |pk| for (txpkg.readChanges(a, pk) catch &.{}) |ch|
         pkgs.append(a, .{ ch.name, ch.arch, std.fmt.allocPrint(a, "its package {s} changed", .{ch.name}) catch continue }) catch {};
     conffileOwners(a, &restored, &pkgs);
+    for (ucfRegistry(a)) |e| if (restored.contains(e[1]))
+        pkgs.append(a, .{ e[0], "", std.fmt.allocPrint(a, "{s} of its package {s} put back", .{ e[1], e[0] }) catch continue }) catch {};
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (pkgs.items) |pk| {
         const key = std.fmt.allocPrint(a, "{s}:{s}", .{ pk[0], pk[1] }) catch continue;
         if ((seen.getOrPut(a, key) catch continue).found_existing) continue;
-        if (!validPkg(pk[0]) or !validPkg(pk[1])) continue;
+        if (!validPkg(pk[0]) or (pk[1].len > 0 and !validPkg(pk[1]))) continue;
         for ([_][]const u8{
             std.fmt.allocPrint(a, "/var/lib/dpkg/info/{s}.list", .{pk[0]}) catch continue,
-            std.fmt.allocPrint(a, "/var/lib/dpkg/info/{s}:{s}.list", .{ pk[0], pk[1] }) catch continue,
+            if (pk[1].len > 0) std.fmt.allocPrint(a, "/var/lib/dpkg/info/{s}:{s}.list", .{ pk[0], pk[1] }) catch continue else "",
         }) |lp| {
+            if (lp.len == 0) continue;
             const text = view.readAll(a, lp, 256 << 20) catch continue;
             var it = std.mem.splitScalar(u8, text, '\n');
             while (it.next()) |line| if (topUnitFile(line)) |u| add(a, &out, &index, pp, u, pk[2], false);
@@ -678,6 +681,26 @@ fn validPkg(x: []const u8) bool {
     if (x.len == 0) return false;
     for (x) |c| if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '+' or c == '-')) return false;
     return true;
+}
+
+/// ucf's registry (`/var/lib/ucf/registry`, "PACKAGE PATH" per line):
+/// configuration files a package manages through ucf, not dpkg.
+fn ucfRegistry(a: std.mem.Allocator) []const [2][]const u8 {
+    const text = view.readAll(a, "/var/lib/ucf/registry", 16 << 20) catch return &.{};
+    return ucfParse(a, text);
+}
+
+fn ucfParse(a: std.mem.Allocator, text: []const u8) []const [2][]const u8 {
+    var out: std.ArrayList([2][]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        var f = std.mem.tokenizeAny(u8, line, " \t");
+        const pkg = f.next() orelse continue;
+        const path = f.rest();
+        if (path.len == 0 or path[0] != '/') continue;
+        out.append(a, .{ pkg, path }) catch {};
+    }
+    return out.items;
 }
 
 /// Packages (name, arch, why) whose conffiles (`/var/lib/dpkg/status`,
@@ -790,8 +813,12 @@ fn packageFiles(a: std.mem.Allocator, blocks: []const std.StringHashMapUnmanaged
     return out;
 }
 
-/// A restored path the package's file list names (its info/*.list).
+/// A restored path the package's file list names (its info/*.list), or
+/// one ucf manages for it (its registry: configuration files such as
+/// sshd_config that are no conffile).
 fn packageHit(a: std.mem.Allocator, pkg: []const u8, restored: *const std.StringHashMapUnmanaged(void)) ?[]const u8 {
+    const base = if (std.mem.findScalar(u8, pkg, ':')) |c| pkg[0..c] else pkg;
+    for (ucfRegistry(a)) |e| if (std.mem.eql(u8, e[0], base) and restored.contains(e[1])) return e[1];
     for (pkg) |c| if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '+' or c == '-' or c == ':')) return null;
     const lp = std.fmt.allocPrint(a, "/var/lib/dpkg/info/{s}.list", .{pkg}) catch return null;
     const text = view.readAll(a, lp, 256 << 20) catch return null;
@@ -866,4 +893,13 @@ test "conffile owners" {
     try std.testing.expectEqualStrings("nginx-common", out.items[0][0]);
     try std.testing.expectEqualStrings("all", out.items[0][1]);
     try std.testing.expectEqualStrings("/etc/nginx/old.conf of its package nginx-common put back", out.items[0][2]);
+}
+
+test "ucf registry" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const r = ucfParse(arena.allocator(), "openssh-server \t /etc/ssh/sshd_config\nbad\nx relative\n");
+    try std.testing.expectEqual(@as(usize, 1), r.len);
+    try std.testing.expectEqualStrings("openssh-server", r[0][0]);
+    try std.testing.expectEqualStrings("/etc/ssh/sshd_config", r[0][1]);
 }

@@ -40,6 +40,7 @@ const meta = @import("meta.zig");
 const fsmap = @import("../tx/fsmap.zig");
 const Stats = @import("../tx/stats.zig").Stats;
 const pathclass = @import("../pathclass.zig");
+const sysctl = @import("../sysctl/sysctl.zig");
 
 const Event = event.Event;
 const Op = event.Op;
@@ -550,6 +551,13 @@ pub const Handler = struct {
             _ = h.emit(ev, false) catch {};
             h.stats.final_events += 1;
         }
+        // A key under /proc/sys: its value now.
+        if (sysctl.relOf(path)) |rel| {
+            ev.key = sysctl.keyOf(a, rel) catch null;
+            ev.value = sysctl.readRel(a, rel);
+            if (ev.value == null) ev.reason = "unreadable";
+            return;
+        }
         const pz = a.dupeSentinel(u8, path, 0) catch return;
         const fd = sys.open(pz, sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch {
             if (sys.last_errno != sys.ENOENT and sys.last_errno != sys.ENOTDIR)
@@ -947,6 +955,60 @@ const Call = struct {
         return .cont;
     }
 
+    /// An open for writing under /proc/sys (step 12): op `sysctl` with the
+    /// key and, on the first touch per capture interval, the value before
+    /// (synced, as an original). A value that cannot be read (a write-only
+    /// key: an action such as `vm.drop_caches`), one over 4 KiB, or a writer
+    /// in other namespaces than the supervisor's (it would read another
+    /// value) is `uncaptured` with the reason (invariant 3).
+    fn sysctlWrite(c: *Call, ev_in: Event, t: *Target, rel: []const u8) Verdict {
+        var ev = ev_in;
+        ev.op = .sysctl;
+        ev.path = t.path;
+        ev.key = sysctl.keyOf(c.arena(), rel) catch null;
+        if (c.h.priorOf(t.path)) |p| {
+            ev.prior = p;
+            _ = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
+            return .cont;
+        }
+        const other = if (sysctl.namespaceOf(rel)) |ns| c.otherNamespace(ns) else false;
+        const why: ?[]const u8 = if (other)
+            std.fmt.allocPrint(c.arena(), "sysctl written from another {s} namespace: its value is not the host's", .{sysctl.namespaceOf(rel).?}) catch "another namespace"
+        else blk: {
+            var pb: [48]u8 = undefined;
+            const buf = c.arena().alloc(u8, sysctl.max_value + 1) catch break :blk "out of memory";
+            switch (sysctl.read(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{t.fd}), buf)) {
+                .value => |v| {
+                    ev.value_before = c.arena().dupe(u8, v) catch null;
+                    break :blk null;
+                },
+                .unreadable => break :blk "write-only sysctl: an action, no value to put back",
+                .too_long => break :blk "sysctl value over 4 KiB: not saved",
+            }
+        };
+        if (why) |r| {
+            c.h.stats.uncaptured += 1;
+            ev.for_op = .sysctl;
+            ev.op = .uncaptured;
+            ev.reason = r;
+        }
+        const seq = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
+        c.h.mark(t.path, seq);
+        return .cont;
+    }
+
+    /// The calling process is in another namespace of kind `ns` (net,
+    /// uts, ipc, user, pid) than the supervisor. Unknown counts as another.
+    fn otherNamespace(c: *Call, ns: []const u8) bool {
+        var pb: [64]u8 = undefined;
+        var pb2: [64]u8 = undefined;
+        var mine: sys.Statx = undefined;
+        var theirs: sys.Statx = undefined;
+        sys.statx(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/self/ns/{s}", .{ns}), 0, &mine) catch return true;
+        sys.statx(sys.AT_FDCWD, sys.bufPrintZ(&pb2, "/proc/{d}/ns/{s}", .{ c.tid, ns }), 0, &theirs) catch return true;
+        return mine.ino != theirs.ino or mine.dev_major != theirs.dev_major or mine.dev_minor != theirs.dev_minor;
+    }
+
     /// `t` is a file the session gave a new name (`link`) whose original
     /// is not saved yet, and `op` changes it.
     fn firstChangeOfLinked(c: *Call, op: Op, t: *Target, ro: ?pathclass.Class) bool {
@@ -1092,6 +1154,7 @@ const Call = struct {
         if (flags & sys.O_CREAT != 0 and flags & sys.O_EXCL != 0) return .cont; // EEXIST
         switch (t.stx.mode & sys.S_IFMT) {
             sys.S_IFREG => {
+                if (t.fstype == 0x9fa0) if (sysctl.relOf(t.path)) |rel| return c.sysctlWrite(ev, t, rel);
                 ev.op = if (flags & sys.O_TRUNC != 0) .truncate else .write;
                 return c.touch(ev, t);
             },

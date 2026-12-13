@@ -5,7 +5,8 @@ refuse, and how an interrupted rollback is finished. Part of the rollback
 contract, like `docs/events.md` (the formats); the design and its history
 are in `docs/phases/phase-2.md`. Phase 2a: files, directories, links and
 their metadata. Phase 2b: packages (as files, with the package database;
-see Packages); systemd units, sysctl and network state follow.
+see Packages), systemd units (Units) and kernel parameters (Sysctl);
+network state follows.
 
 ## Commands
 
@@ -239,6 +240,11 @@ pending rollback at the next boot:
   `step N/M` about every 5 seconds while they work, so a long recovery
   is visible on the console.
 - Nothing pending: the unit does not run (`ConditionDirectoryNotEmpty`).
+- It is ordered before `systemd-sysctl.service`, so an `/etc/sysctl.d`
+  file the rollback restores or removes is in place before systemd-sysctl
+  applies the files (Sysctl). The cost: on every boot, systemd-sysctl
+  waits for `local-fs.target` (it has no such ordering of its own).
+  Checked for ordering cycles on systemd 255, 257 and 259.
 
 ### Skipping recovery for one boot
 
@@ -455,7 +461,8 @@ durable, nothing done), `after-temp-write` (an original's temp written),
 `after-end-times` (the end pass put directory times back),
 `before-pending-removal` (verified, marker still there), `before-units`
 (the marker and the rollback's snapshot are durable, no unit or file
-acted on).
+acted on), `before-sysctl` (files, packages and units done, no kernel
+parameter written).
 `--test-crash-wait FILE` waits (up to 60 s) at the point until FILE
 exists (the crash test removes the binary first). Used by
 `rb-resume`, `rb-checkpoint`, the crash test
@@ -580,7 +587,9 @@ units when it stops on a conflict) and after the pending marker:
    `ExecReload`, `EnvironmentFiles`, `WorkingDirectory`,
    `RootDirectory`, a file below its `ConfigurationDirectory` or
    `StateDirectory` (and the other `*Directory` settings), or a file of
-   the package that ships its unit file (`dpkg-query -S`, `info/*.list`).
+   the package that ships its unit file (`dpkg-query -S`, `info/*.list`;
+   also a file ucf manages for that package, such as `sshd_config`, from
+   `/var/lib/ucf/registry`).
    One `systemctl show` of every active service gives these (about 4 ms
    per service). Units this run started are not restarted again. A path
    counts when a step of this run (or of an interrupted earlier one)
@@ -636,8 +645,9 @@ writing it at every session end needs no `systemctl show` (about 4 ms
 per active service, `docs/notes.md` -> Units): services active at the
 session's end whose own unit file or drop-in it puts back, and services
 whose unit file a package ships when it puts back a file of that
-package: a package the session changed, or the owner of a restored
-conffile (dpkg's status, `Conffiles:`). A service whose `ExecStart*`,
+package: a package the session changed, the owner of a restored
+conffile (dpkg's status, `Conffiles:`), or the package ucf manages a
+restored file for (`/var/lib/ucf/registry`). A service whose `ExecStart*`,
 `EnvironmentFiles`, `WorkingDirectory` or `*Directory` names a restored
 path, and that neither rule reaches, is restarted by the binary only.
 After a reboot it skips restarts that only configuration in `/run`
@@ -660,6 +670,79 @@ Limits:
   `--global`, `/etc/systemd/user`) are not covered.
 - `systemctl edit` writes its drop-in itself: captured and restored like
   any file (in `/run` as `run-config`), with a restart of the unit.
+
+## Sysctl
+
+Kernel parameters go back with the files (phase 2, step 12). A session
+that opens a file under `/proc/sys` for writing (`sysctl -w`, `sysctl
+-p`, `echo > /proc/sys/...`) records op `sysctl` with the key and its
+value before, synced before the write continues, like a saved original
+(`docs/events.md` -> Ops); `final` records each key's value at the end.
+A parameter set outside the session's tree (systemd-sysctl, a daemon)
+is in no event, so a session also takes snapshots of `/proc/sys`:
+`sysctl-before.txt`, `sysctl-after.txt`, `sysctl-cp-N.txt` (7-15 ms
+each for about 1000 keys, `docs/notes.md` -> Sysctl).
+
+**What goes back.**
+
+- A key the session wrote: its value before the session (or the
+  checkpoint, for `--to`), when the live value is the one the session
+  left (its `final`, or the next event's `value_before` for `--to`).
+  Already at the value before: done. Any other live value is a conflict,
+  as for a file: the rollback stops before changing anything (exit 3),
+  `--skip-conflicts` leaves the key (exit 4), `--force` writes it. A
+  crashed session left no `final`: the value it left is unknown, a
+  conflict that `--force` overrides.
+- A key that changed between the start and end snapshots without an
+  event (D6, as for units): written back when a step of the range
+  started or reloaded a service (`systemctl start`, `restart`, `reload`
+  and the like, `enable --now`; `service`, `invoke-rc.d`,
+  `deb-systemd-invoke` with such an action; not `systemctl status`,
+  `show` or `is-active`), e.g. `systemctl restart systemd-sysctl` after
+  a new `/etc/sysctl.d` file; if it changed again after the session, it
+  is left and reported. Otherwise it is reported, not touched: "changed
+  during the session, not by the session (no step started or reloaded a
+  service), left as it is", and only if it is still changed at the end
+  of the rollback (a side effect of a key put back, such as
+  `net.ipv4.ip_forward` setting `conf.*.forwarding`, is back too). Keys
+  that appeared or disappeared (a module loaded, an interface added) are
+  ignored.
+- Not covered (reported): write-only keys (actions such as
+  `vm.drop_caches`, `vm.compact_memory`: nothing to put back), values
+  over 4 KiB, and writes of a per-namespace key from another namespace
+  than the supervisor's (`unshare -n sysctl -w net.ipv4.ip_forward=1`:
+  the value is that namespace's, not the host's; net keys, uts
+  `kernel.hostname`/`domainname`, ipc `kernel.shm*`/`msg*`/`sem*` and
+  `fs.mqueue.*`, user `user.*`). A host-wide key (`vm.*`) written from
+  another namespace is the host's and goes back.
+
+**Order.** Last, after the files, packages and units: a unit started or
+restarted may set parameters itself (systemd-sysctl applies every
+file). Each write is logged first (op `sysctl` in the rollback's log:
+`value_before` the live value, `value` the one written; synced, D3),
+then read back: a value the kernel changes or refuses is "setting it
+back failed" (exit 4). Values compare with whitespace collapsed
+(`kernel.printk` reads `4\t4\t1\t7`). Keys are written by path, never
+through the dotted name (a key with a `.` in a component, such as an
+interface name `eth0.100`, is a path).
+
+**After a reboot** (`boot_id` differs from the session's) nothing is
+written: the reboot reset the runtime values, and the files the rollback
+restores apply at boot. At boot (the boot unit, ordered before
+systemd-sysctl, Recovery at boot) that is all there is to it. A rollback
+run by hand after a reboot says that the restored files apply at the
+next boot (or now with `sysctl --system`) and lists each key the session
+wrote whose live value is not the one before it ("now X, Y before the
+session (not written back)"): typically a value the session's own
+`/etc/sysctl.d` file set again at boot. `sysctl --system` does not reset
+a key whose file the rollback removed. The exit code stays 0.
+
+`rollback.sh` does the same: its data is the plan as the binary
+computes it when the script is written (keys, values, the end values,
+whether a change was outside the tree), checked against the live value
+before each write; conflicts count in its first pass, writes come after
+its units. A `--to` run of `rollback.sh` leaves no record (Chains):
+after it, a full `rollback.sh` sees its values as conflicts.
 
 ## Limits
 
@@ -690,7 +773,9 @@ what it leaves as it is and what it does not cover.
   moved only as part of its directory has none.
 - Record-only ioctls (btrfs subvolumes and snapshots, labels, fs-verity,
   encryption policy, ...), kernel modules, mounts and traffic control are
-  recorded, not rolled back.
+  recorded, not rolled back. Kernel parameters set through a netlink or
+  ioctl interface rather than `/proc/sys` (e.g. `ip link set mtu`) are
+  network state (step 13).
 - `syncfs` barriers make a rollback slow on a host with heavy unrelated
   writes (Batches).
 - After a rollback `rollback.sh` finished, a later rollback treats paths

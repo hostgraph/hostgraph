@@ -42,6 +42,7 @@ const landlock = @import("../landlock.zig");
 const rollback_cmd = @import("../cmd/rollback.zig");
 const pkgend = @import("../pkg/end.zig");
 const units = @import("../units/systemd.zig");
+const sysctl = @import("../sysctl/sysctl.zig");
 const control = @import("control.zig");
 const shellrc = @import("shellrc.zig");
 const procs_mod = @import("procs.zig");
@@ -163,6 +164,9 @@ const Meta = struct {
     systemd_before: ?[]const u8 = null,
     systemd_after: ?[]const u8 = null,
     systemd_taken: bool = false,
+    /// Why a sysctl snapshot is missing (src/sysctl/sysctl.zig), if one is.
+    sysctl_before: ?[]const u8 = null,
+    sysctl_after: ?[]const u8 = null,
 
     fn write(m: *const Meta, gpa: std.mem.Allocator) void {
         var buf: std.ArrayList(u8) = .empty;
@@ -262,6 +266,11 @@ const Meta = struct {
             try w.beginObject();
             try w.fieldStr("before", m.systemd_before orelse "saved");
             if (m.end != null) try w.fieldStr("after", m.systemd_after orelse "saved");
+            try w.endObject();
+            try w.key("sysctl");
+            try w.beginObject();
+            try w.fieldStr("before", m.sysctl_before orelse "saved");
+            if (m.end != null) try w.fieldStr("after", m.sysctl_after orelse "saved");
             try w.endObject();
         }
         if (m.packages_json) |pj| {
@@ -390,6 +399,13 @@ const Ctl = struct {
                     const name = sys.bufPrintZ(&nb, "systemd-cp-{d}.txt", .{ctl.meta.checkpoints});
                     if (snapshotUnits(ctl.gpa, ctl.meta.tx, ctl.handler.stats, name)) |why|
                         sys.stderrPrint("hostgraph: checkpoint {d}: no unit snapshot ({s})\n", .{ ctl.meta.checkpoints, why });
+                }
+                // Kernel parameters at the checkpoint, likewise.
+                if (ctl.meta.sysctl_before == null) {
+                    var nb: [40]u8 = undefined;
+                    const name = sys.bufPrintZ(&nb, "sysctl-cp-{d}.txt", .{ctl.meta.checkpoints});
+                    if (snapshotSysctl(ctl.gpa, ctl.meta.tx, ctl.handler.stats, name)) |why|
+                        sys.stderrPrint("hostgraph: checkpoint {d}: no sysctl snapshot ({s})\n", .{ ctl.meta.checkpoints, why });
                 }
                 return .{ .text = std.fmt.bufPrint(out, "ok {d} {d}", .{ ctl.meta.checkpoints, seq }) catch "ok" };
             },
@@ -580,6 +596,8 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     // before the session runs; its absence is recorded, never fatal.
     meta.systemd_taken = true;
     meta.systemd_before = snapshotUnits(gpa, &tx, &stats, "systemd-before.txt");
+    // Kernel parameters (/proc/sys), for changes outside the tree (D6).
+    meta.sysctl_before = snapshotSysctl(gpa, &tx, &stats, "sysctl-before.txt");
     meta.write(gpa);
 
     // Writable inherited fds: writes through them are never seen.
@@ -767,6 +785,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     sys.close(listener);
     // Units at the end, before `finished`.
     meta.systemd_after = if (meta.systemd_before == null) snapshotUnits(gpa, &tx, &stats, "systemd-after.txt") else meta.systemd_before;
+    meta.sysctl_after = if (meta.sysctl_before == null) snapshotSysctl(gpa, &tx, &stats, "sysctl-after.txt") else meta.sysctl_before;
     // The end state of every touched path (rollback's expectations), then
     // one fdatasync for everything group-committed, before meta.json says
     // `finished`: a finished transaction always has its `final` events.
@@ -831,6 +850,16 @@ fn snapshotUnits(gpa: std.mem.Allocator, tx: *Tx, stats: *Stats, name: [*:0]cons
     if (why == null) {
         stats.systemd_snapshots += 1;
         stats.systemd_snapshot_ns += @import("../tx/stats.zig").monoNs() - t0;
+    }
+    return why;
+}
+
+fn snapshotSysctl(gpa: std.mem.Allocator, tx: *Tx, stats: *Stats, name: [*:0]const u8) ?[]const u8 {
+    const t0 = @import("../tx/stats.zig").monoNs();
+    const why = sysctl.save(gpa, tx.dirfd, name);
+    if (why == null) {
+        stats.sysctl_snapshots += 1;
+        stats.sysctl_snapshot_ns += @import("../tx/stats.zig").monoNs() - t0;
     }
     return why;
 }

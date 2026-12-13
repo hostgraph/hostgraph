@@ -40,6 +40,28 @@ pub const Options = struct {
     /// The unit actions (src/units/rb.zig decides them when the script is
     /// written; the script checks the live state before each).
     units: ?Units = null,
+    /// Kernel parameters (src/sysctl/rb.zig decides them; the script reads
+    /// the live value before each write).
+    sysctl: ?Sysctl = null,
+};
+
+/// A kernel parameter rollback.sh writes back: `rel` under /proc/sys,
+/// `want` while the live value is `end` (null: unknown, a conflict).
+pub const SysctlAct = struct {
+    rel: []const u8,
+    key: []const u8,
+    want: []const u8,
+    end: ?[]const u8,
+    external: bool,
+    reason: []const u8,
+};
+
+/// A change outside the session's tree it reports (if still there).
+pub const SysctlLeft = struct { rel: []const u8, key: []const u8, before: []const u8, why: []const u8 };
+
+pub const Sysctl = struct {
+    acts: []const SysctlAct = &.{},
+    left: []const SysctlLeft = &.{},
 };
 
 /// A unit action of rollback.sh. `had_only`, `want_only` (enablement):
@@ -277,6 +299,36 @@ const Gen = struct {
         try g.print("NUA={d}\n", .{n});
     }
 
+    fn sysctl(g: *Gen) !void {
+        const sc = g.o.sysctl orelse Sysctl{};
+        for (sc.acts, 0..) |x, n| {
+            try g.print("sc_{d}() {{ SR=", .{n});
+            try g.q(x.rel);
+            try g.w(" SK=");
+            try g.q(x.key);
+            try g.w(" SW=");
+            try g.q(x.want);
+            try g.w(" SE=");
+            try g.q(x.end orelse "");
+            try g.print(" SN={d} SX={d} SY=", .{ @intFromBool(x.end != null), @intFromBool(x.external) });
+            try g.q(x.reason);
+            try g.w("; }\n");
+        }
+        try g.print("NSC={d}\n", .{sc.acts.len});
+        for (sc.left, 0..) |l, n| {
+            try g.print("scl_{d}() {{ SR=", .{n});
+            try g.q(l.rel);
+            try g.w(" SK=");
+            try g.q(l.key);
+            try g.w(" SB=");
+            try g.q(l.before);
+            try g.w(" SY=");
+            try g.q(l.why);
+            try g.w("; }\n");
+        }
+        try g.print("NSCL={d}\n", .{sc.left.len});
+    }
+
     /// "trace, root, started 2026-12-10 19:18:42 UTC"
     fn title(g: *Gen) ![]const u8 {
         const m = g.m;
@@ -317,6 +369,7 @@ const Gen = struct {
         try g.assign("REFUSED", p.refused orelse "", "\n");
         try g.packages();
         try g.units();
+        try g.sysctl();
         try g.print("NSTEPS={d}\n", .{p.steps.len});
         try g.print("HAS_FINAL={d}\n", .{@intFromBool(m.has_final)});
         // Crashed sessions: a ctime at or after this changed after the
