@@ -201,6 +201,10 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
      `--fsync-interval` ms (default 50) and at session end. `--fsync all`
      syncs every event before its syscall continues. After a crash the log
      is always a prefix.
+   - `external` events (risk zone) answer no syscall: they become durable
+     with the next synced event, the checkpoint that found them, or the
+     session end; a crash before then leaves them unrecorded, and rollback
+     of a crashed session reports the zone's differences instead.
    - Rollback transactions follow the same rule (D3): a step's mutation of
      a name that existed when the rollback started is durable, with what
      it overwrites saved in the rollback's `undo/`, before the action;

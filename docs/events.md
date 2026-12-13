@@ -533,6 +533,13 @@ client runs are attributed to the session too (the time window is the
 only evidence); a session that crashed has no rescan: `rollback` reports
 the zone's differences from the pre-copy (kept) and restores none.
 
+Durability (invariant 1): an `external` event answers no syscall. It
+becomes durable with the next synced event, the checkpoint that found it
+(synced), or the session end; a crash before then leaves it unrecorded,
+and rollback of the crashed session reports the zone's differences
+instead. Its original is in `undo/`, synced, before the event is
+written, as for any captured original.
+
 ## Network state
 
 What a session changed in the network (phase 2 step 13) comes from the

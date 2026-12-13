@@ -47,7 +47,7 @@ purge() {
 # leaves, e.g. logs), then the package set must be as before.
 undo() {
     local rc=0
-    "$HG" rollback --state-dir "$work/state" "$1" > "$work/rollback.log" 2>&1 || rc=$?
+    "$HG" rollback --state-dir "$work/state" "${1##*/}" > "$work/rollback.log" 2>&1 || rc=$?
     case $rc in 0 | 4) ;; *) cat "$work/rollback.log" >&2; echo "rollback of $1: exit $rc" >&2; exit 1 ;; esac
     pkgset | diff -q - "$work/pkgs-before" > /dev/null || { echo "rollback did not restore the package set" >&2; exit 1; }
 }

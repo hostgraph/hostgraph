@@ -811,8 +811,9 @@ fsync of the tar and manifest is 10-40 ms: the next saving would be to
 start the command once the walk is done and sync in the background
 (durable by the session's first rescan; a crash before that loses the
 pre-copy, and the crashed session's rollback says the zone's
-differences could not be determined, where today it lists them). Not
-done: the approved design says durable at start.
+differences could not be determined, where today it lists them).
+Decided against by the maintainer: the tar stays synced at session
+start, crash safety is why it exists.
 
 Found while testing the implementation (all fixed, each with a test):
 
@@ -1379,6 +1380,43 @@ apt's hook through D-Bus, is reported and left running (D6). No
 `external` events in any of the four sessions (the units' links are
 deb-systemd-helper's, seen by seccomp); risk-zone rescan 9-12 ms, wait
 3-39 ms.
+
+`test/bench/apt-install.sh apache2 3` on hg-u24 6.8 after step 14 (risk
+zone on, every traced install undone by `hostgraph rollback`, checked
+against the package set; plain ones purged): plain 8.96 s, `--fsync
+group` 10.43 s (+1.47 s, +16%; +20% after step 11), `--fsync all` 27.60
+s; 9723 notifications, 13 originals copied, 163 fsyncs, handling 864 ms.
+The step-14 start (pre-copy beside the other snapshots) is lost in the
+run-to-run spread (group 10.28-10.63 s). The first run of the new
+cleanup failed: it passed the transaction's directory, not its id, and
+left apache2 installed (rolled back by hand, then fixed).
+
+### The 2b lockout Goal (phase 2, after step 15)
+
+`test/goal/lockout.sh` from the driver, safety net armed (heal at 4
+min, heal and reboot at 10 min), at the agreed time with the maintainer
+at the provider's console. Session over one SSH connection: `ufw delete
+allow 22/tcp` (the provider's Ubuntu rule; none on Debian 13), `ufw
+default deny incoming && ufw --force enable`, `exit`; a new SSH
+connection from the driver then times out; `hostgraph rollback` over the
+first connection (it survives); a new connection works again, ufw is
+inactive, `/etc/ufw` hashes equal the ones before (the SSH rule back).
+
+| Target | session step | rollback | result |
+|---|---|---|---|
+| hg-deb13 (6.12) | not recorded | not recorded | ok (an earlier agreed window, step 13 code; no Ubuntu-style SSH rule to delete) |
+| hg-sandbox (7.0) | 0.9 s | 18 actions: ip and ip6 filter (36 and 35 objects as before), ufw.service restarted, 4 sysctl keys back; 7 paths verified | ok |
+| hg-u24 (6.8) | 1.0 s | the same | ok |
+| hg-u24 (5.15) | 1.2 s | the same, plus `snapd.service` reported (stopped during the session by no step of it) | ok |
+
+Every run took about 23 s from arming to disarming; no heal fired. The
+`nf_log.*` keys ufw's logging fills are reported as changed during the
+session, not by it, and left as they are (D6). The Goal's second half,
+rules added outside the session survive, is not exercised by the script
+on the host: `rb-net-concurrent` shows it in a network namespace on every
+target (another process's chains in a table the session changes,
+during and after the session, survive; the same change to a chain the
+session changed is a conflict).
 
 ### For phase 2 (not now)
 
