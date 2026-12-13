@@ -26,6 +26,10 @@ tx/<txid>/
                    command starts; sysctl-after.txt at the end (before the `final`
                    events); sysctl-cp-N.txt at checkpoint N. Sessions only: a
                    rollback logs each value it writes (op `sysctl`)
+  net/before.txt   network kernel state at the start (firewall, links, addresses,
+                   routes, rules), synced before the command starts; net/after.txt
+                   at the end (before the `final` events), net/cp-N.txt at
+                   checkpoint N
   rollback.sh      mode 0700, written after meta.json at session end (`rollback TX
                    --script` rewrites it): the rollback plan as POSIX sh, reading
                    only `undo/` (invariant 4). Not part of the log: regenerated
@@ -61,6 +65,28 @@ change on an idle host (counters, random values: the list in
 `/proc/sys` in the supervisor's namespaces, i.e. the host's. Rollback
 uses them for changes made outside the session's tree (`docs/rollback.md`
 -> Sysctl).
+
+The `net/*.txt` files (`src/net/snapshot.zig`), of the supervisor's
+network namespace (the host's): the header `hostgraph net snapshot 1`,
+then per part a line `part<TAB>FILE<TAB>N<TAB>STATUS` followed by exactly
+N lines, the part's output as the tool printed it (N is 0 unless STATUS
+is `saved`; a last line without a newline gets one). Parts, in this
+order, each with its tool (found in PATH, run with `LC_ALL=C`, all at
+once) and the condition under which it is taken:
+
+| Part | Tool | Taken when |
+|---|---|---|
+| `nft.txt` | `nft -s list ruleset` | nf_tables is loaded (`/sys/module/nf_tables`): without it there is no rule, and listing would load it |
+| `iptables-nft.txt`, `ip6tables-nft.txt` | `iptables-nft-save`, `ip6tables-nft-save` | the same (the tables iptables-nft manages: their `nft` listing is lossy, `xt` matches `nft -f` cannot load) |
+| `iptables-legacy.txt`, `ip6tables-legacy.txt` | `ip[6]tables-legacy-save` | legacy tables are in use (`/proc/net/ip[6]_tables_names` not empty) |
+| `ipset.txt` | `ipset save` | ip_set is loaded |
+| `link.json`, `addr.json` | `ip -d -j link show`, `ip -j addr show` | always |
+| `rule4.json`, `rule6.json` | `ip -j -4/-6 rule show` | always |
+| `route4.json`, `route6.json` | `ip -j -4/-6 route show table all` | always |
+
+STATUS is `saved` or why not (`no nft`, `nf_tables not loaded (no
+rules)`, `nft failed (exit 1)`, ...). `meta.json` `net` repeats it per
+part.
 
 `txid` is `YYYYMMDDTHHMMSS.mmmZ-xxxxxx` (UTC start time + 6 random hex), so
 txids sort by start time. The 6 hex digits are the short id shown in the
@@ -381,6 +407,8 @@ events.
 | `held` | at a checkpoint, a file held open for writing | `fd`, `flags`, `before` (see Checkpoints). Synced |
 | `final` | at session end, once per touched path | `state` (see End state) |
 | `sysctl` | a kernel parameter: a file under `/proc/sys` opened for writing (`sysctl -w`, `echo > /proc/sys/...`) | `key` (dotted, `vm.swappiness`), `value_before` (its value when opened, trailing newline removed; `before: null`). Synced, like a captured original. The first open per capture interval; later ones carry `prior`. A write-only key (an action, e.g. `vm.drop_caches`), a value over 4 KiB, or a writer in another net, uts, ipc or user namespace than the supervisor (its value is not the host's) is `uncaptured` with `for: "sysctl"`, `key` and the reason. In rollback transactions: a value the rollback writes, `value_before` the live value it overwrites, `value` what it writes; synced before the write |
+| `net` | a process used an interface that changes network kernel state (step 13). Attribution only, group-committed: the state is in the `net/` snapshots | `via`: `netlink-route` or `netlink-netfilter` (`socket(AF_NETLINK, *, NETLINK_ROUTE / NETLINK_NETFILTER)`, at most once per process and protocol since its last exec: glibc opens route sockets for address lookups, so a socket is not a change), `iptables-legacy` / `ip6tables-legacy` (`setsockopt` table replace at `SOL_IP` / `SOL_IPV6`), `ioctl` (a socket ioctl that changes routes, links or addresses, named in `ioctl`: `SIOCADDRT`, `SIOCDELRT`, `SIOCSIF*`, `SIOCDIFADDR`, `SIOCADDMULTI`, `SIOCDELMULTI`, `SIOCBR*`, `SIOCSIFVLAN`), or `nf_tables` (a committed nf_tables transaction, D11: `gen`, its generation, and `tables`, the tables it touched as `"family name"`; `sys: "nf_tables"`). A commit by a process outside the session has `outside_pid` and `outside_name` (the event's `pid` is then the supervisor's, `step` 0, `chain` empty); `pid_from: "proc"` when the committer was known only through `/proc` (still running, in the session's cgroup). `path: null` |
+| `netstate` | at session end, before the `final` events: a network object that differs between `net/before.txt` and `net/after.txt` (see Network state) | `object` (its key), `source` (`nft`, `iptables_nft`, `legacy`, `ipset`, `link`, `addr`, `route`, `rule`), `change` (`added`, `removed`, `changed`), `by` (`process`, `step`, `steps`, `external`), `steps` (the session steps it is attributed to; none when external), `outside` (names of processes outside the session that also changed it, from nf_tables commits). `pid` is the supervisor's, `step` the single attributed step or 0, `path: null`. Group-committed |
 | `denied` | the supervisor refused the syscall with `EACCES` (writes beneath the state dir) | `for` (the op that was refused), `reason` |
 | `uncaptured` | the mutation happened (or may happen) but the original could not be saved | `for` (the op), `reason`; `before` with metadata when known |
 | `checkpoint` | `hostgraph checkpoint LABEL` inside the session | `n` (1, 2, ... per session), `label` (at most 256 bytes). `path: null`, `pid` and `step` are the caller's. Synced |
@@ -412,14 +440,76 @@ reflink ioctls on btrfs (kernels 5.15 to 7.0, scenario `ficlone`) and XFS
 `EBADF` unless the destination fd is open for writing and not `O_APPEND`;
 `FIDEDUPERANGE`, which root may run on a read-only destination, shares
 extents only between ranges whose content is already identical, so no
-content changes. Network ioctls (`SIOCADDRT`, `SIOCDELRT`, `SIOCSIF*`) come
-with phase 2 step 13 as `net` events (`via: "ioctl"`), for attribution.
+content changes. Network ioctls are `net` events (`via: "ioctl"`), only on a
+socket fd. Those that change state the snapshots do not cover are
+`uncaptured` with `for: "net"`, `via` and the reason: the ARP ioctls
+(`SIOCSARP`, `SIOCDARP`; `ioctl` names it) and the legacy arptables and
+ebtables table replaces (`via: "arptables-legacy"`, `"ebtables-legacy"`).
+
+nf_tables commits (`via: "nf_tables"`) come from the supervisor's
+subscription to the nf_tables multicast group (`NFNLGRP_NFTABLES`), not
+from a syscall: every commit in its network namespace ends with an
+`NFT_MSG_NEWGEN` carrying the committing pid, and the object messages
+before it name the tables. The subscription starts with the session when
+nf_tables is loaded, else at the session's first `NETLINK_NETFILTER`
+socket (before that socket's syscall continues; joining the group loads
+the module). Commits in another network namespace (`unshare -n`, `ip
+netns exec`) are not seen, and are not in the snapshots either. A
+commit that touches no object (an empty batch) is not recorded.
 
 An event is written before the syscall runs, so a syscall that then fails
 (e.g. `ENOENT`, `EACCES`) still has an event.
 
 Readers must ignore fields they do not know; new optional fields do not
 change `v`.
+
+## Network state
+
+What a session changed in the network (phase 2 step 13) comes from the
+snapshots, not from the log: `net/before.txt` and `net/after.txt` are
+parsed into objects (`src/net/diff.zig`), each with a key and a
+canonical text, and every object whose text differs (or that exists in
+only one of them) is a change. Only parts usable in both snapshots are
+compared (`saved`, or the kernel side absent: no rules); a part missing
+from either is not compared, and `meta.json` `net` says why.
+
+| Source | Keys | Text |
+|---|---|---|
+| `nft` | `table F T`, `chain F T C`, `set F T S` (maps too), `set F T S element E`, `KIND F T N` (other blocks, KIND one word: `counter`, `ct-helper`, ...) | the block's lines, trimmed (table: its own attributes); elements without `expires` |
+| `iptables_nft` | `table F T`, `chain F T C` (F `ip` or `ip6`; such a table is left out of the `nft` listing) | `:C POLICY` and its `-A` lines, counters dropped |
+| `legacy` | `legacy table F T`, `legacy chain F T C` | the same |
+| `ipset` | `ipset S`, `ipset S element E` | the `create` line, the element |
+| `link` | `link NAME` | type, MTU, master, parent link, MAC, queue length, alias, configuration flags (`UP`, `NOARP`, ...), link kind and its data |
+| `addr` | `addr NAME LOCAL/PLEN` | its configuration (no lifetimes); temporary and kernel link-local (fe80::/10, scope link) IPv6 addresses are not objects |
+| `route` | `route4`/`route6` `TABLE TYPE DST metric M` (+ `tos T`) | its configuration (no `expires`, no carrier flags); kernel routes (protocol kernel, table local) are not objects |
+| `rule` | `rule4`/`rule6` + its JSON | the same JSON |
+
+Attribution (`src/net/attr.zig`, from this log and `meta.json` only, so
+`show` and rollback decide the same):
+
+- nf_tables objects (`nft`, `iptables_nft`): the commits (`net` via
+  `nf_tables`) whose `objects` cover the key (the same key, a parent such
+  as `set F T S` for its elements, or `table F T` for anything in it). A
+  session commit makes it `process` with those steps; only outside
+  commits make it `external` with `outside`. When the listener failed or
+  lost messages: by step (below), with the steps that ran a firewall tool
+  (`iptables*`, `ip6tables*`, `nft`, `ufw`, `firewall-cmd`, `ebtables`,
+  `arptables`) or opened a netfilter socket. Listener `off`: nobody in
+  the session opened a netfilter socket, so `external`.
+- `legacy`: the replaces of that table (`net` with `tables`): `process`.
+- `ipset`: the steps that ran `ipset`, else those that opened a
+  netfilter socket.
+- links, addresses, routes, rules: the steps that ran a routing tool
+  (`ip`, `ifconfig`, `route`, `ifup`, `ifdown`, `brctl`, `bridge`,
+  `vconfig`, `netplan`, `networkctl`, `nmcli`, `dhclient`, `dhcpcd`) or
+  used a network ioctl. An `ip` command counts for what it acts on and
+  what that takes along: `ip link` for links, addresses and routes, `ip
+  address` for addresses and routes, `ip route` for routes, `ip rule`
+  for rules (abbreviations as `ip` accepts them; `-batch` and other
+  objects count for all). A netlink route socket alone does not count
+  (glibc opens one for address lookups).
+- one candidate step: `step`; several: `steps` (one of them); none:
+  `external`, never restored.
 
 ## Steps
 
@@ -514,6 +604,16 @@ not be learned; rollback refuses paths on that device. `stats` also counts
 or why that snapshot is missing (`systemctl` failed or timed out after
 20 s, the write failed). `stats` counts `systemd_snapshots` and
 `systemd_snapshot_ns`.
+
+`net`: `{"nf_tables_listener", "before", "after"}`. `before` and
+`after` map each part (`nft.txt`, ...) to its status (as in the
+snapshot), with `error` when the snapshot as a whole could not be
+written (then no `after` is taken). `nf_tables_listener`: `state` (`off`
+when nf_tables was never used, `from the start`, `from the first
+netfilter socket`, `failed`), `lost: true` when its socket overflowed
+(some commits were not seen; attribution falls back to steps),
+`commits`, `session_commits`. `stats` counts `net_snapshots` and
+`net_snapshot_ns`.
 
 `sysctl`: `{"before", "after"}`, the kernel parameter snapshots, each
 `"saved"` or why that snapshot is missing (unreadable `/proc/sys`, the
@@ -755,6 +855,7 @@ use the same escaping as the log (`\udc80`–`\udcff` for non-UTF-8 bytes).
 | `checkpoints` | `n`, `label`, `seq`, `ts`, `step` |
 | `steps` | per step: `step`, `label` (the typed line, `(line not in history)`, or the argv of the step's top process), `typed`, `line` (typed steps), `first_seq`, `duration_ms`, `ended`, `processes` (`pid`, `ppid`, `name`, `argv`, `daemon_client`; Hostgraph's own processes left out), `changes` (net within the step) |
 | `paths` | net changes over the whole session |
+| `network` | the `netstate` events: `object`, `source`, `change`, `by`, `steps`, `outside` |
 
 A change: `path`, `to` (renames), `change` (`created`, `changed`,
 `removed`, `renamed`, `denied`), `detail` (the text `show` prints),

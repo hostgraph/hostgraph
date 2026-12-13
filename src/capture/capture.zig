@@ -107,6 +107,9 @@ pub const Handler = struct {
     writer: *Writer,
     store: *undo.Store,
     procs: *Procs,
+    /// nf_tables generation listener (step 13), started lazily by the
+    /// first NETLINK_NETFILTER socket when nf_tables was not loaded.
+    net_hook: ?*@import("../net/listener.zig").Listener = null,
     stats: *Stats,
     fsync_policy: FsyncPolicy = .all,
     /// Canonical state dir. Mutations beneath it are refused (EACCES) and
@@ -450,6 +453,11 @@ pub const Handler = struct {
         };
         switch (ev.op) {
             .exec, .denied, .checkpoint, .step, .step_end, .identity, .held, .final => {},
+            // Only a commit is a change; a socket is not.
+            .net => if (ev.gen != null and ev.outside_pid == null) h.changed_steps.put(h.gpa, ev.step, {}) catch {},
+            .netstate => if (ev.steps) |ss| for (ss) |s| {
+                h.changed_steps.put(h.gpa, s, {}) catch {};
+            },
             else => h.changed_steps.put(h.gpa, ev.step, {}) catch {},
         }
         return seq;
@@ -1094,7 +1102,92 @@ const Call = struct {
             .futimesat => c.utimes(c.i32Arg(0), c.a[1], c.a[2], 0, .timeval),
             .utimensat => c.utimes(c.i32Arg(0), c.a[1], c.a[2], c.u32Arg(3), .timespec),
             .ioctl => c.ioctl(),
+            .socket => c.netlinkSocket(),
+            .setsockopt => c.legacyTables(),
         };
+    }
+
+    // ------------------------------------------------------------ network
+    // Attribution of network kernel state changes (phase 2 step 13): which
+    // process used an interface that can change it. Group-committed: the
+    // state itself is in the snapshots, so losing one of these loses only
+    // an attribution. Never denied (invariant 7).
+
+    /// socket(AF_NETLINK, type, NETLINK_ROUTE | NETLINK_NETFILTER): one
+    /// `net` event per process (since its exec) and protocol. A netfilter
+    /// socket also makes sure the nf_tables generation listener is
+    /// subscribed before the process can commit anything.
+    fn netlinkSocket(c: *Call) Verdict {
+        const proto = c.u32Arg(2);
+        const bit: u8 = if (proto == @intFromEnum(syscalls.NetlinkProto.netfilter)) 2 else 1;
+        if (proto == @intFromEnum(syscalls.NetlinkProto.netfilter)) if (c.h.net_hook) |hk| hk.ensure();
+        const p = c.h.procs.get(c.tgid) orelse return .cont;
+        if (p.netlink & bit != 0) return .cont;
+        p.netlink |= bit;
+        var ev = c.base(.net, null);
+        ev.via = if (bit == 2) "netlink-netfilter" else "netlink-route";
+        _ = c.emit(ev, false);
+        return .cont;
+    }
+
+    /// setsockopt(fd, SOL_IP | SOL_IPV6, a legacy x_tables replace): the
+    /// legacy iptables and ip6tables tables are snapshotted (`net`);
+    /// arptables and ebtables are not (`uncaptured`).
+    fn legacyTables(c: *Call) Verdict {
+        const v = syscalls.sockoptVia(c.u32Arg(1), c.u32Arg(2)) orelse return .cont;
+        // The table: the replace struct starts with its name (char[32]).
+        var nb: [32]u8 = undefined;
+        const tables: ?[]const []const u8 = blk: {
+            tracee.readBytes(c.tid, c.a[3], &nb) catch break :blk null;
+            const name = std.mem.sliceTo(&nb, 0);
+            if (name.len == 0 or name.len == nb.len) break :blk null;
+            const fam: []const u8 = if (c.u32Arg(1) == syscalls.SOL_IPV6) "ip6" else if (std.mem.startsWith(u8, v.via, "arp")) "arp" else if (std.mem.startsWith(u8, v.via, "eb")) "bridge" else "ip";
+            const t = std.fmt.allocPrint(c.arena(), "{s} {s}", .{ fam, name }) catch break :blk null;
+            const l = c.arena().alloc([]const u8, 1) catch break :blk null;
+            l[0] = t;
+            break :blk l;
+        };
+        if (v.covered) {
+            var ev = c.base(.net, null);
+            ev.via = v.via;
+            ev.tables = tables;
+            _ = c.emit(ev, false);
+            return .cont;
+        }
+        var ev = c.base(.uncaptured, null);
+        ev.for_op = .net;
+        ev.via = v.via;
+        ev.tables = tables;
+        ev.reason = std.fmt.allocPrint(c.arena(), "{s} rules: not snapshotted, not rolled back", .{v.via[0 .. v.via.len - "-legacy".len]}) catch "legacy table replace";
+        c.h.stats.uncaptured += 1;
+        _ = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
+        return .cont;
+    }
+
+    /// A SIOC* socket ioctl that changes routes, links or addresses (`net`,
+    /// `via: "ioctl"`), or ARP entries (`uncaptured`: the neighbour table
+    /// is not snapshotted). The number means something else on an fd that
+    /// is not a socket: no event.
+    fn netIoctl(c: *Call, r: *const syscalls.NetIoctl) Verdict {
+        var pb: [64]u8 = undefined;
+        var st: sys.Statx = undefined;
+        sys.statx(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/{d}/fd/{d}", .{ c.tid, c.i32Arg(0) }), 0, &st) catch return .cont;
+        if (st.mode & sys.S_IFMT != sys.S_IFSOCK) return .cont;
+        if (r.covered) {
+            var ev = c.base(.net, null);
+            ev.via = "ioctl";
+            ev.ioctl = r.name;
+            _ = c.emit(ev, false);
+            return .cont;
+        }
+        var ev = c.base(.uncaptured, null);
+        ev.for_op = .net;
+        ev.via = "ioctl";
+        ev.ioctl = r.name;
+        ev.reason = std.fmt.allocPrint(c.arena(), "{s}: ARP entries are not snapshotted, not rolled back", .{r.name}) catch r.name;
+        c.h.stats.uncaptured += 1;
+        _ = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
+        return .cont;
     }
 
     // ------------------------------------------------------------ exec
@@ -1553,6 +1646,8 @@ const Call = struct {
             } else |_| {}
         } else if (syscalls.recordOnly(req)) |r| {
             return c.ioctlRecordOnly(r);
+        } else if (syscalls.netIoctl(req)) |r| {
+            return c.netIoctl(r);
         } else return .cont;
         var t = c.metaTarget(c.i32Arg(0), 0, 0, true) orelse return if (c.valid()) .cont else .drop;
         defer t.deinit();

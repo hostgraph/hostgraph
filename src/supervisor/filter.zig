@@ -58,7 +58,7 @@ fn ret(k: u32) Insn {
 
 fn programLen() usize {
     var len: usize = 8 + 1;
-    for (syscalls.entries) |e| len += if (e.flags_arg != null) 5 else if (e.match_arg != null) 4 + e.match_values.len else 2;
+    for (syscalls.entries) |e| len += if (e.flags_arg != null) 5 else if (e.match2_arg != null) 6 + e.match_values.len + e.match2_values.len else if (e.match_arg != null) 4 + e.match_values.len else 2;
     return len;
 }
 
@@ -83,6 +83,22 @@ pub const program: [programLen()]Insn = blk: {
     p[i] = ret(RET_ERRNO | EPERM);
     i += 1;
     for (syscalls.entries) |e| {
+        if (e.match2_arg) |b| {
+            // jeq nr (else skip the block); ld a; jeq a1..an -> ld b;
+            // allow; ld b; jeq b1..bm -> notify; allow; notify
+            const na = e.match_values.len;
+            const nb = e.match2_values.len;
+            p[i] = jeq(e.nr, 0, @intCast(5 + na + nb));
+            p[i + 1] = ld(offArgLo(e.match_arg.?));
+            for (e.match_values, 0..) |v, j| p[i + 2 + j] = jeq(v, @intCast(na - j), 0);
+            p[i + 2 + na] = ret(RET_ALLOW);
+            p[i + 3 + na] = ld(offArgLo(b));
+            for (e.match2_values, 0..) |v, k| p[i + 4 + na + k] = jeq(v, @intCast(nb - k), 0);
+            p[i + 4 + na + nb] = ret(RET_ALLOW);
+            p[i + 5 + na + nb] = ret(RET_USER_NOTIF);
+            i += 6 + na + nb;
+            continue;
+        }
         if (e.match_arg) |a| {
             // jeq nr (else skip the block); ld arg; jeq v1..vn -> notify;
             // allow; notify
@@ -231,4 +247,26 @@ test "every listed syscall notifies, unrelated ones are allowed" {
 
 test "jump offsets fit and program is within kernel limit" {
     try std.testing.expect(program.len <= 4096);
+}
+
+test "socket notifies only for netlink route and netfilter" {
+    const t = std.testing;
+    try t.expectEqual(RET_USER_NOTIF, decide(A, n(.socket), .{ 16, 3, 0, 0, 0, 0 }));
+    try t.expectEqual(RET_USER_NOTIF, decide(A, n(.socket), .{ 16, 0x80003, 12, 0, 0, 0 }));
+    try t.expectEqual(RET_ALLOW, decide(A, n(.socket), .{ 16, 3, 16, 0, 0, 0 })); // NETLINK_GENERIC
+    try t.expectEqual(RET_ALLOW, decide(A, n(.socket), .{ 2, 1, 0, 0, 0, 0 })); // AF_INET
+    try t.expectEqual(RET_ALLOW, decide(A, n(.socket), .{ 1, 1, 12, 0, 0, 0 })); // AF_UNIX
+}
+
+test "setsockopt notifies only for the legacy table replaces" {
+    const t = std.testing;
+    try t.expectEqual(RET_USER_NOTIF, decide(A, n(.setsockopt), .{ 3, 0, 64, 0, 0, 0 }));
+    try t.expectEqual(RET_USER_NOTIF, decide(A, n(.setsockopt), .{ 3, 41, 64, 0, 0, 0 }));
+    try t.expectEqual(RET_USER_NOTIF, decide(A, n(.setsockopt), .{ 3, 0, 128, 0, 0, 0 }));
+    try t.expectEqual(RET_ALLOW, decide(A, n(.setsockopt), .{ 3, 0, 65, 0, 0, 0 })); // add counters
+    try t.expectEqual(RET_ALLOW, decide(A, n(.setsockopt), .{ 3, 1, 64, 0, 0, 0 })); // SOL_SOCKET
+    try t.expectEqual(RET_ALLOW, decide(A, n(.setsockopt), .{ 3, 6, 1, 0, 0, 0 })); // TCP_NODELAY
+    // The entries after a two-argument block still decide (sanity: the
+    // jumps land where they should).
+    try t.expectEqual(RET_ALLOW, decide(A, n(.read), z));
 }

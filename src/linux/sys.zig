@@ -545,6 +545,12 @@ pub const RunResult = struct {
 /// `timeout_ms` (0: none) the whole group is killed (apt-get's download
 /// methods are its children). Error if it cannot be started.
 pub fn runCapture(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, cwd: ?[*:0]const u8, out: []u8, timeout_ms: u64) Error!RunResult {
+    return runCaptureOpt(argv, envp, cwd, out, timeout_ms, true);
+}
+
+/// runCapture with stderr to /dev/null unless `with_stderr`: output that
+/// is parsed must not carry a tool's warnings.
+pub fn runCaptureOpt(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, cwd: ?[*:0]const u8, out: []u8, timeout_ms: u64, with_stderr: bool) Error!RunResult {
     var p: [2]fd_t = undefined;
     _ = try check(linux.syscall2(.pipe2, @intFromPtr(&p), O_CLOEXEC));
     const pid = fork() catch |e| {
@@ -558,7 +564,11 @@ pub fn runCapture(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]
             _ = linux.syscall2(.dup2, @bitCast(@as(isize, n)), 0);
         } else |_| {}
         _ = linux.syscall2(.dup2, @bitCast(@as(isize, p[1])), 1);
-        _ = linux.syscall2(.dup2, @bitCast(@as(isize, p[1])), 2);
+        if (with_stderr) {
+            _ = linux.syscall2(.dup2, @bitCast(@as(isize, p[1])), 2);
+        } else if (open("/dev/null", O_WRONLY | O_CLOEXEC, 0)) |n| {
+            _ = linux.syscall2(.dup2, @bitCast(@as(isize, n)), 2);
+        } else |_| {}
         if (cwd) |d| if (errnoOf(linux.syscall1(.chdir, @intFromPtr(d))) != 0) exit(126);
         execve(argv[0].?, argv, envp) catch {};
         exit(127);

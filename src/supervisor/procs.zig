@@ -55,6 +55,9 @@ pub const Proc = struct {
     step: ?u32,
     /// Hostgraph's own hook process (`hostgraph _step`): never gets a step.
     internal: bool = false,
+    /// Netlink protocols this process has opened a socket of since its
+    /// exec (bit per syscalls.NetlinkProto): one `net` event each.
+    netlink: u8 = 0,
 };
 
 pub const Procs = struct {
@@ -190,6 +193,7 @@ pub const Procs = struct {
         const owned = try p.gpa.dupe(u8, name);
         p.gpa.free(e.name);
         e.name = owned;
+        e.netlink = 0;
     }
 
     /// Forget an exited process. The root's entry is kept: chains of orphans

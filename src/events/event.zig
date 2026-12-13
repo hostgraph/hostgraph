@@ -51,6 +51,15 @@ pub const Op = enum {
     /// first touch per capture interval `value_before`. In rollback
     /// transactions also `value`, the value it wrote.
     sysctl,
+    /// A process used an interface that changes network kernel state
+    /// (phase 2 step 13): `via` says which (a netlink socket, iptables-legacy's
+    /// setsockopt, a SIOC* ioctl named in `ioctl`). Attribution only: what
+    /// changed is in the snapshots (`net/`) and the `netstate` events.
+    net,
+    /// At session end: a network object that differs between the start
+    /// and end snapshots (`object`, `source`, `change`) and who changed it
+    /// (`by`, `steps`, `outside`).
+    netstate,
 };
 
 /// Timestamp as "sec.nsec" in JSON.
@@ -259,6 +268,32 @@ pub const Event = struct {
     /// filesystem type.
     ioctl: ?[]const u8 = null,
     fstype: ?[]const u8 = null,
+    /// net (and uncaptured for net): the interface used.
+    via: ?[]const u8 = null,
+    /// net via nf_tables (a committed nf_tables transaction, D11): its
+    /// generation, the objects it touched (`objects`: "table F T", "chain
+    /// F T C", "set F T S", keys as in src/net/diff.zig); `tables`: the
+    /// table of a legacy replace ("ip filter"). For a commit by
+    /// a process outside the session `outside_pid` and `outside_name`
+    /// (the event's pid is then the supervisor's); `pid_from: "proc"` when
+    /// the committer was found only through /proc (fallback).
+    gen: ?u32 = null,
+    tables: ?[]const []const u8 = null,
+    objects: ?[]const []const u8 = null,
+    outside_pid: ?i32 = null,
+    outside_name: ?[]const u8 = null,
+    pid_from: ?[]const u8 = null,
+
+    // netstate: the object's key (src/net/diff.zig), its source (nft,
+    // iptables_nft, legacy, ipset, link, addr, route, rule), the change
+    // (added, removed, changed), the attribution (process, step, steps,
+    // external), the steps and the outside processes that also changed it.
+    object: ?[]const u8 = null,
+    source: ?[]const u8 = null,
+    change: ?[]const u8 = null,
+    by: ?[]const u8 = null,
+    steps: ?[]const u32 = null,
+    outside: ?[]const []const u8 = null,
     state: ?Before = null,
 
     // sysctl: the dotted key, the value before (first touch per capture
@@ -581,6 +616,39 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
     if (e.key) |x| try w.fieldStr("key", x);
     if (e.value_before) |x| try w.fieldStr("value_before", x);
     if (e.value) |x| try w.fieldStr("value", x);
+    if (e.via) |x| try w.fieldStr("via", x);
+    if (e.gen) |x| try w.fieldInt("gen", x);
+    if (e.tables) |ts| {
+        try w.key("tables");
+        try w.beginArray();
+        for (ts) |x| try w.str(x);
+        try w.endArray();
+    }
+    if (e.objects) |ts| {
+        try w.key("objects");
+        try w.beginArray();
+        for (ts) |x| try w.str(x);
+        try w.endArray();
+    }
+    if (e.object) |x| try w.fieldStr("object", x);
+    if (e.source) |x| try w.fieldStr("source", x);
+    if (e.change) |x| try w.fieldStr("change", x);
+    if (e.by) |x| try w.fieldStr("by", x);
+    if (e.steps) |xs| {
+        try w.key("steps");
+        try w.beginArray();
+        for (xs) |x| try w.int(x);
+        try w.endArray();
+    }
+    if (e.outside) |xs| {
+        try w.key("outside");
+        try w.beginArray();
+        for (xs) |x| try w.str(x);
+        try w.endArray();
+    }
+    if (e.outside_pid) |x| try w.fieldInt("outside_pid", x);
+    if (e.outside_name) |x| try w.fieldStr("outside_name", x);
+    if (e.pid_from) |x| try w.fieldStr("pid_from", x);
     if (e.ioctl) |x| try w.fieldStr("ioctl", x);
     if (e.fstype) |x| try w.fieldStr("fstype", x);
     if (e.for_op) |o| try w.fieldStr("for", @tagName(o));

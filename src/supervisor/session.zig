@@ -43,6 +43,9 @@ const rollback_cmd = @import("../cmd/rollback.zig");
 const pkgend = @import("../pkg/end.zig");
 const units = @import("../units/systemd.zig");
 const sysctl = @import("../sysctl/sysctl.zig");
+const netsnap = @import("../net/snapshot.zig");
+const netlisten = @import("../net/listener.zig");
+const netend = @import("../net/end.zig");
 const control = @import("control.zig");
 const shellrc = @import("shellrc.zig");
 const procs_mod = @import("procs.zig");
@@ -167,6 +170,11 @@ const Meta = struct {
     /// Why a sysctl snapshot is missing (src/sysctl/sysctl.zig), if one is.
     sysctl_before: ?[]const u8 = null,
     sysctl_after: ?[]const u8 = null,
+    /// Network snapshots (src/net/snapshot.zig): per part "saved" or why
+    /// not; null when not taken (yet).
+    net_before: ?netsnap.Result = null,
+    net_after: ?netsnap.Result = null,
+    net_listener: ?*const netlisten.Listener = null,
 
     fn write(m: *const Meta, gpa: std.mem.Allocator) void {
         var buf: std.ArrayList(u8) = .empty;
@@ -271,6 +279,30 @@ const Meta = struct {
             try w.beginObject();
             try w.fieldStr("before", m.sysctl_before orelse "saved");
             if (m.end != null) try w.fieldStr("after", m.sysctl_after orelse "saved");
+            try w.endObject();
+            try w.key("net");
+            try w.beginObject();
+            if (m.net_listener) |l| {
+                try w.key("nf_tables_listener");
+                try w.beginObject();
+                try w.fieldStr("state", switch (l.state) {
+                    .off => "off",
+                    .at_start => "from the start",
+                    .lazy => "from the first netfilter socket",
+                    .failed => "failed",
+                });
+                if (l.lost) try w.fieldBool("lost", true);
+                try w.fieldInt("commits", l.commits);
+                try w.fieldInt("session_commits", l.session_commits);
+                try w.endObject();
+            }
+            inline for (.{ "before", "after" }) |k| if (@field(m, "net_" ++ k)) |r| {
+                try w.key(k);
+                try w.beginObject();
+                if (r.err) |e| try w.fieldStr("error", e);
+                for (netsnap.parts, 0..) |pt, i| try w.fieldStr(pt.file, r.status[i]);
+                try w.endObject();
+            };
             try w.endObject();
         }
         if (m.packages_json) |pj| {
@@ -400,6 +432,13 @@ const Ctl = struct {
                     if (snapshotUnits(ctl.gpa, ctl.meta.tx, ctl.handler.stats, name)) |why|
                         sys.stderrPrint("hostgraph: checkpoint {d}: no unit snapshot ({s})\n", .{ ctl.meta.checkpoints, why });
                 }
+                // Network state at the checkpoint.
+                if (ctl.meta.net_before) |b| if (b.err == null) {
+                    var tb: [24]u8 = undefined;
+                    const tag = std.fmt.bufPrint(&tb, "cp-{d}", .{ctl.meta.checkpoints}) catch "cp";
+                    const r = snapshotNet(ctl.gpa, ctl.meta.tx, ctl.handler.stats, tag);
+                    if (r.err) |why| sys.stderrPrint("hostgraph: checkpoint {d}: no network snapshot ({s})\n", .{ ctl.meta.checkpoints, why });
+                };
                 // Kernel parameters at the checkpoint, likewise.
                 if (ctl.meta.sysctl_before == null) {
                     var nb: [40]u8 = undefined;
@@ -598,6 +637,13 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     meta.systemd_before = snapshotUnits(gpa, &tx, &stats, "systemd-before.txt");
     // Kernel parameters (/proc/sys), for changes outside the tree (D6).
     meta.sysctl_before = snapshotSysctl(gpa, &tx, &stats, "sysctl-before.txt");
+    // Network state (firewall, routes, links), for rollback (step 13). The
+    // nf_tables listener first: a commit between the two is then seen.
+    var netl = netlisten.Listener{ .gpa = gpa };
+    defer netl.deinit();
+    netl.start();
+    meta.net_listener = &netl;
+    meta.net_before = snapshotNet(gpa, &tx, &stats, "before");
     meta.write(gpa);
 
     // Writable inherited fds: writes through them are never seen.
@@ -694,6 +740,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         .pending = .{ .gpa = gpa },
         .start = meta.start,
         .cgroup = cg_path,
+        .net_hook = &netl,
     };
     // Inherited writable fds can change their files during the session:
     // their state at the end goes into `final` events too.
@@ -719,16 +766,18 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     const leftover_grace_ms = 1000;
     var leftovers: std.ArrayList(i32) = .empty;
 
-    const NBASE = 3;
+    const NBASE = 4;
     var fds: [NBASE + control.Server.NFDS]sys.pollfd = undefined;
     fds[0] = .{ .fd = listener, .events = sys.POLLIN, .revents = 0 };
     fds[1] = .{ .fd = sigfd, .events = sys.POLLIN, .revents = 0 };
     fds[2] = .{ .fd = evfd, .events = sys.POLLPRI, .revents = 0 };
+    fds[3] = .{ .fd = -1, .events = sys.POLLIN, .revents = 0 };
     const interval: i64 = opts.fsync_interval_ms;
     while (!(root_done and !populated)) {
         var timeout: i64 = if (root_done) 200 else -1;
         if (writer.msUntilDue(interval)) |due| timeout = if (timeout < 0) due else @min(timeout, due);
         server.fillPoll(fds[NBASE..]);
+        fds[3].fd = netl.fd; // opened lazily
         _ = sys.poll(&fds, @intCast(timeout)) catch {};
         server.service(fds[NBASE..], &ctl);
         if (fds[0].revents & sys.POLLIN != 0) {
@@ -748,6 +797,9 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
             var si: [128]u8 = undefined;
             while (sys.read(sigfd, &si)) |_| {} else |_| {}
         }
+        // nf_tables commits before reaping: a committer that has just
+        // exited is still a known session process.
+        netl.drain(&handler);
         // Reap every exited child (root and reparented orphans).
         while (true) {
             var info = std.mem.zeroes(sys.SigInfo);
@@ -783,9 +835,20 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     }
 
     sys.close(listener);
+    netl.drain(&handler);
     // Units at the end, before `finished`.
     meta.systemd_after = if (meta.systemd_before == null) snapshotUnits(gpa, &tx, &stats, "systemd-after.txt") else meta.systemd_before;
     meta.sysctl_after = if (meta.sysctl_before == null) snapshotSysctl(gpa, &tx, &stats, "sysctl-after.txt") else meta.sysctl_before;
+    if (meta.net_before) |b| if (b.err == null) {
+        meta.net_after = snapshotNet(gpa, &tx, &stats, "after");
+        // What changed in the network and who changed it (`netstate`),
+        // from the snapshots and the log: flushed first, it has the
+        // commit events.
+        if (meta.net_after.?.err == null) {
+            writer.flush();
+            _ = netend.write(tx.dirfd, netl.reliability(), &handler);
+        }
+    };
     // The end state of every touched path (rollback's expectations), then
     // one fdatasync for everything group-committed, before meta.json says
     // `finished`: a finished transaction always has its `final` events.
@@ -852,6 +915,16 @@ fn snapshotUnits(gpa: std.mem.Allocator, tx: *Tx, stats: *Stats, name: [*:0]cons
         stats.systemd_snapshot_ns += @import("../tx/stats.zig").monoNs() - t0;
     }
     return why;
+}
+
+fn snapshotNet(gpa: std.mem.Allocator, tx: *Tx, stats: *Stats, tag: []const u8) netsnap.Result {
+    const t0 = @import("../tx/stats.zig").monoNs();
+    const r = netsnap.save(gpa, tx.dirfd, tag);
+    if (r.err == null) {
+        stats.net_snapshots += 1;
+        stats.net_snapshot_ns += @import("../tx/stats.zig").monoNs() - t0;
+    }
+    return r;
 }
 
 fn snapshotSysctl(gpa: std.mem.Allocator, tx: *Tx, stats: *Stats, name: [*:0]const u8) ?[]const u8 {

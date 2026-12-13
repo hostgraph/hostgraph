@@ -56,7 +56,8 @@ sync_host() {
         rsync -a --delete zig-out/bin/ "$1:/root/hostgraph/zig-out/bin/" &&
         rsync -a --delete --exclude '__pycache__' --exclude '/matrix/logs/' --exclude '/crash/logs/' test/ "$1:/root/hostgraph/test/"
 }
-run_suite() { ssh -o BatchMode=yes "$1" "cd /root/hostgraph && test/e2e/run.sh$args"; }
+# HG_TARGET: the alias, for scenarios gated per machine (test/e2e/net-allowed).
+run_suite() { ssh -o BatchMode=yes "$1" "cd /root/hostgraph && HG_TARGET=$1 test/e2e/run.sh$args"; }
 
 zig build -Drelease
 

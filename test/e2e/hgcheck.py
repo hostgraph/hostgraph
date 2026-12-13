@@ -14,10 +14,10 @@ REQUIRED = ("v", "seq", "ts", "step", "pid", "chain", "op", "path", "before", "a
 OPS = {"exec", "create", "write", "truncate", "unlink", "rename", "mkdir", "rmdir",
        "chmod", "chown", "link", "symlink", "setxattr", "setattr", "denied", "uncaptured",
        "checkpoint", "step", "step_end", "utimes", "identity", "held", "final",
-       "rb_done", "rb_skipped", "sysctl"}
+       "rb_done", "rb_skipped", "sysctl", "net", "netstate"}
 # Ops that are not changes made by the session.
 MARKERS = {"exec", "denied", "checkpoint", "step", "step_end", "identity", "held", "final",
-           "rb_done", "rb_skipped"}
+           "rb_done", "rb_skipped", "net", "netstate"}
 
 
 def env(name):

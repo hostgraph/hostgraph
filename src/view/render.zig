@@ -783,6 +783,14 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
     if (uncaptured > 0) try ch.print(a, ", {d} not saved", .{uncaptured});
     if (m.checkpoints.len > 0) try ch.print(a, ", {d} checkpoint{s}", .{ m.checkpoints.len, plural(m.checkpoints.len) });
     try o.line(&.{ "changes  ", ch.items });
+    if (m.net.len > 0) {
+        var mine: usize = 0;
+        for (m.net) |c| {
+            if (!c.external()) mine += 1;
+        }
+        const ext = m.net.len - mine;
+        try o.line(&.{ "network  ", try std.fmt.allocPrint(a, "{d} object{s} changed by the session{s}", .{ mine, plural(mine), if (ext > 0) try std.fmt.allocPrint(a, ", {d} outside it", .{ext}) else "" }) });
+    }
     if (mt.raw.get("packages")) |pk| {
         const pc = try txpkg.readChanges(a, pk);
         if (pc.len > 0) try o.line(&.{ "packages ", try fitMiddle(a, try safe(a, try txpkg.summary(a, pc, 3)), o.st.width - 9, o.st) });
@@ -812,7 +820,10 @@ fn stepCounts(m: *const Model, a: std.mem.Allocator) !usize {
     var n: usize = 0;
     for (m.steps) |*s| {
         const cs = try model.changes(m, a, s.events.items);
-        if (cs.len > 0) n += 1;
+        const net = for (m.net) |c| {
+            if (!c.external() and c.inStep(s.n)) break true;
+        } else false;
+        if (cs.len > 0 or net) n += 1;
     }
     return n;
 }
@@ -833,7 +844,8 @@ pub fn show(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Fi
     try o.line(&.{""});
     var hidden = Hidden{};
     const shown = try prepare(m, a, all, files, st, null, &hidden);
-    if (shown.len == 0) try o.line(&.{if (all.len == 0) "no changes" else "no changes shown"});
+    if (shown.len == 0 and m.net.len == 0) try o.line(&.{if (all.len == 0) "no changes" else "no changes shown"});
+    try sessionNetBlock(&o, m);
     var several = false;
     for (class_order) |class| {
         var members: std.ArrayList(Shown) = .empty;
@@ -854,6 +866,7 @@ pub fn show(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Fi
         }
         for (members.items) |s| try changeLine(&o, try std.mem.concat(a, u8, &.{ "  ", symbol(s.c), "  " }), s, "");
     }
+    try externalNetBlock(&o, m);
     try o.line(&.{""});
     try hidden.footer(&o);
     try o.line(&.{if (several)
@@ -962,6 +975,181 @@ fn inlineProc(m: *const Model, a: std.mem.Allocator, s: *const model.Step, label
     return null;
 }
 
+// ----------------------------------------------------------------- network
+
+/// The group of a network object and its name within the group:
+/// "firewall ip filter" + "chain INPUT", "route" + "4242 blackhole ...".
+fn netGroup(a: std.mem.Allocator, c: model.NetChange) !struct { group: []const u8, name: []const u8 } {
+    const k = c.object;
+    const fw = std.mem.eql(u8, c.source, "nft") or std.mem.eql(u8, c.source, "iptables_nft") or std.mem.eql(u8, c.source, "legacy");
+    if (fw) {
+        const legacy = std.mem.startsWith(u8, k, "legacy ");
+        const kk = if (legacy) k["legacy ".len..] else k;
+        var it = std.mem.tokenizeScalar(u8, kk, ' ');
+        const kind = it.next() orelse "?";
+        const f = it.next() orelse "?";
+        const t = it.next() orelse "?";
+        const rest = std.mem.trim(u8, it.rest(), " ");
+        const group = try std.fmt.allocPrint(a, "firewall {s}{s} {s}", .{ if (legacy) "legacy " else "", f, t });
+        const name = if (std.mem.eql(u8, kind, "table")) "table" else try std.fmt.allocPrint(a, "{s} {s}", .{ kind, rest });
+        return .{ .group = group, .name = name };
+    }
+    const sp = std.mem.indexOfScalar(u8, k, ' ') orelse return .{ .group = c.source, .name = k };
+    const head = k[0..sp];
+    if (std.mem.eql(u8, head, "ipset")) {
+        var it = std.mem.tokenizeScalar(u8, k[sp + 1 ..], ' ');
+        const set = it.next() orelse "?";
+        const rest = std.mem.trim(u8, it.rest(), " ");
+        return .{ .group = try std.fmt.allocPrint(a, "ipset {s}", .{set}), .name = if (rest.len == 0) "set" else rest };
+    }
+    if (std.mem.startsWith(u8, head, "route")) return .{ .group = "route", .name = try routeName(a, k[sp + 1 ..]) };
+    if (std.mem.startsWith(u8, head, "rule")) return .{ .group = "rule", .name = try ruleName(a, k[sp + 1 ..]) };
+    return .{ .group = if (std.mem.eql(u8, head, "addr")) "address" else head, .name = k[sp + 1 ..] };
+}
+
+/// "TABLE TYPE DST metric M[ tos T]" -> "[TYPE ]DST[ table TABLE][ metric M]..."
+/// (main, unicast and metric 0 left out).
+fn routeName(a: std.mem.Allocator, rest: []const u8) ![]const u8 {
+    var it = std.mem.tokenizeScalar(u8, rest, ' ');
+    const table = it.next() orelse return rest;
+    const typ = it.next() orelse return rest;
+    const dst = it.next() orelse return rest;
+    var b: std.ArrayList(u8) = .empty;
+    if (!std.mem.eql(u8, typ, "unicast")) try b.print(a, "{s} ", .{typ});
+    try b.appendSlice(a, dst);
+    if (!std.mem.eql(u8, table, "main")) try b.print(a, " table {s}", .{table});
+    while (it.next()) |w| {
+        const v = it.next() orelse break;
+        if (std.mem.eql(u8, w, "metric") and std.mem.eql(u8, v, "0")) continue;
+        try b.print(a, " {s} {s}", .{ w, v });
+    }
+    return b.items;
+}
+
+/// A rule's JSON -> "priority 4242 lookup 4242" (+ its selectors).
+fn ruleName(a: std.mem.Allocator, js: []const u8) ![]const u8 {
+    const v = J.parse(a, js) catch return js;
+    if (v != .object) return js;
+    var b: std.ArrayList(u8) = .empty;
+    for (v.object) |f| {
+        const val: []const u8 = switch (f.value) {
+            .string => |x| x,
+            .number => |x| x,
+            else => continue,
+        };
+        if (std.mem.eql(u8, f.key, "src") and std.mem.eql(u8, val, "all")) continue;
+        const key = if (std.mem.eql(u8, f.key, "table")) "lookup" else f.key;
+        try b.print(a, "{s}{s} {s}", .{ if (b.items.len > 0) " " else "", key, val });
+    }
+    return b.items;
+}
+
+/// One line per group and kind of change: "firewall ip filter: added
+/// chain a, chain b". At most 3 names unless --all.
+fn netLines(a: std.mem.Allocator, changes: []const model.NetChange, st: Style) ![]const []const u8 {
+    var groups: std.StringArrayHashMapUnmanaged([3]std.ArrayList([]const u8)) = .empty;
+    var notes: std.StringArrayHashMapUnmanaged(std.ArrayList(u8)) = .empty;
+    for (changes) |c| {
+        const g = try netGroup(a, c);
+        const e = try groups.getOrPut(a, g.group);
+        if (!e.found_existing) e.value_ptr.* = .{ .empty, .empty, .empty };
+        const i: usize = if (std.mem.eql(u8, c.change, "added")) 0 else if (std.mem.eql(u8, c.change, "removed")) 2 else 1;
+        try e.value_ptr[i].append(a, try safe(a, g.name));
+        const n = try notes.getOrPut(a, g.group);
+        if (!n.found_existing) n.value_ptr.* = .empty;
+        for (c.outside) |x| {
+            const t = try safe(a, x);
+            if (std.mem.indexOf(u8, n.value_ptr.items, t) == null) {
+                try n.value_ptr.appendSlice(a, if (n.value_ptr.items.len == 0) "" else ", ");
+                try n.value_ptr.appendSlice(a, t);
+            }
+        }
+    }
+    var out: std.ArrayList([]const u8) = .empty;
+    for (groups.keys(), groups.values()) |g, v| {
+        for (v, [_][]const u8{ "added", "changed", "removed" }) |names, word| {
+            if (names.items.len == 0) continue;
+            var b: std.ArrayList(u8) = .empty;
+            try b.print(a, "{s}: {s} ", .{ g, word });
+            const max: usize = if (st.all) names.items.len else 3;
+            for (names.items[0..@min(max, names.items.len)], 0..) |n, i| try b.print(a, "{s}{s}", .{ if (i > 0) ", " else "", n });
+            if (names.items.len > max) try b.print(a, " (+{d})", .{names.items.len - max});
+            try out.append(a, b.items);
+        }
+        const n = notes.get(g).?.items;
+        if (n.len > 0) try out.append(a, try std.fmt.allocPrint(a, "{s}: also changed outside the session by {s}", .{ g, n }));
+    }
+    return out.items;
+}
+
+/// The network changes shown under step `n`: those attributed to it,
+/// and those attributed to several steps when `n` is the last of them
+/// (shown once, with the list).
+fn stepNet(a: std.mem.Allocator, m: *const Model, n: u32) ![]const model.NetChange {
+    var out: std.ArrayList(model.NetChange) = .empty;
+    for (m.net) |c| {
+        if (c.external() or c.steps.len == 0) continue;
+        if (c.steps.len == 1 and c.steps[0] == n) try out.append(a, c);
+        if (c.steps.len > 1 and c.steps[c.steps.len - 1] == n) try out.append(a, c);
+    }
+    return out.items;
+}
+
+/// "2, 5-8, 11" (steps sorted).
+fn stepList(a: std.mem.Allocator, steps: []const u32) ![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < steps.len) {
+        var j = i;
+        while (j + 1 < steps.len and steps[j + 1] == steps[j] + 1) j += 1;
+        if (b.items.len > 0) try b.appendSlice(a, ", ");
+        if (j >= i + 2) {
+            try b.print(a, "{d}-{d}", .{ steps[i], steps[j] });
+        } else {
+            for (steps[i .. j + 1], 0..) |s, k| try b.print(a, "{s}{d}", .{ if (k > 0) ", " else "", s });
+        }
+        i = j + 1;
+    }
+    return b.items;
+}
+
+/// Network changes nobody in the session made: shown, never rolled back.
+fn externalNetBlock(o: *Out, m: *const Model) !void {
+    const a = o.a;
+    const ext = try externalNet(a, m);
+    if (ext.len == 0) return;
+    try o.line(&.{""});
+    try o.line(&.{"network changes outside the session (rollback leaves them):"});
+    for (try netLines(a, ext, o.st)) |l| try o.line(&.{ "  ", try fitMiddle(a, l, o.st.width -| 2, o.st) });
+}
+
+/// `show` without --tree: the session's network changes, one line per
+/// group, with their steps.
+fn sessionNetBlock(o: *Out, m: *const Model) !void {
+    const a = o.a;
+    var mine: std.ArrayList(model.NetChange) = .empty;
+    for (m.net) |c| if (!c.external()) try mine.append(a, c);
+    if (mine.items.len == 0) return;
+    try o.line(&.{"network (rolled back with the session)"});
+    // Grouped per step list, so each line can say its steps.
+    var by: std.StringArrayHashMapUnmanaged(std.ArrayList(model.NetChange)) = .empty;
+    for (mine.items) |c| {
+        const g = try by.getOrPut(a, try stepList(a, c.steps));
+        if (!g.found_existing) g.value_ptr.* = .empty;
+        try g.value_ptr.append(a, c);
+    }
+    for (by.keys(), by.values()) |k, v| {
+        const note = try std.fmt.allocPrint(a, "  (step{s} {s})", .{ if (v.items[0].steps.len > 1) "s" else "", k });
+        for (try netLines(a, v.items, o.st)) |l| try o.line(&.{ "  ", try fitMiddle(a, l, o.st.width -| (2 + cols(note)), o.st), note });
+    }
+}
+
+fn externalNet(a: std.mem.Allocator, m: *const Model) ![]const model.NetChange {
+    var out: std.ArrayList(model.NetChange) = .empty;
+    for (m.net) |c| if (c.external()) try out.append(a, c);
+    return out.items;
+}
+
 /// `hostgraph show TX --tree`.
 pub fn tree(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Files, st: Style) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -992,7 +1180,8 @@ pub fn tree(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Fi
         for (m.procs.values()) |*p| {
             if (p.step == s.n and p.daemon and !p.internal and !nodes.contains(p.pid)) try daemons.append(a, p.pid);
         }
-        if (shown.len == 0 and daemons.items.len == 0 and !st.all) {
+        const snet = try stepNet(a, m, s.n);
+        if (shown.len == 0 and daemons.items.len == 0 and snet.len == 0 and !st.all) {
             hidden.steps += 1;
             continue;
         }
@@ -1008,6 +1197,27 @@ pub fn tree(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Fi
             try o.line(&.{ left, label_fit });
         } else try o.pad(try std.mem.concat(a, u8, &.{ left, label_fit }), dur);
         if (try stepPackagesLine(a, m, s)) |pl| try o.line(&.{ "  packages: ", try fitMiddle(a, pl, st.width -| 12, st) });
+        if (snet.len > 0) {
+            // Several candidate steps: say so on every one of them.
+            var multi: std.ArrayList(model.NetChange) = .empty;
+            var single: std.ArrayList(model.NetChange) = .empty;
+            for (snet) |c| try (if (c.steps.len > 1) &multi else &single).append(a, c);
+            for (try netLines(a, single.items, st)) |l| try o.line(&.{ "  ", try fitMiddle(a, l, st.width -| 2, st) });
+            // Grouped by their step lists.
+            var lists: std.StringArrayHashMapUnmanaged(std.ArrayList(model.NetChange)) = .empty;
+            // Exact attribution (`process`): each of those steps changed
+            // it; by step: one of them did.
+            for (multi.items) |c| {
+                const exact = std.mem.eql(u8, c.by, "process");
+                const g = try lists.getOrPut(a, try std.fmt.allocPrint(a, "  by {s}steps {s}:", .{ if (exact) "" else "one of ", try stepList(a, c.steps) }));
+                if (!g.found_existing) g.value_ptr.* = .empty;
+                try g.value_ptr.append(a, c);
+            }
+            for (lists.keys(), lists.values()) |k, v| {
+                try o.line(&.{k});
+                for (try netLines(a, v.items, st)) |l| try o.line(&.{ "    ", try fitMiddle(a, l, st.width -| 4, st) });
+            }
+        }
         if (shown.len == 0 and daemons.items.len == 0) continue;
 
         // Entries under the step: the inline process's changes, then one
@@ -1048,6 +1258,7 @@ pub fn tree(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Fi
     }
     while (cp_i < m.checkpoints.len) : (cp_i += 1) try checkpointLine(&o, m.checkpoints[cp_i]);
     if (shown_steps == 0 and hidden.steps == 0) try o.line(&.{"no steps"});
+    try externalNetBlock(&o, m);
     try hidden.footer(&o);
     if (daemon_shown) {
         try o.line(&.{"(executed by systemd): a daemon outside the session does the work;"});
@@ -1204,6 +1415,27 @@ pub fn showJson(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files
     try w.key("paths");
     try w.beginArray();
     for (try prepare(m, a, try model.changes(m, a, try model.allEvents(m, a)), files, everything, null, &hidden)) |x| try writeShown(&w, x);
+    try w.endArray();
+    // Network objects (`netstate`): the session's and those changed
+    // outside it (`by: "external"`).
+    try w.key("network");
+    try w.beginArray();
+    for (m.net) |c| {
+        try w.beginObject();
+        try w.fieldStr("object", c.object);
+        try w.fieldStr("source", c.source);
+        try w.fieldStr("change", c.change);
+        try w.fieldStr("by", c.by);
+        try w.key("steps");
+        try w.beginArray();
+        for (c.steps) |x| try w.int(x);
+        try w.endArray();
+        try w.key("outside");
+        try w.beginArray();
+        for (c.outside) |x| try w.str(x);
+        try w.endArray();
+        try w.endObject();
+    }
     try w.endArray();
     try w.key("meta");
     try writeValue(&w, m.meta.raw);
@@ -1658,4 +1890,47 @@ test "unchanged files, hidden classes, quoted argv, inline process" {
     const sa = try show(a, m, "finished", files, .{ .all = true });
     try std.testing.expect(std.mem.find(u8, sa, "  M  /etc/x  unchanged now") != null);
     try std.testing.expect(std.mem.find(u8, sa, "runtime (never restored)\n  +  /run/p.pid") != null);
+}
+
+test "network changes: per step, several steps, outside the session" {
+    const t = std.testing;
+    const meta =
+        \\{"v":1,"txid":"20261213T050000.000Z-abcdef","mode":"transact","kind":"trace","status":"finished","command":["sh","-c","x"],"start":"2026-12-13T05:00:00.000Z","end":"2026-12-13T05:00:01.000Z","exit_code":0,"end_reason":"exit","supervisor":{"pid":100,"root_pid":101}}
+    ;
+    const log =
+        \\{"v":1,"seq":0,"ts":"2026-12-13T05:00:00.100Z","step":1,"pid":102,"ppid":101,"chain":["sh"],"op":"exec","path":"/usr/sbin/ufw","sys":"execve","argv":["ufw","--force","enable"],"before":null,"after":null}
+        \\{"v":1,"seq":1,"ts":"2026-12-13T05:00:00.200Z","step":2,"pid":103,"ppid":101,"chain":["sh"],"op":"exec","path":"/usr/bin/ip","sys":"execve","argv":["ip","route","add","blackhole","198.51.100.0/24"],"before":null,"after":null}
+        \\{"v":1,"seq":2,"ts":"2026-12-13T05:00:00.300Z","step":3,"pid":104,"ppid":101,"chain":["sh"],"op":"exec","path":"/usr/bin/ip","sys":"execve","argv":["ip","link","add","hgt0","type","dummy"],"before":null,"after":null}
+        \\{"v":1,"seq":3,"ts":"2026-12-13T05:00:00.900Z","step":1,"pid":100,"ppid":null,"chain":[],"op":"netstate","path":null,"object":"chain ip filter INPUT","source":"iptables_nft","change":"changed","by":"process","steps":[1],"before":null,"after":null}
+        \\{"v":1,"seq":4,"ts":"2026-12-13T05:00:00.900Z","step":1,"pid":100,"ppid":null,"chain":[],"op":"netstate","path":null,"object":"chain ip filter ufw-user-input","source":"iptables_nft","change":"added","by":"process","steps":[1],"outside":["dockerd"],"before":null,"after":null}
+        \\{"v":1,"seq":5,"ts":"2026-12-13T05:00:00.900Z","step":0,"pid":100,"ppid":null,"chain":[],"op":"netstate","path":null,"object":"route4 main blackhole 198.51.100.0/24 metric 0","source":"route","change":"added","by":"steps","steps":[2,3],"before":null,"after":null}
+        \\{"v":1,"seq":6,"ts":"2026-12-13T05:00:00.900Z","step":0,"pid":100,"ppid":null,"chain":[],"op":"netstate","path":null,"object":"chain ip filter DOCKER","source":"iptables_nft","change":"changed","by":"external","outside":["dockerd"],"before":null,"after":null}
+        \\
+    ;
+    const m = try model.load(t.allocator, meta, log);
+    defer freeModel(m);
+    try t.expectEqual(@as(usize, 4), m.net.len);
+    // The supervisor's netstate events are not a process or a step.
+    try t.expect(m.proc(100) == null);
+    const out = try tree(t.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet });
+    defer t.allocator.free(out);
+    try t.expect(std.mem.indexOf(u8, out, "step 1  ufw --force enable") != null);
+    try t.expect(std.mem.indexOf(u8, out, "changes  0 paths in 3 steps, 0 originals saved\nnetwork  3 objects changed by the session, 1 outside it\n") != null);
+    try t.expect(std.mem.indexOf(u8, out, "  firewall ip filter: added chain ufw-user-input\n  firewall ip filter: changed chain INPUT\n  firewall ip filter: also changed outside the session by dockerd\n") != null);
+    const by = std.mem.indexOf(u8, out, "0.0s\n  by one of steps 2, 3:\n    route: added blackhole 198.51.100.0/24\n") orelse return error.TestUnexpectedResult;
+    try t.expect(std.mem.indexOf(u8, out, "step 3  ip link add hgt0 type dummy").? < by);
+    try t.expect(std.mem.indexOf(u8, out, "network changes outside the session (rollback leaves them):\n  firewall ip filter: changed chain DOCKER\n  firewall ip filter: also changed outside the session by dockerd\n") != null);
+    // Both candidate steps show the route.
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, out, "route: added blackhole"));
+    const sh = try show(t.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet });
+    defer t.allocator.free(sh);
+    try t.expect(std.mem.indexOf(u8, sh, "network (rolled back with the session)\n") != null);
+    try t.expect(std.mem.indexOf(u8, sh, "  route: added blackhole 198.51.100.0/24  (steps 2, 3)\n") != null);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try t.expectEqualStrings("2, 5-8, 11, 13, 14", try stepList(a, &.{ 2, 5, 6, 7, 8, 11, 13, 14 }));
+    try t.expectEqualStrings("203.0.113.0/24 table 4242 tos 0x10", try routeName(a, "4242 unicast 203.0.113.0/24 metric 0 tos 0x10"));
+    try t.expectEqualStrings("default metric 100", try routeName(a, "main unicast default metric 100"));
+    try t.expectEqualStrings("priority 4242 lookup 4242", try ruleName(a, "{\"priority\":4242,\"src\":\"all\",\"table\":\"4242\"}"));
 }

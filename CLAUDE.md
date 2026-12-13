@@ -92,7 +92,10 @@ One JSON object per line, schema versioned (`"v":1`). Minimum fields:
 - `op`: `exec`, `create`, `write`, `truncate`, `unlink`, `rename`, `mkdir`,
   `rmdir`, `chmod`, `chown`, `link`, `symlink`, `setxattr`, `setattr`,
   `utimes`, `sysctl` (a kernel parameter under `/proc/sys`, with `key`
-  and `value_before`), `denied`, `uncaptured` (we saw it but could not
+  and `value_before`), `net` (attribution of network state changes:
+  a netlink socket, a legacy iptables replace, a SIOC* ioctl, or an
+  nf_tables commit by its process; `via`), `netstate` (at session end,
+  a network object that changed, with its attribution), `denied`, `uncaptured` (we saw it but could not
   save the original, with a reason); session markers `checkpoint`, `step` (with the
   typed line), `step_end`; rollback data `identity` (a created object's
   identity, learned after the create), `held` (a file open for writing
@@ -138,6 +141,8 @@ reads events. Never add a feature that bypasses the event log.
                      #   systemd-cp-N.txt at checkpoint N (rollback of units, 2b step 11)
   sysctl-before.txt  # /proc/sys values at start; -after.txt at end, sysctl-cp-N.txt at
                      #   checkpoint N (changes outside the tree, 2b step 12)
+  net/before.txt     # network state (nft, iptables, ipset, ip -j link/addr/rule/route) at
+                     #   start; after.txt at end, cp-N.txt at checkpoint N (2b step 13)
   rollback.sh        # POSIX sh, coreutils (+ dpkg, systemctl in 2b); written at session end
   rollback-to-N.sh   # one per checkpoint N: the plan of `rollback --to N`
 /var/lib/hostgraph/tx/<rollback txid>/       # a rollback is a transaction too (kind "rollback", rolls_back):
@@ -413,6 +418,13 @@ src/
     plan.zig            # pure: what a rollback writes back (written keys, outside changes, D6), verdicts
     rb.zig              # rollback: plan against the live host, write and read back, report, JSON;
                         #   rollback.sh's sysctl data
+  net/
+    tools.zig           # network tools from PATH, run with LC_ALL=C, several at once
+    snapshot.zig        # net/<tag>.txt: take (parts by condition), save, parse
+    listener.zig        # nf_tables NEWGEN listener: commits attributed to processes (D11)
+    diff.zig            # pure: snapshot -> objects (key, canonical text), changes between two
+    attr.zig            # pure: who changed an object (commits, legacy replaces, tool steps)
+    end.zig             # session end: `netstate` events (diff + attribution)
   units/
     systemd.zig         # pure: unit snapshots (list-units + links), unit plan (stop, enablement,
                         #   start; D6 attribution), unit of a path; take/save the snapshot

@@ -1593,6 +1593,27 @@ fingerprint equal to the start.
 - `rb-net-route`: `ip link add` dummy, `ip addr add`, `ip route add` in a
   test table, `ip rule add`; rollback removes them in order.
 
+**Decided with the maintainer during step 13** (after step 12):
+
+- `net.*` kernel parameters roll back with the network state (after the
+  unit stops, after firewall, links, addresses and routes, before the
+  file steps), not last with the other keys: they can cut access like
+  firewall rules. Conflicts are still checked before any change; at the
+  end the `net.*` keys are read again and a value a restart changed is
+  reported (exit 4). Nothing is written after a reboot.
+- `provision.sh` installs `nftables` on Debian 13 (absent by default);
+  at least one scenario runs with `nft` hidden from PATH (iptables-nft
+  only), so the default Debian 13 case stays covered.
+- `iptables-nft` creates the `filter` table on first use and removing
+  its rules leaves it; without `nft` no tool deletes a table. The binary
+  removes it over netlink; for `rollback.sh` it is a documented limit.
+- Firewall/route runs: always behind a safety net that heals a lockout
+  by itself (restore the saved ruleset and routes, disable ufw, reboot as
+  the last stage); on hg-deb13 without an agreed time. An agreed time,
+  waited for to the minute, only before the lockout Goal (SSH cut on
+  purpose) and before the first firewall run on each other target. Until
+  then the firewall scenarios skip on those targets.
+
 ### 14. Risk-zone pre-copy (measure, then propose)
 
 Daemons acting for the session write outside its process tree (PID 1 for

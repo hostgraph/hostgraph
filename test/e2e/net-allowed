@@ -1,0 +1,5 @@
+# Targets (ssh aliases) where scenarios may change the HOST firewall
+# (net_host_setup in lib.sh): a target is added once the maintainer has
+# agreed a time for the first run there. Scenarios in a private network
+# namespace (netns_setup) need no entry.
+hg-deb13

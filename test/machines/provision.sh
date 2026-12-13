@@ -67,16 +67,25 @@ remote_main() {
     # (scenario rb-script; Ubuntu 26.04 does not install it by default).
     # acl (setfacl): the phase 2a Goal (test/e2e/goal-2a.py).
     # xfsprogs: benchmarks with the state dir on loop-mounted XFS (BENCH_DIR).
+    # nftables, iptables, ipset, ufw: network snapshots and the firewall
+    # scenarios (phase 2 step 13; Debian 13 has none of nft, ipset, ufw by
+    # default: a scenario hides nft to keep that case covered). ufw stays
+    # disabled.
     local pkgs=() t
-    for t in rsync:rsync python3:python3 mkfs.btrfs:btrfs-progs setfattr:attr setfacl:acl mkfs.xfs:xfsprogs; do
+    for t in rsync:rsync python3:python3 mkfs.btrfs:btrfs-progs setfattr:attr setfacl:acl mkfs.xfs:xfsprogs nft:nftables iptables:iptables ipset:ipset ufw:ufw; do
         command -v "${t%%:*}" >/dev/null 2>&1 || pkgs+=("${t#*:}")
     done
     if [ ${#pkgs[@]} -gt 0 ]; then
         log "installing ${pkgs[*]}"
         apt_get install -y --no-install-recommends "${pkgs[@]}" >/dev/null
     else
-        log "rsync, python3, btrfs-progs, attr, acl, xfsprogs: present"
+        log "rsync, python3, btrfs-progs, attr, acl, xfsprogs, nftables, iptables, ipset, ufw: present"
     fi
+    if ufw status 2>/dev/null | grep -q "Status: active"; then
+        warn "ufw is active: disabling it (the firewall scenarios start from no rules)"
+        ufw --force disable >/dev/null
+    fi
+    log "ufw: $(ufw status 2>/dev/null | head -n 1); nftables.service: $(systemctl is-enabled nftables.service 2>/dev/null || echo absent)"
 
     # --- floor: mainline 5.15.227 as a one-shot boot entry
     if [ "$role" = floor ]; then

@@ -3,7 +3,8 @@
 # after the suite and diffs them; any difference fails the run.
 #
 # Covers: /etc (type, mode, owner, symlink target, content hash), installed
-# packages, enabled/masked units, sysctl (minus volatile keys), leftover
+# packages, enabled/masked units, sysctl (minus volatile keys), network
+# state (firewall, links, addresses, routes, rules), leftover
 # Hostgraph cgroups, pending rollback markers, leftover test paths.
 #
 # Lines matching a regex in fingerprint.ignore are dropped (each with a reason).
@@ -26,6 +27,20 @@ emit() {
     systemctl list-unit-files --no-legend --no-pager --state=enabled,masked 2>/dev/null | awk '{print $1, $2}' | LC_ALL=C sort
     echo "### sysctl"
     sysctl -a 2>/dev/null | LC_ALL=C sort
+    echo "### network (firewall without counters, links, addresses, routes, rules)"
+    # Only parts whose kernel side is loaded: listing must not load it.
+    if [ -d /sys/module/nf_tables ]; then
+        if command -v nft >/dev/null; then nft -s list ruleset 2>/dev/null
+        else iptables-nft-save 2>/dev/null; ip6tables-nft-save 2>/dev/null; fi
+    fi
+    [ -s /proc/net/ip_tables_names ] && iptables-legacy-save 2>/dev/null
+    [ -s /proc/net/ip6_tables_names ] && ip6tables-legacy-save 2>/dev/null
+    [ -d /sys/module/ip_set ] && command -v ipset >/dev/null && ipset save 2>/dev/null
+    ip -o link show | sed -E 's/^[0-9]+: //; s/ qlen [0-9]+//'
+    ip -o addr show | awk '{print $2, $3, $4}'
+    ip -4 route show table all | sed -E 's/ expires [0-9]+sec//'
+    ip -6 route show table all | sed -E 's/ expires [0-9]+sec//'
+    ip rule show; ip -6 rule show
     echo "### hostgraph cgroups"
     find /sys/fs/cgroup/hostgraph -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort
     echo "### pending rollbacks (markers left behind)"

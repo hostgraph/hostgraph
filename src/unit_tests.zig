@@ -7,6 +7,11 @@ test {
     _ = @import("units/rb.zig");
     _ = @import("sysctl/sysctl.zig");
     _ = @import("sysctl/plan.zig");
+    _ = @import("net/snapshot.zig");
+    _ = @import("net/listener.zig");
+    _ = @import("net/diff.zig");
+    _ = @import("net/attr.zig");
+    _ = @import("net/end.zig");
     _ = @import("supervisor/syscalls.zig");
     _ = @import("supervisor/procs.zig");
     _ = @import("supervisor/control.zig");

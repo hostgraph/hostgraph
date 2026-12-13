@@ -24,6 +24,7 @@ const usage =
 pub fn main(init: std.process.Init.Minimal) u8 {
     const args = init.args.vector;
     const envp: [*:null]const ?[*:0]const u8 = init.environ.block.slice.ptr;
+    @import("net/tools.zig").setPath(envp);
     const gpa = std.heap.smp_allocator;
 
     if (args.len < 2) {

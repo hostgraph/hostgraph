@@ -29,6 +29,17 @@
 #                    put back on exit, after the package is purged
 #   pkgstate         the test package's state: dpkg-query, --verify, --audit,
 #                    its files, its user and group, its unit's enablement
+#   netns_setup      network scenarios (phase 2 step 13): a private network
+#                    namespace $NETNS for the whole scenario, lo up; removed on
+#                    exit. The host's firewall and routes are never touched
+#   nsrun CMD...     run CMD in $NETNS (nsenter: only the network namespace)
+#   nshg ARGS...     hostgraph trace --state-dir $STATE ARGS..., in $NETNS
+#   nsrb ARGS...     hostgraph rollback --state-dir $STATE ARGS..., in $NETNS
+#   net_host_setup   scenarios that change the HOST's firewall: skip unless
+#                    this target is in net-allowed (agreed with the maintainer)
+#                    or HG_NET_OK=1; arm the safety net (heal at +3 min,
+#                    reboot at +8 min; heal at once when the scenario fails)
+#   net_host_pass    the scenario passed: the safety net is cancelled on exit
 #   die MSG          fail the scenario
 #   skip MSG         skip the scenario (exit 77)
 set -euo pipefail
@@ -67,6 +78,55 @@ cleanup() {
 }
 
 hg() { "$HG_BIN" trace --state-dir "$STATE" "$@"; }
+
+netns_setup() {
+    NETNS=hgt-$NAME
+    export NETNS
+    ip netns del "$NETNS" 2>/dev/null || true
+    ip netns add "$NETNS"
+    CLEANUP_HOOK="ip netns del $NETNS 2>/dev/null; ${CLEANUP_HOOK:-}"
+    nsrun ip link set lo up
+}
+nsrun() { nsenter --net="/run/netns/$NETNS" "$@"; }
+nshg() { nsrun "$HG_BIN" trace --state-dir "$STATE" "$@"; }
+nsrb() { nsrun "$HG_BIN" rollback --state-dir "$STATE" "$@"; }
+
+net_host_setup() {
+    local tgt=${HG_TARGET:-}
+    if [ "${HG_NET_OK:-}" != 1 ] && ! { [ -n "$tgt" ] && grep -qx "$tgt" "$E2E/net-allowed"; }; then
+        skip "host firewall tests not agreed for ${tgt:-this machine} yet (test/e2e/net-allowed)"
+    fi
+    NETW=/var/tmp/hg-e2e-net-$NAME
+    rm -rf "$NETW"
+    mkdir -p "$NETW"
+    if [ -d /sys/module/nf_tables ] && command -v nft >/dev/null; then nft list ruleset > "$NETW/nft"; fi
+    iptables-save > "$NETW/ipt4" 2>/dev/null || true
+    ip6tables-save > "$NETW/ipt6" 2>/dev/null || true
+    {
+        echo '#!/bin/sh'
+        echo "# Safety net of scenario $NAME: the firewall as it was before it."
+        echo 'command -v ufw >/dev/null && ufw --force disable >/dev/null 2>&1'
+        echo 'if command -v nft >/dev/null; then'
+        echo '    nft flush ruleset 2>/dev/null'
+        echo "    [ -s $NETW/nft ] && nft -f $NETW/nft"
+        echo 'else'
+        echo "    iptables-restore < $NETW/ipt4; ip6tables-restore < $NETW/ipt6"
+        echo 'fi'
+        echo "date -u >> $NETW/healed"
+    } > "$NETW/heal.sh"
+    chmod +x "$NETW/heal.sh"
+    systemctl stop "hg-e2e-heal-$NAME.timer" "hg-e2e-reboot-$NAME.timer" 2>/dev/null || true
+    systemd-run --quiet --unit="hg-e2e-heal-$NAME" --on-active=3min "$NETW/heal.sh"
+    systemd-run --quiet --unit="hg-e2e-reboot-$NAME" --on-active=8min /bin/systemctl reboot
+    NET_PASSED=0
+    CLEANUP_HOOK="net_host_exit; ${CLEANUP_HOOK:-}"
+}
+net_host_pass() { NET_PASSED=1; }
+net_host_exit() {
+    [ "${NET_PASSED:-0}" = 1 ] || { echo "net: healing now"; "$NETW/heal.sh"; }
+    systemctl stop "hg-e2e-heal-$NAME.timer" "hg-e2e-reboot-$NAME.timer" 2>/dev/null || true
+    rm -rf "$NETW"
+}
 
 # txids sort in creation order (millisecond timestamp first).
 txdir() { ls -d "$STATE"/tx/* | LC_ALL=C sort | tail -n 1; }

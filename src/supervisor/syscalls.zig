@@ -51,7 +51,79 @@ pub const Kind = enum {
     futimesat,
     utimensat,
     ioctl,
+    socket,
+    setsockopt,
 };
+
+// Network kernel state (phase 2 step 13). Attribution only: the supervisor
+// records that a process used one of these interfaces; what changed is in
+// the snapshots. Never denied (invariant 7).
+
+pub const AF_NETLINK: u32 = 16;
+/// Netlink protocols whose sockets get a `net` event (bit = index).
+pub const NetlinkProto = enum(u32) { route = 0, netfilter = 12 };
+pub const netlink_protos = [_]u32{ @intFromEnum(NetlinkProto.route), @intFromEnum(NetlinkProto.netfilter) };
+
+pub const SOL_IP: u32 = 0;
+pub const SOL_IPV6: u32 = 41;
+/// IPT_SO_SET_REPLACE and IP6T_SO_SET_REPLACE (the same number), ARPT_SO_
+/// SET_REPLACE, EBT_SO_SET_ENTRIES: the legacy x_tables replace a table.
+pub const SO_SET_REPLACE: u32 = 64;
+pub const ARPT_SO_SET_REPLACE: u32 = 96;
+pub const EBT_SO_SET_ENTRIES: u32 = 128;
+pub const sockopt_levels = [_]u32{ SOL_IP, SOL_IPV6 };
+pub const sockopt_names = [_]u32{ SO_SET_REPLACE, ARPT_SO_SET_REPLACE, EBT_SO_SET_ENTRIES };
+
+/// What a legacy table replace by (level, optname) is, or null.
+pub fn sockoptVia(level: u32, optname: u32) ?struct { via: []const u8, covered: bool } {
+    if (level == SOL_IP and optname == SO_SET_REPLACE) return .{ .via = "iptables-legacy", .covered = true };
+    if (level == SOL_IPV6 and optname == SO_SET_REPLACE) return .{ .via = "ip6tables-legacy", .covered = true };
+    if (level == SOL_IP and optname == ARPT_SO_SET_REPLACE) return .{ .via = "arptables-legacy", .covered = false };
+    if (level == SOL_IP and optname == EBT_SO_SET_ENTRIES) return .{ .via = "ebtables-legacy", .covered = false };
+    return null;
+}
+
+/// Socket ioctls that change network state (linux/sockios.h, linux/
+/// if_bridge.h). `covered`: the change shows in the snapshots (links,
+/// addresses, routes); the others (ARP entries) are recorded `uncaptured`.
+pub const NetIoctl = struct { req: u32, name: []const u8, covered: bool = true };
+
+pub const net_ioctls = [_]NetIoctl{
+    .{ .req = 0x890B, .name = "SIOCADDRT" },
+    .{ .req = 0x890C, .name = "SIOCDELRT" },
+    .{ .req = 0x8911, .name = "SIOCSIFLINK" },
+    .{ .req = 0x8914, .name = "SIOCSIFFLAGS" },
+    .{ .req = 0x8916, .name = "SIOCSIFADDR" },
+    .{ .req = 0x8918, .name = "SIOCSIFDSTADDR" },
+    .{ .req = 0x891A, .name = "SIOCSIFBRDADDR" },
+    .{ .req = 0x891C, .name = "SIOCSIFNETMASK" },
+    .{ .req = 0x891E, .name = "SIOCSIFMETRIC" },
+    .{ .req = 0x8920, .name = "SIOCSIFMEM" },
+    .{ .req = 0x8922, .name = "SIOCSIFMTU" },
+    .{ .req = 0x8923, .name = "SIOCSIFNAME" },
+    .{ .req = 0x8924, .name = "SIOCSIFHWADDR" },
+    .{ .req = 0x8926, .name = "SIOCSIFENCAP" },
+    .{ .req = 0x8930, .name = "SIOCSIFSLAVE" },
+    .{ .req = 0x8931, .name = "SIOCADDMULTI" },
+    .{ .req = 0x8932, .name = "SIOCDELMULTI" },
+    .{ .req = 0x8934, .name = "SIOCSIFPFLAGS" },
+    .{ .req = 0x8936, .name = "SIOCDIFADDR" },
+    .{ .req = 0x8937, .name = "SIOCSIFHWBROADCAST" },
+    .{ .req = 0x8943, .name = "SIOCSIFTXQLEN" },
+    .{ .req = 0x8971, .name = "SIOCSIFMAP" },
+    .{ .req = 0x8983, .name = "SIOCSIFVLAN" },
+    .{ .req = 0x89A0, .name = "SIOCBRADDBR" },
+    .{ .req = 0x89A1, .name = "SIOCBRDELBR" },
+    .{ .req = 0x89A2, .name = "SIOCBRADDIF" },
+    .{ .req = 0x89A3, .name = "SIOCBRDELIF" },
+    .{ .req = 0x8953, .name = "SIOCDARP", .covered = false },
+    .{ .req = 0x8955, .name = "SIOCSARP", .covered = false },
+};
+
+pub fn netIoctl(req: u32) ?*const NetIoctl {
+    for (&net_ioctls) |*r| if (r.req == req) return r;
+    return null;
+}
 
 /// ioctl requests that change inode flags (chattr). Only these reach the
 /// supervisor; every other ioctl is allowed in the kernel. The request is
@@ -126,10 +198,11 @@ pub fn recordOnly(req: u32) ?*const RecordOnly {
 }
 
 pub const ioctl_requests = blk: {
-    var v: [2 + record_only_ioctls.len]u32 = undefined;
+    var v: [2 + record_only_ioctls.len + net_ioctls.len]u32 = undefined;
     v[0] = FS_IOC_SETFLAGS;
     v[1] = FS_IOC_FSSETXATTR;
     for (record_only_ioctls, 0..) |r, i| v[2 + i] = r.req;
+    for (net_ioctls, 0..) |r, i| v[2 + record_only_ioctls.len + i] = r.req;
     break :blk v;
 };
 
@@ -146,6 +219,7 @@ test "ioctl request numbers" {
     try t.expectEqual(@as(u32, 0x800c6613), recordOnlyByName("FS_IOC_SET_ENCRYPTION_POLICY").req);
     try t.expectEqual(@as(u32, 0x40087602), recordOnlyByName("FS_IOC_SETVERSION").req);
     try t.expectEqual(@as(u32, 0x00006611), recordOnlyByName("EXT4_IOC_SWAP_BOOT").req);
+    try t.expectEqual(@as(u32, 0x890B), netIoctl(0x890B).?.req);
     // No duplicates, and none collides with the chattr requests.
     for (ioctl_requests, 0..) |a, i| for (ioctl_requests[i + 1 ..]) |b| try t.expect(a != b);
 }
@@ -166,6 +240,10 @@ pub const Entry = struct {
     /// equals one of `match_values`.
     match_arg: ?u3 = null,
     match_values: []const u32 = &.{},
+    /// With match_arg: notify only when this argument also equals one of
+    /// `match2_values`.
+    match2_arg: ?u3 = null,
+    match2_values: []const u32 = &.{},
 };
 
 fn nr(comptime s: X64) u32 {
@@ -219,6 +297,10 @@ pub const entries = [_]Entry{
     .{ .kind = .futimesat, .nr = nr(.futimesat) },
     .{ .kind = .utimensat, .nr = nr(.utimensat) },
     .{ .kind = .ioctl, .nr = nr(.ioctl), .match_arg = 1, .match_values = &ioctl_requests },
+    // socket(AF_NETLINK, type, NETLINK_ROUTE | NETLINK_NETFILTER)
+    .{ .kind = .socket, .nr = nr(.socket), .match_arg = 0, .match_values = &.{AF_NETLINK}, .match2_arg = 2, .match2_values = &netlink_protos },
+    // setsockopt(fd, SOL_IP | SOL_IPV6, a legacy table replace, ...)
+    .{ .kind = .setsockopt, .nr = nr(.setsockopt), .match_arg = 1, .match_values = &sockopt_levels, .match2_arg = 2, .match2_values = &sockopt_names },
 };
 
 /// Syscalls denied with an errno, never notified.

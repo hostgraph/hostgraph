@@ -39,7 +39,29 @@ pub const Op = enum {
     held,
     final,
     sysctl,
+    net,
+    netstate,
     unknown,
+};
+
+/// A network object the session changed (or that changed during it), from
+/// a `netstate` event (phase 2 step 13).
+pub const NetChange = struct {
+    seq: u64,
+    object: []const u8,
+    source: []const u8,
+    change: []const u8,
+    by: []const u8,
+    steps: []const u32,
+    outside: []const []const u8,
+
+    pub fn external(c: NetChange) bool {
+        return std.mem.eql(u8, c.by, "external");
+    }
+
+    pub fn inStep(c: NetChange, n: u32) bool {
+        return std.mem.indexOfScalar(u32, c.steps, n) != null;
+    }
 };
 
 pub const Ev = struct {
@@ -166,6 +188,8 @@ pub const Model = struct {
     finals: std.StringHashMapUnmanaged(Value) = .empty,
     /// path -> value of its `final` event, for kernel parameters.
     sysctl_finals: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Network changes (`netstate`), in log order.
+    net: []NetChange = &.{},
 
     pub fn deinit(m: *Model) void {
         m.arena.deinit();
@@ -439,12 +463,31 @@ fn buildProcsAndSteps(m: *Model) !void {
     const a = m.alloc();
     var steps: std.AutoArrayHashMapUnmanaged(u32, Step) = .empty;
     var cps: std.ArrayList(Checkpoint) = .empty;
+    var nets: std.ArrayList(NetChange) = .empty;
     for (m.events, 0..) |*e, idx| {
         // Records written by the supervisor itself (end state, identities
         // learned later, files held at a checkpoint) are not activity of a
         // process or a step.
         switch (e.op) {
             .identity, .final, .held => continue,
+            .netstate => {
+                var nsteps: std.ArrayList(u32) = .empty;
+                if (e.raw.get("steps")) |sv| if (sv == .array) for (sv.array) |x| {
+                    if (Value.int(x)) |n| try nsteps.append(a, @intCast(@max(0, n)));
+                };
+                try nets.append(a, .{
+                    .seq = e.seq,
+                    .object = Value.str(e.raw.get("object")) orelse "?",
+                    .source = Value.str(e.raw.get("source")) orelse "?",
+                    .change = Value.str(e.raw.get("change")) orelse "?",
+                    .by = Value.str(e.raw.get("by")) orelse "external",
+                    .steps = nsteps.items,
+                    .outside = try Value.strings(e.raw.get("outside"), a),
+                });
+                continue;
+            },
+            // A commit by a process outside the session.
+            .net => if (e.raw.get("outside_pid") != null) continue,
             else => {},
         }
         const g = try m.procs.getOrPut(a, e.pid);
@@ -503,6 +546,7 @@ fn buildProcsAndSteps(m: *Model) !void {
     }.lt);
     m.steps = list;
     m.checkpoints = cps.items;
+    m.net = nets.items;
 }
 
 // --------------------------------------------------------------- changes

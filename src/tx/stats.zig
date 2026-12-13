@@ -36,6 +36,8 @@ pub const Stats = struct {
     /// sysctl snapshots (src/sysctl/sysctl.zig) taken, and their time.
     sysctl_snapshots: u64 = 0,
     sysctl_snapshot_ns: u64 = 0,
+    net_snapshots: u64 = 0,
+    net_snapshot_ns: u64 = 0,
     bytes_copied: u64 = 0,
     /// fdatasync calls on the event log and undo blobs, group commits included.
     fsyncs: u64 = 0,
