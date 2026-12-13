@@ -446,6 +446,7 @@ bpf/                    # C BPF programs (later)
 test/
   remote.sh             # build here, run the e2e suite on one or more targets (matrix)
   helpers/testhelper.zig  # `hg-testhelper`: raw-syscall programs for scenarios
+  helpers/riskbench.zig   # `hg-testhelper risk-bench`: risk-zone pre-copy cost (bench only)
   e2e/run.sh            # runner: probe, fingerprint, scenarios, leak check
   e2e/lib.sh            # scenario helpers (setup, hg, pycheck, ...)
   e2e/hgcheck.py        # event/undo assertions used by scenarios
@@ -464,6 +465,7 @@ test/
   bench/capture-fsync.sh  # fsync cost per capture by kind + concurrent-sync microbenchmark
   bench/loopfs.sh       # loop-mounted XFS/btrfs for the benchmarks' state dir (BENCH_DIR)
   bench/net-snapshot.sh # network snapshot cost: host, empty netns, a large docker-like ruleset
+  bench/risk-zone.sh    # risk-zone pre-copy cost: manifest, blobs, tar, rescan (step 14)
   goal/lockout.sh       # the 2b lockout Goal over SSH from the driver (cuts SSH: agreed time only;
                         #   REHEARSAL=1 cuts nothing)
   bench/sync-reasons.py   # why a transaction's events were synced (used by apt-install.sh)

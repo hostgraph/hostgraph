@@ -248,6 +248,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         out("ioctl {x}: errno={d}\n", .{ req, sys.errnoOf(rc) });
         return 0;
     }
+    if (std.mem.eql(u8, cmd, "risk-bench")) return @import("riskbench.zig").main(a(args, 2), a(args, 3), a(args, 4));
     if (std.mem.eql(u8, cmd, "net-ioctls")) {
         // net-ioctls: on an AF_INET socket, SIOCADDRT then SIOCDELRT of
         // 10.77.0.0/16 dev lo, then SIOCGIFFLAGS (not notified) and

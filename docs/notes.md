@@ -672,6 +672,114 @@ Tools by default before provisioning are listed under Network baseline.
 (disabled) on every machine, so `nft` is present on hg-deb13 too.
 `rb-net-iptables` hides it from PATH to cover the Debian 13 default.
 
+### Risk-zone pre-copy (phase 2, step 14: measured, proposal not approved yet)
+
+`test/bench/risk-zone.sh 5` (`hg-testhelper risk-bench`, the capture
+code's syscalls: statx, xattrs, read + sha256, write, fsync), median of 5
+runs with a warm page cache unless "cold" (`drop_caches` first), state on
+the root filesystem (ext4), `/etc` as provisioned and with apache2
+installed (then purged):
+
+| | hg-sandbox 7.0 | hg-u24 6.8 | hg-deb13 6.12 |
+|---|---|---|---|
+| `/etc` entries / files / bytes | 1720 / 879 / 2.36 MB | 1708 / 867 / 2.36 MB | 1306 / 604 / 1.73 MB |
+| with apache2 | 1941 / 1040 / 2.47 MB | 1928 / 1027 / 2.46 MB | 1529 / 766 / 1.84 MB |
+| largest file | `ssh/moduli` 581 KB | 620 KB | 592 KB |
+| files over 1 MiB, with xattrs (getfattr, checked with `os.listxattr`) | 0, 0 | 0, 0 | 0, 0 |
+| manifest only (path, identity, times, metadata, xattrs, sha256), one fsync | 24 ms (27) | 39 ms (37) | 36 ms (39) |
+| the same, cold cache | 558 ms (671) | 456 ms (496) | 493 ms (497) |
+| + one blob per content, each fsynced as written | 2558 ms (3239) | 2475 ms (3130) | 1530 ms (2314) |
+| + blobs, fsynced by 16 processes at once | 380 ms (437) | 412 ms (451) | 264 ms (332) |
+| + blobs, one `syncfs` | 97 ms (96) | 106 ms (129) | 65 ms (104) |
+| + blobs not synced, the manifest synced | 71 ms | 50 ms | 48 ms |
+| + one pax tar (`tar --xattrs` reads it), one fsync | 81 ms (75) | 71 ms (83) | 69 ms (78) |
+| session end: rewalk (statx; sha256 only if identity, size, mtime or ctime differ), diff | 5 ms (8) | 8 ms (9) | 5 ms (6) |
+| tar size / blob store size | 5.2 MB / 2.3 MB | 5.2 MB / 2.3 MB | 3.9 MB / 1.7 MB |
+
+(In parentheses: with apache2. The unsynced row is from a third run, 7
+runs each, whose manifest and tar rows were within ±40 % of the first:
+manifest 43/24/36 ms, tar 75/63/59 ms. Run-to-run noise is of that order,
+so differences under ~15 ms are not significant.) 849 of 879 files
+have distinct contents on hg-sandbox. The tar carries two 512-byte headers and a pax record per
+entry, hence twice the content. Reading `/etc` dominates the cold case
+(the first session after a boot); hashing it warm costs 24–39 ms.
+
+`apt-get purge --autoremove apache2` on Debian 13 keeps `perl`,
+`perl-modules-5.40`, `libperl5.40` and `libgdbm-compat4t64` (installed
+packages recommend perl, so autoremove keeps it) and the `ssl-cert`
+group (ssl-cert's postinst adds it, its purge does not remove it):
+both removed by hand after the measurement.
+
+Proposal (waiting for the maintainer's OK; nothing implemented):
+
+- **Scope.** `--risk-zone PATH` (repeatable, default `/etc`;
+  `--risk-zone none` turns it off), for every supervised session. The
+  walk does not cross mount points (a mount point inside the zone is
+  named in `meta.json` as not covered); paths of a record-only class and
+  the state dir are left out. Regular files, symlinks and directories;
+  other types get a manifest line only.
+- **Format: one pax tar and a manifest, durable at start.**
+  `risk/<n>.tar` (n: the zone's index; `tar --xattrs -xf` extracts it
+  without Hostgraph, invariant 4) and `risk/<n>.manifest.jsonl`, one line
+  per entry: path, `id`, the full `before` metadata of `docs/events.md`
+  (mode, owner, times, xattrs, flags), size, sha256, symlink target and
+  the content's offset in the tar. Both fsynced once, with their
+  directory: 59–83 ms warm, ~0.5 s with a cold cache (the first session
+  after a boot reads `/etc` from disk).
+- **Why the tar**: it is the only durable form that costs about as much
+  as no durability at all (unsynced blobs with a synced manifest: 48–71
+  ms; one blob per file: 256–414 ms with concurrent fsyncs, 1.5–3.2 s in
+  a row; `syncfs` flushes every dirty page of the filesystem, other
+  workloads' included, so its cost on a busy host has no bound). Durable
+  at start, a crashed session keeps every pre-session original. Unsynced
+  blobs could never go into `undo/` directly: a capture that finds its
+  hash already there fsyncs only the directory, trusting the content
+  (`src/capture/undo.zig`). The tar holds about twice the bytes of the
+  content (headers) and is deleted at session end.
+- **Into `undo/` when used.** When a file turns out changed outside the
+  session, its pre-copy goes from the tar into `undo/` through the
+  capture path (temp, fsync, rename, directory fsync), and only then is
+  its `external` event written. `undo/` and `rollback.sh` stay as they
+  are. Invariant 1 is not touched: no syscall waits on the pre-copy.
+- **Size caps.** 1 MiB per file (the largest file in `/etc` on the
+  matrix is `ssh/moduli`, 581–620 KB) and 64 MiB per session (the matrix
+  `/etc` is 1.7–2.5 MB); a file over either is in the manifest with its
+  hash only, and its external change becomes `uncaptured` (reason
+  `risk-zone cap`).
+- **Rescan at each checkpoint and at session end** (5–9 ms): statx
+  against the manifest (identity, size, mode, owner, mtime, ctime), sha256
+  only of what differs or whose ctime falls within `clock.coarse_res_ns`
+  of the walk (a change in the same clock tick keeps ctime: the
+  racy-git case). Each path that differs and has no session event in the
+  interval becomes an `external` event (`before` from the manifest, or
+  `null` for a new path), with a `final` at the end. At a checkpoint the
+  changed file's current state is saved into `undo/` (as a capture is)
+  and its manifest entry replaced, so the next interval's `before` is its
+  state at the checkpoint (`rollback --to N`). At session end the tar is deleted: what stays is
+  the manifest (~200 KB) and the changed files' copies in `undo/`.
+- **Attribution as specified**: ctime inside a step that ran a daemon
+  client (`isDaemonClient`: `systemctl` verbs, `hostnamectl`,
+  `timedatectl`, `localectl` `set-*`) is restored (conditional on the
+  live state being the `final` one, as for files), the rest is reported
+  (D6). Two additions: a path that a transaction running at the same time
+  logged is never attributed (it is reported as changed by that
+  transaction; its log is in the state dir), and unit files and links
+  under `/etc/systemd/` stay with the unit step (their `external` events
+  are recorded and shown, the unit snapshots roll them back, so nothing
+  is done twice).
+- **Crashed sessions**: no rescan ran, so there are no `external` events;
+  a rescan at rollback time cannot tell the session's daemons from
+  whatever ran after the crash. Their rollback says that external changes
+  in the risk zone were not determined, and `show` lists the paths that
+  differ from the manifest, unattributed; their originals are in the tar
+  (kept for a crashed session), for a human or a later `--external`
+  option.
+- **On by default**: +59–83 ms per session start (today `trace -- true`
+  takes 141–165 ms), 3.9–5.7 MB written and freed again at the end, 5–9
+  ms per checkpoint and at the end. Not measured on XFS/btrfs (one fsync
+  of a few MB: the filesystem matters less than for capture),
+  nor on hg-u24's 5.15 kernel (its `/etc` is hg-u24's).
+
 ### Record-only classes (phase 2, step 9)
 
 `test/bench/apt-install.sh apache2 3` after step 9 (log, runtime,
