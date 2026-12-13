@@ -13,6 +13,8 @@
 # boot unit (Before=systemd-sysctl.service) removes the file before
 # systemd-sysctl applies the files, so the value after the boot is the
 # one before the session; the rollback writes no value after a reboot.
+# Firewall loaders that run at boot (ufw, nftables, ...) start after the
+# recovery (Before=network-pre.target and those units).
 # Manual (it crashes the machine), from the driver after
 # `test/remote.sh ALIAS <any scenario>` copied the binary and test/:
 #   ssh ALIAS bash /root/hostgraph/test/crash/reboot-units.sh arm bin|nobin [late|early]
@@ -119,6 +121,14 @@ check)
     ss=$(systemctl show -p ExecMainStartTimestampMonotonic --value systemd-sysctl.service)
     echo "recover done at ${rd}us, systemd-sysctl started at ${ss}us (monotonic)"
     [ -n "$rd" ] && [ -n "$ss" ] && [ "$rd" -gt 0 ] && [ "$ss" -ge "$rd" ] || { echo "systemd-sysctl started before the recovery finished"; bad=1; }
+    # Firewall loaders that ran at this boot started after the recovery
+    # (restored firewall files are what they load).
+    for f in ufw nftables netfilter-persistent iptables ip6tables ipset; do
+        fs=$(systemctl show -p ExecMainStartTimestampMonotonic --value $f.service 2> /dev/null)
+        [ -n "$fs" ] && [ "$fs" -gt 0 ] || continue
+        echo "$f.service started at ${fs}us"
+        [ "$fs" -ge "$rd" ] || { echo "$f.service started before the recovery finished"; bad=1; }
+    done
     [ "$(cat $K)" = "$(cat /var/tmp/hg-rbr-sysctl)" ] || { echo "vm.vfs_cache_pressure $(cat $K), want $(cat /var/tmp/hg-rbr-sysctl) (did systemd-sysctl apply the file before the rollback removed it?)"; bad=1; }
     [ $bad = 0 ] && echo "PASS $mode $when" || echo "FAIL $mode $when"
     ;;

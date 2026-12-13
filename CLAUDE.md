@@ -142,8 +142,10 @@ reads events. Never add a feature that bypasses the event log.
   sysctl-before.txt  # /proc/sys values at start; -after.txt at end, sysctl-cp-N.txt at
                      #   checkpoint N (changes outside the tree, 2b step 12)
   net/before.txt     # network state (nft, iptables, ipset, ip -j link/addr/rule/route) at
-                     #   start; after.txt at end, cp-N.txt at checkpoint N (2b step 13)
-  rollback.sh        # POSIX sh, coreutils (+ dpkg, systemctl in 2b); written at session end
+                     #   start; after.txt at end, cp-N.txt at checkpoint N (2b step 13);
+                     #   net/rollback.sh-N.txt: inputs of rollback.sh's network actions
+  rollback.sh        # POSIX sh, coreutils (+ dpkg, systemctl, nft/iptables/ipset/ip in 2b);
+                     #   written at session end
   rollback-to-N.sh   # one per checkpoint N: the plan of `rollback --to N`
 /var/lib/hostgraph/tx/<rollback txid>/       # a rollback is a transaction too (kind "rollback", rolls_back):
   meta.json, events.jsonl, undo/             #   its log is the WAL, undo/ holds what it overwrote
@@ -304,6 +306,11 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
   affects; only units the session named or whose files change are
   started or stopped; active states only within the session's boot
   (`docs/rollback.md` -> Units).
+- **Network after the unit stops, before the files** (2b step 13):
+  firewall (nf_tables per table, iptables per table, legacy), ipset,
+  links, addresses, routes, rules, then the `net.*` keys; per object
+  only when the live state is the one the session left (else a
+  conflict); not after a reboot (`docs/rollback.md` -> Network).
 - **Kernel parameters last** (2b step 12): after the units, each key
   the session wrote goes back when its live value is the one the
   session left (else a conflict, as for files); keys changed outside the
@@ -425,6 +432,9 @@ src/
     diff.zig            # pure: snapshot -> objects (key, canonical text), changes between two
     attr.zig            # pure: who changed an object (commits, legacy replaces, tool steps)
     end.zig             # session end: `netstate` events (diff + attribution)
+    plan.zig            # pure: changed objects vs live -> verdicts, nft/iptables/ipset/ip actions
+    rb.zig              # rollback: plan against a live snapshot, run (WAL), verify, report, JSON
+    nfdel.zig           # delete an nf_tables table or chain over netlink (no nft needed)
   units/
     systemd.zig         # pure: unit snapshots (list-units + links), unit plan (stop, enablement,
                         #   start; D6 attribution), unit of a path; take/save the snapshot
@@ -451,6 +461,9 @@ test/
   bench/apt-install.sh  # overhead benchmark (changes the host; test machines only)
   bench/capture-fsync.sh  # fsync cost per capture by kind + concurrent-sync microbenchmark
   bench/loopfs.sh       # loop-mounted XFS/btrfs for the benchmarks' state dir (BENCH_DIR)
+  bench/net-snapshot.sh # network snapshot cost: host, empty netns, a large docker-like ruleset
+  goal/lockout.sh       # the 2b lockout Goal over SSH from the driver (cuts SSH: agreed time only;
+                        #   REHEARSAL=1 cuts nothing)
   bench/sync-reasons.py   # why a transaction's events were synced (used by apt-install.sh)
   matrix/targets        # the full matrix: alias or alias@kernel per line
   matrix/boot-kernel.sh # one-shot boot into a kernel (grub-reboot), verified

@@ -254,6 +254,13 @@ fn parseSave(a: std.mem.Allocator, o: *Objects, text: []const u8, family: []cons
         const tb = table orelse continue;
         if (std.mem.eql(u8, l, "COMMIT")) {
             const ft = try std.fmt.allocPrint(a, "{s} {s}", .{ family, tb });
+            // A legacy table cannot be removed (its module stays loaded):
+            // empty, with built-in chains that accept, it filters nothing
+            // and counts as absent, so a rollback can reach the start.
+            if (src == .legacy and emptyAccept(chains.items, &bodies)) {
+                table = null;
+                continue;
+            }
             try tables.put(a, ft, {});
             try o.add(a, src, try std.fmt.allocPrint(a, "{s}table {s}", .{ pre, ft }), "");
             for (chains.items) |c| {
@@ -285,6 +292,15 @@ fn parseSave(a: std.mem.Allocator, o: *Objects, text: []const u8, family: []cons
     }
 }
 
+fn emptyAccept(chains: []const []const u8, bodies: *const std.StringArrayHashMapUnmanaged(std.ArrayList(u8))) bool {
+    for (chains) |c| {
+        const body = bodies.get(c).?.items;
+        if (std.mem.indexOfScalar(u8, body, '\n') != null) return false;
+        if (!std.mem.endsWith(u8, body, " ACCEPT")) return false;
+    }
+    return true;
+}
+
 // ------------------------------------------------------------ ipset
 
 fn parseIpset(a: std.mem.Allocator, o: *Objects, text: []const u8) !void {
@@ -297,8 +313,20 @@ fn parseIpset(a: std.mem.Allocator, o: *Objects, text: []const u8) !void {
         if (std.mem.eql(u8, verb, "create")) {
             try o.add(a, .ipset, try std.fmt.allocPrint(a, "ipset {s}", .{name}), l);
         } else if (std.mem.eql(u8, verb, "add")) {
-            const el = std.mem.trim(u8, it.rest(), " ");
-            try o.add(a, .ipset, try std.fmt.allocPrint(a, "ipset {s} element {s}", .{ name, el }), el);
+            // "add S ELEMENT [timeout N] [packets N bytes N] [comment ..]":
+            // the element is the key; its options without the remaining
+            // timeout (it counts down) and counters are the text.
+            const el = it.next() orelse continue;
+            var txt: std.ArrayList(u8) = .empty;
+            try txt.appendSlice(a, el);
+            while (it.next()) |w| {
+                if (std.mem.eql(u8, w, "timeout") or std.mem.eql(u8, w, "packets") or std.mem.eql(u8, w, "bytes")) {
+                    _ = it.next();
+                    continue;
+                }
+                try txt.print(a, " {s}", .{w});
+            }
+            try o.add(a, .ipset, try std.fmt.allocPrint(a, "ipset {s} element {s}", .{ name, el }), txt.items);
         }
     }
 }
@@ -533,8 +561,8 @@ test "legacy, ipset, ip objects" {
     defer arena.deinit();
     const a = arena.allocator();
     const s = try snapOf(a, &.{
-        .{ "iptables-legacy.txt", "*filter\n:INPUT DROP [0:0]\n-A INPUT -i lo -j ACCEPT\nCOMMIT\n" },
-        .{ "ipset.txt", "create bad hash:ip family inet hashsize 1024 maxelem 65536\nadd bad 192.0.2.7\n" },
+        .{ "iptables-legacy.txt", "*filter\n:INPUT DROP [0:0]\n-A INPUT -i lo -j ACCEPT\nCOMMIT\n*mangle\n:PREROUTING ACCEPT [9:9]\n:INPUT ACCEPT [0:0]\nCOMMIT\n*raw\n:PREROUTING ACCEPT [0:0]\n:X - [0:0]\nCOMMIT\n" },
+        .{ "ipset.txt", "create bad hash:ip family inet hashsize 1024 maxelem 65536\nadd bad 192.0.2.7\nadd bad 192.0.2.8 timeout 3591 packets 4 bytes 240 comment \"x y\"\n" },
         .{ "link.json", "[{\"ifindex\":1,\"ifname\":\"lo\",\"flags\":[\"LOOPBACK\",\"UP\",\"LOWER_UP\"],\"mtu\":65536,\"operstate\":\"UNKNOWN\",\"link_type\":\"loopback\",\"address\":\"00:00:00:00:00:00\"}," ++
             "{\"ifindex\":7,\"ifname\":\"hgt0\",\"flags\":[\"BROADCAST\",\"NOARP\"],\"mtu\":1500,\"link_type\":\"ether\",\"address\":\"aa:bb:cc:dd:ee:ff\",\"linkinfo\":{\"info_kind\":\"dummy\"}}]\n" },
         .{ "addr.json", "[{\"ifindex\":2,\"ifname\":\"eth0\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"192.0.2.10\",\"prefixlen\":26,\"scope\":\"global\",\"valid_life_time\":4294967295},{\"family\":\"inet6\",\"local\":\"2001:db8::5\",\"prefixlen\":64,\"temporary\":true}]}]\n" },
@@ -543,7 +571,12 @@ test "legacy, ipset, ip objects" {
     });
     const o = try objects(a, &s);
     try t.expectEqualStrings(":INPUT DROP\n-A INPUT -i lo -j ACCEPT", o.get("legacy chain ip filter INPUT").?.text);
+    // An empty legacy table that accepts everything counts as absent; one
+    // with a user chain does not.
+    try t.expect(o.get("legacy table ip mangle") == null);
+    try t.expect(o.get("legacy chain ip raw X") != null);
     try t.expect(o.get("ipset bad element 192.0.2.7") != null);
+    try t.expectEqualStrings("192.0.2.8 comment \"x y\"", o.get("ipset bad element 192.0.2.8").?.text);
     try t.expect(o.get("ipset bad") != null);
     try t.expectEqualStrings("{\"link_type\":\"loopback\",\"mtu\":65536,\"address\":\"00:00:00:00:00:00\"} flags LOOPBACK UP", o.get("link lo").?.text);
     try t.expect(std.mem.endsWith(u8, o.get("link hgt0").?.text, "linkinfo {\"info_kind\":\"dummy\"}"));

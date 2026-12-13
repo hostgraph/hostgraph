@@ -75,7 +75,7 @@ pub const Crash = struct {
     /// until FILE exists (the crash test removes the binary first).
     wait: ?[*:0]const u8 = null,
 
-    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal, before_units, before_sysctl };
+    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal, before_units, before_sysctl, before_net, after_net_action };
     pub const How = enum { kill, sysrq };
 
     /// "after-rename:17", "before-pending-removal".
@@ -2181,6 +2181,16 @@ pub const Log = struct {
         e.value_before = now;
         e.value = value;
         try l.touch(path);
+        try l.emit(e, true);
+    }
+
+    /// A network action (step 13): an `exec` event with the keys of the
+    /// objects it puts back, synced before it runs (a resumed rollback
+    /// knows its own half-done work).
+    pub fn netCommand(l: *Log, path: []const u8, argv: []const []const u8, objects: []const []const u8) Error!void {
+        var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .exec, .path = path };
+        e.argv = argv;
+        e.objects = objects;
         try l.emit(e, true);
     }
 

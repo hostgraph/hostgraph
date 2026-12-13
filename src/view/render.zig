@@ -1007,6 +1007,12 @@ fn netGroup(a: std.mem.Allocator, c: model.NetChange) !struct { group: []const u
     return .{ .group = if (std.mem.eql(u8, head, "addr")) "address" else head, .name = k[sp + 1 ..] };
 }
 
+/// "GROUP: NAME" of a network object (rollback reports).
+pub fn netLabel(a: std.mem.Allocator, source: []const u8, key: []const u8) []const u8 {
+    const g = netGroup(a, .{ .seq = 0, .object = key, .source = source, .change = "", .by = "", .steps = &.{}, .outside = &.{} }) catch return key;
+    return std.fmt.allocPrint(a, "{s}: {s}", .{ g.group, g.name }) catch key;
+}
+
 /// "TABLE TYPE DST metric M[ tos T]" -> "[TYPE ]DST[ table TABLE][ metric M]..."
 /// (main, unicast and metric 0 left out).
 fn routeName(a: std.mem.Allocator, rest: []const u8) ![]const u8 {

@@ -15,3 +15,11 @@
 # Random on every read.
 ^kernel\.random\.uuid =
 ^kernel\.random\.entropy_avail =
+# Appear when a module loads (nf_conntrack: ufw, a nat or conntrack rule in
+# a scenario's own network namespace loads it for the whole host); modules
+# are never unloaded or rolled back. Their values are not changed by tests.
+^net\.netfilter\.nf_conntrack_
+^net\.nf_conntrack_max =
+# Loading nf_log_syslog (ufw's LOG rules load it, host-wide, also from a
+# scenario's network namespace) fills these slots with its loggers.
+^net\.netfilter\.nf_log\.[0-9]+ =

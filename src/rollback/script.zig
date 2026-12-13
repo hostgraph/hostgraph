@@ -43,6 +43,52 @@ pub const Options = struct {
     /// Kernel parameters (src/sysctl/rb.zig decides them; the script reads
     /// the live value before each write).
     sysctl: ?Sysctl = null,
+    /// Network (src/net/rb.zig decides the groups and actions; the script
+    /// compares each group's live text with the session's end and start).
+    net: ?Net = null,
+};
+
+/// A unit rollback.sh judges as a whole (docs/rollback.md -> Network ->
+/// rollback.sh): a firewall table, an ipset set, a routing object. `kind`
+/// names the probe (`nft`, `ipt4`, `ipt6`, `leg4`, `leg6`, `ipset`,
+/// `link`, `addr`, `route4`, `route6`, `rule4`, `rule6`), `args` its
+/// arguments; `s` and `e` the probe's text at the start and at the end.
+pub const NetGroup = struct {
+    kind: []const u8,
+    label: []const u8,
+    args: []const []const u8 = &.{},
+    s: []const u8,
+    e: []const u8,
+    /// Why it is not put back (reported, never run).
+    cannot: []const u8 = "",
+    /// The link group an address or route depends on.
+    dep: ?usize = null,
+};
+
+/// An action of a group: `tool` with `args`, stdin from `input` (written
+/// next to the script as net/NAME-N.txt). `needs`: a tool it needs, else
+/// the action `fallback` runs and `limit` is reported.
+pub const NetAct = struct {
+    /// The groups whose objects it puts back: it runs when every one of
+    /// them is to do or done (a table with a conflict is left whole).
+    groups: []const usize,
+    /// For its messages ("firewall ip filter").
+    label: []const u8,
+    tool: []const u8,
+    args: []const []const u8,
+    input: []const u8 = "",
+    needs: []const u8 = "",
+    fallback: ?usize = null,
+    limit: []const u8 = "",
+    /// Only as another action's fallback.
+    only_fallback: bool = false,
+};
+
+pub const Net = struct {
+    groups: []const NetGroup = &.{},
+    acts: []const NetAct = &.{},
+    /// Why nothing is done (a crashed session).
+    why_not: []const u8 = "",
 };
 
 /// A kernel parameter rollback.sh writes back: `rel` under /proc/sys,
@@ -329,6 +375,53 @@ const Gen = struct {
         try g.print("NSCL={d}\n", .{sc.left.len});
     }
 
+    fn net(g: *Gen) !void {
+        const n = g.o.net orelse Net{};
+        try g.assign("NET_WHY", n.why_not, "\n");
+        for (n.groups, 0..) |x, i| {
+            try g.print("ng_{d}() {{ NK=", .{i});
+            try g.q(x.kind);
+            try g.w(" NL=");
+            try g.q(x.label);
+            for (0..4) |k| {
+                try g.print(" NA{d}=", .{k + 1});
+                try g.q(if (k < x.args.len) x.args[k] else "");
+            }
+            try g.w(" NS=");
+            try g.q(x.s);
+            try g.w(" NE=");
+            try g.q(x.e);
+            try g.w(" NC=");
+            try g.q(x.cannot);
+            if (x.dep) |d| try g.print(" ND={d}", .{d}) else try g.w(" ND=");
+            try g.w("; }\n");
+        }
+        try g.print("NNG={d}\n", .{n.groups.len});
+        for (n.acts, 0..) |x, i| {
+            try g.print("na_{d}() {{ NG='", .{i});
+            for (x.groups, 0..) |gi, k| try g.print("{s}{d}", .{ if (k > 0) " " else "", gi });
+            try g.w("' NAL=");
+            try g.q(x.label);
+            try g.w(" NT=");
+            try g.q(x.tool);
+            // The arguments, quoted, for `eval "set -- $NV"`.
+            var v: std.ArrayList(u8) = .empty;
+            for (x.args, 0..) |arg, k| {
+                if (k > 0) try v.append(g.a, ' ');
+                try qInto(&v, g.a, arg);
+            }
+            try g.w(" NV=");
+            try g.q(v.items);
+            try g.print(" NI={d} NQ=", .{@intFromBool(x.input.len > 0)});
+            try g.q(x.needs);
+            if (x.fallback) |f| try g.print(" NF={d}", .{f}) else try g.w(" NF=");
+            try g.w(" NM=");
+            try g.q(x.limit);
+            try g.print(" NO={d}; }}\n", .{@intFromBool(x.only_fallback)});
+        }
+        try g.print("NNA={d}\n", .{n.acts.len});
+    }
+
     /// "trace, root, started 2026-12-10 19:18:42 UTC"
     fn title(g: *Gen) ![]const u8 {
         const m = g.m;
@@ -370,6 +463,7 @@ const Gen = struct {
         try g.packages();
         try g.units();
         try g.sysctl();
+        try g.net();
         try g.print("NSTEPS={d}\n", .{p.steps.len});
         try g.print("HAS_FINAL={d}\n", .{@intFromBool(m.has_final)});
         // Crashed sessions: a ctime at or after this changed after the

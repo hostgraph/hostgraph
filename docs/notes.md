@@ -592,6 +592,59 @@ ms, six `ip -j` calls 16 ms. Findings for the design:
   `net.ipv6.conf.hgt13.*`): the sysctl plan ignores keys that appear, as
   intended.
 
+### Network rollback findings (phase 2, step 13)
+
+- **`iptables-nft-save -t TABLE` invents tables** (iptables 1.8.11,
+  Debian 13, kernel 6.12): for a table that does not exist it prints
+  `*TABLE`, its builtin chains with policy ACCEPT and `COMMIT`, exit 0.
+  Without `-t` it lists only tables that exist. Snapshots and
+  `rollback.sh` use the full output and cut the table out. Reproducer
+  in a fresh netns: `ip netns add x; ip netns exec x iptables-nft-save
+  -t mangle` prints a mangle table; `nft list ruleset` there is empty.
+- `iptables-legacy-save -t T` (and any legacy command) loads that
+  table's module, creating the table empty with ACCEPT policies; a
+  legacy table cannot be removed once loaded. Hostgraph and
+  `rollback.sh` read legacy tables only when listed in
+  `/proc/net/ip{,6}_tables_names`, and an empty accepting legacy table
+  counts as absent.
+- A nat rule (even in a private network namespace) loads `nf_conntrack`
+  for the whole host, which adds `net.netfilter.nf_conntrack_*` sysctl
+  keys; modules are never unloaded or rolled back. The e2e scenarios use
+  the mangle table; `fingerprint.ignore` drops those keys (ufw loads
+  conntrack too).
+- `nft add set ... { type inet_service }` fails without the `;` before
+  `}`: plans add it to every braced definition.
+- ipset sends no netlink notification for element changes: changes
+  during the session are attributed by step (the steps that ran
+  `ipset`), never by commit.
+- **`ip netns exec` hides cgroup v2** (iproute2 6.x, every target): it
+  runs the command in a new mount namespace and remounts `/sys` for the
+  network namespace, so `/sys/fs/cgroup` is an empty sysfs directory and
+  `hostgraph trace` refuses (cgroup v2 missing). `nsenter --net=/run/netns/X`
+  changes only the network namespace and works. Reproducer: `ip netns add
+  x; ip netns exec x stat -f -c %T /sys/fs/cgroup` prints `sysfs`. The
+  refusal names the mount namespace as a possible cause.
+
+**Snapshot cost** (`test/bench/net-snapshot.sh 5`: `trace -- true`, median
+per snapshot; a session takes two, a rollback one more for the live
+state; tools run in parallel):
+
+| Machine | host (default rules) | empty netns | 10 100 iptables-nft rules + 10 000 ipset elements |
+|---|---|---|---|
+| hg-sandbox 7.0 | 12.1 ms | 7.7 ms | 273 ms |
+| hg-u24 6.8 | 11.9 ms | 11.2 ms | 314 ms |
+| hg-deb13 6.12 | 12.1 ms | 12.3 ms | 311 ms |
+
+In the large case on hg-deb13, alone: `nft -s list ruleset` 172 ms (it
+lists the iptables-nft tables too), `iptables-nft-save` 66 ms, `ipset
+save` 10 ms, `ip -j route show table all` 4 ms. A docker host with that
+many rules pays about 0.6 s per session.
+
+Tools by default before provisioning are listed under Network baseline.
+`provision.sh` now installs `nftables`, `iptables`, `ipset` and `ufw`
+(disabled) on every machine, so `nft` is present on hg-deb13 too.
+`rb-net-iptables` hides it from PATH to cover the Debian 13 default.
+
 ### Record-only classes (phase 2, step 9)
 
 `test/bench/apt-install.sh apache2 3` after step 9 (log, runtime,

@@ -44,7 +44,9 @@ pub const Probe = struct {
     pub fn missingRequirement(p: *const Probe) ?[]const u8 {
         if (!p.seccomp_user_notif) return "seccomp user notification (5.0)";
         if (p.seccomp_notif_continue == .no) return "SECCOMP_USER_NOTIF_FLAG_CONTINUE (5.5)";
-        if (!p.cgroup_v2) return "cgroup v2 mounted at /sys/fs/cgroup";
+        // Not always the kernel: `ip netns exec` remounts /sys in a new
+        // mount namespace, which hides the cgroup2 mount.
+        if (!p.cgroup_v2) return "cgroup v2 mounted at /sys/fs/cgroup (in this mount namespace: `ip netns exec` remounts /sys; `nsenter --net` does not)";
         if (p.clone_into_cgroup == .no) return "clone3 with CLONE_INTO_CGROUP (5.7)";
         if (!p.openat2) return "openat2 (5.6)";
         return null;

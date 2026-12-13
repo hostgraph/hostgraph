@@ -26,6 +26,7 @@
 set -u
 set -f
 umask 077
+TAB=$(printf '\t')
 LC_ALL=C
 TZ=UTC0
 export LC_ALL TZ
@@ -2404,7 +2405,7 @@ main() {
 	[ "$(id -u)" = 0 ] || refuse "must run as root"
 	tools
 	# The session's boot: active states and /run compare only within it.
-	BOOT_CHANGED=0 U_BAD= U_STARTED=
+	BOOT_CHANGED=0 U_BAD= U_STARTED= SC_BAD= NET_BAD=
 	_m_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || _m_boot=
 	{ [ -n "$S_BOOT" ] && [ "$_m_boot" = "$S_BOOT" ]; } || BOOT_CHANGED=1
 	# The session's saved originals: next to the script (or where BLOBS
@@ -2447,7 +2448,9 @@ main() {
 	if [ -n "$REFUSED" ]; then refuse "rollback of $TX refused: $REFUSED"; fi
 	if [ $DRY = 1 ]; then _m_w="rollback plan for"; else _m_w="rolling back"; fi
 	_m_na=$((NSTEPS + NSC))
-	say "$_m_w $SHORT ($TITLE)$TO_SHOW: $_m_na action$(plural "$_m_na"), by rollback.sh"
+	_m_ng=
+	[ "$NNG" -gt 0 ] && _m_ng=", $NNG network object$(plural "$NNG")"
+	say "$_m_w $SHORT ($TITLE)$TO_SHOW: $_m_na action$(plural "$_m_na")$_m_ng, by rollback.sh"
 	tool_notes
 	left
 
@@ -2503,6 +2506,9 @@ main() {
 		say "stopped before changing anything: the package database changed after the session; roll that change back first (no mode splits packages from files)"
 		exit 3
 	done
+	# The network (in the order of the run: before the kernel
+	# parameters): a group changed after the session is a conflict too.
+	if [ $DRY = 1 ]; then net_check all; else net_check conflicts; fi
 	# Kernel parameters: conflicts stop the rollback as a file's do.
 	if [ $DRY = 1 ]; then sysctl_check all; else sysctl_check conflicts; fi
 	if [ $DRY = 1 ] || { [ $_m_conf -gt 0 ] && [ $MODE = stop ]; } || [ $_m_todo = 0 ]; then
@@ -2545,9 +2551,11 @@ main() {
 		# Units without file steps (systemctl enable x), or left by a run
 		# that ended before them.
 		units_run pre
+		net_run
+		sysctl_run net
 		units_run post
-		sysctl_run
-		[ -n "$PK_BAD" ] || [ -n "$U_BAD" ] || [ -n "$SC_BAD" ] && _m_rc=4
+		sysctl_run rest
+		[ -n "$PK_BAD" ] || [ -n "$U_BAD" ] || [ -n "$SC_BAD" ] || [ -n "$NET_BAD" ] && _m_rc=4
 		if [ $_m_rc = 0 ]; then finish_pending finished 0 0 "$_m_done" 0 0; else finish_pending incomplete 4 0 "$_m_done" 0 0; fi
 		exit $_m_rc
 	fi
@@ -2565,6 +2573,10 @@ main() {
 	blobs_check
 	# Units the session started (and disables): before any file step.
 	units_run pre
+	# The network and the net.* keys: after the unit stops, before the
+	# files (a firewall or route the session changed can cut access).
+	net_run
+	sysctl_run net
 	RAN=0 ALREADY=0 SKIPPED=0 _m_n=0 DEV=0 KLAST=
 	while [ $_m_n -lt "$NSTEPS" ]; do
 		progress step $_m_n
@@ -2657,10 +2669,10 @@ main() {
 	PK_BAD=
 	[ "$PKG_DB" = 1 ] && pkg_after
 	units_run post
-	sysctl_run
+	sysctl_run rest
 	_m_w="rolled back"
 	_m_rc=0
-	if [ $SKIPPED -gt 0 ] || [ -n "$BAD" ] || [ -n "$NOTREST" ] || [ -n "$PK_BAD" ] || [ -n "$U_BAD" ] || [ -n "$SC_BAD" ]; then
+	if [ $SKIPPED -gt 0 ] || [ -n "$BAD" ] || [ -n "$NOTREST" ] || [ -n "$PK_BAD" ] || [ -n "$U_BAD" ] || [ -n "$SC_BAD" ] || [ -n "$NET_BAD" ]; then
 		_m_w="rolled back with exceptions"
 		_m_rc=4
 	fi
@@ -3030,9 +3042,9 @@ sysctl_check() {
 # sysctl_run: write the values back, after the units (a unit started may
 # set parameters itself). SC_BAD: one was not set back.
 sysctl_run() {
-	SC_BAD=
 	[ "$NSC" -gt 0 ] || [ "$NSCL" -gt 0 ] || return 0
 	if [ "$BOOT_CHANGED" = 1 ]; then
+		[ "$1" = net ] && return 0
 		# At boot (the boot unit's fallback) systemd-sysctl has yet to
 		# apply the files: no values to report.
 		case $(systemctl is-system-running 2> /dev/null) in
@@ -3059,6 +3071,8 @@ sysctl_run() {
 	while [ $_sc_n -lt "$NSC" ]; do
 		sc_$_sc_n
 		_sc_n=$((_sc_n + 1))
+		# net.* keys go back with the network (their own pass).
+		case $SK in net.*) [ "$1" = net ] || continue ;; *) [ "$1" = net ] && continue ;; esac
 		sc_eval
 		sc_show "$SW"
 		case $SCV in
@@ -3093,6 +3107,7 @@ sysctl_run() {
 	done
 	# Changes outside the session that are not its own: reported while
 	# they are still there (a side effect of a key put back is back too).
+	[ "$1" = net ] && return 0
 	_sc_n=0
 	while [ $_sc_n -lt "$NSCL" ]; do
 		scl_$_sc_n
@@ -3100,6 +3115,302 @@ sysctl_run() {
 		sc_live "$SR" || continue
 		sc_same "$SL" "$SB" || say "sysctl: $SK: $SY, left as it is"
 	done
+}
+
+# ------------------------------------------------------------- network
+# The firewall and routing state (docs/rollback.md -> Network ->
+# rollback.sh). One group per object the script reads back: ng_N loads
+# NK (probe kind), NL (label), NA1..NA4 (probe arguments), NS and NE (the
+# probe's text at the session's start and end), NC (why it is not put
+# back), ND (the link group it depends on). na_N loads action N: NG (the
+# groups it puts back), NAL (label), NT (tool), NV (its arguments,
+# quoted), NI (1: stdin from net/SCRIPT-N.txt), NQ (a tool it needs), NF
+# (the action run instead without it) with NM (the limit reported), NO
+# (1: only as a fallback).
+
+# net_cut KIND: stdin to the lines of the block or chain NA3/NA4 (KIND
+# nftb: `\tKW NAME {` to `\t}`; iptc: `:CH` and `-A CH` lines).
+net_cut() {
+	_nc_in=
+	while IFS= read -r _nc_l; do
+		case $1 in
+		nftb)
+			if [ -z "$_nc_in" ]; then
+				[ "$_nc_l" = "$TAB$NA3 $NA4 {" ] || { [ "$NA3" = set ] && [ "$_nc_l" = "${TAB}map $NA4 {" ]; } || continue
+				_nc_in=1
+			fi
+			printf '%s\n' "$_nc_l"
+			[ "$_nc_l" = "$TAB}" ] && break
+			;;
+		iptc)
+			# shellcheck disable=SC2086
+			set -- iptc $_nc_l
+			case ${2-} in
+			":$NA2") printf '%s\n' "$_nc_l" ;;
+			-A) [ "${3-}" = "$NA2" ] && printf '%s\n' "$_nc_l" ;;
+			esac
+			;;
+		esac
+	done
+}
+
+# net_probe: NP is the live text of the loaded group, normalized as the
+# binary normalized the snapshots ("" when absent). Reading never loads
+# a kernel module (or a table).
+net_probe() {
+	NP=
+	case $NK in
+	nft | nftb)
+		[ -d /sys/module/nf_tables ] && has nft || return 0
+		nft -s list table "$NA1" "$NA2" > "$NTMP" 2> /dev/null || return 0
+		if [ $NK = nft ]; then NP=$(cat "$NTMP"); else NP=$(net_cut nftb < "$NTMP"); fi
+		;;
+	ipt4* | ipt6* | leg4* | leg6*)
+		case $NK in
+		ipt4*) _np_t=iptables-nft-save ;;
+		ipt6*) _np_t=ip6tables-nft-save ;;
+		leg4*) _np_t=iptables-legacy-save ;;
+		*) _np_t=ip6tables-legacy-save ;;
+		esac
+		has $_np_t || return 0
+		case $NK in
+		ipt*) [ -d /sys/module/nf_tables ] || return 0 ;;
+		leg4*) grep -qx "$NA1" /proc/net/ip_tables_names 2> /dev/null || return 0 ;;
+		leg6*) grep -qx "$NA1" /proc/net/ip6_tables_names 2> /dev/null || return 0 ;;
+		esac
+		# The whole output, cut to the table: with -t, iptables-nft-save
+		# prints a table that does not exist with its builtin chains.
+		case $NA1 in *[!a-z]* | '') return 0 ;; esac
+		$_np_t 2> /dev/null | sed -n -e '/^#/d' -e "/^\*$NA1\$/,/^COMMIT\$/p" |
+			sed -e 's/ \[[0-9]*:[0-9]*\]$//' > "$NTMP" || return 0
+		case $NK in
+		*c) NP=$(net_cut iptc < "$NTMP") ;;
+		*) NP=$(cat "$NTMP") ;;
+		esac
+		case $NK in leg4 | leg6)
+			# An empty legacy table that accepts is no table (it cannot
+			# be removed once used).
+			if ! grep -q '^-A ' "$NTMP" && ! grep '^:' "$NTMP" | grep -vq ' ACCEPT$'; then
+				NP=
+			fi
+			;;
+		esac
+		;;
+	ipset | ipsete)
+		has ipset && [ -d /sys/module/ip_set ] || return 0
+		ipset save "$NA1" 2> /dev/null | sed -e 's/ timeout [0-9]*//g' -e 's/ initval [0-9a-fx]*//g' \
+			-e 's/ packets [0-9]*//g' -e 's/ bytes [0-9]*//g' | LC_ALL=C sort > "$NTMP" || return 0
+		if [ $NK = ipset ]; then
+			NP=$(cat "$NTMP")
+		else
+			while IFS= read -r _np_l; do
+				# shellcheck disable=SC2086
+				set -- $_np_l
+				[ "${1-}" = add ] && [ "${2-}" = "$NA1" ] && [ "${3-}" = "$NA2" ] && NP=$_np_l && break
+			done < "$NTMP"
+		fi
+		;;
+	link)
+		_np_l=$(ip -o link show dev "$NA1" 2> /dev/null) || return 0
+		[ -n "$_np_l" ] || return 0
+		_np_f=${_np_l#*<}
+		_np_f=${_np_f%%>*}
+		case ",$_np_f," in *,UP,*) _np_u=up ;; *) _np_u=down ;; esac
+		_np_m=${_np_l#* mtu }
+		_np_m=${_np_m%% *}
+		case $_np_l in
+		*" master "*)
+			_np_ms=${_np_l#* master }
+			_np_ms=${_np_ms%% *}
+			;;
+		*) _np_ms=- ;;
+		esac
+		NP="$_np_m $_np_u $_np_ms"
+		;;
+	addr)
+		ip -o addr show dev "$NA1" 2> /dev/null > "$NTMP" || return 0
+		while read -r _np_1 _np_2 _np_3 _np_4 _np_r; do
+			[ "$_np_4" = "$NA2" ] && NP=1 && break
+		done < "$NTMP"
+		;;
+	route4 | route6)
+		ip -${NK#route} route show table "$NA1" exact "$NA2" 2> /dev/null > "$NTMP" || return 0
+		while read -r _np_l; do
+			# shellcheck disable=SC2086
+			set -- $_np_l
+			_np_ty=unicast
+			case $1 in unicast | local | broadcast | multicast | throw | unreachable | prohibit | blackhole | nat | anycast) _np_ty=$1 ;; esac
+			_np_me=0
+			while [ $# -gt 1 ]; do
+				[ "$1" = metric ] && _np_me=$2
+				shift
+			done
+			[ "$_np_ty" = "$NA3" ] && [ "$_np_me" = "$NA4" ] && NP=1 && break
+		done < "$NTMP"
+		;;
+	rule4 | rule6)
+		ip -${NK#rule} rule show pref "$NA1" 2> /dev/null > "$NTMP" || return 0
+		while read -r _np_l; do
+			case "$_np_l " in *" lookup $NA2 "*) NP=1 && break ;; esac
+		done < "$NTMP"
+		;;
+	esac
+	return 0
+}
+
+# net_eval: NVR and NWY for the loaded group (ND's verdict known):
+# run (as the session left it), done (as before the session), same (an
+# object at both ends whose change the script cannot read back: an
+# address's or route's attributes; put back again while it is there),
+# conflict, cannot, left.
+net_eval() {
+	NWY=
+	if [ -n "$NC" ]; then NVR=cannot NWY=$NC; return; fi
+	if [ -n "$ND" ]; then
+		eval "_ne_d=\$NVR_$ND"
+		case $_ne_d in
+		cannot | left) NVR=left NWY="its link is not put back"; return ;;
+		conflict) [ $MODE = force ] || { NVR=left NWY="its link is not put back"; return; } ;;
+		esac
+	fi
+	net_probe
+	if [ "$NS" = "$NE" ]; then
+		if [ "$NP" = "$NE" ]; then NVR=same; else NVR=conflict NWY="changed after the session"; fi
+		return
+	fi
+	if [ "$NP" = "$NS" ]; then NVR=done; return; fi
+	if [ "$NP" = "$NE" ]; then NVR=run; return; fi
+	NVR=conflict NWY="changed after the session"
+}
+
+# net_check: pass 1 for the network (not after a reboot). Adds to
+# _m_todo, _m_done, _m_conf, _m_forceable; prints with $1 = all (dry
+# run) or conflicts.
+net_check() {
+	[ "$NNG" -gt 0 ] || return 0
+	[ "$BOOT_CHANGED" = 0 ] || return 0
+	NTMP=$(mktemp) || refuse "cannot create a temporary file"
+	_nc_n=0
+	while [ $_nc_n -lt "$NNG" ]; do
+		ng_$_nc_n
+		net_eval
+		eval "NVR_$_nc_n=\$NVR"
+		case $NVR in
+		done) _m_done=$((_m_done + 1)) ;;
+		same) [ "$1" = all ] && say "  network: $NL: put back again (its change is not compared by rollback.sh)" ;;
+		run)
+			_m_todo=$((_m_todo + 1))
+			[ "$1" = all ] && say "  network: $NL: put back"
+			;;
+		conflict)
+			if [ $MODE = force ]; then
+				_m_todo=$((_m_todo + 1))
+				[ "$1" = all ] && say "  network: $NL: a conflict: $NWY (forced)"
+			else
+				_m_conf=$((_m_conf + 1)) _m_forceable=$((_m_forceable + 1))
+				say "  network: $NL: a conflict: $NWY"
+			fi
+			;;
+		cannot | left) [ "$1" = all ] && say "  network: $NL: left: $NWY" ;;
+		esac
+		_nc_n=$((_nc_n + 1))
+	done
+	rm -f -- "$NTMP"
+}
+
+# net_run: the actions, after the unit stops and before the files; each
+# group is read again at the end. An action runs when every group it
+# puts back is to do or done (a table or set with a conflict is left
+# whole, as the binary leaves it). NET_BAD: one was not put back.
+net_run() {
+	NET_BAD=
+	[ -n "$NET_WHY" ] && { say "network: $NET_WHY"; NET_BAD=1; }
+	[ "$NNG" -gt 0 ] || return 0
+	if [ "$BOOT_CHANGED" = 1 ]; then
+		say "network: the host rebooted since the session: the network was set up again at boot, from the restored files; nothing is done"
+		return 0
+	fi
+	NTMP=$(mktemp) || refuse "cannot create a temporary file"
+	_nr_n=0
+	while [ $_nr_n -lt "$NNG" ]; do
+		ng_$_nr_n
+		net_eval
+		[ $NVR = conflict ] && [ $MODE = force ] && NVR=run
+		eval "NVR_$_nr_n=\$NVR NWY_$_nr_n=\$NWY NLIM_$_nr_n="
+		_nr_n=$((_nr_n + 1))
+	done
+	_nr_i=0
+	while [ $_nr_i -lt "$NNA" ]; do
+		na_$_nr_i
+		_nr_a=$_nr_i
+		_nr_i=$((_nr_i + 1))
+		[ "$NO" = 1 ] && continue
+		_nr_any= _nr_bad=
+		for _nr_g in $NG; do
+			eval "_nr_v=\$NVR_$_nr_g"
+			case $_nr_v in
+			run | same) _nr_any=1 ;;
+			done) ;;
+			*) _nr_bad=1 ;;
+			esac
+		done
+		[ -n "$_nr_any" ] || continue
+		if [ -n "$_nr_bad" ]; then
+			# Another object it puts back has a conflict: left whole.
+			for _nr_g in $NG; do
+				eval "_nr_v=\$NVR_$_nr_g"
+				case $_nr_v in run | same) eval "NVR_$_nr_g=left NWY_$_nr_g=\"\$NAL has a conflict\"" ;; esac
+			done
+			continue
+		fi
+		if [ -n "$NQ" ] && ! has "$NQ"; then
+			for _nr_g in $NG; do eval "NLIM_$_nr_g=\$NM"; done
+			[ -n "$NF" ] || continue
+			_nr_a=$NF
+			na_$NF
+		fi
+		has "$NT" || { say "network: $NAL: not put back: $NT is not installed"; NET_BAD=1; continue; }
+		eval "set -- $NV"
+		if [ "$NI" = 1 ]; then
+			"$NT" "$@" < "$_m_here/net/${0##*/}-$_nr_a.txt" > "$NTMP" 2>&1
+		else
+			"$NT" "$@" > "$NTMP" 2>&1 < /dev/null
+		fi || {
+			say "network: $NAL: $NT failed: $(head -n 1 "$NTMP")"
+			NET_BAD=1
+		}
+	done
+	# The result, per group.
+	_nr_n=0
+	while [ $_nr_n -lt "$NNG" ]; do
+		ng_$_nr_n
+		eval "_nr_v=\$NVR_$_nr_n _nr_w=\$NWY_$_nr_n _nr_l=\$NLIM_$_nr_n"
+		_nr_n=$((_nr_n + 1))
+		[ -n "$_nr_l" ] && say "network: $NL: $_nr_l"
+		case $_nr_v in
+		done) continue ;;
+		cannot | left | conflict)
+			say "network: $NL: not put back: $_nr_w"
+			NET_BAD=1
+			continue
+			;;
+		esac
+		net_probe
+		if [ $_nr_v = same ]; then
+			if [ "$NP" = "$NS" ]; then
+				say "network: $NL: put back (its change is not compared by rollback.sh)"
+			else
+				say "network: $NL: gone after the rollback"
+				NET_BAD=1
+			fi
+		elif [ "$NP" = "$NS" ]; then
+			say "network: $NL: as before the session"
+		else
+			say "network: $NL: not as before the session after the rollback"
+			NET_BAD=1
+		fi
+	done
+	rm -f -- "$NTMP"
 }
 
 units_list() {

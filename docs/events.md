@@ -29,7 +29,9 @@ tx/<txid>/
   net/before.txt   network kernel state at the start (firewall, links, addresses,
                    routes, rules), synced before the command starts; net/after.txt
                    at the end (before the `final` events), net/cp-N.txt at
-                   checkpoint N
+                   checkpoint N. In rollback transactions: net/before.txt synced
+                   before its first network action, net/after.txt after its
+                   last, net/action-N.txt the input of network action N
   rollback.sh      mode 0700, written after meta.json at session end (`rollback TX
                    --script` rewrites it): the rollback plan as POSIX sh, reading
                    only `undo/` (invariant 4). Not part of the log: regenerated
@@ -685,7 +687,17 @@ report or not cover: `not_handled` after a reboot, `same_boot`,
 `external` (changed outside the session's tree), `outcome` (`done`,
 `already`, `forced`, `conflict`, `skipped`, `failed`; in a dry run or a
 stop `todo`) and `detail`; `left`: outside changes left as they are,
-with `key`, `why`), `resumes` (how many times a
+with `key`, `why`), `network` (only when the range has network
+snapshots: `not_handled` after a reboot, for a crashed session or a
+rollback, `same_boot`, `objects`: one per changed object with `object`,
+`source`, `change`, `outcome` (`done`, `already`, `todo`, `conflict`,
+`left`: left whole with a conflict in its table or its link not put
+back, `cannot`: not supported, `failed`: not as before after the
+rollback) and `detail`; `actions`: per action run, `backend` (`nft`,
+`iptables_nft`, `ip6tables_nft`, `netlink`, `iptables_legacy`,
+`ip6tables_legacy`, `ipset_before`, `ipset_after`, `ip`), `label`,
+`outcome` (`done`, `failed`), `detail`; `not_compared`: snapshot parts
+missing on one side), `resumes` (how many times a
 later run continued it; `start` stays the first run's), `dir_times` (the
 plan steps, `times` kind, whose directory was unchanged since the session
 ended when the rollback started: decided once, before the first action,
@@ -732,8 +744,16 @@ with `step: 0`, the `systemctl` path and its `argv`, synced before the
 command runs; they carry no `rb_step`. `daemon-reload` and `is-active`
 are not logged.
 
+Network actions (`docs/rollback.md` -> Network) run after the unit
+stops, before the file steps: each is an `exec` event with `step: 0`,
+`path` the tool's path (`netlink` for a delete over netlink), `argv`
+(the tool and its arguments, `<net/action-N.txt` for its input) and
+`objects` (the keys of the objects it puts back), synced before it runs.
+A resumed rollback reads them: an object an earlier run acted on is not
+a conflict.
+
 Kernel parameters (`docs/rollback.md` -> Sysctl) are written after the
-units: each write is an op `sysctl` event (`key`, `value_before` the
+units (`net.*` keys after the network actions): each write is an op `sysctl` event (`key`, `value_before` the
 live value, `value` the one written, `step: 0`, no `rb_step`), synced
 before the write. So in a rollback transaction the file `final` events
 are followed by the unit `exec` events, the `sysctl` events, and then

@@ -245,6 +245,14 @@ pending rollback at the next boot:
   applies the files (Sysctl). The cost: on every boot, systemd-sysctl
   waits for `local-fs.target` (it has no such ordering of its own).
   Checked for ordering cycles on systemd 255, 257 and 259.
+- It is also ordered before `network-pre.target` and the services that
+  load a firewall early (`ufw`, `nftables`, `netfilter-persistent`,
+  `iptables`, `ip6tables`, `ipset`; they have no default dependencies
+  and start before `sysinit.target`), so restored firewall and network
+  files are what they load (Network: the kernel state itself is not
+  touched after a reboot). Generators (netplan's) run before any unit:
+  a restored `/etc/netplan` file takes effect at the next `netplan
+  apply` or boot.
 
 ### Skipping recovery for one boot
 
@@ -352,7 +360,9 @@ Every session leaves `rollback.sh` in its transaction directory (and
 `rollback-to-N.sh` per checkpoint), written at session end, or with
 `hostgraph rollback TX --script` (e.g. for a crashed session). It is
 invariant 4: POSIX sh and coreutils (GNU or uutils), sed, grep;
-getfattr/setfattr and lsattr/chattr when present. It carries the plan
+getfattr/setfattr and lsattr/chattr when present; dpkg and systemctl
+for packages and units; `nft`, `iptables-*-restore`/`-save`, `ipset`
+and `ip` for the network parts the session changed. It carries the plan
 and the data the checks need (identities, original and end states,
 hashes) as shell functions, and the undo blobs stay in `undo/`.
 
@@ -461,8 +471,10 @@ durable, nothing done), `after-temp-write` (an original's temp written),
 `after-end-times` (the end pass put directory times back),
 `before-pending-removal` (verified, marker still there), `before-units`
 (the marker and the rollback's snapshot are durable, no unit or file
-acted on), `before-sysctl` (files, packages and units done, no kernel
-parameter written).
+acted on), `before-net` (units stopped, no network object acted on),
+`after-net-action` (the first network action done, the second logged
+next), `before-sysctl` (files, packages and units done, no kernel
+parameter other than `net.*` written).
 `--test-crash-wait FILE` waits (up to 60 s) at the point until FILE
 exists (the crash test removes the binary first). Used by
 `rb-resume`, `rb-checkpoint`, the crash test
@@ -718,7 +730,11 @@ each for about 1000 keys, `docs/notes.md` -> Sysctl).
 
 **Order.** Last, after the files, packages and units: a unit started or
 restarted may set parameters itself (systemd-sysctl applies every
-file). Each write is logged first (op `sysctl` in the rollback's log:
+file). Except `net.*` keys: they go back with the network (Network),
+after the unit stops and before the files, because they can cut access
+as a firewall rule can (`ip_forward`, `disable_ipv6`, `rp_filter`); at
+the end of the rollback they are read again, and one a unit started or
+restarted later changed is reported (exit 4). Each write is logged first (op `sysctl` in the rollback's log:
 `value_before` the live value, `value` the one written; synced, D3),
 then read back: a value the kernel changes or refuses is "setting it
 back failed" (exit 4). Values compare with whitespace collapsed
@@ -743,6 +759,125 @@ whether a change was outside the tree), checked against the live value
 before each write; conflicts count in its first pass, writes come after
 its units. A `--to` run of `rollback.sh` leaves no record (Chains):
 after it, a full `rollback.sh` sees its values as conflicts.
+
+## Network
+
+The firewall and routing state a session changed goes back (phase 2,
+step 13): nf_tables (native nft, iptables-nft, ufw), legacy iptables,
+ipset, links, addresses, routes and rules of the namespace the rollback
+runs in. What the session changed comes from its snapshots (`net/`,
+`docs/events.md` -> Network state): S (the start, or checkpoint N for
+`--to`), E (the end, or the checkpoint an earlier rollback went back to),
+and L, taken live when the rollback starts. Only objects the session
+changed and that are attributed to it (`by` not `external`) are acted
+on; a part missing from any of the three (a tool not installed, a
+snapshot that failed) is not compared, and the plan says so.
+
+**Per object**: L equal to S is done; L equal to E is to do; anything
+else is a conflict (another process changed it after the session): the
+rollback stops before changing anything (exit 3), `--skip-conflicts`
+leaves it, `--force` puts it back. A table the session created goes as a
+whole, so it is a conflict if anything in it is not as the session left
+it. An interrupted rollback's own half-done work is not a conflict: a
+resumed run takes the objects its earlier run logged as to do.
+
+**Actions**, in this order, each logged first (an `exec` event with the
+tool, its arguments and the keys of the objects it puts back in
+`objects`; synced), its input kept in the rollback's `net/action-N.txt`:
+
+1. ipset: sets the session destroyed come back with their entries
+   (`ipset -exist restore`), so the firewall can refer to them.
+2. nf_tables native tables: one `nft -f` per table (one kernel
+   transaction): `flush chain` and the chain's rules from S for a
+   changed chain, `delete`/`add chain` for chains the session created or
+   removed, the base chain's type, hook, priority and policy, `delete`/
+   `add element` per set element; a table the session created is
+   deleted, one it deleted comes back whole from S.
+3. iptables-nft (`ip`, `ip6`): one `iptables-nft-restore --noflush` per
+   table (atomic per table), flushing and refilling only the changed
+   chains; user chains the session created are flushed and deleted.
+4. A table iptables-nft created in the session (and a built-in chain it
+   added to an existing table) is deleted over netlink by the binary
+   (`src/net/nfdel.zig`): iptables cannot delete tables, and `nft` may
+   not be installed (Debian 13's default). The kernel refuses a chain
+   that is still in use.
+5. Legacy iptables: `ip[6]tables-legacy-restore --noflush` per table.
+   A legacy table cannot be removed once used: an empty table whose
+   built-in chains accept is treated as absent, so a table the session
+   created ends empty and that counts as done.
+6. ipset: entries and sets the session added are removed, element by
+   element; entries others added stay.
+7. Routing, one `ip` command per object, in dependency order: rules,
+   routes, addresses and links the session added are deleted (in that
+   order), then links, addresses, routes and rules come back (in that
+   order). Not atomic: rtnetlink has no transactions. A link the session
+   removed comes back only when it is virtual and of a kind created from
+   the snapshot (dummy, bridge, vlan, macvlan, ipvlan, ifb, nlmon); a
+   physical link that disappeared or appeared (renamed, plugged in) is
+   reported, and the addresses and routes on it are left as they are:
+   deleting them but not the link could cut access. Multipath,
+   encapsulated and nexthop-object routes are reported, not put back.
+8. The `net.*` kernel parameters (Sysctl).
+
+**`--skip-conflicts`**: a firewall table is one transaction, so a table
+with a conflict is left whole ("inet c has a conflict (chain inet c b)"),
+as is an ipset set; the rest goes back.
+
+**Order**: after the units the session started are stopped, before the
+file steps and before any unit is started or restarted (Units).
+
+**The rollback's own snapshots**: `net/before.txt` (fsynced before its
+first network action; a resumed run keeps the first one) and
+`net/after.txt`. After the actions the live state is read again: every
+object acted on must equal S, else "not as before the session after the
+rollback" (exit 4). `meta.json` and `--json` carry `network`: per object
+its outcome (`done`, `already`, `todo`, `conflict`, `left`, `cannot`,
+`failed`) and per action its backend and outcome. A rollback of a
+rollback does not put network changes back (reported).
+
+**After a reboot** (`boot_id` differs from the session's) nothing is
+done: the network was set up again at boot from the files the rollback
+restores (`/etc/nftables.conf`, `/etc/iptables/rules.v*`, `/etc/ufw`,
+netplan). The plan lists the objects and says why. A crashed session has
+no end snapshot (`net/after.txt` is written through a temp name at the
+end only): its network changes are not known and not put back, reported
+when its log shows network activity (a commit, a legacy replace, a
+network tool, a `net` event; `net/before.txt` has the state before it).
+A session that touched no path has no `final` events but ended cleanly
+(`meta.json` `end`).
+
+**`rollback.sh`** runs the same actions; their inputs are files next to
+it (`net/rollback.sh-N.txt`). It judges each object it can read back
+with the same tools, normalized as the snapshots are:
+
+| Object | Read back as |
+|---|---|
+| nft chain, set (or map), other block | its block in `nft -s list table F T` |
+| iptables chain (nft or legacy backend) | its `:C` and `-A C` lines in `*tables-save`, counters dropped (the whole output cut to the table: `iptables-nft-save -t` prints tables that do not exist) |
+| a table or ipset set the session created or removed | the whole table or set |
+| ipset element | its `add` line in `ipset save S` (no timeout, counters) |
+| link | MTU, up or down, master |
+| address, route, rule | present or not |
+
+Equal to the end: to do; equal to the start: done; else a conflict.
+An action runs when every object it puts back is to do or done: a table
+or set with a conflict is left whole, as the binary leaves it. Rules
+other processes add to other chains, during or after the session, do
+not matter (`rb-net-concurrent`). An address or route whose attributes
+the session changed (present at both ends) is put back again on every
+run while it is there and reported as not compared. Without `nft`, an
+iptables-nft table the session created cannot be deleted: the script
+empties its chains and reports the table left (exit 4); the binary
+deletes it over netlink. A crashed session (no `net/after.txt`) whose
+log shows network activity: nothing is put back, by the binary or the
+script, and both say why. It keeps no log: a rerun finds what is done.
+
+**Limits.** ipset sends no change notifications: an entry another
+process adds while the session runs is attributed by step to the
+session's ipset steps and removed with them (one added after the session
+stays). ARP entries, ebtables and arptables are not snapshotted (their
+changes are `uncaptured` events). Only the rollback's network namespace
+is restored.
 
 ## Limits
 

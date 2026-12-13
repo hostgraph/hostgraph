@@ -506,7 +506,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     var probe = probe_mod.Probe{};
     probe_mod.run(&probe);
     if (probe.missingRequirement()) |what| {
-        sys.stderrPrint("hostgraph: this kernel lacks {s}; run `hostgraph probe` for details\n", .{what});
+        sys.stderrPrint("hostgraph: missing: {s}; run `hostgraph probe` for details\n", .{what});
         return EXIT_INTERNAL;
     }
     if (!probe.cap_sys_admin) {

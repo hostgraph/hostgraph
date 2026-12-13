@@ -362,6 +362,9 @@ pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const
     }
     m.events = evs.items;
     try replay(m, range.later);
+    // A session that touched no path has no final events: it ended
+    // cleanly when meta.json has its end.
+    if (!m.has_final and m.objs.items.len == 0 and Value.str(m.meta.get("end")) != null) m.has_final = true;
     return m;
 }
 

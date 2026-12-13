@@ -551,6 +551,11 @@ pub fn runCapture(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]
 /// runCapture with stderr to /dev/null unless `with_stderr`: output that
 /// is parsed must not carry a tool's warnings.
 pub fn runCaptureOpt(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, cwd: ?[*:0]const u8, out: []u8, timeout_ms: u64, with_stderr: bool) Error!RunResult {
+    return runCaptureIn(argv, envp, cwd, out, timeout_ms, with_stderr, null);
+}
+
+/// runCaptureOpt with stdin from `stdin_fd` (null: /dev/null).
+pub fn runCaptureIn(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, cwd: ?[*:0]const u8, out: []u8, timeout_ms: u64, with_stderr: bool, stdin_fd: ?fd_t) Error!RunResult {
     var p: [2]fd_t = undefined;
     _ = try check(linux.syscall2(.pipe2, @intFromPtr(&p), O_CLOEXEC));
     const pid = fork() catch |e| {
@@ -560,7 +565,9 @@ pub fn runCaptureOpt(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*
     };
     if (pid == 0) {
         _ = linux.syscall2(.setpgid, 0, 0);
-        if (open("/dev/null", O_RDONLY | O_CLOEXEC, 0)) |n| {
+        if (stdin_fd) |f| {
+            _ = linux.syscall2(.dup2, @bitCast(@as(isize, f)), 0);
+        } else if (open("/dev/null", O_RDONLY | O_CLOEXEC, 0)) |n| {
             _ = linux.syscall2(.dup2, @bitCast(@as(isize, n)), 0);
         } else |_| {}
         _ = linux.syscall2(.dup2, @bitCast(@as(isize, p[1])), 1);

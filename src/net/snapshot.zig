@@ -190,17 +190,29 @@ pub fn save(gpa: std.mem.Allocator, dirfd: sys.fd_t, tag: []const u8) Result {
         r.err = "out of memory";
         return r;
     };
-    const f = sys.openat(netfd, name, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch {
-        r.err = "cannot write the snapshot";
+    // Through a temp name: a crash never leaves half a snapshot under its
+    // name (after.txt is the end state rollback trusts).
+    const tmp = std.fmt.allocPrintSentinel(a, "{s}.txt.tmp", .{tag}, 0) catch {
+        r.err = "out of memory";
         return r;
     };
-    defer sys.close(f);
-    sys.writeAll(f, t.text) catch {
+    {
+        const f = sys.openat(netfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch {
+            r.err = "cannot write the snapshot";
+            return r;
+        };
+        defer sys.close(f);
+        sys.writeAll(f, t.text) catch {
+            r.err = "cannot write the snapshot";
+            return r;
+        };
+        sys.fsync(f) catch {
+            r.err = "cannot sync the snapshot";
+            return r;
+        };
+    }
+    sys.renameat(netfd, tmp, netfd, name) catch {
         r.err = "cannot write the snapshot";
-        return r;
-    };
-    sys.fsync(f) catch {
-        r.err = "cannot sync the snapshot";
         return r;
     };
     sys.fsync(netfd) catch {};

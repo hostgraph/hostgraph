@@ -34,6 +34,7 @@ const script = @import("../rollback/script.zig");
 const unitsrb = @import("../units/rb.zig");
 const systemd = @import("../units/systemd.zig");
 const sysctlrb = @import("../sysctl/rb.zig");
+const netrb = @import("../net/rb.zig");
 const Value = model.Value;
 
 pub const usage_rollback =
@@ -509,7 +510,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     const p = planmod.plan(m, .{}) catch return EXIT_ERROR;
     if (p.refused) |why| {
         if (o.json) {
-            emitJson(a, m, p, null, id, null, 0, null, &.{}, null, null, null, EXIT_USAGE);
+            emitJson(a, m, p, null, id, null, 0, null, &.{}, null, null, null, null, EXIT_USAGE);
         } else sys.stderrPrint("hostgraph: rollback of {s} refused: {s}\n", .{ id, why });
         return EXIT_USAGE;
     }
@@ -546,6 +547,13 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     var unfinished: ?Unfinished = null;
     if (newestUnfinished(priors)) |u| unfinished = .{ .id = u.id, .meta = u.meta };
     if (o.resume_only and unfinished == null) return EXIT_NOTHING_PENDING;
+    // Network: the session's snapshots against the live state (the
+    // interrupted run's own actions are not conflicts).
+    const earlier_ev: []const u8 = if (unfinished) |u|
+        view.readAll(a, std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ o.state_dir, u.id }) catch "", 16 << 30) catch ""
+    else
+        "";
+    var np = netrb.prepare(a, m, txdir, ev_bytes, o.mode, earlier_ev);
     if (unfinished) |u| {
         // A resumed rollback keeps the conflict choice it started with,
         // unless this run names one.
@@ -565,7 +573,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // A kernel parameter changed after the session is a conflict too
     // (forceable).
     // (forced, it is something to do).
-    const sc_conf = if (o.mode == .force) 0 else sp.conflicts;
+    const sc_conf = (if (o.mode == .force) 0 else sp.conflicts) + (if (o.mode == .force) 0 else np.conflicts());
     const conflicts = file_conflicts + sc_conf;
     var todo: usize = 0;
     for (r.status) |s| if (s.tag == .todo or s.tag == .forced) {
@@ -576,20 +584,23 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // not reinstalled): the run goes on to the packages.
     // So are unit actions without any file step (`systemctl enable x`).
     const units_todo = unitsrb.pending(&up);
-    const sysctl_todo = sp.todo() > 0;
-    const nothing = todo == 0 and unfinished == null and ((pk_items.len == 0 and !units_todo and !sysctl_todo) or conflicts > 0);
+    const net_todo = np.todo() > 0;
+    const sysctl_todo = sp.todo() > 0 or net_todo;
+    // Network objects outside a conflict's table run with --skip-conflicts.
+    const nothing = todo == 0 and unfinished == null and ((pk_items.len == 0 and !units_todo and !sysctl_todo) or (conflicts > 0 and !(net_todo and o.mode != .stop)));
     if (o.dry_run or nothing or (conflicts > 0 and (o.mode == .stop or r.pkg_conflict != null))) {
         const code: u8 = if (conflicts > 0) EXIT_CONFLICTS else EXIT_OK;
         if (o.json) {
-            emitJson(a, m, p, r.status, id, null, conflicts, null, &.{}, null, unitsJson(a, &up), sysctlJson(a, &sp), code);
+            emitJson(a, m, p, r.status, id, null, conflicts, null, &.{}, null, unitsJson(a, &up), sysctlJson(a, &sp), netJson(a, &np), code);
             return code;
         }
         var txt: std.ArrayList(u8) = .empty;
-        header(&txt, a, m, p, id, r.zone, o.dry_run, sp.plan.actions.len) catch return EXIT_ERROR;
+        header(&txt, a, m, p, id, r.zone, o.dry_run, sp.plan.actions.len + np.plan.actions.len) catch return EXIT_ERROR;
         txt.appendSlice(a, chain.rebuilt) catch {};
         packagesHeader(&txt, a, m, pk, pk_items);
         unitsrb.planText(&up, &txt, o.dry_run);
         sysctlrb.planText(&sp, &txt);
+        netrb.planText(&np, &txt);
         if (o.dry_run or o.verbose) {
             planmod.body(&txt, a, m, p, r.status, r.zone) catch return EXIT_ERROR;
             if (o.dry_run) txt.appendSlice(a, planmod.limits_text) catch {};
@@ -619,12 +630,20 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         } else if (todo == 0 and !sysctl_todo and !o.dry_run) {
             txt.print(a, "nothing to do: {s}\n", .{if (done == p.steps.len) "every step is already done" else "no step can run"}) catch {};
         } else {
-            txt.print(a, "dry run: {d} to do, {d} already done, {d} conflict{s}{s}; nothing changed\n", .{ todo + sp.todo() - sc_conf, done + sp.plan.actions.len - sp.todo(), conflicts, plural(conflicts), can }) catch {};
+            txt.print(a, "dry run: {d} to do, {d} already done, {d} conflict{s}{s}; nothing changed\n", .{ todo + sp.todo() + np.todo() - sc_conf, done + sp.plan.actions.len - sp.todo(), conflicts, plural(conflicts), can }) catch {};
         }
         out(txt.items);
         return code;
     }
-    return execute(gpa, a, o, m, p, &r, id, unfinished, chain.rebuilt, pk, pk_items, &up, &sp);
+    return execute(gpa, a, o, m, p, &r, id, unfinished, chain.rebuilt, pk, pk_items, &up, &sp, &np);
+}
+
+fn netJson(a: std.mem.Allocator, np: *const netrb.Prep) ?[]const u8 {
+    if (!np.any()) return null;
+    var jb: std.ArrayList(u8) = .empty;
+    var w = json.W{ .buf = &jb, .gpa = a };
+    netrb.writeJson(np, &w) catch return null;
+    return jb.items;
 }
 
 fn sysctlJson(a: std.mem.Allocator, sp: *const sysctlrb.Prep) ?[]const u8 {
@@ -991,6 +1010,8 @@ const MetaW = struct {
     units: ?[]const u8 = null,
     /// Kernel parameters (src/sysctl/rb.zig), raw JSON.
     sysctl: ?[]const u8 = null,
+    /// Network (src/net/rb.zig), raw JSON.
+    network: ?[]const u8 = null,
 
     const Summary = struct { steps: usize, ran: usize, done: usize, skipped: usize, failed: usize, verified: usize, mismatches: usize };
 
@@ -1078,6 +1099,10 @@ const MetaW = struct {
             try w.key("sysctl");
             try w.rawValue(sj);
         }
+        if (mw.network) |nj| {
+            try w.key("network");
+            try w.rawValue(nj);
+        }
         if (mw.summary) |s| {
             try w.key("summary");
             try w.beginObject();
@@ -1105,7 +1130,7 @@ fn cstr(b: []const u8) []const u8 {
     return b[0 .. std.mem.findScalar(u8, b, 0) orelse b.len];
 }
 
-fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, unfinished: ?Unfinished, rebuilt: []const u8, pk: ?txpkg.Result, pk_items: []pkgrb.Item, up: *unitsrb.Prep, sp: *sysctlrb.Prep) u8 {
+fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, unfinished: ?Unfinished, rebuilt: []const u8, pk: ?txpkg.Result, pk_items: []pkgrb.Item, up: *unitsrb.Prep, sp: *sysctlrb.Prep, np: *netrb.Prep) u8 {
     txmod.mkdirP(o.state_dir, 0o700) catch return refuse("cannot create {s}", .{o.state_dir});
     const lockp = std.fmt.allocPrintSentinel(a, "{s}/rollback.lock", .{o.state_dir}, 0) catch return EXIT_ERROR;
     const lockfd = sys.open(lockp, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o600) catch return refuse("cannot open {s}", .{lockp});
@@ -1147,7 +1172,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     if (!o.json) {
         var hl: std.ArrayList(u8) = .empty;
         if (unfinished) |u| hl.print(a, "resuming rollback {s}: ", .{control.shortId(u.id)}) catch {};
-        header(&hl, a, m, p, id, r.zone, false, sp.plan.actions.len) catch {};
+        header(&hl, a, m, p, id, r.zone, false, sp.plan.actions.len + np.plan.actions.len) catch {};
         hl.appendSlice(a, rebuilt) catch {};
         packagesHeader(&hl, a, m, pk, pk_items);
         unitsrb.planText(up, &hl, false);
@@ -1234,6 +1259,16 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     // any file step, so a unit cannot undo what the files put back.
     if (o.test_crash) |c| if (c.point == .before_units) c.now();
     if (code == EXIT_OK) unitsrb.stopPhase(up, &lg);
+    // The network next, with the net.* kernel parameters: a firewall,
+    // route or forwarding setting the session changed can cut access.
+    var net_txt: std.ArrayList(u8) = .empty;
+    if (code == EXIT_OK) {
+        if (o.test_crash) |c| if (c.point == .before_net) c.now();
+        netrb.run(np, gpa, &lg, rtx.dirfd, o.test_crash);
+        sysctlrb.run(sp, &lg, o.mode, .net);
+        netrb.resultText(np, &net_txt);
+    }
+    mw.network = netJson(a, np);
     if (code == EXIT_OK) r.run(&lg) catch |e| {
         sys.stderrPrint("hostgraph: rollback stopped: {s}\n", .{@errorName(e)});
         code = EXIT_ERROR;
@@ -1263,7 +1298,8 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     var sysctl_txt: std.ArrayList(u8) = .empty;
     if (code == EXIT_OK) {
         if (o.test_crash) |c| if (c.point == .before_sysctl) c.now();
-        sysctlrb.run(sp, &lg, o.mode);
+        sysctlrb.run(sp, &lg, o.mode, .rest);
+        sysctlrb.recheckNet(sp);
         lg.sysctlFinals() catch {};
         sysctlrb.resultText(sp, &sysctl_txt);
     }
@@ -1276,7 +1312,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         .failed => sum.failed += 1,
         .todo => {},
     };
-    if (code == EXIT_OK and (sum.skipped > 0 or mism.items.len > 0 or !pkg_ok or !up.ok or !sp.ok)) code = EXIT_INCOMPLETE;
+    if (code == EXIT_OK and (sum.skipped > 0 or mism.items.len > 0 or !pkg_ok or !up.ok or !sp.ok or netrb.exceptions(np))) code = EXIT_INCOMPLETE;
     mw.summary = sum;
     mw.end = sys.clockRealtime();
     mw.exit_code = code;
@@ -1294,7 +1330,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     }
 
     if (o.json) {
-        emitJson(a, m, p, r.status, id, rtx.id, 0, verified, mism.items, mw.packages, mw.units, mw.sysctl, code);
+        emitJson(a, m, p, r.status, id, rtx.id, 0, verified, mism.items, mw.packages, mw.units, mw.sysctl, mw.network, code);
         return code;
     }
     var txt: std.ArrayList(u8) = .empty;
@@ -1304,6 +1340,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     out(txt.items);
     for (mism.items) |x| out(std.fmt.allocPrint(a, "verify: {s}: {s}\n", .{ x.path, x.why }) catch "");
     out(pkg_txt.items);
+    out(net_txt.items);
     out(units_txt.items);
     out(sysctl_txt.items);
     const word = switch (code) {
@@ -1373,6 +1410,23 @@ fn writeOwnScript(gpa: std.mem.Allocator, a: std.mem.Allocator, dirfd: sys.fd_t,
 fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m: *const model.Model, p: planmod.Plan, blobs: []const u8, txdir: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
+    const ev = view.readAll(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "{s}/events.jsonl", .{txdir}), 16 << 30) catch "";
+    const net = netrb.scriptData(arena.allocator(), m, txdir, ev);
+    // The network actions' inputs, next to the script (net/NAME-N.txt).
+    for (net.acts, 0..) |x, i| {
+        if (x.input.len == 0) continue;
+        _ = sys.mkdirat(dirfd, "net", 0o700) catch {};
+        var ib: [128]u8 = undefined;
+        const iz = sys.bufPrintZ(&ib, "net/{s}-{d}.txt", .{ name, i });
+        const fd = try sys.openat(dirfd, iz, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0o600);
+        defer sys.close(fd);
+        try sys.writeAll(fd, x.input);
+        try sys.fsync(fd);
+    }
+    if (sys.openat(dirfd, "net", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0)) |nd| {
+        sys.fsync(nd) catch {};
+        sys.close(nd);
+    } else |_| {}
     const text = try script.render(gpa, m, p, .{
         .version = session.VERSION,
         .window_ns = exec.ctimeWindow(exec.recordedResolution(m) orelse sys.coarseResolutionNs()),
@@ -1380,6 +1434,7 @@ fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m:
         .blobs = blobs,
         .units = unitsrb.scriptUnits(arena.allocator(), m, p, txdir),
         .sysctl = sysctlrb.scriptData(arena.allocator(), m, txdir),
+        .net = net,
     });
     defer gpa.free(text);
     var nb: [64]u8 = undefined;
@@ -1547,8 +1602,10 @@ pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
         \\DefaultDependencies=no
         \\After=local-fs.target
         \\# Restored /etc/sysctl.d files are in place before systemd-sysctl
-        \\# applies them (docs/rollback.md -> Sysctl).
+        \\# applies them, restored firewall and network files before the
+        \\# services that load them (docs/rollback.md -> Sysctl, Network).
         \\Before=sysinit.target shutdown.target systemd-sysctl.service
+        \\Before=network-pre.target ufw.service nftables.service netfilter-persistent.service iptables.service ip6tables.service ipset.service
         \\Conflicts=shutdown.target
         \\ConditionDirectoryNotEmpty={s}
         \\# Boot with hostgraph.norecover on the kernel command line (GRUB: e,
@@ -1742,15 +1799,15 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     return worst;
 }
 
-fn emitJson(a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, units: ?[]const u8, sctl: ?[]const u8, code: u8) void {
+fn emitJson(a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, units: ?[]const u8, sctl: ?[]const u8, netj: ?[]const u8, code: u8) void {
     var buf: std.ArrayList(u8) = .empty;
     var w = json.W{ .buf = &buf, .gpa = a };
-    jsonInner(&w, m, p, status, id, rid, conflicts, verified, mism, pkgs, units, sctl, code) catch return;
+    jsonInner(&w, m, p, status, id, rid, conflicts, verified, mism, pkgs, units, sctl, netj, code) catch return;
     buf.append(a, '\n') catch return;
     out(buf.items);
 }
 
-fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, units: ?[]const u8, sctl: ?[]const u8, code: u8) !void {
+fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, units: ?[]const u8, sctl: ?[]const u8, netj: ?[]const u8, code: u8) !void {
     try w.beginObject();
     try w.fieldStr("txid", id);
     try w.fieldOptStr("rollback_txid", rid);
@@ -1829,6 +1886,10 @@ fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const plan
     if (sctl) |sj| {
         try w.key("sysctl");
         try w.rawValue(sj);
+    }
+    if (netj) |nj| {
+        try w.key("network");
+        try w.rawValue(nj);
     }
     try w.fieldInt("exit", code);
     try w.endObject();

@@ -18,7 +18,7 @@ still records what happened, whatever the class.
 |---|---|---|---|
 | `system` | everything not matched below: `/etc`, `/usr`, `/boot`, `/opt`, `/var/lib/<other>`, ...; also project dependency lock files anywhere outside the trees below (`Cargo.lock`, `Gemfile.lock`, `composer.lock`, `poetry.lock`, `yarn.lock`, `flake.lock`, `Pipfile.lock`, `mix.lock`, `pubspec.lock`, `Podfile.lock`, `uv.lock`, `pdm.lock`, `bun.lock`, `deno.lock`, `conan.lock`) | one line per path | restored; originals copied |
 | `dpkg-db` | `/var/lib/dpkg/**`, and package state elsewhere (D5): `/var/cache/debconf/**` (the debconf database), `/var/lib/apt/extended_states`, `/var/lib/ucf/**` (ucf's registry and conffile hashes), `/var/lib/systemd/deb-systemd-helper-enabled/**` and `-masked/**` (what maintainer scripts enabled and masked) | collapsed: one line per step (and one in the flat list) when more than one path | restored together with the packages, never file by file; originals copied |
-| `run-config` | configuration in `/run`, an allow-list of directories (below): now `/run/systemd/system/**` | one line per path, marked `[run-config]` | restored only in the session's boot (after a reboot the boot rebuilt `/run`: its steps count as done); originals copied |
+| `run-config` | configuration in `/run`, an allow-list of directories (below): now `/run/systemd/system/**`, `/run/sysctl.d/**`, `/run/systemd/network/**` | one line per path, marked `[run-config]` | restored only in the session's boot (after a reboot the boot rebuilt `/run`: its steps count as done); originals copied |
 | `log` | `/var/log/**` | collapsed like `dpkg-db` | never restored; record-only |
 | `runtime` | `/run/**`, `/var/run/**`, `/var/lock/**`, `/dev/shm/**`; lock files outside those trees, the cache and log trees and `/usr` (`lock`, `Lock`, `lock-frontend`, `*.lock`, `*.lck`) | hidden | never restored; record-only |
 | `shell-history` | in a home directory (`/root/`, `/home/<user>/`): `.bash_history`, `.lesshst`, `.viminfo`, `.python_history`, `.mysql_history`, `.psql_history`, `.sqlite_history`, `.zsh_history`, `.node_repl_history`, `.rediscli_history`, `.wget-hsts`, `.local/share/fish/fish_history` | hidden | never restored; record-only |
@@ -105,7 +105,7 @@ list; never daemon state:
 |---|---|---|
 | `/run/systemd/system` | runtime unit files and drop-ins (`systemctl edit --runtime`, `systemctl set-property --runtime`) | 11 (in the list) |
 | `/run/sysctl.d` | sysctl settings (systemd-sysctl reads them) | 12 (in the list) |
-| `/run/systemd/network` | networkd configuration | 13 |
+| `/run/systemd/network` | networkd configuration (`.network`, `.netdev`, `.link`) | 13 (in the list) |
 | `/run/tmpfiles.d` | tmpfiles.d entries | with the step that needs it |
 | `/run/udev/rules.d` | udev rules | with the step that needs it |
 
@@ -126,6 +126,9 @@ like `system` paths. Before step 11 `/run/systemd/system` was `runtime`.
 | `/run/systemd/system/**` | `runtime` (record-only, never restored) | `run-config` (copied, restored in the same boot) |
 | `/var/lib/ucf/**` | `system` | `dpkg-db` |
 | `/var/lib/systemd/deb-systemd-helper-enabled/**`, `-masked/**` | `system` | `dpkg-db` |
+
+Later: `/run/sysctl.d/**` (step 12) and `/run/systemd/network/**` (step
+13) moved from `runtime` to `run-config` the same way.
 
 The `dpkg-db` moves (maintainer scripts write these with the package
 database): such a path is no longer restored file by file but with the

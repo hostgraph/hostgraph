@@ -159,9 +159,18 @@ fn rebootedText(pp: *const Prep, txt: *std.ArrayList(u8), indent: []const u8) vo
 
 /// Write the plan's values back (after the files, packages and units).
 /// `mode`: conflicts are skipped, or forced.
-pub fn run(pp: *Prep, lg: ?*exec.Log, mode: exec.Mode) void {
+/// Which keys a run writes: net.* with the network (they can cut access
+/// as a firewall can: ip_forward, disable_ipv6, rp_filter), the rest last.
+pub const Part = enum { net, rest };
+
+pub fn isNet(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, "net.");
+}
+
+pub fn run(pp: *Prep, lg: ?*exec.Log, mode: exec.Mode, part: Part) void {
     const a = pp.a;
     for (pp.plan.actions) |x| {
+        if (isNet(x.key) != (part == .net)) continue;
         const live = sysctl.readRel(a, x.rel);
         switch (planmod.evaluate(a, x, live)) {
             .done => pp.results.append(a, .{ .x = x, .outcome = .already }) catch {},
@@ -182,9 +191,25 @@ pub fn run(pp: *Prep, lg: ?*exec.Log, mode: exec.Mode) void {
     }
     // Changes outside the tree that are not the session's: reported only
     // if still there (a side effect of a key put back is back too).
+    if (part == .net) return;
     for (pp.plan.left) |l| {
         const live = sysctl.readRel(a, l.rel) orelse continue;
         if (!sysctl.same(live, l.before)) pp.left.append(a, l) catch {};
+    }
+}
+
+/// At the end of the rollback: the net.* keys written with the network,
+/// read again. A unit started or restarted after them may have set one
+/// (exit 4, reported).
+pub fn recheckNet(pp: *Prep) void {
+    const a = pp.a;
+    for (pp.results.items) |*r| {
+        if (!isNet(r.x.key) or (r.outcome != .done and r.outcome != .forced)) continue;
+        const live = sysctl.readRel(a, r.x.rel) orelse continue;
+        if (sysctl.same(live, r.x.want)) continue;
+        r.outcome = .failed;
+        r.detail = std.fmt.allocPrint(a, "set back, then changed to {s} later in the rollback (a unit it started or restarted?)", .{planmod.show(a, live)}) catch "changed again later in the rollback";
+        pp.ok = false;
     }
 }
 

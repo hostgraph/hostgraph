@@ -12,6 +12,8 @@ test {
     _ = @import("net/diff.zig");
     _ = @import("net/attr.zig");
     _ = @import("net/end.zig");
+    _ = @import("net/plan.zig");
+    _ = @import("net/nfdel.zig");
     _ = @import("supervisor/syscalls.zig");
     _ = @import("supervisor/procs.zig");
     _ = @import("supervisor/control.zig");
