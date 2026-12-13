@@ -610,8 +610,26 @@ ms, six `ip -j` calls 16 ms. Findings for the design:
 - A nat rule (even in a private network namespace) loads `nf_conntrack`
   for the whole host, which adds `net.netfilter.nf_conntrack_*` sysctl
   keys; modules are never unloaded or rolled back. The e2e scenarios use
-  the mangle table; `fingerprint.ignore` drops those keys (ufw loads
-  conntrack too).
+  the mangle table (ufw loads conntrack too). With the conntrack modules
+  also come `net.netfilter.nf_flowtable_*` on kernel 7.0 and
+  `net.netfilter.nf_hooks_lwtunnel` on 5.15, where `nf_conntrack.ko`
+  registers it (it appears on `modprobe nf_conntrack`, goes on `modprobe
+  -r`; 6.8 and later have it without conntrack). `fingerprint.ignore`
+  lists them as `appear:` keys: dropped only when absent from the start
+  fingerprint, so a changed value is still a leak. `nf_log.N` stays fully
+  ignored (the slots exist before nf_log_syslog loads; it fills them).
+- **The provider's Ubuntu images allow SSH in ufw**: `/etc/ufw/user.rules`
+  on hg-sandbox and hg-u24 holds `allow 22/tcp` ("Added by the provider in
+  case ufw is enabled without allowing SSH first"); the Debian 13 image
+  has no user rule. On Ubuntu, `ufw default deny incoming && ufw enable`
+  does not cut SSH: `rb-net-ufw` deletes the rule in its session where it
+  exists, and the rollback puts it back. A recreated machine gets it
+  again; `provision.sh` leaves it.
+- **The firewall safety net** (`net_host_setup`, `test/goal/lockout.sh`)
+  saves `/etc/ufw` and ufw's sysctl keys in `/var/tmp` before arming;
+  its heal step disables ufw and puts `/etc/ufw` back before it flushes
+  the ruleset, and the reboot timer runs the heal step first, so a boot
+  never loads the session's ufw (ENABLED=yes, a deleted SSH rule).
 - `nft add set ... { type inet_service }` fails without the `;` before
   `}`: plans add it to every braced definition.
 - ipset sends no netlink notification for element changes: changes
@@ -1127,6 +1145,10 @@ rollback with file steps runs (`systemctl show` of every active service,
   `rollback.sh`). Mind invariant 10 (the state dir is never rolled back)
   and upgrades (replace the copy atomically when a newer binary installs
   the unit).
+- **Take the session's snapshots in parallel** (backlog after step 13).
+  `trace -- true` costs 141–165 ms, mostly the four start/end snapshots
+  (units, sysctl, network, run one after another); running them
+  concurrently should take that towards the slowest one.
 - **Conflict wording for dependent steps** (backlog from the 2a review).
   A step that depends on a conflict prints "CONFLICT, cannot be forced:
   depends on the conflict at …", yet `--force` runs it once its root
@@ -1142,6 +1164,15 @@ rollback with file steps runs (`systemctl show` of every active service,
   conflicts and reports them, and network and firewall steps are never
   blocked by conflicts elsewhere. Getting the operator back in comes
   before completeness.
+- **A crashed session puts nothing back on the network** (after step 13).
+  When the supervisor dies without a reboot there is no end snapshot
+  (`net/after.txt`), so neither the binary nor `rollback.sh` can tell
+  the session's firewall and route changes from later ones, and both
+  leave the network as it is (reported when the log shows network
+  activity). An unattended rollback after lost SSH needs a way to
+  restore access there: e.g. a snapshot taken when the rollback starts
+  stands in for the end one when access is the goal, or a firewall
+  reset to `net/before.txt` with conflicts reported, not blocked.
 
 ## Landlock spike (step 9)
 

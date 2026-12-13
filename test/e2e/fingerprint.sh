@@ -7,10 +7,11 @@
 # state (firewall, links, addresses, routes, rules), leftover
 # Hostgraph cgroups, pending rollback markers, leftover test paths.
 #
-# Lines matching a regex in fingerprint.ignore are dropped (each with a reason).
+# Lines matching a regex in fingerprint.ignore are dropped (each with a reason);
+# its "appear:" entries are applied by run.sh, which sees both fingerprints.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-ignore=$(grep -v -E '^\s*(#|$)' "$here/fingerprint.ignore")
+ignore=$(grep -v -E '^\s*(#|$)|^appear: ' "$here/fingerprint.ignore")
 
 emit() {
     if [ -n "$ignore" ]; then grep -v -E -e "$ignore"; else cat; fi

@@ -73,7 +73,15 @@ for s in "${scenarios[@]}"; do
 done
 
 rm -rf "$HG_E2E_DIR"
-"$E2E/fingerprint.sh" > "$LOGS/fingerprint-after.txt"
+"$E2E/fingerprint.sh" > "$LOGS/fingerprint-after-raw.txt"
+# fingerprint.ignore "appear:" keys: dropped from the end fingerprint only
+# when the start one lacks the key (a module loaded during the suite); a
+# changed value of a key that was there is still a leak.
+APPEAR=$(sed -n 's/^appear: //p' "$E2E/fingerprint.ignore" | paste -sd '|') awk '
+    function key(l) { sub(/ = .*/, "", l); return l }
+    NR == FNR { if (ENVIRON["APPEAR"] != "" && $0 ~ ENVIRON["APPEAR"]) had[key($0)] = 1; next }
+    ENVIRON["APPEAR"] != "" && $0 ~ ENVIRON["APPEAR"] && !(key($0) in had) { next }
+    { print }' "$LOGS/fingerprint-before.txt" "$LOGS/fingerprint-after-raw.txt" > "$LOGS/fingerprint-after.txt"
 leak=0
 if ! diff -u "$LOGS/fingerprint-before.txt" "$LOGS/fingerprint-after.txt" > "$LOGS/fingerprint.diff"; then
     leak=1

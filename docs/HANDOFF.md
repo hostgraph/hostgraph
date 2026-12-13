@@ -4,16 +4,15 @@
 
 Phase 2 (rollback). Part 2a (steps 1–8, file rollback) is done and
 accepted. Part 2b: steps 9–12 are accepted. Step 13 (network) is
-implemented and green on the matrix. The lockout Goal and the first host
-firewall run on hg-sandbox and hg-u24 are still to come, each at a time
-agreed with the maintainer. Steps 14–15 and the supervised reinstall are
-not started.
+implemented, its deviations accepted, green on the matrix; the lockout
+Goal passed on hg-deb13 and `rb-net-ufw` runs on every target. Steps
+14–15 and the supervised reinstall are not started.
 
 ## Works
 
 `test/remote.sh all` passes with clean leak checks. The skips are kernel
 features missing on that target (`file_setattr`, `setxattrat`, Landlock
-ABI 1) and `rb-net-ufw` on targets not in `test/e2e/net-allowed`.
+ABI 1).
 `zig build test` passes. The rollback crash test passed on every target
 (step 11 and 12 runs: `docs/notes.md`).
 
@@ -56,10 +55,17 @@ ABI 1) and `rb-net-ufw` on targets not in `test/e2e/net-allowed`.
     crash after the first network action; a path-less session; a
     crashed session), `rb-net-concurrent` (outside rules in the same
     tables, binary and script), `rb-net-ipset`, `net-state`, and
-    `rb-net-ufw` (the host firewall, binary and script, hg-deb13 only,
-    behind the safety net). Except `rb-net-ufw`, they run in a private network namespace.
-  - `test/goal/lockout.sh` was rehearsed on hg-deb13 with `REHEARSAL=1`
-    (nothing cut).
+    `rb-net-ufw` (the host firewall, binary and script, every target in
+    `test/e2e/net-allowed`; on the provider's Ubuntu images the session
+    also deletes their `allow 22/tcp` ufw rule). Except `rb-net-ufw`,
+    they run in a private network namespace.
+  - The lockout Goal (`test/goal/lockout.sh hg-deb13`): SSH cut by ufw
+    in a session, rollback over the surviving connection, SSH back.
+  - Host firewall tests run behind a safety net (`net_host_setup` in
+    `test/e2e/lib.sh`, `lockout.sh`): heal at +3 min (ufw disabled,
+    `/etc/ufw` put back, then the ruleset and ufw's sysctl keys), heal
+    and reboot at +8 min. Both timers were fired on hg-sandbox and left
+    the host as before.
 
 ## Does not work
 
@@ -90,9 +96,11 @@ Limits and each section's limits. Relevant now:
   `rollback.sh` is a dead end (conflicts).
 - `syncfs` barriers flush whole filesystems (D10). `rollback.sh` is slow
   on big plans.
-- The leak check ignores the `nf_conntrack_*` and `nf_log.N` sysctl
-  keys. They change when a module loads (ufw, nat or LOG rules), and
-  modules are never unloaded. This is a blind spot.
+- The leak check lets the conntrack modules' sysctl keys
+  (`nf_conntrack_*`, `nf_flowtable_*` on 7.0, `nf_hooks_lwtunnel` on
+  5.15) appear, but a changed value of one that was there is a leak; it
+  ignores `nf_log.N` fully (filled when nf_log_syslog loads). Modules are
+  never unloaded.
 - The boot unit follows the binary that last ran a rollback.
 
 ## Half-done
@@ -101,27 +109,21 @@ Nothing in code. Step 13's remaining runs are listed in Next.
 
 ## Next
 
-1. Maintainer review of step 13.
-2. The lockout Goal (`test/goal/lockout.sh hg-deb13`) at an agreed time.
-   The first host firewall run (`rb-net-ufw`) on hg-sandbox and hg-u24
-   (6.8, 5.15), each at an agreed time; then add those targets to
-   `test/e2e/net-allowed`.
-3. Supervised reinstall: must be done before 2b is done (approved). The
+1. Supervised reinstall: must be done before 2b is done (approved). The
    fallback reinstall from `debs/` runs inside a supervised transaction
    of the rollback. For `rollback.sh` it stays a documented limit.
-4. Step 14 (risk zone: measure and propose only), step 15 (crash tests
+2. Step 14 (risk zone: measure and propose only), step 15 (crash tests
    part 2, with the `before-net` and `after-net-action` failpoints under
    sysrq; e2e covers them without a reboot).
-5. When convenient: `final` for directories moved by an ancestor; a
+3. When convenient: `final` for directories moved by an ancestor; a
    record from `rollback-to-N.sh`; a copy of the binary for the boot
-   unit; one batch barrier per removed tree (`docs/notes.md` → For
-   phase 2).
+   unit; one batch barrier per removed tree; the session snapshots in
+   parallel (`docs/notes.md` → For phase 2). For phase 3: network access
+   after a crashed session (`docs/notes.md` → For phase 3).
 
 ## Questions
 
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
-- Step 13: times for the lockout Goal and for the first host firewall
-  runs on hg-sandbox and hg-u24.
 
 ## Run
 
@@ -136,7 +138,7 @@ test/remote.sh hg-deb13 rb-net rb-net-concurrent   # selected scenarios
 test/remote.sh all            # whole matrix, summary table
 test/crash/rollback-crash.sh all                      # crash test (crashes the machines, ~3 h)
 ssh hg-u24 bash /root/hostgraph/test/crash/reboot-units.sh arm bin early   # units over a reboot; then `check`, `cleanup`
-REHEARSAL=1 test/goal/lockout.sh hg-deb13   # the lockout Goal's script, nothing cut; without REHEARSAL only at an agreed time
+REHEARSAL=1 test/goal/lockout.sh hg-deb13   # the lockout Goal's script, nothing cut; without REHEARSAL (cuts SSH) only at an agreed time
 ```
 
 On a test machine, as root (PATH including /root/hostgraph/zig-out/bin):

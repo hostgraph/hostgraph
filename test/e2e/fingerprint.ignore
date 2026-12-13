@@ -1,4 +1,6 @@
-# Regexes (grep -E) for fingerprint lines that change on an idle host.
+# Regexes (grep -E) for fingerprint lines that change on an idle host,
+# dropped from both fingerprints; "appear: REGEX" lines are a weaker
+# ignore, see below.
 # Every entry says why it is volatile. Keep this list short: anything here is
 # a blind spot of the leak check.
 
@@ -15,15 +17,18 @@
 # Random on every read.
 ^kernel\.random\.uuid =
 ^kernel\.random\.entropy_avail =
-# Appear when a module loads (nf_conntrack: ufw, a nat or conntrack rule in
-# a scenario's own network namespace loads it for the whole host); modules
-# are never unloaded or rolled back. Their values are not changed by tests.
-^net\.netfilter\.nf_conntrack_
-^net\.nf_conntrack_max =
-# Appeared with the conntrack modules ufw loaded on kernel 7.0 (hg-sandbox).
-^net\.netfilter\.nf_flowtable_
-# And this one on 5.15 (hg-u24@5.15); later kernels have it without conntrack.
-^net\.netfilter\.nf_hooks_lwtunnel =
+# "appear:" entries: keys that appear when a module loads (nf_conntrack:
+# ufw, a nat or conntrack rule in a scenario's own network namespace loads
+# it for the whole host; modules are never unloaded or rolled back). A key
+# absent from the start fingerprint is dropped from the end one (run.sh);
+# a changed value of a key present at the start is still a leak.
+appear: ^net\.netfilter\.nf_conntrack_
+appear: ^net\.nf_conntrack_max =
+# Registered with the conntrack modules on kernel 7.0 (hg-sandbox).
+appear: ^net\.netfilter\.nf_flowtable_
+# Registered by nf_conntrack on 5.15 (hg-u24@5.15); later kernels have it
+# without conntrack.
+appear: ^net\.netfilter\.nf_hooks_lwtunnel =
 # Loading nf_log_syslog (ufw's LOG rules load it, host-wide, also from a
 # scenario's network namespace) fills these slots with its loggers.
 ^net\.netfilter\.nf_log\.[0-9]+ =
