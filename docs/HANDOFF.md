@@ -81,13 +81,29 @@ Limits and each section's limits. Relevant now:
 - `rollback.sh` cannot hold dpkg's locks. A hard link's other names that
   the session never named are not restored. `rollback.sh --to N`
   followed by a full `rollback.sh` is a dead end without the binary.
+- A daemon the session started (via PID 1) filling a directory the
+  session created, outside the risk zone, blocks the whole rollback (a
+  conflict that cannot be forced): nginx fills `/var/lib/nginx`. Open
+  (`docs/notes.md` -> Known gaps -> Rollback).
 - `syncfs` barriers flush whole filesystems (D10). `rollback.sh` is slow
   on big plans (70–165 s for the crash workload).
 - The boot unit follows the binary that last ran a rollback.
 
 ## Half-done
 
-Nothing.
+The demo video (`demo/`, not a roadmap phase; nothing in `src/`). It is
+blocked on the nginx rollback conflict above: the story rolls back an
+nginx install.
+
+- Written: `demo/tools.sh` (pinned VHS 2, ffmpeg, font, user-local),
+  `demo/node.sh` (prepare/finish on the machine), the draft tape
+  `demo/hostgraph.tape`. A rehearsal ran it on hg-sandbox (58.6 s); its
+  rollback stopped at that conflict. Findings: `docs/notes.md` -> Demo video.
+- Not written: `demo/make.sh`, `demo/out/` in `.gitignore`, `/demo-video`.
+- hg-sandbox is dirty: the rehearsal's session `903282` is not rolled
+  back (nginx installed and failed, `/etc/sysctl.d/99-tuning.conf`,
+  somaxconn, tcp_tw_reuse, `kernel.core_pattern` = `core`,
+  `/var/tmp/hg-demo`). Clean it before any e2e run there.
 
 ## Next
 

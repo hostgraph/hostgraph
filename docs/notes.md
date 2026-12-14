@@ -1522,6 +1522,37 @@ best effort, not security: it decides on a path read from tracee memory
 enforcement; the phase 5 candidate is a private mount namespace with a
 read-only bind mount of the state dir (`CLAUDE.md` → Threat model).
 
+## Demo video (`demo/`)
+
+Recorded with VHS 2.0.0 on the driver (`demo/tools.sh`: pinned, user-local,
+no root). VHS 2 runs the shell and draws frames itself: no ttyd, no
+browser; it needs ffmpeg on PATH and finds fonts through `XDG_DATA_DIRS`
+(no fontconfig on the driver). Without any font directory it fails ("no
+font directory found"); an unknown `FontFamily` falls back to a font it
+found. A `Wait` that times out fails the run (exit 1). `Output x.txt` writes a screen snapshot per change, separated by lines
+of `─`. `Wait+Line` matches the cursor's line with trailing blanks trimmed
+(`/#$/` for a `# ` prompt). The session's rcfile sources `~/.bashrc` and
+then prefixes the marker, so the demo's short prompt comes from a demo
+`HOME` (`/var/tmp/hg-demo/home`); a history file there is not in the
+shell-history class, so the demo shell has none (`unset HISTFILE`).
+procps-ng 4.0.4 (Ubuntu 26.04): `sysctl -q --system` is quiet,
+`sysctl --system -q` prints every key (the flag must come first).
+
+What a demo would want from `show` (not built; for the maintainer):
+
+- **A compact view.** `show` of the nginx session is 114 lines at 103
+  columns: on a 24-row screen the header (packages, changes) scrolls
+  away and the viewer sees the tail of the file list. Candidate: a
+  summary (header, packages, units, sysctl, network, then counts per
+  class and top directory).
+- **sysctl writes that changed nothing.** `sysctl --system` rewrites every
+  key in `sysctl.d`; `show` lists all 20 as `M`, 17 of them `1 → 1` and
+  the like. Only 3 changed (`kernel.core_pattern` from apport's pipe to
+  `core`, and the two keys the session meant).
+- **`show last`** (or `rollback last`): the tape cannot read the screen, so
+  it completes the id from `$TX`, which the demo shell sets before each
+  prompt.
+
 ## Known gaps
 
 Capture and correctness:
@@ -1739,6 +1770,28 @@ Rollback (phase 2, step 3):
   `rollback.sh` reads no other transaction and keeps the conflicts. A
   later session's other replacements (`sed -i`) are conflicts naming that
   transaction, or saying it was rolled back since.
+- **A daemon the session started fills a directory the session created,
+  outside the risk zone: the rollback refuses to run** (found by the demo
+  video rehearsal, hg-sandbox, Ubuntu 26.04, kernel 7.0, nginx
+  1.28.3-2ubuntu1.14). `apt-get install -y nginx` in a session: dpkg
+  creates `/var/lib/nginx` (as `nginx.dpkg-new`, renamed), the postinst
+  starts nginx through PID 1 (outside the session's tree), and nginx
+  creates `body`, `fastcgi`, `proxy`, `scgi`, `uwsgi` (www-data, 0700) in
+  it one second later. No event covers them; `/var/lib` is not in the
+  risk zone. The rollback's `remove /var/lib/nginx.dpkg-new` (named
+  before the rename) needs the directory "empty but for what later steps
+  remove" (`docs/rollback.md` -> step table) and is a conflict that
+  cannot be forced: "directory holds uwsgi, not from the session
+  (kept)". The whole rollback stops before changing anything (exit 3).
+  `--skip-conflicts --dry-run`: 143 to do, that one step skipped, so
+  `/var/lib/nginx` with nginx's five directories would stay. apache2 (the
+  2b Goal) does not do this, so the Goal never hit it. Reproduce:
+  `hostgraph begin`, `apt-get install -y nginx`, `exit`,
+  `hostgraph rollback ID --dry-run`. Not fixed: a design decision for
+  the maintainer (e.g. entries born during the session, inside a
+  directory the session created, while a unit the session started or
+  named was running, counted as the unit's, as the risk zone attributes
+  to daemon clients; the unit is stopped before the file steps anyway).
 
 Rollback resume (phase 2, step 4):
 
