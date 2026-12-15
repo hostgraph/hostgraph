@@ -1171,7 +1171,8 @@ two that found the bugs). `step7-wip` is kept after the squash, as
 
 After step 8 (chains after `rollback.sh`, with the ctime window at the
 script's end), `CRASH_TO=1 test/crash/rollback-crash.sh all 0 3 0` at
-2c13dd3's code (logs `test/crash/logs/20261212T081346Z-to-17372`): the
+the code of be89675 ("Rollback chains: ctime window at the script's
+end") (logs `test/crash/logs/20261212T081346Z-to-17372`): the
 full rollback after the `--to` that `rollback.sh` finished is planned
 from the state rebuilt from that rollback's plan and must succeed
 (`chained=ok`; refused before step 8). Every iteration recovered by
@@ -1205,8 +1206,10 @@ comparable with step 6's 21–22 s).
 
 `test/crash/rollback-crash.sh all` with the defaults (6 failpoints: the
 five of step 6 and `after-end-times`; 20 recovered random crashes; 3
-nobin) at c0db9cd, the final 2a rollback code (logs
-`test/crash/logs/20261212T082749Z-19795`, `run.txt` names the commit).
+nobin) at 49b1e5d ("rb-resume: crash every step of a rollback that
+relinks a broken hard link"), the final 2a rollback code (logs
+`test/crash/logs/20261212T082749Z-19795`; its `run.txt` names the
+commit by its hash before the history was rewritten, c0db9cd).
 Every iteration recovered at boot and identical to the uninterrupted
 rollback; none failed, none unreachable:
 
