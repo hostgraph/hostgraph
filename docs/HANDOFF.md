@@ -88,23 +88,13 @@ Limits and each section's limits. Relevant now:
 
 ## Half-done
 
-The demo video (`demo/`, not a roadmap phase; nothing in `src/`). Its
-blocker, the nginx rollback conflict, is fixed; the story can be
-rehearsed again. The maintainer has not yet approved the tape and story.
-
-- Written: `demo/tools.sh` (pinned VHS 2, ffmpeg, font, user-local),
-  `demo/node.sh` (prepare/finish on the machine), the draft tape
-  `demo/hostgraph.tape`. Findings: `docs/notes.md` -> Demo video.
-- Not written: `demo/make.sh`, `demo/out/` in `.gitignore`, `/demo-video`.
-- hg-sandbox is clean (no demo session or leftover on it).
+Nothing.
 
 ## Next
 
-1. The demo: rehearse the tape again, write `make.sh` and
-   `/demo-video` after the maintainer's OK on the tape and story.
-2. Phase 3, from the maintainer's plan (`try --confirm`, health checks,
+1. Phase 3, from the maintainer's plan (`try --confirm`, health checks,
    `blame`; `docs/phases/` gets its task file).
-3. Deferred from phase 2 to phase 3 (`docs/notes.md` -> Deferred to
+2. Deferred from phase 2 to phase 3 (`docs/notes.md` -> Deferred to
    phase 3, with the details and measurements):
    - unattended rollback after lost SSH: skip conflicts, restore access
      first;
@@ -115,7 +105,7 @@ rehearsed again. The maintainer has not yet approved the tape and story.
    - the boot unit's own copy of the binary;
    - conflict wording for dependent steps ("follows the conflict at");
    - `final` for directories whose ancestor was renamed.
-4. The next lockout run with SSH cut shows the outside table surviving
+3. The next lockout run with SSH cut shows the outside table surviving
    on a real host (agreed window only).
 
 ## Questions

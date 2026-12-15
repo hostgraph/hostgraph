@@ -1524,6 +1524,12 @@ read-only bind mount of the state dir (`CLAUDE.md` → Threat model).
 
 ## Demo video (`demo/`)
 
+The demo tooling lives untracked in `demo/` on the driver (`tools.sh`,
+`node.sh`, `make.sh`, `post.py`, `music.py`, the tape, `assets/`), with
+`/demo-video` in `.claude/commands/demo-video.md`; both are in
+`.git/info/exclude` and never committed (`demo/assets/music.mp3` is under
+the Pixabay license: no redistribution on its own).
+
 Recorded with VHS 2.0.0 on the driver (`demo/tools.sh`: pinned, user-local,
 no root). VHS 2 runs the shell and draws frames itself: no ttyd, no
 browser; it needs ffmpeg on PATH and finds fonts through `XDG_DATA_DIRS`
@@ -1537,6 +1543,31 @@ then prefixes the marker, so the demo's short prompt comes from a demo
 shell-history class, so the demo shell has none (`unset HISTFILE`).
 procps-ng 4.0.4 (Ubuntu 26.04): `sysctl -q --system` is quiet,
 `sysctl --system -q` prints every key (the flag must come first).
+
+Lossless frames: `Output frames/` writes VHS's PNG layers
+(`frame-text-NNNNN.png` 1800x930 RGB, `frame-cursor-NNNNN.png` RGBA,
+`bar.png`, `mask.png`) only along with a video output, and it moves them
+there from its temporary directory with a rename: with `/tmp` on tmpfs and
+the output on another filesystem the directory silently stays empty
+(`TMPDIR` on the output's filesystem fixes it). `demo/post.py` composes the
+layers as VHS's own ffmpeg graph does, in RGB. VHS 2.0.0's video is H.264
+crf 20 yuv420p (~0.3-0.4 Mbit/s for the demo: text blurs after every
+scroll). Terminal size at 1920x1080, padding 32, margin 28: font 28 is 25
+rows x 103 columns, 32 is 21 x 88, 34 is 20 x 84. The nginx rollback's
+output (command, plan, report) is 18 rows at 88 columns, 22 when apt woke
+packagekit (most runs), 26 with a second unit started meanwhile (sysstat's
+or fwupd's timer): at 32 or 34 the command line scrolls off unless neither
+appears. With the caption band (the tape's Height 1016, VHS's frame
+above a 92 px band) font 32 gives 19 rows x 89 columns (cells 20 x 43.1
+px): the rollback (18 rows) fits only when no unit line is added; with
+packagekit's (22) its command line scrolls off by 3. So `node.sh prepare`
+starts packagekit before the video's fingerprint (it idles out after
+300 s; `finish` stops it when it did not run before).
+
+`demo/assets/intro.png` is set in Inter Display (SemiBold 72 px, white;
+Regular 40 px, #a6adc8; centred, glyph tops at y 596 and 677): Inter 4.1's
+static faces redraw its text to within a pixel's width. Neither Inter nor
+JetBrains Mono has "⏩" (U+23E9); Inter's "▶▶" stands in.
 
 What a demo would want from `show` (not built; for the maintainer):
 
