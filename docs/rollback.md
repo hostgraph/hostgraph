@@ -188,6 +188,15 @@ directory on the path replaced by a symlink, a path that cannot be
 examined, a refused step, a state a checkpoint did not save, and every
 step that depends on a conflict.
 
+A directory to remove that holds an entry says which kind it is: "made
+outside the session and not attributed to it" (an `external` event names
+it, unattributed: a pre-session object moved in, a new subtree over the
+caps, no daemon client explains it; the report's "changed outside the
+session" says why), or "which the session's record does not name" (made
+after the session's last rescan, application data, anything no event
+names). Rollback never removes such an entry: what it removes is what
+the event log names.
+
 A resumed rollback keeps the conflict choice it started with unless the
 new run names one. Conflicts name the time of the change (ctime) and, if
 a later transaction of this state dir touched the path, that transaction.
@@ -922,26 +931,37 @@ stays). ARP entries, ebtables and arptables are not snapshotted (their
 changes are `uncaptured` events). Only the rollback's network namespace
 is restored.
 
-## Changes outside the session (risk zone)
+## Changes outside the session
 
 What a daemon writes for the session in the risk zone (`/etc` by
-default) is recorded as `external` events (`docs/events.md` -> Risk
-zone). Rollback treats one as the op it stands for (`for`) when it is
-attributed to a daemon client of the session: a `systemctl
+default), and what it makes in a directory the session created
+(anywhere), is recorded as `external` events (`docs/events.md` -> Risk
+zone, Directories the session created). Rollback treats one as the op it
+stands for (`for`) when it is attributed to the session (a daemon client
+ran when it was made, or a unit the session started made it in its
+package's directory): a `systemctl
 set-property` drop-in in `/etc/systemd/system.control` goes (or its
 earlier content comes back), and like any unit file or drop-in it is
 followed by `daemon-reload` and a restart of the active service it
 belongs to (Units). A replace (temp file and
 rename by the daemon) is a removal and a creation attributed together:
-both go back, or neither.
+both go back, or neither. A new entry in a directory the session
+created (nginx's `/var/lib/nginx/body`) is removed before the
+directory, with the usual identity and `final` checks: changed after
+the session, it is a forceable conflict.
 
 Everything else is reported and left: the report's "changed outside the
-session (risk zone), left as it is" lists each path with why (no daemon
-client of the session ran then; a removal; a unit link, which the unit
-step rolls back from the unit snapshots; a path another transaction
-logged meanwhile, which is that transaction's to roll back; no copy of
-the original, over the pre-copy's caps). `show` lists the same under
-"changed outside the session in the risk zone", `--json` as `outside`.
+session, left as it is" lists each path with why (no daemon client of
+the session ran then and no unit it started explains it; a removal; a
+unit link, which the unit step rolls back from the unit snapshots; a
+path another transaction logged meanwhile, which is that transaction's
+to roll back; no copy of the original, over the pre-copy's caps; no
+birth time, or born before the session: moved in; a new subtree over
+the caps), and "in DIR, a directory the session made" when it lies
+beneath one. A directory the session created that holds such an entry
+is kept (Conflicts). Transactions recorded before these walks existed
+have no events for such entries: their directory conflicts. `show` lists the same under
+"changed outside the session", `--json` as `outside`.
 `--to N` keeps what was found at or before checkpoint N: the rescan at
 the checkpoint saved the state then.
 

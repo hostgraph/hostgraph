@@ -224,6 +224,10 @@ pub const Model = struct {
     /// Names at the end of the replay: path -> object.
     names: std.StringHashMapUnmanaged(u32) = .empty,
     notes: std.ArrayList(Note) = .empty,
+    /// Paths of new entries made outside the session that it leaves
+    /// (`external`, `created`, not attributed): a directory that holds one
+    /// is kept, and says so.
+    outside_new: std.StringHashMapUnmanaged(void) = .empty,
     /// The session's renames, in log order.
     moves: std.ArrayList(Move) = .empty,
     /// Lines that could not be parsed; a final line without newline.
@@ -685,7 +689,9 @@ const Replay = struct {
         if (e.eff == .external) {
             const what = e.str("change") orelse "changed";
             const why = e.str("reason") orelse "not attributed to the session";
-            try r.note(.outside, e, e.path, try std.fmt.allocPrint(r.a, "{s} outside the session (found at {s}): {s}", .{ what, e.str("found") orelse "?", why }));
+            if (std.mem.eql(u8, what, "created")) if (e.path) |p| try r.m.outside_new.put(r.a, p, {});
+            const in_dir = if (e.str("under")) |u| try std.fmt.allocPrint(r.a, " in {s}, a directory the session made", .{u}) else "";
+            try r.note(.outside, e, e.path, try std.fmt.allocPrint(r.a, "{s} outside the session{s} (found at {s}): {s}", .{ what, in_dir, e.str("found") orelse "?", why }));
             return;
         }
         if (e.op == .uncaptured) {

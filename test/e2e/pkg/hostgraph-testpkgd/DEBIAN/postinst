@@ -1,0 +1,17 @@
+#!/bin/sh
+set -e
+U=hostgraph-testpkgd.service
+# As debhelper's dh_installsystemd writes it.
+if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigure ] || [ "$1" = abort-remove ]; then
+    deb-systemd-helper unmask $U >/dev/null || true
+    if deb-systemd-helper --quiet was-enabled $U; then
+        deb-systemd-helper enable $U >/dev/null || true
+    else
+        deb-systemd-helper update-state $U >/dev/null || true
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+        if [ -n "$2" ]; then a=restart; else a=start; fi
+        deb-systemd-invoke $a $U >/dev/null || true
+    fi
+fi

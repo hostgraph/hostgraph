@@ -129,6 +129,15 @@ pub const Stats = struct {
     external_events: u64 = 0,
     risk_originals: u64 = 0,
     risk_rescan_ns: u64 = 0,
+    /// Directories the session created, walked at checkpoints and at the
+    /// end (new entries a daemon made there): candidate paths looked at
+    /// (mkdir and directory renames), walks (topmost live ones), entries
+    /// visited, time in all walks and in the end's alone.
+    created_rescan_candidates: u64 = 0,
+    created_rescan_dirs: u64 = 0,
+    created_rescan_entries: u64 = 0,
+    created_rescan_ns: u64 = 0,
+    created_rescan_end_ns: u64 = 0,
     /// Session start: waiting for the pre-copy child after the other
     /// snapshots (its share of the critical path), then loading its manifest.
     risk_wait_ns: u64 = 0,

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Build hostgraph-testpkg 1.0 and 2.0 from the sources next to this script.
-#   build.sh OUTDIR  ->  OUTDIR/hostgraph-testpkg_{1.0,2.0}_all.deb, and
-#                        OUTDIR/hostgraph-testpkg.deb (a copy of 1.0)
+# Build hostgraph-testpkg 1.0 and 2.0, and hostgraph-testpkgd 1.0, from the
+# sources next to this script.
+#   build.sh OUTDIR  ->  OUTDIR/hostgraph-testpkg_{1.0,2.0}_all.deb,
+#                        OUTDIR/hostgraph-testpkg.deb (a copy of 1.0), and
+#                        OUTDIR/hostgraph-testpkgd_1.0_all.deb
 # 2.0 changes the conffile, one.txt and big.bin (2 MiB, over a lowered
 # --max-copy-size: the .deb path of a package rollback), and renames
 # two.txt to three.txt.
@@ -27,3 +29,15 @@ for v in 1.0 2.0; do
     dpkg-deb --root-owner-group --build "$src" "$out/hostgraph-testpkg_${v}_all.deb"
 done
 cp "$out/hostgraph-testpkg_1.0_all.deb" "$out/hostgraph-testpkg.deb"
+
+# hostgraph-testpkgd 1.0: a daemon writing in its state directory (an
+# empty directory in the package, made here: git keeps no empty ones).
+src=$out/src-d
+cp -a "$here/hostgraph-testpkgd" "$src"
+sed "s/@VERSION@/1.0/" "$src/DEBIAN/control.in" > "$src/DEBIAN/control"
+rm "$src/DEBIAN/control.in"
+mkdir -p "$src/var/lib/hostgraph-testpkgd"
+find "$src" -path "$src/DEBIAN" -prune -o -type d -exec chmod 0755 {} + -o -type f -exec chmod 0644 {} +
+chmod 0755 "$src/DEBIAN" "$src/DEBIAN/postinst" "$src/DEBIAN/prerm" "$src/DEBIAN/postrm" "$src/usr/libexec/hostgraph-testpkgd/run"
+chmod 0644 "$src/DEBIAN/control"
+dpkg-deb --root-owner-group --build "$src" "$out/hostgraph-testpkgd_1.0_all.deb"

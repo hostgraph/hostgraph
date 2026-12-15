@@ -1110,7 +1110,11 @@ chk_remove() {
 			if blocked_by "$1" "$P/$FE"; then
 				depends_on "$BLK"
 			else
-				conflict_ "directory holds $FE, not from the session (kept)" 0
+				if outside_new "$LP/$FE" || outside_new "$P/$FE"; then
+					conflict_ "directory holds $FE, made outside the session and not attributed to it (kept)" 0
+				else
+					conflict_ "directory holds $FE, which the session's record does not name (kept)" 0
+				fi
 			fi
 			return 0
 		fi

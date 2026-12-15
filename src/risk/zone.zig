@@ -18,6 +18,14 @@
 //! Not crossed: mount points (named in the summary), the state dir and
 //! paths of a record-only class. Caps: MAX_FILE per file and MAX_TOTAL per
 //! session; a file over either is in the manifest with its hash only.
+//!
+//! Directories the session created (anywhere, risk zone or not) are
+//! walked the same way at checkpoints and at the end, as zones with an
+//! empty manifest (`rescanDirs`): what a daemon the session started puts
+//! there is `created` outside the session. A new subtree (an entry the
+//! session does not own, with everything beneath it) over MAX_NEW_ENTRIES
+//! entries or MAX_NEW_BYTES of files is one difference, `capped`, for its
+//! top: never attributed, never descended.
 
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
@@ -30,11 +38,16 @@ const pathutil = @import("../capture/pathutil.zig");
 const Value = jsonread.Value;
 const Time = event.Time;
 const live = @import("../rollback/live.zig");
+const systemd = @import("../units/systemd.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const MAX_FILE: u64 = 1 << 20;
 pub const MAX_TOTAL: u64 = 64 << 20;
 pub const DEFAULT = "/etc";
+/// Caps of a new subtree (see the file comment): entries the session does
+/// not own, and the bytes of its files (`final` hashes each of them).
+pub const MAX_NEW_ENTRIES: u64 = 1000;
+pub const MAX_NEW_BYTES: u64 = 64 << 20;
 pub const DIR = "risk";
 
 // ------------------------------------------------------------ pre-copy
@@ -602,17 +615,82 @@ pub const Diff = struct {
     /// and its identity.
     stx: ?sys.Statx = null,
     id: ?event.Id = null,
+    /// created: a new subtree over the caps, reported by its top alone
+    /// (why), never attributed.
+    capped: ?[]const u8 = null,
 };
 
 /// The caller's test: is this path, or this object, the session's own?
 pub const Owned = struct {
     ctx: *anyopaque,
     f: *const fn (ctx: *anyopaque, path: []const u8, id: event.Id) bool,
+    /// Owned by its path alone (the session's events name it), without a
+    /// look at the object: a walk skips such a non-directory unopened.
+    by_path: ?*const fn (ctx: *anyopaque, path: []const u8) bool = null,
+    /// Not walked at all, nor beneath: the top of a new subtree an earlier
+    /// rescan reported as over the caps.
+    prune: ?*const fn (ctx: *anyopaque, id: event.Id) bool = null,
+    /// An object no longer at its path (removed, replaced): the session's
+    /// doing? (`f` when null.)
+    gone: ?*const fn (ctx: *anyopaque, path: []const u8, id: event.Id) bool = null,
 
     pub fn owns(o: Owned, path: []const u8, id: event.Id) bool {
         return o.f(o.ctx, path, id);
     }
+
+    pub fn ownsPath(o: Owned, path: []const u8) bool {
+        return if (o.by_path) |f| f(o.ctx, path) else false;
+    }
+
+    pub fn prunes(o: Owned, id: event.Id) bool {
+        return if (o.prune) |f| f(o.ctx, id) else false;
+    }
+
+    pub fn ownsGone(o: Owned, path: []const u8, id: event.Id) bool {
+        return if (o.gone) |f| f(o.ctx, path, id) else o.f(o.ctx, path, id);
+    }
 };
+
+/// A directory the session renamed or removed (`ns_dirs`), as it is now.
+pub const DirState = enum {
+    /// Not there, or an object the session did not create.
+    other,
+    /// Created in the session, nothing pre-session moved beneath it.
+    created,
+    /// Created in the session, and a pre-session object was moved or
+    /// linked beneath it (objset `holds_pre`).
+    created_holds_pre,
+};
+
+/// The ownership rule of the rescans: the session owns a path its events
+/// name, an object it touched (by identity: also an object it created,
+/// learned from its `identity` event), and everything beneath a directory
+/// it renamed or removed (its tree moved with it), except beneath a
+/// directory it created itself: dpkg's `dir.dpkg-new` -> `dir` must not
+/// make a daemon's entries in `dir` the session's. A created directory
+/// that holds a pre-session object counts as renamed (the untouched
+/// entries of what moved in are the session's). `present` false: the
+/// object is no longer at `path` (a pre-copy entry removed or replaced):
+/// any directory above it the session renamed or removed explains that,
+/// whatever is at that path now (`mv d d.old; mkdir d`). `ctx` has
+/// sessionPath(path), touchedId(id), nsDir(path) and dirState(path).
+pub fn ownedBy(ctx: anytype, path: []const u8, id: event.Id, present: bool) bool {
+    if (ctx.sessionPath(path)) return true;
+    if (ctx.touchedId(id)) return true;
+    var p = path;
+    while (true) {
+        if (ctx.nsDir(p)) {
+            if (!present) return true;
+            switch (ctx.dirState(p)) {
+                .created => {},
+                .other, .created_holds_pre => return true,
+            }
+        }
+        p = std.fs.path.dirname(p) orelse break;
+        if (p.len <= 1) break;
+    }
+    return false;
+}
 
 /// The identity of a manifest entry's object, as `meta.idOf` gives it.
 pub fn entryId(e: *const Entry) event.Id {
@@ -622,21 +700,40 @@ pub fn entryId(e: *const Entry) event.Id {
     return id;
 }
 
+const DT_DIR = 4;
+const DT_UNKNOWN = 0;
+
 const Rescan = struct {
-    m: *Manifest,
+    /// null: a walk of a directory the session created (no manifest:
+    /// everything not the session's is new).
+    m: ?*Manifest,
+    state_dir: []const u8,
     a: std.mem.Allocator,
     owned: Owned,
     res_ns: u64,
-    zone: u32,
     dev_major: u32,
     dev_minor: u32,
     seen: std.StringHashMapUnmanaged(void) = .empty,
     out: std.ArrayList(Diff) = .empty,
+    /// Beneath a new entry whose subtree is within the caps.
+    in_new: bool = false,
 
-    fn entry(r: *Rescan, dirfd: sys.fd_t, name: [:0]const u8, path: []const u8) anyerror!void {
-        if (r.m.state_dir.len > 0 and pathutil.isUnder(path, r.m.state_dir)) return;
+    fn skipped(r: *const Rescan, path: []const u8) bool {
+        if (r.state_dir.len > 0 and pathutil.isUnder(path, r.state_dir)) return true;
+        return pathclass.recordOnly(pathclass.classify(path)) and pathclass.subtreeRecordOnly(path);
+    }
+
+    /// `dtype`: the entry's d_type from its directory (DT_UNKNOWN: not
+    /// known, e.g. a walk's root).
+    fn entry(r: *Rescan, dirfd: sys.fd_t, name: [:0]const u8, path: []const u8, dtype: u8) anyerror!void {
+        if (r.skipped(path)) return;
+        visited_count += 1;
         const cls = pathclass.classify(path);
-        if (pathclass.recordOnly(cls) and pathclass.subtreeRecordOnly(path)) return;
+        // A file the session's events name: its own, nothing to look at.
+        if (dtype != DT_UNKNOWN and dtype != DT_DIR and !pathclass.recordOnly(cls) and r.owned.ownsPath(path)) {
+            try r.seen.put(r.a, path, {});
+            return;
+        }
         const pfd = sys.openat(dirfd, name, sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch return;
         defer sys.close(pfd);
         var stx: sys.Statx = undefined;
@@ -647,38 +744,106 @@ const Rescan = struct {
             return;
         }
         const kind = event.kindFromMode(stx.mode);
+        if (r.owned.prunes(capmeta.idOfFd(pfd, &stx))) {
+            try r.seen.put(r.a, path, {});
+            return;
+        }
+        const outer_new = r.in_new;
+        defer r.in_new = outer_new;
         if (!pathclass.recordOnly(cls)) {
             try r.seen.put(r.a, path, {});
             const id = capmeta.idOfFd(pfd, &stx);
             const owned = r.owned.owns(path, id);
-            if (r.m.get(path)) |e| {
+            if (if (r.m) |m| m.get(path) else null) |e| {
                 if (!owned) {
-                    const racy = isRacy(r.m, e, r.res_ns);
+                    const racy = isRacy(r.m.?, e, r.res_ns);
                     switch (compare(r.a, e, pfd, path, &stx, racy)) {
                         .same => {},
                         .changed => try r.out.append(r.a, .{ .path = path, .change = .modified, .entry = e, .stx = stx, .id = id }),
-                        .replaced => if (!r.owned.owns(path, entryId(e)))
+                        .replaced => if (!r.owned.ownsGone(path, entryId(e)))
                             try r.out.append(r.a, .{ .path = path, .change = .replaced, .entry = e, .stx = stx, .id = id }),
                     }
                 }
             } else if (!owned) {
-                try r.out.append(r.a, .{ .path = path, .change = .created, .stx = stx, .id = id });
+                var d = Diff{ .path = path, .change = .created, .stx = stx, .id = id };
+                if (!r.in_new) {
+                    // The top of a new subtree: within the caps?
+                    var n: u64 = 0;
+                    var bytes: u64 = 0;
+                    if (!try r.countNew(pfd, path, &stx, true, &n, &bytes)) {
+                        d.capped = if (n > MAX_NEW_ENTRIES)
+                            try std.fmt.allocPrint(r.a, "a new subtree over the cap (more than {d} entries): not attributed, not descended", .{MAX_NEW_ENTRIES})
+                        else
+                            try std.fmt.allocPrint(r.a, "a new subtree over the cap (more than {d} MiB of files): not attributed, not descended", .{MAX_NEW_BYTES >> 20});
+                        try r.out.append(r.a, d);
+                        return;
+                    }
+                    r.in_new = true;
+                }
+                try r.out.append(r.a, d);
             }
         }
         if (kind == .dir) {
             var pb: [48]u8 = undefined;
             const dfd = sys.open(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{pfd}), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return;
             defer sys.close(dfd);
-            var db: [16384]u8 align(8) = undefined;
-            var it = sys.DirIter{ .buf = &db, .fd = dfd };
-            var names: std.ArrayList([]const u8) = .empty;
-            while (it.next() catch null) |e| try names.append(r.a, try r.a.dupe(u8, e.name));
-            std.mem.sort([]const u8, names.items, {}, lessThan);
-            for (names.items) |n| {
-                const full = try std.mem.concat(r.a, u8, &.{ path, "/", n });
-                try r.entry(dfd, try r.a.dupeSentinel(u8, n, 0), full);
+            const names = try r.list(dfd);
+            for (names) |n| {
+                const full = try std.mem.concat(r.a, u8, &.{ path, "/", n.name });
+                try r.entry(dfd, try r.a.dupeSentinel(u8, n.name, 0), full, n.kind);
             }
         }
+    }
+
+    const Name = struct { name: []const u8, kind: u8 };
+
+    /// A directory's entries, sorted by name.
+    fn list(r: *Rescan, dfd: sys.fd_t) ![]Name {
+        var db: [16384]u8 align(8) = undefined;
+        var it = sys.DirIter{ .buf = &db, .fd = dfd };
+        var names: std.ArrayList(Name) = .empty;
+        while (it.next() catch null) |e| try names.append(r.a, .{ .name = try r.a.dupe(u8, e.name), .kind = e.kind });
+        std.mem.sort(Name, names.items, {}, struct {
+            fn lt(_: void, x: Name, y: Name) bool {
+                return std.mem.order(u8, x.name, y.name) == .lt;
+            }
+        }.lt);
+        return names.items;
+    }
+
+    /// Count a new entry (`pfd`, `stx`; `is_new` false: one the session
+    /// owns, not counted itself) and what beneath it the session does not
+    /// own, with the bytes of their files, as the walk would see them;
+    /// false once past a cap (the counts then say which).
+    fn countNew(r: *Rescan, pfd: sys.fd_t, path: []const u8, stx: *const sys.Statx, is_new: bool, n: *u64, bytes: *u64) !bool {
+        if (is_new) {
+            n.* += 1;
+            if (stx.mode & sys.S_IFMT == sys.S_IFREG) bytes.* += stx.size;
+            if (n.* > MAX_NEW_ENTRIES or bytes.* > MAX_NEW_BYTES) return false;
+        }
+        if (stx.mode & sys.S_IFMT != sys.S_IFDIR) return true;
+        var pb: [48]u8 = undefined;
+        const dfd = sys.open(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{pfd}), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return true;
+        defer sys.close(dfd);
+        var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer ar.deinit();
+        var sub = r.*;
+        sub.a = ar.allocator();
+        const names = try sub.list(dfd);
+        for (names) |e| {
+            const full = try std.mem.concat(sub.a, u8, &.{ path, "/", e.name });
+            if (r.skipped(full)) continue;
+            const recd = pathclass.recordOnly(pathclass.classify(full));
+            if (e.kind != DT_UNKNOWN and e.kind != DT_DIR and (recd or r.owned.ownsPath(full))) continue;
+            const cfd = sys.openat(dfd, try sub.a.dupeSentinel(u8, e.name, 0), sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch continue;
+            defer sys.close(cfd);
+            var cst: sys.Statx = undefined;
+            sys.fstatx(cfd, &cst) catch continue;
+            if (cst.dev_major != r.dev_major or cst.dev_minor != r.dev_minor) continue;
+            const child_new = !recd and !r.owned.owns(full, capmeta.idOfFd(cfd, &cst));
+            if (!try r.countNew(cfd, full, &cst, child_new, n, bytes)) return false;
+        }
+        return true;
     }
 };
 
@@ -703,8 +868,8 @@ pub fn rescan(m: *Manifest, a: std.mem.Allocator, owned: Owned, res_ns: u64) ![]
         const zz = try a.dupeSentinel(u8, z, 0);
         var rst: sys.Statx = undefined;
         const ok = if (sys.statx(sys.AT_FDCWD, zz, sys.AT_SYMLINK_NOFOLLOW, &rst)) |_| true else |_| false;
-        var r = Rescan{ .m = m, .a = a, .owned = owned, .res_ns = res_ns, .zone = @intCast(i), .dev_major = if (ok) rst.dev_major else 0, .dev_minor = if (ok) rst.dev_minor else 0 };
-        if (ok) try r.entry(sys.AT_FDCWD, zz, z);
+        var r = Rescan{ .m = m, .state_dir = m.state_dir, .a = a, .owned = owned, .res_ns = res_ns, .dev_major = if (ok) rst.dev_major else 0, .dev_minor = if (ok) rst.dev_minor else 0 };
+        if (ok) try r.entry(sys.AT_FDCWD, zz, z, DT_UNKNOWN);
         try all.appendSlice(a, r.out.items);
         // What the manifest has and the walk did not find: removed.
         var it = m.entries.iterator();
@@ -712,7 +877,7 @@ pub fn rescan(m: *Manifest, a: std.mem.Allocator, owned: Owned, res_ns: u64) ![]
             const e = kv.value_ptr;
             if (e.zone != i or r.seen.contains(kv.key_ptr.*)) continue;
             const p = kv.key_ptr.*;
-            if (owned.owns(p, entryId(e))) continue;
+            if (owned.ownsGone(p, entryId(e))) continue;
             try all.append(a, .{ .path = p, .change = .removed, .entry = e });
         }
     }
@@ -734,6 +899,30 @@ pub fn rescan(m: *Manifest, a: std.mem.Allocator, owned: Owned, res_ns: u64) ![]
     return all.items;
 }
 
+/// Walk directories the session created (`roots`: live, none beneath
+/// another, none in a zone the zone rescan covers) as zones with an empty
+/// manifest: every entry the session does not own is `created`,
+/// shallowest first. Same exclusions as a zone: the state dir, mount
+/// points, record-only subtrees (app-data: recorded, never removed).
+pub fn rescanDirs(a: std.mem.Allocator, roots: []const []const u8, owned: Owned, state_dir: []const u8, res_ns: u64) ![]Diff {
+    var all: std.ArrayList(Diff) = .empty;
+    for (roots) |root| {
+        const rz = try a.dupeSentinel(u8, root, 0);
+        var rst: sys.Statx = undefined;
+        sys.statx(sys.AT_FDCWD, rz, sys.AT_SYMLINK_NOFOLLOW, &rst) catch continue;
+        if (rst.mode & sys.S_IFMT != sys.S_IFDIR) continue;
+        var r = Rescan{ .m = null, .state_dir = state_dir, .a = a, .owned = owned, .res_ns = res_ns, .dev_major = rst.dev_major, .dev_minor = rst.dev_minor };
+        try r.entry(sys.AT_FDCWD, rz, root, DT_UNKNOWN);
+        try all.appendSlice(a, r.out.items);
+    }
+    std.mem.sort(Diff, all.items, {}, struct {
+        fn lt(_: void, x: Diff, y: Diff) bool {
+            return std.mem.order(u8, x.path, y.path) == .lt;
+        }
+    }.lt);
+    return all.items;
+}
+
 // ------------------------------------------------------------ daemon clients
 
 /// The run of a daemon client (`systemctl enable`, `hostnamectl set-*`,
@@ -745,6 +934,10 @@ pub const Window = struct {
     /// null: still running, or its exit was not observed (no free slot).
     end: ?Time = null,
     label: []const u8,
+    /// Units the client starts or restarts (systemd.startedUnits): what
+    /// they do after it returns may be the session's too (capture's
+    /// rule (b) for new entries in a directory the session created).
+    units: []const []const u8 = &.{},
 };
 
 pub const Windows = struct {
@@ -755,7 +948,14 @@ pub const Windows = struct {
 
     pub fn add(w: *Windows, tgid: i32, step: u32, argv: []const []const u8) void {
         const label = std.mem.join(w.gpa, " ", argv[0..@min(argv.len, 4)]) catch "";
-        w.list.append(w.gpa, .{ .step = step, .start = nowTime(), .label = label }) catch return;
+        var us: std.StringHashMapUnmanaged(void) = .empty;
+        systemd.startedUnits(w.gpa, argv, &us) catch {};
+        var ul: std.ArrayList([]const u8) = .empty;
+        var it = us.keyIterator();
+        // Copies: a typed name is a slice of argv, which is not ours.
+        while (it.next()) |k| ul.append(w.gpa, w.gpa.dupe(u8, k.*) catch continue) catch {};
+        us.deinit(w.gpa);
+        w.list.append(w.gpa, .{ .step = step, .start = nowTime(), .label = label, .units = ul.items }) catch return;
         const fd = sys.pidfdOpen(tgid) catch return;
         for (&w.slots) |*s| if (s.fd < 0) {
             s.* = .{ .fd = fd, .i = w.list.items.len - 1 };
@@ -961,6 +1161,9 @@ pub fn debugMain(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     return 0;
 }
 
+/// Entries the rescans visited (their cost).
+pub var visited_count: u64 = 0;
+
 /// Files `compare` hashed (the rescan's cost; tests check it stays 0
 /// when nothing changed).
 pub var hashed_count: u64 = 0;
@@ -976,6 +1179,85 @@ test rfc3339Sec {
     try std.testing.expect(endsAfter("2021-01-02T03:04:05.199Z", t));
     try std.testing.expect(endsAfter("2021-01-02T03:04:06.000Z", t));
     try std.testing.expect(endsAfter("garbage", t));
+}
+
+/// A session for ownedBy's tests: its event paths, renamed or removed
+/// directories with their state now, touched inodes.
+const FakeSession = struct {
+    paths: []const []const u8 = &.{},
+    ns: []const struct { []const u8, DirState } = &.{},
+    inos: []const u64 = &.{},
+
+    fn sessionPath(f: *const FakeSession, p: []const u8) bool {
+        for (f.paths) |x| if (std.mem.eql(u8, x, p)) return true;
+        return false;
+    }
+    fn touchedId(f: *const FakeSession, id: event.Id) bool {
+        for (f.inos) |x| if (x == id.ino) return true;
+        return false;
+    }
+    fn nsDir(f: *const FakeSession, p: []const u8) bool {
+        for (f.ns) |x| if (std.mem.eql(u8, x[0], p)) return true;
+        return false;
+    }
+    fn dirState(f: *const FakeSession, p: []const u8) DirState {
+        for (f.ns) |x| if (std.mem.eql(u8, x[0], p)) return x[1];
+        return .other;
+    }
+};
+
+fn testId(ino: u64) event.Id {
+    return .{ .dev_major = 8, .dev_minor = 1, .ino = ino, .kind = .file };
+}
+
+test "ownership: a directory the session created and renamed" {
+    const t = std.testing;
+    // dpkg: mkdir /var/lib/x.dpkg-new; rename -> /var/lib/x. A daemon's
+    // entries in it are not the session's.
+    const dpkg = FakeSession{
+        .paths = &.{ "/var/lib/x.dpkg-new", "/var/lib/x" },
+        .ns = &.{ .{ "/var/lib/x.dpkg-new", .other }, .{ "/var/lib/x", .created } },
+    };
+    try t.expect(ownedBy(&dpkg, "/var/lib/x", testId(1), true));
+    try t.expect(!ownedBy(&dpkg, "/var/lib/x/body", testId(2), true));
+    try t.expect(!ownedBy(&dpkg, "/var/lib/x/body/f", testId(3), true));
+    // mkdir d.tmp; touch d.tmp/f; mv d.tmp d: f is the session's by its
+    // identity (its `identity` event), its sibling is not.
+    const tmp = FakeSession{
+        .paths = &.{ "/srv/d.tmp", "/srv/d.tmp/f", "/srv/d" },
+        .ns = &.{ .{ "/srv/d.tmp", .other }, .{ "/srv/d", .created } },
+        .inos = &.{ 10, 11 },
+    };
+    try t.expect(ownedBy(&tmp, "/srv/d/f", testId(11), true));
+    try t.expect(!ownedBy(&tmp, "/srv/d/g", testId(12), true));
+    // mv /etc/old /etc/new.tmp/; mv /etc/new.tmp /etc/new: what old held
+    // and the session never touched is the session's (new holds a
+    // pre-session object).
+    const moved = FakeSession{
+        .paths = &.{ "/etc/old", "/etc/new.tmp/old", "/etc/new.tmp", "/etc/new" },
+        .ns = &.{ .{ "/etc/old", .other }, .{ "/etc/new.tmp/old", .other }, .{ "/etc/new.tmp", .other }, .{ "/etc/new", .created_holds_pre } },
+        .inos = &.{20},
+    };
+    try t.expect(ownedBy(&moved, "/etc/new/old/f", testId(21), true));
+    try t.expect(ownedBy(&moved, "/etc/new/old/sub/g", testId(22), true));
+    // A pre-session directory renamed: its whole tree, as before.
+    const pre = FakeSession{ .paths = &.{ "/etc/a", "/etc/b" }, .ns = &.{ .{ "/etc/a", .other }, .{ "/etc/b", .other } } };
+    try t.expect(ownedBy(&pre, "/etc/b/f", testId(30), true));
+    try t.expect(!ownedBy(&pre, "/etc/c/f", testId(31), true));
+    // A created directory beneath a renamed pre-session one: the outer
+    // rename still makes the tree the session's.
+    const nested = FakeSession{ .ns = &.{ .{ "/etc/b", .other }, .{ "/etc/b/new", .created } } };
+    try t.expect(ownedBy(&nested, "/etc/b/new/f", testId(40), true));
+    // mv c.d c.d.old; mkdir c.d: c.d/a (pre-session, untouched) is gone
+    // from its path by the session's rename, though a directory the
+    // session created is at c.d now; a new entry in that one is not.
+    const again = FakeSession{
+        .paths = &.{ "/etc/t/c.d", "/etc/t/c.d.old" },
+        .ns = &.{ .{ "/etc/t/c.d", .created }, .{ "/etc/t/c.d.old", .other } },
+    };
+    try t.expect(ownedBy(&again, "/etc/t/c.d/a", testId(50), false));
+    try t.expect(!ownedBy(&again, "/etc/t/c.d/a", testId(51), true));
+    try t.expect(ownedBy(&again, "/etc/t/c.d.old/a", testId(50), true));
 }
 
 test "ustar header checksum and pax record length" {

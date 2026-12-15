@@ -906,7 +906,7 @@ pub fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p:
     };
     var outside = true;
     for (m.notes.items) |n| if (n.kind == .outside) {
-        if (outside) try out.appendSlice(gpa, "changed outside the session (risk zone), left as it is:\n");
+        if (outside) try out.appendSlice(gpa, "changed outside the session, left as it is:\n");
         outside = false;
         try out.print(gpa, "  {s}  ({s})\n", .{ n.path orelse "-", n.text });
     };

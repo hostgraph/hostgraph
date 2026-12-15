@@ -1553,6 +1553,72 @@ What a demo would want from `show` (not built; for the maintainer):
   it completes the id from `$TX`, which the demo shell sets before each
   prompt.
 
+## Daemon entries in directories the session created (fixed gap)
+
+Found by the demo video rehearsal (hg-sandbox, Ubuntu 26.04, kernel 7.0,
+nginx 1.28.3-2ubuntu1.14). `apt-get install -y nginx` in a session: dpkg
+creates `/var/lib/nginx` (as `nginx.dpkg-new`, renamed), the postinst
+starts nginx through PID 1 (outside the session's tree), and nginx
+creates `body`, `fastcgi`, `proxy`, `scgi`, `uwsgi` (www-data, 0700) in
+it. No event covered them, and the rollback's `remove
+/var/lib/nginx.dpkg-new` was an unforceable conflict ("directory holds
+uwsgi"): the whole rollback stopped (exit 3). With `--skip-conflicts`
+the rename was undone and the removal skipped, leaving
+`/var/lib/nginx.dpkg-new` with the five directories.
+
+Fixed at capture time (maintainer's decision; no rollback-time
+heuristic): every directory the session created is walked at
+checkpoints and at the end, and what a daemon put there is an
+`external` `created` event, attributed by birth time (rule (a): a
+daemon client's run; rule (b): a unit the session started, whose
+package lists the directory). `docs/events.md` -> Directories the
+session created. Two ownership findings on the way:
+
+- dpkg's `dir.dpkg-new` -> `dir` rename made everything beneath `dir`
+  the session's (any renamed directory's tree was): daemon entries
+  there, also in `/etc`, were silently "owned". A directory the session
+  created no longer confers ownership (unless a pre-session object was
+  moved beneath it).
+- That exception must not apply to a pre-copy entry that is gone: `mv
+  c.d c.d.old; mkdir c.d` leaves a created directory at `c.d`, and
+  `c.d/a`'s absence is still the session's rename (`ownedBy`'s
+  `present`; found by `rb-conflict`, `rb-dirrename`, `rb-resume`).
+
+Real repro after the fix (hg-sandbox, same nginx): `hostgraph begin`,
+`apt-get install -y nginx`, end; the five directories are `external`,
+attributed by rule (a) (nginx made them at 19:08:49.74 while `systemctl
+--quiet --system start nginx.service` ran, 49.706 to ~49.85; rule (b) is
+exercised by e2e `rb-daemon-dir`); `rollback --dry-run`: 146 to do, 0
+conflicts; the rollback: exit 0, fingerprint equal, `/var/lib` listing
+equal, no nginx process or port 80. End walk: 37 candidates, 10
+directories, 25 entries, 10.5 ms (the risk zone's rescan: 22 ms).
+
+Cost of the walks (hg-sandbox, Ubuntu 26.04, kernel 7.0, 4 CPUs, ext4;
+`test/bench/apt-install.sh`, `--fsync group` and `all`, every traced
+install rolled back; meta.json `stats.created_rescan_*`):
+
+| Install | Walk at the end | At a checkpoint after the install | Candidates, dirs walked, entries per walk |
+|---|---|---|---|
+| apache2 (10 packages, 845 paths), 5 runs | 1.6–2.3 ms | 1.9–4.0 ms (`CHECKPOINT=1`, 3 runs) | 85, 23, 512 |
+| linux-headers-7.0.0-48 (5 packages, 21 656 paths), `CHECKPOINT=1`, 3 runs | 87–91 ms | 101–109 ms | 16 252, 4, 21 651 |
+
+For comparison, the risk zone's rescans of the same runs: 12–24 ms
+(apache2), 35–38 ms in all (linux-headers); `final` events for
+linux-headers: ~900 ms (43 352 events, 90 MB hashed). Wall time of the
+apache2 install, the same machine, 5 runs each: the binary before this
+change 10.81 s median with `--fsync group` (plain 9.26 s, +17%), after
+it 10.91 s (plain 9.03 s, +21%): within the run-to-run spread; the walk
+itself is 2 ms of it. The linux-headers install is slow under any
+supervision (230 000 notifications: plain 5.7 s, `--fsync group`
+38.8 s, `--fsync all` 392 s); the walks add 0.2 s of it. Candidates
+are every `mkdir` path and directory rename destination (dpkg: two per
+directory), each looked at with one `statx` per rescan.
+
+Feeding `hostgraph begin` through `script -qec` with piped input loses
+the lines after the first (bash drops typeahead it reads before its
+prompt): end such a session with `kill -HUP` of its shell (a normal end,
+`end_reason: hangup`), or drive it with `test/e2e/hgpty.py`.
+
 ## Known gaps
 
 Capture and correctness:
@@ -1770,28 +1836,20 @@ Rollback (phase 2, step 3):
   `rollback.sh` reads no other transaction and keeps the conflicts. A
   later session's other replacements (`sed -i`) are conflicts naming that
   transaction, or saying it was rolled back since.
-- **A daemon the session started fills a directory the session created,
-  outside the risk zone: the rollback refuses to run** (found by the demo
-  video rehearsal, hg-sandbox, Ubuntu 26.04, kernel 7.0, nginx
-  1.28.3-2ubuntu1.14). `apt-get install -y nginx` in a session: dpkg
-  creates `/var/lib/nginx` (as `nginx.dpkg-new`, renamed), the postinst
-  starts nginx through PID 1 (outside the session's tree), and nginx
-  creates `body`, `fastcgi`, `proxy`, `scgi`, `uwsgi` (www-data, 0700) in
-  it one second later. No event covers them; `/var/lib` is not in the
-  risk zone. The rollback's `remove /var/lib/nginx.dpkg-new` (named
-  before the rename) needs the directory "empty but for what later steps
-  remove" (`docs/rollback.md` -> step table) and is a conflict that
-  cannot be forced: "directory holds uwsgi, not from the session
-  (kept)". The whole rollback stops before changing anything (exit 3).
-  `--skip-conflicts --dry-run`: 143 to do, that one step skipped, so
-  `/var/lib/nginx` with nginx's five directories would stay. apache2 (the
-  2b Goal) does not do this, so the Goal never hit it. Reproduce:
-  `hostgraph begin`, `apt-get install -y nginx`, `exit`,
-  `hostgraph rollback ID --dry-run`. Not fixed: a design decision for
-  the maintainer (e.g. entries born during the session, inside a
-  directory the session created, while a unit the session started or
-  named was running, counted as the unit's, as the risk zone attributes
-  to daemon clients; the unit is stopped before the file steps anyway).
+- **A unit that is failed when the rollback removes its unit file stays
+  listed as `not-found failed`** (hg-sandbox, Ubuntu 26.04, systemd of
+  26.04; the demo rehearsal: nginx failed after the session's config
+  typo). The rollback stops the unit and removes its file, but systemd
+  keeps the failed record, so `systemctl is-system-running` says
+  `degraded` until `systemctl reset-failed nginx.service`. Neither the
+  fingerprint nor dpkg sees it. Not fixed (a candidate: `reset-failed`
+  for a unit whose file the rollback removes, when it was unknown before
+  the session). e2e `rb-daemon-dir` case 7 resets it itself.
+- **Logs stay at dpkg's temporary name.** A log directory dpkg made
+  (`/var/log/nginx.dpkg-new`, renamed to `/var/log/nginx`) is moved back
+  by the rollback's undo of the rename, then kept (log class, never
+  removed: invariant 10), so `/var/log/nginx.dpkg-new` is left. By
+  design; worth a word in the report.
 
 Rollback resume (phase 2, step 4):
 

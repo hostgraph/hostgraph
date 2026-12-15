@@ -1,0 +1,10 @@
+[Unit]
+Description=Hostgraph e2e test daemon (writes in its state directory)
+
+[Service]
+EnvironmentFile=-/run/hostgraph-testpkgd.env
+ExecStartPre=/usr/libexec/hostgraph-testpkgd/run pre
+ExecStart=/usr/libexec/hostgraph-testpkgd/run main
+
+[Install]
+WantedBy=multi-user.target

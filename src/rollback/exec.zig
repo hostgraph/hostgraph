@@ -599,6 +599,20 @@ pub const Run = struct {
         return null;
     }
 
+    /// Why a directory's entry keeps it: made outside the session and not
+    /// attributed to it (an `external` event names it, by its live path or
+    /// the step's), or nothing in the record names it.
+    fn foreignText(r: *Run, path: []const u8, l: Look, name: []const u8) Error![]const u8 {
+        const at_step = try std.fs.path.join(r.a, &.{ path, name });
+        const at_live = switch (l) {
+            .live => |x| try std.fs.path.join(r.a, &.{ x.path, name }),
+            else => at_step,
+        };
+        if (r.m.outside_new.contains(at_live) or r.m.outside_new.contains(at_step))
+            return std.fmt.allocPrint(r.a, "directory holds {s}, made outside the session and not attributed to it (kept)", .{name});
+        return std.fmt.allocPrint(r.a, "directory holds {s}, which the session's record does not name (kept)", .{name});
+    }
+
     /// An earlier step at, beneath or above `path` that does not run (a
     /// conflict, skipped, failed): what blocks step i is then its
     /// leftover, not a change made after the session.
@@ -826,7 +840,7 @@ pub const Run = struct {
                     if (try r.foreignEntry(s.path, l)) |name| {
                         const child = try std.fs.path.join(r.a, &.{ s.path, name });
                         if (r.blockedBy(i, child)) |j| return r.dependsOn(j);
-                        return conflict(try std.fmt.allocPrint(r.a, "directory holds {s}, not from the session (kept)", .{name}), false);
+                        return conflict(try r.foreignText(s.path, l, name), false);
                     }
                     return .ready;
                 }

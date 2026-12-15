@@ -92,7 +92,7 @@ printf 'theirs\n' > "$D/n/theirs"
 rc=0; rb "$TX" > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 3 ] || die "expected exit 3, got $rc"
-grep -q 'directory holds theirs, not from the session (kept)' "$S/out" || die "foreign file not reported"
+grep -q "directory holds theirs, which the session's record does not name (kept)" "$S/out" || die "foreign file not reported"
 rc=0; rb "$TX" --skip-conflicts > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 4 ] || die "expected exit 4, got $rc"
@@ -112,7 +112,7 @@ grep -q "c.d/a .*\[CONFLICT: content changed after the session" "$S/out" || die 
 grep -q "remove .*/c.d  (new in the session)  \[CONFLICT, cannot be forced: depends on the conflict at $D/c.d/a\]" "$S/out" || die "directory removal not attributed"
 grep -q "move back .*\[CONFLICT, cannot be forced: depends on the conflict at $D/c.d\]" "$S/out" || die "move back not attributed"
 grep -q "stopped before changing anything: 3 conflicts, 1 can be forced." "$S/out" || die "stop line names what can be forced"
-grep -q "created after the session\|not from the session" "$S/out" && die "a leftover blamed on an outside change"
+grep -q "created after the session\|record does not name\|made outside the session" "$S/out" && die "a leftover blamed on an outside change"
 rc=0; rb "$TX" --force > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 0 ] || die "--force: expected exit 0, got $rc"

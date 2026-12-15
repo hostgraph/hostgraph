@@ -92,13 +92,13 @@ has_ext "^modified 0 external $E/outside.conf | no daemon client" "outside write
 [ ! -e "$(txdir)/risk/0.tar" ] || die "the pre-copy's tar is still there after the session ended"
 python3 -c "import json,sys; m=json.load(open(sys.argv[1])); z=m['risk_zone'][0]; assert z['zone']=='/etc' and z['files']>0, z" "$(txdir)/meta.json" || die "meta.json risk_zone"
 "$HG_BIN" show --state-dir "$STATE" "$TX" > "$S/show.out" 2>&1 || { cat "$S/show.out"; die "show failed"; }
-grep -qF "changed outside the session in the risk zone" "$S/show.out" || { cat "$S/show.out"; die "show: no outside block"; }
+grep -qF "changed outside the session (rollback leaves them)" "$S/show.out" || { cat "$S/show.out"; die "show: no outside block"; }
 grep -qF "$E/outside.conf" "$S/show.out" || { cat "$S/show.out"; die "show: outside.conf not listed"; }
 rc=0
 rb "$TX" > "$S/rb.out" 2>&1 || rc=$?
 [ $rc = 0 ] || { cat "$S/rb.out"; die "rollback 1: exit $rc"; }
 expect "units: disabled $U-a.service (enabled by the session)" "rollback 1"
-expect "changed outside the session (risk zone), left as it is:" "rollback 1"
+expect "changed outside the session, left as it is:" "rollback 1"
 expect "$E/outside.conf" "rollback 1"
 [ ! -e $DROP ] || die "the drop-in is still there"
 [ ! -e $CTL/$U-a.service.d ] || die "the drop-in's directory is still there"
@@ -199,7 +199,7 @@ rc=0
 rb "$TX" --force > "$S/rb.out" 2>&1 || rc=$?
 cat "$S/rb.out"
 [ $rc = 0 ] || die "rollback 6 (crashed): exit $rc"
-expect "changed outside the session (risk zone), left as it is:" "rollback 6"
+expect "changed outside the session, left as it is:" "rollback 6"
 expect "$E/outside2.conf" "rollback 6"
 [ "$(cat "$E/outside2.conf")" = outside2 ] || die "crashed: the outside write was rolled back"
 [ ! -e "$E/sess.conf" ] || die "crashed: the session's own file is still there"

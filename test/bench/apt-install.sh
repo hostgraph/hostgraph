@@ -11,6 +11,11 @@
 #
 #   test/bench/apt-install.sh [PKG] [RUNS]      (default: apache2 5)
 #
+# CHECKPOINT=1: the traced runs take a checkpoint after the install
+# (`hostgraph checkpoint`), so its rescans are measured too ("rescan:"
+# lines: the risk zone's, the walks of directories the session created,
+# all and the end's alone).
+#
 # Not part of the e2e suite: it changes the host (apt cache, logs, users or
 # groups some packages create). Run on a test machine only, as root.
 # Packages are downloaded first, so the timing excludes the network. One
@@ -39,6 +44,8 @@ if grep -q "^ii  $pkg\$" "$work/pkgs-before"; then echo "$pkg is already install
 apt-get install -y -qq --download-only "$pkg" > /dev/null
 
 install_cmd=(apt-get install -y -qq --no-download "$pkg")
+traced_cmd=("${install_cmd[@]}")
+[ -z "${CHECKPOINT:-}" ] || traced_cmd=(bash -c "${install_cmd[*]} && $HG checkpoint installed > /dev/null")
 purge() {
     apt-get purge -y -qq --autoremove "$pkg" > "$work/purge.log" 2>&1
     pkgset | diff -q - "$work/pkgs-before" > /dev/null || { echo "purge did not restore the package set" >&2; exit 1; }
@@ -69,7 +76,7 @@ for i in $(seq "$runs"); do
         if [ "$mode" = plain ]; then
             "${install_cmd[@]}" > "$work/run.log" 2>&1
         else
-            "$HG" trace --state-dir "$work/state" --fsync "$mode" -- "${install_cmd[@]}" > "$work/run.log" 2>&1
+            "$HG" trace --state-dir "$work/state" --fsync "$mode" -- "${traced_cmd[@]}" > "$work/run.log" 2>&1
         fi
         t1=$(now)
         wall=$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.2f", b-a}')
@@ -91,13 +98,18 @@ print("utimes=%d setattr=%d identity=%d final=%d final_ms=%.0f final_mb_hashed=%
     ops["utimes"], ops["setattr"], s["identity_events"], s["final_events"], s["final_ns"] / 1e6,
     s["final_bytes_hashed"] / 1e6, os.path.getsize(d + "/events.jsonl") // 1024,
     s.get("record_only", 0), s.get("record_only_bytes", 0) / 1e6, s.get("final_record_only", 0)))
+print("rescan: risk_zone_ms=%.1f created_ms=%.1f created_end_ms=%.1f candidates=%d dirs=%d entries=%d external=%d" % (
+    s.get("risk_rescan_ns", 0) / 1e6, s.get("created_rescan_ns", 0) / 1e6, s.get("created_rescan_end_ns", 0) / 1e6,
+    s.get("created_rescan_candidates", 0), s.get("created_rescan_dirs", 0), s.get("created_rescan_entries", 0),
+    s.get("external_events", 0)))
 ' "$tx")
             undo "$tx"
             rm -rf "$work/state"
         fi
         printf '%-4s %-11s %8s  %s\n' "$i" "$mode" "$wall" "$stats"
         [ "$mode" = plain ] || printf '%-4s %-11s %8s  synced: %s\n' "" "" "" "$reasons"
-        [ "$mode" = plain ] || printf '%-4s %-11s %8s  phase 2: %s\n' "" "" "" "$p2"
+        [ "$mode" = plain ] || printf '%-4s %-11s %8s  phase 2: %s\n' "" "" "" "${p2%%$'\n'*}"
+        [ "$mode" = plain ] || printf '%-4s %-11s %8s  %s\n' "" "" "" "${p2#*$'\n'}"
         echo "$mode $wall $stats" >> "$work/results"
         [ "$mode" != plain ] || purge
     done

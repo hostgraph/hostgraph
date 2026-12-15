@@ -145,8 +145,10 @@ class Tx:
 
     @staticmethod
     def is_new_object(e):
-        """An event that creates an object (its identity comes later)."""
-        return e["op"] in ("create", "mkdir", "symlink") or (e["op"] == "link" and "id" not in e)
+        """An event that creates an object (its identity comes later); also
+        a new entry made outside the session (`external`, `created`)."""
+        return e["op"] in ("create", "mkdir", "symlink") or (e["op"] == "link" and "id" not in e) or \
+            (e["op"] == "external" and e.get("change") == "created")
 
     def final(self, path):
         """The state the session left at path (None: nothing there)."""
@@ -281,9 +283,10 @@ if __name__ == "__main__":
         for k, v in sorted(treefp(a[1], set(a[3::2])).items()):
             print(k, json.dumps(v, sort_keys=True))
     elif len(a) == 2 and a[0] == "stray-externals":
-        # Risk-zone records (`external`, or `uncaptured` with `found`) of a
-        # scenario's own files: they change only through its sessions, so
-        # one there is the session's own change taken for an outside one.
+        # Records of changes outside the session (`external`, or
+        # `uncaptured` with `found`) of a scenario's own files, in /etc or
+        # its scratch dir: they change only through its sessions, so one
+        # there is the session's own change taken for an outside one.
         bad = []
         for root, dirs, files in os.walk(a[1]):
             if "events.jsonl" not in files:
@@ -293,8 +296,9 @@ if __name__ == "__main__":
                     ev = json.loads(line.decode("utf-8", "surrogateescape"))
                 except ValueError:
                     continue
+                path = ev.get("path") or ""
                 if (ev.get("op") == "external" or ev.get("found")) and \
-                        (ev.get("path") or "").startswith("/etc/hostgraph-test/"):
+                        (path.startswith("/etc/hostgraph-test/") or path.startswith(a[1].rstrip("/") + "/")):
                     bad.append(f"{root}: {json.dumps(ev)[:400]}")
         for b in bad:
             print("stray external event:", b)

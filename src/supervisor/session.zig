@@ -445,9 +445,24 @@ const Ctl = struct {
             .checkpoint => |label| {
                 if (label.len == 0) return .{ .text = "err the label is empty" };
                 if (label.len > control.MAX_LABEL) return .{ .text = "err the label is longer than 256 bytes" };
-                // Changes outside the session in the risk zone up to now
-                // belong before the checkpoint (`rollback --to N` keeps them).
+                // Units at the checkpoint (`rollback --to N` goes back to
+                // them), before the rescan: its rule (b) asks which units
+                // are up now.
+                var unb: [40]u8 = undefined;
+                const units_name = sys.bufPrintZ(&unb, "systemd-cp-{d}.txt", .{ctl.meta.checkpoints + 1});
+                var units_ok = false;
+                if (ctl.meta.systemd_before == null) {
+                    if (snapshotUnits(ctl.gpa, ctl.meta.tx, ctl.handler.stats, units_name)) |why|
+                        sys.stderrPrint("hostgraph: checkpoint {d}: no unit snapshot ({s})\n", .{ ctl.meta.checkpoints + 1, why })
+                    else
+                        units_ok = true;
+                }
+                // Changes outside the session (risk zone, directories it
+                // created) up to now belong before the checkpoint
+                // (`rollback --to N` keeps them).
+                ctl.handler.units_snapshot = if (units_ok) units_name else null;
                 ctl.handler.riskRescan("checkpoint");
+                ctl.handler.units_snapshot = null;
                 var ev = ctl.baseEvent(.checkpoint, peer, ctl.procs.stepOf(peer), &cb);
                 ev.n = ctl.meta.checkpoints + 1;
                 ev.label = label;
@@ -456,13 +471,6 @@ const Ctl = struct {
                 // A new capture interval, and the files held open for
                 // writing right now (synced before the reply).
                 capture.checkpointCapture(ctl.handler);
-                // Units at the checkpoint (`rollback --to N` goes back to them).
-                if (ctl.meta.systemd_before == null) {
-                    var nb: [40]u8 = undefined;
-                    const name = sys.bufPrintZ(&nb, "systemd-cp-{d}.txt", .{ctl.meta.checkpoints});
-                    if (snapshotUnits(ctl.gpa, ctl.meta.tx, ctl.handler.stats, name)) |why|
-                        sys.stderrPrint("hostgraph: checkpoint {d}: no unit snapshot ({s})\n", .{ ctl.meta.checkpoints, why });
-                }
                 // Network state at the checkpoint.
                 if (ctl.meta.net_before) |b| if (b.err == null) {
                     var tb: [24]u8 = undefined;
@@ -817,6 +825,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         .net_hook = &netl,
         .risk = if (risk_manifest) |*rm| rm else null,
         .windows = &windows,
+        .tx_dirfd = tx.dirfd,
         .clock_res_ns = @intCast(@max(sys.coarseResolutionNs(), 1)),
         .tx_id = tx.id,
     };
@@ -930,8 +939,10 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
             _ = netend.write(tx.dirfd, netl.reliability(), &handler);
         }
     };
-    // Changes outside the session in the risk zone (`external`), before
-    // the `final` events, which then cover their paths too.
+    // Changes outside the session in the risk zone and in directories it
+    // created (`external`), before the `final` events, which then cover
+    // their paths too.
+    if (meta.systemd_after == null) handler.units_snapshot = "systemd-after.txt";
     handler.riskRescan("end");
     // The end state of every touched path (rollback's expectations), then
     // one fdatasync for everything group-committed, before meta.json says

@@ -96,8 +96,9 @@ One JSON object per line, schema versioned (`"v":1`). Minimum fields:
   a netlink socket, a legacy iptables replace, a SIOC* ioctl, or an
   nf_tables commit by its process; `via`), `netstate` (at session end,
   a network object that changed, with its attribution), `external` (a change
-  in the risk zone no session event made: `change`, `for`, `found`,
-  `attributed` to a daemon client's step or `reason`; 2b step 14),
+  no session event made, in the risk zone or beneath a directory the
+  session created: `change`, `for`, `found`, `attributed` to a daemon
+  client's step or `reason`, `under`; 2b step 14),
   `denied`, `uncaptured` (we saw it but could not
   save the original, with a reason); session markers `checkpoint`, `step` (with the
   typed line), `step_end`; rollback data `identity` (a created object's
@@ -201,10 +202,12 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
      `--fsync-interval` ms (default 50) and at session end. `--fsync all`
      syncs every event before its syscall continues. After a crash the log
      is always a prefix.
-   - `external` events (risk zone) answer no syscall: they become durable
-     with the next synced event, the checkpoint that found them, or the
-     session end; a crash before then leaves them unrecorded, and rollback
-     of a crashed session reports the zone's differences instead.
+   - `external` events (risk zone, directories the session created)
+     answer no syscall: they become durable with the next synced event,
+     the checkpoint that found them, or the session end; a crash before
+     then leaves them unrecorded, and rollback of a crashed session
+     reports the zone's differences instead (a created directory holding
+     such an entry then conflicts).
    - Rollback transactions follow the same rule (D3): a step's mutation of
      a name that existed when the rollback started is durable, with what
      it overwrites saved in the rollback's `undo/`, before the action;
@@ -366,7 +369,21 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
   changed; never a removal, a unit link (the unit step's), a path
   another transaction logged, or a file over the caps (1 MiB, 64 MiB
   per session: `uncaptured`). The rest is reported; a crashed session's
-  differences are reported only.
+  differences are reported only. Directories the session created
+  (anywhere, also with `--risk-zone none`) are walked at the same
+  times as zones with an empty manifest, so what a daemon it started
+  makes there (nginx in `/var/lib/nginx`) is `created` too
+  (`docs/events.md` -> Directories the session created). A `created`
+  entry is judged by its birth time: (a) in a daemon client's run, or
+  (b) beneath a directory the session created, after a client started
+  a unit now active or failed whose package (or one installed in that
+  step) lists the directory; never without a birth time, born before
+  the session (moved in), or in a new subtree over 1000 entries or
+  64 MiB. Ownership: a renamed or removed directory makes its tree the
+  session's unless the session created it (and moved nothing
+  pre-session beneath it). Rollback removes only what the log names: a
+  created directory holding anything else is kept, and the conflict
+  says whether an unattributed event or no event names the entry.
 - **What rollback restores is decided by path class** (`src/pathclass.zig`,
   `docs/path-classes.md`): `system` restored, `dpkg-db` (incl. debconf,
   apt's `extended_states`, ucf and deb-systemd-helper state, D5) restored
@@ -406,6 +423,7 @@ src/
                         #   (incl. the state a rollback.sh-finished rollback left, rebuilt from its plan)
   probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
   risk/zone.zig         # risk zone: pre-copy (pax tar + manifest, forked at start), rescan,
+                        #   walks of directories the session created, the ownership rule,
                         #   daemon-client windows (pidfd), concurrent transactions' paths
   landlock.zig          # Landlock ruleset for state-dir protection (std only)
   pathclass.zig         # path classes (system, dpkg-db, log, ...): capture, show and rollback policy
@@ -479,7 +497,7 @@ test/
   e2e/hgpty.py          # drive interactive sessions through a pty (begin-* scenarios)
   e2e/goal-2a.py        # the phase 2a Goal end to end with the default state dir (transcript)
   e2e/fingerprint.sh    # host state fingerprint for leak detection (+ .ignore)
-  e2e/pkg/              # sources of hostgraph-testpkg, built with dpkg-deb
+  e2e/pkg/              # sources of hostgraph-testpkg and hostgraph-testpkgd (a daemon), built with dpkg-deb
   e2e/scenarios/*.sh    # one scenario per file
   e2e/cases/*.sh        # case lists shared by scenarios (rb-ops, rb-dirrename, rb-hardlink -> rb-script)
   crash/rollback-crash.sh  # rollback crash test (sysrq b) on the matrix, run from the driver's clone;
@@ -624,7 +642,8 @@ they would test Docker rather than Hostgraph.
      runner and `setup` fail on tmpfs unless a scenario passes
      `--allow-tmpfs`), `/etc/hostgraph-test/<scenario>/` when a file must
      live under `/etc`. Package scenarios use a dedicated test package
-     (`hostgraph-testpkg`) that the scenario installs and purges itself.
+     (`hostgraph-testpkg`; `hostgraph-testpkgd` for a daemon writing in
+     its state directory) that the scenario installs and purges itself.
    - **Leak detection:** the runner takes a fingerprint before the suite
      (hashes of `/etc`, `dpkg-query -W`, enabled units, `sysctl -a` minus
      volatile keys) and compares after. Any difference fails the run, even if

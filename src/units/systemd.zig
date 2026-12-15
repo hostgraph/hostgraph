@@ -543,6 +543,36 @@ pub fn namedUnits(a: std.mem.Allocator, argv: []const []const u8, out: *std.Stri
     }
 }
 
+/// Units a daemon client starts or restarts: `systemctl start`, the
+/// restart verbs, `enable --now` (namedUnits for the rest). What such a
+/// unit does after the client returns may still be the session's (capture,
+/// rule (b) of a new entry in a directory the session created).
+pub fn startedUnits(a: std.mem.Allocator, argv: []const []const u8, out: *std.StringHashMapUnmanaged(void)) !void {
+    if (argv.len < 2 or !std.mem.eql(u8, basename(argv[0]), "systemctl")) return;
+    var verb: []const u8 = "";
+    var now = false;
+    for (argv[1..]) |x| {
+        if (std.mem.eql(u8, x, "--now")) now = true;
+        if (verb.len == 0 and x.len > 0 and x[0] != '-') verb = x;
+    }
+    const starts = [_][]const u8{ "start", "restart", "try-restart", "reload-or-restart", "try-reload-or-restart", "condrestart", "force-reload" };
+    var yes = false;
+    for (starts) |v| if (std.mem.eql(u8, verb, v)) {
+        yes = true;
+    };
+    if (now and (std.mem.eql(u8, verb, "enable") or std.mem.eql(u8, verb, "reenable"))) yes = true;
+    if (yes) try namedUnits(a, argv, out);
+}
+
+/// The unit file of `unit` as a package ships it: the paths to look for in
+/// dpkg's file lists (`/usr/lib` and `/lib`, merged /usr or not).
+pub fn packagedUnitPaths(a: std.mem.Allocator, unit: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{ "/usr/lib/systemd/system", "/lib/systemd/system" }) |d|
+        try out.append(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ d, unit }));
+    return out.items;
+}
+
 // ------------------------------------------------------------ tests
 
 const T = std.testing;
@@ -604,6 +634,21 @@ test "named units" {
     try namedUnits(a, &.{ "systemctl", "--system", "daemon-reload" }, &m);
     try T.expect(m.contains("nginx.service") and m.contains("x.socket"));
     try T.expectEqual(@as(usize, 2), m.count());
+}
+
+test "started units" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: std.StringHashMapUnmanaged(void) = .empty;
+    try startedUnits(a, &.{ "systemctl", "--quiet", "--system", "start", "nginx.service" }, &m);
+    try startedUnits(a, &.{ "systemctl", "restart", "x" }, &m);
+    try startedUnits(a, &.{ "systemctl", "enable", "--now", "y.socket" }, &m);
+    try startedUnits(a, &.{ "systemctl", "enable", "z" }, &m);
+    try startedUnits(a, &.{ "systemctl", "stop", "w" }, &m);
+    try startedUnits(a, &.{ "systemctl", "is-active", "v" }, &m);
+    try T.expect(m.contains("nginx.service") and m.contains("x.service") and m.contains("y.socket"));
+    try T.expectEqual(@as(usize, 3), m.count());
 }
 
 fn set(a: std.mem.Allocator, xs: []const []const u8) !std.StringHashMapUnmanaged(void) {

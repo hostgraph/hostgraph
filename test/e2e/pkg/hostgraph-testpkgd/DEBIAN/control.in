@@ -1,0 +1,12 @@
+Package: hostgraph-testpkgd
+Version: @VERSION@
+Architecture: all
+Maintainer: Hostgraph e2e tests <noreply@invalid>
+Section: misc
+Priority: optional
+Description: Hostgraph e2e test daemon
+ Installed and purged by the e2e scenario rb-daemon-dir. Ships a state
+ directory, /var/lib/hostgraph-testpkgd, and a service (enabled and
+ started as debhelper does it) that makes entries there: one while
+ `systemctl start` runs, one after it returned, as nginx does in
+ /var/lib/nginx.

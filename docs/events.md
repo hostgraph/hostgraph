@@ -425,7 +425,7 @@ events.
 | `sysctl` | a kernel parameter: a file under `/proc/sys` opened for writing (`sysctl -w`, `echo > /proc/sys/...`) | `key` (dotted, `vm.swappiness`), `value_before` (its value when opened, trailing newline removed; `before: null`). Synced, like a captured original. The first open per capture interval; later ones carry `prior`. A write-only key (an action, e.g. `vm.drop_caches`), a value over 4 KiB, or a writer in another net, uts, ipc or user namespace than the supervisor (its value is not the host's) is `uncaptured` with `for: "sysctl"`, `key` and the reason. In rollback transactions: a value the rollback writes, `value_before` the live value it overwrites, `value` what it writes; synced before the write |
 | `net` | a process used an interface that changes network kernel state (step 13). Attribution only, group-committed: the state is in the `net/` snapshots | `via`: `netlink-route` or `netlink-netfilter` (`socket(AF_NETLINK, *, NETLINK_ROUTE / NETLINK_NETFILTER)`, at most once per process and protocol since its last exec: glibc opens route sockets for address lookups, so a socket is not a change), `iptables-legacy` / `ip6tables-legacy` (`setsockopt` table replace at `SOL_IP` / `SOL_IPV6`), `ioctl` (a socket ioctl that changes routes, links or addresses, named in `ioctl`: `SIOCADDRT`, `SIOCDELRT`, `SIOCSIF*`, `SIOCDIFADDR`, `SIOCADDMULTI`, `SIOCDELMULTI`, `SIOCBR*`, `SIOCSIFVLAN`), or `nf_tables` (a committed nf_tables transaction, D11: `gen`, its generation, and `tables`, the tables it touched as `"family name"`; `sys: "nf_tables"`). A commit by a process outside the session has `outside_pid` and `outside_name` (the event's `pid` is then the supervisor's, `step` 0, `chain` empty); `pid_from: "proc"` when the committer was known only through `/proc` (still running, in the session's cgroup). `path: null` |
 | `netstate` | at session end, before the `final` events: a network object that differs between `net/before.txt` and `net/after.txt` (see Network state) | `object` (its key), `source` (`nft`, `iptables_nft`, `legacy`, `ipset`, `link`, `addr`, `route`, `rule`), `change` (`added`, `removed`, `changed`), `by` (`process`, `step`, `steps`, `external`), `steps` (the session steps it is attributed to; none when external), `outside` (names of processes outside the session that also changed it, from nf_tables commits). `pid` is the supervisor's, `step` the single attributed step or 0, `path: null`. Group-committed |
-| `external` | a change in the risk zone no session event made (phase 2 step 14, see Risk zone): found at the session's first touch of the path (before that event), at a checkpoint (before its event) or at session end (before the `final` events) | `change` (`modified`, `created`, `removed`; an object replaced at a path, e.g. by a temp file and a rename, is a `removed` and a `created` event, attributed together), `for` (the op it stands for: `write`, `chmod` for a directory, `create`, `mkdir`, `symlink`, `unlink`, `rmdir`), `found` (`touch`, `checkpoint`, `end`), `attributed` (true: a daemon client of the session ran when it changed; then `step` is that client's step and `by` its argv, up to 4 words; false: `reason`, and `step` 0), `before` and `id` as the pre-copy recorded them (or as the last checkpoint saved them) for `modified` and `removed`, the original's content in `undo/`; `id` of the new object for `created`, followed by its `identity`. `pid` is the supervisor's, `chain` empty. A path with an `external` event gets a `final` event. Group-committed |
+| `external` | a change no session event made, in the risk zone (phase 2 step 14, see Risk zone) or in a directory the session created (see Directories the session created): found at the session's first touch of the path (before that event; risk zone only), at a checkpoint (before its event) or at session end (before the `final` events) | `change` (`modified`, `created`, `removed`; an object replaced at a path, e.g. by a temp file and a rename, is a `removed` and a `created` event, attributed together; outside the risk zone only `created`), `for` (the op it stands for: `write`, `chmod` for a directory, `create`, `mkdir`, `symlink`, `unlink`, `rmdir`), `found` (`touch`, `checkpoint`, `end`), `attributed` (true: the session's, see Attribution under Risk zone; then `step` is the daemon client's step and `by` its argv, up to 4 words, or for rule (b) `UNIT (started by ARGV)`; false: `reason`, and `step` 0), `under` (the nearest directory above the path that the session created, when there is one, whichever walk found it), `before` and `id` as the pre-copy recorded them (or as the last checkpoint saved them) for `modified` and `removed`, the original's content in `undo/`; `id` of the new object for `created`, followed by its `identity`. `pid` is the supervisor's, `chain` empty. A path with an `external` event gets a `final` event. Group-committed |
 | `denied` | the supervisor refused the syscall with `EACCES` (writes beneath the state dir) | `for` (the op that was refused), `reason` |
 | `uncaptured` | the mutation happened (or may happen) but the original could not be saved | `for` (the op), `reason`; `before` with metadata when known |
 | `checkpoint` | `hostgraph checkpoint LABEL` inside the session | `n` (1, 2, ... per session), `label` (at most 256 bytes). `path: null`, `pid` and `step` are the caller's. Synced |
@@ -512,21 +512,56 @@ before the `final` events) compares the zone with the manifest: `statx`
 first, the content only when size, mtime or ctime differ or the ctime
 is within two clock ticks of the pre-copy's start; times alone (and
 directory times) are not a change. A difference becomes an `external`
-event unless the session's own events explain it: a path the session
-touched, an object it touched (by identity), a path beneath a directory
-it renamed or removed. At a checkpoint the changed path's state now is
-saved (content in `undo/`) and replaces its manifest entry: the next
-interval starts from it.
+event unless the session's own events explain it (ownership, below). At
+a checkpoint the changed path's state now is saved (content in `undo/`)
+and replaces its manifest entry: the next interval starts from it.
 
-Attribution: a change is the session's when its time (the new object's
-ctime) falls between the exec and the exit of a daemon client of the
-session (`systemctl` with a verb that acts through PID 1, `hostnamectl`,
-`timedatectl`, `localectl` with `set-*`; up to 8 at once are timed by
-pidfd, more stay open to the session end), widened by the clock's
-resolution. Never attributed: a removal (no time says when), a unit
-link (the unit snapshots roll enablement back: `reason` says so), a path
-another transaction of the state dir logged while it ran (`reason` names
-it), and a change with no copy of its original.
+Ownership: the session owns a path one of its events names, an object
+it touched or created (by identity: the `id` of its events and of its
+`identity` events, so a file it made keeps being its own after a rename
+of its directory), and a path beneath a directory it renamed or removed
+(the tree moved with it), except beneath a directory it created itself
+(dpkg's `dir.dpkg-new` -> `dir` must not make a daemon's entries in
+`dir` the session's). A created directory beneath which a pre-session
+object was moved or linked (`mv /etc/old /etc/new.tmp/; mv /etc/new.tmp
+/etc/new`) counts as renamed: what came with the old object is the
+session's. Identities still pending (a create whose object was not
+looked up yet) are resolved before each rescan.
+
+New subtrees: a `created` entry the session does not own is the top of a
+new subtree (it and everything beneath it the session does not own).
+Over 1000 entries or 64 MiB of files (sizes from `statx`; `final` hashes
+each file), the top alone is reported, never attributed (`reason` names
+the cap), and nothing beneath it is walked, at that rescan or later.
+
+Attribution: a `modified` or `replaced` change is the session's when its
+time (the new object's ctime) falls between the exec and the exit of a
+daemon client of the session (`systemctl` with a verb that acts through
+PID 1, `hostnamectl`, `timedatectl`, `localectl` with `set-*`; up to 8
+at once are timed by pidfd, more stay open to the session end), widened
+by the clock's resolution. A `created` entry is judged by its birth time
+(`btime`; a directory's ctime moves whenever its entries change), by
+either of two rules:
+
+- (a) its birth time falls in the run of a daemon client, as above;
+- (b) it lies beneath a directory the session created (`under`), and it
+  was born at or after the start of a daemon client that started or
+  restarted a unit (`start`, the restart verbs, `enable --now`) that is
+  active or failed in the unit snapshot taken just before the rescan
+  (`systemd-cp-N.txt`, `systemd-after.txt`), when `under` is a line of
+  the file list (`/var/lib/dpkg/info/P.list`) of the package that ships
+  the unit's file (`/usr/lib/systemd/system/UNIT` or
+  `/lib/systemd/system/UNIT`) or of a package whose list the session
+  wrote in that client's step. `by` names the unit and the client. Rule
+  (b) only fires beneath a directory the session created, so the rest of
+  the zone is judged by (a) alone.
+
+Never attributed: a removal (no time says when), a unit link (the unit
+snapshots roll enablement back: `reason` says so), a path another
+transaction of the state dir logged while it ran (`reason` names it), a
+change with no copy of its original, a `created` entry without a birth
+time or born before the session started (a pre-session object moved in),
+and a new subtree over the caps.
 
 Not covered: changes in the zone by an unrelated process while a daemon
 client runs are attributed to the session too (the time window is the
@@ -539,6 +574,42 @@ becomes durable with the next synced event, the checkpoint that found it
 and rollback of the crashed session reports the zone's differences
 instead. Its original is in `undo/`, synced, before the event is
 written, as for any captured original.
+
+## Directories the session created
+
+What a daemon the session started writes beneath a directory the
+session created is not seen by seccomp either (nginx, started by
+`apt-get install nginx`, fills `/var/lib/nginx` with its temp
+directories), and rollback could not remove that directory. At each
+checkpoint (before its event) and at session end (before the `final`
+events), next to the risk zone's rescan, every directory the session
+created that is still there is walked as a zone with an empty manifest:
+every entry the session does not own is an `external` event, `change:
+created`, with its `identity`, a `final` at session end, and `under`.
+No pre-copy is needed, so this works with `--risk-zone none` too.
+
+- Which directories: the paths of the session's `mkdir` events and the
+  destinations of its directory renames, whose object now is one the
+  session created (its identity in the session's created objects); the
+  topmost of them, and none a risk zone covers (the zone's rescan walks
+  those, with the same ownership and attribution rules).
+- Exclusions, as in a zone: the state dir, mount points, record-only
+  subtrees (application data is recorded by the session's own events and
+  never removed: a directory holding some is kept).
+- The caps for new subtrees and the attribution of `created` entries are
+  the risk zone's (above).
+- An entry reported at a checkpoint is not reported again at the end
+  (its end state is in its `final` event); one born after the session's
+  end rescan is in no event.
+
+Rollback replays an attributed entry as its `for` op (a `remove` with
+the usual identity and `final` checks), before the session's own removal
+of the directory. An unattributed entry, or one no event names, keeps
+the directory: an unforceable conflict that says which of the two it is
+(docs/rollback.md -> Conflicts). Durability as in the risk zone: these
+events only touch objects created during the session (group-committed);
+a crash before the checkpoint's sync or the end's flush loses them, and
+the directory's removal then conflicts as for a crashed session.
 
 ## Network state
 
@@ -631,7 +702,7 @@ zone): per zone the pre-copy's summary, `zone`, `entries`, `files`,
 `bytes` (content copied), `tar_bytes`, `capped` (files with their hash
 only), `not_covered` (mount points beneath it), `ms`; or `zone` and
 `error`. `stats` counts `external_events`, `risk_originals` (originals
-copied from the tar into `undo/`) `risk_rescan_ns`, `risk_wait_ns` (the start waiting for the pre-copy after the other snapshots) and `risk_load_ns` (reading its manifest). `part_of` (only when set): the
+copied from the tar into `undo/`) `risk_rescan_ns`, `risk_wait_ns` (the start waiting for the pre-copy after the other snapshots) and `risk_load_ns` (reading its manifest); for the walks of directories the session created, `created_rescan_candidates` (paths looked at), `created_rescan_dirs` (directories walked), `created_rescan_entries` (entries visited), `created_rescan_ns` (all walks) and `created_rescan_end_ns` (the end's). `part_of` (only when set): the
 rollback this transaction belongs to, a supervised command that
 rollback ran (`trace --part-of RID`, the fallback reinstall; see
 Rollback transactions). `stats` holds counters

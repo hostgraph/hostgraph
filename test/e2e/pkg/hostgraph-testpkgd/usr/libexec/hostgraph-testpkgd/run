@@ -1,0 +1,38 @@
+#!/bin/sh
+# hostgraph-testpkgd: a daemon that writes in its state directory, as nginx
+# does in /var/lib/nginx. `pre` (ExecStartPre) runs while `systemctl start`
+# runs, `main` (ExecStart) after it returned. Settings, from
+# /run/hostgraph-testpkgd.env (the e2e scenario writes it):
+#   FAIL=pre|main  fail there, after making its entry
+#   MOVE_IN=PATH   main moves PATH (made before the session) into the directory
+#   APPDATA=DIR    main makes DIR with a file in it (application data)
+# main touches /run/hostgraph-testpkgd.ready when it has made everything.
+set -e
+D=/var/lib/hostgraph-testpkgd
+next() {
+    i=1
+    while [ -e "$D/$1.$i" ]; do i=$((i + 1)); done
+    echo "$D/$1.$i"
+}
+case $1 in
+pre)
+    mkdir "$(next pre)"
+    [ "${FAIL-}" != pre ] || exit 1
+    ;;
+main)
+    sleep 1
+    echo "made by hostgraph-testpkgd" > "$(next main)"
+    [ -z "${MOVE_IN-}" ] || mv "$MOVE_IN" "$D/"
+    if [ -n "${APPDATA-}" ]; then
+        mkdir -p "$APPDATA"
+        echo data > "$APPDATA/disk.img"
+    fi
+    : > /run/hostgraph-testpkgd.ready
+    [ "${FAIL-}" != main ] || exit 1
+    exec sleep infinity
+    ;;
+*)
+    echo "usage: run pre|main" >&2
+    exit 2
+    ;;
+esac

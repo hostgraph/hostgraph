@@ -1131,7 +1131,7 @@ fn outsideBlock(o: *Out, m: *const Model) !void {
     const a = o.a;
     if (m.outside.len == 0) return;
     try o.line(&.{""});
-    try o.line(&.{"changed outside the session in the risk zone (rollback leaves them):"});
+    try o.line(&.{"changed outside the session (rollback leaves them):"});
     for (m.outside) |x| {
         const sym = if (x.no_copy) "!" else if (std.mem.eql(u8, x.change, "created")) "+" else if (std.mem.eql(u8, x.change, "removed")) "-" else "M";
         const note = try std.fmt.allocPrint(a, "  ({s})", .{x.reason});

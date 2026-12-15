@@ -330,6 +330,9 @@ pub const Event = struct {
     // the pre-copy's manifest has them (JSON, written as they are).
     attributed: ?bool = null,
     found: ?[]const u8 = null,
+    /// external: the nearest directory above the path that the session
+    /// created (a daemon's entry in it), whichever walk found it.
+    under: ?[]const u8 = null,
     before_raw: ?[]const u8 = null,
     id_raw: ?[]const u8 = null,
 
@@ -681,6 +684,7 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
     if (e.rb_obj) |x| try w.fieldInt("rb_obj", x);
     if (e.attributed) |x| try w.fieldBool("attributed", x);
     if (e.found) |x| try w.fieldStr("found", x);
+    if (e.under) |x| try w.fieldStr("under", x);
     try w.key("before");
     if (e.before_raw) |r| try w.rawValue(r) else if (e.before) |b| try writeBefore(&w, b) else try w.null_();
     try w.fieldNull("after");

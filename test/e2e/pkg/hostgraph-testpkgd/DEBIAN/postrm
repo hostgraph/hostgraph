@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+if [ "$1" = purge ]; then
+    # What the daemon made in its state directory (nginx's postrm does the same).
+    rm -rf /var/lib/hostgraph-testpkgd
+    if [ -x /usr/bin/deb-systemd-helper ]; then
+        deb-systemd-helper purge hostgraph-testpkgd.service >/dev/null || true
+    fi
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload >/dev/null || true
+fi

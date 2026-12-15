@@ -103,6 +103,79 @@ fn inodeKey(stx: *const sys.Statx) ?InodeKey {
     };
 }
 
+/// A dpkg file list the session wrote (`/var/lib/dpkg/info/<pkg>.list`).
+const PkgList = struct { pkg: []const u8, step: u32 };
+
+/// Caches of one rescan (checkpoint or end): directory states, dpkg file
+/// lists read, the unit snapshot (rule (b) of attributeCreated).
+const Scan = struct {
+    arena: std.heap.ArenaAllocator,
+    states: std.StringHashMapUnmanaged(zone.DirState) = .empty,
+    /// package -> its file list ("\n"-wrapped, for whole-line search), or
+    /// null when unreadable.
+    lists: std.StringHashMapUnmanaged(?[]const u8) = .empty,
+    /// Every package's list was read (ownerOf).
+    all_lists: bool = false,
+    units: ?systemd.Snapshot = null,
+    units_loaded: bool = false,
+
+    fn list(sc: *Scan, pkg: []const u8) ?[]const u8 {
+        if (sc.lists.get(pkg)) |x| return x;
+        const a = sc.arena.allocator();
+        const name = std.fmt.allocPrintSentinel(a, "/var/lib/dpkg/info/{s}.list", .{pkg}, 0) catch return null;
+        const text = readAll(a, sys.AT_FDCWD, name, 64 << 20);
+        const wrapped: ?[]const u8 = if (text) |t| (std.mem.concat(a, u8, &.{ "\n", t, if (std.mem.endsWith(u8, t, "\n")) "" else "\n" }) catch null) else null;
+        sc.lists.put(a, a.dupe(u8, pkg) catch return wrapped, wrapped) catch {};
+        return wrapped;
+    }
+
+    /// `path` is a line of `pkg`'s file list.
+    fn listHas(sc: *Scan, pkg: []const u8, path: []const u8) bool {
+        const l = sc.list(pkg) orelse return false;
+        var buf: [PATH_MAX + 2]u8 = undefined;
+        if (path.len + 2 > buf.len) return false;
+        buf[0] = '\n';
+        @memcpy(buf[1 .. path.len + 1], path);
+        buf[path.len + 1] = '\n';
+        return std.mem.indexOf(u8, l, buf[0 .. path.len + 2]) != null;
+    }
+
+    /// The package whose file list has one of `paths` (every list read
+    /// once per rescan), or null.
+    fn ownerOf(sc: *Scan, paths: []const []const u8) ?[]const u8 {
+        if (!sc.all_lists) {
+            sc.all_lists = true;
+            const fd = sys.open("/var/lib/dpkg/info", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return null;
+            defer sys.close(fd);
+            var db: [16384]u8 align(8) = undefined;
+            var it = sys.DirIter{ .buf = &db, .fd = fd };
+            var names: std.ArrayList([]const u8) = .empty;
+            while (it.next() catch null) |e| {
+                if (!std.mem.endsWith(u8, e.name, ".list") or e.name.len <= 5) continue;
+                names.append(sc.arena.allocator(), sc.arena.allocator().dupe(u8, e.name[0 .. e.name.len - 5]) catch continue) catch {};
+            }
+            for (names.items) |n| _ = sc.list(n);
+        }
+        var it = sc.lists.iterator();
+        while (it.next()) |kv| for (paths) |p| if (sc.listHas(kv.key_ptr.*, p)) return kv.key_ptr.*;
+        return null;
+    }
+};
+
+fn readAll(a: std.mem.Allocator, dirfd: sys.fd_t, name: [*:0]const u8, max: usize) ?[]u8 {
+    const fd = sys.openat(dirfd, name, sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return null;
+    defer sys.close(fd);
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const n = sys.read(fd, &buf) catch return null;
+        if (n == 0) break;
+        if (out.items.len + n > max) return null;
+        out.appendSlice(a, buf[0..n]) catch return null;
+    }
+    return out.items;
+}
+
 pub const Handler = struct {
     gpa: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -168,6 +241,24 @@ pub const Handler = struct {
     touched_ids: std.AutoHashMapUnmanaged([4]u64, void) = .empty,
     risk_checked: std.StringHashMapUnmanaged(void) = .empty,
     session_paths: std.StringHashMapUnmanaged(void) = .empty,
+    /// Paths where the session made a directory (mkdir) or renamed one
+    /// to: where the rescans look for the directories it created (their
+    /// identity in `created`), to walk them.
+    dir_cands: std.StringHashMapUnmanaged(void) = .empty,
+    /// New entries an earlier rescan of a created directory reported (not
+    /// again at the end), and tops of new subtrees reported over the caps
+    /// (never walked again).
+    reported_ids: std.AutoHashMapUnmanaged([4]u64, void) = .empty,
+    capped_ids: std.AutoHashMapUnmanaged([4]u64, void) = .empty,
+    /// dpkg file lists the session wrote, with the step (rule (b): a
+    /// package installed in the step of a daemon client).
+    pkg_lists: std.ArrayList(PkgList) = .empty,
+    /// The transaction directory, and the unit snapshot the next rescan
+    /// reads (rule (b): a unit active or failed).
+    tx_dirfd: sys.fd_t = -1,
+    units_snapshot: ?[*:0]const u8 = null,
+    /// Caches of the rescan in progress.
+    scan: ?*Scan = null,
     /// CLOCK_REALTIME_COARSE resolution: a ctime is that coarse.
     clock_res_ns: u64 = 4_000_000,
     /// This transaction (concurrent transactions are the others).
@@ -274,7 +365,11 @@ pub const Handler = struct {
             return .gone;
         };
         const gen = if (stx.mask & sys.STATX_BTIME == 0) meta.generationOf(pz, stx.mode) else null;
-        h.identityEvent(it, meta.idOf(&stx, if (gen != null) pz else null), null);
+        const id = meta.idOf(&stx, if (gen != null) pz else null);
+        h.identityEvent(it, id, null);
+        // The session's own object, by identity, wherever a rename takes
+        // it (the rescans' ownership rule).
+        h.touched_ids.put(h.gpa, idKey(id), {}) catch {};
         const k = objset.keyOf(&stx, gen);
         if (k) |key| {
             if (objset.bornAfter(key, h.start)) {
@@ -432,10 +527,8 @@ pub const Handler = struct {
     pub fn noteInherited(h: *Handler, path: []const u8, id: event.Id) void {
         h.noteDev(id, path);
         // Written through by the session (unseen): its own, not external.
-        if (h.risk != null) {
-            h.putStr(&h.session_paths, path);
-            h.touched_ids.put(h.gpa, idKey(id), {}) catch {};
-        }
+        h.putStr(&h.session_paths, path);
+        h.touched_ids.put(h.gpa, idKey(id), {}) catch {};
         if (h.all_paths.contains(path)) return;
         const owned = h.gpa.dupe(u8, path) catch return;
         h.all_paths.put(h.gpa, owned, {}) catch h.gpa.free(owned);
@@ -505,13 +598,14 @@ pub const Handler = struct {
         return k;
     }
 
-    /// What the session itself touched, for the risk zone: its paths,
+    /// What the session itself touched, for the rescans: its paths,
     /// directories it renamed or removed (their trees), objects by
     /// identity (another name of a file it wrote). A rescan leaves them
     /// to the session's events. Not `all_paths`: that holds the paths of
-    /// `external` events too.
+    /// `external` events too. Also where it made directories, and the
+    /// dpkg file lists it wrote.
     fn noteOwned(h: *Handler, ev: *const Event) void {
-        if (h.risk == null or ev.found != null) return; // not the session's: a risk-zone record
+        if (ev.found != null) return; // not the session's: a rescan's record
         switch (ev.op) {
             .external, .final, .exec, .checkpoint, .step, .step_end, .identity, .denied, .net, .netstate, .sysctl => return,
             else => {},
@@ -526,6 +620,25 @@ pub const Handler = struct {
         }
         if (ev.id) |id| h.touched_ids.put(h.gpa, idKey(id), {}) catch {};
         if (ev.to_id) |id| h.touched_ids.put(h.gpa, idKey(id), {}) catch {};
+        if (eff == .mkdir) {
+            if (ev.path) |p| h.putStr(&h.dir_cands, p);
+        } else if (eff == .rename) {
+            // A directory renamed (its kind from `id`; unknown: looked at).
+            const dir = if (ev.id) |id| id.kind == .dir else true;
+            if (dir) if (ev.to) |p| h.putStr(&h.dir_cands, p);
+        }
+        for ([_]?[]const u8{ ev.path, ev.to }) |x| if (x) |p| h.notePkgList(p, ev.step);
+    }
+
+    const LISTS = "/var/lib/dpkg/info/";
+
+    fn notePkgList(h: *Handler, path: []const u8, step: u32) void {
+        if (!std.mem.startsWith(u8, path, LISTS) or !std.mem.endsWith(u8, path, ".list")) return;
+        const name = path[LISTS.len .. path.len - ".list".len];
+        if (name.len == 0 or std.mem.findScalar(u8, name, '/') != null) return;
+        for (h.pkg_lists.items) |x| if (x.step == step and std.mem.eql(u8, x.pkg, name)) return;
+        const owned = h.gpa.dupe(u8, name) catch return;
+        h.pkg_lists.append(h.gpa, .{ .pkg = owned, .step = step }) catch h.gpa.free(owned);
     }
 
     fn putStr(h: *Handler, m: *std.StringHashMapUnmanaged(void), p: []const u8) void {
@@ -549,15 +662,80 @@ pub const Handler = struct {
 
     fn owns(ctx: *anyopaque, path: []const u8, id: event.Id) bool {
         const h: *Handler = @ptrCast(@alignCast(ctx));
-        if (h.session_paths.contains(path)) return true;
-        if (h.touched_ids.contains(idKey(id))) return true;
-        var p = path;
-        while (true) {
-            if (h.ns_dirs.contains(p)) return true;
-            p = std.fs.path.dirname(p) orelse break;
-            if (p.len <= 1) break;
+        return zone.ownedBy(h, path, id, true);
+    }
+
+    /// An object no longer at its path: the session's doing?
+    fn ownsGone(ctx: *anyopaque, path: []const u8, id: event.Id) bool {
+        const h: *Handler = @ptrCast(@alignCast(ctx));
+        return zone.ownedBy(h, path, id, false);
+    }
+
+    // zone.ownedBy's questions.
+    pub fn sessionPath(h: *Handler, p: []const u8) bool {
+        return h.session_paths.contains(p);
+    }
+    pub fn touchedId(h: *Handler, id: event.Id) bool {
+        return h.touched_ids.contains(idKey(id));
+    }
+    pub fn nsDir(h: *Handler, p: []const u8) bool {
+        return h.ns_dirs.contains(p);
+    }
+
+    /// The object at `p` now: a directory the session created (and
+    /// whether it holds a pre-session object), or anything else. Cached
+    /// for the rescan in progress.
+    pub fn dirState(h: *Handler, p: []const u8) zone.DirState {
+        if (h.scan) |sc| if (sc.states.get(p)) |x| return x;
+        const st = h.dirStateNow(p);
+        if (h.scan) |sc| {
+            const a = sc.arena.allocator();
+            sc.states.put(a, a.dupe(u8, p) catch return st, st) catch {};
         }
-        return false;
+        return st;
+    }
+
+    fn dirStateNow(h: *Handler, p: []const u8) zone.DirState {
+        if (h.created.map.count() == 0) return .other;
+        var zb: [PATH_MAX + 1]u8 = undefined;
+        if (p.len >= zb.len) return .other;
+        @memcpy(zb[0..p.len], p);
+        zb[p.len] = 0;
+        const pz: [*:0]const u8 = @ptrCast(&zb);
+        var stx: sys.Statx = undefined;
+        sys.statx(sys.AT_FDCWD, pz, sys.AT_SYMLINK_NOFOLLOW, &stx) catch return .other;
+        if (stx.mode & sys.S_IFMT != sys.S_IFDIR) return .other;
+        const k = objset.keyOf(&stx, if (stx.mask & sys.STATX_BTIME == 0) meta.generationOf(pz, stx.mode) else null) orelse return .other;
+        const holds_pre = h.created.map.get(k) orelse return .other;
+        return if (holds_pre) .created_holds_pre else .created;
+    }
+
+    /// The nearest directory above `path` that the session created, or
+    /// null.
+    fn underOf(h: *Handler, path: []const u8) ?[]const u8 {
+        var p = path;
+        while (std.fs.path.dirname(p)) |up| : (p = up) {
+            if (up.len <= 1) return null;
+            if (h.dirState(up) != .other) return up;
+        }
+        return null;
+    }
+
+    fn ownsPath(ctx: *anyopaque, path: []const u8) bool {
+        const h: *Handler = @ptrCast(@alignCast(ctx));
+        return h.session_paths.contains(path);
+    }
+
+    /// A walk of created directories: also what an earlier rescan
+    /// reported (the checkpoint's new entries are not new at the end).
+    fn ownsOrReported(ctx: *anyopaque, path: []const u8, id: event.Id) bool {
+        const h: *Handler = @ptrCast(@alignCast(ctx));
+        return h.reported_ids.contains(idKey(id)) or zone.ownedBy(h, path, id, true);
+    }
+
+    fn prunes(ctx: *anyopaque, id: event.Id) bool {
+        const h: *Handler = @ptrCast(@alignCast(ctx));
+        return h.capped_ids.contains(idKey(id));
     }
 
     const Attribution = struct { attributed: bool, step: u32 = 0, by: ?[]const u8 = null, reason: ?[]const u8 = null };
@@ -569,11 +747,89 @@ pub const Handler = struct {
     /// unit step's), nor a path another transaction running meanwhile
     /// logged.
     fn attribute(h: *Handler, a: std.mem.Allocator, path: []const u8, link: bool, t: event.Time) Attribution {
-        if (link and systemd.isUnitLinkPath(path)) return .{ .attributed = false, .reason = "a unit link: the unit step rolls it back (unit snapshots)" };
-        if (h.concurrent().get(path)) |other| return .{ .attributed = false, .reason = std.fmt.allocPrint(a, "transaction {s}, running at the same time, logged this path", .{other}) catch "another transaction logged this path" };
+        if (h.neverAttributed(a, path, link)) |at| return at;
         const w = h.windows orelse return .{ .attributed = false, .reason = NO_CLIENT };
         const win = w.at(t, h.clock_res_ns) orelse return .{ .attributed = false, .reason = NO_CLIENT };
         return .{ .attributed = true, .step = win.step, .by = win.label };
+    }
+
+    /// Never the session's, whatever the times: a unit link, a path
+    /// another transaction running meanwhile logged.
+    fn neverAttributed(h: *Handler, a: std.mem.Allocator, path: []const u8, link: bool) ?Attribution {
+        if (link and systemd.isUnitLinkPath(path)) return .{ .attributed = false, .reason = "a unit link: the unit step rolls it back (unit snapshots)" };
+        if (h.concurrent().get(path)) |other| return .{ .attributed = false, .reason = std.fmt.allocPrint(a, "transaction {s}, running at the same time, logged this path", .{other}) catch "another transaction logged this path" };
+        return null;
+    }
+
+    const NO_CLIENT_BORN = "no daemon client of the session ran when it was made, and no unit the session started explains it";
+
+    /// Whether a new entry (`created`, in the risk zone or in a directory
+    /// the session created) is the session's, by its birth time (its
+    /// ctime moves whenever a directory's entries change): (a) born in
+    /// the run of a daemon client; (b) beneath a directory the session
+    /// created (`under`), born at or after the start of a client that
+    /// started or restarted a unit that is now active or failed, when
+    /// `under` is in the file list of the package that ships the unit's
+    /// file or of one installed in that client's step. Never without a
+    /// birth time, nor born before the session (moved in), nor a new
+    /// subtree over the caps.
+    fn attributeCreated(h: *Handler, a: std.mem.Allocator, d: zone.Diff, under: ?[]const u8) Attribution {
+        if (d.capped) |why| return .{ .attributed = false, .reason = why };
+        const st = d.stx.?;
+        if (h.neverAttributed(a, d.path, event.kindFromMode(st.mode) == .symlink)) |at| return at;
+        if (st.mask & sys.STATX_BTIME == 0) return .{ .attributed = false, .reason = "no birth time (the filesystem records none): when it was made is unknown" };
+        const bt = event.Time.of(&st.btime);
+        if (bt.sec < h.start.sec or (bt.sec == h.start.sec and bt.nsec < h.start.nsec))
+            return .{ .attributed = false, .reason = "born before the session started: a pre-session object moved in" };
+        const w = h.windows orelse return .{ .attributed = false, .reason = NO_CLIENT_BORN };
+        if (w.at(bt, h.clock_res_ns)) |win| return .{ .attributed = true, .step = win.step, .by = win.label };
+        if (under) |u| if (h.ruleB(a, w, u, bt)) |at| return at;
+        return .{ .attributed = false, .reason = NO_CLIENT_BORN };
+    }
+
+    fn ruleB(h: *Handler, a: std.mem.Allocator, w: *const zone.Windows, under: []const u8, bt: event.Time) ?Attribution {
+        const pad: i128 = @as(i128, h.clock_res_ns) + 1_000_000;
+        const btn = @as(i128, bt.sec) * 1_000_000_000 + bt.nsec;
+        var i = w.list.items.len;
+        while (i > 0) {
+            i -= 1;
+            const win = &w.list.items[i];
+            if (win.units.len == 0) continue;
+            if (btn < @as(i128, win.start.sec) * 1_000_000_000 + win.start.nsec - pad) continue;
+            for (win.units) |u| {
+                if (!h.unitUp(u)) continue;
+                if (!h.packagedDir(u, win.step, under)) continue;
+                return .{ .attributed = true, .step = win.step, .by = std.fmt.allocPrint(a, "{s} (started by {s})", .{ u, win.label }) catch win.label };
+            }
+        }
+        return null;
+    }
+
+    /// `unit` is active or failed in the unit snapshot of this rescan.
+    fn unitUp(h: *Handler, unit: []const u8) bool {
+        const sc = h.scan orelse return false;
+        if (!sc.units_loaded) {
+            sc.units_loaded = true;
+            const name = h.units_snapshot orelse return false;
+            if (h.tx_dirfd < 0) return false;
+            const text = readAll(sc.arena.allocator(), h.tx_dirfd, name, 64 << 20) orelse return false;
+            sc.units = systemd.parse(sc.arena.allocator(), text) catch null;
+        }
+        const us = sc.units orelse return false;
+        const u = us.unit(unit) orelse return false;
+        return u.isActive() or std.mem.eql(u8, u.active, "failed");
+    }
+
+    /// `dir` is in the file list of the package that ships `unit`'s file,
+    /// or of a package whose list the session wrote in `step`.
+    fn packagedDir(h: *Handler, unit: []const u8, step: u32, dir: []const u8) bool {
+        const sc = h.scan orelse return false;
+        for (h.pkg_lists.items) |x| if (x.step == step and sc.listHas(x.pkg, dir)) return true;
+        const files = systemd.packagedUnitPaths(sc.arena.allocator(), unit) catch return false;
+        // The session's packages first, then every package.
+        for (h.pkg_lists.items) |x| for (files) |f| if (sc.listHas(x.pkg, f)) return sc.listHas(x.pkg, dir);
+        const owner = sc.ownerOf(files) orelse return false;
+        return sc.listHas(owner, dir);
     }
 
     /// The manifest entry's original into undo/ (from the tar, checked
@@ -633,10 +889,12 @@ pub const Handler = struct {
     fn external(h: *Handler, a: std.mem.Allocator, d: zone.Diff, found: []const u8) void {
         const e = d.entry;
         const new_kind: ?event.FileKind = if (d.stx) |st| event.kindFromMode(st.mode) else null;
-        var at: Attribution = if (d.change == .removed)
-            .{ .attributed = false, .reason = "a removal: there is no time to attribute it by" }
-        else
-            h.attribute(a, d.path, (new_kind == .symlink) or (e != null and e.?.kind == .symlink), event.Time.of(&d.stx.?.ctime));
+        const under = h.underOf(d.path);
+        var at: Attribution = switch (d.change) {
+            .removed => .{ .attributed = false, .reason = "a removal: there is no time to attribute it by" },
+            .created => h.attributeCreated(a, d, under),
+            .modified, .replaced => h.attribute(a, d.path, (new_kind == .symlink) or (e != null and e.?.kind == .symlink), event.Time.of(&d.stx.?.ctime)),
+        };
         var uncaptured: ?[]const u8 = null;
         if (d.change != .created) {
             if (h.riskOriginal(a, e.?) == null) {
@@ -651,6 +909,7 @@ pub const Handler = struct {
         }
         if (d.change != .created) {
             var ev = h.externalEvent(a, d.path, if (d.change == .replaced) .removed else d.change, e.?.kind, at, found);
+            ev.under = under;
             ev.before_raw = valueText(a, e.?.before);
             ev.id_raw = valueText(a, e.?.id);
             if (uncaptured) |r| {
@@ -667,8 +926,13 @@ pub const Handler = struct {
             if (uncaptured != null) at = .{ .attributed = false, .reason = "it replaced a file with no copy (see the uncaptured event before)" };
             var ev = h.externalEvent(a, d.path, .created, new_kind.?, at, found);
             ev.id = d.id;
+            ev.under = under;
             const seq = h.emit(ev, false) catch return;
-            if (d.id) |id| _ = h.emit(.{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = ev.step, .pid = h.procs.supervisor, .chain = &.{}, .op = .identity, .path = d.path, .of = seq, .id = id }, false) catch {};
+            if (d.id) |id| {
+                _ = h.emit(.{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = ev.step, .pid = h.procs.supervisor, .chain = &.{}, .op = .identity, .path = d.path, .of = seq, .id = id }, false) catch {};
+                h.reported_ids.put(h.gpa, idKey(id), {}) catch {};
+                if (d.capped != null) h.capped_ids.put(h.gpa, idKey(id), {}) catch {};
+            }
         }
         h.noteFinalPath(d.path);
     }
@@ -726,7 +990,7 @@ pub const Handler = struct {
         // a tree it renamed or removed): its own events, as in a rescan.
         if (m.get(path)) |x| {
             if (!exists) {
-                if (owns(h, path, zone.entryId(x))) return;
+                if (ownsGone(h, path, zone.entryId(x))) return;
                 return h.external(a, .{ .path = path, .change = .removed, .entry = x }, "touch");
             }
             const id = meta.idOfFd(pfd, &stx);
@@ -749,17 +1013,72 @@ pub const Handler = struct {
     /// At a checkpoint the changed paths' state now is saved and replaces
     /// their manifest entries: the next interval starts from it.
     pub fn riskRescan(h: *Handler, found: []const u8) void {
-        const m = h.risk orelse return;
-        const t0 = PassStats.monoNs();
-        defer h.stats.risk_rescan_ns += PassStats.monoNs() - t0;
+        const end = std.mem.eql(u8, found, "end");
+        // Identities still pending first: a session object not yet known
+        // by its identity would look like someone else's (at the end every
+        // one is resolved; at a checkpoint an object not there yet stays
+        // pending).
+        if (h.pending.items.items.len > 0) h.pending.resolve(h, lookupPending, end);
+        var sc = Scan{ .arena = std.heap.ArenaAllocator.init(h.gpa) };
+        defer sc.arena.deinit();
+        h.scan = &sc;
+        defer h.scan = null;
+        if (h.risk) |m| {
+            const t0 = PassStats.monoNs();
+            defer h.stats.risk_rescan_ns += PassStats.monoNs() - t0;
+            var ar = std.heap.ArenaAllocator.init(h.gpa);
+            defer ar.deinit();
+            const a = ar.allocator();
+            const diffs = zone.rescan(m, a, .{ .ctx = h, .f = owns, .by_path = ownsPath, .prune = prunes, .gone = ownsGone }, h.clock_res_ns) catch &.{};
+            for (diffs) |d| {
+                h.external(a, d, found);
+                if (std.mem.eql(u8, found, "checkpoint")) h.riskAdvance(d);
+            }
+        }
+        const t1 = PassStats.monoNs();
+        h.createdRescan(found);
+        const dt = PassStats.monoNs() - t1;
+        h.stats.created_rescan_ns += dt;
+        if (end) h.stats.created_rescan_end_ns += dt;
+    }
+
+    /// Walk the directories the session created that are still there
+    /// (the topmost, outside what the risk zone's rescan covers): every
+    /// entry the session does not own is new outside the session
+    /// (`external`, `created`), attributed by attributeCreated.
+    fn createdRescan(h: *Handler, found: []const u8) void {
+        if (h.dir_cands.count() == 0 or h.created.map.count() == 0) return;
         var ar = std.heap.ArenaAllocator.init(h.gpa);
         defer ar.deinit();
         const a = ar.allocator();
-        const diffs = zone.rescan(m, a, .{ .ctx = h, .f = owns }, h.clock_res_ns) catch return;
-        for (diffs) |d| {
-            h.external(a, d, found);
-            if (std.mem.eql(u8, found, "checkpoint")) h.riskAdvance(d);
+        var live: std.StringHashMapUnmanaged(void) = .empty;
+        var it = h.dir_cands.keyIterator();
+        while (it.next()) |k| {
+            h.stats.created_rescan_candidates += 1;
+            if (h.dirState(k.*) != .other) live.put(a, k.*, {}) catch return;
         }
+        var roots: std.ArrayList([]const u8) = .empty;
+        var li = live.keyIterator();
+        outer: while (li.next()) |k| {
+            var p = k.*;
+            while (std.fs.path.dirname(p)) |up| : (p = up) {
+                if (live.contains(up)) continue :outer;
+                if (up.len <= 1) break;
+            }
+            if (h.risk) |m| if (m.covered(k.*)) continue;
+            roots.append(a, k.*) catch return;
+        }
+        if (roots.items.len == 0) return;
+        std.mem.sort([]const u8, roots.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        h.stats.created_rescan_dirs += roots.items.len;
+        const v0 = zone.visited_count;
+        const diffs = zone.rescanDirs(a, roots.items, .{ .ctx = h, .f = ownsOrReported, .by_path = ownsPath, .prune = prunes }, h.state_dir, h.clock_res_ns) catch return;
+        h.stats.created_rescan_entries += zone.visited_count - v0;
+        for (diffs) |d| h.external(a, d, found);
     }
 
     /// After a checkpoint's rescan: the path's state now becomes its

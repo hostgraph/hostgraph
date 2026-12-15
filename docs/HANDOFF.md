@@ -15,52 +15,37 @@ The skips are kernel features the target lacks (`file_setattr`,
 
 - Phase 1 (`trace`, `begin`/`end`/`checkpoint`, `list`, `show`;
   `docs/events.md`) and part 2a, file rollback (`docs/rollback.md`).
-- Step 9: path classes drive capture (`docs/path-classes.md`).
-- Step 10: packages (`src/pkg/`, `docs/rollback.md` -> Packages). The
-  supervised reinstall runs the fallback `dpkg -i` as a part of the
-  rollback (`trace --part-of`). `recover` prints the command that
-  finishes a rollback of a rollback interrupted between its parts and
-  itself; running it by hand finishes it (`rb-pkg-upgrade`).
-- Step 11: units (`src/units/`, `docs/rollback.md` -> Units). A unit
-  whose file the rollback removes is stopped in any boot (not when
-  systemd has no file for it).
-- Step 12: kernel parameters (`src/sysctl/`).
-- Step 13: network (`src/net/`; `rb-net*`, `net-state`, `net-events`,
-  `rb-net-ufw` behind the safety net).
+- Steps 9–13: path classes (`docs/path-classes.md`), packages with the
+  supervised reinstall (`src/pkg/`), units (`src/units/`), kernel
+  parameters (`src/sysctl/`), network (`src/net/`; `rb-net-ufw` behind
+  the safety net). Details: `docs/rollback.md`.
 - Step 14: risk zone (`src/risk/zone.zig`; `docs/events.md` -> Risk
-  zone; `docs/rollback.md` -> Changes outside the session).
-  - `/etc` by default (`--risk-zone DIR|none`) is pre-copied at start
-    into a pax tar and a manifest, synced before the command starts. A
-    forked child does this while the other start snapshots are taken.
-  - It is rescanned at the session's first touch of a path, at each
-    checkpoint and at the end. What no session event explains becomes an
-    `external` event, its original first copied from the tar into
-    `undo/` (synced). The events' durability is in invariant 1.
-  - Attributed to a daemon client's run, it rolls back as its op.
-    Everything else is reported: removals, unit links, paths another
-    transaction logged, and files over the 1 MiB / 64 MiB caps
-    (`uncaptured`). A crashed session's differences are reported only.
-  - Verified by `rb-external` (drop-ins from `set-property`, replace,
-    `--to`, a concurrent transaction, a crashed session); every
-    scenario's cleanup fails on a stray risk-zone record of its own
-    files (`hgcheck.py stray-externals`).
-  - Cost: `trace -- true` +40–90 ms warm; apache2 install +16% with
-    `--fsync group` (`docs/notes.md` -> Risk-zone pre-copy, The 2b Goal).
-- Step 15: the full crash test (13 failpoints, 21–23 random, 3 without
-  the binary per target) passes on all four targets: every recovery
-  identical to the reference (`docs/notes.md` -> Rollback crash test,
-  step 15, with the four bugs earlier runs found).
-- The 2b Goal (`test/goal/apache2.sh`) passes on all four targets:
-  fingerprint equal, no apache2 process, port 80 free; rollback
-  2.6–3.0 s on Ubuntu, 10.9 s on Debian.
-- The `hostgraph-testpkg` 1.0 → 2.0 upgrade rolls back to 1.0 on all
-  targets (`rb-pkg-upgrade`).
-- The lockout Goal (`test/goal/lockout.sh`) passes on all four targets:
-  SSH cut by ufw in a session, a new connection works after the rollback
-  (`docs/notes.md` -> The 2b lockout Goal). The script now also has a
-  process outside the session add a test table (`inet
-  hg_lockout_outside`) during it and checks that the rollback leaves it;
-  rehearsed on hg-deb13 (passes), not yet run with SSH cut.
+  zone). `/etc` by default is pre-copied at start (pax tar + manifest)
+  and rescanned at the first touch of a path, at checkpoints and at the
+  end; what no session event explains is an `external` event (original
+  copied to `undo/`), rolled back when attributed, else reported.
+  `rb-external`; every scenario fails on a stray outside record of its
+  own files in `/etc` or its scratch dir (`hgcheck.py stray-externals`).
+- Directories the session created (anywhere, also with `--risk-zone
+  none`) are walked at checkpoints and at the end: what a daemon the
+  session started made there is `external` `created` (`under`),
+  attributed by birth time (rule (a): a daemon client's run; rule (b): a
+  unit the session started, whose package lists the directory) and
+  removed by the rollback; anything else keeps the directory, and the
+  conflict says whether an unattributed event or no event names it
+  (`docs/events.md` -> Directories the session created). New subtrees
+  over 1000 entries or 64 MiB are one unattributed event. A directory
+  the session created no longer makes its tree the session's when
+  renamed (dpkg's `.dpkg-new`). Verified by `rb-daemon-dir`
+  (`hostgraph-testpkgd`) and the real nginx repro on hg-sandbox
+  (rollback exit 0, fingerprint equal). End walk: about 2 ms for apache2,
+  87 ms for linux-headers (21 656 paths; 105 ms at a checkpoint)
+  (`docs/notes.md` -> Daemon entries in directories the session created).
+- Step 15: the full crash test passes on all four targets
+  (`docs/notes.md` -> Rollback crash test).
+- The 2b Goal (`test/goal/apache2.sh`) and the lockout Goal
+  (`test/goal/lockout.sh`) pass on all four targets. The lockout script's
+  outside-table check is rehearsed on hg-deb13, not yet run with SSH cut.
 
 ## Does not work
 
@@ -81,35 +66,39 @@ Limits and each section's limits. Relevant now:
 - `rollback.sh` cannot hold dpkg's locks. A hard link's other names that
   the session never named are not restored. `rollback.sh --to N`
   followed by a full `rollback.sh` is a dead end without the binary.
-- A daemon the session started (via PID 1) filling a directory the
-  session created, outside the risk zone, blocks the whole rollback (a
-  conflict that cannot be forced): nginx fills `/var/lib/nginx`. Open
-  (`docs/notes.md` -> Known gaps -> Rollback).
+- Daemon entries in created directories: transactions recorded before
+  the walks, crashed sessions (no end walk) and entries made after the
+  session's end still conflict. A unit failed when the rollback removes
+  its file stays `not-found failed` (`degraded` until `reset-failed`).
 - `syncfs` barriers flush whole filesystems (D10). `rollback.sh` is slow
   on big plans (70–165 s for the crash workload).
 - The boot unit follows the binary that last ran a rollback.
 
 ## Half-done
 
-The demo video (`demo/`, not a roadmap phase; nothing in `src/`). It is
-blocked on the nginx rollback conflict above: the story rolls back an
-nginx install.
+The demo video (`demo/`, not a roadmap phase; nothing in `src/`). Its
+blocker, the nginx rollback conflict, is fixed; the story can be
+rehearsed again. The maintainer has not yet approved the tape and story.
 
 - Written: `demo/tools.sh` (pinned VHS 2, ffmpeg, font, user-local),
   `demo/node.sh` (prepare/finish on the machine), the draft tape
-  `demo/hostgraph.tape`. A rehearsal ran it on hg-sandbox (58.6 s); its
-  rollback stopped at that conflict. Findings: `docs/notes.md` -> Demo video.
+  `demo/hostgraph.tape`. Findings: `docs/notes.md` -> Demo video.
 - Not written: `demo/make.sh`, `demo/out/` in `.gitignore`, `/demo-video`.
-- hg-sandbox is dirty: the rehearsal's session `903282` is not rolled
-  back (nginx installed and failed, `/etc/sysctl.d/99-tuning.conf`,
-  somaxconn, tcp_tw_reuse, `kernel.core_pattern` = `core`,
-  `/var/tmp/hg-demo`). Clean it before any e2e run there.
+- The story's nginx fails its restart, so after its rollback systemd
+  still lists `nginx.service` as failed (Does not work): `node.sh
+  finish` must `reset-failed` it, or the video's end differs from a
+  clean host in `systemctl --failed`.
+- hg-sandbox is clean (session 903282 rolled back with
+  `--skip-conflicts`, its leftovers removed by hand, fingerprint equal
+  to the demo's baseline).
 
 ## Next
 
-1. Phase 3, from the maintainer's plan (`try --confirm`, health checks,
+1. The demo: rehearse the tape again, write `make.sh` and
+   `/demo-video` after the maintainer's OK on the tape and story.
+2. Phase 3, from the maintainer's plan (`try --confirm`, health checks,
    `blame`; `docs/phases/` gets its task file).
-2. Deferred from phase 2 to phase 3 (`docs/notes.md` -> Deferred to
+3. Deferred from phase 2 to phase 3 (`docs/notes.md` -> Deferred to
    phase 3, with the details and measurements):
    - unattended rollback after lost SSH: skip conflicts, restore access
      first;
@@ -120,12 +109,14 @@ nginx install.
    - the boot unit's own copy of the binary;
    - conflict wording for dependent steps ("follows the conflict at");
    - `final` for directories whose ancestor was renamed.
-3. The next lockout run with SSH cut shows the outside table surviving
+4. The next lockout run with SSH cut shows the outside table surviving
    on a real host (agreed window only).
 
 ## Questions
 
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
+- `reset-failed` for a unit whose file the rollback removes, when it was
+  unknown before the session (`docs/notes.md` -> Known gaps)?
 
 ## Run
 
@@ -153,4 +144,5 @@ hostgraph rollback abc123 [--to LABEL] [--dry-run] [--no-units]
 hostgraph recover             # resume interrupted rollbacks
 test/bench/risk-zone.sh 5     # risk-zone pre-copy cost
 test/bench/apt-install.sh apache2 3   # overhead; traced installs undone by rollback (changes the host)
+CHECKPOINT=1 test/bench/apt-install.sh linux-headers-7.0.0-48 3   # with a checkpoint: rescan costs
 ```

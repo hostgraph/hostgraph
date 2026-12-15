@@ -466,6 +466,23 @@ const Gen = struct {
         try g.units();
         try g.sysctl();
         try g.net();
+        // New entries made outside the session that it leaves (not
+        // attributed): a directory holding one says so.
+        try g.w("outside_new() {\n\tcase $1 in\n");
+        var on: std.ArrayList([]const u8) = .empty;
+        var oi = m.outside_new.keyIterator();
+        while (oi.next()) |k| try on.append(g.a, k.*);
+        std.mem.sort([]const u8, on.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        for (on.items) |x| {
+            try g.w("\t");
+            try g.q(x);
+            try g.w(") return 0 ;;\n");
+        }
+        try g.w("\tesac\n\treturn 1\n}\n");
         try g.print("NSTEPS={d}\n", .{p.steps.len});
         try g.print("HAS_FINAL={d}\n", .{@intFromBool(m.has_final)});
         // Crashed sessions: a ctime at or after this changed after the
