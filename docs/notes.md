@@ -1420,8 +1420,8 @@ session changed is a conflict).
 
 ### Deferred to phase 3
 
-What phase 2 left for later, decided with the maintainer; HANDOFF's
-Next lists the same items; 1-6 in the order the maintainer named them:
+What phase 2 left for later, decided with the maintainer (HANDOFF's
+Next points here); 1-6 in the order the maintainer named them:
 
 1. Unattended rollback after lost SSH (access first).
 2. Network rollback of a crashed session.
@@ -1431,6 +1431,13 @@ Next lists the same items; 1-6 in the order the maintainer named them:
 6. Conflict wording for dependent steps.
 7. `final` for directories whose ancestor was renamed (Known gaps -> No
    `final` beneath a later-renamed directory).
+8. Kernel modules, mounts and tc qdiscs: recorded and rolled back like
+   sysctl and the firewall (added by the maintainer before the alpha).
+9. Processes the session left running are stopped by rollback, not only
+   systemd units (added by the maintainer before the alpha).
+
+Open question (not decided): containers a session starts with `docker
+run` are created by dockerd, outside the session's tree; their rollback.
 
 The rest of what is not covered is in Known gaps below and in
 `docs/rollback.md` -> Limits.
@@ -1485,6 +1492,17 @@ The rest of what is not covered is in Known gaps below and in
 - **`final` beneath a later-renamed directory**: see Known gaps; the
   fix (replay the ancestors' later renames at session end) is a capture
   change, so it needs the crash tests again.
+- **Kernel modules, mounts and tc qdiscs.** Today they are neither
+  recorded nor rolled back; a rollback lists them as not covered when
+  the session ran `modprobe`, `insmod`, `rmmod`, `mount`, `umount` or
+  `tc` (`not_covered_cmds` in `src/rollback/model.zig`; Known gaps ->
+  Kernel state outside phase 2). Goal: snapshot and roll them back as
+  sysctl and the firewall are.
+- **Processes the session left running.** Today rollback stops systemd
+  units (Units) and leaves a plain background process the session
+  started (`nohup foo &`) running; a package rollback only names the
+  processes that still map a removed or replaced file. Goal: stop what
+  the session left running, not only units.
 
 Dropped: concurrent syncs (proposal item 3), revisited at steps 9 and 10
 (D10): not needed.
