@@ -415,6 +415,7 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 ```
 src/
   main.zig              # CLI entry, subcommand dispatch
+  version.zig           # release version (`zig build -Dversion=`), the `--version` line
   cmd/supervise.zig     # `trace` and `begin`: options, nested-session refusal, shell choice
   cmd/client.zig        # `checkpoint`, `end`, `_step` (bash hooks): talk to the supervisor
   cmd/view.zig          # `list`, `show`: find transactions, read files, terminal width and locale
@@ -518,6 +519,8 @@ test/
   matrix/targets        # the full matrix: alias or alias@kernel per line
   matrix/boot-kernel.sh # one-shot boot into a kernel (grub-reboot), verified
   machines/provision.sh # bring a freshly created test machine to a known state
+scripts/
+  release.sh            # release artifacts for a tag: tarball + SHA256SUMS in zig-out/release/
 docs/
   HANDOFF.md            # current project state, rewritten at the end of every task
   events.md             # event log format (part of the rollback contract)
@@ -674,6 +677,8 @@ they would test Docker rather than Hostgraph.
 ```
 zig build                        # build zig-out/bin/{hostgraph,hg-testhelper} (x86_64-linux-none)
 zig build -Drelease              # ReleaseSafe build (what remote.sh uses)
+zig build -Dversion=X            # version for --version and meta.json (default 0.1.0-alpha.1-dev)
+scripts/release.sh vX.Y.Z[-PRE]  # tagged HEAD, clean tree: zig-out/release/hostgraph-vX-x86_64-linux.tar.gz + SHA256SUMS
 zig build test                   # unit tests, no root needed, run on the driver
 test/remote.sh hg-sandbox        # all e2e scenarios + leak check on a test machine
 test/remote.sh hg-u24 goal dpkg  # selected scenarios
@@ -689,6 +694,7 @@ test/bench/apt-install.sh [PKG] [RUNS]  # overhead benchmark, on a test machine 
 test/bench/capture-fsync.sh [N] [RUNS]  # fsync cost per capture, on a test machine only
 BENCH_DIR=$(test/bench/loopfs.sh up xfs) test/bench/apt-install.sh   # state dir on XFS (or btrfs); loopfs.sh down xfs after
 hostgraph probe [--json]         # what the running kernel offers
+hostgraph --version              # hostgraph X (x86_64-linux, zig 0.17.1); also `hostgraph version`
 hostgraph trace [--state-dir DIR] [--max-copy-size N] [--fsync group|all] [--fsync-interval MS] [--landlock] [--risk-zone DIR|none]... -- CMD...
 hostgraph begin [same options]   # supervised $SHELL with prompt marker [hgr <short id>]; `exit` ends it
 hostgraph checkpoint LABEL       # inside a session: numbered, synced checkpoint event

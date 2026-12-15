@@ -54,7 +54,7 @@ const userinfo = @import("../userinfo.zig");
 const fsmap = @import("../tx/fsmap.zig");
 const capmeta = @import("../capture/meta.zig");
 
-pub const VERSION = "0.0.0-phase1";
+pub const VERSION = @import("../version.zig").version;
 
 pub const Kind = enum { trace, shell };
 

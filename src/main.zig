@@ -17,7 +17,7 @@ const usage =
     \\  hostgraph end                  inside a shell session: end it
 ++ view.usage_view ++ rollback.usage_rollback ++ rollback.usage_recover ++
     \\  hostgraph probe [--json]
-    \\  hostgraph version
+    \\  hostgraph --version | version
     \\
 ;
 
@@ -33,8 +33,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     const cmd = std.mem.span(args[1]);
     const rest = args[2..];
-    if (std.mem.eql(u8, cmd, "version")) {
-        _ = sys.write(1, session.VERSION ++ "\n") catch {};
+    if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version")) {
+        _ = sys.write(1, @import("version.zig").line ++ "\n") catch {};
         return 0;
     }
     if (std.mem.eql(u8, cmd, "probe")) {

@@ -11,6 +11,16 @@ pub fn build(b: *std.Build) void {
     });
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
 
+    // The release version (`hostgraph --version`, meta.json, rollback.sh).
+    // scripts/release.sh passes the tag without its leading "v".
+    const version = b.option([]const u8, "version", "release version (default 0.1.0-alpha.1-dev)") orelse "0.1.0-alpha.1-dev";
+    for (version) |c| switch (c) {
+        '0'...'9', 'a'...'z', 'A'...'Z', '.', '-', '+' => {},
+        else => std.debug.panic("-Dversion: only [0-9A-Za-z.+-] allowed, got '{s}'", .{version}),
+    };
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", version);
+
     const exe = b.addExecutable(.{
         .name = "hostgraph",
         .root_module = b.createModule(.{
@@ -20,6 +30,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = false,
         }),
     });
+    exe.root_module.addOptions("build_options", build_options);
     const install_exe = b.addInstallArtifact(exe, .{});
     b.getInstallStep().dependOn(&install_exe.step);
     // `hgr`: short name for interactive use, a symlink to the same binary.
@@ -61,6 +72,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    unit.root_module.addOptions("build_options", build_options);
     const run_unit = b.addRunArtifact(unit);
     const test_step = b.step("test", "Run unit tests (no root, any host)");
     test_step.dependOn(&run_unit.step);

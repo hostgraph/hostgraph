@@ -155,3 +155,13 @@ hg("show", "2", code=2)
 hg("show", code=2)
 print("ok")
 PY
+# --version and version: one line, "hostgraph V (x86_64-linux, zig Z)"; V is
+# what meta.json records as the supervisor's version.
+vline=$("$HG_BIN" --version) || die "--version failed"
+[ "$("$HG_BIN" version)" = "$vline" ] || die "version and --version differ"
+case $vline in "hostgraph "*" (x86_64-linux, zig "*")") ;; *) die "--version: $vline" ;; esac
+v=${vline#hostgraph }; v=${v%% *}
+python3 -I - "$STATE/tx/$first/meta.json" "$v" <<'PY' || die "meta.json supervisor.version is not the --version one"
+import json, sys
+assert json.load(open(sys.argv[1]))["supervisor"]["version"] == sys.argv[2]
+PY

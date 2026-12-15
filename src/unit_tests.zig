@@ -2,6 +2,7 @@
 //! (including macOS) without root.
 
 test {
+    _ = @import("version.zig");
     _ = @import("supervisor/filter.zig");
     _ = @import("units/systemd.zig");
     _ = @import("risk/zone.zig");
