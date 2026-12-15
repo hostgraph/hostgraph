@@ -4,10 +4,13 @@
 
 Phase 2 (rollback) is done and accepted: part 2a (steps 1–8, file
 rollback) and part 2b (steps 9–15 and the supervised reinstall). Between
-phases: the repository is being made public for the alpha announcement,
-v0.1.0-alpha.1. Everything for it is committed; the tag, the release
-build and the first push wait for the maintainer. Phase 3 waits for the
-maintainer's plan.
+phases: v0.1.0-alpha.1 is tagged (annotated tag on the commit that holds
+this file) and its artifacts are built by `scripts/release.sh`; the
+repository is not pushed yet (no remote; it goes to
+github.com/hostgraph/hostgraph). The history was rewritten before the
+first push (provider name, a test machine's host name, author e-mail:
+the GitHub noreply address, also this clone's `user.email`). Phase 3
+waits for the maintainer's plan.
 
 ## Works
 
@@ -16,8 +19,8 @@ four targets (85 scenarios; skips: `file_setattr`, `setxattrat`,
 Landlock ABI 1 on the kernels that lack them). It ran on the code of the
 commit "Rollback keeps a created directory at its final name"
 (inferred from the logs' times; the logs record no commit). Since then
-`src/` and `test/` changed only for `--version` (below), checked by
-`show-list` on hg-sandbox. `zig build test` passes.
+`src/` and `test/` changed only for `--version` and a usage line break,
+checked by `show-list` on hg-sandbox. `zig build test` passes.
 
 - Phase 1 (`trace`, `begin`/`end`/`checkpoint`, `list`, `show`;
   `docs/events.md`) and part 2a, file rollback (`docs/rollback.md`).
@@ -85,36 +88,29 @@ Limits and each section's limits. Relevant now:
   removed directory makes the apache2 rollback 10.9 s on Debian 13.
   `rollback.sh` is slow on big plans (70–165 s for the crash workload).
 - The boot unit follows the binary that last ran a rollback.
-- Usage text: no line break after the `hostgraph end` line (cosmetic;
-  left for after the alpha: no code changes beyond `--version`).
 
 ## Half-done
 
-Nothing in the code. The release itself: not tagged, not built from a
-tag, not pushed (no remote). The README's video line is the placeholder
-`https://github.com/user-attachments/assets/REPLACE-ME`, replaced by the
-maintainer after uploading the MP4 on GitHub.
+Nothing in the code. Not pushed. The README's video line is the
+placeholder `https://github.com/user-attachments/assets/REPLACE-ME`,
+replaced by the maintainer after uploading the MP4 on GitHub (a commit
+after the tag, or before a re-tag).
 
 ## Next
 
-1. Maintainer: decide on the history rewrite proposed in the release
-   audit (provider name, a test machine's host name, author e-mail);
-   only possible before the first push.
-2. Tag and build: `git tag -a v0.1.0-alpha.1 -m "hostgraph
-   v0.1.0-alpha.1"`, `scripts/release.sh v0.1.0-alpha.1`; upload the
-   tarball and `SHA256SUMS` to the GitHub release.
-3. On GitHub: enable private vulnerability reporting (SECURITY.md relies
+1. Push `main` and the tag; upload `zig-out/release/` (tarball and
+   `SHA256SUMS`) to the GitHub release v0.1.0-alpha.1.
+2. On GitHub: enable private vulnerability reporting (SECURITY.md relies
    on it), upload `docs/assets/social-preview.png` as the social
    preview, replace the README's video URL.
-4. Phase 3, from the maintainer's plan (`try --confirm`, health checks,
+3. Phase 3, from the maintainer's plan (`try --confirm`, health checks,
    `blame`; `docs/phases/` gets its task file), with what phase 2
    deferred (`docs/notes.md` -> Deferred to phase 3, items 1–9).
-5. The next lockout run with SSH cut shows the outside table surviving
+4. The next lockout run with SSH cut shows the outside table surviving
    on a real host (agreed window only).
 
 ## Questions
 
-- History rewrite before the first push (see Next 1).
 - Containers a session starts with `docker run` (created by dockerd,
   outside the session): roll them back, and how? Open.
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
