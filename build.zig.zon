@@ -1,6 +1,6 @@
 .{
     .name = .hostgraph,
-    .version = "0.0.0",
+    .version = "0.1.0-alpha.1",
     .fingerprint = 0x8a2df2a5d6aab17c,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},

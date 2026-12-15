@@ -15,6 +15,7 @@ const usage =
 ++ supervise.usage_trace ++
     \\  hostgraph checkpoint LABEL     inside a session: mark a point
     \\  hostgraph end                  inside a shell session: end it
+    \\
 ++ view.usage_view ++ rollback.usage_rollback ++ rollback.usage_recover ++
     \\  hostgraph probe [--json]
     \\  hostgraph --version | version
