@@ -152,10 +152,10 @@ for how in binary sh; do
     expect "directory holds moved-in, made outside the session and not attributed to it (kept)" "4 $how"
     rbrun $how $TX --skip-conflicts
     [ $RC = 4 ] || { cat "$S/rb.out"; die "4 $how: --skip-conflicts exit $RC, want 4"; }
-    # Kept where the rollback left it: dpkg's rename is undone before
-    # the removal that conflicts.
-    [ ! -e $D ] && [ "$(ls -A $D.dpkg-new)" = moved-in ] || { ls -la $D $D.dpkg-new || true; die "4 $how: want $D.dpkg-new with moved-in alone"; }
-    rm -rf $D.dpkg-new
+    # Kept at its name at the session's end, not dpkg's temporary one
+    # (a reinstall would delete that tree: docs/notes.md).
+    [ ! -e $D.dpkg-new ] && [ "$(ls -A $D)" = moved-in ] || { ls -la $D $D.dpkg-new || true; die "4 $how: want $D with moved-in alone"; }
+    rm -rf $D
     state | diff "$S/before" - || die "4 $how: not as before"
 done
 

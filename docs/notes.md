@@ -1845,11 +1845,22 @@ Rollback (phase 2, step 3):
   reset-failed` after the daemon-reload for the failed states the
   session left (`docs/rollback.md` -> Units, item 6; `rb-daemon-dir`
   cases 7 and 9).
-- **Logs stay at dpkg's temporary name.** A log directory dpkg made
-  (`/var/log/nginx.dpkg-new`, renamed to `/var/log/nginx`) is moved back
-  by the rollback's undo of the rename, then kept (log class, never
-  removed: invariant 10), so `/var/log/nginx.dpkg-new` is left. By
-  design; worth a word in the report.
+- **Fixed: kept directories stayed under dpkg's temporary name.** A
+  directory dpkg made (`/var/log/nginx.dpkg-new`, renamed to
+  `/var/log/nginx`) was moved back by the rollback's undo of the rename,
+  then kept: by class (logs, invariant 10) or because its removal was
+  skipped (`--skip-conflicts` left `/var/lib/nginx.dpkg-new` on
+  hg-sandbox). That name is worse than useless: dpkg 1.23.7 (hg-sandbox,
+  Ubuntu 26.04), unpacking a package whose directory `<path>` is new,
+  finds an existing `<path>.dpkg-new`, its `rmdir` fails with ENOTEMPTY,
+  and a child it forks then removes the whole tree (`unlinkat` of every
+  entry, files included) before its own `mkdir <path>.dpkg-new`
+  (reproduced with `hostgraph-testpkgd` and `strace -f`: a file and a
+  subdirectory planted in `/var/lib/hostgraph-testpkgd.dpkg-new` were
+  deleted by `dpkg -i`). So a reinstall would have deleted the logs the
+  rollback kept. Now a directory the session created stays at its final
+  name unless a pre-session object needs one of its names or it held one
+  (`docs/rollback.md` -> The plan, Order); kept, it is `/var/log/nginx`.
 
 Rollback resume (phase 2, step 4):
 

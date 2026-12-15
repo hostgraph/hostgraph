@@ -100,11 +100,20 @@ original at a name where an earlier step of the plan puts O counts as
 that step's copy, so a later `unlink` or `remove` of O there removes it.
 The order:
 
-1. **Structure**, newest event first: session-created files are removed
-   where they are at the end (no moves for them); session-created
-   directories are moved back like originals and removed, empty, at
-   their create; renamed originals are moved back; removed originals are
-   recreated. "Remove X at P, then put O back at P" (nothing in between
+1. **Structure**, newest event first: objects the session created are
+   removed (or kept, by path class) where they are at the end, files and
+   directories alike, with no moves for them; renamed originals are
+   moved back; removed originals are recreated. A directory the session
+   created stays at its name at the session's end (dpkg's `d.dpkg-new ->
+   d`: it is removed, or kept, as `d`) unless it must move back along its
+   renames, as an original does: when a step for an earlier event puts a
+   pre-session object at or beneath a name it had (or where it is),
+   needs such a name free, or moves a pre-session object out of it (`mkdir
+   n; mv f n/; mv n m`: f moves back from `n/f`), and when in doubt (its
+   identity was never learned, the session has no `final` events, or it
+   took part in an exchange). The plan is built again for each directory
+   found to need it. With `--to N`, a directory created before checkpoint
+   N is an original of the range: renamed after N, it is moved back. "Remove X at P, then put O back at P" (nothing in between
    touching P) becomes one atomic `replace`, so P is never missing. So
    does putting O back at P where a session-created file X ended up
    that rollback removes anyway (a move back displaces X): debconf's
@@ -1022,6 +1031,11 @@ what it leaves as it is and what it does not cover.
   network state (step 13).
 - `syncfs` barriers make a rollback slow on a host with heavy unrelated
   writes (Batches).
+- A rollback begun by a binary before the directory rule above (one that
+  moved a session-created directory back to its create-time name) and
+  resumed by a later binary: the later plan removes the directory at its
+  final name, finds it absent there and counts the step as done; the
+  directory stays at its create-time name (e.g. `x.dpkg-new`).
 - After a rollback `rollback.sh` finished, a later rollback treats paths
   the script changed in its last few milliseconds (the coarse-clock
   window before its end) as changed after it: conflicts there are

@@ -315,6 +315,9 @@ Rules:
   **directory** is moved back along its renames and removed, empty, at its
   create event: it may hold pre-session objects (`mkdir n; mv f n/; mv n
   m`), and their moves back need the directory at the path it had then.
+  (Changed after phase 2: such a directory now stays at its final name
+  unless a pre-session object needs one of its names or it held one;
+  `docs/rollback.md` -> The plan.)
 - **Order.** Structural steps (move, recreate, replace, remove, unlink,
   exchange) in reverse event order; then content and metadata `restore`
   of pre-session objects still in place, files first, then directories

@@ -29,12 +29,13 @@
 //! logged syscall that then failed); a step where neither holds is a
 //! conflict.
 //!
-//! Rules (phase-2.md): session-created non-directories get no structural
-//! inverses, they are removed where they are at the end; a session-created
-//! directory is moved back (it may hold pre-session objects that later
-//! steps move out) and removed, empty, at its create event. Content and
-//! metadata are restored after all structural steps, directories deepest
-//! first. Removing a session file at P followed by putting the original
+//! Rules (phase-2.md): session-created objects get no structural inverses,
+//! they are removed (or kept, by class) where they are at the end. A
+//! session-created directory is moved back along its renames only where
+//! it must be (`Builder.stay`): when a pre-session object needs a name it
+//! had, or it held one, or when in doubt (no identity, no `final`, an
+//! exchange, a rename over another object). Content and metadata are
+//! restored after all structural steps, directories deepest first. Removing a session file at P followed by putting the original
 //! back at P is one atomic `replace` (or a move over it). When the original
 //! at P cannot be put back, the session's object there stays. Never-restored
 //! classes (log, runtime, shell history, cache, app-data) and the state dir
@@ -187,6 +188,23 @@ const Builder = struct {
     steps: std.ArrayList(Step) = .empty,
     left: std.ArrayList(Left) = .empty,
     left_seen: std.StringHashMapUnmanaged(void) = .empty,
+    /// Per object: a session-created directory that may stay at its name
+    /// at the session's end instead of being moved back along its renames
+    /// (`eligible`, minus those an earlier pass found must move back).
+    stay: []const bool,
+    /// Directories whose renames this pass skipped. `vname`: the name each
+    /// had at the point of the reverse replay (the replay's `cur` no
+    /// longer holds it), until the replay passes its create; `ppos`: where
+    /// it is in the plan, its name at the session's end (whether a step
+    /// removes it or not: a skipped remove leaves it there). Ancestors'
+    /// moves back update both.
+    pinned: std.ArrayList(u32) = .empty,
+    vname: []?[]const u8,
+    ppos: []?[]const u8,
+    /// Pinned directories a step of an earlier event needs moved back
+    /// (a pre-session object at or beneath a name they had then): the plan
+    /// is built again with them moved back.
+    unpin: std.ArrayList(u32) = .empty,
 
     fn set(b: *Builder, p: []const u8, o: u32) !void {
         const g = try b.cur.getOrPut(b.a, p);
@@ -254,6 +272,31 @@ const Builder = struct {
         for (moved.items) |mv| b.clear(mv.old);
         for (moved.items) |mv| try b.set(mv.new, mv.obj);
         for (fr.items) |f| try b.fresh.put(b.a, f.new, f.obj);
+        for (b.pinned.items) |o| inline for (.{ "vname", "ppos" }) |f| {
+            if (@field(b, f)[o]) |v| {
+                if (std.mem.eql(u8, v, from)) {
+                    @field(b, f)[o] = to;
+                } else if (model.isBeneath(v, from)) @field(b, f)[o] = try std.mem.concat(b.a, u8, &.{ to, v[from.len..] });
+            }
+        };
+    }
+
+    /// A step that puts a pre-session object at `p`, needs `p` free, or
+    /// takes an object from `p`: if `p` is, holds or lies beneath a pinned
+    /// directory (a name it had then, or where it is), that directory must
+    /// be moved back after all (`unpin`). Except where `p` is the source of
+    /// a move, or beneath one (`carried`): the directory moves along.
+    fn needName(b: *Builder, p: []const u8, carried: []const []const u8) !void {
+        for (b.pinned.items) |o| inline for (.{ "vname", "ppos" }) |f| {
+            if (@field(b, f)[o]) |v| if (related(p, v) and !carriedBy(v, carried)) {
+                if (std.mem.indexOfScalar(u32, b.unpin.items, o) == null) try b.unpin.append(b.a, o);
+            };
+        };
+    }
+
+    fn carriedBy(v: []const u8, carried: []const []const u8) bool {
+        for (carried) |c| if (std.mem.eql(u8, v, c) or model.isBeneath(v, c)) return true;
+        return false;
     }
 
     fn leave(b: *Builder, path: []const u8, step: u32, why: Left.Why, detail: []const u8) !void {
@@ -346,6 +389,7 @@ const Builder = struct {
                 // A name the session added to an existing object.
                 if (!try b.mayRemoveCreated(path, e.seq)) return b.leave(path, e.step, .class, pathclass.classify(path).name());
                 if (b.cur.get(path) != null) {
+                    try b.needName(path, &.{});
                     try b.add(.{ .kind = .unlink, .path = path, .obj = o, .of = e.seq, .step = e.step });
                     b.clear(path);
                 }
@@ -354,6 +398,8 @@ const Builder = struct {
                 if (ob.origin == .created) return;
                 if (!try b.mayRestore(o, e.step) or !try b.haveOriginal(o, e.step, true))
                     return b.add(.{ .kind = .keep, .path = path, .obj = o, .of = e.seq, .step = e.step });
+                // Only a step that puts the original back needs the name.
+                try b.needName(path, &.{});
                 if (b.displaceable(path, o)) |x| {
                     try b.add(.{ .kind = .replace, .path = path, .obj = o, .displaces = x, .of = e.seq, .step = e.step });
                     b.clear(path);
@@ -365,11 +411,25 @@ const Builder = struct {
             .rename => {
                 const to = e.to orelse return;
                 if (Value.boolean(e.raw.get("exchange"))) {
+                    try b.needName(path, &.{});
+                    try b.needName(to, &.{});
                     try b.add(.{ .kind = .exchange, .path = path, .from = to, .obj = o, .other = e.to_obj, .of = e.seq, .step = e.step });
                     const tmp = try std.fmt.allocPrint(b.a, "\x00xchg{d}", .{e.seq});
                     try b.moveTree(to, tmp);
                     try b.moveTree(path, to);
                     try b.moveTree(tmp, path);
+                    return;
+                }
+                // A directory the session created stays where the session
+                // left it: its entries (and its removal or its being kept)
+                // follow it there (`where`). The name it had before this
+                // rename is kept for the steps of earlier events.
+                if (ob.origin == .created and b.stay[o] and b.where[o] != null) {
+                    if (b.ppos[o] == null) {
+                        try b.pinned.append(b.a, o);
+                        b.ppos[o] = b.where[o];
+                    }
+                    b.vname[o] = path;
                     return;
                 }
                 const back = if (ob.origin == .created)
@@ -378,6 +438,11 @@ const Builder = struct {
                     try b.mayRestore(o, e.step);
                 if (back) {
                     const src = if (b.cur.get(to) == o) to else (b.where[o] orelse to);
+                    // Out of a pinned directory (it held this object), or
+                    // into one: it must be moved back too.
+                    try b.needName(src, &.{src});
+                    try b.needName(to, &.{to});
+                    try b.needName(path, &.{ src, to });
                     const x = b.displaceable(path, o);
                     try b.add(.{ .kind = .move, .path = path, .from = src, .obj = o, .displaces = x, .of = e.seq, .step = e.step });
                     if (x != null) b.clear(path);
@@ -391,6 +456,7 @@ const Builder = struct {
                     if (!back and b.cur.get(to) == o) b.clear(to);
                     return;
                 }
+                try b.needName(to, &.{});
                 if (!back and b.cur.get(to) == o) {
                     try b.add(.{ .kind = .replace, .path = to, .obj = r, .displaces = o, .of = e.seq, .step = e.step });
                     b.clear(to);
@@ -424,6 +490,9 @@ const Builder = struct {
     }
 
     fn undoCreate(b: *Builder, e: *const model.Ev, o: u32) !void {
+        // Before its create it had no name; where it ends (`ppos`) still
+        // counts for earlier events.
+        b.vname[o] = null;
         const p = b.where[o] orelse return; // replaced or removed in the session
         if (!try b.mayRemoveCreated(p, e.seq)) {
             if (b.m.underStateDir(p)) return b.leave(p, e.step, .state_dir, "");
@@ -660,6 +729,39 @@ fn deepestFirst(_: void, x: Step, y: Step) bool {
 /// The plan lives in the model's arena (freed by `Model.deinit`).
 pub fn plan(m: *Model, opts: Options) Error!Plan {
     _ = opts;
+    const stay = try eligible(m);
+    // Each pass that finds a directory it must move back after all builds
+    // the plan again without letting it stay (at most once per directory).
+    while (true) {
+        const r = try pass(m, stay);
+        if (r.unpin.len == 0) return r.plan;
+        for (r.unpin) |o| stay[o] = false;
+    }
+}
+
+/// Session-created directories that may stay at their name at the
+/// session's end (docs/rollback.md -> The plan): not when in doubt
+/// (identity never learned, no `final` events, part of an exchange), nor
+/// one renamed over another object (that object is put back at the name).
+fn eligible(m: *Model) ![]bool {
+    const n = m.objs.items.len;
+    const out = try m.alloc().alloc(bool, n);
+    for (m.objs.items, 0..) |ob, i| out[i] = ob.origin == .created and std.mem.eql(u8, ob.kind, "dir") and ob.id != null and m.has_final;
+    for (m.events) |e| {
+        if (e.eff != .rename) continue;
+        if (Value.boolean(e.raw.get("exchange"))) {
+            if (e.obj) |o| out[o] = false;
+            if (e.to_obj) |o| out[o] = false;
+        } else if (e.to_obj != null) {
+            if (e.obj) |o| out[o] = false;
+        }
+    }
+    return out;
+}
+
+const Pass = struct { plan: Plan, unpin: []const u32 };
+
+fn pass(m: *Model, stay: []const bool) Error!Pass {
     const al = m.alloc();
     const n = m.objs.items.len;
     var b = Builder{
@@ -668,10 +770,15 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
         .where = try al.alloc(?[]const u8, n),
         .nnames = try al.alloc(u32, n),
         .recreated = try al.alloc(bool, n),
+        .stay = stay,
+        .vname = try al.alloc(?[]const u8, n),
+        .ppos = try al.alloc(?[]const u8, n),
     };
     @memset(b.where, null);
     @memset(b.nnames, 0);
     @memset(b.recreated, false);
+    @memset(b.vname, null);
+    @memset(b.ppos, null);
     // In byte order, so an object with several names starts with the same
     // `where` on every run (its original name wins anyway).
     var names: std.ArrayList([]const u8) = .empty;
@@ -725,7 +832,7 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
             };
         }
     }
-    return .{ .steps = b.steps.items, .left = b.left.items, .start = start };
+    return .{ .plan = .{ .steps = b.steps.items, .left = b.left.items, .start = start }, .unpin = b.unpin.items };
 }
 
 // ------------------------------------------------------------------ text
@@ -1218,6 +1325,246 @@ test "plan: pre-session file moved into a new directory that is renamed" {
         \\the session did not end cleanly (no final events): changes from seq 3 (2026-12-10 09:15:03 UTC) on are judged by identity and ctime
         \\
     , txt);
+}
+
+/// `final` events: path, object number, kind ("" for absent).
+fn finalEvs(l: *TestLog, fs: []const [3][]const u8) !void {
+    for (fs) |f| {
+        if (f[2].len == 0) {
+            try l.ev(0, try std.fmt.allocPrint(l.a, "\"op\":\"final\",\"path\":\"{s}\",\"state\":null,\"before\":null,\"after\":null", .{f[0]}));
+            continue;
+        }
+        const n = try std.fmt.parseInt(u32, f[1], 10);
+        try l.ev(0, try std.fmt.allocPrint(l.a, "\"op\":\"final\",\"path\":\"{s}\",\"id\":{s},\"state\":{{\"kind\":\"{s}\"}},\"before\":null,\"after\":null", .{ f[0], try l.id(n, f[2]), f[2] }));
+    }
+}
+
+/// mkdir P and its identity (object n).
+fn mkdirEv(l: *TestLog, step: u32, p: []const u8, n: u32) !void {
+    const seq = l.seq;
+    try l.ev(step, try std.fmt.allocPrint(l.a, "\"op\":\"mkdir\",\"path\":\"{s}\",\"before\":null,\"after\":null", .{p}));
+    try l.ev(step, try std.fmt.allocPrint(l.a, "\"op\":\"identity\",\"path\":\"{s}\",\"id\":{s},\"of\":{d},\"before\":null,\"after\":null", .{ p, try l.id(n, "dir"), seq }));
+}
+
+fn createEv(l: *TestLog, step: u32, p: []const u8, n: u32) !void {
+    const seq = l.seq;
+    try l.ev(step, try std.fmt.allocPrint(l.a, "\"op\":\"create\",\"path\":\"{s}\",\"before\":null,\"after\":null", .{p}));
+    try l.ev(step, try std.fmt.allocPrint(l.a, "\"op\":\"identity\",\"path\":\"{s}\",\"id\":{s},\"of\":{d},\"before\":null,\"after\":null", .{ p, try l.id(n, "file"), seq }));
+}
+
+/// rename of an object the session created (object n).
+fn renameNew(l: *TestLog, step: u32, from: []const u8, to: []const u8, n: u32, kind: []const u8) !void {
+    try l.ev(step, try std.fmt.allocPrint(l.a, "\"op\":\"rename\",\"path\":\"{s}\",\"to\":\"{s}\",\"id\":{s},\"prior\":0,\"to_before\":null,\"before\":null,\"after\":null", .{ from, to, try l.id(n, kind) }));
+}
+
+/// rename of a pre-session object (object n, first touch).
+fn renamePre(l: *TestLog, step: u32, from: []const u8, to: []const u8, n: u32, kind: []const u8) !void {
+    try l.ev(step, try std.fmt.allocPrint(l.a, "\"op\":\"rename\",\"path\":\"{s}\",\"to\":\"{s}\",\"id\":{s},\"to_before\":null,\"before\":{s},\"after\":null", .{ from, to, try l.id(n, kind), try l.before(n, kind, if (std.mem.eql(u8, kind, "dir")) "" else "x0") }));
+}
+
+fn planText(t: anytype, log: []const u8, range: model.Range) ![]const u8 {
+    const m = try model.loadRange(t.allocator, model.test_meta, log, range);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    const txt = try render(t.allocator, m, p, null);
+    defer t.allocator.free(txt);
+    // The header names the transaction; the steps are what matters here.
+    const i = std.mem.indexOfScalar(u8, txt, '\n').? + 1;
+    return std.heap.page_allocator.dupe(u8, txt[i..]);
+}
+
+test "plan: a directory the session created stays at its final name (dpkg's .dpkg-new)" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var l = TestLog{ .a = arena.allocator() };
+    // dpkg: mkdir d.dpkg-new, rename to d, a file in it the same way; a
+    // log directory made the same way.
+    try mkdirEv(&l, 1, "/e/d.dpkg-new", 1);
+    try renameNew(&l, 1, "/e/d.dpkg-new", "/e/d", 1, "dir");
+    try createEv(&l, 1, "/e/d/f.dpkg-new", 2);
+    try renameNew(&l, 1, "/e/d/f.dpkg-new", "/e/d/f", 2, "file");
+    try mkdirEv(&l, 1, "/var/log/x.dpkg-new", 3);
+    try renameNew(&l, 1, "/var/log/x.dpkg-new", "/var/log/x", 3, "dir");
+    try finalEvs(&l, &.{ .{ "/e/d", "1", "dir" }, .{ "/e/d/f", "2", "file" }, .{ "/var/log/x", "3", "dir" }, .{ "/e/d.dpkg-new", "", "" }, .{ "/var/log/x.dpkg-new", "", "" } });
+    const txt = try planText(t, l.buf.items, .{});
+    defer std.heap.page_allocator.free(txt);
+    try t.expectEqualStrings(
+        \\step 1
+        \\  remove    /e/d/f  (new in the session)
+        \\  remove    /e/d  (new in the session)
+        \\left as they are:
+        \\  /var/log/x  (log, never restored)
+        \\
+    , txt);
+}
+
+test "plan: a new directory that held a pre-session object, or took its name, is moved back" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        // mkdir n; mv f n/f; mv n m: f moves back out of n, so n goes back
+        // to its name first.
+        var l = TestLog{ .a = a };
+        try mkdirEv(&l, 1, "/e/n", 1);
+        try renamePre(&l, 1, "/e/f", "/e/n/f", 2, "file");
+        try renameNew(&l, 1, "/e/n", "/e/m", 1, "dir");
+        try finalEvs(&l, &.{ .{ "/e/m", "1", "dir" }, .{ "/e/m/f", "2", "file" }, .{ "/e/n", "", "" }, .{ "/e/f", "", "" } });
+        const txt = try planText(t, l.buf.items, .{});
+        defer std.heap.page_allocator.free(txt);
+        try t.expectEqualStrings(
+            \\step 1
+            \\  move back /e/m -> /e/n
+            \\  move back /e/n/f -> /e/f
+            \\  remove    /e/n  (new in the session)
+            \\
+        , txt);
+    }
+    {
+        // mv x x.old; mkdir x.new; mv x.new x: the original needs x back.
+        var l = TestLog{ .a = a };
+        try renamePre(&l, 1, "/e/x", "/e/x.old", 1, "dir");
+        try mkdirEv(&l, 1, "/e/x.new", 2);
+        try renameNew(&l, 1, "/e/x.new", "/e/x", 2, "dir");
+        try finalEvs(&l, &.{ .{ "/e/x", "2", "dir" }, .{ "/e/x.old", "1", "dir" }, .{ "/e/x.new", "", "" } });
+        const txt = try planText(t, l.buf.items, .{});
+        defer std.heap.page_allocator.free(txt);
+        try t.expectEqualStrings(
+            \\step 1
+            \\  move back /e/x -> /e/x.new
+            \\  remove    /e/x.new  (new in the session)
+            \\  move back /e/x.old -> /e/x
+            \\
+        , txt);
+    }
+    {
+        // No identity learned for it: moved back, when in doubt.
+        var l = TestLog{ .a = a };
+        try l.ev(1, "\"op\":\"mkdir\",\"path\":\"/e/u.tmp\",\"before\":null,\"after\":null");
+        try l.ev(1, "\"op\":\"identity\",\"path\":\"/e/u.tmp\",\"id\":null,\"of\":0,\"reason\":\"gone\",\"before\":null,\"after\":null");
+        try l.ev(1, "\"op\":\"rename\",\"path\":\"/e/u.tmp\",\"to\":\"/e/u\",\"prior\":0,\"to_before\":null,\"before\":null,\"after\":null");
+        try finalEvs(&l, &.{ .{ "/e/u.tmp", "", "" } });
+        const txt = try planText(t, l.buf.items, .{});
+        defer std.heap.page_allocator.free(txt);
+        try t.expect(std.mem.indexOf(u8, txt, "move back /e/u -> /e/u.tmp") != null);
+    }
+}
+
+test "plan: a new directory renamed over a pre-session one, and one kept by class over a removed original" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        // mkdir x.new; mv -T x.new x (x: an empty pre-session directory).
+        var l = TestLog{ .a = a };
+        try mkdirEv(&l, 1, "/e/x.new", 2);
+        try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/x.new\",\"to\":\"/e/x\",\"id\":{s},\"prior\":0,\"to_before\":{s},\"to_id\":{s},\"before\":null,\"after\":null", .{ try l.id(2, "dir"), try l.before(1, "dir", ""), try l.id(1, "dir") }));
+        try finalEvs(&l, &.{ .{ "/e/x", "2", "dir" }, .{ "/e/x.new", "", "" } });
+        const txt = try planText(t, l.buf.items, .{});
+        defer std.heap.page_allocator.free(txt);
+        try t.expectEqualStrings(
+            \\step 1
+            \\  move back /e/x -> /e/x.new
+            \\  recreate  /e/x  (removed in the session)
+            \\  remove    /e/x.new  (new in the session)
+            \\
+        , txt);
+    }
+    {
+        // A package purged and installed again: its pre-session log
+        // directory removed, a new one made by dpkg. The original is
+        // never restored (log), so the new one stays at its name, kept.
+        var l = TestLog{ .a = a };
+        try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rmdir\",\"path\":\"/var/log/app\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "dir"), try l.before(1, "dir", "") }));
+        try mkdirEv(&l, 2, "/var/log/app.dpkg-new", 2);
+        try renameNew(&l, 2, "/var/log/app.dpkg-new", "/var/log/app", 2, "dir");
+        try finalEvs(&l, &.{ .{ "/var/log/app", "2", "dir" }, .{ "/var/log/app.dpkg-new", "", "" } });
+        const txt = try planText(t, l.buf.items, .{});
+        defer std.heap.page_allocator.free(txt);
+        try t.expectEqualStrings(
+            \\left as they are:
+            \\  /var/log/app  (log, never restored)
+            \\
+        , txt);
+    }
+}
+
+test "plan: a new directory beneath a pre-session directory the session renamed" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        // mkdir p/d.new; mv p/d.new p/d; mv p q
+        var l = TestLog{ .a = a };
+        try mkdirEv(&l, 1, "/e/p/d.new", 2);
+        try renameNew(&l, 1, "/e/p/d.new", "/e/p/d", 2, "dir");
+        try renamePre(&l, 2, "/e/p", "/e/q", 1, "dir");
+        try finalEvs(&l, &.{ .{ "/e/q", "1", "dir" }, .{ "/e/q/d", "2", "dir" }, .{ "/e/p", "", "" } });
+        const txt = try planText(t, l.buf.items, .{});
+        defer std.heap.page_allocator.free(txt);
+        try t.expectEqualStrings(
+            \\step 2
+            \\  move back /e/q -> /e/p
+            \\step 1
+            \\  remove    /e/p/d  (new in the session)
+            \\
+        , txt);
+    }
+    {
+        // mv p q; mkdir q/d.new; mv q/d.new q/d
+        var l = TestLog{ .a = a };
+        try renamePre(&l, 1, "/e/p", "/e/q", 1, "dir");
+        try mkdirEv(&l, 2, "/e/q/d.new", 2);
+        try renameNew(&l, 2, "/e/q/d.new", "/e/q/d", 2, "dir");
+        try finalEvs(&l, &.{ .{ "/e/q", "1", "dir" }, .{ "/e/q/d", "2", "dir" }, .{ "/e/p", "", "" } });
+        const txt = try planText(t, l.buf.items, .{});
+        defer std.heap.page_allocator.free(txt);
+        try t.expectEqualStrings(
+            \\step 2
+            \\  remove    /e/q/d  (new in the session)
+            \\step 1
+            \\  move back /e/q -> /e/p
+            \\
+        , txt);
+    }
+}
+
+test "plan --to: a directory created before the checkpoint and renamed after it is moved back like an original" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = TestLog{ .a = a };
+    try mkdirEv(&l, 1, "/e/d.new", 1);
+    try mkdirEv(&l, 1, "/e/c.new", 3);
+    try l.ev(2, "\"op\":\"checkpoint\",\"path\":null,\"n\":1,\"label\":\"cp\",\"before\":null,\"after\":null"); // 4
+    try renamePre(&l, 3, "/e/d.new", "/e/d", 1, "dir");
+    try mkdirEv(&l, 3, "/e/n.new", 2);
+    try renameNew(&l, 3, "/e/n.new", "/e/n", 2, "dir");
+    try finalEvs(&l, &.{ .{ "/e/d", "1", "dir" }, .{ "/e/n", "2", "dir" }, .{ "/e/c.new", "3", "dir" }, .{ "/e/d.new", "", "" }, .{ "/e/n.new", "", "" } });
+    const to = try planText(t, l.buf.items, .{ .after = 4 });
+    defer std.heap.page_allocator.free(to);
+    try t.expectEqualStrings(
+        \\step 3
+        \\  remove    /e/n  (new in the session)
+        \\  move back /e/d -> /e/d.new
+        \\
+    , to);
+    // The full rollback: both stay where the session left them.
+    const full = try planText(t, l.buf.items, .{});
+    defer std.heap.page_allocator.free(full);
+    try t.expectEqualStrings(
+        \\step 3
+        \\  remove    /e/n  (new in the session)
+        \\step 1
+        \\  remove    /e/c.new  (new in the session)
+        \\  remove    /e/d  (new in the session)
+        \\
+    , full);
 }
 
 test "plan: refusals (none for the package database)" {
