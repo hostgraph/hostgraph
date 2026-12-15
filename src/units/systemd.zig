@@ -70,6 +70,10 @@ pub const Unit = struct {
     active: []const u8,
     sub: []const u8,
 
+    pub fn isFailed(u: Unit) bool {
+        return std.mem.eql(u8, u.active, "failed");
+    }
+
     pub fn isActive(u: Unit) bool {
         return std.mem.eql(u8, u.active, "active") or std.mem.eql(u8, u.active, "reloading") or
             std.mem.eql(u8, u.active, "activating") or std.mem.eql(u8, u.active, "refreshing");
@@ -89,6 +93,10 @@ pub const Snapshot = struct {
 
     pub fn active(s: Snapshot, name: []const u8) bool {
         return if (s.unit(name)) |u| u.isActive() else false;
+    }
+
+    pub fn failed(s: Snapshot, name: []const u8) bool {
+        return if (s.unit(name)) |u| u.isFailed() else false;
     }
 };
 
@@ -270,7 +278,7 @@ pub fn save(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: [*:0]const u8) ?[]con
 
 // ------------------------------------------------------------ plan
 
-pub const Kind = enum { stop, mask, unmask, enable, disable, start, restart };
+pub const Kind = enum { stop, mask, unmask, enable, disable, start, restart, reset_failed };
 
 pub const Action = struct {
     kind: Kind,
@@ -330,6 +338,11 @@ pub const Plan = struct {
     reload: bool = false,
     /// After the file steps and the reload, in order.
     enablement: []const Action = &.{},
+    /// After the reload, before the enablement and starts: candidates for
+    /// `reset-failed`, units the session left failed (or whose unit file
+    /// goes), not failed in the state rolled back to; each is reset only
+    /// if failed when its turn comes (and shown only if failed now).
+    reset_failed: []const Action = &.{},
     start: []const Action = &.{},
     /// Candidates for a restart are decided live (`affected`).
     left: []const Left = &.{},
@@ -337,7 +350,7 @@ pub const Plan = struct {
     after_reboot: bool = false,
 
     pub fn empty(p: Plan) bool {
-        return p.stop.len == 0 and p.disable.len == 0 and !p.reload and p.enablement.len == 0 and p.start.len == 0;
+        return p.stop.len == 0 and p.disable.len == 0 and !p.reload and p.enablement.len == 0 and p.start.len == 0 and p.reset_failed.len == 0;
     }
 };
 
@@ -480,6 +493,20 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
             en.items[en.items.len - 1].had = got;
         }
     }
+    // Failed states the session left: a unit failed at the session's end
+    // (in a chain or a crashed session: now) that the session named, or
+    // whose unit file goes (systemd keeps it as `not-found failed`), and
+    // that was not failed in the state rolled back to. Only in the
+    // session's boot. A unit that failed after the session is not reset:
+    // that failure is not the session's.
+    var rf: std.ArrayList(Action) = .empty;
+    if (in.same_boot) for (names.keys()) |u| {
+        if (!actedType(u) or in.before.failed(u)) continue;
+        const gone = in.removed.contains(u);
+        if (!gone and !(in.named.contains(u) and end.failed(u))) continue;
+        try rf.append(a, .{ .kind = .reset_failed, .unit = u, .reason = "failed during the session" });
+    };
+    p.reset_failed = rf.items;
     p.stop = stop.items;
     p.start = start.items;
     var dis: std.ArrayList(Action) = .empty;
@@ -692,6 +719,48 @@ test "plan: stop what the session started, start what it stopped, D6" {
     try T.expectEqualStrings("a.service", p3.stop[0].unit);
     try T.expectEqual(@as(usize, 1), p3.start.len); // b
     try T.expectEqual(@as(usize, 0), p3.left.len);
+}
+
+test "plan: reset the failed state the session left" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const u = struct {
+        fn mk(n: []const u8, act: []const u8) Unit {
+            return .{ .name = n, .load = "loaded", .active = act, .sub = "x" };
+        }
+    };
+    // a: named, failed at the end; b: named, failed before too; c: failed
+    // at the end, not named; d: named, fine at the end (failed later);
+    // new: its unit file goes; old: failed before, its file goes.
+    const before = Snapshot{ .units = &.{ u.mk("a.service", "inactive"), u.mk("b.service", "failed"), u.mk("c.service", "inactive"), u.mk("d.service", "inactive"), u.mk("old.service", "failed") } };
+    const end = Snapshot{ .units = &.{ u.mk("a.service", "failed"), u.mk("b.service", "failed"), u.mk("c.service", "failed"), u.mk("d.service", "active"), u.mk("new.service", "active") } };
+    const now = Snapshot{ .units = &.{ u.mk("a.service", "failed"), u.mk("b.service", "failed"), u.mk("c.service", "failed"), u.mk("d.service", "failed"), u.mk("new.service", "failed") } };
+    const named = try set(a, &.{ "a.service", "b.service", "d.service" });
+    const files = try set(a, &.{});
+    const removed = try set(a, &.{ "new.service", "old.service" });
+    const covered = try set(a, &.{});
+    const in = Inputs{ .before = before, .end = end, .named = &named, .files = &files, .removed = &removed, .covered = &covered, .reload = true, .same_boot = true };
+    const p = try plan(a, in, now);
+    var got: std.ArrayList(u8) = .empty;
+    for (p.reset_failed) |x| {
+        try T.expect(x.kind == .reset_failed);
+        try got.print(a, "{s} ", .{x.unit});
+    }
+    try T.expectEqualStrings("a.service new.service ", got.items);
+    try T.expectEqualStrings("failed during the session", p.reset_failed[0].reason);
+    // A chain or a crashed session (no end snapshot): judged by now, so d
+    // counts too.
+    var in2 = in;
+    in2.end = null;
+    const p2 = try plan(a, in2, now);
+    got.clearRetainingCapacity();
+    for (p2.reset_failed) |x| try got.print(a, "{s} ", .{x.unit});
+    try T.expectEqualStrings("a.service d.service new.service ", got.items);
+    // Another boot: none.
+    var in3 = in;
+    in3.same_boot = false;
+    try T.expectEqual(@as(usize, 0), (try plan(a, in3, now)).reset_failed.len);
 }
 
 test "plan: enablement from links" {

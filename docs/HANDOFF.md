@@ -68,8 +68,7 @@ Limits and each section's limits. Relevant now:
   followed by a full `rollback.sh` is a dead end without the binary.
 - Daemon entries in created directories: transactions recorded before
   the walks, crashed sessions (no end walk) and entries made after the
-  session's end still conflict. A unit failed when the rollback removes
-  its file stays `not-found failed` (`degraded` until `reset-failed`).
+  session's end still conflict.
 - `syncfs` barriers flush whole filesystems (D10). `rollback.sh` is slow
   on big plans (70–165 s for the crash workload).
 - The boot unit follows the binary that last ran a rollback.
@@ -84,10 +83,6 @@ rehearsed again. The maintainer has not yet approved the tape and story.
   `demo/node.sh` (prepare/finish on the machine), the draft tape
   `demo/hostgraph.tape`. Findings: `docs/notes.md` -> Demo video.
 - Not written: `demo/make.sh`, `demo/out/` in `.gitignore`, `/demo-video`.
-- The story's nginx fails its restart, so after its rollback systemd
-  still lists `nginx.service` as failed (Does not work): `node.sh
-  finish` must `reset-failed` it, or the video's end differs from a
-  clean host in `systemctl --failed`.
 - hg-sandbox is clean (session 903282 rolled back with
   `--skip-conflicts`, its leftovers removed by hand, fingerprint equal
   to the demo's baseline).
@@ -115,8 +110,6 @@ rehearsed again. The maintainer has not yet approved the tape and story.
 ## Questions
 
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
-- `reset-failed` for a unit whose file the rollback removes, when it was
-  unknown before the session (`docs/notes.md` -> Known gaps)?
 
 ## Run
 

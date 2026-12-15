@@ -317,10 +317,10 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 - **Rollback is a reverse replay of the event log**, not "restore each path
   from its first event". Directory renames make path-based restore wrong.
 - **Units roll back around the file steps** (2b step 11, D6): stops and
-  disables before, then files and packages, then daemon-reload, the rest
-  of the enablement, starts, restarts of services a restored file
-  affects; only units the session named or whose files change are
-  started or stopped; active states only within the session's boot,
+  disables before, then files and packages, then daemon-reload,
+  `reset-failed` of the failed states the session left, the rest of the
+  enablement, starts, restarts of services a restored file affects; only
+  units the session named or whose files change are started or stopped; active states only within the session's boot,
   except that a unit whose file the rollback removes is stopped in any
   boot (the boot may have started it from the session's links)
   (`docs/rollback.md` -> Units).

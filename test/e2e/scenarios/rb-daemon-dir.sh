@@ -10,8 +10,10 @@
 # (forceable); a pre-session file the daemon moved in (not attributed,
 # kept); application data beneath a directory the session created (kept);
 # `--to 1`; a unit that fails in ExecStartPre and one that fails after it
-# started; a file created in a created directory renamed just before a
-# checkpoint is the session's (pending identities resolved first).
+# started (its failed state reset by the rollback); a file created in a
+# created directory renamed just before a checkpoint is the session's
+# (pending identities resolved first); the failed state of a unit installed
+# before the session: reset only when the session left it failed.
 source "$E2E/lib.sh"
 setup rb-daemon-dir
 EXPECT_EXTERNAL=1 # its sessions meet daemon entries on purpose
@@ -213,9 +215,20 @@ rbrun binary $TX
 [ $RC = 0 ] || { cat "$S/rb.out"; die "6: full rollback after --to 1: exit $RC"; }
 state | diff "$S/before" - || die "6: not as before"
 
+# not_failed CASE: systemd no longer lists the unit as failed.
+not_failed() {
+    ! systemctl is-failed --quiet $U || die "$1: $U is still failed"
+    ! systemctl list-units --failed --plain --no-legend 2>/dev/null | grep -qF $U || die "$1: $U listed as failed"
+}
+RESET="units: reset the failed state of $U (failed during the session)"
+
 # 7. A unit that fails: in ExecStartPre (after its entry: rule (a)), and
-# after it started (its entry: rule (b), the unit failed).
+# after it started (its entry: rule (b), the unit failed). Its unit file
+# goes: the rollback resets its failed state (else systemd keeps it as
+# `not-found failed`); fail=pre by the binary, fail=main by rollback.sh.
 for fail in pre main; do
+    how=binary
+    [ $fail = pre ] || how=sh
     denv FAIL=$fail
     if [ $fail = pre ]; then
         hg -- bash -c "dpkg -i $DEB > /dev/null" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "7 $fail: session failed"; }
@@ -227,9 +240,12 @@ for fail in pre main; do
     has_ext "^created 1 $D/pre.1 $D |" "7 $fail: pre.1"
     [ $fail = pre ] || has_ext "^created 1 $D/main.1 $D | $U (started by" "7 $fail: main.1"
     [ "$(systemctl is-active $U || true)" = failed ] || die "7 $fail: the unit did not fail"
-    rbrun binary $TX
+    rbrun $how $TX --dry-run
+    expect "units: reset-failed $U (failed during the session)" "7 $fail $how: dry run"
+    rbrun $how $TX
     [ $RC = 0 ] || { cat "$S/rb.out"; die "7 $fail: rollback exit $RC"; }
-    systemctl reset-failed $U > /dev/null 2>&1 || true
+    expect "$RESET" "7 $fail $how"
+    not_failed "7 $fail $how"
     state | diff "$S/before" - || die "7 $fail: not as before"
 done
 
@@ -242,5 +258,56 @@ for dir in "$S/w" "$E/w"; do
     [ ! -s "$S/ext.out" ] || { cat "$S/ext.out"; die "8 $dir: the session's own file taken for an outside one"; }
     rm -rf "$dir"
 done
+# 9. The package installed before the session (its unit file stays):
+#   a. not failed before, the session starts it and it fails: reset;
+#   b. failed before the session already: left failed;
+#   c. fine at the session's end, failed after it: not the session's, left.
+denv
+dpkg -i $DEB > /dev/null 2>&1 || die "9: install failed"
+for i in $(seq 100); do [ -e $READY ] && break; sleep 0.1; done
+systemctl stop $U
+for how in binary sh; do
+    # a.
+    denv FAIL=pre
+    hg -- bash -c "systemctl start $U || true" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "9a $how: session failed"; }
+    TX=$(basename "$(txdir)")
+    TX=${TX##*-}
+    systemctl is-failed --quiet $U || die "9a $how: the unit did not fail"
+    rbrun $how $TX
+    [ $RC = 0 ] || { cat "$S/rb.out"; die "9a $how: rollback exit $RC"; }
+    expect "$RESET" "9a $how"
+    not_failed "9a $how"
+    # The binary logs it like its other systemctl calls (an `exec` event
+    # in the rollback transaction, the newest one).
+    [ $how = sh ] || grep -q '"op":"exec".*"argv":\[[^]]*"reset-failed","'"$U"'"' "$(txdir)/events.jsonl" || die "9a: no exec event of reset-failed"
+    # b.
+    systemctl start $U 2> /dev/null && die "9b: the unit did not fail"
+    hg -- bash -c "systemctl start $U || true" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "9b $how: session failed"; }
+    TX=$(basename "$(txdir)")
+    TX=${TX##*-}
+    rbrun $how $TX
+    [ $RC = 0 ] || { cat "$S/rb.out"; die "9b $how: rollback exit $RC"; }
+    ! grep -q "reset" "$S/rb.out" || { cat "$S/rb.out"; die "9b $how: reset a failure from before the session"; }
+    systemctl is-failed --quiet $U || die "9b $how: the failure from before the session is gone"
+    systemctl reset-failed $U
+    # c.
+    denv
+    hg -- bash -c "systemctl start $U && $WAIT" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "9c $how: session failed"; }
+    TX=$(basename "$(txdir)")
+    TX=${TX##*-}
+    denv FAIL=pre
+    systemctl restart $U 2> /dev/null && die "9c: the unit did not fail"
+    rbrun $how $TX
+    [ $RC = 0 ] || { cat "$S/rb.out"; die "9c $how: rollback exit $RC"; }
+    ! grep -q "reset" "$S/rb.out" || { cat "$S/rb.out"; die "9c $how: reset a failure from after the session"; }
+    systemctl is-failed --quiet $U || die "9c $how: the failure from after the session is gone"
+    systemctl reset-failed $U
+done
+denv
+dpkg --purge hostgraph-testpkgd > /dev/null 2>&1 || die "9: purge failed"
+rm -rf $D
+systemctl daemon-reload
+state | diff "$S/before" - || die "9: not as before"
+
 denv
 rm -f "$S/moved-in"

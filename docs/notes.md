@@ -1836,15 +1836,15 @@ Rollback (phase 2, step 3):
   `rollback.sh` reads no other transaction and keeps the conflicts. A
   later session's other replacements (`sed -i`) are conflicts naming that
   transaction, or saying it was rolled back since.
-- **A unit that is failed when the rollback removes its unit file stays
-  listed as `not-found failed`** (hg-sandbox, Ubuntu 26.04, systemd of
-  26.04; the demo rehearsal: nginx failed after the session's config
-  typo). The rollback stops the unit and removes its file, but systemd
-  keeps the failed record, so `systemctl is-system-running` says
-  `degraded` until `systemctl reset-failed nginx.service`. Neither the
-  fingerprint nor dpkg sees it. Not fixed (a candidate: `reset-failed`
-  for a unit whose file the rollback removes, when it was unknown before
-  the session). e2e `rb-daemon-dir` case 7 resets it itself.
+- **Fixed: a unit failed when the rollback removed its unit file stayed
+  listed as `not-found failed`** (hg-sandbox, Ubuntu 26.04; the demo
+  rehearsal: nginx failed after the session's config typo). The rollback
+  stopped the unit and removed its file, but systemd kept the failed
+  record, so `systemctl is-system-running` said `degraded`; neither the
+  fingerprint nor dpkg sees it. The rollback now runs `systemctl
+  reset-failed` after the daemon-reload for the failed states the
+  session left (`docs/rollback.md` -> Units, item 6; `rb-daemon-dir`
+  cases 7 and 9).
 - **Logs stay at dpkg's temporary name.** A log directory dpkg made
   (`/var/log/nginx.dpkg-new`, renamed to `/var/log/nginx`) is moved back
   by the rollback's undo of the rename, then kept (log class, never

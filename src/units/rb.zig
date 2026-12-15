@@ -6,8 +6,11 @@
 //!   (network state: step 13; the file steps; the package reinstall)
 //!   4. `daemon-reload` when the rollback changed unit files or systemd's
 //!      configuration;
-//!   5. enablement back (`systemctl enable|disable|mask|unmask`) for what
-//!      PID 1 did for the session's systemctl;
+//!   5. `reset-failed` of units the session left failed (named by it, or
+//!      its unit file goes), not failed in the state rolled back to, still
+//!      failed now (same boot only); then the enablement back (`systemctl
+//!      enable|disable|mask|unmask`) for what PID 1 did for the session's
+//!      systemctl;
 //!   6. start units that were active before the session;
 //!   7. restart active services the rollback affected (unit file or
 //!      drop-in, a file of their package, a path in ExecStart*,
@@ -195,6 +198,7 @@ pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8), dry: bool) void {
     groupLine(txt, a, pre, "stop", pp.plan.stop);
     for (pp.plan.disable) |x| txt.print(a, "{s}disable{s} {s} ({s})\n", .{ pre, if (x.runtime) " --runtime" else "", x.unit, x.reason }) catch {};
     if (pp.plan.reload) txt.print(a, "  units: daemon-reload after the files (unit files change)\n", .{}) catch {};
+    for (pp.plan.reset_failed) |x| if (isFailed(@constCast(pp), x.unit)) txt.print(a, "{s}reset-failed {s} ({s})\n", .{ pre, x.unit, x.reason }) catch {};
     for (pp.plan.enablement) |x| txt.print(a, "{s}{s}{s} {s} ({s})\n", .{ pre, verbWord(x.kind), if (x.runtime) " --runtime" else "", x.unit, x.reason }) catch {};
     groupLine(txt, a, pre, "start", pp.plan.start);
     if (dry and !pp.o.no_units and !pp.o.at_boot) txt.appendSlice(a, "  units: restart active services the restored files affect (decided after the files)\n") catch {};
@@ -237,6 +241,7 @@ fn pastTense(v: []const u8) []const u8 {
     const m = [_][2][]const u8{
         .{ "stop", "stopped" },     .{ "start", "started" },   .{ "restart", "restarted" }, .{ "enable", "enabled" },
         .{ "disable", "disabled" }, .{ "mask", "masked" },     .{ "unmask", "unmasked" },   .{ "daemon-reload", "daemon-reload done" },
+        .{ "reset-failed", "reset the failed state of" },
     };
     for (m) |x| if (std.mem.eql(u8, x[0], v)) return x[1];
     return v;
@@ -295,6 +300,10 @@ fn systemctl(pp: *Prep, lg: ?*exec.Log, args: []const []const u8, log: bool) Ran
     return .{ .ok = r.status == 0 and !r.timed_out, .out = if (r.timed_out) "timed out" else last };
 }
 
+fn isFailed(pp: *Prep, unit: []const u8) bool {
+    return systemctl(pp, null, &.{ "is-failed", "--quiet", unit }, false).ok;
+}
+
 fn isActive(pp: *Prep, unit: []const u8) bool {
     const r = systemctl(pp, null, &.{ "is-active", "--quiet", unit }, false);
     return r.ok;
@@ -328,7 +337,8 @@ fn sameLinks(x: []const systemd.Link, y: []const systemd.Link) bool {
 
 /// Whether a unit action is left to do now (a rerun with every file step
 /// done goes on for these): a stop of an active unit, a start of an
-/// inactive one, an enablement the live links still need.
+/// inactive one, an enablement the live links still need, a failed state
+/// to reset.
 pub fn pending(pp: *Prep) bool {
     if (pp.why_not.len > 0 or pp.o.no_units) return false;
     if (pp.plan.disable.len > 0 or pp.plan.enablement.len > 0) return true;
@@ -336,6 +346,7 @@ pub fn pending(pp: *Prep) bool {
     if (pp.same_boot) {
         for (pp.plan.start) |x| if (!isActive(pp, x.unit)) return true;
     }
+    for (pp.plan.reset_failed) |x| if (isFailed(pp, x.unit)) return true;
     return false;
 }
 
@@ -379,6 +390,7 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
         pp.add(.{ .verb = "stop", .unit = x.unit, .reason = "active again after the files", .outcome = if (r.ok) .done else .failed, .detail = r.out });
     };
     if (!pp.o.no_units) reinstallStarted(pp, lg);
+    for (pp.plan.reset_failed) |x| resetFailed(pp, lg, x);
     for (pp.plan.enablement) |x| enablement(pp, lg, x);
     for (pp.plan.start) |x| {
         if (pp.o.no_units) {
@@ -394,6 +406,21 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
         pp.add(.{ .verb = "start", .unit = x.unit, .reason = x.reason, .outcome = if (r.ok) .done else .failed, .detail = r.out });
     }
     if (!pp.o.at_boot) restarts(pp, lg, p, st, acted);
+}
+
+/// `systemctl reset-failed U` if U is still failed (the plan has only
+/// the session's failures: systemd.plan).
+fn resetFailed(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {
+    if (!isFailed(pp, x.unit)) {
+        pp.add(.{ .verb = "reset-failed", .unit = x.unit, .reason = x.reason, .outcome = .not_needed });
+        return;
+    }
+    if (pp.o.no_units) {
+        pp.add(.{ .verb = "reset-failed", .unit = x.unit, .reason = x.reason, .outcome = .listed });
+        return;
+    }
+    const r = systemctl(pp, lg, &.{ "reset-failed", x.unit }, true);
+    pp.add(.{ .verb = "reset-failed", .unit = x.unit, .reason = x.reason, .outcome = if (r.ok) .done else .failed, .detail = r.out });
 }
 
 fn enablement(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {
@@ -612,6 +639,7 @@ pub fn scriptUnits(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan,
     if (pp.why_not.len == 0) {
         for (pp.plan.stop) |x| acts.append(a, .{ .verb = "stop", .unit = x.unit, .reason = x.reason, .pre = true, .any_boot = x.any_boot }) catch {};
         for (pp.plan.disable) |x| acts.append(a, linkAct(a, x, true)) catch {};
+        for (pp.plan.reset_failed) |x| acts.append(a, .{ .verb = "reset-failed", .unit = x.unit, .reason = x.reason, .pre = false }) catch {};
         for (pp.plan.enablement) |x| acts.append(a, linkAct(a, x, false)) catch {};
         for (pp.plan.start) |x| acts.append(a, .{ .verb = "start", .unit = x.unit, .reason = x.reason, .pre = false }) catch {};
         // Restarts only for configuration in /run (`runtime`): none after

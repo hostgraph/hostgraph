@@ -2932,6 +2932,7 @@ past() {
 	case $1 in
 	stop) printf stopped ;; start) printf started ;; restart) printf restarted ;;
 	enable) printf enabled ;; disable) printf disabled ;; mask) printf masked ;; unmask) printf unmasked ;;
+	reset-failed) printf 'reset the failed state of' ;;
 	*) printf '%s' "$1" ;;
 	esac
 }
@@ -3443,6 +3444,8 @@ units_list() {
 		ua_$_ul_n
 		_ul_n=$((_ul_n + 1))
 		[ "$UP" = "$1" ] || continue
+		# Only a unit still failed (the session's failures, docs/rollback.md -> Units).
+		[ "$UV" = reset-failed ] && { [ "$BOOT_CHANGED" = 1 ] || ! systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null; } && continue
 		say "  units: $UV $UN ($UR)"
 	done
 }
@@ -3482,11 +3485,17 @@ units_run() {
 		ua_$_ur_n
 		_ur_n=$((_ur_n + 1))
 		[ "$UP" = "$1" ] || continue
+		if [ "$UV" = reset-failed ]; then
+			# The session's failed state, in its boot, if still failed.
+			[ "$BOOT_CHANGED" = 1 ] && continue
+			systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null || continue
+		fi
 		if [ "$NO_UNITS" = 1 ]; then
 			say "units: not done (--no-units): $UV $UN ($UR)"
 			continue
 		fi
 		case $UV in
+		reset-failed) unit_do reset-failed ;;
 		stop)
 			# After a reboot only a unit whose file goes (UA): the boot may
 			# have started it from the session's links; at boot its start

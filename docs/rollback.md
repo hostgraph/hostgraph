@@ -633,13 +633,25 @@ units when it stops on a conflict) and after the pending marker:
    started and that were inactive in the state rolled back to ("started
    by the reinstall, inactive before the session");
 5. `daemon-reload` when unit files or links changed;
-6. the rest of the enablement: enable, unmask, mask, `--runtime`
+6. `systemctl reset-failed U` for a unit that is failed now, was not
+   failed in the state rolled back to (`systemd-before.txt`, or
+   `systemd-cp-N.txt` for `--to N`), and either the session named it and
+   it was failed at the session's end (`systemd-after.txt`; in a chain,
+   judged by its state now), or the rollback removes its unit file
+   (systemd keeps such a unit as `not-found failed`, and the host
+   `degraded`, until a reset). Only in the session's boot. "units: reset
+   the failed state of U (failed during the session)". A unit the session
+   named that was fine at its end and failed later is left: that failure
+   is not the session's. Before the starts, so a start of item 8 is not
+   held back by systemd's start rate limit; a start that fails is still
+   reported;
+7. the rest of the enablement: enable, unmask, mask, `--runtime`
    variants; each only while the live links are as the session left
    them (as before the session already: nothing to do; otherwise "not
    done: its links changed after the session");
-7. start units the session stopped ("active before the session"), if
+8. start units the session stopped ("active before the session"), if
    inactive;
-8. restart active services a restored file affects: its unit file or a
+9. restart active services a restored file affects: its unit file or a
    drop-in ("its unit file or a drop-in changed"), its `ExecStart*`,
    `ExecReload`, `EnvironmentFiles`, `WorkingDirectory`,
    `RootDirectory`, a file below its `ConfigurationDirectory` or
@@ -668,7 +680,7 @@ stopped U (reason)", "units: V U failed: ..." (exit 4); `--json`: `units`
 (`docs/events.md` -> Rollback transactions); `--dry-run` lists the
 actions, restarts as "decided after the files".
 
-**`--no-units`** does none of 1, 2, 4, 6, 7, 8: the report lists each
+**`--no-units`** does none of 1, 2, 4, 6, 7, 8, 9: the report lists each
 ("units: not done (--no-units): stop U (reason)"). `daemon-reload` still
 runs (files changed under PID 1).
 
@@ -704,7 +716,7 @@ candidates, the session's boot id and the `run-config` steps. It restarts
 only after it ran file steps itself. It needs `systemctl` and PID 1 to be
 systemd, else it says "units: not handled".
 
-Its restart candidates are narrower than the binary's (item 8), so that
+Its restart candidates are narrower than the binary's (item 9), so that
 writing it at every session end needs no `systemctl show` (about 4 ms
 per active service, `docs/notes.md` -> Units): services active at the
 session's end whose own unit file or drop-in it puts back, and services
@@ -721,6 +733,8 @@ Limits:
 
 - A chain (a rollback after an earlier one, `--to` then full) has no end
   snapshot to compare with: units are judged by their state now.
+- A reset failed state is not brought back by a rollback of the
+  rollback: the unit stays not failed.
 - A unit the rollback's own reinstall starts is stopped only if its
   package ships it (its `info/*.list`); a reinstall that starts a unit of
   another package leaves it running.
