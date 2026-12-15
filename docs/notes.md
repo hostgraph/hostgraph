@@ -1564,6 +1564,21 @@ packagekit's (22) its command line scrolls off by 3. So `node.sh prepare`
 starts packagekit before the video's fingerprint (it idles out after
 300 s; `finish` stops it when it did not run before).
 
+VHS 2.0.0 does not keep up with `Framerate 60` on the driver (4 CPUs): it
+captures 45-55 frames per real second and skips the rest, so the video
+plays fast (the demo's 39.8 s recording came out as 34.5 s, up to 1.5x while
+typing). It is rendering, not the disk (tmpfs is no better); at 30 it keeps
+up: every `Sleep` is frame-exact, and keystrokes timed by a raw-mode
+reader (108 keys at `Type@12ms`: 1.307 s) take 1.267 s of frames at 30,
+0.900 s at 60. Frame mtimes are write times (bursty, a few % off): no
+clock. So the demo records at 30 and composes and encodes at 60 (each
+terminal frame shown twice; zooms, fades and captions computed per 60 fps
+frame); `demo/post.py` refuses a recording whose fingerprint command
+plays faster than its keys or whose final hold differs from the tape's
+last `Sleep` (1.5% plus 2 frames). ffmpeg: a `split` branch consumed only
+at the end (the poster's last frame) holds every frame until then
+(14.5 GB at 60 fps): the poster has its own graph.
+
 `demo/assets/intro.png` is set in Inter Display (SemiBold 72 px, white;
 Regular 40 px, #a6adc8; centred, glyph tops at y 596 and 677): Inter 4.1's
 static faces redraw its text to within a pixel's width. Neither Inter nor
