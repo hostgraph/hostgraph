@@ -3,3 +3,4 @@ zig-out/
 test/matrix/logs/
 test/crash/logs/
 __pycache__/
+.DS_Store

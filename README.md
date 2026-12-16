@@ -18,11 +18,11 @@
 
 ---
 
-<!-- VIDEO: paste the github.com/user-attachments/assets/... URL here, on its own line. -->
-
-https://github.com/user-attachments/assets/REPLACE-ME
-
-<sub>nginx, a sysctl tweak and a config typo, then the host put back. Live on Ubuntu 26.04; apt's output sped up 3times.</sub>
+<p align="center">
+  <img src="docs/assets/hostgraph-demo.gif" alt="hostgraph demo: install nginx, break it, roll everything back" width="720">
+  <br>
+  <sub>Recorded live on an Ubuntu 26.04 test machine; apt's output sped up 3times.</sub>
+</p>
 
 ## What it is
 
