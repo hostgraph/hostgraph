@@ -54,7 +54,8 @@ recover fix. Everything else in phase 3 waits for the stop after step 1.
 Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits.
 Relevant now:
 
-- **In v0.1.0-alpha.1 (fixed on `main`):** `hostgraph recover` removes
+- **In v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0; no alpha.2,
+  the maintainer's decision; in `docs/releases/v0.2.0.md`):** `hostgraph recover` removes
   the pending marker of a rollback that is still running (recover run
   by hand or by a script during a rollback, `systemctl start
   hostgraph-recover.service`, `sysinit.target` started again), and of a
@@ -94,13 +95,10 @@ Relevant now:
 
 ## Questions
 
-- An alpha.2 for the recover bug (maintainer, after the reachability
-  answer).
-- D13, D14 and D17's remaining details, after step 1's report. For the
-  boot split (notes -> Boot split): (a) no call to systemd early or (b)
-  calls that never wait for a job; `rollback.sh --pending` moved to the
-  late part; the same rule for phase 2's resumes; whether an access
-  object the boot changed after the early part is forced again.
+- Invariant 5's new wording for the boot split (draft in the spec,
+  Decisions -> D14): needs the maintainer's OK on the text.
+- D13 and D17's remaining details, D14's per-call time limit and the
+  late part's ordering: after step 1's report.
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run

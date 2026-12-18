@@ -630,28 +630,92 @@ tries again on the next run.
 **Reboot while armed**: `hostgraph-recover.service` also runs at boot
 for armed markers. Its `ConditionDirectoryNotEmpty` covers both
 directories. Any armed transaction is rolled back (`--unattended
-boot`), split as spike 1b proposes: what restores access before
-networking and sshd, the rest later.
+boot`) in two parts (D14, direction accepted at the step 1 review;
+details from spike 1b, `docs/notes.md` -> Boot split):
 
-**The boot unit gets a start timeout** (`TimeoutStartSec`, its value
-from spike 1b). A hung rollback then delays the boot and never blocks
-it: systemd kills it, its pending marker stays, the boot goes on, and
-the late part, after `multi-user.target`, resumes it from the WAL
-(`hostgraph recover`). This applies to every rollback the unit runs,
-resumed ones included, so it is a change for users, not only for
-`try`.
-- It reverses a phase 2 choice (`docs/rollback.md` -> Recovery at
+- **One rollback transaction, two parts, split by kind of action.**
+  The early part is the rollback's first run (its WAL, its marker);
+  the late part resumes the same transaction. Not two rollbacks.
+- **Early** (in `hostgraph-recover.service`, before `sysinit.target`):
+  1. the whole file plan, in the plan's own order, package files and
+     the dpkg database included, with D17's unattended policy;
+  2. then, and only then, calls to systemd that never wait for a job
+     (option (b)): `daemon-reload` when a unit file, a drop-in or a link
+     went back; for units whose enablement goes back or whose unit file
+     went, the enablement calls (`enable`, `disable`, `mask`, `unmask`)
+     and `stop --no-block` / `start --no-block`. Which units: from the
+     session's snapshots, never from `list-units`. Every call has its
+     own time limit (proposed below); on a timeout or an error the
+     early part skips it, records it and leaves it to the late part. A
+     call to systemd never fails or delays the file plan.
+  No dpkg, no maintainer script, no `rollback.sh`, no other program.
+  The access files are back before anything talks to systemd.
+- **Marks** in the rollback's transaction directory, durable: the
+  attempt (boot id) before the first action; at the end, `files done`
+  with the early part's end (boot id and `CLOCK_MONOTONIC`, the clock
+  of systemd's `*Monotonic` timestamps). The pending marker stays.
+- **Start timeout 90 s** for the early part. At the timeout systemd
+  sends SIGTERM: the early part records "timeout" in the attempt
+  mark, and the late part of the same boot records the unit's result
+  too. **Next boot:** an attempt recorded as timed out is not retried
+  early (a hang repeats); an attempt without an outcome (a power loss
+  or a crash during the early part) is retried once, and skipped the
+  second time (two boots in a row that never reached the late part).
+  A skipped early part is reported (journal, `list`) and the late part
+  resumes the rollback.
+- **Late** (proposed; spike 1b's probe checks the ordering): unit
+  actions in a unit ordered after `basic.target`, with nothing ordered
+  after it; the `.deb` reinstall and the dpkg checks after
+  `multi-user.target`. Access first: `daemon-reload`, then the ssh
+  units and the units behind restored access files, each call with its
+  time limit, before anything else. Then the rest of the units, the
+  reinstall, the dpkg checks, the reports.
+- **What the late part finds** (re-evaluation of every step, as any
+  resume):
+  - a step the early part did that still holds: done;
+  - a step the early part did whose path changed since: a new verdict,
+    "changed after the rollback put it back", left as it is and
+    reported. Exception: a unit the session enabled, started or changed
+    was active in this boot before the late part began (its
+    `InactiveExitTimestampMonotonic` is set and earlier than the late
+    part's start: a unit without default dependencies that started
+    before the boot unit, or a cancel that failed). Then the change may
+    be the session's: D17 applies (access files forced, the overwritten
+    version saved in `undo/`, reported);
+  - the same content rewritten after the early part (cloud-init writing
+    a file again): today a new file with the same content and the same
+    metadata, times included, is "already done", and one with new times
+    (a new file or the same inode) is a conflict (measured, notes ->
+    Boot split). Proposed: for a step the early part did, the same
+    content, mode, owner, xattrs and flags with only the times different
+    count as done ("rewritten with the same content after the
+    rollback"), times left as they are;
+  - a step the early part skipped (a conflict, a filesystem not
+    mounted): evaluated again; a conflict reported once.
+- **Without the binary**, the late part runs `rollback.sh --pending`
+  (not the early part: it calls `systemctl` and `dpkg`, and needs
+  140-228 s for the crash workload). So without the binary, access
+  comes back only after the late part, and the script must restart the
+  units behind the files it restored, so that a firewall the boot loaded
+  from the session's files is loaded again from the old ones. The
+  no-binary crash iterations (step 7) must show it. Invariant 5's new
+  wording needs the maintainer's OK on the text (draft in Decisions,
+  D14).
+- **The same rule for phase 2's resumed rollbacks**: `recover --boot`
+  becomes the early part, the rest moves late, one code path, one
+  timeout. It lands as its own commit; step 7's crash tests on all four
+  targets are its gate.
+- This reverses a phase 2 choice (`docs/rollback.md` -> Recovery at
   boot): no time limit, so that no service reads a half-restored
-  `/etc`. After a timeout, services may. The early part does files
-  only, so a timeout there means something unexpected; the parts that
-  can hang (units, dpkg) run late.
-- Spike 1b tests it with a rollback stopped on purpose.
-- **A recovery that hung is not retried at the next boot's early
-  part.** The test machines have no console and no GRUB menu (Risky
-  work), so `hostgraph.norecover` is no way out there, and a power
-  cycle must recover: how the unit skips and reports a recovery that
-  hung on the previous boot (an "attempt started" mark), and the
-  timeout's value, are proposed in the step 1 report (D14).
+  `/etc`. After a timeout, services may.
+
+Scenarios for the boot split (with this step's e2e scenarios, run with
+a reboot on hg-sandbox; each boot needs a "go"):
+1. a session moves SSH with an `ssh.socket` drop-in, or masks ssh; the
+   machine reboots inside the window; SSH is back without anyone's help;
+2. a session enables a unit that loads a firewall table and whose stop
+   leaves it; reboot inside the window; the table is not there after the
+   boot.
 
 **A lost connection** (D13, open). Spike 1a measures how long sshd takes
 to notice a silent peer; nothing here assumes that a hangup arrives.
@@ -953,10 +1017,20 @@ Extend `test/crash/rollback-crash.sh` (sysrq b, as in phase 2):
   back (split as in spike 1b), and the host is identical to an
   unattended rollback that did not crash;
 - a crash during the unattended rollback: resumed at boot, identical;
-- a crash between the armed marker and the session's first change.
+- a crash between the armed marker and the session's first change;
+- a crash in each part of the boot split: during the early part's file
+  plan, during its systemd calls, between the parts, during the late
+  part; a timed-out early part (the attempt mark: skipped at the next
+  boot);
+- the no-binary iterations: `rollback.sh --pending` runs in the late
+  part, and the units behind the restored files are restarted (a
+  firewall loaded from the session's files is loaded again from the
+  old ones).
 
 Same counts as phase 2 per target (each failpoint once, 20 random,
-3 without the binary).
+3 without the binary). These runs, on all four targets, are also the
+gate of the commit that moves phase 2's resumed rollbacks to the boot
+split (step 5).
 
 ### 8. The 3a Goal on the matrix (risky)
 
@@ -1163,8 +1237,9 @@ targets, plus step 7's `try` cases. `test/remote.sh all`.
 
 Docs as in step 9 for 3b (`docs/blame.md` or a section of the guide,
 `docs/events.md` for `final` beneath renamed directories), the README's
-status lists, HANDOFF. Then v0.2.0 (D23): tag, `scripts/release.sh`, the
-GitHub release, all by the maintainer or with their OK.
+status lists, HANDOFF, the release notes (`docs/releases/v0.2.0.md`,
+collected during the phase). Then v0.2.0 (D23): tag, `scripts/release.sh`,
+the GitHub release, all by the maintainer or with their OK.
 
 ### Done when (3b)
 
@@ -1302,6 +1377,24 @@ decisions by number.
   phase 6.
   To decide on spikes 1b–1d: the boot split, the timeout's value, the
   watcher's unit properties, the rule for Hostgraph's own fixed paths.
+  **Boot split, accepted at the step 1 review** (step 5 -> Reboot while
+  armed): one rollback transaction in two parts split by kind, the
+  whole file plan early, then systemd calls that never wait for a job
+  (option (b)), everything that runs a program late; the attempt mark;
+  90 s; the verdict "changed after the rollback put it back";
+  `rollback.sh --pending` late; the same rule for phase 2's resumes.
+  Open: the per-call time limit and the late part's ordering (spike 1b
+  runs 3-5), the invariant 5 text below.
+  *Invariant 5, draft for the maintainer's OK* (replaces its last two
+  sentences): "A pending marker (`/var/lib/hostgraph/pending/`) is
+  durable before the first action. At boot, `hostgraph-recover.service`
+  resumes it in two parts: early, before `sysinit.target` and within a
+  start timeout, the file steps, then only calls to systemd that never
+  wait for a job; late, everything that runs a program (units, dpkg).
+  A rollback whose early part did not finish is resumed by the late
+  part, and one that hung is not retried early at the next boot. When
+  the binary is gone, the late part runs `rollback.sh --pending`.
+  `rollback.sh` itself keeps no log: idempotence alone."
 - **D17. Unattended conflict policy, remaining details.** Settled:
   - skip and report, network never blocked (phase 2);
   - the access table (step 4, with the maintainer's additions and the

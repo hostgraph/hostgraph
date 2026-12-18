@@ -1868,6 +1868,8 @@ the logs' times and the driver's command times (UTC + 2 h).
 | spike 1b reboot (run 2, split), collect, restore | hg-deb13 | 21:34:09 | 21:34:39 (SSH back 21:34:30) |
 | `test/remote.sh` (the fix) | hg-u24 6.8, then 5.15 | 21:38:35 | 21:56:46 |
 | split experiment (interleaved session, no reboot) | hg-sandbox | 21:40:11 | 21:45:38 (script to 21:40:25, then put back by hand) |
+| `daemon-reload` timing (3 each) | hg-sandbox, hg-deb13, hg-u24 6.8 | 22:21:04 | 22:21:12 |
+| same-content experiment (no reboot) | hg-sandbox | 22:21:26 | 22:21:29 |
 
 Overlaps: spike 1c ran while spike 1a's connections opened, on
 hg-sandbox and on hg-deb13 (1c sets `KillUserProcesses=yes` for about
@@ -2392,6 +2394,21 @@ it would do the file plan only, and the late part the rest. One code
 path, one timeout (the spec already applies the timeout to every
 rollback the unit runs). Question for the maintainer.
 
+**Same content rewritten after the early part (measured on hg-sandbox,
+no reboot, 22:21:26-22:21:29 Helsinki):** a session `sed -i` of five files, its
+rollback killed at `after-end-times`, then each file rewritten; the
+resume's dry run: a new file with the same content and the same mode,
+owner and times (`cp -p`, `mv`): already done; the same content with new
+times, as a new file (`cp`, `mv`) or in place (same inode): CONFLICT
+"replaced by another file after the session"; the same content with
+another mode: CONFLICT (right). The done-check compares content and
+metadata, times included; identity is not required.
+
+**`systemctl` call times on the running targets** (for the per-call
+limit): `daemon-reload` 0.27-0.31 s (hg-sandbox, systemd 259, 456
+units), 0.22-0.24 s (hg-deb13, 257, 294 units), 0.22-0.25 s (hg-u24,
+255, 435 units); `systemctl show` 15-17 ms. At boot: spike 1b runs 3-5.
+
 **Model change and size.** No change to the plan or the conditional
 step model: the file plan is partitioned from the rest by action kind,
 which the code already separates (`execute`: `stopPhase`, file run,
@@ -2417,6 +2434,12 @@ failpoints in each part and its no-binary path, and a spike 1b run with
 the product. Three to four days, inside step 5.
 
 ## Known gaps
+
+Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no
+alpha.2): `hostgraph recover` can remove the pending marker of a
+rollback that is still running (manual recover during a live rollback,
+or a reused pid after a power loss during a boot-time resume); see
+"`recover` removed a live rollback's marker".
 
 Capture and correctness:
 
