@@ -10,8 +10,9 @@ snapshots: a dirty or broken machine is deleted, recreated from the
 provider's image and provisioned with `test/machines/provision.sh <alias>
 <role>`, run from the driver. A recreated machine gets a new IP and host key
 (update `~/.ssh/config` and `known_hosts`). Code and git live on the
-driver server (`driver`, Linux) in the clone `/home/dev/hostgraph`, the
-main and only copy: no remote, nothing pushed anywhere yet.
+driver server (`driver`, Linux) in the clone `/home/dev/hostgraph`
+(no remote; the repository and its releases are on GitHub, pushed by
+the maintainer from another clone).
 `test/remote.sh <alias>` builds there and runs
 the suite on the machine. `provision.sh` disables unattended-upgrades and the apt timers,
 so background package changes do not trip the leak check. Updates are

@@ -71,15 +71,17 @@ remote_main() {
     # scenarios (phase 2 step 13; Debian 13 has none of nft, ipset, ufw by
     # default: a scenario hides nft to keep that case covered). ufw stays
     # disabled.
+    # curl, tmux, kbd (openvt): phase 3 scenarios (--check commands, a
+    # confirm from a tmux pane, a confirm on a spare virtual console).
     local pkgs=() t
-    for t in rsync:rsync python3:python3 mkfs.btrfs:btrfs-progs setfattr:attr setfacl:acl mkfs.xfs:xfsprogs nft:nftables iptables:iptables ipset:ipset ufw:ufw; do
+    for t in rsync:rsync python3:python3 mkfs.btrfs:btrfs-progs setfattr:attr setfacl:acl mkfs.xfs:xfsprogs nft:nftables iptables:iptables ipset:ipset ufw:ufw curl:curl tmux:tmux openvt:kbd; do
         command -v "${t%%:*}" >/dev/null 2>&1 || pkgs+=("${t#*:}")
     done
     if [ ${#pkgs[@]} -gt 0 ]; then
         log "installing ${pkgs[*]}"
         apt_get install -y --no-install-recommends "${pkgs[@]}" >/dev/null
     else
-        log "rsync, python3, btrfs-progs, attr, acl, xfsprogs, nftables, iptables, ipset, ufw: present"
+        log "rsync, python3, btrfs-progs, attr, acl, xfsprogs, nftables, iptables, ipset, ufw, curl, tmux, kbd: present"
     fi
     if ufw status 2>/dev/null | grep -q "Status: active"; then
         warn "ufw is active: disabling it (the firewall scenarios start from no rules)"

@@ -627,9 +627,11 @@ they would test Docker rather than Hostgraph.
 1. **Unit tests** (`zig build test`): no root, run anywhere.
 2. **E2E on the sandbox VM** (main dev loop). Root, run directly on the host, no
    containers. Environment facts are in `docs/notes.md`. Code and git live on
-   the driver server (`driver`, Linux): the clone `/home/dev/hostgraph`
-   is the main and only copy. It has no remote; nothing is pushed
-   anywhere yet. Builds, `test/remote.sh`, the crash test and
+   the driver server (`driver`, Linux): development happens in the clone
+   `/home/dev/hostgraph`. The repository and v0.1.0-alpha.1 are
+   published on GitHub (github.com/hostgraph/hostgraph); the maintainer
+   pushes from another clone. This clone has no remote; do not add one
+   or push from it. Builds, `test/remote.sh`, the crash test and
    `provision.sh` run from it (the scripts stay compatible with macOS's
    bash 3.2).
    `test/remote.sh <alias> [scenario...]` builds for

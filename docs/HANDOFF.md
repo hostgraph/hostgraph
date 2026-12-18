@@ -114,17 +114,12 @@ re-tagged (maintainer).
 
 - D13, D14 and D17's remaining details (`docs/phases/phase-3.md` ->
   Decisions -> Open until step 1), after step 1's numbers.
-- D23's remaining point: a step running `docker run|start|compose up`
-  or `podman run` listed as not covered (recommended).
-- `CLAUDE.md` still says nothing is pushed anywhere and the clone has no
-  remote; the alpha is on GitHub. Fix the wording, and add the remote?
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run
 
-From `/home/dev/hostgraph` on the driver server, the main copy (no
-remote configured in it; the alpha was published to GitHub by the
-maintainer):
+From `/home/dev/hostgraph` on the driver server (no remote; the
+maintainer pushes to GitHub from another clone):
 
 ```
 zig build                     # zig-out/bin/{hostgraph,hgr,hg-testhelper}; -Dversion=X
