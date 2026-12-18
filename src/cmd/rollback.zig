@@ -84,6 +84,11 @@ const Opts = struct {
     boot: bool = false,
     /// `--no-units`: unit actions are listed, not done (docs/rollback.md -> Units).
     no_units: bool = false,
+    /// `recover`: the state dir's rollback lock, already held by this
+    /// process (`execute` takes it itself otherwise). While it is held, no
+    /// rollback of that state dir can be alive: a recorded "running" with
+    /// a live hostgraph pid is a reused pid.
+    lock_fd: ?sys.fd_t = null,
 };
 
 /// Pending rollbacks, whatever the state dir: what `hostgraph recover`
@@ -260,6 +265,19 @@ fn runningPid(meta: Value) ?i64 {
     return if (hostgraphAlive(pid)) pid else null;
 }
 
+/// The state dir's rollback lock (`<state dir>/rollback.lock`, flock),
+/// without waiting: one rollback at a time per state dir.
+const Lock = union(enum) { held: sys.fd_t, busy, failed: []const u8 };
+fn tryLock(a: std.mem.Allocator, state_dir: []const u8) Lock {
+    const lockp = std.fmt.allocPrintSentinel(a, "{s}/rollback.lock", .{state_dir}, 0) catch return .{ .failed = state_dir };
+    const fd = sys.open(lockp, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o600) catch return .{ .failed = lockp };
+    sys.flock(fd, sys.LOCK_EX | sys.LOCK_NB) catch {
+        sys.close(fd);
+        return .busy;
+    };
+    return .{ .held = fd };
+}
+
 /// Whether `state_dir` (or its transaction `id`) is a directory.
 fn dirExists(a: std.mem.Allocator, state_dir: []const u8, id: ?[]const u8) bool {
     const p = (if (id) |x| std.fmt.allocPrintSentinel(a, "{s}/tx/{s}", .{ state_dir, x }, 0) else a.dupeSentinel(u8, state_dir, 0)) catch return true;
@@ -332,7 +350,7 @@ fn checkpointIn(rm: Value) ?model.Checkpoint {
 }
 
 /// The rollbacks of `id`, oldest first.
-fn priorRollbacks(a: std.mem.Allocator, state_dir: []const u8, ids: []const []const u8, id: []const u8) []Prior {
+fn priorRollbacks(a: std.mem.Allocator, state_dir: []const u8, ids: []const []const u8, id: []const u8, locked: bool) []Prior {
     var out_l: std.ArrayList(Prior) = .empty;
     var i = ids.len; // newest first
     while (i > 0) {
@@ -351,7 +369,7 @@ fn priorRollbacks(a: std.mem.Allocator, state_dir: []const u8, ids: []const []co
             .finished
         else if (std.mem.eql(u8, st, "incomplete"))
             .incomplete
-        else if (std.mem.eql(u8, st, "running") and runningPid(rm) != null)
+        else if (!locked and std.mem.eql(u8, st, "running") and runningPid(rm) != null)
             .alive
         else
             .unfinished; // a crash (running, no process), or interrupted
@@ -559,7 +577,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // Where to go back to: a checkpoint (`--to`), the one an unfinished
     // rollback was going to (`recover`), else the session's start.
     const cps = model.checkpoints(a, ev_bytes) catch return EXIT_ERROR;
-    const priors = priorRollbacks(a, o.state_dir, ids, id);
+    const priors = priorRollbacks(a, o.state_dir, ids, id, o.lock_fd != null);
     var cp: ?model.Checkpoint = null;
     if (o.to) |arg| {
         cp = switch (findCheckpoint(cps, arg)) {
@@ -1476,10 +1494,12 @@ fn cstr(b: []const u8) []const u8 {
 
 fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, unfinished: ?Unfinished, rebuilt: []const u8, pk: ?txpkg.Result, pk_items: []pkgrb.Item, up: *unitsrb.Prep, sp: *sysctlrb.Prep, np: *netrb.Prep) u8 {
     txmod.mkdirP(o.state_dir, 0o700) catch return refuse("cannot create {s}", .{o.state_dir});
-    const lockp = std.fmt.allocPrintSentinel(a, "{s}/rollback.lock", .{o.state_dir}, 0) catch return EXIT_ERROR;
-    const lockfd = sys.open(lockp, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o600) catch return refuse("cannot open {s}", .{lockp});
-    defer sys.close(lockfd);
-    sys.flock(lockfd, sys.LOCK_EX | sys.LOCK_NB) catch return refuse("another rollback is running on this host", .{});
+    const lockfd = if (o.lock_fd) |fd| fd else switch (tryLock(a, o.state_dir)) {
+        .held => |fd| fd,
+        .busy => return refuse("another rollback is running on this host", .{}),
+        .failed => |lockp| return refuse("cannot open {s}", .{lockp}),
+    };
+    defer if (o.lock_fd == null) sys.close(lockfd);
 
     // No session may change the host while it is rolled back.
     const ids = view.txids(a, o.state_dir) catch &.{};
@@ -2112,6 +2132,26 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             worst = @max(worst, EXIT_ERROR);
             continue;
         }
+        // Nothing is decided without the state dir's rollback lock: a
+        // rollback that holds it is alive (also one started at boot, or
+        // by hand while recover runs), and its marker must stay.
+        const lockfd = switch (tryLock(a, state_dir.?)) {
+            .held => |fd| fd,
+            .busy => {
+                const who = if (readMeta(a, state_dir.?, name)) |rm| runningPid(rm) else null;
+                if (who) |pid|
+                    out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} of {s} is running (pid {d}); marker kept\n", .{ control.shortId(name), control.shortId(tx.?), pid }) catch "")
+                else
+                    out(std.fmt.allocPrint(a, "hostgraph: recover: another rollback is running in {s}; rollback {s}: marker kept (run recover again when it ends)\n", .{ state_dir.?, control.shortId(name) }) catch "");
+                continue;
+            },
+            .failed => |lockp| {
+                sys.stderrPrint("hostgraph: recover: rollback {s}: cannot open {s}; marker kept\n", .{ control.shortId(name), lockp });
+                worst = @max(worst, EXIT_ERROR);
+                continue;
+            },
+        };
+        defer sys.close(lockfd);
         if (!dirExists(a, state_dir.?, name)) {
             out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} no longer exists in {s}; marker removed\n", .{ control.shortId(name), state_dir.? }) catch "");
             removeMarker(a, name);
@@ -2133,7 +2173,7 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             continue;
         }
         out(std.fmt.allocPrint(a, "hostgraph: recover: resuming rollback {s} of {s} (state dir {s}, {s})\n", .{ control.shortId(name), control.shortId(tx.?), state_dir.?, @tagName(mode) }) catch "");
-        const o = Opts{ .state_dir = a.dupe(u8, state_dir.?) catch continue, .tx = a.dupe(u8, tx.?) catch continue, .mode = mode, .resume_only = true, .boot = boot };
+        const o = Opts{ .state_dir = a.dupe(u8, state_dir.?) catch continue, .tx = a.dupe(u8, tx.?) catch continue, .mode = mode, .resume_only = true, .boot = boot, .lock_fd = lockfd };
         const code = runOne(gpa, o, envp);
         if (code == EXIT_NOTHING_PENDING) {
             out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} is not unfinished; marker removed\n", .{control.shortId(name)}) catch "");
@@ -2147,9 +2187,16 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     // reinstalls) back but did not get to their own steps: no pending
     // marker covers that; running the same rollback again finishes it.
     for (partsHints(a)) |hn| {
-        if (partRolledBack(a, hn.state_dir, hn.rollback)) {
-            removePartsHint(a, hn.rollback);
-            continue;
+        // As for markers: a rollback holding the lock may still need it.
+        switch (tryLock(a, hn.state_dir)) {
+            .held => |fd| {
+                defer sys.close(fd);
+                if (partRolledBack(a, hn.state_dir, hn.rollback)) {
+                    removePartsHint(a, hn.rollback);
+                    continue;
+                }
+            },
+            .busy, .failed => {},
         }
         out(partsHintLine(a, hn));
     }

@@ -262,6 +262,17 @@ pending rollback at the next boot:
   `step N/M` about every 5 seconds while they work, so a long recovery
   is visible on the console.
 - Nothing pending: the unit does not run (`ConditionDirectoryNotEmpty`).
+- `hostgraph recover` (the unit's command, or run by hand) takes each
+  marker's state dir rollback lock before it decides anything. A rollback
+  that holds the lock is running: its marker stays, recover says so
+  ("rollback X of Y is running (pid N); marker kept") and exits 0; once
+  that rollback ends or is killed, the next recover finishes it. So the
+  unit may be started again at any time (`systemctl start
+  hostgraph-recover.service`, or `sysinit.target` started again): it
+  never takes a live rollback's marker away. Under the lock, a rollback
+  whose `meta.json` still says `running` is taken for interrupted even
+  if a hostgraph process has its recorded pid (a pid reused after a
+  reboot).
 - It is ordered before `systemd-sysctl.service`, so an `/etc/sysctl.d`
   file the rollback restores or removes is in place before systemd-sysctl
   applies the files (Sysctl). The cost: on every boot, systemd-sysctl
