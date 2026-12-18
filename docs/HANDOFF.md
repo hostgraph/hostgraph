@@ -41,25 +41,18 @@ checked by `show-list` on hg-sandbox. `zig build test` passes.
   ran on hg-sandbox only (full run and `CRASH_TO=1`).
 - The 2b Goal (`test/goal/apache2.sh`) and the lockout Goal
   (`test/goal/lockout.sh`) pass on all four targets.
-- **Release tooling.** `zig build -Dversion=X` (default
-  `0.1.0-alpha.1-dev`, `src/version.zig`): `hostgraph --version` and
-  `hostgraph version` print `hostgraph X (x86_64-linux, zig 0.17.1)`;
-  meta.json `supervisor.version` and `rollback.sh`'s header carry the
-  bare X. `scripts/release.sh vX.Y.Z[-PRE]` refuses a dirty tree, a
-  missing tag or a tag that is not HEAD, builds from `git archive HEAD`
-  at a fixed path with its own Zig cache, and writes
-  `zig-out/release/hostgraph-vX-x86_64-linux.tar.gz` (hostgraph, hgr,
-  LICENSE, NOTICE, README.md) and `SHA256SUMS`. Rehearsed in a scratch
-  clone with a local tag: two builds from two clones gave the same
-  sha256; the binary is static (`file`), runs `--version` and `probe` as
-  root on hg-sandbox (7.0), hg-u24 (6.8 and 5.15) and hg-deb13 (6.12).
-- **README.md** (public face, `docs/assets/` logos): every claim checked
-  against the code, docs and scenarios. Its Install and Uninstall blocks
-  ran verbatim on hg-sandbox against the rehearsal tarball (BASE as a
-  `file://` URL), and its tutorial ran as written (nginx, checkpoint,
-  sysctl, typo, `--to`, full rollback, a conflict, `rollback.sh`), with
-  `fingerprint.sh` identical before and after. Its output blocks are
-  from that run.
+- **Release tooling.** `zig build -Dversion=X` (`src/version.zig`;
+  `hostgraph --version`, meta.json `supervisor.version`, `rollback.sh`'s
+  header). `scripts/release.sh vX.Y.Z[-PRE]` (clean tree, tag at HEAD,
+  reproducible tarball + `SHA256SUMS` in `zig-out/release/`): two
+  clones gave the same sha256; the static binary ran `--version` and
+  `probe` on all four targets.
+- **README.md** (short, the demo GIF) and **`docs/guide.md`** (status,
+  install, uninstall, tutorial, commands, FAQ; split out of the
+  README). Checked against the code while it was one README: install,
+  uninstall and the tutorial ran verbatim on hg-sandbox against the
+  rehearsal tarball, `fingerprint.sh` identical before and after;
+  output blocks are from that run. The split was not re-run.
 - `LICENSE` (Apache-2.0, full text), `NOTICE`, `SECURITY.md` (private
   vulnerability reporting), `.github/ISSUE_TEMPLATE/bug_report.md`.
 
@@ -106,11 +99,11 @@ Re-tag on `main` (and rebuild the release artifacts) before the push.
 
 1. The maintainer reviews `docs/phases/phase-3.md` and decides D12–D23
    (D14 and D17 touch invariant 1 and D4).
-2. Re-tag v0.1.0-alpha.1 on `main` and rebuild `zig-out/release/`
-   (Half-done); push `main` and the tag;
-   upload the artifacts to the GitHub release v0.1.0-alpha.1;
-   enable private vulnerability reporting; upload
-   `docs/assets/social-preview.png` as the social preview.
+2. If the maintainer re-tags v0.1.0-alpha.1 on `main` (Questions),
+   rebuild `zig-out/release/`; push `main` and the tag; upload the
+   artifacts to the GitHub release; enable private vulnerability
+   reporting; upload `docs/assets/social-preview.png` as the social
+   preview.
 3. Phase 3 step 1, no code: `test/remote.sh all` on HEAD; the crash test
    (full and `CRASH_TO=1`) on hg-u24@default, hg-u24@5.15 and hg-deb13
    (only hg-sandbox ran it after the directory rule); the lockout run
@@ -124,6 +117,7 @@ Re-tag on `main` (and rebuild the release artifacts) before the push.
   (recommended: reported as not covered) and which release closes the
   phase.
 - The tag v0.1.0-alpha.1 is off `main` (Half-done): re-tag on `main`?
+  Recommended, before the push.
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run
@@ -152,6 +146,6 @@ hostgraph rollback abc123 [--to LABEL] [--dry-run] [--no-units]
 hostgraph recover             # resume interrupted rollbacks
 ```
 
-The README's tutorial is a quick end-to-end check of a release binary
+The guide's tutorial (`docs/guide.md`) is a quick end-to-end check of a release binary
 (`fingerprint.sh` before and after; then `recover --install-unit` from
 `/root/hostgraph/zig-out/bin` to point the boot unit back).

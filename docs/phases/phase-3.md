@@ -3,7 +3,7 @@
 Read `CLAUDE.md` and `docs/HANDOFF.md` first. Phase 2 put the host back
 when a person asked. Phase 3 does it when no one can: a change made with
 `hostgraph try --confirm 5m` rolls back unless someone confirms it in
-time from a working login, or as soon as a health check fails. That
+time from a working login, or when a health check keeps failing. That
 includes the case the project exists for: the change cut the SSH
 connection. Phase 3 also adds `hostgraph blame`, and it closes what
 phase 2 deferred (`docs/notes.md` -> Deferred to phase 3, items 1–9).
@@ -42,8 +42,8 @@ changes D4 for unattended rollbacks only, and D14 adds a write-ahead
 rule, so both need the maintainer's OK before code.
 
 **Review stops.** Stop and report after step 1 (the baseline runs),
-after step 5 (real output of `try` confirmed, expired and failing a
-check, on hg-sandbox, in a network namespace), and after the first run
+after step 6 (real output of `try` confirmed, expired, cut off
+silently and failing a check, on hg-sandbox, in a network namespace), and after the first run
 of the 3a lockout Goal (step 8, on hg-deb13 only). Continue after the
 maintainer's OK.
 
@@ -64,7 +64,7 @@ hostgraph: when it ends, confirm it within 5m from a new login, or it is rolled 
 ...
 hostgraph: session a1b2c3 ended: 1 step with changes, 16 originals saved.
 hostgraph: checks passed: ssh, units.
-hostgraph: a1b2c3 rolls back at 10:21:41 unless confirmed. From a NEW login, run:
+hostgraph: a1b2c3 rolls back at 11:21:41 unless confirmed. From a NEW login, run:
 hostgraph:   hostgraph confirm a1b2c3
 
 $ ssh root@web1                       # a second connection: this is the test
@@ -84,18 +84,18 @@ hostgraph: when it ends, confirm it within 3m from a new login, or it is rolled 
 [hgr c4d5e6] # exit
 hostgraph: session c4d5e6 ended: 1 step with changes, 3 originals saved.
 hostgraph: checks passed: ssh, units.
-hostgraph: c4d5e6 rolls back at 10:26:02 unless confirmed. From a NEW login, run:
+hostgraph: c4d5e6 rolls back at 11:26:02 unless confirmed. From a NEW login, run:
 hostgraph:   hostgraph confirm c4d5e6
 ```
 
 The local checks pass: the host cannot see its own firewall from outside
 (D15). A new connection times out, so nobody confirms. One minute before
-the deadline every terminal gets a `wall` message. At 10:26:02, in the
+the deadline every terminal gets a `wall` message. At 11:26:02, in the
 journal and on the console:
 
 ```
-hostgraph: c4d5e6 was not confirmed by 10:26:02: rolling back (unattended)
-rolling back c4d5e6 (try, root, started 2027-01-11 10:22:30 CET): 18 actions
+hostgraph: c4d5e6 was not confirmed by 11:26:02: rolling back (unattended)
+rolling back c4d5e6 (try, root, started 2027-01-11 11:22:30 CET): 18 actions
 rolled back c4d5e6: 18 steps done, 0 already done, 0 skipped, 0 failed; 3 paths verified
 rollback transaction 20270111T102602.311Z-7a8b9c (hostgraph show 7a8b9c)
 ```
@@ -103,6 +103,21 @@ rollback transaction 20270111T102602.311Z-7a8b9c (hostgraph show 7a8b9c)
 A new SSH connection works again. `hostgraph list` shows `c4d5e6` as
 `expired, rolled back (7a8b9c)`, and `show c4d5e6` says why, when, and
 which checks ran.
+
+The current connection cut off silently (no FIN, no RST), with the
+shell still open:
+
+```
+# hostgraph try --confirm 3m
+[hgr d0e1f2] # iptables -P INPUT DROP          # no rule for established connections
+                                               (the terminal freezes)
+```
+
+Nothing ends the session: sshd may not notice a silent peer for a
+long time (to be measured, step 5). The shell's idle limit (D13) runs
+out after no line has been typed for `--idle` (default 10m, warned in
+the terminal 60 s before). The session is then ended and rolled back
+unattended, and a new connection works.
 
 A health check fails before the deadline:
 
@@ -126,10 +141,10 @@ the boot unit rolls it back before networking and sshd start.
 
 ```
 # hostgraph blame /etc/nginx/nginx.conf
-/etc/nginx/nginx.conf  now: sha256 9c1e…, 1481 bytes, changed 2027-01-11 11:02:17 CET
-2027-01-11 11:02:17  f00d12  step 3  sed -i 's/worker_connections 768/4096/' nginx.conf   (sed, by bash)  modified
-2027-01-11 10:15:02  a1b2c3  step 1  apt-get install -y nginx   (dpkg, by apt-get)  created (as nginx.conf.dpkg-new, renamed)
-                     a1b2c3  confirmed 10:17:12
+/etc/nginx/nginx.conf  now: sha256 9c1e…, 1481 bytes, changed 2027-01-11 12:02:17 CET
+2027-01-11 12:02:17  f00d12  step 3  sed -i 's/worker_connections 768/4096/' nginx.conf   (sed, by bash)  modified
+2027-01-11 11:15:02  a1b2c3  step 1  apt-get install -y nginx   (dpkg, by apt-get)  created (as nginx.conf.dpkg-new, renamed)
+                     a1b2c3  confirmed 11:17:12
 now: as f00d12 left it
 ```
 
@@ -239,7 +254,7 @@ only where D17 says:
   hanging stop cannot hold the network back.
 - **Output** goes to stdout, the journal and the console. It starts with
   a `wall` line ("hostgraph: rolling back c4d5e6: not confirmed by
-  10:26:02") and ends with the summary. `meta.json` records
+  11:26:02") and ends with the summary. `meta.json` records
   `unattended: {reason, at}`; exit codes as today (4 when anything was
   skipped).
 - **Network after a reboot**: as today, nothing (the boot set the
@@ -296,17 +311,39 @@ so expiries never chain into each other's conflicts).
   for armed markers. Any armed transaction is rolled back at boot
   (`--unattended boot`), before `sysinit.target`, so before networking
   and sshd. Its `ConditionDirectoryNotEmpty` covers both directories.
-- **Shells that do not hang up** (tmux, screen, nohup, no controlling
-  terminal): a lost SSH connection does not end the session, so the
-  clock would never start. `try` detects this and refuses unless
-  `--max-duration DUR` is given. That deadline is counted from the
-  session's start, and it ends the session.
+  This is new: today the boot unit only *resumes* rollbacks. Verify
+  what a fresh rollback needs that early: the package reinstall (dpkg
+  before `sysinit.target`), the unit actions (systemctl before
+  `basic.target`), and a session with no `final` events (crashed with
+  the machine). Whatever cannot run at boot is done after
+  `multi-user.target` by a second pass, or reported.
+- **A connection can die without anyone noticing.** A rule that drops
+  the current connection's packets (`iptables -P INPUT DROP` with no
+  rule for established connections, a link down, a deleted route)
+  leaves the shell open. Expected but unverified: with the targets'
+  default `sshd_config` (no `ClientAliveInterval`), sshd sees such a
+  peer only through TCP keepalive (about 2 h) or retransmission
+  timeouts when output is pending (about 15 min). Measure both on
+  every target first, in a namespace. Until then nothing here assumes
+  a hangup arrives. D13 adds two deadlines that do not depend on it:
+  - an **idle limit** for shells (`--idle DUR`, default 10m): no line
+    typed for that long (the `PS0` hook; a labeling aid, enough for
+    the phase 0–4 threat model). A `wall` and a line in the session's
+    terminal 60 s before. It then ends the session (step 3) and rolls
+    back unattended;
+  - a **maximum duration** (`--max-duration DUR`, default 1h for
+    `try -- CMD`, none for shells, which have the idle limit). Counted
+    from the start, it covers a CMD that hangs after cutting the
+    network.
+- **Terminals without a typed-line hook** (tmux, screen, nohup, no
+  controlling terminal, a shell other than bash): `try` refuses unless
+  `--max-duration` is given.
 
 **Confirmation** (D15):
 
 - `hostgraph confirm` refuses inside any session. It runs the checks,
   which must all pass, then takes the rollback lock. If a rollback has
-  already started, it says so ("too late: rolling back since 10:26:02,
+  already started, it says so ("too late: rolling back since 11:26:02,
   rollback 7a8b9c") and exits 2.
 - It must come from a login newer than the change: the sshd session
   process (or the console login) of the confirming shell started after
@@ -340,6 +377,10 @@ changes:
   snapshots and the network goes back.
 - `try-watcher-gone`: `systemctl stop` of the watcher; the backstop
   timer rolls back.
+- `try-silent`: the session's own SSH connection (a client outside the
+  namespace) is dropped silently mid-session. The idle limit ends and
+  rolls it back; how long sshd took to notice, if it noticed, is
+  recorded.
 - `try-tmux`: refused without `--max-duration`; with it, ended and
   rolled back.
 - `try-refusals`: nested, a second `try`, no systemd (simulated).
@@ -393,7 +434,9 @@ that `/etc/ufw` hashes match the ones before, and that `list` says
 `expired`. A second run confirms from a new connection, and the state
 stays. A third run reboots the machine inside the window (`systemctl
 reboot` from the driver's first connection); after the boot, SSH works
-and the transaction is rolled back. First on hg-deb13 at an agreed time
+and the transaction is rolled back. A fourth runs `iptables -P INPUT
+DROP` in a shell `try`, cutting the driver's own connection silently;
+the idle limit rolls it back. First on hg-deb13 at an agreed time
 with the maintainer at the console, then the other three targets.
 
 ### 9. Docs for 3a
@@ -414,7 +457,9 @@ disarm by hand: remove the marker, stop the unit), `docs/events.md`
   timer.
 - The 3a Goal (step 8) works on all four targets: the lockout rolls back
   by itself, a confirmation keeps the change, a reboot inside the window
-  rolls back at boot. Times from the deadline to a working SSH
+  rolls back at boot, a silently cut connection is rolled back by the
+  idle limit. How long sshd takes to notice a silent peer is in
+  `docs/notes.md`. Times from the deadline to a working SSH
   connection are recorded.
 - Crash tests part 3a pass on all four targets.
 - The cost of `try` over `trace` is measured (watcher start, checks)
@@ -638,17 +683,24 @@ phase 2 (D1–D11), because the docs cite decisions by number.
   `confirm`, because it matches the flag and the prompt text; phase 5's
   MCP `commit` can map to it.
 
-- **D13. When the clock starts, and shells that do not hang up.**
-  - (a) At the session's end. A long interactive session is not
-    rushed, and a lost connection ends the shell (hangup), which starts
-    the clock.
-  - (b) At the start.
-  - (c) A dead man's switch, reset by every prompt.
+- **D13. When the clock starts, and connections that die silently.**
+  A hangup does not reliably reach the shell: a silently dropped
+  connection may stay open for minutes or hours (step 5, to be
+  measured). Options:
+  - (a) the clock starts at the session's end;
+  - (b) (a) plus deadlines that need no hangup: an idle limit for
+    shells (no line typed for `--idle`, default 10m, warned 60 s ahead
+    in the terminal), and a maximum duration from the start for `try
+    -- CMD` (default 1h);
+  - (c) a deadline from the start only;
+  - (d) the watcher judges the operator's connection (TCP state of the
+    login's socket, pending output): it sees nothing on an idle
+    prompt, so it is not enough alone.
 
-  *Recommendation:* (a). Under tmux, screen, nohup or without a
-  controlling terminal there is no hangup, so `try` refuses unless
-  `--max-duration DUR` gives a deadline from the start. (c) rolls back
-  a person who is reading a man page.
+  *Recommendation:* (b), with the measurement of step 5 deciding the
+  defaults. Open: does the idle limit annoy more than it protects?
+  Someone reading a man page in another window for 10 minutes gets a
+  warning, and a rollback if they ignore it.
 
 - **D14. Who enforces the deadline** (touches invariants 1 and 5).
   - The armed marker is durable before the session's first change. This
@@ -693,10 +745,15 @@ phase 2 (D1–D11), because the docs cite decisions by number.
   everywhere.
 
 - **D17. Unattended conflict policy** (changes D4 for unattended runs).
-  Access objects (network state and the access files of step 4) are
-  forced, the rest skipped, and a package database conflict skips the
-  package part instead of stopping everything. The order is not
-  changed; unit stops get a time limit.
+  Already decided with the maintainer in phase 2 (`docs/notes.md` ->
+  Deferred to phase 3): an unattended rollback skips conflicts and
+  reports them, and network and firewall steps are never blocked by
+  conflicts elsewhere. **New here, to decide:**
+  - access objects (network state and the access files of step 4,
+    `/etc/passwd` and `shadow` included) are *forced*, not skipped;
+  - a package database conflict skips the package part instead of
+    stopping everything;
+  - the order is not changed; unit stops get a time limit.
   *Recommendation:* as in step 4. The access file list is part of the
   decision. Should `/etc/netplan`, `/etc/network/interfaces` and
   `/etc/systemd/network` be on it? Recommended yes: after a reboot,
