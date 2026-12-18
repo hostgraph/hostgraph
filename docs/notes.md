@@ -2580,6 +2580,35 @@ changed between the parts; a unit whose file goes), the crash test with
 failpoints in each part and its no-binary path, and a spike 1b run with
 the product. Three to four days, inside step 5.
 
+### The dummy-unit boot check (phase 3 step 5)
+
+`test/spike/late-unit.sh drive hg-sandbox`, one reboot, systemd 259
+(kernel 7.0), 2026-12-19 01:20 EET; log in `test/spike/logs/` (not in
+git), the machine's copy in `/var/tmp/hg-spike/late-runs/`. Dummy units
+only (`hg5-*`), removed after.
+
+- **A. Nothing waits for the late unit** (`DefaultDependencies=no`,
+  `After=basic.target`, `Before=`/`Conflicts=shutdown.target`, wanted
+  by `multi-user.target`): started at 9.68 s, `multi-user.target`
+  reached at 10.44 s while it slept 10 s; no `After=` on the target, not
+  in its critical chain. SSH back as usual.
+- **B. A waiting `systemctl start` of a unit ordered after
+  `multi-user.target`**, from the late unit: 0.05 s, rc 0; an ordinary
+  unit 0.04 s. No deadlock.
+- **C. A unit's file and its `multi-user.target.wants` link removed as
+  files by an early unit** (after `local-fs.target`, before
+  `sysinit.target`), then `daemon-reload` (0.31 s, rc 0): after the boot
+  the unit is `not-found`, inactive, not failed, no job. The boot had
+  queued its start job from the link; the reload fails that job
+  (journal: "Failed to start hg5-gone.service.", `JOB_RESULT=failed`,
+  `JOB_TYPE=start`, no "Starting" line: nothing ran). The `stop
+  --no-block` after the reload exits 5 ("Unit hg5-gone.service not
+  loaded."): the early part counts "not loaded" as nothing to stop, and
+  the report explains the journal's "Failed to start" line.
+- The early unit ran at 7.14-7.50 s; `list-jobs` then showed the boot's
+  start jobs waiting (ssh.service, multi-user.target, ...), as expected
+  before `sysinit.target`.
+
 ## Known gaps
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no
