@@ -98,7 +98,11 @@ Relevant now:
 
 - An alpha.2 for the recover bug (maintainer, after the reachability
   answer).
-- D13, D14 and D17's remaining details, after step 1's report.
+- D13, D14 and D17's remaining details, after step 1's report. For the
+  boot split (notes -> Boot split): (a) no call to systemd early or (b)
+  calls that never wait for a job; `rollback.sh --pending` moved to the
+  late part; the same rule for phase 2's resumes; whether an access
+  object the boot changed after the early part is forced again.
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run

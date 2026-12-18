@@ -1867,7 +1867,7 @@ the logs' times and the driver's command times (UTC + 2 h).
 | spike 1b prepare (split) | hg-deb13 | 20:13:41 | 20:13:48 |
 | spike 1b reboot (run 2, split), collect, restore | hg-deb13 | 21:34:09 | 21:34:39 (SSH back 21:34:30) |
 | `test/remote.sh` (the fix) | hg-u24 6.8, then 5.15 | 21:38:35 | (running) |
-| split experiment (interleaved session, no reboot) | hg-sandbox | 21:40:17 | 21:47 (put back by hand) |
+| split experiment (interleaved session, no reboot) | hg-sandbox | 21:40:11 | 21:45:38 (script to 21:40:25, then put back by hand) |
 
 Overlaps: spike 1c ran while spike 1a's connections opened, on
 hg-sandbox and on hg-deb13 (1c sets `KillUserProcesses=yes` for about
@@ -2100,7 +2100,8 @@ action (packages roll back as files, D5). The conffile is one `replace`
 `.dpkg-old` link; the session's file in the package's directory is
 removed before the directory. Then the rollback was killed at
 `after-end-times` (the whole file plan done, one WAL: what an early part
-would leave), a "boot service" appended a line to the conffile and to
+would leave, except that today's binary also ran its unit stops before
+the files, so testpkgd was stopped through `systemctl`), a "boot service" appended a line to the conffile and to
 the plain file, and the rollback was resumed: dry run 51 already done,
 2 conflicts, both "replaced by another file after the session"; the
 resume stopped with exit 3. The wording is wrong for this case (the
@@ -2163,8 +2164,9 @@ Three ways in:
   Over 97 boots with a recover pid in the journal (spread 542-773,
   most within 545-578), two boots get the same pid with a probability
   of about 6% (the sum of the squared frequencies). In alpha.1 that is
-  the only route at boot: the unit that resumes is recover itself, and
-  a second start of an active unit starts nothing.
+  the only route at boot (by reading, not tested): the unit that
+  resumes is recover itself, and a second start of an active unit
+  starts nothing.
 
 **Fix:** recover takes the state dir's rollback lock (non-blocking)
 before it decides anything about a marker. Lock busy: the marker stays,
@@ -2247,24 +2249,35 @@ The three cases asked about, with the experiment's plan:
   early part does it with the rest of the package. Under a database
   conflict, the package's steps are skipped and the access file is
   forced (precedence: access before package), in the early part, by the
-  same pure policy. Nothing of it is left for the late part, with one
-  exception: **unit files, drop-ins and enablement links are on disk
-  early but not in effect in this boot.** PID 1 loaded the units and
-  queued the boot's start jobs at its startup, before the early part
-  ran; a unit file or drop-in it put back takes effect at the late
-  part's `daemon-reload` (and restart), a link it removed cancels no job
-  already queued. Files a service reads when it starts
-  (`sshd_config`, `/etc/nftables.conf`, `user.rules`) are in effect at
-  once: those services start after the early part. To check at a
-  reboot (needs a "go"): a dummy unit with a drop-in the early part
-  removes, `NeedDaemonReload` and the running ExecStart.
+  same pure policy. Nothing of it is left for the late part, except
+  for units:
+  - **unit files and drop-ins are on disk early but (expected, not
+    observed) not in effect in this boot**: PID 1 loaded the units and
+    queued the boot's start jobs at its startup, before the early part
+    ran; what it put back takes effect at the late part's
+    `daemon-reload` and restart;
+  - **enablement links made through PID 1** (`systemctl enable`,
+    `disable`, `mask`) are not file steps at all: seccomp does not see
+    them, they go back from the snapshots, by `systemctl`, so only in
+    the late part. Only deb-systemd-helper's links are file steps (and
+    a link removed early cancels no job already queued: expected, not
+    observed). The lockout case: a session that disabled or masked
+    `ssh.service` or `ssh.socket` gets SSH back when the late part
+    enables (unmasks) and starts it, after `multi-user.target`.
+  Files a service reads when it starts (`sshd_config`,
+  `/etc/nftables.conf`, `user.rules`) are in effect at once: those
+  services start after the early part (run 2: ufw and systemd-sysctl).
+  To check at the hang run's boot, under its go: a dummy unit with a
+  drop-in the early part removes (`NeedDaemonReload`, the running
+  ExecStart), a link it removes (the queued job), a unit whose binary
+  it removes (the failure).
 - *A directory a package created that holds a session file* (a file
   written into `/usr/libexec/hostgraph-testpkgd`): the session's file is
   removed before the directory, both early. What a service writes there
   between the parts is run 2's case: the directory is kept and reported
   (exit 4). With the whole file plan early, testpkgd's binary and unit
   file are gone before its queued start job runs: the start fails
-  (203/EXEC; a unit with `StateDirectory=` would get its directory made
+  (expected 203/EXEC, not observed; a unit with `StateDirectory=` would get its directory made
   again by systemd first), and the unit is left failed.
 
 **Which file steps are safe early, out of order:** all of them, in their
@@ -2295,9 +2308,10 @@ options:
   only with the late part.
 - (b) the early part may make calls that never wait for a job:
   `daemon-reload` when it put back a unit file, a drop-in or a link,
-  and `stop --no-block` for units whose enablement goes back. Phase 2
-  has run these at boot; `list-units` stays out (the plan's live state
-  can be read from `/run/systemd` and the links).
+  and `stop --no-block` / `start --no-block` for units whose enablement
+  goes back. Phase 2 has run these at boot; `list-units` stays out (the
+  live state would have to come from files: the links, and probably
+  `/run/systemd`, not checked).
 I recommend (a) for step 5, and (b) only if the drop-in check above
 shows that an access unit's settings matter before the late part.
 
@@ -2317,14 +2331,16 @@ not recognised by the log.
 - a step the early part finished and whose path changed since (a
   service wrote it at boot): today a conflict, "replaced by another
   file after the session" (the experiment). Proposed: a new verdict,
-  "changed after the rollback put it back", left as it is and reported,
-  never forced, also for access objects (the boot's change wins, e.g.
-  cloud-init regenerating the network configuration);
+  "changed after the rollback put it back", left as it is and
+  reported. Whether an access object is then forced again (D17 forces
+  access objects; here the change is the boot's, e.g. cloud-init
+  regenerating the network configuration) is a question for the
+  maintainer; I would not force it;
 - a step the early part skipped (a conflict, a filesystem not mounted):
   evaluated again; the same conflict is reported once, not twice;
-- units, after a `daemon-reload`: units whose enablement goes back are
-  disabled and stopped (exists: "the unit follows the enablement put
-  back"); a unit whose file the early part removed has its links removed
+- units, after a `daemon-reload`: the enablement goes back, and units
+  follow it: disabled ones stopped, enabled or unmasked ones started
+  (exists: "the unit follows the enablement put back"); a unit whose file the early part removed has its links removed
   by the late part from the snapshot's link list when `disable` fails
   (systemd 255), and its failed state from this boot reset; active
   services whose unit file, drop-in or a file they read the early part
@@ -2347,10 +2363,29 @@ batched rollback of the crash workload's 3373 steps takes 2.6-3.3 s
 90 s covers a plan about 30 times the crash workload's (a large
 `apt-get dist-upgrade`) and is a tolerable boot delay without a console.
 `rollback.sh --pending` (no binary) needs 140-228 s for the same 3373
-steps: it never runs early; without the binary the early part does
-nothing and the late part runs the script. A kill at the timeout leaves
+steps, and it calls `systemctl` and `dpkg`: it cannot be the early
+part. Proposed: without the binary the early part does nothing and the
+late part runs the script. That changes invariant 5's boot behaviour
+("the same unit runs `rollback.sh --pending`") and the crash test's
+no-binary path (question for the maintainer; step 5 also gives the
+unit its own binary, so this path gets rarer). A kill at the timeout leaves
 the marker and the attempt mark: the boot goes on, the late part
 resumes.
+
+**Departure from the earlier framing** ("files early, packages and unit
+actions late"): the dpkg database and the package files go early too.
+Splitting them out would cut reverse replay (case 1's conffile belongs
+to the session's step and the package's) and would leave the database
+and the files of a package at different versions between the parts; as
+files they are as safe early as any other file. Only what runs a
+program (the reinstall, the dpkg checks) stays late.
+
+**Resumed rollbacks.** Proposed: the same rule for every rollback the
+boot unit runs, phase 2's resumes included: `recover --boot` today
+calls `systemctl` (`list-units`, `daemon-reload`, `--no-block` jobs);
+it would do the file plan only, and the late part the rest. One code
+path, one timeout (the spec already applies the timeout to every
+rollback the unit runs). Question for the maintainer.
 
 **Model change and size.** No change to the plan or the conditional
 step model: the file plan is partitioned from the rest by action kind,
@@ -2366,11 +2401,15 @@ reinstall, `afterPhase`). New:
    started before the early part ended;
 4. the boot unit: skip on a stale attempt, `TimeoutStartSec=90`, the
    late unit.
-About 500-700 lines with unit tests, three e2e scenarios (early then
+5. without the binary: `rollback.sh --pending` in the late part, the
+   crash test's no-binary path changed with it;
+6. option (b), if chosen: the early calls and the live unit state
+   from files.
+About 600-900 lines with unit tests, three e2e scenarios (early then
 late on a running system by a failpoint after the file plan; a path
 changed between the parts; a unit whose file goes), the crash test with
-failpoints in each part, and a spike 1b run with the product. Two to
-three days, inside step 5.
+failpoints in each part and its no-binary path, and a spike 1b run with
+the product. Three to four days, inside step 5.
 
 ## Known gaps
 
