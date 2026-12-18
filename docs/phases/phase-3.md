@@ -264,8 +264,9 @@ host's sshd or network.
 **Spike 1b: a fresh rollback at boot, and a boot unit that cannot hang
 (for D14, D17).** Today the boot unit only *resumes* rollbacks; an armed
 `try` at boot needs a fresh one. And today the boot unit has no start
-timeout: a hung rollback would block the boot for good. On hg-sandbox
-first, then the other targets. Each reboot follows a stop and the
+timeout: a hung rollback would block the boot for good. First on
+hg-deb13 (hg-sandbox was busy with spike 1a's idle case when 1b was
+ready), then the other targets. Each reboot follows a stop and the
 maintainer's "go" for that run on that machine; the safety net is armed
 first.
 
