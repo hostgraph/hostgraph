@@ -345,7 +345,7 @@ durable (Rollback transaction below). Since `rollback_data` 2.
 ## Record-only paths
 
 Paths in the classes rollback never restores (`log`, `runtime`,
-`shell-history`, `cache`, `app-data`; `docs/path-classes.md`) are
+`shell-history`, `cache`, `app-data`, `hostgraph`; `docs/path-classes.md`) are
 record-only (phase 2 step 9). Their events are written as usual, with
 `before` metadata (full metadata, times, xattrs, flags) and `id`, but no
 content is copied: no blob, no `sha256`, never `uncaptured` for size. The
@@ -426,7 +426,7 @@ events.
 | `net` | a process used an interface that changes network kernel state (step 13). Attribution only, group-committed: the state is in the `net/` snapshots | `via`: `netlink-route` or `netlink-netfilter` (`socket(AF_NETLINK, *, NETLINK_ROUTE / NETLINK_NETFILTER)`, at most once per process and protocol since its last exec: glibc opens route sockets for address lookups, so a socket is not a change), `iptables-legacy` / `ip6tables-legacy` (`setsockopt` table replace at `SOL_IP` / `SOL_IPV6`), `ioctl` (a socket ioctl that changes routes, links or addresses, named in `ioctl`: `SIOCADDRT`, `SIOCDELRT`, `SIOCSIF*`, `SIOCDIFADDR`, `SIOCADDMULTI`, `SIOCDELMULTI`, `SIOCBR*`, `SIOCSIFVLAN`), or `nf_tables` (a committed nf_tables transaction, D11: `gen`, its generation, and `tables`, the tables it touched as `"family name"`; `sys: "nf_tables"`). A commit by a process outside the session has `outside_pid` and `outside_name` (the event's `pid` is then the supervisor's, `step` 0, `chain` empty); `pid_from: "proc"` when the committer was known only through `/proc` (still running, in the session's cgroup). `path: null` |
 | `netstate` | at session end, before the `final` events: a network object that differs between `net/before.txt` and `net/after.txt` (see Network state) | `object` (its key), `source` (`nft`, `iptables_nft`, `legacy`, `ipset`, `link`, `addr`, `route`, `rule`), `change` (`added`, `removed`, `changed`), `by` (`process`, `step`, `steps`, `external`), `steps` (the session steps it is attributed to; none when external), `outside` (names of processes outside the session that also changed it, from nf_tables commits). `pid` is the supervisor's, `step` the single attributed step or 0, `path: null`. Group-committed |
 | `external` | a change no session event made, in the risk zone (phase 2 step 14, see Risk zone) or in a directory the session created (see Directories the session created): found at the session's first touch of the path (before that event; risk zone only), at a checkpoint (before its event) or at session end (before the `final` events) | `change` (`modified`, `created`, `removed`; an object replaced at a path, e.g. by a temp file and a rename, is a `removed` and a `created` event, attributed together; outside the risk zone only `created`), `for` (the op it stands for: `write`, `chmod` for a directory, `create`, `mkdir`, `symlink`, `unlink`, `rmdir`), `found` (`touch`, `checkpoint`, `end`), `attributed` (true: the session's, see Attribution under Risk zone; then `step` is the daemon client's step and `by` its argv, up to 4 words, or for rule (b) `UNIT (started by ARGV)`; false: `reason`, and `step` 0), `under` (the nearest directory above the path that the session created, when there is one, whichever walk found it), `before` and `id` as the pre-copy recorded them (or as the last checkpoint saved them) for `modified` and `removed`, the original's content in `undo/`; `id` of the new object for `created`, followed by its `identity`. `pid` is the supervisor's, `chain` empty. A path with an `external` event gets a `final` event. Group-committed |
-| `denied` | the supervisor refused the syscall with `EACCES` (writes beneath the state dir) | `for` (the op that was refused), `reason` |
+| `denied` | the supervisor refused the syscall with `EACCES` (writes beneath the state dir, or beneath `/var/lib/hostgraph` whatever the state dir; a safety guard, not enforcement) | `for` (the op that was refused), `reason` ("the state dir is off-limits to the session", or "Hostgraph's own directory is off-limits to the session") |
 | `uncaptured` | the mutation happened (or may happen) but the original could not be saved | `for` (the op), `reason`; `before` with metadata when known |
 | `checkpoint` | `hostgraph checkpoint LABEL` inside the session | `n` (1, 2, ... per session), `label` (at most 256 bytes). `path: null`, `pid` and `step` are the caller's. Synced |
 | `step` | a typed command line starts (bash sessions with the step hook) | `line` (as in bash history, a multi-line command joined by bash; `null` when the line did not reach history: `HISTCONTROL=ignorespace`/`ignoredups`, `set +o history`), `line_truncated` (over 16 KiB). `step` is the new step's number, `pid` the hook process |
@@ -696,7 +696,10 @@ Written as `status: "running"` at start, atomically rewritten at the end with
 started (for shells, e.g. `bash --rcfile <txdir>/shellrc -i`), `shell` the
 canonical path of the session shell (or null), `end_reason` one of `exit`
 (the shell or command exited), `end` (`hostgraph end`), `hangup` (the
-terminal went away), `signal N` (the root was killed by signal N);
+terminal went away), `signal N` (the root was killed by signal N),
+`leftovers_stopped` (the root had exited and a rollback stopped the
+processes it left running; the rollback wrote `stopped`, its txid, into
+the transaction directory before its signal: phase 3 step 3);
 `checkpoints` counts checkpoint events. `risk_zone` (sessions with a risk
 zone): per zone the pre-copy's summary, `zone`, `entries`, `files`,
 `bytes` (content copied), `tar_bytes`, `capped` (files with their hash
@@ -799,6 +802,19 @@ files (`docs/rollback.md` -> Packages).
 
 ## Rollback transactions
 
+**What a session left running** (phase 3 step 3). A rollback of a
+session whose root has exited while its cgroup still holds processes
+(`leftover_pids` in its `meta.json`, the supervisor alive) first creates
+its rollback transaction with `"planned": false`, logs the stop as an
+`exec` event (`path` the cgroup, `/sys/fs/cgroup/hostgraph/<txid>`;
+`argv` `["stop", "<pid>", ...]`), synced, writes its pending marker and
+the session's `stopped` file, and only then signals (SIGTERM by pidfd,
+`cgroup.kill` after 10 s). Once the supervisor has ended the session it
+plans from the finished log and continues as that same transaction
+(`planned` gone, `dir_times` decided then, `resumes` 0). A rollback of
+a crashed session (supervisor dead) logs the same `exec` event before
+it stops what is left in the cgroup, then removes the cgroup.
+
 `hostgraph rollback TX` is itself a transaction (phase 2, D3) in the same
 state dir, with the same files, so it can be shown, resumed and rolled
 back. Its `meta.json` has `kind: "rollback"`, `mode: "rollback"`,
@@ -855,7 +871,9 @@ missing on one side), `resumes` (how many times a
 later run continued it; `start` stays the first run's), `dir_times` (the
 plan steps, `times` kind, whose directory was unchanged since the session
 ended when the rollback started: decided once, before the first action,
-and read back on resume), `parts` (the transactions it ran supervised
+and read back on resume; absent, with `"planned": false`, while the
+rollback has only stopped what its session left running: phase 3 step 3,
+below), `parts` (the transactions it ran supervised
 after its own steps, oldest first: each fallback reinstall `dpkg -i` is
 `hostgraph trace --part-of <this txid> -- dpkg -i ...`, a session of its
 own with `part_of`; a rollback of this rollback rolls them back first,

@@ -410,6 +410,56 @@ behind a stray `sleep`.
   today), `systemd-run`, at and cron jobs. `docker run` containers are
   dockerd's (D23).
 
+**How** (the plan of record for step 3):
+- **Order.** The stop is logged in the rollback transaction before the
+  signal, but the plan is made from the finished log, after it. So a
+  rollback of a session with leftovers (root exited: `leftover_pids` in
+  its `meta.json`, supervisor alive) first takes the lock, creates its
+  rollback transaction (`kind` rollback, `status` running, `to_checkpoint`
+  and the mode as given), writes its pending marker, logs the stop (an
+  `exec` event, synced: `argv` `["stop", "<pid>", ...]`, the processes'
+  names in the report), and only then signals. Once the session has
+  ended it reads the session's meta, log, checkpoints and chain again and
+  continues as a resume of that same rollback transaction (the existing
+  resume path: every step conditional). A crash in between leaves a
+  pending marker whose rollback has no plan step yet; `recover` resumes
+  it from the session's finished log (the supervisor ends the session
+  whether the rollback lives or not).
+- **Signals by pidfd.** For each pid in the session cgroup's
+  `cgroup.procs`: `pidfd_open`, then its `/proc/<pid>/cgroup` checked to
+  be `hostgraph/<txid>`, then `pidfd_send_signal(SIGTERM)`; no raw pid is
+  signalled. Then up to 10 s for `cgroup.events` `populated 0`, then
+  `cgroup.kill` (by membership, no pid race).
+- **How the supervisor learns why.** Its control socket admits only
+  peers in the session cgroup, so the rollback writes
+  `<session txdir>/stopped` (its rollback txid, synced) before the
+  signal. At the end, the supervisor sets `end_reason`
+  `leftovers_stopped` when the file is there. The rollback waits for the
+  supervisor to exit (pidfd, up to 120 s: `final` events, snapshots,
+  `rollback.sh`); a supervisor that does not exit by then ends this
+  rollback (its marker removed, `interrupted`), nothing rolled back, and
+  the refusal says so. The rollback transaction says `"planned": false`
+  (and no `dir_times`) until its first plan: the run after the stop
+  decides directory times as a first run does, `resumes` stays 0, and a
+  refusal of that run (conflicts, dpkg running) ends the rollback with
+  the stop (marker removed, `interrupted`, the refusal's exit code); a
+  later `rollback` continues it.
+- **Conflicts** are judged after the stop, from the finished log: a
+  process still writing makes its files look changed after the session's
+  last event until it is stopped (a check before the stop refused every
+  such rollback in the first run of `rb-leftover-resume`). Conflicts in
+  the default mode then exit 3; the report says the processes were
+  stopped and the session ended, and that nothing else was changed.
+- **`--dry-run` stops nothing.** It lists what would be stopped ("stop
+  pid 1234 `foo` (left running by step 3)") and the plan from the
+  unfinished log, and says that the plan is made again from the finished
+  log after the stop.
+- **A crashed supervisor's cgroup**: in the rollback, after its marker
+  and before the first plan step, the same stop (logged) for anything
+  still in `/sys/fs/cgroup/hostgraph/<txid>`, then `rmdir`.
+- Failpoint `after-stop` (after the session ended, before the plan) for
+  `rb-leftover-resume`.
+
 Scenarios:
 - `rb-leftover`: a background writer keeps writing until stopped; its
   writes are recorded and rolled back.

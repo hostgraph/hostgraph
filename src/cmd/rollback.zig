@@ -36,6 +36,8 @@ const unitsrb = @import("../units/rb.zig");
 const systemd = @import("../units/systemd.zig");
 const sysctlrb = @import("../sysctl/rb.zig");
 const netrb = @import("../net/rb.zig");
+const versionmod = @import("../version.zig");
+const leftovers = @import("../rollback/leftovers.zig");
 const Value = model.Value;
 
 pub const usage_rollback =
@@ -607,8 +609,18 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         error.OutOfMemory => EXIT_ERROR,
     };
     defer m.deinit();
-    if (runningPid(m.meta)) |pid| return refuse("{s} is still running (pid {d}); end it first", .{ id, pid });
-    if (!m.has_final) crashedRiskNotes(a, m, txdir);
+    // A session whose root has exited but whose cgroup still holds
+    // processes (step 3): they are stopped first, then the plan is made
+    // from the finished log (stopThenResume). Its root still running: refused.
+    var lo: ?Leftover = null;
+    if (runningPid(m.meta)) |pid| {
+        lo = leftoversOf(a, m, id, pid) orelse return refuse("{s} is still running (pid {d}); end it first", .{ id, pid });
+    } else if (std.mem.eql(u8, Value.str(m.meta.get("status")) orelse "", "running")) {
+        // Crashed (its supervisor died) with processes still in its cgroup:
+        // stopped first too, then planned (no supervisor ends the log).
+        lo = leftoversOf(a, m, id, null);
+    }
+    if (!m.has_final and lo == null) crashedRiskNotes(a, m, txdir);
 
     const p = planmod.plan(m, .{}) catch return EXIT_ERROR;
     if (p.refused) |why| {
@@ -665,8 +677,9 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
             o.mode = md;
         };
         r.mode = o.mode;
-        // Directory times: decided before the first run's first action.
-        keepTimesDecisions(&r, p, u.meta);
+        // Directory times: decided before the first run's first action
+        // (a rollback that only stopped leftovers has not decided yet).
+        if (planned(u.meta)) keepTimesDecisions(&r, p, u.meta);
     }
 
     const file_conflicts = r.check() catch |e| {
@@ -716,15 +729,20 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     const net_todo = np.todo() > 0;
     const sysctl_todo = sp.todo() > 0 or net_todo;
     // Network objects outside a conflict's table run with --skip-conflicts.
-    const nothing = todo == 0 and unfinished == null and ((pk_items.len == 0 and !units_todo and !sysctl_todo) or (conflicts > 0 and !(net_todo and o.mode != .stop)));
-    if (o.dry_run or nothing or (conflicts > 0 and (o.mode == .stop or r.pkg_conflict != null))) {
-        const code: u8 = if (conflicts > 0) EXIT_CONFLICTS else EXIT_OK;
+    const nothing = lo == null and todo == 0 and unfinished == null and ((pk_items.len == 0 and !units_todo and !sysctl_todo) or (conflicts > 0 and !(net_todo and o.mode != .stop)));
+    // With leftovers (step 3) conflicts are judged after the stop, from
+    // the finished log: a process still writing makes its files look
+    // changed after the session's last event until it is stopped.
+    if (o.dry_run or nothing or (lo == null and conflicts > 0 and (o.mode == .stop or r.pkg_conflict != null))) {
+        // With leftovers, conflicts are judged again after the stop.
+        const code: u8 = if (conflicts > 0 and lo == null) EXIT_CONFLICTS else EXIT_OK;
         if (o.json) {
             emitJson(a, m, p, r.status, id, null, conflicts, null, &.{}, null, unitsJson(a, &up), sysctlJson(a, &sp), netJson(a, &np), code);
             return code;
         }
         var txt: std.ArrayList(u8) = .empty;
         header(&txt, a, m, p, id, r.zone, o.dry_run, sp.plan.actions.len + np.plan.actions.len) catch return EXIT_ERROR;
+        if (lo) |l| stopText(&txt, a, l, o.dry_run);
         txt.appendSlice(a, chain.rebuilt) catch {};
         packagesHeader(&txt, a, m, pk, pk_items);
         unitsrb.planText(&up, &txt, o.dry_run);
@@ -746,7 +764,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         else
             std.fmt.allocPrint(a, ", {d} can be forced", .{forceable}) catch "";
         if (conflicts > 0 and !o.dry_run) {
-            if (unfinished) |u|
+            if (unfinished) |u| if (planned(u.meta))
                 txt.print(a, "the interrupted rollback {s} did part of it; ", .{control.shortId(u.id)}) catch {};
             txt.print(a, "stopped before changing anything: {d} conflict{s}{s}.\n", .{ conflicts, plural(conflicts), can }) catch {};
             if (r.pkg_conflict) |j| {
@@ -765,7 +783,178 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         out(txt.items);
         return code;
     }
+    if (lo) |l| return stopThenResume(gpa, a, o, envp, m, id, txdir, l);
     return execute(gpa, a, o, m, p, &r, id, unfinished, chain.rebuilt, pk, pk_items, &up, &sp, &np);
+}
+
+/// What a session left running (step 3): its supervisor, alive, waits for
+/// these processes after the root exited.
+const Leftover = struct {
+    /// The supervisor; 0 when it crashed.
+    sup: i32,
+    procs: []const leftovers.Proc,
+    /// The step each process belongs to (its last event), if known.
+    steps: []const ?u32,
+};
+
+/// The session's leftovers: with a live supervisor (`sup`), if its root
+/// has exited (`leftover_pids` in its meta.json), else null (the root
+/// runs); with a crashed one (`sup` null), what is still in its cgroup,
+/// null if nothing.
+fn leftoversOf(a: std.mem.Allocator, m: *model.Model, id: []const u8, sup: ?i64) ?Leftover {
+    if (sup != null and m.meta.get("leftover_pids") == null) return null;
+    const procs = leftovers.list(a, id);
+    if (sup == null and procs.len == 0) return null;
+    const steps = a.alloc(?u32, procs.len) catch return null;
+    for (procs, steps) |pr, *st| {
+        st.* = null;
+        for (m.events) |e| if (Value.int(e.raw.get("pid")) == pr.pid) {
+            st.* = e.step;
+        };
+    }
+    return .{ .sup = if (sup) |x| @intCast(x) else 0, .procs = procs, .steps = steps };
+}
+
+fn stopText(txt: *std.ArrayList(u8), a: std.mem.Allocator, l: Leftover, dry: bool) void {
+    txt.print(a, "  {s}; {d} process{s} {s} {s} stopped first (SIGTERM, cgroup.kill after 10 s):\n", .{
+        if (l.sup == 0) "the session's supervisor died" else "the session's command has exited",
+        l.procs.len,                                                  if (l.procs.len == 1) "" else "es",
+        if (l.sup == 0) "still in its cgroup" else "it left running", if (dry) "would be" else "are",
+    }) catch {};
+    for (l.procs, l.steps) |pr, st| {
+        txt.print(a, "    stop pid {d} `{s}`", .{ pr.pid, pr.comm }) catch {};
+        if (st) |n| txt.print(a, " (left running by step {d})", .{n}) catch {};
+        txt.append(a, '\n') catch {};
+    }
+    if (dry) txt.appendSlice(a, "  the plan below is from the log as it is now; it is made again, and its conflicts judged again, from the finished log after the stop\n") catch {};
+}
+
+/// Stop what the session left running, logged in a rollback transaction
+/// of its own before any signal (with its pending marker), wait until the
+/// supervisor has ended the session, then run the rollback again from the
+/// finished log as a resume of that transaction (docs/phases/phase-3.md
+/// step 3).
+fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8, m: *model.Model, id: []const u8, txdir: []const u8, l: Leftover) u8 {
+    txmod.mkdirP(o.state_dir, 0o700) catch return refuse("cannot create {s}", .{o.state_dir});
+    const lockfd = if (o.lock_fd) |fd| fd else switch (tryLock(a, o.state_dir)) {
+        .held => |fd| fd,
+        .busy => return refuse("another rollback is running on this host", .{}),
+        .failed => |lockp| return refuse("cannot open {s}", .{lockp}),
+    };
+    defer if (o.lock_fd == null) sys.close(lockfd);
+    if (installUnit(a)) |msg| out(std.fmt.allocPrint(a, "{s}\n", .{msg}) catch "");
+    for ([_]u32{ sys.SIGHUP, sys.SIGINT, sys.SIGQUIT, sys.SIGTSTP, sys.SIGTTIN, sys.SIGTTOU, sys.SIGPIPE }) |sg| sys.setSignal(sg, sys.SIG_IGN) catch {};
+
+    var rtx = txmod.Tx{};
+    rtx.create(o.state_dir) catch return refuse("cannot create a transaction in {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
+    var uts: sys.Utsname = undefined;
+    sys.uname(&uts);
+    var bb: [64]u8 = undefined;
+    const boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
+    var mw = MetaW{
+        .a = a,
+        .rtx = &rtx,
+        .rolls_back = id,
+        .mode = o.mode,
+        .state_dir = o.state_dir,
+        .start = sys.clockRealtime(),
+        .hostname = a.dupe(u8, cstr(&uts.nodename)) catch "",
+        .kernel = a.dupe(u8, cstr(&uts.release)) catch "",
+        .boot_id = a.dupe(u8, boot) catch "",
+        .os = session.readOsName(a.alloc(u8, 256) catch &.{}),
+        .state_canon = canonicalStateDir(a, &rtx) orelse o.state_dir,
+        .to = script.checkpointOf(m),
+        .planned = false,
+    };
+    mw.write();
+
+    // The stop, durable before any signal.
+    const cg = leftovers.cgPath(a, id) catch return EXIT_ERROR;
+    var argv: std.ArrayList([]const u8) = .empty;
+    argv.append(a, "stop") catch return EXIT_ERROR;
+    for (l.procs) |pr| argv.append(a, std.fmt.allocPrint(a, "{d}", .{pr.pid}) catch return EXIT_ERROR) catch return EXIT_ERROR;
+    var stats = stats_mod.Stats{};
+    var w = writer_mod.Writer{ .fd = rtx.eventsfd, .gpa = gpa, .stats = &stats };
+    defer w.buf.deinit(gpa);
+    var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = sys.getpid(), .chain = &.{}, .op = .exec, .path = cg };
+    e.argv = argv.items;
+    _ = w.append(e, true) catch {
+        mw.status = "interrupted";
+        mw.exit_code = EXIT_ERROR;
+        mw.write();
+        return refuse("cannot write {s}/events.jsonl (errno {d}); nothing was stopped", .{ rtx.dir, sys.last_errno });
+    };
+    const sh_path = std.fmt.allocPrint(a, "{s}/tx/{s}/rollback.sh", .{ mw.state_canon, id }) catch return EXIT_ERROR;
+    writeMarker(a, rtx.id, id, mw.state_canon, o.mode, sh_path, mw.to) catch {
+        mw.status = "interrupted";
+        mw.exit_code = EXIT_ERROR;
+        mw.write();
+        return refuse("cannot write the pending marker in {s} (errno {d}); nothing was stopped", .{ PENDING_DIR, sys.last_errno });
+    };
+    // Why the session ends, for its supervisor (its control socket admits
+    // only processes in the session's cgroup).
+    if (l.sup != 0) writeStopped(a, txdir, rtx.id);
+
+    var txt: std.ArrayList(u8) = .empty;
+    txt.print(a, "rollback {s} of {s}:\n", .{ control.shortId(rtx.id), control.shortId(id) }) catch {};
+    stopText(&txt, a, l, false);
+    out(txt.items);
+    const res = leftovers.stop(a, id, 10_000);
+    out(std.fmt.allocPrint(a, "  {d} sent SIGTERM{s}{s}\n", .{
+        res.termed,
+        if (res.killed) "; the rest killed after 10 s (cgroup.kill)" else "",
+        if (!res.empty) "; processes are still in the cgroup" else "",
+    }) catch "");
+    if (l.sup != 0 and !leftovers.waitExit(l.sup, 120_000)) {
+        removeMarker(a, rtx.id);
+        mw.status = "interrupted";
+        mw.exit_code = EXIT_ERROR;
+        mw.end = sys.clockRealtime();
+        mw.write();
+        return refuse("the supervisor (pid {d}) did not end session {s} within 120 s after its processes were stopped; nothing was rolled back", .{ l.sup, control.shortId(id) });
+    }
+    if (o.test_crash) |c| if (c.point == .after_stop) c.now();
+
+    var o2 = o;
+    o2.lock_fd = lockfd;
+    const code = runOne(gpa, o2, envp);
+    // That run refused before acting (conflicts, dpkg running, ...): this
+    // rollback ends with the stop. Its marker goes (the boot must not
+    // retry what was refused); `hostgraph rollback` again resumes it.
+    if (readMeta(a, o.state_dir, rtx.id)) |rm| if (!planned(rm)) {
+        out(std.fmt.allocPrint(a, "  the processes {s} {s} were stopped{s}; nothing else was changed (rollback {s} continues it)\n", .{
+            if (l.sup == 0) "still in the cgroup of" else "left running by", control.shortId(id), if (l.sup == 0) "" else " and the session ended", control.shortId(rtx.id),
+        }) catch "");
+        removeMarker(a, rtx.id);
+        mw.status = "interrupted";
+        mw.exit_code = code;
+        mw.end = sys.clockRealtime();
+        mw.write();
+    };
+    return code;
+}
+
+/// Whether a rollback transaction has planned (false: it has only stopped
+/// what its session left running, step 3).
+fn planned(rm: Value) bool {
+    const v = rm.get("planned") orelse return true;
+    return !(v == .bool and !v.bool);
+}
+
+/// `<session txdir>/stopped`: the rollback that stops the session's
+/// leftovers, read by the supervisor at the end (`end_reason`).
+fn writeStopped(a: std.mem.Allocator, txdir: []const u8, rid: []const u8) void {
+    const dz = a.dupeSentinel(u8, txdir, 0) catch return;
+    const dfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return;
+    defer sys.close(dfd);
+    const fd = sys.openat(dfd, "stopped", sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return;
+    {
+        defer sys.close(fd);
+        sys.writeAll(fd, rid) catch {};
+        sys.writeAll(fd, "\n") catch {};
+        sys.fsync(fd) catch {};
+    }
+    sys.fsync(dfd) catch {};
 }
 
 fn netJson(a: std.mem.Allocator, np: *const netrb.Prep) ?[]const u8 {
@@ -1359,6 +1548,9 @@ const MetaW = struct {
     dir_times: []const usize = &.{},
     /// `--to`: the checkpoint.
     to: ?model.Checkpoint = null,
+    /// False while the rollback has only stopped what the session left
+    /// running (step 3): no plan yet, so no `dir_times` decided.
+    planned: bool = true,
     /// `packages`: reinstalls and checks after a package rollback (raw JSON).
     packages: ?[]const u8 = null,
     /// Unit actions (src/units/rb.zig), raw JSON.
@@ -1420,10 +1612,12 @@ const MetaW = struct {
         try w.fieldStr("status", mw.status);
         try w.fieldStr("start", mw.start_str orelse json.formatTs(&tb, mw.start.sec, mw.start.nsec));
         try w.fieldInt("resumes", mw.resumes);
-        try w.key("dir_times");
-        try w.beginArray();
-        for (mw.dir_times) |n| try w.int(n);
-        try w.endArray();
+        if (mw.planned) {
+            try w.key("dir_times");
+            try w.beginArray();
+            for (mw.dir_times) |n| try w.int(n);
+            try w.endArray();
+        } else try w.fieldBool("planned", false);
         try w.key("parts");
         try w.beginArray();
         for (mw.parts) |x| try w.str(x);
@@ -1535,7 +1729,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     for ([_]u32{ sys.SIGHUP, sys.SIGINT, sys.SIGQUIT, sys.SIGTSTP, sys.SIGTTIN, sys.SIGTTOU, sys.SIGPIPE }) |sg| sys.setSignal(sg, sys.SIG_IGN) catch {};
     if (!o.json) {
         var hl: std.ArrayList(u8) = .empty;
-        if (unfinished) |u| hl.print(a, "resuming rollback {s}: ", .{control.shortId(u.id)}) catch {};
+        if (unfinished) |u| if (planned(u.meta)) hl.print(a, "resuming rollback {s}: ", .{control.shortId(u.id)}) catch {};
         header(&hl, a, m, p, id, r.zone, false, sp.plan.actions.len + np.plan.actions.len) catch {};
         hl.appendSlice(a, rebuilt) catch {};
         packagesHeader(&hl, a, m, pk, pk_items);
@@ -1565,7 +1759,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     };
     if (unfinished) |u| {
         mw.start_str = Value.str(u.meta.get("start"));
-        mw.resumes = (Value.int(u.meta.get("resumes")) orelse 0) + 1;
+        mw.resumes = (Value.int(u.meta.get("resumes")) orelse 0) + @intFromBool(planned(u.meta));
     }
     if (a.alloc(u8, 1 << 20)) |pw| {
         if (sys.readFile("/etc/passwd", pw)) |b| mw.user_name = userinfo.nameForUid(b, sys.geteuid()) else |_| {}
@@ -1618,6 +1812,23 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
             sys.stderrPrint("hostgraph: resuming failed: {s}\n", .{@errorName(e)});
             code = EXIT_ERROR;
         };
+    }
+    // A crashed session (its supervisor died, its meta.json says
+    // `running`): what is still in its cgroup is stopped, logged first,
+    // and the empty cgroup goes (step 3).
+    if (code == EXIT_OK and std.mem.eql(u8, Value.str(m.meta.get("status")) orelse "", "running")) {
+        const procs = leftovers.list(a, id);
+        if (procs.len > 0) {
+            var argv: std.ArrayList([]const u8) = .empty;
+            argv.append(a, "stop") catch {};
+            for (procs) |pr| argv.append(a, std.fmt.allocPrint(a, "{d}", .{pr.pid}) catch "?") catch {};
+            const cg = leftovers.cgPath(a, id) catch "";
+            if (lg.command(cg, argv.items)) |_| {
+                const res = leftovers.stop(a, id, 10_000);
+                out(std.fmt.allocPrint(a, "  stopped {d} process{s} left in the crashed session's cgroup{s}\n", .{ procs.len, if (procs.len == 1) "" else "es", if (res.killed) " (cgroup.kill after 10 s)" else "" }) catch "");
+            } else |_| code = EXIT_ERROR;
+        }
+        if (code == EXIT_OK) _ = leftovers.remove(a, id);
     }
     // This rollback's own unit snapshots (D3: a rollback of it acts on
     // the units it stopped and started); the first run's start stays.
@@ -1956,14 +2167,21 @@ fn removeMarker(a: std.mem.Allocator, rid: []const u8) void {
 const UNIT_PATH = "/etc/systemd/system/hostgraph-recover.service";
 const UNIT_WANTS = "/etc/systemd/system/sysinit.target.wants/hostgraph-recover.service";
 
-/// The boot unit (D7) for the binary at `bin`, or null if the path cannot
-/// be quoted safely in a unit file.
+/// The boot unit's own copy of the binary (phase 3 step 2): rollbacks at
+/// boot do not depend on the binary that started them still being there.
+pub const COPY_DIR = "/var/lib/hostgraph/bin";
+pub const COPY = COPY_DIR ++ "/hostgraph";
+
+/// The boot unit (D7). It runs the first of the copy (COPY) and the binary
+/// that installed it (`bin`) that is executable and answers `--version`,
+/// else `rollback.sh --pending` per marker. Null if `bin` cannot be quoted
+/// safely in a unit file.
 pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
     if (std.mem.findAny(u8, bin, "'\"\\$%\n`") != null) return null;
     // `$$` is a literal `$` for systemd; the fallback needs only sh and sed.
     return try std.fmt.allocPrint(a,
-        \\# Generated by hostgraph (rollback, phase 2 step 4). Regenerated when
-        \\# the binary moves; remove with the binary.
+        \\# Generated by hostgraph (rollback, phase 2 step 4; its own binary
+        \\# copy, phase 3 step 2). Regenerated when the installing binary moves.
         \\[Unit]
         \\Description=Hostgraph: resume interrupted rollbacks
         \\DefaultDependencies=no
@@ -1987,18 +2205,119 @@ pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
         \\TimeoutStartSec=infinity
         \\StandardOutput=journal+console
         \\StandardError=journal+console
-        \\ExecStart=/bin/sh -c 'B="{s}"; if [ -x "$$B" ]; then exec "$$B" recover --boot; fi; rc=0; for m in {s}/*; do [ -f "$$m" ] || continue; s=$$(sed -n "s/^rollback_sh=//p" "$$m"); if [ -f "$$s" ]; then sh "$$s" --pending "$$m" || rc=1; else echo "hostgraph-recover: $$m: no hostgraph binary and no rollback.sh" >&2; rc=1; fi; done; exit $$rc'
+        \\ExecStart=/bin/sh -c 'for B in "{s}" "{s}"; do if [ -x "$$B" ] && "$$B" --version >/dev/null 2>&1; then exec "$$B" recover --boot; fi; done; rc=0; for m in {s}/*; do [ -f "$$m" ] || continue; s=$$(sed -n "s/^rollback_sh=//p" "$$m"); if [ -f "$$s" ]; then sh "$$s" --pending "$$m" || rc=1; else echo "hostgraph-recover: $$m: no hostgraph binary and no rollback.sh" >&2; rc=1; fi; done; exit $$rc'
         \\
         \\[Install]
         \\WantedBy=sysinit.target
         \\
-    , .{ PENDING_DIR, bin, PENDING_DIR });
+    , .{ PENDING_DIR, COPY, bin, PENDING_DIR });
 }
 
-/// Install or update the boot unit (idempotent). Returns a line to print
-/// when something changed or could not be done; null when it was already
-/// in place.
+/// Put this binary at COPY for the boot unit (step 2), durably (temp name,
+/// fsync, rename, fsync of the directory) before any pending marker. A
+/// copy of a newer version is kept unless `explicit` (`recover
+/// --install-unit`); the same version with other bytes (a rebuild) is
+/// replaced, and so is a copy that is not a root-owned regular file
+/// writable only by root. Returns a line to print, or null when nothing
+/// changed.
+pub fn installCopy(a: std.mem.Allocator, explicit: bool) ?[]const u8 {
+    const self_fd = sys.open("/proc/self/exe", sys.O_RDONLY | sys.O_CLOEXEC, 0) catch
+        return "hostgraph: boot unit's binary not copied: cannot open this binary";
+    defer sys.close(self_fd);
+    var sx: sys.Statx = undefined;
+    sys.fstatx(self_fd, &sx) catch return "hostgraph: boot unit's binary not copied: cannot stat this binary";
+    var cx: sys.Statx = undefined;
+    const have = if (sys.statx(sys.AT_FDCWD, COPY, sys.AT_SYMLINK_NOFOLLOW, &cx)) |_| true else |_| false;
+    if (have and cx.dev_major == sx.dev_major and cx.dev_minor == sx.dev_minor and cx.ino == sx.ino) return null; // running the copy
+    const mine = readFd(a, self_fd, sx.size) catch return "hostgraph: boot unit's binary not copied: cannot read this binary";
+    const trusted = have and cx.mode & sys.S_IFMT == sys.S_IFREG and cx.uid == 0 and cx.mode & 0o022 == 0;
+    if (trusted) {
+        const theirs = view.readAll(a, COPY, 1 << 30) catch "";
+        if (std.mem.eql(u8, theirs, mine)) return null;
+        if (!explicit) if (versionmod.fromBinary(theirs)) |cv| if (versionmod.order(versionmod.version, cv) == .lt)
+            return std.fmt.allocPrint(a, "hostgraph: kept {s} ({s}, newer than this binary's {s}; `hostgraph recover --install-unit` replaces it)", .{ COPY, cv, versionmod.version }) catch null;
+    }
+    writeCopy(mine) catch return std.fmt.allocPrint(a, "hostgraph: cannot copy this binary to {s} (errno {d}); the boot unit falls back to this binary's path, then rollback.sh", .{ COPY, sys.last_errno }) catch null;
+    return std.fmt.allocPrint(a, "hostgraph: copied this binary ({s}) to {s} for the boot unit", .{ versionmod.version, COPY }) catch null;
+}
+
+fn readFd(a: std.mem.Allocator, fd: sys.fd_t, size: u64) ![]u8 {
+    if (size > 1 << 30) return error.TooLarge;
+    const buf = try a.alloc(u8, @intCast(size));
+    var n: usize = 0;
+    while (n < buf.len) {
+        const r = try sys.read(fd, buf[n..]);
+        if (r == 0) return error.Short;
+        n += r;
+    }
+    return buf;
+}
+
+fn writeCopy(bytes: []const u8) !void {
+    // /var/lib/hostgraph as the marker and the default state dir make it
+    // (0700); only bin/ is 0755.
+    txmod.mkdirP("/var/lib/hostgraph", 0o700) catch return error.Sys;
+    sys.mkdirat(sys.AT_FDCWD, COPY_DIR, 0o755) catch if (sys.last_errno != sys.EEXIST) return error.Sys;
+    const dir = try sys.open(COPY_DIR, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0);
+    defer sys.close(dir);
+    // The directory is root's and writable only by root: the boot runs what is in it.
+    var dx: sys.Statx = undefined;
+    try sys.fstatx(dir, &dx);
+    if (dx.uid != 0 or dx.gid != 0) try sys.fchownat(dir, "", 0, 0, sys.AT_EMPTY_PATH);
+    if (dx.mode & 0o022 != 0) try sys.fchmodat(sys.AT_FDCWD, COPY_DIR, 0o755);
+    sys.unlinkat(dir, ".hostgraph.tmp", 0) catch {};
+    const fd = try sys.openat(dir, ".hostgraph.tmp", sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0o700);
+    {
+        defer sys.close(fd);
+        try sys.writeAll(fd, bytes);
+        try sys.fchmodat(dir, ".hostgraph.tmp", 0o755);
+        try sys.fsync(fd);
+    }
+    try sys.renameat(dir, ".hostgraph.tmp", dir, "hostgraph");
+    try sys.fsync(dir);
+    // A new bin/ (or /var/lib/hostgraph) must survive a power loss too.
+    for ([_][*:0]const u8{ "/var/lib/hostgraph", "/var/lib" }) |pd| {
+        const pfd = sys.open(pd, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch continue;
+        sys.fsync(pfd) catch {};
+        sys.close(pfd);
+    }
+}
+
+/// Install or update the boot unit and its copy of the binary
+/// (idempotent). Returns lines to print when something changed or could
+/// not be done; null when all was already in place. `explicit`: `recover
+/// --install-unit`, which replaces a newer copy too.
 pub fn installUnit(a: std.mem.Allocator) ?[]const u8 {
+    return installUnitOpts(a, false);
+}
+
+pub fn installUnitOpts(a: std.mem.Allocator, explicit: bool) ?[]const u8 {
+    const c = installCopy(a, explicit);
+    const u = installUnitFile(a);
+    if (c != null and u != null) return std.fmt.allocPrint(a, "{s}\n{s}", .{ c.?, u.? }) catch u;
+    return c orelse u;
+}
+
+/// Whether this process runs the boot unit's copy (COPY) itself.
+fn runningCopy() bool {
+    var sx: sys.Statx = undefined;
+    var cx: sys.Statx = undefined;
+    const fd = sys.open("/proc/self/exe", sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return false;
+    defer sys.close(fd);
+    sys.fstatx(fd, &sx) catch return false;
+    sys.statx(sys.AT_FDCWD, COPY, sys.AT_SYMLINK_NOFOLLOW, &cx) catch return false;
+    return sx.dev_major == cx.dev_major and sx.dev_minor == cx.dev_minor and sx.ino == cx.ino;
+}
+
+fn installUnitFile(a: std.mem.Allocator) ?[]const u8 {
+    // Run as the copy (the boot unit resuming a rollback, or by hand): an
+    // installed unit stays as it is, so it keeps naming the binary that
+    // installed it as the copy's fallback, and the boot unit does not
+    // rewrite itself.
+    if (runningCopy()) {
+        var ux: sys.Statx = undefined;
+        if (sys.statx(sys.AT_FDCWD, UNIT_PATH, sys.AT_SYMLINK_NOFOLLOW, &ux)) |_| return null else |_| {}
+    }
     var lb: [4096]u8 = undefined;
     const bin = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &lb) catch return "hostgraph: boot unit not installed: cannot find this binary's path";
     const text = (unitText(a, bin) catch return null) orelse
@@ -2072,7 +2391,7 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         if (std.mem.eql(u8, s, "--boot")) {
             boot = true;
         } else if (std.mem.eql(u8, s, "--install-unit")) {
-            if (installUnit(a)) |msg| sys.stderrPrint("{s}\n", .{msg});
+            if (installUnitOpts(a, true)) |msg| sys.stderrPrint("{s}\n", .{msg});
             return EXIT_OK;
         } else {
             sys.stderrPrint("usage:\n{s}", .{usage_recover});

@@ -39,7 +39,8 @@
 #                              rollback after it, also after a --to
 #                              finished by rollback.sh)
 #   node.sh cleanup            remove the workload, state and reference;
-#                              point the boot unit at the real binary
+#                              point the boot unit at the real binary and
+#                              copy it for the unit (nobin-* removes the copy)
 #
 # After the workload (and its checkpoint) the session also installs
 # hostgraph-testpkg 1.0, upgrades it to 2.0, enables and starts its unit,
@@ -398,8 +399,10 @@ cmd_arm() {
             sleep 0.005
         done
         [ -n "$(our_markers)" ] || die "no pending marker appeared"
-        rm -f "$NOBIN/hostgraph"
-        sync "$NOBIN"
+        # The boot unit's own copy goes too (phase 3 step 2): it would
+        # finish the rollback instead of rollback.sh. Cleanup puts it back.
+        rm -f "$NOBIN/hostgraph" /var/lib/hostgraph/bin/hostgraph
+        sync "$NOBIN" /var/lib/hostgraph/bin
         [ -e "$W/rb.exit" ] && die "the rollback ended before the binary was removed"
         echo removed > "$W/nobin.removed"
         sync "$W/nobin.removed"

@@ -656,6 +656,12 @@ pub fn pidfdOpen(pid: i32) Error!fd_t {
     return @intCast(try check(linux.syscall2(.pidfd_open, @bitCast(@as(isize, pid)), 0)));
 }
 
+/// pidfd_send_signal(2) (5.1): a signal to the process the pidfd names,
+/// never to a reused pid.
+pub fn pidfdSendSignal(pidfd: fd_t, sig: u32) Error!void {
+    _ = try check(linux.syscall4(.pidfd_send_signal, @bitCast(@as(isize, pidfd)), sig, 0, 0));
+}
+
 /// memfd_create(2), MFD_CLOEXEC.
 pub fn memfdCreate(name: [*:0]const u8) Error!fd_t {
     return @intCast(try check(linux.syscall2(.memfd_create, @intFromPtr(name), 1)));

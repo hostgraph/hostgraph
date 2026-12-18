@@ -487,7 +487,9 @@ fn prepare(m: *const Model, a: std.mem.Allocator, cs: []const Change, files: Fil
     var out: std.ArrayList(Shown) = .empty;
     for (cs) |c| {
         const final_path = c.to orelse c.path;
-        const class = pathclass.classify(final_path);
+        // A denial changed nothing: listed with the system paths, untagged
+        // (denials are beneath the state dir or Hostgraph's own directory).
+        const class: pathclass.Class = if (c.kind == .denied) .system else pathclass.classify(final_path);
         const fate: ?model.Fate = if (step) |s| (if (c.kind == .removed or c.kind == .denied) null else model.fateAfter(m, final_path, c.last_seq, s)) else null;
         const d = try detail(m, a, c, files, st, fate);
         if (!st.all) {
@@ -620,6 +622,7 @@ fn classTag(class: pathclass.Class) []const u8 {
         .run_config => " [run-config]",
         .shell_history => " [shell-history]",
         .cache => " [cache]",
+        .hostgraph => " [hostgraph: never restored]",
     };
 }
 
@@ -834,7 +837,17 @@ fn stepCounts(m: *const Model, a: std.mem.Allocator) !usize {
     return n;
 }
 
-const class_order = [_]pathclass.Class{ .system, .app_data, .dpkg_db, .log, .runtime, .shell_history, .cache };
+const class_order = [_]pathclass.Class{ .system, .run_config, .app_data, .dpkg_db, .log, .runtime, .shell_history, .cache, .hostgraph };
+
+comptime {
+    // `show` lists classes in this order: a class missing here would be
+    // left out of its output.
+    const info = @typeInfo(pathclass.Class).@"enum";
+    for (info.field_names, info.field_values) |n, v| {
+        if (std.mem.findScalar(pathclass.Class, &class_order, @enumFromInt(v)) == null)
+            @compileError("class_order lacks " ++ n);
+    }
+}
 
 /// `hostgraph show TX`: header, then the net change of each path over the
 /// session, grouped by class and sorted by path; the same noise rules as

@@ -24,9 +24,12 @@ still records what happened, whatever the class.
 | `shell-history` | in a home directory (`/root/`, `/home/<user>/`): `.bash_history`, `.lesshst`, `.viminfo`, `.python_history`, `.mysql_history`, `.psql_history`, `.sqlite_history`, `.zsh_history`, `.node_repl_history`, `.rediscli_history`, `.wget-hsts`, `.local/share/fish/fish_history` | hidden | never restored; record-only |
 | `cache` | `/var/cache/**` (but debconf), `/var/lib/apt/lists/**`, `~/.cache/**`, any `pkgcache.bin` or `srcpkgcache.bin` | hidden | never restored; record-only |
 | `app-data` | invariant 6: `/var/lib/{postgresql,mysql,mongodb,redis,docker,containerd,elasticsearch,opensearch,influxdb,rabbitmq,etcd,clickhouse,cassandra,couchdb,prometheus,grafana}/**`, `/var/lib/libvirt/images/**`, `/var/mail/**` | one line per path, marked `[app-data: never restored]` | never restored; record-only (invariant 6: recorded, not captured) |
+| `hostgraph` | `/var/lib/hostgraph/**`, Hostgraph's own fixed directory (pending markers, the boot unit's binary `bin/hostgraph`, the default state dir), whatever `--state-dir` is (spike 1d, invariant 10) | one line per path, marked `[hostgraph: never restored]` | never restored; record-only. Capture also refuses mutations there (the guard, Capture), so only what slips past it (a rename of `/var/lib`) is recorded |
 
 Rules are tried in this order and the first match wins:
 
+0. `hostgraph` (`/var/lib/hostgraph/**`: `rollback.lock` there is not
+   `runtime`),
 1. `app-data` (so a lock file inside a database directory is still
    application data),
 2. the `run-config` directories, then the `runtime` trees,
@@ -60,6 +63,10 @@ owners, and application data is not ours (invariant 6).
 
 ## Capture
 
+The supervisor refuses mutations beneath the session's state dir and
+beneath `/var/lib/hostgraph` (whatever the state dir) with `EACCES` and
+a `denied` event: a safety guard, not enforcement (invariant 7).
+
 Record-only means: the event is written with `before` metadata and the
 object's identity, no content is copied, and the event says
 `record_only`. Exceptions, copied as restorable paths are: a file with
@@ -75,9 +82,12 @@ except for those same objects, which get the full state with the hash.
 - Hidden classes, and files whose current content equals the original
   ("unchanged now"), are left out unless `--all`; a footer counts what was
   left out per class.
-- The flat list is grouped by class (`system`, `app-data`, `dpkg-db`, `log`,
-  `runtime`, `shell-history`, `cache`), sorted by path within a group. Every
-  group but `system` has a heading with its rollback note.
+- The flat list is grouped by class (`system`, `run-config`, `app-data`,
+  `dpkg-db`, `log`, `runtime`, `shell-history`, `cache`, `hostgraph`),
+  sorted by path within a group. Every group but `system` has a heading
+  with its rollback note. (Before phase 3, `run-config` paths were missing
+  from the flat list; a compile-time check now keeps every class in it.)
+  A `denied` event changed nothing: it is listed with `system`, untagged.
 - In `--tree`, collapsed classes become one line per step and process
   (`12 files in /var/lib/dpkg/info (...)`); other changes are listed one by
   one, or grouped per top directory when a process changed more than five

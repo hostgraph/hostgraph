@@ -75,7 +75,7 @@ pub const Crash = struct {
     /// until FILE exists (the crash test removes the binary first).
     wait: ?[*:0]const u8 = null,
 
-    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal, before_units, before_sysctl, before_net, after_net_action };
+    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal, before_units, before_sysctl, before_net, after_net_action, after_stop };
     pub const How = enum { kill, sysrq };
 
     /// "after-rename:17", "before-pending-removal".

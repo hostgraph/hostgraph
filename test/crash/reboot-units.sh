@@ -92,7 +92,9 @@ arm)
     setsid bash -c '"$@" > '"$W"'/rb.out 2>&1' rb "$bin" rollback --state-dir "$ST" "$tx" --test-crash-at $at --test-crash-mode sysrq "${args[@]}" < /dev/null > /dev/null 2>&1 &
     if [ "$mode" = nobin ]; then
         for i in $(seq 4000); do ls /var/lib/hostgraph/pending/* > /dev/null 2>&1 && break; sleep 0.005; done
-        rm -f "$NOBIN/hostgraph"; sync "$NOBIN"
+        # The boot unit's own copy too, or it finishes the rollback instead
+        # of rollback.sh; cleanup's install-unit puts it back.
+        rm -f "$NOBIN/hostgraph" /var/lib/hostgraph/bin/hostgraph; sync "$NOBIN" /var/lib/hostgraph/bin
         echo removed > "$W/nobin.removed"; sync "$W/nobin.removed"
     fi
     sleep 30

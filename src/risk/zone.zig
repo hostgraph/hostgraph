@@ -161,7 +161,7 @@ fn lessThan(_: void, x: []const u8, y: []const u8) bool {
 }
 
 fn excluded(w: *const Walker, path: []const u8) enum { no, skip, skip_tree } {
-    if (w.state_dir.len > 0 and pathutil.isUnder(path, w.state_dir)) return .skip_tree;
+    if (pathutil.isOwn(path, w.state_dir)) return .skip_tree;
     if (pathclass.recordOnly(pathclass.classify(path)))
         return if (pathclass.subtreeRecordOnly(path)) .skip_tree else .skip;
     return .no;
@@ -402,7 +402,7 @@ pub const Manifest = struct {
     /// point the pre-copy did not cross).
     pub fn covered(m: *const Manifest, path: []const u8) bool {
         const z = m.zoneOf(path) orelse return false;
-        if (m.state_dir.len > 0 and pathutil.isUnder(path, m.state_dir)) return false;
+        if (pathutil.isOwn(path, m.state_dir)) return false;
         if (pathclass.recordOnly(pathclass.classify(path))) return false;
         if (m.summaries[z].raw) |r| if (r.get("not_covered")) |nc| if (nc == .array) for (nc.array) |x| {
             if (x == .string and (std.mem.eql(u8, path, x.string) or pathutil.isUnder(path, x.string))) return false;
@@ -719,7 +719,7 @@ const Rescan = struct {
     in_new: bool = false,
 
     fn skipped(r: *const Rescan, path: []const u8) bool {
-        if (r.state_dir.len > 0 and pathutil.isUnder(path, r.state_dir)) return true;
+        if (pathutil.isOwn(path, r.state_dir)) return true;
         return pathclass.recordOnly(pathclass.classify(path)) and pathclass.subtreeRecordOnly(path);
     }
 

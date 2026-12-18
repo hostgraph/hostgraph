@@ -25,6 +25,7 @@
 const std = @import("std");
 const J = @import("../view/jsonread.zig");
 const pathclass = @import("../pathclass.zig");
+const pathutil = @import("../capture/pathutil.zig");
 pub const Value = J.Value;
 
 /// meta.json `rollback_data` this code writes; it reads 1 and 2.
@@ -292,10 +293,10 @@ pub const Model = struct {
         return pathclass.policy(m.class(path)).restore != .never;
     }
 
+    /// Beneath the session's state dir or Hostgraph's own fixed directory
+    /// (`/var/lib/hostgraph`, spike 1d): never rolled back (invariant 10).
     pub fn underStateDir(m: *const Model, path: []const u8) bool {
-        const sd = m.state_dir;
-        if (sd.len == 0) return false;
-        return std.mem.eql(u8, path, sd) or (std.mem.startsWith(u8, path, sd) and path.len > sd.len and path[sd.len] == '/');
+        return pathutil.isOwn(path, m.state_dir);
     }
 
     /// The filesystem map entry of a device, or why it cannot be trusted.

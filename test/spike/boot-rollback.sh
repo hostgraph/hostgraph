@@ -390,6 +390,9 @@ restore)
         systemctl stop $p.service >/dev/null 2>&1; dpkg --purge $p >/dev/null 2>&1
     done
     rm -f /var/cache/apt/archives/hostgraph-testpkg*.deb /var/mail/hostgraph-testpkg
+    # The daemon's state directory: what it wrote at boot is its data, left
+    # by the rollback (the late part's exit 4) and by the purge alike.
+    rm -rf /var/lib/hostgraph-testpkgd
     rm -f /etc/sysctl.d/90-hg-spike1b.conf /etc/ssh/sshd_config.d/90-hg-spike1b.conf
     rm -rf $T; rmdir /etc/hostgraph-test 2>/dev/null
     for f in $W/accounts/*; do [ -e "$f" ] && cat "$f" > "/etc/${f##*/}"; done
@@ -397,6 +400,7 @@ restore)
     systemctl reset-failed hostgraph-testpkg.service hostgraph-testpkgd.service $U.service $U-late.service >/dev/null 2>&1
     say "4. checks"
     a=$(dpkg --audit 2>&1); say "dpkg --audit: ${a:-empty}"
+    [ ! -e /var/lib/hostgraph-testpkgd ] || say "LEFT: /var/lib/hostgraph-testpkgd"
     bash /root/hostgraph/test/e2e/fingerprint.sh > $W/fp-after.txt
     # Kernel values that differ between plain boots (the fingerprint's own
     # ignore list is for runs without a reboot): a random id and key every

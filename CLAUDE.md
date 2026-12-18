@@ -153,12 +153,16 @@ reads events. Never add a feature that bypasses the event log.
   rollback.sh        # POSIX sh, coreutils (+ dpkg, systemctl, nft/iptables/ipset/ip in 2b);
                      #   written at session end
   rollback-to-N.sh   # one per checkpoint N: the plan of `rollback --to N`
+  stopped            # a rollback stopped what the session left running (its txid): end_reason
+                     #   leftovers_stopped (phase 3 step 3)
 /var/lib/hostgraph/tx/<rollback txid>/       # a rollback is a transaction too (kind "rollback", rolls_back):
   meta.json, events.jsonl, undo/             #   its log is the WAL, undo/ holds what it overwrote
   rollback.sh        # only when its plan is not the session's (--to, chains); BLOBS=../<session txid>
   completed          # written by `rollback.sh --pending` when the script finished it (no binary)
                      # meta.json `parts`: its supervised reinstalls, sessions of their own
                      #   (`trace --part-of`, meta.json `part_of`), rolled back first by its rollback
+/var/lib/hostgraph/bin/hostgraph             # the boot unit's own copy of the binary (written durably by every
+                                             # rollback and `recover --install-unit`; a newer copy is kept)
 /var/lib/hostgraph/pending/<rollback txid>   # marker of a running rollback, whatever --state-dir is;
                                              # resumed by `hostgraph recover` / hostgraph-recover.service
 /var/lib/hostgraph/pending-parts/<rollback txid>  # a rollback of that rollback between its parts and its own
@@ -250,7 +254,10 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    detected at runtime, with a fallback or an explicit "unsupported" message.
 10. **Rollback never destroys evidence.** Logs and Hostgraph's own journal
    (the state dir) are never rolled back. Changes to them are recorded like
-   any other; rollback leaves them as they are. Which paths count as logs
+   any other; rollback leaves them as they are. `/var/lib/hostgraph/**`
+   (pending markers, the boot unit's binary, the default state dir) is
+   Hostgraph's own whatever `--state-dir` is: guarded at capture, never
+   restored, record-only (class `hostgraph`, spike 1d). Which paths count as logs
    (and as runtime state, shell history, caches, application data) is one
    table, `src/pathclass.zig`, documented in `docs/path-classes.md`.
 
@@ -259,7 +266,7 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 - **Phases 0-4: mistakes, not adversaries.** The session is a human, a script
   or a configuration tool that may do the wrong thing but does not try to
   defeat Hostgraph. The supervisor's state-dir guard (EACCES + `denied` event
-  for mutations beneath the state dir) is enough here. It is a **safety
+  for mutations beneath the state dir and `/var/lib/hostgraph`) is enough here. It is a **safety
   guard, not enforcement**: call it that in code, docs and output.
 - **Phase 5: a possibly adversarial agent.** The session may try to escape
   recording, tamper with the state dir or attack the supervisor
@@ -415,7 +422,8 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 ```
 src/
   main.zig              # CLI entry, subcommand dispatch
-  version.zig           # release version (`zig build -Dversion=`), the `--version` line
+  version.zig           # release version (`zig build -Dversion=`), the `--version` line; a binary's
+                        #   version from its bytes, semver order (the boot unit's copy)
   cmd/supervise.zig     # `trace` and `begin`: options, nested-session refusal, shell choice
   cmd/client.zig        # `checkpoint`, `end`, `_step` (bash hooks): talk to the supervisor
   cmd/view.zig          # `list`, `show`: find transactions, read files, terminal width and locale
@@ -458,6 +466,8 @@ src/
     exec.zig            # evaluate steps (overlay for dry run), run them with a WAL (batches,
                         #   temps, link of an unchanged other name), verify; end state of a plan
     script.zig          # pure: plan -> rollback.sh (data per step and object)
+    leftovers.zig       # what a session left running: its cgroup's processes, stopped by pidfd
+                        #   (membership checked), cgroup.kill; a crashed session's cgroup removed
     script.sh           # rollback.sh's logic, embedded verbatim: exec.zig ported to POSIX sh
                         #   (plan data as shell functions; reads and metadata in groups)
   pkg/
@@ -498,6 +508,7 @@ test/
   e2e/hgpty.py          # drive interactive sessions through a pty (begin-* scenarios)
   e2e/goal-2a.py        # the phase 2a Goal end to end with the default state dir (transcript)
   e2e/fingerprint.sh    # host state fingerprint for leak detection (+ .ignore)
+  e2e/bootheal.sh       # a host firewall test's safety net at the next boot (/etc/ufw back, before ufw)
   e2e/pkg/              # sources of hostgraph-testpkg and hostgraph-testpkgd (a daemon), built with dpkg-deb
   e2e/scenarios/*.sh    # one scenario per file
   e2e/cases/*.sh        # case lists shared by scenarios (rb-ops, rb-dirrename, rb-hardlink -> rb-script)
@@ -528,6 +539,7 @@ docs/
   rollback.md           # rollback: model, plan and steps, conflicts, WAL, recovery,
                         #   --to and chains, rollback.sh, failpoints, limits
   phases/               # one task file per phase
+  releases/             # release notes collected during a phase (vX.Y.Z.md)
   notes.md              # durable findings: machines, kernel quirks, measurements, gaps
 ```
 
@@ -706,7 +718,8 @@ hostgraph show TX [--tree] [--all] [--json]   # TX: full txid, short id, or a un
 hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts|--force] [--no-units] [--json]   # exit 3: conflicts, nothing changed; 4: with exceptions
 hostgraph rollback TX --script   # (re)write TX's rollback.sh and rollback-to-N.sh, e.g. for a crashed session
 sh /var/lib/hostgraph/tx/TX/rollback.sh [--to N|LABEL] [--dry-run] [--skip-conflicts|--force] [--no-units]   # without the binary
-hostgraph recover [--boot] [--install-unit]   # resume interrupted rollbacks (hostgraph-recover.service runs it at boot)
+hostgraph recover [--boot] [--install-unit]   # resume interrupted rollbacks (hostgraph-recover.service runs it at boot);
+                                              #   --install-unit: the unit and its copy of this binary, even over a newer one
 ```
 
 ## Handoff

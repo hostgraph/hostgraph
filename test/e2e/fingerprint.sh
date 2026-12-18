@@ -47,8 +47,10 @@ emit() {
     find /sys/fs/cgroup/hostgraph -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort
     echo "### pending rollbacks (markers left behind)"
     find /var/lib/hostgraph/pending -mindepth 1 2>/dev/null | LC_ALL=C sort
+    echo "### the boot unit's own binary"
+    sha256sum /var/lib/hostgraph/bin/hostgraph 2>/dev/null | cut -d' ' -f1
     echo "### test safety nets armed for the next boot (test/e2e/bootheal.sh)"
     find /usr/local/lib/systemd/system -maxdepth 2 -name 'hg-bootheal-*' 2>/dev/null | LC_ALL=C sort
     echo "### test paths"
-    ls -d /etc/hostgraph-test /etc/hostgraph-testpkg "${HG_E2E_DIR:-/var/tmp/hg-e2e}" 2>/dev/null
+    ls -d /etc/hostgraph-test /etc/hostgraph-testpkg /var/lib/hostgraph-testpkgd "${HG_E2E_DIR:-/var/tmp/hg-e2e}" 2>/dev/null
 } | emit

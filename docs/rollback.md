@@ -244,6 +244,45 @@ While it runs, `/var/lib/hostgraph/pending/<rollback txid>` names it
 binary. The marker is durable before the first action and removed after
 verification.
 
+## What the session left running
+
+A session whose command has exited but whose cgroup still holds
+processes (`sleep 1000 &`, a daemon started by hand) is still open: its
+supervisor waits for the cgroup to empty. Rolling it back used to be
+refused ("still running; end it first"); now (phase 3 step 3) the
+rollback stops them first. While the command itself runs, it is still
+refused.
+
+1. Its rollback transaction is created with `"planned": false`; the stop
+   is logged first, as a synced `exec` event (`argv` `stop` and the
+   pids); then the pending marker and the session's `stopped` file (the
+   rollback's txid).
+2. Each process gets SIGTERM through a pidfd, after a check that it is
+   still in the session's cgroup (pid reuse); after 10 s, `cgroup.kill`.
+3. The supervisor sees the cgroup empty and ends the session as usual
+   (`final` events, snapshots, `rollback.sh`), with `end_reason`
+   `leftovers_stopped`. The rollback waits up to 120 s for it; if it does
+   not exit, the rollback ends (marker removed, `interrupted`) with
+   nothing rolled back.
+4. The plan is made from the finished log, so the leftovers' last writes
+   go back too, and conflicts are judged then: a process still writing
+   makes its file look changed after the session's last event until it
+   is stopped. A refusal at this point (conflicts, dpkg running) ends the
+   rollback with the stop only (marker removed, `interrupted`, the
+   refusal's exit code, "nothing else was changed"); the next `rollback`
+   continues the same transaction.
+
+`--dry-run` lists what it would stop and the plan from the log as it is
+then, stops nothing, and exits 0 even with conflicts (they are judged
+again after the stop). A crash after the stop (failpoint `after-stop`)
+leaves the marker: `hostgraph recover` resumes it from the finished log,
+deciding directory times then, since no plan was made before.
+
+A crashed session (its supervisor died) whose cgroup still holds
+processes is handled the same way, without the `stopped` file and the
+wait: they are stopped, then the plan is made from the log as the crash
+left it, and the cgroup is removed.
+
 ## Recovery at boot
 
 A rollback that is interrupted (power loss, crash, kill) leaves its pending
@@ -256,8 +295,22 @@ pending rollback at the next boot:
   `sysinit.target`**, so before networking, sshd and every service. Boot
   waits for it with no time limit (`TimeoutStartSec=infinity`): a service
   that starts while recovery runs would read a half-restored `/etc`.
-- It runs `hostgraph recover --boot`. If the binary is gone, it runs each
-  pending rollback's `rollback.sh --pending MARKER` instead (invariant 4).
+- It runs `hostgraph recover --boot` with the first of these that is
+  executable and answers `--version`: its own copy of the binary,
+  `/var/lib/hostgraph/bin/hostgraph`, then the binary that installed
+  the unit. If neither runs, it runs each pending rollback's
+  `rollback.sh --pending MARKER` instead (invariant 4).
+- **The copy** (phase 3 step 2): every rollback, and `hostgraph recover
+  --install-unit`, puts the running binary there before its pending
+  marker, durably (a temp name, fsync, `rename`, fsync of the
+  directory), so a rollback at boot does not depend on the binary that
+  started it. A rollback keeps a copy of a newer version (its version
+  is read from the copy's bytes, the `--version` line, without running
+  it) and says so; `recover --install-unit` replaces it whatever its
+  version. The same version with other bytes (a rebuild) is replaced,
+  and so is anything at that path that is not a root-owned regular file
+  writable only by root. `bin/` is root's, mode 0755. Sessions cannot
+  write beneath `/var/lib/hostgraph` (`docs/path-classes.md`).
 - Its output goes to the journal and the **console**. Both print
   `step N/M` about every 5 seconds while they work, so a long recovery
   is visible on the console.

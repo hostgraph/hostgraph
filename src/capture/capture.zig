@@ -1169,7 +1169,7 @@ pub const Handler = struct {
         const pbuf: []u8 = a.alloc(u8, PATH_MAX) catch return;
         t.path = sys.readlinkat(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{ofd}), pbuf) catch return;
         if (t.path.len == 0 or t.path[0] != '/') return;
-        if (h.state_dir.len > 0 and pathutil.isUnder(t.path, h.state_dir)) return;
+        if (pathutil.isOwn(t.path, h.state_dir)) return;
         t.fstype = sys.fstatfsType(ofd) catch 0;
         if (h.priorOf(t.path) != null) return; // already captured in this interval
         const ro = h.recordOnlyAt(t.path, &t.stx);
@@ -1579,12 +1579,18 @@ const Call = struct {
         return true;
     }
 
-    /// Refuse mutations of the state dir. Returns a verdict if refused.
+    /// Refuse mutations of the state dir and of Hostgraph's own fixed
+    /// directory (`/var/lib/hostgraph`, whatever the state dir: pending
+    /// markers, the boot unit's binary). A safety guard, not enforcement
+    /// (invariant 7). Returns a verdict if refused.
     fn guard(c: *Call, op: Op, path: []const u8) ?Verdict {
-        if (c.h.state_dir.len == 0 or !pathutil.isUnder(path, c.h.state_dir)) return null;
+        if (!pathutil.isOwn(path, c.h.state_dir)) return null;
         var ev = c.base(.denied, path);
         ev.for_op = op;
-        ev.reason = "the state dir is off-limits to the session";
+        ev.reason = if (c.h.state_dir.len > 0 and pathutil.isUnder(path, c.h.state_dir))
+            "the state dir is off-limits to the session"
+        else
+            "Hostgraph's own directory is off-limits to the session";
         _ = c.emit(ev, true);
         return .{ .fail = sys.EACCES };
     }
@@ -1596,7 +1602,7 @@ const Call = struct {
     fn parentTimes(c: *Call, path: []const u8) ?event.ParentTimes {
         const dir = pathutil.splitParent(path).dir;
         if (dir.len == 0 or dir[0] != '/') return null;
-        if (c.h.state_dir.len > 0 and pathutil.isUnder(dir, c.h.state_dir)) return null;
+        if (pathutil.isOwn(dir, c.h.state_dir)) return null;
         const dz = c.arena().dupeSentinel(u8, dir, 0) catch return null;
         const fd = sys.open(dz, sys.O_PATH | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch return null;
         defer sys.close(fd);

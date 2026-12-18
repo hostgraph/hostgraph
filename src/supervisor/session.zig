@@ -954,8 +954,14 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     meta.status = "finished";
     meta.exit_code = root_status;
     var reason_buf: [24]u8 = undefined;
+    // A rollback stopped what the root left running (step 3): it writes
+    // `stopped` into the transaction directory before its signal.
+    var stx_stopped: sys.Statx = undefined;
+    const stopped = if (sys.statx(tx.dirfd, "stopped", sys.AT_SYMLINK_NOFOLLOW, &stx_stopped)) |_| true else |_| false;
     meta.end_reason = if (ctl.end_requested)
         "end"
+    else if (stopped and root_done and leftover_reported)
+        "leftovers_stopped"
     else if (root_signal) |sig|
         (if (sig == sys.SIGHUP) "hangup" else std.fmt.bufPrint(&reason_buf, "signal {d}", .{sig}) catch "signal")
     else if (hung_up)

@@ -42,6 +42,7 @@ test {
     _ = @import("rollback/live.zig");
     _ = @import("rollback/exec.zig");
     _ = @import("rollback/script.zig");
+    _ = @import("rollback/leftovers.zig");
     _ = @import("pkg/dpkg.zig");
     _ = @import("pkg/txpkg.zig");
     _ = @import("pkg/rb.zig");

@@ -19,6 +19,10 @@ pub const Class = enum {
     shell_history,
     cache,
     app_data,
+    /// Hostgraph's own fixed directory, `/var/lib/hostgraph` (spike 1d,
+    /// invariant 10): guarded at capture, never restored, record-only,
+    /// whatever `--state-dir` is.
+    hostgraph,
 
     pub fn name(c: Class) []const u8 {
         return switch (c) {
@@ -30,6 +34,7 @@ pub const Class = enum {
             .shell_history => "shell-history",
             .cache => "cache",
             .app_data => "app-data",
+            .hostgraph => "hostgraph",
         };
     }
 };
@@ -72,6 +77,7 @@ pub fn policy(c: Class) Policy {
         .shell_history => .{ .show = .hidden, .restore = .never, .note = "never restored" },
         .cache => .{ .show = .hidden, .restore = .never, .note = "never restored" },
         .app_data => .{ .show = .marked, .restore = .never, .note = "application data, never restored" },
+        .hostgraph => .{ .show = .marked, .restore = .never, .note = "Hostgraph's own state, never restored" },
     };
 }
 
@@ -134,7 +140,9 @@ pub const project_lockfiles = [_][]const u8{
 };
 
 pub const rules = blk: {
-    var r: []const Rule = &.{};
+    // Hostgraph's own directory first: no other rule decides a path in it
+    // (`rollback.lock`, the `.lock` name rules).
+    var r: []const Rule = &.{.{ .class = .hostgraph, .match = .{ .tree = "/var/lib/hostgraph" } }};
     for (app_data_dirs) |d| r = r ++ [_]Rule{.{ .class = .app_data, .match = .{ .tree = d } }};
     // Trees first, then names: a lock file in a cache or log tree belongs
     // to that tree, and a name rule never decides a path inside a
@@ -289,6 +297,13 @@ test classify {
     try t.expectEqual(Class.runtime, classify("/run/systemd/transient/run-x.service"));
     try t.expectEqual(Class.runtime, classify("/run/systemd/generator/x.mount"));
     try t.expect(!recordOnly(.run_config));
+    // Spike 1d: Hostgraph's own directory, whatever the state dir.
+    try t.expectEqual(Class.hostgraph, classify("/var/lib/hostgraph"));
+    try t.expectEqual(Class.hostgraph, classify("/var/lib/hostgraph/pending/x"));
+    try t.expectEqual(Class.hostgraph, classify("/var/lib/hostgraph/rollback.lock"));
+    try t.expectEqual(Class.hostgraph, classify("/var/lib/hostgraph/bin/hostgraph"));
+    try t.expectEqual(Class.system, classify("/var/lib/hostgraphx/y"));
+    try t.expect(recordOnly(.hostgraph));
     try t.expect(!subtreeRecordOnly("/run"));
     try t.expect(subtreeRecordOnly("/run/user"));
 }
@@ -302,6 +317,9 @@ test subtreeRecordOnly {
     try t.expect(subtreeRecordOnly("/var/lib/apt/lists/partial"));
     try t.expect(subtreeRecordOnly("/root/.cache/pip"));
     try t.expect(subtreeRecordOnly("/var/lib/mysql/db1"));
+    try t.expect(subtreeRecordOnly("/var/lib/hostgraph"));
+    try t.expect(subtreeRecordOnly("/var/lib/hostgraph/bin"));
+    try t.expect(!subtreeRecordOnly("/var/lib"));
     // debconf (dpkg-db) lives beneath /var/cache.
     try t.expect(!subtreeRecordOnly("/var/cache"));
     try t.expect(!subtreeRecordOnly("/var/cache/debconf"));

@@ -103,6 +103,26 @@ pub fn isUnder(path: []const u8, dir: []const u8) bool {
     return path[dir.len] == '/';
 }
 
+/// Hostgraph's own fixed directory: pending markers, the boot unit's
+/// binary (`bin/`), and the default state dir. Spike 1d's rule
+/// (invariant 10): guarded, never restored, record-only, whatever
+/// `--state-dir` is.
+pub const own_dir = "/var/lib/hostgraph";
+
+/// Whether `path` is Hostgraph's own: beneath the session's state dir
+/// (empty: none) or beneath `own_dir`.
+pub fn isOwn(path: []const u8, state_dir: []const u8) bool {
+    return isUnder(path, own_dir) or (state_dir.len > 0 and isUnder(path, state_dir));
+}
+
+test isOwn {
+    try std.testing.expect(isOwn("/var/lib/hostgraph/pending/x", "/var/tmp/st"));
+    try std.testing.expect(isOwn("/var/lib/hostgraph", ""));
+    try std.testing.expect(isOwn("/var/tmp/st/tx/1", "/var/tmp/st"));
+    try std.testing.expect(!isOwn("/var/lib/hostgraphx", "/var/tmp/st"));
+    try std.testing.expect(!isOwn("/var/tmp/x", ""));
+}
+
 test splitParent {
     const T = struct {
         fn check(p: []const u8, d: []const u8, n: []const u8) !void {
