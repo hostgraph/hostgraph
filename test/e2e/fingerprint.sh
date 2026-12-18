@@ -5,7 +5,8 @@
 # Covers: /etc (type, mode, owner, symlink target, content hash), installed
 # packages, enabled/masked units, sysctl (minus volatile keys), network
 # state (firewall, links, addresses, routes, rules), leftover
-# Hostgraph cgroups, pending rollback markers, leftover test paths.
+# Hostgraph cgroups, pending rollback markers, test safety nets armed
+# for the next boot, leftover test paths.
 #
 # Lines matching a regex in fingerprint.ignore are dropped (each with a reason);
 # its "appear:" entries are applied by run.sh, which sees both fingerprints.
@@ -46,6 +47,8 @@ emit() {
     find /sys/fs/cgroup/hostgraph -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort
     echo "### pending rollbacks (markers left behind)"
     find /var/lib/hostgraph/pending -mindepth 1 2>/dev/null | LC_ALL=C sort
+    echo "### test safety nets armed for the next boot (test/e2e/bootheal.sh)"
+    find /usr/local/lib/systemd/system -maxdepth 2 -name 'hg-bootheal-*' 2>/dev/null | LC_ALL=C sort
     echo "### test paths"
     ls -d /etc/hostgraph-test /etc/hostgraph-testpkg "${HG_E2E_DIR:-/var/tmp/hg-e2e}" 2>/dev/null
 } | emit

@@ -1569,7 +1569,13 @@ net armed (step 8's rules):
   itself; the disarm step removes it. A power cycle then boots with
   `/etc/ufw` as before and ufw disabled. Checked on hg-sandbox by
   starting the unit by hand (ordering, `/etc/ufw` unchanged, unit
-  gone); not yet at a real boot.
+  gone) and by a `REHEARSAL=1` lockout run (armed, disarmed, nothing
+  left); not yet at a real boot, which needs its go (it rewrites the
+  host's ufw configuration at boot). The leak check lists armed units
+  (`fingerprint.sh`), so a run killed before its disarm is a leak, not
+  a stale `/etc/ufw` waiting for the next boot. It heals at every boot
+  it sees and is no deadline: it is not step 8's net, where a net that
+  fired means the run failed.
 - **Every test that changes the host's own firewall, checked for an
   unplanned reboot in the middle** (step 1 review):
   - `rb-net-ufw` (through `net_host_setup` in `test/e2e/lib.sh`): the
@@ -1588,6 +1594,11 @@ net armed (step 8's rules):
     `rb-net-ipset`, `rb-net-iptables`, `rb-net-route`: in a private
     network namespace, the host's network is never touched.
     `test/bench/net-snapshot.sh` reads the host's state only.
+  - `test/spike/sshd-silent.sh` (spike 1a): veths and nft tables in
+    namespaces only; `test/spike/boot-rollback.sh` (1b) only reads
+    ufw's state; `test/machines/provision.sh` disables ufw; `demo/`
+    has no network commands. Nothing else touches the host's
+    firewall.
 - **Spike 1b, every boot on every target**: everything prepared and
   the safety net armed, then a stop and the maintainer's "go" for that
   run on that machine (one "go" per run). The run is one-shot (spike
