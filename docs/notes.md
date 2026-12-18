@@ -1870,6 +1870,10 @@ the logs' times and the driver's command times (UTC + 2 h).
 | split experiment (interleaved session, no reboot) | hg-sandbox | 21:40:11 | 21:45:38 (script to 21:40:25, then put back by hand) |
 | `daemon-reload` timing (3 each) | hg-sandbox, hg-deb13, hg-u24 6.8 | 22:21:04 | 22:21:12 |
 | same-content experiment (no reboot) | hg-sandbox | 22:21:26 | 22:21:29 |
+| spike 1a output, ka, outage (boot 5.15 first) | hg-u24 5.15 | 22:23 | (running) |
+| probe test (no reboot) | hg-sandbox | 22:24:42 | 22:24:49 |
+| spike 1b prepare (hang, probes) | hg-deb13 | 22:25:03 | 22:25:09 |
+| spike 1b reboot (run 3, hang, probes), collect, restore | hg-deb13 | 22:25:17 | 22:27:19 (SSH back 22:27:01) |
 
 Overlaps: spike 1c ran while spike 1a's connections opened, on
 hg-sandbox and on hg-deb13 (1c sets `KillUserProcesses=yes` for about
@@ -2113,6 +2117,62 @@ and an unattended run would force it if it were an access file
 (packages purged; the account files' backups `/etc/*-`, rewritten by
 `userdel`, copied back from an undo store by their hashes; marker
 removed); fingerprint as before.
+
+Run 3 (hang, with the D14 probes; 22:25 Helsinki): the early unit
+(`TimeoutStartSec=90`) ran the probes, then the rollback, stopped with
+SIGSTOP once its marker existed (5.00 s uptime). systemd's timeout at
+94.48 s: SIGTERM reached the unit's shell (its trap recorded "SIGTERM
+at 94.48" and synced: a timed-out early part can mark its attempt),
+the rollback died (exit 143), the unit failed with result `timeout`,
+and the boot went on: `ufw` and `systemd-sysctl` active at 94.5 s, ssh
+at 97.2 s, SSH from the driver 104 s after the reboot command. The
+late unit (97.36 s) resumed the rollback with `recover`: exit 0, 55
+done, 4 already done, `dpkg-query -W` as before the session. Window
+between the parts: 2.6 s to `basic.target` (the probe after it started
+at 97.12 s), 2.9 s to the late unit; every job of the boot was queued
+behind the hang.
+
+The probes (the product's order: files, enablement calls with
+`--no-reload`, one `daemon-reload`, then `--no-block` jobs; at 4.46-4.84
+s, before `sysinit.target`):
+- **A drop-in put back early is not in effect until a reload:**
+  `NeedDaemonReload=yes` and the loaded `ExecStart` the session's
+  (`sleep 999999`) after the file was removed; after the
+  `daemon-reload`, `no` and the restored one; the unit ran `sleep
+  infinity`. Observed.
+- **A link removed early cancels no queued job, even after a
+  `daemon-reload`:** hg1b-link's start job (queued at PID 1's startup)
+  stayed, and the unit started at 97.13 s though disabled. Observed: the
+  product must `stop --no-block` every unit whose links go back.
+- **A unit whose binary the early part removed fails:** 203/EXEC
+  ("Unable to locate executable"), left failed. Observed.
+- **`disable --no-reload` + `stop --no-block` cancels the queued start
+  job:** hg1b-cancel's job gone after the call; never activated
+  (`InactiveExitTimestampMonotonic=0`). Observed.
+- **A masked ssh unit unmasked and enabled early, started with
+  `--no-block`, comes up in this boot:** its job was queued at 4.81 s,
+  sshd listening on 127.0.0.1:2298 at 97.2 s (when the boot reached it),
+  banner answered. Observed.
+- **Call times at boot:** enablement calls 7-17 ms, `daemon-reload` 200
+  ms, `--no-block` jobs 15 ms (on the running system: 16-22 ms and
+  282 ms on hg-sandbox).
+- **The late part after `basic.target`:** the probe unit (Type=oneshot,
+  default dependencies, wanted by `multi-user.target`) started at
+  97.12 s with the system "starting"; its waiting `systemctl restart`
+  of the ssh probe took 35 ms and `systemctl start` of another unit 23
+  ms: no deadlock.
+
+The put-back's leak check failed on values the boot sets, not the run:
+`kernel.threads-max` 127792 -> 127791 and the nine
+`user.max_*_namespaces` 63896 -> 63895. The kernel derives them from
+the memory available at boot, which varies by about 100 KB between
+boots on hg-deb13 (`Memory: 16352136K..16352272K/16776664K available`
+over the last four boots); runs 1 and 2 happened to get the same
+value. Everything else was put back (packages, units, probes, files;
+pending empty, `dpkg --audit` empty); the run's files are in
+`/var/tmp/hg-spike/1b-runs/20261218T202750Z`. Proposed: add these keys
+to the spike's per-boot ignore list. Stopped here before the next boot,
+as agreed for a surprise.
 
 ### `recover` removed a live rollback's marker (phase 2 bug, fixed)
 
