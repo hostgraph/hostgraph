@@ -23,8 +23,17 @@
 # `hostgraph rollback TX --skip-conflicts -v` (plain) or the same, stopped
 # with SIGSTOP once its pending marker exists (hang). After
 # multi-user.target, hostgraph-spike1b-late.service records the boot and
-# runs `hostgraph recover` if a rollback is still pending. Both honour
-# hostgraph.norecover on the kernel command line (the console's way out).
+# runs `hostgraph recover` if a rollback is still pending.
+#
+# One-shot, so that a power cycle from the provider's panel always
+# recovers (the test machines have no console): the early unit removes
+# $W/armed (synced) before it starts the rollback, and leaves
+# $W/late-boot-id (this boot's id) for the late unit, which does nothing
+# in another boot. A second boot therefore runs neither spike unit's
+# work; a rollback left pending is resumed by hostgraph-recover.service,
+# which a drop-in (90-hg-spike1b.conf, removed by disarm and restore)
+# bounds to TimeoutStartSec=180 for the spike: its phase 2 default,
+# infinity, would hang every boot again if the resume hangs.
 set -u
 H=$(cd "$(dirname "$0")" && pwd)
 BIN=/root/hostgraph/zig-out/bin/hostgraph
@@ -32,6 +41,7 @@ W=/var/tmp/hg-spike/1b
 SD=$W/state
 T=/etc/hostgraph-test/spike1b
 U=hostgraph-spike1b
+RD=/etc/systemd/system/hostgraph-recover.service.d
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S.%3N)" "$*"; }
 die() { say "FAILED: $*"; exit 1; }
 [ "$(id -u)" = 0 ] || die "run as root"
@@ -74,8 +84,7 @@ EOF
 [Unit]
 Description=Hostgraph spike 1b: record the boot ($1)
 After=multi-user.target
-ConditionPathExists=$W/armed
-ConditionKernelCommandLine=!hostgraph.norecover
+ConditionPathExists=$W/late-boot-id
 
 [Service]
 Type=oneshot
@@ -84,6 +93,12 @@ ExecStart=/bin/bash $H/boot-rollback.sh late $1
 
 [Install]
 WantedBy=multi-user.target
+EOF
+    mkdir -p $RD
+    cat > $RD/90-hg-spike1b.conf <<EOF
+# Hostgraph spike 1b (temporary): a resume that hangs must not hang every boot.
+[Service]
+TimeoutStartSec=180
 EOF
     systemctl daemon-reload
     systemctl enable $U.service $U-late.service 2>&1
@@ -128,11 +143,14 @@ prepare)
     ;;
 disarm)
     systemctl disable $U.service $U-late.service 2>/dev/null
-    rm -f /etc/systemd/system/$U.service /etc/systemd/system/$U-late.service $W/armed
+    rm -f /etc/systemd/system/$U.service /etc/systemd/system/$U-late.service $W/armed $W/late-boot-id
+    rm -f $RD/90-hg-spike1b.conf; rmdir $RD 2>/dev/null
     systemctl daemon-reload; sync; say "disarmed (the session is not rolled back: run restore)"
     ;;
 boot)   # run by the spike unit, before sysinit.target
     MODE=$2; TX=$(cat $W/tx)
+    # One-shot: disarmed before anything else, durably (see the header).
+    rm -f $W/armed; cat /proc/sys/kernel/random/boot_id > $W/late-boot-id; sync
     { echo "start_realtime $(date +%s.%N)"; echo "start_uptime $(cut -d' ' -f1 /proc/uptime)"; } > $W/boot-times
     if [ "$MODE" = hang ]; then
         ls /var/lib/hostgraph/pending > $W/pending-before 2>/dev/null
@@ -153,6 +171,10 @@ boot)   # run by the spike unit, before sysinit.target
     ;;
 late)   # run by the late unit, after multi-user.target
     MODE=$2
+    if [ "$(cat $W/late-boot-id)" != "$(cat /proc/sys/kernel/random/boot_id)" ]; then
+        echo "late unit in another boot ($(cat /proc/sys/kernel/random/boot_id)): nothing done" >> $W/boot-times
+        rm -f $W/late-boot-id; sync; exit 0
+    fi
     echo "late_uptime $(cut -d' ' -f1 /proc/uptime)" >> $W/boot-times
     {
         systemd-analyze 2>&1
@@ -171,6 +193,7 @@ late)   # run by the late unit, after multi-user.target
         { echo "state after the boot rollback, before recover:"; pkgstate; } > $W/late-state-before-recover.txt
         $BIN recover > $W/late-recover.out 2>&1; echo "recover exit $? at $(cut -d' ' -f1 /proc/uptime)" >> $W/boot-times
     fi
+    rm -f $W/late-boot-id
     sync
     ;;
 collect)
@@ -195,7 +218,8 @@ restore)
     fi
     say "3. purge the test packages, remove the spike units, $T and the state dir"
     systemctl disable $U.service $U-late.service 2>/dev/null
-    rm -f /etc/systemd/system/$U.service /etc/systemd/system/$U-late.service $W/armed
+    rm -f /etc/systemd/system/$U.service /etc/systemd/system/$U-late.service $W/armed $W/late-boot-id
+    rm -f $RD/90-hg-spike1b.conf; rmdir $RD 2>/dev/null
     for p in hostgraph-testpkgd hostgraph-testpkg; do
         systemctl stop $p.service >/dev/null 2>&1; dpkg --purge $p >/dev/null 2>&1
     done
