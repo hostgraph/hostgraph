@@ -297,6 +297,15 @@ or, without the binary, `sh SCRIPT --pending
 full rollback after a `--to`). `hostgraph list` shows the rollback as
 interrupted until then.
 
+This needs the GRUB menu, and so a console. Many cloud machines have
+neither: the provider's panel offers only a reboot (a power cycle) or a
+recreate, and the image boots with a GRUB timeout of 0 (the test
+machines of the kernel matrix are such machines). There
+`hostgraph.norecover` cannot be used, and since the unit has no time
+limit, a recovery that hangs hangs every boot: a power cycle does not
+help. Phase 3 gives the unit a start timeout and a way to skip, at the
+next boot, a recovery that hung (`docs/phases/phase-3.md`, step 5).
+
 ## Back to a checkpoint (`--to`)
 
 `hostgraph checkpoint LABEL` inside a session numbers a point (1, 2, ...)

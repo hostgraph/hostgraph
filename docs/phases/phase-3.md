@@ -164,8 +164,8 @@ rolled back e7f8a9: 2 steps done, 0 already done, 0 skipped, 0 failed; 1 path ve
 Afterwards nginx listens on 80 again. If the machine reboots while a
 transaction waits for its confirmation, the boot unit rolls it back,
 the parts that need access first (spike 1b decides the split). The
-reboot can be a crash, a power loss, or the operator resetting a
-locked-out machine from the provider's console.
+reboot can be a crash, a power loss, or the operator power-cycling a
+locked-out machine from the provider's panel.
 
 ### 3b
 
@@ -209,7 +209,7 @@ and plan changes.
   has run only on hg-sandbox. Sysrq crashes: approval as in phase 2.
 - The lockout run with SSH really cut, showing that a table added
   outside the session survives on a real host (HANDOFF Next). Agreed
-  time, console.
+  time, the maintainer available to reboot from the panel.
 
 **Spike 1a: sshd and a silent peer (for D13 and D15).** On every
 target, in a network namespace. A second sshd runs in the namespace,
@@ -268,7 +268,13 @@ timeout: a hung rollback would block the boot for good. First on
 hg-deb13 (hg-sandbox was busy with spike 1a's idle case when 1b was
 ready), then the other targets. Each reboot follows a stop and the
 maintainer's "go" for that run on that machine; the safety net is armed
-first.
+first. Each run is one-shot, so that a power cycle from the panel
+always recovers (Risky work): the spike unit removes its arm file,
+synced, before it starts the rollback; the late unit acts only in that
+same boot; while a run is prepared, a drop-in bounds
+`hostgraph-recover.service` to 180 s too (phase 2's
+`TimeoutStartSec=infinity` would hang every boot again if the resume
+hangs).
 
 - A session changes a file in `/etc/hostgraph-test/`, an
   `/etc/sysctl.d` file and an `/etc/ssh/sshd_config.d` file that sets
@@ -630,6 +636,12 @@ resumed ones included, so it is a change for users, not only for
   only, so a timeout there means something unexpected; the parts that
   can hang (units, dpkg) run late.
 - Spike 1b tests it with a rollback stopped on purpose.
+- **A recovery that hung is not retried at the next boot's early
+  part.** The test machines have no console and no GRUB menu (Risky
+  work), so `hostgraph.norecover` is no way out there, and a power
+  cycle must recover: how the unit skips and reports a recovery that
+  hung on the previous boot (an "attempt started" mark), and the
+  timeout's value, are proposed in the step 1 report (D14).
 
 **A lost connection** (D13, open). Spike 1a measures how long sshd takes
 to notice a silent peer; nothing here assumes that a hangup arrives.
@@ -972,15 +984,24 @@ two changes:
 - A hang of `hostgraph-recover.service` itself. Every timer waits for
   `sysinit.target`, which waits for that unit. With step 5's start
   timeout in the product, the hang only delays the boot by that
-  timeout; the timers then run and the persistent net can heal. So
-  run 3 needs the console on the **first target only**, and again on
-  any target where an earlier run surprised. Without the timeout, a
-  hang would be console-only (`hostgraph.norecover`, `docs/rollback.md`
-  -> Skipping recovery for one boot); step 8 runs after the timeout has
-  landed and been tested in spike 1b, so that case does not arise.
+  timeout; the timers then run and the persistent net can heal. A
+  power cycle from the panel during that boot lands in the same boot
+  unit with the same timeout, and the next boot skips a recovery that
+  hung (the attempt mark, step 5, as the step 1 report proposes it):
+  every boot ends with timers and SSH
+  running. Run 3 needs nothing else. `hostgraph.norecover` is no way
+  out on the test machines (no console, no GRUB menu: Risky work);
+  step 8 runs only after the timeout and the attempt mark have landed
+  and spike 1b has tested them.
+- **Every run's net is persistent**, not only run 3's: a power cycle
+  from the panel during run 1, 2 or 4 kills transient timers, and the
+  boot then loads the session's ufw configuration if nothing rolled it
+  back. Runs 1, 2 and 4 use run 3's unit and timer (removed after the
+  run), so a power cycle at any point ends, at the latest at the net's
+  time, with SSH back.
 
-First on hg-deb13 at an agreed time with the maintainer at the console,
-then the other three targets.
+First on hg-deb13 at an agreed time with the maintainer available to
+reboot from the panel, then the other three targets.
 
 ### 9. Docs for 3a
 
@@ -1056,6 +1077,12 @@ change, a record-only path, a sysctl key.
   paths first. For everything: `show TX --files` (today's list) and
   `--tree` (as today). The nginx session of the demo must fit 24 rows
   at 80 columns.
+- **One count of originals.** The session's end line and `show`
+  disagree for the same session: "6 originals saved" at the end,
+  "15 originals saved" in `show` (the step 1 lockout run on
+  hg-sandbox; probably the 9 kernel parameters, which `show` counts
+  and the end line does not). Define the count once (`docs/events.md`)
+  and use it in both, with a test.
 - **sysctl writes that changed nothing** (`sysctl --system` rewriting
   every key) are counted, not listed ("17 keys written with their
   current value"); `--all` lists them. Rollback is unchanged (it
@@ -1300,27 +1327,64 @@ decisions by number.
     listed as not covered (`not_covered_cmds`; maintainer, second
     review). It lands with 3a's rollback changes (step 4).
 
-## Risky work: approvals and console slots
+## Risky work: approvals and panel reboots
 
-Agreed time, with the maintainer at the provider's console, safety net
-armed (step 8's rules):
+The test machines (Verda) have no console: the only actions out of
+band are a reboot (a power cycle) and a recreate from the provider's
+panel. The GRUB menu is not reachable either (timeout 0; Debian's
+`timeout_style=menu`, Ubuntu's `hidden`) and root's password is locked,
+so `hostgraph.norecover` and a console login are not options. No
+target ever had a usable console: every earlier run "with the
+maintainer at the console" was protected by its safety net alone.
 
-- Step 1's lockout run with SSH cut.
-- Spike 1b, every boot on every target: everything prepared and the
-  safety net armed, then a stop and the maintainer's "go" for that run
-  on that machine (one "go" per run). A deadlocked boot is released by
-  the spike unit's 180 s limit; a broken boot needs the console.
-- Step 8, the 3a Goal: it cuts SSH by design, on every target (hg-deb13
-  first). Run 3 reboots each machine; with the boot unit's start
-  timeout landed, a hang only delays the boot, so the console is needed
-  for the first target's run 3 only. Run 4 cuts the driver's own
-  connection silently.
+**Rule: every risky run must be recoverable by a power cycle from the
+panel.** A recreate stays the last resort (cattle), never the plan.
+
+Agreed time, the maintainer available to reboot from the panel, safety
+net armed (step 8's rules):
+
+- **Step 1's lockout run with SSH cut** (`test/goal/lockout.sh`). Its
+  net is transient (`systemd-run` timers: heal at 4 min, heal and
+  reboot at 10 min). A power cycle kills those timers, and ufw, enabled
+  by the session, then loads its deny rules at boot: a power cycle does
+  **not** recover it today. Before any further lockout run, the
+  script gets a persistent net: a unit in
+  `/etc/systemd/system`, installed before the session, ordered before
+  `ufw.service` (`DefaultDependencies=no`), that runs the heal script
+  at boot while its arm file exists, plus the same arm file removed by
+  the disarm step. A power cycle then boots with `/etc/ufw` as before
+  and ufw disabled. Every lockout run so far (all four targets in
+  phase 2, hg-sandbox in step 1) passed without needing it.
+- **Spike 1b, every boot on every target**: everything prepared and
+  the safety net armed, then a stop and the maintainer's "go" for that
+  run on that machine (one "go" per run). The run is one-shot (spike
+  1b): the spike unit removes its arm file, synced, before the
+  rollback starts, and `hostgraph-recover.service` is bounded to 180 s
+  by a drop-in while the run is prepared. A deadlocked boot is released
+  by the 180 s limits; a power cycle at any point boots into a machine
+  where neither spike unit acts and a pending resume takes at most 180
+  s. Its session changes nothing SSH or the network uses.
+- **Step 8, the 3a Goal**: it cuts SSH by design, on every target
+  (hg-deb13 first). Runs 1 and 2 (expire, confirm) and run 4 (silent
+  cut): a power cycle while armed boots into the boot unit's rollback
+  of the armed transaction (step 5, Reboot while armed), which restores
+  the access files before ufw and sshd load them; if that fails, the
+  persistent net (step 8) heals at its time. Run 3 (reboot) is that
+  case by design; the boot unit's start timeout and attempt mark (step
+  5, as the step 1 report proposes them) make sure the boot always
+  finishes. Nothing else is needed.
 
 Approval before running (crashes the machines; no slot needed unless
 the maintainer wants one):
 
 - The sysrq crash tests: step 1 (three targets), step 7 (try cases),
-  step 17 (after the plan-order and capture changes).
+  step 17 (after the plan-order and capture changes). A crash is a
+  reboot; the boot unit resumes the rollback. Step 1's runs had
+  phase 2's unit, with no start timeout: a resume that hung would have
+  hung every boot, and a power cycle would not have recovered the
+  machine (none did hang; every iteration ended `ok`). Steps 7 and 17
+  run with step 5's timeout and attempt mark, so a power cycle recovers
+  them.
 
 No machine risk (namespaces only, the host's sshd and network
 untouched): spikes 1a, 1c and 1d. Spike 1c changes logind's

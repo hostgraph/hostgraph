@@ -27,6 +27,21 @@ applied manually, or the machine is recreated.
 Roles for `test/machines/provision.sh`: hg-sandbox `sandbox`, hg-u24
 `floor`, hg-deb13 `plain`.
 
+**No console.** The provider (Verda) offers no console for these
+machines: the only actions out of band are a reboot (a power cycle) and
+a recreate from its panel. The GRUB menu is not reachable either
+(`GRUB_TIMEOUT=0`: Debian 13's image sets it in
+`/etc/default/grub.d/15_timeout.cfg` with `timeout_style=menu`, the
+Ubuntu images with `GRUB_TIMEOUT_STYLE=hidden`; a 30 s menu appears only
+after a failed boot, `recordfail`), and root's password is locked on
+every target with no other account holding one. So
+`hostgraph.norecover` and a console login are no way out here. No
+target ever had a usable console: every earlier run noted "with the
+maintainer at the provider's console" was protected by its safety net
+alone. Rule since phase 3 step 1: **every risky run must be recoverable
+by a power cycle from the panel** (`docs/phases/phase-3.md` -> Risky
+work, per run).
+
 Matrix gaps: the 5.15 floor is tested with 24.04 userspace, so Ubuntu 22.04
 userspace (its dpkg, apt, systemd 249) is untested. Debian 12 is not in the
 matrix; its kernel 6.1 sits between 5.15 and 6.8.
@@ -1408,7 +1423,8 @@ left apache2 installed (rolled back by hand, then fixed).
 
 `test/goal/lockout.sh` from the driver, safety net armed (heal at 4
 min, heal and reboot at 10 min), at the agreed time with the maintainer
-at the provider's console. Session over one SSH connection: `ufw delete
+available (the machines have no console: Test machines; the safety net
+alone protected these runs). Session over one SSH connection: `ufw delete
 allow 22/tcp` (the provider's Ubuntu rule; none on Debian 13), `ufw
 default deny incoming && ufw --force enable`, `exit`; a new SSH
 connection from the driver then times out; `hostgraph rollback` over the
