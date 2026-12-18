@@ -645,9 +645,17 @@ details from spike 1b, `docs/notes.md` -> Boot split):
      went, the enablement calls (`enable`, `disable`, `mask`, `unmask`)
      and `stop --no-block` / `start --no-block`. Which units: from the
      session's snapshots, never from `list-units`. Every call has its
-     own time limit (proposed below); on a timeout or an error the
-     early part skips it, records it and leaves it to the late part. A
-     call to systemd never fails or delays the file plan.
+     own time limit; on a timeout or an error the early part skips it,
+     records it and leaves it to the late part. A call to systemd never
+     fails or delays the file plan.
+     *Measured* (spike 1b run 3, hg-deb13, systemd 257, before
+     `sysinit.target`): enablement calls with `--no-reload` 7-17 ms,
+     `daemon-reload` 200 ms, `stop`/`start --no-block` 15 ms; on running
+     systems `daemon-reload` 0.22-0.31 s with 294-456 units (all three
+     targets). *Proposed limit:* 5 s per call, 10 s for `daemon-reload`
+     (25-50 times the measured values, room for hosts with thousands of
+     units), and 30 s for all of the early part's calls together; within
+     the 90 s start timeout, after the file plan.
   No dpkg, no maintainer script, no `rollback.sh`, no other program.
   The access files are back before anything talks to systemd.
 - **Marks** in the rollback's transaction directory, durable: the
@@ -663,10 +671,18 @@ details from spike 1b, `docs/notes.md` -> Boot split):
   second time (two boots in a row that never reached the late part).
   A skipped early part is reported (journal, `list`) and the late part
   resumes the rollback.
-- **Late** (proposed; spike 1b's probe checks the ordering): unit
-  actions in a unit ordered after `basic.target`, with nothing ordered
-  after it; the `.deb` reinstall and the dpkg checks after
-  `multi-user.target`. Access first: `daemon-reload`, then the ssh
+- **Late** (proposed): unit actions in a unit ordered after
+  `basic.target`, with nothing ordered after it; the `.deb` reinstall
+  and the dpkg checks after `multi-user.target`. *Measured* (run 3): a
+  oneshot unit after `basic.target`, wanted by `multi-user.target`,
+  started with the system still "starting"; its waiting `systemctl
+  restart` of an sshd unit took 35 ms and a waiting `systemctl start`
+  of another unit 23 ms, no deadlock. The window between the parts:
+  2.6 s from the early part's end to `basic.target`, 2.9 s to the late
+  unit after `multi-user.target` (every boot job had waited behind the
+  hang). *Proposed limit for the late part's calls:* 30 s per waiting
+  call (an ordinary unit's start can take seconds), 10 s for
+  `daemon-reload`. Access first: `daemon-reload`, then the ssh
   units and the units behind restored access files, each call with its
   time limit, before anything else. Then the rest of the units, the
   reinstall, the dpkg checks, the reports.
@@ -686,10 +702,13 @@ details from spike 1b, `docs/notes.md` -> Boot split):
     a file again): today a new file with the same content and the same
     metadata, times included, is "already done", and one with new times
     (a new file or the same inode) is a conflict (measured, notes ->
-    Boot split). Proposed: for a step the early part did, the same
-    content, mode, owner, xattrs and flags with only the times different
-    count as done ("rewritten with the same content after the
-    rollback"), times left as they are;
+    Boot split). Decided: **only in the late part's recheck of steps the
+    early part did**, the same content, mode, owner, xattrs and flags
+    with only the times different count as done ("rewritten with the
+    same content after the rollback"), times left as they are. A
+    rollback a user runs keeps phase 2's rule (new times: a conflict);
+    whether the rule should be global is a question in the step 1
+    report;
   - a step the early part skipped (a conflict, a filesystem not
     mounted): evaluated again; a conflict reported once.
 - **Without the binary**, the late part runs `rollback.sh --pending`

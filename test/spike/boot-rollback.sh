@@ -398,9 +398,11 @@ restore)
     say "4. checks"
     a=$(dpkg --audit 2>&1); say "dpkg --audit: ${a:-empty}"
     bash /root/hostgraph/test/e2e/fingerprint.sh > $W/fp-after.txt
-    # Two kernel values change at every boot (the fingerprint's own ignore
-    # list is for runs without a reboot).
-    pb='^(kernel\.random\.boot_id|net\.ipv4\.tcp_fastopen_key) = '
+    # Kernel values that differ between plain boots (the fingerprint's own
+    # ignore list is for runs without a reboot): a random id and key every
+    # boot, and limits the kernel derives from the memory available at
+    # boot, which varies by a page or two (notes -> Spike 1b run 3).
+    pb='^(kernel\.random\.boot_id|net\.ipv4\.tcp_fastopen_key|kernel\.threads-max|user\.max_[a-z]+_namespaces) = '
     if diff <(grep -vE "$pb" $W/fp-before.txt) <(grep -vE "$pb" $W/fp-after.txt) > $W/fp.diff; then
         say "leak check: clean"; ok=1
     else
