@@ -79,8 +79,11 @@ Relevant now:
 
 ## Half-done
 
-- Step 1: 1a on hg-u24 5.15 not run. 1b: the hang run and the other
-  targets not run (each boot: a go). hg-deb13 keeps the runs' files in
+- Step 1: 1a on hg-u24 5.15 (output, ka, outage; idle recorded as
+  expected) running. 1b: run 3 (hang, D14 probes) done on hg-deb13 and
+  stopped on a surprise in its leak check (per-boot memory values,
+  notes -> Spike 1b run 3); the split runs on hg-sandbox and hg-u24 6.8
+  wait for the maintainer. hg-deb13 keeps the runs' files in
   `/var/tmp/hg-spike/1b-runs` (copies in `test/spike/logs/`, not in git).
 
 ## Next
