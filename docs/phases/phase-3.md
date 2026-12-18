@@ -139,7 +139,7 @@ shell still open:
 sshd may not notice a silent peer for a long time (spike 1a measures
 it). Hostgraph notices it itself, by one of the signals of step 5
 (D13): here the idle limit, since the shell is at its prompt. It then
-ends the session as a hangup would, and the clock runs. Three minutes
+ends the shell as a hangup would, and the clock runs. Three minutes
 later the unattended rollback starts, and a new connection works.
 
 A health check fails before the deadline:
@@ -339,8 +339,10 @@ behind a stray `sleep`.
   unit actions are, before the signal. A resumed rollback sees that the
   session has ended and continues.
 - A user-run rollback still refuses a session whose root still runs
-  (an open shell). Step 5's loss signals and expiry end the whole
-  session the same way: SIGHUP to the root first, then as above.
+  (an open shell). An unattended rollback (expiry, a failed check)
+  stops the whole session: SIGHUP to the root first, then as above.
+  Step 5's loss signals end only the root, as a real hangup does
+  (step 5, The clock).
 - What is not in the cgroup is not touched: units (stopped by Units, as
   today), `systemd-run`, at and cron jobs. `docker run` containers are
   dockerd's (D23).
@@ -466,8 +468,8 @@ Without CMD, `try` opens a shell as `begin` does (same prompt marker,
    watcher: nothing was run").
 
 **The watcher:**
-- When the session ends, it runs the checks (step 6) and starts the
-  clock. The deadline is the session's end plus DUR, on
+- When the session's root exits, it runs the checks (step 6) and
+  starts the clock (below). The deadline is that moment plus DUR, on
   `CLOCK_BOOTTIME` within the boot. The clock's start is a synced
   `clock` record, so a restarted watcher keeps the deadline.
 - If the supervisor dies without ending the session, the watcher takes
@@ -476,9 +478,28 @@ Without CMD, `try` opens a shell as `begin` does (same prompt marker,
   the session's network changes (deferred item 2 for `try`). It then
   starts the clock.
 - It watches for a lost connection (below). On a loss, it ends the
-  session as a hangup would (step 3), and the clock starts.
+  root as a real hangup would; the clock starts when the root has
+  exited.
 - At deadline minus 60 s it sends a `wall`. At the deadline it runs
   step 4's unattended rollback.
+
+**The clock** starts when the session's root exits (the shell, or
+CMD), not when the session ends. Today a session ends only when its
+cgroup is empty, so `try -- sh -c 'ufw ...; nohup x &'` or a hangup
+with a `nohup` job would otherwise never start a clock.
+- Leftover processes keep running under supervision while the clock
+  runs; their changes are recorded as before.
+- At expiry, or after a failed check, the unattended rollback stops
+  them (step 3) and rolls everything back, theirs included.
+- `confirm` while they run: accepted, and the record lists their pids.
+  They keep running under supervision, and the session ends when they
+  exit, as today. `show` marks the transaction `confirmed, still
+  running (2 processes)`.
+- A loss signal or the maximum duration ends the **root** only: SIGHUP
+  to the root, as a real hangup (bash passes it on to its jobs), then
+  SIGKILL of the root after 10 s if it is still there. A `nohup` job
+  survives, as it would a real hangup. The clock starts at the root's
+  exit; the rollback stops what is left.
 
 **The backstop**: `hostgraph-try.timer` (every 30 s, `AccuracySec=1s`,
 `ConditionDirectoryNotEmpty=/var/lib/hostgraph/armed`) runs `hostgraph
@@ -504,8 +525,8 @@ networking and sshd, the rest later.
 
 **A lost connection** (D13, open). Spike 1a measures how long sshd takes
 to notice a silent peer; nothing here assumes that a hangup arrives.
-The signals, each of which ends the session as a hangup does (the
-clock then runs DUR):
+The signals, each of which ends the root as a hangup does (the clock
+then runs DUR, from the root's exit):
 
 - **Hangup.** sshd closes the connection (a FIN or RST, or its own
   timeouts): the shell gets SIGHUP.
@@ -580,7 +601,7 @@ maximum duration above, and `try` says so.
   one whose parent is the listening sshd. Its name depends on the
   OpenSSH version (spike 1a). The confirmation counts only when that
   process:
-  - **started after the session's end**: its start time from
+  - **started after the clock's start** (the root's exit): its start time from
     `/proc/PID/stat`, against the `clock` record's `CLOCK_BOOTTIME`. A
     new channel over a ControlMaster connection opened earlier lives
     under the old process, so it is refused: "this SSH connection is
@@ -640,8 +661,15 @@ run in the host namespace across a veth:
   `--from-any` records `none`.
 - `try-expire`: the deadline passes; a firewall chain and a file go
   back; the `wall` and journal lines are there.
-- `try-leftover`: the deadline passes with a background process and an
-  open shell; both are stopped.
+- `try-leftover`:
+  - `try -- sh -c '...; nohup writer &'`: the clock starts when `sh`
+    exits; at the deadline the writer is stopped and its writes are
+    rolled back too;
+  - a confirmation while the writer runs is accepted, and the session
+    ends when it exits;
+  - a shell `try` whose maximum duration passes with the shell open and
+    a `nohup` job: the root is ended, the clock runs, and at the
+    deadline both are gone and rolled back.
 - `try-crash`: `kill -9` of the supervisor. The watcher takes the end
   snapshots and the network goes back.
 - `try-no-watcher`: the watcher fails to start (a test failpoint). The
@@ -667,7 +695,7 @@ run in the host namespace across a veth:
 - **Before the session** every check runs once. If one fails, `try`
   refuses to start: a check that already fails can judge nothing.
   `--checks` drops a built-in.
-- **After the session's end**, every 10 s while the clock runs, and at
+- **When the clock starts** (the root's exit), every 10 s while it runs, and at
   `confirm`. A check that fails 3 times in a row (`--check-failures N`)
   triggers the unattended rollback (`check-failed`) before the
   deadline. At `confirm`, every check must pass.
@@ -683,7 +711,7 @@ run in the host namespace across a veth:
   a failure: "ssh now listens on 2222 (was 22): confirm from a new
   login on 2222". An intended port move is left to the confirmation.
   The banner probe, a TCP connect that reads the SSH banner and leaves
-  a line in `auth.log`, runs only at the session's end and at
+  a line in `auth.log`, runs only when the clock starts and at
   `confirm`, never every 10 s. The check does not, and cannot, show
   that a new connection gets through the firewall from outside: the
   confirmation does (D15).
@@ -752,7 +780,14 @@ two changes:
   unit and timer: a unit file in `/etc/systemd/system`, installed
   outside and before the session, `OnCalendar=` at the absolute deadline
   plus the margin with `Persistent=true`, ordered after
-  `hostgraph-recover.service`. It is removed after the run.
+  `hostgraph-recover.service` so that it never races the boot rollback.
+  It is removed after the run.
+- What the persistent net cannot cover: a hang of
+  `hostgraph-recover.service` itself. That unit has no start timeout,
+  and every timer waits for `sysinit.target`, which waits for it. That
+  case is console-only: boot once with `hostgraph.norecover`
+  (`docs/rollback.md` -> Skipping recovery for one boot). This is why
+  run 3 needs the console on every target, not only the first.
 
 First on hg-deb13 at an agreed time with the maintainer at the console,
 then the other three targets.
@@ -768,7 +803,12 @@ then the other three targets.
 - `docs/rollback.md`: unattended rollback, leftovers, the boot unit's
   copy, the boot split.
 - `docs/path-classes.md`: the access table and `/var/lib/hostgraph`.
-- `README.md` and `docs/guide.md`, checked against real output.
+- `README.md` and `docs/guide.md`, checked against real output. The
+  published README promises "Health checks after a change, including
+  SSH from outside" (`README.md`, Coming next). It becomes
+  "confirmation from a new SSH login", with a word on why the host
+  cannot test its own firewall (D15). `docs/guide.md`'s phase 3 line
+  ("including when your SSH connection is gone") stays true.
 - `CLAUDE.md` (listed at the end), HANDOFF.
 
 ### Done when (3a)
@@ -963,7 +1003,7 @@ decisions by number.
 
 - **D15. What a confirmation proves.** Confirmation comes from a new,
   non-local SSH login. Its per-connection sshd process must have
-  started after the session's end, which also refuses multiplexed
+  started after the clock's start (the root's exit), which also refuses multiplexed
   channels, and its client address, read from its socket, must not
   belong to the host. A console login counts only with `--from-any`,
   recorded as `console`. A shell with no sshd above it is refused, with
@@ -988,7 +1028,7 @@ decisions by number.
     probe runs only at the end and at confirm.
 
   No HTTP or TCP built-ins; validators stay in phase 4. The same
-  failure rule applies at every point, the session's end included.
+  failure rule applies at every point, the clock's start included.
 
 ### Open until step 1
 
@@ -1060,9 +1100,9 @@ armed (step 8's rules):
   The later targets need approval for the reboots, and a slot only if
   the first run surprised.
 - Step 8, the 3a Goal: it cuts SSH by design, on every target (hg-deb13
-  first). Run 3 reboots each machine; if the boot unit fails there, the
-  machine may come up without SSH. Run 4 cuts the driver's own
-  connection silently.
+  first). Run 3 reboots each machine: if the boot unit hangs there, no
+  timer can heal it, and only the console can (`hostgraph.norecover`).
+  Run 4 cuts the driver's own connection silently.
 
 Approval before running (crashes the machines; no slot needed unless
 the maintainer wants one):
