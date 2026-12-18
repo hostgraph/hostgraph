@@ -2,118 +2,99 @@
 
 ## Phase
 
-Phase 2 (rollback) is done and accepted: part 2a (steps 1–8, file
-rollback) and part 2b (steps 9–15 and the supervised reinstall).
-v0.1.0-alpha.1 is published on GitHub (github.com/hostgraph/hostgraph)
-with its binary, by the maintainer; its tag stays where it is. The
-history was rewritten before the first push (provider name, a test
-machine's host name, author e-mail: the GitHub noreply address, also
-this clone's `user.email`); `.git/filter-repo/commit-map` maps old
-hashes to new.
+Phase 3, step 1 (runs and spikes, test scripts only) is in progress. The
+spec (`docs/phases/phase-3.md`) was accepted at the maintainer's second
+review, with step 1 approved; D13, D14 and D17's remaining details wait
+for step 1's numbers. Phase 2 is done; v0.1.0-alpha.1 is published on
+GitHub (github.com/hostgraph/hostgraph) with its binary, by the
+maintainer; its tag stays where it is. **v0.1.0-alpha.1 has the recover
+bug fixed since** (Does not work); whether it gets an alpha.2 is the
+maintainer's decision.
 
-Phase 3 is specified in `docs/phases/phase-3.md`, revised after the
-maintainer's first review; status draft, not approved. Decided: D12,
-D15 and D16 (with the review's changes), D18–D23. Open until step 1's
-spikes: D13, D14, D17's remaining details. Phase 3 is parts 3a and 3b
-(v0.2.0 at the end); kernel modules, mounts and tc are out of it
-(`docs/notes.md` -> Kernel modules, mounts and tc: a proposal). No
-phase 3 code exists.
+The one product change in step 1, by the maintainer's exception: the
+recover fix. Everything else in phase 3 waits for the stop after step 1.
 
 ## Works
 
-The last full `test/remote.sh all` passed with clean leak checks on all
-four targets (85 scenarios; skips: `file_setattr`, `setxattrat`,
-Landlock ABI 1 on the kernels that lack them). It ran on the code of the
-commit "Rollback keeps a created directory at its final name"
-(inferred from the logs' times; the logs record no commit). Since then
-`src/` and `test/` changed only for `--version` and a usage line break,
-checked by `show-list` on hg-sandbox. `zig build test` passes.
-
-- Phase 1 (`trace`, `begin`/`end`/`checkpoint`, `list`, `show`;
-  `docs/events.md`) and part 2a, file rollback (`docs/rollback.md`).
-- Steps 9–13: path classes (`docs/path-classes.md`), packages with the
-  supervised reinstall (`src/pkg/`), units incl. `reset-failed` of the
-  failed states the session left (`src/units/`), kernel parameters
-  (`src/sysctl/`), network (`src/net/`; `rb-net-ufw` behind the safety
-  net). Details: `docs/rollback.md`.
-- Step 14: risk zone (`src/risk/zone.zig`; `docs/events.md` -> Risk
-  zone) and directories the session created (daemon entries are
-  `external` `created`, removed when attributed; `rb-external`,
-  `rb-daemon-dir`). A created directory stays at its final name
-  (`/var/log/nginx`, not `.dpkg-new`).
-- Step 15: the full crash test passes on all four targets
-  (`docs/notes.md` -> Rollback crash test); after the directory rule it
-  ran on hg-sandbox only (full run and `CRASH_TO=1`).
-- The 2b Goal (`test/goal/apache2.sh`) and the lockout Goal
-  (`test/goal/lockout.sh`) pass on all four targets.
-- **Release tooling.** `zig build -Dversion=X` (`src/version.zig`;
-  `hostgraph --version`, meta.json `supervisor.version`, `rollback.sh`'s
-  header). `scripts/release.sh vX.Y.Z[-PRE]` (clean tree, tag at HEAD,
-  reproducible tarball + `SHA256SUMS` in `zig-out/release/`): two
-  clones gave the same sha256; the static binary ran `--version` and
-  `probe` on all four targets.
-- **README.md** (short, the demo GIF) and **`docs/guide.md`** (status,
-  install, uninstall, tutorial, commands, FAQ; split out of the
-  README). Checked against the code while it was one README: install,
-  uninstall and the tutorial ran verbatim on hg-sandbox against the
-  rehearsal tarball, `fingerprint.sh` identical before and after;
-  output blocks are from that run. The split was not re-run.
-- `LICENSE` (Apache-2.0, full text), `NOTICE`, `SECURITY.md` (private
-  vulnerability reporting), `.github/ISSUE_TEMPLATE/bug_report.md`.
+- Phases 1 and 2 as documented: `trace`, `begin`/`end`/`checkpoint`,
+  `list`, `show` (`docs/events.md`); rollback of files, packages (with
+  the supervised reinstall), units, kernel parameters, network, the risk
+  zone and directories the session created, the WAL, `rollback.sh`, the
+  boot unit (`docs/rollback.md`, `docs/path-classes.md`).
+- **`recover` takes the rollback lock first** (`src/cmd/rollback.zig`,
+  `tryLock`, `Opts.lock_fd`): a live rollback's marker stays ("is
+  running (pid N); marker kept", exit 0); under the lock a recorded
+  `running` with a reused pid is resumed. Scenario `rb-recover-live`
+  (failed on the old code; passes); `rb-resume` passes.
+- Step 1 runs, on the code before the fix: `test/remote.sh all` green
+  on all four targets; the crash test, full and `CRASH_TO=1`, on
+  hg-u24 6.8, hg-u24 5.15 and hg-deb13: 175 iterations, all `ok`; the
+  lockout run with SSH cut on hg-sandbox: ok, no safety-net stage
+  fired. Numbers: `docs/notes.md` -> Phase 3 step 1.
+- Spikes (`test/spike/`, `docs/notes.md` -> Phase 3 step 1):
+  - 1a (sshd and a silent peer): done on hg-sandbox and hg-deb13; on
+    hg-u24 6.8 all cases but idle.
+  - 1c (the watcher's unit): done on hg-sandbox, hg-deb13, hg-u24 6.8.
+  - 1d (Hostgraph's own fixed paths): done on hg-sandbox.
+  - 1b (a fresh rollback at boot): run 1 (plain) on hg-deb13. The
+    180 s start timeout released a deadlocked boot (the `.deb`
+    reinstall's postinst `systemctl restart` waits for `sysinit.target`);
+    SSH back after 195 s. It found the recover bug.
+- `zig build test` passes.
 
 ## Does not work
 
-Full list in `docs/notes.md` → Known gaps, and `docs/rollback.md` →
-Limits and each section's limits. Relevant now:
+Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits.
+Relevant now:
 
-- Kernel modules, mounts and tc qdiscs are not rolled back (listed as
-  not covered); background processes a session leaves running are not
-  stopped (and keep the session open); `docker run` containers are
-  dockerd's, outside the session.
-- Risk zone: a daemon's changes outside it (default `/etc`) have no
-  original; a crash before the first rescan loses its `external` events.
-- Network: physical links, multipath, encap and nhid routes, and
-  redefined ipset sets are reported, not put back. A crashed session's
-  network changes are not known, and nothing is done after a reboot. A
-  rollback of a rollback does not put network changes back.
-- `rollback.sh` runs the reinstall unsupervised and cannot hold dpkg's
-  locks; `rollback.sh --to N` then a full `rollback.sh` is a dead end
-  without the binary. A hard link's unnamed other names are not restored.
-- `syncfs` barriers flush whole filesystems (D10); one barrier per
-  removed directory makes the apache2 rollback 10.9 s on Debian 13.
-  `rollback.sh` is slow on big plans (70–165 s for the crash workload).
-- The boot unit follows the binary that last ran a rollback.
+- **In v0.1.0-alpha.1 (fixed on `main`):** `hostgraph recover` removes
+  the pending marker of a rollback that is still running (recover run
+  by hand or by a script during a rollback, `systemctl start
+  hostgraph-recover.service`, `sysinit.target` started again), and of a
+  crashed rollback whose recorded pid a hostgraph process has again
+  (likely after a second crash during a boot-time resume: boot pids
+  repeat). If that rollback is then interrupted, nothing resumes it
+  (`docs/notes.md` -> "`recover` removed a live rollback's marker").
+- The boot unit has no start timeout (phase 2): a recovery that hangs
+  hangs every boot. The test machines have no console and no GRUB
+  menu, so `hostgraph.norecover` cannot be used there; phase 3 step 5
+  adds the timeout and a skip of a recovery that hung.
+- A killed supervisor leaves its empty cgroup (`/sys/fs/cgroup/hostgraph/<txid>`);
+  phase 3 step 3 makes the rollback remove it.
+- `test/goal/lockout.sh`'s safety net is transient: a power cycle
+  mid-run would boot with the session's ufw rules. It needs a
+  persistent boot-time heal before its next run (spec -> Risky work).
+- Kernel modules, mounts and tc qdiscs are not rolled back; leftover
+  background processes keep a session open; `docker run` containers
+  are dockerd's. Network, `rollback.sh` and `syncfs` limits as in
+  `docs/rollback.md`.
 
 ## Half-done
 
-Nothing in the code. The tag v0.1.0-alpha.1 points at a commit beside
-`main` (same title as `main`'s "Usage: line break after hostgraph end;
-build.zig.zon version 0.1.0-alpha.1", with the long README); `main`
-moved most of the README into `docs/guide.md` and shows the demo as a
-GIF (`docs/assets/hostgraph-demo.gif`). Published as it is; not to be
-re-tagged (maintainer).
+- Step 1: spike 1a's idle case on hg-u24 (6.8) is running (systemd unit
+  `hg-spike-1a-idle` on the machine; logs `/var/tmp/hg-spike/1a/`).
+  1a on hg-u24 5.15 not run. 1b: run 2 (split) to prepare on hg-deb13
+  after the fix's matrix and crash test, then a maintainer "go"; the
+  hang run and the other targets after it. hg-deb13 keeps run 1's files
+  in `/var/tmp/hg-spike/1b` (copy in `test/spike/logs/`, not in git).
+- The fix's verification: `test/remote.sh all` and the crash test on
+  hg-deb13 (state: `docs/notes.md`).
 
 ## Next
 
-1. Phase 3 step 1 (no product code; test scripts in `test/spike/`):
-   - `test/remote.sh all` on HEAD; the crash test (full and
-     `CRASH_TO=1`) on hg-u24@default, hg-u24@5.15 and hg-deb13 (only
-     hg-sandbox ran it after the directory rule); the lockout run with
-     SSH cut showing the outside table surviving (agreed window);
-   - spikes 1a (sshd and a silent peer, TCP_INFO, keepalive on the
-     login socket), 1b (a fresh rollback at boot; reboots, agreed time
-     for the first), 1c (`systemd-run` with `NetworkNamespacePath`),
-     1d (`/var/lib/hostgraph/**` under another `--state-dir`).
-   Then the review stop: numbers for D13, D14, D17.
-2. Phase 3 from step 2 as approved.
-3. On GitHub, if not done yet: private vulnerability reporting
-   (SECURITY.md relies on it), `docs/assets/social-preview.png` as the
-   social preview.
+1. Finish the fix's verification; the 1b split run on hg-deb13 (go);
+   1b's hang run; 1b on the other targets (each boot: a go).
+2. Spike 1a on hg-u24 5.15; the notes' per-run times; the step 1 report:
+   D13, D14 (boot split, the early part's start timeout, a skip of a
+   recovery that hung on the previous boot), D17 details, the unit's
+   re-trigger proposal. Then the stop.
+3. Phase 3 from step 2 as approved.
 
 ## Questions
 
-- D13, D14 and D17's remaining details (`docs/phases/phase-3.md` ->
-  Decisions -> Open until step 1), after step 1's numbers.
+- An alpha.2 for the recover bug (maintainer, after the reachability
+  answer).
+- D13, D14 and D17's remaining details, after step 1's report.
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run
@@ -122,26 +103,14 @@ From `/home/dev/hostgraph` on the driver server (no remote; the
 maintainer pushes to GitHub from another clone):
 
 ```
-zig build                     # zig-out/bin/{hostgraph,hgr,hg-testhelper}; -Dversion=X
-zig build test                # unit tests (on the driver, no root)
-test/remote.sh hg-sandbox     # full e2e suite + leak check, live output
-test/remote.sh hg-deb13 rb-external rb-pkg-upgrade   # selected scenarios
-test/remote.sh all            # whole matrix, summary table
-test/crash/rollback-crash.sh all       # crash test (crashes the machines, ~3 h)
-REHEARSAL=1 test/goal/lockout.sh hg-deb13   # the lockout Goal's script, nothing cut
-scripts/release.sh v0.1.0-alpha.1      # after the tag: zig-out/release/
+zig build && zig build test
+test/remote.sh hg-sandbox [scenario...]   # e2e + leak check
+test/remote.sh all                        # whole matrix
+test/crash/rollback-crash.sh hg-deb13     # crash test (crashes the machine)
+test/spike/run.sh ALIAS sshd-silent CASE  # spike 1a; watcher-unit.sh ALIAS (1c)
+test/spike/boot-drive.sh ALIAS prepare plain|hang|split   # 1b; `reboot` only after a go
 ```
 
-On a test machine, as root (PATH including /root/hostgraph/zig-out/bin):
-
-```
-bash /root/hostgraph/test/goal/apache2.sh   # the 2b Goal: apache2 install + rollback, checked
-hostgraph begin               # [hgr abc123] prompt; `hostgraph checkpoint LABEL`; exit
-hostgraph show abc123 --tree  # files, packages, sysctl, network, outside changes
-hostgraph rollback abc123 [--to LABEL] [--dry-run] [--no-units]
-hostgraph recover             # resume interrupted rollbacks
-```
-
-The guide's tutorial (`docs/guide.md`) is a quick end-to-end check of a release binary
-(`fingerprint.sh` before and after; then `recover --install-unit` from
-`/root/hostgraph/zig-out/bin` to point the boot unit back).
+Risky runs (reboots, SSH cut) need an agreed time and a "go", and must
+be recoverable by a power cycle from the provider's panel (no console):
+`docs/phases/phase-3.md` -> Risky work.

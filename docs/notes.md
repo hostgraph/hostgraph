@@ -1785,6 +1785,93 @@ The crash tests (full, then `CRASH_TO=1`) on hg-u24@default,
 hg-u24@5.15 and hg-deb13: see "Rollback crash test, phase 3 step 1"
 below.
 
+### Rollback crash test, phase 3 step 1
+
+`test/crash/rollback-crash.sh` on the phase 3 spec's HEAD (no product
+change since the alpha), before the recover fix. Every result `ok`, every
+end state identical to an uninterrupted rollback.
+
+Full run (`random=20 nobin=3`, every failpoint once):
+
+| Target | failpoints | random | recovered | identical | reruns | ended first | nobin (recovered, identical) | fail |
+|---|---|---|---|---|---|---|---|---|
+| hg-u24 6.8 | 13 | 21 | 33 | 34 | 1 | 0 | 3 (3, 3) | 0 |
+| hg-u24 5.15 | 13 | 23 | 33 | 36 | 2 | 1 | 3 (3, 3) | 0 |
+| hg-deb13 | 13 | 24 | 33 | 37 | 1 | 3 | 3 (3, 3) | 0 |
+
+`CRASH_TO=1` (`rollback --to 1` crashed, then the full rollback chained;
+`random=5 nobin=1`):
+
+| Target | failpoints | random | recovered | identical | reruns | ended first | nobin | chained | fail |
+|---|---|---|---|---|---|---|---|---|---|
+| hg-u24 6.8 | 13 | 7 | 18 | 20 | 2 | 0 | 1 | 21 | 0 |
+| hg-u24 5.15 | 13 | 5 | 18 | 18 | 0 | 0 | 1 | 19 | 0 |
+| hg-deb13 | 13 | 5 | 18 | 18 | 0 | 0 | 1 | 19 | 0 |
+
+Iterations per target: 40 (hg-deb13), 39 (hg-u24 5.15), 37 (hg-u24
+6.8) in the full run; 19, 19, 21 with `CRASH_TO=1`; 175 in all. None is
+missing: each target runs every failpoint once (13), RANDOM random
+crashes the boot unit recovered, and NOBIN runs without the binary; a
+random crash that misses the rollback (a rerun: before it was durably
+started; ended first: after it ended) recovers nothing and is followed
+by one more (hg-deb13 4, hg-u24 5.15 3, hg-u24 6.8 1 in the full run;
+hg-u24 6.8 2 with `CRASH_TO=1`).
+
+These runs had phase 2's boot unit, with no start timeout: a resume that
+hung would have hung every boot, and a power cycle would not have
+recovered the machine. None hung.
+
+### Timeline (2026-12-18, Europe/Helsinki)
+
+Start and end of every run of step 1, so overlaps can be checked. From
+the logs' times and the driver's command times (UTC + 2 h).
+
+| Run | Target | Start | End |
+|---|---|---|---|
+| `test/remote.sh all` (before the fix) | hg-sandbox | 15:30:03 | 15:41:00 |
+| | hg-deb13 | 15:30:03 | 15:38:21 |
+| | hg-u24 6.8, then 5.15 | 15:30:03 | 15:48:02 |
+| spike 1d | hg-sandbox | 15:42:51 | 15:42:53 |
+| spike 1a survey | hg-sandbox | 15:43:04 | 15:43:09 |
+| spike 1a netem | hg-sandbox | 15:43:21 | 15:46:24 |
+| spike 1a idle, output, ka, outage (first run, output-hook drop: discarded) | hg-sandbox | 15:43:14 | 15:52:34 |
+| spike 1a dropcheck | hg-sandbox | 15:56:01 | 15:56:01 |
+| spike 1a idle | hg-sandbox | 15:56:15 | 18:10:28 |
+| spike 1a output | hg-sandbox | 15:56:15 | 16:12:09 |
+| spike 1a outage | hg-sandbox | 15:56:16 | 16:02:52 |
+| spike 1c | hg-sandbox | 15:56:26 | 15:56:52 |
+| spike 1a ka (rerun, restore fixed) | hg-sandbox | 16:25:20 | 16:52:59 |
+| crash test, full | hg-deb13 | 15:48:02 | 16:33:45 |
+| | hg-u24 6.8 | 15:48:02 | 16:32:35 |
+| | hg-u24 5.15 | 16:32:35 | 17:21:50 |
+| spike 1a survey | hg-deb13 | 15:40:23 | 15:40:28 |
+| spike 1a survey (again, read only) | hg-deb13 | 16:36:25 | 16:36:30 |
+| spike 1a idle | hg-deb13 | 16:36:39 | 16:44:37 |
+| spike 1a outage | hg-deb13 | 16:36:39 | 16:43:20 |
+| spike 1a output | hg-deb13 | 16:36:39 | 16:52:20 |
+| spike 1a ka | hg-deb13 | 16:36:40 | 16:55:59 |
+| spike 1c | hg-deb13 | 16:36:40 | 16:37:02 |
+| crash test, `CRASH_TO=1` | hg-deb13 | 17:22:11 | 17:44:07 |
+| | hg-u24 6.8 | 17:22:11 | 17:46:13 |
+| | hg-u24 5.15 | 17:46:13 | 18:09:58 |
+| spike 1a survey, then idle, output, ka, outage | hg-u24 6.8 | 18:10:45 | (idle running) |
+| spike 1b prepare (plain) | hg-deb13 | 18:11:24 | 18:11:30 |
+| lockout run, SSH cut | hg-sandbox | 18:31:14 | 18:31:37 |
+| spike 1b disarm, prepare again (one-shot units) | hg-deb13 | 18:59:50 | 18:59:58 |
+| spike 1b reboot (run 1, plain), collect, restore | hg-deb13 | 19:00:17 | 19:03:42 (SSH back 19:03:32) |
+| dummy-unit test (re-triggered early unit) | hg-sandbox, hg-deb13, hg-u24 | 19:11:28 | 19:12:05 |
+| `rb-recover-live` (old code: fails; then the fix) | hg-sandbox | 19:13:55 | 19:19:47 |
+| spike 1c | hg-u24 6.8 | 19:20:15 | 19:20:39 |
+| `test/remote.sh` (the fix) | hg-sandbox, hg-deb13 | 19:20:14 | 19:31:34 |
+| crash test, full (the fix) | hg-deb13 | 19:31:45 | (running) |
+
+Overlaps: spike 1c ran while spike 1a's connections opened, on
+hg-sandbox and on hg-deb13 (1c sets `KillUserProcesses=yes` for about
+4 s and kills only processes of a login that ends then; 1a's
+connections did not end, and their results came in). Spike 1c on hg-u24
+ran during 1a's idle case (same: that connection stayed open). No
+spike ran on a machine during a crash test or a matrix run.
+
 ### Spike 1a: sshd and a silent peer
 
 `test/spike/sshd-silent.sh`. Each case: a network namespace, a second
@@ -1802,10 +1889,22 @@ Survey (all targets, read only, before the spike):
 |---|---|---|---|
 | OpenSSH | 10.2p1 | 9.6p1 | 10.0p2 |
 | per-connection process | `sshd-session: root [priv]` -> `sshd-session: root@notty` | `sshd: root@notty` under the listener | as sandbox |
-| `clientaliveinterval` / countmax | 0 / 3 | 0 / 3 | 120 / 3 |
+| `clientaliveinterval` / countmax | 0 / 3 | 0 / 3 | 120 / 3 (the Verda image) |
 | `ssh.socket` | enabled (`sshd-socket-generator`) | enabled (`sshd-socket-generator`) | disabled; `ssh.service` |
 | `tcp_keepalive_*`, `tcp_retries2` | 7200/75/9, 15 | same | same |
 | `ptrace_scope` | 1 | 1 | 0 |
+
+**Where hg-deb13's `ClientAliveInterval 120` comes from:** the Verda
+image. Debian's packaged default (`/usr/share/openssh/sshd_config`)
+leaves it commented out (0); the image appends `ClientAliveInterval 120`
+at the end of `/etc/ssh/sshd_config` (with `PasswordAuthentication no`)
+and ships `sshd_config.d/dc_hardening.conf` (no dpkg owner; algorithms
+and `PerSourceMaxStartups` only). `provision.sh` changes nothing in
+sshd. Effective values: hg-sandbox 0/3, hg-u24 (6.8 and 5.15, one
+userspace) 0/3, hg-deb13 120/3. So **a stock sshd on Ubuntu 24.04,
+26.04 and Debian 13 never notices a silent peer by itself**: only the
+kernel's keepalive (7200 + 9 x 75 s) or `tcp_retries2` with output
+pending ends the connection.
 
 `systemd-ssh-generator` (systemd's own, AF_VSOCK and AF_UNIX) is present
 on every target; it is not the one deriving port 22.
@@ -1823,17 +1922,42 @@ Timing, hg-sandbox (7.0):
 
 | Case | Result |
 |---|---|
-| idle prompt, sshd closes | (running) |
+| idle prompt, sshd closes | 8053 s (the kernel's keepalive: 7200 + 9 x 75 s, plus the idle before the drop and the 60 s sampling) |
 | output pending, sshd closes | 954 s (`tcp_retries2` 15; `unacked` 1 and `retransmits` rising the whole time, `probes` 0) |
 | (e) 3 unanswered probes, idle prompt | 40 s (42 s in the discarded run) |
 | (e) 3 unanswered probes, silent command | 39 s |
 | (e) count back to 0 after the peer answers | 9-10 s (the next probe) |
-| (e) kernel reset with 30/10/127 | 1326 s (30 + 127 x 10 s + the idle before the drop) |
+| (e) kernel reset with 30/10/127 | 1326 s (30 + 127 x 10 s + the idle before the drop); rerun with the fixed restore: 1325 s |
 | (e) `TCP_KEEPINTVL` 10 -> 600 after 2 probes | one more probe on the old schedule, then none in 90 s: stretching holds the reset off |
 | (e) on a healthy connection | probes answered at 30 s idle, nothing else changes |
 | outage 60 s / 300 s, output | survived, command untouched; `probes` 0, `lastack` up to 57 s / 296 s, then 0 |
 | outage 60 s / 300 s, silent | survived, command untouched; `probes` up to 4 / 28, back to 0 |
 | netem 300 ms + 20% loss each way, output, 180 s | survived; `lastack` reached 71 s |
+
+Timing, hg-deb13 (6.12; sshd `ClientAliveInterval 120`, count 3):
+
+| Case | Result |
+|---|---|
+| idle prompt, sshd closes | 478 s (sshd's ClientAlive: 120 s x 3 unanswered, plus the wait to the next check) |
+| output pending, sshd closes | 941 s (`tcp_retries2`, as on hg-sandbox; ClientAlive did not end it first, mechanism not examined) |
+| (e) 3 unanswered probes, idle prompt / silent command | 40 s / 39 s |
+| (e) count back to 0 | 10-11 s |
+| (e) kernel reset with 30/10/127 | not measured: sshd's ClientAlive closed the connection after 477 s |
+| (e) stretch | not measured: the connection was already closed by ClientAlive (pidfd_open: ESRCH) |
+| outage 60 s / 300 s, output and silent | all survived, commands untouched; silent-300: `probes` up to 6, then retransmissions (ClientAlive's own messages are data, so `unacked` > 0, `backoff` 10, `lastack` 376 s): with ClientAlive on, a silent command is seen by (d), not (e) |
+
+Timing, hg-u24 (6.8, OpenSSH 9.6p1, ClientAlive 0):
+
+| Case | Result |
+|---|---|
+| idle prompt, sshd closes | (running) |
+| output pending, sshd closes | 956 s |
+| (e) 3 unanswered probes, idle prompt / silent command | 39 s / 39 s |
+| (e) count back to 0 | 9-11 s |
+| (e) kernel reset with 30/10/127 | 1327 s |
+| (e) stretch 10 -> 600 s after 2 probes | 2 -> 3 in 90 s (one more probe on the old schedule), then none |
+| outage 60 s / 300 s, output | survived; `probes` 0, `lastack` up to 57 s / 295 s |
+| outage 60 s / 300 s, silent | survived; `probes` up to 4 / 27, `lastack` up to 68 s / 306 s |
 
 What it means for D13:
 - (e) does not see a loss while output is pending (keepalive does not
@@ -1851,7 +1975,7 @@ What it means for D13:
 
 `test/spike/watcher-unit.sh`, from the driver over fresh logins.
 
-| | hg-sandbox (systemd 259), hg-deb13 (systemd 257): the same |
+| | hg-sandbox (systemd 259), hg-deb13 (257), hg-u24 6.8 (255): the same |
 |---|---|
 | `NetworkNamespacePath=` | runs in the namespace (`lo`, the test dummy only) |
 | `Restart=on-failure` after `kill -9` | restarted, `NRestarts` 1 |
@@ -1894,7 +2018,133 @@ driver (`prepare plain|hang`, then `reboot` only after the maintainer's
 put back, no reboot): the session's plan has 63 actions (the `.deb`
 reinstall of hostgraph-testpkg, the stop of hostgraph-testpkgd, the
 account files), 0 conflicts; the put-back leaves `dpkg --audit` empty
-and the fingerprint equal to the one before. No boot run yet.
+and the fingerprint equal to the one before.
+
+Every run is one-shot (the test machines have no console; a power cycle
+from the panel must recover): the spike unit removes its arm file,
+synced, before the rollback; the late unit acts only in that boot; a
+drop-in bounds `hostgraph-recover.service` to 180 s while a run is
+prepared.
+
+**Run 1, plain, hg-deb13 (6.12, systemd 257).** Reboot at 19:00:17
+Helsinki; the spike unit started at 4.3 s uptime.
+- The rollback's own steps (files, the dpkg database as files, the
+  unit stop of testpkgd, daemon-reload) were done about 1.3 s after it
+  started (its last `final` event at 17:00:25.583 UTC): `app.conf` back,
+  both comment files gone, testpkgd removed.
+- Then the `.deb` reinstall (a supervised part, `trace --part-of`): the
+  postinst's `deb-systemd-invoke` ran `systemctl restart
+  hostgraph-testpkg.service` at 6.2 s, and that job waits for
+  `sysinit.target`, which waits for the spike unit: **the deadlock the
+  spec expected.** At 184.4 s systemd killed the unit (`TimeoutStartSec`
+  180); the boot went on: `sysinit.target` 186.3 s, sshd 186.4 s, SSH
+  from the driver 195 s after the reboot command. The queued restart
+  ran after `basic.target` (hostgraph-testpkg active at 186.3 s).
+- **It found a phase 2 bug**: that restart's job pulled in
+  `sysinit.target`'s wants again, `hostgraph-recover.service` (skipped
+  at 4.3 s, nothing pending) started at 6.3 s, saw the live rollback's
+  marker and removed it ("is not unfinished; marker removed"). After
+  the kill nothing was pending, the late unit's recover did nothing,
+  and the rollback stayed interrupted: hostgraph-testpkg `iF` (half
+  configured). See "`recover` removed a live rollback's marker" below.
+- The put-back: `dpkg --configure -a` and the purges left `dpkg
+  --audit` empty; the leak check differed in two per-boot values
+  (`kernel.random.boot_id`, `net.ipv4.tcp_fastopen_key`; now ignored by
+  the spike's put-back) and an empty cgroup the killed reinstall's
+  supervisor left (`/sys/fs/cgroup/hostgraph/<txid>`; removed by hand,
+  Known gaps).
+- For the split: files at boot take about a second; anything that runs
+  a maintainer script or a `systemctl` job before `sysinit.target`
+  deadlocks. Packages and unit actions belong in the late part.
+
+Run 2 (split, today's binary): the session does the packages first,
+then `hostgraph checkpoint files`, then the file changes; the early unit
+(`TimeoutStartSec=60`) runs `rollback TX --to 1 --no-units` (the files
+only), the late unit the full rollback after `multi-user.target`.
+
+### `recover` removed a live rollback's marker (phase 2 bug, fixed)
+
+Found by spike 1b's first boot on hg-deb13. **v0.1.0-alpha.1 has this
+bug.** `hostgraph recover` decided without the state dir's rollback lock
+(`<state dir>/rollback.lock`, taken only by `execute`). For a rollback
+whose `meta.json` says `running` with a live hostgraph pid (`.alive`),
+`newestUnfinished` found nothing unfinished, `runOne` returned "nothing
+pending", and recover removed the marker. If that rollback was then
+interrupted, nothing resumed it: no marker, `list` shows "rollback
+interrupted", only a rerun of `hostgraph rollback TX` by hand finishes
+it.
+
+Three ways in:
+- **recover while a rollback runs.** In spike 1b the spike's own
+  rollback ran at boot (not through recover); the `.deb` reinstall's
+  postinst ran `systemctl restart`, whose job pulled in `sysinit.target`
+  and its wants again, so `hostgraph-recover.service`, skipped at 4.3 s
+  (nothing pending), started at 6.3 s with the live rollback's marker
+  there, and removed it. On a running system: `hostgraph recover` run by
+  hand or by a script during a rollback (scenario `rb-recover-live`
+  fails on the old code exactly so), or `systemctl start
+  hostgraph-recover.service` / `sysinit.target`.
+- **Not through ordinary systemctl use on a running system.** A
+  dummy unit wired as `hostgraph-recover.service` (`DefaultDependencies=no`,
+  before `sysinit.target`, `WantedBy=sysinit.target`, skipped once by its
+  condition, then the condition made true), on hg-u24 (systemd 255),
+  hg-deb13 (257), hg-sandbox (259), the same everywhere:
+
+  | operation | the early unit ran again |
+  |---|---|
+  | `systemctl start` / `restart` of a service with default dependencies | no |
+  | `systemd-run --wait` (transient service) | no |
+  | `systemctl daemon-reload` | no |
+  | `systemctl restart systemd-journald` | no |
+  | `systemctl start basic.target` / `multi-user.target` | no |
+  | `systemctl start sysinit.target` | **yes** |
+
+  Before `sysinit.target` is reached (boot), any start job of a unit with
+  default dependencies pulls it in again. The lockout run's
+  `ufw.service` restart (18:31:35 Helsinki) is no evidence either way:
+  ufw has `DefaultDependencies=no`; the journal shows no recover then.
+  The two recover starts on a running hg-sandbox in the journal are
+  `rb-resume`'s own `systemctl start`.
+- **A reused pid.** `.alive` means "a process with the recorded pid whose
+  `/proc/PID/exe` is a hostgraph binary". A resumed rollback records the
+  resuming process's pid; if a boot-time resume is interrupted (a second
+  power loss), the next boot's recover can get the same pid and take
+  the rollback for alive. Boot pids repeat: on hg-deb13, 87 boots with a
+  resume today, recover's pid was 566 in 10 of them, 564 in 9, 563 in 8.
+
+**Fix:** recover takes the state dir's rollback lock (non-blocking)
+before it decides anything about a marker. Lock busy: the marker stays,
+recover says so ("rollback X of Y is running (pid N); marker kept", or
+"another rollback is running in DIR"), exit 0. Lock held: it is passed
+to the resumed rollback (`Opts.lock_fd`), and no rollback of that state
+dir can be alive, so a recorded `running` is a crash (reused pid). The
+parts hints (`pending-parts/`) are removed only under the lock too.
+Scenario `rb-recover-live`: a rollback stopped at a failpoint (alive,
+lock and marker held), `recover` and `recover --boot` keep the marker
+and exit 0; after the kill, recover resumes it; a killed rollback whose
+`meta.json` names a live hostgraph process (another session's
+supervisor) is resumed.
+
+**Why the phase 2 tests missed it:** every crash test crashes the machine
+during a rollback and lets the boot unit resume it, and `rb-resume`
+kills the rollback before it runs recover. No test ran recover while a
+rollback was alive, and in phase 2 nothing else starts at boot that could
+start the unit again: `recover --boot` runs no maintainer scripts (a
+`.deb` reinstall is reported instead) and starts units with
+`--no-block`. The crash tests never crash a boot-time resume, so the
+reused pid never came up.
+
+**The unit (proposal, no code):** keep `hostgraph-recover.service`
+startable again after the boot. With the lock, a second start is
+harmless: it resumes what is interrupted and leaves what is alive, and
+`systemctl start hostgraph-recover.service` stays a way to resume by
+hand. `RemainAfterExit=yes` would not stop it anyway: a unit skipped
+by its condition stays inactive and is pulled in again. For step 5's
+boot rollback this means: the early part (in the unit) holds the lock
+while it runs and calls nothing that starts a job (no `systemctl`, no
+maintainer scripts), so it cannot start itself again; the late part takes
+the lock as any rollback does, and a recover started meanwhile (by
+hand, or `sysinit.target` started again) leaves it alone.
 
 ## Known gaps
 
@@ -2062,7 +2312,11 @@ Capture and correctness:
 - **`kill -9` of the supervisor** leaves the empty cgroup directory and
   `meta.json` with `status: running`. Fail-closed holds (the session gets
   `ENOSYS`). Rollback treats it as crashed once no hostgraph process with
-  its pid runs (D4).
+  its pid runs (D4). Seen again in phase 3 spike 1b (hg-deb13): systemd
+  killed a rollback at its start timeout, and the rollback's supervised
+  reinstall (`trace --part-of`) left its cgroup. Who removes it: the
+  rollback of the crashed session (phase 3 step 3), and so step 5's
+  unattended rollback after a `try` whose supervisor was killed.
 
 Rollback (phase 2, step 3):
 

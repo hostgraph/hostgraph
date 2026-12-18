@@ -391,6 +391,16 @@ behind a stray `sleep`.
   stops the whole session: SIGHUP to the root first, then as above.
   Step 5's loss signals end only the root, as a real hangup does
   (step 5, The clock).
+- **The cgroup a killed supervisor leaves** (`/sys/fs/cgroup/hostgraph/<txid>`,
+  empty; `docs/notes.md` -> Known gaps, seen in spike 1b when systemd
+  killed a rollback's supervised reinstall at the start timeout): the
+  rollback of that session removes it (`rmdir`) once it treats the
+  session as crashed; one that still holds processes is stopped as
+  above first. Step 5 relies on it: after a `try` whose supervisor was
+  killed, the unattended rollback (watcher, backstop or boot unit)
+  does the same, and `try-crash` and step 7's crash test check that no
+  `hostgraph/<txid>` cgroup is left (after a reboot there is none to
+  remove).
 - What is not in the cgroup is not touched: units (stopped by Units, as
   today), `systemd-run`, at and cron jobs. `docker run` containers are
   dockerd's (D23).
