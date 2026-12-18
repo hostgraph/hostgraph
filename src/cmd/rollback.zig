@@ -645,6 +645,15 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // rollback was going to (`recover`), else the session's start.
     const cps = model.checkpoints(a, ev_bytes) catch return EXIT_ERROR;
     const priors = priorRollbacks(a, o.state_dir, ids, id, o.lock_fd != null);
+    // A resumed unattended rollback stays unattended (D17), decided before
+    // anything else: a session still running is ended only unattended.
+    if (newestUnfinished(priors)) |u| if (o.unattended == null) if (u.meta.get("unattended")) |ua| {
+        if (unattended.Reason.parse(Value.str(ua.get("reason")) orelse "")) |ur| {
+            o.unattended = ur;
+            o.mode = .skip_conflicts;
+            o.mode_given = true;
+        }
+    };
     var cp: ?model.Checkpoint = null;
     if (o.to) |arg| {
         cp = switch (findCheckpoint(cps, arg)) {
@@ -731,14 +740,6 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     var unfinished: ?Unfinished = null;
     if (newestUnfinished(priors)) |u| unfinished = .{ .id = u.id, .meta = u.meta };
     if (o.resume_only and unfinished == null) return EXIT_NOTHING_PENDING;
-    // A resumed unattended rollback stays unattended (D17).
-    if (unfinished) |u| if (o.unattended == null) if (u.meta.get("unattended")) |ua| {
-        if (unattended.Reason.parse(Value.str(ua.get("reason")) orelse "")) |ur| {
-            o.unattended = ur;
-            o.mode = .skip_conflicts;
-            o.mode_given = true;
-        }
-    };
     r.access = o.unattended != null;
     if (o.unattended != null) up.o.stop_limit_ms = 30_000;
     if (o.unattended != null) up.o.unattended = true;
@@ -886,7 +887,9 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
                 var l2 = lk;
                 l2.deinit();
             },
-            .held => |h| return if (h.pid > 0)
+            // Held by the session itself (a dpkg it runs, ended by the
+            // stop): the run after the stop takes the lock.
+            .held => |h| if (!(h.pid > 0 and pidInSession(a, h.pid, id))) return if (h.pid > 0)
                 refuse("dpkg or apt is running (pid {d} holds {s}); roll back when it is done (nothing was stopped)", .{ h.pid, h.path })
             else
                 refuse("dpkg or apt is running ({s} is locked); roll back when it is done (nothing was stopped)", .{h.path}),
@@ -980,6 +983,13 @@ fn leftoversOf(a: std.mem.Allocator, m: *model.Model, id: []const u8, sup: ?i64)
     return .{ .sup = if (sup) |x| @intCast(x) else 0, .procs = procs, .steps = steps };
 }
 
+fn pidInSession(a: std.mem.Allocator, pid: i32, id: []const u8) bool {
+    var pb: [48]u8 = undefined;
+    const b = a.alloc(u8, 4096) catch return false;
+    const cg = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/cgroup", .{pid}), b) catch return false;
+    return leftovers.inCgroup(cg, id);
+}
+
 /// Unattended, the session still running (its root too): everything in
 /// its cgroup, the root first.
 fn wholeSession(a: std.mem.Allocator, m: *model.Model, id: []const u8, sup: i64) ?Leftover {
@@ -1060,7 +1070,13 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
         .to = script.checkpointOf(m),
         .planned = false,
     };
-    if (again) |u| mw.start_str = Value.str(u.meta.get("start"));
+    if (again) |u| {
+        mw.start_str = Value.str(u.meta.get("start"));
+        if (u.meta.get("unattended")) |ua| mw.unattended_at = Value.str(ua.get("at"));
+    }
+    // A resume (recover) must stay unattended: a session still running is
+    // ended only then, and access objects are forced only then.
+    mw.unattended = o.unattended;
     mw.write();
 
     // The stop, durable before any signal.
@@ -1098,7 +1114,7 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
     };
     // Why the session ends, for its supervisor (its control socket admits
     // only processes in the session's cgroup).
-    if (l.sup != 0) writeStopped(a, txdir, rtx.id);
+    if (l.sup != 0) writeStopped(a, txdir, rtx.id, if (l.root != 0) "session" else "leftovers");
     if (o.test_crash) |c| if (c.point == .before_stop) c.now();
 
     var txt: std.ArrayList(u8) = .empty;
@@ -1151,7 +1167,10 @@ fn planned(rm: Value) bool {
 
 /// `<session txdir>/stopped`: the rollback that stops the session's
 /// leftovers, read by the supervisor at the end (`end_reason`).
-fn writeStopped(a: std.mem.Allocator, txdir: []const u8, rid: []const u8) void {
+/// `<session txdir>/stopped`: the rollback's txid, then what it stops
+/// (`leftovers`: what the exited root left; `session`: the whole running
+/// session, unattended), for the supervisor's `end_reason`.
+fn writeStopped(a: std.mem.Allocator, txdir: []const u8, rid: []const u8, what: []const u8) void {
     const dz = a.dupeSentinel(u8, txdir, 0) catch return;
     const dfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return;
     defer sys.close(dfd);
@@ -1159,6 +1178,8 @@ fn writeStopped(a: std.mem.Allocator, txdir: []const u8, rid: []const u8) void {
     {
         defer sys.close(fd);
         sys.writeAll(fd, rid) catch {};
+        sys.writeAll(fd, "\n") catch {};
+        sys.writeAll(fd, what) catch {};
         sys.writeAll(fd, "\n") catch {};
         sys.fsync(fd) catch {};
     }

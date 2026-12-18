@@ -956,16 +956,19 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     var reason_buf: [24]u8 = undefined;
     // A rollback stopped what the root left running (step 3): it writes
     // `stopped` into the transaction directory before its signal.
-    var stx_stopped: sys.Statx = undefined;
-    const stopped = if (sys.statx(tx.dirfd, "stopped", sys.AT_SYMLINK_NOFOLLOW, &stx_stopped)) |_| true else |_| false;
+    // Its second line says what: `leftovers` (the root had exited) or
+    // `session` (an unattended rollback ended the whole session, SIGHUP to
+    // its root first, step 4).
+    var sb: [256]u8 = undefined;
+    const stopped_body: ?[]const u8 = if (sys.openat(tx.dirfd, "stopped", sys.O_RDONLY | sys.O_CLOEXEC | sys.O_NOFOLLOW, 0)) |fd| blk: {
+        defer sys.close(fd);
+        const n = sys.read(fd, &sb) catch 0;
+        break :blk sb[0..n];
+    } else |_| null;
     meta.end_reason = if (ctl.end_requested)
         "end"
-    else if (stopped and root_done and leftover_reported)
-        "leftovers_stopped"
-    else if (stopped)
-        // An unattended rollback ended the whole session (SIGHUP to its
-        // root first, step 4).
-        "stopped"
+    else if (stopped_body) |b|
+        (if (std.mem.indexOf(u8, b, "\nsession") != null) "stopped" else "leftovers_stopped")
     else if (root_signal) |sig|
         (if (sig == sys.SIGHUP) "hangup" else std.fmt.bufPrint(&reason_buf, "signal {d}", .{sig}) catch "signal")
     else if (hung_up)

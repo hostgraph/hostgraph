@@ -771,10 +771,15 @@ details from spike 1b, `docs/notes.md` -> Boot split):
   `multi-user.target` does not deadlock from it, and that links removed
   as files before the reload leave no job and no failed unit.
   **Checked** (hg-sandbox, systemd 259, one boot; `docs/notes.md` -> The
-  dummy-unit boot check): all three hold. The reload fails the start
-  job the boot queued for the removed unit (a "Failed to start" journal
-  line, nothing ran), and `stop --no-block` of it then exits 5 (not
-  loaded), which the early part counts as nothing to stop.
+  dummy-unit boot check): A and B hold; C held, with a deviation. The
+  reload fails the start job the boot queued for the removed unit (a
+  "Failed to start" journal line, `JOB_RESULT=failed`, nothing ran), and
+  `stop --no-block` of it then exits 5 (not loaded), which the early
+  part counts as nothing to stop. The check script exited 1 on its own
+  too-strict test (any journal line), since fixed. Not run on systemd
+  255, the version the link fallback exists for. Boot scenario 1 also
+  checks whether `stop --no-block` before the `daemon-reload` cancels
+  the queued job instead.
 - **A unit whose file the early part removed** (systemd 255 refuses
   `disable` once the file is gone, and the file plan runs first): the
   early part removes the unit's links named in the session's snapshot

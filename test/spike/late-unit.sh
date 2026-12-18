@@ -155,7 +155,11 @@ collect)
     check "C: hg5-gone is inactive" "[ \"\$(systemctl show -p ActiveState --value hg5-gone.service)\" = inactive ]"
     check "C: hg5-gone is not failed" "! systemctl is-failed --quiet hg5-gone.service"
     check "C: no job left for an hg5 unit" "! systemctl list-jobs --no-legend | grep -q hg5"
-    check "C: hg5-gone never started in this boot" "! journalctl -b -q -u hg5-gone.service -o cat 2>/dev/null | grep -q ."
+    # The reload fails the start job the boot queued from the link
+    # ("Failed to start", JOB_RESULT=failed): no process ran. A start is
+    # a "Starting"/"Started" line.
+    check "C: hg5-gone never started in this boot" "! journalctl -b -q -u hg5-gone.service -o cat 2>/dev/null | grep -Eq '^Start(ing|ed) '"
+    journalctl -b -q -u hg5-gone.service -o cat 2>/dev/null | sed 's/^/  journal: /'
     echo "system: $(systemctl is-system-running)"
     systemctl --failed --no-legend | sed 's/^/  failed: /'
     exit $fail

@@ -76,21 +76,25 @@ Relevant now:
 
 ## Half-done
 
-Nothing. The test machines are clean. The spike 1b leftover
-`/var/lib/hostgraph-testpkgd` was removed from hg-sandbox, hg-u24 and
-hg-deb13. The spike's put-back now removes it.
+Nothing of product code. The test machines are clean. Step 5's
+dummy-unit boot check ran once on hg-sandbox (spec -> step 5, Late,
+"Checked"; `docs/notes.md` -> The dummy-unit boot check): A and B hold,
+C held with a deviation (the reload fails the boot's queued start job of
+the removed unit, "Failed to start" in the journal, nothing ran; `stop
+--no-block` then exits 5, not loaded). Reported to the maintainer before
+any further reboot. The boot split itself is not started.
 
 ## Next
 
-1. Step 5, first half (`test/spike/late-unit.sh drive hg-sandbox` is the
-   dummy-unit boot check, written, not run yet):
-   - the dummy-unit boot check on hg-sandbox (D14 late unit, link
-     fallback);
-   - the boot split;
+1. The maintainer's word on the dummy-unit check's deviation.
+2. Step 5, first half:
+   - the boot split (90 s timeout, attempt mark and retry rule as a pure
+     function, the SIGTERM record, early/late parts, the late unit);
    - phase 2's resumes moved onto it, in their own commit;
-   - the two boot scenarios;
-   - `test/remote.sh all`;
-   - the crash test on hg-deb13.
+   - the two boot scenarios (scenario 1 needs hidden test options for
+     the ssh unit names and sshd config path, so `sshReload` runs on the
+     test sshd, never the host's);
+   - `test/remote.sh all`; the crash test on hg-deb13.
 
    Then stop and report, with the final invariant 5 text. Reboots on
    hg-sandbox are approved for that half under the spec's conditions
@@ -98,10 +102,21 @@ hg-deb13. The spike's put-back now removes it.
 
 ## Questions
 
+- The dummy-unit check's deviation (above): continue with the split as
+  specified, the early part counting "not loaded" as nothing to stop?
+- Exit 3 of a rollback with leftovers now comes after they were stopped
+  ("nothing else was changed"): conflicts can only be judged from the
+  finished log.
+- What an unattended rollback does when refused: another rollback
+  running, dpkg/apt running outside the session, or **any** other open
+  session in the state dir (exit 2). Step 5's watcher needs a rule
+  (retry on the backstop's next run?).
+- `rollback.sh --pending` does not force access objects, and stops
+  (exit 3, marker kept, every boot) on a package database conflict that
+  the binary's unattended run had gone past.
+- Untested: the unattended 30 s unit-stop limit and its SIGKILL (no
+  scenario has a unit whose stop hangs).
 - When to test `bootheal.sh` at a real boot.
-- What an unattended rollback does when refused (another rollback
-  running, dpkg/apt running, another session in the state dir running:
-  exit 2); `rollback.sh --pending` does not force access objects.
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run
