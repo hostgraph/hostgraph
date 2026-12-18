@@ -34,6 +34,26 @@
 # units), then recover if anything is pending. This works only because
 # the session's packages come first; the product's split needs a mode.
 #
+# Probes (every mode; the maintainer's checks for D14 option (b)): units
+# in /usr/local/lib/systemd/system, installed after the session (the
+# rollback does not know them), each standing for a case:
+#   hg1b-dropin   enabled; a drop-in (/etc/systemd/system/...d/session.conf)
+#                 overrides ExecStart; the early part removes the drop-in
+#   hg1b-link     enabled; the early part removes its wants link (a file)
+#   hg1b-nobin    enabled; the early part removes its ExecStart binary
+#   hg1b-cancel   enabled; the early part disables it and stops it --no-block
+#   hg1b-ssh2     a second sshd on 127.0.0.1:2298, enabled, then masked (a
+#                 session that masked ssh); the early part unmasks and
+#                 enables it, then starts it --no-block
+#   hg1b-basic    the proposed late unit's position: after basic.target,
+#                 waiting calls (restart hg1b-ssh2, start hg1b-target)
+# The early part's order is the product's: file operations, then
+# enablement calls (--no-reload), one daemon-reload, then the --no-block
+# jobs; every call under `timeout 10`, timed. NeedDaemonReload, the loaded
+# ExecStart and the job list are recorded before and after. Recovering
+# by a power cycle is unchanged: the probes run sleep or a local sshd,
+# and restore removes them.
+#
 # One-shot, so that a power cycle from the provider's panel always
 # recovers (the test machines have no console): the early unit removes
 # $W/armed (synced) before it starts the rollback, and leaves
@@ -68,7 +88,7 @@ pkgstate() {
 }
 
 units() { # MODE
-    local to=180; [ "$1" = split ] && to=60
+    local to=180; [ "$1" = split ] && to=60; [ "$1" = hang ] && to=90
     cat > /etc/systemd/system/$U.service <<EOF
 [Unit]
 Description=Hostgraph spike 1b: a fresh rollback at boot ($1)
@@ -112,6 +132,87 @@ TimeoutStartSec=180
 EOF
     systemctl daemon-reload
     systemctl enable $U.service $U-late.service 2>&1
+}
+
+PU=/usr/local/lib/systemd/system
+PB=/usr/local/lib/hg1b
+PROBES="hg1b-dropin hg1b-link hg1b-nobin hg1b-cancel hg1b-ssh2"
+up() { cut -d' ' -f1 /proc/uptime; }
+
+probes_install() {
+    mkdir -p $PU $PB /etc/systemd/system/hg1b-dropin.service.d
+    printf '#!/bin/sh\nexec sleep infinity\n' > $PB/nobin; chmod 755 $PB/nobin
+    local u
+    for u in dropin link cancel; do
+        printf '[Unit]\nDescription=Hostgraph spike 1b probe %s\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' $u > $PU/hg1b-$u.service
+    done
+    printf '[Unit]\nDescription=Hostgraph spike 1b probe nobin\n[Service]\nExecStart=%s/nobin\n[Install]\nWantedBy=multi-user.target\n' $PB > $PU/hg1b-nobin.service
+    printf '[Service]\nExecStart=\nExecStart=/bin/sleep 999999\n' > /etc/systemd/system/hg1b-dropin.service.d/session.conf
+    printf '[Unit]\nDescription=Hostgraph spike 1b probe: a second sshd on 127.0.0.1:2298\n[Service]\nExecStartPre=/bin/mkdir -p /run/sshd\nExecStart=/usr/sbin/sshd -D -p 2298 -o ListenAddress=127.0.0.1 -o PidFile=none\n[Install]\nWantedBy=multi-user.target\n' > $PU/hg1b-ssh2.service
+    printf '[Unit]\nDescription=Hostgraph spike 1b probe target\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n' > $PU/hg1b-target.service
+    printf '[Unit]\nDescription=Hostgraph spike 1b probe: the late part after basic.target\nConditionPathExists=%s/late-boot-id\n[Service]\nType=oneshot\nExecStart=/bin/bash %s/boot-rollback.sh probe-late\n[Install]\nWantedBy=multi-user.target\n' $W $H > $PU/hg1b-basic.service
+    systemctl daemon-reload
+    systemctl enable hg1b-dropin hg1b-link hg1b-nobin hg1b-cancel hg1b-ssh2 hg1b-basic 2>&1 | grep -v '^Created symlink'
+    systemctl mask hg1b-ssh2.service 2>&1 | grep -v '^Created symlink'
+    say "probes installed: $(for u in $PROBES hg1b-basic; do echo -n "$u=$(systemctl is-enabled $u 2>&1) "; done)"
+}
+
+probes_remove() {
+    local u
+    systemctl stop $PROBES hg1b-basic hg1b-target >/dev/null 2>&1
+    systemctl unmask hg1b-ssh2.service >/dev/null 2>&1
+    systemctl disable $PROBES hg1b-basic >/dev/null 2>&1
+    for u in $PROBES hg1b-basic; do rm -f /etc/systemd/system/multi-user.target.wants/$u.service; done
+    rm -rf /etc/systemd/system/hg1b-dropin.service.d $PB
+    rm -f $PU/hg1b-*.service; rmdir $PU /usr/local/lib/systemd 2>/dev/null
+    systemctl daemon-reload
+    systemctl reset-failed $PROBES hg1b-basic hg1b-target >/dev/null 2>&1
+}
+
+call() { # LABEL ARGS...: one systemctl call under a 10 s limit, timed
+    local l=$1 t0 t1 rc; shift
+    t0=$(date +%s%N); timeout 10 systemctl "$@" > $W/call.out 2>&1; rc=$?; t1=$(date +%s%N)
+    echo "call $l: systemctl $* -> exit $rc in $(( (t1-t0)/1000000 )) ms at $(up) $(tr '\n' ' ' < $W/call.out)" >> $W/probe-early.txt
+}
+
+probes_snap() { # LABEL
+    {
+        echo "-- $1 at $(up)"
+        systemctl show -p NeedDaemonReload,ExecStart,ActiveState hg1b-dropin.service 2>&1 | sed 's/^/   dropin /'
+        echo "   ssh2: $(systemctl show -p LoadState,UnitFileState hg1b-ssh2.service 2>&1 | tr '\n' ' ')"
+        systemctl list-jobs --no-legend --no-pager 2>&1 | grep -E 'hg1b|multi-user|sysinit' | sed 's/^/   job /'
+    } >> $W/probe-early.txt
+}
+
+probes_early() { # the product's order: files, enablement (no reload), one reload, jobs
+    echo "probes early start $(up)" >> $W/probe-early.txt
+    rm -f /etc/systemd/system/hg1b-dropin.service.d/session.conf
+    rm -f /etc/systemd/system/multi-user.target.wants/hg1b-link.service
+    rm -f $PB/nobin
+    sync
+    probes_snap "after the file operations, before any call"
+    call disable-cancel disable --no-reload hg1b-cancel.service
+    call unmask-ssh2 unmask --no-reload hg1b-ssh2.service
+    call enable-ssh2 enable --no-reload hg1b-ssh2.service
+    call reload daemon-reload
+    call stop-cancel stop --no-block hg1b-cancel.service
+    call start-ssh2 start --no-block hg1b-ssh2.service
+    probes_snap "after the calls"
+    echo "probes early end $(up)" >> $W/probe-early.txt
+    sync
+}
+
+probes_report() {
+    local u
+    echo "probes (uptime now $(up)):"
+    for u in $PROBES hg1b-basic hg1b-target; do
+        echo "  $u: $(systemctl show -p UnitFileState,ActiveState,SubState,Result,ExecMainStatus,InactiveExitTimestampMonotonic,ActiveEnterTimestampMonotonic,NeedDaemonReload $u.service 2>&1 | tr '\n' ' ')"
+    done
+    local mp; mp=$(systemctl show -p MainPID --value hg1b-dropin.service)
+    echo "  hg1b-dropin running: $([ "${mp:-0}" != 0 ] && ps -o args= -p "$mp" || echo none)"
+    echo "  listening on 127.0.0.1:2298: $(ss -Hltn 'sport = :2298' | wc -l)"
+    echo "  ssh2 banner: $(timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/2298; head -c 40 <&3' 2>&1 | tr -d '\r')"
+    journalctl -b -o short-monotonic --no-pager -u 'hg1b-*' 2>&1 | grep -vE 'Consumed|Deactivated' | sed 's/^/  j /' | head -40
 }
 
 case ${1:-} in
@@ -163,10 +264,12 @@ prepare)
     say "plan (rollback --dry-run):"
     $BIN rollback --state-dir $SD "$TX" --dry-run 2>&1 | sed 's/^/  /'
     units $MODE
+    probes_install
     touch $W/armed; sync
     say "ARMED: at the next boot $U.service rolls back $TX ($MODE)"
     ;;
 disarm)
+    probes_remove
     systemctl disable $U.service $U-late.service 2>/dev/null
     rm -f /etc/systemd/system/$U.service /etc/systemd/system/$U-late.service $W/armed $W/late-boot-id
     rm -f $RD/90-hg-spike1b.conf; rmdir $RD 2>/dev/null
@@ -178,6 +281,8 @@ boot)   # run by the spike unit, before sysinit.target
     rm -f $W/armed; cat /proc/sys/kernel/random/boot_id > $W/late-boot-id; sync
     { echo "start_realtime $(date +%s.%N)"; echo "start_uptime $(cut -d' ' -f1 /proc/uptime)"; } > $W/boot-times
     if [ "$MODE" = hang ]; then
+        probes_early
+        trap 'echo "SIGTERM at $(up)" >> $W/boot-times; sync' TERM
         ls /var/lib/hostgraph/pending > $W/pending-before 2>/dev/null
         $BIN rollback --state-dir $SD "$TX" --skip-conflicts -v > $W/boot-rollback.out 2>&1 &
         rb=$!
@@ -191,11 +296,32 @@ boot)   # run by the spike unit, before sysinit.target
     elif [ "$MODE" = split ]; then
         $BIN rollback --state-dir $SD "$TX" --to 1 --no-units --skip-conflicts -v > $W/boot-rollback.out 2>&1
         echo "early rollback (--to 1 --no-units) exit $? at $(cut -d' ' -f1 /proc/uptime)" >> $W/boot-times
+        probes_early
     else
         $BIN rollback --state-dir $SD "$TX" --skip-conflicts -v > $W/boot-rollback.out 2>&1
         echo "rollback exit $? at $(cut -d' ' -f1 /proc/uptime)" >> $W/boot-times
+        probes_early
     fi
+    echo "early end $(up)" >> $W/boot-times
     sync
+    ;;
+probe-test)   # the probes on a running system, no reboot: install, early, report, remove
+    [ -e $W/armed ] && die "armed: not now"
+    mkdir -p $W; rm -f $W/probe-early.txt
+    probes_install; sleep 2; probes_early; sleep 3
+    sed 's/^/  /' $W/probe-early.txt; probes_report; probes_remove
+    say "probes removed: $(ls $PU /etc/systemd/system/hg1b-dropin.service.d 2>&1 | tr '\n' ' ')"
+    ;;
+probe-late)   # hg1b-basic.service: after basic.target, waiting calls
+    [ "$(cat $W/late-boot-id 2>/dev/null)" = "$(cat /proc/sys/kernel/random/boot_id)" ] || exit 0
+    {
+        echo "hg1b-basic start $(up), system: $(systemctl is-system-running 2>&1)"
+        for c in "restart hg1b-ssh2.service" "start hg1b-target.service"; do
+            t0=$(date +%s%N); timeout 30 systemctl $c > $W/call.out 2>&1; rc=$?; t1=$(date +%s%N)
+            echo "waiting call systemctl $c -> exit $rc in $(( (t1-t0)/1000000 )) ms at $(up) $(tr '\n' ' ' < $W/call.out)"
+        done
+        echo "hg1b-basic end $(up)"
+    } > $W/probe-late.txt; sync
     ;;
 late)   # run by the late unit, after multi-user.target
     MODE=$2
@@ -242,6 +368,9 @@ collect)
     [ -f $W/late-recover.out ] && { say "recover:"; sed 's/^/  /' $W/late-recover.out; }
     say "rollback transactions:"; $BIN list --state-dir $SD 2>&1 | sed 's/^/  /'
     say "state now:"; pkgstate | sed 's/^/  /'
+    say "probes, early part:"; sed 's/^/  /' $W/probe-early.txt 2>/dev/null || say "  none"
+    say "probes, after basic.target:"; sed 's/^/  /' $W/probe-late.txt 2>/dev/null || say "  none"
+    say "probes, state:"; probes_report
     ;;
 restore)
     say "== put back $(hostname)"
@@ -252,7 +381,8 @@ restore)
         say "2. dpkg --configure -a; apt-get -f install"
         dpkg --configure -a 2>&1 | tail -n 3; apt-get -f install -y -q 2>&1 | tail -n 3
     fi
-    say "3. purge the test packages, remove the spike units, $T and the state dir"
+    say "3. purge the test packages, remove the spike units and probes, $T and the state dir"
+    probes_remove
     systemctl disable $U.service $U-late.service 2>/dev/null
     rm -f /etc/systemd/system/$U.service /etc/systemd/system/$U-late.service $W/armed $W/late-boot-id
     rm -f $RD/90-hg-spike1b.conf; rmdir $RD 2>/dev/null
@@ -283,5 +413,5 @@ restore)
         say "NOT CLEAN: stop and tell the maintainer"; exit 1
     fi
     ;;
-*) echo "usage: boot-rollback.sh prepare plain|hang|split | disarm | collect | restore" >&2; exit 2 ;;
+*) echo "usage: boot-rollback.sh prepare plain|hang|split | disarm | collect | restore | probe-late" >&2; exit 2 ;;
 esac
