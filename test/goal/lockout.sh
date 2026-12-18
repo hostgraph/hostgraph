@@ -2,7 +2,10 @@
 # The lockout Goal of phase 2b (docs/phases/phase-2.md -> Goal -> 2b), run
 # from the driver against one test machine over SSH:
 #
-#   1. arm the safety net on the machine (heal at 4 min, heal and reboot at 10 min);
+#   1. arm the safety net on the machine (heal at 4 min, heal and reboot at
+#      10 min; and at the next boot, before ufw.service: /etc/ufw as before,
+#      test/e2e/bootheal.sh, so a power cycle in the middle cannot boot
+#      into the lockout);
 #   2. one SSH connection: `hostgraph begin`, `ufw default deny incoming &&
 #      ufw --force enable` (no rule for SSH; where the provider's image
 #      has an `allow 22/tcp` user rule, Ubuntu, `ufw delete allow 22/tcp`
@@ -65,6 +68,8 @@ systemd-run --quiet --unit=hg-goal-heal --on-active=4min $W/heal.sh
 systemd-run --quiet --unit=hg-goal-reboot --on-active=10min /bin/sh -c "$W/heal.sh; /bin/systemctl reboot"
 find /etc/ufw -type f | LC_ALL=C sort | xargs sha256sum > $W/ufw-before.txt
 ufw status | head -1' || { say "cannot arm the safety net"; exit 1; }
+fresh 'sh -s install lockout /var/tmp/hg-goal-lockout' < "$(dirname "$0")/../e2e/bootheal.sh" ||
+    { say "cannot arm the safety net at boot"; fresh 'systemctl stop hg-goal-heal.timer hg-goal-reboot.timer'; exit 1; }
 
 # The session and everything after it over one connection, which ufw lets
 # live (established). The driver tests new connections in between, from
@@ -142,10 +147,11 @@ tr -d '\r' < "$F/out"
 grep -q "RB-EXIT=0" "$F/out" || OK=0
 if [ $OK = 1 ] && [ $LOCK = 1 ]; then
     fresh "nft delete table $OUTSIDE" && say "== $OUTSIDE removed"
+    fresh 'sh -s remove lockout' < "$(dirname "$0")/../e2e/bootheal.sh" &&
     fresh 'systemctl stop hg-goal-heal.timer hg-goal-reboot.timer; rm -rf /var/tmp/hg-goal-lockout' && say "== safety net disarmed"
     say "lockout Goal: OK"
     rm -rf "$F"
     exit 0
 fi
-say "lockout Goal: FAILED (the safety net stays armed: heal at 4 min, reboot at 10 min)"
+say "lockout Goal: FAILED (the safety net stays armed: heal at 4 min, reboot at 10 min, and at the next boot)"
 exit 1

@@ -1556,17 +1556,38 @@ Agreed time, the maintainer available to reboot from the panel, safety
 net armed (step 8's rules):
 
 - **Step 1's lockout run with SSH cut** (`test/goal/lockout.sh`). Its
-  net is transient (`systemd-run` timers: heal at 4 min, heal and
-  reboot at 10 min). A power cycle kills those timers, and ufw, enabled
-  by the session, then loads its deny rules at boot: a power cycle does
-  **not** recover it today. Before any further lockout run, the
-  script gets a persistent net: a unit in
-  `/etc/systemd/system`, installed before the session, ordered before
-  `ufw.service` (`DefaultDependencies=no`), that runs the heal script
-  at boot while its arm file exists, plus the same arm file removed by
-  the disarm step. A power cycle then boots with `/etc/ufw` as before
-  and ufw disabled. Every lockout run so far (all four targets in
-  phase 2, hg-sandbox in step 1) passed without needing it.
+  timers (heal at 4 min, heal and reboot at 10 min) are transient: a
+  power cycle kills them, and ufw, enabled by the session, would then
+  load its deny rules at boot. **Persistent since the step 1 review**
+  (`test/e2e/bootheal.sh`): a oneshot unit in
+  `/usr/local/lib/systemd/system`, linked into `sysinit.target.wants`
+  there, installed before the session, `DefaultDependencies=no`,
+  after `local-fs.target` and `hostgraph-recover.service`, before
+  `ufw.service`, `nftables.service`, `netfilter-persistent.service` and
+  `network-pre.target`. At the next boot it puts `/etc/ufw` back from
+  the copy taken before the run (file operations only) and removes
+  itself; the disarm step removes it. A power cycle then boots with
+  `/etc/ufw` as before and ufw disabled. Checked on hg-sandbox by
+  starting the unit by hand (ordering, `/etc/ufw` unchanged, unit
+  gone); not yet at a real boot.
+- **Every test that changes the host's own firewall, checked for an
+  unplanned reboot in the middle** (step 1 review):
+  - `rb-net-ufw` (through `net_host_setup` in `test/e2e/lib.sh`): the
+    same lockout on the host, with the same transient net. Fixed by
+    the same unit (`net_host_setup` installs it, `net_host_exit`
+    removes it); it covers any later scenario that uses
+    `net_host_setup`. Passes on hg-sandbox with it, leak check clean.
+  - The crash test (`test/crash/node.sh`): its session adds `inet
+    hgcrash` (an input chain, policy accept, dropping only TCP port 9)
+    and a blackhole route in table 177. Kernel state only, nothing in
+    a file a boot loads, harmless to SSH: reachable after any reboot.
+  - `reboot-units.sh`, `rb-sysctl`: `vm.*` keys in `/etc/sysctl.d`
+    (not network): reachable; an interrupted run leaves its file
+    (the next run's cleanup removes it).
+  - `net-events`, `net-state`, `rb-net`, `rb-net-concurrent`,
+    `rb-net-ipset`, `rb-net-iptables`, `rb-net-route`: in a private
+    network namespace, the host's network is never touched.
+    `test/bench/net-snapshot.sh` reads the host's state only.
 - **Spike 1b, every boot on every target**: everything prepared and
   the safety net armed, then a stop and the maintainer's "go" for that
   run on that machine (one "go" per run). The run is one-shot (spike

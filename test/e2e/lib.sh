@@ -140,6 +140,9 @@ net_host_setup() {
     systemd-run --quiet --unit="hg-e2e-heal-$NAME" --on-active=3min "$NETW/heal.sh"
     # The reboot heals first: /etc/ufw as before, so the boot loads no lockout.
     systemd-run --quiet --unit="hg-e2e-reboot-$NAME" --on-active=8min /bin/sh -c "$NETW/heal.sh; /bin/systemctl reboot"
+    # The timers are lost on a power cycle: /etc/ufw also goes back at the
+    # next boot, before ufw.service loads it.
+    if [ -d "$NETW/etc-ufw" ]; then sh "$E2E/bootheal.sh" install "e2e-$NAME" "$NETW"; fi
     NET_PASSED=0
     CLEANUP_HOOK="net_host_exit; ${CLEANUP_HOOK:-}"
 }
@@ -147,6 +150,7 @@ net_host_pass() { NET_PASSED=1; }
 net_host_exit() {
     [ "${NET_PASSED:-0}" = 1 ] || { echo "net: healing now"; "$NETW/heal.sh"; }
     systemctl stop "hg-e2e-heal-$NAME.timer" "hg-e2e-reboot-$NAME.timer" 2>/dev/null || true
+    sh "$E2E/bootheal.sh" remove "e2e-$NAME"
     rm -rf "$NETW"
 }
 

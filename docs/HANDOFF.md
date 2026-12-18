@@ -62,9 +62,9 @@ Relevant now:
 - A killed supervisor leaves its empty cgroup
   (`/sys/fs/cgroup/hostgraph/<txid>`); step 3 makes the rollback remove
   it.
-- `test/goal/lockout.sh`'s safety net is transient: a power cycle
-  mid-run would boot with the session's ufw rules. It needs a
-  persistent boot-time heal before its next run (spec -> Risky work).
+- The boot-time safety net of `lockout.sh` and `rb-net-ufw`
+  (`test/e2e/bootheal.sh`) is checked by starting its unit by hand,
+  not yet at a real boot (spec -> Risky work).
 - Kernel modules, mounts and tc qdiscs are not rolled back; leftover
   background processes keep a session open; `docker run` containers
   are dockerd's. Network, `rollback.sh` and `syncfs` limits as in
