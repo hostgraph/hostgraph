@@ -39,7 +39,13 @@ recover fix. Everything else in phase 3 waits for the stop after step 1.
   - 1b (a fresh rollback at boot): run 1 (plain) on hg-deb13. The
     180 s start timeout released a deadlocked boot (the `.deb`
     reinstall's postinst `systemctl restart` waits for `sysinit.target`);
-    SSH back after 195 s. It found the recover bug.
+    SSH back after 195 s. It found the recover bug. Run 2 (split,
+    emulated by session order: packages, checkpoint, files) on hg-deb13:
+    early part 0.5 s at boot, SSH back after 20 s; the late part ended
+    with exit 4 because the boot started the session's daemon in between
+    (notes -> Spike 1b). The boot split proposal (whole file plan early,
+    no call to systemd; 90 s timeout; attempt mark) is in notes -> Boot
+    split, checked by an interleaved-session experiment on hg-sandbox.
 - `zig build test` passes.
 
 ## Does not work
@@ -52,8 +58,8 @@ Relevant now:
   by hand or by a script during a rollback, `systemctl start
   hostgraph-recover.service`, `sysinit.target` started again), and of a
   crashed rollback whose recorded pid a hostgraph process has again
-  (likely after a second crash during a boot-time resume: boot pids
-  repeat). If that rollback is then interrupted, nothing resumes it
+  (after a second crash during a boot-time resume, the next boot's
+  recover gets the same pid about 6% of the time). If that rollback is then interrupted, nothing resumes it
   (`docs/notes.md` -> "`recover` removed a live rollback's marker").
 - The boot unit has no start timeout (phase 2): a recovery that hangs
   hangs every boot. The test machines have no console and no GRUB
@@ -71,22 +77,20 @@ Relevant now:
 
 ## Half-done
 
-- Step 1: spike 1a's idle case on hg-u24 (6.8) is running (systemd unit
-  `hg-spike-1a-idle` on the machine; logs `/var/tmp/hg-spike/1a/`).
-  1a on hg-u24 5.15 not run. 1b: run 2 (split) to prepare on hg-deb13
-  after the fix's matrix and crash test, then a maintainer "go"; the
-  hang run and the other targets after it. hg-deb13 keeps run 1's files
-  in `/var/tmp/hg-spike/1b` (copy in `test/spike/logs/`, not in git).
-- The fix's verification: `test/remote.sh all` and the crash test on
-  hg-deb13 (state: `docs/notes.md`).
+- Step 1: 1a on hg-u24 5.15 not run. 1b: the hang run and the other
+  targets not run (each boot: a go). hg-deb13 keeps the runs' files in
+  `/var/tmp/hg-spike/1b-runs` (copies in `test/spike/logs/`, not in git).
+- The fix's verification: hg-sandbox, hg-deb13 and the crash test on
+  hg-deb13 passed; `test/remote.sh hg-u24@default,hg-u24@5.15` is
+  running (log in the driver's scratch dir; rerun it if in doubt).
 
 ## Next
 
-1. Finish the fix's verification; the 1b split run on hg-deb13 (go);
-   1b's hang run; 1b on the other targets (each boot: a go).
+1. Finish the fix's verification (hg-u24); 1b's hang run; 1b on the
+   other targets (each boot: a go).
 2. Spike 1a on hg-u24 5.15; the notes' per-run times; the step 1 report:
-   D13, D14 (boot split, the early part's start timeout, a skip of a
-   recovery that hung on the previous boot), D17 details, the unit's
+   D13, D14 (boot split as proposed in notes, option (a) or (b) for
+   calls to systemd early, the 90 s timeout, the attempt mark), D17 details, the unit's
    re-trigger proposal. Then the stop.
 3. Phase 3 from step 2 as approved.
 
