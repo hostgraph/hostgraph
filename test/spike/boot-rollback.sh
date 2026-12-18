@@ -3,7 +3,7 @@
 # that cannot hang. On a test machine, as root; the driver's
 # test/spike/boot-drive.sh runs the steps and the reboot between them.
 #
-#   boot-rollback.sh prepare plain|hang   fingerprint; the session; the spike units (armed for the next boot)
+#   boot-rollback.sh prepare plain|hang|split   fingerprint; the session; the spike units (armed for the next boot)
 #   boot-rollback.sh disarm               remove the spike units (no reboot after all)
 #   boot-rollback.sh collect              after the boot: what ran, when, and the end state
 #   boot-rollback.sh restore              put the machine back; dpkg --audit and the leak check
@@ -24,6 +24,15 @@
 # with SIGSTOP once its pending marker exists (hang). After
 # multi-user.target, hostgraph-spike1b-late.service records the boot and
 # runs `hostgraph recover` if a rollback is still pending.
+#
+# split: the boot split with today's binary (no "files only" mode yet).
+# The session does the packages first, then `hostgraph checkpoint
+# files`, then the file changes. The early unit (TimeoutStartSec=60)
+# runs `rollback TX --to 1 --no-units`: only the files after the
+# checkpoint, no package and no unit action. The late unit runs the
+# full rollback after multi-user.target (packages, maintainer scripts,
+# units), then recover if anything is pending. This works only because
+# the session's packages come first; the product's split needs a mode.
 #
 # One-shot, so that a power cycle from the provider's panel always
 # recovers (the test machines have no console): the early unit removes
@@ -59,6 +68,7 @@ pkgstate() {
 }
 
 units() { # MODE
+    local to=180; [ "$1" = split ] && to=60
     cat > /etc/systemd/system/$U.service <<EOF
 [Unit]
 Description=Hostgraph spike 1b: a fresh rollback at boot ($1)
@@ -72,7 +82,7 @@ ConditionKernelCommandLine=!hostgraph.norecover
 
 [Service]
 Type=oneshot
-TimeoutStartSec=180
+TimeoutStartSec=$to
 StandardOutput=journal+console
 StandardError=journal+console
 ExecStart=/bin/bash $H/boot-rollback.sh boot $1
@@ -106,8 +116,8 @@ EOF
 
 case ${1:-} in
 prepare)
-    MODE=${2:?plain|hang}
-    case $MODE in plain|hang) ;; *) die "mode: plain|hang" ;; esac
+    MODE=${2:?plain|hang|split}
+    case $MODE in plain|hang|split) ;; *) die "mode: plain|hang|split" ;; esac
     [ -e $W/armed ] && die "already armed: run restore first"
     [ -n "$(ls -A /var/lib/hostgraph/pending 2>/dev/null)" ] && die "a rollback is pending on this machine"
     dpkg-query -W hostgraph-testpkg hostgraph-testpkgd >/dev/null 2>&1 && die "a test package is installed"
@@ -124,6 +134,16 @@ prepare)
     cp $W/pkgs/hostgraph-testpkg_1.0_all.deb /var/cache/apt/archives/
     mkdir -p $T && echo "setting = before" > $T/app.conf
     say "before the session:"; pkgstate
+    if [ $MODE = split ]; then
+        $BIN trace --state-dir $SD --max-copy-size 1048576 -- sh -c "
+        dpkg -i $W/pkgs/hostgraph-testpkgd_1.0_all.deb
+        dpkg --purge hostgraph-testpkg
+        $BIN checkpoint files
+        echo 'setting = changed' > $T/app.conf
+        echo '# hostgraph spike 1b (sets nothing)' > /etc/sysctl.d/90-hg-spike1b.conf
+        echo '# hostgraph spike 1b (sets nothing)' > /etc/ssh/sshd_config.d/90-hg-spike1b.conf
+    " > $W/session.out 2>&1 || { cat $W/session.out; die "session"; }
+    else
     $BIN trace --state-dir $SD --max-copy-size 1048576 -- sh -c "
         echo 'setting = changed' > $T/app.conf
         echo '# hostgraph spike 1b (sets nothing)' > /etc/sysctl.d/90-hg-spike1b.conf
@@ -131,10 +151,15 @@ prepare)
         dpkg -i $W/pkgs/hostgraph-testpkgd_1.0_all.deb
         dpkg --purge hostgraph-testpkg
     " > $W/session.out 2>&1 || { cat $W/session.out; die "session"; }
+    fi
     rm -f /var/cache/apt/archives/hostgraph-testpkg_1.0_all.deb
     TX=$($BIN list --state-dir $SD --json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)[0]["txid"])')
     echo "$TX" > $W/tx
     say "session $TX; after it:"; pkgstate
+    if [ $MODE = split ]; then
+        say "early plan (rollback --to 1 --no-units --dry-run):"
+        $BIN rollback --state-dir $SD "$TX" --to 1 --no-units --dry-run 2>&1 | sed 's/^/  /'
+    fi
     say "plan (rollback --dry-run):"
     $BIN rollback --state-dir $SD "$TX" --dry-run 2>&1 | sed 's/^/  /'
     units $MODE
@@ -163,6 +188,9 @@ boot)   # run by the spike unit, before sysinit.target
         done
         kill -STOP $rb && echo "stopped $rb at $(cut -d' ' -f1 /proc/uptime) (marker $new)" >> $W/boot-times
         wait $rb; echo "rollback exit $? at $(cut -d' ' -f1 /proc/uptime)" >> $W/boot-times
+    elif [ "$MODE" = split ]; then
+        $BIN rollback --state-dir $SD "$TX" --to 1 --no-units --skip-conflicts -v > $W/boot-rollback.out 2>&1
+        echo "early rollback (--to 1 --no-units) exit $? at $(cut -d' ' -f1 /proc/uptime)" >> $W/boot-times
     else
         $BIN rollback --state-dir $SD "$TX" --skip-conflicts -v > $W/boot-rollback.out 2>&1
         echo "rollback exit $? at $(cut -d' ' -f1 /proc/uptime)" >> $W/boot-times
@@ -187,6 +215,12 @@ late)   # run by the late unit, after multi-user.target
             echo "$s: $(systemctl show -p ActiveState,Result,ExecMainStartTimestampMonotonic,ActiveEnterTimestampMonotonic --value $s 2>&1 | tr '\n' ' ')"
         done
     } > $W/late-boot.txt
+    if [ "$MODE" = split ]; then
+        { echo "state after the early part:"; pkgstate; } > $W/late-state-before-late.txt
+        echo "late rollback start $(cut -d' ' -f1 /proc/uptime)" >> $W/boot-times
+        $BIN rollback --state-dir $SD "$(cat $W/tx)" --skip-conflicts -v > $W/late-rollback.out 2>&1
+        echo "late rollback (full) exit $? at $(cut -d' ' -f1 /proc/uptime)" >> $W/boot-times
+    fi
     # A plain run can be killed at the timeout too (a start job that waits
     # for sysinit.target): recover whatever is pending, in both modes.
     if [ -n "$(ls -A /var/lib/hostgraph/pending 2>/dev/null)" ]; then
@@ -202,6 +236,8 @@ collect)
     say "boot times:"; sed 's/^/  /' $W/boot-times 2>/dev/null || say "  none: the spike unit did not run"
     say "the boot rollback's output:"; sed 's/^/  /' $W/boot-rollback.out 2>/dev/null
     say "late unit's record:"; sed 's/^/  /' $W/late-boot.txt 2>/dev/null
+    [ -f $W/late-state-before-late.txt ] && { sed 's/^/  /' $W/late-state-before-late.txt; }
+    [ -f $W/late-rollback.out ] && { say "the late rollback's output:"; sed 's/^/  /' $W/late-rollback.out; }
     [ -f $W/late-state-before-recover.txt ] && { say "before recover:"; sed 's/^/  /' $W/late-state-before-recover.txt; }
     [ -f $W/late-recover.out ] && { say "recover:"; sed 's/^/  /' $W/late-recover.out; }
     say "rollback transactions:"; $BIN list --state-dir $SD 2>&1 | sed 's/^/  /'
@@ -232,7 +268,10 @@ restore)
     say "4. checks"
     a=$(dpkg --audit 2>&1); say "dpkg --audit: ${a:-empty}"
     bash /root/hostgraph/test/e2e/fingerprint.sh > $W/fp-after.txt
-    if diff $W/fp-before.txt $W/fp-after.txt > $W/fp.diff; then
+    # Two kernel values change at every boot (the fingerprint's own ignore
+    # list is for runs without a reboot).
+    pb='^(kernel\.random\.boot_id|net\.ipv4\.tcp_fastopen_key) = '
+    if diff <(grep -vE "$pb" $W/fp-before.txt) <(grep -vE "$pb" $W/fp-after.txt) > $W/fp.diff; then
         say "leak check: clean"; ok=1
     else
         say "leak check: DIFFERS"; sed 's/^/  /' $W/fp.diff | head -n 40; ok=0
@@ -244,5 +283,5 @@ restore)
         say "NOT CLEAN: stop and tell the maintainer"; exit 1
     fi
     ;;
-*) echo "usage: boot-rollback.sh prepare plain|hang | disarm | collect | restore" >&2; exit 2 ;;
+*) echo "usage: boot-rollback.sh prepare plain|hang|split | disarm | collect | restore" >&2; exit 2 ;;
 esac
