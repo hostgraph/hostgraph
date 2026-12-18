@@ -1866,7 +1866,7 @@ the logs' times and the driver's command times (UTC + 2 h).
 | crash test, full (the fix) | hg-deb13 | 19:31:45 | 20:13:28 |
 | spike 1b prepare (split) | hg-deb13 | 20:13:41 | 20:13:48 |
 | spike 1b reboot (run 2, split), collect, restore | hg-deb13 | 21:34:09 | 21:34:39 (SSH back 21:34:30) |
-| `test/remote.sh` (the fix) | hg-u24 6.8, then 5.15 | 21:38:35 | (running) |
+| `test/remote.sh` (the fix) | hg-u24 6.8, then 5.15 | 21:38:35 | 21:56:46 |
 | split experiment (interleaved session, no reboot) | hg-sandbox | 21:40:11 | 21:45:38 (script to 21:40:25, then put back by hand) |
 
 Overlaps: spike 1c ran while spike 1a's connections opened, on
@@ -2180,6 +2180,11 @@ lock and marker held), `recover` and `recover --boot` keep the marker
 and exit 0; after the kill, recover resumes it; a killed rollback whose
 `meta.json` names a live hostgraph process (another session's
 supervisor) is resumed.
+
+Verified on the fix: `test/remote.sh all` green, hg-sandbox 86 pass,
+hg-deb13 84 pass 2 skip, hg-u24 6.8 84 pass 2 skip, hg-u24 5.15 83 pass
+3 skip, every leak check clean; the full crash test on hg-deb13: 36
+iterations, all recovered and identical.
 
 **Why the phase 2 tests missed it:** every crash test crashes the machine
 during a rollback and lets the boot unit resume it, and `rb-resume`

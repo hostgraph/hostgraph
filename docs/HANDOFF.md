@@ -25,7 +25,8 @@ recover fix. Everything else in phase 3 waits for the stop after step 1.
   `tryLock`, `Opts.lock_fd`): a live rollback's marker stays ("is
   running (pid N); marker kept", exit 0); under the lock a recorded
   `running` with a reused pid is resumed. Scenario `rb-recover-live`
-  (failed on the old code; passes); `rb-resume` passes.
+  (failed on the old code; passes). With the fix: `test/remote.sh all`
+  green on all four targets, the full crash test on hg-deb13 all `ok`.
 - Step 1 runs, on the code before the fix: `test/remote.sh all` green
   on all four targets; the crash test, full and `CRASH_TO=1`, on
   hg-u24 6.8, hg-u24 5.15 and hg-deb13: 175 iterations, all `ok`; the
@@ -80,13 +81,10 @@ Relevant now:
 - Step 1: 1a on hg-u24 5.15 not run. 1b: the hang run and the other
   targets not run (each boot: a go). hg-deb13 keeps the runs' files in
   `/var/tmp/hg-spike/1b-runs` (copies in `test/spike/logs/`, not in git).
-- The fix's verification: hg-sandbox, hg-deb13 and the crash test on
-  hg-deb13 passed; `test/remote.sh hg-u24@default,hg-u24@5.15` is
-  running (log in the driver's scratch dir; rerun it if in doubt).
 
 ## Next
 
-1. Finish the fix's verification (hg-u24); 1b's hang run; 1b on the
+1. 1b's hang run; 1b on the
    other targets (each boot: a go).
 2. Spike 1a on hg-u24 5.15; the notes' per-run times; the step 1 report:
    D13, D14 (boot split as proposed in notes, option (a) or (b) for
