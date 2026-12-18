@@ -1785,6 +1785,12 @@ The crash tests (full, then `CRASH_TO=1`) on hg-u24@default,
 hg-u24@5.15 and hg-deb13: see "Rollback crash test, phase 3 step 1"
 below.
 
+The lockout run with SSH really cut (`test/goal/lockout.sh hg-sandbox`,
+18:31:14-18:31:37): OK. The session's ufw deny cut new connections;
+the rollback did its 3 steps; the table `lockout_outside`, added
+outside the session, survived; neither stage of the safety net fired
+(both timers stopped, boot id unchanged), the net was disarmed.
+
 ### Rollback crash test, phase 3 step 1
 
 `test/crash/rollback-crash.sh` on the phase 3 spec's HEAD (no product
