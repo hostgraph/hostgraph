@@ -699,7 +699,9 @@ canonical path of the session shell (or null), `end_reason` one of `exit`
 terminal went away), `signal N` (the root was killed by signal N),
 `leftovers_stopped` (the root had exited and a rollback stopped the
 processes it left running; the rollback wrote `stopped`, its txid, into
-the transaction directory before its signal: phase 3 step 3);
+the transaction directory before its signal: phase 3 step 3),
+`stopped` (an unattended rollback ended the running session: SIGHUP to
+its root, then the rest of its cgroup; phase 3 step 4);
 `checkpoints` counts checkpoint events. `risk_zone` (sessions with a risk
 zone): per zone the pre-copy's summary, `zone`, `entries`, `files`,
 `bytes` (content copied), `tar_bytes`, `capped` (files with their hash
@@ -807,7 +809,9 @@ session whose root has exited while its cgroup still holds processes
 (`leftover_pids` in its `meta.json`, the supervisor alive) first creates
 its rollback transaction with `"planned": false`, logs the stop as an
 `exec` event (`path` the cgroup, `/sys/fs/cgroup/hostgraph/<txid>`;
-`argv` `["stop", "<pid>", ...]`), synced, writes its pending marker and
+`argv` `["stop", "<pid>", ...]`; an unattended rollback of a session
+whose root still runs: `["stop", "--root", "<root pid>", "<pid>",
+...]`, SIGHUP to the root first), synced, writes its pending marker and
 the session's `stopped` file, and only then signals (SIGTERM by pidfd,
 `cgroup.kill` after 10 s). Once the supervisor has ended the session it
 plans from the finished log and continues as that same transaction
@@ -842,8 +846,12 @@ object per package with files the rollback skipped (conflicts), with
 rollback did not put back), `dpkg_verify_as_before` (a count: lines on
 paths put back as they were, which differed from the package before the
 session already), `app_data` (what maintainer scripts wrote to
-application data, not restored) and `processes` (processes that still
-map or hold a file the rollback removed or replaced)), `units` (always:
+application data, not restored), `processes` (processes that still
+map or hold a file the rollback removed or replaced) and, only for an
+unattended rollback that went on past a package database conflict,
+`db_conflict` (its path; no reinstall, no dpkg checks) and
+`access_forced` (the package's access files put back anyway: the
+package database and they now disagree)), `units` (always:
 `not_handled`, only when units were not rolled back, says why, e.g. "PID
 1 is not systemd" or a missing snapshot;
 `same_boot`, `actions`: one object per action with `action` (`stop`,
@@ -863,12 +871,16 @@ rollback, `same_boot`, `objects`: one per changed object with `object`,
 `source`, `change`, `outcome` (`done`, `already`, `todo`, `conflict`,
 `left`: left whole with a conflict in its table or its link not put
 back, `cannot`: not supported, `failed`: not as before after the
-rollback) and `detail`; `actions`: per action run, `backend` (`nft`,
+rollback) and `detail`, `forced` (true: it changed after the session
+and was put back anyway, `--force` or unattended); `actions`: per action run, `backend` (`nft`,
 `iptables_nft`, `ip6tables_nft`, `netlink`, `iptables_legacy`,
 `ip6tables_legacy`, `ipset_before`, `ipset_after`, `ip`), `label`,
 `outcome` (`done`, `failed`), `detail`; `not_compared`: snapshot parts
-missing on one side), `resumes` (how many times a
-later run continued it; `start` stays the first run's), `dir_times` (the
+missing on one side), `unattended` (phase 3 step 4: `reason`
+`expired`, `check-failed` or `boot`; `at`, the first run's start;
+`accounts`, per forced account file its `path` and the `names` whose
+lines differed, never a hash; absent for a user-run rollback),
+`resumes` (how many times a later run continued it; `start` stays the first run's), `dir_times` (the
 plan steps, `times` kind, whose directory was unchanged since the session
 ended when the rollback started: decided once, before the first action,
 and read back on resume; absent, with `"planned": false`, while the

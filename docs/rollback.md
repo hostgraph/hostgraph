@@ -276,12 +276,81 @@ refused.
 then, stops nothing, and exits 0 even with conflicts (they are judged
 again after the stop). A crash after the stop (failpoint `after-stop`)
 leaves the marker: `hostgraph recover` resumes it from the finished log,
-deciding directory times then, since no plan was made before.
+deciding directory times then, since no plan was made before. A crash
+before the signal (`before-stop`) leaves the processes running and the
+marker: `recover` or `rollback` reopens that same transaction (never a
+second one), logs the stop again and goes on.
+
+What refuses a rollback regardless of the stop refuses it before
+anything is stopped: another session of the chain running, dpkg or apt
+running. Conflicts are judged after the stop; exit 3 then means that
+nothing was changed except that the processes were stopped and the
+session ended. With `--json`, the stop's lines go to stderr; stdout is
+the run's JSON document.
 
 A crashed session (its supervisor died) whose cgroup still holds
 processes is handled the same way, without the `stopped` file and the
 wait: they are stopped, then the plan is made from the log as the crash
 left it, and the cgroup is removed.
+
+## Unattended rollback
+
+`hostgraph rollback TX --unattended REASON` (phase 3 step 4, D17).
+REASON is `expired`, `check-failed` or `boot`. It is what the watcher,
+the backstop and the boot unit run (phase 3 step 5); documented, not
+meant for people. It differs from a user-run rollback only here:
+
+- **Conflicts never stop it.** It runs as `--skip-conflicts` (it does
+  not combine with `--skip-conflicts` or `--force`): a conflicting step
+  is skipped and reported, exit 4.
+- **Access objects are forced** (`docs/path-classes.md` -> Access
+  objects): a forceable conflict there is run as with `--force`, what
+  it overwrites saved in the rollback's `undo/`. Every network object
+  the session changed is one (the network plan runs as `--force`), and
+  so are its `net.*` keys. A conflict that cannot be forced (a symlink
+  on the path, a missing parent) is skipped.
+- **The account files** (`passwd`, `shadow`, `group`, `gshadow`) are
+  access objects; when one is forced the report names the accounts or
+  groups whose lines differed ("forced back /etc/shadow: the line of
+  alice differed"), never a password hash; `meta.json`
+  `unattended.accounts` keeps the names.
+- **A package database conflict does not stop it.** The package steps
+  and the files they cover are skipped (nothing is reinstalled, the
+  database is not checked against the saved one), except access files:
+  those go back, and the report says that the package database and
+  those files now disagree (`packages.db_conflict`,
+  `packages.access_forced`). Access before package.
+- **The ssh reload.** A forced sshd or PAM file (`/etc/ssh/sshd_config`,
+  `sshd_config.d/**`, `/etc/pam.d/**`) is followed, after the units, by
+  a reload of sshd, unless the run already restarted or reloaded it:
+  with `ssh.socket` active, `daemon-reload` (the port generator runs
+  again), then `restart ssh.socket` when its `Listen` changed, else
+  `reload ssh.service` when active; without socket activation, `reload
+  ssh.service` when active. Not at boot. A proposal until phase 3 step
+  5's scenario 1 checks it on a running sshd (no e2e scenario reloads
+  the host's sshd).
+- **Unit stops have a limit**: 30 s, then `systemctl kill
+  --signal=SIGKILL` (reported as failed, the rollback goes on), so a
+  hanging stop cannot hold the network back. The order is unchanged:
+  unit stops, network, files, units.
+- **A session still running is ended**: its root gets SIGHUP first (by
+  pidfd, its cgroup checked), up to 5 s, then everything in its cgroup
+  as for leftovers (above); `end_reason` `stopped`. A user-run rollback
+  still refuses it.
+- **Output**: the first line, "hostgraph: c4d5e6 was not confirmed in
+  time: rolling back (unattended)" (`check-failed`: "failed its health
+  checks"; `boot`: "was not confirmed before the host rebooted"), goes to
+  stdout (stderr with `--json`), to every terminal (`wall`) and, unless
+  stdout already is the journal (`JOURNAL_STREAM`), to the journal
+  (identifier `hostgraph`) and the console; the summary goes to the same
+  places but `wall`. `meta.json` records `unattended: {reason, at,
+  accounts}`; a resumed run keeps it. Exit codes as for any rollback (4
+  when anything was skipped).
+- **What still refuses it** as any rollback: another rollback running,
+  dpkg or apt running, another session in the state dir running (exit
+  2). Phase 3 step 5 decides what the watcher does then.
+- **Without the binary**, `rollback.sh --pending` finishes it as
+  `--skip-conflicts`: it does not force access objects (a limit).
 
 ## Recovery at boot
 
@@ -569,7 +638,10 @@ durable, nothing done), `after-temp-write` (an original's temp written),
 acted on), `before-net` (units stopped, no network object acted on),
 `after-net-action` (the first network action done, the second logged
 next), `before-sysctl` (files, packages and units done, no kernel
-parameter other than `net.*` written).
+parameter other than `net.*` written), `before-stop` (the stop of what
+the session left running logged, its marker and `stopped` written, no
+signal sent), `after-stop` (they are stopped and the session ended, no
+plan made).
 `--test-crash-wait FILE` waits (up to 60 s) at the point until FILE
 exists (the crash test removes the binary first). `--test-crash-in-part`
 puts the failpoint in the rollback of the first part a rollback of a

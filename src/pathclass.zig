@@ -338,3 +338,159 @@ test subtreeRecordOnly {
         else => {},
     };
 }
+
+// ------------------------------------------------------------ access
+
+/// Access objects (phase 3 step 4, D17): what decides whether anyone can
+/// still log in. A flag next to the class, not a class: the class still
+/// decides whether a path is restored. An unattended rollback forces a
+/// conflicting step on these instead of skipping it
+/// (`docs/path-classes.md` -> Access objects).
+pub const Access = union(enum) {
+    /// The path itself, and with `tree` everything beneath it.
+    path: struct { p: []const u8, tree: bool = false },
+    /// A name in `dir` starting with `prefix` (`/root/.ssh/authorized_keys*`).
+    prefix: struct { dir: []const u8, prefix: []const u8 },
+    /// `/home/<user>/.ssh/<prefix>*`.
+    home_ssh: []const u8,
+};
+
+pub const access_table = [_]Access{
+    .{ .path = .{ .p = "/etc/ssh", .tree = true } },
+    .{ .prefix = .{ .dir = "/root/.ssh", .prefix = "authorized_keys" } },
+    .{ .home_ssh = "authorized_keys" },
+    .{ .path = .{ .p = "/etc/pam.d", .tree = true } },
+    .{ .path = .{ .p = "/etc/security", .tree = true } },
+    .{ .path = .{ .p = "/etc/passwd" } },
+    .{ .path = .{ .p = "/etc/shadow" } },
+    .{ .path = .{ .p = "/etc/group" } },
+    .{ .path = .{ .p = "/etc/gshadow" } },
+    .{ .path = .{ .p = "/etc/sudoers" } },
+    .{ .path = .{ .p = "/etc/sudoers.d", .tree = true } },
+    .{ .path = .{ .p = "/etc/nologin" } },
+    .{ .path = .{ .p = "/etc/hosts.allow" } },
+    .{ .path = .{ .p = "/etc/hosts.deny" } },
+    .{ .path = .{ .p = "/etc/nsswitch.conf" } },
+    .{ .path = .{ .p = "/etc/netplan", .tree = true } },
+    .{ .path = .{ .p = "/etc/network/interfaces" } },
+    .{ .path = .{ .p = "/etc/network/interfaces.d", .tree = true } },
+    .{ .path = .{ .p = "/etc/systemd/network", .tree = true } },
+    .{ .path = .{ .p = "/etc/ufw", .tree = true } },
+    .{ .path = .{ .p = "/etc/default/ufw" } },
+    .{ .path = .{ .p = "/etc/nftables.conf" } },
+    .{ .path = .{ .p = "/etc/nftables.d", .tree = true } },
+    .{ .path = .{ .p = "/etc/iptables", .tree = true } },
+    .{ .path = .{ .p = "/etc/network/if-pre-up.d", .tree = true } },
+    .{ .path = .{ .p = "/etc/network/if-up.d", .tree = true } },
+    .{ .path = .{ .p = "/etc/networkd-dispatcher", .tree = true } },
+    .{ .path = .{ .p = "/etc/sysctl.conf" } },
+    .{ .path = .{ .p = "/etc/sysctl.d", .tree = true } },
+};
+
+/// Units that load the firewall at boot, and the ssh units: their unit
+/// files, drop-ins (`<unit>.d/`) and links (`*.wants/<unit>`, ...) in
+/// every unit directory are access objects.
+pub const access_units = [_][]const u8{
+    "ssh.service",     "ssh.socket",              "sshd.service", "ssh@.service",
+    "ufw.service",     "nftables.service",        "netfilter-persistent.service",
+};
+
+pub const unit_dirs = [_][]const u8{
+    "/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
+};
+
+pub fn accessMatches(x: Access, p: []const u8) bool {
+    switch (x) {
+        .path => |q| return std.mem.eql(u8, p, q.p) or (q.tree and under(p, q.p)),
+        .prefix => |q| {
+            if (!under(p, q.dir) or p.len == q.dir.len) return false;
+            const name = p[q.dir.len + 1 ..];
+            return std.mem.indexOfScalar(u8, name, '/') == null and std.mem.startsWith(u8, name, q.prefix);
+        },
+        .home_ssh => |pre| {
+            if (!std.mem.startsWith(u8, p, "/home/")) return false;
+            var it = std.mem.splitScalar(u8, p["/home/".len..], '/');
+            const user = it.next() orelse return false;
+            const dot = it.next() orelse return false;
+            const name = it.next() orelse return false;
+            return user.len > 0 and std.mem.eql(u8, dot, ".ssh") and it.next() == null and std.mem.startsWith(u8, name, pre);
+        },
+    }
+}
+
+/// The access unit a path in a unit directory belongs to, if any.
+fn accessUnitPath(p: []const u8) bool {
+    for (unit_dirs) |d| {
+        if (!under(p, d) or p.len == d.len) continue;
+        var it = std.mem.splitScalar(u8, p[d.len + 1 ..], '/');
+        const first = it.next() orelse return false;
+        const second = it.next();
+        if (second != null and it.next() != null) return false;
+        for (access_units) |u| {
+            if (second == null) {
+                if (std.mem.eql(u8, first, u)) return true;
+            } else {
+                // <unit>.d/<drop-in>
+                if (first.len == u.len + 2 and std.mem.startsWith(u8, first, u) and std.mem.endsWith(u8, first, ".d")) return true;
+                // <target>.wants/<unit>, .requires, .upholds
+                if (std.mem.eql(u8, second.?, u)) for ([_][]const u8{ ".wants", ".requires", ".upholds" }) |sfx| {
+                    if (std.mem.endsWith(u8, first, sfx)) return true;
+                };
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether `p` is an access object (D17).
+pub fn isAccess(p: []const u8) bool {
+    for (access_table) |x| if (accessMatches(x, p)) return true;
+    return accessUnitPath(p);
+}
+
+/// The account files: forced like any access object, and the report
+/// names the accounts and groups whose lines differed.
+pub fn isAccount(p: []const u8) bool {
+    for ([_][]const u8{ "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow" }) |x| if (std.mem.eql(u8, p, x)) return true;
+    return false;
+}
+
+/// sshd's configuration and PAM's: forced back, they are followed by the
+/// ssh reload (D17). `/etc/security` is PAM modules' configuration, read
+/// per login: no reload.
+pub fn isSshdOrPam(p: []const u8) bool {
+    return std.mem.eql(u8, p, "/etc/ssh/sshd_config") or under(p, "/etc/ssh/sshd_config.d") or under(p, "/etc/pam.d");
+}
+
+test isAccess {
+    const t = std.testing;
+    for ([_][]const u8{
+        "/etc/ssh/sshd_config",                      "/etc/ssh/sshd_config.d/50-x.conf", "/etc/ssh",
+        "/root/.ssh/authorized_keys",                "/root/.ssh/authorized_keys2",      "/home/alice/.ssh/authorized_keys",
+        "/etc/pam.d/sshd",                           "/etc/security/limits.conf",        "/etc/passwd",
+        "/etc/gshadow",                              "/etc/sudoers.d/90-x",              "/etc/nologin",
+        "/etc/netplan/50-cloud-init.yaml",           "/etc/network/interfaces",          "/etc/network/interfaces.d/eth0",
+        "/etc/systemd/network/10-x.network",         "/etc/ufw/user.rules",              "/etc/default/ufw",
+        "/etc/nftables.conf",                        "/etc/iptables/rules.v4",           "/etc/network/if-up.d/x",
+        "/etc/networkd-dispatcher/routable.d/x",     "/etc/sysctl.conf",                 "/etc/sysctl.d/99-x.conf",
+        "/etc/systemd/system/ssh.service.d/x.conf",  "/usr/lib/systemd/system/ssh.socket", "/etc/systemd/system/multi-user.target.wants/ufw.service",
+        "/etc/systemd/system/sockets.target.wants/ssh.socket", "/lib/systemd/system/nftables.service", "/run/systemd/system/ssh.socket.d/x.conf",
+    }) |p| t.expect(isAccess(p)) catch |e| {
+        std.debug.print("not access: {s}\n", .{p});
+        return e;
+    };
+    for ([_][]const u8{
+        "/etc/sshx",                           "/root/.ssh/id_rsa",                 "/root/.ssh/known_hosts",
+        "/home/alice/.ssh/config",             "/home/alice/x/.ssh/authorized_keys", "/home/.ssh/authorized_keys",
+        "/etc/passwd-",                        "/etc/shadow-",                      "/etc/subuid",
+        "/etc/network/if-down.d/x",            "/etc/networks",                     "/etc/sysctl.d.bak",
+        "/etc/systemd/system/nginx.service",   "/etc/systemd/system/ssh.servicex",   "/etc/systemd/system/multi-user.target.wants/nginx.service",
+        "/etc/hostgraph-test/x",               "/etc/cloud/cloud.cfg.d/x",           "/etc/systemd/system/ssh.service.d/x/y",
+    }) |p| t.expect(!isAccess(p)) catch |e| {
+        std.debug.print("access: {s}\n", .{p});
+        return e;
+    };
+    try t.expect(isAccount("/etc/shadow") and !isAccount("/etc/shadow-") and !isAccount("/etc/sudoers"));
+    try t.expect(isSshdOrPam("/etc/ssh/sshd_config") and isSshdOrPam("/etc/pam.d/common-auth") and isSshdOrPam("/etc/ssh/sshd_config.d/x.conf"));
+    try t.expect(!isSshdOrPam("/etc/ssh/ssh_config") and !isSshdOrPam("/etc/security/limits.conf") and !isSshdOrPam("/etc/ssh/ssh_host_ed25519_key"));
+}

@@ -100,6 +100,22 @@ pub fn stop(a: std.mem.Allocator, txid: []const u8, grace_ms: i64) Result {
     return r;
 }
 
+/// SIGHUP to the session's root (pidfd, membership checked), as a hangup
+/// would, then up to `ms` for it to exit. False if it was not signalled
+/// (gone, or no longer the session's).
+pub fn hangupRoot(txid: []const u8, root: i32, ms: i32) bool {
+    const fd = sys.pidfdOpen(root) catch return false;
+    defer sys.close(fd);
+    var pb: [48]u8 = undefined;
+    var b: [4096]u8 = undefined;
+    const cg = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/cgroup", .{root}), &b) catch return false;
+    if (!inCgroup(cg, txid)) return false;
+    sys.pidfdSendSignal(fd, sys.SIGHUP) catch return false;
+    var fds = [_]sys.pollfd{.{ .fd = fd, .events = sys.POLLIN, .revents = 0 }};
+    _ = sys.poll(&fds, ms) catch {};
+    return true;
+}
+
 fn waitEmpty(a: std.mem.Allocator, txid: []const u8, ms: i64) bool {
     const t0 = monoMs();
     while (true) {

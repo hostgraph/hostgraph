@@ -435,7 +435,8 @@ src/
                         #   walks of directories the session created, the ownership rule,
                         #   daemon-client windows (pidfd), concurrent transactions' paths
   landlock.zig          # Landlock ruleset for state-dir protection (std only)
-  pathclass.zig         # path classes (system, dpkg-db, log, ...): capture, show and rollback policy
+  pathclass.zig         # path classes (system, dpkg-db, log, ...): capture, show and rollback policy;
+                        #   the access table (D17: what an unattended rollback forces)
   userinfo.zig          # login uid, /etc/passwd lookup (meta.json `user`)
   unit_tests.zig        # root of `zig build test`
   linux/sys.zig         # raw syscalls, constants and structs we need (no libc)
@@ -468,6 +469,7 @@ src/
     script.zig          # pure: plan -> rollback.sh (data per step and object)
     leftovers.zig       # what a session left running: its cgroup's processes, stopped by pidfd
                         #   (membership checked), cgroup.kill; a crashed session's cgroup removed
+    unattended.zig      # pure: `--unattended` reasons, first line, account names, the ssh reload's choice
     script.sh           # rollback.sh's logic, embedded verbatim: exec.zig ported to POSIX sh
                         #   (plan data as shell functions; reads and metadata in groups)
   pkg/
@@ -715,8 +717,9 @@ hostgraph checkpoint LABEL       # inside a session: numbered, synced checkpoint
 hostgraph end                    # inside a shell session: end it (from any process in it)
 hostgraph list [--json]          # transactions, newest first (--state-dir DIR, default /var/lib/hostgraph)
 hostgraph show TX [--tree] [--all] [--json]   # TX: full txid, short id, or a unique prefix
-hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts|--force] [--no-units] [--json]   # exit 3: conflicts, nothing changed; 4: with exceptions
+hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts|--force] [--no-units] [--json]   # exit 3: conflicts, nothing changed (but leftover processes stopped); 4: with exceptions
 hostgraph rollback TX --script   # (re)write TX's rollback.sh and rollback-to-N.sh, e.g. for a crashed session
+hostgraph rollback TX --unattended expired|check-failed|boot [--dry-run] [--json]   # what the watcher and boot unit run (D17): access objects forced, not for people
 sh /var/lib/hostgraph/tx/TX/rollback.sh [--to N|LABEL] [--dry-run] [--skip-conflicts|--force] [--no-units]   # without the binary
 hostgraph recover [--boot] [--install-unit]   # resume interrupted rollbacks (hostgraph-recover.service runs it at boot);
                                               #   --install-unit: the unit and its copy of this binary, even over a newer one

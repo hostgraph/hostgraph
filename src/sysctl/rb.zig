@@ -167,6 +167,17 @@ pub fn isNet(key: []const u8) bool {
     return std.mem.startsWith(u8, key, "net.");
 }
 
+/// The conflicts that an unattended rollback skips: those of keys other
+/// than net.* (D17 forces net.*, as it forces the network).
+pub fn conflictsExceptNet(pp: *const Prep) usize {
+    var n: usize = 0;
+    for (pp.plan.actions, 0..) |x, i| {
+        if (i >= pp.verdicts.len) break;
+        if (pp.verdicts[i] == .conflict and !x.external and !isNet(x.key)) n += 1;
+    }
+    return n;
+}
+
 pub fn run(pp: *Prep, lg: ?*exec.Log, mode: exec.Mode, part: Part) void {
     const a = pp.a;
     for (pp.plan.actions) |x| {

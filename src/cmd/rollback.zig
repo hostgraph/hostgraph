@@ -38,6 +38,8 @@ const sysctlrb = @import("../sysctl/rb.zig");
 const netrb = @import("../net/rb.zig");
 const versionmod = @import("../version.zig");
 const leftovers = @import("../rollback/leftovers.zig");
+const unattended = @import("../rollback/unattended.zig");
+const nettools = @import("../net/tools.zig");
 const Value = model.Value;
 
 pub const usage_rollback =
@@ -91,6 +93,12 @@ const Opts = struct {
     /// rollback of that state dir can be alive: a recorded "running" with
     /// a live hostgraph pid is a reused pid.
     lock_fd: ?sys.fd_t = null,
+    /// `--unattended REASON` (D17, phase 3 step 4): what the watcher, the
+    /// backstop and the boot unit run. Conflicts are skipped, access
+    /// objects forced; a resumed rollback keeps it (its meta.json).
+    unattended: ?unattended.Reason = null,
+    /// Its first line was announced (a run after a stop, step 3).
+    announced: bool = false,
 };
 
 /// Pending rollbacks, whatever the state dir: what `hostgraph recover`
@@ -100,6 +108,53 @@ pub const PENDING_DIR = "/var/lib/hostgraph/pending";
 fn out(s: []const u8) void {
     // Ignore errors: the terminal may be gone (lost SSH is the core case).
     _ = sys.writeAll(1, s) catch {};
+}
+
+fn errOut(s: []const u8) void {
+    _ = sys.writeAll(2, s) catch {};
+}
+
+/// Unattended (D17): a line for whoever may be watching. To every
+/// terminal (`wall`, with `to_wall`), and, unless stdout already is the
+/// journal (`JOURNAL_STREAM`: a unit with StandardOutput=journal+console,
+/// as the watcher's and the boot unit's are), to the journal and the
+/// console. Best effort: none of it may stop the rollback.
+fn announce(a: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8, line: []const u8, to_wall: bool) void {
+    if (to_wall) if (a.alloc(u8, 4096)) |ob| {
+        _ = nettools.runIn(a, "wall", &.{line}, ob, null, 5_000) catch {};
+    } else |_| {};
+    if (getenv(envp, "JOURNAL_STREAM") != null) return;
+    journalLine(a, line);
+    if (sys.open("/dev/console", sys.O_WRONLY | sys.O_NOCTTY | sys.O_NONBLOCK | sys.O_CLOEXEC, 0)) |fd| {
+        defer sys.close(fd);
+        _ = sys.writeAll(fd, std.fmt.allocPrint(a, "{s}\r\n", .{line}) catch line) catch {};
+    } else |_| {}
+}
+
+/// One line to the journal (its native protocol: a datagram of
+/// KEY=value lines), identifier `hostgraph`.
+fn journalLine(a: std.mem.Allocator, line: []const u8) void {
+    const fd = sys.socket(sys.AF_UNIX, sys.SOCK_DGRAM | sys.SOCK_CLOEXEC, 0) catch return;
+    defer sys.close(fd);
+    var addr = sys.SockaddrUn{};
+    const path = "/run/systemd/journal/socket";
+    @memcpy(addr.path[0..path.len], path);
+    sys.connect(fd, &addr, @intCast(@sizeOf(u16) + path.len + 1)) catch return;
+    const one = a.dupe(u8, line) catch return;
+    for (one) |*c| if (c.* == '\n') {
+        c.* = ' ';
+    };
+    const msg = std.fmt.allocPrint(a, "PRIORITY=5\nSYSLOG_IDENTIFIER=hostgraph\nMESSAGE={s}\n", .{one}) catch return;
+    _ = sys.write(fd, msg) catch {};
+}
+
+fn getenv(envp: [*:null]const ?[*:0]const u8, name: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (envp[i]) |e| : (i += 1) {
+        const x = std.mem.span(e);
+        if (x.len > name.len and x[name.len] == '=' and std.mem.eql(u8, x[0..name.len], name)) return x[name.len + 1 ..];
+    }
+    return null;
 }
 
 /// A rollback records its state dir (its meta.json, the pending marker
@@ -154,6 +209,10 @@ fn parse(args: []const [*:0]const u8) ?Opts {
             i += 1;
             if (i >= args.len) return null;
             crash_mode = std.mem.span(args[i]);
+        } else if (std.mem.eql(u8, a, "--unattended")) {
+            i += 1;
+            if (i >= args.len) return null;
+            o.unattended = unattended.Reason.parse(std.mem.span(args[i])) orelse return null;
         } else if (std.mem.eql(u8, a, "--test-crash-in-part")) {
             o.test_crash_part = true;
         } else if (std.mem.eql(u8, a, "--test-crash-wait")) {
@@ -165,8 +224,14 @@ fn parse(args: []const [*:0]const u8) ?Opts {
         } else return null;
     }
     if (modes > 1 or o.tx == null) return null;
-    if (o.script and (modes > 0 or o.dry_run or o.json or o.to != null or crash_at != null)) return null;
+    if (o.script and (modes > 0 or o.dry_run or o.json or o.to != null or crash_at != null or o.unattended != null)) return null;
     o.mode_given = modes == 1;
+    // Unattended: its own policy, not a mode to combine.
+    if (o.unattended != null) {
+        if (modes > 0) return null;
+        o.mode = .skip_conflicts;
+        o.mode_given = true;
+    }
     if (crash_at) |c| o.test_crash = exec.Crash.parse(c, crash_mode) orelse return null;
     if (o.test_crash_part and o.test_crash == null) return null;
     if (crash_wait) |w| {
@@ -614,7 +679,10 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // from the finished log (stopThenResume). Its root still running: refused.
     var lo: ?Leftover = null;
     if (runningPid(m.meta)) |pid| {
-        lo = leftoversOf(a, m, id, pid) orelse return refuse("{s} is still running (pid {d}); end it first", .{ id, pid });
+        // Unattended (expiry, a failed check): the whole session is ended,
+        // SIGHUP to its root first (step 3).
+        lo = leftoversOf(a, m, id, pid) orelse (if (o.unattended != null) wholeSession(a, m, id, pid) else null) orelse
+            return refuse("{s} is still running (pid {d}); end it first", .{ id, pid });
     } else if (std.mem.eql(u8, Value.str(m.meta.get("status")) orelse "", "running")) {
         // Crashed (its supervisor died) with processes still in its cgroup:
         // stopped first too, then planned (no supervisor ends the log).
@@ -663,13 +731,26 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     var unfinished: ?Unfinished = null;
     if (newestUnfinished(priors)) |u| unfinished = .{ .id = u.id, .meta = u.meta };
     if (o.resume_only and unfinished == null) return EXIT_NOTHING_PENDING;
+    // A resumed unattended rollback stays unattended (D17).
+    if (unfinished) |u| if (o.unattended == null) if (u.meta.get("unattended")) |ua| {
+        if (unattended.Reason.parse(Value.str(ua.get("reason")) orelse "")) |ur| {
+            o.unattended = ur;
+            o.mode = .skip_conflicts;
+            o.mode_given = true;
+        }
+    };
+    r.access = o.unattended != null;
+    if (o.unattended != null) up.o.stop_limit_ms = 30_000;
+    if (o.unattended != null) up.o.unattended = true;
     // Network: the session's snapshots against the live state (the
     // interrupted run's own actions are not conflicts).
     const earlier_ev: []const u8 = if (unfinished) |u|
         view.readAll(a, std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ o.state_dir, u.id }) catch "", 16 << 30) catch ""
     else
         "";
-    var np = netrb.prepare(a, m, txdir, ev_bytes, o.mode, earlier_ev);
+    // Unattended: every network object the session changed is an access
+    // object (D17), forced.
+    var np = netrb.prepare(a, m, txdir, ev_bytes, if (o.unattended != null) .force else o.mode, earlier_ev);
     if (unfinished) |u| {
         // A resumed rollback keeps the conflict choice it started with,
         // unless this run names one.
@@ -690,7 +771,10 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // A kernel parameter changed after the session is a conflict too
     // (forceable).
     // (forced, it is something to do).
-    const sc_conf = (if (o.mode == .force) 0 else sp.conflicts) + (if (o.mode == .force) 0 else np.conflicts());
+    const sc_conf = if (o.unattended != null)
+        sysctlrb.conflictsExceptNet(&sp)
+    else
+        (if (o.mode == .force) 0 else sp.conflicts) + (if (o.mode == .force) 0 else np.conflicts());
     const conflicts = file_conflicts + sc_conf;
     var todo: usize = 0;
     for (r.status) |s| if (s.tag == .todo or s.tag == .forced) {
@@ -733,7 +817,9 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // With leftovers (step 3) conflicts are judged after the stop, from
     // the finished log: a process still writing makes its files look
     // changed after the session's last event until it is stopped.
-    if (o.dry_run or nothing or (lo == null and conflicts > 0 and (o.mode == .stop or r.pkg_conflict != null))) {
+    // Unattended, a package database conflict does not stop it: the
+    // package steps are skipped, access files forced (D17).
+    if (o.dry_run or nothing or (lo == null and conflicts > 0 and (o.mode == .stop or (r.pkg_conflict != null and o.unattended == null)))) {
         // With leftovers, conflicts are judged again after the stop.
         const code: u8 = if (conflicts > 0 and lo == null) EXIT_CONFLICTS else EXIT_OK;
         if (o.json) {
@@ -783,15 +869,94 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         out(txt.items);
         return code;
     }
-    if (lo) |l| return stopThenResume(gpa, a, o, envp, m, id, txdir, l);
-    return execute(gpa, a, o, m, p, &r, id, unfinished, chain.rebuilt, pk, pk_items, &up, &sp, &np);
+    if (lo) |l| {
+        // What would refuse the run after the stop refuses now, before
+        // anything is stopped: another session of the chain running, dpkg
+        // or apt running.
+        var running: std.ArrayList(u8) = .empty;
+        for (ids) |x| {
+            if (std.mem.eql(u8, x, id)) continue;
+            const mm = readMeta(a, o.state_dir, x) orelse continue;
+            if (std.mem.eql(u8, Value.str(mm.get("kind")) orelse "", "rollback")) continue;
+            if (runningPid(mm)) |pid| running.print(a, "\n  {s} (pid {d})", .{ x, pid }) catch {};
+        }
+        if (running.items.len > 0) return refuse("sessions are running; end them before a rollback (nothing was stopped):{s}", .{running.items});
+        if (pk != null or touchesDpkgDb(p)) switch (pkgrb.lock()) {
+            .ok => |lk| {
+                var l2 = lk;
+                l2.deinit();
+            },
+            .held => |h| return if (h.pid > 0)
+                refuse("dpkg or apt is running (pid {d} holds {s}); roll back when it is done (nothing was stopped)", .{ h.pid, h.path })
+            else
+                refuse("dpkg or apt is running ({s} is locked); roll back when it is done (nothing was stopped)", .{h.path}),
+            .failed => |path| return refuse("cannot open {s} (errno {d})", .{ path, sys.last_errno }),
+        };
+        // An earlier run of this rollback that only stopped (or was
+        // killed before stopping): continued, never a second one.
+        const again: ?Unfinished = if (unfinished) |u| (if (planned(u.meta)) null else u) else null;
+        // A crashed session under a planned, interrupted rollback: that
+        // rollback's resume stops what is in the cgroup (execute).
+        if (unfinished == null or again != null) {
+            announceStart(a, envp, &o, id);
+            return stopThenResume(gpa, a, o, envp, m, id, txdir, l, again);
+        }
+    }
+    announceStart(a, envp, &o, id);
+    return execute(gpa, a, o, envp, m, p, &r, id, unfinished, chain.rebuilt, pk, pk_items, &up, &sp, &np);
+}
+
+/// Unattended: the first line, once, before anything is changed.
+fn announceStart(a: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8, o: *Opts, id: []const u8) void {
+    const ur = o.unattended orelse return;
+    if (o.announced or o.dry_run) return;
+    o.announced = true;
+    const line = unattended.firstLine(a, ur, control.shortId(id)) catch return;
+    if (o.json) errOut(std.fmt.allocPrint(a, "{s}\n", .{line}) catch "") else out(std.fmt.allocPrint(a, "{s}\n", .{line}) catch "");
+    announce(a, envp, line, true);
 }
 
 /// What a session left running (step 3): its supervisor, alive, waits for
 /// these processes after the root exited.
+/// A forced account file (D17) and the accounts or groups whose lines
+/// it overwrote.
+const AccountReport = struct { path: []const u8, names: []const []const u8 };
+
+/// The forced account files of a checked plan: what each overwrites,
+/// by name only.
+fn accountReports(a: std.mem.Allocator, p: planmod.Plan, r: *exec.Run) []const AccountReport {
+    var outl: std.ArrayList(AccountReport) = .empty;
+    for (p.steps, 0..) |s, i| {
+        if (r.status[i].tag != .forced or !pathclass.isAccount(s.path)) continue;
+        const orig = r.originalContent(i, 16 << 20) orelse continue;
+        const buf = a.alloc(u8, 16 << 20) catch continue;
+        const pz = a.dupeSentinel(u8, s.path, 0) catch continue;
+        const now = sys.readFile(pz, buf) catch "";
+        const names = unattended.accountNames(a, orig, now) catch continue;
+        outl.append(a, .{ .path = s.path, .names = names }) catch {};
+    }
+    return outl.items;
+}
+
+fn accountsText(txt: *std.ArrayList(u8), a: std.mem.Allocator, xs: []const AccountReport) void {
+    for (xs) |x| {
+        txt.print(a, "  forced back {s}: ", .{x.path}) catch {};
+        if (x.names.len == 0) {
+            txt.appendSlice(a, "no account's line differs\n") catch {};
+            continue;
+        }
+        txt.print(a, "the line{s} of ", .{if (x.names.len == 1) "" else "s"}) catch {};
+        for (x.names, 0..) |n, k| txt.print(a, "{s}{s}", .{ if (k == 0) "" else ", ", n }) catch {};
+        txt.appendSlice(a, " differed (what was there is saved in the rollback's undo/)\n") catch {};
+    }
+}
+
 const Leftover = struct {
     /// The supervisor; 0 when it crashed.
     sup: i32,
+    /// Unattended, the root still running: it gets SIGHUP first (the
+    /// whole session is ended, step 3); else 0.
+    root: i32 = 0,
     procs: []const leftovers.Proc,
     /// The step each process belongs to (its last event), if known.
     steps: []const ?u32,
@@ -815,7 +980,31 @@ fn leftoversOf(a: std.mem.Allocator, m: *model.Model, id: []const u8, sup: ?i64)
     return .{ .sup = if (sup) |x| @intCast(x) else 0, .procs = procs, .steps = steps };
 }
 
+/// Unattended, the session still running (its root too): everything in
+/// its cgroup, the root first.
+fn wholeSession(a: std.mem.Allocator, m: *model.Model, id: []const u8, sup: i64) ?Leftover {
+    const sv = m.meta.get("supervisor") orelse return null;
+    const root = Value.int(sv.get("root_pid")) orelse return null;
+    if (root <= 0) return null;
+    const procs = leftovers.list(a, id);
+    const steps = a.alloc(?u32, procs.len) catch return null;
+    for (procs, steps) |pr, *st| {
+        st.* = null;
+        for (m.events) |e| if (Value.int(e.raw.get("pid")) == pr.pid) {
+            st.* = e.step;
+        };
+    }
+    return .{ .sup = @intCast(sup), .root = @intCast(root), .procs = procs, .steps = steps };
+}
+
 fn stopText(txt: *std.ArrayList(u8), a: std.mem.Allocator, l: Leftover, dry: bool) void {
+    if (l.root != 0) {
+        txt.print(a, "  the session is still running; it {s} ended first (SIGHUP to its root, pid {d}; then SIGTERM to the {d} process{s} in its cgroup, cgroup.kill after 10 s):\n", .{
+            if (dry) "would be" else "is", l.root, l.procs.len, if (l.procs.len == 1) "" else "es",
+        }) catch {};
+        for (l.procs) |pr| txt.print(a, "    stop pid {d} `{s}`{s}\n", .{ pr.pid, pr.comm, if (pr.pid == l.root) " (its root)" else "" }) catch {};
+        return;
+    }
     txt.print(a, "  {s}; {d} process{s} {s} {s} stopped first (SIGTERM, cgroup.kill after 10 s):\n", .{
         if (l.sup == 0) "the session's supervisor died" else "the session's command has exited",
         l.procs.len,                                                  if (l.procs.len == 1) "" else "es",
@@ -834,7 +1023,9 @@ fn stopText(txt: *std.ArrayList(u8), a: std.mem.Allocator, l: Leftover, dry: boo
 /// supervisor has ended the session, then run the rollback again from the
 /// finished log as a resume of that transaction (docs/phases/phase-3.md
 /// step 3).
-fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8, m: *model.Model, id: []const u8, txdir: []const u8, l: Leftover) u8 {
+fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8, m: *model.Model, id: []const u8, txdir: []const u8, l: Leftover, again: ?Unfinished) u8 {
+    // --json: stdout is the JSON document of the run after the stop.
+    const say = if (o.json) &errOut else &out;
     txmod.mkdirP(o.state_dir, 0o700) catch return refuse("cannot create {s}", .{o.state_dir});
     const lockfd = if (o.lock_fd) |fd| fd else switch (tryLock(a, o.state_dir)) {
         .held => |fd| fd,
@@ -842,11 +1033,14 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
         .failed => |lockp| return refuse("cannot open {s}", .{lockp}),
     };
     defer if (o.lock_fd == null) sys.close(lockfd);
-    if (installUnit(a)) |msg| out(std.fmt.allocPrint(a, "{s}\n", .{msg}) catch "");
+    if (installUnit(a)) |msg| say(std.fmt.allocPrint(a, "{s}\n", .{msg}) catch "");
     for ([_]u32{ sys.SIGHUP, sys.SIGINT, sys.SIGQUIT, sys.SIGTSTP, sys.SIGTTIN, sys.SIGTTOU, sys.SIGPIPE }) |sg| sys.setSignal(sg, sys.SIG_IGN) catch {};
 
     var rtx = txmod.Tx{};
-    rtx.create(o.state_dir) catch return refuse("cannot create a transaction in {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
+    var log_bytes: []const u8 = "";
+    if (again) |u| {
+        log_bytes = rtx.open(a, o.state_dir, u.id) catch return refuse("cannot reopen rollback {s} (errno {d})", .{ u.id, sys.last_errno });
+    } else rtx.create(o.state_dir) catch return refuse("cannot create a transaction in {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
     var uts: sys.Utsname = undefined;
     sys.uname(&uts);
     var bb: [64]u8 = undefined;
@@ -866,16 +1060,27 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
         .to = script.checkpointOf(m),
         .planned = false,
     };
+    if (again) |u| mw.start_str = Value.str(u.meta.get("start"));
     mw.write();
 
     // The stop, durable before any signal.
     const cg = leftovers.cgPath(a, id) catch return EXIT_ERROR;
     var argv: std.ArrayList([]const u8) = .empty;
     argv.append(a, "stop") catch return EXIT_ERROR;
+    if (l.root != 0) {
+        argv.append(a, "--root") catch return EXIT_ERROR;
+        argv.append(a, std.fmt.allocPrint(a, "{d}", .{l.root}) catch return EXIT_ERROR) catch return EXIT_ERROR;
+    }
     for (l.procs) |pr| argv.append(a, std.fmt.allocPrint(a, "{d}", .{pr.pid}) catch return EXIT_ERROR) catch return EXIT_ERROR;
     var stats = stats_mod.Stats{};
     var w = writer_mod.Writer{ .fd = rtx.eventsfd, .gpa = gpa, .stats = &stats };
     defer w.buf.deinit(gpa);
+    // Reopened: its log goes on after its last event.
+    var lines = std.mem.splitScalar(u8, log_bytes, '\n');
+    while (lines.next()) |ln| {
+        const v = @import("../view/jsonread.zig").parse(a, ln) catch continue;
+        if (Value.int(v.get("seq"))) |sq| w.next_seq = @as(u64, @intCast(sq)) + 1;
+    }
     var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = sys.getpid(), .chain = &.{}, .op = .exec, .path = cg };
     e.argv = argv.items;
     _ = w.append(e, true) catch {
@@ -894,13 +1099,16 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
     // Why the session ends, for its supervisor (its control socket admits
     // only processes in the session's cgroup).
     if (l.sup != 0) writeStopped(a, txdir, rtx.id);
+    if (o.test_crash) |c| if (c.point == .before_stop) c.now();
 
     var txt: std.ArrayList(u8) = .empty;
     txt.print(a, "rollback {s} of {s}:\n", .{ control.shortId(rtx.id), control.shortId(id) }) catch {};
     stopText(&txt, a, l, false);
-    out(txt.items);
+    say(txt.items);
+    // The root first, as a hangup would end it (its shell hangs up its jobs).
+    if (l.root != 0) _ = leftovers.hangupRoot(id, l.root, 5_000);
     const res = leftovers.stop(a, id, 10_000);
-    out(std.fmt.allocPrint(a, "  {d} sent SIGTERM{s}{s}\n", .{
+    say(std.fmt.allocPrint(a, "  {d} sent SIGTERM{s}{s}\n", .{
         res.termed,
         if (res.killed) "; the rest killed after 10 s (cgroup.kill)" else "",
         if (!res.empty) "; processes are still in the cgroup" else "",
@@ -922,7 +1130,7 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
     // rollback ends with the stop. Its marker goes (the boot must not
     // retry what was refused); `hostgraph rollback` again resumes it.
     if (readMeta(a, o.state_dir, rtx.id)) |rm| if (!planned(rm)) {
-        out(std.fmt.allocPrint(a, "  the processes {s} {s} were stopped{s}; nothing else was changed (rollback {s} continues it)\n", .{
+        say(std.fmt.allocPrint(a, "  the processes {s} {s} were stopped{s}; nothing else was changed (rollback {s} continues it)\n", .{
             if (l.sup == 0) "still in the cgroup of" else "left running by", control.shortId(id), if (l.sup == 0) "" else " and the session ended", control.shortId(rtx.id),
         }) catch "");
         removeMarker(a, rtx.id);
@@ -1001,7 +1209,24 @@ fn touchesDpkgDb(p: planmod.Plan) bool {
 fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *model.Model, p: planmod.Plan, r: *exec.Run, x: txpkg.Result, its: []const pkgrb.Item, locks: ?*pkgrb.Locks, boot: bool, mism: []const exec.Run.Mismatch, up: *unitsrb.Prep) bool {
     var ok = true;
     var none = pkgrb.Locks{};
-    const re = pkgrb.reinstall(a, its, locks orelse &none, boot, .{ .state_dir = mw.state_canon, .rid = mw.rtx.id });
+    // A conflict on the package database (only an unattended rollback
+    // gets here with one, D17): the package steps were skipped, nothing
+    // is reinstalled, the database is not checked against the saved one;
+    // access files the packages cover were forced back anyway.
+    var forced_access: std.ArrayList([]const u8) = .empty;
+    if (r.pkg_conflict) |j| {
+        ok = false;
+        for (p.steps, 0..) |s, i| if (s.kind != .times and r.isPackageStep(s) and r.isAccessStep(s) and (r.status[i].tag == .forced or r.status[i].tag == .ran)) {
+            forced_access.append(a, s.path) catch {};
+        };
+        txt.print(a, "packages: the package database changed after the session ({s}): the package steps and the files they cover were skipped, nothing was reinstalled\n", .{p.steps[j].path}) catch {};
+        if (forced_access.items.len > 0) {
+            txt.appendSlice(a, "packages: put back anyway (access objects): ") catch {};
+            for (forced_access.items, 0..) |fa, k| txt.print(a, "{s}{s}", .{ if (k == 0) "" else ", ", fa }) catch {};
+            txt.appendSlice(a, "; the package database and these files now disagree\n") catch {};
+        }
+    }
+    const re: []pkgrb.Reinstall = if (r.pkg_conflict != null) &.{} else pkgrb.reinstall(a, its, locks orelse &none, boot, .{ .state_dir = mw.state_canon, .rid = mw.rtx.id });
     // Each reinstall ran as a transaction of its own (`trace --part-of`):
     // the rollback's parts, matched to the reinstall by its .deb.
     mw.parts = partsOf(a, mw.state_dir, mw.rtx.id);
@@ -1050,7 +1275,7 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
         if (q.part) |pt| txt.print(a, "packages: the reinstall of {s} ran supervised, as transaction {s} (hostgraph show {s}); a rollback of this rollback rolls it back first\n", .{ name, pt, control.shortId(pt) }) catch {};
         if (q.outcome != .reinstalled and q.outcome != .not_needed) ok = false;
     }
-    const ck = pkgrb.check(a, x.before, x.changes orelse &.{}, &not_back);
+    const ck = if (r.pkg_conflict != null) pkgrb.Check{} else pkgrb.check(a, x.before, x.changes orelse &.{}, &not_back);
     if (ck.query) |q| {
         if (q.len > 0) {
             ok = false;
@@ -1122,6 +1347,13 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
         w.beginArray() catch break :blk;
         for (procs) |l| w.str(l) catch break :blk;
         w.endArray() catch break :blk;
+        if (r.pkg_conflict) |j| {
+            w.fieldStr("db_conflict", p.steps[j].path) catch break :blk;
+            w.key("access_forced") catch break :blk;
+            w.beginArray() catch break :blk;
+            for (forced_access.items) |x2| w.str(x2) catch break :blk;
+            w.endArray() catch break :blk;
+        }
         w.endObject() catch break :blk;
         mw.packages = jb.items;
     }
@@ -1551,6 +1783,12 @@ const MetaW = struct {
     /// False while the rollback has only stopped what the session left
     /// running (step 3): no plan yet, so no `dir_times` decided.
     planned: bool = true,
+    /// Unattended (D17): `unattended: {reason, at, accounts}`; `at` stays
+    /// the first run's.
+    unattended: ?unattended.Reason = null,
+    unattended_at: ?[]const u8 = null,
+    /// Forced account files: the names whose lines differed (never a hash).
+    accounts: []const AccountReport = &.{},
     /// `packages`: reinstalls and checks after a package rollback (raw JSON).
     packages: ?[]const u8 = null,
     /// Unit actions (src/units/rb.zig), raw JSON.
@@ -1612,6 +1850,25 @@ const MetaW = struct {
         try w.fieldStr("status", mw.status);
         try w.fieldStr("start", mw.start_str orelse json.formatTs(&tb, mw.start.sec, mw.start.nsec));
         try w.fieldInt("resumes", mw.resumes);
+        if (mw.unattended) |ur| {
+            try w.key("unattended");
+            try w.beginObject();
+            try w.fieldStr("reason", ur.name());
+            try w.fieldStr("at", mw.unattended_at orelse json.formatTs(&tb, mw.start.sec, mw.start.nsec));
+            try w.key("accounts");
+            try w.beginArray();
+            for (mw.accounts) |x| {
+                try w.beginObject();
+                try w.fieldStr("path", x.path);
+                try w.key("names");
+                try w.beginArray();
+                for (x.names) |n| try w.str(n);
+                try w.endArray();
+                try w.endObject();
+            }
+            try w.endArray();
+            try w.endObject();
+        }
         if (mw.planned) {
             try w.key("dir_times");
             try w.beginArray();
@@ -1686,7 +1943,7 @@ fn cstr(b: []const u8) []const u8 {
     return b[0 .. std.mem.findScalar(u8, b, 0) orelse b.len];
 }
 
-fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, unfinished: ?Unfinished, rebuilt: []const u8, pk: ?txpkg.Result, pk_items: []pkgrb.Item, up: *unitsrb.Prep, sp: *sysctlrb.Prep, np: *netrb.Prep) u8 {
+fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, unfinished: ?Unfinished, rebuilt: []const u8, pk: ?txpkg.Result, pk_items: []pkgrb.Item, up: *unitsrb.Prep, sp: *sysctlrb.Prep, np: *netrb.Prep) u8 {
     txmod.mkdirP(o.state_dir, 0o700) catch return refuse("cannot create {s}", .{o.state_dir});
     const lockfd = if (o.lock_fd) |fd| fd else switch (tryLock(a, o.state_dir)) {
         .held => |fd| fd,
@@ -1738,6 +1995,13 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         if (installUnit(a)) |msg| hl.print(a, "{s}\n", .{msg}) catch {};
         out(hl.items);
     } else if (installUnit(a)) |msg| sys.stderrPrint("{s}\n", .{msg});
+    // Forced account files: what they overwrite, read before it is.
+    const accts: []const AccountReport = if (o.unattended != null) accountReports(a, p, r) else &.{};
+    if (accts.len > 0) {
+        var at: std.ArrayList(u8) = .empty;
+        accountsText(&at, a, accts);
+        if (o.json) errOut(at.items) else out(at.items);
+    }
 
     var uts: sys.Utsname = undefined;
     sys.uname(&uts);
@@ -1760,7 +2024,10 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     if (unfinished) |u| {
         mw.start_str = Value.str(u.meta.get("start"));
         mw.resumes = (Value.int(u.meta.get("resumes")) orelse 0) + @intFromBool(planned(u.meta));
+        if (u.meta.get("unattended")) |ua| mw.unattended_at = Value.str(ua.get("at"));
     }
+    mw.unattended = o.unattended;
+    mw.accounts = accts;
     if (a.alloc(u8, 1 << 20)) |pw| {
         if (sys.readFile("/etc/passwd", pw)) |b| mw.user_name = userinfo.nameForUid(b, sys.geteuid()) else |_| {}
     } else |_| {}
@@ -1843,7 +2110,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     if (code == EXIT_OK) {
         if (o.test_crash) |c| if (c.point == .before_net) c.now();
         netrb.run(np, gpa, &lg, rtx.dirfd, o.test_crash);
-        sysctlrb.run(sp, &lg, o.mode, .net);
+        sysctlrb.run(sp, &lg, if (o.unattended != null) .force else o.mode, .net);
         netrb.resultText(np, &net_txt);
     }
     mw.network = netJson(a, np);
@@ -1868,6 +2135,14 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     var units_txt: std.ArrayList(u8) = .empty;
     if (code == EXIT_OK) {
         unitsrb.afterPhase(up, &lg, p, r.status, r.acted orelse &.{});
+        // Unattended: a forced sshd or PAM file is followed by the ssh
+        // reload, whatever else the unit steps did (D17).
+        if (o.unattended != null) for (p.steps, 0..) |s, i| {
+            if (r.status[i].tag == .forced and (pathclass.isSshdOrPam(s.path) or (s.from != null and pathclass.isSshdOrPam(s.from.?)))) {
+                unitsrb.sshReload(up, &lg);
+                break;
+            }
+        };
         unitsrb.resultText(up, &units_txt);
         if (up.sc != null) _ = systemd.save(gpa, rtx.dirfd, "systemd-after.txt");
     }
@@ -1907,6 +2182,19 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
         removeMarker(a, rtx.id);
     }
 
+    const word = switch (code) {
+        EXIT_OK => "rolled back",
+        EXIT_INCOMPLETE => "rolled back with exceptions",
+        else => "rollback interrupted:",
+    };
+    var at_b: [32]u8 = undefined;
+    const at = if (mw.to) |c| std.fmt.bufPrint(&at_b, " to checkpoint {d}", .{c.n}) catch "" else "";
+    const sumline = std.fmt.allocPrint(a, "{s} {s}{s}: {d} step{s} done, {d} already done, {d} skipped, {d} failed; {d} path{s} verified{s}", .{
+        word,                 control.shortId(id), at, sum.ran, plural(sum.ran), sum.done, sum.skipped, sum.failed, verified, plural(verified),
+        if (mism.items.len > 0) std.fmt.allocPrint(a, ", {d} mismatch{s}", .{ mism.items.len, if (mism.items.len == 1) "" else "es" }) catch "" else "",
+    }) catch "";
+    // Unattended: the summary where the first line went (not `wall`).
+    if (o.unattended != null) announce(a, envp, std.fmt.allocPrint(a, "hostgraph: {s} (unattended; hostgraph show {s})", .{ sumline, control.shortId(rtx.id) }) catch sumline, false);
     if (o.json) {
         emitJson(a, m, p, r.status, id, rtx.id, 0, verified, mism.items, mw.packages, mw.units, mw.sysctl, mw.network, code);
         return code;
@@ -1921,19 +2209,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, m: *model.Mode
     out(net_txt.items);
     out(units_txt.items);
     out(sysctl_txt.items);
-    const word = switch (code) {
-        EXIT_OK => "rolled back",
-        EXIT_INCOMPLETE => "rolled back with exceptions",
-        else => "rollback interrupted:",
-    };
-    var at_b: [32]u8 = undefined;
-    const at = if (mw.to) |c| std.fmt.bufPrint(&at_b, " to checkpoint {d}", .{c.n}) catch "" else "";
-    out(std.fmt.allocPrint(a, "{s} {s}{s}: {d} step{s} done, {d} already done, {d} skipped, {d} failed; {d} path{s} verified{s}\n" ++
-        "rollback transaction {s} (hostgraph show {s})\n", .{
-        word,                 control.shortId(id), at, sum.ran, plural(sum.ran), sum.done, sum.skipped, sum.failed, verified, plural(verified),
-        if (mism.items.len > 0) std.fmt.allocPrint(a, ", {d} mismatch{s}", .{ mism.items.len, if (mism.items.len == 1) "" else "es" }) catch "" else "",
-        rtx.id,               control.shortId(rtx.id),
-    }) catch "");
+    out(std.fmt.allocPrint(a, "{s}\nrollback transaction {s} (hostgraph show {s})\n", .{ sumline, rtx.id, control.shortId(rtx.id) }) catch "");
     if (code == EXIT_ERROR) {
         var ta: [32]u8 = undefined;
         const targ = if (mw.to) |c| std.fmt.bufPrint(&ta, " --to {d}", .{c.n}) catch "" else "";

@@ -75,7 +75,7 @@ pub const Crash = struct {
     /// until FILE exists (the crash test removes the binary first).
     wait: ?[*:0]const u8 = null,
 
-    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal, before_units, before_sysctl, before_net, after_net_action, after_stop };
+    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal, before_units, before_sysctl, before_net, after_net_action, before_stop, after_stop };
     pub const How = enum { kill, sysrq };
 
     /// "after-rename:17", "before-pending-removal".
@@ -154,6 +154,10 @@ pub const Run = struct {
     /// The host rebooted since the session: steps on run-config paths
     /// count as done (src/pathclass.zig).
     boot_changed: bool = false,
+    /// Unattended (D17): a forceable conflict on an access object
+    /// (src/pathclass.zig) is forced whatever the mode, and a package
+    /// database conflict does not block its access files.
+    access: bool = false,
     /// Regular files this run unlinked or renamed over (their last name
     /// gone): a process may still map or hold one (packages: reported).
     gone: std.ArrayList(Gone) = .empty,
@@ -672,7 +676,7 @@ pub const Run = struct {
 
     /// A step of the package unit: the package database, or a path a
     /// changed package owned before the session or owns now.
-    fn isPackageStep(r: *Run, s: Step) bool {
+    pub fn isPackageStep(r: *const Run, s: Step) bool {
         if (isDpkgDb(s)) return true;
         if (r.pkg_paths.contains(s.path)) return true;
         if (s.from) |f| if (r.pkg_paths.contains(f)) return true;
@@ -861,9 +865,36 @@ pub const Run = struct {
         });
     }
 
-    /// Whether a conflict is run anyway.
-    fn overrides(r: *Run, c: Conflict) bool {
-        return r.mode == .force and c.forceable;
+    /// Whether step i's conflict is run anyway.
+    fn overrides(r: *Run, i: usize, c: Conflict) bool {
+        if (!c.forceable) return false;
+        return r.mode == .force or (r.access and r.isAccessStep(r.p.steps[i]));
+    }
+
+    /// An access object (D17), by the names the step acts on (the path
+    /// before the session's renames, as for classes).
+    pub fn isAccessStep(r: *const Run, s: Step) bool {
+        _ = r;
+        if (pathclass.isAccess(s.path)) return true;
+        if (s.from) |f| if (pathclass.isAccess(f)) return true;
+        return false;
+    }
+
+    /// The saved original of step i's object (at most `max` bytes), for
+    /// the report of a forced account file; null if it has none.
+    pub fn originalContent(r: *Run, i: usize, max: usize) ?[]u8 {
+        const o = r.m.obj(r.p.steps[i].obj).original orelse return null;
+        const sha = Value.str(o.get("sha256")) orelse return null;
+        const fd = r.openBlob(sha) catch return null;
+        defer sys.close(fd);
+        const buf = r.a.alloc(u8, max) catch return null;
+        var n: usize = 0;
+        while (n < max) {
+            const k = sys.read(fd, buf[n..]) catch return null;
+            if (k == 0) break;
+            n += k;
+        }
+        return buf[0..n];
     }
 
     /// Evaluate every step against the host as the steps before it would
@@ -885,7 +916,8 @@ pub const Run = struct {
         r.blocked = try r.a.alloc(?[]const u8, r.p.steps.len);
         @memset(r.blocked, null);
         const why = try std.fmt.allocPrint(r.a, "depends on the conflict at {s} (packages changed after the session: roll that change back first)", .{r.p.steps[j].path});
-        for (r.p.steps, 0..) |s, i| if (i != j and r.isPackageStep(s)) {
+        // Unattended: access files are not held back by packages (D17).
+        for (r.p.steps, 0..) |s, i| if (i != j and r.isPackageStep(s) and !(r.access and r.isAccessStep(s))) {
             r.blocked[i] = why;
         };
         return r.checkOnce();
@@ -904,7 +936,7 @@ pub const Run = struct {
                     try r.applyVirtual(s);
                 },
                 .conflict => |c| {
-                    if (r.overrides(c)) {
+                    if (r.overrides(i, c)) {
                         r.status[i] = .{ .tag = .forced, .why = c.why };
                         try r.applyVirtual(s);
                     } else {
@@ -1025,7 +1057,7 @@ pub const Run = struct {
                     i += 1;
                     continue;
                 },
-                .conflict => |c| if (!r.overrides(c)) {
+                .conflict => |c| if (!r.overrides(i, c)) {
                     r.status[i] = .{ .tag = .skipped, .why = c.why, .unforceable = !c.forceable };
                     try lg.skipped(i, s, c.why);
                     i += 1;

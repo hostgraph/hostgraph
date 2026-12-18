@@ -722,6 +722,8 @@ pub const CAP_SYS_ADMIN: u5 = 21;
 
 // ---------------------------------------------------------------- sockets
 pub const AF_UNIX = 1;
+pub const SOCK_STREAM = 1;
+pub const SOCK_DGRAM = 2;
 pub const SOCK_SEQPACKET = 5;
 pub const SOCK_CLOEXEC: u32 = 0o2000000;
 pub const SOCK_NONBLOCK: u32 = 0o4000;

@@ -100,6 +100,40 @@ except for those same objects, which get the full state with the hash.
   `hidden_by_default` and `unchanged_now` (see `docs/events.md` → Derived
   views).
 
+## Access objects
+
+A flag next to the class (phase 3 step 4, D17; `pathclass.isAccess`):
+what decides whether anyone can still log in. The class still decides
+whether a path is restored; the flag only changes what an unattended
+rollback (`rollback --unattended`, `docs/rollback.md` -> Unattended
+rollback) does with a conflict there: it forces it instead of skipping
+it, even when the step belongs to a package whose database changed
+after the session (access before package).
+
+| Access object | Paths |
+|---|---|
+| sshd | `/etc/ssh/**` |
+| authorized keys | `/root/.ssh/authorized_keys*`, `/home/*/.ssh/authorized_keys*` |
+| PAM | `/etc/pam.d/**`, `/etc/security/**` |
+| accounts | `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow` |
+| sudo | `/etc/sudoers`, `/etc/sudoers.d/**` |
+| login control | `/etc/nologin`, `/etc/hosts.allow`, `/etc/hosts.deny`, `/etc/nsswitch.conf` |
+| network configuration | `/etc/netplan/**`, `/etc/network/interfaces`, `/etc/network/interfaces.d/**`, `/etc/systemd/network/**` |
+| the firewall's own configuration | `/etc/ufw/**`, `/etc/default/ufw`, `/etc/nftables.conf`, `/etc/nftables.d/**`, `/etc/iptables/**` |
+| scripts run when a link comes up | `/etc/network/if-pre-up.d/**`, `/etc/network/if-up.d/**`, `/etc/networkd-dispatcher/**` |
+| kernel parameters at boot | `/etc/sysctl.conf`, `/etc/sysctl.d/**` |
+| units | `ssh.service`, `ssh.socket`, `sshd.service`, `ssh@.service`, `ufw.service`, `nftables.service`, `netfilter-persistent.service`: the unit file, its drop-ins (`<unit>.d/*`) and its links (`*.wants/<unit>`, `*.requires/<unit>`, `*.upholds/<unit>`) in `/etc/systemd/system`, `/run/systemd/system`, `/usr/lib/systemd/system`, `/lib/systemd/system` |
+
+Not files, also forced unattended: every network object the session
+changed (firewall, ipset, links, addresses, routes, rules) and its
+`net.*` kernel parameters.
+
+Limits: an `AuthorizedKeysFile` elsewhere (from the effective sshd
+configuration) is not on the table; `/etc/cloud/cloud.cfg.d/**` is not
+(decided at the step 1 review: cloud-init renders into netplan or
+`/etc/network`, which are). The account files' backups (`passwd-`,
+`shadow-`, ...) and `/etc/subuid`, `/etc/subgid` are not access objects.
+
 ## `run-config`: configuration in `/run`
 
 `/run` is emptied at every boot, so most of it is daemon state (pid

@@ -116,3 +116,24 @@ treefp "$D" | diff "$S/before.fp" - >&2 || die "4: the tree is not as before"
 ! kill -0 "$WPID" 2>/dev/null || die "4: the writer still runs"
 [ ! -d "/sys/fs/cgroup/hostgraph/$TX" ] || die "4: the crashed session's cgroup is left"
 echo "4: crashed supervisor: the process in its cgroup stopped, the cgroup removed"
+
+# 5. --json: stdout stays one JSON document; the stop's lines go to stderr.
+reset_tree
+start_leftover json
+rc=0; rb "$TX" --dry-run --json > "$S/dry.json" 2> "$S/dry.err" || rc=$?
+[ $rc = 0 ] || { cat "$S/dry.json" "$S/dry.err"; die "5: dry run --json exit $rc"; }
+python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$S/dry.json" || { cat "$S/dry.json"; die "5: dry run --json is not JSON"; }
+rc=0; rb "$TX" --json > "$S/rb.json" 2> "$S/rb.err" || rc=$?
+cat "$S/rb.err"
+[ $rc = 0 ] || { cat "$S/rb.json"; die "5: --json exit $rc"; }
+python3 - "$S/rb.json" "$TX" <<'PY' || { cat "$S/rb.json"; die "5: --json output"; }
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("rollback_txid") and d["txid"] == sys.argv[2], d.keys()
+PY
+grep -q "stop pid $WPID \`sh\`" "$S/rb.err" || die "5: the stop is not on stderr"
+! kill -0 "$WPID" 2>/dev/null || die "5: the writer still runs"
+wait "$HGPID" || die "5: the supervisor exited non-zero"
+HGPID=
+treefp "$D" | diff "$S/before.fp" - >&2 || die "5: the tree is not as before"
+echo "5: --json: one JSON document on stdout, the stop on stderr"

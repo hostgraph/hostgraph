@@ -27,6 +27,7 @@ const systemd = @import("systemd.zig");
 const model = @import("../rollback/model.zig");
 const planmod = @import("../rollback/plan.zig");
 const exec = @import("../rollback/exec.zig");
+const unattended = @import("../rollback/unattended.zig");
 const script = @import("../rollback/script.zig");
 const view = @import("../cmd/view.zig");
 const pathclass = @import("../pathclass.zig");
@@ -47,6 +48,13 @@ pub const Opts = struct {
     /// may wait for a job there (`--no-block`), and no restart (the
     /// services start later, from the restored files).
     at_boot: bool = false,
+    /// Unattended (D17): a stop that has not finished within this many ms
+    /// is followed by `systemctl kill --signal=SIGKILL` and reported, so
+    /// a hanging stop cannot hold the network back (0: no limit but
+    /// systemctl's own 120 s).
+    stop_limit_ms: u32 = 0,
+    /// Unattended: run the ssh reload after a forced sshd or PAM file.
+    unattended: bool = false,
 };
 
 pub const Outcome = enum { done, failed, not_needed, skipped, listed };
@@ -241,7 +249,7 @@ fn pastTense(v: []const u8) []const u8 {
     const m = [_][2][]const u8{
         .{ "stop", "stopped" },     .{ "start", "started" },   .{ "restart", "restarted" }, .{ "enable", "enabled" },
         .{ "disable", "disabled" }, .{ "mask", "masked" },     .{ "unmask", "unmasked" },   .{ "daemon-reload", "daemon-reload done" },
-        .{ "reset-failed", "reset the failed state of" },
+        .{ "reset-failed", "reset the failed state of" }, .{ "reload", "reloaded" },
     };
     for (m) |x| if (std.mem.eql(u8, x[0], v)) return x[1];
     return v;
@@ -280,11 +288,15 @@ pub fn writeJson(pp: *const Prep, w: *json.W) !void {
 
 const env = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "SYSTEMD_COLORS=0", "SYSTEMD_PAGER=" };
 
-const Ran = struct { ok: bool, out: []const u8 };
+const Ran = struct { ok: bool, out: []const u8, timed_out: bool = false };
 
 /// Run systemctl ARGS (logged first, synced: a rollback of this rollback
 /// knows the units it acted on).
 fn systemctl(pp: *Prep, lg: ?*exec.Log, args: []const []const u8, log: bool) Ran {
+    return systemctlT(pp, lg, args, log, 120_000);
+}
+
+fn systemctlT(pp: *Prep, lg: ?*exec.Log, args: []const []const u8, log: bool, timeout_ms: u64) Ran {
     const a = pp.a;
     const sc = pp.sc orelse return .{ .ok = false, .out = "no systemctl" };
     var argv: std.ArrayList([]const u8) = .empty;
@@ -294,10 +306,26 @@ fn systemctl(pp: *Prep, lg: ?*exec.Log, args: []const []const u8, log: bool) Ran
     const z = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch return .{ .ok = false, .out = "out of memory" };
     for (argv.items, 0..) |x, i| z[i] = (a.dupeSentinel(u8, x, 0) catch return .{ .ok = false, .out = "out of memory" }).ptr;
     const ob = a.alloc(u8, 1 << 20) catch return .{ .ok = false, .out = "out of memory" };
-    const r = sys.runCapture(z, &env, null, ob, 120_000) catch return .{ .ok = false, .out = "systemctl could not be started" };
+    const r = sys.runCapture(z, &env, null, ob, timeout_ms) catch return .{ .ok = false, .out = "systemctl could not be started" };
     const t = std.mem.trim(u8, r.out, "\n ");
     const last = if (std.mem.lastIndexOfScalar(u8, t, '\n')) |i| t[i + 1 ..] else t;
-    return .{ .ok = r.status == 0 and !r.timed_out, .out = if (r.timed_out) "timed out" else last };
+    return .{ .ok = r.status == 0 and !r.timed_out, .out = if (r.timed_out) "timed out" else last, .timed_out = r.timed_out };
+}
+
+/// Stop a unit: `--no-block` at boot; unattended, within the stop limit,
+/// then SIGKILL to what is left of it (the stop job then finishes).
+fn stopUnit(pp: *Prep, lg: ?*exec.Log, unit: []const u8) Ran {
+    if (pp.o.at_boot) return systemctl(pp, lg, &.{ "stop", "--no-block", unit }, true);
+    if (pp.o.stop_limit_ms == 0) return systemctl(pp, lg, &.{ "stop", unit }, true);
+    const r = systemctlT(pp, lg, &.{ "stop", unit }, true, pp.o.stop_limit_ms);
+    if (!r.timed_out) return r;
+    _ = systemctl(pp, lg, &.{ "kill", "--signal=SIGKILL", unit }, true);
+    const w = systemctlT(pp, null, &.{ "stop", unit }, false, 10_000);
+    const secs = pp.o.stop_limit_ms / 1000;
+    return .{
+        .ok = false,
+        .out = std.fmt.allocPrint(pp.a, "not stopped within {d} s: killed (SIGKILL){s}", .{ secs, if (w.ok and !isActive(pp, unit)) ", now inactive" else ", still not stopped" }) catch "not stopped in time: killed",
+    };
 }
 
 fn isFailed(pp: *Prep, unit: []const u8) bool {
@@ -365,13 +393,52 @@ pub fn stopPhase(pp: *Prep, lg: ?*exec.Log) void {
             pp.add(.{ .verb = "stop", .unit = x.unit, .reason = x.reason, .outcome = .not_needed });
             continue;
         }
-        const r = if (pp.o.at_boot) systemctl(pp, lg, &.{ "stop", "--no-block", x.unit }, true) else systemctl(pp, lg, &.{ "stop", x.unit }, true);
+        const r = stopUnit(pp, lg, x.unit);
         pp.add(.{ .verb = "stop", .unit = x.unit, .reason = x.reason, .outcome = if (r.ok) .done else .failed, .detail = r.out });
     }
 }
 
 /// Steps 4-7, after the file steps (and the package reinstall). `p`, `st`:
 /// the file plan and its outcome (which paths went back).
+/// Unattended (D17): after a forced sshd or PAM file, sshd reads its
+/// configuration again, even when other unit steps were skipped. Under
+/// socket activation (`ssh.socket`, whose port `sshd-socket-generator`
+/// takes from `sshd_config`): `daemon-reload`, then a restart of the
+/// socket only when its `Listen` changed, else `reload ssh.service` when
+/// active. Without: `reload ssh.service` when active. Not when this run
+/// already restarted or reloaded it, and never at boot (sshd starts
+/// later, from the restored files).
+pub fn sshReload(pp: *Prep, lg: ?*exec.Log) void {
+    if (pp.o.at_boot or pp.sc == null) return;
+    const why = "a forced sshd or PAM file (unattended)";
+    for (pp.results.items) |r| {
+        if (r.outcome != .done) continue;
+        const ssh = std.mem.eql(u8, r.unit, "ssh.service") or std.mem.eql(u8, r.unit, "ssh.socket") or std.mem.eql(u8, r.unit, "sshd.service");
+        const verb = std.mem.eql(u8, r.verb, "restart") or std.mem.eql(u8, r.verb, "reload") or std.mem.eql(u8, r.verb, "start");
+        if (ssh and verb) return;
+    }
+    const sock = isActive(pp, "ssh.socket");
+    var changed = false;
+    if (sock) {
+        const before = systemctl(pp, null, &.{ "show", "-p", "Listen", "--value", "ssh.socket" }, false);
+        const dr = systemctl(pp, lg, &.{"daemon-reload"}, true);
+        pp.add(.{ .verb = "daemon-reload", .unit = "", .reason = why, .outcome = if (dr.ok) .done else .failed, .detail = dr.out });
+        const after = systemctl(pp, null, &.{ "show", "-p", "Listen", "--value", "ssh.socket" }, false);
+        changed = before.ok and after.ok and !std.mem.eql(u8, before.out, after.out);
+    }
+    switch (unattended.sshAction(.{ .socket_active = sock, .listen_changed = changed, .service_active = isActive(pp, "ssh.service") })) {
+        .none => pp.add(.{ .verb = "reload", .unit = "ssh.service", .reason = why, .outcome = .not_needed, .detail = "not running" }),
+        .restart_socket => {
+            const r = systemctl(pp, lg, &.{ "restart", "ssh.socket" }, true);
+            pp.add(.{ .verb = "restart", .unit = "ssh.socket", .reason = why, .outcome = if (r.ok) .done else .failed, .detail = r.out });
+        },
+        .reload_service => {
+            const r = systemctl(pp, lg, &.{ "reload", "ssh.service" }, true);
+            pp.add(.{ .verb = "reload", .unit = "ssh.service", .reason = why, .outcome = if (r.ok) .done else .failed, .detail = r.out });
+        },
+    }
+}
+
 pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmod.Status, acted: []const bool) void {
     if (pp.sc == null and pp.plan.reload) {
         // Not systemd: nothing to reload.
@@ -386,7 +453,7 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
     // maintainer script started it).
     if (!pp.o.no_units) for (pp.plan.stop) |x| {
         if (!isActive(pp, x.unit)) continue;
-        const r = if (pp.o.at_boot) systemctl(pp, lg, &.{ "stop", "--no-block", x.unit }, true) else systemctl(pp, lg, &.{ "stop", x.unit }, true);
+        const r = stopUnit(pp, lg, x.unit);
         pp.add(.{ .verb = "stop", .unit = x.unit, .reason = "active again after the files", .outcome = if (r.ok) .done else .failed, .detail = r.out });
     };
     if (!pp.o.no_units) reinstallStarted(pp, lg);
@@ -453,7 +520,7 @@ fn enablement(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {
     // the boot transaction (computed from the links then) while it is
     // still inactive: the stop cancels it.
     if (off and (active or (pp.o.at_boot and !notFound(pp, x.unit)))) {
-        const s = if (pp.o.at_boot) systemctl(pp, lg, &.{ "stop", "--no-block", x.unit }, true) else systemctl(pp, lg, &.{ "stop", x.unit }, true);
+        const s = stopUnit(pp, lg, x.unit);
         pp.add(.{ .verb = "stop", .unit = x.unit, .reason = "its enablement went back", .outcome = if (s.ok) .done else .failed, .detail = s.out });
     } else if (on and !active) {
         const s = if (pp.o.at_boot) systemctl(pp, lg, &.{ "start", "--no-block", x.unit }, true) else systemctl(pp, lg, &.{ "start", x.unit }, true);
@@ -482,7 +549,7 @@ fn reinstallStarted(pp: *Prep, lg: ?*exec.Log) void {
                 if (seen.contains(u) or pp.started.contains(u) or base.active(u)) continue;
                 seen.put(a, u, {}) catch {};
                 if (!isActive(pp, u)) continue;
-                const r = if (pp.o.at_boot) systemctl(pp, lg, &.{ "stop", "--no-block", u }, true) else systemctl(pp, lg, &.{ "stop", u }, true);
+                const r = stopUnit(pp, lg, u);
                 pp.add(.{ .verb = "stop", .unit = u, .reason = if (pp.at_checkpoint) "started by the reinstall, inactive at the checkpoint" else "started by the reinstall, inactive before the session", .outcome = if (r.ok) .done else .failed, .detail = r.out });
             }
         }

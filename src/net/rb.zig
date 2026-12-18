@@ -343,7 +343,9 @@ pub fn resultText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
             txt.print(a, "network: {s}: not put back: {s}\n", .{ labelA(a, it), why }) catch {};
         } else if (it.blocked) |why| {
             txt.print(a, "network: {s}: not put back: {s}\n", .{ labelA(a, it), why }) catch {};
-        } else if (it.verdict == .conflict and !inActions(pp, it)) txt.print(a, "network: {s}: not put back: it changed after the session\n", .{labelA(a, it)}) catch {};
+        } else if (it.verdict == .conflict and !inActions(pp, it)) {
+            txt.print(a, "network: {s}: not put back: it changed after the session\n", .{labelA(a, it)}) catch {};
+        } else if (it.verdict == .conflict and pp.ran) txt.print(a, "network: {s}: forced: it changed after the session\n", .{labelA(a, it)}) catch {};
     }
     for (pp.plan.items) |it| if (mismatch(pp, it.change.key)) {
         txt.print(a, "network: {s}: not as before the session after the rollback\n", .{labelA(a, it)}) catch {};
@@ -380,6 +382,7 @@ pub fn writeJson(pp: *const Prep, w: *json.W) !void {
         try w.fieldStr("change", @tagName(it.change.what));
         const state: []const u8 = if (it.verdict == .done) "already" else if (it.cannot != null) "cannot" else if (it.blocked != null) "left" else if (it.verdict == .conflict and !inActions(pp, it)) "conflict" else if (pp.ran) (if (mismatch(pp, it.change.key)) "failed" else "done") else "todo";
         try w.fieldStr("outcome", state);
+        if (it.verdict == .conflict and it.cannot == null and it.blocked == null and inActions(pp, it)) try w.fieldBool("forced", true);
         if (it.cannot orelse it.blocked) |why| try w.fieldStr("detail", why);
         try w.endObject();
     }

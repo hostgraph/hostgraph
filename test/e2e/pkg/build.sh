@@ -4,6 +4,8 @@
 #   build.sh OUTDIR  ->  OUTDIR/hostgraph-testpkg_{1.0,2.0}_all.deb,
 #                        OUTDIR/hostgraph-testpkg.deb (a copy of 1.0), and
 #                        OUTDIR/hostgraph-testpkgd_1.0_all.deb
+# Both have /etc/security/hostgraph-testpkg.conf (an access object, phase 3
+# step 4; no PAM module reads it); 2.0 changes it.
 # 2.0 changes the conffile, one.txt and big.bin (2 MiB, over a lowered
 # --max-copy-size: the .deb path of a package rollback), and renames
 # two.txt to three.txt.
@@ -20,6 +22,7 @@ for v in 1.0 2.0; do
     head -c 2097152 < <(yes "hostgraph-testpkg $v big file") > "$src/usr/share/hostgraph-testpkg/big.bin"
     if [ $v = 2.0 ]; then
         sed -i 's/^setting = 1$/setting = 2/' "$src/etc/hostgraph-testpkg/testpkg.conf"
+        sed -i 's/^setting = 1$/setting = 2/' "$src/etc/security/hostgraph-testpkg.conf"
         printf 'data file one, 2.0\n' > "$src/usr/share/hostgraph-testpkg/one.txt"
         mv "$src/usr/share/hostgraph-testpkg/two.txt" "$src/usr/share/hostgraph-testpkg/three.txt"
     fi

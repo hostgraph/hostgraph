@@ -962,6 +962,10 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         "end"
     else if (stopped and root_done and leftover_reported)
         "leftovers_stopped"
+    else if (stopped)
+        // An unattended rollback ended the whole session (SIGHUP to its
+        // root first, step 4).
+        "stopped"
     else if (root_signal) |sig|
         (if (sig == sys.SIGHUP) "hangup" else std.fmt.bufPrint(&reason_buf, "signal {d}", .{sig}) catch "signal")
     else if (hung_up)
