@@ -1874,6 +1874,8 @@ the logs' times and the driver's command times (UTC + 2 h).
 | probe test (no reboot) | hg-sandbox | 22:24:42 | 22:24:49 |
 | spike 1b prepare (hang, probes) | hg-deb13 | 22:25:03 | 22:25:09 |
 | spike 1b reboot (run 3, hang, probes), collect, restore | hg-deb13 | 22:25:17 | 22:27:19 (SSH back 22:27:01) |
+| spike 1b prepare (split, probes) | hg-sandbox | 22:39:15 | 22:39:23 |
+| spike 1b reboot (run 4, split, probes), collect, restore | hg-sandbox | 22:39:30 | 22:40:07 (SSH back 22:39:51) |
 
 Overlaps: spike 1c ran while spike 1a's connections opened, on
 hg-sandbox and on hg-deb13 (1c sets `KillUserProcesses=yes` for about
@@ -2173,6 +2175,43 @@ pending empty, `dpkg --audit` empty); the run's files are in
 `/var/tmp/hg-spike/1b-runs/20261218T202750Z`. Proposed: add these keys
 to the spike's per-boot ignore list. Stopped here before the next boot,
 as agreed for a surprise.
+
+Run 4 (split, probes; hg-sandbox, systemd 259, 22:39 Helsinki): SSH
+back 21 s after the reboot command. Early unit 7.64-9.23 s uptime: the
+`--to 1 --no-units` rollback exit 0 at 8.62 s (5 actions, 1.0 s), the
+probes' calls 8.73-9.16 s. `ufw` and `systemd-sysctl` active at 9.28-9.30
+s, `ssh.socket` at 10.94 s, `ssh.service` at 11.25 s. Late rollback
+13.61-16.73 s: exit 4 for the same reason as run 2 (testpkgd, started by
+the boot from the session's link at 11.16 s, wrote `main.2` before it).
+Probes as on hg-deb13: drop-in not in effect until the reload
+(`NeedDaemonReload=yes`, the session's `ExecStart`), then the restored
+one; the removed link's queued job kept, hg1b-link started though
+disabled; hg1b-nobin 203/EXEC; hg1b-cancel's job cancelled, never
+active; hg1b-ssh2 unmasked, enabled, started `--no-block`, listening at
+11.29 s, banner answered. Calls: enablement 22-31 ms, `daemon-reload`
+277 ms, `--no-block` 12-24 ms. After `basic.target` (11.06 s, system
+"starting"): waiting `restart` of the ssh probe 69 ms, `start` of
+another unit 68 ms. Window: early end 9.23 s to the probe after
+`basic.target` 11.06 s (1.8 s), to the late unit 12.00 s (2.8 s).
+
+Leak check: two kinds of keys differed, both explained, neither left by
+the run: `kernel.threads-max`-style limits (not this time) and **every
+`nf_conntrack` key** (`net.netfilter.nf_conntrack_*`,
+`nf_flowtable_*`, `net.nf_conntrack_max`) present before and absent
+after: hg-sandbox had been up since Dec 15, earlier e2e scenarios
+(`rb-net-ufw`) and step 1's lockout run enabled ufw, whose rules load
+`nf_conntrack`, and the reboot dropped the module (ufw is inactive on
+the test machines, nothing loads it at boot). Added to the spike's
+per-boot ignore list (the maintainer's rule: kernel values that differ
+between boots are not a surprise); with it the fingerprint is clean.
+Run files: `/var/tmp/hg-spike/1b-runs/20261218T204053Z` on hg-sandbox.
+
+**cloud-init does not rewrite the network configuration at boot on the
+test machines:** `/etc/netplan/50-cloud-init.yaml` is dated Dec 8 (the
+first boot) on hg-deb13 and hg-u24 after dozens of reboots today
+(`cloud-init status`: done). For D17's candidate list: no evidence that
+the boot itself changes an access file; it stays possible on other
+clouds (`manual_cache_clean`, a changed datasource).
 
 ### `recover` removed a live rollback's marker (phase 2 bug, fixed)
 

@@ -401,8 +401,11 @@ restore)
     # Kernel values that differ between plain boots (the fingerprint's own
     # ignore list is for runs without a reboot): a random id and key every
     # boot, and limits the kernel derives from the memory available at
-    # boot, which varies by a page or two (notes -> Spike 1b run 3).
-    pb='^(kernel\.random\.boot_id|net\.ipv4\.tcp_fastopen_key|kernel\.threads-max|user\.max_[a-z]+_namespaces) = '
+    # boot, which varies by a page or two (notes -> Spike 1b run 3); and
+    # nf_conntrack's keys (and its flowtable timeouts), there only while the module is loaded: earlier
+    # tests (ufw) load it on a long-running machine, a reboot drops it
+    # (notes -> Spike 1b run 4).
+    pb='^(kernel\.random\.boot_id|net\.ipv4\.tcp_fastopen_key|kernel\.threads-max|user\.max_[a-z]+_namespaces|net\.netfilter\.nf_(conntrack|flowtable)_[a-z0-9_]+|net\.nf_conntrack_max) = '
     if diff <(grep -vE "$pb" $W/fp-before.txt) <(grep -vE "$pb" $W/fp-after.txt) > $W/fp.diff; then
         say "leak check: clean"; ok=1
     else
