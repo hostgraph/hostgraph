@@ -5,8 +5,8 @@
 Phase 3: step 1 is accepted, with the maintainer's answers written into
 the spec (`docs/phases/phase-3.md`). Steps 2 (fixed paths, the boot
 unit's copy of the binary) and 3 (rollback stops what a session left
-running) are done. Step 4 (unattended rollback) is next. Then step 5's
-first half (the boot split), followed by a review stop. Phase 2 is done.
+running) and 4 (unattended rollback, `rollback --unattended`) are done.
+Step 5's first half (the boot split) is next, followed by a review stop. Phase 2 is done.
 v0.1.0-alpha.1 is published on GitHub (github.com/hostgraph/hostgraph)
 by the maintainer; its tag stays where it is.
 
@@ -41,8 +41,12 @@ by the maintainer; its tag stays where it is.
   - A crashed session's processes are stopped and its cgroup removed.
   - Scenarios `rb-leftover` and `rb-leftover-resume` (failpoint
     `after-stop`, then `recover`).
+- **Step 4** (`docs/rollback.md` -> Unattended rollback, access table in
+  `docs/path-classes.md`): scenarios `rb-unattended`, `-dpkg`,
+  `-access-pkg`, `-accounts`. The ssh reload's decision is unit-tested
+  only; no scenario reloads the host's sshd (step 5's scenario 1 does).
 - **Verified:** `test/remote.sh all` green on all four targets with steps
-  2 and 3: 86-89 pass, skips only for kernel features, leak checks
+  2-4: 86-89 pass, skips only for kernel features, leak checks
   clean. `zig build test` passes.
 - **Persistent safety net for host firewall tests** (`test/e2e/bootheal.sh`,
   used by `rb-net-ufw` and `test/goal/lockout.sh`). Checks so far:
@@ -78,9 +82,8 @@ hg-deb13. The spike's put-back now removes it.
 
 ## Next
 
-1. Step 4: unattended rollback (`--unattended REASON`, the access table
-   with sysctl files, the forcing rules, its scenarios), as specified.
-2. Step 5, first half:
+1. Step 5, first half (`test/spike/late-unit.sh drive hg-sandbox` is the
+   dummy-unit boot check, written, not run yet):
    - the dummy-unit boot check on hg-sandbox (D14 late unit, link
      fallback);
    - the boot split;
@@ -96,6 +99,9 @@ hg-deb13. The spike's put-back now removes it.
 ## Questions
 
 - When to test `bootheal.sh` at a real boot.
+- What an unattended rollback does when refused (another rollback
+  running, dpkg/apt running, another session in the state dir running:
+  exit 2); `rollback.sh --pending` does not force access objects.
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run
