@@ -665,39 +665,59 @@ details from spike 1b, `docs/notes.md` -> Boot split):
 - **Start timeout 90 s** for the early part. At the timeout systemd
   sends SIGTERM: the early part records "timeout" in the attempt
   mark, and the late part of the same boot records the unit's result
-  too. **Next boot:** an attempt recorded as timed out is not retried
+  too. **Next boot** (proposed, step 1 report): an attempt recorded as timed out is not retried
   early (a hang repeats); an attempt without an outcome (a power loss
   or a crash during the early part) is retried once, and skipped the
   second time (two boots in a row that never reached the late part).
   A skipped early part is reported (journal, `list`) and the late part
   resumes the rollback.
-- **Late** (proposed): unit actions in a unit ordered after
-  `basic.target`, with nothing ordered after it; the `.deb` reinstall
-  and the dpkg checks after `multi-user.target`. *Measured* (runs
-  3-5): a oneshot unit after `basic.target`, wanted by
-  `multi-user.target`, started with the system still "starting"; its
-  waiting `systemctl restart` of an sshd unit took 35-104 ms and a
-  waiting `systemctl start` of another unit 23-68 ms, no deadlock. The
-  window between the parts: 1.8-2.8 s from the early part's end to
+- **Late** (proposed, step 1 report): unit actions in a unit that
+  nothing waits for: `DefaultDependencies=no` with explicit
+  `After=basic.target`, `Conflicts=` and `Before=shutdown.target`,
+  wanted by `multi-user.target` (a target orders itself after the units
+  it wants unless they set `DefaultDependencies=no`, `systemd.target(5)`).
+  Then a waiting `systemctl start` of a unit ordered after
+  `multi-user.target` only waits for the boot; with default
+  dependencies it would deadlock until the call's limit. The `.deb`
+  reinstall and the dpkg checks after `multi-user.target` is reached.
+  Access first: `daemon-reload`, then the ssh units and the units behind
+  restored access files, each call with its time limit, before anything
+  else. Then the rest of the units, the reinstall, the dpkg checks, the
+  reports.
+  *Measured* (runs 3-5; the probe unit had default dependencies and was
+  wanted by `multi-user.target`, so the target waited for it: "nothing
+  ordered after it" is **not** what it tested): started after
+  `basic.target` with the system still "starting"; its waiting
+  `systemctl restart` of an sshd unit took 35-104 ms and a waiting
+  `systemctl start` of another unit 23-68 ms, no deadlock. The window
+  between the parts: 1.8-2.8 s from the early part's end to
   `basic.target`, 2.8-3.5 s to the late unit after `multi-user.target`
-  (run 3: 2.6 / 2.9 s, every boot job had waited behind the hang). *Proposed limit for the late part's calls:* 30 s per waiting
-  call (an ordinary unit's start can take seconds), 10 s for
-  `daemon-reload`. Access first: `daemon-reload`, then the ssh
-  units and the units behind restored access files, each call with its
-  time limit, before anything else. Then the rest of the units, the
-  reinstall, the dpkg checks, the reports.
+  (run 3: 2.6 / 2.9 s, every boot job had waited behind the hang).
+  *Proposed limit for the late part's calls:* 30 s per waiting call (an
+  ordinary unit's start can take seconds), 10 s for `daemon-reload`.
+- **A unit whose file the early part removed** (systemd 255 refuses
+  `disable` once the file is gone, and the file plan runs first): the
+  early part removes the unit's links named in the session's snapshot
+  as file operations, before its `daemon-reload`, and stops the unit
+  `--no-block`; the late part resets its failed state. Proposed, not
+  tested at a boot.
 - **What the late part finds** (re-evaluation of every step, as any
   resume):
   - a step the early part did that still holds: done;
   - a step the early part did whose path changed since: a new verdict,
     "changed after the rollback put it back", left as it is and
-    reported. Exception: a unit the session enabled, started or changed
-    was active in this boot before the late part began (its
-    `InactiveExitTimestampMonotonic` is set and earlier than the late
-    part's start: a unit without default dependencies that started
-    before the boot unit, or a cancel that failed). Then the change may
-    be the session's: D17 applies (access files forced, the overwritten
-    version saved in `undo/`, reported);
+    reported. Exception (proposed, step 1 report): a unit the session
+    enabled, started or changed **ran with the session's state in this
+    boot**: its `InactiveExitTimestampMonotonic` is set and earlier than
+    the early part's end (recorded in `CLOCK_MONOTONIC`, the clock of
+    systemd's timestamps), e.g. a unit without default dependencies
+    that started before the boot unit; or the early part recorded a
+    failed cancel or enablement call for it and it ran. Then the change
+    may be the session's: D17 applies (access files forced, the
+    overwritten version saved in `undo/`, reported). Not "active before
+    the late part": that would match the ssh unit the early part itself
+    started, and every unit enabled before the session that the session
+    only restarted;
   - the same content rewritten after the early part (cloud-init writing
     a file again): today a new file with the same content and the same
     metadata, times included, is "already done", and one with new times
@@ -1672,7 +1692,7 @@ session survived.
 | (e) kernel reset at 30/10/127 | 1326 s | 1327 s | 1329 s | not reached (ClientAlive first) |
 | (e) `KEEPINTVL` stretched after 2 probes | holds the reset off | holds | holds | not measured |
 | outages 60 s / 300 s, output and silent | all survived | all survived | all survived | all survived |
-| (d) on 300 ms + 20 % loss, healthy | `lastack` up to 71 s | | | |
+| (d) on 300 ms + 20 % loss, healthy | `lastack` up to 71 s | not run | not run | not run |
 
 (e) worked on every target (`pidfd_getfd` on `ptrace_scope` 1 and 0,
 `EPERM` cleanly as an unprivileged user), changed nothing on a healthy
@@ -1696,13 +1716,37 @@ Proposals:
 
 ### D14: the boot split (spike 1b), the watcher's unit (1c), fixed paths (1d)
 
-**The boot split: accepted** (step 5 -> Reboot while armed; notes ->
-Boot split): one rollback transaction in two parts split by kind, the
-whole file plan early, then systemd calls that never wait for a job
-(option (b)), everything that runs a program late; the attempt mark
-and its retry rule; 90 s; the verdict "changed after the rollback put
-it back"; `rollback.sh --pending` late; the same rule for phase 2's
-resumes.
+**Accepted by the maintainer** (step 5 -> Reboot while armed): one
+rollback transaction in two parts split by kind; the whole file plan
+early, package files and database included; then systemd calls that
+never wait for a job (option (b), with its limits: only those calls,
+units from the snapshots, each call limited, skipped and left late on a
+timeout or error, never failing or delaying the file plan); everything
+that runs a program late; the attempt mark; 90 s; the verdict "changed
+after the rollback put it back"; the same-content rule only in the late
+part's recheck; `rollback.sh --pending` late; the same rule for phase
+2's resumes (its own commit, gated by step 7).
+
+**Proposed here, for your OK** (written into step 5 as proposals):
+- the attempt mark's retry rule: a timed-out attempt (recorded by the
+  SIGTERM handler, as run 3 showed it can, and by the late part) is not
+  retried early; an attempt with no outcome (a power loss) is retried
+  once, then skipped;
+- the per-call limits (below);
+- the late unit's position: `DefaultDependencies=no`, explicit
+  `After=basic.target`, wanted by `multi-user.target`, so that nothing
+  waits for it; the reinstall and dpkg checks once `multi-user.target`
+  is reached. The probe did **not** test this: its unit had default
+  dependencies, so `multi-user.target` waited for it; it showed only
+  that waiting calls after `basic.target` work for units not ordered
+  after it;
+- the exception that lets D17 force an access file in the late part: a
+  unit the session enabled, started or changed ran in this boot before
+  the early part's end (`InactiveExitTimestampMonotonic` against the
+  early part's recorded end), or after a failed cancel;
+- a unit whose file the early part removed: its links (from the
+  snapshot) removed as files before the reload, since systemd 255
+  refuses `disable` without the file. Not tested at a boot.
 
 The boots (one-shot armed, each with a "go"):
 
@@ -1728,17 +1772,28 @@ Probes (runs 3-5), in the product's order (files, enablement calls with
 | waiting calls after `basic.target` | `restart` of an sshd unit 35-104 ms, `start` 23-68 ms, no deadlock |
 | window between the parts | to `basic.target` 1.8-2.8 s, to the late unit after `multi-user.target` 2.8-3.5 s |
 
-Proposed limits (step 5): 5 s per early call, 10 s for
-`daemon-reload`, 30 s for all early calls together; late: 30 s per
-waiting call, 10 s for `daemon-reload`. Late unit actions after
-`basic.target`, the reinstall and dpkg checks after `multi-user.target`.
+Proposed limits: 5 s per early call, 10 s for `daemon-reload`, 30 s
+for all early calls together (25-50 times the measured values); late:
+30 s per waiting call, 10 s for `daemon-reload`.
+
+**Size of step 5's boot work** (replaces the notes' estimate, which was
+for option (a)): the early mode (file plan only, no `list-units`), the
+marks and the retry rule, option (b)'s calls with limits and the unit
+choice from snapshots, the link fallback, the late unit and its two
+positions, the new verdict, the scoped same-content rule, the
+exception test, `rollback.sh --pending` late with restarts of the units
+behind restored files. About 1000-1300 lines with unit tests, the two
+scenarios with a reboot, the crash cases of step 7; four to five days.
+Moving phase 2's resumes onto it is a further commit, about a day,
+gated by step 7's crash tests on all four targets.
 
 **The unit re-trigger** (the recover fix): keep
 `hostgraph-recover.service` startable again; with the lock a second
 start is harmless, and the early part starts no job that could start
 it again.
 
-**The watcher's unit (1c), the same on systemd 255, 257 and 259:**
+**The watcher's unit (1c), the same on systemd 255, 257 and 259**
+(proposed):
 `systemd-run --unit hostgraph-try-<id> -p Restart=on-failure
 --collect`. It restarts after `kill -9`, survives the end of the login
 that started it (also with `KillUserProcesses=yes`), is seen by
@@ -1752,7 +1807,7 @@ and its rollback would undo them (every path class `system`). Proposed
 rule, whatever the state dir: `/var/lib/hostgraph/**` guarded, never
 restored, record-only (needs the OK: invariant 10).
 
-### D17: remaining details
+### D17: remaining details (proposals)
 
 - **The 30 s unit-stop limit**: keep 30 s, the same as the late part's
   waiting calls; a stop that times out is reported, the rollback goes
@@ -1778,18 +1833,24 @@ restored, record-only (needs the OK: invariant 10).
 1. Invariant 5's new wording (spec, Decisions -> D14): OK on the text?
 2. D13: adopt (e) with (d) at 90 s; no idle limit where (e) is set, 30m
    without a login socket; 4 h default maximum where (e) is refused?
-3. The fixed-path rule for `/var/lib/hostgraph/**` (invariant 10)?
-4. The same-content rule ("same content, only times differ, counts as
-   done") is scoped to the late part's recheck. Should it become
-   global? I would keep phase 2's rule for user-run rollbacks: there a
-   rewrite with new times is someone's change after the session, and
-   the user can still `--force`.
-5. `test/goal/lockout.sh` needs its persistent net before its next run
+3. D14's proposals above: the retry rule, the per-call limits, the late
+   unit's position, the exception test, the link fallback?
+4. The watcher's unit properties (1c), and the fixed-path rule for
+   `/var/lib/hostgraph/**` (1d, invariant 10)?
+5. D17: keep the 30 s stop limit; the late part with early conflicts
+   as above; the ssh reload under `ssh.socket` as proposed (checked by
+   step 5's scenario 1); sysctl files yes, cloud-init no?
+6. The same-content rule is scoped to the late part's recheck. Should
+   it become global? I would keep phase 2's rule for user-run
+   rollbacks: there a rewrite with new times is someone's change after
+   the session, and the user can still `--force`.
+7. `test/goal/lockout.sh` needs its persistent net before its next run
    (Risky work); I will add it in step 8 unless you want it earlier.
 
 ### `CLAUDE.md`
 
-Wrong now: invariant 5's boot behaviour (after the OK above; today it
+Missing now: `docs/releases/` (release notes collected during a phase)
+in Code layout. Wrong now: invariant 5's boot behaviour (after the OK above; today it
 still says the unit runs `rollback.sh --pending` and implies no time
 limit). To add with step 5: the pitfalls "`systemctl start` before
 `sysinit.target`", "the boot's start jobs are queued at PID 1's

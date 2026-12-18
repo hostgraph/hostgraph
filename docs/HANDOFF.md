@@ -88,10 +88,12 @@ The 1b runs' files are kept on the machines in
 ## Questions
 
 In the report (`docs/phases/phase-3.md` -> Report (step 1) ->
-Questions): invariant 5's new text; D13's choices ((e) with (d) at
-90 s, idle limits, a 4 h default maximum where (e) is refused); the
-fixed-path rule for `/var/lib/hostgraph/**`; whether the same-content
-rule becomes global; when `lockout.sh` gets its persistent net. Also: a
+Questions): invariant 5's new text; D13's choices; D14's proposals (the
+attempt mark's retry rule, the per-call limits, the late unit's
+position, the exception test for forcing in the late part, the link
+fallback for systemd 255); the watcher's unit properties and the
+fixed-path rule; D17's remaining details; whether the same-content rule
+becomes global; when `lockout.sh` gets its persistent net. Also: a
 Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run

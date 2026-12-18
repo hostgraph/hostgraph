@@ -2351,6 +2351,13 @@ hand, or `sysinit.target` started again) leaves it alone.
 
 ### Boot split (proposal for the step 1 report, D14)
 
+**Superseded in part:** the maintainer chose option (b) (calls to
+systemd that never wait for a job, after the file plan), and the
+decided design is in `docs/phases/phase-3.md` -> step 5, Reboot while
+armed, with the report's proposals and the size estimate (Report
+(step 1)). This section keeps the reasoning and the experiments; where
+it says "calls nothing in systemd" or recommends (a), step 5 wins.
+
 What step 5's boot rollback of an armed transaction does early (in
 `hostgraph-recover.service`, before `sysinit.target`) and what it leaves
 to the late part (a unit after `multi-user.target`). From spike 1b runs
