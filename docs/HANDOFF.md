@@ -4,13 +4,15 @@
 
 Phase 2 (rollback) is done and accepted: part 2a (steps 1–8, file
 rollback) and part 2b (steps 9–15 and the supervised reinstall). Between
-phases: v0.1.0-alpha.1 is tagged (annotated tag on the commit that holds
-this file) and its artifacts are built by `scripts/release.sh`; the
+phases: v0.1.0-alpha.1 is tagged (annotated tag, not on `main`: see
+Half-done) and its artifacts are built by `scripts/release.sh`; the
 repository is not pushed yet (no remote; it goes to
-github.com/hostgraph/hostgraph). The history was rewritten before the
-first push (provider name, a test machine's host name, author e-mail:
-the GitHub noreply address, also this clone's `user.email`). Phase 3
-waits for the maintainer's plan.
+github.com/hostgraph/hostgraph). The history was
+rewritten before the first push (provider name, a test machine's host
+name, author e-mail: the GitHub noreply address, also this clone's
+`user.email`); `.git/filter-repo/commit-map` maps old hashes to new.
+Phase 3 is drafted in `docs/phases/phase-3.md` (status: draft, not
+approved; decisions D12–D23 open). No phase 3 code exists.
 
 ## Works
 
@@ -91,28 +93,37 @@ Limits and each section's limits. Relevant now:
 
 ## Half-done
 
-Nothing in the code. Not pushed. The README's video line is the
-placeholder `https://github.com/user-attachments/assets/REPLACE-ME`,
-replaced by the maintainer after uploading the MP4 on GitHub (a commit
-after the tag, or before a re-tag).
+Nothing in the code. Not pushed. **The tag v0.1.0-alpha.1 is not on
+`main`**: it points at a commit titled "Usage: line break after hostgraph
+end; build.zig.zon version 0.1.0-alpha.1" whose README is the long one,
+while `main` holds a different commit with the same title that moved
+most of the README into `docs/guide.md`, followed by the commit that
+shows the demo as a GIF (`docs/assets/hostgraph-demo.gif`, 3 MB, in
+git). The tagged README still has the video placeholder (`REPLACE-ME`).
+Re-tag on `main` (and rebuild the release artifacts) before the push.
 
 ## Next
 
-1. Push `main` and the tag; upload `zig-out/release/` (tarball and
-   `SHA256SUMS`) to the GitHub release v0.1.0-alpha.1.
-2. On GitHub: enable private vulnerability reporting (SECURITY.md relies
-   on it), upload `docs/assets/social-preview.png` as the social
-   preview, replace the README's video URL.
-3. Phase 3, from the maintainer's plan (`try --confirm`, health checks,
-   `blame`; `docs/phases/` gets its task file), with what phase 2
-   deferred (`docs/notes.md` -> Deferred to phase 3, items 1–9).
-4. The next lockout run with SSH cut shows the outside table surviving
-   on a real host (agreed window only).
+1. The maintainer reviews `docs/phases/phase-3.md` and decides D12–D23
+   (D14 and D17 touch invariant 1 and D4).
+2. Re-tag v0.1.0-alpha.1 on `main` and rebuild `zig-out/release/`
+   (Half-done); push `main` and the tag;
+   upload the artifacts to the GitHub release v0.1.0-alpha.1;
+   enable private vulnerability reporting; upload
+   `docs/assets/social-preview.png` as the social preview.
+3. Phase 3 step 1, no code: `test/remote.sh all` on HEAD; the crash test
+   (full and `CRASH_TO=1`) on hg-u24@default, hg-u24@5.15 and hg-deb13
+   (only hg-sandbox ran it after the directory rule); the lockout run
+   with SSH cut showing the outside table surviving (agreed window).
+4. Then phase 3 from step 2 as approved.
 
 ## Questions
 
-- Containers a session starts with `docker run` (created by dockerd,
-  outside the session): roll them back, and how? Open.
+- Phase 3's decisions D12–D23 (`docs/phases/phase-3.md` -> Decisions to
+  make), including containers a session starts with `docker run`
+  (recommended: reported as not covered) and which release closes the
+  phase.
+- The tag v0.1.0-alpha.1 is off `main` (Half-done): re-tag on `main`?
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run
