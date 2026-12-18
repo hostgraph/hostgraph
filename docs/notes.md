@@ -210,6 +210,15 @@ Findings from `hostgraph begin` (bash 5.3 on Ubuntu 26.04; scenarios
   confined binaries (`man`, `hostname`, `lsblk`, `locale`, `man ls`
   rendering) ran fine both with and without NNP. Root sessions skip NNP anyway
   (see `CLAUDE.md`); scenario `apparmor-exec` guards against regressions.
+- **A netfilter drop in the output hook is not a loss on the wire** (7.0).
+  With an nft `output` rule dropping a TCP connection's packets, the
+  transmit fails locally: the data stays unsent (`tcpi_unacked` 0,
+  `tcpi_retransmits` 0) and the kernel runs the zero-window probe timer
+  (`tcpi_probes` and `tcpi_backoff` rising every few seconds). A real
+  loss gives `unacked` > 0 and rising `retransmits`. Tests that simulate
+  a lost peer drop at the receiver (input hook, or tc ingress on the
+  peer's link). Reproducer: `test/spike/sshd-silent.sh dropcheck` (the
+  receiver-side drop) against the same case with an output-hook drop.
 - **Landlock ABI 1 (5.15)** denies every rename or link into a different
   directory inside a domain (`EXDEV`), regardless of rules; ABI 2 (5.19) adds
   `REFER`. ABI < 3 (before 6.2) does not control `truncate(2)` by path.
@@ -1736,6 +1745,140 @@ Feeding `hostgraph begin` through `script -qec` with piped input loses
 the lines after the first (bash drops typeahead it reads before its
 prompt): end such a session with `kill -HUP` of its shell (a normal end,
 `end_reason: hangup`), or drive it with `test/e2e/hgpty.py`.
+
+## Phase 3 step 1: runs and spikes
+
+Test scripts in `test/spike/` (no product code): `run.sh ALIAS SCRIPT`
+copies them to the machine and runs one there; `watcher-unit.sh ALIAS`
+and `boot-drive.sh ALIAS ...` run from the driver. Results per target
+below; a target still missing a row has not run that spike yet.
+
+### Runs
+
+`test/remote.sh all` on the phase 3 spec's HEAD (no product change since
+the alpha): every target green, leak check clean.
+
+| Target | pass | fail | skip | duration |
+|---|---|---|---|---|
+| hg-sandbox (7.0) | 85 | 0 | 0 | 10m57s |
+| hg-u24 (6.8) | 83 | 0 | 2 | 8m32s |
+| hg-u24 (5.15) | 82 | 0 | 3 | 8m54s |
+| hg-deb13 (6.12) | 83 | 0 | 2 | 8m18s |
+
+The crash tests (full, then `CRASH_TO=1`) on hg-u24@default,
+hg-u24@5.15 and hg-deb13: see "Rollback crash test, phase 3 step 1"
+below.
+
+### Spike 1a: sshd and a silent peer
+
+`test/spike/sshd-silent.sh`. Each case: a network namespace, a second
+sshd on port 2299 run with the machine's own `sshd_config`, an ssh client
+in the host namespace across a veth. **A loss is dropped at the receiver
+on both ends** (the namespace's nft input hook for the client's packets,
+a tc ingress `matchall drop` on the host-side veth for the server's). A
+drop in the sender's output hook is no loss: see Kernel quirks -> "A
+netfilter drop in the output hook". The first sandbox run used it; its
+idle, output, ka and outage numbers were discarded and rerun.
+
+Survey (all targets, read only, before the spike):
+
+| | hg-sandbox | hg-u24 | hg-deb13 |
+|---|---|---|---|
+| OpenSSH | 10.2p1 | 9.6p1 | 10.0p2 |
+| per-connection process | `sshd-session: root [priv]` -> `sshd-session: root@notty` | `sshd: root@notty` under the listener | as sandbox |
+| `clientaliveinterval` / countmax | 0 / 3 | 0 / 3 | 120 / 3 |
+| `ssh.socket` | enabled (`sshd-socket-generator`) | enabled (`sshd-socket-generator`) | disabled; `ssh.service` |
+| `tcp_keepalive_*`, `tcp_retries2` | 7200/75/9, 15 | same | same |
+| `ptrace_scope` | 1 | 1 | 0 |
+
+`systemd-ssh-generator` (systemd's own, AF_VSOCK and AF_UNIX) is present
+on every target; it is not the one deriving port 22.
+
+A channel over a ControlMaster connection runs under the master's
+per-connection process, whose start time is the master's (seen on 10.0
+and 10.2): a confirmation rule on the per-connection process's start
+refuses it, as D15 needs.
+
+`pidfd_getfd` as an unprivileged user against sshd fails cleanly with
+`EPERM` (the same `ptrace_may_access` check that `ptrace_scope` 3
+refuses with; 3 cannot be set and lowered without a reboot).
+
+Timing, hg-sandbox (7.0):
+
+| Case | Result |
+|---|---|
+| idle prompt, sshd closes | (running) |
+| output pending, sshd closes | 954 s (`tcp_retries2` 15; `unacked` 1 and `retransmits` rising the whole time, `probes` 0) |
+| (e) 3 unanswered probes, idle prompt | 40 s (42 s in the discarded run) |
+| (e) 3 unanswered probes, silent command | 39 s |
+| (e) count back to 0 after the peer answers | 9-10 s (the next probe) |
+| (e) kernel reset with 30/10/127 | 1326 s (30 + 127 x 10 s + the idle before the drop) |
+| (e) `TCP_KEEPINTVL` 10 -> 600 after 2 probes | one more probe on the old schedule, then none in 90 s: stretching holds the reset off |
+| (e) on a healthy connection | probes answered at 30 s idle, nothing else changes |
+| outage 60 s / 300 s, output | survived, command untouched; `probes` 0, `lastack` up to 57 s / 296 s, then 0 |
+| outage 60 s / 300 s, silent | survived, command untouched; `probes` up to 4 / 28, back to 0 |
+| netem 300 ms + 20% loss each way, output, 180 s | survived; `lastack` reached 71 s |
+
+What it means for D13:
+- (e) does not see a loss while output is pending (keepalive does not
+  run with data in flight); (d) does (`unacked` > 0, `lastack` growing).
+  The two together cover both cases.
+- (d) at 60 s fires on a very lossy healthy link (71 s at 20% loss each
+  way). Under the loss-clock rule that only starts a clock, which the
+  next ACK cancels; the threshold could be 90-120 s at little cost.
+- The old values are read through the same fd first and put back
+  exactly (`SO_KEEPALIVE` 1, as sshd sets it for `TCPKeepAlive yes`,
+  7200/75/9), read back equal. sshd's own `SO_KEEPALIVE` is on: a
+  restore must write the values read, never defaults.
+
+### Spike 1c: the watcher's unit
+
+`test/spike/watcher-unit.sh`, from the driver over fresh logins.
+
+| | hg-sandbox (systemd 259), hg-deb13 (systemd 257): the same |
+|---|---|
+| `NetworkNamespacePath=` | runs in the namespace (`lo`, the test dummy only) |
+| `Restart=on-failure` after `kill -9` | restarted, `NRestarts` 1 |
+| `is-active` from another login | active |
+| reuse after `stop` | works (LoadState `not-found` after the stop) |
+| reuse after a failure | refused ("already loaded") until `reset-failed`; `--collect` unloads it |
+| login ends, default logind | unit active, `nohup sleep` of the login alive |
+| login ends, `KillUserProcesses=yes` | unit active, `nohup sleep` killed |
+
+**logind never kills root's processes while `KillExcludeUsers` is
+empty**: `KillExcludeUsers=` (empty) keeps root excluded, as the default
+does. To make `KillUserProcesses=yes` apply to root, the list must be
+non-empty without root (`KillExcludeUsers=nobody`). logind stops a
+released session's scope at once then; with root excluded the session
+stays `closing` with its processes.
+
+### Spike 1d: Hostgraph's own fixed paths
+
+`test/spike/own-paths.sh`, hg-sandbox. A session with `--state-dir
+/var/tmp/hg-spike/1d` writes beneath `/var/lib/hostgraph/pending/` and
+two test directories beside it:
+- every path is class `system`: recorded, a changed pre-session file's
+  original copied to `undo/`;
+- `rollback --dry-run` plans to remove the created pending entry, restore
+  the changed file and put back the times of `/var/lib/hostgraph` and
+  `pending/` (11 plan lines name `/var/lib/hostgraph`).
+
+With the default state dir the same writes are denied (3 `denied`
+events, the guard). So today a session under another state dir can
+create, change or remove pending markers, and its rollback would undo
+what a concurrent `hostgraph` did there. Proposal (D14): one fixed rule
+whatever `--state-dir` is, `/var/lib/hostgraph/**` guarded, never
+restored, record-only.
+
+### Spike 1b: a fresh rollback at boot
+
+`test/spike/boot-rollback.sh` on the machine, `boot-drive.sh` from the
+driver (`prepare plain|hang`, then `reboot` only after the maintainer's
+"go", or `disarm`). The dry run on hg-sandbox (prepare, then disarm and
+put back, no reboot): the session's plan has 63 actions (the `.deb`
+reinstall of hostgraph-testpkg, the stop of hostgraph-testpkgd, the
+account files), 0 conflicts; the put-back leaves `dpkg --audit` empty
+and the fingerprint equal to the one before. No boot run yet.
 
 ## Known gaps
 
