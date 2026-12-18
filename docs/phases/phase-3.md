@@ -58,7 +58,12 @@ adds a write-ahead rule, so neither lands without the maintainer's OK.
 
 **Review stops.** Stop and report:
 - after step 1: the baseline runs and the four spikes, whose numbers
-  decide D13, D14 and D17;
+  decide D13, D14 and D17 (done, accepted);
+- after step 5's first half: the boot split (early and late parts,
+  marks, limits, the forcing rule, `rollback.sh` late), phase 2's
+  resumes moved onto it (its own commit), the two boot scenarios,
+  `test/remote.sh all` and the rollback crash test on hg-deb13. The
+  watcher, `try`, `confirm` and the loss signals come after the OK;
 - after step 6: real output of `try` confirmed, expired, cut off
   silently and failing a check, on hg-sandbox, in a network namespace;
 - after the first run of the 3a lockout Goal (step 8, on hg-deb13
@@ -443,7 +448,9 @@ restore), listed in `docs/path-classes.md`. They are:
   `/etc/networkd-dispatcher/**`;
 - the units that load these at boot (`ufw.service`, `nftables.service`,
   `netfilter-persistent.service`), and the ssh units (`ssh.service`,
-  `ssh.socket`), with their drop-ins and links.
+  `ssh.socket`), with their drop-ins and links;
+- `/etc/sysctl.conf` and `/etc/sysctl.d/**` (`net.*` keys decide access
+  after a reboot; added at the step 1 review).
 
 Checked on the targets (read only): all three enable `ufw.service`
 (`ufw-init`, before `network-pre.target`; ufw itself inactive on the
@@ -532,8 +539,17 @@ Without CMD, `try` opens a shell as `begin` does (same prompt marker,
    write-ahead rule: nothing can change before the marker is durable.
 2. It starts the **watcher**, a transient system service
    (`systemd-run --unit hostgraph-try-<short id>`, `Restart=on-failure`,
-   the session's network namespace through `NetworkNamespacePath`, as
-   spike 1c settles it). The service runs
+   `--collect`, the session's network namespace through
+   `NetworkNamespacePath`, as spike 1c settles it; accepted at the step
+   1 review). To decide in step 5's second half, with a check: an
+   `OOMScoreAdjust` (proposed -900: the kernel kills it last, never
+   exempt), and what systemd's start limit does after repeated
+   failures (`StartLimitBurst` 5 in 10 s by default: the unit fails
+   with `start-limit-hit` and refuses `start` until `reset-failed` or
+   the interval passes; with `--collect` it may be unloaded instead).
+   The backstop must always be able to start it again: it runs
+   `reset-failed` on the unit before `start`, and the spec records what
+   the check shows. The service runs
    `/var/lib/hostgraph/bin/hostgraph _watch TXID`. It is outside the
    login's scope, so it survives logout and `KillUserProcesses=yes`.
 3. The watcher opens a pidfd of the supervisor and checks its start
@@ -665,13 +681,14 @@ details from spike 1b, `docs/notes.md` -> Boot split):
 - **Start timeout 90 s** for the early part. At the timeout systemd
   sends SIGTERM: the early part records "timeout" in the attempt
   mark, and the late part of the same boot records the unit's result
-  too. **Next boot** (proposed, step 1 report): an attempt recorded as timed out is not retried
+  too. **Next boot** (accepted): an attempt recorded as timed out is not retried
   early (a hang repeats); an attempt without an outcome (a power loss
   or a crash during the early part) is retried once, and skipped the
   second time (two boots in a row that never reached the late part).
   A skipped early part is reported (journal, `list`) and the late part
   resumes the rollback.
-- **Late** (proposed, step 1 report): unit actions in a unit that
+- **Late** (accepted as a proposal, checked at the dummy-unit boot
+  below): unit actions in a unit that
   nothing waits for: `DefaultDependencies=no` with explicit
   `After=basic.target`, `Conflicts=` and `Before=shutdown.target`,
   wanted by `multi-user.target` (a target orders itself after the units
@@ -693,20 +710,29 @@ details from spike 1b, `docs/notes.md` -> Boot split):
   between the parts: 1.8-2.8 s from the early part's end to
   `basic.target`, 2.8-3.5 s to the late unit after `multi-user.target`
   (run 3: 2.6 / 2.9 s, every boot job had waited behind the hang).
-  *Proposed limit for the late part's calls:* 30 s per waiting call (an
-  ordinary unit's start can take seconds), 10 s for `daemon-reload`.
+  *Limits for the late part's calls* (accepted): 30 s per waiting call
+  (an ordinary unit's start can take seconds), 10 s for
+  `daemon-reload`. A limit ends our wait, not the job: the report says
+  "not finished in 30 s", it does not count as failed, and the late
+  part goes on.
+  **Before the late part is written**, one boot on hg-sandbox with
+  dummy units checks the two untested proposals: that nothing waits for
+  the late unit, that a waiting start of a unit ordered after
+  `multi-user.target` does not deadlock from it, and that links removed
+  as files before the reload leave no job and no failed unit.
 - **A unit whose file the early part removed** (systemd 255 refuses
   `disable` once the file is gone, and the file plan runs first): the
   early part removes the unit's links named in the session's snapshot
   as file operations, before its `daemon-reload`, and stops the unit
-  `--no-block`; the late part resets its failed state. Proposed, not
-  tested at a boot.
+  `--no-block`; the late part resets its failed state. The link
+  removals are steps in the rollback's log, like any file step.
+  Accepted as a proposal; checked at the dummy-unit boot above.
 - **What the late part finds** (re-evaluation of every step, as any
   resume):
   - a step the early part did that still holds: done;
   - a step the early part did whose path changed since: a new verdict,
     "changed after the rollback put it back", left as it is and
-    reported. Exception (proposed, step 1 report): a unit the session
+    reported. Exception (accepted, the narrower form): a unit the session
     enabled, started or changed **ran with the session's state in this
     boot**: its `InactiveExitTimestampMonotonic` is set and earlier than
     the early part's end (recorded in `CLOCK_MONOTONIC`, the clock of
@@ -727,8 +753,7 @@ details from spike 1b, `docs/notes.md` -> Boot split):
     with only the times different count as done ("rewritten with the
     same content after the rollback"), times left as they are. A
     rollback a user runs keeps phase 2's rule (new times: a conflict);
-    whether the rule should be global is a question in the step 1
-    report;
+    not global (decided at the step 1 review);
   - a step the early part skipped (a conflict, a filesystem not
     mounted): evaluated again; a conflict reported once.
 - **Without the binary**, the late part runs `rollback.sh --pending`
@@ -749,12 +774,23 @@ details from spike 1b, `docs/notes.md` -> Boot split):
   `/etc`. After a timeout, services may.
 
 Scenarios for the boot split (with this step's e2e scenarios, run with
-a reboot on hg-sandbox; each boot needs a "go"):
-1. a session moves SSH with an `ssh.socket` drop-in, or masks ssh; the
-   machine reboots inside the window; SSH is back without anyone's help;
-2. a session enables a unit that loads a firewall table and whose stop
-   leaves it; reboot inside the window; the table is not there after the
-   boot.
+a reboot on hg-sandbox). Reboots for step 5's first half on hg-sandbox
+(the dummy-unit check and these two scenarios) are approved without a
+separate go, on three conditions: one-shot armed and recoverable by a
+power cycle; the host's own sshd, its units and its network are never
+the subject (a second sshd on a test port, a harmless table); stop at
+the first surprise. SSH not back after 20 minutes: leave the machine
+and tell the maintainer. Any other reboot or SSH cut needs its go.
+1. a session moves a test SSH (a second sshd behind its own socket
+   unit, on a test port) with a socket drop-in, or masks it; the
+   machine reboots inside the window; the test SSH is back without
+   anyone's help. It also shows the ssh reload under socket activation
+   (D17) on a running system: it works while the service is active
+   (restarting a socket unit whose service runs can be refused), and
+   connections already open survive it;
+2. a session enables a unit that loads a harmless firewall table and
+   whose stop leaves it; reboot inside the window; the table is not
+   there after the boot.
 
 **A lost connection** (D13, open). Spike 1a measures how long sshd takes
 to notice a silent peer; nothing here assumes that a hangup arrives.
@@ -796,14 +832,21 @@ a `max` clock) and ends nothing:
     record says so (`keepalive: refused`, the errno), and the session
     falls back to (d) and the idle limit. `try` says so at the start.
   - `--no-keepalive` opts out; the same fallback applies.
-  - If it works on every target, it covers the silent command and the
-    idle prompt within about a minute, and the idle limit could go or
-    become much longer.
+  - It worked on every target (spike 1a). **Decided** (step 1 review):
+    (e) with (d) at 90 s, and the idle limit stays for every shell,
+    30m by default, also where (e) is set: (e) does not see a loss
+    behind a middlebox that answers the probes (a bastion), and without
+    it a `try` shell someone walked away from never expires. It only
+    starts a `loss` clock, which a typed line cancels.
 - **Maximum duration** (`--max-duration DUR`), counted from the start.
-  It starts a `max` clock that life does not cancel. For `try -- CMD`
-  its default is 1h. For shells it has a default only where neither
-  (d) nor (e) can see a login socket (tmux, screen, console; 2h
-  proposed). `try` says at the start which signals cover the session.
+  It starts a `max` clock. **Nothing cancels a `max` clock**: not life
+  on the connection, not a typed line. Only `confirm` (from a new
+  login, with the rule for a running root below) or an abort ends the
+  session before the clock's deadline. For `try -- CMD` its default is
+  1h. For shells it has a default of **4h** (decided at the step 1
+  review) where (e) is refused or no login socket is found (tmux,
+  screen, console), printed at the start. `try` says at the start
+  which signals cover the session.
 
 The silent command is what the idle limit cannot catch: a command that
 cuts the network and then never returns (`tail -f` once its output is
@@ -824,7 +867,7 @@ running, untouched.
 | `try -- CMD`, CMD exits | `exit` clock | DUR |
 | `try -- CMD` hangs, writing output | (d) | output gap + 60 s + DUR |
 | `try -- CMD` hangs, silent | (e) if adopted, else `--max-duration` (default 1h) | about 1 min + DUR; else 1h + DUR |
-| Shell in tmux or screen | idle limit at the prompt (bash keeps `PS0` there); no login socket, so not (d) or (e) | prompt: idle + DUR; running command: the shell's default maximum duration (2h) + DUR |
+| Shell in tmux or screen | idle limit at the prompt (bash keeps `PS0` there); no login socket, so not (d) or (e) | prompt: idle + DUR; running command: the shell's default maximum duration (4h) + DUR |
 | `try` started without an SSH login (console, a script) | idle limit for a bash shell; maximum duration | as above |
 
 The silent-command row without (e) is the reason (e) is a spike and not
@@ -1404,6 +1447,11 @@ decisions by number.
   *Recommendation:* adopt (e) if it holds on all four targets. Then
   keep a long idle limit (30m) only as a backstop for shells without a
   login socket.
+  **Decided at the step 1 review:** (e) adopted, with (d) at 90 s; the
+  idle limit stays for every shell, 30m by default, also where (e) is
+  set (a middlebox that answers probes; a shell walked away from); a
+  4h default maximum duration where (e) is refused or no login socket
+  is found, printed at the start; nothing cancels a `max` clock.
 - **D14. Who enforces the deadline** (touches invariants 1 and 5). The
   marker is durable before the session's first change. The supervisor
   starts the command only after the watcher has answered. The backstop
@@ -1416,6 +1464,14 @@ decisions by number.
   phase 6.
   To decide on spikes 1b–1d: the boot split, the timeout's value, the
   watcher's unit properties, the rule for Hostgraph's own fixed paths.
+  **Decided at the step 1 review:** the retry rule, the call limits
+  (a late wait that ends is "not finished in 30 s", not a failure), the
+  narrower forcing exception; the late unit's position and the link
+  fallback as proposals, checked at one boot on hg-sandbox before the
+  late part is written; the watcher's unit as spike 1c proposed
+  (`OOMScoreAdjust` and the start limit to settle in step 5's second
+  half); the fixed-path rule for `/var/lib/hostgraph/**` approved
+  (invariant 10).
   **Boot split, accepted at the step 1 review** (step 5 -> Reboot while
   armed): one rollback transaction in two parts split by kind, the
   whole file plan early, then systemd calls that never wait for a job
@@ -1424,16 +1480,21 @@ decisions by number.
   `rollback.sh --pending` late; the same rule for phase 2's resumes.
   Open: the per-call time limit and the late part's ordering (spike 1b
   runs 3-5), the invariant 5 text below.
-  *Invariant 5, draft for the maintainer's OK* (replaces its last two
-  sentences): "A pending marker (`/var/lib/hostgraph/pending/`) is
-  durable before the first action. At boot, `hostgraph-recover.service`
-  resumes it in two parts: early, before `sysinit.target` and within a
-  start timeout, the file steps, then only calls to systemd that never
-  wait for a job; late, everything that runs a program (units, dpkg).
-  A rollback whose early part did not finish is resumed by the late
-  part, and one that hung is not retried early at the next boot. When
-  the binary is gone, the late part runs `rollback.sh --pending`.
-  `rollback.sh` itself keeps no log: idempotence alone."
+  *Invariant 5, draft* (the maintainer's OK with two additions, made
+  here; the final text goes with step 5's first report; replaces the
+  invariant's last two sentences): "A pending marker
+  (`/var/lib/hostgraph/pending/`) is durable before the first action.
+  At boot the boot units resume it in two parts: early
+  (`hostgraph-recover.service`, before `sysinit.target`, within a start
+  timeout) the file steps, then only calls to systemd that never wait
+  for a job; late (a second unit, after `basic.target`) everything that
+  runs a program (units, dpkg). An armed `try` that was not confirmed
+  is rolled back at boot by the same two parts. A recovery that hangs
+  delays the boot and never blocks it: the early part's timeout ends
+  it, the late part resumes it, and one that hung is not retried early
+  at the next boot. When the binary is gone, the late part runs
+  `rollback.sh --pending`. `rollback.sh` itself keeps no log:
+  idempotence alone."
 - **D17. Unattended conflict policy, remaining details.** Settled:
   - skip and report, network never blocked (phase 2);
   - the access table (step 4, with the maintainer's additions and the
@@ -1453,6 +1514,15 @@ decisions by number.
     `/etc/cloud/cloud.cfg.d/**`. Recommended: yes to the sysctl files,
     no to cloud-init (its network configuration is rendered into netplan
     or `/etc/network`, which are already on the table; verify in 1b).
+
+  **Decided at the step 1 review:** the 30 s unit-stop limit stays; the
+  late part with early conflicts as proposed (evaluated again, a
+  conflict reported once); `/etc/sysctl.conf` and `/etc/sysctl.d/**`
+  are access objects, `/etc/cloud/cloud.cfg.d/**` is not; the ssh
+  reload under `ssh.socket` (`daemon-reload`, then `restart ssh.socket`
+  only when its `Listen` changed, else `reload ssh.service` when
+  active) as a proposal that step 5's scenario 1 checks; the forcing
+  exception in its narrower form (step 5).
 
 ### Decided
 
@@ -1539,7 +1609,8 @@ Approval before landing:
   path (invariant 5); D17's change to D4.
 - The event schema: `try.jsonl`, `taken_by`, `unattended`, `final`
   beneath renamed directories.
-- The rule for `/var/lib/hostgraph/**` (invariant 10, spike 1d).
+- The rule for `/var/lib/hostgraph/**` (invariant 10, spike 1d):
+  approved at the step 1 review; `CLAUDE.md` changes with step 2.
 - `CLAUDE.md`'s edits listed below.
 - New units installed on the hosts (`hostgraph-try-*.service`
   transient, `hostgraph-try.timer`).
