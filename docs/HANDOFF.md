@@ -2,17 +2,15 @@
 
 ## Phase
 
-Phase 3, step 1 (runs and spikes, test scripts only) is in progress. The
-spec (`docs/phases/phase-3.md`) was accepted at the maintainer's second
-review, with step 1 approved; D13, D14 and D17's remaining details wait
-for step 1's numbers. Phase 2 is done; v0.1.0-alpha.1 is published on
-GitHub (github.com/hostgraph/hostgraph) with its binary, by the
-maintainer; its tag stays where it is. **v0.1.0-alpha.1 has the recover
-bug fixed since** (Does not work); whether it gets an alpha.2 is the
-maintainer's decision.
+Phase 3, step 1 (runs and spikes, test scripts only) is done and its
+report is written (`docs/phases/phase-3.md` -> Report (step 1)). This is
+the review stop after step 1: nothing of phase 3's product code starts
+before the maintainer's answers. Phase 2 is done; v0.1.0-alpha.1 is
+published on GitHub (github.com/hostgraph/hostgraph) with its binary, by
+the maintainer; its tag stays where it is.
 
 The one product change in step 1, by the maintainer's exception: the
-recover fix. Everything else in phase 3 waits for the stop after step 1.
+recover fix (no alpha.2; it ships in v0.2.0).
 
 ## Works
 
@@ -24,29 +22,26 @@ recover fix. Everything else in phase 3 waits for the stop after step 1.
 - **`recover` takes the rollback lock first** (`src/cmd/rollback.zig`,
   `tryLock`, `Opts.lock_fd`): a live rollback's marker stays ("is
   running (pid N); marker kept", exit 0); under the lock a recorded
-  `running` with a reused pid is resumed. Scenario `rb-recover-live`
-  (failed on the old code; passes). With the fix: `test/remote.sh all`
-  green on all four targets, the full crash test on hg-deb13 all `ok`.
-- Step 1 runs, on the code before the fix: `test/remote.sh all` green
-  on all four targets; the crash test, full and `CRASH_TO=1`, on
-  hg-u24 6.8, hg-u24 5.15 and hg-deb13: 175 iterations, all `ok`; the
-  lockout run with SSH cut on hg-sandbox: ok, no safety-net stage
-  fired. Numbers: `docs/notes.md` -> Phase 3 step 1.
-- Spikes (`test/spike/`, `docs/notes.md` -> Phase 3 step 1):
-  - 1a (sshd and a silent peer): done on hg-sandbox and hg-deb13; on
-    hg-u24 6.8 all cases but idle.
-  - 1c (the watcher's unit): done on hg-sandbox, hg-deb13, hg-u24 6.8.
-  - 1d (Hostgraph's own fixed paths): done on hg-sandbox.
-  - 1b (a fresh rollback at boot): run 1 (plain) on hg-deb13. The
-    180 s start timeout released a deadlocked boot (the `.deb`
-    reinstall's postinst `systemctl restart` waits for `sysinit.target`);
-    SSH back after 195 s. It found the recover bug. Run 2 (split,
-    emulated by session order: packages, checkpoint, files) on hg-deb13:
-    early part 0.5 s at boot, SSH back after 20 s; the late part ended
-    with exit 4 because the boot started the session's daemon in between
-    (notes -> Spike 1b). The boot split proposal (whole file plan early,
-    no call to systemd; 90 s timeout; attempt mark) is in notes -> Boot
-    split, checked by an interleaved-session experiment on hg-sandbox.
+  `running` with a reused pid is resumed. Scenario `rb-recover-live`.
+  With the fix: `test/remote.sh all` green on all four targets, the full
+  crash test on hg-deb13 all `ok`.
+- Step 1's runs (before the fix): `test/remote.sh all` green; the crash
+  test, full and `CRASH_TO=1`, on hg-u24 6.8, hg-u24 5.15 and hg-deb13,
+  175 iterations, all `ok`; the lockout run with SSH cut on hg-sandbox:
+  ok, the outside table survived.
+- Spikes, all done (`test/spike/`, numbers in `docs/notes.md` -> Phase
+  3 step 1, summary in the report):
+  - 1a (sshd and a silent peer) on all four targets ((e) and (d)
+    together covered every case; hg-u24 5.15's idle case recorded as
+    expected, not measured);
+  - 1b (a fresh rollback at boot) runs 1-5: plain and hang on hg-deb13,
+    split on hg-deb13, hg-sandbox and hg-u24 6.8, with probes for D14
+    option (b) in runs 3-5; every boot recovered by itself (SSH back in
+    20-21 s, 104 s with the 90 s hang, 195 s in run 1's deadlock);
+  - 1c (the watcher's unit) on systemd 255, 257, 259; 1d (fixed paths)
+    on hg-sandbox.
+- The boot split (D14) is accepted as the direction and written into
+  step 5 (Reboot while armed), with step 7's crash cases.
 - `zig build test` passes.
 
 ## Does not work
@@ -54,21 +49,19 @@ recover fix. Everything else in phase 3 waits for the stop after step 1.
 Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits.
 Relevant now:
 
-- **In v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0; no alpha.2,
-  the maintainer's decision; in `docs/releases/v0.2.0.md`):** `hostgraph recover` removes
-  the pending marker of a rollback that is still running (recover run
-  by hand or by a script during a rollback, `systemctl start
-  hostgraph-recover.service`, `sysinit.target` started again), and of a
-  crashed rollback whose recorded pid a hostgraph process has again
-  (after a second crash during a boot-time resume, the next boot's
-  recover gets the same pid about 6% of the time). If that rollback is then interrupted, nothing resumes it
-  (`docs/notes.md` -> "`recover` removed a live rollback's marker").
-- The boot unit has no start timeout (phase 2): a recovery that hangs
-  hangs every boot. The test machines have no console and no GRUB
-  menu, so `hostgraph.norecover` cannot be used there; phase 3 step 5
-  adds the timeout and a skip of a recovery that hung.
-- A killed supervisor leaves its empty cgroup (`/sys/fs/cgroup/hostgraph/<txid>`);
-  phase 3 step 3 makes the rollback remove it.
+- **In v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0,
+  `docs/releases/v0.2.0.md`):** `hostgraph recover` can remove the
+  pending marker of a rollback that is still running (a manual recover
+  during a rollback, or a reused pid after a power loss during a
+  boot-time resume); if that rollback is then interrupted, nothing
+  resumes it.
+- The boot unit has no start timeout yet (phase 2): a recovery that
+  hangs hangs every boot. The test machines have no console and no GRUB
+  menu, so `hostgraph.norecover` cannot be used there; step 5 adds the
+  timeout, the attempt mark and the split.
+- A killed supervisor leaves its empty cgroup
+  (`/sys/fs/cgroup/hostgraph/<txid>`); step 3 makes the rollback remove
+  it.
 - `test/goal/lockout.sh`'s safety net is transient: a power cycle
   mid-run would boot with the session's ufw rules. It needs a
   persistent boot-time heal before its next run (spec -> Risky work).
@@ -79,30 +72,27 @@ Relevant now:
 
 ## Half-done
 
-- Step 1: 1a on hg-u24 5.15 (output, ka, outage; idle recorded as
-  expected) running. 1b: run 3 (hang, D14 probes) done on hg-deb13 and
-  stopped on a surprise in its leak check (per-boot memory values,
-  notes -> Spike 1b run 3); the split runs on hg-sandbox and hg-u24 6.8
-  wait for the maintainer. hg-deb13 keeps the runs' files in
-  `/var/tmp/hg-spike/1b-runs` (copies in `test/spike/logs/`, not in git).
+Nothing. The test machines are clean (leak checks clean with the spike's
+per-boot ignore list; no pending markers; hg-u24 on its default 6.8).
+The 1b runs' files are kept on the machines in
+`/var/tmp/hg-spike/1b-runs/` (not in git).
 
 ## Next
 
-1. 1b's hang run; 1b on the
-   other targets (each boot: a go).
-2. Spike 1a on hg-u24 5.15; the notes' per-run times; the step 1 report:
-   D13, D14 (boot split as proposed in notes, option (a) or (b) for
-   calls to systemd early, the 90 s timeout, the attempt mark), D17 details, the unit's
-   re-trigger proposal. Then the stop.
-3. Phase 3 from step 2 as approved.
+1. The maintainer's answers to the step 1 report (its Questions).
+2. Phase 3 from step 2 as approved, with D13, D14 and D17 as decided
+   then. Step 5's boot split lands with its scenarios; moving phase 2's
+   resumed rollbacks to the split is its own commit, gated by step 7's
+   crash tests on all four targets.
 
 ## Questions
 
-- Invariant 5's new wording for the boot split (draft in the spec,
-  Decisions -> D14): needs the maintainer's OK on the text.
-- D13 and D17's remaining details, D14's per-call time limit and the
-  late part's ordering: after step 1's report.
-- A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
+In the report (`docs/phases/phase-3.md` -> Report (step 1) ->
+Questions): invariant 5's new text; D13's choices ((e) with (d) at
+90 s, idle limits, a 4 h default maximum where (e) is refused); the
+fixed-path rule for `/var/lib/hostgraph/**`; whether the same-content
+rule becomes global; when `lockout.sh` gets its persistent net. Also: a
+Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run
 

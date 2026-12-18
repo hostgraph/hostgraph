@@ -1876,12 +1876,14 @@ the logs' times and the driver's command times (UTC + 2 h).
 | split experiment (interleaved session, no reboot) | hg-sandbox | 21:40:11 | 21:45:38 (script to 21:40:25, then put back by hand) |
 | `daemon-reload` timing (3 each) | hg-sandbox, hg-deb13, hg-u24 6.8 | 22:21:04 | 22:21:12 |
 | same-content experiment (no reboot) | hg-sandbox | 22:21:26 | 22:21:29 |
-| spike 1a output, ka, outage (boot 5.15 first) | hg-u24 5.15 | 22:23 | (running) |
+| spike 1a output, ka, outage (boot 5.15 first, then back to 6.8) | hg-u24 5.15 | 22:23:08 | 23:14:42 |
 | probe test (no reboot) | hg-sandbox | 22:24:42 | 22:24:49 |
 | spike 1b prepare (hang, probes) | hg-deb13 | 22:25:03 | 22:25:09 |
 | spike 1b reboot (run 3, hang, probes), collect, restore | hg-deb13 | 22:25:17 | 22:27:19 (SSH back 22:27:01) |
 | spike 1b prepare (split, probes) | hg-sandbox | 22:39:15 | 22:39:23 |
 | spike 1b reboot (run 4, split, probes), collect, restore | hg-sandbox | 22:39:30 | 22:40:07 (SSH back 22:39:51) |
+| spike 1b prepare (split, probes) | hg-u24 6.8 | 23:14:52 | 23:15:00 |
+| spike 1b reboot (run 5, split, probes), collect, restore | hg-u24 6.8 | 23:15:02 | 23:15:37 (SSH back 23:15:24) |
 
 Overlaps: spike 1c ran while spike 1a's connections opened, on
 hg-sandbox and on hg-deb13 (1c sets `KillUserProcesses=yes` for about
@@ -1976,6 +1978,20 @@ Timing, hg-u24 (6.8, OpenSSH 9.6p1, ClientAlive 0):
 | (e) stretch 10 -> 600 s after 2 probes | 2 -> 3 in 90 s (one more probe on the old schedule), then none |
 | outage 60 s / 300 s, output | survived; `probes` 0, `lastack` up to 57 s / 295 s |
 | outage 60 s / 300 s, silent | survived; `probes` up to 4 / 27, `lastack` up to 68 s / 306 s |
+
+Timing, hg-u24 (5.15 mainline, the same userspace: OpenSSH 9.6p1,
+ClientAlive 0, 22:23-23:14 Helsinki):
+
+| Case | Result |
+|---|---|
+| idle prompt, sshd closes | not measured: expected as on 6.8 (the same sshd and keepalive settings; the maintainer's call) |
+| output pending, sshd closes | 949 s |
+| (e) 3 unanswered probes, idle prompt / silent command | 41 s / 41 s |
+| (e) count back to 0 | 10-11 s |
+| (e) kernel reset with 30/10/127 | 1329 s |
+| (e) stretch 10 -> 600 s after 2 probes | 2 -> 3 in 90 s, then none |
+| outage 60 s / 300 s, output | survived; `probes` 0, `lastack` up to 57 s / 300 s |
+| outage 60 s / 300 s, silent | survived; `probes` up to 4 / 28, `lastack` up to 68 s / 309 s |
 
 What it means for D13:
 - (e) does not see a loss while output is pending (keepalive does not
@@ -2211,6 +2227,25 @@ the test machines, nothing loads it at boot). Added to the spike's
 per-boot ignore list (the maintainer's rule: kernel values that differ
 between boots are not a surprise); with it the fingerprint is clean.
 Run files: `/var/tmp/hg-spike/1b-runs/20261218T204053Z` on hg-sandbox.
+
+Run 5 (split, probes; hg-u24 6.8, systemd 255, 23:15 Helsinki): SSH
+back 21 s after the reboot command. Early unit 5.62-7.04 s: the rollback
+exit 0 at 6.59 s (1.0 s), the calls 6.67-6.99 s. `ufw` and
+`systemd-sysctl` active at 7.08-7.10 s, `ssh.socket` at 9.79 s
+(`ssh.service` starts on the first connection). Late rollback
+11.34-14.07 s: exit 4, as runs 2 and 4 (this time the daemon's
+`ExecStartPre` wrote `pre.2`). Probes as on hg-deb13 and hg-sandbox.
+Calls: enablement 13-24 ms, `daemon-reload` 229 ms, `--no-block` 9-31
+ms; after `basic.target` (9.88 s): waiting `restart` 104 ms, `start` 67
+ms. Window: 2.8 s to `basic.target`, 3.5 s to the late unit. Leak check:
+`net.ipv4.tcp_mem` and `udp_mem` differed (sized at boot from free
+memory, like `threads-max`), added to the per-boot list; clean with it.
+Run files: `/var/tmp/hg-spike/1b-runs/20261218T211554Z` on hg-u24.
+
+Across runs 3-5 (systemd 255, 257, 259): early calls 7-31 ms,
+`daemon-reload` 200-277 ms, `--no-block` 9-31 ms; waiting calls after
+`basic.target` 23-104 ms; window 1.8-2.8 s to `basic.target`, 2.8-3.5 s
+to the late unit after `multi-user.target`.
 
 **cloud-init does not rewrite the network configuration at boot on the
 test machines:** `/etc/netplan/50-cloud-init.yaml` is dated Dec 8 (the

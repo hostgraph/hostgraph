@@ -648,9 +648,9 @@ details from spike 1b, `docs/notes.md` -> Boot split):
      own time limit; on a timeout or an error the early part skips it,
      records it and leaves it to the late part. A call to systemd never
      fails or delays the file plan.
-     *Measured* (spike 1b run 3, hg-deb13, systemd 257, before
-     `sysinit.target`): enablement calls with `--no-reload` 7-17 ms,
-     `daemon-reload` 200 ms, `stop`/`start --no-block` 15 ms; on running
+     *Measured* (spike 1b runs 3-5, systemd 255, 257 and 259, before
+     `sysinit.target`): enablement calls with `--no-reload` 7-31 ms,
+     `daemon-reload` 200-277 ms, `stop`/`start --no-block` 9-31 ms; on running
      systems `daemon-reload` 0.22-0.31 s with 294-456 units (all three
      targets). *Proposed limit:* 5 s per call, 10 s for `daemon-reload`
      (25-50 times the measured values, room for hosts with thousands of
@@ -673,14 +673,14 @@ details from spike 1b, `docs/notes.md` -> Boot split):
   resumes the rollback.
 - **Late** (proposed): unit actions in a unit ordered after
   `basic.target`, with nothing ordered after it; the `.deb` reinstall
-  and the dpkg checks after `multi-user.target`. *Measured* (run 3): a
-  oneshot unit after `basic.target`, wanted by `multi-user.target`,
-  started with the system still "starting"; its waiting `systemctl
-  restart` of an sshd unit took 35 ms and a waiting `systemctl start`
-  of another unit 23 ms, no deadlock. The window between the parts:
-  2.6 s from the early part's end to `basic.target`, 2.9 s to the late
-  unit after `multi-user.target` (every boot job had waited behind the
-  hang). *Proposed limit for the late part's calls:* 30 s per waiting
+  and the dpkg checks after `multi-user.target`. *Measured* (runs
+  3-5): a oneshot unit after `basic.target`, wanted by
+  `multi-user.target`, started with the system still "starting"; its
+  waiting `systemctl restart` of an sshd unit took 35-104 ms and a
+  waiting `systemctl start` of another unit 23-68 ms, no deadlock. The
+  window between the parts: 1.8-2.8 s from the early part's end to
+  `basic.target`, 2.8-3.5 s to the late unit after `multi-user.target`
+  (run 3: 2.6 / 2.9 s, every boot job had waited behind the hang). *Proposed limit for the late part's calls:* 30 s per waiting
   call (an ordinary unit's start can take seconds), 10 s for
   `daemon-reload`. Access first: `daemon-reload`, then the ssh
   units and the units behind restored access files, each call with its
@@ -1576,3 +1576,223 @@ For each part:
 - what surprised you: systemd (transient units, timers, logind),
   sshd, kernels, dpkg;
 - anything in `CLAUDE.md` that is now wrong.
+
+## Report (step 1)
+
+Step 1 ran on 2026-12-18 (times Europe/Helsinki). Every number below
+comes from `docs/notes.md` -> "Phase 3 step 1: runs and spikes", which
+also has the per-run timeline. Test scripts only, plus one phase 2 bug
+fix (approved): no phase 3 product code.
+
+### Runs
+
+`test/remote.sh all`, leak checks clean on every target:
+
+| Target | before the fix (pass/fail/skip) | with the recover fix |
+|---|---|---|
+| hg-sandbox (7.0) | 85 / 0 / 0 | 86 / 0 / 0 |
+| hg-u24 (6.8) | 83 / 0 / 2 | 84 / 0 / 2 |
+| hg-u24 (5.15) | 82 / 0 / 3 | 83 / 0 / 3 |
+| hg-deb13 (6.12) | 83 / 0 / 2 | 84 / 0 / 2 |
+
+The one new scenario is `rb-recover-live`.
+
+Rollback crash test (sysrq b, phase 2's boot unit, no start timeout),
+every iteration `ok`, every end state identical to an uninterrupted
+rollback:
+
+| Target | full | `CRASH_TO=1` | with the fix |
+|---|---|---|---|
+| hg-u24 6.8 | 37 | 21 | |
+| hg-u24 5.15 | 39 | 19 | |
+| hg-deb13 | 40 | 19 | 36 (full) |
+
+175 iterations before the fix; the counts per kind (failpoints 13 each,
+random, reruns, ended first, no binary, chained) are explained in
+notes. The lockout run with SSH really cut (hg-sandbox, 18:31): ok,
+neither stage of the safety net fired, the table added outside the
+session survived.
+
+### What surprised
+
+- **A phase 2 bug: `hostgraph recover` removed a live rollback's
+  pending marker** (spike 1b run 1). It decided without the rollback
+  lock. Reachable by a manual `recover` during a rollback, or at boot
+  by a reused pid after a power loss during a boot-time resume (about
+  6% of such boots). Fixed (recover takes the lock first), scenario
+  `rb-recover-live`; no alpha.2 (maintainer), listed for v0.2.0.
+- **`systemctl restart` before `sysinit.target` deadlocks**, as the
+  spec expected: run 1's `.deb` reinstall (postinst,
+  `deb-systemd-invoke`) waited for `sysinit.target`, which waited for
+  the boot unit, until the 180 s timeout. And a start job before
+  `sysinit.target` pulls `sysinit.target`'s wants in again: that is how
+  recover was started a second time.
+- **The boot's start jobs are queued at PID 1's startup**, before any
+  boot unit runs: a link removed early cancels nothing, even after a
+  `daemon-reload` (a disabled unit started); a unit file or drop-in put
+  back early is not in effect until a `daemon-reload`. Only `stop
+  --no-block` cancels a queued start (runs 3 and 4).
+- **The split's own effect** (runs 2 and 4): with the early part
+  making no unit calls, the boot started the session's daemon from its
+  link, and the daemon wrote into a directory the late part then had to
+  keep (exit 4). Decided: option (b).
+- **Kernel values differ between plain boots**: `kernel.threads-max`,
+  `user.max_*_namespaces`, `net.ipv4.tcp_mem` and `udp_mem` (derived
+  from the memory available at boot, which varies by about 100 KB),
+  and `nf_conntrack`'s keys on a long-running machine (the module
+  loaded by earlier ufw tests, gone after a reboot). In the spike's
+  per-boot ignore list.
+- **sshd**: the Verda image appends `ClientAliveInterval 120` to
+  Debian 13's `sshd_config` (Debian's default is 0); stock Ubuntu 24.04
+  and 26.04 and Debian 13 never notice a silent peer by themselves. A
+  channel over a ControlMaster connection runs under the master's
+  per-connection process (its start time is the master's).
+- **Kernels**: a netfilter drop in the sender's output hook is not a
+  loss (the stack retransmits, keepalive sees nothing): spike 1a drops
+  at the receiver on both ends (notes -> Kernel quirks).
+- **logind**: `KillUserProcesses=yes` never kills root's processes
+  while `KillExcludeUsers` is empty; it must be non-empty without root.
+- **No console on the test machines** (Verda), no GRUB menu: every
+  risky run is now built to recover by a power cycle from the panel;
+  `hostgraph.norecover` is no way out there.
+- **Boot pids repeat** (hg-deb13: recover's pid 545-578 in most of 97
+  boots): a pid alone never identifies a process across boots.
+- Not a surprise but recorded: cloud-init did not rewrite
+  `/etc/netplan/50-cloud-init.yaml` at any boot today (dated Dec 8).
+
+### D13: sshd and a silent peer (spike 1a)
+
+| Case | hg-sandbox 7.0 | hg-u24 6.8 | hg-u24 5.15 | hg-deb13 6.12 |
+|---|---|---|---|---|
+| ClientAlive (interval/count) | 0/3 | 0/3 | 0/3 | 120/3 (image) |
+| idle prompt, sshd closes | 8053 s (kernel keepalive) | 8029 s | expected as 6.8 (same sshd, same keepalive; not measured) | 478 s (ClientAlive) |
+| output pending, sshd closes | 954 s (`tcp_retries2`) | 956 s | 949 s | 941 s |
+| (e) 3 unanswered probes, idle / silent command | 40 / 39 s | 39 / 39 s | 41 / 41 s | 40 / 39 s |
+| (e) count back to 0 | 9-10 s | 9-11 s | 10-11 s | 10-11 s |
+| (e) kernel reset at 30/10/127 | 1326 s | 1327 s | 1329 s | not reached (ClientAlive first) |
+| (e) `KEEPINTVL` stretched after 2 probes | holds the reset off | holds | holds | not measured |
+| outages 60 s / 300 s, output and silent | all survived | all survived | all survived | all survived |
+| (d) on 300 ms + 20 % loss, healthy | `lastack` up to 71 s | | | |
+
+(e) worked on every target (`pidfd_getfd` on `ptrace_scope` 1 and 0,
+`EPERM` cleanly as an unprivileged user), changed nothing on a healthy
+connection, and its old values were read and put back exactly. It does
+not see a loss while output is pending (keepalive does not run with
+data in flight), nor a silent command under sshd's ClientAlive (its
+messages are data): (d) sees both. Together they covered every case
+on every target.
+
+Proposals:
+- **adopt (e)**, with (d), as step 5 describes;
+- **idle default**: no idle limit at the prompt where (e) is set (it
+  covers the prompt in about 40 s); 30m only for shells without a login
+  socket;
+- **(d)'s threshold: 90 s** without an ACK for unacked output (it
+  reached 71 s on a healthy link with 20 % loss each way; it only
+  starts a `loss` clock, which the next ACK cancels);
+- **shells where (e) is refused or no login socket is found**: a
+  default maximum duration of 4 h, printed at the start, `--max` to
+  change it; the silent-command row is otherwise uncovered there.
+
+### D14: the boot split (spike 1b), the watcher's unit (1c), fixed paths (1d)
+
+**The boot split: accepted** (step 5 -> Reboot while armed; notes ->
+Boot split): one rollback transaction in two parts split by kind, the
+whole file plan early, then systemd calls that never wait for a job
+(option (b)), everything that runs a program late; the attempt mark
+and its retry rule; 90 s; the verdict "changed after the rollback put
+it back"; `rollback.sh --pending` late; the same rule for phase 2's
+resumes.
+
+The boots (one-shot armed, each with a "go"):
+
+| Run | Target | Mode | Early part | SSH back | Late part |
+|---|---|---|---|---|---|
+| 1 | hg-deb13 (systemd 257) | plain, 180 s | files in 1.3 s, then the reinstall's deadlock until the timeout (184 s) | 195 s | rollback interrupted (the recover bug) |
+| 2 | hg-deb13 | split | 0.5 s (5 actions) | 20 s | exit 4: the session's daemon wrote `main.2` in between |
+| 3 | hg-deb13 | hang, 90 s, probes | SIGSTOP at 5.0 s, SIGTERM at 94.5 s (recorded), killed | 104 s | `recover` exit 0, as before the session |
+| 4 | hg-sandbox (259) | split, probes | 1.0 s + calls 0.4 s | 21 s | exit 4, as run 2 |
+| 5 | hg-u24 6.8 (255) | split, probes | 1.0 s + calls 0.4 s | 21 s | exit 4, as run 2 (`pre.2`) |
+
+Probes (runs 3-5), in the product's order (files, enablement calls with
+`--no-reload`, one `daemon-reload`, `--no-block` jobs):
+
+| Check | Result |
+|---|---|
+| drop-in put back early | not in effect until the reload (`NeedDaemonReload=yes`, the session's `ExecStart`); after it, the restored one ran |
+| link removed early | the queued start job stays, even after the reload; the unit started though disabled |
+| binary removed early | 203/EXEC, unit left failed |
+| `disable` + `stop --no-block` | queued job cancelled, unit never active |
+| masked sshd unmasked, enabled, `start --no-block` | up in the same boot, banner answered |
+| call times before `sysinit.target` | enablement 7-31 ms, `daemon-reload` 200-277 ms, `--no-block` 9-31 ms |
+| waiting calls after `basic.target` | `restart` of an sshd unit 35-104 ms, `start` 23-68 ms, no deadlock |
+| window between the parts | to `basic.target` 1.8-2.8 s, to the late unit after `multi-user.target` 2.8-3.5 s |
+
+Proposed limits (step 5): 5 s per early call, 10 s for
+`daemon-reload`, 30 s for all early calls together; late: 30 s per
+waiting call, 10 s for `daemon-reload`. Late unit actions after
+`basic.target`, the reinstall and dpkg checks after `multi-user.target`.
+
+**The unit re-trigger** (the recover fix): keep
+`hostgraph-recover.service` startable again; with the lock a second
+start is harmless, and the early part starts no job that could start
+it again.
+
+**The watcher's unit (1c), the same on systemd 255, 257 and 259:**
+`systemd-run --unit hostgraph-try-<id> -p Restart=on-failure
+--collect`. It restarts after `kill -9`, survives the end of the login
+that started it (also with `KillUserProcesses=yes`), is seen by
+`is-active` from another login, and with `--collect` its name is free
+again after a failure (without it: "already loaded" until
+`reset-failed`). `NetworkNamespacePath=` works (tests only).
+
+**Fixed paths (1d):** with `--state-dir` elsewhere, a session can
+create, change or remove entries under `/var/lib/hostgraph/pending/`,
+and its rollback would undo them (every path class `system`). Proposed
+rule, whatever the state dir: `/var/lib/hostgraph/**` guarded, never
+restored, record-only (needs the OK: invariant 10).
+
+### D17: remaining details
+
+- **The 30 s unit-stop limit**: keep 30 s, the same as the late part's
+  waiting calls; a stop that times out is reported, the rollback goes
+  on.
+- **The late part when the early part had conflicts**: it evaluates
+  every step again; a step the early part skipped as a conflict is a
+  conflict again, reported once (not twice); a step it skipped
+  because a filesystem was not mounted is done late; access objects
+  were already forced early (D17), so nothing waits for the late part.
+- **The ssh reload under `ssh.socket`** (both Ubuntu targets; the
+  port comes from `sshd-socket-generator`, which reads `sshd_config`):
+  proposed after a forced sshd file: `daemon-reload` (the generator
+  runs again), then `restart ssh.socket` only when its `Listen` changed,
+  else `reload ssh.service` when active. Not measured in step 1; step
+  5's scenario 1 (an `ssh.socket` drop-in, or ssh masked) checks it.
+- **Access candidates**: yes to `/etc/sysctl.conf` and
+  `/etc/sysctl.d/**` (runs 2 and 4: `systemd-sysctl` became active
+  within 0.1 s after the early part, with the files it restored); no to
+  `/etc/cloud/cloud.cfg.d/**` (no boot today rewrote the netplan file).
+
+### Questions
+
+1. Invariant 5's new wording (spec, Decisions -> D14): OK on the text?
+2. D13: adopt (e) with (d) at 90 s; no idle limit where (e) is set, 30m
+   without a login socket; 4 h default maximum where (e) is refused?
+3. The fixed-path rule for `/var/lib/hostgraph/**` (invariant 10)?
+4. The same-content rule ("same content, only times differ, counts as
+   done") is scoped to the late part's recheck. Should it become
+   global? I would keep phase 2's rule for user-run rollbacks: there a
+   rewrite with new times is someone's change after the session, and
+   the user can still `--force`.
+5. `test/goal/lockout.sh` needs its persistent net before its next run
+   (Risky work); I will add it in step 8 unless you want it earlier.
+
+### `CLAUDE.md`
+
+Wrong now: invariant 5's boot behaviour (after the OK above; today it
+still says the unit runs `rollback.sh --pending` and implies no time
+limit). To add with step 5: the pitfalls "`systemctl start` before
+`sysinit.target`", "the boot's start jobs are queued at PID 1's
+startup", "recover takes the rollback lock". For step 11: the session
+end line and `show` count originals differently (6 vs 15, spec step
+11).
