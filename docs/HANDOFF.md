@@ -3,16 +3,21 @@
 ## Phase
 
 Phase 2 (rollback) is done and accepted: part 2a (steps 1–8, file
-rollback) and part 2b (steps 9–15 and the supervised reinstall). Between
-phases: v0.1.0-alpha.1 is tagged (annotated tag, not on `main`: see
-Half-done) and its artifacts are built by `scripts/release.sh`; the
-repository is not pushed yet (no remote; it goes to
-github.com/hostgraph/hostgraph). The history was
-rewritten before the first push (provider name, a test machine's host
-name, author e-mail: the GitHub noreply address, also this clone's
-`user.email`); `.git/filter-repo/commit-map` maps old hashes to new.
-Phase 3 is drafted in `docs/phases/phase-3.md` (status: draft, not
-approved; decisions D12–D23 open). No phase 3 code exists.
+rollback) and part 2b (steps 9–15 and the supervised reinstall).
+v0.1.0-alpha.1 is published on GitHub (github.com/hostgraph/hostgraph)
+with its binary, by the maintainer; its tag stays where it is. The
+history was rewritten before the first push (provider name, a test
+machine's host name, author e-mail: the GitHub noreply address, also
+this clone's `user.email`); `.git/filter-repo/commit-map` maps old
+hashes to new.
+
+Phase 3 is specified in `docs/phases/phase-3.md`, revised after the
+maintainer's first review; status draft, not approved. Decided: D12,
+D15 and D16 (with the review's changes), D18–D23. Open until step 1's
+spikes: D13, D14, D17's remaining details. Phase 3 is parts 3a and 3b
+(v0.2.0 at the end); kernel modules, mounts and tc are out of it
+(`docs/notes.md` -> Kernel modules, mounts and tc: a proposal). No
+phase 3 code exists.
 
 ## Works
 
@@ -65,20 +70,15 @@ Limits and each section's limits. Relevant now:
   not covered); background processes a session leaves running are not
   stopped (and keep the session open); `docker run` containers are
   dockerd's, outside the session.
-- Risk zone: changes a daemon makes outside the zone (default `/etc`)
-  have no original. A crash before the session's first rescan leaves its
-  `external` events unrecorded. The first session after a boot pays
-  about 0.5 s (cold cache).
+- Risk zone: a daemon's changes outside it (default `/etc`) have no
+  original; a crash before the first rescan loses its `external` events.
 - Network: physical links, multipath, encap and nhid routes, and
   redefined ipset sets are reported, not put back. A crashed session's
   network changes are not known, and nothing is done after a reboot. A
   rollback of a rollback does not put network changes back.
-- Supervised reinstall: `rollback.sh` runs the reinstall unsupervised.
-  A rollback of a rollback interrupted between its parts and itself is
-  not resumed at boot (`recover` prints the command).
-- `rollback.sh` cannot hold dpkg's locks. A hard link's other names that
-  the session never named are not restored. `rollback.sh --to N`
-  followed by a full `rollback.sh` is a dead end without the binary.
+- `rollback.sh` runs the reinstall unsupervised and cannot hold dpkg's
+  locks; `rollback.sh --to N` then a full `rollback.sh` is a dead end
+  without the binary. A hard link's unnamed other names are not restored.
 - `syncfs` barriers flush whole filesystems (D10); one barrier per
   removed directory makes the apache2 rollback 10.9 s on Debian 13.
   `rollback.sh` is slow on big plans (70–165 s for the crash workload).
@@ -86,44 +86,45 @@ Limits and each section's limits. Relevant now:
 
 ## Half-done
 
-Nothing in the code. Not pushed. **The tag v0.1.0-alpha.1 is not on
-`main`**: it points at a commit titled "Usage: line break after hostgraph
-end; build.zig.zon version 0.1.0-alpha.1" whose README is the long one,
-while `main` holds a different commit with the same title that moved
-most of the README into `docs/guide.md`, followed by the commit that
-shows the demo as a GIF (`docs/assets/hostgraph-demo.gif`, 3 MB, in
-git). The tagged README still has the video placeholder (`REPLACE-ME`).
-Re-tag on `main` (and rebuild the release artifacts) before the push.
+Nothing in the code. The tag v0.1.0-alpha.1 points at a commit beside
+`main` (same title as `main`'s "Usage: line break after hostgraph end;
+build.zig.zon version 0.1.0-alpha.1", with the long README); `main`
+moved most of the README into `docs/guide.md` and shows the demo as a
+GIF (`docs/assets/hostgraph-demo.gif`). Published as it is; not to be
+re-tagged (maintainer).
 
 ## Next
 
-1. The maintainer reviews `docs/phases/phase-3.md` and decides D12–D23
-   (D14 and D17 touch invariant 1 and D4).
-2. If the maintainer re-tags v0.1.0-alpha.1 on `main` (Questions),
-   rebuild `zig-out/release/`; push `main` and the tag; upload the
-   artifacts to the GitHub release; enable private vulnerability
-   reporting; upload `docs/assets/social-preview.png` as the social
-   preview.
-3. Phase 3 step 1, no code: `test/remote.sh all` on HEAD; the crash test
-   (full and `CRASH_TO=1`) on hg-u24@default, hg-u24@5.15 and hg-deb13
-   (only hg-sandbox ran it after the directory rule); the lockout run
-   with SSH cut showing the outside table surviving (agreed window).
-4. Then phase 3 from step 2 as approved.
+1. Phase 3 step 1 (no product code; test scripts in `test/spike/`):
+   - `test/remote.sh all` on HEAD; the crash test (full and
+     `CRASH_TO=1`) on hg-u24@default, hg-u24@5.15 and hg-deb13 (only
+     hg-sandbox ran it after the directory rule); the lockout run with
+     SSH cut showing the outside table surviving (agreed window);
+   - spikes 1a (sshd and a silent peer, TCP_INFO, keepalive on the
+     login socket), 1b (a fresh rollback at boot; reboots, agreed time
+     for the first), 1c (`systemd-run` with `NetworkNamespacePath`),
+     1d (`/var/lib/hostgraph/**` under another `--state-dir`).
+   Then the review stop: numbers for D13, D14, D17.
+2. Phase 3 from step 2 as approved.
+3. On GitHub, if not done yet: private vulnerability reporting
+   (SECURITY.md relies on it), `docs/assets/social-preview.png` as the
+   social preview.
 
 ## Questions
 
-- Phase 3's decisions D12–D23 (`docs/phases/phase-3.md` -> Decisions to
-  make), including containers a session starts with `docker run`
-  (recommended: reported as not covered) and which release closes the
-  phase.
-- The tag v0.1.0-alpha.1 is off `main` (Half-done): re-tag on `main`?
-  Recommended, before the push.
+- D13, D14 and D17's remaining details (`docs/phases/phase-3.md` ->
+  Decisions -> Open until step 1), after step 1's numbers.
+- D23's remaining point: a step running `docker run|start|compose up`
+  or `podman run` listed as not covered (recommended).
+- `CLAUDE.md` still says nothing is pushed anywhere and the clone has no
+  remote; the alpha is on GitHub. Fix the wording, and add the remote?
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run
 
-From `/home/dev/hostgraph` on the driver server, the main and only copy
-(no remote; nothing is pushed anywhere yet):
+From `/home/dev/hostgraph` on the driver server, the main copy (no
+remote configured in it; the alpha was published to GitHub by the
+maintainer):
 
 ```
 zig build                     # zig-out/bin/{hostgraph,hgr,hg-testhelper}; -Dversion=X

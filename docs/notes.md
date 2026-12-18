@@ -1436,6 +1436,9 @@ Next points here); 1-6 in the order the maintainer named them:
    `final` beneath a later-renamed directory).
 8. Kernel modules, mounts and tc qdiscs: recorded and rolled back like
    sysctl and the firewall (added by the maintainer before the alpha).
+   **Not in phase 3** (maintainer, phase 3 review): not in the roadmap,
+   never decided for a phase; proposal below (Kernel modules, mounts
+   and tc: a proposal).
 9. Processes the session left running are stopped by rollback, not only
    systemd units (added by the maintainer before the alpha).
 
@@ -1509,6 +1512,53 @@ The rest of what is not covered is in Known gaps below and in
 
 Dropped: concurrent syncs (proposal item 3), revisited at steps 9 and 10
 (D10): not needed.
+
+### Kernel modules, mounts and tc: a proposal (not scheduled)
+
+Drafted as part 3c of the phase 3 spec and taken out at its review: it
+is in no roadmap row and was never decided for a phase. Kept here as a
+starting point; nothing below is approved. The README lists it under
+"Later".
+
+**Measure first.** On each target: the cost of snapshotting
+`/proc/modules` (and `/sys/module/*/parameters`),
+`/proc/self/mountinfo` and `tc -j qdisc|class|filter show`, and what an
+apt run, a `docker` start and a `mount` of a test image add.
+
+**Capture and snapshots.**
+- Notify `init_module`, `finit_module`, `delete_module` (attribution
+  events, like `net`) and the mount family: `mount`, `umount2`,
+  `fsmount`, `move_mount`, `open_tree`, `mount_setattr`, `fsconfig`.
+  None is notified today. Every new notified syscall gets an e2e
+  scenario and a measured cost; anything newer than 5.15 is detected at
+  runtime.
+- tc changes already arrive as `net` events (netlink route); `tc` joins
+  the network snapshot (`net/*.txt`), per link.
+- Modules the kernel autoloads for the session (an nft expression, a
+  filesystem) show in the snapshots' diff, attributed to a step by
+  time, like D6.
+
+**Rollback.**
+- Modules the session loaded: `modprobe -r` after the network and file
+  steps when nothing uses them (refcount 0), else reported. Modules it
+  removed: loaded again with their parameters, before the network steps
+  (a firewall may need them).
+- Mounts the session added: unmounted after the file steps beneath them
+  (those steps need the mount); a busy mount is a conflict, never a lazy
+  unmount. Mounts it removed: mounted again from the snapshot (source,
+  type, options) before the file steps, only in the session's boot.
+  Persistent ones come back through `/etc/fstab`, a file.
+- tc: with the network, as one more object kind, only in the session's
+  boot.
+- `not_covered_cmds` (`src/rollback/model.zig`) shrinks; `rollback.sh`
+  mirrors it (`modprobe`, `mount`, `umount`, `tc`).
+
+**Tests** on test-only objects: `rb-module` (a module no target loads
+by default, e.g. `nlmon` or `dummy`, checked on each), `rb-mount` (a
+loop image and a tmpfs under `/var/tmp/hg-e2e`), `rb-tc` (qdiscs on a
+dummy link in a namespace), and modules, mounts and tc in the crash
+workload. Risk: a wrong `modprobe -r` or `umount` can take a machine
+down, so the first runs need an agreed time.
 
 ## Landlock spike (step 9)
 

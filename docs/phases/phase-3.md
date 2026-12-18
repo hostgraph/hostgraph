@@ -3,10 +3,11 @@
 Read `CLAUDE.md` and `docs/HANDOFF.md` first. Phase 2 put the host back
 when a person asked. Phase 3 does it when no one can: a change made with
 `hostgraph try --confirm 5m` rolls back unless someone confirms it in
-time from a working login, or when a health check keeps failing. That
+time from a new SSH login, or when a health check keeps failing. That
 includes the case the project exists for: the change cut the SSH
 connection. Phase 3 also adds `hostgraph blame`, and it closes what
-phase 2 deferred (`docs/notes.md` -> Deferred to phase 3, items 1–9).
+phase 2 deferred (`docs/notes.md` -> Deferred to phase 3, items 1–7 and
+9; item 8, kernel modules, mounts and tc, is not in this phase).
 
 The unattended path is held to the same standard as the attended one:
 an unattended rollback that is unsure says why, in the journal and on
@@ -14,43 +15,59 @@ the console, and never guesses. What differs is what comes first:
 **getting the operator back in comes before completeness** (phase 2, D4
 and the deferred list), so conflicts are handled differently (D17).
 
-The phase has three parts, each with its own "Done when":
+The phase has two parts, each with its own "Done when":
 
-- **3a, try and confirm**: the deadline and who enforces it, unattended
-  rollback, health checks, leftover processes, the boot unit's own
-  binary. It is the promise in the README's "Coming next".
+- **3a, try and confirm**: the deadline and who enforces it, detecting
+  a lost connection, unattended rollback, health checks, leftover
+  processes, the boot unit's own binary. It is the promise in the
+  README's "Coming next".
 - **3b, blame and the deferred work**: `blame`, the `show` changes
   the demo asked for, network rollback of crashed sessions, parallel
   snapshots, fewer `syncfs` barriers, `final` beneath renamed
-  directories, conflict wording, crash tests part 3, the release.
-- **3c, kernel state** (scope to be decided, D23): kernel modules,
-  mounts and tc qdiscs, recorded and rolled back like sysctl and the
-  firewall.
+  directories, conflict wording, crash tests part 3, release v0.2.0.
 
-3b starts after 3a is done and reviewed; 3c after 3b.
+3b starts after 3a is done and reviewed.
 
-Out of scope: `dry` mode and config validators (`nginx -t`, `sshd -t` as
-a plan check: phase 4), agents, policies and MCP (phase 5), kernel and
-boot changes and a deadline that survives a planned reboot (phase 6),
-host-wide recording (phase 7). Containers that dockerd starts stay
-outside the session (D23). If one of these looks necessary, write it
-down in `docs/notes.md` and ask.
+Out of scope:
+- `dry` mode and config validators (`nginx -t`, `sshd -t` as a plan
+  check: phase 4);
+- agents, policies and MCP (phase 5);
+- kernel and boot changes, and a deadline that survives a planned
+  reboot (phase 6);
+- host-wide recording (phase 7);
+- kernel modules, mounts and tc qdiscs: not in the roadmap row. The
+  proposal is in `docs/notes.md` -> Kernel modules, mounts and tc;
+- containers that dockerd starts (D23).
 
-**Status: draft, not approved.** The decisions D12–D23 at the end are
-open questions with a recommendation each. Phase 2's D1–D11 stand; D17
-changes D4 for unattended rollbacks only, and D14 adds a write-ahead
-rule, so both need the maintainer's OK before code.
+If one of these looks necessary, write it down in `docs/notes.md` and
+ask.
 
-**Review stops.** Stop and report after step 1 (the baseline runs),
-after step 6 (real output of `try` confirmed, expired, cut off
-silently and failing a check, on hg-sandbox, in a network namespace), and after the first run
-of the 3a lockout Goal (step 8, on hg-deb13 only). Continue after the
-maintainer's OK.
+**Status: draft, not approved.** Decided by the maintainer at the first
+review:
+- approved: D12, D18, D19, D20, D21, D22;
+- approved with changes, worked in below: D15 and D16;
+- decided: D23.
+
+Open until step 1's numbers and this revision are reviewed: D13
+(including the idle default), D14, and D17's remaining details. Phase
+2's D1–D11 stand. D17 changes D4 for unattended rollbacks only, and D14
+adds a write-ahead rule, so neither lands without the maintainer's OK.
+
+**Review stops.** Stop and report:
+- after step 1: the baseline runs and the four spikes, whose numbers
+  decide D13, D14 and D17;
+- after step 6: real output of `try` confirmed, expired, cut off
+  silently and failing a check, on hg-sandbox, in a network namespace;
+- after the first run of the 3a lockout Goal (step 8, on hg-deb13
+  only).
+
+Continue after the maintainer's OK.
 
 ## Goal
 
 The sessions below are **proposed output**, written for this spec; none
 of it has run. Step 8 replaces them with real output, as phase 2 did.
+Times are local (CET); txids are UTC.
 
 ### 3a
 
@@ -59,32 +76,38 @@ A change confirmed from a new connection:
 ```
 $ ssh root@web1
 # hostgraph try --confirm 5m -- apt-get install -y nginx
+hostgraph: checks before the session: ssh, units: passed.
 hostgraph: session 20270111T101502.114Z-a1b2c3 started (short id a1b2c3).
-hostgraph: when it ends, confirm it within 5m from a new login, or it is rolled back.
+hostgraph: when it ends, confirm it within 5m from a new SSH login, or it is rolled back.
 ...
 hostgraph: session a1b2c3 ended: 1 step with changes, 16 originals saved.
 hostgraph: checks passed: ssh, units.
-hostgraph: a1b2c3 rolls back at 11:21:41 unless confirmed. From a NEW login, run:
+hostgraph: a1b2c3 rolls back at 11:21:41 unless confirmed. From a NEW SSH login, run:
 hostgraph:   hostgraph confirm a1b2c3
 
 $ ssh root@web1                       # a second connection: this is the test
 # hostgraph confirm a1b2c3
 hostgraph: checks passed: ssh, units.
-hostgraph: a1b2c3 confirmed (login from 203.0.113.7, newer than the change).
+hostgraph: a1b2c3 confirmed (SSH login from 203.0.113.7, newer than the change).
 hostgraph: it stays as it is; 'hostgraph rollback a1b2c3' still undoes it.
 ```
+
+From the old connection, from the host itself, or over a ControlMaster
+connection opened before the change, `confirm` refuses and says why
+(D15).
 
 The lockout, over SSH:
 
 ```
 # hostgraph try --confirm 3m
+hostgraph: checks before the session: ssh, units: passed.
 hostgraph: session 20270111T102230.008Z-c4d5e6 started (short id c4d5e6).
-hostgraph: when it ends, confirm it within 3m from a new login, or it is rolled back.
+hostgraph: when it ends, confirm it within 3m from a new SSH login, or it is rolled back.
 [hgr c4d5e6] # ufw default deny incoming && ufw --force enable
 [hgr c4d5e6] # exit
 hostgraph: session c4d5e6 ended: 1 step with changes, 3 originals saved.
 hostgraph: checks passed: ssh, units.
-hostgraph: c4d5e6 rolls back at 11:26:02 unless confirmed. From a NEW login, run:
+hostgraph: c4d5e6 rolls back at 11:26:02 unless confirmed. From a NEW SSH login, run:
 hostgraph:   hostgraph confirm c4d5e6
 ```
 
@@ -113,17 +136,18 @@ shell still open:
                                                (the terminal freezes)
 ```
 
-Nothing ends the session: sshd may not notice a silent peer for a
-long time (to be measured, step 5). The shell's idle limit (D13) runs
-out after no line has been typed for `--idle` (default 10m, warned in
-the terminal 60 s before). The session is then ended and rolled back
-unattended, and a new connection works.
+sshd may not notice a silent peer for a long time (spike 1a measures
+it). Hostgraph notices it itself, by one of the signals of step 5
+(D13): here the idle limit, since the shell is at its prompt. It then
+ends the session as a hangup would, and the clock runs. Three minutes
+later the unattended rollback starts, and a new connection works.
 
 A health check fails before the deadline:
 
 ```
 # hostgraph try --confirm 10m --check 'curl -fsS http://localhost/' -- \
     sh -c "sed -i 's/listen 80/listen 8080/' /etc/nginx/sites-enabled/default && systemctl reload nginx"
+hostgraph: checks before the session: ssh, units, curl -fsS http://localhost/: passed.
 ...
 hostgraph: session e7f8a9 ended: 1 step with changes, 1 original saved.
 hostgraph: check failed: curl -fsS http://localhost/ (exit 7), 1 of 3
@@ -133,9 +157,10 @@ rolled back e7f8a9: 2 steps done, 0 already done, 0 skipped, 0 failed; 1 path ve
 ```
 
 Afterwards nginx listens on 80 again. If the machine reboots while a
-transaction waits for its confirmation (crash, power loss, or the
-operator resetting a locked-out machine from the provider's console),
-the boot unit rolls it back before networking and sshd start.
+transaction waits for its confirmation, the boot unit rolls it back,
+the parts that need access first (spike 1b decides the split). The
+reboot can be a crash, a power loss, or the operator resetting a
+locked-out machine from the provider's console.
 
 ### 3b
 
@@ -160,10 +185,16 @@ summary that fits a 24-row terminal (D22).
 
 ## Part 3a: try and confirm
 
-### 1. Phase 2's open runs (no code)
+### 1. Phase 2's open runs and four spikes (no product code)
 
-These ran only on part of the matrix after the last capture and plan
-changes. A failure here is fixed before anything else.
+Test scripts only (`test/spike/*.sh`, kept in the repository); nothing
+in `src/`. A failure in the runs is fixed before anything else. The
+spikes' numbers and proposals go to `docs/notes.md`, and the review
+stop after this step decides D13, D14 and D17's remaining details on
+them.
+
+**Runs.** These ran only on part of the matrix after the last capture
+and plan changes.
 
 - `test/remote.sh all` on the current HEAD (the last full run predates
   `--version`; HANDOFF says so).
@@ -172,10 +203,100 @@ changes. A failure here is fixed before anything else.
   directory stays at its final name) and the daemon-entries change, it
   has run only on hg-sandbox. Sysrq crashes: approval as in phase 2.
 - The lockout run with SSH really cut, showing that a table added
-  outside the session survives on a real host (HANDOFF Next 4). Agreed
+  outside the session survives on a real host (HANDOFF Next). Agreed
   time, console.
 
-Record the results in `docs/notes.md`.
+**Spike 1a: sshd and a silent peer (for D13 and D15).** On every
+target, in a network namespace. A second sshd runs in the namespace,
+on a test port, with the target's own `sshd_config` and drop-ins; the
+client runs in the host namespace, across a veth. Nothing touches the
+host's sshd or network.
+
+- *Survey:*
+  - the OpenSSH version;
+  - the per-connection process: its name (`sshd` up to 9.7,
+    `sshd-session` from 9.8, `sshd: root@pts/0`, ...) and its place
+    between the listener and the shell;
+  - where a new channel over a ControlMaster connection lands;
+  - `sshd -T`'s `clientaliveinterval`, `clientalivecountmax` and
+    `tcpkeepalive`, and the kernel's `tcp_keepalive_*` and
+    `tcp_retries2`;
+  - whether `ssh.socket` activation is on, and whether a generator
+    derives its port from `sshd_config` (Ubuntu 24.04+: verify).
+- *Timing:* after an nft rule in the namespace drops the client's
+  packets both ways, how long until sshd closes the connection and the
+  shell gets SIGHUP:
+  - at an idle prompt;
+  - with output pending (`while sleep 1; do date; done`).
+
+  Cap 150 min per case; the targets run in parallel.
+- *Signals for option (d):* the login socket's `TCP_INFO`
+  (`tcpi_unacked`, `tcpi_last_ack_recv`, `tcpi_retransmits`,
+  `tcpi_backoff`), read every 5 s through `sock_diag`, from outside
+  sshd, in both cases. Report how soon "unacked output, no ACK for N s"
+  is certain, and whether it ever fires on a healthy but slow link
+  (`tc netem` delay and loss on the veth).
+- *Option (e):* `pidfd_getfd` of the login socket, then
+  `SO_KEEPALIVE`, `TCP_KEEPIDLE` 30, `TCP_KEEPINTVL` 10 and
+  `TCP_KEEPCNT` 3 on it. Report:
+  - the time to detection at an idle prompt and during a silent
+    command;
+  - what sshd does when the socket errors;
+  - that nothing changes on a healthy connection;
+  - whether the old values can be put back.
+
+**Spike 1b: a fresh rollback at boot (for D14, D17).** Today the boot
+unit only *resumes* rollbacks; an armed `try` at boot needs a fresh one.
+On hg-sandbox first, then the other targets (reboots: approval, and an
+agreed time for the first run, since a hung boot needs the console):
+
+- A session changes a file in `/etc/hostgraph-test/`, an
+  `/etc/sysctl.d` file and an `/etc/ssh/sshd_config.d` file that sets
+  nothing the host uses (a comment). It also installs
+  `hostgraph-testpkgd`, whose postinst starts its unit, and a package
+  whose rollback needs the `.deb` reinstall.
+- A spike unit, ordered as `hostgraph-recover.service` (before
+  `sysinit.target`, no default dependencies) but with
+  `TimeoutStartSec=180`, so a deadlock cannot hold the boot, runs
+  `hostgraph rollback TX --skip-conflicts -v` at the next boot.
+- Record which parts work there: files, the dpkg database as files,
+  the `.deb` reinstall (its maintainer scripts call `systemctl` and
+  `deb-systemd-invoke`), and the unit actions. A stop or `daemon-reload`
+  may work; a `systemctl start` of a unit ordered after
+  `sysinit.target` waits for a job that waits for us. Record also what
+  `--no-block` changes.
+- Run it again with the late parts in a second unit after
+  `multi-user.target`.
+- Propose the split. The expectation, to be confirmed: files (with the
+  access files, network configuration and `sysctl.d`) early, before
+  networking and sshd; packages and unit actions late. Propose also what
+  the late part does when the early part had conflicts.
+
+**Spike 1c: the watcher's unit (for D14).** On every target (systemd
+255, 257, 259):
+- `systemd-run --unit hostgraph-spike-<n>` with
+  `-p NetworkNamespacePath=/run/netns/X` and `-p Restart=on-failure`:
+  it runs in the namespace (`ip -j addr`), and it restarts after
+  `kill -9`;
+- it survives the end of the SSH login that started it, also with
+  `KillUserProcesses=yes` (a logind drop-in, removed after);
+- after `systemctl stop`, the unit name can be used again (transient
+  units stay loaded when failed: `--collect` or `reset-failed`);
+- `systemctl is-active` from the backstop sees it.
+
+**Spike 1d: Hostgraph's own fixed paths (for D14).** Rollback leaves
+only the session's state dir alone (`Model.underStateDir` in
+`src/rollback/model.zig`). The state-dir guard follows `--state-dir`,
+and `src/pathclass.zig` has no entry for `/var/lib/hostgraph`. So with
+`--state-dir` elsewhere, `/var/lib/hostgraph/pending/` (and the new
+`bin/` and `armed/`) are probably ordinary `system` paths: recorded,
+copied and rolled back. The spike shows it with a session under
+`--state-dir /var/tmp/hg-spike` that writes beneath each, then `show`
+and `rollback --dry-run`. It then proposes a fixed rule, whatever the
+state dir:
+- `/var/lib/hostgraph/**` is guarded;
+- it is never restored (invariant 10);
+- it is record-only.
 
 ### 2. The boot unit owns its binary (deferred item 5)
 
@@ -189,18 +310,16 @@ missing binary, so this comes first.
   fsynced. A newer version replaces an older one. An older binary never
   replaces a newer copy, except with an explicit `recover
   --install-unit`.
-- `/var/lib/hostgraph/bin` is Hostgraph's own state. Invariant 10 says
-  it is never rolled back; check that `src/pathclass.zig` and the
-  state-dir guard treat it so when `--state-dir` is elsewhere (verify;
-  the guard follows `--state-dir` today).
+- `/var/lib/hostgraph/**` follows spike 1d's rule.
 - `rollback.sh` stays the fallback when the copy is missing or does not
   run.
 
 Scenario `recover-bin`: the binary that ran the rollback is deleted, a
 pending rollback is finished by the unit's copy (not `rollback.sh`); an
-older binary does not replace the copy.
+older binary does not replace the copy; a session under another
+`--state-dir` cannot write beneath `/var/lib/hostgraph`.
 
-### 3. Rollback stops what the session left running (deferred item 9)
+### 3. Rollback stops what the session left running (deferred item 9; D20)
 
 Today a process the session left running (`nohup foo &`) keeps the
 session open. The supervisor waits for the cgroup to empty
@@ -210,44 +329,74 @@ behind a stray `sleep`.
 
 - A session whose root has exited and whose cgroup still holds
   processes can be rolled back. The plan lists them ("stop pid 1234
-  `foo` (left running by step 3)"), and so does the dry run. The
-  rollback sends SIGTERM to the cgroup, waits up to 10 s, then
-  `cgroup.kill` (5.14, below our floor). The supervisor then ends the
-  session normally (`final` events, end snapshots; `end_reason:
-  leftovers_stopped`), and the rollback plans from the finished log.
+  `foo` (left running by step 3)"), and so does the dry run.
+  - The rollback sends SIGTERM to the cgroup, waits up to 10 s, then
+    `cgroup.kill` (5.14, below our floor).
+  - The supervisor then ends the session normally (`final` events, end
+    snapshots; `end_reason: leftovers_stopped`).
+  - The rollback plans from the finished log.
 - The stop is logged in the rollback transaction as an `exec` event, as
   unit actions are, before the signal. A resumed rollback sees that the
   session has ended and continues.
-- A session whose root still runs (an open shell) is still refused for
-  a user-run rollback. An unattended rollback (step 4) ends the whole
+- A user-run rollback still refuses a session whose root still runs
+  (an open shell). Step 5's loss signals and expiry end the whole
   session the same way: SIGHUP to the root first, then as above.
 - What is not in the cgroup is not touched: units (stopped by Units, as
   today), `systemd-run`, at and cron jobs. `docker run` containers are
   dockerd's (D23).
 
-Default per D20. Scenarios `rb-leftover` (a background writer keeps
-writing until stopped; its writes are recorded and rolled back) and
-`rb-leftover-resume` (crash between the stop and the plan).
+Scenarios:
+- `rb-leftover`: a background writer keeps writing until stopped; its
+  writes are recorded and rolled back.
+- `rb-leftover-resume`: a crash between the stop and the plan.
 
-### 4. Unattended rollback (deferred item 1)
+### 4. Unattended rollback (deferred item 1; D17)
 
-`hostgraph rollback TX --unattended REASON` (REASON: `expired`,
-`check-failed`, `boot`; used by step 5's watcher and the boot unit,
-documented, not meant for people). It differs from a user-run rollback
-only where D17 says:
+`hostgraph rollback TX --unattended REASON`. REASON is `expired`,
+`check-failed` or `boot`. The watcher and the boot unit use it; it is
+documented, not meant for people. It differs from a user-run rollback
+only where D17 says.
 
-- **Conflicts never stop it.** Access objects are forced; the rest is
-  skipped and reported. Access objects are the network objects the
-  session changed (firewall, ipset, routes, addresses, links, the `net.*`
-  keys) and the access files: `/etc/ssh/**`, `/etc/pam.d/**`,
-  `/etc/passwd`, `shadow`, `group`, `gshadow`, `/etc/sudoers*`,
-  `/etc/hosts.allow`, `/etc/hosts.deny`, `/etc/nsswitch.conf`, and the
-  ssh units. What a forced step overwrites is saved in the rollback's
-  `undo/`, as with `--force`.
-- **A package database conflict does not stop the network.** Today it
+**Access objects** are one documented table: an `access` flag in
+`src/pathclass.zig`, separate from the class (the class still decides
+restore), listed in `docs/path-classes.md`. They are:
+- the network objects the session changed: firewall, ipset, routes,
+  addresses, links, the `net.*` keys;
+- `/etc/ssh/**`;
+- `/root/.ssh/authorized_keys*` and `/home/*/.ssh/authorized_keys*`.
+  Other `AuthorizedKeysFile` locations from the effective config are
+  not in the static table: a documented limit;
+- `/etc/pam.d/**` and `/etc/security/**`;
+- `/etc/passwd`, `shadow`, `group`, `gshadow`;
+- `/etc/sudoers` and `/etc/sudoers.d/**`;
+- `/etc/nologin`, `/etc/hosts.allow`, `/etc/hosts.deny`,
+  `/etc/nsswitch.conf`;
+- `/etc/netplan/**`, `/etc/network/interfaces`,
+  `/etc/network/interfaces.d/**` and `/etc/systemd/network/**`;
+- the ssh units (`ssh.service`, `ssh.socket`, their drop-ins and links).
+
+**Rules:**
+- **Conflicts never stop it.** Already decided in phase 2: conflicts
+  are skipped and reported, and network steps are never blocked by
+  conflicts elsewhere.
+- **Access objects are forced, not skipped.** What a forced step
+  overwrites is saved in the rollback's `undo/`, as with `--force`.
+  This holds even when the step belongs to a package step that is
+  skipped (precedence: access before package).
+- **The account files are forced too** (`passwd`, `shadow`, `group`,
+  `gshadow`; approved). The report names what was overwritten: the
+  account and group names whose lines differed, never a password
+  hash.
+- **A package database conflict does not stop the rest.** Today it
   stops every mode before anything changes. Unattended, the package
-  steps and the files they cover are skipped and reported, and the
-  rest runs.
+  steps and the files they cover are skipped and reported, except
+  access files (above). The report says that the package database and
+  those files now disagree.
+- **A forced sshd or PAM file is followed by the ssh reload**
+  (`reload-or-restart` of the ssh service), even when other unit steps
+  were skipped. With `ssh.socket` activation and a port generator,
+  spike 1a says what is needed instead (likely `daemon-reload` and a
+  restart of `ssh.socket`).
 - **Order unchanged** (`docs/rollback.md`): unit stops, network, files,
   units. A unit the session started can re-add rules, so its stop stays
   first. Each unit stop gets a time limit (30 s, then `kill`), so a
@@ -257,147 +406,287 @@ only where D17 says:
   11:26:02") and ends with the summary. `meta.json` records
   `unattended: {reason, at}`; exit codes as today (4 when anything was
   skipped).
-- **Network after a reboot**: as today, nothing (the boot set the
-  network up from the files the rollback restores before network-pre).
+- **Network after a reboot**: as today, nothing. The boot set the
+  network up from the files the rollback restored before network-pre.
+- **At boot** (`boot`): the split from spike 1b.
 
-Scenarios `rb-unattended` (a conflict on a file and on a firewall chain
-in a namespace: the chain is forced, the file skipped, exit 4) and
-`rb-unattended-dpkg` (a package changed after the session; the network
-still goes back).
+Scenarios:
+- `rb-unattended`: a conflict on a file and on a firewall chain, in a
+  namespace. The chain is forced, the file skipped; exit 4.
+- `rb-unattended-dpkg`: a package changed after the session; the
+  network still goes back.
+- `rb-unattended-access-pkg`: `hostgraph-testpkg` gains a file under
+  `/etc/security/` (no effect on the host). A later package change
+  makes the package steps conflict. That file is forced back anyway,
+  and the report names the disagreement with the package database.
+- `rb-unattended-accounts`: `useradd` in the session, then `usermod`
+  outside it. `passwd` and `shadow` are forced; the report names the
+  user, not the hash.
 
 ### 5. `try`, `confirm`, the deadline and the watcher
 
-Commands (D12):
+Commands (D12, approved):
 
 ```
-hostgraph try --confirm DUR [trace options] [--check CMD]... [--checks LIST] [--max-duration DUR] [-- CMD...]
+hostgraph try --confirm DUR [trace options] [--check CMD]... [--checks LIST]
+              [--idle DUR] [--max-duration DUR] [-- CMD...]
 hostgraph confirm [TX] [--from-any]
 ```
 
 Without CMD, `try` opens a shell as `begin` does (same prompt marker,
-`checkpoint`, `end`). DUR is `90s`, `5m`, `1h`. `try` refuses inside a
-session, when systemd is not PID 1, and while another transaction of the
-host is waiting for confirmation or running under `try` (one at a time,
-so expiries never chain into each other's conflicts).
+`checkpoint`, `end`). DUR is `90s`, `5m`, `1h`. `try` refuses:
+- inside a session;
+- when systemd is not PID 1;
+- while another transaction of the host is waiting for confirmation or
+  running under `try` (one at a time, so expiries never chain into
+  each other's conflicts);
+- when a check fails before the session (step 6).
 
-**The deadline** (D13, D14):
+**Arming** (D14), in this order. No watcher, no change:
 
-- Before the session command starts, `try` writes
-  `/var/lib/hostgraph/armed/<txid>` (txid, state dir, DUR, the session's
-  boot id and network namespace) and fsyncs it and its directory. This
-  is the new write-ahead rule (D14): no change can happen before the
-  marker is durable.
-- It starts a **watcher**, a transient system service (`systemd-run
-  --unit hostgraph-try-<short id>`, `Restart=on-failure`, the session's
-  network namespace through `NetworkNamespacePath`). The watcher runs
-  `/var/lib/hostgraph/bin/hostgraph _watch TXID`. It is outside the
-  login's scope, so it survives logout, `KillUserProcesses=yes` and the
-  SSH connection.
-- The watcher follows the supervisor through a pidfd. When the session
-  ends normally, it runs the checks (step 6) and starts the clock: the
-  deadline is the session's end plus DUR, measured on `CLOCK_BOOTTIME`
-  within the boot. If the supervisor dies without ending the session,
-  the watcher takes the end snapshots the supervisor could not (units,
-  sysctl, `net/after.txt`, marked `taken_by: watcher`), so the rollback
-  knows the session's network changes (deferred item 2 for `try`). It
-  then starts the clock.
-- At deadline minus 60 s: `wall`. At the deadline: step 4's unattended
-  rollback, ending the session first if it still runs (step 3).
-- **Backstop**: `hostgraph-try.timer` (every minute,
-  `ConditionDirectoryNotEmpty=/var/lib/hostgraph/armed`) runs `hostgraph
-  recover --armed`. It rolls back every expired marker whose watcher is
-  gone (OOM, `systemctl stop`).
-- **Reboot while armed**: `hostgraph-recover.service` also runs at boot
-  for armed markers. Any armed transaction is rolled back at boot
-  (`--unattended boot`), before `sysinit.target`, so before networking
-  and sshd. Its `ConditionDirectoryNotEmpty` covers both directories.
-  This is new: today the boot unit only *resumes* rollbacks. Verify
-  what a fresh rollback needs that early: the package reinstall (dpkg
-  before `sysinit.target`), the unit actions (systemctl before
-  `basic.target`), and a session with no `final` events (crashed with
-  the machine). Whatever cannot run at boot is done after
-  `multi-user.target` by a second pass, or reported.
-- **A connection can die without anyone noticing.** A rule that drops
-  the current connection's packets (`iptables -P INPUT DROP` with no
-  rule for established connections, a link down, a deleted route)
-  leaves the shell open. Expected but unverified: with the targets'
-  default `sshd_config` (no `ClientAliveInterval`), sshd sees such a
-  peer only through TCP keepalive (about 2 h) or retransmission
-  timeouts when output is pending (about 15 min). Measure both on
-  every target first, in a namespace. Until then nothing here assumes
-  a hangup arrives. D13 adds two deadlines that do not depend on it:
-  - an **idle limit** for shells (`--idle DUR`, default 10m): no line
-    typed for that long (the `PS0` hook; a labeling aid, enough for
-    the phase 0–4 threat model). A `wall` and a line in the session's
-    terminal 60 s before. It then ends the session (step 3) and rolls
-    back unattended;
-  - a **maximum duration** (`--max-duration DUR`, default 1h for
-    `try -- CMD`, none for shells, which have the idle limit). Counted
-    from the start, it covers a CMD that hangs after cutting the
-    network.
-- **Terminals without a typed-line hook** (tmux, screen, nohup, no
-  controlling terminal, a shell other than bash): `try` refuses unless
-  `--max-duration` is given.
+1. `try` writes `/var/lib/hostgraph/armed/<txid>` (txid, state dir,
+   DUR, the supervisor's pid and start time, boot id, the session's
+   network namespace) and fsyncs it and its directory. This is the new
+   write-ahead rule: nothing can change before the marker is durable.
+2. It starts the **watcher**, a transient system service
+   (`systemd-run --unit hostgraph-try-<short id>`, `Restart=on-failure`,
+   the session's network namespace through `NetworkNamespacePath`, as
+   spike 1c settles it). The service runs
+   `/var/lib/hostgraph/bin/hostgraph _watch TXID`. It is outside the
+   login's scope, so it survives logout and `KillUserProcesses=yes`.
+3. The watcher opens a pidfd of the supervisor and checks its start
+   time. It then writes a synced `watcher` record to `try.jsonl`. The
+   supervisor waits for that record (inotify on the transaction
+   directory, with a poll as fallback). The session's control socket is
+   not used: it admits only peers in the session's cgroup, and the
+   watcher is outside it.
+4. Only then does the supervisor start the session command. Without
+   the record within 10 s, `try` stops: the command never starts, the
+   marker is removed, and the transaction is recorded as aborted ("no
+   watcher: nothing was run").
 
-**Confirmation** (D15):
+**The watcher:**
+- When the session ends, it runs the checks (step 6) and starts the
+  clock. The deadline is the session's end plus DUR, on
+  `CLOCK_BOOTTIME` within the boot. The clock's start is a synced
+  `clock` record, so a restarted watcher keeps the deadline.
+- If the supervisor dies without ending the session, the watcher takes
+  the end snapshots the supervisor could not (units, sysctl,
+  `net/after.txt`, marked `taken_by: watcher`). The rollback then knows
+  the session's network changes (deferred item 2 for `try`). It then
+  starts the clock.
+- It watches for a lost connection (below). On a loss, it ends the
+  session as a hangup would (step 3), and the clock starts.
+- At deadline minus 60 s it sends a `wall`. At the deadline it runs
+  step 4's unattended rollback.
+
+**The backstop**: `hostgraph-try.timer` (every 30 s, `AccuracySec=1s`,
+`ConditionDirectoryNotEmpty=/var/lib/hostgraph/armed`) runs `hostgraph
+recover --armed`. For every armed marker whose watcher is not active,
+it **restarts the watcher**, whatever the state:
+- with the session still open and no clock, the new watcher follows the
+  supervisor again;
+- with the supervisor gone without an end, it takes the end snapshots
+  late (`taken_by: watcher`, with the time, reported: changes by others
+  since the crash may be attributed to the session);
+- with the clock running, it keeps the deadline;
+- past the deadline, it rolls back.
+
+If the restart fails, the backstop rolls back an expired marker itself.
+For one not yet expired, it reports in the journal and with `wall`, and
+tries again on the next run.
+
+**Reboot while armed**: `hostgraph-recover.service` also runs at boot
+for armed markers. Its `ConditionDirectoryNotEmpty` covers both
+directories. Any armed transaction is rolled back (`--unattended
+boot`), split as spike 1b proposes: what restores access before
+networking and sshd, the rest later.
+
+**A lost connection** (D13, open). Spike 1a measures how long sshd takes
+to notice a silent peer; nothing here assumes that a hangup arrives.
+The signals, each of which ends the session as a hangup does (the
+clock then runs DUR):
+
+- **Hangup.** sshd closes the connection (a FIN or RST, or its own
+  timeouts): the shell gets SIGHUP.
+- **Idle limit** (`--idle DUR`, shells; default from spike 1a, 10m
+  proposed). It runs **only while the shell is at its prompt**: from
+  the end of a typed command (`PROMPT_COMMAND`) to the next typed line
+  (`PS0`). It is paused while a typed command runs, so a 15-minute
+  `apt full-upgrade` is never cut short mid-dpkg. A line goes to the
+  terminal and a `wall` 60 s before. The hooks are a labeling aid, not
+  security: enough for the phase 0–4 threat model.
+- **(d) Output that is not acknowledged.** The watcher finds the login
+  socket (that of the per-connection sshd process above the shell that
+  ran `try`). It reads the socket's `TCP_INFO` every 5 s through
+  `sock_diag`, read-only, without touching sshd. Unacked output with no
+  ACK for 60 s (threshold from spike 1a) is a loss. It covers a running
+  command that writes. It sees nothing when nothing is sent.
+- **(e) Keepalive on the login socket** (candidate, spike 1a). The
+  watcher takes a copy of the socket (`pidfd_getfd`) and sets keepalive
+  30/10/3. The kernel then probes an idle connection and resets it when
+  unanswered; sshd sees the error and hangs up. The old values are put
+  back when the session's clock starts. If it works on every target, it
+  covers the silent command and the idle prompt within about a minute.
+  The idle limit could then go, or become much longer.
+- **Maximum duration** (`--max-duration DUR`), counted from the start.
+  For `try -- CMD` its default is 1h. For shells it has a default only
+  where neither (d) nor (e) can see a login socket (tmux, screen,
+  console; 2h proposed); `try` says at the start which signals cover
+  the session.
+
+The silent command is what the idle limit cannot catch: a command that
+cuts the network and then never returns (`tail -f` once its output is
+gone, `vim`, a hanging `systemctl restart`). Option (e) covers it, if
+adopted. Without (e), only the maximum duration does.
+
+Worst case locked out, from the cut to the start of the unattended
+rollback (its own time comes on top):
+
+| Situation | Caught by | Worst case |
+|---|---|---|
+| Connection closed visibly (FIN or RST, or sshd's own timeouts) | hangup | DUR |
+| Shell at its prompt, cut silently | idle limit; (e) if adopted | idle + DUR; with (e) about 1 min + DUR |
+| Typed command running, writing output (`apt`, `tail -f`) | (d) | gap to its next output + 60 s + DUR |
+| Typed command running, silent (`vim`, `sleep`, a hanging `systemctl restart`) | (e) if adopted, else nothing but a maximum duration given by hand | about 1 min + DUR; without (e) and no `--max-duration`: until sshd notices (spike 1a), then DUR |
+| `try -- CMD`, CMD exits | the clock starts at its end | DUR |
+| `try -- CMD` hangs, writing output | (d) | output gap + 60 s + DUR |
+| `try -- CMD` hangs, silent | (e) if adopted, else `--max-duration` (default 1h) | about 1 min + DUR; else 1h + DUR |
+| Shell in tmux or screen | idle limit at the prompt (bash keeps `PS0` there); no login socket, so not (d) or (e) | prompt: idle + DUR; running command: the shell's default maximum duration (2h) + DUR |
+| `try` started without an SSH login (console, a script) | idle limit for a bash shell; maximum duration | as above |
+
+The silent-command row without (e) is the reason (e) is a spike and not
+a footnote. If (e) fails, D13 must choose between a default maximum
+duration for every shell and accepting that row.
+
+**Refusals for a weak shell** apply to shells only. `try -- CMD` is
+never refused on these grounds; it has its maximum duration. A `try`
+shell is refused unless `--max-duration` is given when:
+- it has no typed-line hook: not bash, since the hooks are bash-only
+  (`src/supervisor/shellrc.zig`);
+- it has no controlling terminal.
+
+tmux and screen are not refused: bash keeps `PS0` there and the idle
+limit works. What they lose, (d) and (e), is covered by the default
+maximum duration above, and `try` says so.
+
+**Confirmation** (D15, approved with these rules):
 
 - `hostgraph confirm` refuses inside any session. It runs the checks,
   which must all pass, then takes the rollback lock. If a rollback has
   already started, it says so ("too late: rolling back since 11:26:02,
   rollback 7a8b9c") and exits 2.
-- It must come from a login newer than the change: the sshd session
-  process (or the console login) of the confirming shell started after
-  the session ended. That process is found by walking the parents to
-  `sshd` and reading `SSH_CONNECTION`. A confirmation from an older
-  login (the one that ran `try`) is refused with the reason: "this
-  login is older than the change: it proves nothing about new ones; log
-  in again, or use --from-any". `--from-any` confirms anyway, and the
-  record says so.
+- It walks its ancestors up to the **per-connection sshd process**, the
+  one whose parent is the listening sshd. Its name depends on the
+  OpenSSH version (spike 1a). The confirmation counts only when that
+  process:
+  - **started after the session's end**: its start time from
+    `/proc/PID/stat`, against the `clock` record's `CLOCK_BOOTTIME`. A
+    new channel over a ControlMaster connection opened earlier lives
+    under the old process, so it is refused: "this SSH connection is
+    older than the change (multiplexed?): open a new one";
+  - **has a client address that is not the host's own**: read from the
+    process's TCP socket through `sock_diag`, not from
+    `SSH_CONNECTION`, which a tmux pane may carry stale. Loopback and
+    every address of the network namespace sshd runs in are refused:
+    "this login comes from the host itself (10.0.0.5): it never
+    crossed the firewall". `ssh localhost`, and `ssh <own address>`
+    from the old shell, are new sshd processes, but they prove nothing.
+- **A console login** (no sshd ancestor, the controlling terminal a
+  virtual or serial console: `/dev/ttyN`, `ttyS*`, `hvc*`) is refused
+  unless `--from-any`, and is then recorded as `console`.
+- **No sshd ancestor and no console** (a tmux or screen pane, no
+  terminal) is refused: "no SSH login found above this shell (a tmux
+  or screen pane?): run `ssh HOST hostgraph confirm c4d5e6` from your
+  machine".
+- `--from-any` is the one override. It accepts an older connection, a
+  local one, the console, or none, and records which (`old`, `local`,
+  `console`, `none`) with the address and the process.
 - It removes the marker durably, stops the watcher, and records who
-  confirmed, from where, and when.
+  confirmed, how, from where, and when.
 
-**The record** (D19): `try.jsonl` in the transaction directory, JSON
-lines like `events.jsonl` (`v`, `seq`, `ts`): `armed`, `watcher`,
-`clock`, `check`, `warned`, `confirmed`, `expired`, `rolled_back` (the
-rollback txid). `meta.json` gets `kind: "try"` and a `try` summary.
-`list`, `show` and `--json` read both. `docs/events.md` gets the
-format.
+This replaces the roadmap's "SSH from outside" (D15): the confirmation
+over a new, non-local SSH connection *is* the outside check.
 
-Scenarios, run in a network namespace (`ip netns`, the watcher joins it
-through `NetworkNamespacePath`), so nothing on the host's own network
-changes:
+**The record** (D19, approved): `try.jsonl` in the transaction
+directory, JSON lines like `events.jsonl` (`v`, `seq`, `ts`). Record
+types:
+- `armed`, `watcher`, `clock`, `check`, `notice`, `loss` (which
+  signal), `warned`;
+- `confirmed` (kind, address, process), `expired`, `aborted`;
+- `rolled_back` (the rollback txid).
 
-- `try-confirm`: a confirmation from a new login (a second sshd on a
-  test port inside the namespace) and the refusal from the old one.
+`meta.json` gets `kind: "try"` and a `try` summary. `list`, `show` and
+`--json` read both, and `docs/events.md` gets the format.
+
+Scenarios, run in a network namespace, so nothing on the host's own
+network changes. The watcher joins the namespace through
+`NetworkNamespacePath`; sshd runs on a test port inside it, and clients
+run in the host namespace across a veth:
+
+- `try-confirm`: a new connection across the veth is accepted; the
+  connection that ran `try` is refused.
+- `try-confirm-local`: `ssh localhost` and `ssh <the namespace's own
+  address>` from inside are refused; `--from-any` records `local`.
+- `try-confirm-mux`: a ControlMaster connection opened before the
+  change; a new channel over it is refused; a fresh connection is
+  accepted.
+- `try-confirm-console`: `confirm` on a spare virtual console
+  (`openvt`, or a helper that makes `/dev/tty63` its controlling
+  terminal) is refused, and `--from-any` records `console`. SKIP where
+  no VT exists (check each target).
+- `try-confirm-pane`: `confirm` from a tmux pane (or a `setsid` shell
+  where tmux is missing) is refused with the `ssh HOST` hint, and
+  `--from-any` records `none`.
 - `try-expire`: the deadline passes; a firewall chain and a file go
-  back; `wall` and the journal lines are there.
+  back; the `wall` and journal lines are there.
 - `try-leftover`: the deadline passes with a background process and an
   open shell; both are stopped.
 - `try-crash`: `kill -9` of the supervisor. The watcher takes the end
   snapshots and the network goes back.
-- `try-watcher-gone`: `systemctl stop` of the watcher; the backstop
-  timer rolls back.
-- `try-silent`: the session's own SSH connection (a client outside the
-  namespace) is dropped silently mid-session. The idle limit ends and
-  rolls it back; how long sshd took to notice, if it noticed, is
-  recorded.
-- `try-tmux`: refused without `--max-duration`; with it, ended and
-  rolled back.
-- `try-refusals`: nested, a second `try`, no systemd (simulated).
+- `try-no-watcher`: the watcher fails to start (a test failpoint). The
+  command never runs, and the transaction is `aborted` with no events.
+- `try-watcher-gone`:
+  - (1) the watcher is stopped while the session is open: the backstop
+    restarts it and a later expiry works;
+  - (2) stopped after the clock started: restarted, it rolls back at
+    the deadline;
+  - (3) the restart fails: the backstop rolls back at expiry.
+- `try-silent`: the session's own SSH connection is dropped silently,
+  in three runs: at the prompt (the idle limit), during a command with
+  output ((d)), and during a silent command ((e), or the maximum
+  duration). Each run records which signal caught it and when.
+- `try-weak-shell`: a non-bash shell and a shell without a terminal
+  are refused without `--max-duration`; `try -- CMD` is not; tmux is
+  allowed and `try` says what covers it.
+- `try-refusals`: nested, a second `try`, no systemd (simulated), a
+  failing check before the session.
 
-### 6. Health checks
+### 6. Health checks (D16, approved with these rules)
 
-(D16.) Checks run when the session ends, every 10 s while the clock
-runs, and at `confirm`. A check that fails 3 times in a row (`--check-
-failures N`) triggers the unattended rollback (`check-failed`) before
-the deadline. At `confirm`, every check must pass.
+- **Before the session** every check runs once. If one fails, `try`
+  refuses to start: a check that already fails can judge nothing.
+  `--checks` drops a built-in.
+- **After the session's end**, every 10 s while the clock runs, and at
+  `confirm`. A check that fails 3 times in a row (`--check-failures N`)
+  triggers the unattended rollback (`check-failed`) before the
+  deadline. At `confirm`, every check must pass.
+- `ssh` (built in; on when an ssh unit is enabled or active):
+  - `sshd -T` succeeds (the config parses, as `sshd -t` checks);
+  - the ssh service, or `ssh.socket`, is active;
+  - every port and address of the *effective* configuration (`sshd
+    -T`'s `port` and `listenaddress`, or `ssh.socket`'s listeners when
+    socket-activated) has a listening socket. This is read through
+    `sock_diag`, with no connection.
 
-- `ssh` (built in; on when an ssh unit is enabled or active): `sshd -t`
-  passes, the ssh service or socket is active, and every TCP port sshd
-  listened on at the session's start still listens and answers with an
-  SSH banner on each listening address. It does not, and cannot, show
-  that a new connection gets through the firewall from outside: that is
-  what the confirmation is for (D15).
+  A port set that differs from the session's start is a **notice**, not
+  a failure: "ssh now listens on 2222 (was 22): confirm from a new
+  login on 2222". An intended port move is left to the confirmation.
+  The banner probe, a TCP connect that reads the SSH banner and leaves
+  a line in `auth.log`, runs only at the session's end and at
+  `confirm`, never every 10 s. The check does not, and cannot, show
+  that a new connection gets through the firewall from outside: the
+  confirmation does (D15).
 - `units` (built in): no unit is failed that was not failed at the
   start (the session's unit snapshots).
 - `--check CMD` (repeatable): run with `sh -c`, a 10 s time limit,
@@ -405,17 +694,26 @@ the deadline. At `confirm`, every check must pass.
   in the session's network namespace. Exit 0 passes.
 - `--checks LIST` picks the built-ins (`--checks none` turns them off).
 
-Each run is a `check` line in `try.jsonl` (name, exit, duration, the
-first 4 KiB of output). Scenarios `try-check-fail` (the nginx example
-with `hostgraph-testpkgd` instead of nginx) and `try-check-ssh` (sshd on
-a test port in the namespace, made to fail `sshd -t`).
+Each run is a `check` record in `try.jsonl` (name, exit, duration, the
+first 4 KiB of output); a notice is a `notice` record.
+
+Scenarios:
+- `try-check-fail`: the nginx example, with `hostgraph-testpkgd`
+  instead of nginx.
+- `try-check-pre`: a `--check` that fails before the session; `try`
+  refuses and nothing runs.
+- `try-check-ssh`: sshd on a test port in the namespace. One run breaks
+  its config, so `sshd -T` fails: rolled back. Another moves its port:
+  a notice, the clock runs, and a confirmation on the new port keeps
+  the change. In both, `auth.log` gets no probe lines between the end
+  and the confirmation.
 
 ### 7. Crash tests, part 3a
 
 Extend `test/crash/rollback-crash.sh` (sysrq b, as in phase 2):
 
 - a crash inside the confirmation window: the boot unit rolls the `try`
-  back before `sysinit.target`, and the host is identical to an
+  back (split as in spike 1b), and the host is identical to an
   unattended rollback that did not crash;
 - a crash during the unattended rollback: resumed at boot, identical;
 - a crash between the armed marker and the session's first change.
@@ -426,28 +724,52 @@ Same counts as phase 2 per target (each failpoint once, 20 random,
 ### 8. The 3a Goal on the matrix (risky)
 
 `test/goal/try-lockout.sh` from the driver, in the style of
-`test/goal/lockout.sh`: the safety net is armed, a `try --confirm 3m`
-session over SSH runs `ufw default deny incoming && ufw --force enable`,
-then `exit`. The driver then checks that a new connection fails, that
-it works again after the deadline without anyone touching the host,
-that `/etc/ufw` hashes match the ones before, and that `list` says
-`expired`. A second run confirms from a new connection, and the state
-stays. A third run reboots the machine inside the window (`systemctl
-reboot` from the driver's first connection); after the boot, SSH works
-and the transaction is rolled back. A fourth runs `iptables -P INPUT
-DROP` in a shell `try`, cutting the driver's own connection silently;
-the idle limit rolls it back. First on hg-deb13 at an agreed time
-with the maintainer at the console, then the other three targets.
+`test/goal/lockout.sh`. Each run ends with the driver checking that a
+new connection works, that `/etc/ufw` (or the changed files) hash as
+before, and what `list` says.
+
+1. **Expire.** A `try --confirm 3m` session over SSH runs `ufw default
+   deny incoming && ufw --force enable`, then `exit`. A new connection
+   fails, and works again after the deadline without anyone touching
+   the host. `list` says `expired`.
+2. **Confirm.** The same, confirmed from a new connection from the
+   driver; the state stays.
+3. **Reboot.** The machine reboots inside the window (`systemctl
+   reboot` from the driver's first connection). After the boot, SSH
+   works and the transaction is rolled back.
+4. **Silent cut.** `iptables -P INPUT DROP` in a shell `try` cuts the
+   driver's own connection silently. Step 5's signals catch it, and
+   the rollback follows.
+
+**The safety net.** As in phase 2 (heal, then heal and reboot), with
+two changes:
+- It fires only after the run's own deadline plus a margin (5 min): for
+  runs 1 and 2, DUR plus the margin; for run 4, the idle limit or
+  maximum duration, plus DUR, plus the margin. **A run where it fired
+  counts as failed**, whatever the end state.
+- For run 3 it must survive the reboot, because the transient units
+  are gone exactly when the boot unit is under test. It is a persistent
+  unit and timer: a unit file in `/etc/systemd/system`, installed
+  outside and before the session, `OnCalendar=` at the absolute deadline
+  plus the margin with `Persistent=true`, ordered after
+  `hostgraph-recover.service`. It is removed after the run.
+
+First on hg-deb13 at an agreed time with the maintainer at the console,
+then the other three targets.
 
 ### 9. Docs for 3a
 
-`docs/try.md` (new: commands, the deadline, the watcher, the checks,
-confirmation, unattended rollback, what it cannot see, how to
-disarm by hand: remove the marker, stop the unit), `docs/events.md`
-(`try.jsonl`, meta.json `try`, `unattended`, `taken_by`),
-`docs/rollback.md` (unattended, leftovers, the boot unit's copy),
-`README.md` and `docs/guide.md` (checked against real output),
-`CLAUDE.md` (listed at the end), HANDOFF.
+- `docs/try.md` (new): commands, the deadline, the watcher and the
+  backstop, the loss signals and their table, the checks,
+  confirmation, unattended rollback, what it cannot see, how to disarm
+  by hand (remove the marker, stop the unit).
+- `docs/events.md`: `try.jsonl`, meta.json `try`, `unattended`,
+  `taken_by`.
+- `docs/rollback.md`: unattended rollback, leftovers, the boot unit's
+  copy, the boot split.
+- `docs/path-classes.md`: the access table and `/var/lib/hostgraph`.
+- `README.md` and `docs/guide.md`, checked against real output.
+- `CLAUDE.md` (listed at the end), HANDOFF.
 
 ### Done when (3a)
 
@@ -455,22 +777,17 @@ disarm by hand: remove the marker, stop the unit), `docs/events.md`
   including every scenario of 3a. The leak check also covers
   `/var/lib/hostgraph/armed`, the transient units and the backstop
   timer.
-- The 3a Goal (step 8) works on all four targets: the lockout rolls back
-  by itself, a confirmation keeps the change, a reboot inside the window
-  rolls back at boot, a silently cut connection is rolled back by the
-  idle limit. How long sshd takes to notice a silent peer is in
-  `docs/notes.md`. Times from the deadline to a working SSH
-  connection are recorded.
+- The 3a Goal (step 8) works on all four targets, with no safety net
+  firing. The time from the cut to a working SSH connection is
+  recorded per run and target.
 - Crash tests part 3a pass on all four targets.
-- The cost of `try` over `trace` is measured (watcher start, checks)
-  and recorded in `docs/notes.md`.
+- Spike results and the cost of `try` over `trace` (watcher start,
+  checks) are in `docs/notes.md`.
 - Docs as in step 9.
 
 ## Part 3b: blame and the deferred work
 
-### 10. `hostgraph blame`
-
-(D21.)
+### 10. `hostgraph blame` (D21, approved)
 
 ```
 hostgraph blame PATH [--all] [--json] [--state-dir DIR]
@@ -501,15 +818,14 @@ deletable) only if that fails, and only after asking.
 Scenario `blame`: create, edit, rename, a rollback, a chain, an outside
 change, a record-only path, a sysctl key.
 
-### 11. `show` for people (the demo's list)
-
-(D22.)
+### 11. `show` for people (the demo's list; D22, approved)
 
 - **Summary first.** `show TX` prints the header, packages, units,
-  sysctl, network, outside changes, then the file changes as counts per
-  class and top directory, with the 10 changed `system` paths
-  first. Whole: `show TX --files` (today's list) and `--tree` (as
-  today). The nginx session of the demo must fit 24 rows at 80 columns.
+  sysctl, network and outside changes. The file changes follow as
+  counts per class and top directory, with the 10 changed `system`
+  paths first. For everything: `show TX --files` (today's list) and
+  `--tree` (as today). The nginx session of the demo must fit 24 rows
+  at 80 columns.
 - **sysctl writes that changed nothing** (`sysctl --system` rewriting
   every key) are counted, not listed ("17 keys written with their
   current value"); `--all` lists them. Rollback is unchanged (it
@@ -521,17 +837,17 @@ change, a record-only path, a sysctl key.
 
 `show-list` and the README's outputs change with it.
 
-### 12. Network rollback of a crashed session (deferred item 2)
+### 12. Network rollback of a crashed session (deferred item 2; D18, approved)
 
 For `try`, step 5's watcher takes the end snapshot. For a plain session
-whose supervisor died (no `net/after.txt`), D18:
+whose supervisor died (no `net/after.txt`):
 
 - The firewall tables the session's log names (`net` events with
   `nf_tables` `tables`, legacy replaces with their table) are put back
-  to `net/before.txt` whole. Under `--force` only for a user-run
-  rollback, always for an unattended one. Each is reported as "the end
-  state is not known: put back to the start; what others changed in it
-  since is lost (saved in undo)".
+  to `net/before.txt` whole. A user-run rollback does it only under
+  `--force`; an unattended one always does. Each is reported as "the
+  end state is not known: put back to the start; what others changed in
+  it since is lost (saved in undo)".
 - Routes, addresses and links stay reported, not put back (the log has
   no object identity for them).
 - Same in `rollback.sh`.
@@ -576,13 +892,12 @@ for it and `docs/rollback.md` change with it.
 After steps 14 and 15, the full crash test and `CRASH_TO=1` on all four
 targets, plus step 7's `try` cases. `test/remote.sh all`.
 
-### 18. Docs and release
+### 18. Docs and release v0.2.0
 
 Docs as in step 9 for 3b (`docs/blame.md` or a section of the guide,
 `docs/events.md` for `final` beneath renamed directories), the README's
-status lists, HANDOFF. Then the release that closes 3a and 3b (D23):
-tag, `scripts/release.sh`, the GitHub release, all by the maintainer or
-with their OK.
+status lists, HANDOFF. Then v0.2.0 (D23): tag, `scripts/release.sh`, the
+GitHub release, all by the maintainer or with their OK.
 
 ### Done when (3b)
 
@@ -598,241 +913,156 @@ with their OK.
   are real.
 - Docs as in step 18; HANDOFF rewritten.
 
-## Part 3c: kernel modules, mounts, tc (deferred item 8; scope: D23)
-
-### 19. Measure first
-
-On each target: what `/proc/modules` (and `/sys/module/*/parameters`),
-`/proc/self/mountinfo` and `tc -j qdisc|class|filter show` cost to
-snapshot, and what an apt run, a `docker` start and a `mount` of a test
-image add. Proposal in `docs/notes.md`, with the numbers, before code.
-
-### 20. Capture and snapshots
-
-- Notify `init_module`, `finit_module`, `delete_module` (attribution
-  events, like `net`), and the mount family: `mount`, `umount2`,
-  `fsmount`, `move_mount`, `open_tree`, `mount_setattr`, `fsconfig`.
-  Today none of these is notified. Every new notified syscall gets an
-  e2e scenario and a measured cost (CLAUDE.md). Anything newer than
-  5.15 is detected at runtime.
-- tc changes already arrive as `net` events (netlink route); add `tc` to
-  the network snapshot (`net/*.txt`), per link.
-- Modules the kernel autoloads for the session (an nft expression, a
-  filesystem) are in the snapshots' diff and attributed to the session's
-  step by time, like D6.
-
-### 21. Rollback
-
-- Modules the session loaded: `modprobe -r` after the network and file
-  steps when nothing uses them (refcount 0), else reported. Modules it
-  removed: loaded again with their parameters, before the network steps
-  (a firewall may need them).
-- Mounts the session added: unmounted after the file steps beneath them
-  (those steps need the mount). If the mount is busy, it is a conflict;
-  the rollback never forces a lazy unmount. Mounts it removed: mounted
-  again from the snapshot (source, type, options) before the file steps,
-  only in the session's boot. Persistent ones come back through
-  `/etc/fstab`, which is a file.
-- tc: with the network (Network, as one more object kind), only in the
-  session's boot.
-- `not_covered_cmds` (`src/rollback/model.zig`) shrinks accordingly; what
-  is still not covered stays listed.
-- `rollback.sh` mirrors it (`modprobe`, `mount`, `umount`, `tc`).
-
-Scenarios on test-only objects: `rb-module` (a module no target loads by
-default, e.g. `nlmon` or `dummy`, checked on each), `rb-mount` (a loop
-image and a tmpfs under `/var/tmp/hg-e2e`), `rb-tc` (qdiscs on a dummy
-link in a namespace).
-
-### Done when (3c)
-
-Matrix and crash tests as in 3b, with modules, mounts and tc in the
-crash workload; numbers in `docs/notes.md`; docs; the README moves them
-out of Limits.
-
 ## Code layout (proposal)
 
 ```
-src/cmd/try.zig          try (supervise + arm), confirm, _watch
+src/cmd/try.zig          try (supervise + arm + watcher handshake), confirm, _watch
 src/try/arm.zig          armed markers: write (durable), read, remove; one-at-a-time rule
 src/try/watch.zig        the watcher: pidfd, clock (CLOCK_BOOTTIME), wall, expiry, end snapshots
+src/try/loss.zig         loss signals: idle (from the step hooks), sock_diag TCP_INFO, keepalive (if D13 adopts it)
 src/try/units.zig        systemd-run arguments, the backstop timer and service (text)
 src/try/record.zig       try.jsonl writer and reader
-src/try/login.zig        the confirming login: sshd ancestor, SSH_CONNECTION, start time
-src/check/check.zig      check runner: built-ins (ssh, units), --check CMD, limits, results
+src/try/login.zig        the confirming login: per-connection sshd, start time, peer address, console
+src/check/check.zig      check runner: built-ins (ssh, units), --check CMD, limits, results, notices
+src/linux/sockdiag.zig   NETLINK_SOCK_DIAG: listening sockets, a socket's peer and TCP_INFO by inode
 src/rollback/unattended.zig  D17 policy over a plan (pure, unit-tested)
 src/rollback/leftover.zig    stop the session's leftover processes (signal, cgroup.kill)
+src/pathclass.zig        + the access table, + /var/lib/hostgraph (spike 1d)
 src/view/blame.zig       pure: transactions -> a path's history
 src/cmd/blame.zig        blame: read transactions, prefilter, render
-src/kstate/modules.zig   3c: module snapshots, diff, plan
-src/kstate/mounts.zig    3c: mountinfo snapshots, diff, plan
-src/net/tc.zig           3c: tc snapshot part and actions
+test/spike/              step 1's spikes (sshd-silent, boot-rollback, run-netns, own-paths)
 ```
 
-## Decisions to make
+## Decisions
 
-Each one is a question with a recommendation. Numbering continues from
-phase 2 (D1–D11), because the docs cite decisions by number.
+Numbering continues from phase 2 (D1–D11), because the docs cite
+decisions by number.
 
-- **D12. Command surface.** `try --confirm DUR [-- CMD]` with a shell
-  when there is no CMD, and `confirm [TX]` to accept.
-  Alternatives: `begin --confirm`; `commit` instead of `confirm` (MCP's
-  word in phase 5).
-  *Recommendation:* `try` only, with no `--confirm` on `begin` or
-  `trace`: one entry point with one set of rules. The verb is
-  `confirm`, because it matches the flag and the prompt text; phase 5's
-  MCP `commit` can map to it.
+### Approved
 
-- **D13. When the clock starts, and connections that die silently.**
-  A hangup does not reliably reach the shell: a silently dropped
-  connection may stay open for minutes or hours (step 5, to be
-  measured). Options:
-  - (a) the clock starts at the session's end;
-  - (b) (a) plus deadlines that need no hangup: an idle limit for
-    shells (no line typed for `--idle`, default 10m, warned 60 s ahead
-    in the terminal), and a maximum duration from the start for `try
-    -- CMD` (default 1h);
-  - (c) a deadline from the start only;
-  - (d) the watcher judges the operator's connection (TCP state of the
-    login's socket, pending output): it sees nothing on an idle
-    prompt, so it is not enough alone.
+- **D12. Command surface.** `try --confirm DUR [-- CMD]`, a shell when
+  there is no CMD; `confirm [TX]` to accept. No `--confirm` on `begin`
+  or `trace`. Phase 5's MCP `commit` maps to `confirm`.
+- **D18. Network of a crashed plain session.** The firewall tables the
+  log names go back to the start whole. A user-run rollback does it
+  only under `--force`; an unattended one always. Routes, addresses
+  and links stay reported. For `try`, the watcher takes the real end
+  snapshot.
+- **D19. `try`'s record** is `try.jsonl`, a separate event log, plus a
+  `meta.json` summary; `events.jsonl` stays closed at the session end.
+- **D20. Leftover processes** are stopped by rollback by default, and
+  listed in the plan and the dry run: SIGTERM, 10 s, `cgroup.kill`.
+- **D21. `blame`**: paths and sysctl keys, following objects through
+  renames and rollbacks, a full scan with a byte prefilter, no index
+  unless measured and asked.
+- **D22. `show`**: the summary is the default, `--files` gives the full
+  list, no-op sysctl writes are counted. `last` means the newest
+  session.
 
-  *Recommendation:* (b), with the measurement of step 5 deciding the
-  defaults. Open: does the idle limit annoy more than it protects?
-  Someone reading a man page in another window for 10 minutes gets a
-  warning, and a rollback if they ignore it.
+### Approved with changes (worked into steps 5 and 6)
 
-- **D14. Who enforces the deadline** (touches invariants 1 and 5).
-  - The armed marker is durable before the session's first change. This
-    is a new write-ahead clause for invariant 1.
-  - A transient watcher service per `try` runs outside the login scope
-    and in the session's network namespace.
-  - A backstop timer covers a watcher that is gone.
-  - The boot unit rolls back any armed transaction at boot.
-  - A deadline that survives a planned reboot (`--across-reboot`) waits
-    for phase 6.
+- **D15. What a confirmation proves.** Confirmation comes from a new,
+  non-local SSH login. Its per-connection sshd process must have
+  started after the session's end, which also refuses multiplexed
+  channels, and its client address, read from its socket, must not
+  belong to the host. A console login counts only with `--from-any`,
+  recorded as `console`. A shell with no sshd above it is refused, with
+  the hint to run `ssh HOST hostgraph confirm TX`. `--from-any` is the
+  one recorded override.
 
-  The alternatives each lose a case:
-  - The supervisor alone holds the deadline: it is lost with the
-    supervisor.
-  - A persistent timer alone: no end snapshots after a crash.
-  - Nothing at boot: a locked-out operator who resets the machine stays
-    locked out.
-
-  *Recommendation:* all four, as in step 5.
-
-- **D15. What a confirmation proves.** The lockout Goal showed that the
-  existing connection survives a deny rule, and the host cannot test
-  inbound SSH through its own firewall (loopback skips it). The options:
-  - (a) any confirmation;
-  - (b) only from a login newer than the change;
-  - (c) an outside prober (a second machine runs `hostgraph` or `ssh`
-    against the host);
-  - (d) user `--check` commands that reach out (a monitoring URL).
-
-  *Recommendation:* (b) by default, with `--from-any` as a recorded
-  override. (d) always available. (c) only in the test harness
-  (the driver) for now; a real prober is a later question.
-
+  **This replaces the roadmap's "health checks (incl. SSH from
+  outside)".** The host cannot test inbound SSH through its own
+  firewall (loopback skips it), and the lockout Goal showed that the
+  old connection survives a deny rule. A new connection from outside,
+  made by the operator, is the outside check. An outside prober (a
+  second machine) stays in the test harness only. `CLAUDE.md`'s
+  roadmap row changes with it.
 - **D16. Health checks.** Built-ins `ssh` and `units`, plus `--check
-  CMD`. They run at the end, every 10 s, and at confirm; 3 failures in
-  a row roll back. Checks run unsupervised, as root.
-  *Recommendation:* as in step 6. No HTTP or TCP built-ins (`--check
-  'curl ...'` covers them). Config validators (`nginx -t`) wait for
-  phase 4. Open: should a check failing *at the session's end* (the
-  person is often still at the terminal) roll back at once, or wait for
-  the third failure like the rest? Recommended: the same rule
-  everywhere.
+  CMD`:
+  - every check runs once before the session, and a failing one
+    refuses the start;
+  - then at the end, every 10 s, and at confirm; 3 failures in a row
+    roll back;
+  - the ssh built-in checks the effective config's ports through
+    listening sockets: a changed port set is a notice, and the banner
+    probe runs only at the end and at confirm.
 
-- **D17. Unattended conflict policy** (changes D4 for unattended runs).
-  Already decided with the maintainer in phase 2 (`docs/notes.md` ->
-  Deferred to phase 3): an unattended rollback skips conflicts and
-  reports them, and network and firewall steps are never blocked by
-  conflicts elsewhere. **New here, to decide:**
-  - access objects (network state and the access files of step 4,
-    `/etc/passwd` and `shadow` included) are *forced*, not skipped;
-  - a package database conflict skips the package part instead of
-    stopping everything;
-  - the order is not changed; unit stops get a time limit.
-  *Recommendation:* as in step 4. The access file list is part of the
-  decision. Should `/etc/netplan`, `/etc/network/interfaces` and
-  `/etc/systemd/network` be on it? Recommended yes: after a reboot,
-  access comes from those files.
+  No HTTP or TCP built-ins; validators stay in phase 4. The same
+  failure rule applies at every point, the session's end included.
 
-- **D18. Network of a crashed plain session.** The notes list two
-  candidates:
-  - a live snapshot at rollback start stands in for the end;
-  - the firewall goes back to `net/before.txt`.
+### Open until step 1
 
-  *Recommendation:* for `try`, neither: the watcher takes the real end
-  snapshot. For plain sessions, the tables the log names go back to the
-  start whole, under `--force` (user-run) or always (unattended).
-  Routes, addresses and links stay reported. The live-snapshot
-  candidate would attribute everything changed since (docker,
-  fail2ban) to the session.
+- **D13. Detecting a lost connection, and the idle default.** Step 5's
+  signals and table:
+  - the idle limit runs only at the prompt;
+  - (d) watches a running command that writes;
+  - (e), keepalive on the login socket, would cover the silent command
+    and the idle prompt within about a minute.
 
-- **D19. Where `try`'s record lives.** Appending `armed` or `confirmed`
-  events to `events.jsonl` after its `final` events would reopen a
-  closed log. Hence a separate `try.jsonl` (same conventions), plus a
-  `meta.json` summary.
-  *Recommendation:* `try.jsonl`. It is still an event log, so the rule
-  "every feature reads events" holds.
+  To decide on spike 1a's numbers:
+  - whether (e) is adopted: it changes a socket option on sshd's socket
+    for the session's lifetime and puts it back;
+  - the idle default, or no idle limit if (e) covers the prompt;
+  - (d)'s threshold;
+  - the shells' default maximum duration where no login socket is
+    found;
+  - without (e), whether the silent-command row is accepted or every
+    shell gets a default maximum duration.
 
-- **D20. Leftover processes.** Rollback stops what the session left in
-  its cgroup by default: listed in the plan, SIGTERM, 10 s, then
-  `cgroup.kill`. Units are already stopped without a flag, and a
-  leftover may be running code the rollback is about to remove.
-  Alternative: only with `--stop-processes`.
-  *Recommendation:* by default, listed in the dry run.
+  *Recommendation:* adopt (e) if it holds on all four targets. Then
+  keep a long idle limit (30m) only as a backstop for shells without a
+  login socket.
+- **D14. Who enforces the deadline** (touches invariants 1 and 5). The
+  marker is durable before the session's first change. The supervisor
+  starts the command only after the watcher has answered. The backstop
+  restarts a missing watcher in every state. The boot unit rolls back
+  armed transactions, split as spike 1b proposes. `/var/lib/hostgraph/**`
+  is protected as spike 1d proposes. A deadline that survives a planned
+  reboot (`--across-reboot`) waits for phase 6.
+  To decide on spikes 1b–1d: the boot split, the watcher's unit
+  properties, the rule for Hostgraph's own fixed paths.
+- **D17. Unattended conflict policy, remaining details.** Settled:
+  - skip and report, network never blocked (phase 2);
+  - the access table (step 4, with the maintainer's additions);
+  - access before package;
+  - the ssh reload after a forced sshd or PAM file;
+  - the account files forced, with the names reported.
 
-- **D21. `blame`'s scope and cost.**
-  - Paths and sysctl keys.
-  - Following objects through renames and rollbacks.
-  - A full scan with a byte prefilter, no index.
+  To decide:
+  - the 30 s unit-stop limit;
+  - what the late boot part does when the early part had conflicts
+    (spike 1b);
+  - the ssh reload under `ssh.socket` activation (spike 1a).
 
-  Units, packages and network objects are left to `show` for now.
-  *Recommendation:* as in step 10, with an index only after measuring
-  and asking.
-
-- **D22. `show`'s default.** Today `show TX` lists every path (114 lines
-  for the demo's nginx session).
-  *Recommendation:* the summary becomes the default and `--files` gives
-  the full list. It is an alpha, and the README and guide outputs
-  change with it. `last` means the newest session, accepted everywhere
-  a TX is.
+### Decided
 
 - **D23. Scope and release.**
-  - Item 8 (modules, mounts, tc) and item 9 (leftover processes) are in
-    the notes' phase 3 list, but the README lists them under "Later".
-  - The roadmap row says phase 3 ends in the "first public release", yet
-    v0.1.0-alpha.1 is tagged (not yet pushed).
-  - Docker containers are an open question.
-
-  *Recommendation:*
-  - Item 9 goes in 3a, because `try` needs it.
-  - Item 8 becomes part 3c, still phase 3, released separately so it
-    does not hold back `try`.
-  - The README's "Coming next" gains 3a and 3b, and 3c moves there from
-    "Later".
-  - Release v0.2.0 at the end of 3b and v0.3.0 at the end of 3c. The
-    roadmap row's "First public release" becomes "first release with
-    `try`".
-  - Containers: report only. A step that ran `docker run|start|compose
-    up` or `podman run` is listed as not covered (`not_covered_cmds`);
-    their rollback is not in phase 3.
+  - Phase 3 is 3a and 3b. v0.2.0 is released at the end of 3b.
+    v0.1.0-alpha.1 is already published on GitHub with its binary, so
+    the roadmap row's "First public release" becomes "release v0.2.0".
+  - Item 9 (leftover processes) is in 3a.
+  - Item 8 (kernel modules, mounts, tc) is not in phase 3, nor in the
+    roadmap. The proposal is in `docs/notes.md`, and the README keeps
+    it under "Later".
+  - Containers that `docker run` starts: not rolled back in phase 3.
+    Still to confirm: the recommendation that a step running `docker
+    run|start|compose up` or `podman run` is listed as not covered
+    (`not_covered_cmds`).
 
 ## Risky work: approvals and console slots
 
 Agreed time, with the maintainer at the provider's console, safety net
-armed (`docs/notes.md`, network test safety net):
+armed (step 8's rules):
 
 - Step 1's lockout run with SSH cut.
+- Spike 1b's first boot (hg-sandbox): a deadlocked boot is released by
+  the spike unit's 180 s limit, but a broken boot needs the console.
+  The later targets need approval for the reboots, and a slot only if
+  the first run surprised.
 - Step 8, the 3a Goal: it cuts SSH by design, on every target (hg-deb13
-  first). The reboot-in-window run reboots each machine; if the boot
-  unit fails there, the machine may come up without SSH.
-- Step 6's `try-check-ssh` runs a second sshd in a namespace and never
-  touches the host's sshd. Any test that touched the real sshd would
-  need a slot; none is planned.
+  first). Run 3 reboots each machine; if the boot unit fails there, the
+  machine may come up without SSH. Run 4 cuts the driver's own
+  connection silently.
 
 Approval before running (crashes the machines; no slot needed unless
 the maintainer wants one):
@@ -840,52 +1070,70 @@ the maintainer wants one):
 - The sysrq crash tests: step 1 (three targets), step 7 (try cases),
   step 17 (after the plan-order and capture changes).
 
-Approval before landing (no machine risk):
+No machine risk (namespaces only, the host's sshd and network
+untouched): spikes 1a, 1c and 1d. Spike 1c changes logind's
+`KillUserProcesses` for one test, through a drop-in removed after it
+(covered by the leak check).
+
+Approval before landing:
 
 - D14's write-ahead clause (invariant 1) and the watcher's recovery
-  path (invariant 5); D17's change to D4; the event schema
-  (`try.jsonl`, `taken_by`, `unattended`, `final` beneath renamed
-  directories); `CLAUDE.md`'s edits listed below.
+  path (invariant 5); D17's change to D4.
+- The event schema: `try.jsonl`, `taken_by`, `unattended`, `final`
+  beneath renamed directories.
+- The rule for `/var/lib/hostgraph/**` (invariant 10, spike 1d).
+- `CLAUDE.md`'s edits listed below.
 - New units installed on the hosts (`hostgraph-try-*.service`
-  transient, `hostgraph-try.timer`), and any `provision.sh` change
-  (none expected beyond `curl` for the check scenarios, if missing).
-
-3c (when it starts): module unload and mount tests on the matrix hosts
-use test-only modules and test images under `/var/tmp/hg-e2e`; tc only
-on dummy links in a namespace. First runs on hg-deb13 at an agreed time
-(a wrong `modprobe -r` or `umount` can take the machine down).
+  transient, `hostgraph-try.timer`).
+- Any `provision.sh` change: possibly `curl`, `tmux` and `kbd`
+  (`openvt`) for the scenarios, where missing.
 
 Outward-facing, maintainer only: push, tags, GitHub releases.
 
 ## `CLAUDE.md` changes this phase will need (not made yet)
 
-- Roadmap row 3: `try --confirm`, unattended rollback, health checks,
-  `blame`, plus the deferred items; the release wording (D23).
+- Roadmap row 3: `try --confirm` with confirmation from a new, non-local
+  SSH login, which **replaces "health checks (incl. SSH from outside)"**
+  (D15). Then: health checks, unattended rollback, `blame`, deferred
+  items 1–7 and 9. "First public release" becomes "release v0.2.0"
+  (D23).
 - Invariant 1: the armed marker is durable before the session's first
-  change (D14). Invariant 5: unattended rollbacks and armed markers at
-  boot. Invariant 10: `/var/lib/hostgraph/bin` and `armed/`.
-- Phase 2 direction / a new "Phase 3 direction" section: D17's policy,
-  D18, D20.
+  change, and the command starts only after the watcher has answered
+  (D14). Invariant 5: unattended rollbacks, armed markers at boot, the
+  boot split. Invariant 10: `/var/lib/hostgraph/**` whatever the state
+  dir.
+- A "Phase 3 direction" section: D13's loss signals, D17's policy, D18,
+  D20.
 - Transaction directory: `try.jsonl`; `/var/lib/hostgraph/armed/`,
   `/var/lib/hostgraph/bin/`.
 - Event model: `final` beneath renamed directories (step 15),
   `taken_by` on snapshots.
 - Code layout and Commands: `try`, `confirm`, `blame`, `recover --armed`,
-  the new scripts.
-- Pitfalls, likely: `KillUserProcesses`, `systemd-run` in a network
-  namespace, `CLOCK_BOOTTIME` vs wall time for deadlines (verify each).
+  `test/spike/`, the new Goal script.
+- Pitfalls, from the spikes:
+  - the per-connection sshd process's name by OpenSSH version;
+  - `SSH_CONNECTION` going stale in tmux panes;
+  - `KillUserProcesses`;
+  - transient unit names after a stop;
+  - `systemctl start` before `sysinit.target`;
+  - `CLOCK_BOOTTIME` against wall time.
+- Testing: the clone has no remote, and nothing in the repository says
+  where it is published. CLAUDE.md says "nothing is pushed anywhere
+  yet", which is no longer true: v0.1.0-alpha.1 is on GitHub.
 
 ## Report back
 
 For each part:
 
 - what works, with the matrix table and the crash test table;
-- for 3a: real transcripts of the Goal (confirmed, expired, check
-  failed, reboot), the time from the deadline to a working SSH
-  connection per target, the cost of `try` over `trace`;
+- after step 1: the spike numbers and proposals (sshd's detection times
+  per target and case, (d)'s and (e)'s behaviour, the boot split, the
+  unit properties, the fixed-path rule);
+- for 3a: real transcripts of the Goal (expired, confirmed, reboot,
+  silent cut), the time from the cut to a working SSH connection per
+  run and target, the cost of `try` over `trace`;
 - for 3b: `blame`'s scan time, the apache2 rollback and `trace -- true`
   before and after steps 13 and 14;
-- for 3c: the snapshot costs and the proposal;
 - what surprised you: systemd (transient units, timers, logind),
   sshd, kernels, dpkg;
 - anything in `CLAUDE.md` that is now wrong.
