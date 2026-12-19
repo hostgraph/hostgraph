@@ -57,8 +57,12 @@ tx/<txid>/
   completed        rollback transactions only: written by `rollback.sh --pending`
                    when it finished a rollback the binary did not (see Resuming)
   needs_person     rollback transactions only: a pending run (`rollback.sh
-                   --pending`, `recover --boot`) stopped and removed the marker
-                   (see Resuming)
+                   --pending`, `recover --boot`, `recover --late`) stopped and
+                   removed the marker (see Resuming)
+  early            rollback transactions only: the boot split's early part's
+                   attempt (see Resuming)
+  files_done       rollback transactions only: the early part put the files
+                   back in this boot (see Resuming)
 ```
 
 The `systemd-*.txt` files are text, one item per line (`src/units/systemd.zig`):
@@ -884,7 +888,9 @@ missing on one side), `unattended` (phase 3 step 4: `reason`
 `expired`, `check-failed` or `boot`; `at`, the first run's start;
 `accounts`, per forced account file its `path` and the `names` whose
 lines differed, never a hash; absent for a user-run rollback),
-`resumes` (how many times a later run continued it; `start` stays the first run's), `dir_times` (the
+`resumes` (how many times a later run continued it; `start` stays the first run's), `test` (hidden
+test options a run used, e.g. `{"early_steps": N}` of `recover --test-early-steps=N`; absent
+otherwise), `dir_times` (the
 plan steps, `times` kind, whose directory was unchanged since the session
 ended when the rollback started: decided once, before the first action,
 and read back on resume; absent, with `"planned": false`, while the
@@ -1015,9 +1021,27 @@ second stands for it. The script appends nothing to `events.jsonl`, and
 `show` (`finished by rollback.sh`, JSON `finished_by`), `recover` and
 `rollback TX` take `completed` as the rollback's end.
 
+**The boot split** (phase 3 step 5, docs/rollback.md -> The boot
+split): an unattended rollback resumed at boot runs its early part
+(`recover --boot`) and its late part (`recover --late`) in the same
+transaction, the late one a resume of the early one. Two marks in its
+transaction directory, `key=value` lines, synced and renamed into place:
+`early` (`v=1`, `boot` (the boot id), `starts` (consecutive boots that
+started the early part without an outcome), `outcome` (`none` while it
+runs, `done`, `timeout`), `at` (UTC)), written before the early part acts
+and again with its outcome; `files_done` (`v=1`, `boot`, `mono_ns`
+(CLOCK_MONOTONIC, the clock of systemd's `*TimestampMonotonic`), `at`),
+written when the early part's file plan ran to its end. After the early
+part `meta.json` says `interrupted`; it has no `final` events (the late
+part writes them). An enablement link the early part removes as a file
+(its unit's file gone) is an `unlink` event without `rb_step` and
+`rb_of`, `before` with the link's target, `parent_before`, synced before
+the removal; the late part gives it a `final`, and a rollback of the
+rollback puts the link back as for any `unlink`.
+
 A pending run that **stops** (`rollback.sh --pending` exiting 1, 2 or 3:
-a failed step, a refusal, conflicts; `recover --boot` with a resume
-exiting 2 or 3) would stop the same way at every boot: it writes
+a failed step, a refusal, conflicts; `recover --boot` or `--late` with a
+resume exiting 2 or 3) would stop the same way at every boot: it writes
 `needs_person` into the rollback's transaction directory (`key=value`
 lines: `v=1`, `by` (`rollback.sh` or `hostgraph`), `exit_code`, `at`
 (UTC)), synced and renamed into place, then removes the marker. The

@@ -13,6 +13,10 @@
 #    string patched in place, same length.)
 # 6. A session under another --state-dir cannot write beneath
 #    /var/lib/hostgraph (spike 1d's rule): `denied`, the copy unchanged.
+# 7. Version skew (the boot split, phase 3 step 5): an early unit written
+#    by a binary without the split, no late unit, an unattended rollback
+#    interrupted. The early part installs the late unit and queues it; the
+#    late part finishes the rollback.
 source "$E2E/lib.sh"
 setup recover-bin
 PENDING=/var/lib/hostgraph/pending
@@ -40,8 +44,9 @@ crashed() { # NAME BINARY: the rollback, killed at a failpoint after its first a
     [ $rc != 0 ] || { cat "$S/$1.rb"; die "$1: the rollback was not killed"; }
     grep -lq "^state_dir=$STATE\$" $PENDING/* 2>/dev/null || die "$1: no pending marker after the kill"
 }
-boot_unit() { # NAME: run the boot unit as the boot would
+boot_unit() { # NAME: run the boot units as the boot would (early, then late)
     systemctl start hostgraph-recover.service || die "$1: the unit failed: $(journalctl -u hostgraph-recover.service -n 8 --no-pager 2>&1)"
+    systemctl start hostgraph-recover-late.service || die "$1: the late unit failed: $(journalctl -u hostgraph-recover-late.service -n 8 --no-pager 2>&1)"
     ! grep -lq "^state_dir=$STATE\$" $PENDING/* 2>/dev/null || die "$1: marker left"
     treefp "$D" | diff "$S/before.fp" - >&2 || die "$1: tree differs"
 }
@@ -149,3 +154,23 @@ assert all(e['path'].startswith('/var/lib/hostgraph/') for e in d), d
 assert all(e['reason'] == "Hostgraph's own directory is off-limits to the session" for e in d), d
 assert tx.meta['status'] == 'finished'
 PY
+
+# 7. Version skew.
+LATE=/etc/systemd/system/hostgraph-recover-late.service
+LATE_WANTS=/etc/systemd/system/multi-user.target.wants/hostgraph-recover-late.service
+"$HG_BIN" recover --install-unit > /dev/null 2>&1
+session skew
+rc=0; "$HG_BIN" rollback --state-dir "$STATE" "$TX" --unattended expired --test-crash-at before-units > "$S/skew.rb" 2>&1 || rc=$?
+[ $rc = 137 ] || { cat "$S/skew.rb"; die "7: not killed (exit $rc)"; }
+# The phase-2 single unit: no late unit, no link.
+sed -i 's/^Description=.*/Description=Hostgraph: resume interrupted rollbacks/' "$UNIT"
+rm -f "$LATE" "$LATE_WANTS"
+systemctl daemon-reload
+systemctl start hostgraph-recover.service || die "7: the early unit failed"
+[ -f "$LATE" ] && [ -L "$LATE_WANTS" ] || die "7: the early part did not install the late unit"
+for _ in $(seq 60); do grep -lq "^state_dir=$STATE\$" $PENDING/* 2>/dev/null || break; sleep 0.5; done
+! grep -lq "^state_dir=$STATE\$" $PENDING/* 2>/dev/null || die "7: marker left: $(journalctl -u hostgraph-recover-late.service -n 8 --no-pager 2>&1)"
+treefp "$D" | diff "$S/before.fp" - >&2 || die "7: tree differs"
+journalctl -u hostgraph-recover-late.service --since "-2min" -o cat --no-pager | qgrep "late part" || die "7: not finished by the late unit"
+"$HG_BIN" recover --install-unit > /dev/null 2>&1
+echo "7: an early unit without the split: the late unit installed, queued, and it finished the rollback"

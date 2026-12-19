@@ -450,12 +450,19 @@ cmd_check() {
     tx=$(cat "$W/tx")
     rid=$(newest_tx)
     [ "$rid" != "$tx" ] || rid=""
-    if [ "$(systemctl show -p ConditionResult --value hostgraph-recover.service)" = yes ]; then
+    # The boot units: the early part before sysinit.target, the late part
+    # (rollback.sh without the binary, the rest of an unattended
+    # rollback) after basic.target, which nothing waits for: the boot
+    # settles first.
+    timeout 300 systemctl is-system-running --wait > /dev/null 2>&1 || true
+    local u
+    for u in hostgraph-recover.service hostgraph-recover-late.service; do
+        [ "$(systemctl show -p ConditionResult --value $u)" = yes ] || continue
         unit_ran=yes
-        [ "$(systemctl show -p Result --value hostgraph-recover.service)" = success ] ||
-            reasons+="unit failed ($(systemctl show -p ExecMainStatus --value hostgraph-recover.service)); "
-    fi
-    journalctl -b -u hostgraph-recover.service --no-pager > "$W/unit.log" 2>&1 || true
+        [ "$(systemctl show -p Result --value $u)" = success ] ||
+            reasons+="$u failed ($(systemctl show -p ExecMainStatus --value $u)); "
+    done
+    journalctl -b -u hostgraph-recover.service -u hostgraph-recover-late.service --no-pager > "$W/unit.log" 2>&1 || true
     local u0 u1 unit_s=-
     u0=$(systemctl show -p ExecMainStartTimestampMonotonic --value hostgraph-recover.service)
     u1=$(systemctl show -p ExecMainExitTimestampMonotonic --value hostgraph-recover.service)
@@ -495,8 +502,7 @@ cmd_check() {
         ;;
     *) [ $by = binary ] || reasons+="finished by $by; " ;;
     esac
-    # The late units: jobs the boot unit queued (--no-block) have run.
-    timeout 300 systemctl is-system-running --wait > /dev/null 2>&1 || true
+    # Jobs the boot unit queued (--no-block) have run (the boot settled above).
     ! systemctl list-jobs --no-legend 2>/dev/null | grep -q hostgraph-testpkg || reasons+="a job of hostgraph-testpkg still queued; "
     fp > "$W/after.fp"
     # Exactly as the reference, except the mtimes of the directories

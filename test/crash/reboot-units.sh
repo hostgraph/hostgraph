@@ -102,9 +102,12 @@ arm)
     ;;
 check)
     read -r mode when < /var/tmp/hg-rbr-mode
-    for i in $(seq 60); do [ "$(systemctl is-system-running 2> /dev/null)" = starting ] || break; sleep 1; done
+    # The late unit (rollback.sh without the binary) starts after
+    # basic.target and nothing waits for it: the boot settles first.
+    timeout 300 systemctl is-system-running --wait > /dev/null 2>&1 || true
     echo "boot unit: $(systemctl show -p Result --value hostgraph-recover.service), ran: $(systemctl show -p ConditionResult --value hostgraph-recover.service)"
-    journalctl -b -u hostgraph-recover.service --no-pager | grep -E "units|sysctl|rolled back|by rollback.sh|rollback.sh" | sed 's/^.*\]: //'
+    echo "late unit: $(systemctl show -p Result --value hostgraph-recover-late.service), ran: $(systemctl show -p ConditionResult --value hostgraph-recover-late.service)"
+    journalctl -b -u hostgraph-recover.service -u hostgraph-recover-late.service --no-pager | grep -E "units|sysctl|rolled back|by rollback.sh|rollback.sh" | sed 's/^.*\]: //'
     bad=0
     [ -z "$(ls /var/lib/hostgraph/pending 2> /dev/null)" ] || { echo "pending marker left"; bad=1; }
     [ "$(systemctl is-enabled $U-a.service)" = disabled ] || { echo "a: $(systemctl is-enabled $U-a.service), want disabled"; bad=1; }

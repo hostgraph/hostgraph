@@ -409,9 +409,13 @@ meant for people. It differs from a user-run rollback only here:
 
 A rollback that is interrupted (power loss, crash, kill) leaves its pending
 marker `/var/lib/hostgraph/pending/<rollback txid>`. The first rollback on
-a machine installs `hostgraph-recover.service`
-(`/etc/systemd/system`, enabled for `sysinit.target`), which finishes every
-pending rollback at the next boot:
+a machine installs the boot units, `hostgraph-recover.service` (the early
+part, enabled for `sysinit.target`) and `hostgraph-recover-late.service`
+(the late part, enabled for `multi-user.target`), both in
+`/etc/systemd/system`, which finish every pending rollback at the next
+boot. An unattended rollback (D17) is split between the two (The boot
+split, below); a person's interrupted rollback runs whole in the early
+unit:
 
 - It runs after the local filesystems are mounted and **before
   `sysinit.target`**, so before networking, sshd and every service. Boot
@@ -420,8 +424,10 @@ pending rollback at the next boot:
 - It runs `hostgraph recover --boot` with the first of these that is
   executable and answers `--version`: its own copy of the binary,
   `/var/lib/hostgraph/bin/hostgraph`, then the binary that installed
-  the unit. If neither runs, it runs each pending rollback's
-  `rollback.sh --pending MARKER` instead (invariant 4).
+  the unit. If neither runs, it does nothing and the late unit runs
+  each pending rollback's `rollback.sh --pending MARKER` instead
+  (invariant 4: the script calls systemctl and dpkg and needs minutes,
+  which the early unit cannot wait for).
 - **The copy** (phase 3 step 2): every rollback, and `hostgraph recover
   --install-unit`, puts the running binary there before its pending
   marker, durably (a temp name, fsync, `rename`, fsync of the
@@ -452,7 +458,11 @@ pending rollback at the next boot:
   file the rollback restores or removes is in place before systemd-sysctl
   applies the files (Sysctl). The cost: on every boot, systemd-sysctl
   waits for `local-fs.target` (it has no such ordering of its own).
-  Checked for ordering cycles on systemd 255, 257 and 259.
+  Checked for ordering cycles on systemd 255, 257 and 259. This holds
+  for what the early unit restores: without the binary, `rollback.sh
+  --pending` runs in the late unit, after systemd-sysctl and the firewall
+  loaders, so what it restores there takes effect at the next boot (or
+  `sysctl --system`, a reload of the firewall).
 - It is also ordered before `network-pre.target` and the services that
   load a firewall early (`ufw`, `nftables`, `netfilter-persistent`,
   `iptables`, `ip6tables`, `ipset`; they have no default dependencies
@@ -462,13 +472,79 @@ pending rollback at the next boot:
   a restored `/etc/netplan` file takes effect at the next `netplan
   apply` or boot.
 
+### The boot split
+
+An unattended rollback resumed at boot (its marker has `unattended=`)
+runs in two parts of the same rollback transaction (D14, phase 3 step
+5). The late part starts after `basic.target` and nothing waits for it
+(`DefaultDependencies=no`, `Before=` and `Conflicts=shutdown.target`),
+so a unit that hangs there cannot hold the boot.
+
+**The early part** (`recover --boot`, before `sysinit.target`):
+
+1. The file plan, with its own deadline: 75 s after `recover` started
+   (CLOCK_MONOTONIC). At the deadline the steps batched so far finish,
+   then it stops; a rollback not started by then is left to the late part.
+2. Its mark `files_done` (this boot's id, CLOCK_MONOTONIC now), durable,
+   when the plan ran to its end.
+3. Calls to systemd that never wait, each within 5 s (`daemon-reload`
+   10 s), all within 30 s (and the deadline), in this order (checked at
+   a boot on systemd 255 and 259: `docs/notes.md` -> Dummy-unit check):
+   `stop --no-block` of each unit to stop that is still loaded (not
+   loaded: nothing to stop; a unit whose file the plan removed is loaded
+   until the reload); the enablement with `--no-reload`; one
+   `daemon-reload`; `start --no-block`. A unit whose file the plan
+   removed loses its links as files (systemd 255 refuses `disable`
+   then): each an `unlink` event of no plan step, synced, its target
+   saved, before the removal (`docs/events.md` -> Rollback
+   transactions). No reset-failed (a failed state is per boot), no
+   restart (services start later, from the restored files).
+4. Nothing is finalized: no `final` events, no verification, the marker
+   stays, `meta.json` says `interrupted`, exit 0. The plan is the
+   session's (snapshots, links read from disk); no dpkg query.
+
+Its attempt mark `early` (boot id, `starts`, `outcome`: `none`, `done`,
+`timeout`) is written, durable, before it acts. **The retry rule**
+(`src/rollback/bootsplit.zig`): an attempt that timed out is not run
+early again (a hang repeats); one without an outcome (a power loss, a
+crash, the unit's own timeout) is retried once at the next boot and
+skipped the second time; one that finished in this boot is not run
+again in it. A skipped early part is reported; the late part does it
+all. When the early unit was written by an older binary and there is no
+late unit, the early part installs it (durably), reloads and queues it
+(`start --no-block`).
+
+**The late part** (`recover --late`, the same resume):
+
+- Calls that wait, each within 30 s (`daemon-reload` 10 s). One that
+  does not finish in it is "not finished in 30 s; systemd goes on with
+  it", not a failure. A stop of an unattended rollback is the D17 stop
+  (30 s, then SIGKILL to what is left of the unit), so a hanging stop
+  cannot hold back what follows.
+- Access first: an access unit (`ssh.service`, `ssh.socket`,
+  `sshd.service`) affected by a file the early part put back is
+  restarted before any other unit call, if it ran with the session's
+  files in this boot: it left the inactive state
+  (`InactiveExitTimestampMonotonic`) before `files_done`'s time, or
+  there is no `files_done` of this boot. Then the units as in any
+  resume, the reinstall, the dpkg checks, the reports. The same rule
+  decides restarts for files the early part (or an earlier boot) put
+  back; files the late part puts back itself restart what they affect.
+- A step the early part did that is not as it left it: only the times
+  differ from the original (a file rewritten with the same content):
+  done, times left as they are. Anything else is "changed after the
+  rollback put it back", left as it is and reported, never a reason to
+  stop; forced only for an access object and only when a unit of the
+  session (one the rollback stops or disables) ran with the session's
+  state in this boot (the change may be the session's).
+
 ### Skipping recovery for one boot
 
 If recovery must not run at this boot (it fails, or the machine is needed
 first), add `hostgraph.norecover` to the kernel command line for one boot:
 in the GRUB menu, select the entry, press `e`, append ` hostgraph.norecover`
 to the line that starts with `linux`, and boot with Ctrl-X (or F10). The
-unit is skipped (`ConditionKernelCommandLine=!hostgraph.norecover`), the
+units are skipped (`ConditionKernelCommandLine=!hostgraph.norecover`), the
 marker stays, and nothing is rolled back. The system then runs as the
 interrupted rollback left it: partly rolled back. Finish it later with:
 
@@ -483,12 +559,24 @@ or, without the binary, `sh SCRIPT --pending
 full rollback after a `--to`). `hostgraph list` shows the rollback as
 interrupted until then.
 
+This needs the GRUB menu, and so a console. Many cloud machines have
+neither: the provider's panel offers only a reboot (a power cycle) or a
+recreate, and the image boots with a GRUB timeout of 0 (the test
+machines of the kernel matrix are such machines). There
+`hostgraph.norecover` cannot be used, and a person's
+interrupted rollback still runs whole in the early unit with no time
+limit: a recovery that hangs there hangs every boot, and a power cycle
+does not help. An unattended rollback's early part has its own deadline
+and the retry rule (The boot split). Phase 3 step 5 puts every resume on
+the split and gives the early unit a start timeout
+(`docs/phases/phase-3.md`).
+
 ### A pending run that stops
 
 A run at boot never repeats the same stop at every boot. When
 `rollback.sh --pending` stops (a conflict in a rollback started without
 `--skip-conflicts`, a refusal, a failed step: exit 3, 2, 1) or `recover
---boot`'s resume stops (exit 3 or 2), it writes `needs_person` into the
+--boot`'s or `--late`'s resume stops (exit 3 or 2), it writes `needs_person` into the
 rollback's transaction directory and removes the marker: "a person is
 needed". `hostgraph list` shows the rollback as `needs_person`;
 `hostgraph rollback TX` (with `--skip-conflicts` or `--force` as the
@@ -496,14 +584,6 @@ conflicts call for) continues the same rollback, or the script without
 `--pending`. An interruption (power loss, a kill) is not a stop: the
 marker stays and the next boot resumes.
 
-This needs the GRUB menu, and so a console. Many cloud machines have
-neither: the provider's panel offers only a reboot (a power cycle) or a
-recreate, and the image boots with a GRUB timeout of 0 (the test
-machines of the kernel matrix are such machines). There
-`hostgraph.norecover` cannot be used, and since the unit has no time
-limit, a recovery that hangs hangs every boot: a power cycle does not
-help. Phase 3 gives the unit a start timeout and a way to skip, at the
-next boot, a recovery that hung (`docs/phases/phase-3.md`, step 5).
 
 ## Back to a checkpoint (`--to`)
 

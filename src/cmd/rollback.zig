@@ -39,6 +39,7 @@ const netrb = @import("../net/rb.zig");
 const versionmod = @import("../version.zig");
 const leftovers = @import("../rollback/leftovers.zig");
 const unattended = @import("../rollback/unattended.zig");
+const bootsplit = @import("../rollback/bootsplit.zig");
 const nettools = @import("../net/tools.zig");
 const Value = model.Value;
 
@@ -87,8 +88,15 @@ const Opts = struct {
     resume_only: bool = false,
     /// `--script`: (re)write the transaction's rollback.sh, nothing else.
     script: bool = false,
-    /// `recover --boot`: no package is reinstalled (the report says how).
-    boot: bool = false,
+    /// `recover --boot` (the boot split's early part, or the whole rollback
+    /// at boot for a rollback not on the split: no package reinstalled,
+    /// the report says how) and `recover --late` (the late part).
+    boot: Boot = .none,
+    /// The early part's own deadline (CLOCK_MONOTONIC ns; 0: none).
+    deadline_ns: u64 = 0,
+    /// Hidden, test only (`recover --test-early-steps N`): the early
+    /// part's time runs out at plan step N.
+    test_early_steps: usize = 0,
     /// `--no-units`: unit actions are listed, not done (docs/rollback.md -> Units).
     no_units: bool = false,
     /// `recover`: the state dir's rollback lock, already held by this
@@ -106,6 +114,17 @@ const Opts = struct {
 
 /// Pending rollbacks, whatever the state dir: what `hostgraph recover`
 /// and the boot unit resume (invariant 5).
+pub const Boot = enum {
+    none,
+    /// The boot split's early part (phase 3 step 5): the file plan and
+    /// calls to systemd that never wait, before sysinit.target.
+    early,
+    /// The late part: the rest, with waiting calls, each with a limit.
+    late,
+    /// The whole rollback in the early unit (phase 2's single boot unit;
+    /// resumes not on the split).
+    full,
+};
 pub const PENDING_DIR = "/var/lib/hostgraph/pending";
 
 fn out(s: []const u8) void {
@@ -774,9 +793,29 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         },
         else => {},
     };
-    var up = unitsrb.prepare(a, m, p, txdir, .{ .no_units = o.no_units, .at_boot = o.boot, .prev_dir = prev_dir });
+    var bmb: [64]u8 = undefined;
+    const this_boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bmb) catch "", "\n");
+    var up = unitsrb.prepare(a, m, p, txdir, .{
+        .no_units = o.no_units,
+        .at_boot = o.boot == .early or o.boot == .full,
+        .late = o.boot == .late,
+        .call_limit_ms = switch (o.boot) {
+            .early => 5_000,
+            .late => 30_000,
+            else => 120_000,
+        },
+        .prev_dir = prev_dir,
+        .boot_id = a.dupe(u8, this_boot) catch "",
+    });
     // Kernel parameters: what the range wrote, and changes outside it.
-    var sp = sysctlrb.prepare(a, m, txdir, o.boot);
+    // The late part: the early part's mark of this boot (its files were
+    // back before systemd-sysctl and the services started).
+    var late_fd: ?bootsplit.FilesDone = null;
+    if (o.boot == .late) if (newestUnfinished(priors)) |u| {
+        late_fd = readFilesDone(a, o.state_dir, u.id);
+    };
+    const files_back_early = if (late_fd) |f| std.mem.eql(u8, f.boot, this_boot) else false;
+    var sp = sysctlrb.prepare(a, m, txdir, o.boot == .early or o.boot == .full or files_back_early);
     r.boot_changed = !up.same_boot;
     r.crash = o.test_crash;
     if (o.resume_only) {
@@ -802,6 +841,16 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // Unattended: every network object the session changed is an access
     // object (D17), forced.
     var np = netrb.prepare(a, m, txdir, ev_bytes, if (o.unattended != null) .force else o.mode, earlier_ev);
+    // The boot split's late part: steps the early part did are rechecked
+    // under the late rules (exec.Run.late); the narrower forcing
+    // exception holds when a unit of the session ran with its state in
+    // this boot before the files were back.
+    if (o.boot == .late) {
+        r.late = true;
+        r.acted = actedMask(a, p.steps.len, earlier_ev);
+        up.o.files_done = late_fd;
+        r.late_force = r.access and up.sessionUnitRan();
+    }
     if (unfinished) |u| {
         // A resumed rollback keeps the conflict choice it started with,
         // unless this run names one.
@@ -878,7 +927,9 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // holds it open for writing) is judged again after the stop, from the
     // finished log. Unattended, a package database conflict does not stop
     // it: the package steps are skipped, access files forced (D17).
-    const prov = r.provisional;
+    // Provisional ones, and (late part) steps the early part did that
+    // changed since, do not stop it.
+    const prov = r.provisional + r.after_early;
     const pkg_stop = if (r.pkg_conflict) |j| o.unattended == null and !r.status[j].provisional else false;
     const stop_now = (o.mode == .stop and conflicts > prov) or pkg_stop;
     if (o.dry_run or nothing or stop_now) {
@@ -930,7 +981,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
             txt.print(a, "nothing to do: {s}\n", .{if (done == p.steps.len) "every step is already done" else "no step can run"}) catch {};
         } else {
             txt.print(a, "dry run: {d} to do, {d} already done, {d} conflict{s}{s}; nothing changed\n", .{ todo + sp.todo() + np.todo() - sc_conf, done + sp.plan.actions.len - sp.todo(), conflicts, plural(conflicts), can }) catch {};
-            if (prov > 0) txt.print(a, "  {d} of the conflicts may be the doing of a process the session left running: judged again after the stop\n", .{prov}) catch {};
+            if (r.provisional > 0) txt.print(a, "  {d} of the conflicts may be the doing of a process the session left running: judged again after the stop\n", .{r.provisional}) catch {};
         }
         txt.appendSlice(a, parts_note) catch {};
         out(txt.items);
@@ -990,7 +1041,8 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
 /// Unattended: the first line, once, before anything is changed.
 fn announceStart(a: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8, o: *Opts, id: []const u8) void {
     const ur = o.unattended orelse return;
-    if (o.announced or o.dry_run) return;
+    // The late part continues what the early part announced.
+    if (o.announced or o.dry_run or o.boot == .late) return;
     o.announced = true;
     const line = unattended.firstLine(a, ur, control.shortId(id)) catch return;
     if (o.json) errOut(std.fmt.allocPrint(a, "{s}\n", .{line}) catch "") else out(std.fmt.allocPrint(a, "{s}\n", .{line}) catch "");
@@ -1907,6 +1959,8 @@ const MetaW = struct {
     /// A resumed rollback keeps its first start.
     start_str: ?[]const u8 = null,
     resumes: i64 = 0,
+    /// Hidden test options this run used (recorded: `test`).
+    test_early_steps: usize = 0,
     end: ?sys.timespec = null,
     status: []const u8 = "running",
     exit_code: ?u8 = null,
@@ -1993,6 +2047,12 @@ const MetaW = struct {
         try w.fieldStr("status", mw.status);
         try w.fieldStr("start", mw.start_str orelse json.formatTs(&tb, mw.start.sec, mw.start.nsec));
         try w.fieldInt("resumes", mw.resumes);
+        if (mw.test_early_steps > 0) {
+            try w.key("test");
+            try w.beginObject();
+            try w.fieldInt("early_steps", mw.test_early_steps);
+            try w.endObject();
+        }
         if (mw.unattended) |ur| {
             try w.key("unattended");
             try w.beginObject();
@@ -2191,6 +2251,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     }
     mw.unattended = o.unattended;
     mw.accounts = accts;
+    if (o.boot == .early) mw.test_early_steps = o.test_early_steps;
     if (a.alloc(u8, 1 << 20)) |pw| {
         if (sys.readFile("/etc/passwd", pw)) |b| mw.user_name = userinfo.nameForUid(b, sys.geteuid()) else |_| {}
     } else |_| {}
@@ -2266,23 +2327,32 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     // Units the session started (and disables, see Plan.disable): before
     // any file step, so a unit cannot undo what the files put back.
     if (o.test_crash) |c| if (c.point == .before_units) c.now();
-    if (code == EXIT_OK) unitsrb.stopPhase(up, &lg);
+    const early = o.boot == .early;
+    // The late part: access units that ran with the session's files in
+    // this boot are restarted before any other unit call.
+    if (code == EXIT_OK and o.boot == .late) unitsrb.accessFirst(up, &lg, p, r.status, r.acted orelse &.{});
+    // The early part stops nothing before the files: its calls come after
+    // them, none of them waits (earlyPhase).
+    if (code == EXIT_OK and !early) unitsrb.stopPhase(up, &lg);
     // The network next, with the net.* kernel parameters: a firewall,
     // route or forwarding setting the session changed can cut access.
     var net_txt: std.ArrayList(u8) = .empty;
-    if (code == EXIT_OK) {
+    if (code == EXIT_OK and !early) {
         if (o.test_crash) |c| if (c.point == .before_net) c.now();
         netrb.run(np, gpa, &lg, rtx.dirfd, o.test_crash);
         sysctlrb.run(sp, &lg, if (o.unattended != null) .force else o.mode, .net);
         netrb.resultText(np, &net_txt);
     }
     mw.network = netJson(a, np);
+    r.deadline_ns = o.deadline_ns;
+    if (early) r.deadline_step = o.test_early_steps;
     if (code == EXIT_OK) r.run(&lg) catch |e| {
         sys.stderrPrint("hostgraph: rollback stopped: {s}\n", .{@errorName(e)});
         code = EXIT_ERROR;
     };
     r.applyNotes();
     if (r.failure != null) code = EXIT_ERROR;
+    if (early) return earlyEnd(a, o, &mw, p, r, up, id, rtx.id, code);
     lg.finals() catch {};
 
     var mism: std.ArrayList(exec.Run.Mismatch) = .empty;
@@ -2292,7 +2362,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     var pkg_txt: std.ArrayList(u8) = .empty;
     var pkg_ok = true;
     if (code == EXIT_OK) if (pk) |x| {
-        pkg_ok = packagesAfter(a, &pkg_txt, &mw, m, p, r, x, pk_items, if (locks) |*l| l else null, o.boot, mism.items, up);
+        pkg_ok = packagesAfter(a, &pkg_txt, &mw, m, p, r, x, pk_items, if (locks) |*l| l else null, o.boot == .full, mism.items, up);
     };
     // Units after the files: reload, enablement, starts, restarts.
     var units_txt: std.ArrayList(u8) = .empty;
@@ -2477,6 +2547,25 @@ fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m:
 /// Continue an interrupted rollback's log: the next seq after its last
 /// event; which steps it acted on and which it finished (`rb_done`); and
 /// its temp files that never got renamed into place, removed (logged).
+/// The plan steps an earlier run acted on (as resumeLog finds them), from
+/// its log alone: the late part's check needs them before the run.
+fn actedMask(a: std.mem.Allocator, n: usize, log_bytes: []const u8) []const bool {
+    const J = @import("../view/jsonread.zig");
+    const acted = a.alloc(bool, n) catch return &.{};
+    @memset(acted, false);
+    var it = std.mem.splitScalar(u8, log_bytes, '\n');
+    while (it.next()) |line| {
+        if (std.mem.indexOf(u8, line, "\"rb_step\"") == null) continue;
+        const v = J.parse(a, line) catch continue;
+        const op = Value.str(v.get("op")) orelse continue;
+        const st = Value.int(v.get("rb_step")) orelse continue;
+        if (st < 0 or st >= n) continue;
+        if (std.mem.eql(u8, op, "rb_done") or std.mem.eql(u8, op, "rb_skipped") or std.mem.eql(u8, op, "identity") or std.mem.eql(u8, op, "final")) continue;
+        acted[@intCast(st)] = true;
+    }
+    return acted;
+}
+
 fn resumeLog(a: std.mem.Allocator, r: *exec.Run, lg: *exec.Log, w: *writer_mod.Writer, log_bytes: []const u8) !void {
     const J = @import("../view/jsonread.zig");
     const n = r.p.steps.len;
@@ -2501,7 +2590,12 @@ fn resumeLog(a: std.mem.Allocator, r: *exec.Run, lg: *exec.Log, w: *writer_mod.W
                 if (std.mem.eql(u8, op, "rename")) try lg.rebaseKept(path, to, Value.boolean(v.get("exchange")));
             }
         }
-        const st = Value.int(v.get("rb_step")) orelse continue;
+        const st = Value.int(v.get("rb_step")) orelse {
+            // An enablement link the early part removed as a file
+            // (Log.linkRemoval): its `final` comes at the end too.
+            if (std.mem.eql(u8, op, "unlink")) if (Value.str(v.get("path"))) |path| try lg.touch(path);
+            continue;
+        };
         if (st < 0 or st >= n) continue;
         const i: usize = @intCast(st);
         if (std.mem.eql(u8, op, "rb_done")) {
@@ -2606,6 +2700,104 @@ fn writeMarker(a: std.mem.Allocator, rid: []const u8, id: []const u8, state_dir:
 
 /// `<rollback txdir>/needs_person` (as rollback.sh's pending_exit writes
 /// it), durable; false if it could not be written.
+/// The end of the boot split's early part: the file plan ran (or its
+/// deadline passed). Its mark (`files_done`: this boot, CLOCK_MONOTONIC
+/// now) before the unit calls; then the calls that never wait, within
+/// the 30 s budget; the attempt's outcome. Nothing is finalized: no
+/// `final` events, no verification, the marker stays, and the late part
+/// (`recover --late`) resumes the same rollback.
+fn earlyEnd(a: std.mem.Allocator, o: Opts, mw: *MetaW, p: planmod.Plan, r: *exec.Run, up: *unitsrb.Prep, id: []const u8, rid: []const u8, code0: u8) u8 {
+    var code = code0;
+    var bb: [64]u8 = undefined;
+    const boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
+    var tb: [24]u8 = undefined;
+    if (code == EXIT_OK and !r.timed_out) {
+        const body = bootsplit.formatFilesDone(a, .{ .boot = boot, .mono_ns = stats_mod.monoNs() }, nowTs(&tb)) catch "";
+        if (!writeTxFile(a, o.state_dir, rid, "files_done", body)) sys.stderrPrint("hostgraph: cannot write {s}/tx/{s}/files_done (errno {d}); the late part treats every unit that ran as running with the session's files\n", .{ o.state_dir, rid, sys.last_errno });
+    }
+    if (code == EXIT_OK) {
+        const now = stats_mod.monoNs();
+        var end = now + 30 * std.time.ns_per_s;
+        if (o.deadline_ns != 0) end = @min(end, @max(o.deadline_ns, now + 1));
+        up.o.budget_end_ns = end;
+        unitsrb.earlyPhase(up, mw.lg);
+    }
+    var sum = MetaW.Summary{ .steps = p.steps.len, .ran = 0, .done = 0, .skipped = 0, .failed = 0, .verified = 0, .mismatches = 0 };
+    var todo: usize = 0;
+    for (r.status) |s| switch (s.tag) {
+        .ran, .forced => sum.ran += 1,
+        .done => sum.done += 1,
+        .skipped, .conflict => sum.skipped += 1,
+        .failed => sum.failed += 1,
+        .todo => todo += 1,
+    };
+    mw.summary = sum;
+    mw.units = unitsJson(a, up);
+    // rb_done and the other group-committed events of this part.
+    if (mw.lg) |l| l.w.flush();
+    mw.status = "interrupted";
+    mw.exit_code = code;
+    mw.write();
+    // The attempt's outcome (bootsplit.decide reads it at the next boot).
+    const prev = bootsplit.parseAttempt(readTxFile(a, o.state_dir, rid, "early") orelse "") orelse bootsplit.Attempt{ .boot = boot };
+    _ = writeAttempt(a, o.state_dir, rid, .{ .boot = boot, .starts = prev.starts, .outcome = if (r.timed_out) .timeout else .done });
+    var units_txt: std.ArrayList(u8) = .empty;
+    unitsrb.resultText(up, &units_txt);
+    var txt: std.ArrayList(u8) = .empty;
+    planmod.problems(&txt, a, r.m, p, r.status, r.zone) catch {};
+    out(txt.items);
+    out(units_txt.items);
+    if (r.timed_out) {
+        out(std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: the early part's time ran out at step {d} of {d}; {s} finishes it (not retried early at the next boot)\n", .{ control.shortId(id), p.steps.len - todo + 1, p.steps.len, LATE_UNIT }) catch "");
+    } else if (code == EXIT_OK) {
+        out(std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: early part done: {d} step{s} done, {d} already done, {d} skipped; {s} finishes it (units, packages, checks)\n", .{ control.shortId(id), sum.ran, plural(sum.ran), sum.done, sum.skipped, LATE_UNIT }) catch "");
+    } else {
+        out(std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: early part stopped: {s}; {s} resumes it\n", .{ control.shortId(id), r.failure orelse "an error", LATE_UNIT }) catch "");
+        code = EXIT_ERROR;
+    }
+    return code;
+}
+
+/// A small file in a rollback's transaction directory, durable (temp
+/// name, fsync, rename, fsync of the directory).
+fn writeTxFile(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, name: []const u8, body: []const u8) bool {
+    const dz = std.fmt.allocPrintSentinel(a, "{s}/tx/{s}", .{ state_dir, rid }, 0) catch return false;
+    const dfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return false;
+    defer sys.close(dfd);
+    const tmp = std.fmt.allocPrintSentinel(a, ".{s}.tmp", .{name}, 0) catch return false;
+    const nz = a.dupeSentinel(u8, name, 0) catch return false;
+    const fd = sys.openat(dfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return false;
+    {
+        defer sys.close(fd);
+        sys.writeAll(fd, body) catch return false;
+        sys.fsync(fd) catch return false;
+    }
+    sys.renameat(dfd, tmp, dfd, nz) catch return false;
+    sys.fsync(dfd) catch {};
+    return true;
+}
+
+fn readTxFile(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, name: []const u8) ?[]const u8 {
+    const pth = std.fmt.allocPrint(a, "{s}/tx/{s}/{s}", .{ state_dir, rid, name }) catch return null;
+    return view.readAll(a, pth, 1 << 16) catch null;
+}
+
+fn readFilesDone(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8) ?bootsplit.FilesDone {
+    return bootsplit.parseFilesDone(readTxFile(a, state_dir, rid, "files_done") orelse return null);
+}
+
+fn nowTs(buf: *[24]u8) []const u8 {
+    const now = sys.clockRealtime();
+    return json.formatTs(buf, now.sec, now.nsec);
+}
+
+/// The early part's attempt mark, its outcome now known.
+fn writeAttempt(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, x: bootsplit.Attempt) bool {
+    var tb: [24]u8 = undefined;
+    const body = bootsplit.formatAttempt(a, x, nowTs(&tb)) catch return false;
+    return writeTxFile(a, state_dir, rid, "early", body);
+}
+
 fn writeNeedsPerson(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, code: u8) bool {
     const dz = std.fmt.allocPrintSentinel(a, "{s}/tx/{s}", .{ state_dir, rid }, 0) catch return false;
     const dfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return false;
@@ -2634,6 +2826,10 @@ fn removeMarker(a: std.mem.Allocator, rid: []const u8) void {
 
 const UNIT_PATH = "/etc/systemd/system/hostgraph-recover.service";
 const UNIT_WANTS = "/etc/systemd/system/sysinit.target.wants/hostgraph-recover.service";
+/// The late part's unit (the boot split, phase 3 step 5).
+const LATE_UNIT = "hostgraph-recover-late.service";
+const LATE_PATH = "/etc/systemd/system/" ++ LATE_UNIT;
+const LATE_WANTS = "/etc/systemd/system/multi-user.target.wants/" ++ LATE_UNIT;
 
 /// The boot unit's own copy of the binary (phase 3 step 2): rollbacks at
 /// boot do not depend on the binary that started them still being there.
@@ -2646,12 +2842,15 @@ pub const COPY = COPY_DIR ++ "/hostgraph";
 /// safely in a unit file.
 pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
     if (std.mem.findAny(u8, bin, "'\"\\$%\n`") != null) return null;
-    // `$$` is a literal `$` for systemd; the fallback needs only sh and sed.
+    // `$$` is a literal `$` for systemd. Without a binary the early part
+    // does nothing: the late unit runs rollback.sh (it calls systemctl and
+    // dpkg, and needs minutes).
     return try std.fmt.allocPrint(a,
         \\# Generated by hostgraph (rollback, phase 2 step 4; its own binary
-        \\# copy, phase 3 step 2). Regenerated when the installing binary moves.
+        \\# copy, phase 3 step 2; the boot split's early part, phase 3 step 5).
+        \\# Regenerated when the installing binary moves.
         \\[Unit]
-        \\Description=Hostgraph: resume interrupted rollbacks
+        \\Description=Hostgraph: resume interrupted rollbacks (early part: files)
         \\DefaultDependencies=no
         \\After=local-fs.target
         \\# Restored /etc/sysctl.d files are in place before systemd-sysctl
@@ -2668,15 +2867,53 @@ pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
         \\
         \\[Service]
         \\Type=oneshot
-        \\# Boot waits until the rollback is done: services must not start on
-        \\# a half-restored system. Progress goes to the console.
+        \\# Boot waits for the early part: services must not start on a
+        \\# half-restored /etc. It runs the file plan and calls to systemd that
+        \\# never wait; hostgraph-recover-late.service finishes the rollback.
+        \\# Progress goes to the console.
         \\TimeoutStartSec=infinity
+        \\TimeoutStopSec=10
         \\StandardOutput=journal+console
         \\StandardError=journal+console
-        \\ExecStart=/bin/sh -c 'for B in "{s}" "{s}"; do if [ -x "$$B" ] && "$$B" --version >/dev/null 2>&1; then exec "$$B" recover --boot; fi; done; rc=0; for m in {s}/*; do [ -f "$$m" ] || continue; s=$$(sed -n "s/^rollback_sh=//p" "$$m"); if [ -f "$$s" ]; then sh "$$s" --pending "$$m" || rc=1; else echo "hostgraph-recover: $$m: no hostgraph binary and no rollback.sh" >&2; rc=1; fi; done; exit $$rc'
+        \\ExecStart=/bin/sh -c 'for B in "{s}" "{s}"; do if [ -x "$$B" ] && "$$B" --version >/dev/null 2>&1; then exec "$$B" recover --boot; fi; done; echo "hostgraph-recover: no hostgraph binary: {s} runs rollback.sh" >&2; exit 0'
         \\
         \\[Install]
         \\WantedBy=sysinit.target
+        \\
+    , .{ PENDING_DIR, COPY, bin, LATE_UNIT });
+}
+
+/// The late part's unit: after `basic.target`, nothing waits for it
+/// (`DefaultDependencies=no`: `multi-user.target` does not order itself
+/// after it). Units with waiting calls (each with a limit), the
+/// reinstall, the dpkg checks, the reports; without a binary,
+/// `rollback.sh --pending` for every marker.
+pub fn lateUnitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
+    if (std.mem.findAny(u8, bin, "'\"\\$%\n`") != null) return null;
+    return try std.fmt.allocPrint(a,
+        \\# Generated by hostgraph (the boot split's late part, phase 3 step 5).
+        \\# Regenerated when the installing binary moves.
+        \\[Unit]
+        \\Description=Hostgraph: resume interrupted rollbacks (late part: units, packages)
+        \\DefaultDependencies=no
+        \\After=basic.target
+        \\Before=shutdown.target
+        \\Conflicts=shutdown.target
+        \\ConditionDirectoryNotEmpty={s}
+        \\ConditionKernelCommandLine=!hostgraph.norecover
+        \\
+        \\[Service]
+        \\Type=oneshot
+        \\# Nothing waits for it; its calls to systemd have their own limits,
+        \\# and rollback.sh (no binary) needs minutes.
+        \\TimeoutStartSec=infinity
+        \\TimeoutStopSec=30
+        \\StandardOutput=journal+console
+        \\StandardError=journal+console
+        \\ExecStart=/bin/sh -c 'for B in "{s}" "{s}"; do if [ -x "$$B" ] && "$$B" --version >/dev/null 2>&1; then exec "$$B" recover --late; fi; done; rc=0; for m in {s}/*; do [ -f "$$m" ] || continue; s=$$(sed -n "s/^rollback_sh=//p" "$$m"); if [ -f "$$s" ]; then sh "$$s" --pending "$$m" || rc=1; else echo "hostgraph-recover-late: $$m: no hostgraph binary and no rollback.sh" >&2; rc=1; fi; done; exit $$rc'
+        \\
+        \\[Install]
+        \\WantedBy=multi-user.target
         \\
     , .{ PENDING_DIR, COPY, bin, PENDING_DIR });
 }
@@ -2790,43 +3027,63 @@ fn installUnitFile(a: std.mem.Allocator) ?[]const u8 {
     const bin = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &lb) catch return "hostgraph: boot unit not installed: cannot find this binary's path";
     const text = (unitText(a, bin) catch return null) orelse
         return std.fmt.allocPrint(a, "hostgraph: boot unit not installed: the binary's path {s} cannot be quoted in a unit file", .{bin}) catch null;
+    const late = (lateUnitText(a, bin) catch return null) orelse return null;
     const etc = sys.open("/etc/systemd/system", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch
         return "hostgraph: boot unit not installed: no /etc/systemd/system (not systemd?); interrupted rollbacks resume with 'hostgraph recover'";
     defer sys.close(etc);
+    const c = placeUnits(a, etc, text, late) catch |e| return std.fmt.allocPrint(a, "hostgraph: cannot install the boot units ({s}, errno {d})", .{ @errorName(e), sys.last_errno }) catch null;
+    if (!c) return null;
+    daemonReload();
+    return "hostgraph: installed hostgraph-recover.service and " ++ LATE_UNIT ++ " (resume interrupted rollbacks at boot)";
+}
+
+/// Write the two boot units and their enabling links where they differ,
+/// durably (before any marker: a power loss must not lose what resumes
+/// the rollback at boot). True if anything changed.
+fn placeUnits(a: std.mem.Allocator, etc: sys.fd_t, early: []const u8, late: []const u8) !bool {
     var changed = false;
-    const have = view.readAll(a, UNIT_PATH, 1 << 16) catch "";
-    if (!std.mem.eql(u8, have, text)) {
-        writeUnitFile(etc, text) catch return std.fmt.allocPrint(a, "hostgraph: cannot write {s} (errno {d})", .{ UNIT_PATH, sys.last_errno }) catch null;
+    for ([_][3][]const u8{
+        .{ UNIT_PATH, "hostgraph-recover.service", early },
+        .{ LATE_PATH, LATE_UNIT, late },
+    }) |u| {
+        const have = view.readAll(a, u[0], 1 << 16) catch "";
+        if (std.mem.eql(u8, have, u[2])) continue;
+        try writeUnitFile(a, etc, u[1], u[2]);
         changed = true;
     }
-    var tb: [4096]u8 = undefined;
-    const target = sys.readlinkat(sys.AT_FDCWD, UNIT_WANTS, &tb) catch "";
-    if (!std.mem.eql(u8, target, UNIT_PATH)) {
-        sys.mkdirat(etc, "sysinit.target.wants", 0o755) catch {};
-        sys.unlinkat(sys.AT_FDCWD, UNIT_WANTS, 0) catch {};
-        sys.symlinkat(UNIT_PATH, sys.AT_FDCWD, UNIT_WANTS) catch return std.fmt.allocPrint(a, "hostgraph: cannot enable {s} (errno {d})", .{ UNIT_PATH, sys.last_errno }) catch null;
-        // Durable before the marker: a power loss must not lose the unit's
-        // enabling link (it is what resumes the rollback at boot).
-        if (sys.openat(etc, "sysinit.target.wants", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0)) |wd| {
+    for ([_][3][]const u8{
+        .{ UNIT_WANTS, UNIT_PATH, "sysinit.target.wants" },
+        .{ LATE_WANTS, LATE_PATH, "multi-user.target.wants" },
+    }) |l| {
+        var tb: [4096]u8 = undefined;
+        const lz = try a.dupeSentinel(u8, l[0], 0);
+        const tz_ = try a.dupeSentinel(u8, l[1], 0);
+        const dz = try a.dupeSentinel(u8, l[2], 0);
+        const target = sys.readlinkat(sys.AT_FDCWD, lz, &tb) catch "";
+        if (std.mem.eql(u8, target, l[1])) continue;
+        sys.mkdirat(etc, dz, 0o755) catch {};
+        sys.unlinkat(sys.AT_FDCWD, lz, 0) catch {};
+        try sys.symlinkat(tz_, sys.AT_FDCWD, lz);
+        if (sys.openat(etc, dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0)) |wd| {
             sys.fsync(wd) catch {};
             sys.close(wd);
         } else |_| {}
-        sys.fsync(etc) catch {};
         changed = true;
     }
-    if (!changed) return null;
-    daemonReload();
-    return "hostgraph: installed hostgraph-recover.service (resumes interrupted rollbacks at boot)";
+    if (changed) sys.fsync(etc) catch {};
+    return changed;
 }
 
-fn writeUnitFile(etc: sys.fd_t, text: []const u8) !void {
-    const fd = try sys.openat(etc, ".hostgraph-recover.service.tmp", sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o644);
+fn writeUnitFile(a: std.mem.Allocator, etc: sys.fd_t, name: []const u8, text: []const u8) !void {
+    const tmp = try std.fmt.allocPrintSentinel(a, ".{s}.tmp", .{name}, 0);
+    const nz = try a.dupeSentinel(u8, name, 0);
+    const fd = try sys.openat(etc, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o644);
     {
         defer sys.close(fd);
         try sys.writeAll(fd, text);
         try sys.fsync(fd);
     }
-    try sys.renameat(etc, ".hostgraph-recover.service.tmp", etc, "hostgraph-recover.service");
+    try sys.renameat(etc, tmp, etc, nz);
     try sys.fsync(etc);
 }
 
@@ -2839,9 +3096,11 @@ fn daemonReload() void {
 }
 
 pub const usage_recover =
-    \\  hostgraph recover [--boot] [--install-unit]
-    \\                                 resume interrupted rollbacks (run by
-    \\                                 hostgraph-recover.service at boot)
+    \\  hostgraph recover [--boot|--late] [--install-unit]
+    \\                                 resume interrupted rollbacks (run at boot
+    \\                                 by hostgraph-recover.service: --boot, the
+    \\                                 early part; hostgraph-recover-late.service:
+    \\                                 --late, the rest)
     \\
 ;
 
@@ -2854,10 +3113,19 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     defer arena.deinit();
     const a = arena.allocator();
     var boot = false;
+    var late = false;
+    var test_early_steps: usize = 0;
     for (args) |x| {
         const s = std.mem.span(x);
         if (std.mem.eql(u8, s, "--boot")) {
             boot = true;
+        } else if (std.mem.eql(u8, s, "--late")) {
+            late = true;
+        } else if (std.mem.startsWith(u8, s, "--test-early-steps=")) {
+            test_early_steps = std.fmt.parseInt(usize, s["--test-early-steps=".len..], 10) catch {
+                sys.stderrPrint("usage:\n{s}", .{usage_recover});
+                return EXIT_USAGE;
+            };
         } else if (std.mem.eql(u8, s, "--install-unit")) {
             if (installUnitOpts(a, true)) |msg| sys.stderrPrint("{s}\n", .{msg});
             return EXIT_OK;
@@ -2888,6 +3156,14 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     }.lt);
     var worst: u8 = EXIT_OK;
     var any_ran = false;
+    var any_full = false;
+    var left_for_late = false;
+    // The early part's own deadline (75 s of the unit's 90): a rollback
+    // not started by then is left to the late part.
+    const t0 = stats_mod.monoNs();
+    const early_deadline = t0 + 75 * std.time.ns_per_s;
+    var bb: [64]u8 = undefined;
+    const this_boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
     for (names.items) |name| {
         const path = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ PENDING_DIR, name }, 0) catch continue;
         var mb: [8192]u8 = undefined;
@@ -2959,8 +3235,39 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             removeMarker(a, name);
             continue;
         }
-        out(std.fmt.allocPrint(a, "hostgraph: recover: resuming rollback {s} of {s} (state dir {s}, {s})\n", .{ control.shortId(name), control.shortId(tx.?), state_dir.?, @tagName(mode) }) catch "");
-        const o = Opts{ .state_dir = a.dupe(u8, state_dir.?) catch continue, .tx = a.dupe(u8, tx.?) catch continue, .mode = mode, .resume_only = true, .boot = boot, .lock_fd = lockfd };
+        // At boot: the split (phase 3 step 5) for an unattended rollback
+        // (the marker's `unattended=`); a person's interrupted rollback
+        // runs whole in the early unit, as in phase 2.
+        const split = field(body, "unattended") != null;
+        var bmode: Boot = .none;
+        if (boot) bmode = if (split) .early else .full;
+        if (late) bmode = .late;
+        if (bmode == .early) {
+            const prev = bootsplit.parseAttempt(readTxFile(a, state_dir.?, name, "early") orelse "");
+            const decision = if (stats_mod.monoNs() >= early_deadline)
+                bootsplit.Decision{ .skip = "no time left in the early part" }
+            else
+                bootsplit.decide(prev, readFilesDone(a, state_dir.?, name), this_boot);
+            switch (decision) {
+                .skip => |why| {
+                    out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} of {s}: early part skipped ({s}); {s} resumes it\n", .{ control.shortId(name), control.shortId(tx.?), why, LATE_UNIT }) catch "");
+                    left_for_late = true;
+                    continue;
+                },
+                .run => |starts| if (!writeAttempt(a, state_dir.?, name, .{ .boot = this_boot, .starts = starts })) {
+                    // Without the mark, a hang could repeat at every boot.
+                    sys.stderrPrint("hostgraph: recover: rollback {s}: cannot write its early mark (errno {d}); left to {s}\n", .{ control.shortId(name), sys.last_errno, LATE_UNIT });
+                    left_for_late = true;
+                    continue;
+                },
+            }
+        }
+        out(std.fmt.allocPrint(a, "hostgraph: recover: resuming rollback {s} of {s} (state dir {s}, {s}{s})\n", .{ control.shortId(name), control.shortId(tx.?), state_dir.?, @tagName(mode), switch (bmode) {
+            .early => ", early part",
+            .late => ", late part",
+            else => "",
+        } }) catch "");
+        const o = Opts{ .state_dir = a.dupe(u8, state_dir.?) catch continue, .tx = a.dupe(u8, tx.?) catch continue, .mode = mode, .resume_only = true, .boot = bmode, .lock_fd = lockfd, .deadline_ns = if (bmode == .early) early_deadline else 0, .test_early_steps = test_early_steps };
         const code = runOne(gpa, o, envp);
         if (code == EXIT_NOTHING_PENDING) {
             out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} is not unfinished; marker removed\n", .{control.shortId(name)}) catch "");
@@ -2968,10 +3275,12 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             continue;
         }
         if (code == EXIT_OK or code == EXIT_INCOMPLETE) any_ran = true;
+        if (bmode == .full) any_full = true;
+        if (bmode == .early and code != EXIT_CONFLICTS and code != EXIT_USAGE) left_for_late = true;
         // At boot, a resume that stops (conflicts, a refusal) would stop
         // the same way at every boot: a person is needed. Recorded, the
         // marker removed; `hostgraph rollback` continues it.
-        if (boot and (code == EXIT_CONFLICTS or code == EXIT_USAGE)) {
+        if ((boot or late) and (code == EXIT_CONFLICTS or code == EXIT_USAGE)) {
             if (writeNeedsPerson(a, state_dir.?, name, code)) {
                 removeMarker(a, name);
                 out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} of {s} stopped (exit {d}): a person is needed; marker removed so the boot does not repeat it ('hostgraph rollback {s}' continues it)\n", .{ control.shortId(name), control.shortId(tx.?), code, control.shortId(tx.?) }) catch "");
@@ -2996,9 +3305,42 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         }
         out(partsHintLine(a, hn));
     }
-    if (boot and any_ran) daemonReload();
+    if (boot and any_ran and any_full) daemonReload();
+    // The early part never fails the boot unit for what the late part
+    // resumes; it makes sure the late part runs (a boot unit written by
+    // an older binary has no late unit: installed now, started).
+    if (boot and left_for_late) ensureLate(a);
+    if (boot and worst == EXIT_ERROR and left_for_late) worst = EXIT_OK;
     return worst;
 }
+
+/// The late unit is there and enabled. One written now (the early unit
+/// came from an older binary) gets a start job (`--no-block`: it starts
+/// after basic.target). Within limits: the early part waits for nothing.
+fn ensureLate(a: std.mem.Allocator) void {
+    var bp: [4096]u8 = undefined;
+    const bin = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &bp) catch COPY;
+    const late = (lateUnitText(a, bin) catch null) orelse return;
+    const have = view.readAll(a, UNIT_PATH, 1 << 16) catch "";
+    const early_txt = if (have.len > 0) have else ((unitText(a, bin) catch null) orelse return);
+    const etc = sys.open("/etc/systemd/system", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return;
+    defer sys.close(etc);
+    // Only the late unit and its link: the early unit stays as it is.
+    const changed = placeUnits(a, etc, early_txt, late) catch false;
+    // Installed and enabled before this boot: the boot transaction has
+    // it already (and outside a boot, starting it now would run the late
+    // part at once).
+    if (!changed) return;
+    const sc = systemd.systemctlPath() orelse return;
+    const ob = a.alloc(u8, 64 << 10) catch return;
+    const rl = [_:null]?[*:0]const u8{ sc, "daemon-reload" };
+    _ = sys.runCapture(&rl, &unit_env, null, ob, 10_000) catch {};
+    const st = [_:null]?[*:0]const u8{ sc, "start", "--no-block", LATE_UNIT };
+    const r = sys.runCapture(&st, &unit_env, null, ob, 5_000) catch return;
+    if (r.status != 0) sys.stderrPrint("hostgraph: recover: cannot queue {s}: {s}\n", .{ LATE_UNIT, std.mem.trim(u8, r.out, "\n ") });
+}
+
+const unit_env = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "SYSTEMD_COLORS=0", "SYSTEMD_PAGER=" };
 
 /// Durable hints of rollbacks of rollbacks between their parts and their
 /// own steps (outside PENDING_DIR: the boot unit's fallback reads every

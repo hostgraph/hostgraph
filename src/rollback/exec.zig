@@ -40,7 +40,13 @@ const Status = planmod.Status;
 
 pub const Mode = enum { stop, skip_conflicts, force };
 
-pub const Conflict = struct { why: []const u8, forceable: bool };
+pub const Conflict = struct {
+    why: []const u8,
+    forceable: bool,
+    /// The late part (boot split): a step the early part did, changed
+    /// since. Forced only under the narrower exception (`late_force`).
+    after_early: bool = false,
+};
 pub const Verdict = union(enum) {
     /// The done-check holds; `note` says something worth reporting.
     done: []const u8,
@@ -179,6 +185,9 @@ pub const Run = struct {
     running: ?[]const bool = null,
     /// Conflicts of the last check that are provisional.
     provisional: usize = 0,
+    /// Conflicts of the last check on steps the early part did, changed
+    /// since: left and reported, never a reason to stop (late part).
+    after_early: usize = 0,
     /// Crashed sessions: how far before the last event a ctime still counts
     /// as "at or after" it (file times come from the coarse clock).
     ctime_window_ns: i64 = 0,
@@ -199,6 +208,25 @@ pub const Run = struct {
     /// Resuming: per step, whether the log already has actions of it, and
     /// its `rb_done`. A step found done that has actions ran here.
     acted: ?[]const bool = null,
+    /// The early part of the boot split (phase 3 step 5): stop running
+    /// steps at this CLOCK_MONOTONIC time (ns; 0: none); `timed_out` says
+    /// it did.
+    deadline_ns: u64 = 0,
+    timed_out: bool = false,
+    /// Test only (`recover --test-early-steps N`): the early part's time
+    /// runs out at plan step N (0: never).
+    deadline_step: usize = 0,
+    /// The late part: steps an earlier run (the early part) did are
+    /// rechecked under the late rules: the same content rewritten with new
+    /// times is done; anything else changed since is "changed after the
+    /// rollback put it back", left as it is, unless `late_force` (a unit
+    /// the session changed ran with its state in this boot before the
+    /// files were back: the change may be the session's, D17 applies).
+    late: bool = false,
+    late_force: bool = false,
+    /// The late part: objects found rewritten with their original content
+    /// (only the times differ): verified without their times.
+    late_same: []bool = &.{},
     done_logged: ?[]const bool = null,
 
     // Execution (run) only.
@@ -679,7 +707,37 @@ pub const Run = struct {
         // The package database changed after the session: overwriting it
         // would corrupt it for that change (docs/rollback.md -> Packages).
         if (v == .conflict and isDpkgDb(r.p.steps[i])) return conflict(v.conflict.why, false);
+        if (v == .conflict and r.late) if (r.acted) |ac| if (i < ac.len and ac[i]) return r.lateRecheck(i, v.conflict);
         return v;
+    }
+
+    /// The late part's recheck of a step the early part did that is not as
+    /// it left it (decided at the step 1 review): only the times differ
+    /// from the original (a file rewritten with the same content, cloud-init
+    /// writing it again): done, times left as they are. Else a new verdict.
+    fn lateRecheck(r: *Run, i: usize, c: Conflict) Error!Verdict {
+        const s = r.p.steps[i];
+        switch (s.kind) {
+            .restore, .recreate, .replace, .move => {
+                const l = try r.look(s.path, true);
+                if (l == .live) if (r.m.obj(s.obj).original) |orig| {
+                    if (live.differsExcept(r.a, &l.live.st, orig, false, r.ia_orig[s.obj]) == null) {
+                        if (r.late_same.len == 0) {
+                            r.late_same = try r.a.alloc(bool, r.m.objs.items.len);
+                            @memset(r.late_same, false);
+                        }
+                        r.late_same[s.obj] = true;
+                        return .{ .done = "rewritten with the same content after the rollback put it back; its times are left as they are" };
+                    }
+                };
+            },
+            else => {},
+        }
+        return .{ .conflict = .{
+            .why = try std.fmt.allocPrint(r.a, "changed after the rollback put it back ({s})", .{c.why}),
+            .forceable = c.forceable,
+            .after_early = true,
+        } };
     }
 
     fn isRunConfig(s: Step) bool {
@@ -888,6 +946,9 @@ pub const Run = struct {
     /// Whether step i's conflict is run anyway.
     fn overrides(r: *Run, i: usize, c: Conflict) bool {
         if (!c.forceable) return false;
+        // Changed after the early part put it back: left as it is, unless
+        // the change may be the session's (late_force: D17 for access).
+        if (c.after_early) return r.late_force and r.access and r.isAccessStep(r.p.steps[i]);
         return r.mode == .force or (r.access and r.isAccessStep(r.p.steps[i]));
     }
 
@@ -958,6 +1019,7 @@ pub const Run = struct {
         try r.decideNotes();
         var conflicts: usize = 0;
         r.provisional = 0;
+        r.after_early = 0;
         for (r.p.steps, 0..) |s, i| {
             switch (try r.evaluate(i)) {
                 .done => |why| r.status[i] = .{ .tag = .done, .why = why },
@@ -977,6 +1039,7 @@ pub const Run = struct {
                         r.status[i] = .{ .tag = .conflict, .why = c.why, .unforceable = !c.forceable, .provisional = prov };
                         conflicts += 1;
                         if (prov) r.provisional += 1;
+                        if (c.after_early) r.after_early += 1;
                     }
                 },
             }
@@ -1066,6 +1129,13 @@ pub const Run = struct {
         var i: usize = 0;
         while (i < r.p.steps.len) {
             r.tick(i);
+            // The early part's own deadline: what is batched goes, then it
+            // stops; the late part resumes (every step is conditional).
+            if ((r.deadline_ns != 0 and stats_mod.monoNs() >= r.deadline_ns) or (r.deadline_step != 0 and i + 1 >= r.deadline_step)) {
+                if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
+                r.timed_out = true;
+                return;
+            }
             const s = r.p.steps[i];
             const needs_times = s.kind == .flag and !times_done;
             // A step related to one of the batch's (docs/rollback.md ->
@@ -1085,9 +1155,10 @@ pub const Run = struct {
                     const ran_before = if (r.acted) |ac| ac[i] else false;
                     if (ran_before) {
                         // An earlier run of this rollback did it; its
-                        // rb_done may have been lost with the crash.
+                        // rb_done may have been lost with the crash. A
+                        // note (the late part's same-content rule) stays.
                         if (!(r.done_logged.?[i])) try lg.done(i, s);
-                        r.status[i] = .{ .tag = .ran };
+                        r.status[i] = .{ .tag = .ran, .note = why };
                     } else r.status[i] = .{ .tag = .done, .why = why };
                     i += 1;
                     continue;
@@ -2025,7 +2096,11 @@ pub const Run = struct {
                     continue;
                 }
             }
-            if (check_content[o]) if (r.vsOriginal(l, o)) |d| {
+            var same = false;
+            if (o < r.late_same.len and r.late_same[o] and l == .live) if (r.m.obj(o).original) |orig| {
+                same = live.differsExcept(r.a, &l.live.st, orig, false, 0) == null;
+            };
+            if (check_content[o] and !same) if (r.vsOriginal(l, o)) |d| {
                 try out.append(r.a, .{ .path = p, .why = try std.fmt.allocPrint(r.a, "{s} differs from the original", .{d}) });
                 continue;
             };
@@ -2296,6 +2371,30 @@ pub const Log = struct {
         var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .exec, .path = path };
         e.argv = argv;
         e.objects = objects;
+        try l.emit(e, true);
+    }
+
+    /// An enablement link the early part of a boot-time rollback removes
+    /// as a file (its unit file is gone: no `systemctl disable`): an
+    /// `unlink` of no plan step, its link target saved, synced before
+    /// the removal (invariant 1: it existed when the rollback started).
+    /// A rollback of this rollback puts it back like any unlink.
+    pub fn linkRemoval(l: *Log, path: []const u8) Error!void {
+        var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .unlink, .path = path };
+        try l.touch(path);
+        e.parent_before = try l.parentTimes(path);
+        var unc: ?[]const u8 = null;
+        try l.capture(path, &e.before, &e.id, &unc);
+        if (unc) |why| {
+            var u = e;
+            u.op = .uncaptured;
+            u.for_op = .unlink;
+            u.reason = why;
+            u.parent_before = null;
+            try l.emit(u, true);
+            e.before = null;
+            e.prior = l.w.next_seq - 1;
+        }
         try l.emit(e, true);
     }
 

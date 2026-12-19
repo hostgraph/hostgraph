@@ -159,8 +159,10 @@ reads events. Never add a feature that bypasses the event log.
   meta.json, events.jsonl, undo/             #   its log is the WAL, undo/ holds what it overwrote
   rollback.sh        # only when its plan is not the session's (--to, chains); BLOBS=../<session txid>
   completed          # written by `rollback.sh --pending` when the script finished it (no binary)
-  needs_person       # a pending run (rollback.sh --pending, recover --boot) stopped: marker removed,
-                     #   `list` shows needs_person, `hostgraph rollback TX` continues it
+  needs_person       # a pending run (rollback.sh --pending, recover --boot/--late) stopped: marker
+                     #   removed, `list` shows needs_person, `hostgraph rollback TX` continues it
+  early, files_done  # the boot split (phase 3 step 5): the early part's attempt (boot, starts,
+                     #   outcome) and its end (boot, CLOCK_MONOTONIC); the late part reads them
                      # meta.json `parts`: its supervised reinstalls, sessions of their own
                      #   (`trace --part-of`, meta.json `part_of`), rolled back first by its rollback
 /var/lib/hostgraph/bin/hostgraph             # the boot unit's own copy of the binary (written durably by every
@@ -472,6 +474,8 @@ src/
     leftovers.zig       # what a session left running: its cgroup's processes, stopped by pidfd
                         #   (membership checked), cgroup.kill; a crashed session's cgroup removed
     unattended.zig      # pure: `--unattended` reasons, first line, account names, the ssh reload's choice
+    bootsplit.zig       # pure: the boot split's marks, the early part's retry rule, "ran before the
+                        #   files were back" (InactiveExitTimestampMonotonic vs files_done)
     script.sh           # rollback.sh's logic, embedded verbatim: exec.zig ported to POSIX sh
                         #   (plan data as shell functions; reads and metadata in groups)
   pkg/
@@ -675,6 +679,11 @@ they would test Docker rather than Hostgraph.
      config) tell the maintainer first: the provider has no snapshots, so a
      broken machine is deleted, recreated and provisioned again.
      The sandbox has no `/dev/kvm`, so nested VMs are not an option there.
+   - **Hidden test options** (test only, named `--test-*`, not in the
+     usage text): `rollback --test-crash-at POINT[:N] [--test-crash-mode
+     kill|sysrq] [--test-crash-in-part]` (failpoints, `docs/rollback.md`
+     -> Failpoints); `recover --test-early-steps=N` (the boot split's
+     early part runs out of time at plan step N).
 3. **Kernel matrix** (before releases): the same e2e suite on separate VMs,
    `test/remote.sh all` (targets in `test/matrix/targets`; `alias@kernel`
    boots that kernel first, machines end on their default kernel; machines
@@ -723,8 +732,9 @@ hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts|--force]
 hostgraph rollback TX --script   # (re)write TX's rollback.sh and rollback-to-N.sh, e.g. for a crashed session
 hostgraph rollback TX --unattended expired|check-failed|boot [--dry-run] [--json]   # what the watcher and boot unit run (D17): access objects forced, not for people; exit 5: deferred (another rollback running), retried
 sh /var/lib/hostgraph/tx/TX/rollback.sh [--to N|LABEL] [--dry-run] [--skip-conflicts|--force] [--no-units]   # without the binary
-hostgraph recover [--boot] [--install-unit]   # resume interrupted rollbacks (hostgraph-recover.service runs it at boot);
-                                              #   --install-unit: the unit and its copy of this binary, even over a newer one
+hostgraph recover [--boot|--late] [--install-unit]   # resume interrupted rollbacks (at boot: hostgraph-recover.service
+                                              #   --boot, the early part; hostgraph-recover-late.service --late, the rest);
+                                              #   --install-unit: the boot units and the copy of this binary, even over a newer one
 ```
 
 ## Handoff

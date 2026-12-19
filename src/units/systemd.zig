@@ -221,6 +221,14 @@ pub fn take(a: std.mem.Allocator) !Snapshot {
     return .{ .units = units.items, .links = links.items };
 }
 
+/// The enablement links only, read from disk (no call to PID 1: the
+/// early part of a boot-time rollback).
+pub fn takeLinks(a: std.mem.Allocator) !Snapshot {
+    var links: std.ArrayList(Link) = .empty;
+    for (link_dirs) |d| try scanLinks(a, d, true, &links);
+    return .{ .links = links.items };
+}
+
 /// Symlinks in `dir` and, at the top, in its `*.wants`, `*.requires` and
 /// `*.upholds` directories. Names with a tab or newline are skipped (the
 /// format is line based; systemd never makes them).
