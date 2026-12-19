@@ -776,10 +776,15 @@ details from spike 1b, `docs/notes.md` -> Boot split):
   "Failed to start" journal line, `JOB_RESULT=failed`, nothing ran), and
   `stop --no-block` of it then exits 5 (not loaded), which the early
   part counts as nothing to stop. The check script exited 1 on its own
-  too-strict test (any journal line), since fixed. Not run on systemd
-  255, the version the link fallback exists for. Boot scenario 1 also
-  checks whether `stop --no-block` before the `daemon-reload` cancels
-  the queued job instead.
+  too-strict test (any journal line), since fixed. **Decided order** of
+  the early part's calls: the file plan (links included), then `stop
+  --no-block` of the units to cancel while PID 1 still has them loaded,
+  then one `daemon-reload`, then the enablement calls and `start
+  --no-block`; "not loaded" counts as nothing to stop. Checked again on
+  hg-u24 (systemd 255, the version the link fallback exists for): A, B
+  and C hold, and the stop before the reload cancels the queued job (no
+  journal line), where reload-then-stop fails it. Boot scenario 1 checks
+  the same with Hostgraph's own early part.
 - **A unit whose file the early part removed** (systemd 255 refuses
   `disable` once the file is gone, and the file plan runs first): the
   early part removes the unit's links named in the session's snapshot

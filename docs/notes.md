@@ -2608,6 +2608,17 @@ only (`hg5-*`), removed after.
 - The early unit ran at 7.14-7.50 s; `list-jobs` then showed the boot's
   start jobs waiting (ssh.service, multi-user.target, ...), as expected
   before `sysinit.target`.
+- **Second run, hg-u24, systemd 255 (kernel 6.8), 2026-12-19 02:53 EET**,
+  with the early part's decided order for `hg5-gone` (file and link
+  removed, `stop --no-block` while PID 1 still has the unit loaded: rc 0,
+  with systemd's "changed on disk" warning; then `daemon-reload`, 0.27 s)
+  and the first run's order for `hg5-gone2` (removed, reload, then
+  `stop --no-block`: rc 5, not loaded). A, B and C hold (collect exit 0;
+  SSH back after 21 s). `hg5-gone`: no journal line at all, the stop
+  cancelled the queued start job. `hg5-gone2`: "Failed to start", as on
+  systemd 259. Both not-found, inactive, not failed, no job. Unexplained
+  and immaterial: `list-jobs | grep hg5` before the removal showed only
+  hg5-early, though hg5-gone2's failed job proves one was queued.
 
 ## Known gaps
 

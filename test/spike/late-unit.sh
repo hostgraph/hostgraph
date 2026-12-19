@@ -8,8 +8,11 @@
 #   B. a waiting `systemctl start` of a unit ordered after
 #      multi-user.target, from the late unit, does not deadlock;
 #   C. a unit's file and links removed as files by an early unit (before
-#      sysinit.target) before its `daemon-reload`, then `stop --no-block`,
-#      leave no job and no failed unit.
+#      sysinit.target), then `stop --no-block` while PID 1 still has it
+#      loaded, then `daemon-reload` (the early part's order, step 5),
+#      leave no job and no failed unit. hg5-gone2 keeps the first run's
+#      order (reload, no stop) for comparison: its queued start job is
+#      failed by the reload ("Failed to start" in the journal).
 # Only dummy units (hg5-*); the host's sshd, units and network are never
 # touched. One-shot: the early unit removes its arming file first.
 #
@@ -93,10 +96,12 @@ EOF
     printf '[Unit]\nDescription=Hostgraph step 5 check: an ordinary unit\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n' > $SD/hg5-plain.service
     # The unit whose file (and link) the early part removes; enabled, it
     # would run at boot.
-    printf '[Unit]\nDescription=Hostgraph step 5 check: a unit the early part removes\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' > $SD/hg5-gone.service
+    for g in hg5-gone hg5-gone2; do
+        printf '[Unit]\nDescription=Hostgraph step 5 check: a unit the early part removes\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' > $SD/$g.service
+    done
     systemctl daemon-reload
-    systemctl enable hg5-early.service hg5-late.service hg5-gone.service 2>&1
-    ls -l $SD/multi-user.target.wants/hg5-gone.service || exit 1
+    systemctl enable hg5-early.service hg5-late.service hg5-gone.service hg5-gone2.service 2>&1
+    ls -l $SD/multi-user.target.wants/hg5-gone.service $SD/multi-user.target.wants/hg5-gone2.service || exit 1
     touch $W/armed; sync
     echo "armed: hg5-early (before sysinit.target), hg5-late (after basic.target), hg5-gone enabled"
     ;;
@@ -105,9 +110,11 @@ early)
     {
         echo "boot $(cat /proc/sys/kernel/random/boot_id)"
         echo "early_start $(up)"
-        rm -f $SD/hg5-gone.service $SD/multi-user.target.wants/hg5-gone.service
+        echo "jobs before the early part:"; timeout 5 systemctl list-jobs --no-legend 2>&1 | grep hg5 | sed 's/^/  /'
+        rm -f $SD/hg5-gone.service $SD/multi-user.target.wants/hg5-gone.service $SD/hg5-gone2.service $SD/multi-user.target.wants/hg5-gone2.service
+        t=$(up); timeout 5 systemctl stop --no-block hg5-gone.service; echo "stop --no-block hg5-gone (before the reload) rc=$? $(up) (from $t)"
         t=$(up); timeout 10 systemctl daemon-reload; echo "daemon-reload rc=$? $(up) (from $t)"
-        t=$(up); timeout 5 systemctl stop --no-block hg5-gone.service; echo "stop --no-block hg5-gone rc=$? $(up) (from $t)"
+        t=$(up); timeout 5 systemctl stop --no-block hg5-gone2.service; echo "stop --no-block hg5-gone2 (after the reload) rc=$? $(up) (from $t)"
         echo "jobs after the early part:"; timeout 5 systemctl list-jobs --no-legend 2>&1 | sed 's/^/  /'
         echo "early_end $(up) mono_ns $(awk '{print $1}' /proc/uptime)"
     } > $W/early.txt 2>&1
@@ -151,23 +158,26 @@ collect)
     echo "B: hg5-after start took $(echo "$s" | awk '{printf "%.2f", $1-$2}') s"
     check "B: in under 30 s (no deadlock until a limit)" "echo '$s' | awk '{exit !(\$1-\$2 < 30)}'"
     check "C: daemon-reload in the early part succeeded" "grep -q '^daemon-reload rc=0 ' $W/early.txt"
-    check "C: hg5-gone is not loaded" "[ \"\$(systemctl show -p LoadState --value hg5-gone.service)\" = not-found ]"
-    check "C: hg5-gone is inactive" "[ \"\$(systemctl show -p ActiveState --value hg5-gone.service)\" = inactive ]"
-    check "C: hg5-gone is not failed" "! systemctl is-failed --quiet hg5-gone.service"
+    check "C: the stop before the reload succeeded" "grep -q '^stop --no-block hg5-gone (before the reload) rc=0 ' $W/early.txt"
+    for g in hg5-gone hg5-gone2; do
+        check "C: $g is not loaded" "[ \"\$(systemctl show -p LoadState --value $g.service)\" = not-found ]"
+        check "C: $g is inactive" "[ \"\$(systemctl show -p ActiveState --value $g.service)\" = inactive ]"
+        check "C: $g is not failed" "! systemctl is-failed --quiet $g.service"
+        # A start is a "Starting"/"Started" line; a start job the reload
+        # failed is "Failed to start" (JOB_RESULT=failed), nothing ran.
+        check "C: $g never started in this boot" "! journalctl -b -q -u $g.service -o cat 2>/dev/null | grep -Eq '^Start(ing|ed) '"
+        journalctl -b -q -u $g.service -o cat 2>/dev/null | sed "s/^/  journal $g: /"
+        if journalctl -b -q -u $g.service -o cat 2>/dev/null | grep -q '^Failed to start'; then echo "seen   $g: a 'Failed to start' line"; else echo "seen   $g: no 'Failed to start' line"; fi
+    done
     check "C: no job left for an hg5 unit" "! systemctl list-jobs --no-legend | grep -q hg5"
-    # The reload fails the start job the boot queued from the link
-    # ("Failed to start", JOB_RESULT=failed): no process ran. A start is
-    # a "Starting"/"Started" line.
-    check "C: hg5-gone never started in this boot" "! journalctl -b -q -u hg5-gone.service -o cat 2>/dev/null | grep -Eq '^Start(ing|ed) '"
-    journalctl -b -q -u hg5-gone.service -o cat 2>/dev/null | sed 's/^/  journal: /'
     echo "system: $(systemctl is-system-running)"
     systemctl --failed --no-legend | sed 's/^/  failed: /'
     exit $fail
     ;;
 restore)
-    systemctl stop hg5-after.service hg5-plain.service hg5-gone.service > /dev/null 2>&1
-    systemctl disable hg5-early.service hg5-late.service hg5-gone.service > /dev/null 2>&1
-    rm -f $SD/hg5-early.service $SD/hg5-late.service $SD/hg5-after.service $SD/hg5-plain.service $SD/hg5-gone.service
+    systemctl stop hg5-after.service hg5-plain.service hg5-gone.service hg5-gone2.service > /dev/null 2>&1
+    systemctl disable hg5-early.service hg5-late.service hg5-gone.service hg5-gone2.service > /dev/null 2>&1
+    rm -f $SD/hg5-early.service $SD/hg5-late.service $SD/hg5-after.service $SD/hg5-plain.service $SD/hg5-gone.service $SD/hg5-gone2.service
     rm -f $SD/*.wants/hg5-*.service
     systemctl daemon-reload
     systemctl reset-failed 'hg5-*' > /dev/null 2>&1
