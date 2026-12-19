@@ -112,13 +112,13 @@ after the session (access before package).
 
 | Access object | Paths |
 |---|---|
-| sshd | `/etc/ssh/**` |
+| sshd | `/etc/ssh/**`, `/etc/default/ssh` (ssh.service's environment file: it takes effect when sshd starts, not with the ssh reload) |
 | authorized keys | `/root/.ssh/authorized_keys*`, `/home/*/.ssh/authorized_keys*` |
 | PAM | `/etc/pam.d/**`, `/etc/security/**` |
 | accounts | `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow` |
 | sudo | `/etc/sudoers`, `/etc/sudoers.d/**` |
 | login control | `/etc/nologin`, `/etc/hosts.allow`, `/etc/hosts.deny`, `/etc/nsswitch.conf` |
-| network configuration | `/etc/netplan/**`, `/etc/network/interfaces`, `/etc/network/interfaces.d/**`, `/etc/systemd/network/**` |
+| network configuration | `/etc/netplan/**`, `/etc/network/interfaces`, `/etc/network/interfaces.d/**`, `/etc/systemd/network/**`, `/etc/systemd/networkd.conf` |
 | the firewall's own configuration | `/etc/ufw/**`, `/etc/default/ufw`, `/etc/nftables.conf`, `/etc/nftables.d/**`, `/etc/iptables/**` |
 | scripts run when a link comes up | `/etc/network/if-pre-up.d/**`, `/etc/network/if-up.d/**`, `/etc/networkd-dispatcher/**` |
 | kernel parameters at boot | `/etc/sysctl.conf`, `/etc/sysctl.d/**` |
@@ -134,6 +134,9 @@ configuration) is not on the table; `/etc/cloud/cloud.cfg.d/**` is not
 (decided at the step 1 review: cloud-init renders into netplan or
 `/etc/network`, which are). The account files' backups (`passwd-`,
 `shadow-`, ...) and `/etc/subuid`, `/etc/subgid` are not access objects.
+The table is complete within its categories, not for everything a boot
+reads before sshd: those files and what a conflict there means for an
+unattended rollback are in `docs/try.md` -> Limits.
 
 ## `run-config`: configuration in `/run`
 

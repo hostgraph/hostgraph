@@ -357,6 +357,8 @@ pub const Access = union(enum) {
 
 pub const access_table = [_]Access{
     .{ .path = .{ .p = "/etc/ssh", .tree = true } },
+    // ssh.service's EnvironmentFile (SSHD_OPTS).
+    .{ .path = .{ .p = "/etc/default/ssh" } },
     .{ .prefix = .{ .dir = "/root/.ssh", .prefix = "authorized_keys" } },
     .{ .home_ssh = "authorized_keys" },
     .{ .path = .{ .p = "/etc/pam.d", .tree = true } },
@@ -375,6 +377,7 @@ pub const access_table = [_]Access{
     .{ .path = .{ .p = "/etc/network/interfaces" } },
     .{ .path = .{ .p = "/etc/network/interfaces.d", .tree = true } },
     .{ .path = .{ .p = "/etc/systemd/network", .tree = true } },
+    .{ .path = .{ .p = "/etc/systemd/networkd.conf" } },
     .{ .path = .{ .p = "/etc/ufw", .tree = true } },
     .{ .path = .{ .p = "/etc/default/ufw" } },
     .{ .path = .{ .p = "/etc/nftables.conf" } },
@@ -527,7 +530,8 @@ test isAccess {
         "/etc/systemd/network/10-x.network",         "/etc/ufw/user.rules",              "/etc/default/ufw",
         "/etc/nftables.conf",                        "/etc/iptables/rules.v4",           "/etc/network/if-up.d/x",
         "/etc/networkd-dispatcher/routable.d/x",     "/etc/sysctl.conf",                 "/etc/sysctl.d/99-x.conf",
-        "/etc/fstab",                                "/etc/crypttab",
+        "/etc/fstab",                                "/etc/crypttab",                    "/etc/default/ssh",
+        "/etc/systemd/networkd.conf",
         "/etc/systemd/system/ssh.service.d/x.conf",  "/usr/lib/systemd/system/ssh.socket", "/etc/systemd/system/multi-user.target.wants/ufw.service",
         "/etc/systemd/system/sockets.target.wants/ssh.socket", "/lib/systemd/system/nftables.service", "/run/systemd/system/ssh.socket.d/x.conf",
     }) |p| t.expect(isAccess(p)) catch |e| {
@@ -541,7 +545,8 @@ test isAccess {
         "/etc/network/if-down.d/x",            "/etc/networks",                     "/etc/sysctl.d.bak",
         "/etc/systemd/system/nginx.service",   "/etc/systemd/system/ssh.servicex",   "/etc/systemd/system/multi-user.target.wants/nginx.service",
         "/etc/hostgraph-test/x",               "/etc/cloud/cloud.cfg.d/x",           "/etc/systemd/system/ssh.service.d/x/y",
-        "/etc/fstab.bak",                      "/etc/crypttab.d/x",
+        "/etc/fstab.bak",                      "/etc/crypttab.d/x",                 "/etc/default/sshx",
+        "/etc/systemd/networkd.conf.d/x.conf", "/etc/systemd/resolved.conf",        "/etc/default/grub",
     }) |p| t.expect(!isAccess(p)) catch |e| {
         std.debug.print("access: {s}\n", .{p});
         return e;

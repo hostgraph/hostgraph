@@ -2883,6 +2883,20 @@ reboot: the heal finished at 7.10 s, `ufw.service` started at 7.12 s,
   back (`after-end-times`, `before-pending-removal`): a clean boot, no
   reboot, 5.15 kept. Waiting for the maintainer (GRUB).
 
+### Open design question: the unattended path's forced table (review before v0.2.0)
+
+An unattended rollback forces conflicts on access objects only
+(`pathclass.access_table`, D17). The table is a list of categories,
+complete within them (`/etc/default/ssh` and
+`/etc/systemd/networkd.conf` added at step 5); the files a boot reads
+before sshd outside it are listed in `docs/try.md` -> Limits, and a
+conflict there is left as the other writer made it. For the review:
+keep a table of categories, or replace it with one structural rule for
+the unattended path (e.g. every conflict forced unattended except
+classes that are never restored, or everything the boot reads, by
+some definition that can be computed). `/boot/**` and the initramfs's
+inputs are phase 6's either way.
+
 ## Known gaps
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no
