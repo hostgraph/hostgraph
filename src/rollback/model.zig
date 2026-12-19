@@ -444,6 +444,9 @@ const Replay = struct {
     by_id: std.StringHashMapUnmanaged(u32) = .empty,
     /// Created objects by the seq of their create event (for `identity`).
     by_create: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// `external` events reported, not replayed: their `identity` events
+    /// (the risk-zone rescan logs one per created entry) are theirs.
+    outside: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// The name `path` had before the renames replayed so far: a
     /// pre-session object first seen at `path` was there (path classes and
     /// the original name judge it by that).
@@ -653,6 +656,7 @@ const Replay = struct {
                 const of: u64 = @intCast(Value.int(e.raw.get("of")) orelse return);
                 const i = r.by_create.get(of) orelse {
                     // A create outside the range: not this model's object.
+                    if (r.outside.contains(of)) return;
                     if (m.range.has(of)) try r.note(.anomaly, e, e.path, "identity event for an unknown create");
                     return;
                 };
@@ -691,6 +695,7 @@ const Replay = struct {
             const what = e.str("change") orelse "changed";
             const why = e.str("reason") orelse "not attributed to the session";
             if (std.mem.eql(u8, what, "created")) if (e.path) |p| try r.m.outside_new.put(r.a, p, {});
+            try r.outside.put(r.a, e.seq, {});
             const in_dir = if (e.str("under")) |u| try std.fmt.allocPrint(r.a, " in {s}, a directory the session made", .{u}) else "";
             try r.note(.outside, e, e.path, try std.fmt.allocPrint(r.a, "{s} outside the session{s} (found at {s}): {s}", .{ what, in_dir, e.str("found") orelse "?", why }));
             return;
