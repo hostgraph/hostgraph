@@ -565,6 +565,10 @@ reload)
     cleanup > /dev/null 2>&1
     mkdir -p "$W"
     prep_ssh
+    # The host's ssh units are checked from here on (not "-2min": a boot
+    # a minute earlier starts them).
+    since=$(date '+%Y-%m-%d %H:%M:%S')
+    sleep 1
     # An open connection, held for the whole test.
     sshc 2222 "exec sleep 300 # hgt-split-hold" > /dev/null 2>&1 &
     hold=$!
@@ -589,7 +593,7 @@ reload)
     echo "test sshd main pid: $pid0 -> $(systemctl show -p MainPID --value $SVC) (a reload keeps it)"
     [ "$(systemctl show -p MainPID --value $SVC)" = "$pid0" ] || { echo "the test sshd was restarted, not reloaded"; bad=1; }
     for u in ssh.service ssh.socket; do
-        journalctl -u $u --since "-2min" -o cat --no-pager | grep -qE "Reload|Stopp|Start" && { echo "the host's $u was acted on"; bad=1; }
+        journalctl -u $u --since "$since" -o cat --no-pager | grep -qE "Reload|Stopp|Start" && { echo "the host's $u was acted on"; bad=1; }
     done
     kill $hold 2> /dev/null; wait $hold 2> /dev/null
     [ $bad = 0 ] && echo "PASS reload" || echo "FAIL reload"
