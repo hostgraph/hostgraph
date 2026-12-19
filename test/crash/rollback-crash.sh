@@ -224,7 +224,8 @@ run_target() {
     if [ -n "$kernel" ] && [ "$kernel" != default ]; then
         entry=$(test/matrix/boot-kernel.sh "$alias" "$kernel" --entry) && [ -n "$entry" ] || { echo "target $target: no GRUB entry for $kernel"; return 1; }
     fi
-    rssh "$alias" "$NODE guard on $entry" || { echo "target $target: guard failed"; return 1; }
+    # Quoted: an entry id holds a '>' (submenu>entry).
+    rssh "$alias" "$NODE guard on '$entry'" || { echo "target $target: guard failed"; return 1; }
     ref=$(rssh "$alias" "$NODE reference" 2>&1 | tail -n 1)
     echo "$ref"
     case $ref in reference*) ;; *) echo "target $target: no reference"; return 1 ;; esac

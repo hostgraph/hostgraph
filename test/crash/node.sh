@@ -709,7 +709,16 @@ cmd_guard() {
     case $1 in
     on) # ENTRY|-
         mkdir -p $GUARD_D
-        if [ "$2" = - ]; then rm -f $GUARD_D/entry; else echo "$2" > $GUARD_D/entry; fi
+        if [ "$2" = - ]; then
+            rm -f $GUARD_D/entry
+        else
+            # Every part of the id (submenu>entry) is a menu id in grub.cfg.
+            local part
+            for part in $(printf '%s\n' "$2" | tr '>' ' '); do
+                grep -qF "'$part'" /boot/grub/grub.cfg || die "guard on: '$part' is not a menu id in /boot/grub/grub.cfg"
+            done
+            echo "$2" > $GUARD_D/entry
+        fi
         cat > $GUARD_D/guard.sh <<'GUARD'
 #!/bin/sh
 G=/var/tmp/hg-crash-guard
