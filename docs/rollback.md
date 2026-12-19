@@ -166,6 +166,12 @@ Rules:
 
 A conflict is a step whose object is neither as the session left it nor
 already as the rollback wants it: something changed after the session.
+"Already as the rollback wants it" includes, for every step that puts
+an original back (restore, recreate, replace, a move back) and in every
+pass, a path that holds the original's content and metadata with other
+times (written again after the session or after the rollback put it
+back): the step is done, its times are left, and it is not a change
+(The boot split).
 By default (D4) **nothing is changed** when any step conflicts (exit 3);
 `--dry-run` shows every verdict. Then:
 
@@ -462,54 +468,86 @@ boot, in two parts (The boot split, below):
   Checked for ordering cycles on systemd 255, 257 and 259. This holds
   for what the early unit restores: without the binary, `rollback.sh
   --pending` runs in the late unit, after systemd-sysctl and the firewall
-  loaders, so what it restores there takes effect at the next boot (or
-  `sysctl --system`, a reload of the firewall).
+  loaders, so what it restores there takes effect at the reboot that
+  follows (R2').
 - It is also ordered before `network-pre.target` and the services that
   load a firewall early (`ufw`, `nftables`, `netfilter-persistent`,
   `iptables`, `ip6tables`, `ipset`; they have no default dependencies
   and start before `sysinit.target`), so restored firewall and network
   files are what they load (Network: the kernel state itself is not
-  touched after a reboot). Generators (netplan's) run before any unit:
-  a restored `/etc/netplan` file takes effect at the next `netplan
-  apply` or boot.
+  touched after a reboot). Generators (netplan's) run before any unit,
+  so before the early part: a restored `/etc/netplan` file takes effect
+  at the reboot that follows (R2'), as does everything PID 1 read
+  before the early part (unit files, links, generator inputs).
 
 ### The boot split
 
 A rollback resumed at boot runs in two parts of the same rollback
 transaction (D14, phase 3 step 5), whoever started it; an unattended
-one stays unattended in both (D17). The late part starts after `basic.target` and nothing waits for it
-(`DefaultDependencies=no`, `Before=` and `Conflicts=shutdown.target`),
-so a unit that hangs there cannot hold the boot.
+one stays unattended in both (D17). Phase 2's resumed rollbacks follow
+the same rules: one code path. The rules (R1-R5; R2' replaced R2):
 
-**The early part** (`recover --boot`, before `sysinit.target`):
+- **R1.** The early part (`recover --boot`, before `sysinit.target`)
+  does one thing: the file plan, the enablement links from the unit
+  snapshots included, as files. Its only call to systemd is the reboot
+  request.
+- **R2'.** A rollback at boot ends only in a **clean boot**: a boot in
+  which the rollback changed no file, link or package. A boot in which
+  it changed something ends, once the file plan (and a reinstall) is
+  finished, in a full reboot (subject to R5). **At most two reboots per
+  rollback.** If the boot after the second reboot is not clean either:
+  no reboot, a person is needed, the marker is removed, exit 4.
+- **R3.** In a clean boot the late part (`recover --late`, after
+  `basic.target`) does only what runs a program: the .deb reinstall
+  (when one is left), the dpkg checks, the report. No unit is stopped,
+  started, reloaded or reset at boot: the enablement came back as
+  files and the boot applied it.
+- **R4.** Conflicts found on a resume are judged by D17 as it stands:
+  access objects are forced, the rest is left and reported. No rule
+  about who wrote a file or when.
+- **R5.** The reboot is blocked only by a step that failed (an error,
+  not a skip), a failed reinstall, or a disk waiting for a typed
+  passphrase (the restored `/etc/crypttab`). A skipped conflict does not
+  block it: D17 goes past conflicts, and what the boot needs before sshd
+  is in D17's forced table (`docs/path-classes.md` -> Access objects,
+  `/etc/fstab` and `/etc/crypttab` included).
 
-1. The file plan, with its own deadline: 75 s after `recover` started
-   (CLOCK_MONOTONIC). At the deadline the steps batched so far finish,
-   then it stops; a rollback not started by then is left to the late part.
-2. Its mark `files_done` (this boot's id, CLOCK_MONOTONIC now, and the
-   units the rollback stops or disables that have run in this boot),
-   durable, when the plan ran to its end. Those units are recorded
-   because the calls that follow (a stop, a disable, the reload) can
-   make systemd unload them: a unit loaded again reads as never started
-   in this boot (seen at a boot on systemd 259: a session unit, stopped
-   and disabled by the early part, `InactiveExitTimestampMonotonic` 0
-   in the late part). The question is one `systemctl show`, the first
-   of the calls of 3. and within their 30 s.
-3. Calls to systemd that never wait, each within 5 s (`daemon-reload`
-   10 s), all within 30 s (and the deadline), in this order (checked at
-   a boot on systemd 255 and 259: `docs/notes.md` -> Dummy-unit check):
-   `stop --no-block` of each unit to stop that is still loaded (not
-   loaded: nothing to stop; a unit whose file the plan removed is loaded
-   until the reload); the enablement with `--no-reload`; one
-   `daemon-reload`; `start --no-block`. A unit whose file the plan
-   removed loses its links as files (systemd 255 refuses `disable`
-   then): each an `unlink` event of no plan step, synced, its target
-   saved, before the removal (`docs/events.md` -> Rollback
-   transactions). No reset-failed (a failed state is per boot), no
-   restart (services start later, from the restored files).
-4. Nothing is finalized: no `final` events, no verification, the marker
-   stays, `meta.json` says `interrupted`, exit 0. The plan is the
-   session's (snapshots, links read from disk); no dpkg query.
+**What counts as a change** is what the rollback's log says it did in
+this boot: a plan step that ran (a forced access object included), an
+enablement link made or removed, a package reinstalled. A skipped
+conflict is not a change, nor is a step already as the rollback wants
+it (Conflicts: the same content with other times), nor a directory's times put back alone (they
+change nothing a boot reads). The first change of a boot writes the
+`stepped` mark (this boot's id) durably before it acts; the question
+"did the rollback change anything in this boot" is that mark. No
+timestamps.
+
+**Why two reboots.** Reboot 1 unloads the session's configuration from
+PID 1: the boot after it starts from the restored files. Reboot 2
+removes what that configuration wrote on its way down: a unit started
+from the session's links before the early part removed them, writing
+while the files went back, or a unit's `ExecStop` at the shutdown of
+reboot 1. A change found after the second reboot comes from something
+that survives the restore (a writer the session did not add, enabled
+before it): a person's case. The `rebooted` mark holds the boots the
+reboots were requested in (at most two), durable before each request.
+
+**The early part:**
+
+1. The file plan, the enablement links as files with it (before the
+   plan's one directory-times step: every directory a file step or a
+   link touched gets its times there), with its own deadline: 75 s after
+   `recover` started (CLOCK_MONOTONIC). At the deadline the steps
+   batched so far finish, then it stops; a rollback not started by then
+   is left to the late part.
+2. Its mark `files_done` (this boot's id, CLOCK_MONOTONIC now), durable,
+   when the plan ran to its end.
+3. When the plan finished, changed something (`stepped` is this boot),
+   nothing blocks the reboot (R5) and no reinstall is left: the reboot.
+   Otherwise the late part of this boot goes on (a reinstall, the files
+   left at the deadline, a failed step).
+4. Nothing is finalized: no `final` events, the marker stays,
+   `meta.json` says `interrupted`, exit 0.
 
 Its attempt mark `early` (boot id, `starts`, `outcome`: `none`, `done`,
 `timeout`) is written, durable, before it acts. **The retry rule**
@@ -521,44 +559,52 @@ Timed out is the early part's own deadline (75 s) or the unit's start
 timeout: systemd's SIGTERM at 90 s finds a handler that writes
 `outcome=timeout` (durably) and ends the process (exit 143), so a hard
 hang costs one boot 90 s, not two. A SIGTERM sooner than 80 s after
-`recover` started is a shutdown or a person: the mark stays `none`. A skipped early part is reported; the late part does it
-all. When the early unit was written by an older binary and there is no
-late unit, the early part installs it (durably), reloads and queues it
-(`start --no-block`).
+`recover` started is a shutdown or a person: the mark stays `none`. A
+skipped early part is reported; the late part does it all. When the
+early unit was written by an older binary and there is no late unit,
+the early part installs it (durably), reloads and queues it (`start
+--no-block`).
 
-**The late part** (`recover --late`, the same resume):
+**The late part** (the same resume): the files the early part left
+(cut short, skipped, or a step that failed), the links as files with
+them, then the reinstall; then R2': a boot that changed something
+reboots (R5 permitting), a clean boot finishes the rollback (the dpkg
+checks, `final` events, verification, the report, the marker removed,
+exit 0, or 4 with conflicts left: they are named). The late part starts
+after `basic.target` and nothing waits for it (`DefaultDependencies=no`,
+`Before=` and `Conflicts=shutdown.target`), so nothing there can hold
+the boot. The reboot is decided once per `recover` run, after every
+pending rollback had its turn; the early part does not reboot while
+another rollback needs the late part in this boot.
 
-- Calls that wait, each within 30 s (`daemon-reload` 10 s). One that
-  does not finish in it is "not finished in 30 s; systemd goes on with
-  it", not a failure. A stop of an unattended rollback is the D17 stop
-  (30 s, then SIGKILL to what is left of the unit), so a hanging stop
-  cannot hold back what follows.
-- Access first: an access unit (`ssh.service`, `ssh.socket`,
-  `sshd.service`) affected by a file the early part put back is
-  restarted before any other unit call, if it ran with the session's
-  files in this boot: it left the inactive state
-  (`InactiveExitTimestampMonotonic`) before `files_done`'s time, or
-  there is no `files_done` of this boot. Then the units as in any
-  resume, the reinstall, the dpkg checks, the reports. The same rule
-  decides restarts for files the early part (or an earlier boot) put
-  back; files the late part puts back itself restart what they affect.
-  When file steps are left for the late part (the early part was cut
-  short or skipped), the access restarts come after them instead:
-  right after the reload that follows the files, before every other
-  unit call, so an access unit restarts once, with all its files back.
-- Without the binary, the late unit runs `rollback.sh --pending`: it
-  restarts each active unit behind a file this run put back (the
-  units and their plan steps are written into the script when it is
-  generated; services, and sockets for their own unit file or
-  drop-in), with `--no-block`.
-- A step the early part did that is not as it left it: only the times
-  differ from the original (a file rewritten with the same content):
-  done, times left as they are. Anything else is "changed after the
-  rollback put it back", left as it is and reported, never a reason to
-  stop; forced only for an access object and only when a unit of the
-  session (one the rollback stops or disables) ran with the session's
-  state in this boot (the change may be the session's): `files_done`
-  names it, or it left the inactive state before `files_done`'s time.
+**The reboot** is a start job for `reboot.target` that replaces the
+boot's own jobs (`systemctl --no-block start reboot.target
+--job-mode=replace-irreversibly`; logind is not running before
+`sysinit.target`), announced with `wall` and in the journal. The boot
+units get SIGTERM moments later (they stop with `shutdown.target`).
+
+**Reinstall, reboot, resume.** A plan with a reinstall runs it in the
+late part of the boot that finished the files, then reboots. After the
+reboot, a path the reinstall touched is already done only if its
+current state equals the reinstall part's `final` record for it
+(content hashed, metadata and times: dpkg sets them from the archive).
+A path in the part's log but different is judged like any other path: a
+conflict, or forced under D17, which makes the boot not clean. Without
+the binary see `rollback.sh` -> After a reinstall.
+
+**Without the binary** the late unit runs each pending rollback's
+`rollback.sh --pending MARKER --at-boot` (the early unit does nothing
+then): the same rules, the script's exit 6 asks the unit for the
+reboot, which it requests only when no other rollback stopped.
+
+**A boot in which the session ran** (a rollback resumed in it by hand,
+or a test) never reboots: that boot did not start from the session's
+files.
+
+A rollback a person runs in a later boot (`hostgraph rollback TX`,
+`hostgraph recover` by hand) makes no automatic reboot; its report says
+which live state may still be the session's (units it would stop or
+start, kernel parameters, the network) and that a reboot completes it.
 
 ### Skipping recovery for one boot
 
@@ -593,16 +639,48 @@ nothing back.
 
 ### A pending run that stops
 
-A run at boot never repeats the same stop at every boot. When
-`rollback.sh --pending` stops (a conflict in a rollback started without
-`--skip-conflicts`, a refusal, a failed step: exit 3, 2, 1) or `recover
---boot`'s or `--late`'s resume stops (exit 3 or 2), it writes `needs_person` into the
-rollback's transaction directory and removes the marker: "a person is
-needed". `hostgraph list` shows the rollback as `needs_person`;
-`hostgraph rollback TX` (with `--skip-conflicts` or `--force` as the
-conflicts call for) continues the same rollback, or the script without
-`--pending`. An interruption (power loss, a kill) is not a stop: the
-marker stays and the next boot resumes.
+**The rule.** A run at boot never repeats the same stop at every boot.
+The pending marker stays only when a later boot can finish the
+rollback with nothing but a reboot by a person. Otherwise the marker is
+removed and `needs_person` in the rollback's transaction directory says
+that a person is needed (`hostgraph list` shows `needs_person`). An
+interruption (power loss, a crash, a kill) is not a stop: the marker
+stays and the next boot resumes.
+
+| Stop | Marker | `needs_person` | Exit | What the person does |
+|---|---|---|---|---|
+| Conflicts, in a rollback started without `--skip-conflicts` or `--force` (never an unattended one) | removed | `exit_code=3` | 3 | `hostgraph rollback TX --skip-conflicts` or `--force`, as the conflicts call for |
+| A refusal (the marker or plan not usable, a usage error) | removed | `exit_code=2` | 2 | reads the refusal, `hostgraph rollback TX` |
+| A step that failed (an error, not a skip) in the late part or `rollback.sh --pending` | removed | `reason=failed` (or `exit_code=1`) | 4 (1) | reads the error, fixes its cause, `hostgraph rollback TX` |
+| A failed reinstall | removed | `reason=failed`, the package and the error | 4 | as for a failed step |
+| A disk waits for a typed passphrase (R5) | **stays** | `reason=reboot` | 4 | reboots and types the passphrase: the boot parts after it finish |
+| The reboot request failed, or the `rebooted` mark could not be written | **stays** | `reason=reboot` | 4 | reboots: the boot parts after it finish |
+| Changed something again after its two reboots (R2') | removed | `reason=limit`, the boots | 4 | finds the writer the report names (it survives the restore), stops it, `hostgraph rollback TX`, then reboots |
+
+Without the binary, the late unit's loop does not write `needs_person`
+when its reboot request fails: it says so with `wall` and in the journal
+("not rebooted: ...; a reboot completes it"), the unit fails, and the
+marker stays (the `rebooted` mark already names this boot, so the boot
+after a person's reboot finishes the rollback).
+
+Not stops: an early part that failed a step, ran out of time or was
+killed (the marker stays, the late part of the same boot resumes it);
+another rollback holding the state dir's lock (exit 5, the marker stays,
+retried); a clean last boot with conflicts left (the rollback ends, exit
+4, the conflicts named, the marker removed, no `needs_person`: the
+person decides about them as after any `--skip-conflicts`). A run by a
+person (`hostgraph rollback TX`, `hostgraph recover` by hand) keeps the
+marker as it was and says why it stopped.
+
+**A failed reinstall is removed, not kept**: a reboot repeats the same
+dpkg failure (the same .deb, maintainer script and disk), so a reboot by
+a person cannot finish it; the person reads dpkg's error, fixes its
+cause, and `hostgraph rollback TX` continues the same rollback (the
+reinstall again, then the dpkg checks).
+
+`needs_person` holds `key=value` lines (`docs/events.md` -> Rollback
+transactions). With the marker kept, `list` shows `needs_person` only in
+the boot that wrote it; the next boot resumes the rollback.
 
 
 ## Back to a checkpoint (`--to`)
@@ -702,6 +780,14 @@ hashes) as shell functions, and the undo blobs stay in `undo/`.
   verifies. Options and exit codes as the binary's.
 - It has no log: a rerun after an interruption finds what is done and
   goes on; temp names left in the plan's directories are removed first.
+- **After a reinstall** (a limit of the fallback, as having no log is):
+  the script cannot tell what its reinstall changed from what changed
+  after it. Its `reinstalled` mark (durable, with the pass's result) is
+  how its run after the reboot knows: with that mark from an earlier
+  boot it makes no file pass, only the dpkg checks and the report, and
+  removes the marker. The report says plainly that the rollback was not
+  verified again after the reinstall's boot. Without reinstalls the
+  script's pass after the reboot stays.
 - `--to N|LABEL` runs `rollback-to-N.sh`. `--pending MARKER` is the boot
   unit's fallback for a rollback the binary started: it runs only if the
   marker names this very script (same device and inode), takes the
@@ -808,6 +894,13 @@ parameter other than `net.*` written), `before-stop` (the stop of what
 the session left running logged, its marker and `stopped` written, no
 signal sent), `after-stop` (they are stopped and the session ended, no
 plan made).
+Boot split failpoints (phase 3 step 5), recorded in `meta.json` `test`
+and adopted on resume: `early-slow:MS` (each plan step of the early
+part takes MS longer: its own 75 s deadline), `early-hang:N` (the early
+part hangs at plan step N until the unit's start timeout sends
+SIGTERM), `boot-passphrase` (R5 takes a disk to wait for a typed
+passphrase: no reboot). `--test-crash-at` may be given more than once
+(a crash point and these).
 `--test-crash-wait FILE` waits (up to 60 s) at the point until FILE
 exists (the crash test removes the binary first). `--test-crash-in-part`
 puts the failpoint in the rollback of the first part a rollback of a
@@ -1354,6 +1447,29 @@ what it leaves as it is and what it does not cover.
   resumed by a later binary: the later plan removes the directory at its
   final name, finds it absent there and counts the step as done; the
   directory stays at its create-time name (e.g. `x.dpkg-new`).
+- At boot (The boot split): prompts at boot that the rollback cannot
+  see (ZFS native encryption, a firmware or bootloader password, an
+  initramfs that holds its own copy of `crypttab`) are not detected by
+  R5's check (`bootsplit.needsPassphrase`), which reads the restored
+  `/etc/crypttab` and the kernel command line. When in doubt it says a
+  passphrase is needed (no reboot): an entry without a key file (`-`,
+  `none`), a key file on another device or missing, `keyscript=`, a
+  token (`tpm2-device=`, `fido2-device=`, `pkcs11-uri=`: they can fall
+  back to a prompt), a line it cannot parse, `luks.*` or `rd.luks.*` on
+  the command line. Unattended only: `noauto`, or a key file that
+  exists at an absolute path.
+- At boot, the reboot needs systemd to take the request; a request that
+  fails leaves a person needed (A pending run that stops), never a loop.
+  At most two reboots: a writer that survives the restore ends the
+  rollback with a person needed after them.
+- What a boot read before the early part (generators, unit files and
+  links, the kernel command line, the initramfs) is the session's in
+  that boot: the reboot that follows is what makes the restored files
+  apply. A path that the boot reads before sshd and that is not in
+  D17's forced table is skipped on a conflict (`docs/path-classes.md`
+  -> Access objects).
+- Without the binary, a rollback with reinstalls is not verified again
+  after its reboot (`rollback.sh` -> After a reinstall).
 - After a rollback `rollback.sh` finished, a later rollback treats paths
   the script changed in its last few milliseconds (the coarse-clock
   window before its end) as changed after it: conflicts there are

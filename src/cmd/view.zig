@@ -234,7 +234,19 @@ fn loadTx(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) !*model
             m.meta.status = "needs_person";
         }
     }
+    // Finished with exceptions after both reboots of R2' (`reason=limit`):
+    // a person decides about what changed again.
+    if (std.mem.eql(u8, m.meta.kind, "rollback") and std.mem.eql(u8, m.meta.status, "incomplete") and needsPersonLimit(state_dir, id))
+        m.meta.status = "needs_person";
     return m;
+}
+
+fn needsPersonLimit(state_dir: []const u8, id: []const u8) bool {
+    var pb: [4096]u8 = undefined;
+    const p = std.fmt.bufPrintSentinel(&pb, "{s}/tx/{s}/needs_person", .{ state_dir, id }, 0) catch return false;
+    var buf: [2048]u8 = undefined;
+    const body = sys.readFile(p, &buf) catch return false;
+    return std.mem.find(u8, body, "\nreason=limit\n") != null;
 }
 
 fn unfinishedStatus(st: []const u8) bool {

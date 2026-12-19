@@ -4,9 +4,15 @@
 //! enablement links as files included (R1); the late part (`recover
 //! --late`, after `basic.target`, nothing waits for it) finishes what the
 //! early part left, the .deb reinstall, the dpkg checks and the report.
-//! A boot in which a file step was done started from files that were not
-//! all back: once the file plan is finished (the reinstalls too), the
-//! machine reboots once (R2), if it is known to come back by itself (R5).
+//! R2': a rollback at boot ends only in a clean boot, one in which it
+//! changed no file, link or package. A boot in which it changed
+//! something ends, once the file plan is finished (the reinstalls too),
+//! in a full reboot, if the machine is known to come back by itself
+//! (R5); at most two per rollback. Reboot 1 unloads the session's
+//! configuration from PID 1; reboot 2 removes what that configuration
+//! wrote on its way down (a unit started from the session's links before
+//! the files were back, a write at shutdown). A change found after that
+//! comes from something that survives the restore: a person decides.
 //!
 //! Pure: the marks' format, the retry rule, the reboot rule. The marks
 //! live in the rollback's transaction directory (docs/events.md ->
@@ -16,11 +22,14 @@
 //!                `outcome` (`none`, `done`, `timeout`), `at`
 //!   files_done   the early part's end: `v=1`, `boot`, `mono_ns`, `at`
 //!   stepped      the last boot in which a run of the rollback changed a
-//!                file (a plan step, an enablement link, a reinstall),
-//!                written before that change: `v=1`, `boot`, `by`, `at`
-//!   rebooted     the one reboot of R2, synced before it is requested:
-//!                `v=1`, `boot` (the boot it was requested in), `by`
-//!                (`hostgraph`, `rollback.sh`), `at`
+//!                file (a plan step, an enablement link, a reinstall; not
+//!                a directory's times alone), written before that change:
+//!                `v=1`, `boot`, `by`, `at`
+//!   rebooted     the reboots of R2' (at most MAX_REBOOTS), synced before
+//!                each request: `v=2`, `boots` (the boots they were
+//!                requested in, oldest first, space-separated), `boot`
+//!                (the last of them), `by` (`hostgraph`, `rollback.sh`),
+//!                `at`; `v=1` (one reboot) has `boot` only
 const std = @import("std");
 
 pub const Outcome = enum {
@@ -90,26 +99,79 @@ pub fn formatMark(a: std.mem.Allocator, x: BootMark, at: []const u8) ![]const u8
     return std.fmt.allocPrint(a, "v=1\nboot={s}\nby={s}\nat={s}\n", .{ x.boot, x.by, at });
 }
 
-pub const Reboot = enum {
-    /// No file step in this boot: it started from the restored files.
-    not_needed,
-    /// R2: the one reboot (if R5 holds).
-    reboot,
-    /// The reboot was requested in this boot and it is still running.
-    pending,
-    /// A file step in this boot after the one reboot (an access object
-    /// forced again): a second reboot would be needed, not made.
-    second,
+/// R2': at most two reboots per rollback.
+pub const MAX_REBOOTS = 2;
+
+/// The `rebooted` mark: the boots its reboots were requested in.
+pub const Rebooted = struct {
+    boots: [MAX_REBOOTS][]const u8 = .{ "", "" },
+    n: usize = 0,
+    by: []const u8 = "",
+
+    pub fn list(x: *const Rebooted) []const []const u8 {
+        return x.boots[0..x.n];
+    }
+
+    pub fn last(x: *const Rebooted) ?[]const u8 {
+        return if (x.n == 0) null else x.boots[x.n - 1];
+    }
+
+    pub fn has(x: *const Rebooted, boot: []const u8) bool {
+        for (x.list()) |b| if (std.mem.eql(u8, b, boot)) return true;
+        return false;
+    }
 };
 
-/// R2: once the file plan is finished, a boot in which a file step was
-/// done reboots once per rollback (the `rebooted` mark).
-pub fn rebootRule(mark: ?BootMark, boot: []const u8, stepped: bool) Reboot {
-    if (mark) |m| {
-        if (std.mem.eql(u8, m.boot, boot)) return .pending;
-        return if (stepped) .second else .not_needed;
-    }
-    return if (stepped) .reboot else .not_needed;
+/// v=2 (`boots`), or v=1 (`boot`: one reboot). Null: no valid boot id.
+/// More than MAX_REBOOTS ids: the first ones (the cap is the writer's).
+pub fn parseRebooted(body: []const u8) ?Rebooted {
+    var x = Rebooted{ .by = field(body, "by") orelse "" };
+    if (field(body, "boots")) |bs| {
+        var it = std.mem.tokenizeScalar(u8, bs, ' ');
+        while (it.next()) |b| {
+            if (x.n == MAX_REBOOTS) break;
+            x.boots[x.n] = b;
+            x.n += 1;
+        }
+    } else if (field(body, "boot")) |b| if (b.len > 0) {
+        x.boots[0] = b;
+        x.n = 1;
+    };
+    return if (x.n == 0) null else x;
+}
+
+/// The mark after one more reboot requested in `boot` (null: the cap is
+/// reached, no reboot may be requested).
+pub fn formatRebooted(a: std.mem.Allocator, prev: ?Rebooted, boot: []const u8, by: []const u8, at: []const u8) !?[]const u8 {
+    var x = prev orelse Rebooted{};
+    if (x.n == MAX_REBOOTS) return null;
+    x.boots[x.n] = boot;
+    x.n += 1;
+    var ids: std.ArrayList(u8) = .empty;
+    for (x.list(), 0..) |b, i| try ids.print(a, "{s}{s}", .{ if (i > 0) " " else "", b });
+    return try std.fmt.allocPrint(a, "v=2\nboots={s}\nboot={s}\nby={s}\nat={s}\n", .{ ids.items, boot, by, at });
+}
+
+pub const Reboot = enum {
+    /// Nothing changed in this boot: it started from the restored files
+    /// (a clean boot); the rollback ends here.
+    not_needed,
+    /// R2': a reboot (if R5 holds).
+    reboot,
+    /// A reboot was requested in this boot and it is still running.
+    pending,
+    /// Something changed in this boot after both reboots: no third one;
+    /// the rollback ends, a person decides.
+    limit,
+};
+
+/// R2': once the file plan is finished, a boot in which the rollback
+/// changed something reboots, at most MAX_REBOOTS times per rollback.
+pub fn rebootRule(mark: ?Rebooted, boot: []const u8, stepped: bool) Reboot {
+    const m = mark orelse Rebooted{};
+    if (m.last()) |l| if (std.mem.eql(u8, l, boot)) return .pending;
+    if (!stepped) return .not_needed;
+    return if (m.n < MAX_REBOOTS) .reboot else .limit;
 }
 
 pub const Decision = union(enum) {
@@ -167,12 +229,40 @@ test "decide: the retry rule" {
 
 test "rebootRule" {
     const T = std.testing;
-    try T.expectEqual(Reboot.reboot, rebootRule(null, "b2", true));
-    try T.expectEqual(Reboot.not_needed, rebootRule(null, "b2", false));
-    try T.expectEqual(Reboot.pending, rebootRule(.{ .boot = "b2" }, "b2", false));
-    try T.expectEqual(Reboot.pending, rebootRule(.{ .boot = "b2" }, "b2", true));
-    try T.expectEqual(Reboot.not_needed, rebootRule(.{ .boot = "b1" }, "b2", false));
-    try T.expectEqual(Reboot.second, rebootRule(.{ .boot = "b1" }, "b2", true));
+    const one = parseRebooted("v=1\nboot=b1\n").?;
+    const two = parseRebooted("v=2\nboots=b1 b2\nboot=b2\n").?;
+    try T.expectEqual(Reboot.reboot, rebootRule(null, "b1", true));
+    try T.expectEqual(Reboot.not_needed, rebootRule(null, "b1", false));
+    try T.expectEqual(Reboot.pending, rebootRule(one, "b1", false));
+    try T.expectEqual(Reboot.pending, rebootRule(one, "b1", true));
+    try T.expectEqual(Reboot.not_needed, rebootRule(one, "b2", false));
+    try T.expectEqual(Reboot.reboot, rebootRule(one, "b2", true));
+    try T.expectEqual(Reboot.pending, rebootRule(two, "b2", true));
+    try T.expectEqual(Reboot.not_needed, rebootRule(two, "b3", false));
+    try T.expectEqual(Reboot.limit, rebootRule(two, "b3", true));
+}
+
+test "rebooted mark: v1, v2, the cap" {
+    const T = std.testing;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b1 = (try formatRebooted(a, null, "b1", "hostgraph", "t")).?;
+    const p1 = parseRebooted(b1).?;
+    try T.expectEqual(@as(usize, 1), p1.n);
+    try T.expectEqualStrings("b1", p1.last().?);
+    try T.expectEqualStrings("hostgraph", p1.by);
+    const b2 = (try formatRebooted(a, p1, "b2", "rollback.sh", "t")).?;
+    const p2 = parseRebooted(b2).?;
+    try T.expectEqual(@as(usize, 2), p2.n);
+    try T.expectEqualStrings("b1", p2.boots[0]);
+    try T.expectEqualStrings("b2", p2.last().?);
+    try T.expect(p2.has("b1") and !p2.has("b3"));
+    try T.expect(std.mem.find(u8, b2, "\nboot=b2\n") != null);
+    try T.expect((try formatRebooted(a, p2, "b3", "hostgraph", "t")) == null);
+    try T.expect(parseRebooted("v=2\nboots=\n") == null);
+    try T.expect(parseRebooted("v=1\nboot=\n") == null);
+    try T.expectEqual(@as(usize, 2), parseRebooted("v=2\nboots=x y z\n").?.n);
 }
 
 test "marks round trip" {
@@ -371,62 +461,3 @@ test "needsPassphrase: the shared cases" {
     try T.expect(n >= 15);
 }
 
-/// A time as `stat -c %z` prints it with TZ=UTC0 (rollback.sh's format:
-/// the `reinstalled` mark's window is shared with it):
-/// "2026-12-19 18:11:19.123456789 +0000".
-pub fn formatStatTime(out: *[40]u8, sec: i64, nsec: i64) []const u8 {
-    const days = @divFloor(sec, 86400);
-    const sod: u64 = @intCast(@mod(sec, 86400));
-    const z = days + 719468;
-    const era = @divFloor(z, 146097);
-    const doe: u64 = @intCast(z - era * 146097);
-    const yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    const doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    const mp = (5 * doy + 2) / 153;
-    const d = doy - (153 * mp + 2) / 5 + 1;
-    const m = if (mp < 10) mp + 3 else mp - 9;
-    const y = @as(i64, @intCast(yoe)) + era * 400 + @as(i64, if (m <= 2) 1 else 0);
-    return std.fmt.bufPrint(out, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>9} +0000", .{
-        @as(u64, @intCast(y)), m, d, sod / 3600, (sod / 60) % 60, sod % 60, @as(u64, @intCast(nsec)),
-    }) catch unreachable;
-}
-
-/// formatStatTime's inverse (nanoseconds since the epoch); null if `s`
-/// is not in that form.
-pub fn parseStatTime(s: []const u8) ?i128 {
-    if (s.len != 35 or s[4] != '-' or s[7] != '-' or s[10] != ' ' or s[13] != ':' or s[16] != ':' or s[19] != '.' or !std.mem.eql(u8, s[29..], " +0000")) return null;
-    const num = struct {
-        fn f(x: []const u8) ?i64 {
-            return std.fmt.parseInt(i64, x, 10) catch null;
-        }
-    }.f;
-    const y = num(s[0..4]) orelse return null;
-    const mo = num(s[5..7]) orelse return null;
-    const d = num(s[8..10]) orelse return null;
-    const hh = num(s[11..13]) orelse return null;
-    const mi = num(s[14..16]) orelse return null;
-    const ss = num(s[17..19]) orelse return null;
-    const ns = num(s[20..29]) orelse return null;
-    if (mo < 1 or mo > 12 or d < 1 or d > 31 or hh > 23 or mi > 59 or ss > 60) return null;
-    // Howard Hinnant's days_from_civil.
-    const yy = if (mo <= 2) y - 1 else y;
-    const era = @divFloor(yy, 400);
-    const yoe = yy - era * 400;
-    const mp = if (mo > 2) mo - 3 else mo + 9;
-    const doy = @divFloor(153 * mp + 2, 5) + d - 1;
-    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
-    const days = era * 146097 + doe - 719468;
-    const sec = days * 86400 + hh * 3600 + mi * 60 + ss;
-    return @as(i128, sec) * 1_000_000_000 + ns;
-}
-
-test "stat time round trip" {
-    const T = std.testing;
-    var b: [40]u8 = undefined;
-    const t = formatStatTime(&b, 1797703200, 392033889);
-    try T.expectEqualStrings("2026-12-19 18:00:00.392033889 +0000", t);
-    try T.expectEqual(@as(?i128, 1797703200 * 1_000_000_000 + 392033889), parseStatTime(t));
-    try T.expectEqual(@as(?i128, 0), parseStatTime("1970-01-01 00:00:00.000000000 +0000"));
-    try T.expect(parseStatTime("2026-12-19T18:40:00Z") == null);
-    try T.expect(parseStatTime("2026-12-19 18:00:00.392033889 +0200") == null);
-}

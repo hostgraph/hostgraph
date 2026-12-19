@@ -147,16 +147,19 @@ pub const Run = struct {
     /// Paths the changed packages owned before the session or own now
     /// (`cmd/rollback.zig` fills it from their info/*.list files).
     pkg_paths: std.StringHashMapUnmanaged(void) = .empty,
-    /// A resumed rollback: the paths its finished parts (supervised
-    /// reinstalls of an earlier run, exit 0) changed. Their steps count as
-    /// done and are not verified against the originals: the reinstall's
-    /// result stands (R3: reinstall, then the one reboot, then the rest).
-    part_paths: std.StringHashMapUnmanaged(void) = .empty,
-    /// A resumed rollback after rollback.sh's reinstalls (its
-    /// `reinstalled` mark): their window (ns since the epoch). A conflict
-    /// at a path whose ctime is in it is the reinstall's result (a
-    /// maintainer script), as rollback.sh's reinst_window judges it.
-    rein_win: ?[2]i128 = null,
+    /// A resumed rollback: per path its finished parts (supervised
+    /// reinstalls of an earlier run, exit 0) touched, the state the last
+    /// of them left there (its `final` record; null: nothing there). A
+    /// step judged a conflict whose paths are exactly as recorded there
+    /// is done; verify compares such paths with it (partFinal).
+    part_finals: std.StringHashMapUnmanaged(?Value) = .empty,
+    /// At boot (R1): the enablement links as files, run once by `run`
+    /// after the entry steps and before the directory times (the first
+    /// `times` or `flag` step, or the end), so the one place that sets
+    /// directory times covers the links' directories too.
+    links: ?*const fn (ctx: ?*anyopaque, lg: *Log) void = null,
+    links_ctx: ?*anyopaque = null,
+    links_done: bool = false,
     /// Per step: why it cannot run (a package step while the package
     /// database has a conflict); empty when nothing is blocked.
     blocked: []?[]const u8 = &.{},
@@ -220,9 +223,9 @@ pub const Run = struct {
     /// Test only (`recover --test-early-steps N`): the early part's time
     /// runs out at plan step N (0: never).
     deadline_step: usize = 0,
-    /// Test only, the early part (`rollback --test-early-slow MS`, adopted
+    /// Test only, the early part (failpoint `early-slow:MS`, adopted
     /// at boot): each plan step waits MS first, until the deadline at
-    /// most; (`--test-early-hang N`): at plan step N it waits forever,
+    /// most; (failpoint `early-hang:N`): at plan step N it waits forever,
     /// deadline or not, as a hung filesystem would (the unit's start
     /// timeout ends it).
     test_slow_ms: u64 = 0,
@@ -704,33 +707,32 @@ pub const Run = struct {
 
     /// Evaluate step i (see the table in plan.zig).
     pub fn evaluate(r: *Run, i: usize) Error!Verdict {
-        if (r.inPart(r.p.steps[i])) return .{ .done = "put back by this rollback's reinstall in an earlier run" };
         if (r.blocked.len > 0) if (r.blocked[i]) |why| return conflict(why, false);
         // Configuration in /run after a reboot: the boot rebuilt /run, the
         // session's changes there are gone (docs/path-classes.md).
         if (r.boot_changed and isRunConfig(r.p.steps[i])) return .{ .done = "the reboot since the session discarded its changes in /run" };
+        // As this rollback's own reinstall left it (an earlier run): its
+        // part's `final` record. The reinstall is this rollback's newer
+        // word on the path, whatever the plan's own condition says.
+        if (r.asPartLeft(r.p.steps[i])) return .{ .done = "as this rollback's reinstall in an earlier run left it" };
         const v = try r.evaluateStep(i);
-        // The package database changed after the session: overwriting it
-        // would corrupt it for that change (docs/rollback.md -> Packages).
-        if (v == .conflict and isDpkgDb(r.p.steps[i])) return conflict(v.conflict.why, false);
-        if (v == .conflict) if (r.acted) |ac| if (i < ac.len and ac[i]) if (r.sameContent(i)) |why| return .{ .done = why };
-        if (v == .conflict) if (r.rein_win) |w| {
-            const s = r.p.steps[i];
-            const l = r.look(s.path, false) catch return v;
-            if (l == .live) {
-                const ct = @as(i128, l.live.st.ctime.sec) * 1_000_000_000 + l.live.st.ctime.nsec;
-                if (ct >= w[0] and ct <= w[1]) return .{ .done = "changed by this rollback's reinstall in an earlier run (a maintainer script)" };
-            }
-        };
+        if (v == .conflict) {
+            if (r.sameContent(i)) |why| return .{ .done = why };
+            // The package database changed after the session: overwriting
+            // it would corrupt it for that change (docs/rollback.md ->
+            // Packages).
+            if (isDpkgDb(r.p.steps[i])) return conflict(v.conflict.why, false);
+        }
         return v;
     }
 
-    /// A resumed rollback's step an earlier run did, found otherwise than
-    /// it left it (decided at the step 1 review, for every resume): only
-    /// the times differ from the original (a file rewritten with the same
-    /// content: cloud-init writing it again at boot) is done, its times
-    /// left as they are. Anything else is a conflict like any other
-    /// (judged by D17 when unattended, R4).
+    /// "Already as the rollback wants it", for every run (docs/rollback.md
+    /// -> Conditional steps): beyond a step's own condition, a path that
+    /// holds its original's content and metadata, times aside, and is
+    /// not as the session left it (a rewrite after the session, or after
+    /// the rollback put it back: cloud-init at boot) is done; its times
+    /// are left as they are. Times alone that the session changed are
+    /// still put back (the path is then as the session left it).
     fn sameContent(r: *Run, i: usize) ?[]const u8 {
         const s = r.p.steps[i];
         switch (s.kind) {
@@ -739,14 +741,65 @@ pub const Run = struct {
         }
         const l = r.look(s.path, true) catch return null;
         if (l != .live) return null;
-        const orig = r.m.obj(s.obj).original orelse return null;
+        const ob = r.m.obj(s.obj);
+        const orig = ob.original orelse return null;
         if (live.differsExcept(r.a, &l.live.st, orig, false, r.ia_orig[s.obj]) != null) return null;
+        // Not as the session left the path: what it left there (restore:
+        // the object, replace: the one it put there; recreate, move:
+        // nothing, or another object).
+        const at_end: ?u32 = switch (s.kind) {
+            .restore => s.obj,
+            .replace => s.displaces,
+            else => null,
+        };
+        if (at_end) |x| {
+            if (r.m.obj(x).final) |f| {
+                if (live.differsExcept(r.a, &l.live.st, f, true, r.ia_end[x]) == null) return null;
+            } else if (r.holds(l, x)) return null;
+        }
+        // A move: the object is no longer at its source (else it stays
+        // there, a leftover).
+        if (s.kind == .move) if (s.from) |f| {
+            const lf = r.look(f, false) catch return null;
+            if (r.holds(lf, s.obj)) return null;
+        };
         if (r.same_content.len == 0) {
             r.same_content = r.a.alloc(bool, r.m.objs.items.len) catch return null;
             @memset(r.same_content, false);
         }
         r.same_content[s.obj] = true;
-        return "rewritten with the same content after the rollback put it back; its times are left as they are";
+        return "the original's content and metadata are there (written again after the session or after the rollback put it back); its times are left as they are";
+    }
+
+    /// The state this rollback's finished reinstall left at `path` (its
+    /// part's `final` record), if a part touched it: null outside them,
+    /// .{null} when the part left nothing there.
+    fn partFinal(r: *const Run, path: []const u8) ??Value {
+        return r.part_finals.get(path);
+    }
+
+    /// The live state at `path` equals the part's record (content
+    /// hashed, times included: dpkg sets them from the archive).
+    fn asPartRecord(r: *Run, path: []const u8, rec: ?Value) bool {
+        const l = r.look(path, true) catch return false;
+        const f = rec orelse return l == .absent;
+        if (l != .live) return false;
+        return live.differsExcept(r.a, &l.live.st, f, true, 0) == null;
+    }
+
+    /// Every name of the step a finished part touched is as that part
+    /// left it, and at least one did (the reinstall's result, not a
+    /// change after it).
+    fn asPartLeft(r: *Run, s: Step) bool {
+        if (r.part_finals.count() == 0) return false;
+        var any = false;
+        for ([2]?[]const u8{ s.path, s.from }) |np| {
+            const nm = np orelse continue;
+            const rec = r.partFinal(nm) orelse continue;
+            if (!r.asPartRecord(nm, rec)) return false;
+            any = true;
+        }
+        return any;
     }
 
     fn isRunConfig(s: Step) bool {
@@ -758,15 +811,6 @@ pub const Run = struct {
     fn isDpkgDb(s: Step) bool {
         if (pathclass.classify(s.path) == .dpkg_db) return true;
         if (s.from) |f| if (pathclass.classify(f) == .dpkg_db) return true;
-        return false;
-    }
-
-    /// A step of the package unit: the package database, or a path a
-    /// changed package owned before the session or owns now.
-    fn inPart(r: *const Run, s: Step) bool {
-        if (r.part_paths.count() == 0) return false;
-        if (r.part_paths.contains(s.path)) return true;
-        if (s.from) |f| if (r.part_paths.contains(f)) return true;
         return false;
     }
 
@@ -1149,7 +1193,7 @@ pub const Run = struct {
             }
             if (r.deadline_ns != 0 and r.test_hang != 0 and i + 1 == r.test_hang) {
                 if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
-                sys.stderrPrint("hostgraph: test: the early part hangs at plan step {d} (--test-early-hang)\n", .{i + 1});
+                sys.stderrPrint("hostgraph: test: the early part hangs at plan step {d} (failpoint early-hang)\n", .{i + 1});
                 while (true) sys.sleepMs(60_000);
             }
             if (r.deadline_ns != 0 and r.test_slow_ms != 0 and r.slow_at != i) {
@@ -1160,6 +1204,11 @@ pub const Run = struct {
                 continue;
             }
             const s = r.p.steps[i];
+            if (!r.links_done and r.links != null and (s.kind == .times or s.kind == .flag)) {
+                if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
+                r.runLinks(lg);
+                continue;
+            }
             const needs_times = s.kind == .flag and !times_done;
             // A step related to one of the batch's (docs/rollback.md ->
             // Batches) waits for the batch: judged after its actions.
@@ -1198,7 +1247,13 @@ pub const Run = struct {
             i += 1;
         }
         if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
+        if (!r.links_done and r.links != null) r.runLinks(lg);
         if (!times_done) try r.endTimes(lg);
+    }
+
+    fn runLinks(r: *Run, lg: *Log) void {
+        r.links_done = true;
+        r.links.?(r.links_ctx, lg);
     }
 
     fn tick(r: *Run, i: usize) void {
@@ -1467,33 +1522,6 @@ pub const Run = struct {
         try r.keptTimes(lg, &skip);
         r.dirTimes(dirs.items);
         r.failpoint(.after_end_times, 0);
-    }
-
-    /// After the enablement links a boot part changed as files
-    /// (units.rb.linkFiles, after the plan): their directories' times as
-    /// the rollback found them, as endTimes does for the plan's entries
-    /// (else the next run's endTimes changes them: a change in that boot).
-    pub fn timesAfterLinks(r: *Run, lg: *Log) Error!void {
-        var skip: std.StringHashMapUnmanaged(void) = .empty;
-        for (r.p.steps, r.status) |s, st| {
-            if (s.kind != .times) continue;
-            if (st.tag != .ran and st.tag != .forced and st.tag != .done) continue;
-            try skip.put(r.a, s.path, {});
-            // A directory the plan put back, whose entries the links
-            // changed after: its original times again.
-            if (!lg.link_dirs.contains(s.path)) continue;
-            const want = r.m.obj(s.obj).origTimes() orelse continue;
-            const pd = r.openParent(s.path) catch {
-                r.failure = null;
-                continue;
-            };
-            defer sys.close(pd.fd);
-            const now = (r.host.lookup(s.path, false) catch null) orelse continue;
-            if (parseTime(Value.str(want.get("mtime")) orelse "")) |mt| if (now.mtime.sec == mt.sec and now.mtime.nsec == mt.nsec) continue;
-            try lg.keptTimes(s.path);
-            setTimes(pd.fd, pd.name, want) catch continue;
-        }
-        try r.keptTimes(lg, &skip);
     }
 
     fn keptTimes(r: *Run, lg: *Log, skip: *std.StringHashMapUnmanaged(void)) Error!void {
@@ -2124,16 +2152,9 @@ pub const Run = struct {
         const check_content = try r.a.alloc(bool, n);
         @memset(ok, true);
         @memset(check_content, false);
-        const in_part = try r.a.alloc(bool, n);
-        @memset(in_part, false);
         for (r.p.steps, r.status) |s, st| {
             // run-config after a reboot: not put back, not checked.
             const good = (st.tag == .ran or st.tag == .done or st.tag == .forced) and !(r.boot_changed and isRunConfig(s));
-            // The reinstall's result: not the original's to compare.
-            if (r.inPart(s)) {
-                in_part[s.obj] = true;
-                if (s.other) |o| in_part[o] = true;
-            }
             inline for (.{ "obj", "other" }) |f| {
                 const x: ?u32 = @field(s, f);
                 if (x) |o| {
@@ -2146,7 +2167,14 @@ pub const Run = struct {
         for (0..n) |i| {
             const o: u32 = @intCast(i);
             const p = r.p.start[o] orelse continue;
-            if (!ok[o] or in_part[o]) continue;
+            if (!ok[o]) continue;
+            // A path this rollback's reinstall touched: as it left it.
+            if (r.partFinal(p)) |rec| {
+                if (r.asPartRecord(p, rec)) {
+                    verified += 1;
+                } else try out.append(r.a, .{ .path = p, .why = "not as this rollback's reinstall left it" });
+                continue;
+            }
             const l = r.look(p, check_content[o]) catch {
                 try out.append(r.a, .{ .path = p, .why = "cannot examine" });
                 continue;
@@ -2174,7 +2202,7 @@ pub const Run = struct {
         for (r.p.steps, r.status) |s, st| {
             if (s.kind != .times) continue;
             if (r.boot_changed and isRunConfig(s)) continue;
-            if (r.inPart(s)) continue;
+            if (r.partFinal(s.path) != null) continue; // the reinstall's times
             if (!(st.tag == .ran or st.tag == .forced or (st.tag == .done and st.why.len == 0))) continue;
             const want = r.m.obj(s.obj).origTimes() orelse continue;
             const st_now = (r.host.lookup(s.path, false) catch null) orelse {
@@ -2190,8 +2218,14 @@ pub const Run = struct {
         for (r.p.steps, r.status) |s, st| {
             if (s.kind != .remove and s.kind != .unlink) continue;
             if (r.boot_changed and isRunConfig(s)) continue;
-            if (r.inPart(s)) continue;
             if (st.tag != .ran and st.tag != .done and st.tag != .forced) continue;
+            // A name this rollback's reinstall touched: as it left it.
+            if (r.partFinal(s.path)) |rec| {
+                if (r.asPartRecord(s.path, rec)) {
+                    verified += 1;
+                } else try out.append(r.a, .{ .path = s.path, .why = "not as this rollback's reinstall left it" });
+                continue;
+            }
             const l = r.look(s.path, false) catch continue;
             if (r.holds(l, s.obj)) {
                 try out.append(r.a, .{ .path = s.path, .why = "still there" });
@@ -2334,9 +2368,6 @@ pub const Log = struct {
     /// The same, with the times and the directory's current path (moves
     /// by this rollback follow it): what `Run.endTimes` puts back.
     kept: std.ArrayList(Kept) = .empty,
-    /// Directories whose entries the boot part's link files changed
-    /// (linkRemoval, linkCreate, dirCreate): Run.timesAfterLinks.
-    link_dirs: std.StringHashMapUnmanaged(void) = .empty,
     /// Called when a device is seen for the first time (meta.json rewrite).
     on_new_dev: ?*const fn (*Log) void = null,
     /// Called once, before the first event of a change to the host (a
@@ -2454,7 +2485,6 @@ pub const Log = struct {
     /// the removal (invariant 1: it existed when the rollback started).
     /// A rollback of this rollback puts it back like any unlink.
     pub fn linkRemoval(l: *Log, path: []const u8) Error!void {
-        try l.link_dirs.put(l.a, try l.a.dupe(u8, std.fs.path.dirname(path) orelse "/"), {});
         var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .unlink, .path = path };
         try l.touch(path);
         e.parent_before = try l.parentTimes(path);
@@ -2480,7 +2510,6 @@ pub const Log = struct {
     /// of this rollback removes it like any created object.
     /// Returns the event's seq (for `createdIdentity`).
     pub fn linkCreate(l: *Log, path: []const u8, target: []const u8) Error!u64 {
-        try l.link_dirs.put(l.a, try l.a.dupe(u8, std.fs.path.dirname(path) orelse "/"), {});
         var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .symlink, .path = path };
         e.target = target;
         try l.touch(path);
@@ -2502,7 +2531,6 @@ pub const Log = struct {
     /// A directory for such a link (`multi-user.target.wants`), created
     /// first: a `mkdir` of no plan step, synced.
     pub fn dirCreate(l: *Log, path: []const u8) Error!u64 {
-        try l.link_dirs.put(l.a, try l.a.dupe(u8, std.fs.path.dirname(path) orelse "/"), {});
         var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .mkdir, .path = path };
         try l.touch(path);
         e.parent_before = try l.parentTimes(path);
@@ -2524,9 +2552,14 @@ pub const Log = struct {
         _ = l.w.append(e, sync) catch return error.Log;
     }
 
+    /// A change to what a boot reads (R2': `stepped`). Times alone are
+    /// not: the rollback sets times only on directories on their own
+    /// (`times` steps, kept times) and as the last action of a restore
+    /// whose earlier events count; no boot sets anything up from a
+    /// directory's times, so a reboot for them would change nothing.
     fn isChange(op: event.Op) bool {
         return switch (op) {
-            .create, .write, .truncate, .unlink, .rename, .mkdir, .rmdir, .chmod, .chown, .link, .symlink, .setxattr, .setattr, .utimes => true,
+            .create, .write, .truncate, .unlink, .rename, .mkdir, .rmdir, .chmod, .chown, .link, .symlink, .setxattr, .setattr => true,
             else => false,
         };
     }

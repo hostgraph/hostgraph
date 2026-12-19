@@ -1,5 +1,5 @@
-# The boot split without a reboot (phase 3 step 5, R1-R5; docs/rollback.md
-# -> The boot split). Each session's meta.json names another boot (as a
+# The boot split without a reboot (phase 3 step 5, R1, R2', R3-R5;
+# docs/rollback.md -> The boot split). Each session's meta.json names another boot (as a
 # rollback at boot sees it); an unattended rollback (D17) interrupted
 # before its first action (before-units), as a crash leaves it. The
 # reboot is never requested (`recover --test-no-reboot`); `next_boot`
@@ -7,12 +7,12 @@
 # 1. `recover --boot`, the early part: the files go back; a unit the
 #    session enabled (PID 1's links) whose file the rollback removes loses
 #    its link as a file (logged, no rb_step); no call to systemd. A file
-#    changed in this boot, everything back: it wants the one reboot
+#    changed in this boot, the file plan finished: it wants a reboot
 #    (marks `stepped` and `rebooted` of this boot, meta.json `reboot`),
 #    the marker stays. After the reboot: a file rewritten with its original
-#    content is done (times left); nothing changed in that boot, so the late
-#    part finishes the rollback without a reboot (no unit call). The rollback
-#    of the rollback puts the link and the unit back.
+#    content is done (times left); nothing changed in that boot (clean),
+#    so the late part finishes the rollback without a reboot (no unit
+#    call). The rollback of the rollback puts the link and the unit back.
 # 2. The retry rule: an attempt that timed out at another boot is not run
 #    early; one without an outcome is retried once, then skipped. A late
 #    part run again in the boot of its reboot request asks again.
@@ -20,19 +20,27 @@
 #    timeout, no files_done; the late part puts back the rest and wants
 #    the reboot.
 # 4. A file the early part put back changes before the boot after the
-#    reboot: a conflict like any other (D17: left, reported), exit 4, no
-#    second reboot.
-# 5. The early part hangs (`--test-early-hang 2`); a SIGTERM sooner than
+#    reboot: a conflict like any other (D17: left, reported); a skipped
+#    conflict is no change, so that boot is clean: exit 4, no second
+#    reboot.
+# 5. The early part hangs (`--test-crash-at early-hang:2`); a SIGTERM sooner than
 #    the unit's start timeout leaves the attempt without an outcome; the
 #    late part does the rest.
-# 6. `--test-early-slow MS`: each early step waits MS (adopted at boot).
-# 7. R5: a file not back (a conflict skipped): no reboot; a person is
-#    needed (`needs_person` reason=reboot, `list` shows it in this boot
-#    only), the marker stays; after a reboot the boot parts finish it.
+# 6. `--test-crash-at early-slow:MS`: each early step waits MS (adopted at boot).
+# 7. R5: a skipped conflict does not block the reboot (7a); a disk that
+#    waits for a passphrase does (7b, failpoint `boot-passphrase`): a
+#    person is needed (`needs_person` reason=reboot, `list` shows it in
+#    this boot only), the marker stays; after a reboot the boot parts
+#    finish it.
 # 8. rollback.sh --pending --at-boot (no binary): links as files, exit 6
 #    (its `rebooted` mark, by=rollback.sh); after the reboot it finishes.
 # 9. A person's rollback in another boot: no reboot, the report says that
 #    a reboot completes it.
+# 10. An access file changed again in the boot after the first reboot:
+#    forced, a second reboot; the boot after it is clean.
+# 11. Changed again after both reboots: no third, exit 4, the marker
+#    removed, needs_person reason=limit.
+# 12. 11 without the binary (rollback.sh --pending --at-boot).
 source "$E2E/lib.sh"
 setup rb-bootsplit
 [ -d /run/systemd/system ] || skip "PID 1 is not systemd"
@@ -53,7 +61,6 @@ CLEANUP_HOOK=split_cleanup
 marker_of() { grep -lx "rolls_back=$1" $PD/* 2>/dev/null | head -n 1; }
 BOOT=$(cat /proc/sys/kernel/random/boot_id)
 FAKE=00000000-0000-4000-8000-0000000000aa
-PREV=00000000-0000-4000-8000-0000000000bb
 D=$E/demo
 mkdir -p "$D"
 # The session ran in another boot.
@@ -64,14 +71,19 @@ p = sys.argv[1]; m = json.load(open(p)); m["host"]["boot_id"] = sys.argv[2]
 open(p, "w").write(json.dumps(m))
 EOF
 }
-# The machine rebooted: the marks of this boot name an earlier one.
+# The machine rebooted: the marks of this boot name an earlier one, a
+# boot id of its own for each simulated reboot.
+NB=0
 next_boot() {
-    local f
-    for f in early files_done stepped rebooted; do
-        [ -f "$STATE/tx/$1/$f" ] && sed -i "s/^boot=$BOOT\$/boot=$PREV/" "$STATE/tx/$1/$f"
+    local f id
+    NB=$((NB + 1))
+    id=$(printf '00000000-0000-4000-8000-%012d' $NB)
+    for f in early files_done stepped rebooted needs_person reinstalled; do
+        [ -f "$STATE/tx/$1/$f" ] && sed -i "s/$BOOT/$id/g" "$STATE/tx/$1/$f"
     done
     return 0
 }
+reboots() { sed -n 's/^boots=//p' "$STATE/tx/$1/rebooted" 2>/dev/null | wc -w; }
 mark_is() { grep -qx "boot=$BOOT" "$STATE/tx/$1/$2" 2>/dev/null; }
 meta_reboot() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("reboot",{}).get("state",""))' "$STATE/tx/$1/meta.json"; }
 status_of() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$STATE/tx/$1/meta.json"; }
@@ -100,7 +112,7 @@ grep -qx 'unattended=expired' "$M" || die "1: the marker does not say unattended
 rc=0; REC --boot > "$S/rec1.out" 2>&1 || rc=$?
 cat "$S/rec1.out"
 [ $rc = 0 ] || die "1: recover --boot exit $rc"
-grep -q "early part done: .*the machine reboots once" "$S/rec1.out" || die "1: the early part does not want the reboot"
+grep -q "early part done: .*the machine reboots" "$S/rec1.out" || die "1: the early part does not want the reboot"
 grep -q "test: the reboot is not requested" "$S/rec1.out" || die "1: no reboot decision"
 ! grep '^units: ' "$S/rec1.out" | grep -v ' as files ' | grep -q '^units: \(stopped\|started\|restarted\|enabled\|disabled\|daemon-reload\)' || die "1: a unit call in the early part"
 [ -e "$M" ] || die "1: the early part removed the marker"
@@ -132,7 +144,7 @@ cat "$S/rec1c.out"
 [ $rc = 0 ] || die "1: recover --late exit $rc"
 [ ! -e "$M" ] || die "1: the late part left the marker"
 [ "$(status_of "$RID")" = finished ] || die "1: not finished"
-grep -q "s.conf.*rewritten with the same content after the rollback put it back" "$S/rec1c.out" "$S/rec1b.out" || die "1: the same-content rewrite is not reported"
+grep -q "s.conf.*the original's content and metadata are there" "$S/rec1c.out" "$S/rec1b.out" || die "1: the same-content rewrite is not reported"
 ! grep -q '^units: \(stopped\|started\|restarted\|enabled\|disabled\|daemon-reload\)' "$S/rec1c.out" || die "1: a unit call in the late part"
 ! grep -q 'test: the reboot is not requested' "$S/rec1c.out" || die "1: a second reboot"
 # The rollback of the rollback: the link removed as a file comes back.
@@ -206,7 +218,7 @@ echo "4: changed before the boot after the reboot: left, reported, exit 4, no se
 
 # 5. The early part hangs; a SIGTERM before the start timeout.
 for x in h1 h2 h3; do printf '%s-1\n' $x > "$D/$x.conf"; done
-session 5 "for x in h1 h2 h3; do echo \$x-2 > $D/\$x.conf; done" --test-early-hang 2
+session 5 "for x in h1 h2 h3; do echo \$x-2 > $D/\$x.conf; done" --test-crash-at early-hang:2
 python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["test"]=={"early_hang":2}, m.get("test")' "$STATE/tx/$RID/meta.json" || die "5: the test option is not recorded"
 "$HG_BIN" recover --test-no-reboot --boot > "$S/rec5.out" 2>&1 &
 rp=$!
@@ -227,7 +239,7 @@ echo "5: the early part hung, SIGTERM before the start timeout: outcome none; th
 
 # 6. Slow early steps.
 for x in w1 w2 w3; do printf '%s-1\n' $x > "$D/$x.conf"; done
-session 6 "for x in w1 w2 w3; do echo \$x-2 > $D/\$x.conf; done" --test-early-slow 500
+session 6 "for x in w1 w2 w3; do echo \$x-2 > $D/\$x.conf; done" --test-crash-at early-slow:500
 t0=$(date +%s%N)
 REC --boot > "$S/rec6.out" 2>&1 || { cat "$S/rec6.out"; die "6: recover --boot"; }
 ms=$(( ($(date +%s%N) - t0) / 1000000 ))
@@ -236,34 +248,51 @@ next_boot "$RID"
 REC --late > "$S/rec6b.out" 2>&1 && [ ! -e "$M" ] || { cat "$S/rec6b.out"; die "6: recover --late"; }
 echo "6: slow early steps (${ms} ms for 3)"
 
-# 7. R5: not every file back: no reboot, a person is needed.
+# 7a. R5: a skipped conflict does not block the reboot.
 printf 'k1\n' > "$D/k.conf"; printf 'j1\n' > "$D/j.conf"
 session 7 "echo k2 > $D/k.conf; echo j2 > $D/j.conf"
 echo j9 > "$D/j.conf"
-REC --boot > "$S/rec7.out" 2>&1 || { cat "$S/rec7.out"; die "7: recover --boot"; }
+REC --boot > "$S/rec7.out" 2>&1 || { cat "$S/rec7.out"; die "7a: recover --boot"; }
 cat "$S/rec7.out"
-[ "$(cat "$D/k.conf")" = k1 ] && [ "$(cat "$D/j.conf")" = j9 ] || die "7: k.conf not back, or j.conf overwritten"
-! grep -q "test: the reboot is not requested" "$S/rec7.out" || die "7: the early part rebooted with a file not back"
-rc=0; REC --late > "$S/rec7b.out" 2>&1 || rc=$?
-cat "$S/rec7b.out"
-! grep -q "test: the reboot is not requested" "$S/rec7b.out" || die "7: rebooted with a file not back"
-grep -q "boot: this boot started before the rollback had put the files back, and it did not reboot: 1 file step skipped" "$S/rec7b.out" || die "7: the report does not say why there is no reboot"
-grep -qx 'reason=reboot' "$STATE/tx/$RID/needs_person" && grep -qx "boot=$BOOT" "$STATE/tx/$RID/needs_person" || die "7: no needs_person for the reboot"
-[ -e "$M" ] || die "7: the marker went: the boot after a reboot would not finish it"
-[ "$(meta_reboot "$RID")" = not_made ] && [ "$(status_of "$RID")" = interrupted ] || die "7: meta.json reboot/status"
+[ "$(cat "$D/k.conf")" = k1 ] && [ "$(cat "$D/j.conf")" = j9 ] || die "7a: k.conf not back, or j.conf overwritten"
+grep -q "test: the reboot is not requested" "$S/rec7.out" && mark_is "$RID" rebooted || die "7a: no reboot with a conflict skipped"
+next_boot "$RID"
+REC --boot > "$S/rec7b.out" 2>&1 || { cat "$S/rec7b.out"; die "7a: recover --boot after the reboot"; }
+rc=0; REC --late > "$S/rec7c.out" 2>&1 || rc=$?
+cat "$S/rec7c.out"
+[ $rc = 4 ] && [ ! -e "$M" ] && [ "$(status_of "$RID")" = incomplete ] || die "7a: after the reboot (exit $rc, want 4)"
+! grep -q "test: the reboot is not requested" "$S/rec7b.out" "$S/rec7c.out" || die "7a: a second reboot for a skipped conflict"
+grep -q "j.conf" "$S/rec7c.out" "$S/rec7b.out" || die "7a: the conflict is not named"
+echo "7a: a skipped conflict: the reboot made; the boot after it clean, the conflict named, exit 4"
+
+# 7b. R5: a disk waits for a passphrase: no reboot, a person is needed.
+printf 'q1\n' > "$D/q.conf"
+session 7 "echo q2 > $D/q.conf" --test-crash-at boot-passphrase
+REC --boot > "$S/rec7d.out" 2>&1 || { cat "$S/rec7d.out"; die "7b: recover --boot"; }
+cat "$S/rec7d.out"
+[ "$(cat "$D/q.conf")" = q1 ] || die "7b: q.conf not back"
+! grep -q "test: the reboot is not requested" "$S/rec7d.out" || die "7b: the early part rebooted with a passphrase disk"
+rc=0; REC --late > "$S/rec7e.out" 2>&1 || rc=$?
+cat "$S/rec7e.out"
+[ $rc = 4 ] || die "7b: recover --late exit $rc, want 4"
+! grep -q "test: the reboot is not requested" "$S/rec7e.out" || die "7b: rebooted with a passphrase disk"
+grep -q "boot: this boot started before the rollback had put the files back, and it did not reboot: test: a disk waits for a typed passphrase" "$S/rec7e.out" || die "7b: the report does not say why there is no reboot"
+grep -qx 'reason=reboot' "$STATE/tx/$RID/needs_person" && grep -qx "boot=$BOOT" "$STATE/tx/$RID/needs_person" || die "7b: no needs_person for the reboot"
+[ -e "$M" ] || die "7b: the marker went: the boot after a reboot would not finish it"
+[ "$(meta_reboot "$RID")" = not_made ] && [ "$(status_of "$RID")" = interrupted ] || die "7b: meta.json reboot/status"
 "$HG_BIN" list --state-dir "$STATE" --json | python3 -c '
 import json, sys
 r = [t for t in json.load(sys.stdin) if t["txid"] == sys.argv[1]]
-assert r and r[0]["status"] == "needs_person", r' "$RID" || die "7: list does not show needs_person"
-next_boot "$RID"; sed -i "s/^boot=$BOOT\$/boot=$PREV/" "$STATE/tx/$RID/needs_person"
+assert r and r[0]["status"] == "needs_person", r' "$RID" || die "7b: list does not show needs_person"
+next_boot "$RID"
 "$HG_BIN" list --state-dir "$STATE" --json | python3 -c '
 import json, sys
 r = [t for t in json.load(sys.stdin) if t["txid"] == sys.argv[1]]
-assert r and r[0]["status"] != "needs_person", r' "$RID" || die "7: list shows needs_person after the reboot"
-REC --boot > "$S/rec7c.out" 2>&1 || { cat "$S/rec7c.out"; die "7: recover --boot after the reboot"; }
-rc=0; REC --late > "$S/rec7d.out" 2>&1 || rc=$?
-[ $rc = 4 ] && [ ! -e "$M" ] && [ "$(status_of "$RID")" = incomplete ] || { cat "$S/rec7d.out"; die "7: after the reboot (exit $rc, want 4)"; }
-echo "7: a file not back: no reboot, needs_person in this boot (marker kept); after a reboot the boot parts finished it (exit 4)"
+assert r and r[0]["status"] != "needs_person", r' "$RID" || die "7b: list shows needs_person after the reboot"
+REC --boot > "$S/rec7f.out" 2>&1 || { cat "$S/rec7f.out"; die "7b: recover --boot after the reboot"; }
+rc=0; REC --late > "$S/rec7g.out" 2>&1 || rc=$?
+[ $rc = 0 ] && [ ! -e "$M" ] && [ "$(status_of "$RID")" = finished ] || { cat "$S/rec7g.out"; die "7b: after the reboot (exit $rc)"; }
+echo "7b: a passphrase disk: no reboot, needs_person in this boot (marker kept); after a person's reboot the boot parts finished it"
 
 # 8. rollback.sh at boot (no binary): links as files, exit 6, then done.
 printf 'v1\n' > "$D/v.conf"
@@ -298,25 +327,83 @@ cat "$S/rb9.out"
 grep -q "boot: the host rebooted since the session, and this boot started from the session's files: what the boot set up from them may still be the session's (kernel parameters); a reboot completes the rollback" "$S/rb9.out" || die "9: the report does not say a reboot completes it"
 echo "9: a person's rollback in another boot: no reboot, the report says a reboot completes it"
 
-# 10. `.second`: an access file (a test sshd config, --test-sshd-config)
-# changed again in the boot after the one reboot: forced back (D17), no
-# second reboot; the rollback ends with exceptions (exit 4), the marker
-# removed (no stop repeated at every boot), needs_person reason=reboot.
+# 10. R2': an access file (a test sshd config, --test-sshd-config)
+# changed again in the boot after the first reboot: forced back (D17), a
+# change, so a second reboot; the boot after it is clean: finished.
 CF=$E/sshd_config
 printf 'Port 2222\n' > "$CF"
 session 10 "echo 'Banner none' >> $CF" --test-sshd-config "$CF"
 REC --boot > "$S/rec10.out" 2>&1 || { cat "$S/rec10.out"; die "10: recover --boot"; }
-[ "$(cat "$CF")" = "Port 2222" ] && mark_is "$RID" rebooted || { cat "$S/rec10.out"; die "10: the config not back, or no reboot wanted"; }
+[ "$(cat "$CF")" = "Port 2222" ] && [ "$(reboots "$RID")" = 1 ] || { cat "$S/rec10.out"; die "10: the config not back, or no reboot wanted"; }
 next_boot "$RID"
 echo 'Banner again' >> "$CF"
 REC --boot > "$S/rec10b.out" 2>&1 || { cat "$S/rec10b.out"; die "10: recover --boot after the reboot"; }
-rc=0; REC --late > "$S/rec10c.out" 2>&1 || rc=$?
-cat "$S/rec10b.out" "$S/rec10c.out"
-[ $rc = 4 ] || die "10: recover --late exit $rc, want 4"
+cat "$S/rec10b.out"
 [ "$(cat "$CF")" = "Port 2222" ] || die "10: the access file was not forced back"
-grep -q "boot: a file changed again in this boot, after the rollback's one reboot" "$S/rec10c.out" || die "10: no '.second' line"
-! grep -q "test: the reboot is not requested" "$S/rec10b.out" "$S/rec10c.out" || die "10: a second reboot"
-[ ! -e "$M" ] || die "10: the marker is left (the next boot would force it again)"
-grep -qx 'reason=reboot' "$STATE/tx/$RID/needs_person" || die "10: no needs_person"
-[ "$(status_of "$RID")" = incomplete ] || die "10: status $(status_of "$RID"), want incomplete"
-echo "10: an access file changed again after the one reboot: forced, no second reboot, ended with exceptions (exit 4), a person is needed"
+grep -q "test: the reboot is not requested" "$S/rec10b.out" && [ "$(reboots "$RID")" = 2 ] || die "10: no second reboot after a forced access file"
+next_boot "$RID"
+REC --boot > "$S/rec10c.out" 2>&1 || { cat "$S/rec10c.out"; die "10: recover --boot after the second reboot"; }
+rc=0; REC --late > "$S/rec10d.out" 2>&1 || rc=$?
+cat "$S/rec10c.out" "$S/rec10d.out"
+[ $rc = 0 ] && [ ! -e "$M" ] && [ "$(status_of "$RID")" = finished ] || die "10: after the second reboot (exit $rc)"
+! grep -q "test: the reboot is not requested" "$S/rec10c.out" "$S/rec10d.out" || die "10: a third reboot"
+python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["reboot"]; assert r["state"]=="made" and len(r["boots"])==2, r' "$STATE/tx/$RID/meta.json" || die "10: meta.json reboot"
+echo "10: an access file changed again after the first reboot: forced, a second reboot; the boot after it clean, finished"
+
+# 11. R2': changed again after both reboots: no third, a person decides
+# (exit 4, the marker removed, needs_person reason=limit, list shows it).
+printf 'Port 2222\n' > "$CF"
+session 11 "echo 'Banner none' >> $CF" --test-sshd-config "$CF"
+REC --boot > /dev/null 2>&1 || die "11: recover --boot"
+for k in 1 2; do
+    next_boot "$RID"
+    echo "Banner $k" >> "$CF"
+    REC --boot > "$S/rec11-$k.out" 2>&1 || { cat "$S/rec11-$k.out"; die "11: recover --boot $k"; }
+done
+cat "$S/rec11-2.out"
+[ "$(reboots "$RID")" = 2 ] || die "11: $(reboots "$RID") reboots, want 2"
+rc=0; REC --late > "$S/rec11.out" 2>&1 || rc=$?
+cat "$S/rec11.out"
+[ $rc = 4 ] || die "11: recover --late exit $rc, want 4"
+[ "$(cat "$CF")" = "Port 2222" ] || die "11: the access file was not forced back"
+grep -q "boot: the rollback changed something again in this boot, after its 2 reboots" "$S/rec11.out" || die "11: no limit line"
+! grep -q "test: the reboot is not requested" "$S/rec11-2.out" "$S/rec11.out" || die "11: a third reboot"
+[ ! -e "$M" ] || die "11: the marker is left (the next boot would force it again)"
+grep -qx 'reason=limit' "$STATE/tx/$RID/needs_person" || die "11: no needs_person"
+[ "$(meta_reboot "$RID")" = limit ] || die "11: meta.json reboot state $(meta_reboot "$RID")"
+"$HG_BIN" list --state-dir "$STATE" --json | python3 -c '
+import json, sys
+r = [t for t in json.load(sys.stdin) if t["txid"] == sys.argv[1]]
+assert r and r[0]["status"] == "needs_person", r' "$RID" || die "11: list does not show needs_person"
+echo "11: changed again after both reboots: forced, no third reboot, exit 4, a person is needed"
+
+# 12. The same without the binary: rollback.sh --pending --at-boot asks
+# for a reboot (exit 6) in each boot that changed something, appends
+# each boot to `rebooted` (by=rollback.sh), and after both: no third,
+# exit 4, needs_person reason=limit, the marker removed.
+printf 'Port 2222\n' > "$CF"
+session 12 "echo 'Banner none' >> $CF" --test-sshd-config "$CF"
+rb "$TX" --script --test-sshd-config "$CF" > /dev/null 2>&1 || die "12: rollback --script"
+SH=$(sed -n 's/^rollback_sh=//p' "$M")
+rc=0; sh "$SH" --pending "$M" --at-boot > "$S/sh12.out" 2>&1 || rc=$?
+[ $rc = 6 ] && [ "$(cat "$CF")" = "Port 2222" ] && [ "$(reboots "$RID")" = 1 ] || { cat "$S/sh12.out"; die "12: first boot (exit $rc, want 6)"; }
+for k in 1 2; do
+    next_boot "$RID"
+    echo "Banner $k" >> "$CF"
+    rc=0; sh "$SH" --pending "$M" --at-boot > "$S/sh12-$k.out" 2>&1 || rc=$?
+    cat "$S/sh12-$k.out"
+    [ "$(cat "$CF")" = "Port 2222" ] || die "12: boot $k: the access file was not forced back"
+    if [ $k = 1 ]; then
+        [ $rc = 6 ] && [ "$(reboots "$RID")" = 2 ] || die "12: boot 1 after the reboot: exit $rc, $(reboots "$RID") reboots (want 6, 2)"
+        grep -qx 'by=rollback.sh' "$STATE/tx/$RID/rebooted" || die "12: rebooted not by rollback.sh"
+    fi
+done
+[ $rc = 4 ] || die "12: after both reboots: exit $rc, want 4"
+[ "$(reboots "$RID")" = 2 ] || die "12: a third reboot was asked for"
+[ ! -e "$M" ] || die "12: the marker is left"
+grep -qx 'reason=limit' "$STATE/tx/$RID/needs_person" || die "12: no needs_person reason=limit"
+"$HG_BIN" list --state-dir "$STATE" --json | python3 -c '
+import json, sys
+r = [t for t in json.load(sys.stdin) if t["txid"] == sys.argv[1]]
+assert r and r[0]["status"] == "needs_person", r' "$RID" || die "12: list does not show needs_person"
+echo "12: rollback.sh at boot: a second reboot (boots appended), then the limit: exit 4, a person is needed"

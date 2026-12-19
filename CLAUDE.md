@@ -159,10 +159,14 @@ reads events. Never add a feature that bypasses the event log.
   meta.json, events.jsonl, undo/             #   its log is the WAL, undo/ holds what it overwrote
   rollback.sh        # only when its plan is not the session's (--to, chains); BLOBS=../<session txid>
   completed          # written by `rollback.sh --pending` when the script finished it (no binary)
-  needs_person       # a pending run (rollback.sh --pending, recover --boot/--late) stopped: marker
-                     #   removed, `list` shows needs_person, `hostgraph rollback TX` continues it
+  needs_person       # a pending run (rollback.sh --pending, recover --boot/--late) stopped (reason:
+                     #   failed, limit; reboot: the marker stays): `list` shows needs_person,
+                     #   `hostgraph rollback TX` continues it (docs/rollback.md -> A pending run that stops)
   early, files_done  # the boot split (phase 3 step 5): the early part's attempt (boot, starts,
-                     #   outcome) and its end (boot, CLOCK_MONOTONIC); the late part reads them
+                     #   outcome) and its end (boot, CLOCK_MONOTONIC)
+  stepped, rebooted  # the last boot in which the rollback changed something; the boots its reboots
+                     #   were requested in (at most 2, R2'), durable before each request
+  reinstalled        # its reinstall's boot (by hostgraph, or rollback.sh with the pass's result)
                      # meta.json `parts`: its supervised reinstalls, sessions of their own
                      #   (`trace --part-of`, meta.json `part_of`), rolled back first by its rollback
 /var/lib/hostgraph/bin/hostgraph             # the boot unit's own copy of the binary (written durably by every
@@ -239,13 +243,21 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    pending marker (`/var/lib/hostgraph/pending/`) is durable before the
    first action; `hostgraph recover` resumes it, at boot through the boot
    units, two parts of the same rollback: `hostgraph-recover.service`
-   (before `sysinit.target`: the files, calls to systemd that never wait)
-   and `hostgraph-recover-late.service` (after `basic.target`, nothing
-   waits for it: the rest), which runs `rollback.sh --pending` when the
-   binary is gone. A recovery that hangs delays the boot and never blocks
-   it. An armed `try` that is not confirmed is rolled back at boot by the
-   same two parts. A pending run that stops would stop at every boot: it
-   records that a person is needed and removes the marker.
+   (before `sysinit.target`: the file plan, enablement links as files;
+   its only call to systemd is the reboot request) and
+   `hostgraph-recover-late.service` (after `basic.target`, nothing waits
+   for it: the rest), which runs `rollback.sh --pending` when the binary
+   is gone. A rollback at boot ends only in a clean boot, one in which it
+   changed no file, link or package; a boot in which it changed something
+   ends in a full reboot, at most two per rollback (after the second, a
+   boot that is not clean either ends the rollback: a person is needed).
+   Only a step that failed, a failed reinstall or a disk waiting for a
+   typed passphrase blocks the reboot; a skipped conflict does not. A
+   recovery that hangs delays the boot and never blocks it. An armed
+   `try` that is not confirmed is rolled back at boot by the same two
+   parts. A pending run that stops would stop at every boot: it records
+   that a person is needed and removes the marker, unless a reboot by a
+   person alone can finish it (a disk passphrase).
    `rollback.sh` itself keeps no log: idempotence alone.
 6. **Application data is not ours.** `/var/lib/postgresql`, `/var/lib/mysql`,
    etc. are excluded by default; changes there are recorded, never restored.
@@ -341,7 +353,9 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
   units the session named or whose files change are started or stopped; active states only within the session's boot,
   except that a unit whose file the rollback removes is stopped in any
   boot (the boot may have started it from the session's links)
-  (`docs/rollback.md` -> Units).
+  (`docs/rollback.md` -> Units). At boot (phase 3 step 5) no unit is
+  called: the enablement goes back as link files and a full reboot
+  applies it (`docs/rollback.md` -> The boot split).
 - **Network after the unit stops, before the files** (2b step 13):
   firewall (nf_tables per table, iptables per table, legacy), ipset,
   links, addresses, routes, rules, then the `net.*` keys; per object
@@ -481,8 +495,8 @@ src/
     leftovers.zig       # what a session left running: its cgroup's processes, stopped by pidfd
                         #   (membership checked), cgroup.kill; a crashed session's cgroup removed
     unattended.zig      # pure: `--unattended` reasons, first line, account names, the ssh reload's choice
-    bootsplit.zig       # pure: the boot split's marks, the early part's retry rule, "ran before the
-                        #   files were back" (InactiveExitTimestampMonotonic vs files_done)
+    bootsplit.zig       # pure: the boot split's marks, the early part's retry rule, the reboot rule
+                        #   (R2': clean boot, at most two reboots), R5's crypttab check
     script.sh           # rollback.sh's logic, embedded verbatim: exec.zig ported to POSIX sh
                         #   (plan data as shell functions; reads and metadata in groups)
   pkg/
@@ -691,12 +705,13 @@ they would test Docker rather than Hostgraph.
    - **Hidden test options** (test only, named `--test-*`, not in the
      usage text): `rollback --test-crash-at POINT[:N] [--test-crash-mode
      kill|sysrq] [--test-crash-in-part]` (failpoints, `docs/rollback.md`
-     -> Failpoints); `recover --test-early-steps=N` (the boot split's
-     early part runs out of time at plan step N); `rollback
-     --test-early-slow MS` (each plan step of the early part takes MS
-     longer: its own 75 s deadline), `rollback --test-early-hang N` (the
-     early part hangs at plan step N until the unit's start timeout
-     sends SIGTERM); `rollback
+     -> Failpoints; also the boot split's `early-slow:MS`,
+     `early-hang:N`, `boot-passphrase`; `--test-crash-at` may repeat);
+     `recover --test-early-steps=N` (the boot split's early part runs
+     out of time at plan step N); `recover --test-no-reboot`
+     (everything as for a reboot, its marks included, but no request);
+     `hostgraph _crypttab FILE CMDLINE | --cases` (R5's crypttab check);
+     `rollback
      --test-ssh-units SOCKET,SERVICE --test-sshd-config PATH` (a test
      sshd stands for the host's in the access rules, D17: its config is
      an access object followed by the ssh reload, its units the ssh
@@ -705,9 +720,11 @@ they would test Docker rather than Hostgraph.
    - **Reboot tests** (manual, crash or reboot the machine; one-shot,
      recoverable by a power cycle): `test/crash/reboot-units.sh`,
      `test/boot/split.sh` (the boot split: a test sshd's socket moved,
-     a session's firewall unit; the ssh reload under socket activation;
-     the early part cut short or killed, the late part's forced
-     recheck, a mask), `test/boot/bootheal.sh` (the firewall safety net
+     a session's firewall unit, a mask, a netplan file; the ssh reload
+     under socket activation; the early part cut short or killed; a
+     writer at boot or at shutdown: two reboots, one that survives the
+     restore: a person needed; a test unit guards against a reboot
+     loop), `test/boot/bootheal.sh` (the firewall safety net
      at a real boot: ufw enabled with `allow 22/tcp`, healed before
      `ufw.service`).
 3. **Kernel matrix** (before releases): the same e2e suite on separate VMs,

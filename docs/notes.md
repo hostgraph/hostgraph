@@ -2705,7 +2705,9 @@ for the host's through the hidden `--test-ssh-units` /
   `RequiredBy=` its service, as Ubuntu's `ssh.socket` has. ssh prints a
   Banner at `LogLevel=INFO`, not at `ERROR`.
 
-The boot paths that had not run at a real boot, hg-sandbox, 2026-12-19
+The runs below predate the boot split's redesign (R1-R5, R2') and
+describe the design they ran on; they are history, not results for the
+current code. The boot paths that had not run at a real boot, hg-sandbox, 2026-12-19
 (Europe/Helsinki), real binary, the test units in
 `/usr/local/lib/systemd/system` (so `mask` can use `/etc`). SSH back
 within 20-110 s each time.
@@ -2798,6 +2800,43 @@ without `Conflicts=shutdown.target` on all three: `apparmor`, `ufw`,
 `systemd-udevd`; with it: `systemd-sysctl`, `nftables`,
 `systemd-networkd`, `systemd-modules-load`, `systemd-tmpfiles-setup`,
 `systemd-binfmt`.
+
+**A full reboot from before `sysinit.target`** (hg-sandbox, systemd
+259, 19:09-19:10 Helsinki, dummy units only): a unit ordered as the
+early unit (`DefaultDependencies=no`, `After=local-fs.target`,
+`Before=sysinit.target shutdown.target systemd-tmpfiles-setup.service
+systemd-sysctl.service`, `Conflicts=shutdown.target`) ran `systemctl
+--no-block start reboot.target --job-mode=replace-irreversibly`: taken;
+the requester got SIGTERM 0.13 s later; a unit wanted by
+`multi-user.target` did not run in that boot (its queued start was
+cancelled); the journal (persistent on the sandbox) kept the lines; 49 s
+from the request to SSH back.
+
+**Ordering cycle check** (`Before=systemd-tmpfiles-setup.service` on the
+early unit): no cycle on systemd 255 (hg-u24), 257 (hg-deb13), 259
+(hg-sandbox); the control (`Before=local-fs.target`) showed one on all
+three.
+
+**`journalctl -b` takes a boot id without dashes only** (systemd 255,
+257, 259): `journalctl -b 0f3a...-...` (as `/proc/sys/kernel/random/boot_id`
+prints it) is taken for a match, not a boot: "Failed to add match
+'052f80d1-...': Invalid argument" on stderr, no entries (checked again
+on 255 and 257, 2026-12-19 21:5x Helsinki), so a harness check "no
+line X in boot B" passes on empty output. The harnesses strip the dashes (`${b//-/}`) and require each
+boot's boot-unit journal to be non-empty.
+
+**One reboot was not enough** (`split.sh recheck-session`, 20:46
+Helsinki, on a tree before the R2' commit: not a result, the finding
+only). The session enabled `hgt-rw.service` (`DefaultDependencies=no`,
+started at boot from the session's link). In B1 it started at
+18:45:41.94 UTC, before the early part removed its link; the early part
+finished the files and requested the reboot at 18:45:48.25; the writer
+rewrote the test sshd config about 0.1 s later, on the way down. B2
+forced it back (an access object), which the one-reboot rule then had
+to leave to a person. R2' (a clean boot, at most two reboots) is the
+answer: reboot 2 removes what the session's configuration wrote on its
+way down; `split.sh` cases recheck-session, stopwrite and recheck-other
+cover the writer before, at and after the restore.
 
 `test/boot/bootheal.sh` (16:58): armed, ufw enabled with `allow 22/tcp`,
 reboot: the heal finished at 7.10 s, `ufw.service` started at 7.12 s,

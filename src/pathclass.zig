@@ -385,6 +385,10 @@ pub const access_table = [_]Access{
     .{ .path = .{ .p = "/etc/networkd-dispatcher", .tree = true } },
     .{ .path = .{ .p = "/etc/sysctl.conf" } },
     .{ .path = .{ .p = "/etc/sysctl.d", .tree = true } },
+    // What the boot needs before sshd (R2', R5): the mounts, and the
+    // encrypted disks (also R5's passphrase check reads it).
+    .{ .path = .{ .p = "/etc/fstab" } },
+    .{ .path = .{ .p = "/etc/crypttab" } },
 };
 
 /// Units that load the firewall at boot, and the ssh units: their unit
@@ -523,6 +527,7 @@ test isAccess {
         "/etc/systemd/network/10-x.network",         "/etc/ufw/user.rules",              "/etc/default/ufw",
         "/etc/nftables.conf",                        "/etc/iptables/rules.v4",           "/etc/network/if-up.d/x",
         "/etc/networkd-dispatcher/routable.d/x",     "/etc/sysctl.conf",                 "/etc/sysctl.d/99-x.conf",
+        "/etc/fstab",                                "/etc/crypttab",
         "/etc/systemd/system/ssh.service.d/x.conf",  "/usr/lib/systemd/system/ssh.socket", "/etc/systemd/system/multi-user.target.wants/ufw.service",
         "/etc/systemd/system/sockets.target.wants/ssh.socket", "/lib/systemd/system/nftables.service", "/run/systemd/system/ssh.socket.d/x.conf",
     }) |p| t.expect(isAccess(p)) catch |e| {
@@ -536,6 +541,7 @@ test isAccess {
         "/etc/network/if-down.d/x",            "/etc/networks",                     "/etc/sysctl.d.bak",
         "/etc/systemd/system/nginx.service",   "/etc/systemd/system/ssh.servicex",   "/etc/systemd/system/multi-user.target.wants/nginx.service",
         "/etc/hostgraph-test/x",               "/etc/cloud/cloud.cfg.d/x",           "/etc/systemd/system/ssh.service.d/x/y",
+        "/etc/fstab.bak",                      "/etc/crypttab.d/x",
     }) |p| t.expect(!isAccess(p)) catch |e| {
         std.debug.print("access: {s}\n", .{p});
         return e;

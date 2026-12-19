@@ -57,12 +57,18 @@ tx/<txid>/
   completed        rollback transactions only: written by `rollback.sh --pending`
                    when it finished a rollback the binary did not (see Resuming)
   needs_person     rollback transactions only: a pending run (`rollback.sh
-                   --pending`, `recover --boot`, `recover --late`) stopped and
-                   removed the marker (see Resuming)
+                   --pending`, `recover --boot`, `recover --late`) stopped; the
+                   marker removed, or kept for `reason=reboot` (see Resuming)
   early            rollback transactions only: the boot split's early part's
                    attempt (see Resuming)
-  files_done       rollback transactions only: the early part put the files
-                   back in this boot (see Resuming)
+  files_done       rollback transactions only: the early part's file plan ran
+                   to its end in this boot (see Resuming)
+  stepped          rollback transactions only: the last boot in which it
+                   changed a file, link or package (see Resuming)
+  rebooted         rollback transactions only: the boots its reboots were
+                   requested in, at most two (see Resuming)
+  reinstalled      rollback transactions only: the boot of its reinstall
+                   (see Resuming)
 ```
 
 The `systemd-*.txt` files are text, one item per line (`src/units/systemd.zig`):
@@ -889,9 +895,16 @@ missing on one side), `unattended` (phase 3 step 4: `reason`
 `accounts`, per forced account file its `path` and the `names` whose
 lines differed, never a hash; absent for a user-run rollback),
 `resumes` (how many times a later run continued it; `start` stays the first run's), `test` (hidden
-test options a run used: `early_steps` of `recover --test-early-steps=N`, `ssh_units`
+test options a run used: `early_steps` of `recover --test-early-steps=N`,
+`early_slow_ms`, `early_hang` and `passphrase` of the failpoints `early-slow:MS`,
+`early-hang:N`, `boot-passphrase`, `ssh_units`
 (`SOCKET,SERVICE`) and `sshd_config` of `rollback --test-ssh-units`, `--test-sshd-config`;
-absent otherwise), `dir_times` (the
+absent otherwise), `reboot` (phase 3 step 5, the boot split's reboots,
+R2' and R5: `state` `wanted` (it changed something in this boot, its
+file plan finished), `not_made` (R5 or a failed request, with `why`),
+`made` (the last reboot was requested in an earlier boot), `limit` (it
+changed something again after both reboots); `boot` this run's boot,
+`boots` the `rebooted` mark's; absent when no boot part asked), `dir_times` (the
 plan steps, `times` kind, whose directory was unchanged since the session
 ended when the rollback started: decided once, before the first action,
 and read back on resume; absent, with `"planned": false`, while the
@@ -1023,30 +1036,51 @@ second stands for it. The script appends nothing to `events.jsonl`, and
 `rollback TX` take `completed` as the rollback's end.
 
 **The boot split** (phase 3 step 5, docs/rollback.md -> The boot
-split): an unattended rollback resumed at boot runs its early part
-(`recover --boot`) and its late part (`recover --late`) in the same
-transaction, the late one a resume of the early one. Two marks in its
-transaction directory, `key=value` lines, synced and renamed into place:
-`early` (`v=1`, `boot` (the boot id), `starts` (consecutive boots that
-started the early part without an outcome), `outcome` (`none` while it
-runs, `done`, `timeout`), `at` (UTC)), written before the early part acts
-and again with its outcome; `files_done` (`v=1`, `boot`, `mono_ns`
-(CLOCK_MONOTONIC, the clock of systemd's `*TimestampMonotonic`),
-`units_ran` (the units the rollback stops or disables that had run in
-this boot by then, space separated; may be empty), `at`), written when the early part's file plan ran to its end. After the early
-part `meta.json` says `interrupted`; it has no `final` events (the late
-part writes them). An enablement link the early part removes as a file
-(its unit's file gone) is an `unlink` event without `rb_step` and
-`rb_of`, `before` with the link's target, `parent_before`, synced before
-the removal; the late part gives it a `final`, and a rollback of the
-rollback puts the link back as for any `unlink`.
+split): a rollback resumed at boot runs its early part (`recover
+--boot`) and its late part (`recover --late`) in the same transaction,
+the late one a resume of the early one. Marks in its transaction
+directory, `key=value` lines, synced and renamed into place
+(`src/rollback/bootsplit.zig`):
+
+- `early`: `v=1`, `boot` (the boot id), `starts` (consecutive boots
+  that started the early part without an outcome), `outcome` (`none`
+  while it runs, `done`, `timeout`), `at` (UTC); written before the
+  early part acts and again with its outcome.
+- `files_done`: `v=1`, `boot`, `mono_ns` (CLOCK_MONOTONIC), `at`;
+  written when the early part's file plan ran to its end.
+- `stepped`: `v=1`, `boot`, `by` (`hostgraph`, `rollback.sh`), `at`;
+  written before the first change of a boot (a plan step that runs, an
+  enablement link, a reinstall; not a directory's times alone). R2''s
+  "did the rollback change anything in this boot" is `boot` = this boot.
+- `rebooted`: `v=2`, `boots` (the boots the reboots were requested in,
+  oldest first, space-separated, at most two), `boot` (the last of
+  them), `by`, `at`; durable before each request. `v=1` (one reboot,
+  `boot` only) is read as one boot.
+- `reinstalled`: `v=1`, `boot`, `by`, `at`; written by `rollback.sh`
+  also with its pass's result (`done`, `already`, `skipped`,
+  `verified`, `exceptions`), which its run after the reboot reports
+  without a file pass (docs/rollback.md -> `rollback.sh`).
+
+After the early part `meta.json` says `interrupted`; it has no `final`
+events (the late part of the clean boot writes them). An enablement
+link put back or removed as a file is a `symlink` or `unlink` event
+without `rb_step` and `rb_of` (`before` with the link's target,
+`parent_before`), synced before the change; the late part gives it a
+`final`, and a rollback of the rollback puts it back as for any such
+event. A reinstall's paths, after the reboot, are compared with the
+reinstall part's `final` events.
 
 A pending run that **stops** (`rollback.sh --pending` exiting 1, 2 or 3:
 a failed step, a refusal, conflicts; `recover --boot` or `--late` with a
 resume exiting 2 or 3) would stop the same way at every boot: it writes
 `needs_person` into the rollback's transaction directory (`key=value`
 lines: `v=1`, `by` (`rollback.sh` or `hostgraph`), `exit_code`, `at`
-(UTC)), synced and renamed into place, then removes the marker. The
+(UTC); the boot parts' own stops have `reason` (`failed`: a step or a
+reinstall failed; `limit`: it changed something again after its two
+reboots; `reboot`: the reboot was not made, a passphrase or a failed
+request, and the marker stays), `boot` and `why` instead of
+`exit_code`), synced and renamed into place, then removes the marker
+(not for `reason=reboot`: a reboot by a person finishes it). The
 rollback stays unfinished: `list` and `show` give its status as
 `needs_person`, and `hostgraph rollback TX` (or the script without
 `--pending`) continues it. A marker of a rollback started unattended

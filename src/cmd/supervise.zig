@@ -141,7 +141,7 @@ pub fn mainTry(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             if (!sys.isatty(0)) die("try: no terminal: give --max-duration DUR", .{});
         }
     } else if (o.max_ms == 0) o.max_ms = 3_600_000;
-    // R5: a rollback at boot reboots once when the files are back, only
+    // R5: a rollback at boot reboots when it changed files in a boot, only
     // when no disk waits for a typed passphrase. Said once, here.
     {
         var arena = std.heap.ArenaAllocator.init(gpa);

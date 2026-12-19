@@ -347,6 +347,55 @@ cat "$S/sh.out"
 grep -q '/c/f  (changed in step 0)  \[forced: content changed after the session' "$S/sh.out" || die "f not forced"
 treefp "$D" | diff "$S/c-before.fp" - >&2 || die "tree differs after --force"
 
+# Already as the rollback wants it (docs/rollback.md -> Conflicts):
+# a path written again after the session with the original's
+# content and metadata is done, not a conflict, for every kind that puts
+# an original back (restore, replace, a move back, recreate): its times
+# are left.
+# The binary and rollback.sh alike; each run on a fresh session.
+echo "--- same content"
+D=$E/sc
+for who in bin sh; do
+    rm -rf "$D"
+    mkdir -p "$D"
+    printf 'one\n' > "$D/f"
+    printf 'two\n' > "$D/g"
+    printf 'three\n' > "$D/m"
+    printf 'four\n' > "$D/r"
+    touch -d '2021-01-02 03:04:05' "$D/f" "$D/g" "$D/m" "$D/r"
+    treefp "$D" --no-mtime . --no-mtime f --no-mtime g --no-mtime m --no-mtime r > "$S/sc-before.fp"
+    hg -- bash -c "printf x >> $D/f; printf n > $D/g.new; mv $D/g.new $D/g; mv $D/m $D/m2; rm $D/r" || die "session failed"
+    TX=$(basename "$(txdir)")
+    # After the session: the originals written again (new times), the
+    # moved file gone from where the session put it.
+    printf 'one\n' > "$D/f"
+    rm "$D/g"; printf 'two\n' > "$D/g"
+    rm "$D/m2"; printf 'three\n' > "$D/m"
+    printf 'four\n' > "$D/r"
+    treefp "$D" > "$S/sc-after.fp"
+    # The dry run lists every step with its verdict; the run then has
+    # nothing to do.
+    for run in dry real; do
+        args=
+        [ $run = dry ] && args=--dry-run
+        if [ $who = bin ]; then
+            RC=0; rb "$TX" $args > "$S/sh.out" 2>&1 || RC=$?
+        else
+            rbsh "$TX" $args
+        fi
+        cat "$S/sh.out"
+        [ $RC = 0 ] || die "same content ($who, $run): exit $RC, expected 0"
+        grep -q 'CONFLICT\|SKIPPED\|verify:' "$S/sh.out" && die "same content ($who, $run): a conflict or a verify line"
+        [ $run = dry ] || continue
+        for n in f g m r; do
+            grep -q "/sc/$n .*the original's content and metadata are there" "$S/sh.out" || die "same content ($who): $n not done as the original's content"
+        done
+    done
+    grep -q 'nothing to do: every step is already done' "$S/sh.out" || die "same content ($who): the run had something to do"
+    treefp "$D" | diff "$S/sc-after.fp" - >&2 || die "same content ($who): the rollback changed something (times included)"
+    treefp "$D" --no-mtime . --no-mtime f --no-mtime g --no-mtime m --no-mtime r | diff "$S/sc-before.fp" - >&2 || die "same content ($who): not as before the session"
+done
+
 echo "--- pending marker: finishing a rollback the binary did not"
 # The binary rolls back with --force and is killed after writing its
 # first temp file. The script refuses without --pending; with it, it

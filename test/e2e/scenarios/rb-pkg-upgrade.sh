@@ -101,7 +101,7 @@ grep -q '^packages: hostgraph-testpkg 1.0 reinstalled from ' "$S/rb.out" || { ca
 grep -q "test: the reboot is not requested" "$S/rb.out" || { cat "$S/rb.out"; die "boot: no reboot after the reinstall"; }
 B=$(cat /proc/sys/kernel/random/boot_id)
 for f in early files_done stepped rebooted; do
-    [ -f "$STATE/tx/$RID/$f" ] && sed -i "s/^boot=$B\$/boot=00000000-0000-4000-8000-0000000000bb/" "$STATE/tx/$RID/$f"
+    [ -f "$STATE/tx/$RID/$f" ] && sed -i "s/$B/00000000-0000-4000-8000-0000000000bb/g" "$STATE/tx/$RID/$f"
 done
 n1=$(wc -l < "$STATE/tx/$RID/events.jsonl")
 rc=0
@@ -115,8 +115,9 @@ diff "$S/before" "$S/after" || die "boot: package state differs"
 
 # The same at boot without the binary: rollback.sh --pending --at-boot
 # puts the files back, reinstalls, wants the reboot (exit 6, marks
-# `reinstalled` and `rebooted` by rollback.sh); after it, its rerun takes
-# the package steps as the reinstall left them and finishes (exit 0).
+# `reinstalled` and `rebooted` by rollback.sh); after it, its rerun makes
+# no file pass (it would not know what the reinstall changed): the dpkg
+# checks and the report, which says so, then it finishes (exit 0).
 cp "$PKGS/hostgraph-testpkg_1.0_all.deb" /var/cache/apt/archives/
 systemctl reset-failed hostgraph-testpkg.service > /dev/null 2>&1 || true
 hg --max-copy-size 1048576 -- dpkg -i --force-confold "$PKGS/hostgraph-testpkg_2.0_all.deb" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "sh boot: upgrade failed"; }
@@ -141,11 +142,12 @@ sh "$SH" --pending "$M" --at-boot > "$S/sh.out" 2>&1 || rc=$?
 grep -q '^packages: hostgraph-testpkg 1.0 reinstalled from ' "$S/sh.out" || { cat "$S/sh.out"; die "sh boot: no reinstall"; }
 grep -qx 'by=rollback.sh' "$STATE/tx/$RID/reinstalled" && grep -qx 'by=rollback.sh' "$STATE/tx/$RID/rebooted" || die "sh boot: marks"
 B=$(cat /proc/sys/kernel/random/boot_id)
-for f in stepped rebooted; do sed -i "s/^boot=$B\$/boot=00000000-0000-4000-8000-0000000000bb/" "$STATE/tx/$RID/$f"; done
+for f in stepped rebooted reinstalled; do sed -i "s/$B/00000000-0000-4000-8000-0000000000bb/g" "$STATE/tx/$RID/$f"; done
 rc=0
 sh "$SH" --pending "$M" --at-boot > "$S/sh2.out" 2>&1 || rc=$?
 [ $rc = 0 ] && [ ! -e "$M" ] && [ -f "$STATE/tx/$RID/completed" ] || { cat "$S/sh2.out"; die "sh boot: after the reboot (exit $rc)"; }
 grep -q '^packages: hostgraph-testpkg 1.0 reinstalled' "$S/sh2.out" && { cat "$S/sh2.out"; die "sh boot: reinstalled again"; }
+grep -q "without the binary it is not verified again after that boot: no file pass" "$S/sh2.out" || { cat "$S/sh2.out"; die "sh boot: the report does not say the files were not verified again"; }
 systemctl stop hostgraph-testpkg.service > /dev/null 2>&1 || true
 systemctl daemon-reload
 pkgstate > "$S/after"

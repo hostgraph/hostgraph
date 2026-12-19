@@ -58,7 +58,7 @@
 # the plan puts it back last. After a crash its state must be the one
 # before the session: nothing restarts it at boot (R3); the boot part that
 # put the drop-in back (rollback.sh --pending in the late unit included)
-# reboots once (R2) and the unit starts from it (the result's rebooted
+# reboots (R2') and the unit starts from it (the result's rebooted
 # and r_state); a person's rerun restarts it.
 #
 # Paths: the trees /var/tmp/hg-e2e/crash/tree and /etc/hostgraph-test/crash,
@@ -545,19 +545,25 @@ cmd_check() {
         [ "$(systemctl show -p Result --value $u)" = success ] ||
             reasons+="$u failed ($(systemctl show -p ExecMainStatus --value $u)); "
     done
-    # Both boots of the recovery: the one that put the files back and
-    # requested the one reboot (R2: its `rebooted` mark), and this one.
-    local b1=""
-    if [ -n "$rid" ] && [ -f "$STATE/tx/$rid/rebooted" ]; then b1=$(sed -n 's/^boot=//p' "$STATE/tx/$rid/rebooted") || b1=""; fi
-    : > "$W/unit.log"
-    if [ -n "$b1" ]; then
-        journalctl -b "${b1//-/}" -u hostgraph-recover.service -u hostgraph-recover-late.service --no-pager >> "$W/unit.log" 2>&1 || reasons+="journal of boot $b1 unreadable; "
+    # Every boot of the recovery: the ones that requested its reboots
+    # (R2': the `rebooted` mark's `boots`, a v=1 mark's `boot`), and this
+    # one. Here only the boot that put the files back changes anything:
+    # one reboot.
+    local b1="" bb
+    if [ -n "$rid" ] && [ -f "$STATE/tx/$rid/rebooted" ]; then
+        b1=$(sed -n 's/^boots=//p' "$STATE/tx/$rid/rebooted")
+        [ -n "$b1" ] || b1=$(sed -n 's/^boot=//p' "$STATE/tx/$rid/rebooted")
     fi
+    : > "$W/unit.log"
+    for bb in $b1; do
+        journalctl -b "${bb//-/}" -u hostgraph-recover.service -u hostgraph-recover-late.service --no-pager >> "$W/unit.log" 2>&1 || reasons+="journal of boot $bb unreadable; "
+    done
+    [ "$(echo $b1 | wc -w)" -le 1 ] || reasons+="$(echo $b1 | wc -w) reboots (a boot after the first changed something again); "
     journalctl -b -u hostgraph-recover.service -u hostgraph-recover-late.service --no-pager >> "$W/unit.log" 2>&1 || true
     local rebooted=no
     if [ -n "$b1" ]; then
         rebooted=yes
-        [ "$b1" != "$(cat /proc/sys/kernel/random/boot_id)" ] || reasons+="the rollback's reboot was requested in this boot; "
+        case " $b1 " in *" $(cat /proc/sys/kernel/random/boot_id) "*) reasons+="the rollback's reboot was requested in this boot; " ;; esac
         # R1, R3: no unit call by the boot parts.
         if grep -E 'units: (stopped|started|restarted|reloaded|daemon-reload|reset)' "$W/unit.log" | grep -v ' as files ' | grep -q .; then reasons+="a unit call by the boot parts; "; fi
     fi
@@ -659,16 +665,20 @@ cmd_check() {
     echo "result $result mode=$mode unit_ran=$unit_ran by=$by rerun=$rerun ended_first=$ended_first identical=$same no_final_mtimes=$exempt other_diffs=$other unit_s=$unit_s rebooted=$rebooted r_state=$r_state$chained kernel=$(uname -r) ${reasons:+reasons=\"${reasons%; }\"}"
 }
 
-# ready: booted, and no reboot of the rollback under way (its `rebooted`
-# mark is this boot's while its marker is there): the driver checks then.
+# ready: booted, the boot units done, and the rollback at its end (its
+# marker gone, or a person needed): the driver checks then. A rollback
+# that leaves its marker without either is not ready: the driver's 20
+# minutes end it as a failure.
 cmd_ready() {
-    local st rid rb=""
+    local st rid u
     st=$(timeout 10 systemctl is-system-running --wait 2> /dev/null) || true
     case $st in running | degraded) ;; *) echo "not ready: $st"; return 3 ;; esac
+    for u in hostgraph-recover.service hostgraph-recover-late.service; do
+        [ "$(systemctl show -p ActiveState --value $u)" != activating ] || { echo "not ready: $u is running"; return 3; }
+    done
     rid=$(rb_tx "$(cat "$W/tx" 2> /dev/null)")
-    if [ -n "$rid" ] && [ -f "$STATE/tx/$rid/rebooted" ]; then rb=$(sed -n 's/^boot=//p' "$STATE/tx/$rid/rebooted") || rb=""; fi
-    if [ -n "$(our_markers)" ] && [ -n "$rb" ] && [ "$rb" = "$(cat /proc/sys/kernel/random/boot_id)" ]; then
-        echo "not ready: the rollback's reboot is under way"; return 3
+    if [ -n "$(our_markers)" ] && ! { [ -n "$rid" ] && [ -f "$STATE/tx/$rid/needs_person" ]; }; then
+        echo "not ready: the rollback is pending (a reboot of it under way?)"; return 3
     fi
     echo ready
 }

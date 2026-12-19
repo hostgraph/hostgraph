@@ -122,6 +122,7 @@ after the session (access before package).
 | the firewall's own configuration | `/etc/ufw/**`, `/etc/default/ufw`, `/etc/nftables.conf`, `/etc/nftables.d/**`, `/etc/iptables/**` |
 | scripts run when a link comes up | `/etc/network/if-pre-up.d/**`, `/etc/network/if-up.d/**`, `/etc/networkd-dispatcher/**` |
 | kernel parameters at boot | `/etc/sysctl.conf`, `/etc/sysctl.d/**` |
+| mounts and encrypted disks at boot | `/etc/fstab`, `/etc/crypttab` (a boot-time rollback reboots only when the boot can come back by itself: `docs/rollback.md` -> The boot split) |
 | units | `ssh.service`, `ssh.socket`, `sshd.service`, `ssh@.service`, `ufw.service`, `nftables.service`, `netfilter-persistent.service`: the unit file, its drop-ins (`<unit>.d/*`) and its links (`*.wants/<unit>`, `*.requires/<unit>`, `*.upholds/<unit>`) in `/etc/systemd/system`, `/run/systemd/system`, `/usr/lib/systemd/system`, `/lib/systemd/system` |
 
 Not files, also forced unattended: every network object the session

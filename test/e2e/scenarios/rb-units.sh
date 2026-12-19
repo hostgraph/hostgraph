@@ -199,7 +199,7 @@ grep '^units: ' "$S/rb.out" | grep -v ' as files ' | grep -q '^units: \(stopped\
 grep -q "test: the reboot is not requested" "$S/rb.out" || { cat "$S/rb.out"; die "boot: no reboot wanted"; }
 B=$(cat /proc/sys/kernel/random/boot_id)
 for f in early files_done stepped rebooted; do
-    [ -f "$STATE/tx/$RID/$f" ] && sed -i "s/^boot=$B\$/boot=00000000-0000-4000-8000-0000000000bb/" "$STATE/tx/$RID/$f"
+    [ -f "$STATE/tx/$RID/$f" ] && sed -i "s/$B/00000000-0000-4000-8000-0000000000bb/g" "$STATE/tx/$RID/$f"
 done
 rc=0
 "$HG_BIN" recover --late --test-no-reboot > "$S/rb-late.out" 2>&1 || rc=$?

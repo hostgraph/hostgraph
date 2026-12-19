@@ -6,7 +6,7 @@
 #   late:  at its 20th file step (disables and stops done before it);
 #   early: before any unit action.
 # The boot after the crash (B1) puts the files back, the enablement as
-# link files, calls nothing in systemd, and reboots once (R2); the boot
+# link files, calls nothing in systemd, and reboots (R2'); the boot
 # after it (B2) starts from them. In B2: a disabled and inactive, b
 # enabled and started (the boot applied its enablement), c unmasked, d
 # inactive, the /run drop-in gone with the boot, the files restored, no
@@ -103,13 +103,16 @@ arm)
     echo "still up: the crash did not happen"; cat "$W/rb.out"
     ;;
 ready)
-    # Booted, and no reboot of the rollback under way.
+    # Booted, the boot units done, and the rollback at its end (its
+    # marker gone, or a person needed).
     st=$(timeout 10 systemctl is-system-running --wait 2> /dev/null) || true
     case $st in running | degraded) ;; *) echo "not ready: $st"; exit 3 ;; esac
+    for u in hostgraph-recover.service hostgraph-recover-late.service; do
+        [ "$(systemctl show -p ActiveState --value $u)" != activating ] || { echo "not ready: $u is running"; exit 3; }
+    done
     rid=$(ls "$ST/tx" | sort | tail -n 1)
-    if [ -n "$(ls /var/lib/hostgraph/pending 2> /dev/null)" ] &&
-        [ "$(sed -n 's/^boot=//p' "$ST/tx/$rid/rebooted" 2> /dev/null)" = "$(cat /proc/sys/kernel/random/boot_id)" ]; then
-        echo "not ready: the rollback's reboot is under way"; exit 3
+    if [ -n "$(ls /var/lib/hostgraph/pending 2> /dev/null)" ] && [ ! -f "$ST/tx/$rid/needs_person" ]; then
+        echo "not ready: the rollback is pending (a reboot of it under way?)"; exit 3
     fi
     echo ready
     ;;
@@ -121,9 +124,12 @@ check)
     bad=0
     rid=$(ls "$ST/tx" | sort | tail -n 1)
     cur=$(cat /proc/sys/kernel/random/boot_id)
-    b1=$(sed -n 's/^boot=//p' "$ST/tx/$rid/rebooted" 2> /dev/null)
-    echo "boots: armed in $(cat "$W/arm_boot"), reboot requested in ${b1:-(none)}, now $cur"
-    [ -n "$b1" ] && [ "$b1" != "$cur" ] && [ "$b1" != "$(cat "$W/arm_boot")" ] || { echo "not the one reboot of R2"; bad=1; }
+    # The `rebooted` mark's boots (v=1: `boot`); only the boot that put
+    # the files back changes anything here: one reboot.
+    b1=$(sed -n 's/^boots=//p' "$ST/tx/$rid/rebooted" 2> /dev/null)
+    [ -n "$b1" ] || b1=$(sed -n 's/^boot=//p' "$ST/tx/$rid/rebooted" 2> /dev/null)
+    echo "boots: armed in $(cat "$W/arm_boot"), reboots requested in ${b1:-(none)}, now $cur"
+    [ "$(echo $b1 | wc -w)" = 1 ] && [ "$b1" != "$cur" ] && [ "$b1" != "$(cat "$W/arm_boot")" ] || { echo "not one reboot"; bad=1; }
     echo "boot unit: $(systemctl show -p Result --value hostgraph-recover.service), ran: $(systemctl show -p ConditionResult --value hostgraph-recover.service)"
     echo "late unit: $(systemctl show -p Result --value hostgraph-recover-late.service), ran: $(systemctl show -p ConditionResult --value hostgraph-recover-late.service)"
     for b in $b1 $cur; do

@@ -66,7 +66,7 @@ const EXIT_RETRY = 5;
 /// recover: no unfinished rollback of that transaction (internal).
 const EXIT_NOTHING_PENDING = 250;
 /// Internal (recover): a boot part finished the file plan in a boot that
-/// started before the files were back, and wants the one reboot (R2).
+/// started before the files were back, and wants the reboot (R2').
 const EXIT_REBOOT = 251;
 
 const Opts = struct {
@@ -105,12 +105,15 @@ const Opts = struct {
     /// `test`, adopted on resume.
     test_ssh_units: ?[]const u8 = null,
     test_sshd_config: ?[]const u8 = null,
-    /// Hidden, test only (`--test-early-slow MS`, `--test-early-hang N`):
+    /// Hidden, test only (failpoints `--test-crash-at early-slow:MS`, `early-hang:N`):
     /// at boot the early part takes MS more per plan step (its deadline
     /// ends it), or hangs at plan step N until the unit's start timeout.
     /// Recorded in meta.json `test`, adopted on resume (so at boot).
     test_early_slow_ms: u64 = 0,
     test_early_hang: usize = 0,
+    /// Failpoint `boot-passphrase`: R5's check answers that a disk waits
+    /// for a passphrase (adopted on resume).
+    test_passphrase: bool = false,
     /// `--no-units`: unit actions are listed, not done (docs/rollback.md -> Units).
     no_units: bool = false,
     /// `recover`: the state dir's rollback lock, already held by this
@@ -128,7 +131,7 @@ const Opts = struct {
     boot_out: ?*BootOut = null,
 };
 
-/// A boot part's answer to `recover`, which decides the one reboot once
+/// A boot part's answer to `recover`, which decides the reboot once
 /// for all the rollbacks it ran (R2).
 pub const BootOut = struct {
     /// The file plan is finished, everything is back (R5), a file changed
@@ -301,7 +304,17 @@ fn parse(args: []const [*:0]const u8) ?Opts {
         } else if (std.mem.eql(u8, a, "--test-crash-at")) {
             i += 1;
             if (i >= args.len) return null;
-            crash_at = std.mem.span(args[i]);
+            // The boot split's failpoints act in the early part (adopted
+            // on resume); given next to a crash point (docs/rollback.md ->
+            // Failpoints).
+            const v = std.mem.span(args[i]);
+            if (std.mem.eql(u8, v, "boot-passphrase")) {
+                o.test_passphrase = true;
+            } else if (std.mem.startsWith(u8, v, "early-slow:") or std.mem.startsWith(u8, v, "early-hang:")) {
+                const n = std.fmt.parseInt(u64, v["early-slow:".len..], 10) catch return null;
+                if (n == 0) return null;
+                if (v[6] == 's') o.test_early_slow_ms = n else o.test_early_hang = @intCast(n);
+            } else crash_at = v;
         } else if (std.mem.eql(u8, a, "--test-crash-mode")) {
             i += 1;
             if (i >= args.len) return null;
@@ -317,12 +330,6 @@ fn parse(args: []const [*:0]const u8) ?Opts {
             if (i >= args.len) return null;
             o.test_ssh_units = std.mem.span(args[i]);
             _ = parseTestSsh(o.test_ssh_units.?) orelse return null;
-        } else if (std.mem.eql(u8, a, "--test-early-slow") or std.mem.eql(u8, a, "--test-early-hang")) {
-            i += 1;
-            if (i >= args.len) return null;
-            const v = std.fmt.parseInt(u64, std.mem.span(args[i]), 10) catch return null;
-            if (v == 0) return null;
-            if (std.mem.eql(u8, a, "--test-early-slow")) o.test_early_slow_ms = v else o.test_early_hang = @intCast(v);
         } else if (std.mem.eql(u8, a, "--test-sshd-config")) {
             i += 1;
             if (i >= args.len) return null;
@@ -738,6 +745,10 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     const ev_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return EXIT_ERROR, 16 << 30) catch
         return refuse("cannot read {s}/events.jsonl", .{txdir});
     if (o.script) {
+        // The hidden ssh test options, as given: the script's access
+        // steps (ACCSTEPS) follow them (tests only).
+        if (o.test_ssh_units) |x| pathclass.test_ssh = parseTestSsh(x);
+        if (o.test_sshd_config) |x| pathclass.test_sshd_config = x;
         const meta0 = readMeta(a, o.state_dir, id) orelse return refuse("{s}/meta.json is damaged", .{txdir});
         if (runningPid(meta0)) |pid| return refuse("{s} is still running (pid {d}); end it first", .{ id, pid });
         const path = writeScript(gpa, o.state_dir, id) catch |e| {
@@ -776,6 +787,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         if (o.test_sshd_config == null) o.test_sshd_config = Value.str(t.get("sshd_config"));
         if (o.test_early_slow_ms == 0) o.test_early_slow_ms = @intCast(@max(0, Value.int(t.get("early_slow_ms")) orelse 0));
         if (o.test_early_hang == 0) o.test_early_hang = @intCast(@max(0, Value.int(t.get("early_hang")) orelse 0));
+        if (Value.boolean(t.get("passphrase"))) o.test_passphrase = true;
     };
     if (o.test_ssh_units) |x| pathclass.test_ssh = parseTestSsh(x);
     if (o.test_sshd_config) |x| pathclass.test_sshd_config = x;
@@ -870,7 +882,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     if (newestUnfinished(priors)) |u| unfinished = .{ .id = u.id, .meta = u.meta };
     if (o.resume_only and unfinished == null) return EXIT_NOTHING_PENDING;
     // A resumed rollback whose reinstalls finished in an earlier run (R3:
-    // reinstall, then the one reboot): their paths are done, their
+    // reinstall, then the reboot): their paths are done, their
     // packages not reinstalled again.
     if (unfinished) |u| pk_items = ownParts(a, &r, o.state_dir, u.id, pk_items);
     r.access = o.unattended != null;
@@ -1453,22 +1465,23 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
             txt.appendSlice(a, "; the package database and these files now disagree\n") catch {};
         }
     }
-    const t0 = sys.clockRealtime();
     const re: []pkgrb.Reinstall = if (skipped_pkgs) &.{} else pkgrb.reinstall(a, its, locks orelse &none, boot, .{ .state_dir = mw.state_canon, .rid = mw.rtx.id });
-    const t1 = sys.clockRealtime();
-    // A reinstall done: the `reinstalled` mark (synced), so that a rerun
-    // after the one reboot (R2), by this binary or rollback.sh, takes the
-    // package steps as the reinstall left them (ownParts, reinst_init).
+    // A reinstall done: the `reinstalled` mark (synced). The binary's
+    // later runs compare the paths of its parts with their `final`
+    // records (ownParts); rollback.sh, which has no parts, makes no file
+    // pass after it (reinst_after).
     for (re) |q| if (q.outcome == .reinstalled) {
         if (readTxFile(a, mw.state_dir, mw.rtx.id, "reinstalled") == null) {
             var bb: [64]u8 = undefined;
             var tb: [24]u8 = undefined;
             const b = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
-            var s0: [40]u8 = undefined;
-            var s1: [40]u8 = undefined;
-            const body = std.fmt.allocPrint(a, "v=1\nboot={s}\nby=hostgraph\nat={s}\nstart={s}\nend={s}\n", .{ b, nowTs(&tb), bootsplit.formatStatTime(&s0, t0.sec, t0.nsec), bootsplit.formatStatTime(&s1, t1.sec, t1.nsec) }) catch "";
+            const body = std.fmt.allocPrint(a, "v=1\nboot={s}\nby=hostgraph\nat={s}\n", .{ b, nowTs(&tb) }) catch "";
             if (!writeTxFile(a, mw.state_dir, mw.rtx.id, "reinstalled", body)) sys.stderrPrint("hostgraph: cannot write {s}/tx/{s}/reinstalled (errno {d})\n", .{ mw.state_dir, mw.rtx.id, sys.last_errno });
         }
+        break;
+    };
+    for (re) |q| if (q.outcome == .failed) {
+        mw.rein_failed = std.fmt.allocPrint(a, "the reinstall of {s} {s} failed: {s}", .{ q.item.pkg.name, q.item.pkg.version, q.detail }) catch "a reinstall failed";
         break;
     };
     // Each reinstall ran as a transaction of its own (`trace --part-of`):
@@ -1968,15 +1981,13 @@ fn partRolledBack(a: std.mem.Allocator, state_dir: []const u8, pt: []const u8) b
     return false;
 }
 
-/// `key=value` lines: the value of `key`.
-fn markField(body: []const u8, key: []const u8) ?[]const u8 {
-    var it = std.mem.splitScalar(u8, body, '\n');
-    while (it.next()) |l| if (l.len > key.len and std.mem.startsWith(u8, l, key) and l[key.len] == '=') return l[key.len + 1 ..];
-    return null;
-}
-
-/// Rollback `rid`'s parts that finished (exit 0): the paths they changed
-/// go into `r.part_paths`; the items they reinstalled are dropped.
+/// A resumed rollback's finished parts (its supervised reinstalls of an
+/// earlier run, exit 0): per path they touched, the state the last of
+/// them left (its `final` records) goes into `r.part_finals`, so a path
+/// exactly as the reinstall left it is done and verified against that
+/// (exec.Run.asPartLeft); the items they reinstalled are dropped. A
+/// reinstall rollback.sh did has no part: its paths are judged like any
+/// other (conflicts, D17).
 fn ownParts(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, rid: []const u8, its: []pkgrb.Item) []pkgrb.Item {
     const J = @import("../view/jsonread.zig");
     var done_debs: std.StringHashMapUnmanaged(void) = .empty;
@@ -1992,34 +2003,13 @@ fn ownParts(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, rid: []co
         while (it.next()) |line| {
             if (line.len == 0) continue;
             const v = J.parse(a, line) catch continue;
-            const op = Value.str(v.get("op")) orelse continue;
-            const ev_op = std.meta.stringToEnum(event.Op, op) orelse continue;
-            switch (ev_op) {
-                .create, .write, .truncate, .unlink, .rename, .mkdir, .rmdir, .chmod, .chown, .link, .symlink, .setxattr, .setattr, .utimes, .uncaptured => {},
-                else => continue,
-            }
-            // The path, and its directory (its times are the
-            // reinstall's too).
-            inline for (.{ "path", "to" }) |f| if (Value.str(v.get(f))) |x| {
-                r.part_paths.put(a, x, {}) catch {};
-                r.part_paths.put(a, std.fs.path.dirname(x) orelse "/", {}) catch {};
-            };
+            if (!std.mem.eql(u8, Value.str(v.get("op")) orelse "", "final")) continue;
+            const path = Value.str(v.get("path")) orelse continue;
+            // Not examined at the part's end: no record to compare.
+            if (v.get("reason") != null) continue;
+            const st = v.get("state") orelse continue;
+            r.part_finals.put(a, path, if (st == .null) null else st) catch {};
         }
-    }
-    // A reinstall rollback.sh did (no part): the package steps and their
-    // directories, as reinst_init takes them.
-    if (readTxFile(a, state_dir, rid, "reinstalled")) |mk| {
-        if (!std.mem.eql(u8, markField(mk, "by") orelse "", "hostgraph")) {
-            const w0 = bootsplit.parseStatTime(markField(mk, "start") orelse "");
-            const w1 = bootsplit.parseStatTime(markField(mk, "end") orelse "");
-            if (w0 != null and w1 != null) r.rein_win = .{ w0.?, w1.? };
-        }
-        for (r.p.steps) |s| if (r.isPackageStep(s) and s.kind != .times) {
-            inline for (.{ s.path, s.from }) |x| if (@as(?[]const u8, x)) |y| {
-                r.part_paths.put(a, y, {}) catch {};
-                r.part_paths.put(a, std.fs.path.dirname(y) orelse "/", {}) catch {};
-            };
-        };
     }
     if (done_debs.count() == 0) return its;
     var keep: std.ArrayList(pkgrb.Item) = .empty;
@@ -2077,6 +2067,7 @@ const MetaW = struct {
     test_sshd_config: ?[]const u8 = null,
     test_early_slow_ms: u64 = 0,
     test_early_hang: usize = 0,
+    test_passphrase: bool = false,
     end: ?sys.timespec = null,
     status: []const u8 = "running",
     exit_code: ?u8 = null,
@@ -2113,15 +2104,17 @@ const MetaW = struct {
     /// Supervised transactions run as part of this rollback (`trace
     /// --part-of`: the fallback reinstalls), oldest first.
     parts: []const []const u8 = &.{},
-    /// The boot split's reboot (R2, R5): `reboot: {state, why}`, state
-    /// `wanted` (the file plan finished in a boot that started before the
-    /// files were back), `not_made` (with why: a reboot completes it).
-    /// `made` (requested in boot `reboot_boot`, an earlier one), `second`
-    /// (a file changed again after it: not made again).
+    /// The boot split's reboots (R2', R5): `reboot: {state, boot, boots,
+    /// why}`, state `wanted` (something changed in this boot; the file
+    /// plan is finished), `not_made` (R5, with why), `made` (the last
+    /// reboot was requested in an earlier boot: this one is clean),
+    /// `limit` (something changed again after both reboots: no third).
+    /// `boot` is this run's boot, `boots` the `rebooted` mark's.
     reboot_state: ?[]const u8 = null,
     reboot_why: []const u8 = "",
-    /// The boot the state names (default: this run's boot).
-    reboot_boot: ?[]const u8 = null,
+    reboot_boots: []const []const u8 = &.{},
+    /// A reinstall that failed (R5): "NAME VERSION: detail".
+    rein_failed: ?[]const u8 = null,
     /// The `stepped` mark of this boot is written (once per run).
     stepped: bool = false,
 
@@ -2174,12 +2167,13 @@ const MetaW = struct {
         try w.fieldStr("status", mw.status);
         try w.fieldStr("start", mw.start_str orelse json.formatTs(&tb, mw.start.sec, mw.start.nsec));
         try w.fieldInt("resumes", mw.resumes);
-        if (mw.test_early_steps > 0 or mw.test_ssh_units != null or mw.test_sshd_config != null or mw.test_early_slow_ms > 0 or mw.test_early_hang > 0) {
+        if (mw.test_early_steps > 0 or mw.test_ssh_units != null or mw.test_sshd_config != null or mw.test_early_slow_ms > 0 or mw.test_early_hang > 0 or mw.test_passphrase) {
             try w.key("test");
             try w.beginObject();
             if (mw.test_early_steps > 0) try w.fieldInt("early_steps", mw.test_early_steps);
             if (mw.test_early_slow_ms > 0) try w.fieldInt("early_slow_ms", mw.test_early_slow_ms);
             if (mw.test_early_hang > 0) try w.fieldInt("early_hang", mw.test_early_hang);
+            if (mw.test_passphrase) try w.fieldBool("passphrase", true);
             if (mw.test_ssh_units) |x| try w.fieldStr("ssh_units", x);
             if (mw.test_sshd_config) |x| try w.fieldStr("sshd_config", x);
             try w.endObject();
@@ -2188,7 +2182,11 @@ const MetaW = struct {
             try w.key("reboot");
             try w.beginObject();
             try w.fieldStr("state", rs);
-            try w.fieldStr("boot", mw.reboot_boot orelse mw.boot_id);
+            try w.fieldStr("boot", mw.boot_id);
+            try w.key("boots");
+            try w.beginArray();
+            for (mw.reboot_boots) |b| try w.str(b);
+            try w.endArray();
             if (mw.reboot_why.len > 0) try w.fieldStr("why", mw.reboot_why);
             try w.endObject();
         }
@@ -2303,6 +2301,17 @@ fn markStepped(mw: *MetaW) void {
 
 fn readMark(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, name: []const u8) ?bootsplit.BootMark {
     return bootsplit.parseMark(readTxFile(a, state_dir, rid, name) orelse return null);
+}
+
+/// The `rebooted` mark: the boots R2''s reboots were requested in.
+fn readRebooted(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8) ?bootsplit.Rebooted {
+    return bootsplit.parseRebooted(readTxFile(a, state_dir, rid, "rebooted") orelse return null);
+}
+
+fn joinBoots(a: std.mem.Allocator, boots: []const []const u8) []const u8 {
+    var o: std.ArrayList(u8) = .empty;
+    for (boots, 0..) |b, i| o.print(a, "{s}{s}", .{ if (i == 0) "" else ", ", b }) catch {};
+    return o.items;
 }
 
 /// A file changed in this boot (any run of the rollback: `stepped`).
@@ -2427,6 +2436,8 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     mw.test_sshd_config = o.test_sshd_config;
     mw.test_early_slow_ms = o.test_early_slow_ms;
     mw.test_early_hang = o.test_early_hang;
+    mw.test_passphrase = o.test_passphrase;
+    if (o.test_passphrase) test_passphrase = true;
     if (a.alloc(u8, 1 << 20)) |pw| {
         if (sys.readFile("/etc/passwd", pw)) |b| mw.user_name = userinfo.nameForUid(b, sys.geteuid()) else |_| {}
     } else |_| {}
@@ -2524,14 +2535,22 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         r.test_slow_ms = o.test_early_slow_ms;
         r.test_hang = o.test_early_hang;
     }
+    // R1: at boot the enablement goes back as files, after the entry
+    // steps and before the directory times (Run.links).
+    if (at_boot) {
+        r.links = struct {
+            fn f(ctx: ?*anyopaque, l: *exec.Log) void {
+                _ = unitsrb.linkFiles(@ptrCast(@alignCast(ctx.?)), l);
+            }
+        }.f;
+        r.links_ctx = up;
+    }
     if (code == EXIT_OK) r.run(&lg) catch |e| {
         sys.stderrPrint("hostgraph: rollback stopped: {s}\n", .{@errorName(e)});
         code = EXIT_ERROR;
     };
     r.applyNotes();
     if (r.failure != null) code = EXIT_ERROR;
-    // R1: at boot the enablement goes back as files, after the unit files.
-    if (code == EXIT_OK and at_boot and !r.timed_out and unitsrb.linkFiles(up, &lg) > 0) r.timesAfterLinks(&lg) catch {};
     if (early) return earlyEnd(a, o, &mw, p, r, up, id, rtx.id, code, pk_items.len > 0);
     lg.finals() catch {};
 
@@ -2562,15 +2581,16 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     }
     if (code == EXIT_OK) unitsrb.resultText(up, &units_txt);
     mw.units = unitsJson(a, up);
-    // The one reboot (R2): a boot in which a file changed did not start
-    // from the restored files.
+    // R2': a boot in which the rollback changed something did not start
+    // from the restored files; one in which it changed nothing (clean)
+    // did.
     const stepped_now = steppedIn(a, o.state_dir, rtx.id, boot);
-    const rb_mark = readMark(a, o.state_dir, rtx.id, "rebooted");
+    const rb_mark = readRebooted(a, o.state_dir, rtx.id);
     // The reboot an earlier boot requested: made (this boot is another).
-    if (rb_mark) |mk| if (!std.mem.eql(u8, mk.boot, boot)) {
-        mw.reboot_state = "made";
-        mw.reboot_boot = mk.boot;
-    };
+    if (rb_mark) |mk| {
+        mw.reboot_boots = a.dupe([]const u8, mk.list()) catch &.{};
+        if (!std.mem.eql(u8, mk.last().?, boot)) mw.reboot_state = "made";
+    }
     // Kernel parameters last: a unit (re)started above may set some.
     var sysctl_txt: std.ArrayList(u8) = .empty;
     if (code == EXIT_OK) {
@@ -2580,10 +2600,10 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
             sysctlrb.recheckNet(sp);
             lg.sysctlFinals() catch {};
         }
-        // The restored files applied at boot only if this boot started
-        // after the rollback had put them back (its reboot) and none
-        // changed since.
-        sysctlrb.bootText(sp, rb_mark != null and !std.mem.eql(u8, rb_mark.?.boot, boot) and !stepped_now);
+        // The restored files applied at boot only if this boot is clean:
+        // the rollback changed nothing in it, they were back before it
+        // started.
+        sysctlrb.bootText(sp, !stepped_now);
         sysctlrb.resultText(sp, &sysctl_txt);
     }
     mw.sysctl = sysctlJson(a, sp);
@@ -2597,12 +2617,18 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     };
     if (code == EXIT_OK and (sum.skipped > 0 or mism.items.len > 0 or !pkg_ok or !up.ok or !sp.ok or netrb.exceptions(np))) code = EXIT_INCOMPLETE;
     mw.summary = sum;
-    // The late part: the one reboot (R2) when the machine is known to come
-    // back by itself (R5); else a person is needed, and a reboot completes
-    // the rollback. A rollback a person runs in another boot than the
-    // session's: no reboot, the report says what a reboot completes.
+    // The late part (R2'): a boot in which the rollback changed something
+    // ends in a reboot, at most two per rollback, when the machine is
+    // known to come back by itself (R5); else a person is needed. A
+    // rollback a person runs in another boot than the session's: no
+    // reboot, the report says what a reboot completes.
     var boot_line: []const u8 = "";
+    // R5, a disk waits for a passphrase: the marker stays, a person's
+    // reboot completes the rollback.
     var not_made: ?[]const u8 = null;
+    // A failed reinstall (or step): no reboot, the marker removed, the
+    // rollback continued by a person (`hostgraph rollback`).
+    var blocked: ?[]const u8 = null;
     // A boot in which the session ran did not start from its files: only
     // another boot reboots.
     if (o.boot == .late and code != EXIT_ERROR and !up.same_boot) switch (bootsplit.rebootRule(rb_mark, boot, stepped_now)) {
@@ -2613,36 +2639,43 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
             bo.requested = true;
             return lateReboot(a, &mw, m, p, r, id, mism.items, &.{ pkg_txt.items, units_txt.items, sysctl_txt.items });
         },
-        .reboot => if (backWhy(a, r, mism.items.len, pkg_ok, up, sp, code)) |why| {
-            not_made = why;
+        .reboot => if (blockWhy(a, r, up, mw.rein_failed)) |why| {
+            blocked = why;
         } else if (passphraseWhy(a)) |why| {
             not_made = why;
         } else if (o.boot_out) |bo| {
             bo.wants = true;
             return lateReboot(a, &mw, m, p, r, id, mism.items, &.{ pkg_txt.items, units_txt.items, sysctl_txt.items });
         },
-        // Something at boot changed a file again after the one reboot: a
-        // second reboot would meet it again. The rollback ends (with
-        // exceptions, the marker removed: invariant 5, no stop repeated
-        // at every boot); a person decides.
-        .second => {
-            const why = std.fmt.allocPrint(a, "a file changed again in this boot, after the rollback's one reboot (requested in boot {s}): something at boot changes it; the rollback put it back and does not reboot again", .{rb_mark.?.boot}) catch "a file changed again after the rollback's one reboot";
+        // Something changed again after both reboots: it comes from
+        // something that survives the restore. The rollback ends (with
+        // exceptions, the marker removed: invariant 5); a person decides.
+        .limit => {
+            const why = std.fmt.allocPrint(a, "the rollback changed something again in this boot, after its {d} reboots (requested in boots {s}): something that survives the restore changes it; no further reboot", .{ bootsplit.MAX_REBOOTS, joinBoots(a, rb_mark.?.list()) }) catch "the rollback changed something again after its reboots";
             if (code == EXIT_OK) code = EXIT_INCOMPLETE;
-            mw.reboot_state = "second";
-            mw.reboot_boot = null;
+            mw.reboot_state = "limit";
             mw.reboot_why = why;
-            boot_line = std.fmt.allocPrint(a, "boot: {s}; what this boot set up from it may be that change ({s}): a person decides\n", .{ why, bootReadersText(a, p, r, true).? }) catch "";
-            if (!writeNeedsPersonReboot(a, o.state_dir, rtx.id, boot, why))
+            boot_line = std.fmt.allocPrint(a, "boot: {s}; what this boot set up may be that change ({s}): a person decides\n", .{ why, bootReadersText(a, p, r, true).? }) catch "";
+            if (!writeNeedsPersonWhy(a, o.state_dir, rtx.id, "limit", boot, why))
                 sys.stderrPrint("hostgraph: cannot write {s}/needs_person (errno {d})\n", .{ rtx.dir, sys.last_errno });
             announce(a, envp, std.fmt.allocPrint(a, "hostgraph: rollback of {s}: {s}; a person is needed (hostgraph show {s})", .{ control.shortId(id), why, control.shortId(rtx.id) }) catch why, true);
         },
     };
+    if (blocked) |why| {
+        if (code == EXIT_OK) code = EXIT_INCOMPLETE;
+        mw.reboot_state = "not_made";
+        mw.reboot_why = why;
+        boot_line = std.fmt.allocPrint(a, "boot: this boot started before the rollback had put the files back, and it did not reboot: {s}; a person is needed: 'hostgraph rollback {s}' continues it, then a reboot completes it ({s})\n", .{ why, control.shortId(id), bootReadersText(a, p, r, true).? }) catch "";
+        if (!writeNeedsPersonWhy(a, o.state_dir, rtx.id, "failed", boot, why))
+            sys.stderrPrint("hostgraph: cannot write {s}/needs_person (errno {d})\n", .{ rtx.dir, sys.last_errno });
+        announce(a, envp, std.fmt.allocPrint(a, "hostgraph: rollback of {s}: not rebooted: {s}; a person is needed: 'hostgraph rollback {s}' continues it (hostgraph show {s})", .{ control.shortId(id), why, control.shortId(id), control.shortId(rtx.id) }) catch why, true);
+    }
     if (not_made) |why| {
         if (code == EXIT_OK) code = EXIT_INCOMPLETE;
         mw.reboot_state = "not_made";
         mw.reboot_why = why;
         boot_line = std.fmt.allocPrint(a, "boot: this boot started before the rollback had put the files back, and it did not reboot: {s}; a reboot completes the rollback ({s})\n", .{ why, bootReadersText(a, p, r, true).? }) catch "";
-        if (!writeNeedsPersonReboot(a, o.state_dir, rtx.id, boot, why))
+        if (!writeNeedsPersonWhy(a, o.state_dir, rtx.id, "reboot", boot, why))
             sys.stderrPrint("hostgraph: cannot write {s}/needs_person (errno {d})\n", .{ rtx.dir, sys.last_errno });
         announce(a, envp, std.fmt.allocPrint(a, "hostgraph: rollback of {s}: the files are back, not rebooted: {s}; a person is needed: a reboot completes it (hostgraph show {s})", .{ control.shortId(id), why, control.shortId(rtx.id) }) catch why, true);
     } else if (o.boot == .none and !up.same_boot and lg.changed) if (bootReadersText(a, p, r, false)) |what| {
@@ -2655,18 +2688,21 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         EXIT_INCOMPLETE => "incomplete",
         else => "interrupted",
     };
-    // The reboot not made (R5): pending still, so the boot parts after a
-    // person's reboot finish it.
-    if (not_made != null) mw.status = "interrupted";
+    // Not finished, a person continues it: the reboot not made (R5:
+    // pending still, the boot parts after a person's reboot finish it),
+    // a failed reinstall (`hostgraph rollback` continues it).
+    if (not_made != null or blocked != null) mw.status = "interrupted";
     mw.write();
     // Verified (or finished with exceptions): nothing left to resume. An
-    // error keeps the marker, so recover (or a rerun) resumes.
+    // error keeps the marker, so recover (or a rerun) resumes; at boot
+    // `recover --late` removes it (a person is needed). The one marker
+    // kept on purpose: R5's reboot not made.
     if (code != EXIT_ERROR and not_made == null) {
         if (o.test_crash) |c| if (c.point == .before_pending_removal) c.now();
         removeMarker(a, rtx.id);
     }
 
-    const word = if (not_made != null) "rolled back, waiting for a reboot:" else switch (code) {
+    const word = if (not_made != null) "rolled back, waiting for a reboot:" else if (blocked != null) "rollback stopped, a person is needed:" else switch (code) {
         EXIT_OK => "rolled back",
         EXIT_INCOMPLETE => "rolled back with exceptions",
         else => "rollback interrupted:",
@@ -2939,7 +2975,7 @@ fn writeMarker(a: std.mem.Allocator, rid: []const u8, id: []const u8, state_dir:
 /// boot, CLOCK_MONOTONIC now) when the plan finished; the attempt's
 /// outcome. Nothing is finalized: no `final` events, the marker stays.
 /// When everything is back, nothing is left for the late part (no
-/// reinstall) and a file changed in this boot, it wants the one reboot
+/// reinstall) and a file changed in this boot, it wants a reboot
 /// (`recover` requests it, R2); else the late part resumes the same
 /// rollback.
 fn earlyEnd(a: std.mem.Allocator, o: Opts, mw: *MetaW, p: planmod.Plan, r: *exec.Run, up: *unitsrb.Prep, id: []const u8, rid: []const u8, code0: u8, reinstalls: bool) u8 {
@@ -2960,8 +2996,8 @@ fn earlyEnd(a: std.mem.Allocator, o: Opts, mw: *MetaW, p: planmod.Plan, r: *exec
         .failed => sum.failed += 1,
         .todo => todo += 1,
     };
-    // R5's first half, as far as the early part can tell: every file is
-    // back (verified), no reinstall waits for the late part.
+    // R5, as far as the early part can tell: the file plan finished, no
+    // step failed, no reinstall waits for the late part.
     var why_late: ?[]const u8 = null;
     var mism: std.ArrayList(exec.Run.Mismatch) = .empty;
     var nver: usize = 0;
@@ -2971,10 +3007,10 @@ fn earlyEnd(a: std.mem.Allocator, o: Opts, mw: *MetaW, p: planmod.Plan, r: *exec
         why_late = "packages are reinstalled in the late part";
     } else {
         nver = r.verify(&mism) catch 0;
-        why_late = backWhy(a, r, mism.items.len, true, up, null, code);
+        why_late = blockWhy(a, r, up, null);
     }
     const stepped = steppedIn(a, o.state_dir, rid, boot);
-    const rule = bootsplit.rebootRule(readMark(a, o.state_dir, rid, "rebooted"), boot, stepped);
+    const rule = bootsplit.rebootRule(readRebooted(a, o.state_dir, rid), boot, stepped);
     var wants = false;
     if (rule == .reboot and why_late == null and !up.same_boot) {
         if (passphraseWhy(a)) |why| why_late = why else wants = true;
@@ -3007,7 +3043,7 @@ fn earlyEnd(a: std.mem.Allocator, o: Opts, mw: *MetaW, p: planmod.Plan, r: *exec
         out(std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: the early part's time ran out at step {d} of {d}; {s} finishes it (not retried early at the next boot)\n", .{ control.shortId(id), p.steps.len - todo + 1, p.steps.len, LATE_UNIT }) catch "");
     } else if (code == EXIT_OK) {
         const next = if (wants)
-            "the files are back: the machine reboots once, so the boot starts from them"
+            "the files are back: the machine reboots, so the boot starts from them"
         else if (!stepped)
             "nothing changed in this boot"
         else
@@ -3020,7 +3056,7 @@ fn earlyEnd(a: std.mem.Allocator, o: Opts, mw: *MetaW, p: planmod.Plan, r: *exec
     return code;
 }
 
-/// The late part wants the one reboot (R2): everything this boot can do
+/// The late part wants the reboot (R2'): everything this boot can do
 /// is done (files, links, reinstalls, the dpkg checks), the machine is
 /// known to come back by itself (R5). The report so far; the rollback
 /// stays pending (the late part after the reboot finishes it: the dpkg
@@ -3037,40 +3073,45 @@ fn lateReboot(a: std.mem.Allocator, mw: *MetaW, m: *model.Model, p: planmod.Plan
     out(txt.items);
     for (mism) |x| out(std.fmt.allocPrint(a, "verify: {s}: {s}\n", .{ x.path, x.why }) catch "");
     for (texts) |t| out(t);
-    out(std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: the files are back; this boot started before they were: the machine reboots once, and the late part after it finishes the rollback\n", .{control.shortId(id)}) catch "");
+    out(std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: the files are back; this boot started before they were: the machine reboots, and the late part after it finishes the rollback\n", .{control.shortId(id)}) catch "");
     return EXIT_REBOOT;
 }
 
-/// R5's first half: why not every file is back (null: all are). A step
-/// not run, skipped or failed, a mismatch in the verification, a
-/// reinstall not done, an enablement link not put back. When in doubt,
-/// not back: a reboot not made is recoverable.
-fn backWhy(a: std.mem.Allocator, r: *const exec.Run, mismatches: usize, pkg_ok: bool, up: *const unitsrb.Prep, sp: ?*const sysctlrb.Prep, code: u8) ?[]const u8 {
-    _ = sp;
-    if (code != EXIT_OK and code != EXIT_INCOMPLETE) return "the rollback stopped";
-    var skipped: usize = 0;
+/// R5: why a reboot would not finish the rollback (null: it would).
+/// Only errors: a step not run or failed, an enablement link that could
+/// not be changed, a failed reinstall. A skipped conflict, a difference
+/// the verification found or the dpkg checks do not block it: the boot
+/// after the reboot starts from exactly the files a person's power cycle
+/// would boot (D17 already forces what the boot needs before sshd).
+fn blockWhy(a: std.mem.Allocator, r: *const exec.Run, up: *const unitsrb.Prep, rein_failed: ?[]const u8) ?[]const u8 {
     var failed: usize = 0;
+    var first: []const u8 = "";
     var todo: usize = 0;
-    for (r.status) |s| switch (s.tag) {
-        .skipped, .conflict => skipped += 1,
-        .failed => failed += 1,
+    for (r.p.steps, r.status) |s, st| switch (st.tag) {
+        .failed => {
+            if (failed == 0) first = std.fmt.allocPrint(a, "{s}: {s}", .{ s.path, st.why }) catch s.path;
+            failed += 1;
+        },
         .todo => todo += 1,
         else => {},
     };
-    if (failed > 0) return std.fmt.allocPrint(a, "{d} file step{s} failed", .{ failed, plural(failed) }) catch "a file step failed";
+    if (failed > 0) return std.fmt.allocPrint(a, "{d} file step{s} failed ({s})", .{ failed, plural(failed), first }) catch "a file step failed";
     if (todo > 0) return "the file plan did not finish";
-    if (skipped > 0) return std.fmt.allocPrint(a, "{d} file step{s} skipped (conflicts): not every file is back", .{ skipped, plural(skipped) }) catch "a file step was skipped";
-    if (mismatches > 0) return std.fmt.allocPrint(a, "the verification found {d} mismatch{s}", .{ mismatches, if (mismatches == 1) "" else "es" }) catch "the verification found mismatches";
-    if (!pkg_ok) return "a package was not reinstalled, or dpkg's checks failed (see packages:)";
-    for (up.results.items) |x| if (x.outcome == .failed or x.outcome == .skipped)
+    for (up.results.items) |x| if (x.outcome == .failed)
         return std.fmt.allocPrint(a, "the enablement of {s} was not put back ({s})", .{ x.unit, x.detail }) catch "an enablement link was not put back";
+    if (rein_failed) |w| return w;
     return null;
 }
 
 /// R5's second half: a disk that waits for a typed passphrase at boot,
 /// from the restored /etc/crypttab and the kernel command line
 /// (bootsplit.needsPassphrase); null: none.
+/// Failpoint `boot-passphrase` (test only): set by a run that has it,
+/// read by `recover`'s reboot decision in the same process.
+var test_passphrase = false;
+
 pub fn passphraseWhy(a: std.mem.Allocator) ?[]const u8 {
+    if (test_passphrase) return "test: a disk waits for a typed passphrase (failpoint boot-passphrase)";
     const buf = a.alloc(u8, 256) catch return "out of memory";
     var cb: [4096]u8 = undefined;
     const cmdline = sys.readFile("/proc/cmdline", &cb) catch "";
@@ -3134,14 +3175,18 @@ fn bootReadersText(a: std.mem.Allocator, p: planmod.Plan, r: *const exec.Run, se
 /// `needs_person` for a reboot not made (R5): `reason=reboot`, the boot
 /// it applies to and why. `list` shows it while that boot runs; once the
 /// host rebooted, the reboot it asked for happened.
-fn writeNeedsPersonReboot(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, boot: []const u8, why: []const u8) bool {
+/// `needs_person` with a reason (docs/rollback.md -> Stops and the
+/// marker): `reboot` (R5, the marker stays: a reboot completes it),
+/// `failed` (a failed reinstall: continued by a person), `limit` (R2':
+/// changed again after both reboots).
+fn writeNeedsPersonWhy(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, reason: []const u8, boot: []const u8, why: []const u8) bool {
     const now = sys.clockRealtime();
     var tb: [24]u8 = undefined;
     const one = a.dupe(u8, why) catch return false;
     for (one) |*c| if (c.* == '\n') {
         c.* = ' ';
     };
-    const body = std.fmt.allocPrint(a, "v=1\nby=hostgraph\nreason=reboot\nboot={s}\nwhy={s}\nat={s}\n", .{ boot, one, json.formatTs(&tb, now.sec, now.nsec) }) catch return false;
+    const body = std.fmt.allocPrint(a, "v=1\nby=hostgraph\nreason={s}\nboot={s}\nwhy={s}\nat={s}\n", .{ reason, boot, one, json.formatTs(&tb, now.sec, now.nsec) }) catch return false;
     return writeTxFile(a, state_dir, rid, "needs_person", body);
 }
 
@@ -3310,7 +3355,7 @@ pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
         \\# Restored files are in place before the units of sysinit.target
         \\# that read them (sysctl.d, tmpfiles.d) and before the firewall and
         \\# network services; what read them earlier (generators) is why a
-        \\# boot in which files changed reboots once (docs/rollback.md -> The
+        \\# boot in which files changed reboots (docs/rollback.md -> The
         \\# boot split).
         \\Before=sysinit.target shutdown.target systemd-sysctl.service systemd-tmpfiles-setup.service
         \\Before=network-pre.target ufw.service nftables.service netfilter-persistent.service iptables.service ip6tables.service ipset.service
@@ -3347,7 +3392,7 @@ pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
 /// The late part's unit: after `basic.target`, nothing waits for it
 /// (`DefaultDependencies=no`: `multi-user.target` does not order itself
 /// after it). What the early part left of the files, the reinstalls, the
-/// dpkg checks, the reports, the one reboot (R2, R3); without a binary,
+/// dpkg checks, the reports, the reboot (R2', R3); without a binary,
 /// `rollback.sh --pending M --at-boot` for every marker (exit 6: it wants
 /// the reboot, its `rebooted` mark written), then the reboot once.
 pub fn lateUnitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
@@ -3372,7 +3417,7 @@ pub fn lateUnitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
         \\TimeoutStopSec=30
         \\StandardOutput=journal+console
         \\StandardError=journal+console
-        \\ExecStart=/bin/sh -c 'for B in "{s}" "{s}"; do if [ -x "$$B" ] && "$$B" --version >/dev/null 2>&1; then exec "$$B" recover --late; fi; done; rc=0; rb=0; for m in {s}/*; do [ -f "$$m" ] || continue; s=$$(sed -n "s/^rollback_sh=//p" "$$m"); if [ -f "$$s" ]; then sh "$$s" --pending "$$m" --at-boot; c=$$?; if [ $$c = 6 ]; then rb=1; elif [ $$c != 0 ]; then rc=1; fi; else echo "hostgraph-recover-late: $$m: no hostgraph binary and no rollback.sh" >&2; rc=1; fi; done; if [ $$rb = 1 ]; then if [ $$rc = 0 ]; then echo "hostgraph-recover-late: the files are back: rebooting once, so the boot starts from them"; systemctl --no-block start reboot.target --job-mode=replace-irreversibly && exit 0; w="the reboot request failed"; else w="another rollback stopped"; fi; echo "hostgraph: a rollback put the files back, not rebooted: $$w; a person is needed: a reboot completes it" | wall 2>/dev/null; echo "hostgraph-recover-late: not rebooted: $$w; a reboot completes it" >&2; rc=1; fi; exit $$rc'
+        \\ExecStart=/bin/sh -c 'for B in "{s}" "{s}"; do if [ -x "$$B" ] && "$$B" --version >/dev/null 2>&1; then exec "$$B" recover --late; fi; done; rc=0; rb=0; for m in {s}/*; do [ -f "$$m" ] || continue; s=$$(sed -n "s/^rollback_sh=//p" "$$m"); if [ -f "$$s" ]; then sh "$$s" --pending "$$m" --at-boot; c=$$?; if [ $$c = 6 ]; then rb=1; elif [ $$c != 0 ]; then rc=1; fi; else echo "hostgraph-recover-late: $$m: no hostgraph binary and no rollback.sh" >&2; rc=1; fi; done; if [ $$rb = 1 ]; then if [ $$rc = 0 ]; then echo "hostgraph-recover-late: the files are back: rebooting, so the boot starts from them"; systemctl --no-block start reboot.target --job-mode=replace-irreversibly && exit 0; w="the reboot request failed"; else w="another rollback stopped"; fi; echo "hostgraph: a rollback put the files back, not rebooted: $$w; a person is needed: a reboot completes it" | wall 2>/dev/null; echo "hostgraph-recover-late: not rebooted: $$w; a reboot completes it" >&2; rc=1; fi; exit $$rc'
         \\
         \\[Install]
         \\WantedBy=multi-user.target
@@ -3577,7 +3622,7 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     var boot = false;
     var late = false;
     var test_early_steps: usize = 0;
-    // Test only: everything as for the one reboot (its marks), but no
+    // Test only: everything as for a reboot (its marks), but no
     // request (scenarios that stand for another boot).
     var test_no_reboot = false;
     for (args) |x| {
@@ -3624,7 +3669,7 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     var worst: u8 = EXIT_OK;
     var any_ran = false;
     var left_for_late = false;
-    // The boot parts' answers (R2): the one reboot is decided once, after
+    // The boot parts' answers (R2): the reboot is decided once, after
     // every pending rollback.
     const Wanting = struct { state_dir: []const u8, rid: []const u8, tx: []const u8, requested: bool };
     var wanting: std.ArrayList(Wanting) = .empty;
@@ -3758,10 +3803,12 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         if (bmode == .early and (code == EXIT_CONFLICTS or code == EXIT_USAGE or code == EXIT_NOTHING_PENDING or code == EXIT_RETRY))
             _ = writeAttempt(a, state_dir.?, name, .{ .boot = this_boot, .outcome = .done });
         if (bmode == .early and code != EXIT_CONFLICTS and code != EXIT_USAGE) left_for_late = true;
-        // At boot, a resume that stops (conflicts, a refusal) would stop
-        // the same way at every boot: a person is needed. Recorded, the
-        // marker removed; `hostgraph rollback` continues it.
-        if ((boot or late) and (code == EXIT_CONFLICTS or code == EXIT_USAGE)) {
+        // At boot, a resume that stops (conflicts, a refusal; in the late
+        // part also an error: a failed step, nothing after it in this
+        // boot) would stop the same way at every boot: a person is
+        // needed. Recorded, the marker removed; `hostgraph rollback`
+        // continues it (docs/rollback.md -> Stops and the marker).
+        if ((boot or late) and (code == EXIT_CONFLICTS or code == EXIT_USAGE or (late and code == EXIT_ERROR))) {
             if (writeNeedsPerson(a, state_dir.?, name, code)) {
                 removeMarker(a, name);
                 out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} of {s} stopped (exit {d}): a person is needed; marker removed so the boot does not repeat it ('hostgraph rollback {s}' continues it)\n", .{ control.shortId(name), control.shortId(tx.?), code, control.shortId(tx.?) }) catch "");
@@ -3786,24 +3833,33 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         }
         out(partsHintLine(a, hn));
     }
-    // The one reboot (R2), when every rollback that wants it is ready and
-    // no disk waits for a passphrase (R5). Its `rebooted` marks are
-    // durable before the request. An early part does not reboot while
+    // The reboot (R2'), when every rollback that wants it is ready and
+    // no disk waits for a passphrase (R5). Each one's `rebooted` mark
+    // gets this boot, durable before the request (at most two: the rule
+    // asked only below the cap). An early part does not reboot while
     // another rollback needs the late part in this boot.
     if ((boot or late) and wanting.items.len > 0) {
         var why: ?[]const u8 = null;
         if (boot and need_late_now) why = "another rollback needs the late part in this boot";
         if (why == null) why = passphraseWhy(a);
+        // The marks as they were: put back if the request is not made.
+        const prev = a.alloc(?[]const u8, wanting.items.len) catch return EXIT_ERROR;
+        @memset(prev, null);
         var written: usize = 0;
-        if (why == null) for (wanting.items) |x| {
+        if (why == null) for (wanting.items, 0..) |x, k| {
             if (x.requested) continue;
             var tb: [24]u8 = undefined;
-            const body = bootsplit.formatMark(a, .{ .boot = this_boot, .by = "hostgraph" }, nowTs(&tb)) catch "";
+            prev[k] = readTxFile(a, x.state_dir, x.rid, "rebooted");
+            const old = if (prev[k]) |b| bootsplit.parseRebooted(b) else null;
+            const body = (bootsplit.formatRebooted(a, old, this_boot, "hostgraph", nowTs(&tb)) catch null) orelse {
+                why = std.fmt.allocPrint(a, "rollback {s} has used its {d} reboots", .{ control.shortId(x.rid), bootsplit.MAX_REBOOTS }) catch "a rollback has used its reboots";
+                break;
+            };
             if (!writeTxFile(a, x.state_dir, x.rid, "rebooted", body)) {
                 why = std.fmt.allocPrint(a, "cannot write {s}/tx/{s}/rebooted (errno {d})", .{ x.state_dir, x.rid, sys.last_errno }) catch "cannot write the rebooted mark";
                 break;
             }
-            written += 1;
+            written = k + 1;
         };
         if (why == null) {
             var ids: std.ArrayList(u8) = .empty;
@@ -3812,21 +3868,29 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
                 out(std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: the files are back; test: the reboot is not requested (--test-no-reboot)\n", .{ids.items}) catch "");
                 return worst;
             }
-            announce(a, envp, std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: the files are back; rebooting once, so the boot starts from them", .{ids.items}) catch "hostgraph: recover: rebooting once", true);
+            announce(a, envp, std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: the files are back; rebooting, so the boot starts from them", .{ids.items}) catch "hostgraph: recover: rebooting", true);
             if (requestReboot(a)) |err| {
                 why = std.fmt.allocPrint(a, "the reboot request failed: {s}", .{err}) catch "the reboot request failed";
             } else return EXIT_OK;
         }
-        // Not made: the marks just written go (no request happened).
-        if (written > 0) for (wanting.items) |x| {
+        // Not made: the marks just written are as before (no request
+        // happened; an earlier reboot's boot stays).
+        for (wanting.items[0..written], 0..) |x, k| {
             if (x.requested) continue;
-            const mp = std.fmt.allocPrintSentinel(a, "{s}/tx/{s}/rebooted", .{ x.state_dir, x.rid }, 0) catch continue;
-            sys.unlinkat(sys.AT_FDCWD, mp, 0) catch {};
-        };
+            if (prev[k]) |b| {
+                if (!writeTxFile(a, x.state_dir, x.rid, "rebooted", b)) sys.stderrPrint("hostgraph: cannot put {s}/tx/{s}/rebooted back (errno {d})\n", .{ x.state_dir, x.rid, sys.last_errno });
+            } else {
+                const mp = std.fmt.allocPrintSentinel(a, "{s}/tx/{s}/rebooted", .{ x.state_dir, x.rid }, 0) catch continue;
+                sys.unlinkat(sys.AT_FDCWD, mp, 0) catch {};
+            }
+        }
         if (late) for (wanting.items) |x| {
             // A person is needed: a reboot completes it (the marker stays:
-            // the boot parts after that reboot finish it).
-            _ = writeNeedsPersonReboot(a, x.state_dir, x.rid, this_boot, why.?);
+            // the boot parts after that reboot finish it). Exit 4, as for
+            // R5's passphrase; meta.json keeps `reboot.state` "wanted",
+            // `needs_person` says why it was not made.
+            if (worst < EXIT_INCOMPLETE) worst = EXIT_INCOMPLETE;
+            _ = writeNeedsPersonWhy(a, x.state_dir, x.rid, "reboot", this_boot, why.?);
             announce(a, envp, std.fmt.allocPrint(a, "hostgraph: rollback of {s}: the files are back, not rebooted: {s}; a person is needed: a reboot completes it (hostgraph show {s})", .{ control.shortId(x.tx), why.?, control.shortId(x.rid) }) catch why.?, true);
         } else out(std.fmt.allocPrint(a, "hostgraph: recover: no reboot from the early part: {s}; {s} goes on\n", .{ why.?, LATE_UNIT }) catch "");
     }
