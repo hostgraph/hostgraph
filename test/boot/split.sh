@@ -129,6 +129,7 @@ cleanup() {
         $UL/$GUARD $SD/sysinit.target.wants/$GUARD /run/systemd/system/hostgraph-recover.service.d/hgt-guard.conf \
         /run/systemd/system/hostgraph-recover-late.service.d/hgt-guard.conf
     rmdir "$(dirname "$HOLD")" 2> /dev/null || true
+    rmdir /run/systemd/system/hostgraph-recover.service.d /run/systemd/system/hostgraph-recover-late.service.d 2> /dev/null || true
     rm -f /run/hgt-rw.done /run/hgt-rw.content
     nft delete table inet hgtfw 2> /dev/null || true
     if [ -e $NP ] || ip link show $DUMMY > /dev/null 2>&1 || ls /run/systemd/network/*$DUMMY* > /dev/null 2>&1; then
