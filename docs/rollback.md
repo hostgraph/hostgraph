@@ -397,8 +397,13 @@ meant for people. It differs from a user-run rollback only here:
     nothing changed and nothing announced; the watcher retries on the
     backstop's run (phase 3 step 5: a journal line each time, `wall` at
     the first refusal and then every few minutes).
-- **Without the binary**, `rollback.sh --pending` finishes it as
-  `--skip-conflicts`: it does not force access objects (a limit).
+- **Without the binary**, `rollback.sh --pending` finishes it as the
+  binary would: the marker says `unattended=REASON`, and the script
+  forces the access objects (the steps the generator listed as
+  `ACCSTEPS`, by `pathclass.isAccess`; every network object; the
+  `net.*` keys) and leaves the package part (the steps in `PKGSTEPS`,
+  access files excepted) on a package database conflict or a running
+  dpkg, exit 4 (scenario `rb-pending-stops`).
 
 ## Recovery at boot
 
@@ -477,6 +482,19 @@ or, without the binary, `sh SCRIPT --pending
 `rollback-to-N.sh` for `--to N`, the rollback's own `rollback.sh` for a
 full rollback after a `--to`). `hostgraph list` shows the rollback as
 interrupted until then.
+
+### A pending run that stops
+
+A run at boot never repeats the same stop at every boot. When
+`rollback.sh --pending` stops (a conflict in a rollback started without
+`--skip-conflicts`, a refusal, a failed step: exit 3, 2, 1) or `recover
+--boot`'s resume stops (exit 3 or 2), it writes `needs_person` into the
+rollback's transaction directory and removes the marker: "a person is
+needed". `hostgraph list` shows the rollback as `needs_person`;
+`hostgraph rollback TX` (with `--skip-conflicts` or `--force` as the
+conflicts call for) continues the same rollback, or the script without
+`--pending`. An interruption (power loss, a kill) is not a stop: the
+marker stays and the next boot resumes.
 
 This needs the GRUB menu, and so a console. Many cloud machines have
 neither: the provider's panel offers only a reboot (a power cycle) or a

@@ -228,6 +228,10 @@ fn loadTx(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) !*model
             m.meta.finished_by = "rollback.sh";
             // The binary's exit code (or none) says nothing about the end.
             m.meta.exit_code = null;
+        } else if (needsPerson(state_dir, id)) {
+            // A pending run at boot stopped (conflicts, a refusal, a failed
+            // step) and removed its marker: `hostgraph rollback` continues it.
+            m.meta.status = "needs_person";
         }
     }
     return m;
@@ -253,6 +257,16 @@ pub fn completedStatus(state_dir: []const u8, id: []const u8, buf: []u8) ?[]cons
         return null;
     };
     return null;
+}
+
+/// A rollback transaction's `needs_person` record: a pending run (at boot,
+/// by the binary or rollback.sh) stopped and removed its marker.
+pub fn needsPerson(state_dir: []const u8, id: []const u8) bool {
+    var pb: [4096]u8 = undefined;
+    const p = std.fmt.bufPrintSentinel(&pb, "{s}/tx/{s}/needs_person", .{ state_dir, id }, 0) catch return false;
+    var stx: sys.Statx = undefined;
+    sys.statx(sys.AT_FDCWD, p, sys.AT_SYMLINK_NOFOLLOW, &stx) catch return false;
+    return true;
 }
 
 /// The `end` in a rollback transaction's `completed` record (UTC,

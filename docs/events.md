@@ -56,6 +56,9 @@ tx/<txid>/
                    applies, decided before its first action (see Resuming)
   completed        rollback transactions only: written by `rollback.sh --pending`
                    when it finished a rollback the binary did not (see Resuming)
+  needs_person     rollback transactions only: a pending run (`rollback.sh
+                   --pending`, `recover --boot`) stopped and removed the marker
+                   (see Resuming)
 ```
 
 The `systemd-*.txt` files are text, one item per line (`src/units/systemd.zig`):
@@ -1010,7 +1013,21 @@ the running kernel's tick); without `end_ns`, the start of `end`'s
 second stands for it. The script appends nothing to `events.jsonl`, and
 `meta.json` keeps the binary's `running` or `interrupted`; `list`,
 `show` (`finished by rollback.sh`, JSON `finished_by`), `recover` and
-`rollback TX` take `completed` as the rollback's end. A resumed run (`hostgraph recover`, the boot unit, or
+`rollback TX` take `completed` as the rollback's end.
+
+A pending run that **stops** (`rollback.sh --pending` exiting 1, 2 or 3:
+a failed step, a refusal, conflicts; `recover --boot` with a resume
+exiting 2 or 3) would stop the same way at every boot: it writes
+`needs_person` into the rollback's transaction directory (`key=value`
+lines: `v=1`, `by` (`rollback.sh` or `hostgraph`), `exit_code`, `at`
+(UTC)), synced and renamed into place, then removes the marker. The
+rollback stays unfinished: `list` and `show` give its status as
+`needs_person`, and `hostgraph rollback TX` (or the script without
+`--pending`) continues it. A marker of a rollback started unattended
+has the line `unattended=REASON` (`expired`, `check-failed`, `boot`):
+`rollback.sh --pending` then forces access objects and leaves the
+package part as the binary does (docs/rollback.md -> Unattended
+rollback). A resumed run (`hostgraph recover`, the boot unit, or
 `rollback TX` again) appends to the same log: `seq` continues after the
 last complete line (a torn last line is cut off). It first removes
 leftover temp names (a logged create whose name still exists) with

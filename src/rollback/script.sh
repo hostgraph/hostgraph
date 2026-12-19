@@ -40,6 +40,23 @@ FLMASK_NOIA=ADSTcdstu
 say() { printf '%s\n' "$*"; }
 warn() { printf 'rollback.sh: %s\n' "$*" >&2; }
 refuse() { warn "$*"; exit 2; }
+# in_list N "LIST": N is one of the numbers in LIST.
+in_list() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+# forcing N: a forceable conflict at step N runs: --force, or an
+# unattended rollback's access object (D17: ACCSTEPS).
+forcing() { [ $MODE = force ] || { [ $UNATT = 1 ] && in_list "$1" "$ACCSTEPS"; }; }
+# net_forcing: every network object is an access object (D17).
+net_forcing() { [ $MODE = force ] || [ $UNATT = 1 ]; }
+# sc_forcing KEY: so are the net.* keys.
+sc_forcing() {
+	[ $MODE = force ] && return 0
+	[ $UNATT = 1 ] || return 1
+	case $1 in net.*) return 0 ;; esac
+	return 1
+}
+# pkg_left N: step N is in the package part an unattended run leaves
+# (PKG_LEFT says why), access objects excepted.
+pkg_left() { [ -n "$PKG_LEFT" ] && in_list "$1" "$PKGSTEPS" && ! in_list "$1" "$ACCSTEPS"; }
 has() { command -v "$1" >/dev/null 2>&1; }
 dirof() { DIR=${1%/*}; [ -n "$DIR" ] || DIR=/; }
 
@@ -2422,7 +2439,7 @@ main() {
 	[ "$(id -u)" = 0 ] || refuse "must run as root"
 	tools
 	# The session's boot: active states and /run compare only within it.
-	BOOT_CHANGED=0 U_BAD= U_STARTED= SC_BAD= NET_BAD=
+	BOOT_CHANGED=0 U_BAD= U_STARTED= SC_BAD= NET_BAD= UNATT=0 PKG_LEFT=
 	_m_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || _m_boot=
 	{ [ -n "$S_BOOT" ] && [ "$_m_boot" = "$S_BOOT" ]; } || BOOT_CHANGED=1
 	# The session's saved originals: next to the script (or where BLOBS
@@ -2450,6 +2467,17 @@ main() {
 			esac
 			[ "$MODE" = stop ] || say "conflicts: as the interrupted rollback started (--$([ "$MODE" = skip ] && echo skip-conflicts || echo force))"
 		fi
+		# Started unattended (D17): access objects forced, the package
+		# part left when the database changed or dpkg runs.
+		if grep -q '^unattended=' "$PENDING"; then
+			UNATT=1
+			[ "$MODE" = stop ] && MODE=skip
+			say "unattended: as the interrupted rollback started (access objects forced)"
+		fi
+		# Whatever stops this run from here on (a conflict, a refusal, a
+		# failed step) needs a person: recorded, and the marker removed,
+		# so the boot does not repeat the same stop (pending_exit).
+		[ $DRY = 1 ] || trap 'pending_exit $?' EXIT
 	else
 		set +f
 		for _m_p in "$PENDING_DIR"/*; do
@@ -2496,7 +2524,7 @@ main() {
 		done) _m_done=$((_m_done + 1)) ;;
 		ready) _m_todo=$((_m_todo + 1)) ;;
 		conflict)
-			if [ $MODE = force ] && [ "$FC" = 1 ]; then
+			if forcing $_m_n && [ "$FC" = 1 ]; then
 				V=forced
 				_m_todo=$((_m_todo + 1))
 			else
@@ -2515,14 +2543,31 @@ main() {
 	# would corrupt it for that change, and maintainer scripts changed
 	# files no package lists (/etc/passwd, unit links): no mode splits
 	# them from it. Stop, whatever the mode (as the binary does).
+	[ $UNATT = 1 ] && [ "$PKG_DB" = 1 ] && [ $DRY = 0 ] && dpkg_busy && PKG_LEFT="dpkg or apt is running ($DB_BUSY is locked)"
 	for _m_d in $DBSTEPS; do
 		eval "_m_v=\$V_$_m_d"
 		case $_m_v in conflict | forced) ;; *) continue ;; esac
 		r1 $_m_d
 		line $_m_d conflict "$WHY" 1
+		if [ $UNATT = 1 ]; then
+			# Unattended (D17): the package part is left, the rest goes on.
+			s_$_m_d
+			PKG_LEFT="the package database changed after the session ($JP)"
+			break
+		fi
 		say "stopped before changing anything: the package database changed after the session; roll that change back first (no mode splits packages from files)"
 		exit 3
 	done
+	if [ -n "$PKG_LEFT" ]; then
+		say "packages: $PKG_LEFT: the package steps and the files they cover are left (access files excepted)"
+		for _m_d in $PKGSTEPS; do
+			pkg_left $_m_d || continue
+			eval "_m_v=\$V_$_m_d"
+			case $_m_v in ready | forced) _m_todo=$((_m_todo - 1)) _m_conf=$((_m_conf + 1)) ;; esac
+			eval "V_$_m_d=conflict"
+			notrun $_m_d
+		done
+	fi
 	# The network (in the order of the run: before the kernel
 	# parameters): a group changed after the session is a conflict too.
 	if [ $DRY = 1 ]; then net_check all; else net_check conflicts; fi
@@ -2561,10 +2606,11 @@ main() {
 		[ -n "$PENDING" ] && end_times
 		# A run that ended before (or after) its packages' reinstall.
 		PK_BAD= _m_rc=0
-		if [ "$PKG_DB" = 1 ]; then
+		if [ "$PKG_DB" = 1 ] && [ -z "$PKG_LEFT" ]; then
 			[ "$NPK" -gt 0 ] && dpkg_busy && refuse "dpkg or apt is running ($DB_BUSY is locked); roll back when it is done"
 			pkg_after
 		fi
+		pkg_left_report
 		# Units without file steps (systemctl enable x), or left by a run
 		# that ended before them.
 		units_run pre
@@ -2578,8 +2624,10 @@ main() {
 	fi
 
 	# dpkg and apt must not run while the package database is put back.
-	if [ "$PKG_DB" = 1 ] && dpkg_busy; then
-		refuse "dpkg or apt is running ($DB_BUSY is locked); roll back when it is done"
+	if [ "$PKG_DB" = 1 ] && [ -z "$PKG_LEFT" ] && dpkg_busy; then
+		[ $UNATT = 1 ] || refuse "dpkg or apt is running ($DB_BUSY is locked); roll back when it is done"
+		PKG_LEFT="dpkg or apt is running ($DB_BUSY is locked)"
+		say "packages: $PKG_LEFT: the package steps and the files they cover are left (access files excepted)"
 	fi
 
 	# Pass 2: each step run, on pass 1's verdict if it still holds
@@ -2604,6 +2652,16 @@ main() {
 		[ "$K" = flag ] && end_times
 		eval "_m_p1=\$V_$_m_n"
 		CUR=$_m_n
+		if pkg_left $_m_n; then
+			flush
+			eval "V_$_m_n=skipped"
+			notrun $_m_n
+			SKIPPED=$((SKIPPED + 1))
+			DEV=1
+			line $_m_n skipped "$PKG_LEFT: the package part is left" 1
+			_m_n=$((_m_n + 1))
+			continue
+		fi
 		trusted $_m_n || { flush; load $_m_n; check $_m_n; }
 		_m_v=$V _m_y=$WHY
 		case $V in
@@ -2614,7 +2672,7 @@ main() {
 			line $_m_n done "$_m_y"
 			;;
 		conflict)
-			if [ $MODE = force ] && [ "$FC" = 1 ]; then
+			if forcing $_m_n && [ "$FC" = 1 ]; then
 				_m_v=forced
 			else
 				flush
@@ -2684,7 +2742,8 @@ main() {
 		printf '%s' "$BAD"
 	fi
 	PK_BAD=
-	[ "$PKG_DB" = 1 ] && pkg_after
+	[ "$PKG_DB" = 1 ] && [ -z "$PKG_LEFT" ] && pkg_after
+	pkg_left_report
 	units_run post
 	sysctl_run rest
 	_m_w="rolled back"
@@ -3051,7 +3110,7 @@ sysctl_check() {
 			# One changed outside the session is judged when it runs.
 			if [ "$SX" = 1 ]; then
 				[ "$1" = all ] && say "  sysctl: $SK: possible conflict: $SCW"
-			elif [ $MODE = force ]; then
+			elif sc_forcing "$SK"; then
 				_m_todo=$((_m_todo + 1))
 				[ "$1" = all ] && say "  sysctl: $SK: a conflict: $SCW (forced)"
 			else
@@ -3108,7 +3167,7 @@ sysctl_run() {
 			continue
 			;;
 		conflict)
-			if [ $MODE != force ]; then
+			if ! sc_forcing "$SK"; then
 				say "sysctl: $SK: not set back: $SCW"
 				SC_BAD=1
 				continue
@@ -3295,7 +3354,7 @@ net_eval() {
 		eval "_ne_d=\$NVR_$ND"
 		case $_ne_d in
 		cannot | left) NVR=left NWY="its link is not put back"; return ;;
-		conflict) [ $MODE = force ] || { NVR=left NWY="its link is not put back"; return; } ;;
+		conflict) net_forcing || { NVR=left NWY="its link is not put back"; return; } ;;
 		esac
 	fi
 	net_probe
@@ -3328,7 +3387,7 @@ net_check() {
 			[ "$1" = all ] && say "  network: $NL: put back"
 			;;
 		conflict)
-			if [ $MODE = force ]; then
+			if net_forcing; then
 				_m_todo=$((_m_todo + 1))
 				[ "$1" = all ] && say "  network: $NL: a conflict: $NWY (forced)"
 			else
@@ -3360,7 +3419,7 @@ net_run() {
 	while [ $_nr_n -lt "$NNG" ]; do
 		ng_$_nr_n
 		net_eval
-		[ $NVR = conflict ] && [ $MODE = force ] && NVR=run
+		[ $NVR = conflict ] && net_forcing && NVR=run
 		eval "NVR_$_nr_n=\$NVR NWY_$_nr_n=\$NWY NLIM_$_nr_n="
 		_nr_n=$((_nr_n + 1))
 	done
@@ -3556,6 +3615,37 @@ units_run() {
 # gets a `completed` record, so Hostgraph shows it finished, then the
 # marker goes. Without the record the marker stays: `hostgraph recover`
 # (or this script again) finishes it.
+# pkg_left_report: the package part left (unattended, D17): said, and
+# the run ends with exceptions (exit 4).
+pkg_left_report() {
+	[ -n "$PKG_LEFT" ] || return 0
+	say "packages: $PKG_LEFT: the package steps and the files they cover were left, nothing was reinstalled; \`hostgraph rollback $SHORT\` (or this script) finishes the package part"
+	PK_BAD=1
+}
+
+# pending_exit CODE (the EXIT trap of a --pending run): a stop (1: a
+# failed step, 2: a refusal, 3: conflicts) needs a person. Recorded in the
+# rollback's `needs_person` file, the marker removed: the boot does not
+# repeat it; `hostgraph rollback TX` (or this script) continues the same
+# rollback. `hostgraph list` shows it.
+pending_exit() {
+	case $1 in 1 | 2 | 3) ;; *) return 0 ;; esac
+	[ -n "$PENDING" ] && [ -f "$PENDING" ] || return 0
+	pending_rtx || return 0
+	[ -f "$RTX_DIR/completed" ] && return 0
+	if printf 'v=1\nby=rollback.sh\nexit_code=%s\nat=%s\n' "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RTX_DIR/.needs_person.tmp" &&
+		syncp "$RTX_DIR/.needs_person.tmp" &&
+		mv -f -T -- "$RTX_DIR/.needs_person.tmp" "$RTX_DIR/needs_person" &&
+		syncp "$RTX_DIR"; then
+		rm -f -- "$PENDING" && syncp "${PENDING%/*}" &&
+			warn "a person is needed (exit $1): the pending marker $PENDING was removed so the boot does not repeat this; sh $0 or 'hostgraph rollback $SHORT' continues it"
+	else
+		rm -f -- "$RTX_DIR/.needs_person.tmp"
+		warn "cannot write $RTX_DIR/needs_person; marker kept"
+	fi
+	return 0
+}
+
 finish_pending() {
 	[ -n "$PENDING" ] || return 0
 	if ! pending_rtx; then

@@ -159,6 +159,8 @@ reads events. Never add a feature that bypasses the event log.
   meta.json, events.jsonl, undo/             #   its log is the WAL, undo/ holds what it overwrote
   rollback.sh        # only when its plan is not the session's (--to, chains); BLOBS=../<session txid>
   completed          # written by `rollback.sh --pending` when the script finished it (no binary)
+  needs_person       # a pending run (rollback.sh --pending, recover --boot) stopped: marker removed,
+                     #   `list` shows needs_person, `hostgraph rollback TX` continues it
                      # meta.json `parts`: its supervised reinstalls, sessions of their own
                      #   (`trace --part-of`, meta.json `part_of`), rolled back first by its rollback
 /var/lib/hostgraph/bin/hostgraph             # the boot unit's own copy of the binary (written durably by every

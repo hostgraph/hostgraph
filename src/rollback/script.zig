@@ -46,6 +46,11 @@ pub const Options = struct {
     /// Network (src/net/rb.zig decides the groups and actions; the script
     /// compares each group's live text with the session's end and start).
     net: ?Net = null,
+    /// Paths of the packages the session changed (pkgrb.ownedPaths): their
+    /// steps, with the package database's, are the package part an
+    /// unattended `--pending` run leaves on a database conflict or a
+    /// running dpkg (D17).
+    pkg_paths: ?*const std.StringHashMapUnmanaged(void) = null,
 };
 
 /// A unit rollback.sh judges as a whole (docs/rollback.md -> Network ->
@@ -271,6 +276,26 @@ const Gen = struct {
         }
         try g.print("PKG_DB={d}\n", .{@intFromBool(db.items.len > 0)});
         try g.assign("DBSTEPS", db.items, "\n");
+        // The package part (database and package files) and the access
+        // objects (pathclass.isAccess, by the name before the session's
+        // renames as the binary judges them): an unattended `--pending`
+        // run forces the latter and leaves the former when it must (D17).
+        var pkgs: std.ArrayList(u8) = .empty;
+        var acc: std.ArrayList(u8) = .empty;
+        for (g.p.steps, 0..) |s, i| {
+            const on_db = pathclass.classify(s.path) == .dpkg_db or (if (s.from) |f| pathclass.classify(f) == .dpkg_db else false);
+            const owned = if (g.o.pkg_paths) |pp| pp.contains(s.path) or (if (s.from) |f| pp.contains(f) else false) else false;
+            if (on_db or owned) {
+                if (pkgs.items.len > 0) try pkgs.append(g.a, ' ');
+                try pkgs.print(g.a, "{d}", .{i});
+            }
+            if (pathclass.isAccess(s.path) or (if (s.from) |f| pathclass.isAccess(f) else false)) {
+                if (acc.items.len > 0) try acc.append(g.a, ' ');
+                try acc.print(g.a, "{d}", .{i});
+            }
+        }
+        try g.assign("PKGSTEPS", pkgs.items, "\n");
+        try g.assign("ACCSTEPS", acc.items, "\n");
         var n: usize = 0;
         if (g.m.meta.get("packages")) |pk| if (pk.get("debs")) |ds| if (ds == .array) for (ds.array) |d| {
             const name = Value.str(d.get("name")) orelse continue;

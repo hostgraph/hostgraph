@@ -1221,7 +1221,7 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
         return refuse("cannot write {s}/events.jsonl (errno {d}); nothing was stopped", .{ rtx.dir, sys.last_errno });
     };
     const sh_path = std.fmt.allocPrint(a, "{s}/tx/{s}/rollback.sh", .{ mw.state_canon, id }) catch return EXIT_ERROR;
-    writeMarker(a, rtx.id, id, mw.state_canon, o.mode, sh_path, mw.to) catch {
+    writeMarker(a, rtx.id, id, mw.state_canon, o.mode, sh_path, mw.to, o.unattended) catch {
         mw.status = "interrupted";
         mw.exit_code = EXIT_ERROR;
         mw.write();
@@ -2214,7 +2214,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     }
 
     // The pending marker is durable before the first action (invariant 5).
-    writeMarker(a, rtx.id, id, mw.state_canon, o.mode, sh_path, mw.to) catch {
+    writeMarker(a, rtx.id, id, mw.state_canon, o.mode, sh_path, mw.to, o.unattended) catch {
         sys.stderrPrint("hostgraph: cannot write the pending marker in {s} (errno {d}); nothing was changed\n", .{ PENDING_DIR, sys.last_errno });
         mw.status = "interrupted";
         mw.exit_code = EXIT_ERROR;
@@ -2442,7 +2442,13 @@ fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m:
         sys.fsync(nd) catch {};
         sys.close(nd);
     } else |_| {}
+    // The package part's paths (an unattended --pending run, D17).
+    var pkp: ?std.StringHashMapUnmanaged(void) = null;
+    if (pkgend.analyze(arena.allocator(), m, txdir) catch null) |pk| if (pk.changes) |ch| {
+        pkp = pkgrb.ownedPaths(arena.allocator(), m, txdir, ch);
+    };
     const text = try script.render(gpa, m, p, .{
+        .pkg_paths = if (pkp) |*x| x else null,
         .version = session.VERSION,
         .window_ns = exec.ctimeWindow(exec.recordedResolution(m) orelse sys.coarseResolutionNs()),
         .name = name,
@@ -2569,12 +2575,15 @@ fn writeDirTimes(a: std.mem.Allocator, dirfd: sys.fd_t, p: planmod.Plan, run: []
     try sys.fsync(dirfd);
 }
 
-fn writeMarker(a: std.mem.Allocator, rid: []const u8, id: []const u8, state_dir: []const u8, mode: exec.Mode, sh_path: []const u8, to: ?model.Checkpoint) !void {
+fn writeMarker(a: std.mem.Allocator, rid: []const u8, id: []const u8, state_dir: []const u8, mode: exec.Mode, sh_path: []const u8, to: ?model.Checkpoint, ur: ?unattended.Reason) !void {
     if (std.mem.findAny(u8, state_dir, "\n") != null) return error.Sys;
     txmod.mkdirP(PENDING_DIR, 0o700) catch return error.Sys;
     var to_n: [16]u8 = undefined;
-    const body = try std.fmt.allocPrint(a, "v=1\nrollback={s}\nrolls_back={s}\nstate_dir={s}\nconflicts={s}\nto={s}\nrollback_sh={s}\n", .{
+    // `unattended=REASON` (D17): rollback.sh --pending forces access
+    // objects and leaves the package part when it must, as the binary.
+    const body = try std.fmt.allocPrint(a, "v=1\nrollback={s}\nrolls_back={s}\nstate_dir={s}\nconflicts={s}\nto={s}\nrollback_sh={s}\n{s}{s}{s}", .{
         rid, id, state_dir, @tagName(mode), if (to) |c| std.fmt.bufPrint(&to_n, "{d}", .{c.n}) catch "" else "", sh_path,
+        if (ur != null) "unattended=" else "", if (ur) |u| u.name() else "", if (ur != null) "\n" else "",
     });
     const dirfd = try sys.open(PENDING_DIR, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     defer sys.close(dirfd);
@@ -2591,6 +2600,26 @@ fn writeMarker(a: std.mem.Allocator, rid: []const u8, id: []const u8, state_dir:
     const parent = try sys.open("/var/lib/hostgraph", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     defer sys.close(parent);
     try sys.fsync(parent);
+}
+
+/// `<rollback txdir>/needs_person` (as rollback.sh's pending_exit writes
+/// it), durable; false if it could not be written.
+fn writeNeedsPerson(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, code: u8) bool {
+    const dz = std.fmt.allocPrintSentinel(a, "{s}/tx/{s}", .{ state_dir, rid }, 0) catch return false;
+    const dfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return false;
+    defer sys.close(dfd);
+    const now = sys.clockRealtime();
+    var tb: [24]u8 = undefined;
+    const body = std.fmt.allocPrint(a, "v=1\nby=hostgraph\nexit_code={d}\nat={s}\n", .{ code, json.formatTs(&tb, now.sec, now.nsec) }) catch return false;
+    const fd = sys.openat(dfd, ".needs_person.tmp", sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return false;
+    {
+        defer sys.close(fd);
+        sys.writeAll(fd, body) catch return false;
+        sys.fsync(fd) catch return false;
+    }
+    sys.renameat(dfd, ".needs_person.tmp", dfd, "needs_person") catch return false;
+    sys.fsync(dfd) catch {};
+    return true;
 }
 
 fn removeMarker(a: std.mem.Allocator, rid: []const u8) void {
@@ -2937,6 +2966,15 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             continue;
         }
         if (code == EXIT_OK or code == EXIT_INCOMPLETE) any_ran = true;
+        // At boot, a resume that stops (conflicts, a refusal) would stop
+        // the same way at every boot: a person is needed. Recorded, the
+        // marker removed; `hostgraph rollback` continues it.
+        if (boot and (code == EXIT_CONFLICTS or code == EXIT_USAGE)) {
+            if (writeNeedsPerson(a, state_dir.?, name, code)) {
+                removeMarker(a, name);
+                out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} of {s} stopped (exit {d}): a person is needed; marker removed so the boot does not repeat it ('hostgraph rollback {s}' continues it)\n", .{ control.shortId(name), control.shortId(tx.?), code, control.shortId(tx.?) }) catch "");
+            }
+        }
         if (code > worst) worst = code;
     }
     // Rollbacks of rollbacks that rolled their parts (supervised
