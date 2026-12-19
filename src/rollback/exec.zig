@@ -223,7 +223,7 @@ pub const Run = struct {
     /// it did.
     deadline_ns: u64 = 0,
     timed_out: bool = false,
-    /// Test only (`recover --test-early-steps N`): the early part's time
+    /// Test only (failpoint `recover --test-crash-at early-steps:N`): the early part's time
     /// runs out at plan step N (0: never).
     deadline_step: usize = 0,
     /// Test only, the early part (failpoint `early-slow:MS`, adopted

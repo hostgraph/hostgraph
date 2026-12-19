@@ -456,6 +456,8 @@ src/
                         #   resume, pending markers, `recover`, the boot unit; `--to` and chains
                         #   (incl. the state a rollback.sh-finished rollback left, rebuilt from its plan)
   probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
+  testhooks.zig         # test hooks (`--test-*`, `_crypttab`, `_risk-zone`): only with -Dtest-hooks,
+                        #   refused (exit 2) in any other build
   risk/zone.zig         # risk zone: pre-copy (pax tar + manifest, forked at start), rescan,
                         #   walks of directories the session created, the ownership rule,
                         #   daemon-client windows (pidfd), concurrent transactions' paths
@@ -703,14 +705,19 @@ they would test Docker rather than Hostgraph.
      broken machine is deleted, recreated and provisioned again.
      The sandbox has no `/dev/kvm`, so nested VMs are not an option there.
    - **Hidden test options** (test only, named `--test-*`, not in the
-     usage text): `rollback --test-crash-at POINT[:N] [--test-crash-mode
+     usage text; only in a binary built with `-Dtest-hooks`, which
+     `test/remote.sh` and the crash and boot tests use: any other build,
+     releases included, refuses them with exit 2, `src/testhooks.zig`):
+     `rollback --test-crash-at POINT[:N] [--test-crash-mode
      kill|sysrq] [--test-crash-in-part]` (failpoints, `docs/rollback.md`
      -> Failpoints; also the boot split's `early-slow:MS`,
      `early-hang:N`, `boot-passphrase`; `--test-crash-at` may repeat);
-     `recover --test-early-steps=N` (the boot split's early part runs
-     out of time at plan step N); `recover --test-no-reboot`
-     (everything as for a reboot, its marks included, but no request);
-     `hostgraph _crypttab FILE CMDLINE | --cases` (R5's crypttab check);
+     `recover --test-crash-at early-steps:N` (the boot split's early
+     part runs out of time at plan step N) and `no-reboot` (everything
+     as for a reboot, its marks included, but no request);
+     `try --test-no-watcher`;
+     `hostgraph _crypttab FILE CMDLINE | --cases` (R5's crypttab check),
+     `hostgraph _risk-zone` (the risk zone's pre-copy and rescan);
      `rollback
      --test-ssh-units SOCKET,SERVICE --test-sshd-config PATH` (a test
      sshd stands for the host's in the access rules, D17: its config is
@@ -746,8 +753,9 @@ they would test Docker rather than Hostgraph.
 
 ```
 zig build                        # build zig-out/bin/{hostgraph,hg-testhelper} (x86_64-linux-none)
-zig build -Drelease              # ReleaseSafe build (what remote.sh uses)
+zig build -Drelease              # ReleaseSafe build (remote.sh adds -Dtest-hooks; release.sh does not)
 zig build -Dversion=X            # version for --version and meta.json (default 0.1.0-alpha.1-dev)
+zig build -Dtest-hooks           # with test hooks (failpoints, --test-*): what test/remote.sh builds
 scripts/release.sh vX.Y.Z[-PRE]  # tagged HEAD, clean tree: zig-out/release/hostgraph-vX-x86_64-linux.tar.gz + SHA256SUMS
 zig build test                   # unit tests, no root needed, run on the driver
 test/remote.sh hg-sandbox        # all e2e scenarios + leak check on a test machine

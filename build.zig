@@ -18,8 +18,13 @@ pub fn build(b: *std.Build) void {
         '0'...'9', 'a'...'z', 'A'...'Z', '.', '-', '+' => {},
         else => std.debug.panic("-Dversion: only [0-9A-Za-z.+-] allowed, got '{s}'", .{version}),
     };
+    // Test hooks (src/testhooks.zig): failpoints and the other `--test-*`
+    // options. Off by default and in releases; test/remote.sh and the
+    // crash and boot tests build with -Dtest-hooks.
+    const test_hooks = b.option(bool, "test-hooks", "test hooks: failpoints and the other --test-* options (default off)") orelse false;
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version);
+    build_options.addOption(bool, "test_hooks", test_hooks);
 
     const exe = b.addExecutable(.{
         .name = "hostgraph",

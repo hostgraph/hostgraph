@@ -165,7 +165,7 @@ true
 # --boot`, the early part, puts the enablement back as link files (a
 # disabled, b enabled, c unmasked; g's runtime link in /run is left: a
 # reboot discards it) and calls nothing in systemd; it wants the one
-# reboot (`--test-no-reboot`: not requested). After it (its marks moved
+# reboot (`--test-crash-at no-reboot`: not requested). After it (its marks moved
 # to an earlier boot) the late part does no unit step. The reboot is not
 # real: the enablement is compared (after a daemon-reload, /run's links
 # dropped as a reboot drops them), not the active states.
@@ -190,7 +190,7 @@ RID=$(basename "$(grep -lx "rolls_back=$TX" /var/lib/hostgraph/pending/* | head 
 # The reboot emptied /run (g's runtime link, d's drop-in).
 rm -rf /run/systemd/system/$U-* /run/systemd/system/*/$U-*
 rc=0
-"$HG_BIN" recover --boot --test-no-reboot > "$S/rb.out" 2>&1 || rc=$?
+"$HG_BIN" recover --boot --test-crash-at no-reboot > "$S/rb.out" 2>&1 || rc=$?
 [ $rc = 0 ] || { cat "$S/rb.out"; die "boot: recover exit $rc"; }
 expect "units: disabled $U-a.service as files (enabled by the session): 1 link removed, 0 made; the next boot applies them" boot
 expect "units: enabled $U-b.service as files (disabled by the session): 0 links removed, 1 made; the next boot applies them" boot
@@ -202,7 +202,7 @@ for f in early files_done stepped rebooted; do
     [ -f "$STATE/tx/$RID/$f" ] && sed -i "s/$B/00000000-0000-4000-8000-0000000000bb/g" "$STATE/tx/$RID/$f"
 done
 rc=0
-"$HG_BIN" recover --late --test-no-reboot > "$S/rb-late.out" 2>&1 || rc=$?
+"$HG_BIN" recover --late --test-crash-at no-reboot > "$S/rb-late.out" 2>&1 || rc=$?
 [ $rc = 0 ] || { cat "$S/rb-late.out"; die "boot: recover --late exit $rc"; }
 grep -q '^units: \(stopped\|started\|restarted\|enabled\|disabled\|daemon-reload\)' "$S/rb-late.out" && { cat "$S/rb-late.out"; die "boot: a unit call in the late part"; }
 [ ! -e "/var/lib/hostgraph/pending/$RID" ] || die "boot: the marker is left"

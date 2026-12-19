@@ -59,7 +59,7 @@ sync_host() {
 # HG_TARGET: the alias, for scenarios gated per machine (test/e2e/net-allowed).
 run_suite() { ssh -o BatchMode=yes "$1" "cd /root/hostgraph && HG_TARGET=$1 test/e2e/run.sh$args"; }
 
-zig build -Drelease
+zig build -Drelease -Dtest-hooks
 
 # --- one target: live output (the dev loop)
 if [ ${#targets[@]} -eq 1 ]; then

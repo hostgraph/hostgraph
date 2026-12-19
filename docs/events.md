@@ -895,7 +895,7 @@ missing on one side), `unattended` (phase 3 step 4: `reason`
 `accounts`, per forced account file its `path` and the `names` whose
 lines differed, never a hash; absent for a user-run rollback),
 `resumes` (how many times a later run continued it; `start` stays the first run's), `test` (hidden
-test options a run used: `early_steps` of `recover --test-early-steps=N`,
+test options a run used: `early_steps` of `recover --test-crash-at early-steps:N`,
 `early_slow_ms`, `early_hang` and `passphrase` of the failpoints `early-slow:MS`,
 `early-hang:N`, `boot-passphrase`, `ssh_units`
 (`SOCKET,SERVICE`) and `sshd_config` of `rollback --test-ssh-units`, `--test-sshd-config`;

@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
+const testhooks = @import("../testhooks.zig");
 const json = @import("../events/json.zig");
 const event = @import("../events/event.zig");
 const writer_mod = @import("../events/writer.zig");
@@ -96,7 +97,7 @@ const Opts = struct {
     boot: Boot = .none,
     /// The early part's own deadline (CLOCK_MONOTONIC ns; 0: none).
     deadline_ns: u64 = 0,
-    /// Hidden, test only (`recover --test-early-steps N`): the early
+    /// Hidden, test only (failpoint `recover --test-crash-at early-steps:N`): the early
     /// part's time runs out at plan step N.
     test_early_steps: usize = 0,
     /// Hidden, test only (`--test-ssh-units SOCKET,SERVICE`,
@@ -277,6 +278,7 @@ fn parse(args: []const [*:0]const u8) ?Opts {
     var crash_wait: ?[*:0]const u8 = null;
     while (i < args.len) : (i += 1) {
         const a = std.mem.span(args[i]);
+        if (testhooks.isOption(a)) testhooks.check(a);
         if (std.mem.eql(u8, a, "--dry-run")) {
             o.dry_run = true;
         } else if (std.mem.eql(u8, a, "--skip-conflicts")) {
@@ -3663,19 +3665,33 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     // Test only: everything as for a reboot (its marks), but no
     // request (scenarios that stand for another boot).
     var test_no_reboot = false;
-    for (args) |x| {
-        const s = std.mem.span(x);
+    var ai: usize = 0;
+    while (ai < args.len) : (ai += 1) {
+        const s = std.mem.span(args[ai]);
+        if (testhooks.isOption(s)) testhooks.check(s);
         if (std.mem.eql(u8, s, "--boot")) {
             boot = true;
         } else if (std.mem.eql(u8, s, "--late")) {
             late = true;
-        } else if (std.mem.eql(u8, s, "--test-no-reboot")) {
-            test_no_reboot = true;
-        } else if (std.mem.startsWith(u8, s, "--test-early-steps=")) {
-            test_early_steps = std.fmt.parseInt(usize, s["--test-early-steps=".len..], 10) catch {
-                sys.stderrPrint("usage:\n{s}", .{usage_recover});
+        } else if (std.mem.eql(u8, s, "--test-crash-at") and ai + 1 < args.len) {
+            // recover's failpoints (docs/rollback.md -> Failpoints):
+            // `no-reboot` (everything as for a reboot, its marks
+            // included, but no request), `early-steps:N` (the early part
+            // runs out of time at plan step N).
+            ai += 1;
+            const v = std.mem.span(args[ai]);
+            if (std.mem.eql(u8, v, "no-reboot")) {
+                test_no_reboot = true;
+            } else if (std.mem.startsWith(u8, v, "early-steps:")) {
+                test_early_steps = std.fmt.parseInt(usize, v["early-steps:".len..], 10) catch 0;
+                if (test_early_steps == 0) {
+                    sys.stderrPrint("usage:\n{s}", .{usage_recover});
+                    return EXIT_USAGE;
+                }
+            } else {
+                sys.stderrPrint("hostgraph: recover --test-crash-at {s}: not a failpoint of recover (no-reboot, early-steps:N)\n", .{v});
                 return EXIT_USAGE;
-            };
+            }
         } else if (std.mem.eql(u8, s, "--install-unit")) {
             if (installUnitOpts(a, true)) |msg| sys.stderrPrint("{s}\n", .{msg});
             return EXIT_OK;
@@ -3903,7 +3919,7 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             var ids: std.ArrayList(u8) = .empty;
             for (wanting.items, 0..) |x, i| ids.print(a, "{s}{s}", .{ if (i > 0) ", " else "", control.shortId(x.tx) }) catch {};
             if (test_no_reboot) {
-                out(std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: the files are back; test: the reboot is not requested (--test-no-reboot)\n", .{ids.items}) catch "");
+                out(std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: the files are back; test: the reboot is not requested (failpoint no-reboot)\n", .{ids.items}) catch "");
                 return worst;
             }
             announce(a, envp, std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: the files are back; rebooting, so the boot starts from them", .{ids.items}) catch "hostgraph: recover: rebooting", true);

@@ -872,7 +872,7 @@ that ran before `files_done` of this boot. The same-content rule above
 (`rollback.sh --pending`) is the late unit's. An early unit written by
 an older binary gets the late unit installed and queued (`start
 --no-block`) by the early part. Hidden test options: `recover
---test-early-steps=N`; `rollback --test-ssh-units SOCKET,SERVICE
+--test-crash-at early-steps:N` (a failpoint since the step 5 review); `rollback --test-ssh-units SOCKET,SERVICE
 --test-sshd-config PATH` (CLAUDE.md -> Testing).
 
 Scenarios for the boot split (with this step's e2e scenarios, run with
@@ -1432,6 +1432,15 @@ Docs as in step 9 for 3b (`docs/blame.md` or a section of the guide,
 status lists, HANDOFF, the release notes (`docs/releases/v0.2.0.md`,
 collected during the phase). Then v0.2.0 (D23): tag, `scripts/release.sh`,
 the GitHub release, all by the maintainer or with their OK.
+
+Release rule (test hooks, decided at the step 5 review):
+`scripts/release.sh` builds without test hooks (no `-Dtest-hooks`:
+the binary refuses every `--test-*` option and test command with exit
+2). Before the tag, that exact binary, the one in the tarball, runs
+every scenario that needs no hook on the four targets; the hooks build
+(`test/remote.sh`'s) runs the rest. For this the runner learns which
+scenarios need hooks (they use a `--test-*` option or a test command)
+and `test/remote.sh` takes a given binary instead of building one.
 
 ### Done when (3b)
 

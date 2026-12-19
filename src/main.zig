@@ -60,6 +60,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (std.mem.eql(u8, cmd, "checkpoint")) return client.checkpoint(gpa, rest);
     if (std.mem.eql(u8, cmd, "end")) return client.end();
     if (std.mem.eql(u8, cmd, "_step")) return client.step(gpa, rest);
+    if (std.mem.eql(u8, cmd, "_risk-zone") or std.mem.eql(u8, cmd, "_crypttab")) @import("testhooks.zig").check(cmd);
     if (std.mem.eql(u8, cmd, "_risk-zone")) return @import("risk/zone.zig").debugMain(gpa, rest);
     // Test only: R5's passphrase check on a crypttab FILE (absent: none)
     // and a kernel command line (test/e2e/scenarios/rb-crypttab.sh).

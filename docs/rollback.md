@@ -883,6 +883,13 @@ stops it without any `rb_done` for the batch.
 
 ## Failpoints (tests only)
 
+Failpoints and the other `--test-*` options (and the `_crypttab` and
+`_risk-zone` commands) exist only in a binary built with `zig build
+-Dtest-hooks` (`test/remote.sh`, the crash and boot tests). A binary
+built without them (the default, and `scripts/release.sh`) refuses one
+with exit 2 ("a test hook, and this binary was built without them"),
+never ignores it: a harness run against a release build fails.
+
 `--test-crash-at POINT[:N]` (and `--test-crash-mode kill|sysrq`) stops
 the rollback at POINT of plan step N, as a crash would: `kill` sends
 itself SIGKILL (exit 137), `sysrq` triggers an immediate reboot without
@@ -905,7 +912,11 @@ part takes MS longer: its own 75 s deadline), `early-hang:N` (the early
 part hangs at plan step N until the unit's start timeout sends
 SIGTERM), `boot-passphrase` (R5 takes a disk to wait for a typed
 passphrase: no reboot). `--test-crash-at` may be given more than once
-(a crash point and these).
+(a crash point and these). `recover`'s failpoints: `recover
+--test-crash-at no-reboot` (everything as for a reboot, its marks
+included, but no request: scenarios that stand for another boot) and
+`early-steps:N` (the early part runs out of time at plan step N);
+`recover` accepts no other.
 `--test-crash-wait FILE` waits (up to 60 s) at the point until FILE
 exists (the crash test removes the binary first). `--test-crash-in-part`
 puts the failpoint in the rollback of the first part a rollback of a

@@ -2,7 +2,7 @@
 # docs/rollback.md -> The boot split). Each session's meta.json names another boot (as a
 # rollback at boot sees it); an unattended rollback (D17) interrupted
 # before its first action (before-units), as a crash leaves it. The
-# reboot is never requested (`recover --test-no-reboot`); `next_boot`
+# reboot is never requested (`recover --test-crash-at no-reboot`); `next_boot`
 # stands for it (the marks name an earlier boot).
 # 1. `recover --boot`, the early part: the files go back; a unit the
 #    session enabled (PID 1's links) whose file the rollback removes loses
@@ -16,7 +16,7 @@
 # 2. The retry rule: an attempt that timed out at another boot is not run
 #    early; one without an outcome is retried once, then skipped. A late
 #    part run again in the boot of its reboot request asks again.
-# 3. The early part's time runs out (`--test-early-steps`): outcome
+# 3. The early part's time runs out (failpoint `early-steps:N`): outcome
 #    timeout, no files_done; the late part puts back the rest and wants
 #    the reboot.
 # 4. A file the early part put back changes before the boot after the
@@ -87,7 +87,7 @@ reboots() { sed -n 's/^boots=//p' "$STATE/tx/$1/rebooted" 2>/dev/null | wc -w; }
 mark_is() { grep -qx "boot=$BOOT" "$STATE/tx/$1/$2" 2>/dev/null; }
 meta_reboot() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("reboot",{}).get("state",""))' "$STATE/tx/$1/meta.json"; }
 status_of() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$STATE/tx/$1/meta.json"; }
-REC() { "$HG_BIN" recover --test-no-reboot "$@"; }
+REC() { "$HG_BIN" recover --test-crash-at no-reboot "$@"; }
 # session N CMD [ROLLBACK OPTION...]: a session in another boot, its
 # unattended rollback killed before its first action. Sets TX, M, RID.
 session() {
@@ -179,7 +179,7 @@ echo "2: timed out: not run early; interrupted: retried once, then skipped; the 
 # 3. The early part's time runs out.
 for x in a b c d; do printf '%s1\n' $x > "$D/$x.conf"; done
 session 3 "for x in a b c d; do echo \${x}2 > $D/\$x.conf; done"
-rc=0; REC --boot --test-early-steps=2 > "$S/rec3.out" 2>&1 || rc=$?
+rc=0; REC --boot --test-crash-at early-steps:2 > "$S/rec3.out" 2>&1 || rc=$?
 cat "$S/rec3.out"
 [ $rc = 0 ] && grep -q "the early part's time ran out at step" "$S/rec3.out" || die "3: no timeout (exit $rc)"
 ! grep -q "test: the reboot is not requested" "$S/rec3.out" || die "3: a reboot with the file plan unfinished"
@@ -220,7 +220,7 @@ echo "4: changed before the boot after the reboot: left, reported, exit 4, no se
 for x in h1 h2 h3; do printf '%s-1\n' $x > "$D/$x.conf"; done
 session 5 "for x in h1 h2 h3; do echo \$x-2 > $D/\$x.conf; done" --test-crash-at early-hang:2
 python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["test"]=={"early_hang":2}, m.get("test")' "$STATE/tx/$RID/meta.json" || die "5: the test option is not recorded"
-"$HG_BIN" recover --test-no-reboot --boot > "$S/rec5.out" 2>&1 &
+"$HG_BIN" recover --test-crash-at no-reboot --boot > "$S/rec5.out" 2>&1 &
 rp=$!
 for i in $(seq 100); do grep -q "hangs at plan step 2" "$S/rec5.out" && break; sleep 0.1; done
 grep -q "hangs at plan step 2" "$S/rec5.out" || { kill -9 $rp; cat "$S/rec5.out"; die "5: the early part did not hang"; }

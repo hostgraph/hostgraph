@@ -118,7 +118,7 @@ peers_down() {
 }
 
 echo "building (release)"
-zig build -Drelease || exit 1
+zig build -Drelease -Dtest-hooks || exit 1
 [ ! -e "$LOGS" ] || { echo "rollback-crash.sh: $LOGS exists" >&2; exit 1; }
 mkdir -p "$LOGS" || exit 1
 ln -sfn "$RUN" "$ROOT/test/crash/logs/latest"

@@ -102,9 +102,9 @@ fake_boot "$TX"
 rc=0; rb "$TX" --test-crash-at after-end-times > "$S/rbk.out" 2>&1 || rc=$?
 [ $rc = 137 ] || { cat "$S/rbk.out"; die "boot: not killed at after-end-times (exit $rc)"; }
 M=$(marker_of "$TX"); RID=$(basename "$M")
-"$HG_BIN" recover --boot --test-no-reboot > "$S/rec1.out" 2>&1 || true
+"$HG_BIN" recover --boot --test-crash-at no-reboot > "$S/rec1.out" 2>&1 || true
 grep -q "early part done: .*packages are reinstalled in the late part" "$S/rec1.out" || { cat "$S/rec1.out"; die "boot: the early part did not leave the reinstall to the late part"; }
-rc=0; "$HG_BIN" recover --late --test-no-reboot > "$S/rec2.out" 2>&1 || rc=$?
+rc=0; "$HG_BIN" recover --late --test-crash-at no-reboot > "$S/rec2.out" 2>&1 || rc=$?
 cat "$S/rec1.out" "$S/rec2.out"
 [ $rc = 0 ] || die "boot: recover --late exit $rc"
 grep -q "$ONE.*the reinstall put the package's version over the original" "$S/rec2.out" || die "boot: one.txt is not put back after the reinstall"
@@ -115,7 +115,7 @@ for f in early files_done stepped rebooted reinstalled; do
     [ -f "$STATE/tx/$RID/$f" ] && sed -i "s/$B/00000000-0000-4000-8000-0000000000bb/g" "$STATE/tx/$RID/$f"
 done
 systemctl stop hostgraph-testpkg.service
-rc=0; "$HG_BIN" recover --late --test-no-reboot > "$S/rec3.out" 2>&1 || rc=$?
+rc=0; "$HG_BIN" recover --late --test-crash-at no-reboot > "$S/rec3.out" 2>&1 || rc=$?
 cat "$S/rec3.out"
 [ $rc = 0 ] && [ ! -e "$M" ] || die "boot: after the reboot (exit $rc)"
 grep -q "test: the reboot is not requested" "$S/rec3.out" && die "boot: a second reboot (the boot after the reinstall is not clean)"

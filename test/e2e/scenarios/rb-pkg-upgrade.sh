@@ -71,7 +71,7 @@ done
 # --boot`, the early part, does no reinstall (maintainer scripts expect a
 # running system) and does not reboot (the late part reinstalls first);
 # `recover --late` reinstalls, then wants the one reboot
-# (`--test-no-reboot`: not requested); after it (the marks moved to an
+# (`--test-crash-at no-reboot`: not requested); after it (the marks moved to an
 # earlier boot) the late part finishes. No unit step at boot: the
 # service the session's package started is the reboot's to stop
 # (stopped here by hand: the reboot is not real).
@@ -90,12 +90,12 @@ rc=0
 rb "$TX" --test-crash-at after-end-times > "$S/rb.out" 2>&1 || rc=$?
 [ $rc = 137 ] || { cat "$S/rb.out"; die "boot: rollback exit $rc, want the kill (137)"; }
 RID=$(basename "$(grep -lx "rolls_back=$TX" /var/lib/hostgraph/pending/* | head -n 1)")
-"$HG_BIN" recover --boot --test-no-reboot > "$S/recover.out" 2>&1 || true
+"$HG_BIN" recover --boot --test-crash-at no-reboot > "$S/recover.out" 2>&1 || true
 grep -q "early part done: .*packages are reinstalled in the late part" "$S/recover.out" || { cat "$S/recover.out"; die "boot: the early part did not leave the reinstall to the late part"; }
 grep -q "test: the reboot is not requested" "$S/recover.out" && { cat "$S/recover.out"; die "boot: the early part rebooted before the reinstall"; }
 dpkg --verify hostgraph-testpkg | grep -q '/usr/share/hostgraph-testpkg/big.bin$' || die "boot: big.bin should still differ after the early part"
 rc=0
-"$HG_BIN" recover --late --test-no-reboot > "$S/rb.out" 2>&1 || rc=$?
+"$HG_BIN" recover --late --test-crash-at no-reboot > "$S/rb.out" 2>&1 || rc=$?
 [ $rc = 0 ] || { cat "$S/rb.out"; die "boot: recover --late exit $rc"; }
 grep -q '^packages: hostgraph-testpkg 1.0 reinstalled from ' "$S/rb.out" || { cat "$S/rb.out"; die "boot: no reinstall in the late part"; }
 grep -q "test: the reboot is not requested" "$S/rb.out" || { cat "$S/rb.out"; die "boot: no reboot after the reinstall"; }
@@ -105,7 +105,7 @@ for f in early files_done stepped rebooted; do
 done
 n1=$(wc -l < "$STATE/tx/$RID/events.jsonl")
 rc=0
-"$HG_BIN" recover --late --test-no-reboot > "$S/rb2.out" 2>&1 || rc=$?
+"$HG_BIN" recover --late --test-crash-at no-reboot > "$S/rb2.out" 2>&1 || rc=$?
 [ $rc = 0 ] && [ ! -e "/var/lib/hostgraph/pending/$RID" ] || { cat "$S/rb2.out"; tail -n +$((n1 + 1)) "$STATE/tx/$RID/events.jsonl" | grep -v '"op":"\(final\|rb_done\)"' | cut -c1-260; die "boot: after the reboot (exit $rc)"; }
 grep -q '^packages: hostgraph-testpkg 1.0 reinstalled' "$S/rb2.out" && { cat "$S/rb2.out"; die "boot: reinstalled again after the reboot"; }
 systemctl stop hostgraph-testpkg.service > /dev/null 2>&1 || true

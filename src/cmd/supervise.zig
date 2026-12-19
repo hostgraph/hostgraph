@@ -116,6 +116,7 @@ pub fn mainTry(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         } else if (std.mem.eql(u8, a, "--no-keepalive")) {
             o.keepalive = false;
         } else if (std.mem.eql(u8, a, "--test-no-watcher")) {
+            @import("../testhooks.zig").check(a);
             o.test_no_watcher = true;
         } else if (std.mem.eql(u8, a, "--check") or std.mem.eql(u8, a, "--checks")) {
             die("{s}: health checks are not there yet (phase 3 step 6)", .{a});
