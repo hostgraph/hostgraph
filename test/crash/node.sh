@@ -559,6 +559,16 @@ cmd_check() {
         journalctl -b "${bb//-/}" -u hostgraph-recover.service -u hostgraph-recover-late.service --no-pager >> "$W/unit.log" 2>&1 || reasons+="journal of boot $bb unreadable; "
     done
     [ "$(echo $b1 | wc -w)" -le 1 ] || reasons+="$(echo $b1 | wc -w) reboots (a boot after the first changed something again); "
+    # The guard's record of every boot since the crash: kernels, overrides.
+    local bk="" gboots=0
+    if [ -f "$GUARD_D/boots.log" ]; then
+        bk=$(awk '{print $2}' "$GUARD_D/boots.log" | paste -sd, -)
+        gboots=$(wc -l < "$GUARD_D/boots.log")
+        ! grep -q ' rearm-failed$' "$GUARD_D/boots.log" || reasons+="the guard could not set the one-boot override at boot; "
+        [ "$gboots" = $(( $(echo $b1 | wc -w) + 1 )) ] || reasons+="$gboots boots since the crash, $(echo $b1 | wc -w) reboot(s) requested; "
+    else
+        reasons+="no guard record of the boots; "
+    fi
     journalctl -b -u hostgraph-recover.service -u hostgraph-recover-late.service --no-pager >> "$W/unit.log" 2>&1 || true
     local rebooted=no
     if [ -n "$b1" ]; then
@@ -662,7 +672,7 @@ cmd_check() {
         cp -a "$STATE" "$keep"/state 2>/dev/null || true
         reasons+="evidence in $keep; "
     fi
-    echo "result $result mode=$mode unit_ran=$unit_ran by=$by rerun=$rerun ended_first=$ended_first identical=$same no_final_mtimes=$exempt other_diffs=$other unit_s=$unit_s rebooted=$rebooted r_state=$r_state$chained kernel=$(uname -r) ${reasons:+reasons=\"${reasons%; }\"}"
+    echo "result $result mode=$mode unit_ran=$unit_ran by=$by rerun=$rerun ended_first=$ended_first identical=$same no_final_mtimes=$exempt other_diffs=$other unit_s=$unit_s rebooted=$rebooted reboots=$(echo $b1 | wc -w) boots=$gboots boot_kernels=${bk:--} r_state=$r_state$chained kernel=$(uname -r) ${reasons:+reasons=\"${reasons%; }\"}"
 }
 
 # ready: booted, the boot units done, and the rollback at its end (its
@@ -683,7 +693,80 @@ cmd_ready() {
     echo ready
 }
 
+# The crash test's guard (a test unit, not Hostgraph's): ordered before
+# hostgraph-recover.service, it runs at every boot while an iteration's
+# file exists ($GUARD_D/iteration; without it, an orphaned unit does
+# nothing). Each boot: logged with its kernel ($GUARD_D/boots.log, the
+# check's `boot_kernels`); on a kernel target the one-boot override
+# (grub-reboot ENTRY, never the saved default) set again, at most twice
+# per iteration (R2' allows two reboots), so every boot of the
+# iteration runs that kernel; from the fifth boot of an iteration on,
+# both boot units held (a false condition in a /run drop-in). A failed
+# override is logged (`rearm-failed`): the check fails.
+GUARD_D=/var/tmp/hg-crash-guard
+GUARD_U=hgt-crash-guard.service
+cmd_guard() {
+    case $1 in
+    on) # ENTRY|-
+        mkdir -p $GUARD_D
+        if [ "$2" = - ]; then rm -f $GUARD_D/entry; else echo "$2" > $GUARD_D/entry; fi
+        cat > $GUARD_D/guard.sh <<'GUARD'
+#!/bin/sh
+G=/var/tmp/hg-crash-guard
+[ -f $G/iteration ] || exit 0
+n=$(sed -n 's/^boots=//p' $G/iteration)
+r=$(sed -n 's/^rearms=//p' $G/iteration)
+n=$((${n:-0} + 1))
+r=${r:-0}
+note=
+if [ -s $G/entry ] && [ "$r" -lt 2 ]; then
+    if grub-reboot "$(cat $G/entry)" > /dev/null 2>&1 && sync -f /boot/grub/grubenv; then
+        r=$((r + 1))
+        note=rearmed
+    else
+        note=rearm-failed
+    fi
+fi
+printf 'boots=%s\nrearms=%s\n' $n $r > $G/iteration.tmp && mv -f $G/iteration.tmp $G/iteration
+echo "$(cat /proc/sys/kernel/random/boot_id) $(uname -r) $note" >> $G/boots.log
+sync
+[ $n -ge 5 ] || exit 0
+for u in hostgraph-recover hostgraph-recover-late; do
+    mkdir -p /run/systemd/system/$u.service.d
+    printf '[Unit]\nConditionPathExists=/nonexistent/hgt-crash-guard\n' > /run/systemd/system/$u.service.d/hgt-crash-guard.conf
+done
+systemctl daemon-reload
+echo "hgt-crash-guard: boot $n of the iteration: Hostgraph's boot units held"
+GUARD
+        printf '[Unit]\nDescription=Hostgraph crash test: kernel override and boot-loop guard\nDefaultDependencies=no\nAfter=local-fs.target\nBefore=hostgraph-recover.service hostgraph-recover-late.service sysinit.target\nRequiresMountsFor=/boot/grub /var/tmp\n[Service]\nType=oneshot\nExecStart=/bin/sh %s\n[Install]\nWantedBy=sysinit.target\n' "$GUARD_D/guard.sh" > /etc/systemd/system/$GUARD_U
+        systemctl daemon-reload
+        systemctl enable $GUARD_U 2> /dev/null || die "cannot enable $GUARD_U"
+        echo "guard on entry=${2}"
+        ;;
+    iter) # a new iteration: its count and boots from zero
+        [ -f /etc/systemd/system/$GUARD_U ] || die "guard not on"
+        printf 'boots=0\nrearms=0\n' > $GUARD_D/iteration.tmp && mv -f $GUARD_D/iteration.tmp $GUARD_D/iteration
+        : > $GUARD_D/boots.log
+        sync
+        ;;
+    off)
+        rm -f $GUARD_D/iteration
+        systemctl disable $GUARD_U > /dev/null 2>&1 || true
+        rm -f /etc/systemd/system/$GUARD_U
+        rm -rf $GUARD_D
+        local u
+        for u in hostgraph-recover hostgraph-recover-late; do
+            rm -f /run/systemd/system/$u.service.d/hgt-crash-guard.conf
+            rmdir /run/systemd/system/$u.service.d 2> /dev/null || true
+        done
+        systemctl daemon-reload
+        ;;
+    *) die "usage: node.sh guard on ENTRY|- | iter | off" ;;
+    esac
+}
+
 cmd_cleanup() {
+    cmd_guard off
     for m in $(our_markers); do rm -f "$m"; done
     [ ! -e "$T1" ] || chattr -R -i -a "$T1" 2>/dev/null || true
     [ ! -e "$T2" ] || chattr -R -i -a "$T2" 2>/dev/null || true
@@ -706,5 +789,6 @@ script) cmd_script ;;
 check) [ $# = 2 ] || die "usage: node.sh check MODE"; cmd_check "$2" ;;
 ready) cmd_ready ;;
 cleanup) cmd_cleanup ;;
+guard) [ $# -ge 2 ] || die "usage: node.sh guard on ENTRY|- | iter | off"; cmd_guard "$2" "${3:-}" ;;
 *) sed -n '2,25p' "$0" >&2; exit 2 ;;
 esac

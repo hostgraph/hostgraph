@@ -2,8 +2,11 @@
 # Boot a test machine into a given kernel and verify it. Run from
 # the clone /home/dev/hostgraph on the driver server.
 #
-#   test/matrix/boot-kernel.sh <alias> <default|VERSION-PREFIX> [--arm-only]
+#   test/matrix/boot-kernel.sh <alias> <default|VERSION-PREFIX> [--arm-only|--entry]
 #
+# --entry prints the GRUB entry id grub-reboot would be given (nothing for
+# `default`) and changes nothing (the crash test's guard sets the one-boot
+# override again at each boot of an iteration).
 # --arm-only sets GRUB's one-shot entry (or clears it, for `default`) and
 # does not reboot: the next reboot of any kind (e.g. the crash tests' sysrq)
 # boots that kernel.
@@ -21,8 +24,10 @@
 set -euo pipefail
 
 usage() { echo "usage: test/matrix/boot-kernel.sh <alias> <default|VERSION-PREFIX> [--arm-only]" >&2; exit 2; }
-[ $# -eq 2 ] || [ $# -eq 3 ] && [ "${3:---arm-only}" = --arm-only ] || usage
-alias=$1 want=$2 arm_only=${3:+1}
+[ $# -eq 2 ] || { [ $# -eq 3 ] && { [ "$3" = --arm-only ] || [ "$3" = --entry ]; }; } || usage
+alias=$1 want=$2 arm_only= entry_only=
+[ "${3:-}" = --arm-only ] && arm_only=1
+[ "${3:-}" = --entry ] && entry_only=1
 TIMEOUT=${BOOT_TIMEOUT:-300}
 
 say() { echo "boot-kernel: $alias: $*"; }
@@ -116,6 +121,11 @@ else
     [ -n "$entry" ] || entry=$(printf '%s\n' "$entries" | awk -v k="$target" '$2 == k {print $1; exit}')
 fi
 
+if [ -n "$entry_only" ]; then
+    [ -z "$entry" ] || [ "$grub_default" = saved ] || fail "GRUB_DEFAULT is '$grub_default', grub-reboot needs 'saved'"
+    echo "$entry"
+    exit 0
+fi
 if [ "$running" = "$target" ] && [ -z "$arm_only" ]; then
     say "already on $running"
     exit 0

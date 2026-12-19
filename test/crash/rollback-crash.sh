@@ -43,7 +43,12 @@
 # machine that comes back after an outage is checked as usual.
 # Targets on one machine run one after the other, machines in parallel. On
 # alias@kernel targets GRUB's one-shot entry is set before every crash, so
-# the machine comes back on that kernel. Machines end on their default
+# the machine comes back on that kernel, and a test unit (node.sh guard,
+# ordered before hostgraph-recover.service) sets it again at each boot of
+# the iteration, at most twice (R2' allows two reboots): the check wants
+# that kernel for every boot of the iteration (`boot_kernels`). The same
+# unit, on every target, counts the iteration's boots and holds both boot
+# units from the fifth on (a boot loop). Machines end on their default
 # kernel. Logs: test/crash/logs/<UTC time>-[to-]<pid>/ (one directory per
 # run, with run.txt: arguments and commit; logs/latest is the newest).
 # Compatible with macOS's bash 3.2.
@@ -164,6 +169,7 @@ crash_once() {
             test/matrix/boot-kernel.sh "$alias" "$kernel" --arm-only > /dev/null || { echo "result fail mode=$mode reasons=\"grub arm failed\""; return; }
         fi
         boot=$(rssh "$alias" cat /proc/sys/kernel/random/boot_id) || { echo "result fail mode=$mode reasons=\"boot_id unreadable\""; return; }
+        rssh "$alias" "$NODE guard iter" > /dev/null || { echo "result fail mode=$mode reasons=\"guard iter failed\""; return; }
         armed=$(rssh "$alias" "$NODE arm $mode" 2>&1 | tail -n 1)
         case $armed in
         armed*) ;;
@@ -212,6 +218,13 @@ run_target() {
     if [ -n "$kernel" ]; then
         test/matrix/boot-kernel.sh "$alias" "$kernel" || { echo "target $target: boot failed"; return 1; }
     fi
+    # The guard (node.sh guard): every boot of an iteration on KERNEL, and
+    # a boot loop held after five; on every target.
+    local entry=-
+    if [ -n "$kernel" ] && [ "$kernel" != default ]; then
+        entry=$(test/matrix/boot-kernel.sh "$alias" "$kernel" --entry) && [ -n "$entry" ] || { echo "target $target: no GRUB entry for $kernel"; return 1; }
+    fi
+    rssh "$alias" "$NODE guard on $entry" || { echo "target $target: guard failed"; return 1; }
     ref=$(rssh "$alias" "$NODE reference" 2>&1 | tail -n 1)
     echo "$ref"
     case $ref in reference*) ;; *) echo "target $target: no reference"; return 1 ;; esac
@@ -227,6 +240,12 @@ run_target() {
         if [ -n "$kernel" ] && [ "$kernel" != default ]; then
             got=$(printf '%s\n' "$line" | sed -n 's/.* kernel=\([^ ]*\).*/\1/p')
             case $got in "$kernel"* | "") ;; *) line="result fail mode=$mode reasons=\"came back on $got, not $kernel\"" ;; esac
+            # Every boot of the iteration, not only the last.
+            local bks bk
+            bks=$(printf '%s\n' "$line" | sed -n 's/.* boot_kernels=\([^ ]*\).*/\1/p')
+            for bk in $(printf '%s\n' "$bks" | tr , ' '); do
+                case $bk in "$kernel"* | -) ;; *) line="result fail mode=$mode reasons=\"a boot of the iteration ran $bk, not $kernel (boots: $bks)\""; break ;; esac
+            done
         fi
         echo "$line"
         echo "  $line" >&2
@@ -256,7 +275,7 @@ run_alias() {
         run_target "$t" > "$LOGS/$t.results" 2> "$LOGS/$t.log"
         echo "== target $t done"
     done
-    rssh "$alias" "$NODE cleanup" || echo "$alias: cleanup failed"
+    rssh "$alias" "$NODE cleanup" || echo "$alias: cleanup failed"   # the guard off too
     [ $uses_kernel = 0 ] || test/matrix/boot-kernel.sh "$alias" default
 }
 
