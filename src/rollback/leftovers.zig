@@ -35,6 +35,86 @@ pub fn list(a: std.mem.Allocator, txid: []const u8) []Proc {
     return out.items;
 }
 
+/// An object a process holds open for writing: "major:minor ino", as an
+/// event's `id` names it (dev and ino).
+pub const Held = []const u8;
+
+/// What the processes hold open for writing: their fds opened for writing
+/// (`fdinfo` flags) and their shared writable mappings (`maps` "rw?s").
+/// Writes through them produce no event (docs/phases/phase-3.md step 3:
+/// the provisional conflict check before the stop).
+pub fn heldForWrite(a: std.mem.Allocator, procs: []const Proc) []const Held {
+    var out: std.ArrayList(Held) = .empty;
+    for (procs) |pr| {
+        var pb: [64]u8 = undefined;
+        const dfd = sys.open(sys.bufPrintZ(&pb, "/proc/{d}/fd", .{pr.pid}), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch continue;
+        defer sys.close(dfd);
+        var buf: [4096]u8 align(8) = undefined;
+        var it = sys.DirIter{ .buf = &buf, .fd = dfd };
+        while (it.next() catch null) |e| {
+            if (e.name.len == 0 or e.name[0] == '.') continue;
+            var ib: [96]u8 = undefined;
+            var fb: [512]u8 = undefined;
+            const info = sys.readFile(sys.bufPrintZ(&ib, "/proc/{d}/fdinfo/{s}", .{ pr.pid, e.name }), &fb) catch continue;
+            const flags = fdFlags(info) orelse continue;
+            if (flags & 3 == 0) continue; // O_RDONLY
+            var nb: [64]u8 = undefined;
+            const nz = sys.bufPrintZ(&nb, "{s}", .{e.name});
+            var stx: sys.Statx = undefined;
+            sys.statx(dfd, nz, 0, &stx) catch continue;
+            if (stx.mode & 0o170000 != 0o100000) continue; // regular files only
+            out.append(a, std.fmt.allocPrint(a, "{d}:{d} {d}", .{ stx.dev_major, stx.dev_minor, stx.ino }) catch continue) catch {};
+        }
+        const mb = a.alloc(u8, 1 << 20) catch continue;
+        const maps = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/maps", .{pr.pid}), mb) catch continue;
+        var li = std.mem.tokenizeScalar(u8, maps, '\n');
+        while (li.next()) |l| if (sharedWritable(l)) |h| {
+            out.append(a, std.fmt.allocPrint(a, "{d}:{d} {d}", .{ h.maj, h.min, h.ino }) catch continue) catch {};
+        };
+    }
+    return out.items;
+}
+
+/// `flags:` of an fdinfo file (octal).
+fn fdFlags(info: []const u8) ?u32 {
+    var it = std.mem.tokenizeScalar(u8, info, '\n');
+    while (it.next()) |l| if (std.mem.startsWith(u8, l, "flags:")) {
+        return std.fmt.parseInt(u32, std.mem.trim(u8, l["flags:".len..], " \t"), 8) catch null;
+    };
+    return null;
+}
+
+/// A `maps` line of a shared writable file mapping: its device (hex
+/// major:minor) and inode.
+fn sharedWritable(l: []const u8) ?struct { maj: u32, min: u32, ino: u64 } {
+    var f = std.mem.tokenizeScalar(u8, l, ' ');
+    _ = f.next() orelse return null;
+    const perms = f.next() orelse return null;
+    if (perms.len < 4 or perms[1] != 'w' or perms[3] != 's') return null;
+    _ = f.next() orelse return null;
+    const dev = f.next() orelse return null;
+    const ino = std.fmt.parseInt(u64, f.next() orelse return null, 10) catch return null;
+    if (ino == 0) return null;
+    const c = std.mem.indexOfScalar(u8, dev, ':') orelse return null;
+    return .{
+        .maj = std.fmt.parseInt(u32, dev[0..c], 16) catch return null,
+        .min = std.fmt.parseInt(u32, dev[c + 1 ..], 16) catch return null,
+        .ino = ino,
+    };
+}
+
+test "fdFlags, sharedWritable" {
+    try std.testing.expectEqual(@as(?u32, 0o102001), fdFlags("pos:\t0\nflags:\t0102001\nmnt_id:\t30\n"));
+    try std.testing.expectEqual(@as(?u32, null), fdFlags("pos:\t0\n"));
+    const h = sharedWritable("7f1c2a000000-7f1c2a001000 rw-s 00000000 fc:01 131090                     /var/x").?;
+    try std.testing.expectEqual(@as(u32, 0xfc), h.maj);
+    try std.testing.expectEqual(@as(u32, 1), h.min);
+    try std.testing.expectEqual(@as(u64, 131090), h.ino);
+    try std.testing.expect(sharedWritable("7f1c2a000000-7f1c2a001000 rw-p 00000000 fc:01 131090 /var/x") == null);
+    try std.testing.expect(sharedWritable("7f1c2a000000-7f1c2a001000 r--s 00000000 fc:01 131090 /var/x") == null);
+    try std.testing.expect(sharedWritable("7ffd1000-7ffd2000 rw-s 00000000 00:00 0 [anon]") == null);
+}
+
 fn comm(a: std.mem.Allocator, pid: i32) ?[]const u8 {
     var pb: [48]u8 = undefined;
     var b: [64]u8 = undefined;

@@ -253,6 +253,19 @@ refused ("still running; end it first"); now (phase 3 step 3) the
 rollback stops them first. While the command itself runs, it is still
 refused.
 
+Conflicts are judged twice. **Before the stop**, provisionally, from the
+log as it is (no `final` events yet: an object changed after the
+session's last event is a conflict). A conflict that a process still
+running may have caused is **provisional**: a process in the cgroup, or
+an exited descendant of one, has an event on the object, or a process in
+the cgroup holds it open for writing (an fd opened for writing, a shared
+writable mapping: those writes have no event). Any other conflict stops
+the rollback there (exit 3) with nothing stopped and no rollback
+transaction ("nothing was stopped: a conflict above is at a path no
+process the session left running changed or holds open for writing").
+Only when the conflicts found are all provisional (or the mode goes on
+past conflicts) are the processes stopped:
+
 1. Its rollback transaction is created with `"planned": false`; the stop
    is logged first, as a synced `exec` event (`argv` `stop` and the
    pids); then the pending marker and the session's `stopped` file (the
@@ -265,16 +278,21 @@ refused.
    not exit, the rollback ends (marker removed, `interrupted`) with
    nothing rolled back.
 4. The plan is made from the finished log, so the leftovers' last writes
-   go back too, and conflicts are judged then: a process still writing
-   makes its file look changed after the session's last event until it
-   is stopped. A refusal at this point (conflicts, dpkg running) ends the
-   rollback with the stop only (marker removed, `interrupted`, the
-   refusal's exit code, "nothing else was changed"); the next `rollback`
-   continues the same transaction.
+   go back too, and conflicts are judged **again**. A refusal at this
+   point (conflicts, dpkg running) ends the rollback with the stop only
+   (marker removed, `interrupted`, the refusal's exit code); the output
+   says plainly that the processes were stopped ("the processes the
+   session left running were stopped (rollback R); stopped before
+   changing anything else"). The next `rollback` continues the same
+   transaction.
 
 `--dry-run` lists what it would stop and the plan from the log as it is
-then, stops nothing, and exits 0 even with conflicts (they are judged
-again after the stop). A crash after the stop (failpoint `after-stop`)
+then, stops nothing, and judges conflicts as the run's first check
+does: exit 3 if any is not provisional, else 0; provisional ones are
+marked in the plan ("a process the session left running may have done
+it") and counted on the last line ("N of the conflicts may be the doing
+of a process the session left running"); in `--json` the step has
+`"provisional": true`. A crash after the stop (failpoint `after-stop`)
 leaves the marker: `hostgraph recover` resumes it from the finished log,
 deciding directory times then, since no plan was made before. A crash
 before the signal (`before-stop`) leaves the processes running and the
@@ -283,9 +301,9 @@ second one), logs the stop again and goes on.
 
 What refuses a rollback regardless of the stop refuses it before
 anything is stopped: another session of the chain running, dpkg or apt
-running. Conflicts are judged after the stop; exit 3 then means that
-nothing was changed except that the processes were stopped and the
-session ended. With `--json`, the stop's lines go to stderr; stdout is
+running. Exit 3 from the first check means nothing was stopped; from
+the second, that the processes were stopped and the session ended, and
+nothing else was changed. With `--json`, the stop's lines go to stderr; stdout is
 the run's JSON document.
 
 A crashed session (its supervisor died) whose cgroup still holds
@@ -346,9 +364,36 @@ meant for people. It differs from a user-run rollback only here:
   places but `wall`. `meta.json` records `unattended: {reason, at,
   accounts}`; a resumed run keeps it. Exit codes as for any rollback (4
   when anything was skipped).
-- **What still refuses it** as any rollback: another rollback running,
-  dpkg or apt running, another session in the state dir running (exit
-  2). Phase 3 step 5 decides what the watcher does then.
+- **What a user-run rollback refuses, it does not** (getting the
+  operator back in comes first):
+  - **dpkg or apt running outside the session** (a lock held by a
+    process of the session is not that: the stop ends it): the package
+    part is left, as for a package database conflict (the package steps
+    and the files they cover skipped, access files excepted, nothing
+    reinstalled, the database not checked); the report says "dpkg or apt
+    is running (...): the package steps and the files they cover were
+    left, nothing was reinstalled; `hostgraph rollback TX` finishes the
+    package part once it is done" (`packages.left`), exit 4. A later
+    user-run `hostgraph rollback TX` does the rest.
+  - **Other sessions open in the state dir**: it goes on and names them
+    ("other sessions are open (...): what they changed shows up as
+    conflicts"); their changes to the same objects are conflicts,
+    skipped or, for access objects, forced. What the user-run refusal
+    protects, and what goes without it: a session writing while the
+    rollback checks and acts (a change made between a step's check and
+    its action is overwritten); the open session's later `final`
+    events, unit, sysctl and network snapshots take in what the
+    rollback put back, so rolling that session back later can bring
+    back what this rollback undid where both changed the same object;
+    its risk-zone rescan logs this rollback's changes in `/etc` as
+    `external` ("transaction R, running at the same time, logged
+    this"), reported, not restored.
+  - **Another rollback holding the state dir's lock**, or the stopped
+    session's supervisor not ending within 120 s: exit 5 ("unattended
+    rollback deferred: ...; it is retried", stderr and the journal), with
+    nothing changed and nothing announced; the watcher retries on the
+    backstop's run (phase 3 step 5: a journal line each time, `wall` at
+    the first refusal and then every few minutes).
 - **Without the binary**, `rollback.sh --pending` finishes it as
   `--skip-conflicts`: it does not force access objects (a limit).
 

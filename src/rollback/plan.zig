@@ -844,6 +844,10 @@ pub const Status = struct {
     why: []const u8 = "",
     /// From a conflict that `--force` does not override.
     unforceable: bool = false,
+    /// A conflict judged before the stop that a process the session left
+    /// running may have caused (it changed the object, or holds it open
+    /// for writing): judged again from the finished log after the stop.
+    provisional: bool = false,
     /// Reported with any tag (e.g. a move back that carries changes made
     /// after the session).
     note: []const u8 = "",

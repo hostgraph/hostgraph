@@ -147,6 +147,10 @@ pub const Run = struct {
     /// Per step: why it cannot run (a package step while the package
     /// database has a conflict); empty when nothing is blocked.
     blocked: []?[]const u8 = &.{},
+    /// Unattended, dpkg or apt running outside the session (why): the
+    /// package steps and the files they cover are skipped, access files
+    /// excepted, as for a package database conflict (D17).
+    pkg_busy: ?[]const u8 = null,
     /// A step on the package database that conflicts: the rollback stops
     /// whatever the mode (maintainer scripts changed files no package
     /// lists, /etc/passwd, unit links: no mode can split them from it).
@@ -168,6 +172,13 @@ pub const Run = struct {
     ia_orig: []u32,
     /// Per object: timestamp of its last event in the session.
     last_ts_of: [][]const u8,
+    /// Before the stop of what a session left running: per object, whether
+    /// a process still running in the session may have changed it (null:
+    /// none runs). Its changes after the session's last event are then
+    /// `provisional` conflicts.
+    running: ?[]const bool = null,
+    /// Conflicts of the last check that are provisional.
+    provisional: usize = 0,
     /// Crashed sessions: how far before the last event a ctime still counts
     /// as "at or after" it (file times come from the coarse clock).
     ctime_window_ns: i64 = 0,
@@ -371,6 +382,8 @@ pub const Run = struct {
         };
     }
 
+    pub const provisional_why = "changed after the session's last event; a process the session left running may have done it (judged again after it is stopped)";
+
     /// null: `l` (holding o) is as the session left it; else what changed.
     fn vsFinal(r: *Run, l: Look, o: u32) ?[]const u8 {
         const x = switch (l) {
@@ -388,6 +401,7 @@ pub const Run = struct {
             // A crashed session (D4): anything changed at or after its last
             // event.
             if (changedSince(x.st.ctime, r.m.last_ts, r.ctime_window_ns)) {
+                if (r.running) |rn| if (rn[o]) return provisional_why;
                 // Its own last change was about the session's last event:
                 // the two cannot be told apart.
                 if (atEnd(r.last_ts_of[o], r.m.last_ts, r.ctime_window_ns))
@@ -903,6 +917,15 @@ pub const Run = struct {
     pub fn check(r: *Run) Error!usize {
         const n = try r.checkOnce();
         if (r.blocked.len > 0) return n;
+        if (r.pkg_busy) |busy| {
+            r.blocked = try r.a.alloc(?[]const u8, r.p.steps.len);
+            @memset(r.blocked, null);
+            const why = try std.fmt.allocPrint(r.a, "{s}: the package part is left", .{busy});
+            for (r.p.steps, 0..) |s, i| if (r.isPackageStep(s) and !(r.access and r.isAccessStep(s))) {
+                r.blocked[i] = why;
+            };
+            return r.checkOnce();
+        }
         // A conflict on the package database stops the whole package unit,
         // whatever the mode: its files restored without the database (or
         // the other way round) would not match.
@@ -928,6 +951,7 @@ pub const Run = struct {
         try r.decideTimes();
         try r.decideNotes();
         var conflicts: usize = 0;
+        r.provisional = 0;
         for (r.p.steps, 0..) |s, i| {
             switch (try r.evaluate(i)) {
                 .done => |why| r.status[i] = .{ .tag = .done, .why = why },
@@ -940,8 +964,10 @@ pub const Run = struct {
                         r.status[i] = .{ .tag = .forced, .why = c.why };
                         try r.applyVirtual(s);
                     } else {
-                        r.status[i] = .{ .tag = .conflict, .why = c.why, .unforceable = !c.forceable };
+                        const prov = std.mem.indexOf(u8, c.why, provisional_why) != null;
+                        r.status[i] = .{ .tag = .conflict, .why = c.why, .unforceable = !c.forceable, .provisional = prov };
                         conflicts += 1;
+                        if (prov) r.provisional += 1;
                     }
                 },
             }

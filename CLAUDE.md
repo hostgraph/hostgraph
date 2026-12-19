@@ -717,9 +717,9 @@ hostgraph checkpoint LABEL       # inside a session: numbered, synced checkpoint
 hostgraph end                    # inside a shell session: end it (from any process in it)
 hostgraph list [--json]          # transactions, newest first (--state-dir DIR, default /var/lib/hostgraph)
 hostgraph show TX [--tree] [--all] [--json]   # TX: full txid, short id, or a unique prefix
-hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts|--force] [--no-units] [--json]   # exit 3: conflicts, nothing changed (but leftover processes stopped); 4: with exceptions
+hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts|--force] [--no-units] [--json]   # exit 3: conflicts, nothing changed (leftover processes stopped only if the conflict showed after their stop); 4: with exceptions
 hostgraph rollback TX --script   # (re)write TX's rollback.sh and rollback-to-N.sh, e.g. for a crashed session
-hostgraph rollback TX --unattended expired|check-failed|boot [--dry-run] [--json]   # what the watcher and boot unit run (D17): access objects forced, not for people
+hostgraph rollback TX --unattended expired|check-failed|boot [--dry-run] [--json]   # what the watcher and boot unit run (D17): access objects forced, not for people; exit 5: deferred (another rollback running), retried
 sh /var/lib/hostgraph/tx/TX/rollback.sh [--to N|LABEL] [--dry-run] [--skip-conflicts|--force] [--no-units]   # without the binary
 hostgraph recover [--boot] [--install-unit]   # resume interrupted rollbacks (hostgraph-recover.service runs it at boot);
                                               #   --install-unit: the unit and its copy of this binary, even over a newer one

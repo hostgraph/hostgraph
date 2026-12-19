@@ -8,6 +8,13 @@
 #    writes go back too; no cgroup is left.
 # 4. A crashed supervisor (SIGKILL) with a process still in its cgroup:
 #    the rollback stops it and removes the cgroup.
+# 5. --json: stdout one JSON document, the stop on stderr.
+# 6. Conflicts judged before the stop: a writer holding its fd open
+#    (writes without events) makes its file a provisional conflict (the
+#    dry run says so, exit 0); a file changed outside the session, which
+#    no process left running touched, is a conflict at once: exit 3,
+#    nothing stopped, no rollback transaction; --force stops and rolls
+#    back.
 source "$E2E/lib.sh"
 setup rb-leftover
 D=$E/demo
@@ -25,10 +32,10 @@ reset_tree() {
     treefp "$D" > "$S/before.fp"
 }
 WRITER="cd $D; echo changed > a.conf; nohup sh -c 'i=0; while :; do i=\$((i+1)); echo w\$i >> w.conf; sleep 0.05; done' > /dev/null 2>&1 & echo \$! > $S/writer.pid"
-start_leftover() { # NAME: the session in the background; returns once its root has exited
+start_leftover() { # NAME [WRITER]: the session in the background; returns once its root has exited
     STATE=$S/$1; export STATE
     rm -f "$S/writer.pid"
-    hg -- bash -c "$WRITER" > "$S/$1.session" 2>&1 &
+    hg -- bash -c "${2:-$WRITER}" > "$S/$1.session" 2>&1 &
     HGPID=$!
     local i
     for i in $(seq 200); do
@@ -137,3 +144,36 @@ wait "$HGPID" || die "5: the supervisor exited non-zero"
 HGPID=
 treefp "$D" | diff "$S/before.fp" - >&2 || die "5: the tree is not as before"
 echo "5: --json: one JSON document on stdout, the stop on stderr"
+
+# 6. A conflict before the stop: nothing stopped.
+reset_tree
+HELD="cd $D; echo changed > a.conf; nohup sh -c 'exec 3>> w.conf; i=0; while :; do i=\$((i+1)); echo h\$i >&3; sleep 0.05; done' > /dev/null 2>&1 & echo \$! > $S/writer.pid"
+start_leftover held "$HELD"
+sleep 0.5
+rc=0; rb "$TX" --dry-run > "$S/held-dry.out" 2>&1 || rc=$?
+cat "$S/held-dry.out"
+[ $rc = 0 ] || die "6: dry run exit $rc (only a provisional conflict)"
+grep -q "1 of the conflicts may be the doing of a process the session left running" "$S/held-dry.out" || die "6: the held file is not a provisional conflict"
+rc=0; rb "$TX" --dry-run --json > "$S/held-dry.json" 2>&1 || rc=$?
+python3 - "$S/held-dry.json" "$D/w.conf" <<'PY' || die "6: dry run JSON"
+import json, sys
+d = json.load(open(sys.argv[1]))
+st = [s for s in d["steps"] if s["path"] == sys.argv[2]]
+assert st and st[0]["status"] == "conflict" and st[0].get("provisional") is True, st
+PY
+echo outside > "$D/a.conf"   # after the session's last event, by no process of it
+rc=0; rb "$TX" > "$S/held.out" 2>&1 || rc=$?
+cat "$S/held.out"
+[ $rc = 3 ] || die "6: exit $rc, not 3"
+grep -q "nothing was stopped: a conflict above is at a path no process the session left running changed or holds open for writing" "$S/held.out" || die "6: does not say nothing was stopped"
+kill -0 "$WPID" || die "6: the writer was stopped"
+[ "$(ls "$STATE/tx" | wc -l)" = 1 ] || die "6: a rollback transaction was created"
+[ ! -e "$STATE/tx/$TX/stopped" ] || die "6: a stopped file was written"
+rc=0; rb "$TX" --force > "$S/held2.out" 2>&1 || rc=$?
+cat "$S/held2.out"
+[ $rc = 0 ] || die "6: --force exit $rc"
+! kill -0 "$WPID" 2>/dev/null || die "6: the writer still runs after --force"
+wait "$HGPID" || true
+HGPID=
+treefp "$D" | diff "$S/before.fp" - >&2 || die "6: the tree is not as before"
+echo "6: a conflict before the stop: exit 3, nothing stopped; --force stopped and rolled back"
