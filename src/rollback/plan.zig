@@ -844,9 +844,10 @@ pub const Status = struct {
     why: []const u8 = "",
     /// From a conflict that `--force` does not override.
     unforceable: bool = false,
-    /// A conflict judged before the stop that a process the session left
-    /// running may have caused (it changed the object, or holds it open
-    /// for writing): judged again from the finished log after the stop.
+    /// Judged before the stop, on an object a process the session left
+    /// running changed or holds open for writing (any verdict; for a
+    /// conflict, one it may have caused): judged again from the finished
+    /// log after the stop.
     provisional: bool = false,
     /// Reported with any tag (e.g. a move back that carries changes made
     /// after the session).
@@ -984,7 +985,10 @@ pub fn statusTag(out: *std.ArrayList(u8), gpa: std.mem.Allocator, x: Status) !vo
         try out.append(gpa, ']');
     }
     if (x.note.len > 0) try out.print(gpa, "  ({s})", .{x.note});
+    if (x.provisional) try out.appendSlice(gpa, "  (" ++ provisional_text ++ ")");
 }
+
+pub const provisional_text = "provisional: a process the session left running changed it or holds it open for writing; judged again after it is stopped";
 
 /// What is left as it is, not covered, log anomalies, crashed session.
 /// `brief`: only left paths a user may expect back.

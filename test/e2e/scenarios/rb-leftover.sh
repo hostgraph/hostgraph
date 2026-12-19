@@ -10,8 +10,9 @@
 #    the rollback stops it and removes the cgroup.
 # 5. --json: stdout one JSON document, the stop on stderr.
 # 6. Conflicts judged before the stop: a writer holding its fd open
-#    (writes without events) makes its file a provisional conflict (the
-#    dry run says so, exit 0); a file changed outside the session, which
+#    (writes without events) makes its file's verdict provisional, a
+#    conflict or not depending on when it last wrote (the dry run says
+#    so on its line, exit 0); a file changed outside the session, which
 #    no process left running touched, is a conflict at once: exit 3,
 #    nothing stopped, no rollback transaction; --force stops and rolls
 #    back.
@@ -152,14 +153,19 @@ start_leftover held "$HELD"
 sleep 0.5
 rc=0; rb "$TX" --dry-run > "$S/held-dry.out" 2>&1 || rc=$?
 cat "$S/held-dry.out"
-[ $rc = 0 ] || die "6: dry run exit $rc (only a provisional conflict)"
-grep -q "1 of the conflicts may be the doing of a process the session left running" "$S/held-dry.out" || die "6: the held file is not a provisional conflict"
+# The held file's verdict (to do, or a conflict the writer may have
+# caused) depends on when the writer last wrote; either way it is
+# provisional, and the preview says so on its line.
+[ $rc = 0 ] || die "6: dry run exit $rc (only a provisional verdict)"
+PROV="provisional: a process the session left running changed it or holds it open for writing; judged again after it is stopped"
+grep -F "$D/w.conf" "$S/held-dry.out" | grep -qF "($PROV)" || die "6: the held file's line does not say its verdict is provisional"
+grep -F "$D/a.conf" "$S/held-dry.out" | grep -qF "$PROV" && die "6: a.conf (no process holds it) is marked provisional"
 rc=0; rb "$TX" --dry-run --json > "$S/held-dry.json" 2>&1 || rc=$?
 python3 - "$S/held-dry.json" "$D/w.conf" <<'PY' || die "6: dry run JSON"
 import json, sys
 d = json.load(open(sys.argv[1]))
 st = [s for s in d["steps"] if s["path"] == sys.argv[2]]
-assert st and st[0]["status"] == "conflict" and st[0].get("provisional") is True, st
+assert st and st[0]["status"] in ("conflict", "todo") and st[0].get("provisional") is True, st
 PY
 echo outside > "$D/a.conf"   # after the session's last event, by no process of it
 rc=0; rb "$TX" > "$S/held.out" 2>&1 || rc=$?

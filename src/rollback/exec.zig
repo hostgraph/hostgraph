@@ -1193,6 +1193,11 @@ pub const Run = struct {
                     }
                 },
             }
+            // Whatever the verdict: an object a process the session left
+            // running changed or holds open for writing may change again
+            // before the stop, so the verdict is provisional (the preview
+            // says so; the rollback judges again after the stop).
+            if (r.runningObj(s)) r.status[i].provisional = true;
         }
         r.ops.clearRetainingCapacity();
         r.applyNotes();

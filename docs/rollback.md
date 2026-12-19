@@ -297,7 +297,12 @@ then, stops nothing, and judges conflicts as the run's first check
 does: exit 3 if any is not provisional, else 0; provisional ones are
 marked in the plan ("a process the session left running may have done
 it") and counted on the last line ("N of the conflicts may be the doing
-of a process the session left running"); in `--json` the step has
+of a process the session left running"). Any step on an object such a
+process changed or holds open for writing, conflict or not, is marked
+on its line ("provisional: a process the session left running changed
+it or holds it open for writing; judged again after it is stopped"):
+the process may write again before the stop, so the preview's verdict
+there (to do, done, a conflict) can change; in `--json` the step has
 `"provisional": true`. A crash after the stop (failpoint `after-stop`)
 leaves the marker: `hostgraph recover` resumes it from the finished log,
 deciding directory times then, since no plan was made before. A crash
