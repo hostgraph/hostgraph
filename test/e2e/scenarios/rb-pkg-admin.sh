@@ -19,7 +19,7 @@ PD=/var/lib/hostgraph/pending
 admin_cleanup() {
     pkg_cleanup
     local f
-    for f in $PD/*; do grep -qx "state_dir=$(realpath "$STATE")" "$f" 2>/dev/null && rm -f "$f"; done
+    for f in $PD/* $PD-parts/*; do grep -qx "state_dir=$(realpath "$STATE")" "$f" 2>/dev/null && rm -f "$f"; done
     return 0
 }
 CLEANUP_HOOK=admin_cleanup
