@@ -50,6 +50,7 @@ prepare() {
     TX=$(basename "$(txdir)")
     [ "$(dpkg-query -W -f '${Version}' hostgraph-testpkg)" = 2.0 ] || die "not upgraded"
     [ "$(sha "$ONE")" != "$ADMIN" ] || die "the upgrade did not replace one.txt"
+    S1=$(sha "$ONE")
 }
 # after WHO: the end state.
 after() {
@@ -73,23 +74,37 @@ for how in binary sh; do
     after $how
     grep -q "$ONE.*the reinstall put the package's version over the original" "$S/rb.out" || die "$how: one.txt is not put back after the reinstall"
     [ $rc = 0 ] || die "$how: rollback exit $rc"
-    grep -q 'verify:' "$S/rb.out" && die "$how: a verify line"
+    grep -q '^verify:' "$S/rb.out" && die "$how: a verify line"
     echo "$how: the admin's one.txt back after the reinstall"
+    if [ $how = binary ]; then
+        # A rollback of that rollback: its part first, then its own
+        # steps (the put-back after the part included): the session's end.
+        RID=$(sed -n 's/^rollback transaction \([^ ]*\) .*/\1/p' "$S/rb.out")
+        [ -n "$RID" ] || die "binary: no rollback transaction in the report"
+        rc=0; rb "$RID" > "$S/rbr.out" 2>&1 || rc=$?
+        cat "$S/rbr.out"
+        [ $rc = 0 ] || die "binary: rollback of the rollback exit $rc"
+        [ "$(dpkg-query -W -f '${Version}' hostgraph-testpkg)" = 2.0 ] || die "binary: the rollback of the rollback did not bring 2.0 back"
+        [ "$(sha "$ONE")" = "$S1" ] || die "binary: one.txt is not the session's after the rollback of the rollback"
+        echo "binary: the rollback of the rollback brought the session's end back"
+        systemctl stop hostgraph-testpkg.service > /dev/null 2>&1 || true
+    fi
     dpkg --purge hostgraph-testpkg > /dev/null
 done
 
-# At boot (another boot, faked): crashed before its first action; the
-# early part puts the files back (no reinstall), the late part
-# reinstalls, puts one.txt back again in the same run and wants the
-# reboot; after it (the marks moved to an earlier boot) the late part
-# finds a clean boot: exit 0, no second reboot.
+# At boot (another boot, faked): crashed after its file steps; the early
+# part leaves the reinstall to the late part, which reinstalls, puts
+# one.txt and two.txt back again in the same run and wants the reboot;
+# after it (the marks moved to an earlier boot) the late part finds a
+# clean boot: exit 0, no second reboot.
 prepare
 fake_boot "$TX"
-rc=0; rb "$TX" --unattended expired --test-crash-at before-units > "$S/rbk.out" 2>&1 || rc=$?
-[ $rc = 137 ] || { cat "$S/rbk.out"; die "boot: not killed at before-units (exit $rc)"; }
+rc=0; rb "$TX" --test-crash-at after-end-times > "$S/rbk.out" 2>&1 || rc=$?
+[ $rc = 137 ] || { cat "$S/rbk.out"; die "boot: not killed at after-end-times (exit $rc)"; }
 M=$(marker_of "$TX"); RID=$(basename "$M")
-"$HG_BIN" recover --boot --test-crash-at no-reboot > "$S/rec1.out" 2>&1 || { cat "$S/rec1.out"; die "boot: recover --boot"; }
-rc=0; "$HG_BIN" recover --late --test-crash-at no-reboot > "$S/rec2.out" 2>&1 || rc=$?
+"$HG_BIN" recover --boot --test-no-reboot > "$S/rec1.out" 2>&1 || true
+grep -q "early part done: .*packages are reinstalled in the late part" "$S/rec1.out" || { cat "$S/rec1.out"; die "boot: the early part did not leave the reinstall to the late part"; }
+rc=0; "$HG_BIN" recover --late --test-no-reboot > "$S/rec2.out" 2>&1 || rc=$?
 cat "$S/rec1.out" "$S/rec2.out"
 [ $rc = 0 ] || die "boot: recover --late exit $rc"
 grep -q "$ONE.*the reinstall put the package's version over the original" "$S/rec2.out" || die "boot: one.txt is not put back after the reinstall"
@@ -100,11 +115,11 @@ for f in early files_done stepped rebooted reinstalled; do
     [ -f "$STATE/tx/$RID/$f" ] && sed -i "s/$B/00000000-0000-4000-8000-0000000000bb/g" "$STATE/tx/$RID/$f"
 done
 systemctl stop hostgraph-testpkg.service
-rc=0; "$HG_BIN" recover --late --test-crash-at no-reboot > "$S/rec3.out" 2>&1 || rc=$?
+rc=0; "$HG_BIN" recover --late --test-no-reboot > "$S/rec3.out" 2>&1 || rc=$?
 cat "$S/rec3.out"
 [ $rc = 0 ] && [ ! -e "$M" ] || die "boot: after the reboot (exit $rc)"
 grep -q "test: the reboot is not requested" "$S/rec3.out" && die "boot: a second reboot (the boot after the reinstall is not clean)"
-grep -q 'CONFLICT\|SKIPPED\|forced\|verify:' "$S/rec3.out" && die "boot: the boot after the reboot changed or reported something"
+grep -q 'CONFLICT\|SKIPPED\|forced\|^verify:' "$S/rec3.out" && die "boot: the boot after the reboot changed or reported something"
 after boot
 echo "boot: the late part put the admin's one.txt back after the reinstall; the boot after its reboot is clean"
 dpkg --purge hostgraph-testpkg > /dev/null

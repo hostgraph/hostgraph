@@ -1441,7 +1441,7 @@ fn touchesDpkgDb(p: planmod.Plan) bool {
 /// be put back as files, check the database against the saved one, name
 /// app-data writes and processes using replaced files. Appends the report
 /// to `txt`, the JSON to `mw.packages`. False: not as before the session.
-fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *model.Model, p: planmod.Plan, r: *exec.Run, x: txpkg.Result, its: []const pkgrb.Item, locks: ?*pkgrb.Locks, boot: bool, mism: []const exec.Run.Mismatch, up: *unitsrb.Prep) bool {
+fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *model.Model, p: planmod.Plan, r: *exec.Run, lg: *exec.Log, x: txpkg.Result, its: []const pkgrb.Item, locks: ?*pkgrb.Locks, boot: bool, mism: []const exec.Run.Mismatch, up: *unitsrb.Prep) bool {
     var ok = true;
     var none = pkgrb.Locks{};
     // A conflict on the package database (only an unattended rollback
@@ -1493,6 +1493,27 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
         if (cmd != .array or cmd.array.len == 0) continue;
         if (std.mem.eql(u8, Value.str(cmd.array[cmd.array.len - 1]) orelse "", d)) q.part = pt;
     };
+    // The reinstall wrote the package's version over every file of it,
+    // the originals the file steps put back included: right away, in the
+    // same run (so the boot after it is clean), each such step runs
+    // again where an original differs from what the reinstall left
+    // (exec.Run.reinstOver; docs/rollback.md -> Packages).
+    var reput: std.ArrayList([]const u8) = .empty;
+    for (re) |q| if (q.outcome == .reinstalled) if (q.part) |pt| {
+        _ = loadPartFinals(a, r, mw.state_dir, pt);
+    };
+    if (r.part_finals.count() > 0) {
+        _ = r.afterReinstall(lg) catch |e| blk: {
+            sys.stderrPrint("hostgraph: putting originals back after the reinstall stopped: {s}\n", .{@errorName(e)});
+            break :blk 0;
+        };
+        if (r.failure) |f| {
+            ok = false;
+            txt.print(a, "packages: putting originals back after the reinstall failed: {s}\n", .{f}) catch {};
+        }
+        for (p.steps, 0..) |s, i| if (r.isReput(i) and (r.status[i].tag == .ran or r.status[i].tag == .forced)) reput.append(a, s.path) catch {};
+        lg.finalsOf(reput.items) catch {};
+    }
     // Paths whose original is not back: what dpkg --verify may report.
     var not_back: std.StringHashMapUnmanaged(void) = .empty;
     for (p.left) |l| not_back.put(a, l.path, {}) catch {};
@@ -1523,6 +1544,8 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
                 up.noteReinstalled(name, q.item.pkg.arch);
                 txt.print(a, "packages: {s} {s} reinstalled from {s} ({s} was not saved)\n", .{ name, ver, q.item.deb.?, q.item.path }) catch {};
                 _ = not_back.remove(q.item.path);
+                for (reput.items) |rp| txt.print(a, "packages: {s}: {s}\n", .{ rp, exec.Run.reinst_note }) catch {};
+                reput.clearRetainingCapacity();
             },
             .not_needed => {},
             .failed => txt.print(a, "packages: {s} {s}: reinstall failed: {s}; to repair: {s}\n", .{ name, ver, q.detail, q.command(a) }) catch {},
@@ -1989,27 +2012,10 @@ fn partRolledBack(a: std.mem.Allocator, state_dir: []const u8, pt: []const u8) b
 /// reinstall rollback.sh did has no part: its paths are judged like any
 /// other (conflicts, D17).
 fn ownParts(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, rid: []const u8, its: []pkgrb.Item) []pkgrb.Item {
-    const J = @import("../view/jsonread.zig");
     var done_debs: std.StringHashMapUnmanaged(void) = .empty;
     for (partsOf(a, state_dir, rid)) |pt| {
-        const pm = readMeta(a, state_dir, pt) orelse continue;
-        if (!std.mem.eql(u8, Value.str(pm.get("status")) orelse "", "finished")) continue;
-        if ((Value.int(pm.get("exit_code")) orelse -1) != 0) continue;
-        const cmd = pm.get("command") orelse continue;
-        if (cmd != .array or cmd.array.len == 0) continue;
-        done_debs.put(a, Value.str(cmd.array[cmd.array.len - 1]) orelse continue, {}) catch {};
-        const pev = view.readAll(a, std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, pt }) catch continue, 4 << 30) catch continue;
-        var it = std.mem.splitScalar(u8, pev, '\n');
-        while (it.next()) |line| {
-            if (line.len == 0) continue;
-            const v = J.parse(a, line) catch continue;
-            if (!std.mem.eql(u8, Value.str(v.get("op")) orelse "", "final")) continue;
-            const path = Value.str(v.get("path")) orelse continue;
-            // Not examined at the part's end: no record to compare.
-            if (v.get("reason") != null) continue;
-            const st = v.get("state") orelse continue;
-            r.part_finals.put(a, path, if (st == .null) null else st) catch {};
-        }
+        const deb = loadPartFinals(a, r, state_dir, pt) orelse continue;
+        done_debs.put(a, deb, {}) catch {};
     }
     if (done_debs.count() == 0) return its;
     var keep: std.ArrayList(pkgrb.Item) = .empty;
@@ -2018,6 +2024,32 @@ fn ownParts(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, rid: []co
         keep.append(a, x) catch {};
     }
     return keep.items;
+}
+
+/// A finished part (exit 0): its `final` records into `r.part_finals`
+/// (a later part's record of a path replaces an earlier one's); returns
+/// the .deb it reinstalled. Null for a part that did not finish.
+fn loadPartFinals(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, pt: []const u8) ?[]const u8 {
+    const J = @import("../view/jsonread.zig");
+    const pm = readMeta(a, state_dir, pt) orelse return null;
+    if (!std.mem.eql(u8, Value.str(pm.get("status")) orelse "", "finished")) return null;
+    if ((Value.int(pm.get("exit_code")) orelse -1) != 0) return null;
+    const cmd = pm.get("command") orelse return null;
+    if (cmd != .array or cmd.array.len == 0) return null;
+    const deb = Value.str(cmd.array[cmd.array.len - 1]) orelse return null;
+    const pev = view.readAll(a, std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, pt }) catch return deb, 4 << 30) catch return deb;
+    var it = std.mem.splitScalar(u8, pev, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const v = J.parse(a, line) catch continue;
+        if (!std.mem.eql(u8, Value.str(v.get("op")) orelse "", "final")) continue;
+        const path = Value.str(v.get("path")) orelse continue;
+        // Not examined at the part's end: no record to compare.
+        if (v.get("reason") != null) continue;
+        const st = v.get("state") orelse continue;
+        r.part_finals.put(a, path, if (st == .null) null else st) catch {};
+    }
+    return deb;
 }
 
 /// The transactions that are parts of rollback `rid` (meta.json
@@ -2555,14 +2587,20 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     lg.finals() catch {};
 
     var mism: std.ArrayList(exec.Run.Mismatch) = .empty;
-    const verified = if (code == EXIT_OK) (r.verify(&mism) catch 0) else 0;
+    var verified = if (code == EXIT_OK) (r.verify(&mism) catch 0) else 0;
     // Packages: reinstall what could not be put back as files, then check
     // the database against the saved one (docs/rollback.md -> Packages).
     var pkg_txt: std.ArrayList(u8) = .empty;
     var pkg_ok = true;
     if (code == EXIT_OK) if (pk) |x| {
-        pkg_ok = packagesAfter(a, &pkg_txt, &mw, m, p, r, x, pk_items, if (locks) |*l| l else null, false, mism.items, up);
+        pkg_ok = packagesAfter(a, &pkg_txt, &mw, m, p, r, &lg, x, pk_items, if (locks) |*l| l else null, false, mism.items, up);
+        // What the reinstall changed: verified again, its records loaded.
+        if (r.part_finals.count() > 0 and r.failure == null) {
+            mism.clearRetainingCapacity();
+            verified = r.verify(&mism) catch 0;
+        }
     };
+    if (r.failure != null) code = EXIT_ERROR;
     // Units after the files: reload, enablement, starts, restarts. At
     // boot none (R3): the enablement went back as files, the boot after
     // them applies it.

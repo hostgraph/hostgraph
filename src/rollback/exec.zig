@@ -153,6 +153,9 @@ pub const Run = struct {
     /// step judged a conflict whose paths are exactly as recorded there
     /// is done; verify compares such paths with it (partFinal).
     part_finals: std.StringHashMapUnmanaged(?Value) = .empty,
+    /// Per step: put back again over what this rollback's reinstall
+    /// wrote at its path (reinstOver); empty until one is.
+    reput: []bool = &.{},
     /// At boot (R1): the enablement links as files, run once by `run`
     /// after the entry steps and before the directory times (the first
     /// `times` or `flag` step, or the end), so the one place that sets
@@ -711,10 +714,17 @@ pub const Run = struct {
         // Configuration in /run after a reboot: the boot rebuilt /run, the
         // session's changes there are gone (docs/path-classes.md).
         if (r.boot_changed and isRunConfig(r.p.steps[i])) return .{ .done = "the reboot since the session discarded its changes in /run" };
-        // As this rollback's own reinstall left it (an earlier run): its
-        // part's `final` record. The reinstall is this rollback's newer
-        // word on the path, whatever the plan's own condition says.
-        if (r.asPartLeft(r.p.steps[i])) return .{ .done = "as this rollback's reinstall in an earlier run left it" };
+        // As this rollback's own reinstall left it: its part's `final`
+        // record, a known state, not a finished one. Where the step has an
+        // original that differs, the reinstall wrote the package's version
+        // over it: the step runs again. Else it is done.
+        if (r.asPartLeft(r.p.steps[i])) {
+            if (r.reinstOver(i)) {
+                try r.markReput(i);
+                return .ready;
+            }
+            return .{ .done = "as this rollback's reinstall left it" };
+        }
         const v = try r.evaluateStep(i);
         if (v == .conflict) {
             if (r.sameContent(i)) |why| return .{ .done = why };
@@ -769,6 +779,91 @@ pub const Run = struct {
         }
         r.same_content[s.obj] = true;
         return "the original's content and metadata are there (written again after the session or after the rollback put it back); its times are left as they are";
+    }
+
+    pub const reinst_note = "the reinstall put the package's version over the original; put back again";
+
+    /// The rule after a reinstall (docs/rollback.md -> Packages): step i
+    /// puts an original back (restore, recreate, replace; not the package
+    /// database, dpkg's own record of the reinstall) at the path where it
+    /// was before the session, and the live path differs from it, times
+    /// aside (as sameContent). Equal times aside:
+    /// the same-content rule's done.
+    fn reinstOver(r: *Run, i: usize) bool {
+        const s = r.p.steps[i];
+        switch (s.kind) {
+            .restore, .recreate, .replace => {},
+            else => return false,
+        }
+        if (isDpkgDb(s)) return false;
+        const orig = r.m.obj(s.obj).original orelse return false;
+        // Only where the original ends: a name the plan passes it through
+        // on its way back (dpkg's .dpkg-tmp) is not one.
+        const at = r.p.start[s.obj] orelse return false;
+        if (!std.mem.eql(u8, at, s.path)) return false;
+        const l = r.look(s.path, true) catch return false;
+        if (l != .live) return l == .absent;
+        if (live.differsExcept(r.a, &l.live.st, orig, false, r.ia_orig[s.obj]) != null) return true;
+        if (r.same_content.len == 0) {
+            r.same_content = r.a.alloc(bool, r.m.objs.items.len) catch return false;
+            @memset(r.same_content, false);
+        }
+        r.same_content[s.obj] = true;
+        return false;
+    }
+
+    fn markReput(r: *Run, i: usize) Error!void {
+        if (r.reput.len == 0) {
+            r.reput = try r.a.alloc(bool, r.p.steps.len);
+            @memset(r.reput, false);
+        }
+        r.reput[i] = true;
+        if (r.notes.len == 0) {
+            r.notes = try r.a.alloc(?[]const u8, r.p.steps.len);
+            @memset(r.notes, null);
+        }
+        r.notes[i] = reinst_note;
+    }
+
+    pub fn isReput(r: *const Run, i: usize) bool {
+        return i < r.reput.len and r.reput[i];
+    }
+
+    /// Right after this rollback's reinstall, in the same run (its part's
+    /// `final` records loaded into part_finals): the steps that ran or
+    /// were found done whose names the reinstall touched run again where
+    /// it wrote over an original (evaluate's rule), through the batches
+    /// like any step (write-ahead, the package's version saved in undo/).
+    /// Directory times and links are not done again (a part's
+    /// directories keep their times). Returns the steps that ran.
+    pub fn afterReinstall(r: *Run, lg: *Log) Error!usize {
+        r.log = lg;
+        r.ops.clearRetainingCapacity();
+        var b = Batch{};
+        var n: usize = 0;
+        const was = try r.a.alloc(Status, r.p.steps.len);
+        @memcpy(was, r.status);
+        for (r.p.steps, 0..) |s, i| {
+            switch (r.status[i].tag) {
+                .ran, .done, .forced => {},
+                else => continue,
+            }
+            if (!r.asPartLeft(s) or !r.reinstOver(i)) continue;
+            if (b.items.items.len > 0 and (b.items.items.len >= BATCH_MAX or try b.touches(r, s))) {
+                if (!try r.flush(lg, &b)) break;
+            }
+            try r.markReput(i);
+            try b.add(r, i, .ready, s);
+            n += 1;
+        }
+        if (b.items.items.len > 0) _ = try r.flush(lg, &b);
+        // A forced access object stays forced (the ssh reload follows it).
+        for (r.status, was) |*st, w| if (w.tag == .forced and st.tag == .ran) {
+            st.tag = .forced;
+            st.why = w.why;
+        };
+        r.applyNotes();
+        return n;
     }
 
     /// The state this rollback's finished reinstall left at `path` (its
@@ -1853,7 +1948,7 @@ pub const Run = struct {
         const pd = try r.openParent(s.path);
         defer sys.close(pd.fd);
         const pe = &r.pend[i];
-        if (r.logs()) try r.restoreHow(s, v, pe);
+        if (r.logs()) try r.restoreHow(s, if (r.isReput(i)) conflict("", true) else v, pe);
         switch (pe.how) {
             .meta => {
                 if (r.logs()) try lg.mutation(i, s, .setattr, s.path, .{ .capture = true });
@@ -2168,13 +2263,16 @@ pub const Run = struct {
             const o: u32 = @intCast(i);
             const p = r.p.start[o] orelse continue;
             if (!ok[o]) continue;
-            // A path this rollback's reinstall touched: as it left it.
-            if (r.partFinal(p)) |rec| {
+            // A path this rollback's reinstall touched: as it left it,
+            // unless it has an original to put back (reinstOver's rule:
+            // then the original).
+            const has_orig = check_content[o] and r.m.obj(o).original != null and pathclass.classify(p) != .dpkg_db;
+            if (r.partFinal(p)) |rec| if (!has_orig) {
                 if (r.asPartRecord(p, rec)) {
                     verified += 1;
                 } else try out.append(r.a, .{ .path = p, .why = "not as this rollback's reinstall left it" });
                 continue;
-            }
+            };
             const l = r.look(p, check_content[o]) catch {
                 try out.append(r.a, .{ .path = p, .why = "cannot examine" });
                 continue;
@@ -2703,14 +2801,26 @@ pub const Log = struct {
         for (keys) |p| {
             // Kernel parameters: written after the units, see sysctlFinals.
             if (sysctlmod.relOf(p) != null) continue;
-            var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .final, .path = p };
-            var id: ?event.Id = null;
-            e.state = l.host.finalState(p, &id) catch null;
-            e.id = id;
-            if (id) |x| try l.noteDev(x, p);
-            try l.emit(e, false);
+            try l.finalOf(p);
         }
         l.w.flush();
+    }
+
+    /// `final` again for these paths: put back after this rollback's
+    /// reinstall, after the other finals (a later `final` of a path
+    /// supersedes an earlier one: docs/events.md -> End state).
+    pub fn finalsOf(l: *Log, paths: []const []const u8) Error!void {
+        for (paths) |p| try l.finalOf(p);
+        l.w.flush();
+    }
+
+    fn finalOf(l: *Log, p: []const u8) Error!void {
+        var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .final, .path = p };
+        var id: ?event.Id = null;
+        e.state = l.host.finalState(p, &id) catch null;
+        e.id = id;
+        if (id) |x| try l.noteDev(x, p);
+        try l.emit(e, false);
     }
 };
 
