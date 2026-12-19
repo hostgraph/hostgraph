@@ -40,7 +40,11 @@
 #    forced, a second reboot; the boot after it is clean.
 # 11. Changed again after both reboots: no third, exit 4, the marker
 #    removed, needs_person reason=limit.
-# 12. 11 without the binary (rollback.sh --pending --at-boot).
+# 12. 11 without the binary (rollback.sh --pending --at-boot); the line
+#    for a person reaches the journal (logger -t hostgraph) and wall.
+# 13. rollback.sh at boot, a link change that fails (its directory
+#    immutable): no reboot, exit 4, needs_person reason=failed, the marker
+#    removed, no `completed`; the line reaches the journal and wall.
 source "$E2E/lib.sh"
 setup rb-bootsplit
 [ -d /run/systemd/system ] || skip "PID 1 is not systemd"
@@ -49,9 +53,12 @@ U=hgt-split
 UD=/usr/local/lib/systemd/system
 made_ud=
 [ -d $UD ] || made_ud=1
+CW=/etc/systemd/system/$U-c.target.wants
 split_cleanup() {
+    [ -d $CW ] && chattr -i $CW 2> /dev/null
+    rm -f $CW/$U-c.service; rmdir $CW 2> /dev/null
     systemctl disable $U.service $U-b.service > /dev/null 2>&1 || true
-    rm -f $UD/$U.service $UD/$U-b.service /etc/systemd/system/multi-user.target.wants/$U.service /etc/systemd/system/multi-user.target.wants/$U-b.service
+    rm -f $UD/$U.service $UD/$U-b.service $UD/$U-c.service /etc/systemd/system/multi-user.target.wants/$U.service /etc/systemd/system/multi-user.target.wants/$U-b.service
     [ -z "$made_ud" ] || rmdir $UD 2> /dev/null || true
     systemctl daemon-reload || true
     for f in $PD/*; do grep -qx "state_dir=$(realpath "$STATE")" "$f" 2>/dev/null && rm -f "$f"; done
@@ -377,10 +384,25 @@ r = [t for t in json.load(sys.stdin) if t["txid"] == sys.argv[1]]
 assert r and r[0]["status"] == "needs_person", r' "$RID" || die "11: list does not show needs_person"
 echo "11: changed again after both reboots: forced, no third reboot, exit 4, a person is needed"
 
+# A `wall` that records what it is given (the real one broadcasts it too);
+# journal_has SINCE TEXT: logger's line in the journal.
+mkdir -p "$S/bin"
+printf '#!/bin/sh\ncat >> %s\n' "$S/wall.txt" > "$S/bin/wall"
+chmod +x "$S/bin/wall"
+journal_has() {
+    local k
+    for k in 1 2 3 4 5 6 7 8 9 10; do
+        journalctl -q -t hostgraph --since "$1" -o cat 2> /dev/null | grep -qF "$2" && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
 # 12. The same without the binary: rollback.sh --pending --at-boot asks
 # for a reboot (exit 6) in each boot that changed something, appends
 # each boot to `rebooted` (by=rollback.sh), and after both: no third,
-# exit 4, needs_person reason=limit, the marker removed.
+# exit 4, needs_person reason=limit, the marker removed; the line for a
+# person goes to the journal and to wall.
 printf 'Port 2222\n' > "$CF"
 session 12 "echo 'Banner none' >> $CF" --test-sshd-config "$CF"
 rb "$TX" --script --test-sshd-config "$CF" > /dev/null 2>&1 || die "12: rollback --script"
@@ -390,7 +412,8 @@ rc=0; sh "$SH" --pending "$M" --at-boot > "$S/sh12.out" 2>&1 || rc=$?
 for k in 1 2; do
     next_boot "$RID"
     echo "Banner $k" >> "$CF"
-    rc=0; sh "$SH" --pending "$M" --at-boot > "$S/sh12-$k.out" 2>&1 || rc=$?
+    T12=$(date '+%Y-%m-%d %H:%M:%S')
+    rc=0; PATH="$S/bin:$PATH" sh "$SH" --pending "$M" --at-boot > "$S/sh12-$k.out" 2>&1 || rc=$?
     cat "$S/sh12-$k.out"
     [ "$(cat "$CF")" = "Port 2222" ] || die "12: boot $k: the access file was not forced back"
     if [ $k = 1 ]; then
@@ -406,4 +429,40 @@ grep -qx 'reason=limit' "$STATE/tx/$RID/needs_person" || die "12: no needs_perso
 import json, sys
 r = [t for t in json.load(sys.stdin) if t["txid"] == sys.argv[1]]
 assert r and r[0]["status"] == "needs_person", r' "$RID" || die "12: list does not show needs_person"
-echo "12: rollback.sh at boot: a second reboot (boots appended), then the limit: exit 4, a person is needed"
+L12="hostgraph: rollback of ${TX##*-}: the rollback changed something again in this boot, after its 2 reboots"
+grep -qF "$L12" "$S/wall.txt" || { cat "$S/wall.txt"; die "12: the line for a person did not reach wall"; }
+journal_has "$T12" "$L12" || die "12: the line for a person is not in the journal (logger -t hostgraph)"
+echo "12: rollback.sh at boot: a second reboot (boots appended), then the limit: exit 4, a person is needed (journal, wall)"
+
+# 13. rollback.sh at boot: the enablement link of a unit the session
+# enabled cannot be removed (its directory immutable): a failed step,
+# so no reboot (R5): exit 4, needs_person reason=failed, the marker
+# removed (a person continues it), no `completed`; journal and wall.
+: > "$S/wall.txt"
+printf 'c1\n' > "$D/c.conf"
+session 13 "printf '[Unit]\nDescription=test\n' > /etc/systemd/system/$U-c.target; printf '[Service]\nType=oneshot\nExecStart=/bin/true\n[Install]\nWantedBy=$U-c.target\n' > $UD/$U-c.service; systemctl daemon-reload; systemctl enable $U-c.service 2>/dev/null; echo c2 > $D/c.conf"
+[ -L $CW/$U-c.service ] || die "13: the session did not enable $U-c"
+rb "$TX" --script > /dev/null 2>&1 || die "13: rollback --script"
+SH=$(sed -n 's/^rollback_sh=//p' "$M")
+chattr +i $CW || skip "13: chattr +i not supported here"
+T13=$(date '+%Y-%m-%d %H:%M:%S')
+rc=0; PATH="$S/bin:$PATH" sh "$SH" --pending "$M" --at-boot > "$S/sh13.out" 2>&1 || rc=$?
+chattr -i $CW
+cat "$S/sh13.out"
+[ $rc = 4 ] || die "13: exit $rc, want 4"
+grep -q "^units: disable $U-c.service failed: cannot remove $CW/$U-c.service" "$S/sh13.out" || die "13: the failed link is not reported"
+[ "$(cat "$D/c.conf")" = c1 ] || die "13: the files were not put back"
+[ "$(reboots "$RID")" = 0 ] || die "13: a reboot was asked for after a failed step"
+[ ! -e "$M" ] || die "13: the marker is left"
+[ ! -e "$STATE/tx/$RID/completed" ] || die "13: completed written"
+grep -qx 'reason=failed' "$STATE/tx/$RID/needs_person" && grep -qx 'by=rollback.sh' "$STATE/tx/$RID/needs_person" || die "13: no needs_person reason=failed"
+grep -q "^why=the enablement of $U-c.service was not put back" "$STATE/tx/$RID/needs_person" || die "13: needs_person's why"
+L13="hostgraph: rollback of ${TX##*-}: not rebooted: the enablement of $U-c.service was not put back"
+grep -qF "$L13" "$S/wall.txt" || { cat "$S/wall.txt"; die "13: the line for a person did not reach wall"; }
+journal_has "$T13" "$L13" || die "13: the line for a person is not in the journal"
+"$HG_BIN" list --state-dir "$STATE" --json | python3 -c '
+import json, sys
+r = [t for t in json.load(sys.stdin) if t["txid"] == sys.argv[1]]
+assert r and r[0]["status"] == "needs_person", r' "$RID" || die "13: list does not show needs_person"
+rm -f $CW/$U-c.service /etc/systemd/system/$U-c.target; rmdir $CW; systemctl daemon-reload
+echo "13: rollback.sh at boot, a failed link: no reboot, exit 4, needs_person reason=failed, the marker removed (journal, wall)"
