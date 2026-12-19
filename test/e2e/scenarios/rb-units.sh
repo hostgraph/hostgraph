@@ -161,9 +161,9 @@ grep -q '^units: \(stopped\|started\|enabled\|disabled\|restarted\)' "$S/rb2.out
 true
 
 # 4. At boot: the rollback is killed after its file steps (its stops and
-# disables are done); `recover --boot` finishes it: the rest of the
-# enablement, starts without waiting
-# for the job (--no-block), no restarts.
+# disables are done); `recover --boot`, the early part: the rest of the
+# enablement (--no-reload, one daemon-reload), starts without waiting
+# for the job (--no-block), no restarts; `recover --late` finishes it.
 prepare
 session
 TX=$(basename "$(txdir)")
@@ -178,6 +178,10 @@ rc=0
 expect "units: enabled $U-b.service (disabled by the session)" boot
 expect "units: started $U-e.service (active before the session)" boot
 grep -q "^units: restarted" "$S/rb.out" && { cat "$S/rb.out"; die "boot: restarted at boot"; }
+grep -q "early part done" "$S/rb.out" || { cat "$S/rb.out"; die "boot: no early part"; }
+rc=0
+"$HG_BIN" recover --late > "$S/rb-late.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb-late.out"; die "boot: recover --late exit $rc"; }
 for i in $(seq 50); do systemctl is-active --quiet $U-e.service && break; sleep 0.1; done
 state f > "$S/after"
 grep -v "^f " "$S/before" | diff - "$S/after" || die "boot: units not as before"

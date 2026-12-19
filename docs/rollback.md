@@ -413,14 +413,15 @@ a machine installs the boot units, `hostgraph-recover.service` (the early
 part, enabled for `sysinit.target`) and `hostgraph-recover-late.service`
 (the late part, enabled for `multi-user.target`), both in
 `/etc/systemd/system`, which finish every pending rollback at the next
-boot. An unattended rollback (D17) is split between the two (The boot
-split, below); a person's interrupted rollback runs whole in the early
-unit:
+boot, in two parts (The boot split, below):
 
 - It runs after the local filesystems are mounted and **before
   `sysinit.target`**, so before networking, sshd and every service. Boot
-  waits for it with no time limit (`TimeoutStartSec=infinity`): a service
-  that starts while recovery runs would read a half-restored `/etc`.
+  waits for it (`TimeoutStartSec=90`): a service that starts while
+  recovery runs would read a half-restored `/etc`. A recovery that hangs
+  delays the boot and never blocks it: the early part stops itself at
+  75 s, systemd stops the unit at 90 s, `sysinit.target` only wants it,
+  and the retry rule keeps a hang from repeating at every boot.
 - It runs `hostgraph recover --boot` with the first of these that is
   executable and answers `--version`: its own copy of the binary,
   `/var/lib/hostgraph/bin/hostgraph`, then the binary that installed
@@ -474,9 +475,9 @@ unit:
 
 ### The boot split
 
-An unattended rollback resumed at boot (its marker has `unattended=`)
-runs in two parts of the same rollback transaction (D14, phase 3 step
-5). The late part starts after `basic.target` and nothing waits for it
+A rollback resumed at boot runs in two parts of the same rollback
+transaction (D14, phase 3 step 5), whoever started it; an unattended
+one stays unattended in both (D17). The late part starts after `basic.target` and nothing waits for it
 (`DefaultDependencies=no`, `Before=` and `Conflicts=shutdown.target`),
 so a unit that hangs there cannot hold the boot.
 
@@ -563,13 +564,11 @@ This needs the GRUB menu, and so a console. Many cloud machines have
 neither: the provider's panel offers only a reboot (a power cycle) or a
 recreate, and the image boots with a GRUB timeout of 0 (the test
 machines of the kernel matrix are such machines). There
-`hostgraph.norecover` cannot be used, and a person's
-interrupted rollback still runs whole in the early unit with no time
-limit: a recovery that hangs there hangs every boot, and a power cycle
-does not help. An unattended rollback's early part has its own deadline
-and the retry rule (The boot split). Phase 3 step 5 puts every resume on
-the split and gives the early unit a start timeout
-(`docs/phases/phase-3.md`).
+`hostgraph.norecover` cannot be used. What makes a power cycle enough
+there is the boot split: the early part has its own deadline and the
+unit a start timeout, an early part that ran out of time is not run
+early again, one killed is retried once, and the late part holds
+nothing back.
 
 ### A pending run that stops
 
@@ -824,9 +823,10 @@ session", or "its unit file goes" for an install).
   (`dpkg -i --force-confold --force-confdef`, a same-version reinstall,
   with the locks it holds handed to dpkg) when the package is installed
   at that version and `dpkg --verify` reports the path, after checking
-  the `.deb`'s sha256. Not at boot (`recover --boot`, `rollback.sh
-  --pending`): maintainer scripts expect a running system; the report
-  gives the command and the next rollback of TX does it. Without a
+  the `.deb`'s sha256. At boot the late part does it (`recover --late`,
+  after `basic.target`), never the early part: maintainer scripts expect
+  a running system. `rollback.sh --pending` does not: the report gives
+  the command and the next rollback of TX does it. Without a
   `.deb`: "to repair: apt-get install --reinstall P=V". Either way exit
   4. The binary runs the reinstall **supervised**: `hostgraph trace
   --part-of <rollback txid> -- dpkg -i ...`, a transaction of its own

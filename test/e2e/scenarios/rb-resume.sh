@@ -136,9 +136,14 @@ for point in after-wal after-temp-write after-rename before-rb-done; do
         hit=$((hit + 1))
         if [ "$point" = before-rb-done ] && [ $hit = 1 ] && [ -f /etc/systemd/system/hostgraph-recover.service ]; then
             # Through the boot unit itself (run.sh installs it).
-            systemctl start hostgraph-recover.service || die "$c: the unit failed: $(systemctl status hostgraph-recover.service --no-pager 2>&1 | tail -n 5)"
-            [ "$(systemctl show -p Result --value hostgraph-recover.service)" = success ] || die "$c: unit result"
-            echo "$c: resumed by hostgraph-recover.service"
+            # The boot split: the early unit, then the late one (two resumes).
+            for u in hostgraph-recover.service hostgraph-recover-late.service; do
+                systemctl start $u || die "$c: $u failed: $(systemctl status $u --no-pager 2>&1 | tail -n 5)"
+                [ "$(systemctl show -p Result --value $u)" = success ] || die "$c: $u result"
+            done
+            echo "$c: resumed by hostgraph-recover.service and hostgraph-recover-late.service"
+            check "$c" 2
+            continue
         elif [ "$point" = after-rename ] && [ $hit = 1 ]; then
             # A rerun of the same command resumes as well.
             rc=0; rb "$TX" > "$S/runs/$c.resume" 2>&1 || rc=$?

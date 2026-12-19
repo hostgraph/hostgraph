@@ -67,9 +67,9 @@ PY
 done
 
 # At boot: the rollback crashes after its last step (killed at a
-# failpoint); `recover --boot` finishes it without the reinstall
-# (maintainer scripts expect a running system) and says how to do it; the
-# next rollback reinstalls.
+# failpoint); `recover --boot`, the early part, does no reinstall
+# (maintainer scripts expect a running system); `recover --late`, the late
+# part, reinstalls.
 cp "$PKGS/hostgraph-testpkg_1.0_all.deb" /var/cache/apt/archives/
 systemctl reset-failed hostgraph-testpkg.service > /dev/null 2>&1 || true
 hg --max-copy-size 1048576 -- dpkg -i --force-confold "$PKGS/hostgraph-testpkg_2.0_all.deb" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "upgrade failed"; }
@@ -79,13 +79,12 @@ rc=0
 rb "$TX" --test-crash-at after-end-times > "$S/rb.out" 2>&1 || rc=$?
 [ $rc = 137 ] || { cat "$S/rb.out"; die "boot: rollback exit $rc, want the kill (137)"; }
 "$HG_BIN" recover --boot > "$S/recover.out" 2>&1 || true
-grep -q '^packages: hostgraph-testpkg 1.0: not reinstalled at boot (/usr/share/hostgraph-testpkg/big.bin was not saved); to repair: dpkg -i --force-confold .*/debs/hostgraph-testpkg_1.0_all.deb$' "$S/recover.out" ||
-    { cat "$S/recover.out"; die "boot: no at-boot line"; }
-dpkg --verify hostgraph-testpkg | grep -q '/usr/share/hostgraph-testpkg/big.bin$' || die "boot: big.bin should still differ"
+grep -q "early part done" "$S/recover.out" || { cat "$S/recover.out"; die "boot: no early part"; }
+dpkg --verify hostgraph-testpkg | grep -q '/usr/share/hostgraph-testpkg/big.bin$' || die "boot: big.bin should still differ after the early part"
 rc=0
-rb "$TX" > "$S/rb.out" 2>&1 || rc=$?
-[ $rc = 0 ] || { cat "$S/rb.out"; die "boot: the rollback after recover: exit $rc"; }
-grep -q '^packages: hostgraph-testpkg 1.0 reinstalled from ' "$S/rb.out" || { cat "$S/rb.out"; die "boot: no reinstall after recover"; }
+"$HG_BIN" recover --late > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb.out"; die "boot: recover --late exit $rc"; }
+grep -q '^packages: hostgraph-testpkg 1.0 reinstalled from ' "$S/rb.out" || { cat "$S/rb.out"; die "boot: no reinstall in the late part"; }
 ! systemctl is-active --quiet hostgraph-testpkg.service || { cat "$S/rb.out"; grep -H testpkg "$S"/state/tx/*/systemd-*.txt; die "boot: the service still runs"; }
 pkgstate > "$S/after"
 diff "$S/before" "$S/after" || die "boot: package state differs"

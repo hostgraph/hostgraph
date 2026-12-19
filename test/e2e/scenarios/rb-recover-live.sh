@@ -2,7 +2,8 @@
 # phase 3 spike 1b): recover must take the rollback lock before it
 # decides anything, keep a live rollback's pending marker, say so and exit
 # 0; once that rollback is killed, recover resumes it. Also through
-# `recover --boot`, the boot unit's command. And a stale pid: a killed
+# `recover --boot`, the early boot unit's command (then `recover --late`,
+# the late unit's: two resumes). And a stale pid: a killed
 # rollback whose meta.json still says "running" with the pid of another
 # live hostgraph process (pid reuse, e.g. after a reboot) is resumed, not
 # taken for alive.
@@ -32,12 +33,12 @@ wait_marker() { # wait until the rollback in $STATE has its pending marker
     done
     return 1
 }
-finished_ok() { # NAME: tree as before, one rollback transaction, finished, no marker
+finished_ok() { # NAME [RESUMES]: tree as before, one rollback transaction, finished, no marker
     treefp "$D" | diff "$S/before.fp" - >&2 || die "$1: tree differs from an uninterrupted rollback"
     local rid; rid=$(newest_rb)
     [ ! -e "$PENDING/$rid" ] || die "$1: marker left"
-    python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["status"]=="finished" and m.get("resumes",0)==1, (m["status"], m.get("resumes"))' \
-        "$STATE/tx/$rid/meta.json" || die "$1: rollback not finished with one resume"
+    python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); n=int(sys.argv[2]); assert m["status"]=="finished" and m.get("resumes",0)==n, (m["status"], m.get("resumes"))' \
+        "$STATE/tx/$rid/meta.json" "${2:-1}" || die "$1: rollback not finished with ${2:-1} resume(s)"
 }
 
 # 1. A live rollback, stopped at a failpoint (it waits for $S/go, then
@@ -63,7 +64,13 @@ for how in plain boot; do
     rc=0; "$HG_BIN" recover "${args[@]}" > "$S/live-$how.resume" 2>&1 || rc=$?
     [ $rc = 0 ] || { cat "$S/live-$how.resume"; die "$how: resume exit $rc"; }
     grep -q "resuming rollback" "$S/live-$how.resume" || { cat "$S/live-$how.resume"; die "$how: recover did not resume"; }
-    finished_ok "live-$how"
+    n=1
+    if [ $how = boot ]; then
+        rc=0; "$HG_BIN" recover --late > "$S/live-$how.late" 2>&1 || rc=$?
+        [ $rc = 0 ] || { cat "$S/live-$how.late"; die "$how: the late part exit $rc"; }
+        n=2
+    fi
+    finished_ok "live-$how" $n
     echo "$how: marker kept while alive, resumed after the kill"
 done
 

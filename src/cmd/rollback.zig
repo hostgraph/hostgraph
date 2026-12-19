@@ -88,9 +88,8 @@ const Opts = struct {
     resume_only: bool = false,
     /// `--script`: (re)write the transaction's rollback.sh, nothing else.
     script: bool = false,
-    /// `recover --boot` (the boot split's early part, or the whole rollback
-    /// at boot for a rollback not on the split: no package reinstalled,
-    /// the report says how) and `recover --late` (the late part).
+    /// `recover --boot` (the boot split's early part: files, calls to
+    /// systemd that never wait) and `recover --late` (the late part).
     boot: Boot = .none,
     /// The early part's own deadline (CLOCK_MONOTONIC ns; 0: none).
     deadline_ns: u64 = 0,
@@ -121,9 +120,6 @@ pub const Boot = enum {
     early,
     /// The late part: the rest, with waiting calls, each with a limit.
     late,
-    /// The whole rollback in the early unit (phase 2's single boot unit;
-    /// resumes not on the split).
-    full,
 };
 pub const PENDING_DIR = "/var/lib/hostgraph/pending";
 
@@ -797,7 +793,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     const this_boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bmb) catch "", "\n");
     var up = unitsrb.prepare(a, m, p, txdir, .{
         .no_units = o.no_units,
-        .at_boot = o.boot == .early or o.boot == .full,
+        .at_boot = o.boot == .early,
         .late = o.boot == .late,
         .call_limit_ms = switch (o.boot) {
             .early => 5_000,
@@ -815,7 +811,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         late_fd = readFilesDone(a, o.state_dir, u.id);
     };
     const files_back_early = if (late_fd) |f| std.mem.eql(u8, f.boot, this_boot) else false;
-    var sp = sysctlrb.prepare(a, m, txdir, o.boot == .early or o.boot == .full or files_back_early);
+    var sp = sysctlrb.prepare(a, m, txdir, o.boot == .early or files_back_early);
     r.boot_changed = !up.same_boot;
     r.crash = o.test_crash;
     if (o.resume_only) {
@@ -2212,10 +2208,12 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         if (others.len > 0) hl.print(a, "  other sessions are open ({s}): what they changed shows up as conflicts (skipped; access objects forced)\n", .{others}) catch {};
         if (r.pkg_busy) |b| hl.print(a, "  packages: {s}: the package steps and the files they cover are left (access files excepted)\n", .{b}) catch {};
         if (unfinished != null and !o.mode_given and o.mode != .stop) hl.print(a, "  (as it started: --{s})\n", .{if (o.mode == .force) "force" else "skip-conflicts"}) catch {};
-        if (installUnit(a)) |msg| hl.print(a, "{s}\n", .{msg}) catch {};
+        // Not in the early part at boot: its reload would not be within a
+        // limit (ensureLate sees to the late unit).
+        if (o.boot != .early) if (installUnit(a)) |msg| hl.print(a, "{s}\n", .{msg}) catch {};
         out(hl.items);
     } else {
-        if (installUnit(a)) |msg| sys.stderrPrint("{s}\n", .{msg});
+        if (o.boot != .early) if (installUnit(a)) |msg| sys.stderrPrint("{s}\n", .{msg});
         if (others.len > 0) sys.stderrPrint("hostgraph: other sessions are open ({s}): what they changed shows up as conflicts\n", .{others});
     }
     // Forced account files: what they overwrite, read before it is.
@@ -2362,7 +2360,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     var pkg_txt: std.ArrayList(u8) = .empty;
     var pkg_ok = true;
     if (code == EXIT_OK) if (pk) |x| {
-        pkg_ok = packagesAfter(a, &pkg_txt, &mw, m, p, r, x, pk_items, if (locks) |*l| l else null, o.boot == .full, mism.items, up);
+        pkg_ok = packagesAfter(a, &pkg_txt, &mw, m, p, r, x, pk_items, if (locks) |*l| l else null, false, mism.items, up);
     };
     // Units after the files: reload, enablement, starts, restarts.
     var units_txt: std.ArrayList(u8) = .empty;
@@ -2869,9 +2867,12 @@ pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
         \\Type=oneshot
         \\# Boot waits for the early part: services must not start on a
         \\# half-restored /etc. It runs the file plan and calls to systemd that
-        \\# never wait; hostgraph-recover-late.service finishes the rollback.
-        \\# Progress goes to the console.
-        \\TimeoutStartSec=infinity
+        \\# never wait, with its own deadline (75 s); hostgraph-recover-late.service
+        \\# finishes the rollback. A recovery that hangs delays the boot (90 s at
+        \\# most) and never blocks it: sysinit.target only wants this unit; an
+        \\# early part that ran out of time is not run early again, one killed is
+        \\# retried once at the next boot. Progress goes to the console.
+        \\TimeoutStartSec=90
         \\TimeoutStopSec=10
         \\StandardOutput=journal+console
         \\StandardError=journal+console
@@ -3156,7 +3157,6 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     }.lt);
     var worst: u8 = EXIT_OK;
     var any_ran = false;
-    var any_full = false;
     var left_for_late = false;
     // The early part's own deadline (75 s of the unit's 90): a rollback
     // not started by then is left to the late part.
@@ -3235,12 +3235,10 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             removeMarker(a, name);
             continue;
         }
-        // At boot: the split (phase 3 step 5) for an unattended rollback
-        // (the marker's `unattended=`); a person's interrupted rollback
-        // runs whole in the early unit, as in phase 2.
-        const split = field(body, "unattended") != null;
+        // At boot: the split (phase 3 step 5), the early part with
+        // `--boot`, the late part with `--late`.
         var bmode: Boot = .none;
-        if (boot) bmode = if (split) .early else .full;
+        if (boot) bmode = .early;
         if (late) bmode = .late;
         if (bmode == .early) {
             const prev = bootsplit.parseAttempt(readTxFile(a, state_dir.?, name, "early") orelse "");
@@ -3275,7 +3273,10 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             continue;
         }
         if (code == EXIT_OK or code == EXIT_INCOMPLETE) any_ran = true;
-        if (bmode == .full) any_full = true;
+        // An early part that stopped before acting (conflicts, a refusal,
+        // nothing pending) had an outcome: not an interrupted attempt.
+        if (bmode == .early and (code == EXIT_CONFLICTS or code == EXIT_USAGE or code == EXIT_NOTHING_PENDING or code == EXIT_RETRY))
+            _ = writeAttempt(a, state_dir.?, name, .{ .boot = this_boot, .outcome = .done });
         if (bmode == .early and code != EXIT_CONFLICTS and code != EXIT_USAGE) left_for_late = true;
         // At boot, a resume that stops (conflicts, a refusal) would stop
         // the same way at every boot: a person is needed. Recorded, the
@@ -3305,7 +3306,6 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         }
         out(partsHintLine(a, hn));
     }
-    if (boot and any_ran and any_full) daemonReload();
     // The early part never fails the boot unit for what the late part
     // resumes; it makes sure the late part runs (a boot unit written by
     // an older binary has no late unit: installed now, started).
@@ -3318,6 +3318,12 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
 /// came from an older binary) gets a start job (`--no-block`: it starts
 /// after basic.target). Within limits: the early part waits for nothing.
 fn ensureLate(a: std.mem.Allocator) void {
+    // There and enabled (whatever binary wrote it): nothing to do.
+    var lt: [4096]u8 = undefined;
+    var lx: sys.Statx = undefined;
+    const have_late = if (sys.statx(sys.AT_FDCWD, LATE_PATH, sys.AT_SYMLINK_NOFOLLOW, &lx)) |_| true else |_| false;
+    const have_link = if (sys.readlinkat(sys.AT_FDCWD, LATE_WANTS, &lt)) |t| std.mem.eql(u8, t, LATE_PATH) else |_| false;
+    if (have_late and have_link) return;
     var bp: [4096]u8 = undefined;
     const bin = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &bp) catch COPY;
     const late = (lateUnitText(a, bin) catch null) orelse return;

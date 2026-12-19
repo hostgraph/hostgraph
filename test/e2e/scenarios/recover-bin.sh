@@ -53,8 +53,9 @@ boot_unit() { # NAME: run the boot units as the boot would (early, then late)
 by_binary() { # NAME
     local rid; rid=$(newest_rb)
     [ ! -e "$STATE/tx/$rid/completed" ] || die "$1: finished by rollback.sh, not by a binary"
-    python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["status"]=="finished" and m.get("resumes",0)==1, (m["status"], m.get("resumes"))' \
-        "$STATE/tx/$rid/meta.json" || die "$1: not finished by one resume"
+    # Two resumes: the early part, the late part (the boot split).
+    python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["status"]=="finished" and m.get("resumes",0)==2, (m["status"], m.get("resumes"))' \
+        "$STATE/tx/$rid/meta.json" || die "$1: not finished by the two parts"
 }
 
 # 1. The copy and the unit.

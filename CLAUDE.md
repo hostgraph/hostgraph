@@ -237,9 +237,16 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    only if the host is as the session left it, counts as done if it is
    already as the rollback wants it), so a rerun finds what is done. A
    pending marker (`/var/lib/hostgraph/pending/`) is durable before the
-   first action; `hostgraph recover` (boot unit `hostgraph-recover.service`)
-   resumes it, or the same unit runs `rollback.sh --pending` when the
-   binary is gone. `rollback.sh` itself keeps no log: idempotence alone.
+   first action; `hostgraph recover` resumes it, at boot through the boot
+   units, two parts of the same rollback: `hostgraph-recover.service`
+   (before `sysinit.target`: the files, calls to systemd that never wait)
+   and `hostgraph-recover-late.service` (after `basic.target`, nothing
+   waits for it: the rest), which runs `rollback.sh --pending` when the
+   binary is gone. A recovery that hangs delays the boot and never blocks
+   it. An armed `try` that is not confirmed is rolled back at boot by the
+   same two parts. A pending run that stops would stop at every boot: it
+   records that a person is needed and removes the marker.
+   `rollback.sh` itself keeps no log: idempotence alone.
 6. **Application data is not ours.** `/var/lib/postgresql`, `/var/lib/mysql`,
    etc. are excluded by default; changes there are recorded, never restored.
 7. **The supervisor records; only the kernel enforces.** seccomp CONTINUE is

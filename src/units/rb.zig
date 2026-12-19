@@ -496,7 +496,9 @@ pub fn earlyPhase(pp: *Prep, lg: ?*exec.Log) void {
         var starts: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
         for (pp.plan.stop) |x| stops.put(a, x.unit, x.reason) catch {};
         for (pp.plan.start) |x| starts.put(a, x.unit, x.reason) catch {};
-        for ([_][]const systemd.Action{ pp.plan.disable, pp.plan.enablement }) |xs| for (xs) |x| {
+        // Another boot: a unit follows the enablement put back (in the
+        // session's boot its active state is the plan's: stop, start).
+        if (!pp.same_boot) for ([_][]const systemd.Action{ pp.plan.disable, pp.plan.enablement }) |xs| for (xs) |x| {
             const on = x.kind == .enable or (x.kind == .unmask and x.want.len > 0);
             const off = x.kind == .disable or x.kind == .mask;
             if (off and !stops.contains(x.unit)) stops.put(a, x.unit, "its enablement went back") catch {};
