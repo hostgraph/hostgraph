@@ -2633,6 +2633,44 @@ file plan (links included), `stop --no-block` (units still loaded),
 the enablement calls with `--no-reload` (links as files where the unit
 file is gone), one `daemon-reload`, `start --no-block`.
 
+### The boot split across real reboots (phase 3 step 5, `test/boot/split.sh`)
+
+hg-sandbox (Ubuntu 26.04, kernel 7.0, systemd 259), 2026-12-19, each
+case one sysrq reboot during an unattended rollback armed in a test
+state dir; the host's own sshd, its units and its network were never
+the subject. A test sshd (`hgt-ssh.socket` on 127.0.0.1:2222,
+`hgt-ssh.service`, its config in `/etc/hostgraph-test/split/`) stands
+for the host's through the hidden `--test-ssh-units` /
+`--test-sshd-config`.
+
+- `ssh`: a session moved the test socket to 2223 with a drop-in; the
+  rollback (`--unattended check-failed`) crashed at `before-units`.
+  Early part: 3 file steps, one reload, done 7.06 s after boot
+  (monotonic); late part: the units, finished, `resumes` 2. The socket
+  was back on 2222 when checked; both units `Result=success`, no
+  "Failed to start" in the boot's journal. Startup: 1.1 s kernel + 2.6 s
+  initrd + 8.3 s userspace.
+- `fw`: a session unit `hgt-fw.service` (enabled `--now`) loads the nft
+  table `inet hgtfw`; the rollback crashed before its units. The early
+  part removed the unit's `multi-user.target.wants` link as a file (an
+  `unlink` event of no plan step), `stop --no-block` and `disable
+  --no-reload` of the unit, then one reload; it ended 7.42 s after
+  boot. The late part finished it (2 paths verified); the unit did not
+  start at that boot and nothing failed.
+- `reload` (no reboot): an open connection to the test sshd, a Banner
+  added by the session and an outside change; `--unattended
+  check-failed` forces the config back and reloads `hgt-ssh.service`
+  (no socket restart): the connection survives, `MainPID` is unchanged,
+  new connections have no banner.
+- Found on the way, in the test only: the test sshd needs `UsePAM yes`
+  (root has a locked password on the cloud images, and with `UsePAM no`
+  sshd refuses a locked account even with a key: "User root not allowed
+  because account is locked"). `systemctl restart` of a socket whose
+  service is running is refused ("Socket service ... already active,
+  refusing") unless the service is bound to it; the test socket has
+  `RequiredBy=` its service, as Ubuntu's `ssh.socket` has. ssh prints a
+  Banner at `LogLevel=INFO`, not at `ERROR`.
+
 ## Known gaps
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no

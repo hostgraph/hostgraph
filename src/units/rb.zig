@@ -618,28 +618,28 @@ pub fn sshReload(pp: *Prep, lg: ?*exec.Log) void {
     const why = "a forced sshd or PAM file (unattended)";
     for (pp.results.items) |r| {
         if (r.outcome != .done) continue;
-        const ssh = std.mem.eql(u8, r.unit, "ssh.service") or std.mem.eql(u8, r.unit, "ssh.socket") or std.mem.eql(u8, r.unit, "sshd.service");
+        const ssh = pathclass.isSshUnit(r.unit);
         const verb = std.mem.eql(u8, r.verb, "restart") or std.mem.eql(u8, r.verb, "reload") or std.mem.eql(u8, r.verb, "start");
         if (ssh and verb) return;
     }
-    const sock = isActive(pp, "ssh.socket");
+    const sock = isActive(pp, pathclass.sshSocket());
     var changed = false;
     if (sock) {
-        const before = systemctl(pp, null, &.{ "show", "-p", "Listen", "--value", "ssh.socket" }, false);
+        const before = systemctl(pp, null, &.{ "show", "-p", "Listen", "--value", pathclass.sshSocket() }, false);
         const dr = systemctl(pp, lg, &.{"daemon-reload"}, true);
         pp.add(.{ .verb = "daemon-reload", .unit = "", .reason = why, .outcome = outcomeOf(pp, dr), .detail = dr.out });
-        const after = systemctl(pp, null, &.{ "show", "-p", "Listen", "--value", "ssh.socket" }, false);
+        const after = systemctl(pp, null, &.{ "show", "-p", "Listen", "--value", pathclass.sshSocket() }, false);
         changed = before.ok and after.ok and !std.mem.eql(u8, before.out, after.out);
     }
-    switch (unattended.sshAction(.{ .socket_active = sock, .listen_changed = changed, .service_active = isActive(pp, "ssh.service") })) {
-        .none => pp.add(.{ .verb = "reload", .unit = "ssh.service", .reason = why, .outcome = .not_needed, .detail = "not running" }),
+    switch (unattended.sshAction(.{ .socket_active = sock, .listen_changed = changed, .service_active = isActive(pp, pathclass.sshService()) })) {
+        .none => pp.add(.{ .verb = "reload", .unit = pathclass.sshService(), .reason = why, .outcome = .not_needed, .detail = "not running" }),
         .restart_socket => {
-            const r = systemctl(pp, lg, &.{ "restart", "ssh.socket" }, true);
-            pp.add(.{ .verb = "restart", .unit = "ssh.socket", .reason = why, .outcome = outcomeOf(pp, r), .detail = r.out });
+            const r = systemctl(pp, lg, &.{ "restart", pathclass.sshSocket() }, true);
+            pp.add(.{ .verb = "restart", .unit = pathclass.sshSocket(), .reason = why, .outcome = outcomeOf(pp, r), .detail = r.out });
         },
         .reload_service => {
-            const r = systemctl(pp, lg, &.{ "reload", "ssh.service" }, true);
-            pp.add(.{ .verb = "reload", .unit = "ssh.service", .reason = why, .outcome = outcomeOf(pp, r), .detail = r.out });
+            const r = systemctl(pp, lg, &.{ "reload", pathclass.sshService() }, true);
+            pp.add(.{ .verb = "reload", .unit = pathclass.sshService(), .reason = why, .outcome = outcomeOf(pp, r), .detail = r.out });
         },
     }
 }
@@ -827,7 +827,7 @@ pub fn accessFirst(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planm
 }
 
 fn isAccessUnit(u: []const u8) bool {
-    return std.mem.eql(u8, u, "ssh.service") or std.mem.eql(u8, u, "ssh.socket") or std.mem.eql(u8, u, "sshd.service");
+    return pathclass.isSshUnit(u);
 }
 
 fn restartsOf(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmod.Status, acted: []const bool, access_only: bool) void {

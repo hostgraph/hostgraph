@@ -531,6 +531,7 @@ test/
                         #   logs in test/crash/logs/<run>/ (one per run, logs/latest)
   crash/node.sh         # its steps on the machine (reference, arm, check, cleanup)
   crash/reboot-units.sh # units across a real reboot (sysrq b, boot unit), manual, on the machine
+  boot/split.sh         # the boot split across real reboots (test sshd socket, firewall unit), manual
   crash/workload.py     # the crash test's tree and session workload
   bench/apt-install.sh  # overhead benchmark (changes the host; test machines only)
   bench/capture-fsync.sh  # fsync cost per capture by kind + concurrent-sync microbenchmark
@@ -690,7 +691,16 @@ they would test Docker rather than Hostgraph.
      usage text): `rollback --test-crash-at POINT[:N] [--test-crash-mode
      kill|sysrq] [--test-crash-in-part]` (failpoints, `docs/rollback.md`
      -> Failpoints); `recover --test-early-steps=N` (the boot split's
-     early part runs out of time at plan step N).
+     early part runs out of time at plan step N); `rollback
+     --test-ssh-units SOCKET,SERVICE --test-sshd-config PATH` (a test
+     sshd stands for the host's in the access rules, D17: its config is
+     an access object followed by the ssh reload, its units the ssh
+     units; the host's `ssh.*` units are then not acted on as such).
+     Recorded in the rollback's `meta.json` `test`, adopted on resume.
+   - **Reboot tests** (manual, crash or reboot the machine; one-shot,
+     recoverable by a power cycle): `test/crash/reboot-units.sh`,
+     `test/boot/split.sh` (the boot split: a test sshd's socket moved,
+     a session's firewall unit; the ssh reload under socket activation).
 3. **Kernel matrix** (before releases): the same e2e suite on separate VMs,
    `test/remote.sh all` (targets in `test/matrix/targets`; `alias@kernel`
    boots that kernel first, machines end on their default kernel; machines

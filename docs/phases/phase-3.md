@@ -843,6 +843,27 @@ details from spike 1b, `docs/notes.md` -> Boot split):
   boot): no time limit, so that no service reads a half-restored
   `/etc`. After a timeout, services may.
 
+**Implemented** (`docs/rollback.md` -> The boot split; pure parts in
+`src/rollback/bootsplit.zig`). Early part: the file plan with its own
+deadline (75 s from `recover`'s start, `CLOCK_MONOTONIC`); the unit's
+`TimeoutStartSec=90` is the outer bound. Calls that never wait: 5 s
+each, `daemon-reload` 10 s, 30 s in all. Marks `early` (boot, starts,
+outcome) and `files_done` (boot, monotonic ns). Retry rule: an early
+part that ran out of time is not run early again; one killed (no
+outcome, e.g. SIGTERM at 90 s) is retried once, then left to the late
+part. Late part: waiting calls within 30 s (`daemon-reload` 10 s; past
+the limit "not finished in 30 s", not a failure), an unattended stop
+keeps D17's 30 s and SIGKILL; the ssh units first when a restart of
+them is due; restarts for files an earlier run put back only of units
+that ran before `files_done` of this boot. The same-content rule above
+(verified without times). Every rollback resumed at boot is split
+(phase 2's resumes too, their own commit). The no-binary fallback
+(`rollback.sh --pending`) is the late unit's. An early unit written by
+an older binary gets the late unit installed and queued (`start
+--no-block`) by the early part. Hidden test options: `recover
+--test-early-steps=N`; `rollback --test-ssh-units SOCKET,SERVICE
+--test-sshd-config PATH` (CLAUDE.md -> Testing).
+
 Scenarios for the boot split (with this step's e2e scenarios, run with
 a reboot on hg-sandbox). Reboots for step 5's first half on hg-sandbox
 (the dummy-unit check and these two scenarios) are approved without a
@@ -861,6 +882,14 @@ and tell the maintainer. Any other reboot or SSH cut needs its go.
 2. a session enables a unit that loads a harmless firewall table and
    whose stop leaves it; reboot inside the window; the table is not
    there after the boot.
+
+**Run** (`test/boot/split.sh`, hg-sandbox, one reboot each, SSH back
+in about 20 s each time; `docs/notes.md` -> The boot split across real
+reboots): 1 (the socket drop-in; the early part's unmask is covered without a
+reboot by rb-units, case 4) and 2 pass, both parts `Result=success`, no
+failed start in the boot's journal. The ssh reload under socket
+activation (`split.sh reload`, no reboot) passes: the open connection
+survives, `MainPID` unchanged, no socket restart.
 
 **A lost connection** (D13, open). Spike 1a measures how long sshd takes
 to notice a silent peer; nothing here assumes that a hangup arrives.

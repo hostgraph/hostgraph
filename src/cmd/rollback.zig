@@ -96,6 +96,12 @@ const Opts = struct {
     /// Hidden, test only (`recover --test-early-steps N`): the early
     /// part's time runs out at plan step N.
     test_early_steps: usize = 0,
+    /// Hidden, test only (`--test-ssh-units SOCKET,SERVICE`,
+    /// `--test-sshd-config PATH`): a test sshd stands for the host's in
+    /// the access rules (pathclass.test_ssh). Recorded in meta.json
+    /// `test`, adopted on resume.
+    test_ssh_units: ?[]const u8 = null,
+    test_sshd_config: ?[]const u8 = null,
     /// `--no-units`: unit actions are listed, not done (docs/rollback.md -> Units).
     no_units: bool = false,
     /// `recover`: the state dir's rollback lock, already held by this
@@ -278,6 +284,16 @@ fn parse(args: []const [*:0]const u8) ?Opts {
             o.unattended = unattended.Reason.parse(std.mem.span(args[i])) orelse return null;
         } else if (std.mem.eql(u8, a, "--test-crash-in-part")) {
             o.test_crash_part = true;
+        } else if (std.mem.eql(u8, a, "--test-ssh-units")) {
+            i += 1;
+            if (i >= args.len) return null;
+            o.test_ssh_units = std.mem.span(args[i]);
+            _ = parseTestSsh(o.test_ssh_units.?) orelse return null;
+        } else if (std.mem.eql(u8, a, "--test-sshd-config")) {
+            i += 1;
+            if (i >= args.len) return null;
+            o.test_sshd_config = std.mem.span(args[i]);
+            if (o.test_sshd_config.?.len < 2 or o.test_sshd_config.?[0] != '/') return null;
         } else if (std.mem.eql(u8, a, "--test-crash-wait")) {
             i += 1;
             if (i >= args.len) return null;
@@ -719,6 +735,14 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
             o.mode_given = true;
         }
     };
+    // Hidden ssh test options: as the rollback started (resume), else as
+    // given; in force for the whole process.
+    if (newestUnfinished(priors)) |u| if (u.meta.get("test")) |t| {
+        if (o.test_ssh_units == null) o.test_ssh_units = Value.str(t.get("ssh_units"));
+        if (o.test_sshd_config == null) o.test_sshd_config = Value.str(t.get("sshd_config"));
+    };
+    if (o.test_ssh_units) |x| pathclass.test_ssh = parseTestSsh(x);
+    if (o.test_sshd_config) |x| pathclass.test_sshd_config = x;
     var cp: ?model.Checkpoint = null;
     if (o.to) |arg| {
         cp = switch (findCheckpoint(cps, arg)) {
@@ -1957,6 +1981,8 @@ const MetaW = struct {
     resumes: i64 = 0,
     /// Hidden test options this run used (recorded: `test`).
     test_early_steps: usize = 0,
+    test_ssh_units: ?[]const u8 = null,
+    test_sshd_config: ?[]const u8 = null,
     end: ?sys.timespec = null,
     status: []const u8 = "running",
     exit_code: ?u8 = null,
@@ -2043,10 +2069,12 @@ const MetaW = struct {
         try w.fieldStr("status", mw.status);
         try w.fieldStr("start", mw.start_str orelse json.formatTs(&tb, mw.start.sec, mw.start.nsec));
         try w.fieldInt("resumes", mw.resumes);
-        if (mw.test_early_steps > 0) {
+        if (mw.test_early_steps > 0 or mw.test_ssh_units != null or mw.test_sshd_config != null) {
             try w.key("test");
             try w.beginObject();
-            try w.fieldInt("early_steps", mw.test_early_steps);
+            if (mw.test_early_steps > 0) try w.fieldInt("early_steps", mw.test_early_steps);
+            if (mw.test_ssh_units) |x| try w.fieldStr("ssh_units", x);
+            if (mw.test_sshd_config) |x| try w.fieldStr("sshd_config", x);
             try w.endObject();
         }
         if (mw.unattended) |ur| {
@@ -2250,6 +2278,8 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     mw.unattended = o.unattended;
     mw.accounts = accts;
     if (o.boot == .early) mw.test_early_steps = o.test_early_steps;
+    mw.test_ssh_units = o.test_ssh_units;
+    mw.test_sshd_config = o.test_sshd_config;
     if (a.alloc(u8, 1 << 20)) |pw| {
         if (sys.readFile("/etc/passwd", pw)) |b| mw.user_name = userinfo.nameForUid(b, sys.geteuid()) else |_| {}
     } else |_| {}
@@ -2754,6 +2784,16 @@ fn earlyEnd(a: std.mem.Allocator, o: Opts, mw: *MetaW, p: planmod.Plan, r: *exec
         code = EXIT_ERROR;
     }
     return code;
+}
+
+/// `SOCKET,SERVICE` of `--test-ssh-units`.
+fn parseTestSsh(x: []const u8) ?pathclass.TestSsh {
+    const c = std.mem.findScalar(u8, x, ',') orelse return null;
+    const so = x[0..c];
+    const sv = x[c + 1 ..];
+    if (!std.mem.endsWith(u8, so, ".socket") or !std.mem.endsWith(u8, sv, ".service")) return null;
+    if (std.mem.findAny(u8, x, "/ \n") != null) return null;
+    return .{ .socket = so, .service = sv };
 }
 
 /// A small file in a rollback's transaction directory, durable (temp

@@ -444,8 +444,57 @@ fn accessUnitPath(p: []const u8) bool {
 
 /// Whether `p` is an access object (D17).
 pub fn isAccess(p: []const u8) bool {
+    if (isTestSshd(p)) return true;
+    if (test_ssh) |t| if (testUnitPath(p, t)) return true;
     for (access_table) |x| if (accessMatches(x, p)) return true;
     return accessUnitPath(p);
+}
+
+/// Hidden test options (`rollback --test-ssh-units SOCKET,SERVICE`,
+/// `--test-sshd-config PATH`, recorded in the rollback's meta.json and
+/// adopted on resume): a test sshd stands for the host's in the access
+/// rules (D17), so a test can move it, break it and reboot without the
+/// host's own sshd ever being the subject. Its config is an access object
+/// followed by the ssh reload, its units are the ssh units; the host's
+/// `ssh.*` units are then left to the other rules.
+pub var test_ssh: ?TestSsh = null;
+pub var test_sshd_config: ?[]const u8 = null;
+pub const TestSsh = struct { socket: []const u8, service: []const u8 };
+
+fn isTestSshd(p: []const u8) bool {
+    const c = test_sshd_config orelse return false;
+    if (std.mem.eql(u8, p, c)) return true;
+    if (std.mem.startsWith(u8, p, c) and std.mem.startsWith(u8, p[c.len..], ".d/")) return true;
+    return false;
+}
+
+/// A test ssh unit's file, drop-in or link in a unit directory.
+fn testUnitPath(p: []const u8, t: TestSsh) bool {
+    for (unit_dirs) |d| {
+        if (!under(p, d) or p.len == d.len) continue;
+        var it = std.mem.splitScalar(u8, p[d.len + 1 ..], '/');
+        const first = it.next() orelse return false;
+        const second = it.next();
+        if (second != null and it.next() != null) return false;
+        for ([_][]const u8{ t.socket, t.service }) |u| {
+            if (second == null and std.mem.eql(u8, first, u)) return true;
+            if (second != null and first.len == u.len + 2 and std.mem.startsWith(u8, first, u) and std.mem.endsWith(u8, first, ".d")) return true;
+            if (second != null and std.mem.eql(u8, second.?, u)) return true;
+        }
+    }
+    return false;
+}
+
+/// The ssh units the access rules act on: the host's, or the test's.
+pub fn sshSocket() []const u8 {
+    return if (test_ssh) |t| t.socket else "ssh.socket";
+}
+pub fn sshService() []const u8 {
+    return if (test_ssh) |t| t.service else "ssh.service";
+}
+pub fn isSshUnit(u: []const u8) bool {
+    if (test_ssh) |t| return std.mem.eql(u8, u, t.socket) or std.mem.eql(u8, u, t.service);
+    return std.mem.eql(u8, u, "ssh.service") or std.mem.eql(u8, u, "ssh.socket") or std.mem.eql(u8, u, "sshd.service");
 }
 
 /// The account files: forced like any access object, and the report
@@ -459,6 +508,7 @@ pub fn isAccount(p: []const u8) bool {
 /// ssh reload (D17). `/etc/security` is PAM modules' configuration, read
 /// per login: no reload.
 pub fn isSshdOrPam(p: []const u8) bool {
+    if (isTestSshd(p)) return true;
     return std.mem.eql(u8, p, "/etc/ssh/sshd_config") or under(p, "/etc/ssh/sshd_config.d") or under(p, "/etc/pam.d");
 }
 
