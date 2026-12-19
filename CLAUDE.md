@@ -554,6 +554,8 @@ test/
   bench/capture-fsync.sh  # fsync cost per capture by kind + concurrent-sync microbenchmark
   bench/loopfs.sh       # loop-mounted XFS/btrfs for the benchmarks' state dir (BENCH_DIR)
   bench/net-snapshot.sh # network snapshot cost: host, empty netns, a large docker-like ruleset
+  bench/deb-extract.sh  # a .deb member taken out alone vs what `dpkg -i` leaves (changes the host;
+                        #   test machines only; deb-extract.py: a path's state as JSON)
   bench/risk-zone.sh    # risk-zone pre-copy cost: manifest, blobs, tar, rescan (step 14)
   goal/lockout.sh       # the 2b lockout Goal over SSH from the driver (cuts SSH: agreed time only;
                         #   REHEARSAL=1 cuts nothing)
