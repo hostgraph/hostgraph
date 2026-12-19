@@ -2897,6 +2897,141 @@ classes that are never restored, or everything the boot reads, by
 some definition that can be computed). `/boot/**` and the initramfs's
 inputs are phase 6's either way.
 
+### Open design question: the reinstall vs files from the .deb (phase 3 step 5, paper review)
+
+Work on the reinstall is stopped (the fifth finding with one cause: D5 says
+a package rolls back as files with no maintainer script, yet one step runs
+`dpkg -i`). The proposal under review: an unsaved package file takes its
+bytes from the kept .deb (the wanted member of `dpkg-deb --fsys-tarfile`
+alone), written as an ordinary file step in the rollback's log, with the
+metadata capture recorded for the original; "done" is "the content equals
+the pre-session `info/P.md5sums` line". No script, no database write, no
+part, no `reinstalled` mark.
+
+**(a) What `dpkg -i` does that the extraction does not** (`src/pkg/rb.zig`
+runs `dpkg -i --force-confold --force-confdef` of the pre-session version
+after the file steps, when `dpkg --verify` reports the path):
+- Rewrites every file of the package (`.dpkg-new` + rename), not only the
+  unsaved one: the cause of rb-pkg-admin (an admin's restored file
+  overwritten). Not needed: the other files are back from the undo store.
+- Writes the database (status, `info/P.*`, `triggers/`, `updates/`).
+  Not needed: the restored `dpkg-db` class is the pre-session database.
+- Runs preinst/postinst (adduser, `deb-systemd-helper`, `daemon-reload`,
+  `deb-systemd-invoke restart`): rb-pkg-upgrade asserts the stop of a
+  unit "started by the reinstall"; at boot that is a unit action R3
+  forbids. Not needed: what the scripts wrote before the session is back
+  as files (passwd, links).
+- Triggers (ldconfig, man-db, systemd): their outputs are files the
+  session's own triggers rewrote and capture saved (`/etc/ld.so.cache`),
+  back as files, made for the pre-session library set, which is what the
+  extraction writes. Caches are record-only. Not needed.
+- statoverride: applied by dpkg at unpack; the extraction has the
+  archive's mode/owner (measured below). Needed, and in the original's
+  recorded `before` (mode, uid, gid).
+- Modes/capabilities set by postinst (`setcap cap_net_raw` on Ubuntu's
+  ping, mtr-packet): not in the archive (measured). Needed, and in
+  `before.xattrs` (every xattr, `security.capability` included; restore
+  order: chown, chmod, xattrs).
+- Diversions: dpkg unpacks member M to the divert-to name. Needed: a map
+  from the live path to M from the pre-session `/var/lib/dpkg/diversions`
+  (a diversion applies to every package but its diverter).
+- /usr-merge aliases: the member may be `./lib/x` for the live `/usr/lib/x`.
+  Needed: the alias map (the measurement script does it).
+- Hard links in the archive (`h` members): extracted together they are one
+  inode (measured, perl). Needed: the member's link target; the plan's
+  identity model already handles other names.
+- Conffiles: `--force-confold` keeps the live one (the session's), so
+  today's reinstall does not restore a conffile either. Proposal: never
+  from the .deb (an admin edit is the normal case; conffiles are not in
+  md5sums but in status `Conffiles:`): reported.
+A rollback needs only the bytes and the metadata; the rest is already put
+back by the reverse replay.
+
+**Pre-existing gap found:** `txpkg.ownedPaths` matches the captured
+(canonical) path against `info/P.list` as a raw string. A file the list
+names through a /usr-merge alias (`/lib/...`; 10016 list lines on hg-u24,
+mostly kernel modules, 39 on hg-sandbox, 0 on hg-deb13) or a diverted
+file (live at the divert-to name) is never found: no .deb kept, no
+reinstall, only "original not saved". Not fixed (frozen with the rest).
+
+**(b) What capture records for an original it did not copy:** the full
+`before` (kind, mode, uid, gid, size, nlink, ino, times, every xattr,
+inode flags, identity), but **no hash**: `undo.Store.save` returns on the
+size before reading, and the event sets `before.sha256 = null`. So the log
+cannot prove the original was the package's version. Size and mtime give
+a one-sided test (dpkg and `tar -p` set the archive's mtime, measured
+equal everywhere): if they differ from the member's, the original was
+certainly not the package's version; equal is likely, not proven. Options
+for the maintainer: that test for existing logs, or a hash at capture (a
+streamed sha256 without a copy, one read of the file while the syscall
+waits; a schema change to `uncaptured`). Setting the recorded metadata is
+enough for mode, owner, caps, xattrs, flags and times.
+
+**(c) Which cases reinstall today** (a pre-session object with an
+`uncaptured` reason in a changed package's pre-session list, `txpkg.analyze`):
+over `--max-copy-size` or grew past it while copying; open or read failed
+(EIO, a FUSE mount); the undo store failed (ENOSPC or EIO on the state
+dir's filesystem: then every original of the upgrade); an inherited
+writable fd at session start; a file held open for writing across a
+checkpoint over the limit (`for: held`). Risk-zone entries over their caps
+do not (replayed as `external`). No file on the three machines is over the
+default 256 MiB (the largest: libLLVM 21, 138 MB, hg-sandbox), so at the
+default a reinstall means a lowered limit or one of the failures above.
+
+**(d) Measured** (`test/bench/deb-extract.sh`, on 0943428's tree, before
+the crash run, each host's fingerprint, diversion and statoverride lists
+unchanged; member extracted alone as root vs `dpkg -i` of the same .deb):
+
+| Case | Debian 13 | Ubuntu 26.04 | Ubuntu 24.04 |
+|---|---|---|---|
+| testpkg big.bin (2 MiB) | equal | equal | equal |
+| libicudata (31-33 MB) | equal | equal | superseded |
+| libmagic-mgc magic.mgc (8-10 MB) | equal | equal | equal |
+| libssl3t64 libcrypto.so.3 | equal | superseded | superseded |
+| iputils-ping ping | equal (no cap) | cap_net_raw only after dpkg -i (postinst) | same |
+| mtr-tiny mtr-packet | not installed | cap_net_raw only after dpkg -i | same |
+| dbus launch helper (statoverride root:messagebus 4754) | mode, gid differ | mode, gid differ | superseded |
+| vim-tiny help.txt (diverted by vim-runtime) | equal at help.txt.vim-tiny | superseded | superseded |
+| perl-base perl + perl5.40.1 (hard link) | equal, one inode | superseded | superseded |
+| testpkg, local diversion one.txt -> one.txt.local, statoverride two.txt root:mail 0640 | content equal at one.txt.local (one.txt absent); two.txt mode, gid differ | same | same |
+
+Content, size, mtime and (statoverrides aside) owner were equal in every
+case; every difference is metadata that `before` carries. "Superseded":
+the installed version is no longer downloadable (Ubuntu keeps only the
+latest in -updates/-security), so session end's `apt-get download` of
+the pre-session version fails unless apt's cache has it: a limit of
+either design. Pending (machines busy): `trace -- dpkg -i` of a
+same-version .deb to list every write that is not a package file or
+dpkg-db; a direct check that dpkg writes `info/P.md5sums` for a package
+that ships none (testpkg ships none, yet `dpkg --verify` reports its
+big.bin in rb-pkg-upgrade, so dpkg has its md5s).
+
+**(e) Deleted if it holds:** `pkg/rb.zig` reinstall, `needsReinstall`,
+`reinstallArgv`, `Supervise`, the lock hand-off; `trace --part-of`,
+`meta.json` `part_of`/`parts`, ownParts/loadPartFinals/loadPartCopies,
+the parts-first rollback of a rollback, `pending-parts/` and its recover
+hints, the dry-run/JSON "parts not rolled back" stop, the crashed-part
+limit; R3's ".deb reinstall", R5's "a failed reinstall" (a failed file
+step blocks as any step does), "Reinstall, reboot, resume", the
+`reinstalled` mark (binary and rollback.sh) and rollback.sh's "After a
+reinstall" limit (its file pass after the reboot comes back), the stops
+row "A failed reinstall", the units' "started by the reinstall" stop;
+items 2 and 3 (8570446's re-put). Boot order: the early part runs the
+file plan without the extraction steps (they run a program); its step 3
+keeps one clause, "no extraction step is left"; the late part of that
+boot runs them (and their directories' times), they count as changes
+(`stepped`), then the reboot under R2'.
+
+**(f) A rollback of such a rollback:** the extraction step overwrites the
+session's version (the newer package's file), so by D3 the rollback R
+saves it in its own `undo/` first; R's store has the session's limit
+(`maxHash`), so a file over it is `uncaptured` in R's log, and R's
+rollback can put it back only from the newer version's .deb: R's end
+keeps it in R's `debs/` as a session end does (the same code), else
+reports "not saved; to repair: apt-get install --reinstall P=V2". Today's
+part has the default 256 MiB limit (`reinstallArgv` passes none), so
+rb-pkg-admin's `rb RID` works only because its file is 2 MiB.
+
 ## Known gaps
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no
