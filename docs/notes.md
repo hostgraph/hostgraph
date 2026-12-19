@@ -2843,6 +2843,46 @@ reboot: the heal finished at 7.10 s, `ufw.service` started at 7.12 s,
 `/etc/ufw` as before (`diff -r`), ufw inactive, the unit gone; SSH back
 65 s after the reboot; PASS.
 
+### The boot split, R2', at real boots and in the matrix (phase 3 step 5)
+
+2026-12-19, Europe/Helsinki; each result names its commit.
+
+- `split.sh guard-test` (22:19, 911d835): with the guard's count at 4,
+  the first boot after the crash held both boot units (their condition
+  drop-in), nothing resumed, the marker kept: the guard works.
+- `split.sh` on hg-sandbox (22:19-22:35, a1493de), all PASS, each with
+  its boots' journals non-empty and no unit call by the boot parts:
+  ssh, fw, mask, netplan, netplan-slow, hang-slow, hang-kill, hang-held,
+  recheck-session (two reboots, exit 0), stopwrite (its ExecStop wrote
+  on the way down from B1; two reboots, exit 0), recheck-other (the
+  writer ran in all three boots; two reboots, then exit 4,
+  `reason=limit`, the marker removed, the test sshd answering);
+  `reboot-units.sh nobin early` (one reboot, the sysctl.d value applied
+  in the boot after it). A crash to ready takes 40-75 s; with two
+  reboots about 75 s.
+- `split.sh reload` (22:36, ab27255; harness fix only since a1493de):
+  PASS. Its first run failed on the harness: "the host's ssh.service was
+  acted on" was its start at boot a minute earlier (`--since -2min`).
+- `test/remote.sh all` (2061712): hg-u24 6.8 96/0/2, hg-u24 5.15 95/0/3,
+  hg-deb13 96/0/2, hg-sandbox 97/1/0, leak checks clean. The failure,
+  `rb-leftover` case 6, passed 3 of 3 reruns: the dry run judges a
+  file a leftover process keeps writing by ctime against the session's
+  last event, and the writer loop's `sleep` execs keep moving that
+  event past the write, so the preview's verdict is timing-dependent
+  (`todo` instead of a provisional conflict). The rollback itself stops
+  the leftovers first and judges from the finished log. Before it, on
+  ab27255, `rb-leftover` and `rb-leftover-resume` failed on 5.15 with
+  exit 2: a poll `TX=$(ls tx | head)` under `set -euo pipefail` ends the
+  scenario when it runs before `tx/` exists (harness, fixed in 2061712).
+- Crash test (2061712, random=20 nobin=3, every failpoint): hg-sandbox
+  39 ok, hg-deb13 37 ok, hg-u24 6.8 40 ok, no failure, each with one
+  reboot. **hg-u24 5.15: stopped** after 2 ok and 5 "came back on 6.8,
+  not 5.15": the harness arms 5.15 as a one-shot (`grub-reboot`); the
+  crash's boot uses it, and the rollback's own reboot (R2') boots the
+  default kernel. The two ok are the failpoints after the files were
+  back (`after-end-times`, `before-pending-removal`): a clean boot, no
+  reboot, 5.15 kept. Waiting for the maintainer (GRUB).
+
 ## Known gaps
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no
