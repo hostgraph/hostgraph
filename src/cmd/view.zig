@@ -260,13 +260,41 @@ pub fn completedStatus(state_dir: []const u8, id: []const u8, buf: []u8) ?[]cons
 }
 
 /// A rollback transaction's `needs_person` record: a pending run (at boot,
-/// by the binary or rollback.sh) stopped and removed its marker.
+/// by the binary or rollback.sh) stopped and removed its marker; or
+/// (`reason=reboot`) the boot split's reboot was not made (R5): a person
+/// is needed while that boot runs, a reboot completes the rollback.
 pub fn needsPerson(state_dir: []const u8, id: []const u8) bool {
     var pb: [4096]u8 = undefined;
     const p = std.fmt.bufPrintSentinel(&pb, "{s}/tx/{s}/needs_person", .{ state_dir, id }, 0) catch return false;
-    var stx: sys.Statx = undefined;
-    sys.statx(sys.AT_FDCWD, p, sys.AT_SYMLINK_NOFOLLOW, &stx) catch return false;
-    return true;
+    var buf: [2048]u8 = undefined;
+    const body = sys.readFile(p, &buf) catch return sys.last_errno != sys.ENOENT;
+    return needsPersonNow(body, currentBoot());
+}
+
+fn currentBoot() []const u8 {
+    const S = struct {
+        var b: [64]u8 = undefined;
+    };
+    return std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &S.b) catch "", "\n");
+}
+
+/// A record for a reboot holds only in the boot it names.
+pub fn needsPersonNow(body: []const u8, boot: []const u8) bool {
+    var reboot = false;
+    var at: []const u8 = "";
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |l| {
+        if (std.mem.eql(u8, l, "reason=reboot")) reboot = true;
+        if (std.mem.startsWith(u8, l, "boot=")) at = l[5..];
+    }
+    return !reboot or std.mem.eql(u8, at, boot);
+}
+
+test "needsPersonNow" {
+    const T = std.testing;
+    try T.expect(needsPersonNow("v=1\nby=hostgraph\nexit_code=3\n", "b"));
+    try T.expect(needsPersonNow("v=1\nreason=reboot\nboot=b\n", "b"));
+    try T.expect(!needsPersonNow("v=1\nreason=reboot\nboot=a\n", "b"));
 }
 
 /// The `end` in a rollback transaction's `completed` record (UTC,

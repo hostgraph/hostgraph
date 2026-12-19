@@ -1,33 +1,74 @@
 #!/usr/bin/env bash
-# The boot split across real reboots (phase 3 step 5; docs/rollback.md ->
-# The boot split). Manual: `arm` crashes the machine (sysrq b, no boot
-# configuration changed: a power cycle recovers it). From the driver,
+# The boot split across real reboots (phase 3 step 5, R1-R5;
+# docs/rollback.md -> The boot split). Manual: `arm` crashes the machine
+# (sysrq b, no boot configuration changed: a power cycle recovers it);
+# the boot after the crash puts the files back and reboots once by itself
+# (R2); the boot after that one finishes the rollback. From the driver,
 # after `test/remote.sh hg-sandbox <any scenario>` copied the binary and
 # test/:
-#   ssh ALIAS bash /root/hostgraph/test/boot/split.sh arm ssh|fw
-#   (wait for the reboot)
-#   ssh ALIAS bash /root/hostgraph/test/boot/split.sh check ssh|fw
+#   ssh ALIAS bash /root/hostgraph/test/boot/split.sh arm CASE
+#   until ssh ALIAS bash /root/hostgraph/test/boot/split.sh ready; do sleep 15; done
+#   ssh ALIAS bash /root/hostgraph/test/boot/split.sh check
 #   ssh ALIAS bash /root/hostgraph/test/boot/split.sh reload     (no reboot)
 #   ssh ALIAS bash /root/hostgraph/test/boot/split.sh cleanup
+# `ready` is true once the machine finished booting and no reboot of the
+# rollback is under way. `check` looks at both boots: B1 (the one that
+# requested the reboot, the `rebooted` mark's) and this one, B2.
 # The host's own sshd, its units and its network are never the subject: a
 # test sshd on 127.0.0.1:2222 behind its own socket unit (as Ubuntu's
 # ssh.socket, Accept=no) stands for the host's (`--test-ssh-units`,
-# `--test-sshd-config`); the firewall table is a test table.
+# `--test-sshd-config`); the firewall table is a test table. In every
+# case no unit is stopped, started or reloaded by the boot parts (links
+# as files only).
 #   ssh:    a session moves the test socket to 2223 with a drop-in; its
-#           unattended rollback is crashed before its first action. At
-#           boot the early part removes the drop-in before sockets.target:
-#           the socket listens on 2222 again, sshd answers there, no
-#           "Failed to start" line in the boot's journal.
+#           unattended rollback is crashed before its first action. B1:
+#           the early part removes the drop-in and reboots before
+#           sysinit.target (the socket never starts in B1); B2: 2222.
 #   fw:     a session writes and enables (and starts) a unit that loads a
-#           test nft table; the rollback is crashed the same way. At boot
-#           the early part removes the unit and its links (as files), its
-#           start job is cancelled: it never starts, the table is gone, no
-#           "Failed to start" line.
+#           test nft table. B1: the early part removes the unit and its
+#           link (as files) and reboots: it runs in neither boot.
+#   mask:   a session masks the test socket (--now); B1: the early part
+#           removes the mask link; B2: the socket is enabled, 2222.
+#   netplan: a session adds a netplan file defining a dummy interface
+#           with an address (nothing the host uses; validated with
+#           `netplan generate --root-dir` first). PID 1's generators run
+#           before the early part: B1 generated it, the early part removes
+#           the file and reboots before networkd; B2: no hgtdummy0.
+#   netplan-slow: the same, the early part cut short at its deadline: B1
+#           goes on with the dummy, the late part puts the file back and
+#           reboots; B2: no hgtdummy0.
+#   hang-slow: as ssh, with `--test-early-slow 80000`: the early part
+#           stops at its own deadline (75 s), outcome timeout; B1 goes on
+#           (the socket on 2223), the late part puts the drop-in back and
+#           reboots; B2: 2222.
+#   hang-kill: as ssh, with `--test-early-hang 1`: the early part hangs,
+#           systemd's SIGTERM at 90 s, the handler records timeout; the
+#           late part of B1 does the files and reboots; B2: 2222.
+#   hang-held: as hang-kill, with the late unit held (a drop-in with a
+#           false condition): no reboot; `check` shows the early part's
+#           mark alone; `next` removes the hold and reboots: the early
+#           part is skipped (timed out at an earlier boot), the late part
+#           does the files and reboots; `check` after that boot.
+#   recheck-session: the session adds a Banner to the test sshd's config
+#           and enables hgt-rw.service (no default dependencies, its file
+#           made before the session), which at boot waits until the
+#           config has no Banner and adds it again. B1: the early part
+#           (slow steps) puts the config back, hgt-rw rewrites it; the
+#           early part's verify finds it: no reboot from the early part;
+#           the late part forces it back (an access object, D17), saves
+#           the rewrite in undo/, reboots. B2: hgt-rw's link is gone, it
+#           does not run; the config is as before the session.
+#   recheck-other: the same rewriter enabled before the session (not the
+#           session's): it runs at every boot. B1 as above; in B2 it
+#           rewrites again, the late part forces it back once more and
+#           does not reboot again (`.second`): exit 4, the marker removed,
+#           a person is needed.
 #   reload: a session adds a Banner to the test sshd's config, changed
-#           again after the session (a conflict); the unattended rollback
-#           forces it back and reloads the test sshd under socket
-#           activation (no socket restart: its Listen did not change); an
-#           open connection survives, a new one has no banner.
+#           again after the session (a conflict); a person's unattended
+#           rollback (not at boot) forces it back and reloads the test
+#           sshd under socket activation (no socket restart: its Listen
+#           did not change); an open connection survives, a new one has
+#           no banner.
 set -u
 HG=/root/hostgraph/zig-out/bin/hostgraph
 W=/var/tmp/hg-split
@@ -35,9 +76,15 @@ ST=$W/state
 TD=/etc/hostgraph-test/split
 CFG=$TD/sshd_config
 SD=/etc/systemd/system
+# The test units' files (mask needs /etc/systemd/system/UNIT free).
+UL=/usr/local/lib/systemd/system
 SOCK=hgt-ssh.socket
 SVC=hgt-ssh.service
 FW=hgt-fw.service
+RW=hgt-rw.service
+HOLD=$SD/hostgraph-recover-late.service.d/hgt-split-hold.conf
+NP=/etc/netplan/99-hgt-dummy.yaml
+DUMMY=hgtdummy0
 TESTSSH=(--test-ssh-units $SOCK,$SVC --test-sshd-config $CFG)
 die() { echo "FAIL: $*"; exit 1; }
 sshc() { # PORT ARGS...: a client to the test sshd
@@ -53,10 +100,19 @@ listening() { ss -Hltn "sport = :$1" | grep -q .; }
 
 cleanup() {
     pkill -f "hgt-split-hold" 2> /dev/null || true
-    systemctl stop $SVC $SOCK $FW > /dev/null 2>&1 || true
-    systemctl disable $SOCK $FW > /dev/null 2>&1 || true
-    rm -rf $SD/$SOCK $SD/$SVC $SD/$SOCK.d $SD/$FW $SD/sockets.target.wants/$SOCK $SD/$SVC.requires $SD/multi-user.target.wants/$FW
+    systemctl stop $SVC $SOCK $FW $RW > /dev/null 2>&1 || true
+    systemctl unmask $SOCK > /dev/null 2>&1 || true
+    systemctl disable $SOCK $FW $RW > /dev/null 2>&1 || true
+    rm -rf $SD/$SOCK $SD/$SVC $SD/$SOCK.d $SD/$FW $SD/sockets.target.wants/$SOCK $SD/$SVC.requires $SD/multi-user.target.wants/$FW \
+        $UL/$SOCK $UL/$SVC $UL/$RW $SD/sysinit.target.wants/$RW "$HOLD"
+    rmdir "$(dirname "$HOLD")" 2> /dev/null || true
+    rm -f /run/hgt-rw.done /run/hgt-rw.content
     nft delete table inet hgtfw 2> /dev/null || true
+    if [ -e $NP ] || ip link show $DUMMY > /dev/null 2>&1 || ls /run/systemd/network/*$DUMMY* > /dev/null 2>&1; then
+        rm -f $NP
+        netplan generate
+        ip link del $DUMMY 2> /dev/null || true
+    fi
     for f in /var/lib/hostgraph/pending/*; do grep -qx "state_dir=$ST" "$f" 2> /dev/null && rm -f "$f"; done
     rm -rf "$TD" "$W" /var/tmp/hg-split-mode
     rmdir /etc/hostgraph-test 2> /dev/null || true
@@ -66,6 +122,7 @@ cleanup() {
 }
 
 prep_ssh() {
+    mkdir -p $UL
     [ -d /run/sshd ] || die "no /run/sshd (the host's ssh.service makes it; the test sshd needs it)"
     mkdir -p "$TD" "$W"
     ssh-keygen -q -t ed25519 -N '' -f "$W/key"
@@ -81,19 +138,30 @@ UsePAM yes
 StrictModes no
 PidFile none
 EOF
-    printf '[Unit]\nDescription=Hostgraph test sshd socket\nBefore=%s\n[Socket]\nListenStream=127.0.0.1:2222\nAccept=no\nFreeBind=yes\n[Install]\nWantedBy=sockets.target\nRequiredBy=%s\n' $SVC $SVC > $SD/$SOCK
+    printf '[Unit]\nDescription=Hostgraph test sshd socket\nBefore=%s\n[Socket]\nListenStream=127.0.0.1:2222\nAccept=no\nFreeBind=yes\n[Install]\nWantedBy=sockets.target\nRequiredBy=%s\n' $SVC $SVC > $UL/$SOCK
     # As the host's ssh.service: options through a variable ($SSHD_OPTS
     # there), so the config is not a path its Exec lines name (the
     # restart rule would restart it; the ssh reload is what is tested).
-    printf '[Unit]\nDescription=Hostgraph test sshd\n[Service]\nEnvironment="HGT_SSHD_OPTS=-f %s"\nExecStartPre=/usr/sbin/sshd -t $HGT_SSHD_OPTS\nExecStart=/usr/sbin/sshd -D $HGT_SSHD_OPTS\nExecReload=/usr/sbin/sshd -t $HGT_SSHD_OPTS\nExecReload=/bin/kill -HUP $MAINPID\nKillMode=process\nType=notify\n' "$CFG" > $SD/$SVC
+    printf '[Unit]\nDescription=Hostgraph test sshd\n[Service]\nEnvironment="HGT_SSHD_OPTS=-f %s"\nExecStartPre=/usr/sbin/sshd -t $HGT_SSHD_OPTS\nExecStart=/usr/sbin/sshd -D $HGT_SSHD_OPTS\nExecReload=/usr/sbin/sshd -t $HGT_SSHD_OPTS\nExecReload=/bin/kill -HUP $MAINPID\nKillMode=process\nType=notify\n' "$CFG" > $UL/$SVC
     systemctl daemon-reload
     systemctl enable --now $SOCK 2> /dev/null || die "cannot start $SOCK"
     sshc 2222 true || die "the test sshd does not answer on 2222"
 }
 
+# The rewriter (recheck-*): at boot, waits up to 120 s for the config
+# without a Banner line, adds one, records the boot, its uptime and the
+# content it wrote ($W/rw-BOOT.*: kept across the reboot), exits.
+prep_rw() {
+    echo "hostgraph test banner" > "$TD/banner"
+    printf '#!/bin/sh\nb=$(cat /proc/sys/kernel/random/boot_id)\ni=0\nwhile [ $i -lt 600 ]; do\n    if ! grep -q "^Banner" %s; then printf "# hgt-rw\\nBanner %s\\n" >> %s; cut -d" " -f1 /proc/uptime > %s/rw-$b.done; cp %s %s/rw-$b.content; sync; exit 0; fi\n    sleep 0.2; i=$((i + 1))\ndone\n' "$CFG" "$TD/banner" "$CFG" "$W" "$CFG" "$W" > "$TD/rw.sh"
+    printf '[Unit]\nDescription=Hostgraph test: rewrites the test sshd config at boot\nDefaultDependencies=no\nAfter=local-fs.target\n[Service]\nExecStart=/bin/sh %s\n[Install]\nWantedBy=sysinit.target\n' "$TD/rw.sh" > $UL/$RW
+    systemctl daemon-reload
+}
+
 crash_rollback() { # ARGS...: the unattended rollback of the newest session, crashed before its first action
     local tx; tx=$(ls "$ST/tx" | sort | tail -n 1)
     echo "$tx" > "$W/tx"
+    cat /proc/sys/kernel/random/boot_id > "$W/arm_boot"
     "$HG" rollback --state-dir "$ST" "$tx" --unattended expired --dry-run "$@" > "$W/dry.out" 2>&1
     sync
     setsid bash -c '"$@" > '"$W"'/rb.out 2>&1' rb "$HG" rollback --state-dir "$ST" "$tx" --unattended expired "$@" --test-crash-at before-units --test-crash-mode sysrq < /dev/null > /dev/null 2>&1 &
@@ -102,23 +170,61 @@ crash_rollback() { # ARGS...: the unattended rollback of the newest session, cra
     exit 1
 }
 
-boot_common() { # the boot's journal and the boot units
+# The rollback's transaction (the newest).
+rid_of() { ls "$ST/tx" | sort | tail -n 1; }
+recover_log() { # BOOT: the boot units' lines in that boot
+    journalctl -b "${1//-/}" -u hostgraph-recover.service -u hostgraph-recover-late.service -o cat --no-pager
+}
+
+boot_common() { # both boots: the boot units, their journal, the marks
     timeout 300 systemctl is-system-running --wait > /dev/null 2>&1 || true
-    local bad=0 u
-    for u in hostgraph-recover.service hostgraph-recover-late.service; do
-        echo "$u: result $(systemctl show -p Result --value $u), ran $(systemctl show -p ConditionResult --value $u)"
-        [ "$(systemctl show -p Result --value $u)" = success ] || bad=1
-    done
-    journalctl -b -u hostgraph-recover.service -u hostgraph-recover-late.service -o cat --no-pager | grep -E "early part|late part|rolled back|units:|skipped" | sed 's/^/  /'
-    if journalctl -b -o cat --no-pager | grep -E "Failed to start" > "$W/failed.txt"; then
-        echo "\"Failed to start\" lines in this boot:"; sed 's/^/  /' "$W/failed.txt"; bad=1
+    local bad=0 u b
+    RID=$(rid_of)
+    CUR=$(cat /proc/sys/kernel/random/boot_id)
+    B1=$(sed -n 's/^boot=//p' "$ST/tx/$RID/rebooted" 2> /dev/null)
+    echo "boots: armed in $(cat "$W/arm_boot"), reboot requested in ${B1:-(none)}, now $CUR"
+    if [ -z "${LATE_HELD:-}" ]; then
+        [ -n "$B1" ] || { echo "no rebooted mark"; bad=1; }
+        [ "$B1" != "$CUR" ] || { echo "this boot is the one that requested the reboot"; bad=1; }
+        [ "$B1" != "$(cat "$W/arm_boot")" ] || { echo "the reboot was requested in the armed boot"; bad=1; }
     fi
-    [ -z "$(ls /var/lib/hostgraph/pending 2> /dev/null)" ] || { echo "pending marker left"; bad=1; }
-    local rid; rid=$(ls "$ST/tx" | sort | tail -n 1)
-    python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print("rollback", m["status"], "exit", m.get("exit_code"), "resumes", m.get("resumes"))' "$ST/tx/$rid/meta.json"
-    grep -q '^outcome=done' "$ST/tx/$rid/early" || { echo "early mark: $(tr '\n' ' ' < "$ST/tx/$rid/early" 2> /dev/null)"; bad=1; }
-    rd=$(systemctl show -p ExecMainExitTimestampMonotonic --value hostgraph-recover.service)
-    echo "early part ended at ${rd}us (monotonic); systemd-analyze: $(systemd-analyze 2> /dev/null | head -n 1)"
+    for u in hostgraph-recover.service hostgraph-recover-late.service; do
+        echo "$u (this boot): result $(systemctl show -p Result --value $u), ran $(systemctl show -p ConditionResult --value $u)"
+    done
+    [ "$(systemctl show -p Result --value hostgraph-recover.service)" = "${WANT_EARLY:-success}" ] || { echo "early unit result is not ${WANT_EARLY:-success}"; bad=1; }
+    if [ -n "${LATE_HELD:-}" ]; then
+        [ "$(systemctl show -p ConditionResult --value hostgraph-recover-late.service)" = no ] || { echo "the held late unit ran"; bad=1; }
+    else
+        [ "$(systemctl show -p Result --value hostgraph-recover-late.service)" = "${WANT_LATE:-success}" ] || { echo "late unit result is not ${WANT_LATE:-success}"; bad=1; }
+    fi
+    for b in $B1 $CUR; do
+        if [ "$b" = "$CUR" ]; then echo "this boot (B2):"; else echo "boot $b (B1):"; fi
+        # Every boot of the case ran the boot units (an empty journal would
+        # pass every negative check below).
+        recover_log "$b" | grep -q . || { echo "  no journal lines of the boot units in boot $b"; bad=1; }
+        recover_log "$b" | grep -E "early part|late part|rolled back|units:|skipped|boot:|reboot|forced|time ran out|SIGTERM" | sed 's/^/  /'
+        # R1, R3: no unit call by the boot parts, the links as files only.
+        if recover_log "$b" | grep -E '^units: (stopped|started|restarted|reloaded|enabled|disabled|masked|unmasked|daemon-reload|reset)' | grep -v ' as files ' > "$W/calls.txt"; then
+            echo "  a unit call by the boot parts:"; sed 's/^/    /' "$W/calls.txt"; bad=1
+        fi
+        if journalctl -b "${b//-/}" -o cat --no-pager | grep -E "Failed to start" | grep -v "${ALLOW_FAILED:-^$}" > "$W/failed.txt"; then
+            echo "  \"Failed to start\" lines:"; sed 's/^/    /' "$W/failed.txt"; bad=1
+        fi
+    done
+    if [ -n "${LATE_HELD:-}" ]; then
+        [ -n "$(ls /var/lib/hostgraph/pending 2> /dev/null)" ] || { echo "no pending marker with the late part held"; bad=1; }
+    else
+        [ -z "$(ls /var/lib/hostgraph/pending 2> /dev/null)" ] || { echo "pending marker left"; bad=1; }
+    fi
+    python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print("rollback", m["status"], "exit", m.get("exit_code"), "resumes", m.get("resumes"), "reboot", m.get("reboot"))' "$ST/tx/$RID/meta.json"
+    echo "early mark: $(tr '\n' ' ' 2> /dev/null < "$ST/tx/$RID/early")"
+    echo "files_done: $(tr '\n' ' ' 2> /dev/null < "$ST/tx/$RID/files_done")"
+    echo "rebooted: $(tr '\n' ' ' 2> /dev/null < "$ST/tx/$RID/rebooted")"
+    [ -f "$ST/tx/$RID/needs_person" ] && echo "needs_person: $(tr '\n' ' ' < "$ST/tx/$RID/needs_person")"
+    if [ -n "${WANT_OUTCOME:-}" ]; then
+        grep -q "^outcome=$WANT_OUTCOME" "$ST/tx/$RID/early" || { echo "early mark outcome is not $WANT_OUTCOME"; bad=1; }
+    fi
+    echo "systemd-analyze: $(systemd-analyze 2> /dev/null | head -n 1)"
     return $bad
 }
 
@@ -129,11 +235,46 @@ arm)
     mkdir -p "$W"
     echo "$what" > /var/tmp/hg-split-mode
     case $what in
-    ssh)
+    ssh | hang-slow | hang-kill | hang-held)
         prep_ssh
         "$HG" trace --state-dir "$ST" -- sh -c "mkdir -p $SD/$SOCK.d && printf '[Socket]\nListenStream=\nListenStream=127.0.0.1:2223\n' > $SD/$SOCK.d/port.conf && systemctl daemon-reload && systemctl restart $SOCK" > "$W/session.out" 2>&1 || { cat "$W/session.out"; die "session"; }
         sshc 2223 true || die "the test sshd does not answer on 2223 after the session"
         listening 2222 && die "2222 still listening after the session"
+        case $what in
+        ssh) crash_rollback "${TESTSSH[@]}" ;;
+        hang-slow) crash_rollback "${TESTSSH[@]}" --test-early-slow 80000 ;;
+        hang-kill) crash_rollback "${TESTSSH[@]}" --test-early-hang 1 ;;
+        hang-held)
+            # The late unit does not run at the next boot (a false
+            # condition), so that boot shows the early part's mark alone.
+            mkdir -p "$(dirname "$HOLD")"
+            printf '[Unit]\nConditionPathExists=/nonexistent/hgt-split-hold\n' > "$HOLD"
+            crash_rollback "${TESTSSH[@]}" --test-early-hang 1
+            ;;
+        esac
+        ;;
+    recheck-session | recheck-other)
+        prep_ssh
+        prep_rw
+        cp "$CFG" "$W/cfg.orig"
+        echo pre-1 > "$TD/pre"
+        # The scratch file first: reverse replay puts the config back
+        # before it, so a slow step follows the config's (the rewriter
+        # meets the config already back).
+        if [ $what = recheck-other ]; then
+            systemctl enable $RW 2> /dev/null || die "cannot enable $RW"
+            "$HG" trace --state-dir "$ST" -- sh -c "echo pre-2 > $TD/pre && echo 'Banner $TD/banner' >> $CFG" > "$W/session.out" 2>&1 || { cat "$W/session.out"; die "session"; }
+        else
+            "$HG" trace --state-dir "$ST" -- sh -c "echo pre-2 > $TD/pre && echo 'Banner $TD/banner' >> $CFG && systemctl enable $RW 2> /dev/null" > "$W/session.out" 2>&1 || { cat "$W/session.out"; die "session"; }
+        fi
+        systemctl is-active --quiet $RW && die "$RW runs before the boot"
+        crash_rollback "${TESTSSH[@]}" --test-early-slow 3000
+        ;;
+    mask)
+        prep_ssh
+        "$HG" trace --state-dir "$ST" -- sh -c "systemctl mask --now $SOCK 2> /dev/null" > "$W/session.out" 2>&1 || { cat "$W/session.out"; die "session"; }
+        [ "$(systemctl is-enabled $SOCK 2> /dev/null)" = masked ] || die "the session did not mask $SOCK"
+        listening 2222 && die "2222 still listening after the mask"
         crash_rollback "${TESTSSH[@]}"
         ;;
     fw)
@@ -142,26 +283,132 @@ arm)
         nft list table inet hgtfw > /dev/null || die "the session's unit did not load the table"
         crash_rollback
         ;;
-    *) die "arm ssh|fw" ;;
+    netplan | netplan-slow)
+        command -v netplan > /dev/null && [ -x /usr/lib/systemd/system-generators/netplan ] || die "no netplan generator"
+        ip link show $DUMMY > /dev/null 2>&1 && die "$DUMMY exists before the test"
+        printf 'network:\n  version: 2\n  dummy-devices:\n    %s:\n      addresses: [10.254.254.1/32]\n' $DUMMY > "$W/np.yaml"
+        # The file must not break the host's own configuration: the whole
+        # /etc/netplan with it, generated in a scratch root first.
+        rm -rf "$W/root" && mkdir -p "$W/root/etc/netplan" && cp -a /etc/netplan/. "$W/root/etc/netplan/"
+        install -m 600 "$W/np.yaml" "$W/root/etc/netplan/${NP##*/}"
+        netplan generate --root-dir "$W/root" > "$W/np-gen.out" 2>&1 || { cat "$W/np-gen.out"; die "netplan generate in the scratch root failed"; }
+        ls "$W/root/run/systemd/network/" | grep -q "$DUMMY" || die "netplan generated nothing for $DUMMY"
+        "$HG" trace --state-dir "$ST" -- sh -c "install -m 600 $W/np.yaml $NP" > "$W/session.out" 2>&1 || { cat "$W/session.out"; die "session"; }
+        if [ $what = netplan ]; then crash_rollback; else crash_rollback --test-early-slow 80000; fi
+        ;;
+    *) die "arm ssh|fw|hang-slow|hang-kill|hang-held|recheck-session|recheck-other|mask|netplan|netplan-slow" ;;
     esac
+    ;;
+next)
+    # hang-kill, after its first boot was checked: the late unit may run
+    # again; reboot (the second boot of the case).
+    [ "$(cat /var/tmp/hg-split-mode)" = hang-held ] || die "next: only after hang-held's first boot"
+    rm -f "$HOLD"; rmdir "$(dirname "$HOLD")" 2> /dev/null || true
+    echo hang-held-2 > /var/tmp/hg-split-mode
+    sync
+    systemctl reboot
+    ;;
+ready)
+    # Booted, and no reboot of the rollback under way (its `rebooted`
+    # mark is this boot's while its marker is there).
+    st=$(timeout 10 systemctl is-system-running --wait 2> /dev/null) || true
+    case $st in running | degraded) ;; *) echo "not ready: $st"; exit 3 ;; esac
+    rid=$(rid_of)
+    if [ "$(sed -n 's/^boot=//p' "$ST/tx/$rid/rebooted" 2> /dev/null)" = "$(cat /proc/sys/kernel/random/boot_id)" ] &&
+        [ -n "$(ls /var/lib/hostgraph/pending 2> /dev/null)" ]; then
+        echo "not ready: the rollback's reboot is under way"; exit 3
+    fi
+    echo "ready: boot $(cat /proc/sys/kernel/random/boot_id), up $(cut -d' ' -f1 /proc/uptime) s"
     ;;
 check)
     what=$(cat /var/tmp/hg-split-mode)
     bad=0
-    boot_common || bad=1
     case $what in
-    ssh)
+    hang-slow | netplan-slow) WANT_OUTCOME=timeout ;;
+    # The early part was killed in B1 (its unit failed there).
+    hang-kill) WANT_OUTCOME=timeout ALLOW_FAILED="hostgraph-recover.service" ;;
+    hang-held) WANT_OUTCOME=timeout WANT_EARLY=timeout LATE_HELD=1 ALLOW_FAILED="hostgraph-recover.service" ;;
+    hang-held-2) WANT_OUTCOME=timeout ALLOW_FAILED="hostgraph-recover.service" ;;
+    # `.second`: exit 4 (with exceptions), the late unit's result exit-code.
+    recheck-other) WANT_LATE=exit-code ALLOW_FAILED="hostgraph-recover-late.service" ;;
+    esac
+    boot_common || bad=1
+    ssh_back() {
         listening 2222 || { echo "2222 not listening"; bad=1; }
         listening 2223 && { echo "2223 listening (the drop-in is back?)"; bad=1; }
         [ ! -e $SD/$SOCK.d/port.conf ] || { echo "the drop-in is still there"; bad=1; }
         sshc 2222 true || { echo "the test sshd does not answer on 2222"; bad=1; }
+    }
+    socket_in_b1() { # what the test socket did in B1
+        echo "test socket in B1: $(journalctl -b "${B1//-/}" -u $SOCK -o cat --no-pager | tr '\n' ';')"
+    }
+    case $what in
+    ssh)
+        ssh_back
+        socket_in_b1
+        journalctl -b "${B1//-/}" -u $SOCK -o cat --no-pager | grep -q "Listening" && { echo "the socket started in B1"; bad=1; }
+        ;;
+    hang-slow | hang-kill | hang-held-2)
+        ssh_back
+        socket_in_b1
+        case $what in
+        hang-slow) recover_log "$B1" | grep -q "time ran out" || { echo "the early part's time did not run out in B1"; bad=1; } ;;
+        hang-kill) recover_log "$B1" | grep -q "SIGTERM, the early unit's start timeout" || { echo "no SIGTERM line in B1"; bad=1; } ;;
+        hang-held-2) recover_log "$B1" | grep -q "early part skipped (the early part timed out at an earlier boot" || { echo "the early part was not skipped in B1"; bad=1; } ;;
+        esac
+        recover_log "$B1" | grep -q "the machine reboots once" || { echo "no reboot line from the late part in B1"; bad=1; }
+        ;;
+    hang-held)
+        recover_log "$CUR" | grep -q "SIGTERM, the early unit's start timeout" || { echo "no SIGTERM line from the handler"; bad=1; }
+        grep -qx 'starts=1' "$ST/tx/$RID/early" || { echo "early mark: not starts=1"; bad=1; }
+        listening 2223 || { echo "2223 not listening (the session's drop-in should still be there)"; bad=1; }
+        [ $bad = 0 ] && echo "first boot as expected: run 'split.sh next' (removes the hold, reboots)"
+        ;;
+    recheck-session | recheck-other)
+        listening 2222 || { echo "2222 not listening"; bad=1; }
+        [ -e "$W/rw-$B1.done" ] || { echo "$RW did not rewrite the config in B1"; bad=1; }
+        echo "rewrites in boots: $(cd "$W" && ls rw-*.done 2> /dev/null | tr '\n' ' ')"
+        [ "$(cat "$TD/pre")" = pre-1 ] || { echo "the scratch file is not back"; bad=1; }
+        recover_log "$B1" | grep -F "$CFG" | sed 's/^/  B1: /'
+        recover_log "$CUR" | grep -F "$CFG" | sed 's/^/  B2: /'
+        recover_log "$B1" | grep -F "$CFG" | grep -q "forced" || { echo "the late part of B1 did not force the config"; bad=1; }
+        sha=$(sha256sum < "$W/rw-$B1.content" | cut -c1-64)
+        [ -f "$ST/tx/$RID/undo/${sha:0:2}/$sha" ] || { echo "B1's rewrite is not in undo/ ($sha)"; bad=1; }
+        grep -q '^Banner' "$CFG" && { echo "the rewrite is still there"; bad=1; }
+        cmp -s "$CFG" "$W/cfg.orig" || { echo "the config is not as before the session"; bad=1; }
+        rex=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("exit_code"))' "$ST/tx/$RID/meta.json")
+        if [ $what = recheck-session ]; then
+            [ ! -e "$W/rw-$CUR.done" ] || { echo "$RW ran in B2 (its link should be gone)"; bad=1; }
+            [ "$rex" = 0 ] || { echo "rollback exit $rex, want 0"; bad=1; }
+        else
+            [ -e "$W/rw-$CUR.done" ] || { echo "$RW did not run in B2"; bad=1; }
+            recover_log "$CUR" | grep -q "boot: a file changed again in this boot, after the rollback's one reboot" || { echo "no '.second' line in B2"; bad=1; }
+            [ "$rex" = 4 ] || { echo "rollback exit $rex, want 4"; bad=1; }
+            grep -qx 'reason=reboot' "$ST/tx/$RID/needs_person" 2> /dev/null || { echo "no needs_person"; bad=1; }
+        fi
+        ;;
+    netplan | netplan-slow)
+        [ ! -e $NP ] || { echo "$NP is still there"; bad=1; }
+        echo "  B1: networkd lines: $(journalctl -b "${B1//-/}" -u systemd-networkd.service -o cat --no-pager | grep -c .); lines naming $DUMMY: $(journalctl -b "${B1//-/}" -o cat --no-pager | grep -c "$DUMMY")"
+        ls /run/systemd/network/ | sed 's/^/  run\/systemd\/network: /'
+        if ip link show $DUMMY > /dev/null 2>&1; then
+            echo "$DUMMY exists in B2: $(ip -br addr show $DUMMY)"; bad=1
+        else
+            echo "$DUMMY does not exist in B2"
+        fi
+        ;;
+    mask)
+        ssh_back
+        [ "$(systemctl is-enabled $SOCK 2> /dev/null)" = enabled ] || { echo "$SOCK: $(systemctl is-enabled $SOCK 2>&1), want enabled"; bad=1; }
         ;;
     fw)
         nft list table inet hgtfw > /dev/null 2>&1 && { echo "table inet hgtfw exists"; bad=1; }
         [ ! -e $SD/$FW ] && [ ! -L $SD/multi-user.target.wants/$FW ] || { echo "the unit or its link is still there"; bad=1; }
-        if journalctl -b -o cat --no-pager | grep -E "(Starting|Started|Finished) .*(hgt-fw|test firewall table)" > "$W/fw.txt"; then
-            echo "the session's unit ran in this boot:"; sed 's/^/  /' "$W/fw.txt"; bad=1
-        fi
+        for b in $B1 $CUR; do
+            if journalctl -b "${b//-/}" -o cat --no-pager | grep -E "(Starting|Started|Finished) .*(hgt-fw|test firewall table)" > "$W/fw.txt"; then
+                echo "the session's unit ran in boot $b:"; sed 's/^/  /' "$W/fw.txt"; bad=1
+            fi
+        done
         ;;
     esac
     [ $bad = 0 ] && echo "PASS $what" || echo "FAIL $what"
@@ -205,6 +452,6 @@ cleanup)
     cleanup
     ;;
 *)
-    die "usage: split.sh arm ssh|fw | check | reload | cleanup"
+    die "usage: split.sh arm ssh|fw|mask|netplan|netplan-slow|hang-slow|hang-kill|hang-held|recheck-session|recheck-other | ready | check | next | reload | cleanup"
     ;;
 esac

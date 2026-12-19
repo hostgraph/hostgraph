@@ -486,8 +486,15 @@ so a unit that hangs there cannot hold the boot.
 1. The file plan, with its own deadline: 75 s after `recover` started
    (CLOCK_MONOTONIC). At the deadline the steps batched so far finish,
    then it stops; a rollback not started by then is left to the late part.
-2. Its mark `files_done` (this boot's id, CLOCK_MONOTONIC now), durable,
-   when the plan ran to its end.
+2. Its mark `files_done` (this boot's id, CLOCK_MONOTONIC now, and the
+   units the rollback stops or disables that have run in this boot),
+   durable, when the plan ran to its end. Those units are recorded
+   because the calls that follow (a stop, a disable, the reload) can
+   make systemd unload them: a unit loaded again reads as never started
+   in this boot (seen at a boot on systemd 259: a session unit, stopped
+   and disabled by the early part, `InactiveExitTimestampMonotonic` 0
+   in the late part). The question is one `systemctl show`, the first
+   of the calls of 3. and within their 30 s.
 3. Calls to systemd that never wait, each within 5 s (`daemon-reload`
    10 s), all within 30 s (and the deadline), in this order (checked at
    a boot on systemd 255 and 259: `docs/notes.md` -> Dummy-unit check):
@@ -508,9 +515,13 @@ Its attempt mark `early` (boot id, `starts`, `outcome`: `none`, `done`,
 `timeout`) is written, durable, before it acts. **The retry rule**
 (`src/rollback/bootsplit.zig`): an attempt that timed out is not run
 early again (a hang repeats); one without an outcome (a power loss, a
-crash, the unit's own timeout) is retried once at the next boot and
-skipped the second time; one that finished in this boot is not run
-again in it. A skipped early part is reported; the late part does it
+crash, a SIGKILL) is retried once at the next boot and skipped the
+second time; one that finished in this boot is not run again in it.
+Timed out is the early part's own deadline (75 s) or the unit's start
+timeout: systemd's SIGTERM at 90 s finds a handler that writes
+`outcome=timeout` (durably) and ends the process (exit 143), so a hard
+hang costs one boot 90 s, not two. A SIGTERM sooner than 80 s after
+`recover` started is a shutdown or a person: the mark stays `none`. A skipped early part is reported; the late part does it
 all. When the early unit was written by an older binary and there is no
 late unit, the early part installs it (durably), reloads and queues it
 (`start --no-block`).
@@ -531,13 +542,23 @@ late unit, the early part installs it (durably), reloads and queues it
   resume, the reinstall, the dpkg checks, the reports. The same rule
   decides restarts for files the early part (or an earlier boot) put
   back; files the late part puts back itself restart what they affect.
+  When file steps are left for the late part (the early part was cut
+  short or skipped), the access restarts come after them instead:
+  right after the reload that follows the files, before every other
+  unit call, so an access unit restarts once, with all its files back.
+- Without the binary, the late unit runs `rollback.sh --pending`: it
+  restarts each active unit behind a file this run put back (the
+  units and their plan steps are written into the script when it is
+  generated; services, and sockets for their own unit file or
+  drop-in), with `--no-block`.
 - A step the early part did that is not as it left it: only the times
   differ from the original (a file rewritten with the same content):
   done, times left as they are. Anything else is "changed after the
   rollback put it back", left as it is and reported, never a reason to
   stop; forced only for an access object and only when a unit of the
   session (one the rollback stops or disables) ran with the session's
-  state in this boot (the change may be the session's).
+  state in this boot (the change may be the session's): `files_done`
+  names it, or it left the inactive state before `files_done`'s time.
 
 ### Skipping recovery for one boot
 
@@ -951,7 +972,9 @@ units when it stops on a conflict) and after the pending marker:
    done: its links changed after the session");
 8. start units the session stopped ("active before the session"), if
    inactive;
-9. restart active services a restored file affects: its unit file or a
+9. restart active services a restored file affects, and active sockets
+   whose own unit file or drop-in went back (a socket reads its
+   `Listen*` only when it starts): its unit file or a
    drop-in ("its unit file or a drop-in changed"), its `ExecStart*`,
    `ExecReload`, `EnvironmentFiles`, `WorkingDirectory`,
    `RootDirectory`, a file below its `ConfigurationDirectory` or
@@ -1000,20 +1023,24 @@ session wrote in `/run` (the `run-config` class, `docs/path-classes.md`)
 is put back only in the same boot: after a reboot its steps count as
 done ("the reboot since the session discarded its changes in /run").
 
-**At boot** (`recover --boot`, `rollback.sh --pending`): the boot unit runs
-before `sysinit.target`; starts and stops are queued with `--no-block`
-(the jobs run after it), and nothing is restarted (services start after
-it, with the files put back). A unit whose enablement goes off is
-stopped even while inactive: the boot transaction, computed from the
-session's links, may have queued its start, and the stop job replaces it.
-After a reboot but not at boot, affected services are restarted: they
-started with the session's files.
+**At boot**, the early part (`recover --boot`) runs before
+`sysinit.target`; starts and stops are queued with `--no-block` (the
+jobs run after it), and nothing is restarted (services start after it,
+with the files put back). A unit whose enablement goes off is stopped
+even while inactive: the boot transaction, computed from the session's
+links, may have queued its start, and the stop job replaces it. The
+late part (`recover --late`, or `rollback.sh --pending` without the
+binary) runs after `basic.target`, when services may already run with
+the session's files: it restarts them (The boot split). After a reboot
+but not at boot, affected services are restarted: they started with the
+session's files.
 
 **`rollback.sh`** does the same with data decided when it is written (at
 session end, against the session's end state): the actions in order, the
 links each enablement expects (checked with `readlink`), the restart
-candidates, the session's boot id and the `run-config` steps. It restarts
-only after it ran file steps itself. It needs `systemctl` and PID 1 to be
+candidates with the plan steps behind each, the session's boot id and
+the `run-config` steps. It restarts only after it ran file steps itself;
+with `--pending` (the late unit) only a unit one of whose steps it ran. It needs `systemctl` and PID 1 to be
 systemd, else it says "units: not handled".
 
 Its restart candidates are narrower than the binary's (item 9), so that

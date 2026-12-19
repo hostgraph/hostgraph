@@ -31,6 +31,7 @@ install)
 rm -rf /etc/ufw.hg-heal && cp -a $W/etc-ufw /etc/ufw.hg-heal && rm -rf /etc/ufw && mv /etc/ufw.hg-heal /etc/ufw
 date -u >> $W/healed-at-boot
 rm -f $D/sysinit.target.wants/$U $D/$U
+rmdir $D/sysinit.target.wants 2> /dev/null || true
 sync
 EOF
     # After hostgraph-recover.service: a rollback it resumes puts /etc/ufw
@@ -54,6 +55,7 @@ EOF
     ;;
 remove)
     rm -f $D/sysinit.target.wants/$U $D/$U
+    rmdir $D/sysinit.target.wants 2> /dev/null || true
     sync
     ;;
 *)

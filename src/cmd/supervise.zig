@@ -8,6 +8,9 @@ const session = @import("../supervisor/session.zig");
 const control = @import("../supervisor/control.zig");
 const shellrc = @import("../supervisor/shellrc.zig");
 const FsyncPolicy = @import("../capture/capture.zig").FsyncPolicy;
+const arm = @import("../try/arm.zig");
+const arming = @import("../try/arming.zig");
+const login = @import("../try/login.zig");
 
 pub const usage_trace =
     \\  hostgraph trace [OPTIONS] -- COMMAND [ARGS...]
@@ -15,6 +18,11 @@ pub const usage_trace =
     \\      OPTIONS: --state-dir DIR, --max-copy-size BYTES[K|M|G],
     \\               --fsync group|all, --fsync-interval MS, --landlock,
     \\               --risk-zone DIR (repeatable; default /etc; none: no pre-copy)
+    \\  hostgraph try --confirm DUR [OPTIONS] [--idle DUR] [--max-duration DUR]
+    \\                [--no-keepalive] [-- COMMAND [ARGS...]]
+    \\                                 as trace (a shell, as begin, without COMMAND),
+    \\                                 rolled back unless confirmed within DUR (90s,
+    \\                                 5m, 1h) of the end or of a lost connection
     \\
 ;
 
@@ -75,8 +83,85 @@ fn shellFromEnv(gpa: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8) sess
     return .{ .path = path, .kind = shellrc.kindOf(path) };
 }
 
+/// `hostgraph try`: the try options, the refusals (D12), then a trace or
+/// a shell session armed before its command starts (session.zig, arming).
+pub fn mainTry(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) u8 {
+    refuseNested();
+    var rest: std.ArrayList([*:0]const u8) = .empty;
+    var o: arming.Opts = .{ .confirm_ms = 0, .shell = true };
+    var idle_given = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = std.mem.span(args[i]);
+        if (std.mem.eql(u8, a, "--")) {
+            o.shell = false;
+            rest.appendSlice(gpa, args[i..]) catch die("out of memory", .{});
+            break;
+        } else if (std.mem.eql(u8, a, "--confirm") or std.mem.eql(u8, a, "--idle") or std.mem.eql(u8, a, "--max-duration")) {
+            i += 1;
+            if (i >= args.len) die("{s} needs a duration (90s, 5m, 1h)", .{a});
+            const v = std.mem.span(args[i]);
+            const ms = arm.parseDur(v) orelse die("{s} {s}: not a duration (90s, 5m, 1h, 1h30m)", .{ a, v });
+            if (std.mem.eql(u8, a, "--confirm")) {
+                if (ms < 30_000 or ms > 24 * 3_600_000) die("--confirm must be between 30s and 24h", .{});
+                o.confirm_ms = ms;
+            } else if (std.mem.eql(u8, a, "--idle")) {
+                if (ms < 60_000) die("--idle must be at least 1m", .{});
+                o.idle_ms = ms;
+                idle_given = true;
+            } else {
+                if (ms < 60_000) die("--max-duration must be at least 1m", .{});
+                o.max_ms = ms;
+            }
+        } else if (std.mem.eql(u8, a, "--no-keepalive")) {
+            o.keepalive = false;
+        } else if (std.mem.eql(u8, a, "--test-no-watcher")) {
+            o.test_no_watcher = true;
+        } else if (std.mem.eql(u8, a, "--check") or std.mem.eql(u8, a, "--checks")) {
+            die("{s}: health checks are not there yet (phase 3 step 6)", .{a});
+        } else {
+            rest.append(gpa, args[i]) catch die("out of memory", .{});
+        }
+    }
+    if (o.confirm_ms == 0) die("try needs --confirm DUR (90s, 5m, 1h)\nusage:\n{s}", .{usage_trace});
+    // systemd runs the watcher and the backstop.
+    var cb: [64]u8 = undefined;
+    const comm = std.mem.trimEnd(u8, sys.readFile("/proc/1/comm", &cb) catch "", "\n");
+    if (!std.mem.eql(u8, comm, "systemd")) die("try needs systemd as PID 1 (PID 1 is {s}): its watcher is a systemd unit", .{comm});
+    // One try at a time: expiries never chain into each other's conflicts.
+    const armed = arm.list(gpa, arm.ARMED_DIR) catch &.{};
+    if (armed.len > 0) die("try {s} is waiting for confirmation: confirm it (hostgraph confirm {s}) or let it roll back first", .{ control.shortId(armed[0]), control.shortId(armed[0]) });
+    if (o.shell) {
+        if (!idle_given) o.idle_ms = 30 * 60_000;
+        // A shell without the typed-line hooks (not bash) or without a
+        // terminal has no idle limit: refused without a maximum duration.
+        const sh = shellFromEnv(gpa, envp);
+        if (o.max_ms == 0) {
+            if (sh.kind != .bash) die("try: {s} has no typed-line hooks (bash has): give --max-duration DUR", .{sh.path});
+            if (!sys.isatty(0)) die("try: no terminal: give --max-duration DUR", .{});
+        }
+    } else if (o.max_ms == 0) o.max_ms = 3_600_000;
+    // R5: a rollback at boot reboots once when the files are back, only
+    // when no disk waits for a typed passphrase. Said once, here.
+    {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        if (@import("rollback.zig").passphraseWhy(arena.allocator())) |why|
+            sys.stderrPrint("hostgraph: try: a rollback at boot will not reboot by itself here ({s}): it would wait for a person\n", .{why});
+    }
+    const l = arming.findLogin(gpa);
+    o.login = l.login;
+    o.login_peer = l.peer;
+    o.tty = l.tty;
+    return mainKind(gpa, if (o.shell) .shell else .trace, rest.items, envp, o);
+}
+
 pub fn main(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) u8 {
     refuseNested();
+    return mainKind(gpa, kind, args, envp, null);
+}
+
+fn mainKind(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8, try_opts: ?arming.Opts) u8 {
     var state_dir: []const u8 = "/var/lib/hostgraph";
     var max_copy: u64 = 256 * 1024 * 1024;
     var fsync_policy: FsyncPolicy = .group;
@@ -164,6 +249,7 @@ pub fn main(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
         .envp = envp,
         .part_of = part_of,
         .risk_zones = if (zones_given) zones.items else &.{"/etc"},
+        .try_ = try_opts,
     });
 }
 

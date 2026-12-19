@@ -70,6 +70,9 @@ usage() {
 	say "  --to N|LABEL      only back to checkpoint N (number or label): runs rollback-to-N.sh"
 	say "                    next to rollback.sh"
 	say "  --pending MARKER  finish an interrupted 'hostgraph rollback' (the boot unit's fallback)"
+	say "  --at-boot         with --pending: as the late boot unit runs it (no unit, network or"
+	say "                    kernel-parameter step; the enablement as link files; exit 6: the"
+	say "                    files are back, the machine is to reboot once)"
 	say "exit: 0 done, 1 error (run it again), 2 refused, 3 conflicts (nothing changed),"
 	say "      4 finished with steps skipped, not verified or not fully restored"
 }
@@ -114,19 +117,20 @@ tool_notes() {
 st() {
 	if [ -n "${PFP-}" ] && [ "$1" = "$PFP" ] && [ -n "$PFS" ]; then
 		[ "$PFS" = absent ] && return 1
-		st_parse "$PFS"
+		st_parse "$PFS" "$1"
 		return 0
 	fi
 	[ -e "$1" ] || [ -L "$1" ] || return 1
 	_st=$(stat -c "$STFMT" -- "$1" 2>/dev/null) || return 1
-	st_parse "$_st"
+	st_parse "$_st" "$1"
 }
 
 # The stat format st parses (one line per path).
 STFMT='%f %u %g %s %h %i|%y|%z|%w|%x|%m'
 
+# st_parse LINE PATH: S_* from one line of `stat -c "$STFMT"` for PATH.
 st_parse() {
-	_sp=$1
+	_sp=$1 _sp_p=${2-}
 	_sp_a=${_sp%%|*}
 	_sp=${_sp#*|}
 	S_MT=${_sp%%|*}
@@ -151,6 +155,13 @@ st_parse() {
 	24576) S_KIND=blk ;;
 	*) S_KIND=unknown ;;
 	esac
+	# A symlink's own mount is its directory's: uutils' stat (Ubuntu
+	# 26.04) prints the target's for %m, nothing for a dangling link;
+	# GNU's, and the binary's record, are the link's own.
+	if [ "$S_KIND" = symlink ] && [ -n "$_sp_p" ]; then
+		_sp_d=${_sp_p%/*}
+		S_MNT=$(stat -c %m -- "${_sp_d:-/}" 2>/dev/null) || S_MNT=
+	fi
 	return 0
 }
 
@@ -1201,12 +1212,21 @@ chk_flag() {
 }
 
 check() {
+	check_ "$1"
+	reinst_window
+}
+
+check_() {
 	load "$1"
 	CUR=$1
 	V= WHY= FC=0 TRUST=1 PST= FST= NOTE=
 	# An exchange's verdict also sets where its objects are (XS_N).
 	[ "$K" = exchange ] && TRUST=0
 	if [ -n "$RF" ]; then conflict_ "$RF" 0; return 0; fi
+	if [ -n "$REINSTEPS" ] && in_list "$1" "$REINSTEPS"; then
+		V=done WHY="put back by this rollback's reinstall in an earlier run"
+		return 0
+	fi
 	# Configuration in /run after a reboot: the boot rebuilt /run.
 	if [ "$BOOT_CHANGED" = 1 ] && [ -n "$RCSTEPS" ]; then
 		case " $RCSTEPS " in *" $1 "*)
@@ -1868,6 +1888,7 @@ act_keep() { return 0; }
 # staged (the batch finishes it). Anything but a staged original runs
 # after the batch.
 act() {
+	mark_stepped
 	load "$1"
 	CUR=$1
 	ACT_ERR=
@@ -2316,7 +2337,7 @@ q_identities() {
 		if [ -n "$_qi_r" ]; then
 			_qi_l=${_qi_r%%"$NL"*}
 			case $_qi_r in *"$NL"*) _qi_r=${_qi_r#*"$NL"} ;; *) _qi_r= ;; esac
-			st_parse "$_qi_l"
+			st_parse "$_qi_l" "$_q_t"
 			add_copy "$_q_o"
 		else
 			learn "$_q_t" "$_q_o"
@@ -2393,11 +2414,12 @@ cp_find() {
 # ------------------------------------------------------------ main
 
 main() {
-	DRY=0 MODE=stop PENDING= _m_modes=0 _m_to=0 _m_toarg= NO_UNITS=0
+	DRY=0 MODE=stop PENDING= _m_modes=0 _m_to=0 _m_toarg= NO_UNITS=0 AT_BOOT=0 STEPPED=0 REINSTEPS= REIN_T0= REIN_T1=
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--dry-run) DRY=1 ;;
 		--no-units) NO_UNITS=1 ;;
+		--at-boot) AT_BOOT=1 ;;
 		--skip-conflicts) MODE=skip _m_modes=$((_m_modes + 1)) ;;
 		--force) MODE=force _m_modes=$((_m_modes + 1)) ;;
 		--pending)
@@ -2416,6 +2438,7 @@ main() {
 		shift
 	done
 	[ $_m_modes -le 1 ] || { usage >&2; exit 2; }
+	[ $AT_BOOT = 0 ] || [ -n "$PENDING" ] || { usage >&2; exit 2; }
 	case $0 in */*) _m_here=${0%/*} ;; *) _m_here=. ;; esac
 	# --to: rollback.sh hands over to the checkpoint's own script (its
 	# plan starts at the checkpoint); that script takes only its own.
@@ -2432,6 +2455,7 @@ main() {
 			force) set -- "$@" --force ;;
 			esac
 			[ -n "$PENDING" ] && set -- "$@" --pending "$PENDING"
+			[ $AT_BOOT = 1 ] && set -- "$@" --at-boot
 			exec sh "$_m_here/rollback-to-$CPN.sh" "$@"
 		fi
 		[ "$CPN" = "$TO_N" ] || refuse "${0##*/} rolls back to checkpoint $TO_N only; for checkpoint $CPN run rollback.sh --to $CPN"
@@ -2474,6 +2498,9 @@ main() {
 			[ "$MODE" = stop ] && MODE=skip
 			say "unattended: as the interrupted rollback started (access objects forced)"
 		fi
+		# The rollback's directory: its boot marks (stepped, rebooted).
+		pending_rtx || RTX_DIR=
+		reinst_init
 		# Whatever stops this run from here on (a conflict, a refusal, a
 		# failed step) needs a person: recorded, and the marker removed,
 		# so the boot does not repeat the same stop (pending_exit).
@@ -2618,14 +2645,22 @@ main() {
 			pkg_after
 		fi
 		pkg_left_report
-		# Units without file steps (systemctl enable x), or left by a run
-		# that ended before them.
-		units_run pre
-		net_run
-		sysctl_run net
-		units_run post
-		sysctl_run rest
+		if [ $AT_BOOT = 1 ]; then
+			# At boot (R1, R3): the enablement as link files, nothing else.
+			unit_links
+			sysctl_run rest
+		else
+			# Units without file steps (systemctl enable x), or left by a
+			# run that ended before them.
+			units_run pre
+			net_run
+			sysctl_run net
+			units_run post
+			sysctl_run rest
+		fi
 		[ -n "$PK_BAD" ] || [ -n "$U_BAD" ] || [ -n "$SC_BAD" ] || [ -n "$NET_BAD" ] && _m_rc=4
+		RAN=0 SKIPPED=0 BAD= NOTREST=
+		[ $AT_BOOT = 1 ] && boot_end
 		if [ $_m_rc = 0 ]; then finish_pending finished 0 0 "$_m_done" 0 0; else finish_pending incomplete 4 0 "$_m_done" 0 0; fi
 		exit $_m_rc
 	fi
@@ -2643,12 +2678,15 @@ main() {
 	OVERLAY=0
 	clean_temps
 	blobs_check
-	# Units the session started (and disables): before any file step.
-	units_run pre
-	# The network and the net.* keys: after the unit stops, before the
-	# files (a firewall or route the session changed can cut access).
-	net_run
-	sysctl_run net
+	if [ $AT_BOOT = 0 ]; then
+		# Units the session started (and disables): before any file step.
+		units_run pre
+		# The network and the net.* keys: after the unit stops, before
+		# the files (a firewall or route the session changed can cut
+		# access). At boot none of them (R3).
+		net_run
+		sysctl_run net
+	fi
 	RAN=0 ALREADY=0 SKIPPED=0 _m_n=0 DEV=0 KLAST=
 	while [ $_m_n -lt "$NSTEPS" ]; do
 		progress step $_m_n
@@ -2749,9 +2787,11 @@ main() {
 		printf '%s' "$BAD"
 	fi
 	PK_BAD=
+	# R1: at boot the enablement goes back as link files, after the files.
+	[ $AT_BOOT = 1 ] && unit_links
 	[ "$PKG_DB" = 1 ] && [ -z "$PKG_LEFT" ] && pkg_after
 	pkg_left_report
-	units_run post
+	[ $AT_BOOT = 0 ] && units_run post
 	sysctl_run rest
 	_m_w="rolled back"
 	_m_rc=0
@@ -2760,6 +2800,7 @@ main() {
 		_m_rc=4
 	fi
 	say "$_m_w $SHORT$TO_AT: $RAN step$(plural $RAN) done, $ALREADY already done, $SKIPPED skipped; $VER path$(plural $VER) verified"
+	[ $AT_BOOT = 1 ] && boot_end
 	if [ $_m_rc = 0 ]; then _m_st=finished; else _m_st=incomplete; fi
 	finish_pending $_m_st $_m_rc "$RAN" "$ALREADY" "$SKIPPED" "$VER"
 	exit $_m_rc
@@ -2780,6 +2821,8 @@ verify() {
 		_vf_n=$((_vf_n + 1))
 		_vf_rc=0
 		[ "$BOOT_CHANGED" = 1 ] && case " $RCSTEPS " in *" $((_vf_n - 1)) "*) _vf_rc=1 ;; esac
+		# The reinstall's result: not the original's to compare.
+		[ -n "$REINSTEPS" ] && in_list $((_vf_n - 1)) "$REINSTEPS" && _vf_rc=1
 		for _vf_x in $_vf_o $_vf_y; do
 			case $_vf_v in ran | done | forced) [ $_vf_rc = 0 ] || eval "VOK_$_vf_x=0" ;; *) eval "VOK_$_vf_x=0" ;; esac
 			case $_vf_k in restore | recreate | replace) eval "VCC_$_vf_x=1" ;; esac
@@ -2803,6 +2846,7 @@ verify() {
 		s_$_vf_n
 		_vf_p=$JP _vf_o=$JO
 		case $_vf_v in ran | forced) ;; done) [ -z "$_vf_w" ] || continue ;; *) continue ;; esac
+		[ -n "$REINSTEPS" ] && in_list "$_vf_n" "$REINSTEPS" && continue
 		[ $HAVE_NS = 1 ] || continue
 		ob "$_vf_o"
 		[ -n "$OTMTS" ] || continue
@@ -2820,6 +2864,7 @@ verify() {
 		case $_vf_v in ran | done | forced) ;; *) continue ;; esac
 		# run-config after a reboot: not put back, not checked.
 		[ "$BOOT_CHANGED" = 1 ] && case " $RCSTEPS " in *" $((_vf_n - 1)) "*) continue ;; esac
+		[ -n "$REINSTEPS" ] && in_list $((_vf_n - 1)) "$REINSTEPS" && continue
 		look "$_vf_p" 0 || continue
 		if holds "$_vf_o"; then bad "$_vf_p" "still there"; else VER=$((VER + 1)); fi
 	done
@@ -2882,7 +2927,7 @@ dpkg_busy() {
 # at boot (--pending: maintainer scripts expect a running system), then
 # runs dpkg --audit. PK_BAD: something is not as before the session.
 pkg_after() {
-	PK_REIN=
+	PK_REIN= _pk_t0=
 	command -v dpkg > /dev/null 2>&1 || return 0
 	_pk_n=0
 	while [ $_pk_n -lt "$NPK" ]; do
@@ -2902,17 +2947,14 @@ pkg_after() {
 			PK_BAD=1
 			continue
 		fi
-		if [ -n "$PENDING" ]; then
-			say "packages: $PKN $PKV: not reinstalled at boot ($PKP was not saved); to repair: $_pk_cmd"
-			PK_BAD=1
-			continue
-		fi
 		_pk_s=$(sha256sum < "$_pk_deb" 2> /dev/null) || _pk_s=
 		if [ "${_pk_s%% *}" != "$PKS" ]; then
 			say "packages: $PKN $PKV: the kept .deb changed since the session; to repair: apt-get install --reinstall $PKN=$PKV"
 			PK_BAD=1
 			continue
 		fi
+		mark_stepped
+		[ -n "$_pk_t0" ] || _pk_t0=$(date -u '+%Y-%m-%d %H:%M:%S.%N +0000')
 		if DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold --force-confdef "$_pk_deb" > /dev/null 2>&1 < /dev/null; then
 			say "packages: $PKN $PKV reinstalled from $_pk_deb ($PKP was not saved)"
 			PK_REIN="$PK_REIN $PKN:$PKA"
@@ -2921,6 +2963,7 @@ pkg_after() {
 			PK_BAD=1
 		fi
 	done
+	[ -n "$PK_REIN" ] && reinst_mark "$_pk_t0" "$(date -u '+%Y-%m-%d %H:%M:%S.%N +0000')"
 	pkg_skipped
 	_pk_a=$(dpkg --audit 2>&1)
 	if [ -n "$_pk_a" ]; then
@@ -3003,19 +3046,10 @@ past() {
 	esac
 }
 
-# unit_do VERB [OPTION]: systemctl VERB [OPTION] UN, reported. Early in
-# boot (--pending) nothing waits for a job.
-# unit_absent UNIT: systemd has no unit file for it (LoadState
-# not-found): if inactive, no start job is pending either, and a stop
-# fails ("not loaded").
-unit_absent() {
-	[ "$(systemctl show -p LoadState --value -- "$1" 2>/dev/null < /dev/null)" = not-found ]
-}
-
+# unit_do VERB [OPTION]: systemctl VERB [OPTION] UN, reported.
 unit_do() {
 	_ud_v=$1
 	shift
-	[ -n "$PENDING" ] && case $_ud_v in stop | start) set -- --no-block "$@" ;; esac
 	if _ud_o=$(systemctl "$_ud_v" "$@" -- "$UN" 2>&1 < /dev/null); then
 		say "units: $(past "$_ud_v") $UN ($UR)"
 		return 0
@@ -3136,15 +3170,14 @@ sysctl_run() {
 	[ "$NSC" -gt 0 ] || [ "$NSCL" -gt 0 ] || return 0
 	if [ "$BOOT_CHANGED" = 1 ]; then
 		[ "$1" = net ] && return 0
-		# At boot (the boot unit's fallback) systemd-sysctl has yet to
-		# apply the files: no values to report.
-		case $(systemctl is-system-running 2> /dev/null) in
-		initializing | starting)
-			say "sysctl: the host rebooted since the session: runtime values were reset; the restored files apply at boot (systemd-sysctl runs after the recovery)"
-			return 0
-			;;
-		esac
-		say "sysctl: the host rebooted since the session: values are not written back; the restored files apply at the next boot ('sysctl --system' applies them now)"
+		# The restored files applied at boot only if this boot started
+		# after the rollback had put them back (its reboot, R2) and no file
+		# changed since.
+		if [ -n "${RTX_DIR:-}" ] && [ -f "$RTX_DIR/rebooted" ] && [ "$(mark_boot rebooted)" != "$_m_boot" ] && [ "$(mark_boot stepped)" != "$_m_boot" ]; then
+			say "sysctl: the host rebooted since the session: runtime values were reset; this boot started after the rollback had put the files back, and they applied"
+		else
+			say "sysctl: the host rebooted since the session: runtime values were reset and are not written back; the restored files apply at the next boot ('sysctl --system' applies them now)"
+		fi
 		_sc_n=0
 		while [ $_sc_n -lt "$NSC" ]; do
 			sc_$_sc_n
@@ -3564,11 +3597,9 @@ units_run() {
 		reset-failed) unit_do reset-failed ;;
 		stop)
 			# After a reboot only a unit whose file goes (UA): the boot may
-			# have started it from the session's links; at boot its start
-			# job may still be queued while it is inactive.
+			# have started it from the session's links.
 			[ "$BOOT_CHANGED" = 1 ] && [ "$UA" = 0 ] && continue
-			{ [ "$BOOT_CHANGED" = 1 ] && [ -n "$PENDING" ] && ! unit_absent "$UN"; } ||
-				systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || continue
+			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || continue
 			unit_do stop
 			;;
 		start)
@@ -3577,8 +3608,6 @@ units_run() {
 			unit_do start && U_STARTED="$U_STARTED $UN "
 			;;
 		restart)
-			# Not at boot: services start after it, with the files back.
-			[ -n "$PENDING" ] && continue
 			# Only after file steps of this run (a rerun restarts nothing).
 			[ "${RAN:-0}" -gt 0 ] || continue
 			# Only for configuration in /run, which a reboot discarded.
@@ -3601,9 +3630,7 @@ units_run() {
 			_ur_r=$UR
 			UR="its enablement went back"
 			case $UV in
-			# At boot a start job the boot queued from the session's links
-			# may be pending while the unit is inactive: the stop cancels it.
-			disable | mask) { { [ -n "$PENDING" ] && ! unit_absent "$UN"; } || systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null; } && unit_do stop ;;
+			disable | mask) systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null && unit_do stop ;;
 			enable) systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || unit_do start ;;
 			esac
 			UR=$_ur_r
@@ -3615,6 +3642,284 @@ units_run() {
 		[ "$BOOT_CHANGED" = 1 ] && [ "$NUA" -gt 0 ] && say "units: the host rebooted since the session: active states were not compared"
 	fi
 	return 0
+}
+
+# mark_stepped: before the first change of this run (a file, a link, a
+# reinstall), the rollback's `stepped` mark names this boot (R2: a boot in
+# which a file changed did not start from the restored files).
+# reinst_mark START END: reinstalls of this run succeeded, from START to
+# END (as `stat -c %z` prints a time, UTC): the `reinstalled` mark
+# (synced), so that a rerun (after the one reboot, R2) takes the package
+# steps as the reinstall left them, and a file changed in that window
+# (a maintainer script) as its result (reinst_init, reinst_window).
+reinst_mark() {
+	[ -n "${RTX_DIR:-}" ] || return 0
+	[ -f "$RTX_DIR/reinstalled" ] && return 0
+	printf 'v=1\nboot=%s\nby=rollback.sh\nstart=%s\nend=%s\n' "$_m_boot" "$1" "$2" > "$RTX_DIR/.reinstalled.tmp" &&
+		sync "$RTX_DIR/.reinstalled.tmp" 2> /dev/null &&
+		mv -f -T -- "$RTX_DIR/.reinstalled.tmp" "$RTX_DIR/reinstalled" && sync "$RTX_DIR" 2> /dev/null ||
+		warn "cannot write $RTX_DIR/reinstalled"
+}
+
+# reinst_init: after a reinstall in an earlier run (the `reinstalled`
+# mark, by this script or the binary), the package steps (database and
+# package files) and the times of their directories count as done and
+# are not verified: the reinstall's result stands (REINSTEPS).
+reinst_init() {
+	REINSTEPS= REIN_T0= REIN_T1=
+	[ -n "${RTX_DIR:-}" ] && [ -f "$RTX_DIR/reinstalled" ] || return 0
+	REIN_T0=$(sed -n 's/^start=//p' "$RTX_DIR/reinstalled")
+	REIN_T1=$(sed -n 's/^end=//p' "$RTX_DIR/reinstalled")
+	REINSTEPS="$PKGSTEPS $DBSTEPS"
+	_ri_d="$NL"
+	for _ri_n in $PKGSTEPS $DBSTEPS; do
+		s_$_ri_n
+		_ri_d="$_ri_d${JP%/*}$NL"
+	done
+	for _ri_n in $TIMES_STEPS; do
+		s_$_ri_n
+		case $_ri_d in *"$NL$JP$NL"*) REINSTEPS="$REINSTEPS $_ri_n" ;; esac
+	done
+}
+
+# reinst_window: a conflict at a path last changed while the earlier
+# run's reinstalls ran (its ctime in the mark's window: a maintainer
+# script) is done, the reinstall's result. Times compare as strings
+# (one format, UTC).
+reinst_window() {
+	[ "$V" = conflict ] && [ -n "$REIN_T0" ] && [ -n "$REIN_T1" ] || return 0
+	nosym "$P" && st "$P" || return 0
+	[ "$S_CT" \< "$REIN_T0" ] && return 0
+	[ "$S_CT" \> "$REIN_T1" ] && return 0
+	V=done WHY="changed by this rollback's reinstall in an earlier run (a maintainer script)" FC=0
+}
+
+mark_stepped() {
+	[ "$STEPPED" = 1 ] && return 0
+	STEPPED=1
+	[ -n "${RTX_DIR:-}" ] || return 0
+	printf 'v=1\nboot=%s\nby=rollback.sh\nat=%s\n' "$_m_boot" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RTX_DIR/.stepped.tmp" &&
+		mv -f -T -- "$RTX_DIR/.stepped.tmp" "$RTX_DIR/stepped" ||
+		warn "cannot write $RTX_DIR/stepped"
+}
+
+# mark_boot NAME: the boot a mark of the rollback names (stepped, rebooted).
+mark_boot() { sed -n 's/^boot=//p' "$RTX_DIR/$1" 2> /dev/null; }
+
+# unit_links: at boot (R1) the enablement the session changed goes back
+# as link files, the boot after them applies it: a link the session left
+# (UH) is removed while it is as it left it, a link from before (UW) is
+# made where the name is free. Links in /run are left (the reboot
+# discards them). One changed after the session is left, reported.
+unit_links() {
+	[ "$NUA" -gt 0 ] || return 0
+	_uk_dirs="
+"
+	_uk_n=0
+	while [ $_uk_n -lt "$NUA" ]; do
+		ua_$_uk_n
+		_uk_n=$((_uk_n + 1))
+		case $UV in enable | disable | mask | unmask) ;; *) continue ;; esac
+		[ "$UT" = 1 ] && continue
+		if [ "$NO_UNITS" = 1 ]; then
+			say "units: not done (--no-units): $UV $UN ($UR)"
+			continue
+		fi
+		_uk_ch=0 _uk_left= _uk_bad=
+		_uk_l=$UH
+		while [ -n "$_uk_l" ]; do
+			_uk_x=${_uk_l%%"$NL"*}
+			_uk_l=${_uk_l#*"$NL"}
+			_uk_p=${_uk_x%% *} _uk_t=${_uk_x#* }
+			case $_uk_p in /run/*) continue ;; esac
+			[ -L "$_uk_p" ] || continue
+			if [ "$(readlink -- "$_uk_p")" != "$_uk_t" ]; then
+				_uk_left="$_uk_left $_uk_p"
+				continue
+			fi
+			mark_stepped
+			rm -f -- "$_uk_p" || { _uk_bad="cannot remove $_uk_p"; break; }
+			_uk_dirs="$_uk_dirs${_uk_p%/*}
+"
+			_uk_ch=$((_uk_ch + 1))
+		done
+		_uk_l=$UW
+		while [ -z "$_uk_bad" ] && [ -n "$_uk_l" ]; do
+			_uk_x=${_uk_l%%"$NL"*}
+			_uk_l=${_uk_l#*"$NL"}
+			_uk_p=${_uk_x%% *} _uk_t=${_uk_x#* }
+			case $_uk_p in /run/*) continue ;; esac
+			if [ -L "$_uk_p" ]; then
+				[ "$(readlink -- "$_uk_p")" = "$_uk_t" ] || _uk_left="$_uk_left $_uk_p"
+				continue
+			fi
+			if [ -e "$_uk_p" ]; then
+				_uk_left="$_uk_left $_uk_p"
+				continue
+			fi
+			mark_stepped
+			[ -d "${_uk_p%/*}" ] || _uk_dirs="$_uk_dirs${_uk_p%/*/*}
+"
+			{ mkdir -p -- "${_uk_p%/*}" && ln -s -- "$_uk_t" "$_uk_p"; } || { _uk_bad="cannot make $_uk_p"; break; }
+			_uk_dirs="$_uk_dirs${_uk_p%/*}
+"
+			_uk_ch=$((_uk_ch + 1))
+		done
+		if [ -n "$_uk_bad" ]; then
+			say "units: $UV $UN failed: $_uk_bad"
+			U_BAD=1
+		elif [ -n "$_uk_left" ]; then
+			say "units: $UV $UN not done: its links changed after the session:$_uk_left"
+			U_BAD=1
+		elif [ $_uk_ch -gt 0 ]; then
+			say "units: $(past "$UV") $UN as files ($UR): $_uk_ch link$(plural $_uk_ch) changed; the next boot applies them"
+		fi
+	done
+	# A directory a times step put back, whose entries the links changed
+	# after: its original times again (else a rerun's times step changes
+	# it: a change in that boot), as the binary's Run.timesAfterLinks.
+	for _uk_n in $TIMES_STEPS; do
+		eval "_uk_v=\$V_$_uk_n"
+		case $_uk_v in ran | forced | done) ;; *) continue ;; esac
+		s_$_uk_n
+		case $_uk_dirs in *"$NL$JP$NL"*) ;; *) continue ;; esac
+		ob "$JO"
+		[ -n "$OTMT" ] || continue
+		nosym "$JP" && st "$JP" || continue
+		[ "$S_MT" = "$OTMT" ] && continue
+		settimes "$JP" "$OTAT" "$OTMT" 2>/dev/null
+	done
+	sync
+}
+
+# needs_passphrase: R5, as bootsplit.needsPassphrase (the same cases:
+# src/rollback/crypttab_cases.txt, test/e2e/scenarios/rb-crypttab.sh).
+# 0 and NP_WHY when a disk may wait for a typed passphrase at boot (when
+# in doubt: yes); 1 when none does. NP_CRYPTTAB and NP_CMDLINE (tests)
+# stand for /etc/crypttab and /proc/cmdline.
+needs_passphrase() {
+	NP_WHY=
+	_np_c=${NP_CMDLINE-$(cat /proc/cmdline 2> /dev/null)}
+	for _np_t in $_np_c; do
+		case $_np_t in
+		luks=no | rd.luks=no | luks=0 | rd.luks=0) ;;
+		luks.* | rd.luks.* | luks=* | rd.luks=*)
+			NP_WHY="the kernel command line names encrypted disks ($_np_t)"
+			return 0
+			;;
+		esac
+	done
+	_np_f=${NP_CRYPTTAB-/etc/crypttab}
+	[ -e "$_np_f" ] || return 1
+	if ! _np_x=$(cat -- "$_np_f" 2> /dev/null); then
+		NP_WHY="/etc/crypttab cannot be read"
+		return 0
+	fi
+	_np_cr=$(printf '\r')
+	_np_n=0
+	while IFS= read -r _np_l; do
+		_np_n=$((_np_n + 1))
+		_np_l=${_np_l%"$_np_cr"}
+		set -- $_np_l
+		[ $# -gt 0 ] || continue
+		case $1 in '#'*) continue ;; esac
+		if [ $# -lt 2 ] || [ $# -gt 4 ]; then
+			NP_WHY="/etc/crypttab line $_np_n does not parse"
+			return 0
+		fi
+		_np_o=${4-}
+		case ",$_np_o," in *,noauto,*) continue ;; esac
+		case ",$_np_o," in
+		*,keyscript=* | *,tpm2-device=* | *,fido2-device=* | *,pkcs11-uri=*)
+			NP_WHY="$1 in /etc/crypttab may ask for a passphrase ($_np_o)"
+			return 0
+			;;
+		esac
+		case ${3-} in
+		'' | - | none)
+			NP_WHY="$1 in /etc/crypttab has no key file: it asks for a passphrase"
+			return 0
+			;;
+		/*:* | [!/]*)
+			NP_WHY="$1 in /etc/crypttab: key file $3 is not a plain absolute path"
+			return 0
+			;;
+		esac
+		if [ ! -e "$3" ]; then
+			NP_WHY="$1 in /etc/crypttab: key file $3 is missing"
+			return 0
+		fi
+	done << NPEOF
+$_np_x
+NPEOF
+	return 1
+}
+
+# boot_end (--at-boot, R2, R5): a file changed in this boot (`stepped`),
+# so the boot did not start from the restored files. Once per rollback
+# (`rebooted`, synced before the request) the machine reboots, if every
+# file is back and no disk waits for a typed passphrase: exit 6, the
+# late unit requests the reboot. Else a person is needed: recorded
+# (`needs_person`, reason=reboot), said with wall and in the journal; the
+# marker stays, the boot parts after that reboot finish the rollback.
+# Nothing changed in this boot: returns, the run finishes.
+boot_end() {
+	[ -n "${RTX_DIR:-}" ] || return 0
+	# A boot in which the session ran did not start from its files.
+	[ "$BOOT_CHANGED" = 1 ] || return 0
+	[ "$(mark_boot stepped)" = "$_m_boot" ] || return 0
+	_be_rb=$(mark_boot rebooted)
+	if [ "$_be_rb" = "$_m_boot" ]; then
+		say "boot: a reboot requested in this boot is under way: requested again"
+		exit 6
+	fi
+	_be_why=
+	if [ -n "$_be_rb" ]; then
+		# Something at boot changed a file again after the one reboot: the
+		# rollback ends with exceptions (the marker removed: no stop
+		# repeated at every boot); a person decides.
+		_be_why="a file changed again in this boot, after the rollback's one reboot (requested in boot $_be_rb): something at boot changes it; the rollback put it back and does not reboot again"
+		printf 'v=1\nby=rollback.sh\nreason=reboot\nboot=%s\nwhy=%s\nat=%s\n' "$_m_boot" "$_be_why" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RTX_DIR/.needs_person.tmp" &&
+			syncp "$RTX_DIR/.needs_person.tmp" &&
+			mv -f -T -- "$RTX_DIR/.needs_person.tmp" "$RTX_DIR/needs_person" &&
+			syncp "$RTX_DIR" || warn "cannot write $RTX_DIR/needs_person"
+		say "boot: $_be_why; what this boot set up from it may be that change: a person decides"
+		_be_l="hostgraph: rollback of $SHORT: $_be_why; a person is needed"
+		printf '%s\n' "$_be_l" | wall 2> /dev/null
+		has logger && logger -t hostgraph -- "$_be_l" 2> /dev/null
+		_m_rc=4
+		return 0
+	elif [ "${SKIPPED:-0}" -gt 0 ] || [ -n "${NOTREST:-}" ]; then
+		_be_why="not every file is back (steps skipped or not fully restored)"
+	elif [ -n "${BAD:-}" ]; then
+		_be_why="the verification found differences"
+	elif [ -n "${PK_BAD:-}" ]; then
+		_be_why="a package was not reinstalled, or dpkg's checks failed (see packages:)"
+	elif [ -n "${U_BAD:-}" ]; then
+		_be_why="an enablement link was not put back (see units:)"
+	elif needs_passphrase; then
+		_be_why=$NP_WHY
+	fi
+	if [ -z "$_be_why" ]; then
+		if printf 'v=1\nboot=%s\nby=rollback.sh\nat=%s\n' "$_m_boot" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RTX_DIR/.rebooted.tmp" &&
+			syncp "$RTX_DIR/.rebooted.tmp" &&
+			mv -f -T -- "$RTX_DIR/.rebooted.tmp" "$RTX_DIR/rebooted" &&
+			syncp "$RTX_DIR"; then
+			say "boot: the files are back; this boot started before they were: the machine reboots once, and the boot parts after it finish the rollback"
+			exit 6
+		fi
+		rm -f -- "$RTX_DIR/.rebooted.tmp"
+		_be_why="cannot write $RTX_DIR/rebooted"
+	fi
+	printf 'v=1\nby=rollback.sh\nreason=reboot\nboot=%s\nwhy=%s\nat=%s\n' "$_m_boot" "$_be_why" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RTX_DIR/.needs_person.tmp" &&
+		syncp "$RTX_DIR/.needs_person.tmp" &&
+		mv -f -T -- "$RTX_DIR/.needs_person.tmp" "$RTX_DIR/needs_person" &&
+		syncp "$RTX_DIR" || warn "cannot write $RTX_DIR/needs_person"
+	_be_l="hostgraph: rollback of $SHORT: the files are back, not rebooted: $_be_why; a person is needed: a reboot completes it"
+	say "boot: this boot started before the rollback had put the files back, and it did not reboot: $_be_why; a reboot completes the rollback"
+	printf '%s\n' "$_be_l" | wall 2> /dev/null
+	has logger && logger -t hostgraph -- "$_be_l" 2> /dev/null
+	exit 4
 }
 
 # finish_pending STATUS EXIT DONE ALREADY SKIPPED VERIFIED: the rollback

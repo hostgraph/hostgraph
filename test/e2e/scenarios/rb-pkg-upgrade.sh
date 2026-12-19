@@ -66,28 +66,90 @@ PY
     grep -qx 'setting = 1' /etc/hostgraph-testpkg/testpkg.conf || die "$how: conffile not back"
 done
 
-# At boot: the rollback crashes after its last step (killed at a
-# failpoint); `recover --boot`, the early part, does no reinstall
-# (maintainer scripts expect a running system); `recover --late`, the late
-# part, reinstalls.
+# At boot (another boot, faked: the session's boot id in meta.json): the
+# rollback crashes after its last step (killed at a failpoint); `recover
+# --boot`, the early part, does no reinstall (maintainer scripts expect a
+# running system) and does not reboot (the late part reinstalls first);
+# `recover --late` reinstalls, then wants the one reboot
+# (`--test-no-reboot`: not requested); after it (the marks moved to an
+# earlier boot) the late part finishes. No unit step at boot: the
+# service the session's package started is the reboot's to stop
+# (stopped here by hand: the reboot is not real).
 cp "$PKGS/hostgraph-testpkg_1.0_all.deb" /var/cache/apt/archives/
 systemctl reset-failed hostgraph-testpkg.service > /dev/null 2>&1 || true
 hg --max-copy-size 1048576 -- dpkg -i --force-confold "$PKGS/hostgraph-testpkg_2.0_all.deb" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "upgrade failed"; }
 rm -f /var/cache/apt/archives/hostgraph-testpkg_1.0_all.deb
 TX=$(basename "$(txdir)")
+python3 - "$STATE/tx/$TX/meta.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p))
+m['host']['boot_id'] = '00000000-0000-0000-0000-0000000000aa'
+json.dump(m, open(p, 'w'))
+PY
 rc=0
 rb "$TX" --test-crash-at after-end-times > "$S/rb.out" 2>&1 || rc=$?
 [ $rc = 137 ] || { cat "$S/rb.out"; die "boot: rollback exit $rc, want the kill (137)"; }
-"$HG_BIN" recover --boot > "$S/recover.out" 2>&1 || true
-grep -q "early part done" "$S/recover.out" || { cat "$S/recover.out"; die "boot: no early part"; }
+RID=$(basename "$(grep -lx "rolls_back=$TX" /var/lib/hostgraph/pending/* | head -n 1)")
+"$HG_BIN" recover --boot --test-no-reboot > "$S/recover.out" 2>&1 || true
+grep -q "early part done: .*packages are reinstalled in the late part" "$S/recover.out" || { cat "$S/recover.out"; die "boot: the early part did not leave the reinstall to the late part"; }
+grep -q "test: the reboot is not requested" "$S/recover.out" && { cat "$S/recover.out"; die "boot: the early part rebooted before the reinstall"; }
 dpkg --verify hostgraph-testpkg | grep -q '/usr/share/hostgraph-testpkg/big.bin$' || die "boot: big.bin should still differ after the early part"
 rc=0
-"$HG_BIN" recover --late > "$S/rb.out" 2>&1 || rc=$?
+"$HG_BIN" recover --late --test-no-reboot > "$S/rb.out" 2>&1 || rc=$?
 [ $rc = 0 ] || { cat "$S/rb.out"; die "boot: recover --late exit $rc"; }
 grep -q '^packages: hostgraph-testpkg 1.0 reinstalled from ' "$S/rb.out" || { cat "$S/rb.out"; die "boot: no reinstall in the late part"; }
-! systemctl is-active --quiet hostgraph-testpkg.service || { cat "$S/rb.out"; grep -H testpkg "$S"/state/tx/*/systemd-*.txt; die "boot: the service still runs"; }
+grep -q "test: the reboot is not requested" "$S/rb.out" || { cat "$S/rb.out"; die "boot: no reboot after the reinstall"; }
+B=$(cat /proc/sys/kernel/random/boot_id)
+for f in early files_done stepped rebooted; do
+    [ -f "$STATE/tx/$RID/$f" ] && sed -i "s/^boot=$B\$/boot=00000000-0000-4000-8000-0000000000bb/" "$STATE/tx/$RID/$f"
+done
+n1=$(wc -l < "$STATE/tx/$RID/events.jsonl")
+rc=0
+"$HG_BIN" recover --late --test-no-reboot > "$S/rb2.out" 2>&1 || rc=$?
+[ $rc = 0 ] && [ ! -e "/var/lib/hostgraph/pending/$RID" ] || { cat "$S/rb2.out"; tail -n +$((n1 + 1)) "$STATE/tx/$RID/events.jsonl" | grep -v '"op":"\(final\|rb_done\)"' | cut -c1-260; die "boot: after the reboot (exit $rc)"; }
+grep -q '^packages: hostgraph-testpkg 1.0 reinstalled' "$S/rb2.out" && { cat "$S/rb2.out"; die "boot: reinstalled again after the reboot"; }
+systemctl stop hostgraph-testpkg.service > /dev/null 2>&1 || true
+systemctl daemon-reload
 pkgstate > "$S/after"
 diff "$S/before" "$S/after" || die "boot: package state differs"
+
+# The same at boot without the binary: rollback.sh --pending --at-boot
+# puts the files back, reinstalls, wants the reboot (exit 6, marks
+# `reinstalled` and `rebooted` by rollback.sh); after it, its rerun takes
+# the package steps as the reinstall left them and finishes (exit 0).
+cp "$PKGS/hostgraph-testpkg_1.0_all.deb" /var/cache/apt/archives/
+systemctl reset-failed hostgraph-testpkg.service > /dev/null 2>&1 || true
+hg --max-copy-size 1048576 -- dpkg -i --force-confold "$PKGS/hostgraph-testpkg_2.0_all.deb" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "sh boot: upgrade failed"; }
+rm -f /var/cache/apt/archives/hostgraph-testpkg_1.0_all.deb
+TX=$(basename "$(txdir)")
+python3 - "$STATE/tx/$TX/meta.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p))
+m['host']['boot_id'] = '00000000-0000-0000-0000-0000000000aa'
+json.dump(m, open(p, 'w'))
+PY
+rc=0
+rb "$TX" --unattended expired --test-crash-at before-units > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 137 ] || { cat "$S/rb.out"; die "sh boot: rollback exit $rc, want the kill (137)"; }
+rb "$TX" --script > /dev/null 2>&1 || die "sh boot: rollback --script"
+M=$(grep -lx "rolls_back=$TX" /var/lib/hostgraph/pending/* | head -n 1)
+RID=$(basename "$M")
+SH=$(sed -n 's/^rollback_sh=//p' "$M")
+rc=0
+sh "$SH" --pending "$M" --at-boot > "$S/sh.out" 2>&1 || rc=$?
+[ $rc = 6 ] || { cat "$S/sh.out"; die "sh boot: rollback.sh exit $rc, want 6"; }
+grep -q '^packages: hostgraph-testpkg 1.0 reinstalled from ' "$S/sh.out" || { cat "$S/sh.out"; die "sh boot: no reinstall"; }
+grep -qx 'by=rollback.sh' "$STATE/tx/$RID/reinstalled" && grep -qx 'by=rollback.sh' "$STATE/tx/$RID/rebooted" || die "sh boot: marks"
+B=$(cat /proc/sys/kernel/random/boot_id)
+for f in stepped rebooted; do sed -i "s/^boot=$B\$/boot=00000000-0000-4000-8000-0000000000bb/" "$STATE/tx/$RID/$f"; done
+rc=0
+sh "$SH" --pending "$M" --at-boot > "$S/sh2.out" 2>&1 || rc=$?
+[ $rc = 0 ] && [ ! -e "$M" ] && [ -f "$STATE/tx/$RID/completed" ] || { cat "$S/sh2.out"; die "sh boot: after the reboot (exit $rc)"; }
+grep -q '^packages: hostgraph-testpkg 1.0 reinstalled' "$S/sh2.out" && { cat "$S/sh2.out"; die "sh boot: reinstalled again"; }
+systemctl stop hostgraph-testpkg.service > /dev/null 2>&1 || true
+systemctl daemon-reload
+pkgstate > "$S/after"
+diff "$S/before" "$S/after" || die "sh boot: package state differs"
 
 # The supervised reinstall: a part of the rollback, rolled back first by a
 # rollback of the rollback, which brings back the session's end state.

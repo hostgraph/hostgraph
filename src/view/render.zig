@@ -947,6 +947,11 @@ fn stepPackagesLine(a: std.mem.Allocator, m: *const Model, s: *const model.Step)
     return try safe(a, try txpkg.summary(a, sc, 3));
 }
 
+/// A shell session: `begin`, or a `try` without a command.
+fn isShell(m: *const Model) bool {
+    return std.mem.eql(u8, m.meta.kind, "shell") or (std.mem.eql(u8, m.meta.kind, "try") and m.meta.shell != null);
+}
+
 fn stepLabel(a: std.mem.Allocator, m: *const Model, s: *const model.Step) ![]const u8 {
     // A rollback's events carry the step of the session they undo.
     if (m.isRollback()) {
@@ -956,7 +961,7 @@ fn stepLabel(a: std.mem.Allocator, m: *const Model, s: *const model.Step) ![]con
     }
     if (s.typed) return if (s.line) |l| safe(a, l) else "(line not in history)";
     if (s.n == 0) {
-        if (std.mem.eql(u8, m.meta.kind, "shell")) return "(session shell)";
+        if (isShell(m)) return "(session shell)";
         return safe(a, try joinArgv(a, m.meta.command));
     }
     // Process rule: the argv of the step's top process.
@@ -1532,7 +1537,7 @@ pub fn rowCommand(a: std.mem.Allocator, m: *const Model) ![]const u8 {
             return std.fmt.allocPrint(a, "rollback {s} --to {d}", .{ short, n });
         return std.fmt.allocPrint(a, "rollback {s}", .{short});
     }
-    if (std.mem.eql(u8, m.meta.kind, "shell")) {
+    if (isShell(m)) {
         if (m.meta.shell) |sh| return std.fmt.allocPrint(a, "{s} (shell)", .{base(sh)});
     }
     return joinArgv(a, m.meta.command);

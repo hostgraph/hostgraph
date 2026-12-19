@@ -1031,8 +1031,9 @@ transaction directory, `key=value` lines, synced and renamed into place:
 started the early part without an outcome), `outcome` (`none` while it
 runs, `done`, `timeout`), `at` (UTC)), written before the early part acts
 and again with its outcome; `files_done` (`v=1`, `boot`, `mono_ns`
-(CLOCK_MONOTONIC, the clock of systemd's `*TimestampMonotonic`), `at`),
-written when the early part's file plan ran to its end. After the early
+(CLOCK_MONOTONIC, the clock of systemd's `*TimestampMonotonic`),
+`units_ran` (the units the rollback stops or disables that had run in
+this boot by then, space separated; may be empty), `at`), written when the early part's file plan ran to its end. After the early
 part `meta.json` says `interrupted`; it has no `final` events (the late
 part writes them). An enablement link the early part removes as a file
 (its unit's file gone) is an `unlink` event without `rb_step` and

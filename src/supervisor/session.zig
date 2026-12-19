@@ -53,6 +53,8 @@ const procs_mod = @import("procs.zig");
 const userinfo = @import("../userinfo.zig");
 const fsmap = @import("../tx/fsmap.zig");
 const capmeta = @import("../capture/meta.zig");
+const arming = @import("../try/arming.zig");
+const tryarm = @import("../try/arm.zig");
 
 pub const VERSION = @import("../version.zig").version;
 
@@ -88,6 +90,9 @@ pub const Options = struct {
     /// checkpoints and at the end (phase 2 step 14, src/risk/zone.zig).
     risk_zones: []const []const u8 = &.{zone.DEFAULT},
     envp: [*:null]const ?[*:0]const u8,
+    /// `hostgraph try` (phase 3 step 5): armed before the command starts
+    /// (try/arming.zig); meta.json `kind: "try"`.
+    try_: ?arming.Opts = null,
 };
 
 const EXIT_INTERNAL: u8 = 125;
@@ -213,7 +218,7 @@ const Meta = struct {
         try w.beginObject();
         try w.fieldInt("coarse_res_ns", sys.coarseResolutionNs());
         try w.endObject();
-        try w.fieldStr("kind", @tagName(m.opts.kind));
+        try w.fieldStr("kind", if (m.opts.try_ != null) "try" else @tagName(m.opts.kind));
         if (m.opts.part_of) |r| try w.fieldStr("part_of", r);
         try w.fieldStr("status", m.status);
         try w.key("command");
@@ -670,6 +675,43 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         meta.landlock_rules = r.rules;
         meta.landlock_build_ns = r.build_ns;
     }
+    // `try`: armed before anything in the session can run (the marker is
+    // the write-ahead rule of `try`); without a watcher nothing runs.
+    // Before the snapshots and the risk-zone pre-copy: the units arming
+    // installs and starts are part of the state before the session.
+    if (opts.try_) |to| {
+        const ar = arming.armSession(gpa, to, tx.id, tx.dir, opts.state_dir) orelse {
+            meta.status = "aborted";
+            meta.end = sys.clockRealtime();
+            meta.write(gpa);
+            _ = sys.unlinkat(sys.AT_FDCWD, cg_path, sys.AT_REMOVEDIR) catch {};
+            return 2;
+        };
+        var db: [32]u8 = undefined;
+        sys.stderrPrint("hostgraph: try {s}: rolled back unless confirmed within {s} of {s} (hostgraph confirm {s}, from a new SSH login)\n", .{
+            short_id, tryarm.fmtDur(&db, to.confirm_ms), if (to.shell) "the shell's exit or a lost connection" else "the command's end or a lost connection", short_id,
+        });
+        if (to.login == null)
+            sys.stderrPrint("hostgraph: try: no SSH login above this process (tmux, screen, a console): no keepalive or unacked-output signal\n", .{})
+        else if (ar.keepalive_set)
+            sys.stderrPrint("hostgraph: try: a lost connection is seen by keepalive probes on the login socket ({s}) and by unacked output\n", .{to.login_peer})
+        else if (!to.keepalive)
+            sys.stderrPrint("hostgraph: try: --no-keepalive: a lost connection is seen by unacked output and the idle limit only\n", .{})
+        else
+            sys.stderrPrint("hostgraph: try: keepalive refused on the login socket (errno {d}): a lost connection is seen by unacked output and the idle limit only\n", .{ar.keepalive_errno});
+        if (to.shell) {
+            var ib: [32]u8 = undefined;
+            sys.stderrPrint("hostgraph: try: idle limit {s} at the prompt\n", .{tryarm.fmtDur(&ib, to.idle_ms)});
+        }
+        if (to.max_ms > 0) {
+            var mb: [32]u8 = undefined;
+            sys.stderrPrint("hostgraph: try: maximum duration {s}\n", .{tryarm.fmtDur(&mb, to.max_ms)});
+        } else if (to.shell and !ar.keepalive_set) {
+            var mb: [32]u8 = undefined;
+            sys.stderrPrint("hostgraph: try: maximum duration {s} (no keepalive signal)\n", .{tryarm.fmtDur(&mb, arming.SHELL_MAX_FALLBACK_MS)});
+        }
+    }
+
     // The risk-zone pre-copy runs in a child meanwhile (src/risk/zone.zig):
     // it is durable before the session starts; a failure is recorded,
     // never fatal.
@@ -901,6 +943,12 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
                 root_status = sys.shellStatus(&info);
                 if (info.code == sys.CLD_KILLED or info.code == sys.CLD_DUMPED) root_signal = @bitCast(info.status);
                 hung_up = stdin_tty and ttyHungUp();
+                if (opts.try_) |to| {
+                    // The watcher starts the `exit` clock from this record.
+                    arming.rootExit(gpa, tx.dir, root_status);
+                    var db: [32]u8 = undefined;
+                    if (!hung_up) sys.stderrPrint("hostgraph: try {s}: confirm within {s} from a new SSH login (hostgraph confirm {s}), or it is rolled back\n", .{ short_id, tryarm.fmtDur(&db, to.confirm_ms), short_id });
+                }
             }
             procs.remove(info.pid);
         }

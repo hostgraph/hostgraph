@@ -286,6 +286,10 @@ pub const Supervise = struct {
     exe: [:0]const u8 = "/proc/self/exe",
     state_dir: []const u8,
     rid: []const u8,
+    /// Called right before a reinstall runs (the boot split's `stepped`
+    /// mark: a reinstall changes files, R2).
+    before_run: ?*const fn (?*anyopaque) void = null,
+    ctx: ?*anyopaque = null,
 };
 
 /// The argv that runs `dpkg -i --force-confold --force-confdef DEB` as a
@@ -301,8 +305,9 @@ pub fn reinstallArgv(a: std.mem.Allocator, sv: Supervise, deb: []const u8) ![]?[
 
 /// Reinstall each item's package from its .deb where its files are not
 /// what it ships (idempotent: a rerun finds it reinstalled), supervised
-/// (`sv`). Never at boot: maintainer scripts expect a running system; the
-/// report gives the command.
+/// (`sv`). `boot`: not run, the report gives the command (the boot split's
+/// early part: maintainer scripts expect a running system; the late part
+/// runs them, after basic.target).
 pub fn reinstall(a: std.mem.Allocator, its: []const Item, locks: *Locks, boot: bool, sv: Supervise) []Reinstall {
     var out: std.ArrayList(Reinstall) = .empty;
     for (its) |it| {
@@ -338,6 +343,7 @@ pub fn reinstall(a: std.mem.Allocator, its: []const Item, locks: *Locks, boot: b
         }
         locks.releaseDb();
         const argv = reinstallArgv(a, sv, deb) catch continue;
+        if (sv.before_run) |f| f(sv.ctx);
         const e2 = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive", "DPKG_FRONTEND_LOCKED=1" };
         const ob = a.alloc(u8, 1 << 20) catch continue;
         const res = sys.runCapture(@ptrCast(argv.ptr), &e2, null, ob, 600_000) catch {

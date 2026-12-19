@@ -87,7 +87,9 @@ pub fn earlierKeys(pp: *Prep, events: []const u8) void {
 /// The network plan of `m` (transaction dir `txdir`, its log `events`),
 /// judged against the live state. `earlier_events`: the log of the
 /// interrupted run this one resumes.
-pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, events: []const u8, mode: exec.Mode, earlier_events: []const u8) Prep {
+/// `at_boot`: a boot part (R1, R3): no live snapshot (no program runs),
+/// nothing compared or put back.
+pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, events: []const u8, mode: exec.Mode, earlier_events: []const u8, at_boot: bool) Prep {
     var pp = Prep{ .a = a };
     var bb: [64]u8 = undefined;
     const sess_boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
@@ -129,8 +131,11 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     // Nothing of the session's: no live snapshot needed.
     if (mine == 0) return pp;
     if (!pp.same_boot) {
-        // Compared anyway, for the report; never acted on.
-        pp.why_not = "the host rebooted since the session: the network was set up again at boot, from the restored files";
+        // Compared anyway, for the report; never acted on. The boot set
+        // the network up from the files it found (the session's, if it
+        // started before the rollback put them back).
+        pp.why_not = "the host rebooted since the session: the boot set the network up again from the files it found; nothing is put back";
+        if (at_boot) return pp;
     }
     const live = snapshot.take(a) catch {
         pp.why_not = "the live network state cannot be read";

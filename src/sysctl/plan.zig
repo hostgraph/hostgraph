@@ -60,7 +60,7 @@ pub const Plan = struct {
 
 pub fn plan(a: std.mem.Allocator, in: Inputs) !Plan {
     if (in.written.len == 0 and (in.start == null or in.end == null)) return .{};
-    if (!in.same_boot) return .{ .why_not = "the host rebooted since the session: runtime values were reset; the restored files apply at boot (systemd-sysctl)" };
+    if (!in.same_boot) return .{ .why_not = "the host rebooted since the session: runtime values were reset and are not written back" };
     var acts: std.ArrayList(Action) = .empty;
     var left: std.ArrayList(Left) = .empty;
     var written: std.StringHashMapUnmanaged(void) = .empty;

@@ -1,0 +1,29 @@
+# EXPECT|CRYPTTAB|CMDLINE (bootsplit.needsPassphrase and rollback.sh's
+# needs_passphrase). \n in CRYPTTAB is a line break; ABSENT: no crypttab.
+# Key files: /etc/hostname and /dev/urandom exist, /nonexistent-key does not.
+ok|ABSENT|BOOT_IMAGE=/vmlinuz root=UUID=1 ro console=ttyS0
+ok||ro quiet
+ok|# only a comment\n\n   \n|ro
+ok|swap /dev/sdb2 /dev/urandom swap,cipher=aes-xts-plain64|ro
+ok|data UUID=abc /etc/hostname luks|ro
+ok|data UUID=abc /etc/hostname luks,discard|ro
+ok|later UUID=abc none luks,noauto|ro
+ok|later UUID=abc - noauto|ro
+ok|# c\nswap /dev/sdb2 /dev/urandom swap\ndata UUID=abc /etc/hostname luks|ro luks=no
+ask|data UUID=abc none luks|ro
+ask|data UUID=abc - luks|ro
+ask|data UUID=abc|ro
+ask|data UUID=abc /nonexistent-key luks|ro
+ask|data UUID=abc /keys/k:UUID=usb luks|ro
+ask|data UUID=abc keys/relative luks|ro
+ask|data UUID=abc none luks,tpm2-device=auto|ro
+ask|data UUID=abc /etc/hostname luks,keyscript=/lib/cryptsetup/scripts/passdev|ro
+ask|data UUID=abc - fido2-device=auto|ro
+ask|data UUID=abc none pkcs11-uri=auto|ro
+ask|data|ro
+ask|a b c d e f|ro
+ask|swap /dev/sdb2 /dev/urandom swap\ndata UUID=abc none luks|ro
+ask|ABSENT|ro rd.luks.uuid=1234
+ask|ABSENT|ro luks.name=1234=root
+ask||ro rd.luks.options=discard
+ask|data UUID=abc /etc/hostname luks extra|ro

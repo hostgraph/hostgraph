@@ -252,7 +252,7 @@ PY
         sh "$T/rollback-reboot.sh" > "$S/rb.out" 2>&1 || RC=$?
     fi
     [ $RC = 0 ] || { cat "$S/rb.out"; die "9 $how: exit $RC"; }
-    expect "sysctl: the host rebooted since the session: values are not written back; the restored files apply at the next boot ('sysctl --system' applies them now)" "9 $how"
+    expect "sysctl: the host rebooted since the session: runtime values were reset and are not written back; the restored files apply at the next boot ('sysctl --system' applies them now)" "9 $how"
     expect "sysctl: vm.swappiness: now $V1, $O1 before the session (not written back)" "9 $how"
     is $K1 "$V1" "9 $how"
     printf '%s' "$O1" > $K1

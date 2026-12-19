@@ -87,6 +87,16 @@ Observed by the maintainer:
   `put_orig`): `cd` into the parent directory and pass the plain last
   component (`.` for a directory itself); if that fails too, a full
   `sync`. Found by rb-script's odd-names case (`d\376/bad\377`).
+- **uutils `stat` (0.10.0) `%m` follows a symlink**: it prints the
+  mount point of the link's target, and nothing (exit 0) for a dangling
+  link; GNU prints the link's own. Reproducer: `ln -s /run l; ln -s
+  /nonexistent d; stat -c '%i|%m' l d` prints `N|/run` and `M|` (GNU:
+  `N|/` and `M|/`). `%i`, `%w`, `%y` and the rest describe the link
+  itself, as in GNU. `rollback.sh` takes a symlink's mount from its
+  directory (`st_parse`). Found by the rollback crash test (a
+  no-binary resume found the session's unit link dangling, its unit
+  file already removed, and stopped at "another object"); rb-ops has
+  the cases.
 
 ### hg-u24
 
@@ -2026,6 +2036,30 @@ non-empty without root (`KillExcludeUsers=nobody`). logind stops a
 released session's scope at once then; with root excluded the session
 stays `closing` with its processes.
 
+**The watcher's unit properties** (phase 3 step 5, hg-deb13, systemd
+257, 16:40 Helsinki; the same on hg-u24 (255) and hg-sandbox (259),
+2026-12-19 17:48 Helsinki): `systemd-run --collect -p
+Restart=on-failure -p RestartSec=1s -p StartLimitIntervalSec=0 -p
+OOMScoreAdjust=-900 -p KillMode=mixed -p TimeoutStopSec=30s` is accepted
+(`systemctl show` echoes every value; the process has `oom_score_adj`
+-900).
+- A unit exiting 1 every ~4 s with the limit off: 7 restarts in 30 s,
+  still `active`.
+- `/bin/false` with the default limit (5 in 10 s): within 5 s
+  `start-limit-hit`, and `--collect` unloads it (`LoadState not-found`),
+  so the name is free for a new `systemd-run`.
+- `/bin/false` with `StartLimitIntervalSec=0` (RestartSec 100 ms): 20
+  restarts in 5 s, still being restarted.
+So the watcher runs with the limit off and 1 s between restarts. The
+backstop starts a new one with `systemd-run` after `reset-failed` of the
+name (a failed unit without `--collect` would refuse it, spike 1c).
+
+**An inactive timer is not listed** (systemd 255, 257, 259): a timer that was
+never enabled, after `start` and `stop`, appears in neither `systemctl
+list-timers` nor `list-timers --all` (nothing references it, so it is
+unloaded); `systemctl show` loads it again and says `inactive`. So a
+host with nothing armed shows no `hostgraph-try.timer` in `list-timers`.
+
 ### Spike 1d: Hostgraph's own fixed paths
 
 `test/spike/own-paths.sh`, hg-sandbox. A session with `--state-dir
@@ -2670,6 +2704,105 @@ for the host's through the hidden `--test-ssh-units` /
   refusing") unless the service is bound to it; the test socket has
   `RequiredBy=` its service, as Ubuntu's `ssh.socket` has. ssh prints a
   Banner at `LogLevel=INFO`, not at `ERROR`.
+
+The boot paths that had not run at a real boot, hg-sandbox, 2026-12-19
+(Europe/Helsinki), real binary, the test units in
+`/usr/local/lib/systemd/system` (so `mask` can use `/etc`). SSH back
+within 20-110 s each time.
+
+- `ssh` (17:00, the control after the move to that directory): early
+  part done at 7.17 s, files_done written, late part finished; PASS.
+- `hang-slow` (17:00, `--test-early-slow 80000`): the early part's own
+  75 s deadline: "time ran out at step 1 of 3", the daemon-reload "not
+  done: the early part's 30 s for calls to systemd ran out", outcome
+  `timeout`, no `files_done`; the boot went on (userspace 1 min 22 s);
+  the late part did the 3 steps, its first unit call "restarted
+  hgt-ssh.socket" (access first); PASS.
+- `hang-kill` (17:02, `--test-early-hang 1`): the unit's 90 s start
+  timeout: the SIGTERM handler's line, outcome `timeout`, early unit
+  `Result=timeout`; userspace 1 min 37 s; the late part as above; PASS.
+- `hang-held` (17:04, the same, the late unit held by a drop-in
+  condition), then `next` (17:06): first boot outcome `timeout`,
+  `starts=1`, the marker kept; at the second boot "early part skipped
+  (the early part timed out at an earlier boot (a hang repeats))", boot
+  in 7.8 s userspace, the late part: 2 done, 1 already done, the
+  socket restarted first; PASS.
+- `recheck-session` (17:13): a session unit (`DefaultDependencies=no`,
+  `WantedBy=sysinit.target`, enabled by the session) appends a Banner
+  to the test sshd's config once the config is back. It ignores SIGTERM
+  and exits after the rewrite: the early part's `stop --no-block` is
+  queued, not waited for. Rewrite at 13.00 s, early part ended at
+  13.20 s; the late part "[forced: changed after the rollback put it
+  back ...]", the config as before the session, the rewritten version in
+  the rollback's `undo/`, exit 0; PASS. The first two runs failed: the
+  unit as first written was stopped before it wrote (the test), and then
+  the late part did not force (a bug, fixed): the early part had
+  stopped and disabled the unit, it had exited, and after the
+  daemon-reload nothing referenced it, so systemd unloaded it; loaded
+  again in the late part it had `InactiveExitTimestampMonotonic=0`, as
+  if it never ran in this boot. The early part now records those units
+  in `files_done` (`units_ran`) before its unit calls.
+- `recheck-other` (17:14; PASS on a second `check` of the same boot,
+  a fresh run owed): the same unit enabled before the session:
+  not the session's, so not stopped; rewrite at 13.14 s, late part
+  started at 14.92 s: "[SKIPPED: changed after the rollback put it
+  back ...]", the rewrite kept, exit 4 (late unit `Result=exit-code`);
+  PASS (the check's expectations of the first run were wrong: exit 4,
+  and the timing compared with the early part's end).
+- `mask` (17:15): a session `mask --now hgt-ssh.socket`; the early part
+  unmasked it, reloaded, started it (another boot: units follow the
+  enablement); enabled and listening after the boot; PASS.
+
+`test/crash/reboot-units.sh` (17:17-17:30): bin late, bin early and
+nobin late PASS. **nobin early FAIL**: `vm.vfs_cache_pressure` 137 (the
+session's) after the boot, want 100. Without the binary the early unit
+only says "no hostgraph binary: hostgraph-recover-late.service runs
+rollback.sh"; `systemd-sysctl` started at 7.72 s and applied the
+session's `/etc/sysctl.d/99-hgt-rbr.conf`; `rollback.sh --pending` in
+the late unit removed it at ~13 s and, after a reboot, writes no value.
+Its line "the restored files apply at boot (systemd-sysctl runs after
+the recovery)" is false there. It passed before the boot split, when the
+one boot unit ran `rollback.sh --pending` before `systemd-sysctl`.
+`nobin late` passes only because its crash comes after the file is
+removed. Inferred, not run: the binary has the same gap when its early
+part is cut short or skipped before a file `systemd-sysctl` reads.
+Waiting for the maintainer.
+
+`split.sh netplan` (17:56, current code): a session added
+`/etc/netplan/99-hgt-dummy.yaml` (a dummy interface `hgtdummy0`,
+10.254.254.1/32; validated with `netplan generate --root-dir` first);
+the rollback crashed before its units. PID 1's generators finished at
+4.99 s and read the session's file (`/run/systemd/network/10-netplan-hgtdummy0.*`);
+the early part removed the file and ended at 6.92 s without a reload
+(no unit file changed); `systemd-networkd` started at 7.23 s from the
+generator's output: `hgtdummy0` existed after the boot. FAIL: the
+generator gap is real.
+
+**Soft-reboot from before `sysinit.target`** (hg-sandbox, systemd 259,
+18:00 Helsinki, dummy units only): a oneshot `DefaultDependencies=no`,
+`After=local-fs.target`, `Before=sysinit.target systemd-sysctl.service`
+ran `systemctl --no-block soft-reboot` at 6.98 s ("Failed to connect to
+system scope bus" from the logind check, exit 0: the request went
+through PID 1's private socket). "Soft-rebooting" at 13.99 s (stopping
+what had started took ~7 s, mostly `cloud-init-main`); the second boot
+ran the unit again at 15.12 s (a durable mark: no second request),
+multi-user at 18.16 s; "Soft-reboot finished in 11.173s". Killed in the
+first boot: `cloud-init-local`, `systemd-binfmt` ("signal"),
+`cloud-init-main`. Started during the transition: `dbus.service`,
+`apparmor.service` (no `Conflicts=shutdown.target`, so its queued start
+ran). Kept across it: `boot_id`, CLOCK_MONOTONIC (uptime went on), `/run`
+(a probe file), kernel state (a dummy link made before the request; a
+sysctl value written before it). `SoftRebootsCount` exists on 257 and
+259, not on 255; `soft-reboot.target` exists on 255, 257, 259. Units
+without `Conflicts=shutdown.target` on all three: `apparmor`, `ufw`,
+`systemd-udevd`; with it: `systemd-sysctl`, `nftables`,
+`systemd-networkd`, `systemd-modules-load`, `systemd-tmpfiles-setup`,
+`systemd-binfmt`.
+
+`test/boot/bootheal.sh` (16:58): armed, ufw enabled with `allow 22/tcp`,
+reboot: the heal finished at 7.10 s, `ufw.service` started at 7.12 s,
+`/etc/ufw` as before (`diff -r`), ufw inactive, the unit gone; SSH back
+65 s after the reboot; PASS.
 
 ## Known gaps
 

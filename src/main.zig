@@ -52,14 +52,26 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     if (std.mem.eql(u8, cmd, "trace")) return supervise.main(gpa, .trace, rest, envp);
     if (std.mem.eql(u8, cmd, "begin")) return supervise.main(gpa, .shell, rest, envp);
+    if (std.mem.eql(u8, cmd, "try")) return supervise.mainTry(gpa, rest, envp);
+    if (std.mem.eql(u8, cmd, "_watch")) {
+        if (rest.len != 1) return 2;
+        return @import("try/watch.zig").main(gpa, std.mem.span(rest[0]));
+    }
     if (std.mem.eql(u8, cmd, "checkpoint")) return client.checkpoint(gpa, rest);
     if (std.mem.eql(u8, cmd, "end")) return client.end();
     if (std.mem.eql(u8, cmd, "_step")) return client.step(gpa, rest);
     if (std.mem.eql(u8, cmd, "_risk-zone")) return @import("risk/zone.zig").debugMain(gpa, rest);
+    // Test only: R5's passphrase check on a crypttab FILE (absent: none)
+    // and a kernel command line (test/e2e/scenarios/rb-crypttab.sh).
+    if (std.mem.eql(u8, cmd, "_crypttab")) return @import("cmd/rollback.zig").crypttabMain(gpa, rest);
     if (std.mem.eql(u8, cmd, "list")) return view.list(gpa, rest, envp);
     if (std.mem.eql(u8, cmd, "show")) return view.show(gpa, rest, envp);
     if (std.mem.eql(u8, cmd, "rollback")) return rollback.main(gpa, rest, envp);
-    if (std.mem.eql(u8, cmd, "recover")) return rollback.recover(gpa, rest, envp);
+    if (std.mem.eql(u8, cmd, "recover")) {
+        // `recover --armed`: try's backstop (hostgraph-try.service).
+        if (rest.len == 1 and std.mem.eql(u8, std.mem.span(rest[0]), "--armed")) return @import("try/backstop.zig").main(gpa);
+        return rollback.recover(gpa, rest, envp);
+    }
     _ = sys.write(2, usage) catch {};
     return 2;
 }

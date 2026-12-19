@@ -48,4 +48,15 @@ test {
     _ = @import("pkg/dpkg.zig");
     _ = @import("pkg/txpkg.zig");
     _ = @import("pkg/rb.zig");
+    _ = @import("try/arm.zig");
+    _ = @import("try/record.zig");
+    _ = @import("linux/sockdiag.zig");
+    _ = @import("try/login.zig");
+    _ = @import("try/units.zig");
+    _ = @import("try/clock.zig");
+    _ = @import("try/loss.zig");
+    _ = @import("try/keepalive.zig");
+    _ = @import("try/watch.zig");
+    _ = @import("try/arming.zig");
+    _ = @import("try/backstop.zig");
 }

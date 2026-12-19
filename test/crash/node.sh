@@ -52,6 +52,15 @@
 # table and routes 10 minutes after each session, should a run stop
 # halfway (a reboot removes them too).
 #
+# Without CRASH_TO: a unit enabled before the session, hgcrash-r.service
+# (oneshot, writes $HGR from its drop-in to /run/hgcrash-r.state, ordered
+# before the late boot unit), whose drop-in the session rewrites first:
+# the plan puts it back last. After a crash its state must be the one
+# before the session: nothing restarts it at boot (R3); the boot part that
+# put the drop-in back (rollback.sh --pending in the late unit included)
+# reboots once (R2) and the unit starts from it (the result's rebooted
+# and r_state); a person's rerun restarts it.
+#
 # Paths: the trees /var/tmp/hg-e2e/crash/tree and /etc/hostgraph-test/crash,
 # state dir /var/tmp/hg-e2e/crash/state, reference data in
 # /var/tmp/hg-crash-ref (all disk-backed).
@@ -66,6 +75,9 @@ T2=/etc/hostgraph-test/crash
 STATE=$W/state
 REF=/var/tmp/hg-crash-ref
 NOBIN=/var/tmp/hg-crash-bin
+RUNIT=hgcrash-r.service
+RUNIT_FILE=/etc/systemd/system/$RUNIT
+RUNIT_DROPIN=/etc/systemd/system/$RUNIT.d/v.conf
 PENDING=/var/lib/hostgraph/pending
 TO=${CRASH_TO:-}
 case $TO in "" | 1) ;; *) echo "node.sh: CRASH_TO must be 1 or empty" >&2; exit 2 ;; esac
@@ -112,6 +124,12 @@ def run(*a):
 out["unit-enabled"] = run("systemctl", "is-enabled", "hostgraph-testpkg.service")
 out["unit-active"] = run("systemctl", "is-active", "hostgraph-testpkg.service")
 out["nft-hgcrash"] = run("nft", "list", "table", "inet", "hgcrash")[1] == 0
+out["r-enabled"] = run("systemctl", "is-enabled", "hgcrash-r.service")
+out["r-active"] = run("systemctl", "is-active", "hgcrash-r.service")
+try:
+    out["r-state"] = open("/run/hgcrash-r.state").read()
+except OSError:
+    out["r-state"] = None
 out["routes-177"] = run("ip", "-4", "route", "show", "table", "177")[0]
 for k in sorted(out):
     print(k, json.dumps(out[k]))
@@ -146,12 +164,44 @@ pkg_reset() {
     systemctl reset-failed hostgraph-testpkg.service > /dev/null 2>&1 || true
     net_reset
 }
+# The restart unit: gone (before its setup, and at cleanup).
+r_reset() {
+    systemctl disable --now $RUNIT > /dev/null 2>&1 || true
+    rm -rf "$RUNIT_FILE" "$RUNIT_FILE.d" /run/hgcrash-r.state
+    systemctl daemon-reload
+    systemctl reset-failed $RUNIT > /dev/null 2>&1 || true
+}
+# ... then set up as before the session: enabled, active, state "before".
+r_setup() {
+    r_reset
+    mkdir -p "$RUNIT_FILE.d"
+    printf '%s\n' '[Unit]' 'Description=Hostgraph crash test: a unit behind a restored drop-in' \
+        'Before=hostgraph-recover-late.service' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
+        'ExecStart=/bin/sh -c '"'"'echo "$HGR" > /run/hgcrash-r.state'"'" '[Install]' 'WantedBy=multi-user.target' > "$RUNIT_FILE"
+    printf '%s\n' '[Service]' 'Environment=HGR=before' > "$RUNIT_DROPIN"
+    systemctl daemon-reload
+    systemctl enable --now $RUNIT > /dev/null 2>&1 || die "$RUNIT did not start"
+    [ "$(cat /run/hgcrash-r.state)" = before ] || die "$RUNIT: state not \"before\""
+}
 # The test network objects (test table and routing table only).
 net_reset() {
     nft delete table inet hgcrash > /dev/null 2>&1 || true
     ip -4 route flush table 177 > /dev/null 2>&1 || true
 }
 NETHEAL=hg-crash-netheal
+# The persistent safety net (test/e2e/bootheal.sh): the workload's firewall
+# (inet hgcrash, an input hook on every interface) is kernel state only, so
+# a reboot clears it; the net also puts /etc/ufw back at the next boot,
+# before ufw.service, should anything have enabled it. Re-armed by every
+# iteration (it removes itself at boot).
+HEALDIR=/var/tmp/hg-crash-heal
+boot_heal_arm() {
+    rm -rf "$HEALDIR"
+    [ -d /etc/ufw ] || return 0
+    mkdir -p "$HEALDIR"
+    cp -a /etc/ufw "$HEALDIR/etc-ufw"
+    sh "$E2E/bootheal.sh" install crash "$HEALDIR" > /dev/null
+}
 net_heal_arm() {
     systemctl stop "$NETHEAL.timer" "$NETHEAL.service" > /dev/null 2>&1 || true
     systemctl reset-failed "$NETHEAL.service" > /dev/null 2>&1 || true
@@ -226,6 +276,22 @@ no_final_both() {
 }
 
 newest_tx() { ls -d "$STATE"/tx/* 2>/dev/null | LC_ALL=C sort | tail -n 1 | xargs -r basename; }
+# The newest rollback of transaction $1 (meta.json kind and rolls_back:
+# not a part, a supervised reinstall of it, that may be newer).
+rb_tx() {
+    python3 - "$STATE/tx" "$1" <<'PY' || true
+import json, os, sys
+d, tx = sys.argv[1], sys.argv[2]
+for x in sorted(os.listdir(d), reverse=True):
+    try:
+        m = json.load(open(os.path.join(d, x, "meta.json")))
+    except Exception:
+        continue
+    if m.get("kind") == "rollback" and m.get("rolls_back") == tx:
+        print(x)
+        break
+PY
+}
 our_markers() { grep -ls "^state_dir=$STATE\$" "$PENDING"/* 2>/dev/null || true; }
 
 # The workload's tree and its session; TX in $W/tx. Everything synced, so
@@ -240,23 +306,27 @@ prepare() {
     pkg_reset
     "$E2E/pkg/build.sh" "$W/pkg" > "$W/pkg-build.log" 2>&1 || { cat "$W/pkg-build.log"; die "building hostgraph-testpkg failed"; }
     python3 "$HERE/workload.py" setup "$T1" "$T2"
+    local dropin=""
+    if [ -z "$TO" ]; then r_setup; dropin=$RUNIT_DROPIN; else r_reset; fi
     fp > "$REF/before.fp"
     printf '%s\n' 'table inet hgcrash {' \
         '    chain input { type filter hook input priority 10; policy accept; tcp dport 9 counter drop; }' '}' > "$W/hgcrash.nft"
     sync
     net_heal_arm
+    boot_heal_arm
     local t0 t1
     t0=$(now)
     # The workload, then (after its checkpoint) the package, its unit and
     # the test network objects.
     CRASH_HG=$HG CRASH_HGCHECK=$E2E/hgcheck.py "$HG" trace --state-dir "$STATE" -- bash -c \
-        'python3 "$1" mutate "$2" "$3" &&
+        '{ [ -z "$7" ] || printf "%s\n" "[Service]" "Environment=HGR=session" > "$7"; } &&
+         python3 "$1" mutate "$2" "$3" &&
          dpkg -i "$4" > /dev/null 2>&1 < /dev/null && dpkg -i "$5" > /dev/null 2>&1 < /dev/null &&
          systemctl enable --now hostgraph-testpkg.service > /dev/null 2>&1 &&
          nft -f "$6" && ip -4 route add blackhole 198.51.100.0/24 table 177 &&
          ip -4 route add 203.0.113.0/24 dev lo table 177' sh \
         "$HERE/workload.py" "$T1" "$T2" "$W/pkg/hostgraph-testpkg_1.0_all.deb" "$W/pkg/hostgraph-testpkg_2.0_all.deb" \
-        "$W/hgcrash.nft" > "$W/session.out" 2>&1 ||
+        "$W/hgcrash.nft" "$dropin" > "$W/session.out" 2>&1 ||
         { tail -n 30 "$W/session.out"; die "session failed"; }
     [ "$(systemctl is-active hostgraph-testpkg.service)" = active ] || die "the session did not start hostgraph-testpkg"
     nft list table inet hgcrash > /dev/null || die "the session did not add the test table"
@@ -357,9 +427,23 @@ cmd_arm() {
         local cand
         cand=$(steps_of "$point" $only)
         [ -n "$cand" ] || die "no step${only:+ on the package database} reaches $point"
-        if [ "${mode#nobin-}" != "$mode" ] && [ -z "$only" ]; then
-            # Late enough that the binary is gone before the crash.
-            cand=$(printf '%s\n' "$cand" | awk -v m="$(steps_of any | wc -l)" '$1 >= m / 2')
+        if [ "${mode#nobin-}" != "$mode" ]; then
+            if [ -z "$TO" ]; then
+                # Before the step that puts the restart unit's drop-in
+                # back, so rollback.sh in the late unit does it (and the
+                # restart).
+                local r_at
+                r_at=$(python3 -c 'import json,sys; print(min(i for i, s in enumerate(json.load(open(sys.argv[1]))["steps"]) if s["path"] == sys.argv[2]))' "$W/plan.json" "$RUNIT_DROPIN") ||
+                    die "no plan step puts $RUNIT_DROPIN back"
+                cand=$(printf '%s\n' "$cand" | awk -v r="$r_at" '$1 < r')
+            fi
+            if [ -z "$only" ]; then
+                # Late enough that the binary is gone before the crash.
+                local late
+                late=$(printf '%s\n' "$cand" | awk -v m="$(steps_of any | wc -l)" '$1 >= m / 2')
+                [ -z "$late" ] || cand=$late
+            fi
+            [ -n "$cand" ] || die "no step before the restart unit's drop-in reaches $point"
         fi
         n=$(printf '%s\n' "$cand" | shuf -n 1)
         at=$point:$n
@@ -448,8 +532,7 @@ rb_status() {
 cmd_check() {
     local mode=$1 tx rid st reasons="" rerun=0 unit_ran=no by=binary ended_first=0
     tx=$(cat "$W/tx")
-    rid=$(newest_tx)
-    [ "$rid" != "$tx" ] || rid=""
+    rid=$(rb_tx "$tx")
     # The boot units: the early part before sysinit.target, the late part
     # (rollback.sh without the binary, the rest of an unattended
     # rollback) after basic.target, which nothing waits for: the boot
@@ -462,7 +545,22 @@ cmd_check() {
         [ "$(systemctl show -p Result --value $u)" = success ] ||
             reasons+="$u failed ($(systemctl show -p ExecMainStatus --value $u)); "
     done
-    journalctl -b -u hostgraph-recover.service -u hostgraph-recover-late.service --no-pager > "$W/unit.log" 2>&1 || true
+    # Both boots of the recovery: the one that put the files back and
+    # requested the one reboot (R2: its `rebooted` mark), and this one.
+    local b1=""
+    if [ -n "$rid" ] && [ -f "$STATE/tx/$rid/rebooted" ]; then b1=$(sed -n 's/^boot=//p' "$STATE/tx/$rid/rebooted") || b1=""; fi
+    : > "$W/unit.log"
+    if [ -n "$b1" ]; then
+        journalctl -b "${b1//-/}" -u hostgraph-recover.service -u hostgraph-recover-late.service --no-pager >> "$W/unit.log" 2>&1 || reasons+="journal of boot $b1 unreadable; "
+    fi
+    journalctl -b -u hostgraph-recover.service -u hostgraph-recover-late.service --no-pager >> "$W/unit.log" 2>&1 || true
+    local rebooted=no
+    if [ -n "$b1" ]; then
+        rebooted=yes
+        [ "$b1" != "$(cat /proc/sys/kernel/random/boot_id)" ] || reasons+="the rollback's reboot was requested in this boot; "
+        # R1, R3: no unit call by the boot parts.
+        if grep -E 'units: (stopped|started|restarted|reloaded|daemon-reload|reset)' "$W/unit.log" | grep -v ' as files ' | grep -q .; then reasons+="a unit call by the boot parts; "; fi
+    fi
     local u0 u1 unit_s=-
     u0=$(systemctl show -p ExecMainStartTimestampMonotonic --value hostgraph-recover.service)
     u1=$(systemctl show -p ExecMainExitTimestampMonotonic --value hostgraph-recover.service)
@@ -480,7 +578,7 @@ cmd_check() {
         fi
         "$HG" rollback --state-dir "$STATE" "$tx" "${TOARGS[@]}" > "$W/rerun.out" 2>&1 || reasons+="rerun exit $?; "
         rerun=1
-        rid=$(newest_tx)
+        rid=$(rb_tx "$tx")
     fi
     if [ -n "$rid" ] && [ -f "$STATE/tx/$rid/meta.json" ]; then
         st=$(rb_status "$rid")
@@ -502,6 +600,14 @@ cmd_check() {
         ;;
     *) [ $by = binary ] || reasons+="finished by $by; " ;;
     esac
+    # The restart unit: at boot nothing restarts it (R3); this boot
+    # started from the restored drop-in (the one reboot, R2), or a
+    # person's rerun restarted it.
+    local r_state=-
+    if [ -z "$TO" ]; then
+        r_state=$(cat /run/hgcrash-r.state 2> /dev/null || echo none)
+        [ "$r_state" = before ] || reasons+="$RUNIT ran with state \"$r_state\" in this boot, want \"before\"; "
+    fi
     # Jobs the boot unit queued (--no-block) have run (the boot settled above).
     ! systemctl list-jobs --no-legend 2>/dev/null | grep -q hostgraph-testpkg || reasons+="a job of hostgraph-testpkg still queued; "
     fp > "$W/after.fp"
@@ -550,7 +656,21 @@ cmd_check() {
         cp -a "$STATE" "$keep"/state 2>/dev/null || true
         reasons+="evidence in $keep; "
     fi
-    echo "result $result mode=$mode unit_ran=$unit_ran by=$by rerun=$rerun ended_first=$ended_first identical=$same no_final_mtimes=$exempt other_diffs=$other unit_s=$unit_s$chained kernel=$(uname -r) ${reasons:+reasons=\"${reasons%; }\"}"
+    echo "result $result mode=$mode unit_ran=$unit_ran by=$by rerun=$rerun ended_first=$ended_first identical=$same no_final_mtimes=$exempt other_diffs=$other unit_s=$unit_s rebooted=$rebooted r_state=$r_state$chained kernel=$(uname -r) ${reasons:+reasons=\"${reasons%; }\"}"
+}
+
+# ready: booted, and no reboot of the rollback under way (its `rebooted`
+# mark is this boot's while its marker is there): the driver checks then.
+cmd_ready() {
+    local st rid rb=""
+    st=$(timeout 10 systemctl is-system-running --wait 2> /dev/null) || true
+    case $st in running | degraded) ;; *) echo "not ready: $st"; return 3 ;; esac
+    rid=$(rb_tx "$(cat "$W/tx" 2> /dev/null)")
+    if [ -n "$rid" ] && [ -f "$STATE/tx/$rid/rebooted" ]; then rb=$(sed -n 's/^boot=//p' "$STATE/tx/$rid/rebooted") || rb=""; fi
+    if [ -n "$(our_markers)" ] && [ -n "$rb" ] && [ "$rb" = "$(cat /proc/sys/kernel/random/boot_id)" ]; then
+        echo "not ready: the rollback's reboot is under way"; return 3
+    fi
+    echo ready
 }
 
 cmd_cleanup() {
@@ -558,6 +678,9 @@ cmd_cleanup() {
     [ ! -e "$T1" ] || chattr -R -i -a "$T1" 2>/dev/null || true
     [ ! -e "$T2" ] || chattr -R -i -a "$T2" 2>/dev/null || true
     pkg_reset
+    r_reset
+    sh "$E2E/bootheal.sh" remove crash
+    rm -rf "$HEALDIR"
     systemctl stop "$NETHEAL.timer" "$NETHEAL.service" > /dev/null 2>&1 || true
     rm -rf "$W" "$T2" "$REF" "$NOBIN"
     rmdir /etc/hostgraph-test 2>/dev/null || true
@@ -571,6 +694,7 @@ arm) [ $# = 2 ] || die "usage: node.sh arm MODE"; cmd_arm "$2" ;;
 status) cmd_status ;;
 script) cmd_script ;;
 check) [ $# = 2 ] || die "usage: node.sh check MODE"; cmd_check "$2" ;;
+ready) cmd_ready ;;
 cleanup) cmd_cleanup ;;
 *) sed -n '2,25p' "$0" >&2; exit 2 ;;
 esac

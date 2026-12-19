@@ -105,7 +105,7 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool) 
 }
 
 /// The sysctl plan of `m` (transaction dir `txdir`), judged live.
-pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, at_boot: bool) Prep {
+pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8) Prep {
     var pp = Prep{ .a = a };
     var bb: [64]u8 = undefined;
     const sess_boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
@@ -113,11 +113,8 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, a
     pp.same_boot = sess_boot.len > 0 and std.mem.eql(u8, sess_boot, now_boot);
     pp.plan = planOf(&pp, m, txdir, true);
     if (!pp.same_boot and pp.any()) {
-        if (!at_boot) pp.rebooted = pp.plan.actions;
-        pp.plan = .{ .why_not = if (at_boot)
-            "the host rebooted since the session: runtime values were reset; the restored files apply at boot (systemd-sysctl runs after the recovery)"
-        else
-            "the host rebooted since the session: values are not written back; the restored files apply at the next boot ('sysctl --system' applies them now)" };
+        pp.rebooted = pp.plan.actions;
+        pp.plan = .{ .why_not = not_applied };
     }
     pp.verdicts = a.alloc(planmod.Verdict, pp.plan.actions.len) catch &.{};
     for (pp.plan.actions, 0..) |x, i| {
@@ -128,6 +125,20 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, a
         if (pp.verdicts[i] == .conflict and !x.external) pp.conflicts += 1;
     }
     return pp;
+}
+
+const not_applied = "the host rebooted since the session: runtime values were reset and are not written back; the restored files apply at the next boot ('sysctl --system' applies them now)";
+
+/// Another boot than the session's: what the report says about the
+/// files. `applied`: this boot started after the rollback had put every
+/// file back (its one reboot, R2) and no file changed since; only then
+/// did the restored files apply at boot.
+pub fn bootText(pp: *Prep, applied: bool) void {
+    if (pp.same_boot or pp.plan.why_not.len == 0) return;
+    pp.plan.why_not = if (applied)
+        "the host rebooted since the session: runtime values were reset; this boot started after the rollback had put the files back, and they applied"
+    else
+        not_applied;
 }
 
 /// Plan lines for the plan text ("  sysctl: ...").

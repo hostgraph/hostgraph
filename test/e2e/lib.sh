@@ -78,6 +78,18 @@ cleanup() {
         python3 "$E2E/hgcheck.py" stray-externals "$S" || rc=1
     fi
     if [ -n "${CLEANUP_HOOK:-}" ]; then eval "$CLEANUP_HOOK" || true; fi
+    # A pending marker of the scenario's state dir: a failure of its own
+    # if the scenario passed; removed either way, so that no later
+    # scenario's `recover` finds it.
+    local f
+    for f in /var/lib/hostgraph/pending/*; do
+        [ -f "$f" ] || continue
+        case $(sed -n 's/^state_dir=//p' "$f") in
+        "$S" | "$S"/*)
+            if [ $rc = 0 ]; then echo "FAIL: a pending marker is left: $f" >&2; rc=1; fi
+            rm -f "$f" ;;
+        esac
+    done
     chattr -R -i -a "$E" 2>/dev/null || true
     rm -rf "$S" "$E"
     rmdir /etc/hostgraph-test 2>/dev/null || true

@@ -532,6 +532,7 @@ test/
   crash/node.sh         # its steps on the machine (reference, arm, check, cleanup)
   crash/reboot-units.sh # units across a real reboot (sysrq b, boot unit), manual, on the machine
   boot/split.sh         # the boot split across real reboots (test sshd socket, firewall unit), manual
+  boot/bootheal.sh      # test/e2e/bootheal.sh at a real boot (ufw, allow 22/tcp kept), manual
   crash/workload.py     # the crash test's tree and session workload
   bench/apt-install.sh  # overhead benchmark (changes the host; test machines only)
   bench/capture-fsync.sh  # fsync cost per capture by kind + concurrent-sync microbenchmark
@@ -692,6 +693,10 @@ they would test Docker rather than Hostgraph.
      kill|sysrq] [--test-crash-in-part]` (failpoints, `docs/rollback.md`
      -> Failpoints); `recover --test-early-steps=N` (the boot split's
      early part runs out of time at plan step N); `rollback
+     --test-early-slow MS` (each plan step of the early part takes MS
+     longer: its own 75 s deadline), `rollback --test-early-hang N` (the
+     early part hangs at plan step N until the unit's start timeout
+     sends SIGTERM); `rollback
      --test-ssh-units SOCKET,SERVICE --test-sshd-config PATH` (a test
      sshd stands for the host's in the access rules, D17: its config is
      an access object followed by the ssh reload, its units the ssh
@@ -700,7 +705,11 @@ they would test Docker rather than Hostgraph.
    - **Reboot tests** (manual, crash or reboot the machine; one-shot,
      recoverable by a power cycle): `test/crash/reboot-units.sh`,
      `test/boot/split.sh` (the boot split: a test sshd's socket moved,
-     a session's firewall unit; the ssh reload under socket activation).
+     a session's firewall unit; the ssh reload under socket activation;
+     the early part cut short or killed, the late part's forced
+     recheck, a mask), `test/boot/bootheal.sh` (the firewall safety net
+     at a real boot: ufw enabled with `allow 22/tcp`, healed before
+     `ufw.service`).
 3. **Kernel matrix** (before releases): the same e2e suite on separate VMs,
    `test/remote.sh all` (targets in `test/matrix/targets`; `alias@kernel`
    boots that kernel first, machines end on their default kernel; machines

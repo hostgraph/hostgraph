@@ -2,148 +2,135 @@
 
 ## Phase
 
-Phase 3: steps 1–4 are done. Step 5's first half (the boot split) is
-implemented and was tested on the matrix and across real reboots on
-hg-sandbox; it now waits for the maintainer's review. Step 5's second
-half (`try`, `confirm`, the deadline, the watcher) has not started. Phase 2
-is done. v0.1.0-alpha.1 is published on GitHub
-(github.com/hostgraph/hostgraph) by the maintainer, and its tag stays
-where it is.
+Phase 3: steps 1–4 are done. Step 5's first half, the boot split, is
+committed in its first form. The maintainer then decided a redesign:
+R1–R5, a full reboot after the file plan. That redesign is implemented,
+uncommitted, and stopped at a finding at a real boot (see Questions).
+Step 5's second half (`try`) is partly written (see Half-done). Phase 2
+is done. v0.1.0-alpha.1 is published on GitHub by the maintainer, and
+its tag stays where it is.
 
 ## Works
 
-- Phases 1 and 2 as documented: `trace`, `begin`/`end`/`checkpoint`,
-  `list`, `show` (`docs/events.md`). Rollback covers files, packages,
-  units, kernel parameters, the network, the risk zone and directories the
-  session created, with the WAL and `rollback.sh` (`docs/rollback.md`,
-  `docs/path-classes.md`).
-- Step 2: `/var/lib/hostgraph/**` is class `hostgraph`. The boot units
-  use their own copy of the binary (`recover-bin`).
-- Step 3: rollback stops what a session left running (`rb-leftover`,
-  `-resume`). Exit 3 with leftovers follows the two-check rule
-  (provisional conflicts by object).
-- Step 4: `rollback --unattended`. The access table (D17) is in
-  `docs/path-classes.md`.
-  - Pending runs that stop record `needs_person`.
-  - Another rollback running: exit 5, retried.
-  - dpkg busy: the package part is left.
-  - Scenarios `rb-unattended`, `-dpkg`, `-access-pkg`, `-accounts`,
-    `-busy`, `-hang`, `rb-pending-stops`.
-- **Step 5, first half: the boot split** (`docs/rollback.md` -> The boot
-  split; pure rules in `src/rollback/bootsplit.zig`). Every rollback
-  resumed at boot runs in two parts of the same rollback transaction.
-  - **Early part** (`hostgraph-recover.service`, before `sysinit.target`,
-    `TimeoutStartSec=90`):
-    - the file plan, which stops itself at 75 s;
-    - calls to systemd that never wait;
-    - marks `early` and `files_done`;
-    - a retry rule: a timeout is never run early again, a kill is retried
-      once.
-  - **Late part** (`hostgraph-recover-late.service`, after
-    `basic.target`, nothing waits for it):
-    - units, packages and checks;
-    - each waiting call has a 30 s limit ("not finished", not failed);
-    - restarts only of units that ran with the session's files;
-    - the late recheck of the early part's steps (same content: done;
-      else left as "changed after the rollback put it back");
-    - the `rollback.sh --pending` fallback when the binary is gone.
-  - Invariant 5 in `CLAUDE.md` has the final text.
-  - Hidden test options: `recover --test-early-steps=N`, `rollback
-    --test-ssh-units`, `--test-sshd-config` (`CLAUDE.md` -> Testing).
-  - Scenario `rb-bootsplit`. Phase 2's resume scenarios go through both
-    parts.
-  - `test/boot/split.sh` passed across real reboots on hg-sandbox (ssh
-    socket moved, a firewall unit), and so did the ssh reload under socket
-    activation (`docs/notes.md` -> The boot split across real reboots).
-- **Verified:**
-  - `test/remote.sh all` green with the boot split, leak checks clean:
-    - hg-sandbox: 97 pass;
-    - hg-deb13 and hg-u24: 95 pass, 2 skip;
-    - hg-u24@5.15: 94 pass, 3 skip (kernel features).
-  - `zig build test` passes.
-  - Crash test on hg-deb13 (`test/crash/rollback-crash.sh hg-deb13`,
-    defaults), all identical to the reference:
-    - 13 failpoints (also `pkg-*`, units, net, sysctl);
-    - 20 random crashes recovered (1 rerun);
-    - 3 no-binary runs finished by `rollback.sh --pending` in the late
-      unit;
-    - no failures.
-    The early unit took 0.1–6.5 s (`unit_s` measures the early unit
-    only).
-- A safety net for host firewall tests (`test/e2e/bootheal.sh`).
-- The leak check covers both boot units, the boot unit's binary, armed
-  nets and `/var/lib/hostgraph-testpkgd`.
+- Phases 1 and 2 as documented (`docs/events.md`, `docs/rollback.md`,
+  `docs/path-classes.md`). Steps 2–4: the class `hostgraph`, the boot
+  unit's binary, leftovers stopped, `--unattended` (D17).
+- **Boot split, redesigned (uncommitted)**. `docs/rollback.md` does not
+  describe it yet.
+  - The early part (`recover --boot`) runs the file plan, with the
+    enablement links put back as files (`units.rb.linkFiles`). It makes
+    no systemd call except the reboot request.
+  - If a file, link or reinstall changed in a boot (the `stepped` mark),
+    the machine reboots once when the file plan is done. The `rebooted`
+    mark carries the boot id and is synced before
+    `systemctl --no-block start reboot.target`.
+  - After that reboot, the late part runs only the reinstall, the dpkg
+    checks and the report: no unit phase at boot.
+  - R5: no reboot if not every file is back, a reinstall failed, or
+    `/etc/crypttab` or the kernel command line may need a passphrase
+    (`bootsplit.needsPassphrase`, with 26 shared cases in
+    `src/rollback/crypttab_cases.txt`). Instead `needs_person`
+    `reason=reboot` is written, plus wall and the journal, and the
+    marker stays.
+  - `.second` (a file changed again after the one reboot): the file is
+    put back, there is no second reboot, the rollback ends with exit 4,
+    the marker is removed, and `needs_person` is written.
+  - `rollback.sh --pending --at-boot` follows the same rules: exit 6
+    asks the late unit to reboot.
+  - `try` prints one line when a disk may wait for a passphrase.
+  - On a resume, paths that the rollback's own finished reinstalls
+    changed count as done: the parts' logs for the binary; the
+    `reinstalled` mark and its ctime window for rollback.sh (see
+    Questions).
+- Verified:
+  - `zig build test`.
+  - e2e on hg-deb13: rb-bootsplit (9 cases), rb-units, rb-pkg-upgrade
+    (incl. rollback.sh at boot with a reinstall), rb-crypttab,
+    rb-recover-live, recover-bin, rb-resume, rb-unattended, rb-script,
+    rb-sysctl, rb-checkpoint.
+  - rb-bootsplit (10 cases, incl. `.second`) on hg-sandbox.
+  - Real boots on hg-sandbox, all PASS: ssh, fw, mask, netplan (no
+    hgtdummy0 after the reboot), netplan-slow, hang-slow, hang-kill,
+    hang-held (three boots). Each case takes about 40 s from crash to
+    ready.
+- Spikes, already run (to go into `docs/notes.md`):
+  - A full reboot requested from a unit ordered like the early unit
+    cancels the queued multi-user starts.
+  - `Before=systemd-tmpfiles-setup.service` makes no ordering cycle on
+    systemd 255, 257 or 259.
+  - `journalctl -b` rejects a dashed boot id on all three. The harnesses
+    strip the dashes.
 
 ## Does not work
 
 Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits.
-Relevant now:
 
-- **`rollback.sh --pending` restarts nothing.** It now runs in the late
-  unit, after services have started, but it still skips restarts at
-  boot. A unit that started with the session's files (e.g. a firewall
-  loaded from them) is not restarted when the binary is gone. The spec
-  requires that restart (step 5, "Without the binary"). The crash
-  workload has no such unit, so the no-binary runs could not show it.
-  Open.
-- Without the binary, access comes back only in the late part: the
-  early unit no longer falls back to `rollback.sh`.
-- Not run at a real boot:
-  - the 75 s / 90 s hang path with the real binary (covered by spike 1b
-    and `--test-early-steps`; a hang boot needs its own go);
-  - the late part's access-first restarts and forced recheck (the ssh
-    boot case finished in the early part);
-  - `test/crash/reboot-units.sh` since its changes for the two units and
-    nobin.
-- Step 7's gate for the resumes commit (crash tests on all four
-  targets) is open: only hg-deb13 ran.
-- `bootheal.sh` has not been tested at a real boot: it rewrites the host's
-  ufw config at boot, so it needs a go.
-- Not rolled back: kernel modules, mounts, tc qdiscs. `docker run`
-  containers are dockerd's.
-- Masking the test sshd across a reboot was not run. The early part's
-  unmask is covered without a reboot (rb-units, case 4).
+- `split.sh recheck-session` FAILs at a real boot: exit 4 instead of 0
+  (see Questions).
+- Not rolled back: kernel modules, mounts, tc qdiscs.
 
 ## Half-done
 
-Nothing. The test machines are clean.
+- **Boot split redesign**, uncommitted. The code builds and its tests
+  pass. Not done yet:
+  - docs: rollback.md, events.md (the marks `stepped`, `rebooted`,
+    `reinstalled`; meta.json `reboot`; `needs_person` `reason=reboot`),
+    docs/try.md limits, CLAUDE.md (invariant 5, Phase 2 direction, the
+    hidden options `recover --test-no-reboot` and `_crypttab`), notes.md,
+    releases/v0.2.0.md;
+  - real boots not run: recheck-other, reload, `reboot-units.sh` (bin
+    and nobin, early and late);
+  - `test/remote.sh all` and the crash test on the four targets
+    (`test/crash/node.sh` and `rollback-crash.sh` now wait for `ready`
+    and check both boots; not run yet).
+- **`try`** (step 5, second half), not committed:
+  - written: `src/try/*`, `src/linux/sockdiag.zig`;
+  - wired: `hostgraph try` (supervise.zig), arming in session.zig,
+    `_watch`, `recover --armed`;
+  - tried by hand on hg-deb13 (an expiry, a backstop restart);
+  - not written: `hostgraph confirm`, the boot units for `armed/`, the
+    watcher's end snapshots, e2e scenarios, docs, step 6.
 
 ## Next
 
-1. The maintainer's review of step 5's first half (report in the
-   conversation; spec -> step 5, "Implemented" and "Run").
-2. The `rollback.sh --pending` restarts (Does not work), with a
-   no-binary crash iteration that shows them.
-3. Step 5, second half: `try`, `confirm`, the deadline and the watcher
-   (spec -> step 5). This includes the watcher's retry after exit 5 and
-   its wall cadence.
-4. Step 6, health checks (D16).
+1. The maintainer's answers (Questions).
+2. Finish the redesign: docs, the remaining real boots, `test/remote.sh
+   all`, the crash test on four targets, commit.
+3. `try` through step 6; stop with real output on hg-sandbox.
 
 ## Questions
 
-- The `rollback.sh --pending` restarts: in the late unit, restart each
-  active unit behind a file this run restored (the binary's rule
-  without `files_done`: no monotonic mark in the script). Or leave it,
-  since a missing binary is rare?
-- When to test `bootheal.sh` at a real boot.
-- The watcher's retry and wall cadence for deferred unattended rollbacks
-  (exit 5), to be decided with the watcher.
+- **A write after the early part's verify, before the reboot.** Seen in
+  `recheck-session`: a unit of the session, started at boot from its
+  link before the early part removed it, rewrote the restored sshd
+  config about 0.1 s after the verify. B2 started from the rewritten
+  file. B2's boot part forced it back, which is `.second`: no reboot,
+  exit 4. A write at shutdown (ExecStop) has the same effect. Options:
+  keep exactly one reboot (a person decides), or allow a second reboot
+  only for changes made before B2 started, with a cap of two.
+- **Resume after the rollback's own reinstall.** The paths of its
+  finished parts count as done. For rollback.sh, so does a ctime window.
+  That window is a rule about when a file was written, which R4
+  excludes, and it applies before D17 forces access objects. Keep,
+  change, or finish before the reboot?
+- **The R5 reading.** "Every file is back" is read strictly: a skipped
+  conflict also prevents the reboot.
+- Invariant 5's new text is waiting for the maintainer's OK.
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run
 
 From `/home/dev/hostgraph` on the driver server (no remote; the
-maintainer pushes to GitHub from another clone):
+maintainer pushes):
 
 ```
 zig build && zig build test
 test/remote.sh hg-sandbox [scenario...]   # e2e + leak check
 test/remote.sh all                        # whole matrix
-test/crash/rollback-crash.sh hg-deb13     # crash test (crashes the machine)
-ssh hg-sandbox bash /root/hostgraph/test/boot/split.sh reload          # no reboot
-ssh hg-sandbox bash /root/hostgraph/test/boot/split.sh arm ssh|fw      # crashes the machine; then `check`, `cleanup`
+test/crash/rollback-crash.sh hg-deb13 [RANDOM [NOBIN]]   # crashes the machine
+ssh hg-sandbox bash /root/hostgraph/test/boot/split.sh arm CASE   # then: ready (poll), check, cleanup
+ssh hg-sandbox bash /root/hostgraph/test/crash/reboot-units.sh arm bin|nobin early|late   # then: ready, check, cleanup
 ```
 
-Risky runs (reboots, SSH cut) need an agreed time and a "go", and must
-be recoverable by a power cycle from the provider's panel (no console):
+Risky runs must be recoverable by a power cycle (no console):
 `docs/phases/phase-3.md` -> Risky work.

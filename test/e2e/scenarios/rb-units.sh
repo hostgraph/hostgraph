@@ -160,31 +160,55 @@ sh "$(txdir)/rollback.sh" > "$S/rb2.out" 2>&1 || rc=$?
 grep -q '^units: \(stopped\|started\|enabled\|disabled\|restarted\)' "$S/rb2.out" && { cat "$S/rb2.out"; die "rollback.sh again acted on units"; }
 true
 
-# 4. At boot: the rollback is killed after its file steps (its stops and
-# disables are done); `recover --boot`, the early part: the rest of the
-# enablement (--no-reload, one daemon-reload), starts without waiting
-# for the job (--no-block), no restarts; `recover --late` finishes it.
+# 4. At boot (R1-R3; another boot, faked: the session's boot id in
+# meta.json): the rollback is killed before its first action; `recover
+# --boot`, the early part, puts the enablement back as link files (a
+# disabled, b enabled, c unmasked; g's runtime link in /run is left: a
+# reboot discards it) and calls nothing in systemd; it wants the one
+# reboot (`--test-no-reboot`: not requested). After it (its marks moved
+# to an earlier boot) the late part does no unit step. The reboot is not
+# real: the enablement is compared (after a daemon-reload, /run's links
+# dropped as a reboot drops them), not the active states.
+enabled_state() {
+    for x in $UNITS; do printf '%s %s\n' $x "$(systemctl is-enabled $U-$x.service 2>&1)"; done
+    find /etc/systemd/system -name "$U*" -printf '%p %l\n' | sort
+}
 prepare
+enabled_state > "$S/before-en"
 session
 TX=$(basename "$(txdir)")
+python3 - "$STATE/tx/$TX/meta.json" <<'PY'
+import json, sys
+p = sys.argv[1]; m = json.load(open(p))
+m['host']['boot_id'] = '00000000-0000-0000-0000-0000000000aa'
+json.dump(m, open(p, 'w'))
+PY
 rc=0
-rb "$TX" --test-crash-at after-end-times > "$S/rb.out" 2>&1 || rc=$?
+rb "$TX" --test-crash-at before-units > "$S/rb.out" 2>&1 || rc=$?
 [ $rc = 137 ] || { cat "$S/rb.out"; die "boot: rollback exit $rc, want the kill (137)"; }
-systemctl is-active --quiet $U-d.service && die "boot: d not stopped before the files"
-[ "$(systemctl is-enabled $U-a.service 2>&1)" = disabled ] || die "boot: a not disabled before the files"
+RID=$(basename "$(grep -lx "rolls_back=$TX" /var/lib/hostgraph/pending/* | head -n 1)")
+# The reboot emptied /run (g's runtime link, d's drop-in).
+rm -rf /run/systemd/system/$U-* /run/systemd/system/*/$U-*
 rc=0
-"$HG_BIN" recover --boot > "$S/rb.out" 2>&1 || rc=$?
+"$HG_BIN" recover --boot --test-no-reboot > "$S/rb.out" 2>&1 || rc=$?
 [ $rc = 0 ] || { cat "$S/rb.out"; die "boot: recover exit $rc"; }
-expect "units: enabled $U-b.service (disabled by the session)" boot
-expect "units: started $U-e.service (active before the session)" boot
-grep -q "^units: restarted" "$S/rb.out" && { cat "$S/rb.out"; die "boot: restarted at boot"; }
-grep -q "early part done" "$S/rb.out" || { cat "$S/rb.out"; die "boot: no early part"; }
+expect "units: disabled $U-a.service as files (enabled by the session): 1 link removed, 0 made; the next boot applies them" boot
+expect "units: enabled $U-b.service as files (disabled by the session): 0 links removed, 1 made; the next boot applies them" boot
+expect "units: unmasked $U-c.service as files (masked by the session): 1 link removed, 0 made; the next boot applies them" boot
+grep '^units: ' "$S/rb.out" | grep -v ' as files ' | grep -q '^units: \(stopped\|started\|restarted\|enabled\|disabled\|masked\|unmasked\|daemon-reload\)' && { cat "$S/rb.out"; die "boot: a unit call in the early part"; }
+grep -q "test: the reboot is not requested" "$S/rb.out" || { cat "$S/rb.out"; die "boot: no reboot wanted"; }
+B=$(cat /proc/sys/kernel/random/boot_id)
+for f in early files_done stepped rebooted; do
+    [ -f "$STATE/tx/$RID/$f" ] && sed -i "s/^boot=$B\$/boot=00000000-0000-4000-8000-0000000000bb/" "$STATE/tx/$RID/$f"
+done
 rc=0
-"$HG_BIN" recover --late > "$S/rb-late.out" 2>&1 || rc=$?
+"$HG_BIN" recover --late --test-no-reboot > "$S/rb-late.out" 2>&1 || rc=$?
 [ $rc = 0 ] || { cat "$S/rb-late.out"; die "boot: recover --late exit $rc"; }
-for i in $(seq 50); do systemctl is-active --quiet $U-e.service && break; sleep 0.1; done
-state f > "$S/after"
-grep -v "^f " "$S/before" | diff - "$S/after" || die "boot: units not as before"
+grep -q '^units: \(stopped\|started\|restarted\|enabled\|disabled\|daemon-reload\)' "$S/rb-late.out" && { cat "$S/rb-late.out"; die "boot: a unit call in the late part"; }
+[ ! -e "/var/lib/hostgraph/pending/$RID" ] || die "boot: the marker is left"
+systemctl daemon-reload
+enabled_state > "$S/after-en"
+diff "$S/before-en" "$S/after-en" || die "boot: the enablement is not as before"
 true
 
 # 5. Another boot (faked: the session's boot id in meta.json, S_BOOT in a

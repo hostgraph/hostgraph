@@ -1,0 +1,628 @@
+//! The watcher of a `try` (phase 3 step 5, D14): `hostgraph _watch TXID`,
+//! run by its transient unit (units.zig). It follows the supervisor
+//! (pidfd), the session's records (`try.jsonl`: the root's exit,
+//! confirm) and steps (`events.jsonl`: the idle limit), samples the
+//! login socket (sock_diag, keepalive), keeps the clock (clock.zig),
+//! warns before the deadline, and at the deadline runs the unattended
+//! rollback. Everything it decides is in `try.jsonl`, so a restarted
+//! watcher (Restart=on-failure, the backstop) carries on with the same
+//! clock.
+//!
+//! Cadence (decided with the watcher, step 5's second half):
+//! - samples of the login socket every 5 s (loss.SAMPLE_MS);
+//! - one warning 60 s before the deadline (wall and the session's
+//!   terminal), and one when the rollback starts;
+//! - a rollback deferred (exit 5: another rollback runs) is retried every
+//!   10 s, with a wall line every 5 min while it waits;
+//! - a rollback that fails to start or ends with an internal error (exit
+//!   1 or 2) is retried every 10 s, 3 times; then a wall line says a
+//!   person is needed, the record says so, and the marker stays (the
+//!   boot units roll it back at the next boot).
+
+const std = @import("std");
+const linux = std.os.linux;
+const sys = @import("../linux/sys.zig");
+const sockdiag = @import("../linux/sockdiag.zig");
+const jsonread = @import("../view/jsonread.zig");
+const Value = jsonread.Value;
+const arm = @import("arm.zig");
+const record = @import("record.zig");
+const clockmod = @import("clock.zig");
+const loss = @import("loss.zig");
+const keepalive = @import("keepalive.zig");
+const units = @import("units.zig");
+const tools = @import("../net/tools.zig");
+
+pub const RETRY_MS: u64 = 10_000;
+pub const DEFERRED_WALL_MS: u64 = 5 * 60_000;
+pub const FAIL_RETRIES: u32 = 3;
+
+/// CLOCK_BOOTTIME (7), ns: keeps counting across a suspend, as
+/// `/proc/PID/stat` start times do.
+pub fn bootNs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.syscall2(.clock_gettime, 7, @intFromPtr(&ts));
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn i(v: ?Value) u64 {
+    const x = Value.int(v) orelse return 0;
+    return if (x < 0) 0 else @intCast(x);
+}
+
+/// The login the `try` ran from (the `armed` record's `login`).
+pub const Login = struct {
+    pid: u32,
+    start_ticks: u64,
+    inode: u32,
+};
+
+/// What the records say, replayed in order.
+pub const State = struct {
+    clock: clockmod.Clock,
+    start_ns: u64 = 0,
+    idle_ms: u64 = 0,
+    max_ms: u64 = 0,
+    /// A shell's maximum duration where (e) is not set (refused, or no
+    /// login socket): 4h unless `--max-duration` was given.
+    max_fallback_ms: u64 = 0,
+    login: ?Login = null,
+    want_keepalive: bool = false,
+    tty: []const u8 = "",
+    root_exited: bool = false,
+    /// The deadline the last `warned` record was for.
+    warned_for: u64 = 0,
+    expired: bool = false,
+    /// confirmed, aborted or rolled_back: nothing left to do.
+    ended: ?[]const u8 = null,
+    keepalive_old: ?keepalive.Values = null,
+    keepalive_restored: bool = false,
+    watchers: u32 = 0,
+};
+
+fn sourceOf(s: []const u8) ?clockmod.Source {
+    return std.meta.stringToEnum(clockmod.Source, s);
+}
+
+pub fn replay(recs: []const Value) State {
+    var st: State = .{ .clock = .{ .dur_ns = 0 } };
+    for (recs) |r| {
+        const t = Value.str(r.get("type")) orelse continue;
+        const ty = std.meta.stringToEnum(record.Type, t) orelse continue;
+        switch (ty) {
+            .armed => {
+                st.clock.dur_ns = i(r.get("confirm_ms")) * std.time.ns_per_ms;
+                st.start_ns = i(r.get("start_boot_ns"));
+                st.idle_ms = i(r.get("idle_ms"));
+                st.max_ms = i(r.get("max_ms"));
+                st.max_fallback_ms = i(r.get("max_fallback_ms"));
+                st.want_keepalive = Value.boolean(r.get("keepalive"));
+                st.tty = Value.str(r.get("tty")) orelse "";
+                if (r.get("login")) |l| if (!Value.isNull(l)) {
+                    st.login = .{ .pid = @intCast(i(l.get("pid"))), .start_ticks = i(l.get("start_ticks")), .inode = @intCast(i(l.get("inode"))) };
+                };
+            },
+            .watcher => st.watchers += 1,
+            .keepalive => {
+                if (r.get("old")) |o| if (!Value.isNull(o)) {
+                    st.keepalive_old = .{ .on = @intCast(i(o.get("on"))), .idle = @intCast(i(o.get("idle"))), .intvl = @intCast(i(o.get("intvl"))), .cnt = @intCast(i(o.get("cnt"))) };
+                };
+                if (Value.boolean(r.get("restored"))) st.keepalive_restored = true;
+            },
+            .clock => {
+                const src = sourceOf(Value.str(r.get("source")) orelse "") orelse continue;
+                const run: clockmod.Running = .{ .source = src, .start_ns = i(r.get("start_boot_ns")), .signal = Value.str(r.get("signal")) orelse "" };
+                switch (src) {
+                    .loss => st.clock.loss = run,
+                    .exit, .crash => {
+                        st.clock.firm = run;
+                        st.clock.loss = null;
+                    },
+                    .max => st.clock.firm = run,
+                }
+            },
+            .clock_cancelled => st.clock.loss = null,
+            .warned => st.warned_for = i(r.get("deadline_boot_ns")),
+            .expired => st.expired = true,
+            .confirmed, .aborted, .rolled_back => st.ended = t,
+            .root_exit => st.root_exited = true,
+            else => {},
+        }
+    }
+    return st;
+}
+
+const W = struct {
+    a: std.mem.Allocator,
+    txid: []const u8,
+    txdir: []const u8,
+    state_dir: []const u8,
+    st: State,
+    m: arm.Marker,
+    sock: loss.Socket = .{ .keepalive = false },
+    idle: loss.Idle = .{ .limit_ms = 0, .prompt_since = null },
+    ev_off: u64 = 0,
+    rec_off: u64 = 0,
+    sup_fd: sys.fd_t = -1,
+    sup_gone: bool = false,
+    ka_fd: sys.fd_t = -1,
+
+    fn rec(w: *W, t: record.Type, f: ?*record.Fields) void {
+        _ = record.append(w.a, w.txdir, t, f, true) catch |e| {
+            sys.stderrPrint("hostgraph: watcher: cannot write {s}/" ++ record.NAME ++ " ({s}, errno {d})\n", .{ w.txdir, @errorName(e), sys.last_errno });
+        };
+    }
+
+    fn say(w: *W, comptime fmt: []const u8, args: anytype) void {
+        const msg = std.fmt.allocPrint(w.a, fmt, args) catch return;
+        sys.stderrPrint("{s}\n", .{msg});
+        // The session's terminal, if it is still there.
+        if (w.st.tty.len > 0) {
+            const p = w.a.dupeSentinel(u8, w.st.tty, 0) catch return;
+            if (sys.open(p, sys.O_WRONLY | sys.O_NOCTTY | sys.O_NONBLOCK | sys.O_CLOEXEC, 0)) |fd| {
+                defer sys.close(fd);
+                const line = std.fmt.allocPrint(w.a, "\r\n{s}\r\n", .{msg}) catch return;
+                sys.writeAll(fd, line) catch {};
+            } else |_| {}
+        }
+        var ob: [256]u8 = undefined;
+        _ = tools.run(w.a, "wall", &.{msg}, &ob, false) catch {};
+    }
+
+    fn clockChange(w: *W, ch: clockmod.Clock.Change, now: u64) void {
+        switch (ch) {
+            .none => {},
+            .started => |r| {
+                const f = record.Fields.init(w.a);
+                f.w.fieldStr("source", @tagName(r.source)) catch {};
+                f.w.fieldInt("start_boot_ns", r.start_ns) catch {};
+                f.w.fieldInt("deadline_boot_ns", r.start_ns + w.st.clock.dur_ns) catch {};
+                f.w.fieldInt("now_boot_ns", now) catch {};
+                if (r.signal.len > 0) f.w.fieldStr("signal", r.signal) catch {};
+                w.rec(.clock, f);
+                var db: [32]u8 = undefined;
+                const left = (r.start_ns + w.st.clock.dur_ns) -| now;
+                sys.stderrPrint("hostgraph: watcher: clock started ({s}{s}{s}): rollback in {s} unless confirmed\n", .{
+                    @tagName(r.source), if (r.signal.len > 0) ": " else "", r.signal, arm.fmtDur(&db, left / std.time.ns_per_ms),
+                });
+            },
+            .cancelled => |c| {
+                const f = record.Fields.init(w.a);
+                f.w.fieldStr("signal", c.signal) catch {};
+                f.w.fieldStr("evidence", c.evidence) catch {};
+                w.rec(.clock_cancelled, f);
+                sys.stderrPrint("hostgraph: watcher: clock cancelled ({s}: {s})\n", .{ c.signal, c.evidence });
+            },
+        }
+    }
+
+    fn lossSignal(w: *W, s: loss.Signal, detail: []const u8, now: u64) void {
+        switch (s) {
+            .none => {},
+            .loss => |name| {
+                const f = record.Fields.init(w.a);
+                f.w.fieldStr("signal", name) catch {};
+                if (detail.len > 0) f.w.fieldStr("detail", detail) catch {};
+                w.rec(.loss, f);
+                w.clockChange(w.st.clock.onLoss(name, now), now);
+            },
+            .life => |ev| w.clockChange(w.st.clock.onLife(ev), now),
+        }
+    }
+
+    /// Keepalive (e) on the login socket: set once, the old values in
+    /// the record first.
+    fn setKeepalive(w: *W) void {
+        if (!w.st.want_keepalive or w.st.root_exited) return;
+        const l = w.st.login orelse return;
+        if (w.st.keepalive_old != null and !w.st.keepalive_restored) {
+            w.sock.keepalive = true; // a restarted watcher: already set
+            return;
+        }
+        const f = record.Fields.init(w.a);
+        const fd = w.openLoginSocket(l) orelse {
+            f.w.fieldStr("refused", "pidfd_getfd") catch {};
+            f.w.fieldInt("errno", sys.last_errno) catch {};
+            w.rec(.keepalive, f);
+            sys.stderrPrint("hostgraph: watcher: keepalive not set on the login socket (errno {d}): the idle limit and unacked output cover the session\n", .{sys.last_errno});
+            return;
+        };
+        const old = keepalive.read(fd) catch {
+            sys.close(fd);
+            f.w.fieldStr("refused", "getsockopt") catch {};
+            f.w.fieldInt("errno", sys.last_errno) catch {};
+            w.rec(.keepalive, f);
+            return;
+        };
+        // The old values are durable before anything changes.
+        writeValues(f, "old", old);
+        writeValues(f, "new", keepalive.WANT);
+        w.rec(.keepalive, f);
+        keepalive.write(fd, keepalive.WANT) catch {
+            sys.stderrPrint("hostgraph: watcher: setting keepalive failed (errno {d})\n", .{sys.last_errno});
+        };
+        w.st.keepalive_old = old;
+        w.ka_fd = fd;
+        w.sock.keepalive = true;
+    }
+
+    fn openLoginSocket(w: *W, l: Login) ?sys.fd_t {
+        _ = w;
+        if (!sameProcess(l.pid, l.start_ticks)) return null;
+        const pfd = sys.pidfdOpen(@intCast(l.pid)) catch return null;
+        defer sys.close(pfd);
+        const n = keepalive.fdOfSocket(l.pid, l.inode) orelse return null;
+        return keepalive.getfd(pfd, n) catch null;
+    }
+
+    /// Puts the old keepalive values back (the root exited, the end).
+    fn restoreKeepalive(w: *W) void {
+        const old = w.st.keepalive_old orelse return;
+        if (w.st.keepalive_restored) return;
+        w.st.keepalive_restored = true;
+        w.sock.keepalive = false;
+        var fd = w.ka_fd;
+        if (fd < 0) fd = w.openLoginSocket(w.st.login orelse return) orelse {
+            // The connection is gone: nothing to put back.
+            const f = record.Fields.init(w.a);
+            f.w.fieldBool("restored", true) catch {};
+            f.w.fieldStr("note", "the login socket is gone") catch {};
+            w.rec(.keepalive, f);
+            return;
+        };
+        defer {
+            sys.close(fd);
+            w.ka_fd = -1;
+        }
+        keepalive.write(fd, old) catch {};
+        const back = keepalive.read(fd) catch keepalive.Values{ .on = -1, .idle = -1, .intvl = -1, .cnt = -1 };
+        const f = record.Fields.init(w.a);
+        f.w.fieldBool("restored", back.eql(old)) catch {};
+        writeValues(f, "now", back);
+        w.rec(.keepalive, f);
+    }
+
+    /// New lines of `<txdir>/NAME` since `off.*` (complete lines only).
+    fn newLines(w: *W, name: []const u8, off: *u64) []const u8 {
+        const p = std.fmt.allocPrintSentinel(w.a, "{s}/{s}", .{ w.txdir, name }, 0) catch return "";
+        const fd = sys.open(p, sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return "";
+        defer sys.close(fd);
+        var out: std.ArrayList(u8) = .empty;
+        var buf: [65536]u8 = undefined;
+        var at = off.*;
+        while (true) {
+            const n = sys.pread(fd, &buf, at) catch break;
+            if (n == 0) break;
+            out.appendSlice(w.a, buf[0..n]) catch break;
+            at += n;
+        }
+        const end = std.mem.findScalarLast(u8, out.items, '\n') orelse return "";
+        off.* += end + 1;
+        return out.items[0 .. end + 1];
+    }
+
+    fn followRecords(w: *W, now: u64) void {
+        const body = w.newLines(record.NAME, &w.rec_off);
+        if (body.len == 0) return;
+        const recs = record.parseAll(w.a, body) catch return;
+        for (recs) |r| {
+            const t = Value.str(r.get("type")) orelse continue;
+            if (std.mem.eql(u8, t, "root_exit")) {
+                w.st.root_exited = true;
+                w.restoreKeepalive();
+                const at = i(r.get("boot_ns"));
+                w.clockChange(w.st.clock.onExit(if (at > 0) at else now), now);
+            } else if (std.mem.eql(u8, t, "confirmed") or std.mem.eql(u8, t, "aborted") or std.mem.eql(u8, t, "rolled_back")) {
+                w.st.ended = t;
+            }
+        }
+    }
+
+    fn followSteps(w: *W, now: u64) void {
+        const body = w.newLines("events.jsonl", &w.ev_off);
+        if (body.len == 0) return;
+        var it = std.mem.splitScalar(u8, body, '\n');
+        while (it.next()) |l| {
+            // Only markers matter here: a cheap test before parsing.
+            if (std.mem.find(u8, l, "\"op\":\"step") == null) continue;
+            const v = jsonread.parse(w.a, l) catch continue;
+            const op = Value.str(v.get("op")) orelse continue;
+            if (std.mem.eql(u8, op, "step")) {
+                w.lossSignal(w.idle.typedLine(), "", now);
+            } else if (std.mem.eql(u8, op, "step_end")) {
+                w.idle.stepEnd(now / std.time.ns_per_ms);
+            }
+        }
+    }
+
+    fn sample(w: *W, now: u64) void {
+        const l = w.st.login orelse return;
+        if (w.st.root_exited) return;
+        const s = (sockdiag.byInode(w.a, l.inode) catch null) orelse {
+            w.sock.gone();
+            return;
+        };
+        const t = s.tcp orelse return;
+        var db: [96]u8 = undefined;
+        const detail = std.fmt.bufPrint(&db, "unacked {d}, last ack {d} ms ago, probes {d}", .{ t.unacked, t.last_ack_recv, t.probes }) catch "";
+        w.lossSignal(w.sock.sample(t), detail, now);
+    }
+
+    /// The supervisor is gone: a crash unless the session finished.
+    fn supervisorGone(w: *W, now: u64) void {
+        w.sup_gone = true;
+        if (w.sup_fd >= 0) {
+            sys.close(w.sup_fd);
+            w.sup_fd = -1;
+        }
+        // The root's exit was recorded before the session's end.
+        w.followRecords(now);
+        if (w.st.root_exited) return;
+        sys.stderrPrint("hostgraph: watcher: the supervisor of {s} is gone without ending the session\n", .{w.txid});
+        w.restoreKeepalive();
+        w.clockChange(w.st.clock.onCrash(now), now);
+    }
+
+    fn warn(w: *W, d: u64, now: u64) void {
+        w.st.warned_for = d;
+        const f = record.Fields.init(w.a);
+        f.w.fieldInt("deadline_boot_ns", d) catch {};
+        w.rec(.warned, f);
+        var db: [32]u8 = undefined;
+        w.say("hostgraph: {s} is not confirmed: it rolls back in {s} (hostgraph confirm {s}, from a new SSH login)", .{
+            shortId(w.txid), arm.fmtDur(&db, (d -| now) / std.time.ns_per_ms), shortId(w.txid),
+        });
+    }
+
+    /// The deadline passed: the unattended rollback, retried as the
+    /// header says.
+    fn expire(w: *W) u8 {
+        if (!w.st.expired) {
+            w.st.expired = true;
+            w.rec(.expired, null);
+        }
+        // The rollback's own first line says it, as a wall line too (step 4).
+        var fails: u32 = 0;
+        var last_wall = bootNs();
+        while (true) {
+            const code = w.runRollback();
+            switch (code) {
+                0, 3, 4 => {
+                    w.restoreKeepalive();
+                    const f = record.Fields.init(w.a);
+                    f.w.fieldInt("exit_code", code) catch {};
+                    w.rec(.rolled_back, f);
+                    w.disarm();
+                    return 0;
+                },
+                5 => {
+                    const now = bootNs();
+                    if (now - last_wall >= DEFERRED_WALL_MS * std.time.ns_per_ms) {
+                        last_wall = now;
+                        w.say("hostgraph: the rollback of {s} waits for another rollback; retrying every 10 s", .{shortId(w.txid)});
+                    }
+                },
+                else => {
+                    fails += 1;
+                    if (fails >= FAIL_RETRIES) {
+                        const f = record.Fields.init(w.a);
+                        f.w.fieldInt("exit_code", code) catch {};
+                        f.w.fieldStr("needs_person", "the unattended rollback failed") catch {};
+                        w.rec(.notice, f);
+                        w.say("hostgraph: the rollback of {s} failed (exit {d}) {d} times: a person is needed (hostgraph rollback {s}); the next boot rolls it back", .{ shortId(w.txid), code, fails, shortId(w.txid) });
+                        return 1;
+                    }
+                },
+            }
+            sleepMs(RETRY_MS);
+        }
+    }
+
+    fn runRollback(w: *W) u8 {
+        var eb: [4096]u8 = undefined;
+        const exe = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &eb) catch return 127;
+        const exe_z = w.a.dupeSentinel(u8, exe, 0) catch return 127;
+        const sd = w.a.dupeSentinel(u8, w.state_dir, 0) catch return 127;
+        const tx = w.a.dupeSentinel(u8, w.txid, 0) catch return 127;
+        const argv = [_:null]?[*:0]const u8{ exe_z.ptr, "rollback", "--state-dir", sd.ptr, tx.ptr, "--unattended", "expired" };
+        const envp = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C" };
+        return sys.runWait(&argv, &envp) catch 127;
+    }
+
+    /// The marker goes (durably), and the backstop's timer with the last one.
+    fn disarm(w: *W) void {
+        _ = arm.remove(w.a, arm.ARMED_DIR, w.txid) catch {};
+        const left = arm.list(w.a, arm.ARMED_DIR) catch return;
+        if (left.len == 0) {
+            var ob: [256]u8 = undefined;
+            _ = tools.run(w.a, "systemctl", &.{ "stop", "--no-block", units.TIMER }, &ob, false) catch {};
+        }
+    }
+};
+
+fn watcherFields(a: std.mem.Allocator, n: u32) *record.Fields {
+    const f = record.Fields.init(a);
+    f.w.fieldInt("pid", sys.getpid()) catch {};
+    f.w.fieldInt("n", n) catch {};
+    return f;
+}
+
+fn writeValues(f: *record.Fields, key: []const u8, v: keepalive.Values) void {
+    f.w.key(key) catch return;
+    f.w.beginObject() catch return;
+    f.w.fieldInt("on", v.on) catch {};
+    f.w.fieldInt("idle", v.idle) catch {};
+    f.w.fieldInt("intvl", v.intvl) catch {};
+    f.w.fieldInt("cnt", v.cnt) catch {};
+    f.w.endObject() catch {};
+}
+
+pub fn shortId(txid: []const u8) []const u8 {
+    return if (txid.len > 6) txid[txid.len - 6 ..] else txid;
+}
+
+fn sleepMs(ms: u64) void {
+    var pf = [0]sys.pollfd{};
+    _ = sys.poll(&pf, @intCast(ms)) catch {};
+}
+
+/// `pid` is the process that started at `start_ticks` (not a reused pid).
+pub fn sameProcess(pid: u32, start_ticks: u64) bool {
+    var pb: [64]u8 = undefined;
+    var sb: [1024]u8 = undefined;
+    const body = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}), &sb) catch return false;
+    const p = @import("login.zig").parseStat(body) orelse return false;
+    return p.start_ticks == start_ticks;
+}
+
+/// `hostgraph _watch TXID`.
+pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = arm.read(a, arm.ARMED_DIR, txid) catch {
+        sys.stderrPrint("hostgraph: watcher: {s} is not armed ({s}/{s}: errno {d}); nothing to watch\n", .{ txid, arm.ARMED_DIR, txid, sys.last_errno });
+        return 0;
+    };
+    const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, m.tx }) catch return 1;
+    const recs = record.readAll(a, txdir) catch &.{};
+    var w: W = .{ .a = a, .txid = m.tx, .txdir = txdir, .state_dir = m.state_dir, .st = replay(recs), .m = m };
+    if (w.st.ended) |e| {
+        sys.stderrPrint("hostgraph: watcher: {s} already ended ({s})\n", .{ txid, e });
+        if (std.mem.eql(u8, e, "rolled_back") or std.mem.eql(u8, e, "aborted")) w.disarm();
+        return 0;
+    }
+    if (w.st.clock.dur_ns == 0) w.st.clock.dur_ns = m.confirm_ms * std.time.ns_per_ms;
+    w.idle = .{ .limit_ms = w.st.idle_ms, .prompt_since = null };
+    // Lines already read by the replay are not followed again.
+    w.rec_off = fileSize(a, txdir, record.NAME);
+    // The idle limit from the start: at the prompt since the last step's
+    // end (a restarted watcher), else since the session's start.
+    w.ev_off = 0;
+    {
+        const now0 = bootNs();
+        w.idle.stepEnd(now0 / std.time.ns_per_ms);
+        w.followSteps(now0);
+    }
+    if (w.st.expired) {
+        w.rec(.watcher, watcherFields(a, w.st.watchers));
+        return w.expire();
+    }
+    // The supervisor: a pidfd, checked to be the process that armed it.
+    if (sameProcess(m.pid, m.start_ticks)) {
+        w.sup_fd = sys.pidfdOpen(@intCast(m.pid)) catch -1;
+        if (w.sup_fd >= 0 and !sameProcess(m.pid, m.start_ticks)) {
+            sys.close(w.sup_fd);
+            w.sup_fd = -1;
+        }
+    }
+    // Keepalive before the `watcher` record: `try` waits for that record
+    // and then says which signals cover the session.
+    w.setKeepalive();
+    if (w.st.max_ms == 0 and w.st.max_fallback_ms > 0 and !w.sock.keepalive) {
+        w.st.max_ms = w.st.max_fallback_ms;
+        var db: [32]u8 = undefined;
+        sys.stderrPrint("hostgraph: watcher: no keepalive on a login socket: the shell's maximum duration is {s}\n", .{arm.fmtDur(&db, w.st.max_ms)});
+    }
+    w.rec(.watcher, watcherFields(a, w.st.watchers));
+    if (w.sup_fd < 0) w.supervisorGone(bootNs());
+    const ino = inotifyInit();
+    if (ino >= 0) {
+        const dz = a.dupeSentinel(u8, txdir, 0) catch return 1;
+        _ = linux.syscall3(.inotify_add_watch, @bitCast(@as(isize, ino)), @intFromPtr(dz.ptr), IN_MODIFY | IN_CREATE | IN_MOVED_TO);
+    }
+    var next_sample: u64 = 0;
+    while (true) {
+        const now = bootNs();
+        w.followRecords(now);
+        if (w.st.ended) |e| {
+            sys.stderrPrint("hostgraph: watcher: {s} ({s}); the watcher ends\n", .{ txid, e });
+            return 0;
+        }
+        w.followSteps(now);
+        if (now >= next_sample) {
+            next_sample = now + loss.SAMPLE_MS * std.time.ns_per_ms;
+            w.sample(now);
+        }
+        if (!w.st.root_exited) w.lossSignal(w.idle.check(now / std.time.ns_per_ms), "", now);
+        if (w.st.max_ms > 0 and now >= w.st.start_ns + w.st.max_ms * std.time.ns_per_ms)
+            w.clockChange(w.st.clock.onMax(w.st.start_ns + w.st.max_ms * std.time.ns_per_ms), now);
+        var wake: u64 = next_sample;
+        if (w.st.clock.deadline()) |d| {
+            if (now >= d) return w.expire();
+            const wa = clockmod.warnAt(d);
+            if (now >= wa and w.st.warned_for != d) w.warn(d, now);
+            if (w.st.warned_for != d) wake = @min(wake, wa);
+            wake = @min(wake, d);
+        }
+        if (w.idle.due()) |du| wake = @min(wake, du * std.time.ns_per_ms);
+        if (w.st.max_ms > 0) {
+            const mx = w.st.start_ns + w.st.max_ms * std.time.ns_per_ms;
+            if (mx > now) wake = @min(wake, mx);
+        }
+        const ms: i32 = @intCast(@min(@max((wake -| now) / std.time.ns_per_ms, 1), 5_000));
+        var fds = [_]sys.pollfd{
+            .{ .fd = w.sup_fd, .events = sys.POLLIN, .revents = 0 },
+            .{ .fd = ino, .events = sys.POLLIN, .revents = 0 },
+        };
+        _ = sys.poll(&fds, ms) catch {};
+        if (fds[0].revents != 0 and !w.sup_gone) w.supervisorGone(bootNs());
+        if (fds[1].revents != 0) {
+            var buf: [4096]u8 align(8) = undefined;
+            while (sys.read(ino, &buf)) |n| {
+                if (n == 0) break;
+            } else |_| {}
+        }
+    }
+}
+
+const IN_MODIFY: u32 = 0x2;
+const IN_MOVED_TO: u32 = 0x80;
+const IN_CREATE: u32 = 0x100;
+
+/// inotify_init1(IN_NONBLOCK | IN_CLOEXEC); -1 when refused (the
+/// watcher then polls every 5 s at most, as it does anyway).
+fn inotifyInit() sys.fd_t {
+    const rc = linux.syscall1(.inotify_init1, sys.O_NONBLOCK | sys.O_CLOEXEC);
+    if (sys.errnoOf(rc) != 0) return -1;
+    return @intCast(rc);
+}
+
+fn fileSize(a: std.mem.Allocator, dir: []const u8, name: []const u8) u64 {
+    const p = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, name }, 0) catch return 0;
+    var stx: sys.Statx = undefined;
+    sys.statx(sys.AT_FDCWD, p, 0, &stx) catch return 0;
+    return stx.size;
+}
+
+test replay {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body =
+        \\{"v":1,"seq":0,"ts":"x","type":"armed","confirm_ms":300000,"start_boot_ns":1000,"idle_ms":1800000,"keepalive":true,"login":{"pid":40,"start_ticks":7,"inode":99}}
+        \\{"v":1,"seq":1,"ts":"x","type":"watcher","pid":5,"n":0}
+        \\{"v":1,"seq":2,"ts":"x","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
+        \\{"v":1,"seq":3,"ts":"x","type":"loss","signal":"keepalive"}
+        \\{"v":1,"seq":4,"ts":"x","type":"clock","source":"loss","start_boot_ns":5000000000,"signal":"keepalive"}
+        \\{"v":1,"seq":5,"ts":"x","type":"root_exit","boot_ns":9000000000}
+        \\{"v":1,"seq":6,"ts":"x","type":"clock","source":"exit","start_boot_ns":5000000000}
+        \\
+    ;
+    const recs = try record.parseAll(a, body);
+    const st = replay(recs);
+    try std.testing.expectEqual(@as(u64, 300 * std.time.ns_per_s), st.clock.dur_ns);
+    try std.testing.expectEqual(@as(u32, 99), st.login.?.inode);
+    try std.testing.expect(st.root_exited);
+    try std.testing.expect(st.clock.loss == null);
+    try std.testing.expectEqual(clockmod.Source.exit, st.clock.firm.?.source);
+    try std.testing.expectEqual(@as(?u64, 305 * std.time.ns_per_s), st.clock.deadline());
+    try std.testing.expectEqual(@as(i32, 7200), st.keepalive_old.?.idle);
+    try std.testing.expect(!st.keepalive_restored);
+    try std.testing.expectEqual(@as(u32, 1), st.watchers);
+    try std.testing.expect(st.ended == null);
+}
+
+test {
+    std.testing.refAllDecls(@This());
+}

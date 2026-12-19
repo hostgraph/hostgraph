@@ -213,11 +213,19 @@ pub const SIG_SETMASK: u32 = 2;
 
 const KSigaction = extern struct { handler: usize, flags: u64, restorer: usize, mask: u64 };
 
-/// Set a signal to SIG_DFL or SIG_IGN. No handlers: we never need one, and a
-/// handler would need an x86_64 restorer trampoline.
+/// Set a signal to SIG_DFL or SIG_IGN (a handler: setHandler).
 pub fn setSignal(sig: u32, disposition: usize) Error!void {
     std.debug.assert(disposition == SIG_DFL or disposition == SIG_IGN);
     var act: KSigaction = .{ .handler = disposition, .flags = 0, .restorer = 0, .mask = 0 };
+    _ = try check(linux.syscall4(.rt_sigaction, sig, @intFromPtr(&act), 0, 8));
+}
+
+pub const SA_RESTORER: u64 = 0x04000000;
+
+/// A handler that never returns (it ends the process): the restorer the
+/// kernel requires on x86_64 is std's, never reached.
+pub fn setHandler(sig: u32, h: *const fn (i32) callconv(.c) void) Error!void {
+    var act: KSigaction = .{ .handler = @intFromPtr(h), .flags = SA_RESTORER, .restorer = @intFromPtr(&linux.restore_rt), .mask = 0 };
     _ = try check(linux.syscall4(.rt_sigaction, sig, @intFromPtr(&act), 0, 8));
 }
 

@@ -179,6 +179,15 @@ crash_once() {
                 continue
             fi
             if [ "$now" != "$boot" ]; then
+                # The recovery may reboot once more (R2): check once the
+                # boot settled and no reboot of the rollback is under way.
+                local waited=0
+                until rssh "$alias" "$NODE ready" > /dev/null 2>&1; do
+                    sleep 5
+                    waited=$((waited + 5))
+                    if [ $waited -ge 1200 ]; then echo "result fail mode=$mode reasons=\"not ready in 20 min\""; return; fi
+                    rssh "$alias" true > /dev/null 2>&1 || { wait_up "$alias" || { echo "result $OUT mode=$mode"; return; }; }
+                done
                 line=$(rssh "$alias" "$NODE check $mode" 2>&1 | grep '^result ') || line="result fail mode=$mode reasons=\"check printed no result\""
                 [ "$OUTAGE" = 0 ] || line="$line outage_s=$OUTAGE"
                 echo "$line"

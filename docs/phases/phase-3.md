@@ -679,7 +679,18 @@ detect it. What this design changes or breaks:
 
 **The backstop**: `hostgraph-try.timer` (every 30 s, `AccuracySec=1s`,
 `ConditionDirectoryNotEmpty=/var/lib/hostgraph/armed`) runs `hostgraph
-recover --armed`. For every armed marker whose watcher is not active,
+recover --armed`. **It is active only while a marker is armed**
+(decided at the step 5 review): the unit files are installed with the
+boot units, the timer is never enabled; `try` starts it once its marker
+is durable, before it starts the watcher; whatever removes the last
+marker (`confirm`, the rollback, `recover`) stops it, and the backstop
+stops it itself when it finds nothing armed (a stop that a crash
+skipped). A reboot leaves it inactive: armed markers are rolled back at
+boot by the boot units. On a host with nothing armed, neither `systemctl
+list-timers` nor `systemctl list-timers --all` lists it (an inactive
+timer nothing references is not loaded; verified on systemd 257, a
+never-enabled timer after `start` and `stop`); `systemctl status
+hostgraph-try.timer` shows it `inactive (dead)`. For every armed marker whose watcher is not active,
 it **restarts the watcher**, whatever the state:
 - with the session still open and no clock, the new watcher follows the
   supervisor again;

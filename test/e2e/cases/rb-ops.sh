@@ -51,3 +51,9 @@ case_ "printf y >> $D/f; mv $D/f $D/g; printf n > $D/f.new; mv $D/f.new $D/f; pr
 # ... twice in one session (apt: one rotation per dpkg run): the original
 # goes back twice (at g, then at f); the copy at g must go again.
 case_ "rm $D/g; ln $D/f $D/g; printf n > $D/f.new; mv $D/f.new $D/f; rm $D/g; ln $D/f $D/g; printf m > $D/f.new; mv $D/f.new $D/f"
+# Symlinks whose target is not on the link's filesystem or does not exist:
+# their identity's mount is the link's own (uutils' stat prints the
+# target's for %m, nothing for a dangling link).
+case_ "ln -s /nonexistent/hg-dangling $D/dang; ln -s /run $D/torun"
+case_ "ln -sfn /run $D/lnk"
+case_ "ln -s f $D/s3; rm $D/f"
