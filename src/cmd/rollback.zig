@@ -694,8 +694,10 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     const cps = model.checkpoints(a, ev_bytes) catch return EXIT_ERROR;
     const priors = priorRollbacks(a, o.state_dir, ids, id, o.lock_fd != null);
     // A resumed unattended rollback stays unattended (D17), decided before
-    // anything else: a session still running is ended only unattended.
-    if (newestUnfinished(priors)) |u| if (o.unattended == null) if (u.meta.get("unattended")) |ua| {
+    // anything else: a session still running is ended only unattended. A
+    // person who names a mode (`--force` after needs_person) runs it as a
+    // person's rollback.
+    if (newestUnfinished(priors)) |u| if (o.unattended == null and !o.mode_given) if (u.meta.get("unattended")) |ua| {
         if (unattended.Reason.parse(Value.str(ua.get("reason")) orelse "")) |ur| {
             o.unattended = ur;
             o.mode = .skip_conflicts;

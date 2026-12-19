@@ -382,6 +382,12 @@ pub const Run = struct {
         };
     }
 
+    fn runningObj(r: *const Run, s: Step) bool {
+        const rn = r.running orelse return false;
+        for ([_]?u32{ s.obj, s.displaces, s.other }) |x| if (x) |o| if (o < rn.len and rn[o]) return true;
+        return false;
+    }
+
     pub const provisional_why = "changed after the session's last event; a process the session left running may have done it (judged again after it is stopped)";
 
     /// null: `l` (holding o) is as the session left it; else what changed.
@@ -964,7 +970,10 @@ pub const Run = struct {
                         r.status[i] = .{ .tag = .forced, .why = c.why };
                         try r.applyVirtual(s);
                     } else {
-                        const prov = std.mem.indexOf(u8, c.why, provisional_why) != null;
+                        // Any conflict on an object a process still running
+                        // may have changed (its ctime, its identity: a rename
+                        // over it) is provisional.
+                        const prov = std.mem.indexOf(u8, c.why, provisional_why) != null or r.runningObj(s);
                         r.status[i] = .{ .tag = .conflict, .why = c.why, .unforceable = !c.forceable, .provisional = prov };
                         conflicts += 1;
                         if (prov) r.provisional += 1;

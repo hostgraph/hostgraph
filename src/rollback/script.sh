@@ -2477,7 +2477,14 @@ main() {
 		# Whatever stops this run from here on (a conflict, a refusal, a
 		# failed step) needs a person: recorded, and the marker removed,
 		# so the boot does not repeat the same stop (pending_exit).
-		[ $DRY = 1 ] || trap 'pending_exit $?' EXIT
+		# A signal (shutdown stopping the late unit) is an interruption,
+		# not a stop: the marker stays.
+		if [ $DRY = 0 ]; then
+			trap 'pending_exit $?' EXIT
+			trap 'GOT_SIG=1; trap - EXIT; exit 143' TERM
+			trap 'GOT_SIG=1; trap - EXIT; exit 129' HUP
+			trap 'GOT_SIG=1; trap - EXIT; exit 130' INT
+		fi
 	else
 		set +f
 		for _m_p in "$PENDING_DIR"/*; do
@@ -3629,6 +3636,7 @@ pkg_left_report() {
 # repeat it; `hostgraph rollback TX` (or this script) continues the same
 # rollback. `hostgraph list` shows it.
 pending_exit() {
+	[ -z "${GOT_SIG:-}" ] || return 0
 	case $1 in 1 | 2 | 3) ;; *) return 0 ;; esac
 	[ -n "$PENDING" ] && [ -f "$PENDING" ] || return 0
 	pending_rtx || return 0

@@ -2620,6 +2620,19 @@ only (`hg5-*`), removed after.
   and immaterial: `list-jobs | grep hg5` before the removal showed only
   hg5-early, though hg5-gone2's failed job proves one was queued.
 
+### unmask --no-reload, then start (systemd 259, no reboot)
+
+hg-sandbox, 2026-12-19, a dummy unit in `/usr/local/lib/systemd/system`,
+enabled, masked, reloaded (`LoadState=masked`). `systemctl unmask
+--no-reload U` (rc 0, link removed) leaves PID 1's `LoadState=masked`;
+`systemctl start --no-block U` then fails, rc 1, "Unit U is masked". With
+`unmask` (its own reload) the start works. So the early part cannot
+make its enablement calls after its one `daemon-reload` and then start:
+a masked unit would not come back. The early part's order becomes: the
+file plan (links included), `stop --no-block` (units still loaded),
+the enablement calls with `--no-reload` (links as files where the unit
+file is gone), one `daemon-reload`, `start --no-block`.
+
 ## Known gaps
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no
