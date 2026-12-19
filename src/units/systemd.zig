@@ -504,7 +504,10 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
         if (!actedType(u) or in.before.failed(u)) continue;
         const gone = in.removed.contains(u);
         if (!gone and !(in.named.contains(u) and end.failed(u))) continue;
-        try rf.append(a, .{ .kind = .reset_failed, .unit = u, .reason = "failed during the session" });
+        // A unit whose file goes, not failed at the session's end, is
+        // reset only if it fails by the rollback's own stop (a stop
+        // killed at the unattended limit): say so.
+        try rf.append(a, .{ .kind = .reset_failed, .unit = u, .reason = if (end.failed(u)) "failed during the session" else "its unit file goes" });
     };
     p.reset_failed = rf.items;
     p.stop = stop.items;

@@ -350,7 +350,10 @@ meant for people. It differs from a user-run rollback only here:
 - **Unit stops have a limit**: 30 s, then `systemctl kill
   --signal=SIGKILL` (reported as failed, the rollback goes on), so a
   hanging stop cannot hold the network back. The order is unchanged:
-  unit stops, network, files, units.
+  unit stops, network, files, units. Scenario `rb-unattended-hang`: a unit ignoring
+  SIGTERM (`TimeoutStopSec=300`) is reported at 30 s ("not stopped
+  within 30 s: killed (SIGKILL), now inactive"), the network and the
+  files go back, exit 4, about 31 s in all.
 - **A session still running is ended**: its root gets SIGHUP first (by
   pidfd, its cgroup checked), up to 5 s, then everything in its cgroup
   as for leftovers (above); `end_reason` `stopped`. A user-run rollback
