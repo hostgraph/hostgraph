@@ -39,7 +39,7 @@ start_leftover() { # NAME [WRITER]: the session in the background; returns once 
     HGPID=$!
     local i
     for i in $(seq 200); do
-        TX=$(ls "$STATE/tx" 2>/dev/null | head -n 1)
+        TX=$(ls "$STATE/tx" 2>/dev/null | head -n 1) || TX=
         [ -n "$TX" ] && grep -q '"leftover_pids"' "$STATE/tx/$TX/meta.json" 2>/dev/null && break
         sleep 0.05
     done
@@ -54,7 +54,7 @@ reset_tree
 STATE=$S/root; export STATE
 hg -- sleep 30 > /dev/null 2>&1 &
 HGPID=$!
-for i in $(seq 100); do TX=$(ls "$STATE/tx" 2>/dev/null | head -n 1); [ -n "$TX" ] && break; sleep 0.05; done
+for i in $(seq 100); do TX=$(ls "$STATE/tx" 2>/dev/null | head -n 1) || TX=; [ -n "$TX" ] && break; sleep 0.05; done
 sleep 0.5
 rc=0; rb "$TX" > "$S/root.out" 2>&1 || rc=$?
 cat "$S/root.out"

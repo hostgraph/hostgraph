@@ -18,7 +18,7 @@ STATE=$S/st; export STATE
 hg -- bash -c "cd $D; echo changed > a.conf; touch sub/new; nohup sh -c 'i=0; while :; do i=\$((i+1)); echo w\$i >> w.conf; sleep 0.05; done' > /dev/null 2>&1 & echo \$! > $S/writer.pid" > "$S/session.out" 2>&1 &
 HGPID=$!
 for i in $(seq 200); do
-    TX=$(ls "$STATE/tx" 2>/dev/null | head -n 1)
+    TX=$(ls "$STATE/tx" 2>/dev/null | head -n 1) || TX=
     [ -n "$TX" ] && grep -q '"leftover_pids"' "$STATE/tx/$TX/meta.json" 2>/dev/null && break
     sleep 0.05
 done
@@ -66,7 +66,7 @@ STATE=$S/st2; export STATE
 hg -- bash -c "cd $D; echo changed > a.conf; nohup sh -c 'i=0; while :; do i=\$((i+1)); echo w\$i >> w.conf; sleep 0.05; done' > /dev/null 2>&1 & echo \$! > $S/writer.pid" > "$S/session2.out" 2>&1 &
 HGPID=$!
 for i in $(seq 200); do
-    TX=$(ls "$STATE/tx" 2>/dev/null | head -n 1)
+    TX=$(ls "$STATE/tx" 2>/dev/null | head -n 1) || TX=
     [ -n "$TX" ] && grep -q '"leftover_pids"' "$STATE/tx/$TX/meta.json" 2>/dev/null && break
     sleep 0.05
 done
