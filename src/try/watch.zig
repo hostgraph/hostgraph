@@ -378,8 +378,18 @@ const W = struct {
     /// header says.
     fn expire(w: *W) u8 {
         if (!w.st.expired) {
+            // The arbiter: `expired` only if `confirm` did not come first.
+            const wrote = record.appendUnless(w.a, w.txdir, .expired, null, true, &.{ .confirmed, .aborted }) catch |e| blk: {
+                sys.stderrPrint("hostgraph: watcher: cannot write {s}/" ++ record.NAME ++ " ({s}, errno {d})\n", .{ w.txdir, @errorName(e), sys.last_errno });
+                break :blk @as(?u64, 0);
+            };
+            if (wrote == null) {
+                w.followRecords(bootNs());
+                w.restoreKeepalive();
+                sys.stderrPrint("hostgraph: watcher: {s} was confirmed before its deadline; nothing to roll back\n", .{w.txid});
+                return 0;
+            }
             w.st.expired = true;
-            w.rec(.expired, null);
         }
         // The rollback's own first line says it, as a wall line too (step 4).
         var fails: u32 = 0;
@@ -536,6 +546,8 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
         const now = bootNs();
         w.followRecords(now);
         if (w.st.ended) |e| {
+            // Confirmed: the login socket's keepalive values go back.
+            w.restoreKeepalive();
             sys.stderrPrint("hostgraph: watcher: {s} ({s}); the watcher ends\n", .{ txid, e });
             return 0;
         }

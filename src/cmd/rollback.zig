@@ -516,6 +516,13 @@ fn dirExists(a: std.mem.Allocator, state_dir: []const u8, id: ?[]const u8) bool 
     return true;
 }
 
+/// The time of the `confirmed` record of a `try` (try.jsonl), if any.
+fn tryConfirmed(a: std.mem.Allocator, txdir: []const u8) ?[]const u8 {
+    const recs = @import("../try/record.zig").readAll(a, txdir) catch return null;
+    const c = @import("../try/record.zig").last(recs, .confirmed) orelse return null;
+    return Value.str(c.get("ts")) orelse "";
+}
+
 fn readMeta(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?Value {
     const p = std.fmt.allocPrint(a, "{s}/tx/{s}/meta.json", .{ state_dir, id }) catch return null;
     const b = view.readAll(a, p, 64 << 20) catch return null;
@@ -1060,6 +1067,12 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         },
         .busy => return retryLater(a, o, envp, id, "another rollback is running on this host"),
         .failed => |lockp| return refuse("cannot open {s}", .{lockp}),
+    };
+    // A `try` confirmed while this run waited (the watcher's retry, the
+    // backstop): `confirm` records it under this lock, so nothing changes.
+    if (o.unattended != null and o.lock_fd != null) if (tryConfirmed(a, txdir)) |when| {
+        out(std.fmt.allocPrint(a, "hostgraph: {s} was confirmed ({s}); nothing to roll back\n", .{ id, when }) catch "");
+        return EXIT_OK;
     };
     if (lo) |l| {
         // What would refuse the run after the stop refuses now, before

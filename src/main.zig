@@ -57,6 +57,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (rest.len != 1) return 2;
         return @import("try/watch.zig").main(gpa, std.mem.span(rest[0]));
     }
+    if (std.mem.eql(u8, cmd, "confirm")) return @import("cmd/confirm.zig").main(gpa, rest);
     if (std.mem.eql(u8, cmd, "checkpoint")) return client.checkpoint(gpa, rest);
     if (std.mem.eql(u8, cmd, "end")) return client.end();
     if (std.mem.eql(u8, cmd, "_step")) return client.step(gpa, rest);

@@ -1,0 +1,547 @@
+//! `hostgraph confirm [TX] [--from-any] [--wait | --end]` (phase 3 step 5,
+//! D15): ends the wait of a `try` from a new SSH login. The login counts
+//! only when its per-connection sshd started after the session's last
+//! recorded change and its client address is not the host's own;
+//! `--from-any` accepts any other login and records which (`old`,
+//! `local`, `console`, `none`). With the session's root still running:
+//! at its prompt, the root is ended first; a command running refuses,
+//! unless `--wait` (for that step's end) or `--end` (now, recorded as
+//! `ended_running`).
+//!
+//! Exactly one of `confirmed` and the deadline's rollback wins: under the
+//! state dir's rollback lock, `confirmed` is appended to try.jsonl only
+//! if no `expired` record is there (record.appendUnless; the watcher
+//! writes `expired` only if no `confirmed` is), and the marker goes after
+//! it. A rollback that was waiting for the lock finds `confirmed` and
+//! changes nothing (rollback.zig, tryConfirmed).
+
+const std = @import("std");
+const sys = @import("../linux/sys.zig");
+const arm = @import("../try/arm.zig");
+const record = @import("../try/record.zig");
+const watch = @import("../try/watch.zig");
+const login = @import("../try/login.zig");
+const keepalive = @import("../try/keepalive.zig");
+const units = @import("../try/units.zig");
+const sockdiag = @import("../linux/sockdiag.zig");
+const control = @import("../supervisor/control.zig");
+const tools = @import("../net/tools.zig");
+const jsonread = @import("../view/jsonread.zig");
+const vmodel = @import("../view/model.zig");
+const view = @import("view.zig");
+const Value = jsonread.Value;
+const event = @import("../events/event.zig");
+
+const EXIT_OK = 0;
+const EXIT_ERROR = 1;
+const EXIT_REFUSED = 2;
+
+/// The start-time rule's window (D15): a doubt refuses.
+const WINDOW_NS: u64 = 20 * std.time.ns_per_ms;
+/// Ending a root at its prompt: SIGHUP, SIGKILL after this.
+const END_KILL_MS: u64 = 10_000;
+/// How long the confirm waits for the rollback lock (another rollback).
+const LOCK_WAIT_MS: u64 = 60_000;
+/// How long it waits for the watcher to end on its own.
+const WATCHER_END_MS: u64 = 10_000;
+
+pub const usage =
+    \\  hostgraph confirm [TX] [--from-any] [--wait | --end]
+    \\
+;
+
+const Opts = struct {
+    tx: ?[]const u8 = null,
+    from_any: bool = false,
+    wait: bool = false,
+    end: bool = false,
+};
+
+fn parse(args: []const [*:0]const u8) ?Opts {
+    var o: Opts = .{};
+    for (args) |z| {
+        const x = std.mem.span(z);
+        if (std.mem.eql(u8, x, "--from-any")) {
+            o.from_any = true;
+        } else if (std.mem.eql(u8, x, "--wait")) {
+            o.wait = true;
+        } else if (std.mem.eql(u8, x, "--end")) {
+            o.end = true;
+        } else if (x.len > 0 and x[0] == '-') {
+            return null;
+        } else if (o.tx == null) {
+            o.tx = x;
+        } else return null;
+    }
+    if (o.wait and o.end) return null;
+    return o;
+}
+
+fn refuse(comptime fmt: []const u8, args: anytype) u8 {
+    sys.stderrPrint("hostgraph: " ++ fmt ++ "\n", args);
+    return EXIT_REFUSED;
+}
+
+fn sleepMs(ms: u64) void {
+    var pf = [0]sys.pollfd{};
+    _ = sys.poll(&pf, @intCast(ms)) catch {};
+}
+
+/// The armed marker TX names (a full txid, its short id, or a unique
+/// prefix), or the only one.
+fn findMarker(a: std.mem.Allocator, arg: ?[]const u8) union(enum) { one: []const u8, none, many: []const []const u8, unknown } {
+    const all = arm.list(a, arm.ARMED_DIR) catch &.{};
+    if (arg == null) {
+        if (all.len == 0) return .none;
+        if (all.len > 1) return .{ .many = all };
+        return .{ .one = all[0] };
+    }
+    var hit: ?[]const u8 = null;
+    var n: usize = 0;
+    for (all) |t| {
+        if (std.mem.eql(u8, t, arg.?) or std.mem.eql(u8, control.shortId(t), arg.?) or std.mem.startsWith(u8, t, arg.?) or std.mem.startsWith(u8, control.shortId(t), arg.?)) {
+            hit = t;
+            n += 1;
+        }
+    }
+    if (n == 1) return .{ .one = hit.? };
+    if (n > 1) return .{ .many = all };
+    return .unknown;
+}
+
+/// A rollback of `tx` that has started: its pending marker's name.
+fn rollbackOf(a: std.mem.Allocator, tx: []const u8) ?[]const u8 {
+    const dir = "/var/lib/hostgraph/pending";
+    const fd = sys.open(dir, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return null;
+    defer sys.close(fd);
+    var buf: [4096]u8 align(8) = undefined;
+    var di = sys.DirIter{ .buf = &buf, .fd = fd };
+    const want = std.fmt.allocPrint(a, "rolls_back={s}\n", .{tx}) catch return null;
+    while (di.next() catch null) |e| {
+        if (e.name[0] == '.') continue;
+        const p = std.fmt.allocPrint(a, dir ++ "/{s}", .{e.name}) catch continue;
+        const body = view.readAll(a, p, 1 << 16) catch continue;
+        if (std.mem.find(u8, body, want) != null or std.mem.startsWith(u8, body, want[0 .. want.len - 1])) return a.dupe(u8, e.name) catch null;
+    }
+    return null;
+}
+
+/// The session's last recorded change (D15): the newest event that
+/// changes state. Any mutation, `net`, `sysctl`, `uncaptured`, an `exec`
+/// of a daemon client, an `external` event at its change's ctime (the
+/// live path's, else its detection). Not: other execs, record-only
+/// events, markers, `identity`, `final`.
+const Change = struct {
+    seq: u64 = 0,
+    step: u64 = 0,
+    op: []const u8 = "",
+    what: []const u8 = "",
+    /// Wall time, ns since the epoch, rounded up (errs toward refusal).
+    wall_ns: i128 = 0,
+    ts: []const u8 = "",
+};
+
+fn changes(op: []const u8) bool {
+    const ops = [_][]const u8{ "create", "write", "truncate", "unlink", "rename", "mkdir", "rmdir", "chmod", "chown", "link", "symlink", "setxattr", "setattr", "utimes", "sysctl", "net", "uncaptured", "external" };
+    for (ops) |o| if (std.mem.eql(u8, o, op)) return true;
+    return false;
+}
+
+fn lastChange(a: std.mem.Allocator, txdir: []const u8) Change {
+    var best: Change = .{};
+    const p = std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return best;
+    const body = view.readAll(a, p, 16 << 30) catch return best;
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |l| {
+        if (it.peek() == null) break; // cut short
+        if (l.len == 0) continue;
+        const v = jsonread.parse(a, l) catch continue;
+        const op = Value.str(v.get("op")) orelse continue;
+        if (Value.boolean(v.get("record_only"))) continue;
+        var what: []const u8 = Value.str(v.get("path")) orelse "";
+        if (std.mem.eql(u8, op, "exec")) {
+            const av = v.get("argv") orelse continue;
+            if (av != .array) continue;
+            var argv: std.ArrayList([]const u8) = .empty;
+            for (av.array) |x| argv.append(a, Value.str(x) orelse "") catch break;
+            if (!vmodel.isDaemonClient(argv.items)) continue;
+            what = std.mem.join(a, " ", argv.items[0..@min(argv.items.len, 4)]) catch "";
+        } else if (!changes(op)) continue;
+        const ts = Value.str(v.get("ts")) orelse continue;
+        var wall: i128 = @as(i128, vmodel.parseTsMs(ts) orelse continue) * std.time.ns_per_ms + std.time.ns_per_ms;
+        if (std.mem.eql(u8, op, "external")) {
+            // At its change's ctime: the live path's, when it is there.
+            if (Value.str(v.get("path"))) |path| if (a.dupeSentinel(u8, path, 0)) |z| {
+                var stx: sys.Statx = undefined;
+                if (sys.statx(sys.AT_FDCWD, z, sys.AT_SYMLINK_NOFOLLOW, &stx)) |_| {
+                    const ct = event.Time.of(&stx.ctime);
+                    wall = @as(i128, ct.sec) * std.time.ns_per_s + ct.nsec;
+                } else |_| {}
+            } else |_| {};
+        }
+        if (wall >= best.wall_ns) best = .{
+            .seq = @intCast(Value.int(v.get("seq")) orelse 0),
+            .step = @intCast(Value.int(v.get("step")) orelse 0),
+            .op = op,
+            .what = what,
+            .wall_ns = wall,
+            .ts = ts,
+        };
+    }
+    return best;
+}
+
+/// The step running in the shell: the last `step` marker without its
+/// `step_end`, with its typed line.
+const Running = struct { step: u64, line: []const u8 };
+
+fn runningStep(a: std.mem.Allocator, txdir: []const u8) ?Running {
+    const p = std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return null;
+    const body = view.readAll(a, p, 16 << 30) catch return null;
+    var cur: ?Running = null;
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |l| {
+        if (std.mem.find(u8, l, "\"op\":\"step") == null) continue;
+        const v = jsonread.parse(a, l) catch continue;
+        const op = Value.str(v.get("op")) orelse continue;
+        const n: u64 = @intCast(Value.int(v.get("step")) orelse 0);
+        if (std.mem.eql(u8, op, "step")) {
+            cur = .{ .step = n, .line = Value.str(v.get("line")) orelse "" };
+        } else if (std.mem.eql(u8, op, "step_end")) {
+            if (cur) |c| if (c.step == n) {
+                cur = null;
+            };
+        }
+    }
+    return cur;
+}
+
+/// Local time of a wall-clock instant, HH:MM:SS (UTC when no zone).
+fn hms(buf: []u8, wall_ns: i128) []const u8 {
+    const s: i64 = @intCast(@divFloor(wall_ns, std.time.ns_per_s));
+    const d: u64 = @intCast(@mod(s, 86400));
+    return std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}:{d:0>2} UTC", .{ d / 3600, d / 60 % 60, d % 60 }) catch "?";
+}
+
+/// The addresses of this network namespace (`ip -o addr`).
+fn localAddrs(a: std.mem.Allocator) []const []const u8 {
+    var ob: [65536]u8 = undefined;
+    const r = tools.run(a, "ip", &.{ "-o", "addr", "show" }, &ob, false) catch return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, r.out, '\n');
+    while (it.next()) |l| {
+        var t = std.mem.tokenizeScalar(u8, l, ' ');
+        while (t.next()) |w| if (std.mem.eql(u8, w, "inet") or std.mem.eql(u8, w, "inet6")) {
+            const cidr = t.next() orelse break;
+            const addr = cidr[0 .. std.mem.findScalar(u8, cidr, '/') orelse cidr.len];
+            out.append(a, a.dupe(u8, addr) catch break) catch break;
+            break;
+        };
+    }
+    return out.items;
+}
+
+/// The client address of the per-connection sshd `pid`: its established
+/// TCP socket's peer, through sock_diag (not SSH_CONNECTION).
+const Peer = struct { addr: []const u8, local: bool, why: []const u8 = "" };
+
+fn peerOf(a: std.mem.Allocator, pid: u32) ?Peer {
+    const inodes = keepalive.socketInodes(a, pid) catch return null;
+    const own = localAddrs(a);
+    for (inodes) |ino| {
+        const s = (sockdiag.byInode(a, ino) catch null) orelse continue;
+        if (s.state != sockdiag.TCP_ESTABLISHED) continue;
+        var b: [64]u8 = undefined;
+        const addr = a.dupe(u8, sockdiag.fmtAddr(&b, s.family, s.dstAddr())) catch continue;
+        if (sockdiag.isLoopback(s.family, s.dstAddr())) return .{ .addr = addr, .local = true, .why = "loopback" };
+        var lb: [64]u8 = undefined;
+        const mine = sockdiag.fmtAddr(&lb, s.family, s.srcAddr());
+        if (std.mem.eql(u8, mine, addr)) return .{ .addr = addr, .local = true, .why = "the host's own address" };
+        for (own) |o| if (std.mem.eql(u8, o, addr)) return .{ .addr = addr, .local = true, .why = "the host's own address" };
+        return .{ .addr = addr, .local = false };
+    }
+    return null;
+}
+
+fn systemctl(a: std.mem.Allocator, args: []const []const u8) u8 {
+    var ob: [1024]u8 = undefined;
+    const r = tools.run(a, "systemctl", args, &ob, false) catch return 127;
+    return r.status;
+}
+
+/// Ends the session's root: SIGHUP, then SIGKILL after END_KILL_MS;
+/// waits for its `root_exit` record.
+fn endRoot(a: std.mem.Allocator, txdir: []const u8, txid: []const u8, root: i32) bool {
+    var b: [512]u8 = undefined;
+    // Only a process of this session (pid reuse).
+    const of = control.sessionOf(root, &b) orelse return rootExited(a, txdir);
+    if (!std.mem.eql(u8, of, txid)) return rootExited(a, txdir);
+    sys.kill(root, sys.SIGHUP) catch {};
+    var waited: u64 = 0;
+    while (waited < END_KILL_MS + 5_000) : (waited += 100) {
+        if (rootExited(a, txdir)) return true;
+        if (waited == END_KILL_MS) {
+            if (control.sessionOf(root, &b)) |o2| if (std.mem.eql(u8, o2, txid)) sys.kill(root, sys.SIGKILL) catch {};
+        }
+        sleepMs(100);
+    }
+    return rootExited(a, txdir);
+}
+
+fn rootExited(a: std.mem.Allocator, txdir: []const u8) bool {
+    const recs = record.readAll(a, txdir) catch return false;
+    return record.last(recs, .root_exit) != null;
+}
+
+pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = parse(args) orelse {
+        sys.stderrPrint("usage:\n{s}", .{usage});
+        return EXIT_REFUSED;
+    };
+    {
+        var b: [512]u8 = undefined;
+        if (control.sessionOf(0, &b)) |tx| return refuse("inside session {s}: confirm from a new SSH login, outside any session", .{control.shortId(tx)});
+    }
+    const txid = switch (findMarker(a, o.tx)) {
+        .one => |t| t,
+        .none => return refuse("nothing is waiting for confirmation", .{}),
+        .unknown => return refuse("{s} is not waiting for confirmation (hostgraph list)", .{o.tx.?}),
+        .many => |all| {
+            var l: std.ArrayList(u8) = .empty;
+            for (all) |t| l.print(a, " {s}", .{control.shortId(t)}) catch {};
+            return refuse("several transactions are waiting:{s}; name one", .{l.items});
+        },
+    };
+    const short = control.shortId(txid);
+    const m = arm.read(a, arm.ARMED_DIR, txid) catch return refuse("cannot read the marker {s}/{s}", .{ arm.ARMED_DIR, txid });
+    const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, m.tx }) catch return EXIT_ERROR;
+    var recs = record.readAll(a, txdir) catch &.{};
+    var st = watch.replay(recs);
+    if (tooLate(a, txid, recs)) |msg| return refuse("{s}", .{msg});
+    if (st.ended) |e| return refuse("{s} already ended ({s})", .{ short, e });
+    if (st.clock.deadline() == null)
+        return refuse("{s} is still running; end it, then confirm", .{short});
+
+    // The login (D15).
+    const self_chain = login.chainOf(a, @intCast(sys.getpid())) catch return EXIT_ERROR;
+    var kind: []const u8 = "new";
+    var addr: []const u8 = "";
+    var proc: ?login.Proc = null;
+    const chg = lastChange(a, txdir);
+    const now_wall = sys.clockRealtime();
+    const now_boot = watch.bootNs();
+    const now_wall_ns: i128 = @as(i128, now_wall.sec) * std.time.ns_per_s + now_wall.nsec;
+    var cb: [32]u8 = undefined;
+    if (login.perConnection(self_chain)) |k| {
+        const p = self_chain[k];
+        proc = p;
+        const start_boot = login.ticksToNs(p.start_ticks);
+        // The change in CLOCK_BOOTTIME, through this moment's pair of readings.
+        const ago: i128 = now_wall_ns - chg.wall_ns;
+        const chg_boot: u64 = if (chg.wall_ns == 0) 0 else if (ago <= 0) now_boot else now_boot -| @as(u64, @intCast(ago));
+        if (st.login) |l| if (l.pid == p.pid and l.start_ticks == p.start_ticks) if (!o.from_any)
+            return refuse("this is the SSH connection that ran the try: confirm from a new one", .{});
+        if (chg.wall_ns != 0 and !login.startedAfter(start_boot, chg_boot, WINDOW_NS)) {
+            if (!o.from_any) {
+                var w: std.ArrayList(u8) = .empty;
+                w.print(a, "step {d}, {s}", .{ chg.step, chg.op }) catch {};
+                if (chg.what.len > 0) w.print(a, " {s}", .{chg.what}) catch {};
+                return refuse("this SSH connection is older than the last change ({s}, {s}; multiplexed?): open a new one", .{ w.items, hms(&cb, chg.wall_ns) });
+            }
+            kind = "old";
+        }
+        if (peerOf(a, p.pid)) |pr| {
+            addr = pr.addr;
+            if (pr.local) {
+                if (!o.from_any) return refuse("this login comes from the host itself ({s}, {s}): it never crossed the firewall", .{ pr.addr, pr.why });
+                kind = "local";
+            }
+        } else {
+            if (!o.from_any) return refuse("the client address of this SSH login (pid {d}) cannot be read", .{p.pid});
+            kind = "none";
+        }
+    } else {
+        const tk = login.ttyKind(self_chain[0].tty_nr);
+        if (tk == .console) {
+            if (!o.from_any) return refuse("this is a console login, not SSH: it proves nothing about remote access (--from-any accepts it)", .{});
+            kind = "console";
+        } else {
+            if (!o.from_any) return refuse("no SSH login found above this shell (a tmux or screen pane?): run `ssh HOST hostgraph confirm {s}` from your machine", .{short});
+            kind = "none";
+        }
+    }
+
+    // The session's root still running (a `loss` or `max` clock).
+    var ended_running = false;
+    if (!st.root_exited) {
+        const meta = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return EXIT_ERROR, 64 << 20) catch "";
+        const mv = jsonread.parse(a, meta) catch Value.null;
+        const root: i32 = @intCast(Value.int(mv.get("root_pid")) orelse 0);
+        const shell = blk: {
+            const ar = record.last(recs, .armed) orelse break :blk false;
+            break :blk Value.boolean(ar.get("shell"));
+        };
+        var run = runningStep(a, txdir);
+        if (!shell and run == null) run = .{ .step = 0, .line = "the command" };
+        if (run) |r| {
+            if (o.wait) {
+                sys.stderrPrint("hostgraph: waiting for step {d} `{s}` to end (the clock keeps running)\n", .{ r.step, r.line });
+                while (runningStep(a, txdir) != null and !rootExited(a, txdir)) {
+                    recs = record.readAll(a, txdir) catch recs;
+                    if (tooLate(a, txid, recs)) |msg| return refuse("{s}", .{msg});
+                    if (!shell) break;
+                    sleepMs(500);
+                }
+                if (!shell) while (!rootExited(a, txdir)) {
+                    recs = record.readAll(a, txdir) catch recs;
+                    if (tooLate(a, txid, recs)) |msg| return refuse("{s}", .{msg});
+                    sleepMs(500);
+                };
+            } else if (o.end) {
+                ended_running = true;
+            } else return refuse("step {d} `{s}` is still running in the old shell, pid {d}: --wait waits for it, --end ends it now", .{ r.step, r.line, root });
+        }
+        if (!rootExited(a, txdir) and !endRoot(a, txdir, txid, root))
+            return refuse("the session's root (pid {d}) did not end; nothing was confirmed", .{root});
+    }
+
+    // The arbiter, under the rollback lock.
+    const lock = takeLock(a, m.state_dir, txid) orelse {
+        recs = record.readAll(a, txdir) catch recs;
+        if (tooLate(a, txid, recs)) |msg| return refuse("{s}", .{msg});
+        return refuse("another rollback has held {s}/rollback.lock for {d} s; try again", .{ m.state_dir, LOCK_WAIT_MS / 1000 });
+    };
+    defer sys.close(lock);
+    recs = record.readAll(a, txdir) catch recs;
+    if (tooLate(a, txid, recs)) |msg| return refuse("{s}", .{msg});
+    const f = record.Fields.init(a);
+    f.w.fieldStr("kind", kind) catch {};
+    f.w.fieldStr("address", addr) catch {};
+    if (proc) |p| {
+        f.w.key("process") catch {};
+        f.w.beginObject() catch {};
+        f.w.fieldInt("pid", p.pid) catch {};
+        f.w.fieldStr("comm", p.comm) catch {};
+        f.w.fieldInt("start_boot_ns", login.ticksToNs(p.start_ticks)) catch {};
+        f.w.endObject() catch {};
+    } else f.w.fieldNull("process") catch {};
+    if (chg.wall_ns != 0) {
+        f.w.key("change") catch {};
+        f.w.beginObject() catch {};
+        f.w.fieldInt("seq", chg.seq) catch {};
+        f.w.fieldInt("step", chg.step) catch {};
+        f.w.fieldStr("op", chg.op) catch {};
+        f.w.fieldStr("what", chg.what) catch {};
+        f.w.fieldStr("ts", chg.ts) catch {};
+        f.w.endObject() catch {};
+    } else f.w.fieldNull("change") catch {};
+    f.w.fieldBool("ended_running", ended_running) catch {};
+    f.w.fieldInt("uid", sys.geteuid()) catch {};
+    const wrote = record.appendUnless(a, txdir, .confirmed, f, true, &.{ .expired, .aborted, .rolled_back }) catch |e|
+        return refuse("cannot write {s}/" ++ record.NAME ++ " ({s}, errno {d}); nothing was confirmed", .{ txdir, @errorName(e), sys.last_errno });
+    if (wrote == null) {
+        recs = record.readAll(a, txdir) catch recs;
+        return refuse("{s}", .{tooLate(a, txid, recs) orelse "too late: the deadline passed"});
+    }
+    _ = arm.remove(a, arm.ARMED_DIR, txid) catch {};
+    const left = arm.list(a, arm.ARMED_DIR) catch &.{};
+    if (left.len == 0) _ = systemctl(a, &.{ "stop", "--no-block", units.TIMER });
+    sys.close(lock);
+
+    // The watcher sees `confirmed`, puts keepalive back and ends.
+    var waited: u64 = 0;
+    while (waited < WATCHER_END_MS and systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) : (waited += 200) sleepMs(200);
+    if (systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) _ = systemctl(a, &.{ "stop", m.unit });
+    recs = record.readAll(a, txdir) catch recs;
+    st = watch.replay(recs);
+    if (st.keepalive_old != null and !st.keepalive_restored) restoreKeepalive(a, txdir, st);
+
+    var ob: std.ArrayList(u8) = .empty;
+    ob.print(a, "hostgraph: confirmed {s}", .{short}) catch {};
+    if (proc) |p| ob.print(a, " (from {s}, {s} pid {d}", .{ if (addr.len > 0) addr else "?", p.comm, p.pid }) catch {};
+    if (proc != null and chg.wall_ns != 0) ob.print(a, ", newer than the last change: step {d}, {s} at {s}", .{ chg.step, chg.op, hms(&cb, chg.wall_ns) }) catch {};
+    if (proc != null) ob.appendSlice(a, ")") catch {};
+    if (!std.mem.eql(u8, kind, "new")) ob.print(a, " with --from-any ({s})", .{kind}) catch {};
+    if (ended_running) ob.appendSlice(a, "; the running command was ended") catch {};
+    ob.appendSlice(a, ": it will not be rolled back\n") catch {};
+    sys.writeAll(1, ob.items) catch {};
+    return EXIT_OK;
+}
+
+/// "too late" when the deadline won: an `expired` record, a rollback of
+/// the session started, or it was rolled back.
+fn tooLate(a: std.mem.Allocator, txid: []const u8, recs: []const Value) ?[]const u8 {
+    const rb = rollbackOf(a, txid);
+    const ex = record.last(recs, .expired);
+    const rbd = record.last(recs, .rolled_back);
+    if (rb == null and ex == null and rbd == null) return null;
+    const since: []const u8 = if (ex orelse rbd) |r| Value.str(r.get("ts")) orelse "" else "";
+    return std.fmt.allocPrint(a, "too late: rolling back{s}{s}{s}{s}", .{
+        if (since.len > 0) " since " else "", since,
+        if (rb != null) ", rollback " else "", if (rb) |x| control.shortId(x) else "",
+    }) catch "too late: rolling back";
+}
+
+/// The state dir's rollback lock, waiting up to LOCK_WAIT_MS; null when
+/// it stays held (or a rollback of this session holds it).
+fn takeLock(a: std.mem.Allocator, state_dir: []const u8, txid: []const u8) ?sys.fd_t {
+    const lockp = std.fmt.allocPrintSentinel(a, "{s}/rollback.lock", .{state_dir}, 0) catch return null;
+    const fd = sys.open(lockp, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o600) catch return null;
+    var waited: u64 = 0;
+    while (true) : (waited += 100) {
+        if (sys.flock(fd, sys.LOCK_EX | sys.LOCK_NB)) |_| return fd else |_| {}
+        if (rollbackOf(a, txid) != null or waited >= LOCK_WAIT_MS) {
+            sys.close(fd);
+            return null;
+        }
+        if (waited == 0) sys.stderrPrint("hostgraph: another rollback is running; waiting for it (up to {d} s)\n", .{LOCK_WAIT_MS / 1000});
+        sleepMs(100);
+    }
+}
+
+/// The login socket's keepalive values back, when the watcher did not
+/// (it was stopped): through a copy of the socket, as the watcher took it.
+fn restoreKeepalive(a: std.mem.Allocator, txdir: []const u8, st: watch.State) void {
+    const old = st.keepalive_old orelse return;
+    const l = st.login orelse return;
+    const f = record.Fields.init(a);
+    if (!watch.sameProcess(l.pid, l.start_ticks)) {
+        f.w.fieldBool("restored", true) catch {};
+        f.w.fieldStr("note", "the login socket is gone") catch {};
+        _ = record.append(a, txdir, .keepalive, f, true) catch {};
+        return;
+    }
+    const pfd = sys.pidfdOpen(@intCast(l.pid)) catch return;
+    defer sys.close(pfd);
+    const n = keepalive.fdOfSocket(l.pid, l.inode) orelse return;
+    const fd = keepalive.getfd(pfd, n) catch return;
+    defer sys.close(fd);
+    keepalive.write(fd, old) catch {};
+    const back = keepalive.read(fd) catch return;
+    f.w.fieldBool("restored", back.eql(old)) catch {};
+    f.w.fieldStr("by", "confirm") catch {};
+    _ = record.append(a, txdir, .keepalive, f, true) catch {};
+}
+
+test parse {
+    const t = std.testing;
+    const a1 = [_][*:0]const u8{ "abc", "--from-any" };
+    const o1 = parse(&a1).?;
+    try t.expectEqualStrings("abc", o1.tx.?);
+    try t.expect(o1.from_any);
+    const a2 = [_][*:0]const u8{ "--wait", "--end" };
+    try t.expect(parse(&a2) == null);
+    const a3 = [_][*:0]const u8{"--bogus"};
+    try t.expect(parse(&a3) == null);
+}
+
+test changes {
+    try std.testing.expect(changes("rename"));
+    try std.testing.expect(changes("external"));
+    try std.testing.expect(!changes("exec"));
+    try std.testing.expect(!changes("identity"));
+    try std.testing.expect(!changes("step_end"));
+}

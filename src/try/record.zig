@@ -79,19 +79,33 @@ pub fn encode(a: std.mem.Allocator, seq: u64, ts_sec: i64, ts_nsec: i64, t: Type
 
 /// Appends one record to `<txdir>/try.jsonl`. Returns its seq.
 pub fn append(a: std.mem.Allocator, txdir: []const u8, t: Type, f: ?*Fields, sync: bool) !u64 {
+    return (try appendUnless(a, txdir, t, f, sync, &.{})) orelse unreachable;
+}
+
+/// Appends one record unless the log already holds a record of one of
+/// the types in `unless` (null then: nothing written). The check and the
+/// write are under the file's lock, so of `confirmed` (unless `expired`)
+/// and `expired` (unless `confirmed`) exactly one is written: the arbiter
+/// between `confirm` and the deadline.
+pub fn appendUnless(a: std.mem.Allocator, txdir: []const u8, t: Type, f: ?*Fields, sync: bool, unless: []const Type) !?u64 {
     const p = try std.fmt.allocPrintSentinel(a, "{s}/" ++ NAME, .{txdir}, 0);
     const fd = try sys.open(p, sys.O_RDWR | sys.O_APPEND | sys.O_CREAT | sys.O_CLOEXEC, 0o600);
     defer sys.close(fd);
     try sys.flock(fd, sys.LOCK_EX);
-    // The last line: the file is small (tens of records); read its tail.
+    // The file is small (tens of records): read it whole when a check
+    // needs it, else its tail (the last line's seq).
     const size = try sys.lseek(fd, 0, 2);
-    const tail_len: u64 = @min(size, 64 * 1024);
+    const tail_len: u64 = if (unless.len > 0) size else @min(size, 64 * 1024);
     const tail = try a.alloc(u8, @intCast(tail_len));
     var got: usize = 0;
     while (got < tail.len) {
         const n = try sys.pread(fd, tail[got..], size - tail_len + got);
         if (n == 0) break;
         got += n;
+    }
+    if (unless.len > 0) {
+        const recs = try parseAll(a, tail[0..got]);
+        for (unless) |u| if (last(recs, u) != null) return null;
     }
     const seq = nextSeq(tail[0..got]);
     // A cut-short last line (power loss) would glue onto ours: end it.
