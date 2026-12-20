@@ -35,7 +35,9 @@ A rollback refuses to run inside a session, while a session of the same
 state dir runs (it would race the rollback), while another rollback of
 the state dir runs (`<state dir>/rollback.lock`), and on a
 transaction recorded without rollback data (before phase 2) or with a
-newer `rollback_data` than this binary reads. A rollback whose plan
+newer `rollback_data` than this binary reads, and on a rollback that
+`rollback.sh` finished (`completed`: the script keeps no log, so what
+it changed is in no event). A rollback whose plan
 touches the package database refuses while dpkg or apt runs: it takes
 dpkg's locks as apt does (fcntl write locks on
 `/var/lib/dpkg/lock-frontend`, then `lock`) before its pending marker and
@@ -994,7 +996,9 @@ session", or "its unit file goes" for an install).
     wanted member hashed while it is written to `members/<sha256>` in
     the transaction directory (synced), so the step itself copies a blob
     like any other. The names of a hard link come back as separate
-    copies (a known limit, as for `rb-hardlink`'s copies).
+    copies (a known limit, as for `rb-hardlink`'s copies); the report
+    says so ("one file with several names before the session, separate
+    copies now: ...").
   - **The outcome rule.** A **failed step** blocks the reboot at boot
     (R5): an error the machine returned to the rollback's own calls
     (EIO, ENOSPC, EROFS), the read of the kept `.deb` included. **Cannot
@@ -1012,9 +1016,8 @@ session", or "its unit file goes" for an install).
     --reinstall P=V" (`packages.not_saved`), exit 4. No rollback runs
     dpkg or a maintainer script.
   - **At boot** the early part leaves these steps, and the times and
-    i/a flags of their directories, to the late part (it reads a
-    `.deb` with `dpkg-deb`, a program the early boot need not have); the
-    late part runs them, counted as changes, then R2'.
+    i/a flags of their directories, to the late part (D24); the late
+    part runs them, counted as changes, then R2'.
   - **The rollback's end keeps the newer `.deb`.** A rollback takes
     away versions whose files it could not save either (the same copy
     limit): after every other step it reads its own log as a

@@ -65,7 +65,7 @@ PY
         [ $rc = 0 ] || { cat "$S/rb.out"; die "sh: rollback exit $rc"; }
         grep -qx "  $BIG  (hostgraph-testpkg 1.0)" "$S/rb.out" || { cat "$S/rb.out"; die "sh: big.bin is not listed as from the package archive"; }
     fi
-    ! grep -q 'reinstall' "$S/rb.out" || { cat "$S/rb.out"; die "$how: a reinstall"; }
+    ! grep -v 'apt-get install --reinstall' "$S/rb.out" | grep -q reinstall || { cat "$S/rb.out"; die "$how: a reinstall"; }
     ! systemctl is-active --quiet hostgraph-testpkg.service || { cat "$S/rb.out"; die "$how: the service runs after the rollback"; }
     [ -z "$(ls -A /var/lib/hostgraph/pending 2>/dev/null)" ] || die "$how: a pending marker left"
     pkgstate > "$S/after"
@@ -155,3 +155,9 @@ systemctl daemon-reload
 pkgstate > "$S/after"
 diff "$S/before" "$S/after" || die "sh boot: package state differs"
 bigback "sh boot, after the reboot"
+# A rollback rollback.sh finished cannot be rolled back (no log): refused.
+for a in --dry-run --script ""; do
+    rc=0
+    rb "$RID" $a > "$S/rbrb.out" 2>&1 || rc=$?
+    [ $rc = 2 ] && grep -q "finished by rollback.sh, which keeps no log: it cannot be rolled back" "$S/rbrb.out" || { cat "$S/rbrb.out"; die "sh boot: rollback of the script-finished rollback ${a:-(run)}: exit $rc, want the refusal"; }
+done

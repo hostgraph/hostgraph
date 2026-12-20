@@ -763,6 +763,13 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         return refuse("cannot read {s}/meta.json", .{txdir});
     const ev_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return EXIT_ERROR, 16 << 30) catch
         return refuse("cannot read {s}/events.jsonl", .{txdir});
+    // A rollback that rollback.sh finished (`completed`): the script keeps
+    // no log, so its own changes are in no event a plan could reverse.
+    {
+        var ccb: [1024]u8 = undefined;
+        if (readMeta(a, o.state_dir, id)) |m0| if (std.mem.eql(u8, Value.str(m0.get("kind")) orelse "", "rollback") and view.completedStatus(o.state_dir, id, &ccb) != null)
+            return refuse("{s} is a rollback finished by rollback.sh, which keeps no log: it cannot be rolled back (what the script changed is in no event)", .{control.shortId(id)});
+    }
     if (o.script) {
         // The hidden ssh test options, as given: the script's access
         // steps (ACCSTEPS) follow them (tests only).

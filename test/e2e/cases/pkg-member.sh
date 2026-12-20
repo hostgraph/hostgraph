@@ -141,6 +141,9 @@ member_back() {
         grep -qx "  $p  (hostgraph-testpkg 1.0)" "$S/rb.out" || { cat "$S/rb.out"; die "$1: $p not listed as from the package archive"; }
     done
     ! dpkg --verify hostgraph-testpkg | grep -q '\.bin' || { dpkg --verify hostgraph-testpkg; die "$1: dpkg --verify reports a .bin"; }
+    if [ $MCASE = hardlink ]; then
+        grep -qx "  one file with several names before the session, separate copies now: $D/hl1.bin, $D/hl2.bin" "$S/rb.out" || { cat "$S/rb.out"; die "$1: the names of one file are not reported as separate copies"; }
+    fi
     [ "$(dpkg-query -W -f '${Version}' hostgraph-testpkg)" = 1.0 ] || die "$1: not back at 1.0"
     [ -z "$(dpkg --audit 2>&1)" ] || die "$1: dpkg --audit not clean"
 }

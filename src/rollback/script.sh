@@ -1553,7 +1553,16 @@ ext_report() {
 		[ $_er_h = 1 ] || say "restored from the package archive (the original's content was not recorded; size and mtime matched the package's):"
 		_er_h=1
 		say "  $JP  ($EPKG $EVER)"
+		# The names of one file: separate copies now (a known limit).
+		eval "_er_c=\${ERC_$JO-0}"
+		[ "$_er_c" = 0 ] && _er_os="${_er_os-} $JO"
+		eval "ERC_$JO=\$((_er_c + 1)); ERP_$JO=\"\${ERP_$JO-}\${ERP_$JO:+, }\$JP\""
 	done
+	for _er_o in ${_er_os-}; do
+		eval "_er_c=\$ERC_$_er_o _er_p=\$ERP_$_er_o"
+		[ "$_er_c" -gt 1 ] && say "  one file with several names before the session, separate copies now: $_er_p"
+	done
+	return 0
 }
 
 # ext_all DEB CODE WHY: the outcome of every member wanted from DEB.

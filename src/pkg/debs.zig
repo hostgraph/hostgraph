@@ -47,6 +47,23 @@ fn cancelled(ctx: ?*anyopaque) bool {
     return false;
 }
 
+/// The member pass of a kept .deb (local: no mirror involved) is not
+/// cancelled by a waiting rollback, only bounded: `member_grace_ms` from
+/// the moment it sees one (the rollback waits 10 s for session end).
+pub const member_grace_ms: u64 = 8_000;
+
+const Grace = struct {
+    dir: []const u8,
+    seen_ms: ?u64 = null,
+
+    fn f(ctx: ?*anyopaque) bool {
+        const g: *Grace = @ptrCast(@alignCast(ctx orelse return false));
+        if (g.seen_ms) |t| return monoMs() - t > member_grace_ms;
+        if (cancelled(@ptrCast(&g.dir))) g.seen_ms = monoMs();
+        return false;
+    }
+};
+
 fn monoMs() u64 {
     const t = sys.clockMonotonic();
     return @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
@@ -242,7 +259,10 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
 fn members(a: std.mem.Allocator, txdir: []const u8, k: *Kept, n: txpkg.Need, ko: KeepOpts) error{OutOfMemory}!void {
     if (n.paths.len == 0) return;
     const deb = try std.fmt.allocPrint(a, "{s}/{s}", .{ txdir, k.deb.? });
-    const cancel: ?sys.Cancel = if (ko.cancel_dir != null) .{ .ctx = @ptrCast(@constCast(&ko.cancel_dir.?)), .f = cancelled } else null;
+    // A rollback waiting for session end does not cancel this pass (its
+    // result is what that rollback needs): it bounds it (Grace).
+    var grace = Grace{ .dir = ko.cancel_dir orelse "" };
+    const cancel: ?sys.Cancel = if (ko.cancel_dir != null) .{ .ctx = @ptrCast(&grace), .f = Grace.f } else null;
     var want: std.StringHashMapUnmanaged(void) = .empty;
     for (n.paths) |np| try want.put(a, try member.memberName(a, np.line), {});
     var ps = try member.pass(a, deb, &want, null, 120_000, cancel);

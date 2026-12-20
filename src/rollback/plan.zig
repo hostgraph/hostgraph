@@ -1087,6 +1087,26 @@ pub fn fromArchive(out: *std.ArrayList(u8), gpa: std.mem.Allocator, p: Plan, sta
             header = false;
             try out.print(gpa, "  {s}  ({s} {s})\n", .{ s.path, p.ext[x].pkg, p.ext[x].version });
         }
+        // The names of one file before the session come back as separate
+        // copies (a known limit).
+        for (p.steps, 0..) |s, i| {
+            if (s.ext == null) continue;
+            const tag: Status.Tag = if (status) |st| st[i].tag else .todo;
+            if ((tag == .ran or tag == .forced) != done or (!done and tag != .todo)) continue;
+            var first = true;
+            var many = false;
+            for (p.steps[0..i]) |t| if (t.ext != null and t.obj == s.obj) {
+                first = false;
+            };
+            if (!first) continue;
+            for (p.steps[i + 1 ..]) |t| if (t.ext != null and t.obj == s.obj) {
+                many = true;
+            };
+            if (!many) continue;
+            try out.print(gpa, "  one file with several names before the session, separate copies now: {s}", .{s.path});
+            for (p.steps[i + 1 ..]) |t| if (t.ext != null and t.obj == s.obj) try out.print(gpa, ", {s}", .{t.path});
+            try out.append(gpa, '\n');
+        }
     }
 }
 
@@ -2058,5 +2078,5 @@ test "plan: package files from a kept .deb (D24): dpkg's replace, a purge, not t
     // dpkg's backup name is the session's, not the object's before it.
     try t.expect(std.mem.indexOf(u8, txt, "big.dpkg-tmp  (original not saved") == null);
     // The list apart.
-    _ = try has(txt, "to be restored from the package archive (the original's content was not recorded; size and mtime match the package's):\n  /e/p/big  (p 1.0)\n  /e/p/h1  (p 1.0)\n  /e/p/h2  (p 1.0)\n");
+    _ = try has(txt, "to be restored from the package archive (the original's content was not recorded; size and mtime match the package's):\n  /e/p/big  (p 1.0)\n  /e/p/h1  (p 1.0)\n  /e/p/h2  (p 1.0)\n  one file with several names before the session, separate copies now: /e/p/h1, /e/p/h2\n");
 }

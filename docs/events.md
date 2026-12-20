@@ -850,8 +850,10 @@ a crashed session (supervisor dead) logs the same `exec` event before
 it stops what is left in the cgroup, then removes the cgroup.
 
 `hostgraph rollback TX` is itself a transaction (phase 2, D3) in the same
-state dir, with the same files, so it can be shown, resumed and rolled
-back. Its `meta.json` has `kind: "rollback"`, `mode: "rollback"`,
+state dir, with the same files (`debs/` and `members/` included, D24),
+so it can be shown, resumed and rolled back; one that `rollback.sh`
+finished (`completed`) cannot be rolled back: the script keeps no log.
+Its `meta.json` has `kind: "rollback"`, `mode: "rollback"`,
 `rolls_back` (the full txid), `to_checkpoint` (`{"n", "label",
 "seq"}` of `--to N`, the checkpoint event's number, label and seq in TX;
 null for a full rollback; `command` then ends in `--to N`),
@@ -870,7 +872,11 @@ changes, after its file steps: `changes` as in the session,
 `not_saved`: one object per package with files whose original was not
 saved that no step took from a kept .deb, with `name`, `arch`,
 `version`, `path` (the first), `paths` (every such path), `detail`
-(e.g. "no .deb kept") and `command` (the repair, by hand); `skipped`: one
+(e.g. "no .deb kept") and `command` (the repair, by hand); `debs` (D24:
+the rollback's end kept the `.debs` of the versions it took away whose
+files it could not save, in its own `debs/`, for a rollback of it; the
+same objects as a session's `packages.debs`, members included: `version`
+is the version the rollback removed or replaced); `skipped`: one
 object per package with files the rollback skipped (conflicts), with
 `name`, `arch`, `version` (before the session), `paths` and `command`;
 `dpkg_query`
