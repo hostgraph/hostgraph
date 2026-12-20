@@ -3144,14 +3144,20 @@ the restart rule). initramfs and grub are left out on purpose: an
 initrd or grub.cfg rewritten on a machine without a console is not
 recoverable by a power cycle, and `/boot` is phase 6's.
 
-Verdict: no write a rollback needs that the reverse replay does not
-already put back. One difference, not seen in the traces: a derived
-file whose pre-session original was not saved (over `--max-copy-size`)
-is reported "original not saved" by the replay; the reinstall's
-triggers regenerated it from the restored package files, the extraction
-runs no trigger. The derived files seen are small (`/etc/ld.so.cache`
-23 KB, `/usr/share/info/dir` 12 KB on Ubuntu 26.04), so only a copy limit set
-far below the default reaches it.
+Verdict: no write seen in the traces that a rollback needs and the
+reverse replay does not put back, with one difference (put to the
+maintainer as a question, condition 1): a file the reinstall's
+maintainer scripts or triggers rewrote (`/etc/ld.so.cache`,
+`/usr/share/info/dir`, `/etc/hostgraph-testpkg/postinst-wrote`, or a
+trigger not exercised here) whose pre-session original was not saved
+is reported "original not saved" by the replay; the reinstall rewrote
+it as a side effect (from the package files it put back), the
+extraction runs no script or trigger and rewrites nothing. Reachable
+whatever the file's size: an undo store that fails (ENOSPC or EIO on
+the state dir's filesystem, review answer (c)) leaves every original
+of the run unsaved, and an inherited writable fd, a failed read or a
+copy limit set low do it for one file. (`/etc/ld.so.cache` is 23 KB and
+`/usr/share/info/dir` 12 KB on Ubuntu 26.04.)
 
 ## Known gaps
 

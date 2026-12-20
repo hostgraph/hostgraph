@@ -464,6 +464,20 @@ cmd_arm() {
             cp "$W/fpdiff" "$W/dirty.fpdiff"
         fi
     fi
+    # The step's kind and how many steps follow it of each kind (a crash
+    # followed only by `times` steps leaves a clean boot, R2': times alone
+    # are no change, so 0 rollback reboots, not 1). Before the launch: an
+    # early failpoint can crash the machine before anything after it.
+    local about=""
+    if [ -n "$n" ]; then
+        about=$(python3 -c '
+import collections, json, sys
+st = json.load(open(sys.argv[1]))["steps"]
+n = int(sys.argv[2])
+rest = collections.Counter(s["kind"] for s in st[n + 1:])
+print("step_kind=%s of=%d after=%s" % (st[n]["kind"], len(st), ",".join("%s:%d" % kv for kv in sorted(rest.items())) or "-"))
+' "$W/plan.json" "$n")
+    fi
     local args=(rollback --state-dir "$STATE" "$tx" "${TOARGS[@]}")
     [ -z "$at" ] || args+=(--test-crash-at "$at" --test-crash-mode sysrq)
     # Package steps come early in the plan: the failpoint waits until the
@@ -497,17 +511,6 @@ cmd_arm() {
         setsid bash -c "sleep $d; echo b > /proc/sysrq-trigger" < /dev/null > /dev/null 2>&1 &
         echo "armed mode=$mode delay=$d"
     elif [ -n "$n" ]; then
-        # The step's kind and how many steps follow it of each kind: a
-        # crash followed only by `times` steps leaves a clean boot (R2':
-        # times alone are no change), so 0 rollback reboots, not 1.
-        local about
-        about=$(python3 -c '
-import collections, json, sys
-st = json.load(open(sys.argv[1]))["steps"]
-n = int(sys.argv[2])
-rest = collections.Counter(s["kind"] for s in st[n + 1:])
-print("step_kind=%s of=%d after=%s" % (st[n]["kind"], len(st), ",".join("%s:%d" % kv for kv in sorted(rest.items())) or "-"))
-' "$W/plan.json" "$n")
         echo "armed mode=$mode at=$at $about"
     else
         echo "armed mode=$mode at=$at"
