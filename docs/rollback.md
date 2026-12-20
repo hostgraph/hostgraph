@@ -1112,6 +1112,23 @@ stopped U (reason)", "units: V U failed: ..." (exit 4); `--json`: `units`
 (`docs/events.md` -> Rollback transactions); `--dry-run` lists the
 actions, restarts as "decided after the files".
 
+**Without a unit snapshot** (the session's `systemd-before.txt` is
+missing: taking it failed at the session's start, or the session
+predates it) the unit plan is empty ("units: not rolled back: no unit
+snapshot in the transaction ...; services the restored files affect
+are restarted all the same"): nothing is stopped, started, enabled or
+reset. `daemon-reload` and the restarts of item 9 still run: they
+need only the live units and the restored paths (`rollback.sh`: its
+own candidates, each still checked to be active). So `/etc/default/ssh`
+put back restarts `ssh.service` (`EnvironmentFiles`; a reload would
+keep the options sshd started with) with or without a snapshot. When
+the active services cannot be read (`systemctl list-units` or `show`
+fails), the restarts are not decided: "units: restart (the services
+the restored files affect) failed: systemctl show failed (exit N)"
+(exit 4), never silence. Unattended, the ssh reload (Unattended
+rollback) runs only when this run did not restart, reload or start an
+ssh unit, so the restart for `/etc/default/ssh` is not followed by it.
+
 **`--no-units`** does none of 1, 2, 4, 6, 7, 8, 9: the report lists each
 ("units: not done (--no-units): stop U (reason)"). `daemon-reload` still
 runs (files changed under PID 1).

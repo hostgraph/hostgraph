@@ -15,6 +15,15 @@
 #    after the session (forced back); the rollback restarts it once (for
 #    the environment file), no ssh reload after the restart, the old
 #    port and no banner.
+# 3. As 2 with the config alone (the port unchanged): the ssh reload
+#    (D17), the same main pid, no banner (what 2's "no reload" is
+#    asserted against).
+# 4. As 1 with the session's unit snapshot gone (as when it failed at
+#    the session's start): the units are not rolled back, the restart
+#    for the environment file still runs.
+# 5. rollback.sh with the unit snapshot gone: the session moves the
+#    port by a drop-in; rollback.sh removes it, daemon-reload, the
+#    restart (its drop-in changed).
 source "$E2E/lib.sh"
 setup rb-ssh-default
 [ -d /run/systemd/system ] || skip "PID 1 is not systemd"
@@ -32,7 +41,7 @@ made_ud= made_parent=
 [ -d ${UD%/*} ] || made_parent=1
 sshdef_cleanup() {
     systemctl stop $SVC > /dev/null 2>&1 || true
-    rm -f $UD/$SVC
+    rm -rf $UD/$SVC $UD/$SVC.d
     [ -z "$made_ud" ] || rmdir $UD 2> /dev/null || true
     [ -z "$made_parent" ] || rmdir ${UD%/*} 2> /dev/null || true
     systemctl daemon-reload || true
@@ -89,15 +98,20 @@ EOF
     ! listening $P1 || die "something listens on $P1 before the session"
 }
 
-# The session: SSHD_OPTS to the other port (and $1: a Banner in the
-# config), then the restart that applies it.
+# The session, then the restart that applies it. $1: port (SSHD_OPTS
+# to the other port), banner (that and a Banner in the config),
+# banner-only (the Banner alone), dropin (the other port by a drop-in).
 session() {
-    hg -- bash -c "
-        sed -i 's/-p $P0/-p $P1/' '$DEF' &&
-        { [ -z '$1' ] || echo 'Banner $E/banner' >> '$CFG'; } &&
-        systemctl restart $SVC" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "session failed"; }
-    sshc $P1 true || die "the test sshd does not answer on $P1 after the session"
-    ! listening $P0 || die "the test sshd still listens on $P0 after the session"
+    local port=$P1 cmd=
+    case $1 in
+    port) cmd="sed -i 's/-p $P0/-p $P1/' '$DEF'" ;;
+    banner) cmd="sed -i 's/-p $P0/-p $P1/' '$DEF' && echo 'Banner $E/banner' >> '$CFG'" ;;
+    banner-only) cmd="echo 'Banner $E/banner' >> '$CFG'" port=$P0 ;;
+    dropin) cmd="mkdir $UD/$SVC.d && printf '[Service]\\nExecStart=\\nExecStart=/usr/sbin/sshd -D \$HGT_SSHD_CFG -p $P1\\n' > $UD/$SVC.d/port.conf && systemctl daemon-reload" ;;
+    esac
+    hg -- bash -c "$cmd && systemctl restart $SVC" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "session failed"; }
+    sshc $port true || die "the test sshd does not answer on $port after the session"
+    [ $port = $P0 ] || ! listening $P0 || die "the test sshd still listens on $P0 after the session"
 }
 
 after() { # CASE: the test sshd as before the session
@@ -110,14 +124,14 @@ after() { # CASE: the test sshd as before the session
 
 # 1. Attended.
 prepare
-session ""
+session port
 TX=$(basename "$(txdir)")
 PID1=$(mainpid)
 rc=0
 rb "$TX" > "$S/rb.out" 2>&1 || rc=$?
 [ $rc = 0 ] || { cat "$S/rb.out"; die "1: rollback exit $rc"; }
 expect "units: restarted $SVC ($DEF put back (EnvironmentFiles))" 1
-! grep -q "reloaded $SVC" "$S/rb.out" || { cat "$S/rb.out"; die "1: the test sshd was reloaded"; }
+! grep -qE "^units: .*reload(ed)? $SVC" "$S/rb.out" || { cat "$S/rb.out"; die "1: the test sshd was reloaded"; }
 after 1 "$PID1"
 
 # 2. Unattended, the test sshd as the access rules' ssh units.
@@ -134,7 +148,51 @@ rb "$TX" --unattended expired --test-ssh-units $SOCK,$SVC --test-sshd-config "$C
 [ $rc = 0 ] || { cat "$S/rb.out"; die "2: rollback exit $rc"; }
 expect "units: restarted $SVC ($DEF put back (EnvironmentFiles))" 2
 [ "$(grep -c "restarted $SVC" "$S/rb.out")" = 1 ] || { cat "$S/rb.out"; die "2: not exactly one restart of $SVC"; }
-! grep -q "reloaded $SVC" "$S/rb.out" || { cat "$S/rb.out"; die "2: the test sshd was reloaded after its restart"; }
+! grep -qE "^units: .*reload(ed)? $SVC" "$S/rb.out" || { cat "$S/rb.out"; die "2: the test sshd was reloaded after its restart"; }
 after 2 "$PID1"
 case "$(banner $P0)" in *"hostgraph test banner"*) die "2: the banner is still shown after the rollback" ;; esac
-echo "ok: the environment file put back restarts the test sshd (attended and unattended), old port back"
+
+# 3. The config alone, forced back: the ssh reload.
+prepare
+session banner-only
+case "$(banner $P0)" in *"hostgraph test banner"*) ;; *) die "3: no banner after the session" ;; esac
+echo "# changed after the session" >> "$CFG"
+TX=$(basename "$(txdir)")
+PID1=$(mainpid)
+rc=0
+rb "$TX" --unattended expired --test-ssh-units $SOCK,$SVC --test-sshd-config "$CFG" > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb.out"; die "3: rollback exit $rc"; }
+expect "units: reloaded $SVC (a forced sshd or PAM file (unattended))" 3
+! grep -q "restarted $SVC" "$S/rb.out" || { cat "$S/rb.out"; die "3: the test sshd was restarted"; }
+[ "$(mainpid)" = "$PID1" ] || die "3: the main pid changed (not a reload)"
+sshc $P0 true || die "3: the test sshd does not answer on $P0 after the rollback"
+case "$(banner $P0)" in *"hostgraph test banner"*) die "3: the banner is still shown after the rollback" ;; esac
+
+# 4. No unit snapshot in the session's transaction.
+prepare
+session port
+TX=$(basename "$(txdir)")
+rm -f "$(txdir)"/systemd-before.txt "$(txdir)"/systemd-after.txt
+PID1=$(mainpid)
+rc=0
+rb "$TX" > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb.out"; die "4: rollback exit $rc"; }
+expect "  units: not rolled back: no unit snapshot in the transaction (taken from phase 2 step 11 on); services the restored files affect are restarted all the same" 4
+expect "units: restarted $SVC ($DEF put back (EnvironmentFiles))" 4
+after 4 "$PID1"
+
+# 5. rollback.sh, no unit snapshot: the drop-in removed, the restart.
+prepare
+session dropin
+TX=$(basename "$(txdir)")
+rm -f "$(txdir)"/systemd-before.txt "$(txdir)"/systemd-after.txt
+rb "$TX" --script > "$S/script.out" 2>&1 || { cat "$S/script.out"; die "5: --script failed"; }
+PID1=$(mainpid)
+rc=0
+sh "$(txdir)/rollback.sh" > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/rb.out"; die "5: rollback.sh exit $rc"; }
+expect "units: daemon-reload done (unit files changed)" 5
+expect "units: restarted $SVC (its unit file or a drop-in changed)" 5
+[ ! -e $UD/$SVC.d ] || die "5: the drop-in directory is still there"
+after 5 "$PID1"
+echo "ok: the environment file put back restarts the test sshd (attended, unattended, without a unit snapshot; rollback.sh too), old port back; the config alone: the ssh reload"

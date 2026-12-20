@@ -222,7 +222,7 @@ fn verbWord(k: systemd.Kind) []const u8 {
 pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8), dry: bool) void {
     const a = pp.a;
     if (pp.why_not.len > 0) {
-        if (pp.sc != null) txt.print(a, "  units: not rolled back: {s}\n", .{pp.why_not}) catch {};
+        if (pp.sc != null) txt.print(a, "  units: not rolled back: {s}{s}\n", .{ pp.why_not, if (pp.o.at_boot) "" else "; services the restored files affect are restarted all the same" }) catch {};
         if (pp.plan.reload) txt.appendSlice(a, "  units: daemon-reload after the files (unit files change)\n") catch {};
         return;
     }
@@ -625,7 +625,14 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
         const r = systemctl(pp, lg, &.{"daemon-reload"}, false);
         pp.add(.{ .verb = "daemon-reload", .unit = "", .reason = "unit files changed", .outcome = outcomeOf(pp, r), .detail = r.out });
     }
-    if (pp.why_not.len > 0) return;
+    // Restarts need no snapshot: the live units and the restored paths
+    // (a session whose unit snapshot failed at its start still gets
+    // sshd restarted for /etc/default/ssh put back). Without systemctl
+    // (sc null), none.
+    if (pp.why_not.len > 0) {
+        if (pp.sc != null) restarts(pp, lg, p, st, acted);
+        return;
+    }
     // A unit stopped before the files that runs again (a reinstall's
     // maintainer script started it).
     if (!pp.o.no_units) for (pp.plan.stop) |x| {
@@ -794,7 +801,12 @@ fn restarts(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmod.Stat
         const by_earlier = acted.len > i and acted[i];
         if (st[i].tag == .ran or st[i].tag == .forced or (by_earlier and st[i].tag == .done)) putPaths(a, &restored, null, s);
     }
-    for (restartCandidates(pp, &restored)) |c| {
+    const cands = restartCandidates(pp, &restored);
+    if (cands.err) |e| {
+        // Not decided is not "none affected": a failed action (exit 4).
+        pp.add(.{ .verb = "restart", .unit = "(the services the restored files affect)", .reason = "", .outcome = .failed, .detail = e });
+    }
+    for (cands.list) |c| {
         if (pp.restarted.contains(c.unit)) continue;
         pp.restarted.put(a, c.unit, {}) catch {};
         if (pp.o.no_units) {
@@ -807,6 +819,8 @@ fn restarts(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmod.Stat
 }
 
 const Candidate = struct { unit: []const u8, why: []const u8 };
+/// `err`: the services could not be read (`list` is then the sockets only).
+const Candidates = struct { list: []const Candidate, err: ?[]const u8 = null };
 
 /// A step's paths (its path and where it moves from) into `all`.
 fn putPaths(a: std.mem.Allocator, all: *std.StringHashMapUnmanaged(void), _: ?*std.StringHashMapUnmanaged(void), s: planmod.Step) void {
@@ -820,11 +834,11 @@ fn putPaths(a: std.mem.Allocator, all: *std.StringHashMapUnmanaged(void), _: ?*s
 /// paths affect, with why; and active sockets whose own unit file or
 /// drop-in went back (a socket reads its `Listen*` only when it starts:
 /// `ssh.socket` with the session's port would keep it).
-fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void)) []const Candidate {
+fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void)) Candidates {
     const a = pp.a;
     var out: std.ArrayList(Candidate) = .empty;
-    if (restored.count() == 0) return out.items;
-    const now = systemd.take(a) catch return out.items;
+    if (restored.count() == 0) return .{ .list = out.items };
+    const now = systemd.take(a) catch return .{ .list = out.items, .err = "systemctl list-units failed" };
     // Units whose own files (unit file, drop-ins) were put back.
     const own = ownUnits(a, restored);
     var services: std.ArrayList([]const u8) = .empty;
@@ -838,23 +852,23 @@ fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void
         if (!std.mem.endsWith(u8, u.name, ".service")) continue;
         services.append(a, u.name) catch {};
     }
-    if (services.items.len == 0) return out.items;
+    if (services.items.len == 0) return .{ .list = out.items };
     // Properties of the active services, one systemctl call.
     var args: std.ArrayList([]const u8) = .empty;
-    args.appendSlice(a, &.{ "show", "-p", "Id", "-p", "FragmentPath", "-p", "DropInPaths" }) catch return out.items;
-    for (path_props) |pn| args.appendSlice(a, &.{ "-p", pn }) catch return out.items;
-    for (dir_props) |dp| args.appendSlice(a, &.{ "-p", dp.prop }) catch return out.items;
-    args.append(a, "--") catch return out.items;
-    args.appendSlice(a, services.items) catch return out.items;
-    const sc = pp.sc orelse return out.items;
+    args.appendSlice(a, &.{ "show", "-p", "Id", "-p", "FragmentPath", "-p", "DropInPaths" }) catch return .{ .list = out.items, .err = "out of memory" };
+    for (path_props) |pn| args.appendSlice(a, &.{ "-p", pn }) catch return .{ .list = out.items, .err = "out of memory" };
+    for (dir_props) |dp| args.appendSlice(a, &.{ "-p", dp.prop }) catch return .{ .list = out.items, .err = "out of memory" };
+    args.append(a, "--") catch return .{ .list = out.items, .err = "out of memory" };
+    args.appendSlice(a, services.items) catch return .{ .list = out.items, .err = "out of memory" };
+    const sc = pp.sc orelse return .{ .list = out.items };
     var argv: std.ArrayList(?[*:0]const u8) = .empty;
-    argv.append(a, sc) catch return out.items;
-    for (args.items) |x| argv.append(a, (a.dupeSentinel(u8, x, 0) catch return out.items).ptr) catch return out.items;
-    const z = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch return out.items;
+    argv.append(a, sc) catch return .{ .list = out.items, .err = "out of memory" };
+    for (args.items) |x| argv.append(a, (a.dupeSentinel(u8, x, 0) catch return .{ .list = out.items, .err = "out of memory" }).ptr) catch return .{ .list = out.items, .err = "out of memory" };
+    const z = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch return .{ .list = out.items, .err = "out of memory" };
     @memcpy(z, argv.items);
-    const ob = a.alloc(u8, 16 << 20) catch return out.items;
-    const r = sys.runCapture(z, &env, null, ob, 60_000) catch return out.items;
-    if (r.status != 0) return out.items;
+    const ob = a.alloc(u8, 16 << 20) catch return .{ .list = out.items, .err = "out of memory" };
+    const r = sys.runCapture(z, &env, null, ob, 60_000) catch return .{ .list = out.items, .err = "systemctl show could not run" };
+    if (r.status != 0) return .{ .list = out.items, .err = std.fmt.allocPrint(a, "systemctl show failed (exit {d})", .{r.status}) catch "systemctl show failed" };
     const show_out = r.out;
     // Blocks separated by an empty line, in the order asked.
     var blocks: std.ArrayList(std.StringHashMapUnmanaged([]const u8)) = .empty;
@@ -877,7 +891,7 @@ fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void
             affected(a, b, restored, &pkg_files) orelse continue;
         out.append(a, .{ .unit = id, .why = why }) catch {};
     }
-    return out.items;
+    return .{ .list = out.items };
 }
 
 /// rollback.sh's unit actions, decided when it is written (at session
@@ -897,6 +911,10 @@ pub fn scriptUnits(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan,
         // a reboot, which discarded it (rollback.sh skips them then).
         for (scriptRestarts(&pp, m, p)) |c| acts.append(a, .{ .verb = "restart", .unit = c.unit, .reason = c.why, .pre = false, .runtime = c.rc_only }) catch {};
         for (pp.plan.left) |l| left.append(a, std.fmt.allocPrint(a, "units: {s}: {s}, {s}", .{ l.unit, l.what, l.why }) catch continue) catch {};
+    } else if (pp.sc != null) {
+        // No unit snapshot: the restarts need none (rollback.sh checks
+        // that each unit is active), as in afterPhase.
+        for (scriptRestarts(&pp, m, p)) |c| acts.append(a, .{ .verb = "restart", .unit = c.unit, .reason = c.why, .pre = false, .runtime = c.rc_only }) catch {};
     }
     var ba: std.ArrayList([]const u8) = .empty;
     if (pp.base) |b| for (b.units) |u| if (systemd.actedType(u.name) and u.isActive()) ba.append(a, u.name) catch {};
