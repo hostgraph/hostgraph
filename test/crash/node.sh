@@ -496,6 +496,19 @@ cmd_arm() {
         d=$(python3 -c "import random,sys; print('%.3f' % (random.random() * float(sys.argv[1])))" "$(cat "$REF/rollback_s")")
         setsid bash -c "sleep $d; echo b > /proc/sysrq-trigger" < /dev/null > /dev/null 2>&1 &
         echo "armed mode=$mode delay=$d"
+    elif [ -n "$n" ]; then
+        # The step's kind and how many steps follow it of each kind: a
+        # crash followed only by `times` steps leaves a clean boot (R2':
+        # times alone are no change), so 0 rollback reboots, not 1.
+        local about
+        about=$(python3 -c '
+import collections, json, sys
+st = json.load(open(sys.argv[1]))["steps"]
+n = int(sys.argv[2])
+rest = collections.Counter(s["kind"] for s in st[n + 1:])
+print("step_kind=%s of=%d after=%s" % (st[n]["kind"], len(st), ",".join("%s:%d" % kv for kv in sorted(rest.items())) or "-"))
+' "$W/plan.json" "$n")
+        echo "armed mode=$mode at=$at $about"
     else
         echo "armed mode=$mode at=$at"
     fi
