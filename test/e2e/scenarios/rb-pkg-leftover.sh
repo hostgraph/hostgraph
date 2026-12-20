@@ -26,7 +26,8 @@ for mode in attended unattended; do
         sleep 0.05
     done
     grep -q '"leftover_pids"' "$STATE/tx/$TX/meta.json" || { cat "$S/$mode.session"; die "$mode: no leftover_pids"; }
-    rm -f /var/cache/apt/archives/hostgraph-testpkg_1.0_all.deb
+    # The .deb stays in apt's cache: session end runs only once the
+    # rollback has stopped the leftover.
     [ "$(dpkg-query -W -f '${Version}' hostgraph-testpkg)" = 2.0 ] || die "$mode: not upgraded"
     t0=$(date +%s%N)
     rc=0
@@ -34,6 +35,7 @@ for mode in attended unattended; do
     t1=$(date +%s%N)
     wait "$HGPID" 2>/dev/null || true
     HGPID=
+    rm -f /var/cache/apt/archives/hostgraph-testpkg_1.0_all.deb
     echo "$mode: rollback took $(( (t1 - t0) / 1000000 )) ms (exit $rc)"
     [ $rc = 0 ] || { cat "$S/rb.out"; die "$mode: rollback exit $rc"; }
     grep -qx "  $BIG  (hostgraph-testpkg 1.0)" "$S/rb.out" || { cat "$S/rb.out"; die "$mode: big.bin not from the package archive"; }

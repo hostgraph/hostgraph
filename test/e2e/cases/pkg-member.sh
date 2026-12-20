@@ -153,8 +153,11 @@ member_back() {
 member_case() {
     local how R
     member_build "$1"
-    member_install
     for how in binary sh; do
+        # Each leg from a fresh 1.0 (a hard link's names are one file
+        # again).
+        dpkg --purge hostgraph-testpkg > /dev/null 2>&1 || true
+        member_install
         member_session
         member_rollback $how
         member_back $how
