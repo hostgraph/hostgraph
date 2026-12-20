@@ -2897,7 +2897,50 @@ classes that are never restored, or everything the boot reads, by
 some definition that can be computed). `/boot/**` and the initramfs's
 inputs are phase 6's either way.
 
-### Open design question: the reinstall vs files from the .deb (phase 3 step 5, paper review)
+### D24: files from the .deb, not a reinstall (decided, phase 3 step 5)
+
+Decided by the maintainer after the paper review below: the rollback no
+longer runs `dpkg -i`. A package file whose original was not saved is
+put back from the package's kept `.deb`: the wanted member of
+`dpkg-deb --fsys-tarfile`, taken out alone and written as an ordinary
+file step of the rollback (its log, its WAL, its undo store), then the
+captured metadata of the original applied. `dpkg -i` leaves the
+rollback, and with it the parts (`trace --part-of`), `pending-parts/`,
+part finals and the `reinstalled` mark. D5 now reads so
+(`docs/phases/phase-2.md`). Conditions:
+- **Done** is the file equal to the member's sha256 (recorded with the
+  member when a .deb is kept: in the plan and in `rollback.sh`) and the
+  recorded metadata; `info/P.md5sums` is not used.
+- **One mapping** between a live path and a package member, for the
+  decision which .deb to keep and for the extraction: /usr-merge
+  aliases, diversions from the pre-session list, hard links (fixes the
+  `ownedPaths` gap, below).
+- **No hash at capture** (an open schema question, below): the original
+  is judged by size and mtime against the member's. Differ: the step
+  does not run ("the original was not the package's version; not
+  restored"). Equal: it runs, and the report lists the path apart
+  ("restored from the package archive; the original's content was not
+  recorded"), never as plain "restored".
+- **Outcomes:** "cannot be done" (no .deb kept, the version no longer
+  downloadable, the size/mtime test fails, a conffile) is not a failed
+  step: reported as "original not saved", and it does not block the
+  reboot. An error while writing (EIO, ENOSPC) is a failed step and
+  blocks the reboot (R5). R5's "a failed reinstall" goes.
+- **Boot:** the early part runs the file plan without the extraction
+  steps; the late part of the same boot runs them and their
+  directories' times, counted as changes (`stepped`), then the reboot
+  under R2'. R3, R5, invariant 5 and the stops table say so.
+
+Open schema question: a hash of an uncaptured original at capture
+(`before.sha256` for a file over the copy limit). It would make "the
+original was the package's version" exact instead of size and mtime;
+its cost is one full read of every file over the limit at its first
+touch, before the syscall continues (the file's size over the disk's
+read rate, in the session's path; not measured), and a `before.sha256`
+on events whose original is not in `undo/` (`docs/events.md` today:
+`sha256` null for an uncaptured original).
+
+#### The paper review (background)
 
 Work on the reinstall is stopped (the fifth finding with one cause: D5 says
 a package rolls back as files with no maintainer script, yet one step runs
@@ -3032,7 +3075,7 @@ reports "not saved; to repair: apt-get install --reinstall P=V2". Today's
 part has the default 256 MiB limit (`reinstallArgv` passes none), so
 rb-pkg-admin's `rb RID` works only because its file is 2 MiB.
 
-### What a same-version `dpkg -i` writes besides package files and dpkg's database (condition 1 of the decision)
+#### Condition 1: what a same-version `dpkg -i` writes besides package files and dpkg's database
 
 `test/bench/dpkg-trace.sh` (2026-12-20, binary of commit 50323a7)
 traced `dpkg -i --force-confold --force-confdef` of each package's

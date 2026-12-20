@@ -1727,8 +1727,10 @@ Moving `show` onto the rollback model is worth doing later, but not here.
   logged event. Unattended rollbacks (phase 3) behave differently; see
   `docs/notes.md` → "For phase 3".
 - **D5. Packages are rolled back as files plus the dpkg database**, as one
-  unit, verified with dpkg; the `.deb` cache only for packages that could
-  not be restored as files. With the additions in step 10: debconf and
+  unit, verified with dpkg; no maintainer script runs. A package file
+  whose original was not saved is taken from the package's kept `.deb`
+  (the member alone, written as a file step; no `dpkg -i`: D24,
+  `docs/notes.md`). With the additions in step 10: debconf and
   apt's `extended_states` are package state, app-data written by
   maintainer scripts is named, and processes still using replaced files
   are reported.
