@@ -3,95 +3,98 @@
 ## Phase
 
 Phase 3: steps 1–4 are done. Step 5's first half, the boot split, is
-implemented in its redesigned form (R1, R2', R3–R5,
-`docs/rollback.md` -> The boot split), documented, and passed its real
-boots, the matrix and the crash test except on hg-u24 5.15, where the
-crash test's harness needs a decision (see Questions). Step 5's second
-half (`try`) is partly written (see Half-done). Phase 2 is done.
-v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
-where it is.
+done; D24 (package files from the kept `.deb`, no reinstall) is
+implemented, documented and passed its scenarios and the matrix (see
+Works). Step 5's second half (`try`) is partly written (see Half-done).
+Phase 2 is done. v0.1.0-alpha.1 is published on GitHub by the
+maintainer; its tag stays where it is.
 
 ## Works
 
 - Phases 1 and 2 as documented (`docs/events.md`, `docs/rollback.md`,
   `docs/path-classes.md`). Steps 2–4: the class `hostgraph`, the boot
-  unit's binary, leftovers stopped, `--unattended` (D17).
+  unit's binary, leftovers stopped, `--unattended` (D17). Test hooks
+  only in `-Dtest-hooks` builds (`src/testhooks.zig`).
 - **The boot split** (`docs/rollback.md` -> The boot split, A pending
-  run that stops):
-  - The early part (`recover --boot`) runs the file plan with the
-    enablement links as files (before the plan's one directory-times
-    step); its only systemd call is the reboot request.
-  - R2': a boot in which the rollback changed a file, link or package
-    (`stepped`) reboots, at most twice (`rebooted` holds the boots); the
-    rollback ends in the first clean boot. After two reboots a boot that
-    changed something again ends it: exit 4, `needs_person`
-    `reason=limit`, the marker removed.
-  - R5: only a failed step, a failed reinstall or a passphrase prompt
-    (`bootsplit.needsPassphrase`, 26 shared cases) blocks the reboot.
-  - Reinstalls: done after the reboot only where the path equals the
-    reinstall part's `final` record; rollback.sh makes no file pass after
-    its reinstall's reboot and says so.
-  - Same content with other times is "already as the rollback wants it"
-    in every pass, binary and script; not a change for R2'.
-  - `/etc/fstab` and `/etc/crypttab` are D17 access objects.
-  - Test hooks: the failpoints `early-slow:MS`, `early-hang:N`,
-    `boot-passphrase` (no separate options).
-- Verified (results with commits and times: `docs/notes.md` -> The boot
-  split, R2', at real boots and in the matrix): every `test/boot/split.sh`
-  case at a real boot on hg-sandbox (incl. the boot-loop guard, a
-  writer at boot, at shutdown, and one that survives the restore) and
-  `reboot-units.sh nobin early`; `test/remote.sh all` (one flaky
-  `rb-leftover` case, below); the crash test on hg-sandbox, hg-deb13 and
-  hg-u24 6.8 (116 ok, 0 fail).
+  run that stops): R1, R2' (at most two reboots, `stepped`,
+  `rebooted`), R3, R4, R5 (a failed step or a passphrase prompt blocks
+  the reboot; a package file that cannot be taken from its `.deb` does
+  not). Results: `docs/notes.md` -> The boot split, and the crash test
+  on 0943428.
+- **D24** (`docs/rollback.md` -> Packages):
+  - Session end keeps the `.deb` (version before) of a package whose
+    files were not all saved and records each unsaved path's member
+    (`packages.debs[].members`, `paths`), through one mapping between a
+    live path and a member (`src/pkg/member.zig`: merged-/usr aliases,
+    diversions, hard links), which `ownedPaths` uses too.
+  - The rollback puts such a file back from its member when the
+    original's size and mtime are the member's (content from the
+    member, metadata from the record; a temp name and a rename), else
+    "not the package's version" (left, exit 4). Listed apart as
+    "restored from the package archive" (report, `--json`
+    `from_package`, the rollback's `meta.json`, `show`); alone it is
+    exit 0. The outcome rule: a failed read of the `.deb` or a write
+    error is a failed step; missing or wrong material (no `.deb`, a
+    damaged one, a missing member, failing `dpkg-deb`) is "cannot be
+    done", left and reported.
+  - At boot the early part leaves those steps (and their directories'
+    times and flags) to the late part.
+  - rollback.sh does the same (`dpkg-deb --fsys-tarfile | tar -x` of
+    exactly the members, hashed, synced).
+  - The rollback's end keeps the `.debs` of the versions it took away
+    whose files it could not save (apt's cache, else a download: 60 s
+    each, 120 s in all; at boot the cache only), so a rollback of it
+    puts them back (`rb-pkg-rbrb`, binary and its own rollback.sh).
+  - Scenarios: `rb-pkg-alias`, `-divert`, `-hardlink`, `-statoverride`,
+    `-cap`, `-notpkg`, `-damaged` (also in the late part: exit 4, no
+    reboot, no person), `-rbrb`, `-leftover`, `-upgrade`, `-admin`,
+    `-remove`, `-nodeb`, `-install`, `-conflict`.
+  - Findings and results with commits: `docs/notes.md` -> D24
+    implemented.
 
 ## Does not work
 
 Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits.
 
-- The test hooks (`--test-*`, the failpoints) are compiled into every
-  build, release builds included (v0.1.0-alpha.1's binary too). Proposal
-  waiting: a build option `-Dtest-hooks`, on for `remote.sh`, off for
-  `scripts/release.sh`.
-- The crash test on hg-u24 5.15 does not run: its one-shot boot into
-  5.15 is used by the crash's boot, and the rollback's reboot boots the
-  default kernel (Questions).
+- The names of a hard link put back from a `.deb` are separate copies
+  (reported); derived files (`ld.so.cache`, ...) over the copy limit
+  are not rewritten (no maintainer script runs).
+- A rollback finished by `rollback.sh` cannot be rolled back (refused,
+  exit 2: the script keeps no log).
 - `rb-leftover` case 6 is flaky (1 in 4): a dry run's verdict on a file
-  a leftover process keeps writing depends on timing (`docs/notes.md`).
-  The rollback itself is not affected.
-- No scenario makes rollback.sh's boot_end hit a failed reinstall or a
-  failed link (`PK_FAIL`, `U_FAIL`); the binary's equivalent is covered.
+  a leftover process keeps writing depends on timing.
+- No scenario makes rollback.sh's boot_end hit a failed link (`U_FAIL`).
 - The boot reads paths before sshd that D17's forced table lacks (a list
   for the maintainer, no code yet).
 - Not rolled back: kernel modules, mounts, tc qdiscs.
 
 ## Half-done
 
-- **Boot split**: only the crash test on hg-u24 5.15 is owed (after the
-  maintainer's answer); then the commit after a green matrix.
-- **`try`** (step 5, second half), not committed:
-  - written: `src/try/*`, `src/linux/sockdiag.zig`;
-  - wired: `hostgraph try` (supervise.zig), arming in session.zig,
-    `_watch`, `recover --armed`; `try` prints one line when a disk may
-    wait for a passphrase;
+- **`try`** (step 5, second half), committed but incomplete:
+  - written: `src/try/*`, `src/linux/sockdiag.zig`; wired: `hostgraph
+    try` (supervise.zig), arming in session.zig, `_watch`, `recover
+    --armed`; session end's downloads bounded and cancelled by a
+    rollback (`rollback-started`); `docs/try.md` (deadline, fetch
+    limits);
   - not written: `hostgraph confirm`, the boot units for `armed/`, the
-    watcher's end snapshots, e2e scenarios, `docs/try.md` (with the boot
-    limits), step 6.
+    watcher's end snapshots, e2e scenarios (including a `try` whose
+    session end hangs in a download and rolls back at its deadline,
+    with the measured lateness), step 6 (health checks).
+- The crash test of D24's commit runs with step 7's crash tests
+  (condition 9).
 
 ## Next
 
-1. The maintainer's answer on the 5.15 crash test; run it.
-2. `try` through step 6; stop with real output on hg-sandbox.
+1. `try` through step 6 (`docs/phases/phase-3.md` -> 5, 6); stop with
+   real output on hg-sandbox.
+2. Step 7: crash tests on all four targets, D24's extraction steps
+   included.
 
 ## Questions
 
-- The crash test on 5.15 with the boot split's reboot: re-arm the
-  one-shot `grub-reboot` at each boot of an iteration (a test unit), or
-  accept that the boot after the rollback's reboot runs the default
-  kernel (the check then wants 5.15 for the boot that recovered).
-- `-Dtest-hooks` (Does not work).
-- `recover --test-early-steps=N` and `recover --test-no-reboot` are
-  still options of their own (on `recover`, which has no failpoints):
-  fold them into the failpoints too?
+- Whether the hash of an unsaved original should be recorded at
+  capture (an exact test instead of size and mtime): an open schema
+  question (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run

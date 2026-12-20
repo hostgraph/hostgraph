@@ -3232,6 +3232,61 @@ of the run unsaved, and an inherited writable fd, a failed read or a
 copy limit set low do it for one file. (`/etc/ld.so.cache` is 23 KB and
 `/usr/share/info/dir` 12 KB on Ubuntu 26.04.)
 
+### D24 implemented: what the scenarios found (phase 3 step 5)
+
+The mapping, the outcome rule and the rollback's end, as they came out
+of the scenarios on hg-sandbox (kernel 7.0, Ubuntu 26.04), commits
+f5f9f70 to 2474a9b:
+- **dpkg's `.dpkg-tmp` backup links** (dpkg links each old file to
+  `P.dpkg-tmp` before renaming the new one over it, then unlinks the
+  backup) give every unsaved object a second name in the log. Only the
+  names an object had before the session get an extraction step: the
+  reverse replay drops a name when it meets the `link` that made it
+  (`dropExt`). Before that, every package rollback with an unsaved file
+  reported the `.dpkg-tmp` name as "not put back" (exit 4).
+- **Hard links in a package** (`rb-pkg-hardlink`): dpkg installs them as
+  one inode with several names. Session end now records every name the
+  package lists for an unsaved object (from the log's events, not only
+  the object's first name). The rollback puts each name back as a
+  separate copy and says so ("one file with several names before the
+  session, separate copies now: ...").
+- **The rollback's own uncaptured overwrite by `rename`** had no
+  `before` (the other two paths had it): a rollback of a rollback found
+  "original state not recorded" for an over-limit file. Fixed; found by
+  `rb-pkg-rbrb`.
+- **A rollback waiting for session end** (`stopped`, `rollback-started`)
+  must not cancel the member pass: its result is what that rollback
+  needs. Only downloads are cancelled; the member pass gets 8 s once it
+  sees the rollback (which waits 10 s). `rb-pkg-leftover`: a package
+  session with a process left running, rolled back attended in 1.9 s
+  and unattended in 1.7 s (from `rollback` to its exit, including the
+  stop and session end), big.bin from the member, exit 0.
+- **The rollback's end downloads** the newer `.deb` when it is not in
+  apt's cache: for the test package (no repository) `apt-get download`
+  fails at once ("Version '2.0' ... was not found"), and the report
+  says a rollback of the rollback cannot put the file back.
+- A rollback finished by `rollback.sh` (`completed`) now refuses to be
+  rolled back (exit 2): before, the binary planned from the log the
+  binary had written before the script took over, missing everything
+  the script did.
+- **Real boots on hg-sandbox (2474a9b, 2026-12-20, kernel 7.0):**
+  `test/boot/split.sh pkg`: the upgrade session's unattended rollback
+  crashed (sysrq b) before its first action; B1's early part put 30
+  steps back and left big.bin to the late part, which took it from the
+  member and requested the reboot (1 of at most 2); B2 clean, rollback
+  exit 0, big.bin the 1.0 file, `dpkg --verify` clean; boots of about
+  11 s. `pkg-nobin` (the binary and the boot unit's copy deleted once
+  the marker existed): B1's late unit ran `rollback.sh --pending
+  --at-boot`, which staged big.bin's member (`dpkg-deb | tar`), put it
+  back and wanted the reboot; B2 its rerun found everything done,
+  `completed` written. PASS both.
+- **Matrix on 2474a9b** (`test/remote.sh all`, 2026-12-20): hg-sandbox
+  7.0 111 pass; hg-u24 6.8 109 pass, 2 skip; hg-u24 5.15 108 pass, 3
+  skip; hg-deb13 6.12 109 pass, 2 skip; 0 fail, leak check clean on
+  all four. The skips are kernel features (`file_setattr`, `setxattrat`
+  on all but 7.0, Landlock ABI 1 on 5.15). `rb-pkg-admin` passes
+  everywhere with no special rule.
+
 ## Known gaps
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no
