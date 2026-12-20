@@ -556,6 +556,8 @@ test/
   bench/net-snapshot.sh # network snapshot cost: host, empty netns, a large docker-like ruleset
   bench/deb-extract.sh  # a .deb member taken out alone vs what `dpkg -i` leaves (changes the host;
                         #   test machines only; deb-extract.py: a path's state as JSON)
+  bench/dpkg-trace.sh   # what a same-version `dpkg -i` writes besides package files and dpkg's database
+                        #   (traced; changes the host; test machines only; dpkg-trace.py classifies)
   bench/risk-zone.sh    # risk-zone pre-copy cost: manifest, blobs, tar, rescan (step 14)
   goal/lockout.sh       # the 2b lockout Goal over SSH from the driver (cuts SSH: agreed time only;
                         #   REHEARSAL=1 cuts nothing)

@@ -3032,6 +3032,84 @@ reports "not saved; to repair: apt-get install --reinstall P=V2". Today's
 part has the default 256 MiB limit (`reinstallArgv` passes none), so
 rb-pkg-admin's `rb RID` works only because its file is 2 MiB.
 
+### What a same-version `dpkg -i` writes besides package files and dpkg's database (condition 1 of the decision)
+
+`test/bench/dpkg-trace.sh` (2026-12-20, binary of commit 50323a7)
+traced `dpkg -i --force-confold --force-confdef` of each package's
+installed version, as the reinstall ran it (`src/pkg/rb.zig`: PATH,
+`LC_ALL=C`, `DEBIAN_FRONTEND=noninteractive`), under `hostgraph trace`,
+and classified every mutation event, every program run, the unit,
+sysctl and network snapshots and the e2e fingerprint before and after
+(equal for every package on every machine). One package per mechanism,
+at a version that can still be downloaded:
+
+| Mechanism | Ubuntu 26.04 | Debian 13 | Ubuntu 24.04 |
+|---|---|---|---|
+| setcap in postinst | iputils-ping | iputils-ping (no setcap there) | iputils-ping |
+| no maintainer scripts | libmagic-mgc | libmagic-mgc | libmagic-mgc |
+| a library (ldconfig) | libicu78 | libexpat1 | liblz4-1 |
+| update-alternatives | nano | vim-tiny (diverted help.txt) | nano |
+| conffile, unit, adduser, postinst writes | hostgraph-testpkg 1.0 | same | same |
+
+What was written besides package files and `/var/lib/dpkg/**`, by
+whom, and why the rollback without a reinstall does not need it:
+- **Record-only** (never restored, nothing to need): `/var/log/dpkg.log`,
+  `/var/log/alternatives.log`, `/run/needrestart/unpacked`,
+  `/run/adduser`, `/var/cache/man/**` (man-db's trigger, about 50
+  paths), `/var/cache/ldconfig/aux-cache`, `/var/mail/hostgraph-testpkg`
+  (app-data).
+- **Derived files, `system` class, original saved:** `/etc/ld.so.cache`
+  (libc-bin's ldconfig trigger), `/usr/share/info/dir` and `dir.old`
+  (install-info's trigger). The session's own dpkg run fires the same
+  triggers on the same paths, so the reverse replay holds their
+  pre-session originals (small files, far under any cap); an extraction
+  writes the original bytes of package files back, which changes no
+  input of these files' content.
+- **Maintainer-script writes:** `/etc/hostgraph-testpkg/postinst-wrote`
+  (`system`, saved) and deb-systemd-helper's state (`dpkg-db`, saved):
+  the session's run wrote them too; the replay puts them back.
+- **Metadata on package files:** iputils-ping's postinst runs `setcap
+  cap_net_raw+ep /bin/ping` and `chmod u-s` (Ubuntu). A member taken out
+  of the .deb has no capability (`deb-extract.sh`); the pre-session
+  capability is in the capture's `before.xattrs`, which the extraction
+  step applies after the content (condition 3's capability scenario).
+- **Unit actions:** hostgraph-testpkg's postinst runs `systemctl
+  daemon-reload` and `deb-systemd-invoke restart` of its unit. Without
+  the reinstall nothing starts or restarts a unit from a package
+  script; the restart rule restarts an active service whose package's
+  file was put back (`docs/rollback.md` -> Units, item 9).
+- **Diverted members:** on Debian 13 dpkg writes vim-tiny's
+  `help.txt.vim-tiny` and `tags.vim-tiny` (the diverted names;
+  `info/vim-tiny.list` names `help.txt`, `tags`). The trace's
+  classifier, a raw `info/*.list` lookup, counted them as "other":
+  the same gap as `ownedPaths` (condition 3's mapping).
+- `dpkg` writes `info/hostgraph-testpkg.md5sums` (6 lines) although the
+  .deb has no `md5sums` member: dpkg computes it.
+
+Not exercised (file-trigger interests here, `/var/lib/dpkg/triggers/File`,
+and explicit triggers): systemd (unit files, sysusers, tmpfiles), udev
+(rules), dbus, procps (`sysctl.d`), ufw (application profiles), glib
+schemas, shared-mime-info, appstream, rsyslog, plymouth, sgml-base,
+base-files, debianutils, libselinux1, update-notifier-common,
+grub-cloud-amd64 (Debian 13), and the explicit `update-initramfs`,
+`update-ca-certificates`, `linux-update-*`, `shim-*`,
+`twisted-plugins-cache`. Their effects are derived files and service
+reloads of the same kind: the session's run fires them on its own
+changes and the replay holds those originals; a reload the session's
+changes needed is the unit step's (`daemon-reload` after unit files,
+the restart rule). initramfs and grub are left out on purpose: an
+initrd or grub.cfg rewritten on a machine without a console is not
+recoverable by a power cycle, and `/boot` is phase 6's.
+
+Verdict: no write a rollback needs that the reverse replay does not
+already put back. One difference, not seen in the traces: a derived
+file whose pre-session original was not saved (over `--max-copy-size`)
+is reported "original not saved" by the replay; the reinstall's
+triggers regenerated it from the restored package files, the extraction
+runs no trigger. The derived files seen are small (`/etc/ld.so.cache`
+23 KB, `/usr/share/info/dir` 12 KB on Ubuntu 26.04), so only a copy limit set
+far below the default reaches it.
+
 ## Known gaps
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no
