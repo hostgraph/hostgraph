@@ -34,17 +34,17 @@ pub fn analyze(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8) !
 
 /// meta.json `packages` for the finished transaction `id`, with the .debs
 /// kept; null when it changed no package state (or on error, said).
-pub fn packagesJson(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?[]u8 {
+pub fn packagesJson(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8, ko: debs.KeepOpts) ?[]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    return build(gpa, a, state_dir, id) catch |e| {
+    return build(gpa, a, state_dir, id, ko) catch |e| {
         sys.stderrPrint("hostgraph: package changes not recorded in meta.json ({s}); show and rollback compute them\n", .{@errorName(e)});
         return null;
     };
 }
 
-fn build(gpa: std.mem.Allocator, a: std.mem.Allocator, state_dir: []const u8, id: []const u8) !?[]u8 {
+fn build(gpa: std.mem.Allocator, a: std.mem.Allocator, state_dir: []const u8, id: []const u8, ko: debs.KeepOpts) !?[]u8 {
     const txdir = try std.fmt.allocPrint(a, "{s}/tx/{s}", .{ state_dir, id });
     const meta_bytes = try view.readAll(a, try std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}), 64 << 20);
     const ev_bytes = try view.readAll(a, try std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}), 16 << 30);
@@ -53,7 +53,7 @@ fn build(gpa: std.mem.Allocator, a: std.mem.Allocator, state_dir: []const u8, id
     const r = try analyze(a, m, txdir) orelse return null;
     const changes = r.changes orelse return null;
     if (changes.len == 0 and r.need.len == 0) return null;
-    const kept = try debs.keep(a, txdir, r.need);
+    const kept = try debs.keep(a, txdir, r.need, ko);
     var buf: std.ArrayList(u8) = .empty;
     var w = json.W{ .buf = &buf, .gpa = a };
     try w.beginObject();

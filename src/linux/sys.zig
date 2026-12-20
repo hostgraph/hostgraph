@@ -545,6 +545,8 @@ pub const RunResult = struct {
     out: []u8,
     /// Killed (with its process group) at the deadline.
     timed_out: bool,
+    /// Killed (with its process group) because `Cancel` said so.
+    cancelled: bool = false,
 };
 
 /// Run `argv` (absolute path in argv[0]) with `envp` in its own process
@@ -564,6 +566,18 @@ pub fn runCaptureOpt(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*
 
 /// runCaptureOpt with stdin from `stdin_fd` (null: /dev/null).
 pub fn runCaptureIn(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, cwd: ?[*:0]const u8, out: []u8, timeout_ms: u64, with_stderr: bool, stdin_fd: ?fd_t) Error!RunResult {
+    return runCaptureCancel(argv, envp, cwd, out, timeout_ms, with_stderr, stdin_fd, null);
+}
+
+/// Asked at least every 250 ms while a program runs: true kills it (its
+/// whole process group), as the deadline does (`RunResult.cancelled`).
+pub const Cancel = struct {
+    ctx: ?*anyopaque = null,
+    f: *const fn (ctx: ?*anyopaque) bool,
+};
+
+/// runCaptureIn that `cancel` can end early.
+pub fn runCaptureCancel(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, cwd: ?[*:0]const u8, out: []u8, timeout_ms: u64, with_stderr: bool, stdin_fd: ?fd_t, cancel: ?Cancel) Error!RunResult {
     var p: [2]fd_t = undefined;
     _ = try check(linux.syscall2(.pipe2, @intFromPtr(&p), O_CLOEXEC));
     const pid = fork() catch |e| {
@@ -594,6 +608,7 @@ pub fn runCaptureIn(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:
     const start_ms: u64 = @as(u64, @intCast(t0.sec)) * 1000 + @as(u64, @intCast(t0.nsec)) / 1_000_000;
     var n: usize = 0;
     var timed_out = false;
+    var cancelled = false;
     var drop: [4096]u8 = undefined;
     while (true) {
         var wait: i32 = -1;
@@ -606,6 +621,13 @@ pub fn runCaptureIn(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:
             }
             wait = @intCast(@min(timeout_ms - (now - start_ms), 1 << 30));
         }
+        if (cancel) |c| {
+            if (c.f(c.ctx)) {
+                cancelled = true;
+                break;
+            }
+            if (wait < 0 or wait > 250) wait = 250;
+        }
         var pf = [1]pollfd{.{ .fd = p[0], .events = POLLIN, .revents = 0 }};
         const r = poll(&pf, wait) catch break;
         if (r == 0) continue;
@@ -615,7 +637,7 @@ pub fn runCaptureIn(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:
         if (n < out.len) n += k;
     }
     close(p[0]);
-    if (timed_out) {
+    if (timed_out or cancelled) {
         kill(-pid, SIGKILL) catch {};
         kill(pid, SIGKILL) catch {};
     }
@@ -628,7 +650,7 @@ pub fn runCaptureIn(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:
         break;
     }
     const status: u8 = if (info.code == 1) @intCast(info.status & 0xff) else @intCast(128 + @as(u32, @intCast(info.status & 0x7f)));
-    return .{ .status = status, .out = out[0..n], .timed_out = timed_out };
+    return .{ .status = status, .out = out[0..n], .timed_out = timed_out, .cancelled = cancelled };
 }
 
 pub const PR_SET_NO_NEW_PRIVS = 38;

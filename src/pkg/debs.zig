@@ -14,6 +14,34 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const archives = "/var/cache/apt/archives";
 /// The whole download of one package, apt-get's own retries included.
 pub const download_timeout_ms: u64 = 60_000;
+/// All downloads of one session end (or one rollback's end) together.
+pub const download_total_ms: u64 = 300_000;
+
+pub const KeepOpts = struct {
+    /// Test only (`--test-apt-config`): APT_CONFIG for apt-get download.
+    apt_config: ?[]const u8 = null,
+    /// A file whose existence cancels the downloads (the session's
+    /// `stopped`: a rollback has stopped the session, and a `try`'s
+    /// deadline does not wait for a download).
+    cancel_path: ?[:0]const u8 = null,
+    /// apt's archive cache only, no download (a rollback at boot).
+    cache_only: bool = false,
+    per_ms: u64 = download_timeout_ms,
+    total_ms: u64 = download_total_ms,
+    /// Print what is fetched and what could not be kept (stderr).
+    say: bool = true,
+};
+
+fn cancelled(ctx: ?*anyopaque) bool {
+    const p: [*:0]const u8 = @ptrCast(ctx orelse return false);
+    var st: sys.Statx = undefined;
+    return if (sys.statx(sys.AT_FDCWD, p, sys.AT_SYMLINK_NOFOLLOW, &st)) |_| true else |_| false;
+}
+
+fn monoMs() u64 {
+    const t = sys.clockMonotonic();
+    return @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
+}
 
 pub const Kept = struct {
     pkg: dpkg.Pkg,
@@ -81,8 +109,11 @@ fn copyInto(src: [*:0]const u8, dirfd: sys.fd_t, name: [:0]const u8, buf: []u8) 
     return std.fmt.bytesToHex(d, .lower);
 }
 
-/// Keep the .debs of `need` in `txdir/debs/`. Prints what it fetches.
-pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need) ![]Kept {
+/// Keep the .debs of `need` in `txdir/debs/`. Prints what it fetches,
+/// and each package it could not keep. Downloads stop at the first one
+/// that timed out (the mirror is not answering: the next would wait as
+/// long), after `total_ms` in all, and when `cancel_path` exists.
+pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, ko: KeepOpts) ![]Kept {
     var out: std.ArrayList(Kept) = .empty;
     if (need.len == 0) return out.toOwnedSlice(a);
     const dz = try std.fmt.allocPrintSentinel(a, "{s}/debs", .{txdir}, 0);
@@ -90,9 +121,20 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need) !
     const dirfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return error.Unavailable;
     defer sys.close(dirfd);
     const buf = try a.alloc(u8, 1 << 20);
+    var envl: std.ArrayList(?[*:0]const u8) = .empty;
+    try envl.appendSlice(a, &env);
+    if (ko.apt_config) |c| try envl.append(a, (try std.fmt.allocPrintSentinel(a, "APT_CONFIG={s}", .{c}, 0)).ptr);
+    const envz = try a.allocSentinel(?[*:0]const u8, envl.items.len, null);
+    @memcpy(envz, envl.items);
+    const t0 = monoMs();
+    // Why no more downloads are tried (null: they are).
+    var stop: ?[]const u8 = if (ko.cache_only) "not in apt's archive cache (no download at boot)" else null;
     for (need) |n| {
         var k: Kept = .{ .pkg = n.pkg, .path = n.path, .why = n.why };
-        defer out.append(a, k) catch {};
+        defer {
+            if (k.err) |e| if (ko.say) sys.stderrPrint("hostgraph: {s} {s}: no .deb kept ({s}): {s} cannot be put back if this is rolled back (to repair then: apt-get install --reinstall {s}={s})\n", .{ n.pkg.name, n.pkg.version, e, n.path, n.pkg.name, n.pkg.version });
+            out.append(a, k) catch {};
+        }
         // Untrusted bytes from the status file: only names dpkg allows go
         // into a file name or an apt-get argument.
         if (!dpkg.validName(n.pkg.name) or !dpkg.validVersion(n.pkg.version) or !dpkg.validArch(n.pkg.arch)) {
@@ -110,26 +152,45 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need) !
                 continue;
             }
         }
-        sys.stderrPrint("hostgraph: fetching {s} {s} (apt-get download, up to {d} s): its files were not all saved\n", .{ n.pkg.name, n.pkg.version, download_timeout_ms / 1000 });
+        if (stop == null) if (ko.cancel_path) |cp| if (cancelled(@constCast(cp.ptr))) {
+            stop = "not fetched: a rollback stopped the session";
+        };
+        const used = monoMs() - t0;
+        if (stop == null and used >= ko.total_ms) stop = try std.fmt.allocPrint(a, "not fetched: the downloads took {d} s in all", .{ko.total_ms / 1000});
+        if (stop) |why| {
+            k.err = why;
+            continue;
+        }
+        const limit = @min(ko.per_ms, ko.total_ms - used);
+        if (ko.say) sys.stderrPrint("hostgraph: fetching {s} {s} (apt-get download, up to {d} s): its files were not all saved\n", .{ n.pkg.name, n.pkg.version, (limit + 999) / 1000 });
         const tmpd = try std.fmt.allocPrintSentinel(a, "{s}/debs/.download", .{txdir}, 0);
         sys.mkdirat(sys.AT_FDCWD, tmpd, 0o755) catch {};
         const spec = try std.fmt.allocPrintSentinel(a, "{s}:{s}={s}", .{ n.pkg.name, n.pkg.arch, n.pkg.version }, 0);
         const argv = [_:null]?[*:0]const u8{ "/usr/bin/apt-get", "download", "-q", "-o", "Acquire::http::Timeout=20", "-o", "Acquire::Retries=0", spec };
         const ob = try a.alloc(u8, 2048);
-        const r = sys.runCapture(&argv, &env, tmpd, ob, download_timeout_ms) catch {
+        const cancel: ?sys.Cancel = if (ko.cancel_path) |cp| .{ .ctx = @constCast(cp.ptr), .f = cancelled } else null;
+        const r = sys.runCaptureCancel(&argv, envz, tmpd, ob, limit, true, null, cancel) catch {
             k.err = "apt-get download could not be started";
             continue;
         };
         const got = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ tmpd, file }, 0);
-        if (r.status == 0 and verify(a, got, n.pkg)) {
+        if (r.status == 0 and !r.cancelled and !r.timed_out and verify(a, got, n.pkg)) {
             if (copyInto(got, dirfd, fz, buf)) |sha| {
                 k.deb = try std.fmt.allocPrint(a, "debs/{s}", .{file});
                 k.sha256 = sha;
                 k.source = "download";
             } else k.err = "copy failed";
+        } else if (r.cancelled) {
+            k.err = "download cancelled: a rollback stopped the session";
+            stop = "not fetched: a rollback stopped the session";
+        } else if (r.timed_out) {
+            k.err = try std.fmt.allocPrint(a, "apt-get download timed out after {d} s", .{(limit + 999) / 1000});
+            // The mirror is not answering: the next download would wait
+            // as long.
+            stop = "not fetched: an earlier download timed out";
         } else {
             const last = lastLine(r.out);
-            k.err = if (r.timed_out) "apt-get download timed out" else if (last.len > 0) try a.dupe(u8, last) else "apt-get download failed";
+            k.err = if (last.len > 0) try a.dupe(u8, last) else "apt-get download failed";
         }
         sys.unlinkat(sys.AT_FDCWD, got, 0) catch {};
         sys.unlinkat(sys.AT_FDCWD, tmpd, sys.AT_REMOVEDIR) catch {};

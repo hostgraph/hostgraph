@@ -70,6 +70,10 @@ pub const Outcome = enum {
     listed,
     /// The late part's call limit passed: the job goes on in systemd.
     unfinished,
+    /// A restart not done: the unit is a per-connection instance of a
+    /// socket with Accept=yes (`detail`); new connections use the
+    /// restored file.
+    per_connection,
 };
 
 pub const Result = struct {
@@ -276,6 +280,7 @@ pub fn resultText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
         .skipped => txt.print(a, "units: {s} {s} not done: {s}\n", .{ r.verb, r.unit, r.detail }) catch {},
         .listed => txt.print(a, "units: not done (--no-units): {s} {s} ({s})\n", .{ r.verb, r.unit, r.reason }) catch {},
         .unfinished => txt.print(a, "units: {s} {s}: {s}; systemd goes on with it ({s})\n", .{ r.verb, r.unit, r.detail, r.reason }) catch {},
+        .per_connection => txt.print(a, "units: {s}: not restarted (per-connection, spawned by {s} with Accept=yes; new connections use the restored file; {s})\n", .{ r.unit, r.detail, r.reason }) catch {},
         .not_needed => {},
     };
     for (pp.plan.left) |l| txt.print(a, "units: {s}: {s}, {s}\n", .{ l.unit, l.what, l.why }) catch {};
@@ -809,6 +814,10 @@ fn restarts(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmod.Stat
     for (cands.list) |c| {
         if (pp.restarted.contains(c.unit)) continue;
         pp.restarted.put(a, c.unit, {}) catch {};
+        if (c.per_connection) |sock| {
+            pp.add(.{ .verb = "restart", .unit = c.unit, .reason = c.why, .outcome = .per_connection, .detail = sock });
+            continue;
+        }
         if (pp.o.no_units) {
             pp.add(.{ .verb = "restart", .unit = c.unit, .reason = c.why, .outcome = .listed });
             continue;
@@ -818,7 +827,14 @@ fn restarts(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmod.Stat
     }
 }
 
-const Candidate = struct { unit: []const u8, why: []const u8 };
+const Candidate = struct {
+    unit: []const u8,
+    why: []const u8,
+    /// A per-connection instance: the socket with Accept=yes that spawned
+    /// it. Never restarted for a file it read (the restart would cut its
+    /// connection); the next connection reads the restored file.
+    per_connection: ?[]const u8 = null,
+};
 /// `err`: the services could not be read (`list` is then the sockets only).
 const Candidates = struct { list: []const Candidate, err: ?[]const u8 = null };
 
@@ -855,7 +871,7 @@ fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void
     if (services.items.len == 0) return .{ .list = out.items };
     // Properties of the active services, one systemctl call.
     var args: std.ArrayList([]const u8) = .empty;
-    args.appendSlice(a, &.{ "show", "-p", "Id", "-p", "FragmentPath", "-p", "DropInPaths" }) catch return .{ .list = out.items, .err = "out of memory" };
+    args.appendSlice(a, &.{ "show", "-p", "Id", "-p", "FragmentPath", "-p", "DropInPaths", "-p", "TriggeredBy" }) catch return .{ .list = out.items, .err = "out of memory" };
     for (path_props) |pn| args.appendSlice(a, &.{ "-p", pn }) catch return .{ .list = out.items, .err = "out of memory" };
     for (dir_props) |dp| args.appendSlice(a, &.{ "-p", dp.prop }) catch return .{ .list = out.items, .err = "out of memory" };
     args.append(a, "--") catch return .{ .list = out.items, .err = "out of memory" };
@@ -885,13 +901,66 @@ fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void
     }
     if (cur.count() > 0) blocks.append(a, cur) catch {};
     const pkg_files = packageFiles(a, blocks.items, restored);
+    const first = out.items.len;
+    var socks: std.ArrayList([]const u8) = .empty;
     for (blocks.items) |*b| {
         const id = b.get("Id") orelse continue;
         const why = (if (own.contains(id)) "its unit file or a drop-in changed" else null) orelse
             affected(a, b, restored, &pkg_files) orelse continue;
-        out.append(a, .{ .unit = id, .why = why }) catch {};
+        var c: Candidate = .{ .unit = id, .why = why };
+        // An instance a socket spawned: per connection if that socket
+        // has Accept=yes (asked below, one call for all).
+        if (std.mem.findScalar(u8, id, '@') != null) if (b.get("TriggeredBy")) |tb| {
+            var ti = std.mem.tokenizeScalar(u8, tb, ' ');
+            while (ti.next()) |t| if (std.mem.endsWith(u8, t, ".socket")) {
+                c.per_connection = t;
+                socks.append(a, t) catch {};
+                break;
+            };
+        };
+        out.append(a, c) catch {};
+    }
+    if (socks.items.len > 0) {
+        const accept = acceptYes(pp, socks.items);
+        for (out.items[first..]) |*c| if (c.per_connection) |t| {
+            if (!accept.contains(t)) c.per_connection = null;
+        };
     }
     return .{ .list = out.items };
+}
+
+/// The sockets among `socks` with Accept=yes (`systemctl show`); none
+/// when it cannot be asked (then their instances are restarted as any
+/// service: the rule as before).
+fn acceptYes(pp: *Prep, socks: []const []const u8) std.StringHashMapUnmanaged(void) {
+    const a = pp.a;
+    var yes: std.StringHashMapUnmanaged(void) = .empty;
+    const sc = pp.sc orelse return yes;
+    var argv: std.ArrayList(?[*:0]const u8) = .empty;
+    argv.appendSlice(a, &.{ sc, "show", "-p", "Id", "-p", "Accept", "--" }) catch return yes;
+    for (socks) |x| argv.append(a, (a.dupeSentinel(u8, x, 0) catch return yes).ptr) catch return yes;
+    const z = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch return yes;
+    @memcpy(z, argv.items);
+    const ob = a.alloc(u8, 1 << 20) catch return yes;
+    const r = sys.runCapture(z, &env, null, ob, 60_000) catch return yes;
+    if (r.status != 0) return yes;
+    // Blocks separated by an empty line; properties in systemd's order.
+    var id: ?[]const u8 = null;
+    var acc = false;
+    var li = std.mem.splitScalar(u8, r.out, '\n');
+    while (true) {
+        const line = li.next();
+        if (line == null or line.?.len == 0) {
+            if (acc) if (id) |x| yes.put(a, x, {}) catch {};
+            id = null;
+            acc = false;
+            if (line == null) break;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line.?, "Id=")) id = line.?[3..];
+        if (std.mem.eql(u8, line.?, "Accept=yes")) acc = true;
+    }
+    return yes;
 }
 
 /// rollback.sh's unit actions, decided when it is written (at session

@@ -169,6 +169,7 @@ fn mainKind(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
     var fsync_interval: u32 = 50;
     var use_landlock = false;
     var part_of: ?[]const u8 = null;
+    var test_apt_config: ?[]const u8 = null;
     var zones: std.ArrayList([]const u8) = .empty;
     var zones_given = false;
     var cmd_start: ?usize = null;
@@ -194,6 +195,11 @@ fn mainKind(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
             const r = std.mem.span(args[i]);
             if (!validTxid(r)) die("bad --part-of {s}", .{r});
             part_of = r;
+        } else if (std.mem.eql(u8, a, "--test-apt-config")) {
+            @import("../testhooks.zig").check(a);
+            i += 1;
+            if (i >= args.len) die("--test-apt-config needs a file", .{});
+            test_apt_config = std.mem.span(args[i]);
         } else if (std.mem.eql(u8, a, "--risk-zone")) {
             i += 1;
             if (i >= args.len) die("--risk-zone needs a directory (or none)", .{});
@@ -251,6 +257,7 @@ fn mainKind(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
         .part_of = part_of,
         .risk_zones = if (zones_given) zones.items else &.{"/etc"},
         .try_ = try_opts,
+        .test_apt_config = test_apt_config,
     });
 }
 

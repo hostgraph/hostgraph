@@ -93,6 +93,9 @@ pub const Options = struct {
     /// `hostgraph try` (phase 3 step 5): armed before the command starts
     /// (try/arming.zig); meta.json `kind: "try"`.
     try_: ?arming.Opts = null,
+    /// Test only (`--test-apt-config FILE`): APT_CONFIG for session end's
+    /// `apt-get download` (a private source list: a mirror that hangs).
+    test_apt_config: ?[]const u8 = null,
 };
 
 const EXIT_INTERNAL: u8 = 125;
@@ -1034,7 +1037,11 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     // The packages it changed (from the saved status files), and the old
     // .debs of those whose files were not all saved. After `finished`: a
     // crash here loses only what show and rollback compute again.
-    if (pkgend.packagesJson(gpa, opts.state_dir, tx.id)) |pj| {
+    // A download is cancelled once a rollback has stopped the session
+    // (`stopped`): a `try`'s deadline does not wait for it.
+    var spb: [4200]u8 = undefined;
+    const stopped_path = sys.bufPrintZ(&spb, "{s}/tx/{s}/stopped", .{ opts.state_dir, tx.id });
+    if (pkgend.packagesJson(gpa, opts.state_dir, tx.id, .{ .apt_config = opts.test_apt_config, .cancel_path = stopped_path })) |pj| {
         meta.packages_json = pj;
         meta.write(gpa);
     }

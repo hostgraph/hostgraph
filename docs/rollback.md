@@ -1096,6 +1096,15 @@ units when it stops on a conflict) and after the pending marker:
    counts when a step of this run (or of an interrupted earlier one)
    put it back: after a reboot, configuration in `/run` was not put
    back and restarts nothing.
+   A per-connection instance (a service instance whose `TriggeredBy`
+   socket has `Accept=yes`, such as `ssh@….service` under an
+   `Accept=yes` `ssh.socket`) is never restarted because a file it read
+   was put back: the restart would cut its connection, and the next
+   connection reads the restored file. The report names each one:
+   "units: U: not restarted (per-connection, spawned by S with
+   Accept=yes; new connections use the restored file; why)". The socket
+   itself follows the rule above (restarted when its own unit file or a
+   drop-in goes back). Scenario `rb-accept-instance`.
 
 Each action is checked against the live state just before it, so a rerun
 (or a resume) does what is left and nothing twice. A unit an earlier,
@@ -1180,7 +1189,9 @@ restored file for (`/var/lib/ucf/registry`). A service whose `ExecStart*`,
 `EnvironmentFiles`, `WorkingDirectory` or `*Directory` names a restored
 path, and that neither rule reaches, is restarted by the binary only.
 After a reboot it skips restarts that only configuration in `/run`
-caused. Template units are not restarted by name.
+caused. Template units are not restarted by name, so neither is a
+per-connection instance (it is not named in the report either: the
+instances are known only when the script runs).
 
 Limits:
 

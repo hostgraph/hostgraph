@@ -871,7 +871,10 @@ package database and they now disagree)), `units` (always:
 `same_boot`, `actions`: one object per action with `action` (`stop`,
 `start`, `restart`, `enable`, `disable`, `mask`, `unmask`,
 `daemon-reload`), `unit`, `reason`, `outcome` (`done`, `failed`,
-`not_needed`, `skipped`, `listed`: not done, `--no-units`) and `detail`;
+`not_needed`, `skipped`, `listed`: not done, `--no-units`;
+`unfinished`: the late part's call limit passed; `per_connection`: a
+restart not done, the unit an instance of an `Accept=yes` socket, named
+in `detail`) and `detail`;
 `left`: unit changes left as they are, with `unit`, `what`, `why`),
 `sysctl` (only when the range has kernel parameters to write back,
 report or not cover: `not_handled` after a reboot, `same_boot`,
