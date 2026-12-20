@@ -84,11 +84,14 @@ Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits.
     try` (supervise.zig), arming in session.zig, `_watch`, `recover
     --armed`; session end's downloads are bounded and cancelled by a
     rollback (`rollback-started`); `docs/try.md` (deadline, lateness);
-  - written, not yet run: `hostgraph confirm` (`src/cmd/confirm.zig`:
-    the login rules, the running root, `--from-any`), the arbiter
+  - written: `hostgraph confirm` (`src/cmd/confirm.zig`: the login
+    rules, the running root, `--from-any`), the arbiter
     (`record.appendUnless`: `confirmed` only without `expired`, and the
     reverse; `rollback --unattended` changes nothing for a confirmed
-    `try`);
+    `try`). Smoke-tested by hand on hg-sandbox (`docs/notes.md` -> Four
+    items before `try`): a confirm from a new SSH login, and an expiry.
+    No scenario yet; `confirm TX` after the rollback says "not waiting"
+    instead of "too late" (it reads only the armed markers);
   - not written: the boot units for `armed/`, the
     watcher's end snapshots, e2e scenarios, step 6 (health checks).
     One of the scenarios is a `try` whose session end hangs in a

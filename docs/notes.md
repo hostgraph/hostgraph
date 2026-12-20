@@ -3334,6 +3334,18 @@ f5f9f70 to 2474a9b:
   plan) 1.98 s; with 12000: 15.97 s, 30.87 s, 16.16 s. The rest of the
   script's writing is itself superlinear (3x the steps, 8x the time on
   dac8a13): not from this change, open.
+- **`try` and `confirm` by hand** (f1f8657, hg-sandbox, `try --confirm
+  90s -- sh -c "echo x > /etc/hostgraph-test/smoke/f"` over SSH from the
+  driver): armed, keepalive set (old 7200/75/9, new 30/10/127), watcher
+  record 0.8 s after `armed`, keepalive back at the root's exit, an
+  `exit` clock; `confirm` from a new SSH connection 6 s later: accepted
+  (`kind: new`, the driver's address, sshd-session newer than the
+  create), marker gone, watcher and timer inactive, the file kept. With
+  `--confirm 30s` and no confirm: `warned`, `expired`, the unattended
+  rollback (2 steps, verified), `rolled_back`, marker and timer gone.
+  `--confirm` under 30 s is refused (exit 2). A `confirm TX` after that
+  says "not waiting for confirmation" (it reads only armed markers): to
+  fix with the scenarios.
 - **Matrix on d363032 and on 4da4bae** (`test/remote.sh all`,
   2026-12-20, each): hg-sandbox 112 pass; hg-u24 6.8 110 pass, 2 skip;
   hg-u24 5.15 109 pass, 3 skip; hg-deb13 110 pass, 2 skip; 0 fail, leak
