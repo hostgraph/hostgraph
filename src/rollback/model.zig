@@ -529,6 +529,11 @@ const not_covered_cmds = [_][]const u8{ "modprobe", "insmod", "rmmod", "mount", 
 const Replay = struct {
     m: *Model,
     a: std.mem.Allocator,
+    /// meta.json still says `running`: the supervisor died (or was
+    /// killed by an unattended rollback's bound) before its end was
+    /// recorded; `final` events it wrote are a part, ignored: the session
+    /// is judged as a crashed one, by identities.
+    skip_finals: bool = false,
     /// Identities of files open for writing since before the session.
     inherited: std.StringHashMapUnmanaged(void) = .empty,
     by_id: std.StringHashMapUnmanaged(u32) = .empty,
@@ -724,6 +729,7 @@ const Replay = struct {
 
     fn event(r: *Replay, e: *Ev) !void {
         const m = r.m;
+        if (e.op == .final and r.skip_finals) return;
         // Every event before the `final` ones shows the supervisor alive
         // then: a crashed session is judged from the last of them.
         if (e.op != .final and !m.has_final) {
@@ -1067,7 +1073,7 @@ pub fn isBeneath(p: []const u8, dir: []const u8) bool {
 }
 
 fn replay(m: *Model, later: []const []const u8) !void {
-    var r = Replay{ .m = m, .a = m.alloc() };
+    var r = Replay{ .m = m, .a = m.alloc(), .skip_finals = std.mem.eql(u8, Value.str(m.meta.get("status")) orelse "", "running") };
     for (m.events) |*e| try r.event(e);
     for (later) |log| try r.laterFinals(log);
     // A crashed session has no `final`: its end values stay unknown.

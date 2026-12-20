@@ -33,6 +33,10 @@ pub const Marker = struct {
     netns: []const u8 = "",
     /// The watcher's unit (`hostgraph-try-<short id>.service`).
     unit: []const u8 = "",
+    /// Test only (`try --test-crash-at watcher-after-decision`, a
+    /// -Dtest-hooks build): the watcher kills itself once its decision is
+    /// durable, before the rollback.
+    test_crash_after_decision: bool = false,
 };
 
 pub const ParseError = error{ BadMarker, OutOfMemory };
@@ -43,8 +47,9 @@ fn badValue(s: []const u8) bool {
 
 pub fn format(a: std.mem.Allocator, m: Marker) ![]u8 {
     for ([_][]const u8{ m.tx, m.state_dir, m.boot, m.netns, m.unit }) |v| if (badValue(v)) return error.BadMarker;
-    return std.fmt.allocPrint(a, "v=1\ntx={s}\nstate_dir={s}\nconfirm_ms={d}\nidle_ms={d}\nmax_ms={d}\npid={d}\nstart_ticks={d}\nboot={s}\nnetns={s}\nunit={s}\n", .{
+    return std.fmt.allocPrint(a, "v=1\ntx={s}\nstate_dir={s}\nconfirm_ms={d}\nidle_ms={d}\nmax_ms={d}\npid={d}\nstart_ticks={d}\nboot={s}\nnetns={s}\nunit={s}\n{s}", .{
         m.tx, m.state_dir, m.confirm_ms, m.idle_ms, m.max_ms, m.pid, m.start_ticks, m.boot, m.netns, m.unit,
+        if (m.test_crash_after_decision) "test_crash=watcher-after-decision\n" else "",
     });
 }
 
@@ -79,6 +84,8 @@ pub fn parse(body: []const u8) ParseError!Marker {
             m.netns = v;
         } else if (std.mem.eql(u8, k, "unit")) {
             m.unit = v;
+        } else if (std.mem.eql(u8, k, "test_crash")) {
+            m.test_crash_after_decision = std.mem.eql(u8, v, "watcher-after-decision");
         }
     }
     if (!v1 or m.tx.len == 0 or m.state_dir.len == 0 or m.confirm_ms == 0) return error.BadMarker;

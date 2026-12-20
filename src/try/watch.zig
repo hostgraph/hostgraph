@@ -27,6 +27,8 @@ const jsonread = @import("../view/jsonread.zig");
 const Value = jsonread.Value;
 const arm = @import("arm.zig");
 const record = @import("record.zig");
+const decision = @import("decision.zig");
+const arming = @import("arming.zig");
 const clockmod = @import("clock.zig");
 const loss = @import("loss.zig");
 const keepalive = @import("keepalive.zig");
@@ -377,19 +379,22 @@ const W = struct {
     /// The deadline passed: the unattended rollback, retried as the
     /// header says.
     fn expire(w: *W) u8 {
+        // The decision (decision.zig): `expired` unless `confirm` decided
+        // first; durable before the rollback starts.
+        const out = decision.take(w.a, w.txdir, .expired, "watcher") catch |e| {
+            sys.stderrPrint("hostgraph: watcher: cannot write {s}/" ++ decision.NAME ++ " ({s}, errno {d}); retrying\n", .{ w.txdir, @errorName(e), sys.last_errno });
+            return 1; // Restart=on-failure: a new watcher tries again
+        };
+        switch (out) {
+            .won => if (w.m.test_crash_after_decision) {
+                sys.stderrPrint("hostgraph: test: watcher killed after the decision\n", .{});
+                sys.kill(sys.getpid(), sys.SIGKILL) catch {};
+            },
+            .lost => |d| if (d.kind == .confirmed) return w.confirmedBy(d),
+        }
         if (!w.st.expired) {
-            // The arbiter: `expired` only if `confirm` did not come first.
-            const wrote = record.appendUnless(w.a, w.txdir, .expired, null, true, &.{ .confirmed, .aborted }) catch |e| blk: {
-                sys.stderrPrint("hostgraph: watcher: cannot write {s}/" ++ record.NAME ++ " ({s}, errno {d})\n", .{ w.txdir, @errorName(e), sys.last_errno });
-                break :blk @as(?u64, 0);
-            };
-            if (wrote == null) {
-                w.followRecords(bootNs());
-                w.restoreKeepalive();
-                sys.stderrPrint("hostgraph: watcher: {s} was confirmed before its deadline; nothing to roll back\n", .{w.txid});
-                return 0;
-            }
             w.st.expired = true;
+            w.rec(.expired, null);
         }
         // The rollback's own first line says it, as a wall line too (step 4).
         var fails: u32 = 0;
@@ -426,6 +431,22 @@ const W = struct {
             }
             sleepMs(RETRY_MS);
         }
+    }
+
+    /// `confirm` decided: what it may not have finished (it can be killed
+    /// right after the decision) is done here, as it would have done it.
+    fn confirmedBy(w: *W, d: decision.Decision) u8 {
+        w.restoreKeepalive();
+        sys.stderrPrint("hostgraph: watcher: {s} was confirmed at {s} ({s}); nothing to roll back\n", .{ w.txid, d.ts, d.by });
+        // The decider still runs: it finishes (the marker goes), or it
+        // dies first and this follows it.
+        const mp = std.fmt.allocPrintSentinel(w.a, "{s}/{s}", .{ arm.ARMED_DIR, w.txid }, 0) catch return 0;
+        while (!arming.followConfirmed(w.a, w.txid, w.txdir, d, "watcher")) {
+            var stx: sys.Statx = undefined;
+            sys.statx(sys.AT_FDCWD, mp, 0, &stx) catch return 0; // gone: the decider did it
+            sleepMs(100);
+        }
+        return 0;
     }
 
     fn runRollback(w: *W) u8 {
@@ -497,6 +518,12 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
     const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, m.tx }) catch return 1;
     const recs = record.readAll(a, txdir) catch &.{};
     var w: W = .{ .a = a, .txid = m.tx, .txdir = txdir, .state_dir = m.state_dir, .st = replay(recs), .m = m };
+    if (decision.follow(a, txdir)) |d| {
+        // Decided before this watcher started (a restart): follow it.
+        if (d.kind == .confirmed) return w.confirmedBy(d);
+        w.rec(.watcher, watcherFields(a, w.st.watchers));
+        return w.expire();
+    }
     if (w.st.ended) |e| {
         sys.stderrPrint("hostgraph: watcher: {s} already ended ({s})\n", .{ txid, e });
         if (std.mem.eql(u8, e, "rolled_back") or std.mem.eql(u8, e, "aborted")) w.disarm();
@@ -545,6 +572,7 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
     while (true) {
         const now = bootNs();
         w.followRecords(now);
+        if (decision.follow(a, txdir)) |d| if (d.kind == .confirmed) return w.confirmedBy(d);
         if (w.st.ended) |e| {
             // Confirmed: the login socket's keepalive values go back.
             w.restoreKeepalive();

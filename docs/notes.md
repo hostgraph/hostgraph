@@ -3344,12 +3344,27 @@ f5f9f70 to 2474a9b:
   `--confirm 30s` and no confirm: `warned`, `expired`, the unattended
   rollback (2 steps, verified), `rolled_back`, marker and timer gone.
   `--confirm` under 30 s is refused (exit 2). A `confirm TX` after that
-  says "not waiting for confirmation" (it reads only armed markers): to
-  fix with the scenarios.
+  says "not waiting for confirmation" (it reads only armed markers):
+  fixed with the decision (`confirm TX --state-dir DIR` reads it).
+- **Writing the plan and `rollback.sh` was superlinear** (profiled on
+  4da4bae, `perf` on hg-sandbox, `rollback --script` of 36003 steps,
+  16 s): the model's replay 66% (`moveTree` 33% and `dropTree` 20%,
+  each a scan of every name per rename or rmdir; `unmovedBefore` 8.5%, a
+  scan of the renames), the plan's merge of removes 14-16% (a scan of
+  the steps per step), the script's render 15.5% (`lastLater` 11%, a
+  scan of the later steps per step). Each is an index now (6a2308a):
+  names by directory (a rename or rmdir with nothing beneath scans
+  nothing), renames by destination, the merge through an index of the
+  steps' paths, `last_mv` per object. `--script`, linked pairs plus
+  created files, hg-sandbox: 4005 / 12003 / 36003 steps took 345 / 1958
+  / 16064 ms on 4da4bae, 188 / 555 / 1668 ms on 6a2308a; the generated
+  scripts identical (without the comment lines).
 - **Matrix on d363032 and on 4da4bae** (`test/remote.sh all`,
   2026-12-20, each): hg-sandbox 112 pass; hg-u24 6.8 110 pass, 2 skip;
   hg-u24 5.15 109 pass, 3 skip; hg-deb13 110 pass, 2 skip; 0 fail, leak
-  check clean on all four (the same kernel-feature skips).
+  check clean on all four (the same kernel-feature skips). The same on
+  6a2308a (hg-sandbox 112; hg-u24 6.8 and hg-deb13 110 pass, 2 skip;
+  hg-u24 5.15 109 pass, 3 skip; leak clean on all four).
 
 ## Known gaps
 

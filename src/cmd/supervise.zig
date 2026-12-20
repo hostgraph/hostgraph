@@ -118,6 +118,17 @@ pub fn mainTry(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         } else if (std.mem.eql(u8, a, "--test-no-watcher")) {
             @import("../testhooks.zig").check(a);
             o.test_no_watcher = true;
+        } else if (std.mem.eql(u8, a, "--test-crash-at")) {
+            @import("../testhooks.zig").check(a);
+            i += 1;
+            if (i >= args.len or !std.mem.eql(u8, std.mem.span(args[i]), "watcher-after-decision")) die("--test-crash-at: watcher-after-decision", .{});
+            o.test_crash_after_decision = true;
+        } else if (std.mem.eql(u8, a, "--test-confirm-ms")) {
+            // A deadline under 30 s, for the race between confirm and it.
+            @import("../testhooks.zig").check(a);
+            i += 1;
+            if (i >= args.len) die("--test-confirm-ms needs a number", .{});
+            o.confirm_ms = std.fmt.parseInt(u64, std.mem.span(args[i]), 10) catch die("--test-confirm-ms: not a number", .{});
         } else if (std.mem.eql(u8, a, "--check") or std.mem.eql(u8, a, "--checks")) {
             die("{s}: health checks are not there yet (phase 3 step 6)", .{a});
         } else {
@@ -169,6 +180,7 @@ fn mainKind(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
     var fsync_interval: u32 = 50;
     var use_landlock = false;
     var test_apt_config: ?[]const u8 = null;
+    var test_hang_end: session.HangEnd = .none;
     var zones: std.ArrayList([]const u8) = .empty;
     var zones_given = false;
     var cmd_start: ?usize = null;
@@ -186,6 +198,12 @@ fn mainKind(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
             i += 1;
             if (i >= args.len) die("--max-copy-size needs a value", .{});
             max_copy = parseSize(std.mem.span(args[i])) orelse die("bad --max-copy-size", .{});
+        } else if (std.mem.eql(u8, a, "--test-hang-end")) {
+            // Session end hangs (a deadline rollback's bound, docs/try.md).
+            @import("../testhooks.zig").check(a);
+            i += 1;
+            if (i >= args.len) die("--test-hang-end needs before-finals or after-finals", .{});
+            test_hang_end = std.meta.stringToEnum(session.HangEnd, std.mem.span(args[i])) orelse die("--test-hang-end: before-finals or after-finals", .{});
         } else if (std.mem.eql(u8, a, "--test-apt-config")) {
             @import("../testhooks.zig").check(a);
             i += 1;
@@ -248,6 +266,7 @@ fn mainKind(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
         .risk_zones = if (zones_given) zones.items else &.{"/etc"},
         .try_ = try_opts,
         .test_apt_config = test_apt_config,
+        .test_hang_end = test_hang_end,
     });
 }
 

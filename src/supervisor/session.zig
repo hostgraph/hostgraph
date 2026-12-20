@@ -92,6 +92,9 @@ pub const Options = struct {
     /// Test only (`--test-apt-config FILE`): APT_CONFIG for session end's
     /// `apt-get download` (a private source list: a mirror that hangs).
     test_apt_config: ?[]const u8 = null,
+    /// Test only (`--test-hang-end`): session end hangs before its
+    /// `final` events, or after them and before `finished`.
+    test_hang_end: HangEnd = .none,
 };
 
 const EXIT_INTERNAL: u8 = 125;
@@ -993,8 +996,10 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     // The end state of every touched path (rollback's expectations), then
     // one fdatasync for everything group-committed, before meta.json says
     // `finished`: a finished transaction always has its `final` events.
+    if (opts.test_hang_end == .@"before-finals") hangForever("before its final events");
     handler.writeFinal();
     writer.flush();
+    if (opts.test_hang_end == .@"after-finals") hangForever("after its final events, before finished");
     meta.devs = &handler.devs;
     meta.end = sys.clockRealtime();
     meta.status = "finished";
@@ -1197,5 +1202,15 @@ fn writeValue(w: *json.W, v: @import("../view/jsonread.zig").Value) !void {
             }
             try w.endObject();
         },
+    }
+}
+
+pub const HangEnd = enum { none, @"before-finals", @"after-finals" };
+
+fn hangForever(where: []const u8) noreturn {
+    sys.stderrPrint("hostgraph: test: session end hangs {s} (--test-hang-end)\n", .{where});
+    while (true) {
+        var pf = [0]sys.pollfd{};
+        _ = sys.poll(&pf, 60_000) catch {};
     }
 }

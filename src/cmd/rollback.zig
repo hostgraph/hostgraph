@@ -27,6 +27,7 @@ const pkgrb = @import("../pkg/rb.zig");
 const txpkg = @import("../pkg/txpkg.zig");
 const debs = @import("../pkg/debs.zig");
 const dpkg = @import("../pkg/dpkg.zig");
+const decision = @import("../try/decision.zig");
 const userinfo = @import("../userinfo.zig");
 const model = @import("../rollback/model.zig");
 const riskzone = @import("../risk/zone.zig");
@@ -479,6 +480,33 @@ fn endSessionEnd(a: std.mem.Allocator, txdir: []const u8) void {
     _ = leftovers.waitExit(@intCast(pid), 10_000);
 }
 
+/// How long an unattended rollback lets a stopped session's supervisor
+/// finish its record before it kills it (docs/try.md -> How late a
+/// deadline rollback can be).
+const SESSION_END_MS: i32 = 30_000;
+/// How long it then waits for the killed supervisor to be gone.
+const KILL_WAIT_MS: i32 = 5_000;
+
+/// The supervisor (`pidfd`) has exited, or meta.json no longer says
+/// `running` (its record is complete: `finished`, with its `final`
+/// events), within `ms`.
+fn waitFinished(a: std.mem.Allocator, txdir: []const u8, pidfd: sys.fd_t, ms: i32) bool {
+    const mp = std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return false;
+    var left = ms;
+    while (true) {
+        if (view.readAll(a, mp, 64 << 20)) |mb| {
+            if (@import("../view/jsonread.zig").parse(a, mb)) |meta| {
+                if (Value.str(meta.get("status"))) |st| if (!std.mem.eql(u8, st, "running")) return true;
+            } else |_| {} // read during a rewrite: next round
+        } else |_| {}
+        if (left <= 0) return false;
+        var fds = [_]sys.pollfd{.{ .fd = pidfd, .events = sys.POLLIN, .revents = 0 }};
+        const n = sys.poll(&fds, @min(left, 100)) catch return false;
+        if (n > 0) return true;
+        left -= 100;
+    }
+}
+
 fn markRollbackStarted(txdir: []const u8) void {
     var b: [4200]u8 = undefined;
     const dz = sys.bufPrintZ(&b, "{s}", .{txdir});
@@ -516,11 +544,12 @@ fn dirExists(a: std.mem.Allocator, state_dir: []const u8, id: ?[]const u8) bool 
     return true;
 }
 
-/// The time of the `confirmed` record of a `try` (try.jsonl), if any.
-fn tryConfirmed(a: std.mem.Allocator, txdir: []const u8) ?[]const u8 {
-    const recs = @import("../try/record.zig").readAll(a, txdir) catch return null;
-    const c = @import("../try/record.zig").last(recs, .confirmed) orelse return null;
-    return Value.str(c.get("ts")) orelse "";
+/// A `try`'s transaction (it has try.jsonl).
+fn isTry(a: std.mem.Allocator, txdir: []const u8) bool {
+    const p = std.fmt.allocPrintSentinel(a, "{s}/try.jsonl", .{txdir}, 0) catch return false;
+    var stx: sys.Statx = undefined;
+    sys.statx(sys.AT_FDCWD, p, 0, &stx) catch return false;
+    return true;
 }
 
 fn readMeta(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?Value {
@@ -790,6 +819,46 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         .many => |xs| return refuse("{s} is ambiguous ({d} transactions match)", .{ o.tx.?, xs.len }),
     };
     const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, id }) catch return EXIT_ERROR;
+    // A `try`: the decision first (decision.zig), durable before any
+    // action, before session end is told a rollback started (its .deb
+    // downloads stop). The watcher has taken it (`expired`) before it runs this;
+    // the backstop and the boot take it here. One that `confirm` took
+    // first is followed: nothing is rolled back, and the marker that a
+    // confirm killed after its decision left goes.
+    // A person's rollback of a `try` still waiting (armed, undecided)
+    // would race `confirm`: refused. Once the deadline decided, it
+    // continues that rollback (the watcher's "a person is needed").
+    if (o.unattended == null and !o.dry_run and !o.script and isTry(a, txdir) and decision.read(a, txdir) == null) {
+        const tryarm = @import("../try/arm.zig");
+        if (tryarm.read(a, tryarm.ARMED_DIR, id)) |_| {
+            return refuse("{s} is a try waiting for confirmation: `hostgraph confirm` keeps it, its deadline rolls it back (nothing was changed)", .{control.shortId(id)});
+        } else |_| {}
+    }
+    if (o.unattended) |ur| if (isTry(a, txdir)) {
+        const by = std.fmt.allocPrint(a, "rollback --unattended {s}", .{@tagName(ur)}) catch "rollback --unattended";
+        // A dry run only reads it.
+        const out_: decision.Outcome = if (o.dry_run)
+            (if (decision.read(a, txdir)) |d| .{ .lost = d } else .{ .won = .{ .kind = .expired, .ts = "", .by = by } })
+        else
+            decision.take(a, txdir, .expired, by) catch |e| return refuse("cannot write {s}/" ++ decision.NAME ++ " ({s}, errno {d}); nothing was rolled back", .{ txdir, @errorName(e), sys.last_errno });
+        switch (out_) {
+            .won => {},
+            .lost => |d| if (d.kind == .confirmed) {
+                if (!o.dry_run) _ = @import("../try/arming.zig").followConfirmed(a, id, txdir, d, "rollback --unattended");
+                out(std.fmt.allocPrint(a, "hostgraph: {s} was confirmed at {s} ({s}); nothing to roll back\n", .{ id, d.ts, d.by }) catch "");
+                return EXIT_OK;
+            } else {
+                // Expired and already rolled back (the watcher and the
+                // backstop both ran it): nothing more.
+                const rec = @import("../try/record.zig");
+                const recs = rec.readAll(a, txdir) catch &.{};
+                if (rec.last(recs, .rolled_back)) |r| {
+                    out(std.fmt.allocPrint(a, "hostgraph: {s} expired at {s} and was rolled back ({s}); nothing more to do\n", .{ id, d.ts, Value.str(r.get("ts")) orelse "?" }) catch "");
+                    return EXIT_OK;
+                }
+            },
+        }
+    };
     if (!o.script and !o.dry_run) endSessionEnd(a, txdir);
     const meta_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return EXIT_ERROR, 64 << 20) catch
         return refuse("cannot read {s}/meta.json", .{txdir});
@@ -1067,12 +1136,6 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         },
         .busy => return retryLater(a, o, envp, id, "another rollback is running on this host"),
         .failed => |lockp| return refuse("cannot open {s}", .{lockp}),
-    };
-    // A `try` confirmed while this run waited (the watcher's retry, the
-    // backstop): `confirm` records it under this lock, so nothing changes.
-    if (o.unattended != null and o.lock_fd != null) if (tryConfirmed(a, txdir)) |when| {
-        out(std.fmt.allocPrint(a, "hostgraph: {s} was confirmed ({s}); nothing to roll back\n", .{ id, when }) catch "");
-        return EXIT_OK;
     };
     if (lo) |l| {
         // What would refuse the run after the stop refuses now, before
@@ -1373,7 +1436,35 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
         if (res.killed) "; the rest killed after 10 s (cgroup.kill)" else "",
         if (!res.empty) "; processes are still in the cgroup" else "",
     }) catch "");
-    if (l.sup != 0 and !leftovers.waitExit(l.sup, 120_000)) {
+    // Unattended (a deadline, a failed check, the boot): bounded. The
+    // supervisor gets SESSION_END_MS to finish the record (`finished`:
+    // its `final` events are durable; what comes after, the .debs and
+    // rollback.sh, does not hold the rollback up); then it is killed and
+    // the session is rolled back as a crashed one (identities, no `final`).
+    if (o.unattended != null and l.sup != 0) if (sys.pidfdOpen(l.sup)) |pfd| {
+        defer sys.close(pfd);
+        if (!waitFinished(a, txdir, pfd, SESSION_END_MS)) {
+            sys.pidfdSendSignal(pfd, sys.SIGKILL) catch {};
+            var fds = [_]sys.pollfd{.{ .fd = pfd, .events = sys.POLLIN, .revents = 0 }};
+            const gone = (sys.poll(&fds, KILL_WAIT_MS) catch 0) > 0;
+            if (!gone) {
+                // SIGKILL not taken (uninterruptible sleep: a hung disk):
+                // outside the bound, retried like a deferral.
+                removeMarker(a, rtx.id);
+                mw.status = "interrupted";
+                mw.exit_code = EXIT_ERROR;
+                mw.end = sys.clockRealtime();
+                mw.write();
+                return retryLater(a, o, envp, id, std.fmt.allocPrint(a, "the supervisor (pid {d}) of session {s} did not exit {d} s after SIGKILL (it did not finish its end within {d} s); nothing was rolled back", .{ l.sup, control.shortId(id), KILL_WAIT_MS / 1000, SESSION_END_MS / 1000 }) catch "the supervisor did not exit after SIGKILL");
+            }
+            say(std.fmt.allocPrint(a, "  the supervisor (pid {d}) did not finish session {s}'s end within {d} s: killed; rolled back as a crashed session (identities, no end state)\n", .{
+                l.sup, control.shortId(id), SESSION_END_MS / 1000,
+            }) catch "");
+            mw.supervisor_killed = true;
+            mw.write();
+        }
+    } else |_| {};
+    if (o.unattended == null and l.sup != 0 and !leftovers.waitExit(l.sup, 120_000)) {
         removeMarker(a, rtx.id);
         mw.status = "interrupted";
         mw.exit_code = EXIT_ERROR;
@@ -1920,6 +2011,9 @@ const MetaW = struct {
     /// False while the rollback has only stopped what the session left
     /// running (step 3): no plan yet, so no `dir_times` decided.
     planned: bool = true,
+    /// An unattended rollback killed the session's supervisor after
+    /// SESSION_END_MS (`supervisor_killed`, adopted on resume).
+    supervisor_killed: bool = false,
     /// Unattended (D17): `unattended: {reason, at, accounts}`; `at` stays
     /// the first run's.
     unattended: ?unattended.Reason = null,
@@ -2044,6 +2138,7 @@ const MetaW = struct {
             for (mw.dir_times) |n| try w.int(n);
             try w.endArray();
         } else try w.fieldBool("planned", false);
+        if (mw.supervisor_killed) try w.fieldBool("supervisor_killed", true);
         if (mw.end) |e| try w.fieldStr("end", json.formatTs(&tb, e.sec, e.nsec)) else try w.fieldNull("end");
         if (mw.exit_code) |c| try w.fieldInt("exit_code", c) else try w.fieldNull("exit_code");
         try w.key("user");
@@ -2285,6 +2380,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         mw.start_str = Value.str(u.meta.get("start"));
         mw.resumes = (Value.int(u.meta.get("resumes")) orelse 0) + @intFromBool(planned(u.meta));
         if (u.meta.get("unattended")) |ua| mw.unattended_at = Value.str(ua.get("at"));
+        mw.supervisor_killed = Value.boolean(u.meta.get("supervisor_killed"));
     }
     mw.unattended = o.unattended;
     mw.accounts = accts;
@@ -2318,6 +2414,23 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         sh_path = std.fmt.allocPrint(a, "{s}/tx/{s}/rollback.sh", .{ mw.state_canon, rtx.id }) catch return EXIT_ERROR;
         writeOwnScript(gpa, a, rtx.dirfd, m, p, id) catch
             sys.stderrPrint("hostgraph: cannot write {s}/rollback.sh (errno {d}); without the binary, this rollback cannot be resumed\n", .{ rtx.dir, sys.last_errno });
+    } else if (!o.script) {
+        // The session's script may not exist yet: a deadline's rollback
+        // can start while session end is still before it, or after a
+        // supervisor that never wrote it (killed, crashed). This plan is
+        // the session's: written here (temp names of this process; the
+        // supervisor's own write, if it comes, renames the same text).
+        const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, id }) catch return EXIT_ERROR;
+        const sz = a.dupeSentinel(u8, txdir, 0) catch return EXIT_ERROR;
+        if (sys.open(sz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0)) |sfd| {
+            defer sys.close(sfd);
+            var stx: sys.Statx = undefined;
+            if (sys.statx(sfd, "rollback.sh", sys.AT_SYMLINK_NOFOLLOW, &stx)) |_| {} else |_| {
+                if (writeScriptFile(gpa, sfd, "rollback.sh", m, p, ".", txdir)) |_| {
+                    sys.fsync(sfd) catch {};
+                } else |_| sys.stderrPrint("hostgraph: cannot write {s}/rollback.sh (errno {d}); without the binary, this rollback cannot be resumed\n", .{ txdir, sys.last_errno });
+            }
+        } else |_| {}
     }
 
     // The pending marker is durable before the first action (invariant 5).
@@ -2691,10 +2804,16 @@ fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m:
         _ = sys.mkdirat(dirfd, "net", 0o700) catch {};
         var ib: [128]u8 = undefined;
         const iz = sys.bufPrintZ(&ib, "net/{s}-{d}.txt", .{ name, i });
-        const fd = try sys.openat(dirfd, iz, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0o600);
-        defer sys.close(fd);
-        try sys.writeAll(fd, x.input);
-        try sys.fsync(fd);
+        // Temp and rename: session end and a rollback may write it at once.
+        var itb: [160]u8 = undefined;
+        const itz = sys.bufPrintZ(&itb, "net/{s}-{d}.txt.{d}.tmp", .{ name, i, sys.getpid() });
+        {
+            const fd = try sys.openat(dirfd, itz, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0o600);
+            defer sys.close(fd);
+            try sys.writeAll(fd, x.input);
+            try sys.fsync(fd);
+        }
+        try sys.renameat(dirfd, itz, dirfd, iz);
     }
     if (sys.openat(dirfd, "net", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0)) |nd| {
         sys.fsync(nd) catch {};
@@ -2720,9 +2839,10 @@ fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m:
     });
     defer gpa.free(text);
     var nb: [64]u8 = undefined;
-    var tb: [72]u8 = undefined;
+    var tb: [96]u8 = undefined;
     const nz = sys.bufPrintZ(&nb, "{s}", .{name});
-    const tz_ = sys.bufPrintZ(&tb, "{s}.tmp", .{name});
+    // This process's temp: session end and a rollback may write at once.
+    const tz_ = sys.bufPrintZ(&tb, "{s}.{d}.tmp", .{ name, sys.getpid() });
     {
         const fd = try sys.openat(dirfd, tz_, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0o700);
         defer sys.close(fd);
@@ -3557,6 +3677,8 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             }
         } else if (std.mem.eql(u8, s, "--install-unit")) {
             if (installUnitOpts(a, true)) |msg| sys.stderrPrint("{s}\n", .{msg});
+            // And try's backstop (never enabled, inert without a marker).
+            @import("../try/arming.zig").installBackstop(a);
             return EXIT_OK;
         } else {
             sys.stderrPrint("usage:\n{s}", .{usage_recover});
@@ -3675,11 +3797,11 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         if (late) bmode = .late;
         if (bmode == .early) {
             const prev = bootsplit.parseAttempt(readTxFile(a, state_dir.?, name, "early") orelse "");
-            const decision = if (stats_mod.monoNs() >= early_deadline)
+            const verdict = if (stats_mod.monoNs() >= early_deadline)
                 bootsplit.Decision{ .skip = "no time left in the early part" }
             else
                 bootsplit.decide(prev, readFilesDone(a, state_dir.?, name), this_boot);
-            switch (decision) {
+            switch (verdict) {
                 .skip => |why| {
                     out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} of {s}: early part skipped ({s}); {s} resumes it\n", .{ control.shortId(name), control.shortId(tx.?), why, LATE_UNIT }) catch "");
                     left_for_late = true;

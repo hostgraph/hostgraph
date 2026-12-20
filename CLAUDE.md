@@ -160,6 +160,10 @@ reads events. Never add a feature that bypasses the event log.
                      #   leftovers_stopped (phase 3 step 3)
   rollback-started   # a rollback of the session started while its supervisor was still in session
                      #   end: cancels session end's .deb downloads (never delays the rollback)
+  try.jsonl          # a `try`: its record (armed, watcher, clock, confirmed, expired, rolled_back, ...)
+  decision           # a `try`: confirmed | expired, made once (synced temp, link, directory synced)
+                     #   before anything acts on it; the arbiter between confirm and the deadline
+                     #   (docs/try.md -> The decision)
 /var/lib/hostgraph/tx/<rollback txid>/       # a rollback is a transaction too (kind "rollback", rolls_back):
   meta.json, events.jsonl, undo/             #   its log is the WAL, undo/ holds what it overwrote
   debs/              # .debs of the versions it took away whose files it could not save (its end, D24)
@@ -732,7 +736,10 @@ they would test Docker rather than Hostgraph.
      `recover --test-crash-at early-steps:N` (the boot split's early
      part runs out of time at plan step N) and `no-reboot` (everything
      as for a reboot, its marks included, but no request);
-     `try --test-no-watcher`;
+     `try --test-no-watcher`, `try --test-confirm-ms MS` (a deadline
+     under 30 s), `try --test-crash-at watcher-after-decision`,
+     `confirm --test-crash-at after-decision`, `trace`/`try
+     --test-hang-end before-finals|after-finals` (session end hangs);
      `hostgraph _crypttab FILE CMDLINE | --cases` (R5's crypttab check),
      `hostgraph _risk-zone` (the risk zone's pre-copy and rescan);
      `rollback
@@ -802,7 +809,8 @@ hostgraph rollback TX --unattended expired|check-failed|boot [--dry-run] [--json
 sh /var/lib/hostgraph/tx/TX/rollback.sh [--to N|LABEL] [--dry-run] [--skip-conflicts|--force] [--no-units]   # without the binary
 hostgraph recover [--boot|--late] [--install-unit]   # resume interrupted rollbacks (at boot: hostgraph-recover.service
                                               #   --boot, the early part; hostgraph-recover-late.service --late, the rest);
-                                              #   --install-unit: the boot units and the copy of this binary, even over a newer one
+                                              #   --install-unit: the boot units and the copy of this binary, even over a newer one,
+                                              #   and try's backstop units (never enabled)
 ```
 
 ## Handoff

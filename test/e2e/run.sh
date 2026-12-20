@@ -61,7 +61,9 @@ for s in "${scenarios[@]}"; do
     f="$E2E/scenarios/$s.sh"
     if [ ! -f "$f" ]; then echo "FAIL  $s (no such scenario)"; fail=$((fail+1)); failed+=("$s"); continue; fi
     start=$(date +%s.%N)
-    timeout --kill-after=10 300 bash "$f" > "$LOGS/$s.log" 2>&1
+    # A scenario may need more than 300 s: a `# timeout: SECONDS` line.
+    tmo=$(sed -n 's/^# timeout: \([0-9][0-9]*\)$/\1/p' "$f" | head -n 1)
+    timeout --kill-after=10 "${tmo:-300}" bash "$f" > "$LOGS/$s.log" 2>&1
     rc=$?
     dur=$(awk -v a="$start" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1fs", b-a}')
     case $rc in

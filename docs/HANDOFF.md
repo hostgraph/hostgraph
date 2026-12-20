@@ -53,7 +53,10 @@ the maintainer; its tag stays where it is.
   and dpkg run during its download (`pkg-fetch-cancel` part 2). Only
   `--script` of that rollback refuses. A rollback of it cuts the download
   (part 3).
-- Matrix results with commits: `docs/notes.md` (the last: 4da4bae, green
+- **Writing the plan and `rollback.sh` is linear** in the steps (indexes
+  in the model, the plan's merge and the script's render): 1.7 s for
+  36003 steps, was 16 s (`docs/notes.md` -> Four items before `try`).
+- Matrix results with commits: `docs/notes.md` (the last: 6a2308a, green
   on all four targets).
 
 ## Does not work
@@ -74,39 +77,61 @@ Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits.
 - The boot reads paths before sshd that D17's forced table lacks (a list
   for the maintainer, no code yet).
 - Not rolled back: kernel modules, mounts, tc qdiscs.
-- Writing `rollback.sh` is superlinear in plan steps (12000 pairs of
-  linked files: 16 s; `docs/notes.md` -> Four items before `try`).
+- A deadline rollback that had to kill the supervisor (B's bound) rolls
+  the session back as a crashed one, and the crashed-session rule skips
+  every file the session's last command wrote ("changed at or after the
+  session's last event, which changed it too"): exit 4, the file stays.
+  Waiting for the maintainer (Questions); `try-bound` fails on it.
 
 ## Half-done
 
-- **`try`** (step 5, second half), committed but incomplete:
-  - written: `src/try/*`, `src/linux/sockdiag.zig`; wired: `hostgraph
-    try` (supervise.zig), arming in session.zig, `_watch`, `recover
-    --armed`; session end's downloads are bounded and cancelled by a
-    rollback (`rollback-started`); `docs/try.md` (deadline, lateness);
-  - written: `hostgraph confirm` (`src/cmd/confirm.zig`: the login
-    rules, the running root, `--from-any`), the arbiter
-    (`record.appendUnless`: `confirmed` only without `expired`, and the
-    reverse; `rollback --unattended` changes nothing for a confirmed
-    `try`). Smoke-tested by hand on hg-sandbox (`docs/notes.md` -> Four
-    items before `try`): a confirm from a new SSH login, and an expiry.
-    No scenario yet; `confirm TX` after the rollback says "not waiting"
-    instead of "too late" (it reads only the armed markers);
-  - not written: the boot units for `armed/`, the
-    watcher's end snapshots, e2e scenarios, step 6 (health checks).
-    One of the scenarios is a `try` whose session end hangs in a
-    download and rolls back at its deadline, with the lateness measured.
+- **`try`** (step 5, second half), not committed since f1f8657; the
+  working tree holds:
+  - committed before: `src/try/*`, `src/linux/sockdiag.zig`, `hostgraph
+    try`, arming, `_watch`, `recover --armed`, `hostgraph confirm`;
+  - **the decision** (`src/try/decision.zig`, `docs/try.md` -> The
+    decision): one `<txdir>/decision` per try, a synced temp linked to
+    its name, the directory synced, before anything acts; taken by
+    `confirm`, the watcher, the backstop and `rollback --unattended`;
+    the loser says "too late: rolled back at ..." (confirm, exit 2) or
+    "was confirmed at ..." (watcher); a follower finishes what a killed
+    decider left (`recovered`), and leaves it to a decider that still
+    runs. A person's rollback of an undecided armed try is refused.
+    Scenarios `try-decision-kill` (pass on hg-sandbox) and `try-race`
+    (200 rounds, `# timeout: 1500`, a per-scenario timeout in run.sh);
+  - **the bound** (B, `docs/try.md` -> How late a deadline rollback can
+    be): 60 s; the supervisor killed after 30 s, the session then a
+    crashed one (`supervisor_killed`; `final` events of a transaction
+    still `running` ignored). `try-bound` (`--test-hang-end
+    before-finals|after-finals`): the bound holds (30 s), the step is
+    skipped (Does not work);
+  - a rollback writes the session's `rollback.sh` when it is missing,
+    before its marker names it; temp names per process;
+  - `recover --install-unit` installs the backstop units too (so the
+    leak check's baseline has them);
+  - not written: the boot units for `armed/` (a crash after a decision
+    is followed by `rollback --unattended boot`, tested, but nothing
+    runs it at boot yet), the watcher's end snapshots, the scenarios in
+    a network namespace, step 6 (health checks).
 
 ## Next
 
-1. `try` through step 6 (`docs/phases/phase-3.md` -> 5, 6), including
-   the hung-download deadline scenario; stop with real output on
-   hg-sandbox.
-2. Step 7: crash tests on all four targets. The gate includes a variant
+1. The maintainer's answer on B's crashed-session skip; then
+   `try-bound` green, the matrix, a commit of A, B and the script fix.
+2. `try` through step 6 (`docs/phases/phase-3.md` -> 5, 6): the boot
+   units for `armed/`, end snapshots, scenarios in a network namespace.
+3. Step 7: crash tests on all four targets. The gate includes a variant
    with `--max-copy-size` below big.bin's 2 MiB, so that the crash test
    has extraction steps (`test/crash/node.sh`).
 
 ## Questions
+
+- B: how a deadline rollback that killed the supervisor judges the
+  session's last writes (recommended: the stop's end as the session's
+  end; see the report). Related: the same skip for a `try` whose
+  supervisor crashed (power loss), rolled back at boot.
+- Whether a person's `hostgraph rollback TX` of an armed, undecided
+  `try` should take the decision (`expired`) instead of being refused.
 
 - Whether the hash of an unsaved original should be recorded at
   capture (an exact test instead of size and mtime): an open schema

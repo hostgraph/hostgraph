@@ -83,10 +83,9 @@ pub fn append(a: std.mem.Allocator, txdir: []const u8, t: Type, f: ?*Fields, syn
 }
 
 /// Appends one record unless the log already holds a record of one of
-/// the types in `unless` (null then: nothing written). The check and the
-/// write are under the file's lock, so of `confirmed` (unless `expired`)
-/// and `expired` (unless `confirmed`) exactly one is written: the arbiter
-/// between `confirm` and the deadline.
+/// the types in `unless` (null then: nothing written); the check and the
+/// write are under the file's lock. Not an arbiter (that is the decision,
+/// decision.zig): it keeps a follower's `confirmed` from doubling one.
 pub fn appendUnless(a: std.mem.Allocator, txdir: []const u8, t: Type, f: ?*Fields, sync: bool, unless: []const Type) !?u64 {
     const p = try std.fmt.allocPrintSentinel(a, "{s}/" ++ NAME, .{txdir}, 0);
     const fd = try sys.open(p, sys.O_RDWR | sys.O_APPEND | sys.O_CREAT | sys.O_CLOEXEC, 0o600);

@@ -8,12 +8,11 @@
 //! unless `--wait` (for that step's end) or `--end` (now, recorded as
 //! `ended_running`).
 //!
-//! Exactly one of `confirmed` and the deadline's rollback wins: under the
-//! state dir's rollback lock, `confirmed` is appended to try.jsonl only
-//! if no `expired` record is there (record.appendUnless; the watcher
-//! writes `expired` only if no `confirmed` is), and the marker goes after
-//! it. A rollback that was waiting for the lock finds `confirmed` and
-//! changes nothing (rollback.zig, tryConfirmed).
+//! Exactly one of `confirmed` and the deadline's rollback wins: the
+//! decision file (decision.zig), created by one exclusive operation and
+//! durable before anything acts. `confirm` takes it as `confirmed`, then
+//! records, removes the marker and stops the watcher and the timer; if the
+//! deadline took it first (`expired`), it says "too late" and exits 2.
 
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
@@ -23,6 +22,7 @@ const watch = @import("../try/watch.zig");
 const login = @import("../try/login.zig");
 const keepalive = @import("../try/keepalive.zig");
 const units = @import("../try/units.zig");
+const decision = @import("../try/decision.zig");
 const sockdiag = @import("../linux/sockdiag.zig");
 const control = @import("../supervisor/control.zig");
 const tools = @import("../net/tools.zig");
@@ -40,28 +40,40 @@ const EXIT_REFUSED = 2;
 const WINDOW_NS: u64 = 20 * std.time.ns_per_ms;
 /// Ending a root at its prompt: SIGHUP, SIGKILL after this.
 const END_KILL_MS: u64 = 10_000;
-/// How long the confirm waits for the rollback lock (another rollback).
-const LOCK_WAIT_MS: u64 = 60_000;
 /// How long it waits for the watcher to end on its own.
 const WATCHER_END_MS: u64 = 10_000;
 
 pub const usage =
-    \\  hostgraph confirm [TX] [--from-any] [--wait | --end]
+    \\  hostgraph confirm [TX] [--from-any] [--wait | --end] [--state-dir DIR]
     \\
 ;
 
 const Opts = struct {
     tx: ?[]const u8 = null,
     from_any: bool = false,
+    /// Where a `try` that is no longer armed is looked up (its decision).
+    state_dir: []const u8 = "/var/lib/hostgraph",
+    /// Test only: SIGKILL right after the decision is durable.
+    test_crash_after_decision: bool = false,
     wait: bool = false,
     end: bool = false,
 };
 
 fn parse(args: []const [*:0]const u8) ?Opts {
     var o: Opts = .{};
-    for (args) |z| {
-        const x = std.mem.span(z);
-        if (std.mem.eql(u8, x, "--from-any")) {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const x = std.mem.span(args[i]);
+        if (std.mem.eql(u8, x, "--test-crash-at")) {
+            @import("../testhooks.zig").check(x);
+            i += 1;
+            if (i >= args.len or !std.mem.eql(u8, std.mem.span(args[i]), "after-decision")) return null;
+            o.test_crash_after_decision = true;
+        } else if (std.mem.eql(u8, x, "--state-dir")) {
+            i += 1;
+            if (i >= args.len) return null;
+            o.state_dir = std.mem.span(args[i]);
+        } else if (std.mem.eql(u8, x, "--from-any")) {
             o.from_any = true;
         } else if (std.mem.eql(u8, x, "--wait")) {
             o.wait = true;
@@ -308,7 +320,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     const txid = switch (findMarker(a, o.tx)) {
         .one => |t| t,
         .none => return refuse("nothing is waiting for confirmation", .{}),
-        .unknown => return refuse("{s} is not waiting for confirmation (hostgraph list)", .{o.tx.?}),
+        .unknown => return notArmed(a, o),
         .many => |all| {
             var l: std.ArrayList(u8) = .empty;
             for (all) |t| l.print(a, " {s}", .{control.shortId(t)}) catch {};
@@ -320,7 +332,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, m.tx }) catch return EXIT_ERROR;
     var recs = record.readAll(a, txdir) catch &.{};
     var st = watch.replay(recs);
-    if (tooLate(a, txid, recs)) |msg| return refuse("{s}", .{msg});
+    if (tooLateMsg(a, txid, txdir)) |msg| return refuse("{s}", .{msg});
     if (st.ended) |e| return refuse("{s} already ended ({s})", .{ short, e });
     if (st.clock.deadline() == null)
         return refuse("{s} is still running; end it, then confirm", .{short});
@@ -391,13 +403,13 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
                 sys.stderrPrint("hostgraph: waiting for step {d} `{s}` to end (the clock keeps running)\n", .{ r.step, r.line });
                 while (runningStep(a, txdir) != null and !rootExited(a, txdir)) {
                     recs = record.readAll(a, txdir) catch recs;
-                    if (tooLate(a, txid, recs)) |msg| return refuse("{s}", .{msg});
+                    if (tooLateMsg(a, txid, txdir)) |msg| return refuse("{s}", .{msg});
                     if (!shell) break;
                     sleepMs(500);
                 }
                 if (!shell) while (!rootExited(a, txdir)) {
                     recs = record.readAll(a, txdir) catch recs;
-                    if (tooLate(a, txid, recs)) |msg| return refuse("{s}", .{msg});
+                    if (tooLateMsg(a, txid, txdir)) |msg| return refuse("{s}", .{msg});
                     sleepMs(500);
                 };
             } else if (o.end) {
@@ -408,15 +420,20 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
             return refuse("the session's root (pid {d}) did not end; nothing was confirmed", .{root});
     }
 
-    // The arbiter, under the rollback lock.
-    const lock = takeLock(a, m.state_dir, txid) orelse {
-        recs = record.readAll(a, txdir) catch recs;
-        if (tooLate(a, txid, recs)) |msg| return refuse("{s}", .{msg});
-        return refuse("another rollback has held {s}/rollback.lock for {d} s; try again", .{ m.state_dir, LOCK_WAIT_MS / 1000 });
-    };
-    defer sys.close(lock);
-    recs = record.readAll(a, txdir) catch recs;
-    if (tooLate(a, txid, recs)) |msg| return refuse("{s}", .{msg});
+    // The decision: one exclusive, durable operation; nothing acts before it.
+    switch (decision.take(a, txdir, .confirmed, "confirm") catch |e|
+        return refuse("cannot write {s}/" ++ decision.NAME ++ " ({s}, errno {d}); nothing was confirmed", .{ txdir, @errorName(e), sys.last_errno })) {
+        .won => {},
+        .lost => |d| {
+            if (d.kind == .confirmed) return refuse("{s} was already confirmed at {s} ({s})", .{ short, d.ts, d.by });
+            recs = record.readAll(a, txdir) catch recs;
+            return refuse("{s}", .{tooLateMsg(a, txid, txdir) orelse "too late"});
+        },
+    }
+    if (o.test_crash_after_decision) {
+        sys.stderrPrint("hostgraph: test: killed after the decision (--test-crash-at after-decision)\n", .{});
+        sys.kill(sys.getpid(), sys.SIGKILL) catch {};
+    }
     const f = record.Fields.init(a);
     f.w.fieldStr("kind", kind) catch {};
     f.w.fieldStr("address", addr) catch {};
@@ -440,16 +457,11 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     } else f.w.fieldNull("change") catch {};
     f.w.fieldBool("ended_running", ended_running) catch {};
     f.w.fieldInt("uid", sys.geteuid()) catch {};
-    const wrote = record.appendUnless(a, txdir, .confirmed, f, true, &.{ .expired, .aborted, .rolled_back }) catch |e|
-        return refuse("cannot write {s}/" ++ record.NAME ++ " ({s}, errno {d}); nothing was confirmed", .{ txdir, @errorName(e), sys.last_errno });
-    if (wrote == null) {
-        recs = record.readAll(a, txdir) catch recs;
-        return refuse("{s}", .{tooLate(a, txid, recs) orelse "too late: the deadline passed"});
-    }
+    _ = record.append(a, txdir, .confirmed, f, true) catch |e|
+        sys.stderrPrint("hostgraph: confirmed, but cannot write {s}/" ++ record.NAME ++ " ({s}); the decision file holds it\n", .{ txdir, @errorName(e) });
     _ = arm.remove(a, arm.ARMED_DIR, txid) catch {};
     const left = arm.list(a, arm.ARMED_DIR) catch &.{};
     if (left.len == 0) _ = systemctl(a, &.{ "stop", "--no-block", units.TIMER });
-    sys.close(lock);
 
     // The watcher sees `confirmed`, puts keepalive back and ends.
     var waited: u64 = 0;
@@ -471,35 +483,37 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     return EXIT_OK;
 }
 
-/// "too late" when the deadline won: an `expired` record, a rollback of
-/// the session started, or it was rolled back.
-fn tooLate(a: std.mem.Allocator, txid: []const u8, recs: []const Value) ?[]const u8 {
-    const rb = rollbackOf(a, txid);
-    const ex = record.last(recs, .expired);
-    const rbd = record.last(recs, .rolled_back);
-    if (rb == null and ex == null and rbd == null) return null;
-    const since: []const u8 = if (ex orelse rbd) |r| Value.str(r.get("ts")) orelse "" else "";
-    return std.fmt.allocPrint(a, "too late: rolling back{s}{s}{s}{s}", .{
-        if (since.len > 0) " since " else "", since,
-        if (rb != null) ", rollback " else "", if (rb) |x| control.shortId(x) else "",
-    }) catch "too late: rolling back";
+/// TX is not armed: what its decision says, when the state dir has it.
+fn notArmed(a: std.mem.Allocator, o: Opts) u8 {
+    const ids = view.txids(a, o.state_dir) catch &.{};
+    var hit: ?[]const u8 = null;
+    for (ids) |t| if (std.mem.eql(u8, t, o.tx.?) or std.mem.startsWith(u8, control.shortId(t), o.tx.?) or std.mem.startsWith(u8, t, o.tx.?)) {
+        hit = t;
+        break;
+    };
+    const t = hit orelse return refuse("{s} is not waiting for confirmation (hostgraph list)", .{o.tx.?});
+    const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, t }) catch return EXIT_ERROR;
+    const d = decision.read(a, txdir) orelse return refuse("{s} is not waiting for confirmation (hostgraph list)", .{control.shortId(t)});
+    if (d.kind == .confirmed) return refuse("{s} was already confirmed at {s} ({s})", .{ control.shortId(t), d.ts, d.by });
+    return refuse("{s}", .{tooLateMsg(a, t, txdir) orelse "too late"});
 }
 
-/// The state dir's rollback lock, waiting up to LOCK_WAIT_MS; null when
-/// it stays held (or a rollback of this session holds it).
-fn takeLock(a: std.mem.Allocator, state_dir: []const u8, txid: []const u8) ?sys.fd_t {
-    const lockp = std.fmt.allocPrintSentinel(a, "{s}/rollback.lock", .{state_dir}, 0) catch return null;
-    const fd = sys.open(lockp, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o600) catch return null;
-    var waited: u64 = 0;
-    while (true) : (waited += 100) {
-        if (sys.flock(fd, sys.LOCK_EX | sys.LOCK_NB)) |_| return fd else |_| {}
-        if (rollbackOf(a, txid) != null or waited >= LOCK_WAIT_MS) {
-            sys.close(fd);
-            return null;
-        }
-        if (waited == 0) sys.stderrPrint("hostgraph: another rollback is running; waiting for it (up to {d} s)\n", .{LOCK_WAIT_MS / 1000});
-        sleepMs(100);
+/// "too late" when the deadline won (the decision is `expired`): when,
+/// and the rollback's state from the record.
+fn tooLateMsg(a: std.mem.Allocator, txid: []const u8, txdir: []const u8) ?[]const u8 {
+    const d = decision.read(a, txdir) orelse return null;
+    if (d.kind != .expired) return null;
+    const recs = record.readAll(a, txdir) catch &.{};
+    if (record.last(recs, .rolled_back)) |r| {
+        const rid = Value.str(r.get("rollback")) orelse "";
+        return std.fmt.allocPrint(a, "too late: rolled back at {s}{s}{s} (the deadline passed at {s})", .{
+            Value.str(r.get("ts")) orelse "?", if (rid.len > 0) ", rollback " else "", if (rid.len > 0) control.shortId(rid) else "", d.ts,
+        }) catch null;
     }
+    const rb = rollbackOf(a, txid);
+    return std.fmt.allocPrint(a, "too late: rolling back since {s}{s}{s}", .{
+        d.ts, if (rb != null) ", rollback " else "", if (rb) |x| control.shortId(x) else "",
+    }) catch null;
 }
 
 /// The login socket's keepalive values back, when the watcher did not

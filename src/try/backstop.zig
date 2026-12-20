@@ -12,6 +12,8 @@ const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const arm = @import("arm.zig");
 const record = @import("record.zig");
+const decision = @import("decision.zig");
+const arming = @import("arming.zig");
 const units = @import("units.zig");
 const watch = @import("watch.zig");
 const tools = @import("../net/tools.zig");
@@ -69,6 +71,11 @@ pub fn main(gpa: std.mem.Allocator) u8 {
         if (systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) continue;
         const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, m.tx }) catch continue;
         const st = watch.replay(record.readAll(a, txdir) catch &.{});
+        const decided = decision.follow(a, txdir);
+        if (decided) |d| if (d.kind == .confirmed) {
+            _ = arming.followConfirmed(a, m.tx, txdir, d, "backstop");
+            continue;
+        };
         if (st.ended) |e| {
             // Ended, the marker left behind: confirm or the rollback
             // removes it; a crash between may not have.
@@ -93,8 +100,20 @@ pub fn main(gpa: std.mem.Allocator) u8 {
             }
         }
         // The watcher does not start. Past the deadline: the rollback here.
-        const expired = st.expired or if (st.clock.deadline()) |d| watch.bootNs() >= d else false;
+        const expired = decided != null or st.expired or if (st.clock.deadline()) |d| watch.bootNs() >= d else false;
         if (expired) {
+            // The decision first (decision.zig); a confirm that took it is followed.
+            switch (decision.take(a, txdir, .expired, "backstop") catch {
+                sys.stderrPrint("hostgraph: backstop: cannot write {s}/" ++ decision.NAME ++ " (errno {d}); the next run\n", .{ txdir, sys.last_errno });
+                rc = 1;
+                continue;
+            }) {
+                .won => {},
+                .lost => |d| if (d.kind == .confirmed) {
+                    _ = arming.followConfirmed(a, m.tx, txdir, d, "backstop");
+                    continue;
+                },
+            }
             wall(a, std.fmt.allocPrint(a, "hostgraph: the watcher of {s} does not start: the backstop rolls it back", .{watch.shortId(id)}) catch "hostgraph: backstop: rolling back");
             if (!st.expired) _ = record.append(a, txdir, .expired, null, true) catch {};
             var eb: [4096]u8 = undefined;

@@ -847,7 +847,16 @@ the session's `stopped` file, and only then signals (SIGTERM by pidfd,
 plans from the finished log and continues as that same transaction
 (`planned` gone, `dir_times` decided then, `resumes` 0). A rollback of
 a crashed session (supervisor dead) logs the same `exec` event before
-it stops what is left in the cgroup, then removes the cgroup.
+it stops what is left in the cgroup, then removes the cgroup. An
+unattended rollback gives the supervisor 30 s after the stop to leave
+`running`; then it kills it and plans the session as a crashed one
+(`"supervisor_killed": true` in the rollback's `meta.json`, kept on
+resume; `docs/try.md` -> How late a deadline rollback can be).
+
+**A partial end.** A transaction whose `meta.json` still says
+`running` has no complete end, whatever `final` events its log holds
+(the supervisor died, or was killed, while writing them): rollback
+ignores them and judges the session by identities, as a crashed one.
 
 `hostgraph rollback TX` is itself a transaction (phase 2, D3) in the same
 state dir, with the same files (`debs/` and `members/` included, D24),

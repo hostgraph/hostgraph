@@ -2,7 +2,68 @@
 
 Draft: the commands, the deadline, the watcher, the loss signals and
 confirmation are written with phase 3 step 9. This file holds, for now,
-what an unattended rollback cannot restore.
+the decision between `confirm` and the deadline, and what an unattended
+rollback cannot restore or how late it can be.
+
+## The decision: confirmed or expired
+
+Exactly one of `confirm` and the deadline wins, and the record says
+which: `<txdir>/decision`, one per `try`, made by one exclusive
+operation (`src/try/decision.zig`):
+
+1. a temp file `.decision.<pid>.tmp` (created `O_EXCL`, a stale one
+   removed first) with the whole content, fsynced;
+2. `link(2)` to `decision`: `EEXIST` means someone decided first;
+3. the directory fsynced.
+
+Content: `kind=confirmed|expired`, `ts` (UTC), `by` (`confirm`,
+`watcher`, `backstop`, `rollback --unattended REASON`), `pid`,
+`start_ticks` (the decider's start, `/proc/PID/stat` field 22).
+
+**Nothing acts before the decision is durable**: no rollback step, no
+removal of the armed marker, the watcher or the timer, no `confirmed` or
+`expired` record in try.jsonl (those describe; they do not decide). A
+side that finds a decision it did not make syncs the directory before
+it acts on it (`decision.follow`), so nobody acts on a decision a power
+loss could take back.
+
+Who takes it:
+- `confirm`, as `confirmed`, after its checks (the login, the last
+  change, the root at its prompt ended). If the deadline won it prints
+  "too late: rolled back at TS, rollback X (the deadline passed at TS)"
+  (or "too late: rolling back since TS" while the rollback runs) and
+  exits 2. `confirm TX --state-dir DIR` of a `try` that is no longer
+  armed says the same from the decision.
+- the watcher at the deadline, as `expired`, before it runs the
+  rollback. If `confirm` won it logs "was confirmed at TS (confirm);
+  nothing to roll back" and stops.
+- the backstop, as `expired`, when it rolls back a `try` whose watcher
+  does not start; `rollback --unattended` itself (the boot, the
+  backstop), as `expired`, before anything else. A dry run only reads it.
+
+A `confirm` killed after its decision leaves the rest to whoever comes
+next: the watcher (at its next wake, at most 5 s), the backstop or the
+boot's rollback finds `confirmed`, writes the `confirmed` record if
+try.jsonl lacks it (`recovered`: who), removes the marker and stops the
+timer with the last one; nothing is rolled back. A follower that finds
+the decider still running (its pid and start time are in the decision)
+leaves all of that to it: the watcher waits until the marker is gone
+(the decider finished) or the decider is (then it follows). Without that,
+the watcher and a slow `confirm` both wrote `confirmed` (`try-race`,
+round 13 of the first run). A watcher killed after
+its decision is restarted by systemd (1 s); the new one finds `expired`
+and rolls back. Tested by `try-decision-kill`; `try-race` runs 200
+rounds of `confirm` started at the deadline.
+
+`confirm --end` (and a root at its prompt) ends the session's root
+before the decision: if the deadline wins meanwhile, the rollback would
+end it the same way (SIGHUP to the root first), so a lost `confirm` has
+done nothing the winner does not do.
+
+A person's `hostgraph rollback TX` of a `try` that is armed and not
+decided is refused ("a try waiting for confirmation"): it would race
+`confirm`. Once the deadline decided, it continues that rollback (the
+watcher's "a person is needed").
 
 ## Limits
 
@@ -54,48 +115,78 @@ Ubuntu 24.04 and Debian 13; not exhaustive):
 
 ### How late a deadline rollback can be
 
-The unattended rollback at the deadline (`rollback --unattended
-expired`) waits for at most these, in this order; what has no bound of
-its own is named.
+**60 s.** An unattended rollback (`rollback --unattended expired`, also
+`check-failed` and `boot`) makes its first change at most 60 s after the
+deadline, plus the time to read the log and plan (1.7 s for 36 000
+steps, see below). The waits, in order:
 
 1. **What the session left running** (its root, leftovers): SIGHUP to
-   the root, 5 s; SIGTERM to the cgroup, `cgroup.kill` after 10 s.
-   Bound: 15 s.
-2. **The supervisor's session end.** The rollback waits for the
-   supervisor to exit: 10 s when the session had already ended
-   (`endSessionEnd`: it writes `rollback-started`, waits, and goes on
-   either way), 120 s after a stop (then it defers, exit 5, and the
-   watcher retries; nothing is rolled back yet). Inside session end:
-   - Before the packages, **no clock of its own**: the `final` pass
-     (it hashes every touched file: 320-360 ms for an apache2 install,
-     72-76 MB), the snapshots after (units 17-24 ms, sysctl, network),
-     the risk-zone rescan (5-9 ms for `/etc`), `meta.json`. These grow
-     with what the session touched; the rollback's own wait (10 s or
-     120 s) is their bound.
-   - **The packages** (`debs.keep`, one clock for all of it): once the
-     rollback is seen, downloads stop at once; the local work (`dpkg-deb
-     -f`, the copy or hard link of each `.deb` from apt's cache, its
-     sha256, the member passes) gets **8 s in all**, then stops: what is
-     left has no members, its unsaved files stay as the session left
-     them (exit 4, the repair command named). Measured on hg-sandbox: a
-     298 MB `.deb` hashed in 0.3 s, copied and synced in 0.3 s, its
-     whole tar (395 MB, 3124 entries) passed in 0.65-0.9 s.
-   - `rollback.sh`: written after the packages, no clock of its own
-     (it grows with the plan); the rollback does not need it to run.
-3. **The rollback itself**: grows with the plan (1.2-1.6 s for the
-   test package's upgrade, `pkg-fetch-cancel`). Its own end then keeps
-   the `.debs` of the versions it took away, **after** its summary, the
-   pending marker's removal and the release of its locks (the state
-   dir's and dpkg's): 60 s per download, 120 s for all of it, one clock
-   (`docs/rollback.md` -> Packages). Nothing a person needs waits for
-   it: `list`, `show`, a rollback of another transaction and dpkg's
-   lock work meanwhile (`pkg-fetch-cancel` part 2); only `--script` of
-   that rollback refuses until it ends, and a rollback of it cuts the
-   download short (part 3: 1.1 s).
+   the root, 5 s; SIGTERM to the cgroup, `cgroup.kill` after 10 s, then
+   5 s for it to empty. 20 s.
+2. **The supervisor's record**: 30 s (`SESSION_END_MS`) for meta.json to
+   leave `running` (the `final` events durable, `finished` written).
+   - Not done by then: the supervisor is **killed** (SIGKILL through its
+     pidfd, 5 s to be gone) and the session is rolled back **as a crashed
+     one**: by identities and ctimes, no end state; `final` events it
+     wrote before it was killed are ignored (a transaction whose
+     meta.json still says `running` has a partial end). The rollback's
+     meta.json says `supervisor_killed: true`; its output: "the supervisor
+     (pid N) did not finish session X's end within 30 s: killed; rolled
+     back as a crashed session".
+   - Done: 10 s more for what comes after `finished` (`endSessionEnd`
+     writes `rollback-started`: the `.deb` downloads stop; the local
+     package work gets 8 s, below), then the rollback goes on either way.
+   So 30 + max(5, 10) = 40 s.
 
-So the hard bounds are 15 s (the stop) and 10 s or 120 s (session end);
-inside them the package part is at most 8 s once the rollback is seen.
-Beyond those bounds the lateness is the rollback's own work.
+20 s + 40 s = 60 s. What the 30 s covers, measured: the `final` pass of
+an apache2 install 320-360 ms (it hashes the 72-76 MB it touched), the
+snapshots after (units 17-24 ms, sysctl, network), the risk-zone rescan
+(5-9 ms for `/etc`), meta.json. A session end that takes longer than
+30 s for its record is a session that touched far more than a package
+install; it is then rolled back as a crashed session, which is a
+complete rollback with less precise conflict checks, not a partial one.
+
+**Outside the bound**, named:
+- **Another rollback holding the state dir's lock** (`rollback.lock`):
+  the deadline's rollback defers (exit 5) and the watcher retries every
+  10 s, saying so on the terminals every 5 minutes. A rollback of
+  another transaction run by a person in that minute is the case; one
+  `try` at a time means no other deadline.
+- **A supervisor that SIGKILL does not end within 5 s** (uninterruptible
+  sleep: a hung disk): the rollback defers the same way, nothing
+  changed; a disk that does not answer would stop the rollback as well.
+- **The rollback's own work**: grows with the plan (1.2-1.6 s for the
+  test package's upgrade, `pkg-fetch-cancel`). Its own end then keeps
+  the `.debs` of the versions it took away, **after** its summary, the
+  pending marker's removal and the release of its locks (the state
+  dir's and dpkg's): 60 s per download, 120 s for all of it, one clock
+  (`docs/rollback.md` -> Packages). Nothing a person needs waits for
+  it: `list`, `show`, a rollback of another transaction and dpkg's
+  lock work meanwhile (`pkg-fetch-cancel` part 2); only `--script` of
+  that rollback refuses until it ends, and a rollback of it cuts the
+  download short (part 3: 1.1 s).
+
+A rollback a person runs (`hostgraph rollback TX`) keeps its 120 s for
+a stopped session's supervisor and then refuses (nothing changed); it
+never kills the supervisor.
+
+Inside session end, after `finished`:
+- **The packages** (`debs.keep`, one clock for all of it): once the
+  rollback is seen, downloads stop at once; the local work (`dpkg-deb
+  -f`, the copy or hard link of each `.deb` from apt's cache, its
+  sha256, the member passes) gets **8 s in all**, then stops: what is
+  left has no members, its unsaved files stay as the session left
+  them (exit 4, the repair command named). Measured on hg-sandbox: a
+  298 MB `.deb` hashed in 0.3 s, copied and synced in 0.3 s, its
+  whole tar (395 MB, 3124 entries) passed in 0.65-0.9 s.
+- **`rollback.sh`**: written after the packages, **no clock of its
+  own**; it is linear in the plan (188 / 555 / 1668 ms for 4005 / 12003
+  / 36003 steps, `docs/notes.md`). The rollback does not need it. A
+  rollback that starts before the script exists (session end still
+  before it, or a supervisor killed or crashed before it) writes it
+  itself, from the same plan, before its pending marker names it (the
+  boot's fallback without the binary); both writers use temp names of
+  their own process and rename, so either text is whole.
 
 **Why 8 s.** It buys the member hashes: without them a package file
 whose original was not saved cannot be put back from its `.deb`. At the

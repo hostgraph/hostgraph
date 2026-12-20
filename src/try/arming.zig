@@ -18,6 +18,7 @@ const jsonread = @import("../view/jsonread.zig");
 const Value = jsonread.Value;
 const arm = @import("arm.zig");
 const record = @import("record.zig");
+const decision = @import("decision.zig");
 const units = @import("units.zig");
 const login = @import("login.zig");
 const watch = @import("watch.zig");
@@ -46,6 +47,8 @@ pub const Opts = struct {
     tty: []const u8 = "",
     /// Test failpoint (`--test-no-watcher`): the watcher is not started.
     test_no_watcher: bool = false,
+    /// Test failpoint (`--test-crash-at watcher-after-decision`).
+    test_crash_after_decision: bool = false,
 };
 
 /// Finds the login `try` runs from: the per-connection sshd above this
@@ -80,7 +83,7 @@ pub fn findLogin(a: std.mem.Allocator) struct { login: ?watch.Login, peer: []con
     return .{ .login = null, .peer = "", .tty = tty };
 }
 
-fn selfStartTicks() u64 {
+pub fn selfStartTicks() u64 {
     var sb: [1024]u8 = undefined;
     const body = sys.readFile("/proc/self/stat", &sb) catch return 0;
     return (login.parseStat(body) orelse return 0).start_ticks;
@@ -169,6 +172,7 @@ pub fn armSession(a: std.mem.Allocator, o: Opts, txid: []const u8, txdir: []cons
         .boot = bootId(&bb),
         .netns = netnsPath(a),
         .unit = unit,
+        .test_crash_after_decision = o.test_crash_after_decision,
     }) catch |e| {
         sys.stderrPrint("hostgraph: try: cannot write the marker {s}/{s} ({s}, errno {d}); nothing was run\n", .{ arm.ARMED_DIR, txid, @errorName(e), sys.last_errno });
         abort(a, txid, txdir, "no marker");
@@ -227,7 +231,7 @@ pub fn armSession(a: std.mem.Allocator, o: Opts, txid: []const u8, txdir: []cons
 
 /// The backstop's timer and service in /etc/systemd/system, where they
 /// differ (daemon-reload then). Never enabled.
-fn installBackstop(a: std.mem.Allocator) void {
+pub fn installBackstop(a: std.mem.Allocator) void {
     var lb: [4096]u8 = undefined;
     const bin = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &lb) catch return;
     const svc = (units.backstopText(a, rollback_cmd.COPY, bin) catch return) orelse return;
@@ -260,8 +264,30 @@ fn writeEtcUnit(a: std.mem.Allocator, name: []const u8, text: []const u8) !void 
     try sys.fsync(etc);
 }
 
+/// `confirm` decided (`d`): what it may not have finished, because it was
+/// killed after its decision, done as it would have done it. The
+/// `confirmed` record (with `recovered`, by `who`) if try.jsonl lacks it,
+/// the marker removed, the timer stopped with the last marker. Keepalive
+/// and the watcher are the caller's.
+/// A `confirm` that decided and still runs does all of it itself: this
+/// then does nothing (false), and whoever comes next finds the decision
+/// again if that `confirm` dies.
+pub fn followConfirmed(a: std.mem.Allocator, txid: []const u8, txdir: []const u8, d: decision.Decision, who: []const u8) bool {
+    if (d.pid > 0 and d.start_ticks > 0 and watch.sameProcess(@intCast(d.pid), d.start_ticks)) return false;
+    const f = record.Fields.init(a);
+    f.w.fieldStr("by", d.by) catch {};
+    f.w.fieldStr("decided_at", d.ts) catch {};
+    f.w.fieldStr("recovered", who) catch {};
+    _ = record.appendUnless(a, txdir, .confirmed, f, true, &.{.confirmed}) catch {};
+    _ = arm.remove(a, arm.ARMED_DIR, txid) catch {};
+    const left = arm.list(a, arm.ARMED_DIR) catch return true;
+    if (left.len == 0) _ = systemctl(a, &.{ "stop", "--no-block", units.TIMER });
+    return true;
+}
+
 /// `aborted` recorded, the marker removed, the timer stopped with the
-/// last marker.
+/// last marker. Only before anything ran (arming failed): no watcher, so
+/// no deadline; a `confirm` that found the marker meanwhile agrees with it.
 pub fn abort(a: std.mem.Allocator, txid: []const u8, txdir: []const u8, why: []const u8) void {
     const f = record.Fields.init(a);
     f.w.fieldStr("why", why) catch {};
