@@ -804,6 +804,15 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
         const more = if (fp.array.len > 1) try std.fmt.allocPrint(a, ", +{d}", .{fp.array.len - 1}) else "";
         try o.line(&.{ "from .deb", " ", try fitMiddle(a, try std.fmt.allocPrint(a, "{s}{s}: restored from the package archive (the original's content was not recorded)", .{ try safe(a, first), more }), o.st.width - 10, o.st) });
     };
+    // A rollback's files that had several names, not all one file now.
+    if (mt.raw.get("links")) |lk| if (lk == .array and lk.array.len > 0) {
+        const n0 = lk.array[0];
+        const first = if (n0.get("names")) |ns| (if (ns == .array and ns.array.len > 0) Value.str(ns.array[0]) orelse "?" else "?") else "?";
+        const more = if (lk.array.len > 1) try std.fmt.allocPrint(a, ", +{d}", .{lk.array.len - 1}) else "";
+        const nb = Value.int(n0.get("nlink_before")) orelse 0;
+        const nn = Value.int(n0.get("nlink_now")) orelse 0;
+        try o.line(&.{ "links    ", try fitMiddle(a, try std.fmt.allocPrint(a, "{s}{s}: {d} names before the session, {d} now (content and metadata back)", .{ try safe(a, first), more, nb, nn }), o.st.width - 9, o.st) });
+    };
     if (m.finals.count() > 0) {
         try o.line(&.{"lines    counted against the files now (edited later: changed after the session)"});
     } else try o.line(&.{"lines    counted against the files as they are now"});

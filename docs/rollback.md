@@ -156,10 +156,32 @@ Rules:
   so a crash never leaves half a file at the path. A `restore` whose
   content is unchanged sets metadata only; one whose inode has other
   names is written in place (they get the content too). A `recreate` or
-  `replace` of a file that had other names, when another name in the
-  same directory still holds the original inode exactly as it was
-  (identity, content, metadata), is a hard link of it, not a copy: the
-  names are one inode again.
+  `replace` of a file that had other names is a hard link, not a copy,
+  when another name still holds the original exactly as it was:
+  - another name in the same directory that still holds the original
+    inode (identity, content, metadata);
+  - else the name an earlier step of the plan put back for the same
+    file (content, metadata, mtime as the original's), in any directory.
+    A file that had several names before the session is one object of
+    the model (`same_inode_as`), so its names get one step each, the
+    first restores the content (from `undo/` or a kept `.deb`) and the
+    others are links of it. Package files (D24) are linked the same way.
+    The candidates are decided when the plan is made (rollback.sh: `JSB`
+    per step); the link is checked to be of the inode that was checked.
+
+  Names the session added to the file (dpkg's `.dpkg-tmp` backup) do
+  not count: "names before the session" is the original's `nlink` less
+  the links the session made before the original was recorded. Names of
+  one file before the session that are not one file after the rollback
+  are listed apart, not an exception (exit 0): "names of one file
+  before the session, not all one file now (content and metadata are
+  back):" with per file its names, the names before the session and now,
+  separate copies (a link that could not be made, e.g. another
+  filesystem) and the names the log never mentions ("not linked, not
+  proven": the content of each name the plan puts back is right, the
+  link structure of the others cannot be proven). The same list is in
+  `--json` and the rollback's `meta.json` (`links`) and in `show`
+  (`links`); rollback.sh prints it too.
 - Commands rollback does not cover (`modprobe`, `insmod`, `rmmod`,
   `mount`, `umount`, `tc`, seen in `exec` events) and record-only ioctls
   are listed as "not covered", with their steps.
@@ -1000,10 +1022,9 @@ session", or "its unit file goes" for an install).
     read, then one pass of `dpkg-deb --fsys-tarfile` over it, each
     wanted member hashed while it is written to `members/<sha256>` in
     the transaction directory (synced), so the step itself copies a blob
-    like any other. The names of a hard link come back as separate
-    copies (a known limit, as for `rb-hardlink`'s copies); the report
-    says so ("one file with several names before the session, separate
-    copies now: ...").
+    like any other. The names of a hard link are one inode again: the
+    first is put back from the member, the others are links of it
+    (Plan -> hard links, `rb-pkg-hardlink`).
   - **The outcome rule.** A **failed step** blocks the reboot at boot
     (R5): an error the machine returned to the rollback's own calls
     (EIO, ENOSPC, EROFS), the read of the kept `.deb` included. The
@@ -1523,9 +1544,14 @@ what it leaves as it is and what it does not cover.
 - What a step puts back is a new inode: inode numbers and ctime change.
   ctime cannot be restored at all.
 - Hard links: an original put back anew is a hard link of another name
-  only when that name is in the same directory and holds the original
-  inode unchanged; otherwise (the other name is elsewhere, or it changed
-  too) it is a separate copy with the right content.
+  that holds the original unchanged (same directory) or that an earlier
+  step put back (any directory). A name of the file that the log never
+  mentions (it was not touched in the session and nothing records it)
+  is not found: it keeps the session's inode or none, the names the plan
+  puts back are one inode, and the report lists the file apart ("names
+  the log never mentions: not linked, not proven"), exit 0. A link that
+  cannot be made leaves a separate copy with the right content, listed
+  the same way.
 - Directory times are put back only for directories unchanged since the
   session ended; directories created before a checkpoint keep the
   rollback's times after `--to`; a directory moved only by an ancestor's

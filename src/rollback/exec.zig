@@ -280,6 +280,12 @@ pub const Run = struct {
         /// recreate, replace: a name that holds the original inode,
         /// unchanged; the temp is a hard link of it, not a copy.
         link_src: ?[:0]const u8 = null,
+        /// link_src is a name an earlier step of this object put back
+        /// (a new inode with the original's content and metadata), not
+        /// the original inode.
+        link_sib: bool = false,
+        /// The inode of link_src when it was checked (link_sib).
+        sib_ino: u64 = 0,
         tmp: ?[:0]u8 = null,
         /// seq of the temp's create (its identity event points at it).
         created: u64 = 0,
@@ -353,6 +359,9 @@ pub const Run = struct {
         }
         try fs.append(a, .{ .key = "sha256", .value = .{ .string = sha } });
         try fs.append(a, .{ .key = "nlink", .value = .{ .number = "1" } });
+        // Its names before the session (preNlink): a file from a .deb is
+        // never written in place, but its names are linked again.
+        if (orig.get("nlink")) |n| try fs.append(a, .{ .key = "pre_nlink", .value = n });
         return .{ .object = fs.items };
     }
 
@@ -1870,12 +1879,21 @@ pub const Run = struct {
         const kind = std.meta.stringToEnum(event.FileKind, ob.kind) orelse .file;
         if (r.logs()) {
             pe.link_src = null;
+            pe.link_sib = false;
             // The original inode still under another name, unchanged: a
             // hard link of it (the names stay one inode). A restore puts
-            // a copy only where the original is gone.
-            if (kind == .file and s.kind != .restore) if (try r.linkSource(s)) |src| {
-                pe.link_src = try r.a.dupeSentinel(u8, src, 0);
-            };
+            // a copy only where the original is gone. Else a name an
+            // earlier step of the same object put back, in any directory:
+            // the names of one inode before the session are one again.
+            if (kind == .file and s.kind != .restore) {
+                if (try r.linkSource(s)) |src| {
+                    pe.link_src = try r.a.dupeSentinel(u8, src, 0);
+                } else if (try r.siblingSource(i, s)) |src| {
+                    pe.link_src = try r.a.dupeSentinel(u8, src.path, 0);
+                    pe.link_sib = true;
+                    pe.sib_ino = src.ino;
+                }
+            }
             // A missing or damaged blob skips the step before anything is
             // logged (no rename in the log that never happened).
             if (kind == .file and pe.link_src == null) try r.checkBlob(Value.str(orig.get("sha256")) orelse return error.BlobMissing);
@@ -1899,12 +1917,23 @@ pub const Run = struct {
             if (pe.link_src) |src| {
                 if (sys.linkat(sys.AT_FDCWD, src, pd.fd, tmp, 0)) |_| {
                     linked = true;
-                    // Still the original (not replaced since it was chosen)?
-                    const st = try r.host.lookup(tmp_path, false);
-                    const w = live.Want.fromKey(r.m.obj(s.obj).id.?, r.m.meta.get("filesystems") orelse .null);
-                    if (st == null or w == null or !r.host.holds(&st.?, tmp_path, w.?)) {
-                        sys.unlinkat(pd.fd, tmp, 0) catch {};
-                        linked = false;
+                    if (pe.link_sib) {
+                        // The inode checked when it was chosen (the source
+                        // not replaced since)?
+                        const st = try r.host.lookup(tmp_path, false);
+                        const st_src = try r.host.lookup(src, false);
+                        if (st == null or st_src == null or st.?.dev != st_src.?.dev or st.?.ino != st_src.?.ino or pe.sib_ino != st.?.ino) {
+                            sys.unlinkat(pd.fd, tmp, 0) catch {};
+                            linked = false;
+                        }
+                    } else {
+                        // Still the original (not replaced since it was chosen)?
+                        const st = try r.host.lookup(tmp_path, false);
+                        const w = live.Want.fromKey(r.m.obj(s.obj).id.?, r.m.meta.get("filesystems") orelse .null);
+                        if (st == null or w == null or !r.host.holds(&st.?, tmp_path, w.?)) {
+                            sys.unlinkat(pd.fd, tmp, 0) catch {};
+                            linked = false;
+                        }
                     }
                 } else |_| {}
                 if (!linked) {
@@ -1981,6 +2010,36 @@ pub const Run = struct {
             return c;
         }
         return null;
+    }
+
+    /// The name an earlier step of the plan put s's object back at, when it
+    /// holds a file exactly like the original (content, metadata, mtime):
+    /// s's put is then a hard link of it, in any directory, so the names
+    /// of one inode before the session are one inode again. Only for files
+    /// that had other names (`nlink`) and no immutable or append-only flag
+    /// (`link` refuses those: EPERM). The earliest such step; rollback.sh
+    /// does the same (`sib_src`).
+    fn siblingSource(r: *Run, i: usize, s: Step) Error!?struct { path: []const u8, ino: u64 } {
+        for (try planmod.linkCandidates(r.a, r.m, r.p, i)) |j| {
+            const t = r.p.steps[j];
+            switch (r.status[j].tag) {
+                .ran, .forced, .done => {},
+                else => continue,
+            }
+            const st = r.host.lookup(t.path, true) catch continue orelse continue;
+            if (st.kind != .file) continue;
+            if (r.vsOriginal(.{ .live = .{ .st = st, .path = t.path } }, s.obj) != null) continue;
+            return .{ .path = t.path, .ino = st.ino };
+        }
+        return null;
+    }
+
+    pub fn preNlink(r: *Run, o: u32) u64 {
+        return planmod.preNlink(r.m, r.p, o);
+    }
+
+    fn addedName(r: *Run, o: u32, path: []const u8) bool {
+        return planmod.addedName(r.p, o, path);
     }
 
     /// The undo blob `sha` exists and has that hash.
@@ -2292,6 +2351,65 @@ pub const Run = struct {
     }
 
     pub const Mismatch = struct { path: []const u8, why: []const u8 };
+
+    /// A file that had several names before the session, put back
+    /// anew at the names the log knows, whose names are not one inode
+    /// now as before (content and metadata are back either way): `names`
+    /// hold the file put back first, `separate` are other inodes (a link
+    /// that could not be made), `nlink_before` > `nlink_now` when the
+    /// file had names the log never mentions (not proven, not linked).
+    pub const LinkNote = struct {
+        names: []const []const u8,
+        separate: []const []const u8,
+        nlink_before: u64,
+        nlink_now: u64,
+    };
+
+    /// After a run: the link notes of the files it put back (steps that
+    /// ran, were forced or found done).
+    pub fn linkNotes(r: *Run) Error![]const LinkNote {
+        const a = r.a;
+        var out: std.ArrayList(LinkNote) = .empty;
+        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        for (r.p.steps, 0..) |s0, k0| {
+            // The file's first name in the plan (rollback.sh: JLF).
+            if (!planmod.putsName(s0.kind) or r.addedName(s0.obj, s0.path)) continue;
+            if ((try seen.getOrPut(a, s0.obj)).found_existing) continue;
+            switch (r.status[k0].tag) {
+                .ran, .forced, .done => {},
+                else => continue,
+            }
+            const ob = r.m.obj(s0.obj);
+            if (!std.mem.eql(u8, ob.kind, "file")) continue;
+            if (ob.original == null) continue;
+            const before = r.preNlink(s0.obj);
+            if (before < 2) continue;
+            const st0 = r.host.lookup(s0.path, false) catch continue orelse continue;
+            var names: std.ArrayList([]const u8) = .empty;
+            var sep: std.ArrayList([]const u8) = .empty;
+            try names.append(a, s0.path);
+            for (r.p.steps[k0 + 1 ..], k0 + 1..) |t, j| {
+                if (t.obj != s0.obj or std.mem.eql(u8, t.path, s0.path)) continue;
+                if (t.kind != .recreate and t.kind != .replace and t.kind != .restore) continue;
+                if (r.addedName(s0.obj, t.path)) continue;
+                switch (r.status[j].tag) {
+                    .ran, .forced, .done => {},
+                    else => continue,
+                }
+                const st = r.host.lookup(t.path, false) catch continue orelse continue;
+                for (names.items) |n| {
+                    if (std.mem.eql(u8, n, t.path)) break;
+                } else if (st.dev == st0.dev and st.ino == st0.ino) try names.append(a, t.path) else {
+                    for (sep.items) |n| {
+                        if (std.mem.eql(u8, n, t.path)) break;
+                    } else try sep.append(a, t.path);
+                }
+            }
+            if (sep.items.len == 0 and st0.nlink >= before) continue;
+            try out.append(a, .{ .names = names.items, .separate = sep.items, .nlink_before = before, .nlink_now = st0.nlink });
+        }
+        return out.items;
+    }
 
     /// Compare the host with the target state: every pre-session object a
     /// step put back is at its start path (and, if restored, equals its

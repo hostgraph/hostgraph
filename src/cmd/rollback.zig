@@ -2105,6 +2105,7 @@ const MetaW = struct {
             }
             if (any) try w.endArray();
         };
+        if (link_notes.len > 0) try writeLinks(&w, link_notes);
         var devs: std.ArrayList(fsmap.Dev) = .empty;
         if (mw.lg) |lg| {
             var it = lg.devs.iterator();
@@ -2399,6 +2400,9 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
 
     var mism: std.ArrayList(exec.Run.Mismatch) = .empty;
     const verified = if (code == EXIT_OK) (r.verify(&mism) catch 0) else 0;
+    // Names of one file before the session, not all one file now: listed
+    // apart, not an exception.
+    if (code != EXIT_ERROR) link_notes = r.linkNotes() catch &.{};
     // Packages: what could not be put back, then check the database
     // against the saved one (docs/rollback.md -> Packages).
     var pkg_txt: std.ArrayList(u8) = .empty;
@@ -2597,6 +2601,9 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         planmod.body(&txt, a, m, p, r.status, r.zone) catch {};
     } else planmod.problems(&txt, a, m, p, r.status, r.zone) catch {};
     out(txt.items);
+    var ln_txt: std.ArrayList(u8) = .empty;
+    planmod.linkNotes(&ln_txt, a, link_notes) catch {};
+    out(ln_txt.items);
     for (mism.items) |x| out(std.fmt.allocPrint(a, "verify: {s}: {s}\n", .{ x.path, x.why }) catch "");
     out(pkg_txt.items);
     out(net_txt.items);
@@ -3838,6 +3845,31 @@ fn emitJson(a: std.mem.Allocator, m: *model.Model, p: planmod.Plan, status: ?[]c
     out(buf.items);
 }
 
+/// The run's link notes (exec.Run.linkNotes), for meta.json and --json:
+/// set once by execute (one rollback per process).
+var link_notes: []const exec.Run.LinkNote = &.{};
+
+/// `links`: [{names, separate, nlink_before, nlink_now}].
+fn writeLinks(w: *json.W, notes: []const exec.Run.LinkNote) !void {
+    try w.key("links");
+    try w.beginArray();
+    for (notes) |n| {
+        try w.beginObject();
+        try w.key("names");
+        try w.beginArray();
+        for (n.names) |x| try w.str(x);
+        try w.endArray();
+        try w.key("separate");
+        try w.beginArray();
+        for (n.separate) |x| try w.str(x);
+        try w.endArray();
+        try w.fieldInt("nlink_before", n.nlink_before);
+        try w.fieldInt("nlink_now", n.nlink_now);
+        try w.endObject();
+    }
+    try w.endArray();
+}
+
 fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const planmod.Status, id: []const u8, rid: ?[]const u8, conflicts: usize, verified: ?usize, mism: []const exec.Run.Mismatch, pkgs: ?[]const u8, units: ?[]const u8, sctl: ?[]const u8, netj: ?[]const u8, code: u8) !void {
     try w.beginObject();
     try w.fieldStr("txid", id);
@@ -3928,6 +3960,8 @@ fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const plan
         try w.endObject();
     }
     try w.endArray();
+    // Names of one file before the session, not all one file now.
+    if (link_notes.len > 0) try writeLinks(w, link_notes);
     // Packages after the file steps (the rollback's meta.json `packages`).
     if (pkgs) |pj| {
         try w.key("packages");

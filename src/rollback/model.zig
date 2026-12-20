@@ -108,6 +108,11 @@ pub const Obj = struct {
     first_step: u32 = 0,
     /// Content or metadata changed by the session (pre-session objects).
     touched: bool = false,
+    /// Names the session added to it (`link`) while its original was not
+    /// yet recorded, less those it removed again in that time: counted in
+    /// the original's `nlink`, not names it had before the session
+    /// (dpkg's `.dpkg-tmp` backup, made before the rename that saves it).
+    added_links: u32 = 0,
     /// Why its original content was not saved (an `uncaptured` event).
     uncaptured: ?[]const u8 = null,
     /// Its `final` state and the path it was found at; `final_seen` tells
@@ -442,6 +447,8 @@ const Replay = struct {
     /// Identities of files open for writing since before the session.
     inherited: std.StringHashMapUnmanaged(void) = .empty,
     by_id: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Names counted in an object's `added_links`, by path.
+    added_names: std.StringHashMapUnmanaged(u32) = .empty,
     /// Created objects by the seq of their create event (for `identity`).
     by_create: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// `external` events reported, not replayed: their `identity` events
@@ -718,6 +725,11 @@ const Replay = struct {
                 const i = try r.objAt(e, src, null, "id");
                 e.obj = i;
                 try m.names.put(r.a, path, i);
+                const o = m.obj(i);
+                if (o.origin == .pre and o.original == null) {
+                    o.added_links += 1;
+                    try r.added_names.put(r.a, path, i);
+                }
             },
             .write, .truncate, .chmod, .chown, .setxattr, .setattr, .utimes => {
                 const i = try r.objAt(e, path, e.before(), "id");
@@ -744,6 +756,11 @@ const Replay = struct {
             .unlink, .rmdir => {
                 const i = try r.objAt(e, path, e.before(), "id");
                 e.obj = i;
+                if (r.added_names.fetchRemove(path)) |kv| {
+                    // Removed before the original was recorded: not in its nlink.
+                    const o = m.obj(kv.value);
+                    if (kv.value == i and o.original == null and o.added_links > 0) o.added_links -= 1;
+                }
                 r.markUncaptured(e, i);
                 _ = m.names.remove(path);
                 if (e.eff == .rmdir) try r.dropTree(path);

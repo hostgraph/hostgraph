@@ -1087,26 +1087,82 @@ pub fn fromArchive(out: *std.ArrayList(u8), gpa: std.mem.Allocator, p: Plan, sta
             header = false;
             try out.print(gpa, "  {s}  ({s} {s})\n", .{ s.path, p.ext[x].pkg, p.ext[x].version });
         }
-        // The names of one file before the session come back as separate
-        // copies (a known limit).
-        for (p.steps, 0..) |s, i| {
-            if (s.ext == null) continue;
-            const tag: Status.Tag = if (status) |st| st[i].tag else .todo;
-            if ((tag == .ran or tag == .forced) != done or (!done and tag != .todo)) continue;
-            var first = true;
-            var many = false;
-            for (p.steps[0..i]) |t| if (t.ext != null and t.obj == s.obj) {
-                first = false;
-            };
-            if (!first) continue;
-            for (p.steps[i + 1 ..]) |t| if (t.ext != null and t.obj == s.obj) {
-                many = true;
-            };
-            if (!many) continue;
-            try out.print(gpa, "  one file with several names before the session, separate copies now: {s}", .{s.path});
-            for (p.steps[i + 1 ..]) |t| if (t.ext != null and t.obj == s.obj) try out.print(gpa, ", {s}", .{t.path});
-            try out.append(gpa, '\n');
+    }
+}
+
+/// A step that puts a file back anew or restores it (a name it holds).
+pub fn putsName(k: Kind) bool {
+    return k == .recreate or k == .replace or k == .restore;
+}
+
+/// How many names object o had before the session: `nlink` when its
+/// original was recorded (`pre_nlink` for a file from a kept .deb), less
+/// the names the session had added to it by then (`added_links`: dpkg's
+/// `.dpkg-tmp` backup, made before the rename that records the original),
+/// never fewer than the pre-session names the plan puts back.
+pub fn preNlink(m: *const model.Model, p: Plan, o: u32) u64 {
+    const ob = m.objs.items[o];
+    const orig = ob.original orelse return 1;
+    if (orig != .object) return 1;
+    const n: u64 = @intCast(@max(1, Value.int(orig.get("pre_nlink")) orelse Value.int(orig.get("nlink")) orelse 1));
+    const added: u64 = ob.added_links;
+    var known: u64 = 0;
+    for (p.steps, 0..) |st, k| {
+        if (st.obj != o) continue;
+        if (!putsName(st.kind) or addedName(p, o, st.path)) continue;
+        for (p.steps[0..k]) |q| {
+            if (q.obj == o and putsName(q.kind) and std.mem.eql(u8, q.path, st.path)) break;
+        } else known += 1;
+    }
+    return @max(known, if (n > added) n - added else 1);
+}
+
+/// `path` is a name the session added to object o (the plan unlinks it).
+pub fn addedName(p: Plan, o: u32, path: []const u8) bool {
+    for (p.steps) |st| if (st.obj == o and st.kind == .unlink and std.mem.eql(u8, st.path, path)) return true;
+    return false;
+}
+
+/// The earlier steps whose name step i may be a hard link of (exec's
+/// siblingSource; rollback.sh's JSB): steps before i that put the same
+/// file back at another of its pre-session names, when it had several
+/// and no immutable or append-only flag.
+pub fn linkCandidates(a: std.mem.Allocator, m: *const model.Model, p: Plan, i: usize) ![]const usize {
+    const s = p.steps[i];
+    if (!putsName(s.kind) or s.kind == .restore) return &.{};
+    const ob = m.objs.items[s.obj];
+    if (!std.mem.eql(u8, ob.kind, "file")) return &.{};
+    const orig = ob.original orelse return &.{};
+    if (orig != .object) return &.{};
+    if (@as(u32, @intCast(Value.int(orig.get("flags")) orelse 0)) & FL_IA != 0) return &.{};
+    if (preNlink(m, p, s.obj) < 2 or addedName(p, s.obj, s.path)) return &.{};
+    var out: std.ArrayList(usize) = .empty;
+    for (p.steps[0..i], 0..) |t, j| {
+        if (t.obj != s.obj or !putsName(t.kind) or std.mem.eql(u8, t.path, s.path)) continue;
+        if (addedName(p, s.obj, t.path)) continue;
+        try out.append(a, j);
+    }
+    return out.items;
+}
+
+/// Files that had several names before the session whose names are not
+/// one inode now as before (`exec.Run.linkNotes`): not an exception, the
+/// content and metadata are back; listed apart.
+pub fn linkNotes(out: *std.ArrayList(u8), gpa: std.mem.Allocator, notes: anytype) !void {
+    if (notes.len == 0) return;
+    try out.appendSlice(gpa, "names of one file before the session, not all one file now (content and metadata are back):\n");
+    for (notes) |n| {
+        try out.appendSlice(gpa, "  ");
+        for (n.names, 0..) |x, k| try out.print(gpa, "{s}{s}", .{ if (k > 0) ", " else "", x });
+        try out.print(gpa, ": {d} names before the session, {d} now", .{ n.nlink_before, n.nlink_now });
+        if (n.separate.len > 0) {
+            try out.appendSlice(gpa, "; separate copies (a hard link could not be made): ");
+            for (n.separate, 0..) |x, k| try out.print(gpa, "{s}{s}", .{ if (k > 0) ", " else "", x });
         }
+        const known = n.names.len + n.separate.len;
+        if (n.nlink_before > n.nlink_now and n.nlink_before > known)
+            try out.print(gpa, "; {d} name{s} the log never mentions: not linked, not proven", .{ n.nlink_before - known, if (n.nlink_before - known == 1) "" else "s" });
+        try out.append(gpa, '\n');
     }
 }
 
@@ -2078,5 +2134,6 @@ test "plan: package files from a kept .deb (D24): dpkg's replace, a purge, not t
     // dpkg's backup name is the session's, not the object's before it.
     try t.expect(std.mem.indexOf(u8, txt, "big.dpkg-tmp  (original not saved") == null);
     // The list apart.
-    _ = try has(txt, "to be restored from the package archive (the original's content was not recorded; size and mtime match the package's):\n  /e/p/big  (p 1.0)\n  /e/p/h1  (p 1.0)\n  /e/p/h2  (p 1.0)\n  one file with several names before the session, separate copies now: /e/p/h1, /e/p/h2\n");
+    _ = try has(txt, "to be restored from the package archive (the original's content was not recorded; size and mtime match the package's):\n  /e/p/big  (p 1.0)\n  /e/p/h1  (p 1.0)\n  /e/p/h2  (p 1.0)\n");
+    try std.testing.expect(std.mem.indexOf(u8, txt, "separate copies") == null);
 }

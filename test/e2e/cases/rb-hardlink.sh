@@ -1,13 +1,15 @@
 # Hard links (rb-hardlink: the binary; rb-script: rollback.sh). The
-# sourcing scenario sets D and defines case_ CMD [LINKED]: build the tree
-# with base, run CMD in a session, roll it back, compare the tree; LINKED
-# names (relative to D) must be one inode again.
+# sourcing scenario sets D and LINKS_OUT (the rollback's output) and
+# defines case_ CMD [LINKED]: build the tree with base, run CMD in a
+# session, roll it back, compare the tree; LINKED names (relative to D)
+# must be one inode again.
 #
 # a, b and .c are one inode; sub/o and o2 another, in two directories.
 # An original put back where the original inode is still under another
-# name in the same directory, unchanged, is a hard link of it; otherwise
-# (the other name changed too, or only in another directory) a copy: the
-# content is right, the names are separate inodes (docs/rollback.md ->
+# name in the same directory, unchanged, is a hard link of it; else a
+# name an earlier step of the same file put back, in any directory, is
+# linked to (every name in the log changed); a name the log never
+# mentions cannot be linked: listed as not proven (docs/rollback.md ->
 # Limits).
 base() {
     rm -rf "$D"
@@ -29,5 +31,13 @@ case_ "rm $D/b; sed -i s/orig/x/ $D/.c" "a b .c"
 # replaced: both get the original back (the inode is not unchanged
 # anywhere, so the replaced name is a copy).
 case_ "printf more >> $D/a; sed -i s/orig/x/ $D/b" ""
-# The other name is in another directory: a copy.
+# The other name is in another directory and not in the log: a copy
+# (the log never names o2; the report lists it as not proven).
 case_ "sed -i s/other/x/ $D/sub/o" ""
+grep -qxF "  $D/sub/o: 2 names before the session, 1 now; 1 name the log never mentions: not linked, not proven" "$LINKS_OUT" ||
+    { cat "$LINKS_OUT"; die "the name the log never mentions is not listed"; }
+# Every name replaced: the first put back, the others linked to it.
+case_ "sed -i s/orig/x/ $D/a $D/b $D/.c" "a b .c"
+! grep -q "^names of one file before the session" "$LINKS_OUT" || { cat "$LINKS_OUT"; die "every name linked, yet listed"; }
+# Both names replaced, in two directories: linked across them.
+case_ "sed -i s/other/x/ $D/sub/o $D/o2" "sub/o o2"

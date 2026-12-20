@@ -657,7 +657,8 @@ docs/
   content too, or the file is a mount point (`EBUSY` on rename). A rename
   over a hard-linked file breaks the link: put back anew, it is a copy,
   unless another name in the same directory still holds the original
-  inode unchanged (then `link`).
+  inode unchanged, or an earlier step put back the same file under
+  another name (then `link`).
 - **`systemctl enable/disable/mask/start` act through PID 1**: their
   links are not seen by seccomp (deb-systemd-helper's are). Units roll
   back from snapshots (`systemd-*.txt`), not from events. systemd 255

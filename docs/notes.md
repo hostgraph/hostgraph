@@ -3247,9 +3247,8 @@ f5f9f70 to 2474a9b:
 - **Hard links in a package** (`rb-pkg-hardlink`): dpkg installs them as
   one inode with several names. Session end now records every name the
   package lists for an unsaved object (from the log's events, not only
-  the object's first name). The rollback puts each name back as a
-  separate copy and says so ("one file with several names before the
-  session, separate copies now: ...").
+  the object's first name). The rollback puts the first name back from
+  the member and links the others to it (one inode again).
 - **The rollback's own uncaptured overwrite by `rename`** had no
   `before` (the other two paths had it): a rollback of a rollback found
   "original state not recorded" for an over-limit file. Fixed; found by
@@ -3397,17 +3396,24 @@ Capture and correctness:
   process tree and are not seen.
 - **Hardlinks**: the first touch of an inode records `same_inode_as` for later
   paths of the same inode. A link the session added or removed is undone
-  (`rb-hardlink`). An atomic replace in the session (`sed -i`, editors)
-  breaks a hard link; rollback puts the original back with `link()` of
-  another name **in the same directory** that still holds the original
-  inode unchanged (identity, content, metadata), so the names are one
-  inode again (binary and `rollback.sh`). Still a separate copy: when the
-  other name is in another directory (the plan only scans the target's
-  directory; a name the log never mentions cannot be found otherwise),
-  or when every name was changed. Restores in place (nlink > 1) keep
-  links. Fix for other directories: record the inode's other names at
-  capture (a `find -inum` is too slow on a real host), or scan the
-  directories of every name the log mentions for the inode.
+  (`rb-hardlink`). An atomic replace in the session (`sed -i`, editors,
+  dpkg) breaks a hard link; rollback puts the original back with `link()`
+  of another name in the same directory that still holds the original
+  inode unchanged, else of the name an earlier step put back for the same
+  file, in any directory (binary and `rollback.sh`; also for package files
+  from a kept `.deb`, `rb-pkg-hardlink`). Every name the log mentions is
+  one inode again, also when every name was changed. Still not linked: a
+  name the log never mentions (not touched, nothing records it): the
+  report, `--json`, `meta.json` and `show` list the file apart (`links`,
+  exit 0: content right, link structure not provable). Fix if it ever
+  matters: record the inode's other names at capture (a `find -inum` is
+  too slow on a real host).
+- **nlink counts the session's own links**: dpkg links `f.dpkg-tmp` to `f`
+  before the rename over `f` that records `f`'s original (seq order:
+  `link` with `before: null`, then the uncaptured or captured rename), so
+  that original's `nlink` is one too high per such link (hl1.bin: 4 for
+  2 names). The model counts links of a pre-session object made before
+  its original was recorded (`added_links`) and subtracts them.
 - **Inherited writable fds** are recorded as `uncaptured` (regular files only);
   writes through them are not seen. At a checkpoint they are saved like
   any held file, but `rollback --to` leaves them as they are (listed:

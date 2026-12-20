@@ -867,7 +867,14 @@ error stopped it, rerun to resume) with `end` and `exit_code`,
 `failed`, `verified`, `mismatches`), `from_package` (package files the
 rollback put back from a kept .deb's member, D24: `path`, `package`,
 `version`, `sha256` of the member; what `show` lists as "restored from
-the package archive"; written by the binary only), `packages` (a rollback of package
+the package archive"; written by the binary only), `links` (files
+that had several names before the session whose names are not all one
+inode after the rollback: `names` (the names one inode holds, the first
+put back first), `separate` (names put back as separate copies: a link
+could not be made), `nlink_before` (names before the session: the
+original's `nlink` less links the session made before it was recorded),
+`nlink_now`; `show` lists them as `links`; written by the binary only;
+`--json` has the same key), `packages` (a rollback of package
 changes, after its file steps: `changes` as in the session,
 `not_saved`: one object per package with files whose original was not
 saved that no step took from a kept .deb, with `name`, `arch`,
@@ -959,7 +966,10 @@ it inverts):
   another name in the same directory, unchanged (a file that had other
   hard links), the temp name is a `link` of it instead (`target`: that
   name; no content to save), group-committed like a create, with the
-  same rename and `identity` (the original's own identity);
+  same rename and `identity` (the original's own identity). The same
+  holds for a name that an earlier step of the rollback put back for the
+  same file (a file that had several names; `target`: that name, any
+  directory): its `identity` is the inode that step made;
 - a restore in place (metadata only, or content when other hard links
   share the inode): `setattr` or `write` with `id` and `before` (content
   saved);

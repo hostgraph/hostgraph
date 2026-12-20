@@ -658,6 +658,28 @@ const Gen = struct {
         if (s.displaces) |x| try g.print("JX={d} ", .{x}) else try g.w("JX= ");
         if (s.other) |x| try g.print("JY={d} ", .{x}) else try g.w("JY= ");
         try g.print("JG={d} ", .{s.flags});
+        // Hard links (sib_src, links_report): the earlier steps whose
+        // name this one may be a link of; a name the session added; the
+        // first step of a file with several names, with the others.
+        {
+            const cands = try planmod.linkCandidates(g.a, m, g.p, i);
+            try g.w("JSB='");
+            for (cands, 0..) |j, k| try g.print("{s}{d}", .{ if (k > 0) " " else "", j });
+            try g.print("' JAN={d} ", .{@intFromBool(planmod.addedName(g.p, s.obj, s.path))});
+            var first = false;
+            var rest: std.ArrayList(u8) = .empty;
+            if (planmod.putsName(s.kind) and !planmod.addedName(g.p, s.obj, s.path) and std.mem.eql(u8, m.objs.items[s.obj].kind, "file") and planmod.preNlink(m, g.p, s.obj) >= 2) {
+                first = true;
+                for (g.p.steps[0..i]) |t| if (t.obj == s.obj and planmod.putsName(t.kind) and !planmod.addedName(g.p, s.obj, t.path)) {
+                    first = false;
+                    break;
+                };
+                if (first) for (g.p.steps[i + 1 ..], i + 1..) |t, j| if (t.obj == s.obj and planmod.putsName(t.kind) and !std.mem.eql(u8, t.path, s.path) and !planmod.addedName(g.p, s.obj, t.path)) {
+                    try rest.print(g.a, "{s}{d}", .{ if (rest.items.len > 0) " " else "", j });
+                };
+            }
+            try g.print("JLF={d} JLG='{s}' ", .{ @intFromBool(first), rest.items });
+        }
         if (parentAtEnd(m, s)) |d| try g.print("JPD={d}\n\t", .{d}) else try g.w("JPD=\n\t");
         try g.assign("JRF", s.refused orelse "", " ");
         const end = if (s.kind == .times) model.endPath(m, s.obj) orelse "" else "";
@@ -950,6 +972,7 @@ const Gen = struct {
             try g.assign("OSHA", if (ext) |k| g.p.ext[k].sha256 else Value.str(r.get("sha256")) orelse "", " ");
             try g.num("OSIZE", r.get("size"));
             if (ext != null) try g.w("ONL=1 ") else try g.num("ONL", r.get("nlink"));
+            try g.print("OPN={d} ", .{planmod.preNlink(g.m, g.p, i)});
             try g.assign("OLINK", Value.str(r.get("link")) orelse "", "\n\t");
             try g.xattrs(r);
             try g.flags("OFLR", "OFL", r);
@@ -959,7 +982,7 @@ const Gen = struct {
             try g.assign("OMTS", try statTimeOf(g.a, Value.str(r.get("mtime"))), "\n\t");
         } else {
             try g.assign("OK", ob.kind, " ");
-            try g.w("OR=0 OMODE= OUID= OGID= OSHA= OSIZE= ONL= OLINK=\n\tOXAR=0 OXA= OXAN= OXAU= OFLR=0 OFL= OPROJ= OAT= OMT= OMTS=\n\t");
+            try g.w("OR=0 OMODE= OUID= OGID= OSHA= OSIZE= ONL= OPN=1 OLINK=\n\tOXAR=0 OXA= OXAN= OXAU= OFLR=0 OFL= OPROJ= OAT= OMT= OMTS=\n\t");
         }
         const t = ob.origTimes();
         try g.assign("OTAT", try epoch(g.a, if (t) |x| Value.str(x.get("atime")) else null), " ");
@@ -1365,12 +1388,12 @@ test "render: data, overlay functions and quoting" {
     try t.expect(std.mem.indexOf(u8, s, "ov_0() { case $RP in '/e/new' | '/e/new'/*) R=absent ;; esac; }\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "s_1() { JK=move JP='/e/it'\\''s' JF='/e/n' ") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_1() { case $RP in '/e/it'\\''s' | '/e/it'\\''s'/*) RP='/e/n'${RP#'/e/it'\\''s'} ;; '/e/n' | '/e/n'/*) R=absent ;; esac; }\n") != null);
-    try t.expect(std.mem.indexOf(u8, s, "s_2() { JK=unflag JP='/e/g' JF='' JO=1 JX= JY= JG=16 JPD=\n") != null);
+    try t.expect(std.mem.indexOf(u8, s, "s_2() { JK=unflag JP='/e/g' JF='' JO=1 JX= JY= JG=16 JSB='' JAN=0 JLF=0 JLG='' JPD=\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_2() { : ; }\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "s_3() { JK=restore JP='/e/g' ") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_3() { case $RP in '/e/g') R=virt RO=1 ;; esac; }\n") != null);
     // Objects: original, identity, final with flags (i and e: only i compared).
-    try t.expect(std.mem.indexOf(u8, s, "OK='file' OR=1 OMODE=420 OUID=0 OGID=0 OSHA='bb' OSIZE=3 ONL=1 OLINK=''\n\tOXAR=1 OXA='' OXAN='' OXAU=''\n") != null);
+    try t.expect(std.mem.indexOf(u8, s, "OK='file' OR=1 OMODE=420 OUID=0 OGID=0 OSHA='bb' OSIZE=3 ONL=1 OPN=1 OLINK=''\n\tOXAR=1 OXA='' OXAN='' OXAU=''\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "OMTS='1970-01-01 00:00:05.000000000 +0000'") != null);
     try t.expect(std.mem.indexOf(u8, s, "IINO='1002' IMNT='/' IBT='1970-01-01 00:16:40.000000002 +0000' IGEN=''") != null);
     try t.expect(std.mem.indexOf(u8, s, "FS=1 FK='file' FMODE=420 FUID=0 FGID=0 FSHA='cc' FSIZE=1 FLINK=''") != null);

@@ -1553,14 +1553,49 @@ ext_report() {
 		[ $_er_h = 1 ] || say "restored from the package archive (the original's content was not recorded; size and mtime matched the package's):"
 		_er_h=1
 		say "  $JP  ($EPKG $EVER)"
-		# The names of one file: separate copies now (a known limit).
-		eval "_er_c=\${ERC_$JO-0}"
-		[ "$_er_c" = 0 ] && _er_os="${_er_os-} $JO"
-		eval "ERC_$JO=\$((_er_c + 1)); ERP_$JO=\"\${ERP_$JO-}\${ERP_$JO:+, }\$JP\""
 	done
-	for _er_o in ${_er_os-}; do
-		eval "_er_c=\$ERC_$_er_o _er_p=\$ERP_$_er_o"
-		[ "$_er_c" -gt 1 ] && say "  one file with several names before the session, separate copies now: $_er_p"
+	return 0
+}
+
+# links_report: files that had several names before the session, put
+# back anew, whose names are not one inode now as before (the binary's
+# linkNotes): the names that hold the file put back first, separate
+# copies (a link that could not be made), names the log never mentions
+# (OPN, the names before the session, > nlink now). Not an exception,
+# listed apart. The groups (JLF, JLG) are decided when this script was
+# written.
+links_report() {
+	_lr_h=0 _lr_n=0
+	while [ $_lr_n -lt "$NSTEPS" ]; do
+		eval "_lr_v=\$V_$_lr_n"
+		s_$_lr_n
+		_lr_n=$((_lr_n + 1))
+		[ "$JLF" = 1 ] || continue
+		case $_lr_v in ran | forced | done) ;; *) continue ;; esac
+		_lr_o=$JO _lr_p0=$JP _lr_g=$JLG
+		ob "$_lr_o"
+		[ "$OK" = file ] || continue
+		_lr_s0=$(stat -c '%d:%i %h' -- "$_lr_p0" 2>/dev/null) || continue
+		_lr_id0=${_lr_s0% *} _lr_nl=${_lr_s0#* }
+		_lr_names=$_lr_p0 _lr_sep= _lr_k=1
+		for _lr_j in $_lr_g; do
+			eval "_lr_w=\$V_$_lr_j"
+			case $_lr_w in ran | forced | done) ;; *) continue ;; esac
+			s_$_lr_j
+			_lr_x=$(stat -c '%d:%i' -- "$JP" 2>/dev/null) || continue
+			_lr_k=$((_lr_k + 1))
+			if [ "$_lr_x" = "$_lr_id0" ]; then _lr_names="$_lr_names, $JP"; else _lr_sep="$_lr_sep${_lr_sep:+, }$JP"; fi
+		done
+		[ -n "$_lr_sep" ] || [ "$_lr_nl" -lt "$OPN" ] || continue
+		[ $_lr_h = 1 ] || say "names of one file before the session, not all one file now (content and metadata are back):"
+		_lr_h=1
+		_lr_l="  $_lr_names: $OPN names before the session, $_lr_nl now"
+		[ -z "$_lr_sep" ] || _lr_l="$_lr_l; separate copies (a hard link could not be made): $_lr_sep"
+		if [ "$_lr_nl" -lt "$OPN" ] && [ "$OPN" -gt "$_lr_k" ]; then
+			_lr_u=$((OPN - _lr_k))
+			_lr_l="$_lr_l; $_lr_u name$(plural $_lr_u) the log never mentions: not linked, not proven"
+		fi
+		say "$_lr_l"
 	done
 	return 0
 }
@@ -1859,8 +1894,9 @@ rm_temp() { [ -d "$1" ] && [ ! -L "$1" ] && rmdir -- "$1" 2>/dev/null || rm -f -
 # what is there when OVER is 1).
 put_orig() {
 	mut
-	LSRC=
+	LSRC= LSIB=
 	[ "$K" = restore ] || link_src "$2" "$3"
+	[ "$K" = restore ] || [ -n "$LSRC" ] || sib_src "$1" "$2" "$3"
 	ob "$3"
 	if [ "$OK" = file ] && [ -z "$LSRC" ]; then blob "$OSHA" || return; fi
 	dirof "$2"
@@ -1870,7 +1906,10 @@ put_orig() {
 	ob "$3"
 	case $OK in
 	file)
-		if [ -n "$LSRC" ] && ln -- "$LSRC" "$_po_t" 2>/dev/null && st "$_po_t" && orig_id "$3"; then
+		if [ -n "$LSRC" ] && [ -z "$LSIB" ] && ln -- "$LSRC" "$_po_t" 2>/dev/null && st "$_po_t" && orig_id "$3"; then
+			:
+		elif [ -n "$LSIB" ] && ln -- "$LSRC" "$_po_t" 2>/dev/null &&
+			[ "$(stat -c %d:%i -- "$_po_t" 2>/dev/null)" = "$LSID" ]; then
 			:
 		else
 			[ -z "$LSRC" ] || { rm -f -- "$_po_t"; blob "$OSHA" || return; }
@@ -1913,6 +1952,35 @@ link_src() {
 		break
 	done
 	set -f
+	return 0
+}
+
+# sib_src N PATH OBJ: LSRC (and LSIB 1, LSID its inode), the path an
+# earlier step of OBJ put back when it holds a file exactly like OBJ's
+# original (content, metadata, mtime): the put is then a hard link of
+# it, in any directory, so the names of one inode before the session are
+# one inode again (the binary's siblingSource). The candidates (JSB) are
+# decided when this script was written: earlier steps at other
+# pre-session names of a file that had several and no immutable or
+# append-only flag (link refuses those).
+sib_src() {
+	LSRC= LSIB= LSID=
+	s_$1
+	_ss_c=$JSB
+	for _ss_n in $_ss_c; do
+		eval "_ss_v=\${V_$_ss_n:-}"
+		case $_ss_v in ran | forced | done) ;; *) continue ;; esac
+		s_$_ss_n
+		[ -f "$JP" ] && [ ! -L "$JP" ] || continue
+		st "$JP" || continue
+		L=live LP=$JP
+		orig_differs "$3" && continue
+		# The inode checked: the link must be of it.
+		LSID=$(stat -c %d:%i -- "$JP" 2>/dev/null) || continue
+		LSRC=$JP LSIB=1
+		break
+	done
+	s_$1
 	return 0
 }
 
@@ -2995,6 +3063,7 @@ main() {
 		printf '%s' "$BAD"
 	fi
 	ext_report
+	links_report
 	PK_BAD=
 	[ "$PKG_DB" = 1 ] && [ -z "$PKG_LEFT" ] && pkg_after
 	pkg_left_report

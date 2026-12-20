@@ -60,6 +60,7 @@ scheck() {
     [ -x "$STATE/tx/$tx/rollback.sh" ] || die "no executable rollback.sh after [$cmd]"
     dash -n "$STATE/tx/$tx/rollback.sh" || die "dash -n rejects the rollback.sh of [$cmd]"
     rbsh "$tx"
+    cp "$S/sh.out" "$S/sh1.out"
     if [ $RC != 0 ]; then cat "$S/sh.out"; die "rollback.sh of [$cmd]: exit $RC"; fi
     if ! treefp "$dir" | diff "$S/before.fp" - >&2; then
         cat "$S/sh.out"
@@ -96,6 +97,7 @@ case_() {
     [ -z "${2:-}" ] || linked "$D" $2
 }
 D=$E/hard
+LINKS_OUT=$S/sh1.out
 source "$E2E/cases/rb-hardlink.sh"
 
 echo "--- path classes: a file moved into a cache tree comes back, the cache stays"

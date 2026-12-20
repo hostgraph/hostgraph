@@ -143,7 +143,9 @@ member_back() {
     done
     ! dpkg --verify hostgraph-testpkg | grep -q '\.bin' || { dpkg --verify hostgraph-testpkg; die "$1: dpkg --verify reports a .bin"; }
     if [ $MCASE = hardlink ]; then
-        grep -qx "  one file with several names before the session, separate copies now: $D/hl1.bin, $D/hl2.bin" "$S/rb.out" || { cat "$S/rb.out"; die "$1: the names of one file are not reported as separate copies"; }
+        # One inode again (the second name linked to the first put back).
+        [ "$(stat -c %d:%i "$D/hl1.bin")" = "$(stat -c %d:%i "$D/hl2.bin")" ] || { cat "$S/rb.out"; die "$1: hl1.bin and hl2.bin are not one inode"; }
+        ! grep -q "^names of one file before the session" "$S/rb.out" || { cat "$S/rb.out"; die "$1: the names are listed as not one file"; }
     fi
     [ "$(dpkg-query -W -f '${Version}' hostgraph-testpkg)" = 1.0 ] || die "$1: not back at 1.0"
     [ -z "$(dpkg --audit 2>&1)" ] || die "$1: dpkg --audit not clean"
