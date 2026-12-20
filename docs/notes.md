@@ -3307,6 +3307,38 @@ f5f9f70 to 2474a9b:
   hg-deb13 109 pass, 2 skip; 0 fail, leak check clean on all four (the
   same kernel-feature skips as on 2474a9b).
 
+### Four items before `try` (phase 3 step 5)
+
+- **One clock, the rollback's end keep** (80774f1): `pkg-fetch-cancel`
+  on hg-sandbox: part 1, the session end's download cancelled, 1550 ms
+  to the summary; part 2, during the rollback end's hanging download
+  (locks released, `keeping`): `list` 13 ms, `show` 38 ms, a rollback of
+  another transaction exit 4 in 606 ms, dpkg's lock free, `--script` of
+  the keeping rollback refused (exit 2), marker gone at 1194 ms, exit
+  after 61.2 s (the download's 60 s); part 3, a rollback of the rollback
+  cuts the download: 1051 ms. A 298 MB `.deb` (pacemaker-doc): hash
+  0.3 s, copy and sync 0.3 s, one tar pass (395 MB, 3124 entries)
+  0.65-0.9 s.
+- **The outcome rule's failed half** (dac8a13, `rb-pkg-failed`): a
+  failed extraction step at the boot end is exit 1 with `needs_person`
+  `exit_code=1` (the stops table's "(1)"), not exit 4 as first expected;
+  `needs_person` stays as the record after a person's run (`list`:
+  finished). `rollback.sh`'s real ENOSPC hits the write of its
+  `.stage-N.list` before the member.
+- **Hard links** (d363032, 4da4bae): dpkg's `.dpkg-tmp` link makes a
+  package file's recorded `nlink` one too high per name (see Known gaps
+  -> nlink counts the session's own links). The first version scanned
+  the plan per step: `rollback --script` on a plan of 4000 pairs of
+  linked files replaced in two directories plus 4000 created files
+  (hg-sandbox): dac8a13 1.95 s, d363032 3.54 s, 4da4bae (one index per
+  plan) 1.98 s; with 12000: 15.97 s, 30.87 s, 16.16 s. The rest of the
+  script's writing is itself superlinear (3x the steps, 8x the time on
+  dac8a13): not from this change, open.
+- **Matrix on d363032 and on 4da4bae** (`test/remote.sh all`,
+  2026-12-20, each): hg-sandbox 112 pass; hg-u24 6.8 110 pass, 2 skip;
+  hg-u24 5.15 109 pass, 3 skip; hg-deb13 110 pass, 2 skip; 0 fail, leak
+  check clean on all four (the same kernel-feature skips).
+
 ## Known gaps
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no
