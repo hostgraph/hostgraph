@@ -153,7 +153,8 @@ pub const Boot = enum {
     /// systemd but the reboot request (`recover`).
     early,
     /// The late part (R3), after basic.target: what the early part left of
-    /// the files, the reinstalls, the dpkg checks, the report. No unit,
+    /// the files and the package files from kept .debs, the dpkg checks,
+    /// the report. No unit,
     /// network or kernel-parameter step.
     late,
 };
@@ -212,9 +213,8 @@ fn getenv(envp: [*:null]const ?[*:0]const u8, name: []const u8) ?[]const u8 {
 }
 
 /// A rollback records its state dir (its meta.json, the pending marker
-/// when the kernel cannot name the directory) and hands it to the
-/// supervised reinstall's `trace`; `recover` and the boot unit read them
-/// from another working directory.
+/// when the kernel cannot name the directory); `recover` and the boot
+/// unit read them from another working directory.
 const relative_state_dir_msg = "--state-dir must be an absolute path, not {s}: the rollback records it for `hostgraph recover`, which resumes an interrupted rollback from another directory (at boot from /)";
 
 /// Unattended, refused for now: said on stderr and in the journal; exit 5
@@ -1417,15 +1417,15 @@ fn touchesDpkgDb(p: planmod.Plan) bool {
     return false;
 }
 
-/// After the file steps of a package rollback: reinstall what could not
-/// be put back as files, check the database against the saved one, name
+/// After the file steps of a package rollback: name the package files
+/// not put back (with the repair), check the database against the saved one, name
 /// app-data writes and processes using replaced files. Appends the report
 /// to `txt`, the JSON to `mw.packages`. False: not as before the session.
 fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *model.Model, p: planmod.Plan, r: *exec.Run, x: txpkg.Result, its: []const pkgrb.Item, mism: []const exec.Run.Mismatch) bool {
     var ok = true;
     // A conflict on the package database (only an unattended rollback
-    // gets here with one, D17): the package steps were skipped, nothing
-    // is reinstalled, the database is not checked against the saved one;
+    // gets here with one, D17): the package steps were skipped, the
+    // database is not checked against the saved one;
     // access files the packages cover were forced back anyway.
     var forced_access: std.ArrayList([]const u8) = .empty;
     const skipped_pkgs = r.pkg_conflict != null or r.pkg_busy != null;
@@ -1435,9 +1435,9 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
             forced_access.append(a, s.path) catch {};
         };
         if (r.pkg_busy) |b|
-            txt.print(a, "packages: {s}: the package steps and the files they cover were left, nothing was reinstalled; `hostgraph rollback {s}` finishes the package part once it is done\n", .{ b, control.shortId(mw.rolls_back) }) catch {}
+            txt.print(a, "packages: {s}: the package steps and the files they cover were left; `hostgraph rollback {s}` finishes the package part once it is done\n", .{ b, control.shortId(mw.rolls_back) }) catch {}
         else if (r.pkg_conflict) |j|
-            txt.print(a, "packages: the package database changed after the session ({s}): the package steps and the files they cover were skipped, nothing was reinstalled\n", .{p.steps[j].path}) catch {};
+            txt.print(a, "packages: the package database changed after the session ({s}): the package steps and the files they cover were skipped\n", .{p.steps[j].path}) catch {};
         if (forced_access.items.len > 0) {
             txt.appendSlice(a, "packages: put back anyway (access objects): ") catch {};
             for (forced_access.items, 0..) |fa, k| txt.print(a, "{s}{s}", .{ if (k == 0) "" else ", ", fa }) catch {};
@@ -1821,7 +1821,7 @@ const MetaW = struct {
     unattended_at: ?[]const u8 = null,
     /// Forced account files: the names whose lines differed (never a hash).
     accounts: []const AccountReport = &.{},
-    /// `packages`: reinstalls and checks after a package rollback (raw JSON).
+    /// `packages`: what was not put back and the checks after a package rollback (raw JSON).
     packages: ?[]const u8 = null,
     /// Unit actions (src/units/rb.zig), raw JSON.
     units: ?[]const u8 = null,
@@ -2029,7 +2029,7 @@ fn onNewDev(lg: *exec.Log) void {
     mw.write();
 }
 
-/// Before the first change of this run (a file, a link, a reinstall):
+/// Before the first change of this run (a file, a link):
 /// the boot split's `stepped` mark, this boot (R2: a boot in which a file
 /// changed did not start from the restored files).
 fn onFirstChange(lg: *exec.Log) void {
@@ -2305,8 +2305,8 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
 
     var mism: std.ArrayList(exec.Run.Mismatch) = .empty;
     const verified = if (code == EXIT_OK) (r.verify(&mism) catch 0) else 0;
-    // Packages: reinstall what could not be put back as files, then check
-    // the database against the saved one (docs/rollback.md -> Packages).
+    // Packages: what could not be put back, then check the database
+    // against the saved one (docs/rollback.md -> Packages).
     var pkg_txt: std.ArrayList(u8) = .empty;
     var pkg_ok = true;
     if (code == EXIT_OK) if (pk) |x| {
@@ -2381,7 +2381,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     // R5, a disk waits for a passphrase: the marker stays, a person's
     // reboot completes the rollback.
     var not_made: ?[]const u8 = null;
-    // A failed reinstall (or step): no reboot, the marker removed, the
+    // A failed step: no reboot, the marker removed, the
     // rollback continued by a person (`hostgraph rollback`).
     var blocked: ?[]const u8 = null;
     // A boot in which the session ran did not start from its files: only
@@ -2445,7 +2445,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     };
     // Not finished, a person continues it: the reboot not made (R5:
     // pending still, the boot parts after a person's reboot finish it),
-    // a failed reinstall (`hostgraph rollback` continues it).
+    // a failed step (`hostgraph rollback` continues it).
     if (not_made != null or blocked != null) mw.status = "interrupted";
     mw.write();
     // Verified (or finished with exceptions): nothing left to resume. An
@@ -2730,7 +2730,7 @@ fn writeMarker(a: std.mem.Allocator, rid: []const u8, id: []const u8, state_dir:
 /// boot, CLOCK_MONOTONIC now) when the plan finished; the attempt's
 /// outcome. Nothing is finalized: no `final` events, the marker stays.
 /// When everything is back, nothing is left for the late part (no
-/// reinstall) and a file changed in this boot, it wants a reboot
+/// package file from a kept .deb) and a file changed in this boot, it wants a reboot
 /// (`recover` requests it, R2); else the late part resumes the same
 /// rollback.
 fn earlyEnd(a: std.mem.Allocator, o: Opts, mw: *MetaW, p: planmod.Plan, r: *exec.Run, up: *unitsrb.Prep, id: []const u8, rid: []const u8, code0: u8, ext_left: bool) u8 {

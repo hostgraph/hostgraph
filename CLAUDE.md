@@ -162,6 +162,7 @@ reads events. Never add a feature that bypasses the event log.
                      #   end: cancels session end's .deb downloads (never delays the rollback)
 /var/lib/hostgraph/tx/<rollback txid>/       # a rollback is a transaction too (kind "rollback", rolls_back):
   meta.json, events.jsonl, undo/             #   its log is the WAL, undo/ holds what it overwrote
+  debs/              # .debs of the versions it took away whose files it could not save (its end, D24)
   rollback.sh        # only when its plan is not the session's (--to, chains); BLOBS=../<session txid>
   completed          # written by `rollback.sh --pending` when the script finished it (no binary)
   needs_person       # a pending run (rollback.sh --pending, recover --boot/--late) stopped (reason:
@@ -509,7 +510,8 @@ src/
   pkg/
     dpkg.zig            # pure: status file parser, Debian version order, package diff
     txpkg.zig           # pure: a transaction's package diff (saved status vs its end), per step
-    debs.zig            # session end: keep the .debs of packages whose files were not all saved
+    debs.zig            # session end (and a rollback's end, for a rollback of it): keep the .debs of
+                        #   packages whose files were not all saved, with their members
     end.zig             # session end: meta.json `packages` (diff + debs)
     member.zig          # live path <-> .deb member (aliased dirs, diversions, hard links), a tar
                         #   reader over `dpkg-deb --fsys-tarfile`: members hashed, staged as blobs

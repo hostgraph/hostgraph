@@ -3,10 +3,11 @@
 //! (`recover --boot`, before `sysinit.target`) runs the file plan, the
 //! enablement links as files included (R1); the late part (`recover
 //! --late`, after `basic.target`, nothing waits for it) finishes what the
-//! early part left, the .deb reinstall, the dpkg checks and the report.
+//! early part left, the package files from kept .debs, the dpkg checks
+//! and the report.
 //! R2': a rollback at boot ends only in a clean boot, one in which it
 //! changed no file, link or package. A boot in which it changed
-//! something ends, once the file plan is finished (the reinstalls too),
+//! something ends, once the file plan is finished (package files too),
 //! in a full reboot, if the machine is known to come back by itself
 //! (R5); at most two per rollback. Reboot 1 unloads the session's
 //! configuration from PID 1; reboot 2 removes what that configuration
@@ -22,7 +23,7 @@
 //!                `outcome` (`none`, `done`, `timeout`), `at`
 //!   files_done   the early part's end: `v=1`, `boot`, `mono_ns`, `at`
 //!   stepped      the last boot in which a run of the rollback changed a
-//!                file (a plan step, an enablement link, a reinstall; not
+//!                file (a plan step, an enablement link, a package file; not
 //!                a directory's times alone), written before that change:
 //!                `v=1`, `boot`, `by`, `at`
 //!   rebooted     the reboots of R2' (at most MAX_REBOOTS), synced before

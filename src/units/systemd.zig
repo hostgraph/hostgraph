@@ -415,7 +415,7 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
         const e = end.active(u);
         const n = now.active(u);
         // Inactive before, failed at the end: the session started it (it
-        // did not stay up); a reinstall may start it again.
+        // did not stay up); something may start it again.
         const ef = !b and !e and (if (end.unit(u)) |x| std.mem.eql(u8, x.active, "failed") else false);
         if (b == e and !ef and !in.removed.contains(u)) continue;
         // Its unit file goes (the session created it): stopped in any
@@ -430,7 +430,7 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
             continue;
         }
         // Stops are planned whatever the live state: each is checked when
-        // it runs, and again after the files (a reinstall may start it).
+        // it runs, and again after the files (something may start it).
         // An earlier rollback had it as wanted: changed after that one.
         if (in.prev) |pv| if (pv.active(u) == b and n != b) {
             try left.append(a, .{ .unit = u, .what = if (n) "started after an earlier rollback of the session" else "stopped after an earlier rollback of the session", .why = "left as it is" });
@@ -722,7 +722,7 @@ test "plan: stop what the session started, start what it stopped, D6" {
     try T.expectEqualStrings("new.service", p2.stop[0].unit);
     try T.expect(p2.stop[0].any_boot);
     // Inactive before, failed at the end: started by the session, it did
-    // not stay up (stopped again if a reinstall starts it); not named: no
+    // not stay up (stopped again if it is active after the files); not named: no
     // report.
     const end3 = Snapshot{ .units = &.{ u.mk("a.service", "failed"), u.mk("c.service", "failed") } };
     const p3 = try plan(a, .{ .before = before, .end = end3, .named = &named, .files = &files, .removed = &files, .covered = &covered, .reload = false, .same_boot = true }, end3);

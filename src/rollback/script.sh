@@ -3944,7 +3944,7 @@ NPEOF
 # something (`stepped`) did not start from the restored files: it ends in
 # a full reboot, at most two per rollback (`rebooted`: the boots they were
 # requested in, synced before each request), exit 6: the late unit
-# requests it. Not made (R5) when a step or reinstall failed (a person
+# requests it. Not made (R5) when a step failed (a person
 # continues the rollback: the marker removed, exit 4, no `completed`) or
 # a disk waits for a typed passphrase (the marker stays: a person's reboot
 # completes it, exit 4). Changed again after both reboots: the rollback
@@ -4029,7 +4029,7 @@ needs_person_why() {
 # the run ends with exceptions (exit 4).
 pkg_left_report() {
 	[ -n "$PKG_LEFT" ] || return 0
-	say "packages: $PKG_LEFT: the package steps and the files they cover were left, nothing was reinstalled; \`hostgraph rollback $SHORT\` (or this script) finishes the package part"
+	say "packages: $PKG_LEFT: the package steps and the files they cover were left; \`hostgraph rollback $SHORT\` (or this script) finishes the package part"
 	PK_BAD=1
 }
 

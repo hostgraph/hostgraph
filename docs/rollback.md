@@ -29,7 +29,7 @@ of a real run (by default only conflicts, skipped and failed steps).
 | 1 | error: the rollback stopped and stays pending; the same command (or `hostgraph recover`) resumes it |
 | 2 | usage, or refused (running session, running or unfinished rollback, a chain rule, damaged files) |
 | 3 | conflicts: nothing was changed |
-| 4 | finished with exceptions: steps skipped (`--skip-conflicts`), verification found a mismatch, packages are not as they were (a reinstall not done or failed, `dpkg --audit` or `dpkg-query` not clean), or a unit action failed |
+| 4 | finished with exceptions: steps skipped (`--skip-conflicts`), verification found a mismatch, packages are not as they were (a package file not put back: not saved and no usable member of a kept `.deb`, or not the package's version; `dpkg --audit` or `dpkg-query` not clean), or a unit action failed. Files restored from the package archive alone are not an exception |
 
 A rollback refuses to run inside a session, while a session of the same
 state dir runs (it would race the rollback), while another rollback of
@@ -356,8 +356,8 @@ meant for people. It differs from a user-run rollback only here:
   alice differed"), never a password hash; `meta.json`
   `unattended.accounts` keeps the names.
 - **A package database conflict does not stop it.** The package steps
-  and the files they cover are skipped (nothing is reinstalled, the
-  database is not checked against the saved one), except access files:
+  and the files they cover are skipped (the database is not checked
+  against the saved one), except access files:
   those go back, and the report says that the package database and
   those files now disagree (`packages.db_conflict`,
   `packages.access_forced`). Access before package.
@@ -395,11 +395,11 @@ meant for people. It differs from a user-run rollback only here:
   - **dpkg or apt running outside the session** (a lock held by a
     process of the session is not that: the stop ends it): the package
     part is left, as for a package database conflict (the package steps
-    and the files they cover skipped, access files excepted, nothing
-    reinstalled, the database not checked); the report says "dpkg or apt
-    is running (...): the package steps and the files they cover were
-    left, nothing was reinstalled; `hostgraph rollback TX` finishes the
-    package part once it is done" (`packages.left`), exit 4. A later
+    and the files they cover skipped, access files excepted, the
+    database not checked); the report says "dpkg or apt is running
+    (...): the package steps and the files they cover were left;
+    `hostgraph rollback TX` finishes the package part once it is done"
+    (`packages.left`), exit 4. A later
     user-run `hostgraph rollback TX` does the rest.
   - **Other sessions open in the state dir**: it goes on and names them
     ("other sessions are open (...): what they changed shows up as
@@ -505,33 +505,39 @@ one stays unattended in both (D17). Phase 2's resumed rollbacks follow
 the same rules: one code path. The rules (R1-R5; R2' replaced R2):
 
 - **R1.** The early part (`recover --boot`, before `sysinit.target`)
-  does one thing: the file plan, the enablement links from the unit
-  snapshots included, as files. Its only call to systemd is the reboot
-  request.
+  does one thing: the file plan without the package files taken from
+  kept `.debs` (and their directories' times and i/a flags), the
+  enablement links from the unit snapshots included, as files. Its only
+  call to systemd is the reboot request.
 - **R2'.** A rollback at boot ends only in a **clean boot**: a boot in
   which the rollback changed no file, link or package. A boot in which
-  it changed something ends, once the file plan (and a reinstall) is
-  finished, in a full reboot (subject to R5). **At most two reboots per
+  it changed something ends, once the file plan (the package files from
+  kept `.debs` included) is finished, in a full reboot (subject to R5). **At most two reboots per
   rollback.** If the boot after the second reboot is not clean either:
   no reboot, a person is needed, the marker is removed, exit 4.
-- **R3.** In a clean boot the late part (`recover --late`, after
-  `basic.target`) does only what runs a program: the .deb reinstall
-  (when one is left), the dpkg checks, the report. No unit is stopped,
-  started, reloaded or reset at boot: the enablement came back as
-  files and the boot applied it.
+- **R3.** The late part (`recover --late`, after `basic.target`) puts
+  back the package files taken from kept `.debs` (with their
+  directories' times and flags; counted as changes) and what the early
+  part left; in a clean boot it does only what runs a program to check:
+  the dpkg checks, the report. No unit is stopped, started, reloaded or
+  reset at boot: the enablement came back as files and the boot applied
+  it.
 - **R4.** Conflicts found on a resume are judged by D17 as it stands:
   access objects are forced, the rest is left and reported. No rule
   about who wrote a file or when.
-- **R5.** The reboot is blocked only by a step that failed (an error,
-  not a skip), a failed reinstall, or a disk waiting for a typed
-  passphrase (the restored `/etc/crypttab`). A skipped conflict does not
-  block it: D17 goes past conflicts, and what the boot needs before sshd
+- **R5.** The reboot is blocked only by a step that failed (an error
+  the machine returned to the rollback's own calls, the read of a kept
+  `.deb` included), or a disk waiting for a typed passphrase (the
+  restored `/etc/crypttab`). A skipped conflict does not block it, nor
+  does a package file that cannot be taken from its `.deb` (missing or
+  wrong material: the path is left as it is, reported): D17 goes past conflicts, and what the boot needs before sshd
   is in D17's forced table (`docs/path-classes.md` -> Access objects,
   `/etc/fstab` and `/etc/crypttab` included).
 
 **What counts as a change** is what the rollback's log says it did in
-this boot: a plan step that ran (a forced access object included), an
-enablement link made or removed, a package reinstalled. A skipped
+this boot: a plan step that ran (a forced access object included, a
+package file taken from a kept `.deb` included), an enablement link
+made or removed. A skipped
 conflict is not a change, nor is a step already as the rollback wants
 it (Conflicts: the same content with other times), nor a directory's times put back alone (they
 change nothing a boot reads). The first change of a boot writes the
@@ -560,9 +566,10 @@ reboots were requested in (at most two), durable before each request.
 2. Its mark `files_done` (this boot's id, CLOCK_MONOTONIC now), durable,
    when the plan ran to its end.
 3. When the plan finished, changed something (`stepped` is this boot),
-   nothing blocks the reboot (R5) and no reinstall is left: the reboot.
-   Otherwise the late part of this boot goes on (a reinstall, the files
-   left at the deadline, a failed step).
+   nothing blocks the reboot (R5) and no package file from a kept `.deb`
+   is left: the reboot. Otherwise the late part of this boot goes on
+   (those package files, the files left at the deadline, a failed
+   step).
 4. Nothing is finalized: no `final` events, the marker stays,
    `meta.json` says `interrupted`, exit 0.
 
@@ -583,8 +590,10 @@ the early part installs it (durably), reloads and queues it (`start
 --no-block`).
 
 **The late part** (the same resume): the files the early part left
-(cut short, skipped, or a step that failed), the links as files with
-them, then the reinstall; then R2': a boot that changed something
+(cut short, skipped, or a step that failed) and the package files from
+kept `.debs` with their directories' times, the links as files with
+them; then the rollback's end keeps the newer `.debs` (apt's cache
+only); then R2': a boot that changed something
 reboots (R5 permitting), a clean boot finishes the rollback (the dpkg
 checks, `final` events, verification, the report, the marker removed,
 exit 0, or 4 with conflicts left: they are named). The late part starts
@@ -600,14 +609,13 @@ boot's own jobs (`systemctl --no-block start reboot.target
 `sysinit.target`), announced with `wall` and in the journal. The boot
 units get SIGTERM moments later (they stop with `shutdown.target`).
 
-**Reinstall, reboot, resume.** A plan with a reinstall runs it in the
-late part of the boot that finished the files, then reboots. After the
-reboot, a path the reinstall touched is already done only if its
-current state equals the reinstall part's `final` record for it
-(content hashed, metadata and times: dpkg sets them from the archive).
-A path in the part's log but different is judged like any other path: a
-conflict, or forced under D17, which makes the boot not clean. Without
-the binary see `rollback.sh` -> After a reinstall.
+**Package files from kept `.debs`, reboot, resume.** A plan with such
+files runs them in the late part, then reboots (they are changes).
+After the reboot they are found done like any file step (content
+hashed against the member's sha256, the recorded metadata). A `.deb`
+that is damaged or a `dpkg-deb` that fails is "cannot be done": the
+path is left, reported, the boot is clean if nothing else changed, and
+the rollback ends with exit 4, no person needed (`rb-pkg-damaged`).
 
 **Without the binary** the late unit runs each pending rollback's
 `rollback.sh --pending MARKER --at-boot` (the early unit does nothing
@@ -669,7 +677,6 @@ stays and the next boot resumes.
 | Conflicts, in a rollback started without `--skip-conflicts` or `--force` (never an unattended one) | removed | `exit_code=3` | 3 | `hostgraph rollback TX --skip-conflicts` or `--force`, as the conflicts call for |
 | A refusal (the marker or plan not usable, a usage error) | removed | `exit_code=2` | 2 | reads the refusal, `hostgraph rollback TX` |
 | A step that failed (an error, not a skip) in the late part or `rollback.sh --pending` | removed | `reason=failed` (or `exit_code=1`) | 4 (1) | reads the error, fixes its cause, `hostgraph rollback TX` |
-| A failed reinstall | removed | `reason=failed`, the package and the error | 4 | as for a failed step |
 | A disk waits for a typed passphrase (R5) | **stays** | `reason=reboot` | 4 | reboots and types the passphrase: the boot parts after it finish |
 | The reboot request failed, or the `rebooted` mark could not be written | **stays** | `reason=reboot` | 4 | reboots: the boot parts after it finish |
 | Changed something again after its two reboots (R2') | removed | `reason=limit`, the boots | 4 | finds the writer the report names (it survives the restore), stops it, `hostgraph rollback TX`, then reboots |
@@ -688,12 +695,6 @@ retried); a clean last boot with conflicts left (the rollback ends, exit
 person decides about them as after any `--skip-conflicts`). A run by a
 person (`hostgraph rollback TX`, `hostgraph recover` by hand) keeps the
 marker as it was and says why it stopped.
-
-**A failed reinstall is removed, not kept**: a reboot repeats the same
-dpkg failure (the same .deb, maintainer script and disk), so a reboot by
-a person cannot finish it; the person reads dpkg's error, fixes its
-cause, and `hostgraph rollback TX` continues the same rollback (the
-reinstall again, then the dpkg checks).
 
 `needs_person` holds `key=value` lines (`docs/events.md` -> Rollback
 transactions). With the marker kept, `list` shows `needs_person` only in
@@ -797,14 +798,12 @@ hashes) as shell functions, and the undo blobs stay in `undo/`.
   verifies. Options and exit codes as the binary's.
 - It has no log: a rerun after an interruption finds what is done and
   goes on; temp names left in the plan's directories are removed first.
-- **After a reinstall** (a limit of the fallback, as having no log is):
-  the script cannot tell what its reinstall changed from what changed
-  after it. Its `reinstalled` mark (durable, with the pass's result) is
-  how its run after the reboot knows: with that mark from an earlier
-  boot it makes no file pass, only the dpkg checks and the report, and
-  removes the marker. The report says plainly that the rollback was not
-  verified again after the reinstall's boot. Without reinstalls the
-  script's pass after the reboot stays.
+- **Package files from kept `.debs`** (D24): the script stages the
+  members as the binary does (the `.deb`'s sha256 first, then `dpkg-deb
+  --fsys-tarfile | tar -x` of exactly those members, no wildcards,
+  anchored names; each member's sha256 checked, synced, renamed into
+  `members/`) and lists them apart, "restored from the package
+  archive". With `--at-boot` they are changes (exit 6: the reboot).
 - `--to N|LABEL` runs `rollback-to-N.sh`. `--pending MARKER` is the boot
   unit's fallback for a rollback the binary started: it runs only if the
   marker names this very script (same device and inode), takes the
@@ -930,9 +929,7 @@ included, but no request: scenarios that stand for another boot) and
 `early-steps:N` (the early part runs out of time at plan step N);
 `recover` accepts no other.
 `--test-crash-wait FILE` waits (up to 60 s) at the point until FILE
-exists (the crash test removes the binary first). `--test-crash-in-part`
-puts the failpoint in the rollback of the first part a rollback of a
-rollback rolls back (`rb-pkg-upgrade`). Used by
+exists (the crash test removes the binary first). Used by
 `rb-resume`, `rb-checkpoint`, the crash test
 (`test/crash/rollback-crash.sh`, results in `docs/notes.md`) and the
 units reboot test (`test/crash/reboot-units.sh`). Never use
@@ -958,65 +955,93 @@ session", or "its unit file goes" for an install).
   upgraded (hostgraph-testpkg 1.0 -> 2.0): back as before the session",
   "as at checkpoint N" with `--to`).
 - **Files not saved** (an `uncaptured` original of a path the package
-  listed, e.g. over `--max-copy-size`): session end keeps the package's
-  `.deb` in the version before the session in the transaction's `debs/`
-  (from apt's archive cache, else `apt-get download`, `meta.json`
-  `packages.debs`): 60 s per package, 300 s for all of them, and a
-  download that timed out ends the fetching (the mirror is not
-  answering); a package not kept is said on the terminal with its
-  repair command. After the file steps, the rollback reinstalls it
-  (`dpkg -i --force-confold --force-confdef`, a same-version reinstall,
-  with the locks it holds handed to dpkg) when the package is installed
-  at that version and `dpkg --verify` reports the path, after checking
-  the `.deb`'s sha256. At boot the late part does it (`recover --late`,
-  after `basic.target`), never the early part: maintainer scripts expect
-  a running system. `rollback.sh --pending` does not: the report gives
-  the command and the next rollback of TX does it. Without a
-  `.deb`: "to repair: apt-get install --reinstall P=V". Either way exit
-  4. The binary runs the reinstall **supervised**: `hostgraph trace
-  --part-of <rollback txid> -- dpkg -i ...`, a transaction of its own
-  (`meta.json` `part_of`) that records what dpkg and the maintainer
-  scripts change, listed as the rollback's `parts` ("packages: the
-  reinstall of P ran supervised, as transaction X"; `show` prints `part
-  of` and `parts`). A **rollback of that rollback** R:
-  - plans R and checks it first, with every refusal (`--to`, chains, a
-    running transaction) and its conflict pass; a conflict at a path no
-    part changed (nor depending on one) stops it there with exit 3, the
-    parts not rolled back either ("nothing was changed, the parts
-    included"): rolling them back could not clear it;
-  - then rolls back its parts, newest first, each as a rollback of its
-    own ("rolling back X first: a part of rollback R"); a part's rollback
-    that ends with exit 2 or 3 stops R with that code ("nothing of R
-    itself changed"; parts rolled back before it stay so); one that ends
-    with exceptions (exit 4) does not, R's own conflict check guards what
-    it left, and R ends with exit 4 at best;
-  - then plans R again from scratch and runs it: objects a part replaced
-    or changed and its rollback put back as copies count as the objects
-    R left. A rerun skips parts already rolled back (exit 0 or 4).
-  `--dry-run` and `--json` of R with parts not rolled back and no
-  conflict outside their paths name the parts and stop (`--json`: exit
-  2): R's own steps can only be planned once the parts are back.
-  Directories a part changed keep their times (R's end values, changed
-  after R). Limits: `rollback.sh` runs the reinstall unsupervised (it has
-  no supervisor), and a `rollback.sh` of a rollback does not know its
-  parts (their changes are conflicts); an interrupted rollback of R is
-  finished by running it again by hand: before its first part a durable
-  hint (`/var/lib/hostgraph/pending-parts/R`, removed once R's own
-  pending marker exists) makes `recover` (and the boot unit, when it runs
-  the binary) print that command, also when no marker is left; `recover`
-  resumes an interrupted part's rollback first, but does not run R's
-  own rollback by itself; a reinstall killed by its 10-minute timeout (the supervisor and
-  dpkg with it) leaves a crashed part, rolled back like a crashed session
-  (untested).
+  listed, e.g. over `--max-copy-size`; D24): session end keeps the
+  package's `.deb` in the version before the session in the
+  transaction's `debs/` (from apt's archive cache, else `apt-get
+  download`, `meta.json` `packages.debs`): 60 s per package, 300 s for
+  all of them, and a download that timed out ends the fetching (the
+  mirror is not answering); a package not kept is said on the terminal
+  with its repair command. Session end also records, per unsaved path,
+  the member of that `.deb` it comes from (`members`: the member's name,
+  sha256, size and mtime), through **one mapping** between a live path
+  and a member (`src/pkg/member.zig`): the merged-/usr aliases (a member
+  `./lib/x` is captured as `/usr/lib/x`), the diversions before the
+  session (a diverted file is at the diversion's target), hard links (a
+  member that is a link has its target's bytes; every name of the inode
+  gets its entry). The same mapping says which paths a changed package
+  owns (one unit with its database).
+  - **The size and mtime test.** The rollback puts such a path back
+    from its member when the original's recorded `size` and `mtime` are
+    the member's: the content is the member's, everything else (mode,
+    owner, xattrs including `security.capability`, a statoverride's
+    mode, times, flags) is the recorded original's. Otherwise the
+    original was not the package's version (an admin edited it): "the
+    original was not the package's version; not restored", left as the
+    session left it, exit 4. A file put back from a member is listed
+    apart, "restored from the package archive (the original's content
+    was not recorded; size and mtime matched the package's)", in the
+    report, in `--json` (`from_package` per step: package, version,
+    `.deb`, member, sha256), in the rollback's `meta.json`
+    (`from_package`) and in `show` ("from .deb"); alone, it is no
+    exception (exit 0). Whether the original's hash should be recorded
+    at capture (a cheaper, exact test) is an open schema question.
+  - **The steps.** One step per name the object had before the session
+    (dpkg's `.dpkg-tmp` backup links are the session's names), always
+    through a temp name and a rename, never in place; after every other
+    content step, before the directory times. The member is staged
+    first, once per `.deb`: the `.deb`'s sha256 by the rollback's own
+    read, then one pass of `dpkg-deb --fsys-tarfile` over it, each
+    wanted member hashed while it is written to `members/<sha256>` in
+    the transaction directory (synced), so the step itself copies a blob
+    like any other. The names of a hard link come back as separate
+    copies (a known limit, as for `rb-hardlink`'s copies).
+  - **The outcome rule.** A **failed step** blocks the reboot at boot
+    (R5): an error the machine returned to the rollback's own calls
+    (EIO, ENOSPC, EROFS), the read of the kept `.deb` included. **Cannot
+    be done** leaves the path as the session left it, is reported (exit
+    4) and does not block a reboot: the material is missing or wrong:
+    no `.deb` kept, its sha256 differs ("the kept .deb is damaged"), the
+    member is missing or not a regular file (the same words), the bytes
+    taken out differ from the record, `dpkg-deb` is missing or fails
+    (its stderr is in the report). `rollback.sh` tells a failed
+    `sha256sum` read from a differing hash the same way.
+  - **No member recorded** (no `.deb`, or a transaction from before
+    D24): the path is left, and the report gives per package the paths
+    and the repair, by hand: "packages: P V: PATH[, +N] not put back (its
+    original was not saved; no .deb kept); to repair: apt-get install
+    --reinstall P=V" (`packages.not_saved`), exit 4. No rollback runs
+    dpkg or a maintainer script.
+  - **At boot** the early part leaves these steps, and the times and
+    i/a flags of their directories, to the late part (it reads a
+    `.deb` with `dpkg-deb`, a program the early boot need not have); the
+    late part runs them, counted as changes, then R2'.
+  - **The rollback's end keeps the newer `.deb`.** A rollback takes
+    away versions whose files it could not save either (the same copy
+    limit): after every other step it reads its own log as a
+    transaction and keeps those packages' `.debs`, with their members,
+    in its own `debs/` (apt's cache, else a download: 60 s per package,
+    120 s in all; at boot apt's cache only, never in the early part),
+    `meta.json` `packages.debs`. A rollback of that rollback then puts
+    those files back from them, by the binary or by the rollback's own
+    `rollback.sh` (`hostgraph rollback R --script`). One it cannot keep
+    is said in the report: "packages: P V: no .deb kept (...): a
+    rollback of this rollback cannot put PATH back; to repair after
+    one: apt-get install --reinstall P=V".
+  - **Limits.** Files a maintainer script or a trigger derives from
+    package files (`ld.so.cache`, `icon-theme.cache`, compiled schemas)
+    are files like any other: saved, or, over the limit, not put back
+    (`uncaptured`, reported); the rollback does not run the script that
+    would make them again. A rollback finished by `rollback.sh` (no
+    binary, `completed`) cannot itself be rolled back: the script keeps
+    no log.
 - **Checks** after the file steps: `dpkg-query -W` (package, arch,
   version, state) equals the saved state, `dpkg --audit` is clean,
   `dpkg --verify` of the changed packages reports nothing on paths the
   rollback put back (it may report what was already so before the
-  session, counted as "as they were"); paths not put back (skipped, not
-  saved and not reinstalled) are listed. A package file skipped as a
-  conflict (`--skip-conflicts`) stays as it is, and is not reinstalled:
-  the report names it per package with the repair, as for a file
-  without a `.deb` ("packages: P V: 1 file skipped, not put back (PATH);
+  session, counted as "as they were"); paths not put back (skipped, or
+  not saved and not taken from a member) are listed. A package file
+  skipped as a conflict (`--skip-conflicts`) stays as it is: the report
+  names it per package with the repair, as for a file without a `.deb` ("packages: P V: 1 file skipped, not put back (PATH);
   to repair: apt-get install --reinstall P=V"; exit 4). `rollback.sh`
   finds the package by its `info/*.list` and prints the same line.
 - **Reports**: what maintainer scripts wrote to application data (by
@@ -1027,14 +1052,16 @@ session", or "its unit file goes" for an install).
   "pid 812 (apache2): /usr/sbin/apache2". Restart them.
 - **Conflicts**: see Conflicts (a database conflict stops everything).
   A conflict on one package file with `--skip-conflicts` leaves that file
-  as it is, and the package is not reinstalled over it (that would undo
-  the change the run was told to keep): `dpkg --verify` lists it.
+  as it is: `dpkg --verify` lists it.
 - **`rollback.sh`** does the same: it checks dpkg's locks in
   `/proc/locks` (no `flock(1)`: dpkg's locks are fcntl locks) and
   refuses while they are held (between its check and its first action a
   new dpkg run is not excluded: the script cannot hold the locks), stops
-  on a database conflict in every mode, reinstalls from `debs/` with the
-  sha256 checked (not with `--pending`), and runs `dpkg --audit`.
+  on a database conflict in every mode, takes unsaved package files from
+  the members of the kept `.debs` as the binary does (`dpkg-deb
+  --fsys-tarfile | tar -x` of exactly those members, hashed, synced,
+  renamed into `members/`; also with `--pending`), and runs `dpkg
+  --audit`.
 
 ## Units
 
@@ -1071,12 +1098,9 @@ units when it stops on a conflict) and after the pending marker:
    the rollback removes ("its unit file goes"), while they are active;
 2. disable what the session enabled (before the files: on systemd 255 a
    disable fails once the unit file is gone, `docs/notes.md`);
-3. the file steps, then packages (reinstall, checks);
-4. stop again units of 1. that are active again (a reinstall's
-   postinst started them: "active again after the files"), and units of
-   a package reinstalled from `debs/` that its maintainer scripts
-   started and that were inactive in the state rolled back to ("started
-   by the reinstall, inactive before the session");
+3. the file steps, then the package checks;
+4. stop again units of 1. that are active again (something started
+   them while the files went back: "active again after the files");
 5. `daemon-reload` when unit files or links changed;
 6. `systemctl reset-failed U` for a unit that is failed now, was not
    failed in the state rolled back to (`systemd-before.txt`, or
@@ -1214,9 +1238,6 @@ Limits:
   snapshot to compare with: units are judged by their state now.
 - A reset failed state is not brought back by a rollback of the
   rollback: the unit stays not failed.
-- A unit the rollback's own reinstall starts is stopped only if its
-  package ships it (its `info/*.list`); a reinstall that starts a unit of
-  another package leaves it running.
 - Units named only through `Also=` of an enabled unit, or started as a
   dependency of a named unit, count as not named.
 - Template instances (`foo@bar.service`) are handled by name like other
@@ -1534,8 +1555,6 @@ what it leaves as it is and what it does not cover.
   unsaved system file ("original not saved"). A package file put back
   from the package archive (Packages) runs no script and no trigger, so
   nothing rewrites such a file from the files the rollback put back.
-- Without the binary, a rollback with reinstalls is not verified again
-  after its reboot (`rollback.sh` -> After a reinstall).
 - After a rollback `rollback.sh` finished, a later rollback treats paths
   the script changed in its last few milliseconds (the coarse-clock
   window before its end) as changed after it: conflicts there are

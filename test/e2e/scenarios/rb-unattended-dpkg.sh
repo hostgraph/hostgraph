@@ -23,7 +23,7 @@ rc=0; nsrb "$TX" --unattended expired > "$S/rb.out" 2>&1 || rc=$?
 cat "$S/rb.out"
 [ $rc = 4 ] || die "exit $rc, want 4"
 ! nsrun nft list table inet hgd > /dev/null 2>&1 || die "the network did not go back"
-grep -q "^packages: the package database changed after the session (/var/lib/dpkg/status): the package steps and the files they cover were skipped, nothing was reinstalled$" "$S/rb.out" || die "the package conflict is not reported"
+grep -q "^packages: the package database changed after the session (/var/lib/dpkg/status): the package steps and the files they cover were skipped$" "$S/rb.out" || die "the package conflict is not reported"
 [ "$(dpkg-query -W -f '${Version}' hostgraph-testpkg)" = 2.0 ] || die "the package changed"
 RID=$(ls "$STATE/tx" | LC_ALL=C sort | tail -n 1)
 python3 - "$STATE/tx/$RID/meta.json" <<'PY' || die "meta.json"

@@ -143,9 +143,6 @@ pub const Units = struct {
     acts: []const UnitAct = &.{},
     /// Report lines: unit changes left as they are (D6).
     left: []const []const u8 = &.{},
-    /// Units active in the state the rollback goes back to: a unit a
-    /// reinstall starts that is not among them is stopped again.
-    base_active: []const []const u8 = &.{},
 };
 
 /// A unit name safe unquoted in the script (systemd escapes the rest).
@@ -392,9 +389,6 @@ const Gen = struct {
         const u = g.o.units orelse Units{ .boot_id = boot };
         try g.assign("S_BOOT", if (u.boot_id.len > 0) u.boot_id else boot, "\n");
         try g.print("U_RELOAD={d}\n", .{@intFromBool(u.reload)});
-        var ba: std.ArrayList(u8) = .empty;
-        for (u.base_active) |x| if (unitName(x)) try ba.print(g.a, " {s}", .{x});
-        try g.assign("U_BASE", if (ba.items.len > 0) ba.items[1..] else "", "\n");
         var lines: std.ArrayList(u8) = .empty;
         for (u.left) |l| try lines.print(g.a, "{s}\n", .{l});
         try g.assign("U_LEFT", lines.items, "\n");

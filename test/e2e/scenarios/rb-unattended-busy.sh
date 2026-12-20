@@ -36,7 +36,7 @@ cat "$S/rb1.out"
 [ $rc = 4 ] || die "1: exit $rc, want 4"
 [ "$(cat "$D/a.conf")" = a1 ] || die "1: the file outside the package is not back"
 dpkg-query -W -f '${Status}' hostgraph-testpkg 2>/dev/null | grep -q 'install ok installed' || die "1: the package was changed while dpkg's lock was held"
-grep -q "^packages: dpkg or apt is running (pid $HOLD holds /var/lib/dpkg/lock-frontend): the package steps and the files they cover were left, nothing was reinstalled; \`hostgraph rollback ${TX##*-}\` finishes the package part once it is done$" "$S/rb1.out" || die "1: the left package part is not reported"
+grep -q "^packages: dpkg or apt is running (pid $HOLD holds /var/lib/dpkg/lock-frontend): the package steps and the files they cover were left; \`hostgraph rollback ${TX##*-}\` finishes the package part once it is done$" "$S/rb1.out" || die "1: the left package part is not reported"
 RID=$(ls "$STATE/tx" | LC_ALL=C sort | tail -n 1)
 python3 - "$STATE/tx/$RID/meta.json" <<'PY' || die "1: meta.json"
 import json, sys

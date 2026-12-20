@@ -949,9 +949,7 @@ pub fn scriptUnits(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan,
         // that each unit is active), as in afterPhase.
         for (scriptRestarts(&pp, m, p)) |c| acts.append(a, .{ .verb = "restart", .unit = c.unit, .reason = c.why, .pre = false, .runtime = c.rc_only }) catch {};
     }
-    var ba: std.ArrayList([]const u8) = .empty;
-    if (pp.base) |b| for (b.units) |u| if (systemd.actedType(u.name) and u.isActive()) ba.append(a, u.name) catch {};
-    return .{ .boot_id = boot, .reload = pp.plan.reload, .acts = acts.items, .left = left.items, .base_active = ba.items };
+    return .{ .boot_id = boot, .reload = pp.plan.reload, .acts = acts.items, .left = left.items };
 }
 
 const own_why = "its unit file or a drop-in changed";

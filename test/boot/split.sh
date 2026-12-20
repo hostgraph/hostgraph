@@ -80,6 +80,19 @@
 #           plan), a reboot each; B3: forced again after both reboots: no
 #           third, exit 4, the marker removed, a person is needed
 #           (reason=limit); the test sshd still answers.
+#   pkg:    a session upgrades hostgraph-testpkg 1.0 -> 2.0 with big.bin
+#           over --max-copy-size (D24: the 1.0 .deb kept, big.bin's member
+#           recorded); its unattended rollback is crashed before its first
+#           action. B1: the early part puts the other files and dpkg's
+#           database back and leaves big.bin to the late part (no reboot
+#           by the early part); the late part takes big.bin from the
+#           member ("restored from the package archive") and reboots; B2:
+#           clean, 1.0, big.bin the 1.0 file.
+#   pkg-nobin: as pkg, the rollback run from a copy of the binary that is
+#           deleted (with the boot unit's copy) once the marker exists:
+#           B1's late unit runs rollback.sh --pending --at-boot, which
+#           stages big.bin's member with dpkg-deb and tar and wants the
+#           reboot (exit 6); B2: its rerun finds everything done.
 #   guard-test: as ssh, the guard's count at 4: B1 holds both boot units
 #           (nothing resumed, the marker stays; `cleanup` removes it).
 #   reload: a session adds a Banner to the test sshd's config, changed
@@ -121,6 +134,13 @@ listening() { ss -Hltn "sport = :$1" | grep -q .; }
 
 cleanup() {
     pkill -f "hgt-split-hold" 2> /dev/null || true
+    if dpkg-query -W -f '${db:Status-Status}' hostgraph-testpkg 2> /dev/null | grep -q .; then
+        systemctl stop hostgraph-testpkg.service > /dev/null 2>&1 || true
+        dpkg --purge hostgraph-testpkg > /dev/null 2>&1 || true
+        rm -f /var/cache/apt/archives/hostgraph-testpkg_*.deb /var/mail/hostgraph-testpkg
+        local f
+        for f in "$W"/accounts/*; do [ -e "$f" ] && cat "$f" > "/etc/${f##*/}"; done
+    fi
     systemctl stop $SVC $SOCK $FW $RW $SW > /dev/null 2>&1 || true
     systemctl unmask $SOCK > /dev/null 2>&1 || true
     systemctl disable $SOCK $FW $RW $SW $GUARD > /dev/null 2>&1 || true
@@ -207,6 +227,53 @@ GUARD
     printf '[Unit]\nDescription=Hostgraph test: boot-loop guard\nDefaultDependencies=no\nAfter=local-fs.target\nBefore=hostgraph-recover.service hostgraph-recover-late.service sysinit.target\n[Service]\nType=oneshot\nExecStart=/bin/sh %s\n[Install]\nWantedBy=sysinit.target\n' "$W/guard.sh" > $UL/$GUARD
     systemctl daemon-reload
     systemctl enable $GUARD 2> /dev/null || die "cannot enable $GUARD"
+}
+
+# pkg, pkg-nobin: hostgraph-testpkg 1.0 installed, then upgraded to 2.0
+# in a session with big.bin over the copy limit (the 1.0 .deb in apt's
+# cache: session end keeps it).
+prep_pkg() {
+    dpkg-query -W -f '${db:Status-Status}' hostgraph-testpkg 2> /dev/null | grep -q . && die "hostgraph-testpkg is known to dpkg"
+    mkdir -p "$W/accounts"
+    local f
+    for f in passwd group shadow gshadow passwd- group- shadow- gshadow- subuid subgid; do
+        [ -e "/etc/$f" ] && cp -a "/etc/$f" "$W/accounts/$f"
+    done
+    bash /root/hostgraph/test/e2e/pkg/build.sh "$W/pkg" > "$W/pkg-build.log" 2>&1 || { cat "$W/pkg-build.log"; die "building the test package"; }
+    dpkg -i "$W/pkg/hostgraph-testpkg_1.0_all.deb" > /dev/null || die "installing 1.0"
+    systemctl stop hostgraph-testpkg.service
+    sha256sum < /usr/share/hostgraph-testpkg/big.bin | cut -c1-64 > "$W/bigsha"
+    cp "$W/pkg/hostgraph-testpkg_1.0_all.deb" /var/cache/apt/archives/
+    "$HG" trace --state-dir "$ST" --max-copy-size 1048576 -- dpkg -i --force-confold "$W/pkg/hostgraph-testpkg_2.0_all.deb" > "$W/session.out" 2>&1 || { cat "$W/session.out"; die "session"; }
+    systemctl stop hostgraph-testpkg.service
+    rm -f /var/cache/apt/archives/hostgraph-testpkg_1.0_all.deb
+    [ "$(dpkg-query -W -f '${Version}' hostgraph-testpkg)" = 2.0 ] || die "not upgraded"
+    python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); [d]=m["packages"]["debs"]; assert d["deb"] and d["members"][0]["sha256"], d' "$ST/tx/$(ls "$ST/tx" | sort | tail -n 1)/meta.json" || die "no member recorded"
+}
+
+# pkg-nobin: as crash_rollback, from a copy of the binary deleted (with
+# the boot unit's copy) once the pending marker exists; the failpoint
+# waits for that.
+crash_rollback_nobin() {
+    local tx i; tx=$(ls "$ST/tx" | sort | tail -n 1)
+    echo "$tx" > "$W/tx"
+    cat /proc/sys/kernel/random/boot_id > "$W/arm_boot"
+    mkdir -p "$W/bin"
+    cp "$HG" "$W/bin/hostgraph"
+    sync
+    setsid bash -c '"$@" > '"$W"'/rb.out 2>&1' rb "$W/bin/hostgraph" rollback --state-dir "$ST" "$tx" --unattended expired --test-crash-at before-units --test-crash-mode sysrq --test-crash-wait "$W/nobin.removed" < /dev/null > /dev/null 2>&1 &
+    for i in $(seq 2000); do
+        grep -lqx "state_dir=$ST" /var/lib/hostgraph/pending/* 2> /dev/null && break
+        sleep 0.01
+    done
+    grep -lqx "state_dir=$ST" /var/lib/hostgraph/pending/* 2> /dev/null || die "no pending marker appeared"
+    rm -f "$W/bin/hostgraph" /var/lib/hostgraph/bin/hostgraph
+    sync "$W/bin" /var/lib/hostgraph/bin
+    echo removed > "$W/nobin.removed"
+    sync "$W/nobin.removed"
+    sleep 30
+    echo "still up: the crash did not happen"; cat "$W/rb.out"
+    exit 1
 }
 
 crash_rollback() { # ARGS...: the unattended rollback of the newest session, crashed before its first action
@@ -389,6 +456,14 @@ SW
         nft list table inet hgtfw > /dev/null || die "the session's unit did not load the table"
         crash_rollback
         ;;
+    pkg)
+        prep_pkg
+        crash_rollback
+        ;;
+    pkg-nobin)
+        prep_pkg
+        crash_rollback_nobin
+        ;;
     netplan | netplan-slow)
         command -v netplan > /dev/null && [ -x /usr/lib/systemd/system-generators/netplan ] || die "no netplan generator"
         ip link show $DUMMY > /dev/null 2>&1 && die "$DUMMY exists before the test"
@@ -402,7 +477,7 @@ SW
         "$HG" trace --state-dir "$ST" -- sh -c "install -m 600 $W/np.yaml $NP" > "$W/session.out" 2>&1 || { cat "$W/session.out"; die "session"; }
         if [ $what = netplan ]; then crash_rollback; else crash_rollback --test-crash-at early-slow:80000; fi
         ;;
-    *) die "arm ssh|fw|hang-slow|hang-kill|hang-held|recheck-session|recheck-other|stopwrite|guard-test|mask|netplan|netplan-slow" ;;
+    *) die "arm ssh|fw|hang-slow|hang-kill|hang-held|recheck-session|recheck-other|stopwrite|guard-test|mask|netplan|netplan-slow|pkg|pkg-nobin" ;;
     esac
     ;;
 next)
@@ -534,6 +609,20 @@ check)
         journalctl -b -u $GUARD -o cat --no-pager | grep -q "Hostgraph's boot units held" || { echo "no guard line in this boot"; bad=1; }
         listening 2223 || { echo "2223 not listening (nothing should have been rolled back)"; bad=1; }
         ;;
+    pkg | pkg-nobin)
+        BIG=/usr/share/hostgraph-testpkg/big.bin
+        [ "$(sha256sum < $BIG | cut -c1-64)" = "$(cat "$W/bigsha")" ] || { echo "big.bin is not the 1.0 file"; bad=1; }
+        [ "$(dpkg-query -W -f '${Version} ${db:Status-Status}' hostgraph-testpkg)" = "1.0 installed" ] || { echo "hostgraph-testpkg: $(dpkg-query -W -f '${Version} ${db:Status-Status}' hostgraph-testpkg), want 1.0 installed"; bad=1; }
+        dpkg --verify hostgraph-testpkg | grep -q "$BIG\$" && { echo "dpkg --verify reports big.bin"; bad=1; }
+        recover_log "$B1" | grep -qx "  $BIG  (hostgraph-testpkg 1.0)" || { echo "B1: big.bin not listed as restored from the package archive"; bad=1; }
+        if [ $what = pkg ]; then
+            recover_log "$B1" | grep -q "package files from kept .debs are put back in the late part" || { echo "B1: the early part did not leave big.bin to the late part"; bad=1; }
+            [ "$(stat -c %h $BIG)" = 1 ] || { echo "big.bin has $(stat -c %h $BIG) links"; bad=1; }
+        else
+            [ -e "$ST/tx/$RID/completed" ] || { echo "no completed file (rollback.sh did not finish it)"; bad=1; }
+            recover_log "$B1" | grep -q "rollback.sh" || { echo "B1: the late unit did not run rollback.sh"; bad=1; }
+        fi
+        ;;
     netplan | netplan-slow)
         [ ! -e $NP ] || { echo "$NP is still there"; bad=1; }
         echo "  B1: networkd lines: $(journalctl -b "${B1//-/}" -u systemd-networkd.service -o cat --no-pager | grep -c .); lines naming $DUMMY: $(journalctl -b "${B1//-/}" -o cat --no-pager | grep -c "$DUMMY")"
@@ -603,6 +692,6 @@ cleanup)
     cleanup
     ;;
 *)
-    die "usage: split.sh arm ssh|fw|mask|netplan|netplan-slow|hang-slow|hang-kill|hang-held|recheck-session|recheck-other | ready | check | next | reload | cleanup"
+    die "usage: split.sh arm ssh|fw|mask|netplan|netplan-slow|hang-slow|hang-kill|hang-held|recheck-session|recheck-other|pkg|pkg-nobin | ready | check | next | reload | cleanup"
     ;;
 esac
