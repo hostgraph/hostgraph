@@ -55,6 +55,21 @@ its decision is restarted by systemd (1 s); the new one finds `expired`
 and rolls back. Tested by `try-decision-kill`; `try-race` runs 200
 rounds of `confirm` started at the deadline.
 
+**At boot.** A `try` armed in an earlier boot (cut by a crash or a
+reboot: its marker's `boot` is not this one) is the boot units'
+(`hostgraph recover --boot`, `--late`; both start when
+`/var/lib/hostgraph/armed` is not empty, as for `pending/`). Under the
+state dir's rollback lock, recover takes the decision (`expired`, by
+"recover (boot)") or follows the one it finds: `confirmed` is followed
+as above (nothing rolled back); `expired` gets its record if try.jsonl
+lacks it, then a rollback (`--unattended boot`) is created with its
+pending marker, durable, and the armed marker removed; the pending
+loop runs it like any interrupted rollback (the boot split, R2'). Its
+end writes `rolled_back` (by recover). A decider of another boot is
+never taken for alive (the decision names its boot). Tested by
+`try-boot` (the marker's boot changed to stand for an earlier one);
+at a real boot by `test/boot/try-crash.sh` (owed).
+
 `confirm --end` (and a root at its prompt) ends the session's root
 before the decision: if the deadline wins meanwhile, the rollback would
 end it the same way (SIGHUP to the root first), so a lost `confirm` has

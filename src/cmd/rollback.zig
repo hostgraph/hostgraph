@@ -587,6 +587,145 @@ fn runningPid(meta: Value) ?i64 {
     return if (hostgraphAlive(pid)) pid else null;
 }
 
+/// recover: for every armed `try` of an earlier boot, the decision
+/// (`expired`, by the boot; a `confirmed` one is followed), the `expired`
+/// record, then a rollback that has not acted yet with its pending
+/// marker (`--unattended boot`): the loop over the pending markers runs it
+/// like any interrupted one. The armed marker goes once that marker is
+/// durable.
+fn armedOfEarlierBoots(gpa: std.mem.Allocator, a: std.mem.Allocator, this_boot: []const u8) void {
+    const tryarm = @import("../try/arm.zig");
+    const tryrec = @import("../try/record.zig");
+    const arming = @import("../try/arming.zig");
+    const names = tryarm.list(a, tryarm.ARMED_DIR) catch return;
+    for (names) |name| {
+        const mk = tryarm.read(a, tryarm.ARMED_DIR, name) catch {
+            sys.stderrPrint("hostgraph: recover: {s}/{s}: unreadable marker; left for a person\n", .{ tryarm.ARMED_DIR, name });
+            continue;
+        };
+        if (std.mem.eql(u8, mk.boot, this_boot)) continue; // this boot's: its watcher's
+        const short = control.shortId(mk.tx);
+        if (!dirExists(a, mk.state_dir, mk.tx)) {
+            sys.stderrPrint("hostgraph: recover: try {s}: {s}/tx/{s} not found; marker kept\n", .{ short, mk.state_dir, mk.tx });
+            continue;
+        }
+        const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ mk.state_dir, mk.tx }) catch continue;
+        const lockfd = switch (tryLock(a, mk.state_dir)) {
+            .held => |fd| fd,
+            else => {
+                out(std.fmt.allocPrint(a, "hostgraph: recover: try {s}: another rollback is running in {s}; left for later\n", .{ short, mk.state_dir }) catch "");
+                continue;
+            },
+        };
+        defer sys.close(lockfd);
+        const d = switch (decision.take(a, txdir, .expired, "recover (boot)") catch |e| {
+            sys.stderrPrint("hostgraph: recover: try {s}: cannot write its decision ({s}, errno {d}); left for later\n", .{ short, @errorName(e), sys.last_errno });
+            continue;
+        }) {
+            .won => |x| x,
+            .lost => |x| x,
+        };
+        if (d.kind == .confirmed) {
+            _ = arming.followConfirmed(a, mk.tx, txdir, d, "recover (boot)");
+            out(std.fmt.allocPrint(a, "hostgraph: recover: try {s} was confirmed at {s} ({s}); nothing to roll back\n", .{ short, d.ts, d.by }) catch "");
+            continue;
+        }
+        const recs = tryrec.readAll(a, txdir) catch &.{};
+        if (tryrec.last(recs, .rolled_back) != null) {
+            _ = tryarm.remove(a, tryarm.ARMED_DIR, mk.tx) catch {};
+            continue;
+        }
+        if (d.kind == .expired and tryrec.last(recs, .expired) == null) {
+            const f = tryrec.Fields.init(a);
+            f.w.fieldStr("by", "recover (boot)") catch {};
+            f.w.fieldStr("why", "armed in an earlier boot, not confirmed") catch {};
+            _ = tryrec.append(a, txdir, .expired, f, true) catch {};
+        }
+        if (pendingOf(a, mk.tx)) |rid| {
+            out(std.fmt.allocPrint(a, "hostgraph: recover: try {s}: rollback {s} is pending\n", .{ short, control.shortId(rid) }) catch "");
+        } else {
+            const rid = beginPending(gpa, a, mk.state_dir, mk.tx, .boot) catch |e| {
+                sys.stderrPrint("hostgraph: recover: try {s}: cannot start its rollback ({s}, errno {d}); marker kept\n", .{ short, @errorName(e), sys.last_errno });
+                continue;
+            };
+            out(std.fmt.allocPrint(a, "hostgraph: recover: try {s} was armed in an earlier boot and not confirmed: rollback {s}\n", .{ short, control.shortId(rid) }) catch "");
+        }
+        _ = tryarm.remove(a, tryarm.ARMED_DIR, mk.tx) catch {};
+    }
+}
+
+/// The pending rollback of transaction `id`, if any.
+fn pendingOf(a: std.mem.Allocator, id: []const u8) ?[]const u8 {
+    const fd = sys.open(PENDING_DIR, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return null;
+    defer sys.close(fd);
+    var buf: [4096]u8 align(8) = undefined;
+    var it = sys.DirIter{ .buf = &buf, .fd = fd };
+    const want = std.fmt.allocPrint(a, "\nrolls_back={s}\n", .{id}) catch return null;
+    while (it.next() catch null) |e| {
+        if (e.name.len == 0 or e.name[0] == '.') continue;
+        const p = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ PENDING_DIR, e.name }, 0) catch continue;
+        var mb: [8192]u8 = undefined;
+        const body = sys.readFile(p, &mb) catch continue;
+        if (std.mem.find(u8, body, want) != null) return a.dupe(u8, e.name) catch null;
+    }
+    return null;
+}
+
+/// A rollback of transaction `id` that has not acted (`planned: false`),
+/// unattended for `ur`, with its pending marker, durable; the session's
+/// rollback.sh written first if it is missing (the marker names it).
+/// Its first run (the loop over the pending markers) plans it.
+fn beginPending(gpa: std.mem.Allocator, a: std.mem.Allocator, state_dir: []const u8, id: []const u8, ur: unattended.Reason) ![]const u8 {
+    var rtx = txmod.Tx{};
+    try rtx.create(state_dir);
+    var uts: sys.Utsname = undefined;
+    sys.uname(&uts);
+    var bb: [64]u8 = undefined;
+    var mw = MetaW{
+        .a = a,
+        .rtx = &rtx,
+        .rolls_back = id,
+        .mode = .stop,
+        .state_dir = state_dir,
+        .start = sys.clockRealtime(),
+        .hostname = a.dupe(u8, cstr(&uts.nodename)) catch "",
+        .kernel = a.dupe(u8, cstr(&uts.release)) catch "",
+        .boot_id = a.dupe(u8, bootId(&bb)) catch "",
+        .os = session.readOsName(a.alloc(u8, 256) catch &.{}),
+        .state_canon = canonicalStateDir(a, &rtx) orelse state_dir,
+        .to = null,
+        .planned = false,
+    };
+    mw.unattended = ur;
+    mw.write();
+    const sh = std.fmt.allocPrintSentinel(a, "{s}/tx/{s}/rollback.sh", .{ mw.state_canon, id }, 0) catch return error.OutOfMemory;
+    var stx: sys.Statx = undefined;
+    if (sys.statx(sys.AT_FDCWD, sh, sys.AT_SYMLINK_NOFOLLOW, &stx)) |_| {} else |_| {
+        if (writeScript(gpa, state_dir, id)) |p| gpa.free(p) else |e|
+            sys.stderrPrint("hostgraph: recover: cannot write {s} ({s}); without the binary this rollback cannot be resumed\n", .{ sh, @errorName(e) });
+    }
+    try writeMarker(a, rtx.id, id, mw.state_canon, .stop, sh, null, ur);
+    return a.dupe(u8, rtx.id);
+}
+
+/// recover: a rollback of a `try` that has finished: `rolled_back` in
+/// try.jsonl (once), the armed marker gone.
+fn tryRolledBack(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, id: []const u8, code: u8) void {
+    const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ state_dir, id }) catch return;
+    if (!isTry(a, txdir)) return;
+    const rm = readMeta(a, state_dir, rid) orelse return;
+    const st = Value.str(rm.get("status")) orelse "";
+    if (!std.mem.eql(u8, st, "finished") and !std.mem.eql(u8, st, "incomplete")) return;
+    const tryrec = @import("../try/record.zig");
+    const f = tryrec.Fields.init(a);
+    f.w.fieldInt("exit_code", code) catch {};
+    f.w.fieldStr("by", "recover") catch {};
+    f.w.fieldStr("rollback", rid) catch {};
+    _ = tryrec.appendUnless(a, txdir, .rolled_back, f, true, &.{.rolled_back}) catch {};
+    const tryarm = @import("../try/arm.zig");
+    _ = tryarm.remove(a, tryarm.ARMED_DIR, id) catch {};
+}
+
 /// The state dir's rollback lock (`<state dir>/rollback.lock`, flock),
 /// without waiting: one rollback at a time per state dir.
 const Lock = union(enum) { held: sys.fd_t, busy, failed: []const u8 };
@@ -3483,7 +3622,9 @@ pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
         \\Before=sysinit.target shutdown.target systemd-sysctl.service systemd-tmpfiles-setup.service
         \\Before=network-pre.target ufw.service nftables.service netfilter-persistent.service iptables.service ip6tables.service ipset.service
         \\Conflicts=shutdown.target
-        \\ConditionDirectoryNotEmpty={s}
+        \\# A pending rollback, or an armed try of an earlier boot (either).
+        \\ConditionDirectoryNotEmpty=|{s}
+        \\ConditionDirectoryNotEmpty=|/var/lib/hostgraph/armed
         \\# Boot with hostgraph.norecover on the kernel command line (GRUB: e,
         \\# append it to the linux line) to skip this; the marker stays, run
         \\# 'hostgraph recover' later. docs/rollback.md.
@@ -3529,7 +3670,8 @@ pub fn lateUnitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
         \\After=basic.target
         \\Before=shutdown.target
         \\Conflicts=shutdown.target
-        \\ConditionDirectoryNotEmpty={s}
+        \\ConditionDirectoryNotEmpty=|{s}
+        \\ConditionDirectoryNotEmpty=|/var/lib/hostgraph/armed
         \\ConditionKernelCommandLine=!hostgraph.norecover
         \\
         \\[Service]
@@ -3785,6 +3927,13 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             return EXIT_USAGE;
         }
     }
+    // An armed `try` of an earlier boot (cut by a crash or a reboot): its
+    // decision, then a pending rollback for the loop below (both boot
+    // parts, invariant 5).
+    {
+        var bb0: [64]u8 = undefined;
+        armedOfEarlierBoots(gpa, a, bootId(&bb0));
+    }
     var names: std.ArrayList([]const u8) = .empty;
     if (sys.open(PENDING_DIR, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0)) |fd| {
         defer sys.close(fd);
@@ -3927,6 +4076,7 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         const o = Opts{ .state_dir = a.dupe(u8, state_dir.?) catch continue, .tx = a.dupe(u8, tx.?) catch continue, .mode = mode, .resume_only = true, .boot = bmode, .lock_fd = lockfd, .deadline_ns = if (bmode == .early) early_deadline else 0, .test_early_steps = test_early_steps, .boot_out = if (bmode != .none) &bo else null };
         var code = runOne(gpa, o, envp);
         term_mark.armed = false;
+        tryRolledBack(a, o.state_dir, name, o.tx.?, code);
         if (bo.wants) wanting.append(a, .{ .state_dir = o.state_dir, .rid = a.dupe(u8, name) catch continue, .tx = o.tx.?, .requested = bo.requested }) catch {};
         if (bo.needs_late) need_late_now = true;
         if (code == EXIT_REBOOT) code = EXIT_OK;

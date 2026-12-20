@@ -29,6 +29,9 @@ pub const Decision = struct {
     /// The decider's start (`/proc/PID/stat` field 22): a follower leaves
     /// the rest to a decider that still runs.
     start_ticks: u64 = 0,
+    /// The decider's boot: in another boot it is gone, whatever runs
+    /// under its pid now.
+    boot: []const u8 = "",
 };
 
 pub const Outcome = union(enum) {
@@ -39,7 +42,7 @@ pub const Outcome = union(enum) {
 };
 
 pub fn format(a: std.mem.Allocator, d: Decision) ![]u8 {
-    return std.fmt.allocPrint(a, "kind={s}\nts={s}\nby={s}\npid={d}\nstart_ticks={d}\n", .{ @tagName(d.kind), d.ts, d.by, d.pid, d.start_ticks });
+    return std.fmt.allocPrint(a, "kind={s}\nts={s}\nby={s}\npid={d}\nstart_ticks={d}\nboot={s}\n", .{ @tagName(d.kind), d.ts, d.by, d.pid, d.start_ticks, d.boot });
 }
 
 pub fn parse(body: []const u8) ?Decision {
@@ -59,11 +62,27 @@ pub fn parse(body: []const u8) ?Decision {
             d.by = v;
         } else if (std.mem.eql(u8, k, "pid")) {
             d.pid = std.fmt.parseInt(i64, v, 10) catch 0;
+        } else if (std.mem.eql(u8, k, "boot")) {
+            d.boot = v;
         } else if (std.mem.eql(u8, k, "start_ticks")) {
             d.start_ticks = std.fmt.parseInt(u64, v, 10) catch 0;
         }
     }
     return if (have_kind) d else null;
+}
+
+fn thisBoot() []const u8 {
+    const S = struct {
+        var buf: [64]u8 = undefined;
+    };
+    return std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &S.buf) catch "", "\n");
+}
+
+/// The decider still runs: same boot, same pid and start.
+pub fn deciderAlive(d: Decision) bool {
+    if (d.pid <= 0 or d.start_ticks == 0) return false;
+    if (d.boot.len > 0 and !std.mem.eql(u8, d.boot, thisBoot())) return false;
+    return @import("watch.zig").sameProcess(@intCast(d.pid), d.start_ticks);
 }
 
 /// The decision of the `try` in `txdir`, if one was made, made durable
@@ -103,7 +122,7 @@ pub fn take(a: std.mem.Allocator, txdir: []const u8, kind: Kind, by: []const u8)
     }
     var tb: [24]u8 = undefined;
     const now = sys.clockRealtime();
-    const d: Decision = .{ .kind = kind, .ts = try a.dupe(u8, json.formatTs(&tb, now.sec, now.nsec)), .by = by, .pid = sys.getpid(), .start_ticks = @import("arming.zig").selfStartTicks() };
+    const d: Decision = .{ .kind = kind, .ts = try a.dupe(u8, json.formatTs(&tb, now.sec, now.nsec)), .by = by, .pid = sys.getpid(), .start_ticks = @import("arming.zig").selfStartTicks(), .boot = try a.dupe(u8, thisBoot()) };
     var nb: [64]u8 = undefined;
     const tmp = sys.bufPrintZ(&nb, ".decision.{d}.tmp", .{sys.getpid()});
     {

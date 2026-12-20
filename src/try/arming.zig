@@ -273,7 +273,7 @@ fn writeEtcUnit(a: std.mem.Allocator, name: []const u8, text: []const u8) !void 
 /// then does nothing (false), and whoever comes next finds the decision
 /// again if that `confirm` dies.
 pub fn followConfirmed(a: std.mem.Allocator, txid: []const u8, txdir: []const u8, d: decision.Decision, who: []const u8) bool {
-    if (d.pid > 0 and d.start_ticks > 0 and watch.sameProcess(@intCast(d.pid), d.start_ticks)) return false;
+    if (decision.deciderAlive(d)) return false;
     const f = record.Fields.init(a);
     f.w.fieldStr("by", d.by) catch {};
     f.w.fieldStr("decided_at", d.ts) catch {};
