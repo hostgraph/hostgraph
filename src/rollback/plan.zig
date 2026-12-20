@@ -1370,7 +1370,9 @@ pub fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p:
     };
     if (m.data_version < 2) try out.appendSlice(gpa, "recorded without directory times (rollback_data 1): directories whose entries changed keep the time of the rollback\n");
     var tb: [64]u8 = undefined;
-    if (!m.has_final) try out.print(gpa, "the session did not end cleanly (no final events): changes from seq {d} ({s}) on are judged by identity and ctime\n", .{ m.last_seq, localTs(&tb, zone, m.last_ts) });
+    if (!m.has_final) if (m.end_note) |n| {
+        try out.print(gpa, "the session did not end cleanly (no final events): its end is {s}; changes after it are conflicts\n", .{n});
+    } else try out.print(gpa, "the session did not end cleanly (no final events): changes from seq {d} ({s}) on are judged by identity and ctime\n", .{ m.last_seq, localTs(&tb, zone, m.last_ts) });
 }
 
 /// What every rollback leaves different from before the session, printed

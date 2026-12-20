@@ -28,6 +28,7 @@ const txpkg = @import("../pkg/txpkg.zig");
 const debs = @import("../pkg/debs.zig");
 const dpkg = @import("../pkg/dpkg.zig");
 const decision = @import("../try/decision.zig");
+const sessend = @import("../rollback/sessend.zig");
 const userinfo = @import("../userinfo.zig");
 const model = @import("../rollback/model.zig");
 const riskzone = @import("../risk/zone.zig");
@@ -505,6 +506,69 @@ fn waitFinished(a: std.mem.Allocator, txdir: []const u8, pidfd: sys.fd_t, ms: i3
         if (n > 0) return true;
         left -= 100;
     }
+}
+
+fn bootId(buf: *[64]u8) []const u8 {
+    return std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", buf) catch "", "\n");
+}
+
+fn tsNs(t: sys.timespec) i64 {
+    return @as(i64, t.sec) * 1_000_000_000 + t.nsec;
+}
+
+/// The session's end E as of now (cases `stopped`), or this boot's start
+/// (case `boot`).
+fn endNow(a: std.mem.Allocator, c: sessend.Case) sessend.Rec {
+    var bb: [64]u8 = undefined;
+    const rt = tsNs(sys.clockRealtime());
+    const bt = tsNs(sys.clockBoottime());
+    const boot = a.dupe(u8, bootId(&bb)) catch "";
+    return if (c == .boot) .{ .case = .boot, .rt_ns = rt - bt, .bt_ns = 0, .boot = boot } else .{ .case = c, .rt_ns = rt, .bt_ns = bt, .boot = boot };
+}
+
+fn readSessionEnd(a: std.mem.Allocator, rdir: []const u8) ?sessend.Rec {
+    const body = view.readAll(a, std.fmt.allocPrint(a, "{s}/" ++ sessend.NAME, .{rdir}) catch return null, 4096) catch return null;
+    return sessend.parse(body);
+}
+
+/// `<rollback txdir>/session_end`, durable (temp, fsync, rename, fsync of
+/// the directory).
+fn writeSessionEnd(a: std.mem.Allocator, dirfd: sys.fd_t, r: sessend.Rec) !void {
+    const body = try sessend.format(a, r);
+    const tmp = "." ++ sessend.NAME ++ ".tmp";
+    {
+        const fd = try sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0o600);
+        defer sys.close(fd);
+        try sys.writeAll(fd, body);
+        try sys.fsync(fd);
+    }
+    try sys.renameat(dirfd, tmp, dirfd, sessend.NAME);
+    try sys.fsync(dirfd);
+}
+
+/// E for a session without `final` events: recorded by this rollback
+/// (an earlier run's stop, or its first pass in a later boot), else case
+/// 3 now if the session's boot is over, else none (case 4). Sets the
+/// run's threshold and the report's note.
+fn sessionEnd(a: std.mem.Allocator, m: *model.Model, r: *exec.Run, rdir: ?[]const u8, zone: anytype) ?sessend.Rec {
+    if (m.has_final) return null;
+    var bb: [64]u8 = undefined;
+    const now_boot = bootId(&bb);
+    var rec: ?sessend.Rec = if (rdir) |d| readSessionEnd(a, d) else null;
+    if (rec == null) {
+        const sboot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
+        if (sboot.len > 0 and now_boot.len > 0 and !std.mem.eql(u8, sboot, now_boot)) rec = endNow(a, .boot);
+    }
+    const e = rec orelse return null;
+    const thr = sessend.threshold(e, tsNs(sys.clockRealtime()), tsNs(sys.clockBoottime()), now_boot);
+    r.end_ns = thr;
+    var fb: [24]u8 = undefined;
+    var lb: [64]u8 = undefined;
+    const when = planmod.localTs(&lb, zone, json.formatTs(&fb, @divFloor(thr, 1_000_000_000), @mod(thr, 1_000_000_000)));
+    const w = a.dupe(u8, when) catch "?";
+    m.end_note = std.fmt.allocPrint(a, "{s} ({s})", .{ w, sessend.why(e.case) }) catch null;
+    r.end_conflict = std.fmt.allocPrint(a, "changed after the session's end ({s}: {s})", .{ w, sessend.why(e.case) }) catch r.end_conflict;
+    return e;
 }
 
 fn markRollbackStarted(txdir: []const u8) void {
@@ -1030,6 +1094,9 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         if (planned(u.meta)) keepTimesDecisions(&r, p, u.meta);
     }
 
+    // The session's end E without `final` events (sessend.zig): recorded
+    // by this rollback's earlier run, or the session's boot is over.
+    r.end_rec = sessionEnd(a, m, &r, if (unfinished) |u| std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, u.id }) catch null else null, r.zone);
     // Before the stop (step 3): conflicts a process still running may have
     // caused are provisional, judged again after the stop.
     if (lo) |l| r.running = runningMask(a, m, l);
@@ -1436,6 +1503,18 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
         if (res.killed) "; the rest killed after 10 s (cgroup.kill)" else "",
         if (!res.empty) "; processes are still in the cgroup" else "",
     }) catch "");
+    // The session's end E (sessend.zig, case 2): the cgroup emptied by
+    // this stop, durable before anything else, the supervisor's kill
+    // included. Not emptied: no case 2; E is case 3 or 4, and what the
+    // processes still there hold open is judged as theirs (provisional
+    // conflicts).
+    if (res.empty) {
+        const se = endNow(a, .stopped);
+        writeSessionEnd(a, rtx.dirfd, se) catch |err|
+            sys.stderrPrint("hostgraph: cannot write {s}/" ++ sessend.NAME ++ " ({s}, errno {d}): the session's end falls back to its last event\n", .{ rtx.dir, @errorName(err), sys.last_errno });
+        mw.session_end = se;
+        mw.write();
+    } else say("  the cgroup did not empty: the session's end is not this stop (its last event, or the end of its boot)\n");
     // Unattended (a deadline, a failed check, the boot): bounded. The
     // supervisor gets SESSION_END_MS to finish the record (`finished`:
     // its `final` events are durable; what comes after, the .debs and
@@ -2014,6 +2093,10 @@ const MetaW = struct {
     /// An unattended rollback killed the session's supervisor after
     /// SESSION_END_MS (`supervisor_killed`, adopted on resume).
     supervisor_killed: bool = false,
+    /// The session's end E (sessend.zig): what set it, and the instant
+    /// for cases `stopped` and `boot` (adopted on resume).
+    session_end_case: ?sessend.Case = null,
+    session_end: ?sessend.Rec = null,
     /// Unattended (D17): `unattended: {reason, at, accounts}`; `at` stays
     /// the first run's.
     unattended: ?unattended.Reason = null,
@@ -2139,6 +2222,17 @@ const MetaW = struct {
             try w.endArray();
         } else try w.fieldBool("planned", false);
         if (mw.supervisor_killed) try w.fieldBool("supervisor_killed", true);
+        if (mw.session_end_case orelse (if (mw.session_end) |e| e.case else null)) |c| {
+            try w.key("session_end");
+            try w.beginObject();
+            try w.fieldStr("case", @tagName(c));
+            if (mw.session_end) |e| {
+                var eb: [24]u8 = undefined;
+                try w.fieldStr("at", json.formatTs(&eb, @divFloor(e.rt_ns, 1_000_000_000), @mod(e.rt_ns, 1_000_000_000)));
+                try w.fieldStr("boot", e.boot);
+            }
+            try w.endObject();
+        }
         if (mw.end) |e| try w.fieldStr("end", json.formatTs(&tb, e.sec, e.nsec)) else try w.fieldNull("end");
         if (mw.exit_code) |c| try w.fieldInt("exit_code", c) else try w.fieldNull("exit_code");
         try w.key("user");
@@ -2400,6 +2494,12 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         dt.append(a, i) catch {};
     };
     mw.dir_times = dt.items;
+    // The session's end E: case 3 recorded on the first pass in a later
+    // boot (case 2 by the stop already), before the first action.
+    mw.session_end_case = if (m.has_final) .finals else if (r.end_rec) |e| e.case else .last_event;
+    mw.session_end = r.end_rec;
+    if (r.end_rec) |e| if (readSessionEnd(a, rtx.dir) == null) writeSessionEnd(a, rtx.dirfd, e) catch |err|
+        sys.stderrPrint("hostgraph: cannot write {s}/" ++ sessend.NAME ++ " ({s}, errno {d}): a resume would decide the session's end again\n", .{ rtx.dir, @errorName(err), sys.last_errno });
     mw.write();
     // The same decision for rollback.sh --pending (the boot unit without
     // the binary), durable before the marker that sends it there.

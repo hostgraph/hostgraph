@@ -277,6 +277,61 @@ While it runs, `/var/lib/hostgraph/pending/<rollback txid>` names it
 binary. The marker is durable before the first action and removed after
 verification.
 
+## The session's end
+
+A rollback compares what it finds with where the session left each
+object. With `final` events (session end finished) that is exact. Without
+them, the rollback needs **the session's end E**: the earliest instant
+after which no process of the session could write, as far as it can
+prove it (`src/rollback/sessend.zig`). In order:
+
+1. **`finals`**: session end finished; its `final` events are the end
+   state, no instant needed.
+2. **`stopped`**: this rollback emptied the session's cgroup (the stop
+   of what the session left running, also an unattended rollback's stop
+   of the whole session): that instant, in `<rollback txdir>/session_end`
+   and meta.json, durable before anything else, the supervisor's kill
+   included.
+3. **`boot`**: the session's boot is over (its boot id differs): the
+   start of the first later boot in which the rollback ran, recorded on
+   that pass (by the binary, or by `rollback.sh --pending`) and kept on
+   resume and across the boot split's reboots.
+4. **`last_event`**: none of these: the session's last event (a crashed
+   session in its own boot; `rollback.sh` run by hand, which keeps no
+   record).
+
+A change (ctime) before E is the session's: the object is as the
+session left it. A change after E is a conflict, judged as any other
+(D17 in the unattended path: access objects forced, the rest skipped;
+a person's rollback: refused, `--skip-conflicts`, `--force`). One rule
+for both. The rollback's meta.json (`session_end: {case, at, boot}`) and
+its report ("its end is TS (what set it); changes after it are
+conflicts") say which case set E.
+
+- **The cgroup does not empty in its time** (processes `cgroup.kill`
+  does not end within 5 s: uninterruptible sleep): case 2 does not apply.
+  E is case 3 or 4; what those processes hold open for writing, or have
+  an event on, is a provisional conflict (theirs), so it is not put
+  back. An unattended rollback then kills the supervisor after its 30 s
+  as before, the session judged by its last event.
+- **A boot in which no rollback ran** between the session's boot and the
+  rollback's counts as the session's in case 3: what changed in it is
+  before E. At boot (`hostgraph-recover.service`) that boot is the next
+  one; a person's rollback of a crashed session days later takes the
+  boots between as the session's.
+- **Clock steps.** File times come from CLOCK_REALTIME, which a person
+  or NTP can step; E is recorded with its CLOCK_BOOTTIME and boot id.
+  Within E's boot, a step back since E (REALTIME - BOOTTIME smaller) moves
+  E back by the step; a step forward changes nothing. In a later boot, E
+  is at most that boot's start on its own clock (a boot whose clock is
+  behind E). So a step makes changes conflicts, never the session's: the
+  error falls on the side of a skip. Not seen: a step back and forward
+  again within one boot between E and the rollback (only the net offset
+  is compared), and a step in a boot between E's and the rollback's.
+  `rollback.sh` reads BOOTTIME from `/proc/uptime` (10 ms) and moves E a
+  further 10 ms back. The ctime comparison keeps its window (a change
+  within the coarse clock's resolution before E is a conflict too).
+
 ## What the session left running
 
 A session whose command has exited but whose cgroup still holds

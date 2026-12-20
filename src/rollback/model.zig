@@ -326,6 +326,10 @@ pub const Model = struct {
     partial_tail: bool = false,
     /// The session ended cleanly: there are `final` events.
     has_final: bool = false,
+    /// Set by the rollback when the session's end E is proven without
+    /// `final` events (sessend.zig, cases 2 and 3): its time and what set
+    /// it, for the report.
+    end_note: ?[]const u8 = null,
     /// Seq and timestamp of the last event before the `final` events (any
     /// op: exec and step markers count).
     last_seq: u64 = 0,

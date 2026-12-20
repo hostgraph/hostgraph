@@ -759,6 +759,13 @@ pub fn coarseResolutionNs() i64 {
     return ts.sec * 1_000_000_000 + ts.nsec;
 }
 
+/// CLOCK_BOOTTIME (7): since boot, suspend included.
+pub fn clockBoottime() timespec {
+    var ts: timespec = undefined;
+    _ = linux.syscall2(.clock_gettime, 7, @intFromPtr(&ts));
+    return ts;
+}
+
 pub fn clockMonotonic() timespec {
     var ts: timespec = undefined;
     _ = linux.syscall2(.clock_gettime, 1, @intFromPtr(&ts));

@@ -737,7 +737,9 @@ final_differs() {
 		return 0
 	fi
 	expr "x$S_CT" \>= "x$CT_THR" >/dev/null || return 1
-	if [ "$ATEND" = 1 ]; then
+	if [ $END_SET = 1 ]; then
+		WHY="changed after the session's end ($END_WHY)"
+	elif [ "$ATEND" = 1 ]; then
 		WHY="changed at or after the session's last event, which changed it too (cannot tell which; --force if it was the session)"
 	else
 		WHY="changed after the session's last event"
@@ -1359,7 +1361,11 @@ decide_times() {
 				elif [ "$HAS_FINAL" = 1 ]; then
 					_dt_why="its state at session end is not recorded; its times are kept"
 				elif expr "x$S_CT" \>= "x$CT_THR" >/dev/null; then
-					_dt_why=$(changed_after "changed at or after the session's last event; its times are kept")
+					if [ $END_SET = 1 ]; then
+						_dt_why=$(changed_after "changed after the session's end; its times are kept")
+					else
+						_dt_why=$(changed_after "changed at or after the session's last event; its times are kept")
+					fi
 				fi
 			fi
 		fi
@@ -1471,6 +1477,54 @@ progress() {
 		PROG_NEXT=$((_pg_t + 5))
 		say "$1 $(($2 + 1))/$NSTEPS"
 	fi
+}
+
+# session_end: with --pending, the session's end E (docs/rollback.md ->
+# The session's end) when the binary recorded it (RTX_DIR/session_end:
+# the stop emptied the cgroup, or the first pass in a later boot), or,
+# none recorded, in a later boot than the session's: this boot's start,
+# recorded now (case boot). E becomes CT_THR (less the ctime window),
+# moved back by a clock step; the error falls on the side of a conflict.
+# Without it (a run by hand, the session's boot): the last event.
+END_SET=0 END_WHY=
+ns_stat() {
+	_ns_s=$(($1 / 1000000000)) _ns_n=$(($1 % 1000000000))
+	printf '%s.%09d +0000' "$(date -u -d "@$_ns_s" '+%Y-%m-%d %H:%M:%S')" "$_ns_n"
+}
+session_end() {
+	[ "$HAS_FINAL" = 0 ] && [ -n "$RTX_DIR" ] || return 0
+	_se_now=$(date +%s%N) _se_up=$(cut -d' ' -f1 /proc/uptime)
+	case $_se_now$_se_up in *[!0-9.]* | "") return 0 ;; esac
+	_se_bt=$(echo "$_se_up" | tr -d .)0000000
+	_se_off=$((_se_now - _se_bt))
+	_se_f=$RTX_DIR/session_end
+	if [ ! -f "$_se_f" ]; then
+		[ "$BOOT_CHANGED" = 1 ] && [ -n "$_m_boot" ] || return 0
+		[ $DRY = 1 ] && return 0
+		printf 'case=boot\nrt_ns=%s\nbt_ns=0\nboot=%s\n' "$_se_off" "$_m_boot" > "$RTX_DIR/.session_end.tmp" &&
+			syncp "$RTX_DIR/.session_end.tmp" && mv -f -- "$RTX_DIR/.session_end.tmp" "$_se_f" && syncp "$RTX_DIR" || return 0
+	fi
+	_se_c=$(sed -n 's/^case=//p' "$_se_f") _se_rt=$(sed -n 's/^rt_ns=//p' "$_se_f")
+	_se_rbt=$(sed -n 's/^bt_ns=//p' "$_se_f") _se_b=$(sed -n 's/^boot=//p' "$_se_f")
+	case $_se_c in stopped | boot) ;; *) return 0 ;; esac
+	case $_se_rt$_se_rbt in *[!0-9]* | "") return 0 ;; esac
+	# /proc/uptime has 10 ms: 10 ms more towards a conflict.
+	if [ "$_se_b" = "$_m_boot" ]; then
+		_se_d=$((_se_off - (_se_rt - _se_rbt) - 10000000))
+		[ $_se_d -lt 0 ] || _se_d=0
+		_se_thr=$((_se_rt + _se_d))
+	else
+		_se_thr=$((_se_off - 10000000))
+		[ "$_se_rt" -lt $_se_thr ] && _se_thr=$_se_rt
+	fi
+	CT_THR=$(ns_stat $((_se_thr - CT_WIN_NS)))
+	if [ "$_se_c" = stopped ]; then
+		END_WHY="$(ns_stat $_se_thr): this rollback emptied the session's cgroup"
+	else
+		END_WHY="$(ns_stat $_se_thr): the session's boot is over: the start of the first later boot this rollback ran in"
+	fi
+	END_SET=1
+	say "the session did not end cleanly (no final events): its end is $END_WHY; changes after it are conflicts"
 }
 
 # pending_rtx: RTX_DIR, the rollback transaction the --pending marker names
@@ -2792,6 +2846,7 @@ main() {
 		fi
 		# The rollback's directory: its boot marks (stepped, rebooted).
 		pending_rtx || RTX_DIR=
+		session_end
 		# Whatever stops this run from here on (a conflict, a refusal, a
 		# failed step) needs a person: recorded, and the marker removed,
 		# so the boot does not repeat the same stop (pending_exit).

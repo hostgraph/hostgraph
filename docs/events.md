@@ -856,7 +856,11 @@ resume; `docs/try.md` -> How late a deadline rollback can be).
 **A partial end.** A transaction whose `meta.json` still says
 `running` has no complete end, whatever `final` events its log holds
 (the supervisor died, or was killed, while writing them): rollback
-ignores them and judges the session by identities, as a crashed one.
+ignores them and judges the session by its end E (`docs/rollback.md` ->
+The session's end): `<rollback txdir>/session_end` (`case=stopped|boot`,
+`rt_ns`, `bt_ns`, `boot`; synced before the first action, read by
+`rollback.sh --pending`) and the rollback's meta.json `session_end:
+{case, at, boot}` (`case` also `finals` or `last_event`).
 
 `hostgraph rollback TX` is itself a transaction (phase 2, D3) in the same
 state dir, with the same files (`debs/` and `members/` included, D24),

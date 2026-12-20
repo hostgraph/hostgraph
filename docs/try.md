@@ -126,13 +126,15 @@ steps, see below). The waits, in order:
 2. **The supervisor's record**: 30 s (`SESSION_END_MS`) for meta.json to
    leave `running` (the `final` events durable, `finished` written).
    - Not done by then: the supervisor is **killed** (SIGKILL through its
-     pidfd, 5 s to be gone) and the session is rolled back **as a crashed
-     one**: by identities and ctimes, no end state; `final` events it
-     wrote before it was killed are ignored (a transaction whose
-     meta.json still says `running` has a partial end). The rollback's
-     meta.json says `supervisor_killed: true`; its output: "the supervisor
-     (pid N) did not finish session X's end within 30 s: killed; rolled
-     back as a crashed session".
+     pidfd, 5 s to be gone) and the session is rolled back without an
+     end state: `final` events it wrote before it was killed are ignored
+     (a transaction whose meta.json still says `running` has a partial
+     end), and the session's end E is the instant the stop emptied its
+     cgroup (`docs/rollback.md` -> The session's end, case `stopped`):
+     the session's last writes go back, a change after E is a conflict
+     (D17). The rollback's meta.json says `supervisor_killed: true`; its
+     output: "the supervisor (pid N) did not finish session X's end
+     within 30 s: killed; rolled back as a crashed session".
    - Done: 10 s more for what comes after `finished` (`endSessionEnd`
      writes `rollback-started`: the `.deb` downloads stop; the local
      package work gets 8 s, below), then the rollback goes on either way.

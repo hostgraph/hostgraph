@@ -186,6 +186,15 @@ pub const Run = struct {
     ia_orig: []u32,
     /// Per object: timestamp of its last event in the session.
     last_ts_of: [][]const u8,
+    /// The session's end E (sessend.zig, cases 2 and 3) as the instant
+    /// ctimes are compared with (clock steps applied); null: no `final`
+    /// events and no such E, the last event is (case 4).
+    end_ns: ?i64 = null,
+    /// The conflict for a change after it ("changed after the session's
+    /// end (TS: what set it)").
+    end_conflict: []const u8 = "changed after the session's end",
+    /// E itself (the rollback records it, `session_end`, meta.json).
+    end_rec: ?@import("sessend.zig").Rec = null,
     /// Before the stop of what a session left running: per object, whether
     /// a process still running in the session may have changed it (null:
     /// none runs). Its changes after the session's last event are then
@@ -599,6 +608,15 @@ pub const Run = struct {
             if (live.differsExcept(r.a, &x.st, f, x.st.kind != .dir, r.ia_end[o])) |d| return d;
             return null;
         }
+        if (!r.m.has_final) if (r.end_ns) |e| {
+            // E proven (stopped, boot): before it the session's, after it
+            // a conflict.
+            if (changedSinceNs(x.st.ctime, e, r.ctime_window_ns)) {
+                if (r.running) |rn| if (rn[o]) return provisional_why;
+                return r.end_conflict;
+            }
+            return null;
+        };
         if (!r.m.has_final) {
             // A crashed session (D4): anything changed at or after its last
             // event.
@@ -653,6 +671,11 @@ pub const Run = struct {
             return try r.changedAfter(.{ .live = x }, "changed after the session; its times are kept");
         }
         if (r.m.has_final) return "its state at session end is not recorded; its times are kept";
+        if (r.end_ns) |e| {
+            if (changedSinceNs(x.st.ctime, e, r.ctime_window_ns))
+                return try r.changedAfter(.{ .live = x }, "changed after the session's end; its times are kept");
+            return "";
+        }
         if (changedSince(x.st.ctime, r.m.last_ts, r.ctime_window_ns))
             return try r.changedAfter(.{ .live = x }, "changed at or after the session's last event; its times are kept");
         return "";
@@ -2523,6 +2546,13 @@ pub fn ctimeWindow(res_ns: i64) i64 {
 /// timestamp, give or take the coarse clock's lag (`window_ns`). A ctime
 /// in that window cannot be told from the session's own last change, so
 /// it counts as changed after it.
+/// A ctime at or after `end_ns` less the coarse clock's window (file
+/// times lag the clock): the error falls on the side of a conflict.
+fn changedSinceNs(ctime: event.Time, end_ns: i64, window_ns: i64) bool {
+    const c = ctime.sec * 1_000_000_000 + @as(i64, ctime.nsec);
+    return c >= end_ns - window_ns;
+}
+
 fn changedSince(ctime: event.Time, last_ts: []const u8, window_ns: i64) bool {
     const last_ms = vmodel.parseTsMs(last_ts) orelse return true;
     const c = ctime.sec * 1_000_000_000 + @as(i64, ctime.nsec);

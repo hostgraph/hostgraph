@@ -171,6 +171,8 @@ reads events. Never add a feature that bypasses the event log.
                      #   waits for that as for a session end, `--script` refuses
   rollback.sh        # only when its plan is not the session's (--to, chains); BLOBS=../<session txid>
   completed          # written by `rollback.sh --pending` when the script finished it (no binary)
+  session_end        # the session's end E without `final` events: the stop that emptied its cgroup,
+                     #   or the first pass in a later boot (docs/rollback.md -> The session's end)
   needs_person       # a pending run (rollback.sh --pending, recover --boot/--late) stopped (reason:
                      #   failed, limit; reboot: the marker stays): `list` shows needs_person,
                      #   `hostgraph rollback TX` continues it (docs/rollback.md -> A pending run that stops)

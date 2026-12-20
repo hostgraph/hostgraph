@@ -576,6 +576,7 @@ const Gen = struct {
             thr = try statTime(g.a, @intCast(@divFloor(ns, 1_000_000_000)), @intCast(@mod(ns, 1_000_000_000)));
         };
         try g.assign("CT_THR", thr, "\n");
+        try g.print("CT_WIN_NS={d}\n", .{g.o.window_ns});
         var times: std.ArrayList(u8) = .empty;
         for (p.steps, 0..) |s, i| if (s.kind == .times) {
             if (times.items.len > 0) try times.append(g.a, ' ');
