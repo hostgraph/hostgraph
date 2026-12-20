@@ -3382,7 +3382,8 @@ f5f9f70 to 2474a9b:
 - **`try-race`** (571c3fb, `test/remote.sh all`): 200 rounds on each
   target, exactly one decision and matching records, actions and
   messages each round. Confirmed / expired: hg-sandbox 102 / 98,
-  hg-u24 6.8 (447 s), hg-u24 5.15 102 / 98, hg-deb13 101 / 99. Where
+  hg-u24 6.8 passed (447 s; its counts went with its log, overwritten by
+  the 5.15 run), hg-u24 5.15 102 / 98, hg-deb13 101 / 99. Where
   the two meet, `confirm` started 31-36 ms before the deadline on
   hg-sandbox and hg-deb13 (its checks before the decision), 5-6 ms on
   hg-u24 5.15.
