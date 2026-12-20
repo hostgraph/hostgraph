@@ -485,7 +485,10 @@ const W = struct {
         const sd = w.a.dupeSentinel(u8, w.state_dir, 0) catch return 127;
         const tx = w.a.dupeSentinel(u8, w.txid, 0) catch return 127;
         const argv = [_:null]?[*:0]const u8{ exe_z.ptr, "rollback", "--state-dir", sd.ptr, tx.ptr, "--unattended", reason.ptr };
-        const envp = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C" };
+        // JOURNAL_STREAM: the rollback's stderr is this unit's journal
+        // stream (it then does not write its lines to the journal twice).
+        const js = journalStream(w.a);
+        const envp = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", js };
         return sys.runWait(&argv, &envp) catch 127;
     }
 
@@ -499,6 +502,16 @@ const W = struct {
         }
     }
 };
+
+/// `JOURNAL_STREAM=...` from this process's environment (systemd sets it
+/// for a unit whose stderr is the journal), else null.
+fn journalStream(a: std.mem.Allocator) ?[*:0]const u8 {
+    const b = a.alloc(u8, 64 << 10) catch return null;
+    const env = sys.readFile("/proc/self/environ", b) catch return null;
+    var it = std.mem.splitScalar(u8, env, 0);
+    while (it.next()) |kv| if (std.mem.startsWith(u8, kv, "JOURNAL_STREAM=")) return (a.dupeSentinel(u8, kv, 0) catch return null).ptr;
+    return null;
+}
 
 /// Why the unattended rollback was deferred: `deferred` in the session's
 /// directory, written by the rollback (retryLater).

@@ -1107,9 +1107,23 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // unattended rollback (D17) on the person's terminal. Lost to
     // `confirm`: nothing is rolled back. Once decided otherwise, it
     // continues that rollback (the watcher's "a person is needed").
+    // While the marker is there (confirm finishing), a confirmed try is
+    // kept: refused. Once it is gone, a confirmed session is rolled back
+    // like any other.
+    if (o.unattended == null and !o.dry_run and !o.script and isTry(a, txdir)) if (decision.read(a, txdir)) |d| if (d.kind == .confirmed) {
+        const tryarm = @import("../try/arm.zig");
+        if (tryarm.read(a, tryarm.ARMED_DIR, id)) |_|
+            return refuse("{s} was confirmed at {s} ({s}) first: it is kept; nothing was rolled back (once its confirmation has finished, 'hostgraph rollback {s}' rolls it back as any session)", .{ control.shortId(id), d.ts, d.by, control.shortId(id) })
+        else |_| {}
+    };
     if (o.unattended == null and !o.dry_run and !o.script and isTry(a, txdir) and decision.read(a, txdir) == null) {
         const tryarm = @import("../try/arm.zig");
         if (tryarm.read(a, tryarm.ARMED_DIR, id)) |_| {
+            // The decision is irrevocable: every refusal known before it
+            // comes first. It is the deadline's rollback: whole, with its
+            // policy (D17).
+            if (o.to != null or o.mode_given or o.no_units)
+                return refuse("{s} is a try waiting for confirmation: a rollback before its deadline is the deadline's, whole and with its policy; {s} is not accepted here (nothing was changed)", .{ control.shortId(id), if (o.to != null) "--to" else if (o.no_units) "--no-units" else "--force or --skip-conflicts" });
             const by = personBy(a);
             switch (decision.take(a, txdir, .requested, by) catch |e| return refuse("cannot write {s}/" ++ decision.NAME ++ " ({s}, errno {d}); nothing was rolled back", .{ txdir, @errorName(e), sys.last_errno })) {
                 .won => |d| {
@@ -1773,7 +1787,7 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
                 mw.write();
                 return retryLater(a, o, envp, id, std.fmt.allocPrint(a, "the supervisor (pid {d}) of session {s} did not exit {d} s after SIGKILL (it did not finish its end within {d} s); nothing was rolled back", .{ l.sup, control.shortId(id), KILL_WAIT_MS / 1000, SESSION_END_MS / 1000 }) catch "the supervisor did not exit after SIGKILL");
             }
-            say(std.fmt.allocPrint(a, "  the supervisor (pid {d}) did not finish session {s}'s end within {d} s: killed; rolled back as a crashed session (identities, no end state)\n", .{
+            say(std.fmt.allocPrint(a, "  the supervisor (pid {d}) did not finish session {s}'s end within {d} s: killed; rolled back without its end state, judged by its end (this stop)\n", .{
                 l.sup, control.shortId(id), SESSION_END_MS / 1000,
             }) catch "");
             mw.supervisor_killed = true;
@@ -4025,6 +4039,12 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             return EXIT_USAGE;
         }
     }
+    // The early part's own deadline (75 s of the unit's 90): a rollback
+    // not started by then is left to the late part. From here: the armed
+    // tries below count against it too.
+    const t0 = stats_mod.monoNs();
+    const early_deadline = t0 + 75 * std.time.ns_per_s;
+    if (boot) sys.setHandler(sys.SIGTERM, &onTerm) catch {};
     // An armed `try` of an earlier boot (cut by a crash or a reboot): its
     // decision, then a pending rollback for the loop below (both boot
     // parts, invariant 5).
@@ -4059,11 +4079,6 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     const Wanting = struct { state_dir: []const u8, rid: []const u8, tx: []const u8, requested: bool };
     var wanting: std.ArrayList(Wanting) = .empty;
     var need_late_now = false;
-    // The early part's own deadline (75 s of the unit's 90): a rollback
-    // not started by then is left to the late part.
-    const t0 = stats_mod.monoNs();
-    const early_deadline = t0 + 75 * std.time.ns_per_s;
-    if (boot) sys.setHandler(sys.SIGTERM, &onTerm) catch {};
     var bb: [64]u8 = undefined;
     const this_boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
     for (names.items) |name| {

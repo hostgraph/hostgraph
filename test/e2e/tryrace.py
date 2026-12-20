@@ -20,7 +20,11 @@ an expiry), so the rounds gather where the two meet. Per round:
 MODE `person` (Q2): a person's `hostgraph rollback TX` instead of the
 deadline (far away), `confirm` started at an offset from it. The
 decision is `confirmed` or `requested`: confirmed, the rollback refuses
-("was confirmed at ... first"), nothing rolled back; requested, the
+("was confirmed at ... first") while confirm still finishes (the marker
+there), nothing rolled back; or, started once confirm has finished, it
+is an ordinary rollback of the confirmed session (no reason, no
+`rolled_back` in try.jsonl), started after the `confirmed` record
+(counted apart: `confirmed, then rolled back`); requested, the
 rollback (reason `requested`) puts the file back and records
 `rolled_back`, confirm says "too late: rolled back by" or "too late:
 rolling back since", try.jsonl has one `requested` and no `expired`, the
@@ -177,14 +181,26 @@ for rnd in range(ROUNDS):
     if kind == "confirmed":
         if cf.returncode != 0 or "confirmed" not in cout:
             die(f"round {rnd}: confirmed, but confirm said ({cf.returncode}): {cout}")
-        if content != f"r{rnd}\n" or rbs or n["rolled_back"]:
+        if not PERSON and (content != f"r{rnd}\n" or rbs or n["rolled_back"]):
             die(f"round {rnd}: confirmed, but file {content!r}, rollbacks {rbs}, rolled_back {n['rolled_back']}")
         if "rolling back (unattended)" in j:
             die(f"round {rnd}: confirmed, but the watcher's journal has a rollback:\n{j}")
         if ("was confirmed at " + d["ts"]) not in j:
             die(f"round {rnd}: the watcher's journal does not say it was confirmed at {d['ts']}:\n{j}")
-        if PERSON and (rbp.returncode == 0 or ("was confirmed at " + d["ts"]) not in rbout or "nothing was rolled back" not in rbout):
+        if PERSON and rbs:
+            # An ordinary rollback of the confirmed session, started after
+            # confirm had finished.
+            m = meta(rbs[0])
+            crec = [r for r in recs if r.get("type") == "confirmed"][0]
+            if len(rbs) != 1 or m.get("unattended") or rbp.returncode != 0 or content != "orig\n" or n["rolled_back"]:
+                die(f"round {rnd}: confirmed, then a rollback: {rbs}, meta unattended {m.get('unattended')}, exit {rbp.returncode}, file {content!r}, rolled_back {n['rolled_back']}: {rbout}")
+            if m["start"] < crec["ts"]:
+                die(f"round {rnd}: confirmed at {crec['ts']}, but an ordinary rollback started at {m['start']} (it should have been refused)")
+            counts["confirmed, then rolled back"] = counts.get("confirmed, then rolled back", 0) + 1
+        elif PERSON and (rbp.returncode == 0 or ("was confirmed at " + d["ts"]) not in rbout or "nothing was rolled back" not in rbout):
             die(f"round {rnd}: confirmed, but the person's rollback said ({rbp.returncode}): {rbout}")
+        elif content != f"r{rnd}\n":
+            die(f"round {rnd}: confirmed, but file {content!r}")
         bias_ms += 8
     elif PERSON:
         if cf.returncode == 0 or not ("too late: rolled back by " in cout or "too late: rolling back since" in cout):
@@ -217,11 +233,12 @@ for rnd in range(ROUNDS):
     if (rnd + 1) % 25 == 0:
         print(f"  {rnd + 1} rounds: {counts}", flush=True)
 
-print(f"REPORT: rounds {ROUNDS} ({MODE}): confirmed {counts['confirmed']}, {LOSE} {counts[LOSE]}")
+print(f"REPORT: rounds {ROUNDS} ({MODE}): confirmed {counts['confirmed']}, {LOSE} {counts[LOSE]}"
+      + (f" (confirmed, then rolled back: {counts.get('confirmed, then rolled back', 0)})" if PERSON else ""))
 for k in ("confirmed", LOSE):
     o = sorted(offsets[k])
     if o:
         print(f"REPORT:   {k}: confirm started {o[0]}..{o[-1]} ms from the {'rollback' if PERSON else 'deadline'} (median {o[len(o)//2]})")
 # Both outcomes must be well represented, else this did not test the race.
-if min(counts.values()) < ROUNDS // 10:
+if min(counts["confirmed"], counts[LOSE]) < ROUNDS // 10:
     die(f"the rounds did not meet at the deadline: {counts}")

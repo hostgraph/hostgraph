@@ -92,7 +92,11 @@ lacks it, then a rollback (`--unattended boot`) is created with its
 pending marker, durable, and the armed marker removed; the pending
 loop runs it like any interrupted rollback (the boot split, R2'). Its
 end writes `rolled_back` (by recover). A decider of another boot is
-never taken for alive (the decision names its boot). Tested by
+never taken for alive (the decision names its boot). Limit: without
+the binary (neither `/var/lib/hostgraph/bin/hostgraph` nor the
+installed one runs) the late unit's fallback runs `rollback.sh
+--pending` for `pending/` markers only: an armed `try` is then not
+rolled back at boot; its marker stays for `hostgraph recover`. Tested by
 `try-boot` (the marker's boot changed to stand for an earlier one);
 at a real boot by `test/boot/try-crash.sh` (owed).
 
@@ -199,7 +203,8 @@ steps, see below). The waits, in order:
      the session's last writes go back, a change after E is a conflict
      (D17). The rollback's meta.json says `supervisor_killed: true`; its
      output: "the supervisor (pid N) did not finish session X's end
-     within 30 s: killed; rolled back as a crashed session".
+     within 30 s: killed; rolled back without its end state, judged by its
+     end (this stop)".
    - Done: 10 s more for what comes after `finished` (`endSessionEnd`
      writes `rollback-started`: the `.deb` downloads stop; the local
      package work gets 8 s, below), then the rollback goes on either way.
@@ -210,8 +215,9 @@ an apache2 install 320-360 ms (it hashes the 72-76 MB it touched), the
 snapshots after (units 17-24 ms, sysctl, network), the risk-zone rescan
 (5-9 ms for `/etc`), meta.json. A session end that takes longer than
 30 s for its record is a session that touched far more than a package
-install; it is then rolled back as a crashed session, which is a
-complete rollback with less precise conflict checks, not a partial one.
+install; it is then rolled back without its end state, judged by E
+(the stop), which is a complete rollback with less precise conflict
+checks (ctimes instead of the end state), not a partial one.
 
 **Outside the bound**, named:
 - **Another rollback holding the state dir's lock** (`rollback.lock`):
