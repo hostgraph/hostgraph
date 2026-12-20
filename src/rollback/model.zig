@@ -222,6 +222,89 @@ pub fn unmovedBefore(a: std.mem.Allocator, moves: []const Move, path: []const u8
     return p;
 }
 
+/// The renames by destination (and an exchange's source too), for
+/// unmovedBefore without a scan of every rename: per path the indexes in
+/// `moves` (ascending) of the renames to it.
+pub const MoveIndex = struct {
+    at: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty,
+
+    pub fn add(x: *MoveIndex, a: std.mem.Allocator, moves: []const Move, i: usize) !void {
+        try x.put(a, moves[i].to, i);
+        if (moves[i].exchange) try x.put(a, moves[i].from, i);
+    }
+
+    fn put(x: *MoveIndex, a: std.mem.Allocator, p: []const u8, i: usize) !void {
+        const g = try x.at.getOrPut(a, p);
+        if (!g.found_existing) g.value_ptr.* = .empty;
+        try g.value_ptr.append(a, i);
+    }
+
+    /// The largest index below `lim` of a rename to `p` or to one of its
+    /// ancestors.
+    fn latest(x: *const MoveIndex, p: []const u8, lim: usize) ?usize {
+        var best: ?usize = null;
+        var d: ?[]const u8 = p;
+        while (d) |q| : (d = parentOf(q)) {
+            const l = x.at.get(q) orelse continue;
+            // Ascending: the last entry below lim.
+            var lo: usize = 0;
+            var hi: usize = l.items.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (l.items[mid] < lim) lo = mid + 1 else hi = mid;
+            }
+            if (lo > 0) {
+                const j = l.items[lo - 1];
+                if (best == null or j > best.?) best = j;
+            }
+        }
+        return best;
+    }
+
+    /// unmovedBefore through the index (the same result).
+    pub fn unmoved(x: *const MoveIndex, a: std.mem.Allocator, moves: []const Move, path: []const u8, seq: u64) ![]const u8 {
+        // Renames with a seq below `seq` (moves are in seq order).
+        var lo: usize = 0;
+        var hi: usize = moves.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (moves[mid].seq < seq) lo = mid + 1 else hi = mid;
+        }
+        var lim = lo;
+        var p = path;
+        while (x.latest(p, lim)) |j| {
+            const mv = moves[j];
+            if (std.mem.eql(u8, p, mv.to) or isBeneath(p, mv.to)) {
+                p = try std.mem.concat(a, u8, &.{ mv.from, p[mv.to.len..] });
+            } else if (mv.exchange and (std.mem.eql(u8, p, mv.from) or isBeneath(p, mv.from))) {
+                p = try std.mem.concat(a, u8, &.{ mv.to, p[mv.from.len..] });
+            }
+            lim = j;
+        }
+        return p;
+    }
+};
+
+test MoveIndex {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const moves = [_]Move{
+        .{ .from = "/etc/app", .to = "/var/cache/app", .exchange = false, .seq = 3 },
+        .{ .from = "/x/f.tmp", .to = "/x/f", .exchange = false, .seq = 5 },
+        .{ .from = "/p", .to = "/q", .exchange = true, .seq = 7 },
+        .{ .from = "/var/cache", .to = "/srv/c", .exchange = false, .seq = 9 },
+    };
+    var x: MoveIndex = .{};
+    for (0..moves.len) |i| try x.add(a, &moves, i);
+    const cases = [_]struct { []const u8, u64 }{
+        .{ "/srv/c/app/conf", std.math.maxInt(u64) }, .{ "/srv/c/app/conf", 9 }, .{ "/var/cache/app/x", 4 },
+        .{ "/x/f", 6 },                               .{ "/x/f", 5 },              .{ "/q/a", 8 },
+        .{ "/p/a", 8 },                               .{ "/other", 10 },           .{ "/var/cache/app", std.math.maxInt(u64) },
+    };
+    for (cases) |c| try std.testing.expectEqualStrings(try unmovedBefore(a, &moves, c[0], c[1]), try x.unmoved(a, &moves, c[0], c[1]));
+}
+
 pub const Model = struct {
     arena: std.heap.ArenaAllocator,
     meta: Value,
@@ -236,6 +319,8 @@ pub const Model = struct {
     outside_new: std.StringHashMapUnmanaged(void) = .empty,
     /// The session's renames, in log order.
     moves: std.ArrayList(Move) = .empty,
+    /// `moves` by destination (unmovedBefore without a scan).
+    move_index: MoveIndex = .{},
     /// Lines that could not be parsed; a final line without newline.
     bad_lines: usize = 0,
     partial_tail: bool = false,
@@ -447,6 +532,8 @@ const Replay = struct {
     /// Identities of files open for writing since before the session.
     inherited: std.StringHashMapUnmanaged(void) = .empty,
     by_id: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Names beneath each directory path (putName, removeName).
+    kids: std.StringHashMapUnmanaged(u32) = .empty,
     /// Names counted in an object's `added_links`, by path.
     added_names: std.StringHashMapUnmanaged(u32) = .empty,
     /// Created objects by the seq of their create event (for `identity`).
@@ -458,7 +545,7 @@ const Replay = struct {
     /// pre-session object first seen at `path` was there (path classes and
     /// the original name judge it by that).
     fn unmoved(r: *Replay, path: []const u8) ![]const u8 {
-        return unmovedBefore(r.a, r.m.moves.items, path, std.math.maxInt(u64));
+        return r.m.move_index.unmoved(r.a, r.m.moves.items, path, std.math.maxInt(u64));
     }
 
     fn newObj(r: *Replay, o: Obj) !u32 {
@@ -497,7 +584,7 @@ const Replay = struct {
                         try r.note(.anomaly, e, path, "the object at this path changed between two events (outside the session?)");
                         if (r.by_id.get(k)) |j| return j;
                         const j = try r.newObj(.{ .origin = .pre, .id = k, .dev = dev, .original = before, .original_path = try r.unmoved(path), .first_seq = e.seq, .first_step = e.step, .kind = kindOf(before, e.raw.get(id_field)) });
-                        try r.m.names.put(r.a, path, j);
+                        try r.putName(path, j);
                         return j;
                     }
                 } else try r.setId(i, k, dev);
@@ -508,7 +595,7 @@ const Replay = struct {
         if (key) |k| if (r.by_id.get(k)) |i| {
             if (r.m.obj(i).parent_only) try r.adopt(i, e, path, before);
             r.fill(i, before);
-            try r.m.names.put(r.a, path, i);
+            try r.putName(path, i);
             return i;
         };
         // First sight of a pre-session object.
@@ -522,7 +609,7 @@ const Replay = struct {
             .first_step = e.step,
             .kind = kindOf(before, e.raw.get(id_field)),
         });
-        try r.m.names.put(r.a, path, i);
+        try r.putName(path, i);
         return i;
     }
 
@@ -567,7 +654,7 @@ const Replay = struct {
         };
         const i = found orelse blk: {
             const j = try r.newObj(.{ .origin = .pre, .id = key, .dev = dev, .original_path = try r.unmoved(dir), .first_seq = e.seq, .first_step = e.step, .kind = "dir", .parent_only = true });
-            try r.m.names.put(r.a, dir, j);
+            try r.putName(dir, j);
             break :blk j;
         };
         if (key) |k| try r.setId(i, k, dev);
@@ -580,6 +667,14 @@ const Replay = struct {
 
     /// Move every name at or beneath `from` to the same place beneath `to`.
     fn moveTree(r: *Replay, from: []const u8, to: []const u8) !void {
+        // Nothing beneath `from` (a file, the usual rename): one name.
+        if ((r.kids.get(from) orelse 0) == 0) {
+            if (r.m.names.get(from)) |o| {
+                r.removeName(from);
+                try r.putName(to, o);
+            }
+            return;
+        }
         var moved: std.ArrayList(struct { old: []const u8, new: []const u8, obj: u32 }) = .empty;
         var it = r.m.names.iterator();
         while (it.next()) |kv| {
@@ -590,17 +685,41 @@ const Replay = struct {
                 try moved.append(r.a, .{ .old = p, .new = try std.mem.concat(r.a, u8, &.{ to, p[from.len..] }), .obj = kv.value_ptr.* });
             }
         }
-        for (moved.items) |mv| _ = r.m.names.remove(mv.old);
-        for (moved.items) |mv| try r.m.names.put(r.a, mv.new, mv.obj);
+        for (moved.items) |mv| r.removeName(mv.old);
+        for (moved.items) |mv| try r.putName(mv.new, mv.obj);
     }
 
     /// Remove every name beneath `dir` (an rmdir'd directory is empty; a
     /// leftover name means the log missed something).
     fn dropTree(r: *Replay, dir: []const u8) !void {
+        if ((r.kids.get(dir) orelse 0) == 0) return;
         var gone: std.ArrayList([]const u8) = .empty;
         var it = r.m.names.keyIterator();
         while (it.next()) |k| if (isBeneath(k.*, dir)) try gone.append(r.a, k.*);
-        for (gone.items) |k| _ = r.m.names.remove(k);
+        for (gone.items) |k| r.removeName(k);
+    }
+
+    /// The names map with its index: `kids` counts the names strictly
+    /// beneath each directory path, so a rename or rmdir of a path with
+    /// nothing beneath it needs no scan of every name.
+    fn putName(r: *Replay, path: []const u8, o: u32) !void {
+        const g = try r.m.names.getOrPut(r.a, path);
+        g.value_ptr.* = o;
+        if (g.found_existing) return;
+        var d = path;
+        while (parentOf(d)) |up| : (d = up) {
+            const k = try r.kids.getOrPut(r.a, up);
+            if (!k.found_existing) k.value_ptr.* = 0;
+            k.value_ptr.* += 1;
+        }
+    }
+
+    fn removeName(r: *Replay, path: []const u8) void {
+        if (!r.m.names.remove(path)) return;
+        var d = path;
+        while (parentOf(d)) |up| : (d = up) {
+            if (r.kids.getPtr(up)) |k| k.* -|= 1;
+        }
     }
 
     fn event(r: *Replay, e: *Ev) !void {
@@ -724,7 +843,7 @@ const Replay = struct {
                 const src = e.str("target") orelse path;
                 const i = try r.objAt(e, src, null, "id");
                 e.obj = i;
-                try m.names.put(r.a, path, i);
+                try r.putName(path, i);
                 const o = m.obj(i);
                 if (o.origin == .pre and o.original == null) {
                     o.added_links += 1;
@@ -762,7 +881,7 @@ const Replay = struct {
                     if (kv.value == i and o.original == null and o.added_links > 0) o.added_links -= 1;
                 }
                 r.markUncaptured(e, i);
-                _ = m.names.remove(path);
+                r.removeName(path);
                 if (e.eff == .rmdir) try r.dropTree(path);
             },
             .rename => {
@@ -786,6 +905,7 @@ const Replay = struct {
                 }
                 e.to_obj = replaced;
                 try m.moves.append(r.a, .{ .from = path, .to = to, .exchange = exchange, .seq = e.seq });
+                try m.move_index.add(r.a, m.moves.items, m.moves.items.len - 1);
                 if (exchange) {
                     // Swap the two trees through a temporary name.
                     const tmp = try std.fmt.allocPrint(r.a, "\x00xchg{d}", .{e.seq});
@@ -794,7 +914,7 @@ const Replay = struct {
                     try r.moveTree(tmp, to);
                 } else {
                     if (replaced != null) {
-                        _ = m.names.remove(to);
+                        r.removeName(to);
                         try r.dropTree(to);
                     }
                     try r.moveTree(path, to);
@@ -913,7 +1033,7 @@ const Replay = struct {
         const i = try r.newObj(.{ .origin = .created, .first_seq = e.seq, .first_step = e.step, .kind = kind, .original_path = path });
         e.obj = i;
         try r.by_create.put(r.a, e.seq, i);
-        try r.m.names.put(r.a, path, i);
+        try r.putName(path, i);
     }
 };
 
@@ -921,6 +1041,24 @@ fn kindOf(before: ?Value, id: ?Value) []const u8 {
     if (before) |b| if (Value.str(b.get("kind"))) |k| return k;
     if (id) |v| if (Value.str(v.get("kind"))) |k| return k;
     return "file";
+}
+
+/// The parent of a path as isBeneath sees it ("/" for "/a"; the
+/// exchange's temp name "\x00xchgN" for "\x00xchgN/a"), null for "/" and
+/// a name without a slash.
+fn parentOf(p: []const u8) ?[]const u8 {
+    if (p.len <= 1) return null;
+    const i = std.mem.findScalarLast(u8, p, '/') orelse return null;
+    if (i == 0) return if (p[0] == '/') "/" else null;
+    return p[0..i];
+}
+
+test parentOf {
+    try std.testing.expectEqualStrings("/a", parentOf("/a/b").?);
+    try std.testing.expectEqualStrings("/", parentOf("/a").?);
+    try std.testing.expect(parentOf("/") == null);
+    try std.testing.expectEqualStrings("\x00xchg5", parentOf("\x00xchg5/x").?);
+    try std.testing.expect(parentOf("\x00xchg5") == null);
 }
 
 pub fn isBeneath(p: []const u8, dir: []const u8) bool {

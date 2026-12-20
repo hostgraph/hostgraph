@@ -418,7 +418,7 @@ const Builder = struct {
     fn mayRemoveCreated(b: *Builder, p: []const u8, seq: u64) !bool {
         if (b.mayRemove(p)) return true;
         if (b.m.underStateDir(p)) return false;
-        return b.mayRemove(try model.unmovedBefore(b.a, b.m.moves.items, p, seq));
+        return b.mayRemove(try b.m.move_index.unmoved(b.a, b.m.moves.items, p, seq));
     }
 
     fn add(b: *Builder, s_in: Step) !void {
@@ -614,40 +614,78 @@ const Builder = struct {
     /// between touching P, its parents or anything beneath it) becomes one
     /// atomic step: P is never missing.
     fn merge(b: *Builder) !void {
-        var i: usize = 0;
-        while (i < b.steps.items.len) {
-            const s = b.steps.items[i];
-            if (s.kind != .remove) {
-                i += 1;
-                continue;
+        // For each `remove`, the first later step that touches its path
+        // (touches: the path, an ancestor or a descendant, as `path` or
+        // `from`), through an index of the steps' paths instead of a scan
+        // of every later step; steps merged away are marked, then dropped.
+        const steps = b.steps.items;
+        var gone = try b.a.alloc(bool, steps.len);
+        @memset(gone, false);
+        var at: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty;
+        var sorted: std.ArrayList(struct { p: []const u8, i: usize }) = .empty;
+        for (steps, 0..) |st, i| {
+            const ps = [2]?[]const u8{ st.path, st.from };
+            for (ps) |pp| if (pp) |q| {
+                const g = try at.getOrPut(b.a, q);
+                if (!g.found_existing) g.value_ptr.* = .empty;
+                try g.value_ptr.append(b.a, i);
+                try sorted.append(b.a, .{ .p = q, .i = i });
+            };
+        }
+        std.mem.sort(@TypeOf(sorted.items[0]), sorted.items, {}, struct {
+            fn lt(_: void, x: @TypeOf(sorted.items[0]), y: @TypeOf(sorted.items[0])) bool {
+                return std.mem.order(u8, x.p, y.p) == .lt;
             }
-            var j = i + 1;
-            const hit: ?usize = while (j < b.steps.items.len) : (j += 1) {
-                if (touches(b.steps.items[j], s.path)) break j;
-            } else null;
+        }.lt);
+        for (steps, 0..) |*s, i| {
+            if (s.kind != .remove or gone[i]) continue;
+            var hit: ?usize = null;
+            // The path itself and its ancestors.
+            var d: ?[]const u8 = s.path;
+            while (d) |q| : (d = parentPath(q)) {
+                const l = at.get(q) orelse continue;
+                for (l.items) |j| if (j > i and !gone[j]) {
+                    if (hit == null or j < hit.?) hit = j;
+                    break;
+                };
+            }
+            // Descendants: the sorted paths beneath it.
+            const pre = if (std.mem.eql(u8, s.path, "/")) "/" else try std.mem.concat(b.a, u8, &.{ s.path, "/" });
+            var lo: usize = 0;
+            var hi: usize = sorted.items.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (std.mem.order(u8, sorted.items[mid].p, pre) == .lt) lo = mid + 1 else hi = mid;
+            }
+            while (lo < sorted.items.len and std.mem.startsWith(u8, sorted.items[lo].p, pre)) : (lo += 1) {
+                const j = sorted.items[lo].i;
+                if (j > i and !gone[j] and (hit == null or j < hit.?)) hit = j;
+            }
             if (hit) |h| {
-                const t = &b.steps.items[h];
+                const t = &steps[h];
                 if (t.kind == .keep and std.mem.eql(u8, t.path, s.path)) {
                     // The session's object stays where the original was.
                     try b.kept_at.put(b.a, s.path, s.obj);
-                    _ = b.steps.orderedRemove(h);
-                    _ = b.steps.orderedRemove(i);
+                    gone[h] = true;
+                    gone[i] = true;
                     continue;
                 }
                 const dir = std.mem.eql(u8, b.m.obj(s.obj).kind, "dir");
                 if (!dir and std.mem.eql(u8, t.path, s.path) and t.displaces == null and (t.kind == .recreate or t.kind == .move)) {
                     if (t.kind == .recreate) t.kind = .replace;
                     t.displaces = s.obj;
-                    _ = b.steps.orderedRemove(i);
+                    gone[i] = true;
                     continue;
                 }
             }
-            i += 1;
         }
-        i = 0;
-        while (i < b.steps.items.len) {
-            if (b.steps.items[i].kind == .keep) _ = b.steps.orderedRemove(i) else i += 1;
+        var n: usize = 0;
+        for (steps, 0..) |st, i| {
+            if (gone[i] or st.kind == .keep) continue;
+            steps[n] = st;
+            n += 1;
         }
+        b.steps.shrinkRetainingCapacity(n);
     }
 
     /// A name the replay found an object taken from a kept .deb at.
@@ -838,6 +876,14 @@ const Builder = struct {
         }
     }
 };
+
+/// The parent of a path as model.isBeneath sees it, null for "/".
+fn parentPath(p: []const u8) ?[]const u8 {
+    if (p.len <= 1) return null;
+    const i = std.mem.findScalarLast(u8, p, '/') orelse return null;
+    if (i == 0) return if (p[0] == '/') "/" else null;
+    return p[0..i];
+}
 
 fn related(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b) or model.isBeneath(a, b) or model.isBeneath(b, a);

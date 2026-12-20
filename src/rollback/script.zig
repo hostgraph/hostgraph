@@ -765,6 +765,12 @@ const Gen = struct {
         const a = g.a;
         const steps = g.p.steps;
         var x = try Index.init(a, steps);
+        // Per object, its last move, exchange, remove or unlink (lastLater).
+        var last_mv: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+        for (steps, 0..) |st, j| switch (st.kind) {
+            .move, .exchange, .remove, .unlink => try last_mv.put(a, st.obj, j),
+            else => {},
+        };
         try g.w(
             \\
             \\# ------------------------------------------------------------ indexes
@@ -781,7 +787,8 @@ const Gen = struct {
             if (s.from) |f| try x.closure(f, n, &set, &seen);
             if (std.fs.path.dirname(s.path)) |d| try x.closure(d, n, &set, &seen);
             if (s.kind == .exchange) try x.closure(try xchgTemp(a, s.path, n), n, &set, &seen);
-            if (lastLater(steps, n)) |j| try x.closure(steps[j].path, n, &set, &seen);
+            const later: ?usize = if (last_mv.get(s.obj)) |j| (if (j > n) j else null) else null;
+            if (later) |j| try x.closure(steps[j].path, n, &set, &seen);
             for ([2]?u32{ s.obj, s.other }) |oo| if (oo) |o| {
                 if (o < g.p.start.len) if (g.p.start[o]) |sp| try x.closure(sp, n, &set, &seen);
                 for (try g.startAncestors(o)) |o2| try x.closure(g.p.start[o2].?, n, &set, &seen);
@@ -805,7 +812,7 @@ const Gen = struct {
                 else => {},
             };
             try lists.appendSlice(a, "'");
-            if (lastLater(steps, n)) |j| try lists.print(a, " JLD={d}", .{j}) else try lists.appendSlice(a, " JLD=");
+            if (later) |j| try lists.print(a, " JLD={d}", .{j}) else try lists.appendSlice(a, " JLD=");
 
             try lists.appendSlice(a, " JEP='");
             first = true;
@@ -1105,18 +1112,6 @@ fn xchgTemp(a: std.mem.Allocator, path: []const u8, n: usize) ![]const u8 {
 }
 
 /// The last step after n that moves or removes O_n (script.sh later_done).
-fn lastLater(steps: []const Step, n: usize) ?usize {
-    var j = steps.len;
-    while (j > n + 1) {
-        j -= 1;
-        if (steps[j].obj != steps[n].obj) continue;
-        switch (steps[j].kind) {
-            .move, .exchange, .remove, .unlink => return j,
-            else => {},
-        }
-    }
-    return null;
-}
 
 fn atOrBeneath(x: []const u8, p: []const u8) bool {
     return std.mem.startsWith(u8, x, p) and (x.len == p.len or x[p.len] == '/');
