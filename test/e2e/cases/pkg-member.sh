@@ -1,7 +1,7 @@
 # Package files from a kept .deb (D24): the mapping between a live path
 # and a member, one case per scenario (rb-pkg-alias, rb-pkg-divert,
 # rb-pkg-hardlink, rb-pkg-statoverride, rb-pkg-cap), the outcome rule
-# (rb-pkg-notpkg, rb-pkg-damaged). Sourced after lib.sh, setup and
+# (rb-pkg-notpkg, rb-pkg-damaged, rb-pkg-failed). Sourced after lib.sh, setup and
 # pkg_setup.
 #
 # member_build CASE: hostgraph-testpkg 1.0 and 2.0 into $S/debs, the
@@ -19,6 +19,7 @@
 #   notpkg       a.bin and b.bin; b.bin edited by the admin before the
 #                session (not the package's version)
 #   damaged      a.bin
+#   failed       a.bin
 # MEMBER_PATHS: the live paths of the case's files.
 
 member_build() {
@@ -32,7 +33,7 @@ member_build() {
     statoverride) MEMBER_PATHS="$D/so.bin" ;;
     cap) MEMBER_PATHS="$D/cap.bin" ;;
     notpkg) MEMBER_PATHS="$D/a.bin $D/b.bin" ;;
-    damaged) MEMBER_PATHS="$D/a.bin" ;;
+    damaged | failed) MEMBER_PATHS="$D/a.bin" ;;
     *) die "member_build: unknown case $MCASE" ;;
     esac
     [ $MCASE != alias ] || [ "$(readlink /lib)" = usr/lib ] || skip "/lib is not a link to usr/lib"
@@ -50,7 +51,7 @@ member_build() {
         statoverride) big so "$src$D/so.bin" ;;
         cap) big cap "$src$D/cap.bin" ;;
         notpkg) big a "$src$D/a.bin"; big b "$src$D/b.bin" ;;
-        damaged) big a "$src$D/a.bin" ;;
+        damaged | failed) big a "$src$D/a.bin" ;;
         esac
         find "$src" -path "$src/DEBIAN" -prune -o -type d -exec chmod 0755 {} + -o -type f -exec chmod 0644 {} +
         dpkg-deb --root-owner-group --build "$src" "$S/debs/hostgraph-testpkg_${v}_all.deb" > /dev/null

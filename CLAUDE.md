@@ -726,7 +726,8 @@ they would test Docker rather than Hostgraph.
      `rollback --test-crash-at POINT[:N] [--test-crash-mode
      kill|sysrq]` (failpoints, `docs/rollback.md`
      -> Failpoints; also the boot split's `early-slow:MS`,
-     `early-hang:N`, `boot-passphrase`; `--test-crash-at` may repeat);
+     `early-hang:N`, `boot-passphrase`, `boot-ext-eio`, `boot-ext-enospc`;
+     `--test-crash-at` may repeat);
      `recover --test-crash-at early-steps:N` (the boot split's early
      part runs out of time at plan step N) and `no-reboot` (everything
      as for a reboot, its marks included, but no request);

@@ -201,6 +201,11 @@ pub const Run = struct {
 
     /// Failpoint for the crash tests.
     crash: ?Crash = null,
+    /// Failpoints `boot-ext-eio`, `boot-ext-enospc` (test only, set by
+    /// the caller only at boot): the machine's error on an extraction
+    /// step, EIO on the read of the kept .deb or ENOSPC on the step's
+    /// temp write (the outcome rule's failed half, D24).
+    test_ext_err: enum { none, eio, enospc } = .none,
     /// Start path -> the object the plan puts there (atStart).
     start_of: std.StringHashMapUnmanaged(u32) = .empty,
     /// `times` steps: whether the directory was unchanged since the session
@@ -409,7 +414,10 @@ pub const Run = struct {
                 }
             }.f;
             const deb_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ r.txdir, deb });
-            const have = member.hashFile(deb_path, r.host.buf) catch {
+            const have = (if (r.test_ext_err == .eio) blk: {
+                sys.last_errno = 5; // EIO
+                break :blk error.ReadFailed;
+            } else member.hashFile(deb_path, r.host.buf)) catch {
                 setAll(r, mine.items, try std.fmt.allocPrint(a, "reading the kept .deb {s} failed (errno {d})", .{ deb, sys.last_errno }), true);
                 continue;
             } orelse {
@@ -2090,6 +2098,11 @@ pub const Run = struct {
 
     /// Create `name` in `dirfd` as object o's original: content (hash
     /// verified while copying), then metadata.
+    fn isExtObj(r: *Run, o: u32) bool {
+        for (r.p.steps) |st| if (st.ext != null and st.obj == o) return true;
+        return false;
+    }
+
     fn writeOriginal(r: *Run, o: u32, dirfd: sys.fd_t, name: [:0]const u8) Error!void {
         const orig = r.m.obj(o).original.?;
         const kind = Value.str(orig.get("kind")) orelse "file";
@@ -2100,6 +2113,7 @@ pub const Run = struct {
             const fd = sys.openat(dirfd, name, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o600) catch
                 return r.fail("create temp file: errno {d}", .{sys.last_errno});
             defer sys.close(fd);
+            if (r.test_ext_err == .enospc and r.isExtObj(o)) return r.fail("write temp file: errno {d} (failpoint boot-ext-enospc)", .{28});
             var hs = std.crypto.hash.sha2.Sha256.init(.{});
             while (true) {
                 const n = sys.read(blob, r.host.buf) catch return error.BlobMissing;

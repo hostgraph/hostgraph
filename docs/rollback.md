@@ -677,7 +677,8 @@ stays and the next boot resumes.
 |---|---|---|---|---|
 | Conflicts, in a rollback started without `--skip-conflicts` or `--force` (never an unattended one) | removed | `exit_code=3` | 3 | `hostgraph rollback TX --skip-conflicts` or `--force`, as the conflicts call for |
 | A refusal (the marker or plan not usable, a usage error) | removed | `exit_code=2` | 2 | reads the refusal, `hostgraph rollback TX` |
-| A step that failed (an error, not a skip) in the late part or `rollback.sh --pending` | removed | `reason=failed` (or `exit_code=1`) | 4 (1) | reads the error, fixes its cause, `hostgraph rollback TX` |
+| A step that failed (an error, not a skip) in the late part or `rollback.sh --pending`: the rollback is interrupted at it | removed | `exit_code=1` | 1 | reads the error, fixes its cause, `hostgraph rollback TX` |
+| A unit action that failed, in a boot that changed something (the rollback ran to its end) | removed | `reason=failed` | 4 | the same |
 | A disk waits for a typed passphrase (R5) | **stays** | `reason=reboot` | 4 | reboots and types the passphrase: the boot parts after it finish |
 | The reboot request failed, or the `rebooted` mark could not be written | **stays** | `reason=reboot` | 4 | reboots: the boot parts after it finish |
 | Changed something again after its two reboots (R2') | removed | `reason=limit`, the boots | 4 | finds the writer the report names (it survives the restore), stops it, `hostgraph rollback TX`, then reboots |
@@ -923,7 +924,12 @@ and adopted on resume: `early-slow:MS` (each plan step of the early
 part takes MS longer: its own 75 s deadline), `early-hang:N` (the early
 part hangs at plan step N until the unit's start timeout sends
 SIGTERM), `boot-passphrase` (R5 takes a disk to wait for a typed
-passphrase: no reboot). `--test-crash-at` may be given more than once
+passphrase: no reboot), `boot-ext-eio` and `boot-ext-enospc` (in a boot
+part only, so a person's run after it finishes: an extraction step
+fails with EIO on the read of the kept `.deb`, or ENOSPC on its temp
+write; `rb-pkg-failed`, which also runs a real ENOSPC, `members/` on a
+full tmpfs, through the binary and `rollback.sh --pending`).
+`--test-crash-at` may be given more than once
 (a crash point and these). `recover`'s failpoints: `recover
 --test-crash-at no-reboot` (everything as for a reboot, its marks
 included, but no request: scenarios that stand for another boot) and
@@ -1000,7 +1006,10 @@ session", or "its unit file goes" for an install).
     copies now: ...").
   - **The outcome rule.** A **failed step** blocks the reboot at boot
     (R5): an error the machine returned to the rollback's own calls
-    (EIO, ENOSPC, EROFS), the read of the kept `.deb` included. **Cannot
+    (EIO, ENOSPC, EROFS), the read of the kept `.deb` included. The
+    rollback is interrupted at it (exit 1, `needs_person` `exit_code=1`,
+    the marker removed; the path as the session left it, no temp left)
+    and `hostgraph rollback TX` finishes it (`rb-pkg-failed`). **Cannot
     be done** leaves the path as the session left it, is reported (exit
     4) and does not block a reboot: the material is missing or wrong:
     no `.deb` kept, its sha256 differs ("the kept .deb is damaged"), the

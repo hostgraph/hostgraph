@@ -116,6 +116,10 @@ const Opts = struct {
     /// Failpoint `boot-passphrase`: R5's check answers that a disk waits
     /// for a passphrase (adopted on resume).
     test_passphrase: bool = false,
+    /// Failpoints `boot-ext-eio`, `boot-ext-enospc`: an extraction step
+    /// fails at boot with the machine's error (adopted on resume; acts
+    /// only in a boot part, so a person's run after it finishes).
+    test_ext_err: ?[]const u8 = null,
     /// `--no-units`: unit actions are listed, not done (docs/rollback.md -> Units).
     no_units: bool = false,
     /// `recover`: the state dir's rollback lock, already held by this
@@ -313,6 +317,8 @@ fn parse(args: []const [*:0]const u8) ?Opts {
             const v = std.mem.span(args[i]);
             if (std.mem.eql(u8, v, "boot-passphrase")) {
                 o.test_passphrase = true;
+            } else if (std.mem.eql(u8, v, "boot-ext-eio") or std.mem.eql(u8, v, "boot-ext-enospc")) {
+                o.test_ext_err = v["boot-ext-".len..];
             } else if (std.mem.startsWith(u8, v, "early-slow:") or std.mem.startsWith(u8, v, "early-hang:")) {
                 const n = std.fmt.parseInt(u64, v["early-slow:".len..], 10) catch return null;
                 if (n == 0) return null;
@@ -828,6 +834,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         if (o.test_early_slow_ms == 0) o.test_early_slow_ms = @intCast(@max(0, Value.int(t.get("early_slow_ms")) orelse 0));
         if (o.test_early_hang == 0) o.test_early_hang = @intCast(@max(0, Value.int(t.get("early_hang")) orelse 0));
         if (Value.boolean(t.get("passphrase"))) o.test_passphrase = true;
+        if (o.test_ext_err == null) o.test_ext_err = Value.str(t.get("ext_err"));
     };
     if (o.test_ssh_units) |x| pathclass.test_ssh = parseTestSsh(x);
     if (o.test_sshd_config) |x| pathclass.test_sshd_config = x;
@@ -910,6 +917,9 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     var sp = sysctlrb.prepare(a, m, txdir);
     r.boot_changed = !up.same_boot;
     r.crash = o.test_crash;
+    if (o.boot != .none) if (o.test_ext_err) |x| {
+        r.test_ext_err = if (std.mem.eql(u8, x, "eio")) .eio else if (std.mem.eql(u8, x, "enospc")) .enospc else .none;
+    };
     if (o.resume_only) {
         // `recover`, also at boot (console): show that it is working.
         r.progress_s = 5;
@@ -1872,6 +1882,7 @@ const MetaW = struct {
     test_early_slow_ms: u64 = 0,
     test_early_hang: usize = 0,
     test_passphrase: bool = false,
+    test_ext_err: ?[]const u8 = null,
     end: ?sys.timespec = null,
     status: []const u8 = "running",
     exit_code: ?u8 = null,
@@ -1971,13 +1982,14 @@ const MetaW = struct {
         try w.fieldStr("status", mw.status);
         try w.fieldStr("start", mw.start_str orelse json.formatTs(&tb, mw.start.sec, mw.start.nsec));
         try w.fieldInt("resumes", mw.resumes);
-        if (mw.test_early_steps > 0 or mw.test_ssh_units != null or mw.test_sshd_config != null or mw.test_early_slow_ms > 0 or mw.test_early_hang > 0 or mw.test_passphrase) {
+        if (mw.test_early_steps > 0 or mw.test_ssh_units != null or mw.test_sshd_config != null or mw.test_early_slow_ms > 0 or mw.test_early_hang > 0 or mw.test_passphrase or mw.test_ext_err != null) {
             try w.key("test");
             try w.beginObject();
             if (mw.test_early_steps > 0) try w.fieldInt("early_steps", mw.test_early_steps);
             if (mw.test_early_slow_ms > 0) try w.fieldInt("early_slow_ms", mw.test_early_slow_ms);
             if (mw.test_early_hang > 0) try w.fieldInt("early_hang", mw.test_early_hang);
             if (mw.test_passphrase) try w.fieldBool("passphrase", true);
+            if (mw.test_ext_err) |x| try w.fieldStr("ext_err", x);
             if (mw.test_ssh_units) |x| try w.fieldStr("ssh_units", x);
             if (mw.test_sshd_config) |x| try w.fieldStr("sshd_config", x);
             try w.endObject();
@@ -2268,6 +2280,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     mw.test_early_slow_ms = o.test_early_slow_ms;
     mw.test_early_hang = o.test_early_hang;
     mw.test_passphrase = o.test_passphrase;
+    mw.test_ext_err = o.test_ext_err;
     if (o.test_passphrase) test_passphrase = true;
     if (a.alloc(u8, 1 << 20)) |pw| {
         if (sys.readFile("/etc/passwd", pw)) |b| mw.user_name = userinfo.nameForUid(b, sys.geteuid()) else |_| {}
