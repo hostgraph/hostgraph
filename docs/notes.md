@@ -3366,6 +3366,43 @@ f5f9f70 to 2474a9b:
   6a2308a (hg-sandbox 112; hg-u24 6.8 and hg-deb13 110 pass, 2 skip;
   hg-u24 5.15 109 pass, 3 skip; leak clean on all four).
 
+### `try`: the decision and the bound (phase 3 step 5, A and B)
+
+- **Findings while writing the scenarios** (working tree, hg-sandbox,
+  then fixed): (1) `try-race` round 13 of the first run: one decision,
+  but two `confirmed` records: the watcher followed the decision while
+  `confirm` had not yet written its own. Now the decision carries the
+  decider's pid and start time and a follower leaves the rest to a
+  decider that still runs. (2) Next run: a `confirm` killed after its
+  decision was followed by the backstop 30 s later, not by the watcher:
+  the watcher saw the decider still alive (the SIGKILL not yet taken)
+  and exited. It now waits until the marker is gone or the decider is.
+  (3) 200 rounds take ~450 s, over the runner's 300 s: `# timeout:`
+  per scenario (run.sh).
+- **`try-race`** (571c3fb, `test/remote.sh all`): 200 rounds on each
+  target, exactly one decision and matching records, actions and
+  messages each round. Confirmed / expired: hg-sandbox 102 / 98,
+  hg-u24 6.8 (447 s), hg-u24 5.15 102 / 98, hg-deb13 101 / 99. Where
+  the two meet, `confirm` started 31-36 ms before the deadline on
+  hg-sandbox and hg-deb13 (its checks before the decision), 5-6 ms on
+  hg-u24 5.15.
+- **`try-decision-kill`** passes on all four (571c3fb).
+- **`try-bound`** (571c3fb, all four): the bound holds, the rollback
+  starts 0.0-0.1 s after the deadline (the session's root had exited,
+  the cgroup was empty), and ends 30.2-30.7 s after it (the 30 s for
+  the supervisor). A session hung before or after its finals: the
+  session's last write (`echo new > f`, the file's ctime after the
+  session's last event) is skipped, "changed at or after the session's
+  last event, which changed it too", exit 4. The same write followed by
+  an exec 0.5 s later: rolled back, exit 0. Waiting for a design answer.
+- **Matrix on 571c3fb**: hg-sandbox 114 pass, 1 fail; hg-u24 6.8 112
+  pass, 1 fail, 2 skip; hg-u24 5.15 111 pass, 1 fail, 3 skip; hg-deb13
+  112 pass, 1 fail, 2 skip; the fail is `try-bound` everywhere; leak
+  check clean on all four.
+- **Driver disk**: the main tree's `.zig-cache` had grown to 37 GB and
+  filled the driver's disk (the compiler then crashed with "DWARF TODO:
+  NoSpaceLeft"). Removed; it rebuilds.
+
 ## Known gaps
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no

@@ -74,10 +74,10 @@ EOF
     echo " $(cat "$F")" >> "$RES"
     [ ! -e "$ARMED/$TX" ] || die "$leg: the marker stays"
     journalctl --sync 2>/dev/null
-    journalctl -u "hostgraph-try-$(echo "$TX" | tail -c 7).service" -o cat --no-pager > "$S/j-$hang.txt"
-    grep -q "did not finish session .*'s end within 30 s: killed; rolled back as a crashed session" "$S/j-$hang.txt" || { cat "$S/j-$hang.txt"; die "$leg: no kill line"; }
-    grep -q "did not end cleanly (no final events)" "$S/j-$hang.txt" || { cat "$S/j-$hang.txt"; die "$leg: not judged as a crashed session"; }
-    grep -E "SKIPPED|restore " "$S/j-$hang.txt" | sed 's/^/    /'
+    journalctl -u "hostgraph-try-$(echo "$TX" | tail -c 7).service" -o cat --no-pager > "$S/j-$leg.txt"
+    grep -q "did not finish session .*'s end within 30 s: killed; rolled back as a crashed session" "$S/j-$leg.txt" || { cat "$S/j-$leg.txt"; die "$leg: no kill line"; }
+    grep -q "did not end cleanly (no final events)" "$S/j-$leg.txt" || { cat "$S/j-$leg.txt"; die "$leg: not judged as a crashed session"; }
+    grep -E "SKIPPED|restore " "$S/j-$leg.txt" | sed 's/^/    /'  || true
 done
 echo "leg  started(s after deadline)  done(s)  exit  file"
 cat "$RES"
