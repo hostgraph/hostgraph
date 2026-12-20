@@ -32,6 +32,8 @@ pub const Type = enum {
     warned,
     confirmed,
     expired,
+    /// A person's `hostgraph rollback` took the decision (`requested`).
+    requested,
     aborted,
     rolled_back,
     root_exit,

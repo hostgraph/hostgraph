@@ -103,25 +103,34 @@ pub fn main(gpa: std.mem.Allocator) u8 {
         const expired = decided != null or st.expired or if (st.clock.deadline()) |d| watch.bootNs() >= d else false;
         if (expired) {
             // The decision first (decision.zig); a confirm that took it is followed.
+            var reason: [*:0]const u8 = "expired";
             switch (decision.take(a, txdir, .expired, "backstop") catch {
                 sys.stderrPrint("hostgraph: backstop: cannot write {s}/" ++ decision.NAME ++ " (errno {d}); the next run\n", .{ txdir, sys.last_errno });
                 rc = 1;
                 continue;
             }) {
                 .won => {},
-                .lost => |d| if (d.kind == .confirmed) {
-                    _ = arming.followConfirmed(a, m.tx, txdir, d, "backstop");
-                    continue;
+                .lost => |d| switch (d.kind) {
+                    .confirmed => {
+                        _ = arming.followConfirmed(a, m.tx, txdir, d, "backstop");
+                        continue;
+                    },
+                    // A person's rollback: theirs while it runs.
+                    .requested => {
+                        if (decision.deciderAlive(d)) continue;
+                        reason = "requested";
+                    },
+                    .expired => {},
                 },
             }
             wall(a, std.fmt.allocPrint(a, "hostgraph: the watcher of {s} does not start: the backstop rolls it back", .{watch.shortId(id)}) catch "hostgraph: backstop: rolling back");
-            if (!st.expired) _ = record.append(a, txdir, .expired, null, true) catch {};
+            if (!st.expired and reason[0] == 'e') _ = record.append(a, txdir, .expired, null, true) catch {};
             var eb: [4096]u8 = undefined;
             const exe = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &eb) catch continue;
             const exe_z = a.dupeSentinel(u8, exe, 0) catch continue;
             const sd = a.dupeSentinel(u8, m.state_dir, 0) catch continue;
             const tx = a.dupeSentinel(u8, m.tx, 0) catch continue;
-            const argv = [_:null]?[*:0]const u8{ exe_z.ptr, "rollback", "--state-dir", sd.ptr, tx.ptr, "--unattended", "expired" };
+            const argv = [_:null]?[*:0]const u8{ exe_z.ptr, "rollback", "--state-dir", sd.ptr, tx.ptr, "--unattended", reason };
             const envp = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C" };
             const code = sys.runWait(&argv, &envp) catch 127;
             switch (code) {
@@ -132,7 +141,13 @@ pub fn main(gpa: std.mem.Allocator) u8 {
                     _ = record.append(a, txdir, .rolled_back, f, true) catch {};
                     _ = arm.remove(a, arm.ARMED_DIR, id) catch {};
                 },
-                // Deferred (another rollback runs) or failed: the next run.
+                // Deferred (another rollback runs, a supervisor that
+                // survived SIGKILL): wall says why; the next run retries.
+                5 => {
+                    wall(a, std.fmt.allocPrint(a, "hostgraph: the rollback of {s} is deferred ({s}); the backstop retries in 30 s", .{ watch.shortId(id), watch.deferredWhy(a, txdir) }) catch "hostgraph: backstop: deferred");
+                    rc = 1;
+                },
+                // Failed: the next run.
                 else => rc = 1,
             }
         } else {

@@ -236,9 +236,11 @@ pub fn installBackstop(a: std.mem.Allocator) void {
     const bin = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &lb) catch return;
     const svc = (units.backstopText(a, rollback_cmd.COPY, bin) catch return) orelse return;
     var changed = false;
+    var first = false;
     for ([_][2][]const u8{ .{ units.TIMER, units.timerText() }, .{ units.BACKSTOP, svc } }) |u| {
         const p = std.fmt.allocPrint(a, "/etc/systemd/system/{s}", .{u[0]}) catch return;
         const have = @import("../cmd/view.zig").readAll(a, p, 1 << 16) catch "";
+        if (have.len == 0) first = true;
         if (std.mem.eql(u8, have, u[1])) continue;
         writeEtcUnit(a, u[0], u[1]) catch |e| {
             sys.stderrPrint("hostgraph: try: cannot write {s} ({s}, errno {d})\n", .{ p, @errorName(e), sys.last_errno });
@@ -247,6 +249,8 @@ pub fn installBackstop(a: std.mem.Allocator) void {
         changed = true;
     }
     if (changed) _ = systemctl(a, &.{"daemon-reload"});
+    // Once, when they are new (docs/try.md -> The backstop).
+    if (first) sys.stderrPrint("hostgraph: installed {s} and {s} in /etc/systemd/system (try's backstop, started only while a try is armed; docs/try.md says how to remove them)\n", .{ units.TIMER, units.BACKSTOP });
 }
 
 fn writeEtcUnit(a: std.mem.Allocator, name: []const u8, text: []const u8) !void {

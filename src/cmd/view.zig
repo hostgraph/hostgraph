@@ -415,12 +415,39 @@ pub fn list(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
         if (row.end) |s| row.end = a.dupe(u8, s) catch return 1;
         rows.append(a, row) catch return 1;
     }
-    for (rows.items) |*r| if (rolled.get(r.txid)) |rs| {
-        r.status = rs;
-    };
+    for (rows.items) |*r| {
+        if (rolled.get(r.txid)) |rs| r.status = rs;
+        if (tryState(a, o.state_dir, r.txid)) |ts| {
+            r.try_state = ts.word;
+            if (!o.json) r.status = std.fmt.allocPrint(a, "{s} ({s})", .{ r.status, ts.word }) catch r.status;
+        }
+    }
     const out = (if (o.json) render.listJson(a, rows.items) else render.list(a, rows.items, lst)) catch return 1;
     sys.writeAll(1, out) catch {};
     return 0;
+}
+
+/// A `try`'s state: `waiting` (armed, undecided), else its decision
+/// (`confirmed`, `expired`, `requested`: a person's rollback before the
+/// deadline) with who and when; null for anything but a try.
+const TryState = struct { word: []const u8, line: []const u8 };
+fn tryState(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?TryState {
+    const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ state_dir, id }) catch return null;
+    const tj = std.fmt.allocPrintSentinel(a, "{s}/try.jsonl", .{txdir}, 0) catch return null;
+    var stx: sys.Statx = undefined;
+    sys.statx(sys.AT_FDCWD, tj, 0, &stx) catch return null;
+    const decision = @import("../try/decision.zig");
+    if (decision.read(a, txdir)) |d| return .{
+        .word = @tagName(d.kind),
+        .line = std.fmt.allocPrint(a, "try: {s} at {s} by {s}", .{ switch (d.kind) {
+            .confirmed => "confirmed",
+            .expired => "expired (the deadline passed)",
+            .requested => "rollback requested before the deadline",
+        }, d.ts, d.by }) catch "",
+    };
+    const mp = std.fmt.allocPrintSentinel(a, "/var/lib/hostgraph/armed/{s}", .{id}, 0) catch return null;
+    if (sys.statx(sys.AT_FDCWD, mp, 0, &stx)) |_| return .{ .word = "waiting", .line = "try: waiting for confirmation (hostgraph confirm)" } else |_| {}
+    return .{ .word = "not armed", .line = "try: never armed, or ended before its deadline" };
 }
 
 /// The transaction a rollback transaction rolls back.
@@ -481,6 +508,7 @@ pub fn show(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
             const line = std.fmt.allocPrint(a, "{s} by {s} (hostgraph show {s})\n", .{ rollbackState(a, render.status(rm, supervisorAlive(rm)), rm.meta.raw), x, shortOf(x) }) catch break;
             sys.writeAll(1, line) catch {};
         }
+        if (tryState(a, o.state_dir, id)) |ts| sys.writeAll(1, std.fmt.allocPrint(a, "{s}\n", .{ts.line}) catch "") catch {};
     }
     return 0;
 }

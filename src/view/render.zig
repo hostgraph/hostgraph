@@ -1535,6 +1535,9 @@ pub const Row = struct {
     started: []const u8 = "?",
     start: ?[]const u8 = null,
     end: ?[]const u8 = null,
+    /// A `try`: its state (waiting, confirmed, expired, requested), from
+    /// its decision and marker; the table adds it to the status.
+    try_state: ?[]const u8 = null,
 };
 
 /// The command column: the shell's name for shell sessions, else the argv.
@@ -1634,6 +1637,7 @@ pub fn listJson(gpa: std.mem.Allocator, rows: []const Row) ![]u8 {
         try w.fieldStr("txid", r.txid);
         try w.fieldStr("kind", r.kind);
         try w.fieldStr("status", r.status);
+        if (r.try_state) |t| try w.fieldStr("try", t);
         try w.fieldStr("user", r.user);
         try w.fieldInt("steps_with_changes", r.steps);
         if (r.actions) |n| try w.fieldInt("actions", n);

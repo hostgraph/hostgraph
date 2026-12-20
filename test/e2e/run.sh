@@ -16,7 +16,9 @@ export HG_HELPER=${HG_HELPER:-$ROOT/zig-out/bin/hg-testhelper}
 # Scratch and state dirs of all scenarios. Disk-backed on purpose: /tmp is
 # tmpfs on some machines (hg-sandbox, Debian 13), where fsync is free.
 export HG_E2E_DIR=${HG_E2E_DIR:-/var/tmp/hg-e2e}
-LOGS=/var/tmp/hg-e2e-logs
+# One log dir per kernel (hg-u24 runs the suite on 6.8 and on 5.15: one
+# run must not delete the other's logs); latest -> the last run's.
+LOGS=/var/tmp/hg-e2e-logs/$(uname -r)
 export LOGS
 
 if [ "$(id -u)" != 0 ]; then
@@ -28,8 +30,11 @@ for b in "$HG_BIN" "$HG_HELPER"; do
 done
 command -v python3 >/dev/null || { echo "run.sh: python3 is required" >&2; exit 2; }
 
+# A flat dir left by an older runner holds logs, not kernel dirs.
+[ -e /var/tmp/hg-e2e-logs/fingerprint-before.txt ] && rm -rf /var/tmp/hg-e2e-logs
 rm -rf "$LOGS" "$HG_E2E_DIR"
 mkdir -p "$LOGS" "$HG_E2E_DIR"
+ln -sfn "$(uname -r)" /var/tmp/hg-e2e-logs/latest
 if [ "$(stat -f -c %T "$HG_E2E_DIR")" = tmpfs ]; then
     echo "run.sh: $HG_E2E_DIR is on tmpfs: fsync is free there and hides durability behaviour; set HG_E2E_DIR to a disk-backed dir" >&2
     rmdir "$HG_E2E_DIR"
@@ -67,7 +72,9 @@ for s in "${scenarios[@]}"; do
     rc=$?
     dur=$(awk -v a="$start" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1fs", b-a}')
     case $rc in
-        0) echo "PASS  $s ($dur)"; pass=$((pass+1)) ;;
+        # A scenario's `REPORT: ` lines (counts, tables) follow its result,
+        # so they reach the driver's log too.
+        0) echo "PASS  $s ($dur)"; pass=$((pass+1)); sed -n 's/^REPORT: /    /p' "$LOGS/$s.log" ;;
         77) echo "SKIP  $s ($dur): $(tail -n 1 "$LOGS/$s.log")"; skip=$((skip+1)) ;;
         *) echo "FAIL  $s (exit $rc, $dur)"; fail=$((fail+1)); failed+=("$s")
            sed 's/^/    | /' "$LOGS/$s.log" | tail -n 40 ;;

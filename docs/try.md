@@ -5,10 +5,10 @@ confirmation are written with phase 3 step 9. This file holds, for now,
 the decision between `confirm` and the deadline, and what an unattended
 rollback cannot restore or how late it can be.
 
-## The decision: confirmed or expired
+## The decision: confirmed, expired or requested
 
-Exactly one of `confirm` and the deadline wins, and the record says
-which: `<txdir>/decision`, one per `try`, made by one exclusive
+Exactly one of `confirm`, the deadline and a person's rollback wins, and
+the record says which: `<txdir>/decision`, one per `try`, made by one exclusive
 operation (`src/try/decision.zig`):
 
 1. a temp file `.decision.<pid>.tmp` (created `O_EXCL`, a stale one
@@ -16,9 +16,12 @@ operation (`src/try/decision.zig`):
 2. `link(2)` to `decision`: `EEXIST` means someone decided first;
 3. the directory fsynced.
 
-Content: `kind=confirmed|expired`, `ts` (UTC), `by` (`confirm`,
-`watcher`, `backstop`, `rollback --unattended REASON`), `pid`,
-`start_ticks` (the decider's start, `/proc/PID/stat` field 22).
+Content: `kind=confirmed|expired|requested`, `ts` (UTC), `by`
+(`confirm`, `watcher`, `backstop`, `rollback --unattended REASON`,
+`recover (boot)`, `hostgraph rollback (NAME, uid N)`), `pid`,
+`start_ticks` (the decider's start, `/proc/PID/stat` field 22), `boot`
+(the decider's boot id: a decider of another boot is gone, whatever runs
+under its pid now).
 
 **Nothing acts before the decision is durable**: no rollback step, no
 removal of the armed marker, the watcher or the timer, no `confirmed` or
@@ -40,6 +43,29 @@ Who takes it:
 - the backstop, as `expired`, when it rolls back a `try` whose watcher
   does not start; `rollback --unattended` itself (the boot, the
   backstop), as `expired`, before anything else. A dry run only reads it.
+- a person's `hostgraph rollback TX` of an armed, undecided `try`, as
+  `requested` (the login account, `NAME, uid N`): the deadline's
+  rollback started early. It writes a `requested` record (`by`, `pid`),
+  says "TX is a try waiting for confirmation: rolled back now, as at its
+  deadline", and runs as `rollback --unattended requested` would, on the
+  person's terminal: the same code path and policy (D17: access objects
+  forced, the other conflicts skipped; meta.json `unattended.reason:
+  requested`). At its end (exit 0, 3, 4) it writes `rolled_back` (`by:
+  hostgraph rollback`, `rollback`), removes the marker and stops the
+  timer with the last one. If `confirm` won it refuses: "TX was
+  confirmed at TS (confirm) first: it is kept; nothing was rolled back".
+  `confirm` after it: "too late: rolled back by NAME... at TS"
+  ("rolling back since TS (requested by ...)" while it runs). The
+  safety net stays: the watcher (and the backstop) find `requested`,
+  wait while the decider runs and the marker is there, and if the
+  decider is gone with the marker still there (killed, or its rollback
+  did not finish: deferred, failed) finish it as `rollback --unattended
+  requested`, which resumes the person's rollback. `list` shows
+  `(requested)` after the status (`--json`: `"try": "requested"`), `show`
+  a line `try: rollback requested before the deadline at TS by ...`.
+  Tested by `try-request` (to its end; killed after its first file, the
+  watcher finishes it) and `try-race` (100 rounds of a person's
+  rollback against `confirm`).
 
 A `confirm` killed after its decision leaves the rest to whoever comes
 next: the watcher (at its next wake, at most 5 s), the backstop or the
@@ -79,6 +105,30 @@ A person's `hostgraph rollback TX` of a `try` that is armed and not
 decided is refused ("a try waiting for confirmation"): it would race
 `confirm`. Once the deadline decided, it continues that rollback (the
 watcher's "a person is needed").
+
+## The backstop units
+
+`hostgraph-try.timer` and `hostgraph-try.service` in
+`/etc/systemd/system` (the baseline: they stay installed): written when
+a `try` is armed and by `hostgraph recover --install-unit`, never
+enabled; the timer is started only while a `try` is armed and stopped
+with the last marker. `try` prints one line the first time it installs
+them ("installed hostgraph-try.timer and hostgraph-try.service in
+/etc/systemd/system ..."). To remove them, with no `try` armed
+(`ls /var/lib/hostgraph/armed` empty):
+
+    systemctl stop hostgraph-try.timer
+    rm /etc/systemd/system/hostgraph-try.timer /etc/systemd/system/hostgraph-try.service
+    systemctl daemon-reload
+
+The next `try` installs them again.
+
+**Deferred.** An unattended rollback that cannot run yet (another
+rollback holds the state dir's lock; the session's supervisor survived
+SIGKILL, B) exits 5 and writes why to `<txdir>/deferred` (a message, not
+synced) and the journal. The watcher says it on wall at once and every
+5 min ("the rollback of TX is deferred (WHY); retrying every 10 s"), the
+backstop at each run ("... the backstop retries in 30 s").
 
 ## Limits
 

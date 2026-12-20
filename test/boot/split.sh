@@ -101,6 +101,13 @@
 #           sshd under socket activation (no socket restart: its Listen
 #           did not change); an open connection survives, a new one has
 #           no banner.
+#   try:    a `try` (deadline 30 min) writes a file as its last event and
+#           busy-loops (no exec after the write); the machine crashes
+#           while it is armed (sysrq b after a sync). B1: recover finds the
+#           armed marker of an earlier boot, decides `expired`, starts the
+#           rollback (reason boot): the session's end E is case `boot` (the
+#           start of B1), so the write (after the session's last event,
+#           before E) is the session's and goes back; a reboot; B2 clean.
 set -u
 HG=/root/hostgraph/zig-out/bin/hostgraph
 W=/var/tmp/hg-split
@@ -157,7 +164,7 @@ cleanup() {
         netplan generate
         ip link del $DUMMY 2> /dev/null || true
     fi
-    for f in /var/lib/hostgraph/pending/*; do grep -qx "state_dir=$ST" "$f" 2> /dev/null && rm -f "$f"; done
+    for f in /var/lib/hostgraph/pending/* /var/lib/hostgraph/armed/*; do grep -qx "state_dir=$ST" "$f" 2> /dev/null && rm -f "$f"; done
     rm -rf "$TD" "$W" /var/tmp/hg-split-mode
     rmdir /etc/hostgraph-test 2> /dev/null || true
     systemctl daemon-reload
@@ -460,6 +467,26 @@ SW
         prep_pkg
         crash_rollback
         ;;
+    try)
+        mkdir -p "$TD"
+        echo orig > "$TD/try-f"
+        "$HG" recover --install-unit > /dev/null
+        setsid bash -c '"$@" > '"$W"'/try.out 2>&1' try "$HG" try --state-dir "$ST" --test-confirm-ms 1800000 -- sh -c "echo new > $TD/try-f; while :; do :; done" < /dev/null > /dev/null 2>&1 &
+        i=0
+        until [ "$(cat "$TD/try-f")" = new ] && [ -n "$(ls "$ST/tx" 2> /dev/null)" ] && grep -q '"type":"watcher"' "$ST/tx/$(ls "$ST/tx" | head -n 1)/try.jsonl" 2> /dev/null; do
+            i=$((i + 1)); [ $i -lt 200 ] || { cat "$W/try.out"; die "the try did not start"; }; sleep 0.1
+        done
+        tx=$(ls "$ST/tx" | head -n 1)
+        echo "$tx" > "$W/tx"
+        [ -e "/var/lib/hostgraph/armed/$tx" ] || die "not armed"
+        tail -n 1 "$ST/tx/$tx/events.jsonl" | grep -q '"op":"write"' || tail -n 1 "$ST/tx/$tx/events.jsonl" | grep -q '"op":"truncate"' || die "the last event is not the write: $(tail -n 1 "$ST/tx/$tx/events.jsonl")"
+        cat /proc/sys/kernel/random/boot_id > "$W/arm_boot"
+        sync
+        echo b > /proc/sysrq-trigger
+        sleep 30
+        echo "still up: the crash did not happen"
+        exit 1
+        ;;
     pkg-nobin)
         prep_pkg
         crash_rollback_nobin
@@ -477,7 +504,7 @@ SW
         "$HG" trace --state-dir "$ST" -- sh -c "install -m 600 $W/np.yaml $NP" > "$W/session.out" 2>&1 || { cat "$W/session.out"; die "session"; }
         if [ $what = netplan ]; then crash_rollback; else crash_rollback --test-crash-at early-slow:80000; fi
         ;;
-    *) die "arm ssh|fw|hang-slow|hang-kill|hang-held|recheck-session|recheck-other|stopwrite|guard-test|mask|netplan|netplan-slow|pkg|pkg-nobin" ;;
+    *) die "arm ssh|fw|hang-slow|hang-kill|hang-held|recheck-session|recheck-other|stopwrite|guard-test|mask|netplan|netplan-slow|pkg|pkg-nobin|try" ;;
     esac
     ;;
 next)
@@ -632,6 +659,24 @@ check)
         else
             echo "$DUMMY does not exist in B2"
         fi
+        ;;
+    try)
+        tx=$(cat "$W/tx")
+        [ "$(cat "$TD/try-f")" = orig ] || { echo "the try's file is $(cat "$TD/try-f"), not back"; bad=1; }
+        [ ! -e "/var/lib/hostgraph/armed/$tx" ] || { echo "the armed marker stays"; bad=1; }
+        grep -qx kind=expired "$ST/tx/$tx/decision" && grep -qx "by=recover (boot)" "$ST/tx/$tx/decision" || { echo "decision: $(tr '\n' ' ' < "$ST/tx/$tx/decision")"; bad=1; }
+        for k in expired rolled_back; do
+            [ "$(grep -c "\"type\":\"$k\"" "$ST/tx/$tx/try.jsonl")" = 1 ] || { echo "try.jsonl: not one $k"; bad=1; }
+        done
+        python3 - "$ST/tx/$RID/meta.json" <<'EOF' || bad=1
+import json, sys
+m = json.load(open(sys.argv[1]))
+print("  session_end:", m.get("session_end"), "unattended:", m.get("unattended"))
+ok = (m.get("session_end") or {}).get("case") == "boot" and (m.get("unattended") or {}).get("reason") == "boot" and m["status"] == "finished" and m.get("exit_code") == 0
+sys.exit(0 if ok else 1)
+EOF
+        recover_log "$B1" | grep -q "was armed in an earlier boot and not confirmed: rollback" || { echo "B1: recover did not start the try's rollback"; bad=1; }
+        recover_log "$B1" | grep -q "its end is .* (the session's boot is over: the start of the first later boot this rollback ran in)" || { echo "B1: the report does not name E (case boot)"; bad=1; }
         ;;
     mask)
         ssh_back

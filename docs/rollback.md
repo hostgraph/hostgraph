@@ -551,7 +551,12 @@ boot, in two parts (The boot split, below):
 - Its output goes to the journal and the **console**. Both print
   `step N/M` about every 5 seconds while they work, so a long recovery
   is visible on the console.
-- Nothing pending: the unit does not run (`ConditionDirectoryNotEmpty`).
+- Nothing pending and no `try` armed: the unit does not run
+  (`ConditionDirectoryNotEmpty=|` on `pending/` and on `armed/`).
+- An armed `try` of an earlier boot (cut by a crash or a reboot) is
+  decided first: `expired` (by "recover (boot)"), or a `confirmed` one
+  followed; then its rollback (`--unattended boot`) is created with its
+  pending marker and runs as any pending one (`docs/try.md` -> At boot).
 - `hostgraph recover` (the unit's command, or run by hand) takes each
   marker's state dir rollback lock before it decides anything. A rollback
   that holds the lock is running: its marker stays, recover says so

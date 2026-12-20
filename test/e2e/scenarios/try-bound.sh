@@ -105,7 +105,7 @@ leg plain-after-E before-finals "$F" "echo new > $F" 1 4 outside
 leg access-after-E before-finals "$SEC" "echo new > $SEC" 1 0 orig
 grep -q "changed after the session's end" "$S/j-plain-after-E.txt" || { cat "$S/j-plain-after-E.txt"; die "plain-after-E: not a conflict after the session's end"; }
 rm -f "$SEC"
-echo "leg  started  done (s after the deadline)  exit  E  file  | wanted: exit  file"
-cat "$RES"
+echo "REPORT: leg  started  done (s after the deadline)  exit  E  file  | wanted: exit  file"
+sed 's/^/REPORT: /' "$RES"
 awk '$4 != $7 || $6 != $8 { bad = 1 } END { exit bad }' "$RES" || die "a leg did not end as wanted"
 echo "try-bound: ok"

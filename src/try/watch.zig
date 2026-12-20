@@ -125,7 +125,7 @@ pub fn replay(recs: []const Value) State {
             },
             .clock_cancelled => st.clock.loss = null,
             .warned => st.warned_for = i(r.get("deadline_boot_ns")),
-            .expired => st.expired = true,
+            .expired, .requested => st.expired = true,
             .confirmed, .aborted, .rolled_back => st.ended = t,
             .root_exit => st.root_exited = true,
             else => {},
@@ -390,17 +390,46 @@ const W = struct {
                 sys.stderrPrint("hostgraph: test: watcher killed after the decision\n", .{});
                 sys.kill(sys.getpid(), sys.SIGKILL) catch {};
             },
-            .lost => |d| if (d.kind == .confirmed) return w.confirmedBy(d),
+            .lost => |d| switch (d.kind) {
+                .confirmed => return w.confirmedBy(d),
+                .requested => return w.requestedBy(d),
+                .expired => {},
+            },
         }
         if (!w.st.expired) {
             w.st.expired = true;
             w.rec(.expired, null);
         }
+        return w.rollbackLoop("expired");
+    }
+
+    /// A person's rollback took the decision (`requested`): it runs the
+    /// rollback on their terminal, records `rolled_back` and removes the
+    /// marker. While it runs this waits; if it dies first (or its rollback
+    /// did not finish) this finishes it, as the deadline's rollback.
+    fn requestedBy(w: *W, d: decision.Decision) u8 {
+        w.restoreKeepalive();
+        sys.stderrPrint("hostgraph: watcher: {s}: rollback requested at {s} ({s}); the watcher follows it\n", .{ w.txid, d.ts, d.by });
+        const mp = std.fmt.allocPrintSentinel(w.a, "{s}/{s}", .{ arm.ARMED_DIR, w.txid }, 0) catch return 0;
+        while (decision.deciderAlive(d)) {
+            var stx: sys.Statx = undefined;
+            sys.statx(sys.AT_FDCWD, mp, 0, &stx) catch return 0; // gone: the decider finished
+            sleepMs(100);
+        }
+        var stx: sys.Statx = undefined;
+        sys.statx(sys.AT_FDCWD, mp, 0, &stx) catch return 0;
+        w.say("hostgraph: the rollback of {s} requested by {s} did not finish: the watcher finishes it", .{ shortId(w.txid), d.by });
+        return w.rollbackLoop("requested");
+    }
+
+    /// The unattended rollback (`reason`), retried as the header says.
+    fn rollbackLoop(w: *W, reason: [:0]const u8) u8 {
         // The rollback's own first line says it, as a wall line too (step 4).
         var fails: u32 = 0;
-        var last_wall = bootNs();
+        // The first deferral reaches wall at once, then every 5 min.
+        var last_wall: u64 = 0;
         while (true) {
-            const code = w.runRollback();
+            const code = w.runRollback(reason);
             switch (code) {
                 0, 3, 4 => {
                     w.restoreKeepalive();
@@ -412,9 +441,9 @@ const W = struct {
                 },
                 5 => {
                     const now = bootNs();
-                    if (now - last_wall >= DEFERRED_WALL_MS * std.time.ns_per_ms) {
+                    if (last_wall == 0 or now - last_wall >= DEFERRED_WALL_MS * std.time.ns_per_ms) {
                         last_wall = now;
-                        w.say("hostgraph: the rollback of {s} waits for another rollback; retrying every 10 s", .{shortId(w.txid)});
+                        w.say("hostgraph: the rollback of {s} is deferred ({s}); retrying every 10 s", .{ shortId(w.txid), deferredWhy(w.a, w.txdir) });
                     }
                 },
                 else => {
@@ -449,13 +478,13 @@ const W = struct {
         return 0;
     }
 
-    fn runRollback(w: *W) u8 {
+    fn runRollback(w: *W, reason: [:0]const u8) u8 {
         var eb: [4096]u8 = undefined;
         const exe = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &eb) catch return 127;
         const exe_z = w.a.dupeSentinel(u8, exe, 0) catch return 127;
         const sd = w.a.dupeSentinel(u8, w.state_dir, 0) catch return 127;
         const tx = w.a.dupeSentinel(u8, w.txid, 0) catch return 127;
-        const argv = [_:null]?[*:0]const u8{ exe_z.ptr, "rollback", "--state-dir", sd.ptr, tx.ptr, "--unattended", "expired" };
+        const argv = [_:null]?[*:0]const u8{ exe_z.ptr, "rollback", "--state-dir", sd.ptr, tx.ptr, "--unattended", reason.ptr };
         const envp = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C" };
         return sys.runWait(&argv, &envp) catch 127;
     }
@@ -470,6 +499,15 @@ const W = struct {
         }
     }
 };
+
+/// Why the unattended rollback was deferred: `deferred` in the session's
+/// directory, written by the rollback (retryLater).
+pub fn deferredWhy(a: std.mem.Allocator, txdir: []const u8) []const u8 {
+    const p = std.fmt.allocPrintSentinel(a, "{s}/deferred", .{txdir}, 0) catch return "another rollback is running";
+    const b = a.alloc(u8, 1024) catch return "another rollback is running";
+    const s = sys.readFile(p, b) catch return "another rollback is running";
+    return if (s.len > 0) s else "another rollback is running";
+}
 
 fn watcherFields(a: std.mem.Allocator, n: u32) *record.Fields {
     const f = record.Fields.init(a);
@@ -521,6 +559,7 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
     if (decision.follow(a, txdir)) |d| {
         // Decided before this watcher started (a restart): follow it.
         if (d.kind == .confirmed) return w.confirmedBy(d);
+        if (d.kind == .requested) return w.requestedBy(d);
         w.rec(.watcher, watcherFields(a, w.st.watchers));
         return w.expire();
     }
@@ -572,7 +611,11 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
     while (true) {
         const now = bootNs();
         w.followRecords(now);
-        if (decision.follow(a, txdir)) |d| if (d.kind == .confirmed) return w.confirmedBy(d);
+        if (decision.follow(a, txdir)) |d| switch (d.kind) {
+            .confirmed => return w.confirmedBy(d),
+            .requested => return w.requestedBy(d),
+            .expired => {},
+        };
         if (w.st.ended) |e| {
             // Confirmed: the login socket's keepalive values go back.
             w.restoreKeepalive();

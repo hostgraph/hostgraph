@@ -333,6 +333,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     var recs = record.readAll(a, txdir) catch &.{};
     var st = watch.replay(recs);
     if (tooLateMsg(a, txid, txdir)) |msg| return refuse("{s}", .{msg});
+    if (decision.read(a, txdir)) |d| if (d.kind == .confirmed) return refuse("{s} was already confirmed at {s} ({s})", .{ short, d.ts, d.by });
     if (st.ended) |e| return refuse("{s} already ended ({s})", .{ short, e });
     if (st.clock.deadline() == null)
         return refuse("{s} is still running; end it, then confirm", .{short});
@@ -386,6 +387,11 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         }
     }
 
+    // Every refusal that does not depend on the session's end comes
+    // before its root is touched (--end): the login rules above, a
+    // decision taken meanwhile here.
+    if (tooLateMsg(a, txid, txdir)) |msg| return refuse("{s}", .{msg});
+    if (decision.read(a, txdir)) |d| if (d.kind == .confirmed) return refuse("{s} was already confirmed at {s} ({s})", .{ short, d.ts, d.by });
     // The session's root still running (a `loss` or `max` clock).
     var ended_running = false;
     if (!st.root_exited) {
@@ -502,17 +508,27 @@ fn notArmed(a: std.mem.Allocator, o: Opts) u8 {
 /// and the rollback's state from the record.
 fn tooLateMsg(a: std.mem.Allocator, txid: []const u8, txdir: []const u8) ?[]const u8 {
     const d = decision.read(a, txdir) orelse return null;
-    if (d.kind != .expired) return null;
+    if (!d.kind.rollsBack()) return null;
     const recs = record.readAll(a, txdir) catch &.{};
+    // Who decided: the deadline, or a person's rollback (Q2).
+    const why = if (d.kind == .requested)
+        std.fmt.allocPrint(a, "requested by {s} at {s}", .{ d.by, d.ts }) catch "requested"
+    else
+        std.fmt.allocPrint(a, "the deadline passed at {s}", .{d.ts}) catch "the deadline passed";
     if (record.last(recs, .rolled_back)) |r| {
         const rid = Value.str(r.get("rollback")) orelse "";
-        return std.fmt.allocPrint(a, "too late: rolled back at {s}{s}{s} (the deadline passed at {s})", .{
-            Value.str(r.get("ts")) orelse "?", if (rid.len > 0) ", rollback " else "", if (rid.len > 0) control.shortId(rid) else "", d.ts,
+        if (d.kind == .requested)
+            return std.fmt.allocPrint(a, "too late: rolled back by {s} at {s}{s}{s}", .{
+                d.by, Value.str(r.get("ts")) orelse "?", if (rid.len > 0) ", rollback " else "", if (rid.len > 0) control.shortId(rid) else "",
+            }) catch null;
+        return std.fmt.allocPrint(a, "too late: rolled back at {s}{s}{s} ({s})", .{
+            Value.str(r.get("ts")) orelse "?", if (rid.len > 0) ", rollback " else "", if (rid.len > 0) control.shortId(rid) else "", why,
         }) catch null;
     }
     const rb = rollbackOf(a, txid);
-    return std.fmt.allocPrint(a, "too late: rolling back since {s}{s}{s}", .{
+    return std.fmt.allocPrint(a, "too late: rolling back since {s}{s}{s}{s}{s}", .{
         d.ts, if (rb != null) ", rollback " else "", if (rb) |x| control.shortId(x) else "",
+        if (d.kind == .requested) " (requested by " else "", if (d.kind == .requested) std.fmt.allocPrint(a, "{s})", .{d.by}) catch d.by else "",
     }) catch null;
 }
 

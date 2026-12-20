@@ -10,12 +10,16 @@ pub const Reason = enum {
     expired,
     check_failed,
     boot,
+    /// A person's `hostgraph rollback` of a `try` before its deadline (Q2):
+    /// the deadline's rollback started early, the same policy.
+    requested,
 
     pub fn name(r: Reason) []const u8 {
         return switch (r) {
             .expired => "expired",
             .check_failed => "check-failed",
             .boot => "boot",
+            .requested => "requested",
         };
     }
 
@@ -34,6 +38,7 @@ pub const Reason = enum {
             .expired => "was not confirmed in time",
             .check_failed => "failed its health checks",
             .boot => "was not confirmed before the host rebooted",
+            .requested => "was not confirmed and a person asked for its rollback",
         };
     }
 };

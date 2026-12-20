@@ -234,6 +234,19 @@ fn retryLater(a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8,
     const line = std.fmt.allocPrint(a, "hostgraph: {s}: unattended rollback deferred: {s}; it is retried", .{ control.shortId(id), why }) catch why;
     sys.stderrPrint("{s}\n", .{line});
     if (getenv(envp, "JOURNAL_STREAM") == null) journalLine(a, line);
+    // For the watcher's and the backstop's wall line: why it waits (a
+    // message, not synced; `deferred` in the session's directory).
+    if (std.fmt.allocPrintSentinel(a, "{s}/tx/{s}", .{ o.state_dir, id }, 0)) |dz| {
+        if (sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0)) |dfd| {
+            defer sys.close(dfd);
+            const tmp = std.fmt.allocPrintSentinel(a, ".deferred.{d}.tmp", .{sys.getpid()}, 0) catch return EXIT_RETRY;
+            if (sys.openat(dfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o644)) |fd| {
+                sys.writeAll(fd, why) catch {};
+                sys.close(fd);
+                sys.renameat(dfd, tmp, dfd, "deferred") catch {};
+            } else |_| {}
+        } else |_| {}
+    } else |_| {}
     return EXIT_RETRY;
 }
 
@@ -768,7 +781,67 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
         return EXIT_USAGE;
     };
     if (o.relative_state_dir) return refuse(relative_state_dir_msg, .{o.state_dir});
-    return runOne(gpa, o, envp);
+    const code = runOne(gpa, o, envp);
+    if (requested_here) finishRequested(gpa, o.state_dir, requested_tx, code);
+    return code;
+}
+
+/// This process took a `try`'s decision as `requested` (a person's
+/// rollback before the deadline, Q2): it ends it as the watcher would.
+var requested_here = false;
+var requested_tx: []const u8 = "";
+var requested_buf: [128]u8 = undefined;
+
+/// Who asked: the login account (the person behind sudo), else the
+/// effective user.
+fn personBy(a: std.mem.Allocator) []const u8 {
+    var lb: [32]u8 = undefined;
+    const uid = userinfo.parseLoginUid(sys.readFile("/proc/self/loginuid", &lb) catch "") orelse sys.geteuid();
+    var name: []const u8 = "?";
+    if (a.alloc(u8, 1 << 20)) |pw| {
+        if (sys.readFile("/etc/passwd", pw)) |b| name = userinfo.nameForUid(b, uid) orelse "?" else |_| {}
+    } else |_| {}
+    return std.fmt.allocPrint(a, "hostgraph rollback ({s}, uid {d})", .{ name, uid }) catch "hostgraph rollback";
+}
+
+/// A person's rollback of a `try` (decision `requested`) ended: as the
+/// watcher after its rollback (exit 0, 3, 4: `rolled_back`, the marker
+/// and, with the last one, the backstop's timer gone). Any other end
+/// leaves the marker: the watcher finishes it once this process is gone.
+fn finishRequested(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8, code: u8) void {
+    if (code != EXIT_OK and code != EXIT_CONFLICTS and code != EXIT_INCOMPLETE) {
+        sys.stderrPrint("hostgraph: the rollback of {s} did not finish (exit {d}): its watcher finishes it\n", .{ control.shortId(id), code });
+        return;
+    }
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ state_dir, id }) catch return;
+    const tryrec = @import("../try/record.zig");
+    const f = tryrec.Fields.init(a);
+    f.w.fieldInt("exit_code", code) catch {};
+    f.w.fieldStr("by", "hostgraph rollback") catch {};
+    if (newestRollbackOf(a, state_dir, id)) |rid| f.w.fieldStr("rollback", rid) catch {};
+    _ = tryrec.appendUnless(a, txdir, .rolled_back, f, true, &.{.rolled_back}) catch {};
+    const tryarm = @import("../try/arm.zig");
+    _ = tryarm.remove(a, tryarm.ARMED_DIR, id) catch {};
+    const left = tryarm.list(a, tryarm.ARMED_DIR) catch return;
+    if (left.len == 0) {
+        var ob: [256]u8 = undefined;
+        _ = @import("../net/tools.zig").run(a, "systemctl", &.{ "stop", "--no-block", @import("../try/units.zig").TIMER }, &ob, false) catch {};
+    }
+}
+
+/// The newest rollback transaction of `id` (by its txid's order).
+fn newestRollbackOf(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?[]const u8 {
+    const ids = view.txids(a, state_dir) catch return null;
+    var best: ?[]const u8 = null;
+    for (ids) |t| {
+        const m = readMeta(a, state_dir, t) orelse continue;
+        if (!std.mem.eql(u8, Value.str(m.get("rolls_back")) orelse "", id)) continue;
+        if (best == null or std.mem.order(u8, t, best.?) == .gt) best = t;
+    }
+    return best;
 }
 
 /// An earlier run of a rollback of TX that did not finish.
@@ -1028,13 +1101,35 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // the backstop and the boot take it here. One that `confirm` took
     // first is followed: nothing is rolled back, and the marker that a
     // confirm killed after its decision left goes.
-    // A person's rollback of a `try` still waiting (armed, undecided)
-    // would race `confirm`: refused. Once the deadline decided, it
+    // A person's rollback of a `try` still waiting (armed, undecided) is
+    // the deadline's rollback started early (Q2): it takes the decision
+    // (`requested`) through the same link as `confirm`, then runs as the
+    // unattended rollback (D17) on the person's terminal. Lost to
+    // `confirm`: nothing is rolled back. Once decided otherwise, it
     // continues that rollback (the watcher's "a person is needed").
     if (o.unattended == null and !o.dry_run and !o.script and isTry(a, txdir) and decision.read(a, txdir) == null) {
         const tryarm = @import("../try/arm.zig");
         if (tryarm.read(a, tryarm.ARMED_DIR, id)) |_| {
-            return refuse("{s} is a try waiting for confirmation: `hostgraph confirm` keeps it, its deadline rolls it back (nothing was changed)", .{control.shortId(id)});
+            const by = personBy(a);
+            switch (decision.take(a, txdir, .requested, by) catch |e| return refuse("cannot write {s}/" ++ decision.NAME ++ " ({s}, errno {d}); nothing was rolled back", .{ txdir, @errorName(e), sys.last_errno })) {
+                .won => |d| {
+                    const tryrec = @import("../try/record.zig");
+                    const f = tryrec.Fields.init(a);
+                    f.w.fieldStr("by", by) catch {};
+                    f.w.fieldInt("pid", d.pid) catch {};
+                    _ = tryrec.append(a, txdir, .requested, f, true) catch {};
+                    requested_here = true;
+                    const nn = @min(id.len, requested_buf.len);
+                    @memcpy(requested_buf[0..nn], id[0..nn]);
+                    requested_tx = requested_buf[0..nn];
+                    o.unattended = .requested;
+                    o.mode = .skip_conflicts;
+                    o.mode_given = true;
+                    out(std.fmt.allocPrint(a, "hostgraph: {s} is a try waiting for confirmation: rolled back now, as at its deadline (access objects forced, the rest of the conflicts skipped)\n", .{control.shortId(id)}) catch "");
+                },
+                .lost => |d| if (d.kind == .confirmed)
+                    return refuse("{s} was confirmed at {s} ({s}) first: it is kept; nothing was rolled back", .{ control.shortId(id), d.ts, d.by }),
+            }
         } else |_| {}
     }
     if (o.unattended) |ur| if (isTry(a, txdir)) {
@@ -1051,6 +1146,9 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
                 out(std.fmt.allocPrint(a, "hostgraph: {s} was confirmed at {s} ({s}); nothing to roll back\n", .{ id, d.ts, d.by }) catch "");
                 return EXIT_OK;
             } else {
+                // A person's request: the record says so (meta.json's
+                // reason), the policy is the same.
+                if (d.kind == .requested) o.unattended = .requested;
                 // Expired and already rolled back (the watcher and the
                 // backstop both ran it): nothing more.
                 const rec = @import("../try/record.zig");

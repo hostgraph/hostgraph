@@ -161,7 +161,9 @@ reads events. Never add a feature that bypasses the event log.
   rollback-started   # a rollback of the session started while its supervisor was still in session
                      #   end: cancels session end's .deb downloads (never delays the rollback)
   try.jsonl          # a `try`: its record (armed, watcher, clock, confirmed, expired, rolled_back, ...)
-  decision           # a `try`: confirmed | expired, made once (synced temp, link, directory synced)
+  deferred           # a `try`: why its unattended rollback waits (exit 5), for the wall lines; a message
+  decision           # a `try`: confirmed | expired | requested (a person's rollback before the deadline),
+                     #   made once (synced temp, link, directory synced)
                      #   before anything acts on it; the arbiter between confirm and the deadline
                      #   (docs/try.md -> The decision)
 /var/lib/hostgraph/tx/<rollback txid>/       # a rollback is a transaction too (kind "rollback", rolls_back):

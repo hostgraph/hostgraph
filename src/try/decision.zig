@@ -1,5 +1,7 @@
 //! The decision of a `try` (phase 3 step 5, D15): `<txdir>/decision`, one
-//! per `try`, `confirmed` or `expired`. It is the only arbiter between
+//! per `try`, `confirmed`, `expired` or `requested` (a person's
+//! `hostgraph rollback` before the deadline: the deadline's rollback
+//! started early, Q2). It is the only arbiter between
 //! `confirm` and the deadline: whoever creates it decides, the other reads
 //! it and says what happened. Created by one exclusive operation: a temp
 //! file with the whole content, synced, then link(2) to `decision` (EEXIST:
@@ -19,7 +21,16 @@ const json = @import("../events/json.zig");
 
 pub const NAME = "decision";
 
-pub const Kind = enum { confirmed, expired };
+pub const Kind = enum {
+    confirmed,
+    expired,
+    requested,
+
+    /// Rolled back (expired or requested): everything but `confirmed`.
+    pub fn rollsBack(k: Kind) bool {
+        return k != .confirmed;
+    }
+};
 
 pub const Decision = struct {
     kind: Kind,
