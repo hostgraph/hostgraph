@@ -1562,6 +1562,39 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
     return ok;
 }
 
+/// The rollback's end (D24): its own log read as a transaction; the
+/// versions it removed or replaced whose files it could not save (over
+/// the copy limit) get their .debs kept in the rollback's `debs/`, with
+/// the members, as session end does: 60 s per download, 120 s in all, no
+/// download at boot. `packages.debs` in its meta.json; the report names
+/// what could not be kept and the repair after a rollback of it.
+fn keepTaken(gpa: std.mem.Allocator, a: std.mem.Allocator, mw: *MetaW, lg: *exec.Log, rdir: []const u8, at_boot: bool, txt: *std.ArrayList(u8)) void {
+    lg.w.flush();
+    mw.write();
+    const meta_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{rdir}) catch return, 64 << 20) catch return;
+    const ev_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{rdir}) catch return, 16 << 30) catch return;
+    const rm = model.load(gpa, meta_bytes, ev_bytes) catch return;
+    defer rm.deinit();
+    const x = (pkgend.analyze(a, rm, rdir) catch return) orelse return;
+    if (x.need.len == 0) return;
+    const kept = debs.keep(a, rdir, x.need, .{ .cache_only = at_boot, .say = false, .total_ms = 120_000 }) catch |e| {
+        txt.print(a, "packages: the .debs of the versions this rollback took away were not kept ({s}): a rollback of it cannot put their unsaved files back\n", .{@errorName(e)}) catch {};
+        return;
+    };
+    var jb: std.ArrayList(u8) = .empty;
+    var w = json.W{ .buf = &jb, .gpa = a };
+    w.beginObject() catch return;
+    debs.writeKept(&w, kept) catch return;
+    w.endObject() catch return;
+    mw.pkg_debs = jb.items;
+    for (kept) |k| {
+        const more = if (k.paths.len > 1) std.fmt.allocPrint(a, ", +{d}", .{k.paths.len - 1}) catch "" else "";
+        if (k.deb != null) {
+            txt.print(a, "packages: {s} {s}: .deb kept ({s}) for a rollback of this rollback: {s}{s}\n", .{ k.pkg.name, k.pkg.version, k.source orelse "?", k.path, more }) catch {};
+        } else txt.print(a, "packages: {s} {s}: no .deb kept ({s}): a rollback of this rollback cannot put {s}{s} back; to repair after one: apt-get install --reinstall {s}={s}\n", .{ k.pkg.name, k.pkg.version, k.err orelse "?", k.path, more, k.pkg.name, k.pkg.version }) catch {};
+    }
+}
+
 /// "  packages: 1 upgraded (hostgraph-testpkg 1.0 -> 2.0): back as before
 /// the session", and package files neither saved nor in a kept .deb.
 fn packagesHeader(txt: *std.ArrayList(u8), a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, pk: ?txpkg.Result, its: []const pkgrb.Item) void {
@@ -1763,6 +1796,8 @@ const MetaW = struct {
     exit_code: ?u8 = null,
     lg: ?*exec.Log = null,
     summary: ?Summary = null,
+    /// `{"debs":[...]}`: the .debs the rollback's end kept (keepTaken).
+    pkg_debs: ?[]const u8 = null,
     /// Package files put back from kept .debs (D24): `from_package`.
     plan: ?planmod.Plan = null,
     step_status: []const planmod.Status = &.{},
@@ -1924,7 +1959,17 @@ const MetaW = struct {
         try w.fieldStr("state_dir", mw.state_dir);
         try w.fieldStr("state_dir_canonical", mw.state_canon);
         try w.endObject();
-        if (mw.packages) |pj| {
+        if (mw.pkg_debs) |dj| {
+            // `{"debs":[...]}` merged into `packages` (keepTaken).
+            try w.key("packages");
+            const pj = mw.packages orelse "{}";
+            const pt = std.mem.trimEnd(u8, pj, " \n");
+            const inner = std.mem.trim(u8, dj, " \n");
+            const body = inner[1 .. inner.len - 1];
+            const head = pt[0 .. pt.len - 1];
+            const sep: []const u8 = if (std.mem.trim(u8, head, " \n{").len == 0) "" else ",";
+            try w.rawValue(try std.mem.concat(mw.a, u8, &.{ head, sep, body, "}" }));
+        } else if (mw.packages) |pj| {
             try w.key("packages");
             try w.rawValue(pj);
         }
@@ -2311,6 +2356,10 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         sysctlrb.resultText(sp, &sysctl_txt);
     }
     mw.sysctl = sysctlJson(a, sp);
+    // The .debs of the package versions this rollback took away (D24):
+    // a rollback of this rollback takes their files from them. After
+    // every other step; at boot from apt's cache only.
+    if (code == EXIT_OK and pk != null) keepTaken(gpa, a, &mw, &lg, rtx.dir, at_boot, &pkg_txt);
     var sum = MetaW.Summary{ .steps = p.steps.len, .ran = 0, .done = 0, .skipped = 0, .failed = 0, .verified = verified, .mismatches = mism.items.len };
     for (r.status) |s| switch (s.tag) {
         .ran, .forced => sum.ran += 1,

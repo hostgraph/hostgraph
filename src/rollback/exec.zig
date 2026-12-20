@@ -2742,6 +2742,9 @@ pub const Log = struct {
             u.for_op = .rename;
             u.reason = why;
             u.id = e.to_id;
+            // Its metadata, as for any first touch: a rollback of this
+            // rollback judges it by them (D24: size and mtime).
+            u.before = e.to_before;
             try l.emit(u, true);
             e.to_before = null;
             e.to_prior = l.w.next_seq - 1;
