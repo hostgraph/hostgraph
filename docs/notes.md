@@ -3303,6 +3303,10 @@ f5f9f70 to 2474a9b:
   the package's file reported under its package (binary and
   rollback.sh), and the file left with the package part while dpkg's
   lock is held (unattended, exit 4).
+- **Matrix on 5a492ea** (`test/remote.sh all`, 2026-12-20): hg-sandbox
+  111 pass; hg-u24 6.8 109 pass, 2 skip; hg-u24 5.15 108 pass, 3 skip;
+  hg-deb13 109 pass, 2 skip; 0 fail, leak check clean on all four (the
+  same kernel-feature skips as on 2474a9b).
 
 ## Known gaps
 

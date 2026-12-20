@@ -88,13 +88,18 @@ Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits.
 1. `try` through step 6 (`docs/phases/phase-3.md` -> 5, 6); stop with
    real output on hg-sandbox.
 2. Step 7: crash tests on all four targets, D24's extraction steps
-   included.
+   included: the crash test's session (`test/crash/node.sh`) upgrades
+   under the default copy limit, so it has no extraction step yet; it
+   needs a variant with `--max-copy-size` below big.bin's 2 MiB.
 
 ## Questions
 
 - Whether the hash of an unsaved original should be recorded at
   capture (an exact test instead of size and mtime): an open schema
   question (D24 condition 4).
+- Hard links from a package archive: a file with several names before
+  the session, put back from its kept `.deb`, comes back as separate
+  copies, reported, exit 0. Whether that stays exit 0.
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run
