@@ -4,7 +4,8 @@
 # session, roll it back, compare the tree; LINKED names (relative to D)
 # must be one inode again.
 #
-# a, b and .c are one inode; sub/o and o2 another, in two directories.
+# a, b and .c are one inode; sub/o and o2 another, in two directories;
+# p1, sub/p2 and sub/p3 a third.
 # An original put back where the original inode is still under another
 # name in the same directory, unchanged, is a hard link of it; else a
 # name an earlier step of the same file put back, in any directory, is
@@ -19,7 +20,10 @@ base() {
     ln "$D/a" "$D/.c"
     printf 'other\n' > "$D/sub/o"
     ln "$D/sub/o" "$D/o2"
-    touch -d '2021-01-02 03:04:05' "$D/a" "$D/sub/o" "$D/sub" "$D"
+    printf 'p\n' > "$D/p1"
+    ln "$D/p1" "$D/sub/p2"
+    ln "$D/p1" "$D/sub/p3"
+    touch -d '2021-01-02 03:04:05' "$D/a" "$D/sub/o" "$D/p1" "$D/sub" "$D"
 }
 # Written in place: the inode keeps its names.
 case_ "printf more >> $D/a" "a b .c"
@@ -41,3 +45,8 @@ case_ "sed -i s/orig/x/ $D/a $D/b $D/.c" "a b .c"
 ! grep -q "^names of one file before the session" "$LINKS_OUT" || { cat "$LINKS_OUT"; die "every name linked, yet listed"; }
 # Both names replaced, in two directories: linked across them.
 case_ "sed -i s/other/x/ $D/sub/o $D/o2" "sub/o o2"
+# Two names replaced in two directories, the third unchanged beside the
+# second: both linked to the original inode (the directories of every
+# name in the plan are searched), not one to a new copy.
+case_ "sed -i s/p/x/ $D/p1 $D/sub/p2" "p1 sub/p2 sub/p3"
+! grep -q "^names of one file before the session" "$LINKS_OUT" || { cat "$LINKS_OUT"; die "linked to the original, yet listed"; }

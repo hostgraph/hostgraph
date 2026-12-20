@@ -197,6 +197,13 @@ const Gen = struct {
     starts_at: ?std.StringHashMapUnmanaged(std.ArrayList(u32)) = null,
     /// Object -> its member of a kept .deb (`Step.ext`).
     ext_of: ?std.AutoHashMapUnmanaged(u32, u32) = null,
+    /// The names of files with several (linkIndex).
+    link_index: ?planmod.LinkIndex = null,
+
+    fn linkIndex(g: *Gen) !*const planmod.LinkIndex {
+        if (g.link_index == null) g.link_index = try planmod.LinkIndex.build(g.a, g.m, g.p);
+        return &g.link_index.?;
+    }
 
     fn w(g: *Gen, s: []const u8) !void {
         try g.out.appendSlice(g.gpa, s);
@@ -658,27 +665,25 @@ const Gen = struct {
         if (s.displaces) |x| try g.print("JX={d} ", .{x}) else try g.w("JX= ");
         if (s.other) |x| try g.print("JY={d} ", .{x}) else try g.w("JY= ");
         try g.print("JG={d} ", .{s.flags});
-        // Hard links (sib_src, links_report): the earlier steps whose
-        // name this one may be a link of; a name the session added; the
-        // first step of a file with several names, with the others.
+        // Hard links (link_src, sib_src, links_report), for a file that
+        // had several names: the other steps putting its names back
+        // (JLS: their directories are searched for the original inode),
+        // the earlier ones (JSB: a name put back already), and whether
+        // this is the first (JLF) with the rest (JLG).
         {
-            const cands = try planmod.linkCandidates(g.a, m, g.p, i);
-            try g.w("JSB='");
-            for (cands, 0..) |j, k| try g.print("{s}{d}", .{ if (k > 0) " " else "", j });
-            try g.print("' JAN={d} ", .{@intFromBool(planmod.addedName(g.p, s.obj, s.path))});
-            var first = false;
-            var rest: std.ArrayList(u8) = .empty;
-            if (planmod.putsName(s.kind) and !planmod.addedName(g.p, s.obj, s.path) and std.mem.eql(u8, m.objs.items[s.obj].kind, "file") and planmod.preNlink(m, g.p, s.obj) >= 2) {
-                first = true;
-                for (g.p.steps[0..i]) |t| if (t.obj == s.obj and planmod.putsName(t.kind) and !planmod.addedName(g.p, s.obj, t.path)) {
-                    first = false;
-                    break;
-                };
-                if (first) for (g.p.steps[i + 1 ..], i + 1..) |t, j| if (t.obj == s.obj and planmod.putsName(t.kind) and !std.mem.eql(u8, t.path, s.path) and !planmod.addedName(g.p, s.obj, t.path)) {
-                    try rest.print(g.a, "{s}{d}", .{ if (rest.items.len > 0) " " else "", j });
-                };
+            const li = try g.linkIndex();
+            const l = li.others(m, g.p, i);
+            var sb: std.ArrayList(u8) = .empty;
+            var ls: std.ArrayList(u8) = .empty;
+            var lg: std.ArrayList(u8) = .empty;
+            for (l) |j| {
+                if (j == i) continue;
+                try ls.print(g.a, "{s}{d}", .{ if (ls.items.len > 0) " " else "", j });
+                if (j < i) try sb.print(g.a, "{s}{d}", .{ if (sb.items.len > 0) " " else "", j });
+                if (l[0] == i) try lg.print(g.a, "{s}{d}", .{ if (lg.items.len > 0) " " else "", j });
             }
-            try g.print("JLF={d} JLG='{s}' ", .{ @intFromBool(first), rest.items });
+            const first = l.len > 0 and l[0] == i;
+            try g.print("JSB='{s}' JLS='{s}' JLF={d} JLG='{s}' ", .{ sb.items, ls.items, @intFromBool(first), lg.items });
         }
         if (parentAtEnd(m, s)) |d| try g.print("JPD={d}\n\t", .{d}) else try g.w("JPD=\n\t");
         try g.assign("JRF", s.refused orelse "", " ");
@@ -972,7 +977,7 @@ const Gen = struct {
             try g.assign("OSHA", if (ext) |k| g.p.ext[k].sha256 else Value.str(r.get("sha256")) orelse "", " ");
             try g.num("OSIZE", r.get("size"));
             if (ext != null) try g.w("ONL=1 ") else try g.num("ONL", r.get("nlink"));
-            try g.print("OPN={d} ", .{planmod.preNlink(g.m, g.p, i)});
+            try g.print("OPN={d} ", .{(try g.linkIndex()).preNlink(i)});
             try g.assign("OLINK", Value.str(r.get("link")) orelse "", "\n\t");
             try g.xattrs(r);
             try g.flags("OFLR", "OFL", r);
@@ -1388,7 +1393,7 @@ test "render: data, overlay functions and quoting" {
     try t.expect(std.mem.indexOf(u8, s, "ov_0() { case $RP in '/e/new' | '/e/new'/*) R=absent ;; esac; }\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "s_1() { JK=move JP='/e/it'\\''s' JF='/e/n' ") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_1() { case $RP in '/e/it'\\''s' | '/e/it'\\''s'/*) RP='/e/n'${RP#'/e/it'\\''s'} ;; '/e/n' | '/e/n'/*) R=absent ;; esac; }\n") != null);
-    try t.expect(std.mem.indexOf(u8, s, "s_2() { JK=unflag JP='/e/g' JF='' JO=1 JX= JY= JG=16 JSB='' JAN=0 JLF=0 JLG='' JPD=\n") != null);
+    try t.expect(std.mem.indexOf(u8, s, "s_2() { JK=unflag JP='/e/g' JF='' JO=1 JX= JY= JG=16 JSB='' JLS='' JLF=0 JLG='' JPD=\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_2() { : ; }\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "s_3() { JK=restore JP='/e/g' ") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_3() { case $RP in '/e/g') R=virt RO=1 ;; esac; }\n") != null);

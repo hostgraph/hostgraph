@@ -1895,7 +1895,7 @@ rm_temp() { [ -d "$1" ] && [ ! -L "$1" ] && rmdir -- "$1" 2>/dev/null || rm -f -
 put_orig() {
 	mut
 	LSRC= LSIB=
-	[ "$K" = restore ] || link_src "$2" "$3"
+	[ "$K" = restore ] || link_src "$2" "$3" "$1"
 	[ "$K" = restore ] || [ -n "$LSRC" ] || sib_src "$1" "$2" "$3"
 	ob "$3"
 	if [ "$OK" = file ] && [ -z "$LSRC" ]; then blob "$OSHA" || return; fi
@@ -1925,7 +1925,8 @@ put_orig() {
 	return 3
 }
 
-# link_src PATH OBJ: LSRC, a name in PATH's directory other than PATH
+# link_src PATH OBJ N: LSRC, a name in PATH's directory (or that of
+# another of OBJ's names in the plan, JLS of step N) other than PATH
 # that holds OBJ's original inode exactly as it was before the session
 # (identity, content, metadata, mtime); empty if none. Only for files
 # that had other names and no immutable or append-only flag. Their put
@@ -1937,22 +1938,49 @@ link_src() {
 	ob "$2"
 	[ "$OK" = file ] && [ "$OR" = 1 ] && [ -n "$ONL" ] && [ "$ONL" -gt 1 ] && [ -n "$IINO" ] || return 0
 	case $OFL in *[ia]*) return 0 ;; esac
+	# PATH's directory, then those of the object's other names in the
+	# plan (JLS of step N; all hold the same inode).
+	s_$3
+	_lk_l=$JLS _lk_p=$1 _lk_seen=
 	dirof "$1"
+	while :; do
+		case $_lk_seen in *"
+$DIR
+"*) ;; *)
+			_lk_seen="$_lk_seen
+$DIR
+"
+			link_scan "$DIR" "$_lk_p" "$2"
+			[ -z "$LSRC" ] || break
+			;;
+		esac
+		[ -n "$_lk_l" ] || break
+		_lk_j=${_lk_l%% *}
+		case $_lk_l in *" "*) _lk_l=${_lk_l#* } ;; *) _lk_l= ;; esac
+		s_$_lk_j
+		dirof "$JP"
+	done
+	s_$3
+	return 0
+}
+
+# link_scan DIR PATH OBJ: LSRC, a name in DIR other than PATH that holds
+# OBJ's original inode exactly as it was (link_src).
+link_scan() {
 	set +f
-	for _ls in "$DIR"/* "$DIR"/.[!.]* "$DIR"/..?*; do
+	for _ls in "$1"/* "$1"/.[!.]* "$1"/..?*; do
 		set -f
-		[ "$_ls" != "$1" ] || continue
+		[ "$_ls" != "$2" ] || continue
 		case ${_ls##*/} in .hostgraph-rb-*) continue ;; esac
 		[ -f "$_ls" ] && [ ! -L "$_ls" ] || continue
 		st "$_ls" || continue
 		L=live LP=$_ls
-		orig_id "$2" || continue
-		orig_differs "$2" && continue
+		orig_id "$3" || continue
+		orig_differs "$3" && continue
 		LSRC=$_ls
 		break
 	done
 	set -f
-	return 0
 }
 
 # sib_src N PATH OBJ: LSRC (and LSIB 1, LSID its inode), the path an

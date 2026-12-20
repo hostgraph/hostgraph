@@ -3398,9 +3398,9 @@ Capture and correctness:
   paths of the same inode. A link the session added or removed is undone
   (`rb-hardlink`). An atomic replace in the session (`sed -i`, editors,
   dpkg) breaks a hard link; rollback puts the original back with `link()`
-  of another name in the same directory that still holds the original
-  inode unchanged, else of the name an earlier step put back for the same
-  file, in any directory (binary and `rollback.sh`; also for package files
+  of another name that still holds the original inode unchanged (in the
+  directory of any of the file's names in the plan), else of the name an
+  earlier step put back for the same file, in any directory (binary and `rollback.sh`; also for package files
   from a kept `.deb`, `rb-pkg-hardlink`). Every name the log mentions is
   one inode again, also when every name was changed. Still not linked: a
   name the log never mentions (not touched, nothing records it): the

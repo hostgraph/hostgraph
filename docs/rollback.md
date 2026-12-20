@@ -158,16 +158,19 @@ Rules:
   names is written in place (they get the content too). A `recreate` or
   `replace` of a file that had other names is a hard link, not a copy,
   when another name still holds the original exactly as it was:
-  - another name in the same directory that still holds the original
-    inode (identity, content, metadata);
+  - another name that still holds the original inode (identity,
+    content, metadata), in the step's directory or in that of another of
+    the file's names in the plan (a name the log never mentions in
+    another directory is not found);
   - else the name an earlier step of the plan put back for the same
     file (content, metadata, mtime as the original's), in any directory.
     A file that had several names before the session is one object of
     the model (`same_inode_as`), so its names get one step each, the
     first restores the content (from `undo/` or a kept `.deb`) and the
     others are links of it. Package files (D24) are linked the same way.
-    The candidates are decided when the plan is made (rollback.sh: `JSB`
-    per step); the link is checked to be of the inode that was checked.
+    The candidates are decided when the plan is made, once per plan
+    (rollback.sh: `JLS`, `JSB` per step); the link is checked to be of
+    the inode that was checked.
 
   Names the session added to the file (dpkg's `.dpkg-tmp` backup) do
   not count: "names before the session" is the original's `nlink` less
@@ -1544,8 +1547,9 @@ what it leaves as it is and what it does not cover.
 - What a step puts back is a new inode: inode numbers and ctime change.
   ctime cannot be restored at all.
 - Hard links: an original put back anew is a hard link of another name
-  that holds the original unchanged (same directory) or that an earlier
-  step put back (any directory). A name of the file that the log never
+  that holds the original unchanged (in the directory of one of the
+  file's names in the plan) or that an earlier step put back (any
+  directory). A name of the file that the log never
   mentions (it was not touched in the session and nothing records it)
   is not found: it keeps the session's inode or none, the names the plan
   puts back are one inode, and the report lists the file apart ("names

@@ -120,6 +120,8 @@ pub const Crash = struct {
 pub const Gone = struct { major: u32, minor: u32, ino: u64, path: []const u8 };
 
 pub const Run = struct {
+    /// The names of files with several, indexed once (linkIndex).
+    link_index: ?planmod.LinkIndex = null,
     a: std.mem.Allocator,
     m: *model.Model,
     p: planmod.Plan,
@@ -1886,7 +1888,7 @@ pub const Run = struct {
             // earlier step of the same object put back, in any directory:
             // the names of one inode before the session are one again.
             if (kind == .file and s.kind != .restore) {
-                if (try r.linkSource(s)) |src| {
+                if (try r.linkSource(i, s)) |src| {
                     pe.link_src = try r.a.dupeSentinel(u8, src, 0);
                 } else if (try r.siblingSource(i, s)) |src| {
                     pe.link_src = try r.a.dupeSentinel(u8, src.path, 0);
@@ -1968,13 +1970,14 @@ pub const Run = struct {
         }
     }
 
-    /// A name in step s's directory, other than its path, that holds s's
-    /// object, the original inode, exactly as it was before the session
-    /// (content, metadata, mtime); the first in byte order. Only for files
-    /// that had other names (`nlink`) and no immutable or append-only
-    /// flag. Names in other directories are not searched for (rollback.sh
+    /// A name in step s's directory, or in the directory of another of
+    /// the object's names in the plan, other than its path, that holds
+    /// s's object, the original inode, exactly as it was before the
+    /// session (content, metadata, mtime); the first in byte order. Only
+    /// for files that had other names (`nlink`) and no immutable or
+    /// append-only flag. Other directories are not searched (rollback.sh
     /// does the same: `link_src`).
-    fn linkSource(r: *Run, s: Step) Error!?[]const u8 {
+    fn linkSource(r: *Run, i: usize, s: Step) Error!?[]const u8 {
         const ob = r.m.obj(s.obj);
         const orig = ob.original orelse return null;
         if ((Value.int(orig.get("nlink")) orelse 1) < 2) return null;
@@ -1982,8 +1985,17 @@ pub const Run = struct {
         const key = ob.id orelse return null;
         const w = live.Want.fromKey(key, r.m.meta.get("filesystems") orelse .null) orelse return null;
         var cands: std.ArrayList([]const u8) = .empty;
-        const dir = std.fs.path.dirname(s.path) orelse "/";
-        if (r.a.dupeSentinel(u8, dir, 0)) |z| {
+        // s's directory, and those of the object's other names in the plan
+        // (all hold the same inode: which one does not matter).
+        var dirs: std.ArrayList([]const u8) = .empty;
+        try dirs.append(r.a, std.fs.path.dirname(s.path) orelse "/");
+        for ((try r.linkIndex()).others(r.m, r.p, i)) |j| {
+            const d = std.fs.path.dirname(r.p.steps[j].path) orelse "/";
+            for (dirs.items) |x| {
+                if (std.mem.eql(u8, x, d)) break;
+            } else try dirs.append(r.a, d);
+        }
+        for (dirs.items) |dir| if (r.a.dupeSentinel(u8, dir, 0)) |z| {
             if (sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0)) |fd| {
                 defer sys.close(fd);
                 var buf: [4096]u8 align(8) = undefined;
@@ -1994,7 +2006,7 @@ pub const Run = struct {
                     try cands.append(r.a, try std.fs.path.join(r.a, &.{ dir, e.name }));
                 }
             } else |_| {}
-        } else |_| {}
+        } else |_| {};
         std.mem.sort([]const u8, cands.items, {}, struct {
             fn lt(_: void, x: []const u8, y: []const u8) bool {
                 return std.mem.order(u8, x, y) == .lt;
@@ -2020,8 +2032,11 @@ pub const Run = struct {
     /// (`link` refuses those: EPERM). The earliest such step; rollback.sh
     /// does the same (`sib_src`).
     fn siblingSource(r: *Run, i: usize, s: Step) Error!?struct { path: []const u8, ino: u64 } {
-        for (try planmod.linkCandidates(r.a, r.m, r.p, i)) |j| {
+        const li = try r.linkIndex();
+        for (li.others(r.m, r.p, i)) |j| {
+            if (j >= i) break;
             const t = r.p.steps[j];
+            if (std.mem.eql(u8, t.path, s.path)) continue;
             switch (r.status[j].tag) {
                 .ran, .forced, .done => {},
                 else => continue,
@@ -2034,12 +2049,9 @@ pub const Run = struct {
         return null;
     }
 
-    pub fn preNlink(r: *Run, o: u32) u64 {
-        return planmod.preNlink(r.m, r.p, o);
-    }
-
-    fn addedName(r: *Run, o: u32, path: []const u8) bool {
-        return planmod.addedName(r.p, o, path);
+    pub fn linkIndex(r: *Run) Error!*const planmod.LinkIndex {
+        if (r.link_index == null) r.link_index = try planmod.LinkIndex.build(r.a, r.m, r.p);
+        return &r.link_index.?;
     }
 
     /// The undo blob `sha` exists and has that hash.
@@ -2369,41 +2381,33 @@ pub const Run = struct {
     /// ran, were forced or found done).
     pub fn linkNotes(r: *Run) Error![]const LinkNote {
         const a = r.a;
+        const li = try r.linkIndex();
         var out: std.ArrayList(LinkNote) = .empty;
-        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        for (r.p.steps, 0..) |s0, k0| {
-            // The file's first name in the plan (rollback.sh: JLF).
-            if (!planmod.putsName(s0.kind) or r.addedName(s0.obj, s0.path)) continue;
-            if ((try seen.getOrPut(a, s0.obj)).found_existing) continue;
+        var it = li.names.iterator();
+        var firsts: std.ArrayList(usize) = .empty;
+        while (it.next()) |e| try firsts.append(a, e.value_ptr.items[0]);
+        std.mem.sort(usize, firsts.items, {}, std.sort.asc(usize));
+        for (firsts.items) |k0| {
+            const s0 = r.p.steps[k0];
+            const l = li.others(r.m, r.p, k0);
+            if (l.len == 0) continue;
             switch (r.status[k0].tag) {
                 .ran, .forced, .done => {},
                 else => continue,
             }
-            const ob = r.m.obj(s0.obj);
-            if (!std.mem.eql(u8, ob.kind, "file")) continue;
-            if (ob.original == null) continue;
-            const before = r.preNlink(s0.obj);
-            if (before < 2) continue;
+            const before = li.preNlink(s0.obj);
             const st0 = r.host.lookup(s0.path, false) catch continue orelse continue;
             var names: std.ArrayList([]const u8) = .empty;
             var sep: std.ArrayList([]const u8) = .empty;
             try names.append(a, s0.path);
-            for (r.p.steps[k0 + 1 ..], k0 + 1..) |t, j| {
-                if (t.obj != s0.obj or std.mem.eql(u8, t.path, s0.path)) continue;
-                if (t.kind != .recreate and t.kind != .replace and t.kind != .restore) continue;
-                if (r.addedName(s0.obj, t.path)) continue;
+            for (l[1..]) |j| {
+                const t = r.p.steps[j];
                 switch (r.status[j].tag) {
                     .ran, .forced, .done => {},
                     else => continue,
                 }
                 const st = r.host.lookup(t.path, false) catch continue orelse continue;
-                for (names.items) |n| {
-                    if (std.mem.eql(u8, n, t.path)) break;
-                } else if (st.dev == st0.dev and st.ino == st0.ino) try names.append(a, t.path) else {
-                    for (sep.items) |n| {
-                        if (std.mem.eql(u8, n, t.path)) break;
-                    } else try sep.append(a, t.path);
-                }
+                if (st.dev == st0.dev and st.ino == st0.ino) try names.append(a, t.path) else try sep.append(a, t.path);
             }
             if (sep.items.len == 0 and st0.nlink >= before) continue;
             try out.append(a, .{ .names = names.items, .separate = sep.items, .nlink_before = before, .nlink_now = st0.nlink });

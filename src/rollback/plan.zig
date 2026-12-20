@@ -1095,55 +1095,89 @@ pub fn putsName(k: Kind) bool {
     return k == .recreate or k == .replace or k == .restore;
 }
 
-/// How many names object o had before the session: `nlink` when its
-/// original was recorded (`pre_nlink` for a file from a kept .deb), less
-/// the names the session had added to it by then (`added_links`: dpkg's
-/// `.dpkg-tmp` backup, made before the rename that records the original),
-/// never fewer than the pre-session names the plan puts back.
-pub fn preNlink(m: *const model.Model, p: Plan, o: u32) u64 {
-    const ob = m.objs.items[o];
-    const orig = ob.original orelse return 1;
-    if (orig != .object) return 1;
-    const n: u64 = @intCast(@max(1, Value.int(orig.get("pre_nlink")) orelse Value.int(orig.get("nlink")) orelse 1));
-    const added: u64 = ob.added_links;
-    var known: u64 = 0;
-    for (p.steps, 0..) |st, k| {
-        if (st.obj != o) continue;
-        if (!putsName(st.kind) or addedName(p, o, st.path)) continue;
-        for (p.steps[0..k]) |q| {
-            if (q.obj == o and putsName(q.kind) and std.mem.eql(u8, q.path, st.path)) break;
-        } else known += 1;
-    }
-    return @max(known, if (n > added) n - added else 1);
-}
+/// The names of files that had several before the session, indexed once
+/// per plan (the binary's linkSource, siblingSource, linkNotes;
+/// rollback.sh's JSB, JLS, JLF, JLG, OPN): one pass over the steps.
+pub const LinkIndex = struct {
+    /// Path -> the objects the plan unlinks it for: names the session
+    /// added (dpkg's `.dpkg-tmp` backups), never a pre-session name.
+    added: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+    /// Object -> the steps that put one of its pre-session names back
+    /// (recreate, replace, restore; the first step per path), in plan order.
+    names: std.AutoHashMapUnmanaged(u32, std.ArrayList(usize)) = .empty,
+    /// Object -> its names before the session (preNlink), for objects
+    /// in `names`.
+    pre: std.AutoHashMapUnmanaged(u32, u64) = .empty,
 
-/// `path` is a name the session added to object o (the plan unlinks it).
-pub fn addedName(p: Plan, o: u32, path: []const u8) bool {
-    for (p.steps) |st| if (st.obj == o and st.kind == .unlink and std.mem.eql(u8, st.path, path)) return true;
-    return false;
-}
-
-/// The earlier steps whose name step i may be a hard link of (exec's
-/// siblingSource; rollback.sh's JSB): steps before i that put the same
-/// file back at another of its pre-session names, when it had several
-/// and no immutable or append-only flag.
-pub fn linkCandidates(a: std.mem.Allocator, m: *const model.Model, p: Plan, i: usize) ![]const usize {
-    const s = p.steps[i];
-    if (!putsName(s.kind) or s.kind == .restore) return &.{};
-    const ob = m.objs.items[s.obj];
-    if (!std.mem.eql(u8, ob.kind, "file")) return &.{};
-    const orig = ob.original orelse return &.{};
-    if (orig != .object) return &.{};
-    if (@as(u32, @intCast(Value.int(orig.get("flags")) orelse 0)) & FL_IA != 0) return &.{};
-    if (preNlink(m, p, s.obj) < 2 or addedName(p, s.obj, s.path)) return &.{};
-    var out: std.ArrayList(usize) = .empty;
-    for (p.steps[0..i], 0..) |t, j| {
-        if (t.obj != s.obj or !putsName(t.kind) or std.mem.eql(u8, t.path, s.path)) continue;
-        if (addedName(p, s.obj, t.path)) continue;
-        try out.append(a, j);
+    pub fn build(a: std.mem.Allocator, m: *const model.Model, p: Plan) !LinkIndex {
+        var li: LinkIndex = .{};
+        for (p.steps) |st| if (st.kind == .unlink) {
+            const g = try li.added.getOrPut(a, st.path);
+            if (!g.found_existing) g.value_ptr.* = .empty;
+            try g.value_ptr.append(a, st.obj);
+        };
+        for (p.steps, 0..) |st, k| {
+            if (!putsName(st.kind) or li.isAdded(st.obj, st.path)) continue;
+            const g = try li.names.getOrPut(a, st.obj);
+            if (!g.found_existing) g.value_ptr.* = .empty;
+            for (g.value_ptr.items) |j| {
+                if (std.mem.eql(u8, p.steps[j].path, st.path)) break;
+            } else try g.value_ptr.append(a, k);
+        }
+        var it = li.names.iterator();
+        while (it.next()) |e| {
+            const ob = m.objs.items[e.key_ptr.*];
+            var n: u64 = 1;
+            if (ob.original) |orig| if (orig == .object) {
+                const nl: u64 = @intCast(@max(1, Value.int(orig.get("pre_nlink")) orelse Value.int(orig.get("nlink")) orelse 1));
+                n = if (nl > ob.added_links) nl - ob.added_links else 1;
+            };
+            try li.pre.put(a, e.key_ptr.*, @max(n, e.value_ptr.items.len));
+        }
+        return li;
     }
-    return out.items;
-}
+
+    /// `path` is a name the session added to object o (the plan unlinks it).
+    pub fn isAdded(li: *const LinkIndex, o: u32, path: []const u8) bool {
+        const l = li.added.get(path) orelse return false;
+        for (l.items) |x| if (x == o) return true;
+        return false;
+    }
+
+    /// How many names object o had before the session: `nlink` when its
+    /// original was recorded (`pre_nlink` for a file from a kept .deb),
+    /// less the names the session had added to it by then (`added_links`:
+    /// dpkg's `.dpkg-tmp` backup, made before the rename that records the
+    /// original), never fewer than the pre-session names the plan puts back.
+    pub fn preNlink(li: *const LinkIndex, o: u32) u64 {
+        return li.pre.get(o) orelse 1;
+    }
+
+    /// Step i's object is a file with several names before the session,
+    /// no immutable or append-only flag (`link` refuses those), and step
+    /// i puts one of them back anew: the other steps putting its names
+    /// back (in plan order), else none.
+    pub fn others(li: *const LinkIndex, m: *const model.Model, p: Plan, i: usize) []const usize {
+        const s = p.steps[i];
+        if (!putsName(s.kind)) return &.{};
+        const ob = m.objs.items[s.obj];
+        if (!std.mem.eql(u8, ob.kind, "file")) return &.{};
+        const orig = ob.original orelse return &.{};
+        if (orig != .object) return &.{};
+        if (@as(u32, @intCast(Value.int(orig.get("flags")) orelse 0)) & FL_IA != 0) return &.{};
+        if (li.preNlink(s.obj) < 2) return &.{};
+        const l = li.names.get(s.obj) orelse return &.{};
+        for (l.items) |j| if (j == i) return l.items;
+        return &.{};
+    }
+
+    /// The first step that puts back a name of step i's object, when the
+    /// object has several (`others`).
+    pub fn first(li: *const LinkIndex, m: *const model.Model, p: Plan, i: usize) ?usize {
+        const l = li.others(m, p, i);
+        return if (l.len > 0) l[0] else null;
+    }
+};
 
 /// Files that had several names before the session whose names are not
 /// one inode now as before (`exec.Run.linkNotes`): not an exception, the
