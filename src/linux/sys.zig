@@ -427,6 +427,7 @@ pub fn utimensat(dirfd: fd_t, path: [*:0]const u8, times: *const [2]timespec, fl
 
 pub const LOCK_EX: u32 = 2;
 pub const LOCK_NB: u32 = 4;
+pub const LOCK_UN: u32 = 8;
 
 pub fn flock(fd: fd_t, op: u32) Error!void {
     _ = try check(linux.syscall2(.flock, @bitCast(@as(isize, fd)), op));

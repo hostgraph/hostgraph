@@ -876,7 +876,9 @@ saved that no step took from a kept .deb, with `name`, `arch`,
 the rollback's end kept the `.debs` of the versions it took away whose
 files it could not save, in its own `debs/`, for a rollback of it; the
 same objects as a session's `packages.debs`, members included: `version`
-is the version the rollback removed or replaced); `skipped`: one
+is the version the rollback removed or replaced; written after the
+rollback's summary, its locks released, while `keeping` in its
+directory holds its pid; absent if it crashed meanwhile); `skipped`: one
 object per package with files the rollback skipped (conflicts), with
 `name`, `arch`, `version` (before the session), `paths` and `command`;
 `dpkg_query`

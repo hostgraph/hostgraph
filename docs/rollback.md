@@ -1026,11 +1026,20 @@ session", or "its unit file goes" for an install).
     in its own `debs/` (apt's cache, else a download: 60 s per package,
     120 s in all; at boot apt's cache only, in the clean boot that
     finishes it, never in the early part), `meta.json` `packages.debs`.
-    The state dir's rollback lock is held until then: another rollback
-    meanwhile is refused (exit 2) or, unattended, deferred (exit 5) and
-    retried. A crash during the keep loses only the `.debs`: the
-    rollback is complete (`pkg-fetch-cancel` part 2: summary after
-    1.2 s, exit after the hanging mirror's 60 s). A rollback of that rollback then puts
+    What to keep is decided under dpkg's locks; then the rollback
+    releases them and the state dir's lock (unless `recover` holds it
+    for its other rollbacks) and marks `keeping` (its pid) in its
+    directory: a person's apt or dpkg and another rollback run
+    meanwhile. One clock bounds the keep (`debs.Clock`): every
+    `dpkg-deb`, copy, hash and member pass, and the downloads. A
+    rollback of this rollback that starts meanwhile writes
+    `rollback-started` there, as for a session end: the download stops,
+    the local work gets 8 s, and it waits 10 s at most for the end;
+    `--script` of the rollback refuses while `keeping` names a live
+    process. A crash during the keep loses only the `.debs`: the
+    rollback is complete (`pkg-fetch-cancel` parts 2 and 3: the marker
+    gone after 1.2 s, exit after the hanging mirror's 60 s; a rollback
+    of it during the download 1.1 s). A rollback of that rollback then puts
     those files back from them, by the binary or by the rollback's own
     `rollback.sh` (`hostgraph rollback R --script`). One it cannot keep
     is said in the report: "packages: P V: no .deb kept (...): a

@@ -26,6 +26,7 @@ const pkgend = @import("../pkg/end.zig");
 const pkgrb = @import("../pkg/rb.zig");
 const txpkg = @import("../pkg/txpkg.zig");
 const debs = @import("../pkg/debs.zig");
+const dpkg = @import("../pkg/dpkg.zig");
 const userinfo = @import("../userinfo.zig");
 const model = @import("../rollback/model.zig");
 const riskzone = @import("../risk/zone.zig");
@@ -455,18 +456,30 @@ fn hostgraphAlive(pid: i64) bool {
 /// most for the supervisor to finish the record, and goes on either way.
 /// A session still running is the stop's (stopThenResume, `stopped`).
 fn endSessionEnd(a: std.mem.Allocator, txdir: []const u8) void {
+    // A rollback's end still keeping .debs, its locks released: the same
+    // (its downloads stop, its local work gets the grace).
+    if (keepingPid(a, txdir)) |pid| {
+        markRollbackStarted(txdir);
+        _ = leftovers.waitExit(@intCast(pid), 10_000);
+        return;
+    }
     const mb = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return, 64 << 20) catch return;
     const meta = @import("../view/jsonread.zig").parse(a, mb) catch return;
     if (std.mem.eql(u8, Value.str(meta.get("status")) orelse "", "running")) return;
     const sup = meta.get("supervisor") orelse return;
     const pid = Value.int(sup.get("pid")) orelse return;
     if (!hostgraphAlive(pid)) return;
-    const dz = a.dupeSentinel(u8, txdir, 0) catch return;
+    markRollbackStarted(txdir);
+    _ = leftovers.waitExit(@intCast(pid), 10_000);
+}
+
+fn markRollbackStarted(txdir: []const u8) void {
+    var b: [4200]u8 = undefined;
+    const dz = sys.bufPrintZ(&b, "{s}", .{txdir});
     const dfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return;
     defer sys.close(dfd);
     const fd = sys.openat(dfd, "rollback-started", sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return;
     sys.close(fd);
-    _ = leftovers.waitExit(@intCast(pid), 10_000);
 }
 
 fn runningPid(meta: Value) ?i64 {
@@ -783,6 +796,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         if (o.test_sshd_config) |x| pathclass.test_sshd_config = x;
         const meta0 = readMeta(a, o.state_dir, id) orelse return refuse("{s}/meta.json is damaged", .{txdir});
         if (runningPid(meta0)) |pid| return refuse("{s} is still running (pid {d}); end it first", .{ id, pid });
+        if (keepingPid(a, txdir)) |pid| return refuse("{s} is still keeping .debs at its end (pid {d}); run --script when it has ended", .{ id, pid });
         const path = writeScript(gpa, o.state_dir, id) catch |e| {
             sys.stderrPrint("hostgraph: cannot write {s}/rollback.sh: {s}\n", .{ txdir, @errorName(e) });
             return EXIT_ERROR;
@@ -1575,21 +1589,49 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
     return ok;
 }
 
-/// The rollback's end (D24): its own log read as a transaction; the
-/// versions it removed or replaced whose files it could not save (over
-/// the copy limit) get their .debs kept in the rollback's `debs/`, with
-/// the members, as session end does: 60 s per download, 120 s in all, no
-/// download at boot. `packages.debs` in its meta.json; the report names
-/// what could not be kept and the repair after a rollback of it.
-fn keepTaken(gpa: std.mem.Allocator, a: std.mem.Allocator, mw: *MetaW, lg: *exec.Log, rdir: []const u8, at_boot: bool, apt_config: ?[]const u8, txt: *std.ArrayList(u8)) void {
+/// What the rollback's end keeps (D24): the package versions it took
+/// away whose files it could not save, from its own log read as a
+/// transaction. Decided while dpkg's locks are still held (the analysis
+/// reads the package database).
+fn keepNeed(gpa: std.mem.Allocator, a: std.mem.Allocator, lg: *exec.Log, rdir: []const u8) []const txpkg.Need {
     lg.w.flush();
-    const meta_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{rdir}) catch return, 64 << 20) catch return;
-    const ev_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{rdir}) catch return, 16 << 30) catch return;
-    const rm = model.load(gpa, meta_bytes, ev_bytes) catch return;
+    const meta_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{rdir}) catch return &.{}, 64 << 20) catch return &.{};
+    const ev_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{rdir}) catch return &.{}, 16 << 30) catch return &.{};
+    const rm = model.load(gpa, meta_bytes, ev_bytes) catch return &.{};
     defer rm.deinit();
-    const x = (pkgend.analyze(a, rm, rdir) catch return) orelse return;
-    if (x.need.len == 0) return;
-    const kept = debs.keep(a, rdir, x.need, .{ .cache_only = at_boot, .say = false, .total_ms = 120_000, .apt_config = apt_config }) catch |e| {
+    const x = (pkgend.analyze(a, rm, rdir) catch return &.{}) orelse return &.{};
+    // Copied into `a`: the model's memory goes with it.
+    const out_n = a.alloc(txpkg.Need, x.need.len) catch return &.{};
+    for (x.need, out_n) |n, *d| {
+        const ps = a.alloc(txpkg.NeedPath, n.paths.len) catch return &.{};
+        for (n.paths, ps) |q, *e| e.* = .{ .path = a.dupe(u8, q.path) catch return &.{}, .line = a.dupe(u8, q.line) catch return &.{}, .why = a.dupe(u8, q.why) catch return &.{} };
+        d.* = .{
+            .pkg = .{
+                .name = a.dupe(u8, n.pkg.name) catch return &.{},
+                .arch = a.dupe(u8, n.pkg.arch) catch return &.{},
+                .version = a.dupe(u8, n.pkg.version) catch return &.{},
+                .state = a.dupe(u8, n.pkg.state) catch return &.{},
+                .conffiles = a.dupe(u8, n.pkg.conffiles) catch return &.{},
+            },
+            .path = a.dupe(u8, n.path) catch return &.{},
+            .why = a.dupe(u8, n.why) catch return &.{},
+            .paths = ps,
+        };
+    }
+    return out_n;
+}
+
+/// The rollback's end keeps the .debs of `need` (apt's cache, else a
+/// download: 60 s per package, 120 s for all of it; at boot apt's cache
+/// only) into its own debs/, merged into meta.json `packages.debs`. A
+/// rollback of this rollback that starts meanwhile cuts it short
+/// (`rollback-started` in its directory, as for a session end).
+fn keepTaken(a: std.mem.Allocator, mw: *MetaW, rdir: []const u8, need: []const txpkg.Need, at_boot: bool, apt_config: ?[]const u8, say_fetch: bool, txt: *std.ArrayList(u8)) void {
+    if (need.len == 0) return;
+    if (say_fetch and !at_boot) for (need) |n| if (!inArchives(a, n.pkg)) {
+        out(std.fmt.allocPrint(a, "packages: keeping {s} {s}'s .deb for a rollback of this rollback (apt-get download, up to 60 s); the rollback itself is done\n", .{ n.pkg.name, n.pkg.version }) catch "");
+    };
+    const kept = debs.keep(a, rdir, need, .{ .cache_only = at_boot, .say = false, .total_ms = 120_000, .apt_config = apt_config, .cancel_dir = rdir }) catch |e| {
         txt.print(a, "packages: the .debs of the versions this rollback took away were not kept ({s}): a rollback of it cannot put their unsaved files back\n", .{@errorName(e)}) catch {};
         return;
     };
@@ -1605,6 +1647,33 @@ fn keepTaken(gpa: std.mem.Allocator, a: std.mem.Allocator, mw: *MetaW, lg: *exec
             txt.print(a, "packages: {s} {s}: .deb kept ({s}) for a rollback of this rollback: {s}{s}\n", .{ k.pkg.name, k.pkg.version, k.source orelse "?", k.path, more }) catch {};
         } else txt.print(a, "packages: {s} {s}: no .deb kept ({s}): a rollback of this rollback cannot put {s}{s} back; to repair after one: apt-get install --reinstall {s}={s}\n", .{ k.pkg.name, k.pkg.version, k.err orelse "?", k.path, more, k.pkg.name, k.pkg.version }) catch {};
     }
+}
+
+fn inArchives(a: std.mem.Allocator, p: dpkg.Pkg) bool {
+    if (!dpkg.validName(p.name) or !dpkg.validVersion(p.version) or !dpkg.validArch(p.arch)) return false;
+    const file = dpkg.debName(a, p) catch return false;
+    const path = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ debs.archives, file }, 0) catch return false;
+    var st: sys.Statx = undefined;
+    sys.statx(sys.AT_FDCWD, path, sys.AT_SYMLINK_NOFOLLOW, &st) catch return false;
+    return true;
+}
+
+/// `<rollback txdir>/keeping`: the rollback's end is keeping .debs after
+/// it released its locks (its pid). A rollback of this rollback waits
+/// for it as for a session end (`endSessionEnd`); `--script` refuses.
+fn writeKeeping(a: std.mem.Allocator, rdir: []const u8) bool {
+    const p = std.fmt.allocPrintSentinel(a, "{s}/keeping", .{rdir}, 0) catch return false;
+    const fd = sys.open(p, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return false;
+    defer sys.close(fd);
+    sys.writeAll(fd, std.fmt.allocPrint(a, "{d}\n", .{sys.getpid()}) catch return false) catch return false;
+    return true;
+}
+
+/// The pid in `<txdir>/keeping` when that process is a live hostgraph.
+fn keepingPid(a: std.mem.Allocator, txdir: []const u8) ?i64 {
+    const b = view.readAll(a, std.fmt.allocPrint(a, "{s}/keeping", .{txdir}) catch return null, 64) catch return null;
+    const pid = std.fmt.parseInt(i64, std.mem.trim(u8, b, " \n"), 10) catch return null;
+    return if (hostgraphAlive(pid)) pid else null;
 }
 
 /// "  packages: 1 upgraded (hostgraph-testpkg 1.0 -> 2.0): back as before
@@ -2482,11 +2551,29 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     // rollback of this rollback takes their files from them. After every
     // step, the marker's removal and the report (a download must not delay
     // the rollback a deadline waits for); at boot from apt's cache only.
+    // Decided under dpkg's locks; then, unless `recover` holds the state
+    // dir's lock for its other rollbacks, both locks are released before
+    // the keep: a person's apt or dpkg, and another rollback, need not
+    // wait for a download (`keeping` marks it meanwhile).
     const keep_now = pk != null and code != EXIT_ERROR and not_made == null and blocked == null;
+    const need: []const txpkg.Need = if (keep_now) keepNeed(gpa, a, &lg, rtx.dir) else &.{};
     var keep_txt: std.ArrayList(u8) = .empty;
+    var keeping = false;
+    if (need.len > 0 and !o.resume_only and o.boot == .none) {
+        keeping = writeKeeping(a, rtx.dir);
+        if (keeping) {
+            if (locks) |*l| l.deinit();
+            locks = null;
+            sys.flock(lockfd, sys.LOCK_UN) catch {};
+        }
+    }
+    defer if (keeping) {
+        const kp = std.fmt.allocPrintSentinel(a, "{s}/keeping", .{rtx.dir}, 0) catch "";
+        if (kp.len > 0) sys.unlinkat(sys.AT_FDCWD, kp, 0) catch {};
+    };
     if (o.json) {
-        if (keep_now) {
-            keepTaken(gpa, a, &mw, &lg, rtx.dir, at_boot, o.test_apt_config, &keep_txt);
+        if (need.len > 0) {
+            keepTaken(a, &mw, rtx.dir, need, at_boot, o.test_apt_config, false, &keep_txt);
             mw.write();
         }
         emitJson(a, m, p, r.status, id, rtx.id, 0, verified, mism.items, mw.packages, mw.units, mw.sysctl, mw.network, code);
@@ -2509,8 +2596,8 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         const targ = if (mw.to) |c| std.fmt.bufPrint(&ta, " --to {d}", .{c.n}) catch "" else "";
         out(std.fmt.allocPrint(a, "{s}\nrun 'hostgraph rollback {s}{s}' again, or 'hostgraph recover', to resume\n", .{ r.failure orelse "", control.shortId(id), targ }) catch "");
     }
-    if (keep_now) {
-        keepTaken(gpa, a, &mw, &lg, rtx.dir, at_boot, o.test_apt_config, &keep_txt);
+    if (need.len > 0) {
+        keepTaken(a, &mw, rtx.dir, need, at_boot, o.test_apt_config, true, &keep_txt);
         mw.write();
         out(keep_txt.items);
     }

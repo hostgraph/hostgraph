@@ -464,7 +464,7 @@ pub fn pass(a: std.mem.Allocator, deb: []const u8, hash: ?*const std.StringHashM
 }
 
 fn stopWhy(t0: sys.timespec, timeout_ms: u64, cancel: ?sys.Cancel) ?[]const u8 {
-    if (cancel) |c| if (c.f(c.ctx)) return "stopped: a rollback of the session was waiting for it";
+    if (cancel) |c| if (c.f(c.ctx)) return "stopped: out of time (a rollback was waiting, or the limit for all .debs)";
     if (timeout_ms > 0) {
         const now = sys.clockMonotonic();
         const ms = @as(i64, now.sec - t0.sec) * 1000 + @divTrunc(@as(i64, now.nsec) - @as(i64, t0.nsec), 1_000_000);

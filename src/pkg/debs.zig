@@ -47,20 +47,62 @@ fn cancelled(ctx: ?*anyopaque) bool {
     return false;
 }
 
-/// The member pass of a kept .deb (local: no mirror involved) is not
-/// cancelled by a waiting rollback, only bounded: `member_grace_ms` from
-/// the moment it sees one (the rollback waits 10 s for session end).
+/// What a waiting rollback leaves session end (or a rollback's end) for
+/// the local work on the .debs it keeps (verify, copy, the member
+/// passes): `member_grace_ms` from the moment it sees the rollback, one
+/// clock for all packages. Downloads stop at once. The rollback waits 10 s
+/// for the end (`endSessionEnd`): 8 s leaves 2 s for the rest of it
+/// (meta.json, rollback.sh). What it buys: the member hashes, without
+/// which an unsaved package file cannot be put back (exit 4).
 pub const member_grace_ms: u64 = 8_000;
 
-const Grace = struct {
-    dir: []const u8,
+/// One clock for all of keep(): a hard end (`total_ms` from the start)
+/// and the grace once a waiting rollback is seen. Every wait inside
+/// keep() checks it: `dpkg-deb -f`, the copy of each .deb (per MiB),
+/// the member passes, the downloads.
+pub const Clock = struct {
+    dir: []const u8 = "",
     seen_ms: ?u64 = null,
+    end_ms: u64 = std.math.maxInt(u64),
 
-    fn f(ctx: ?*anyopaque) bool {
-        const g: *Grace = @ptrCast(@alignCast(ctx orelse return false));
-        if (g.seen_ms) |t| return monoMs() - t > member_grace_ms;
-        if (cancelled(@ptrCast(&g.dir))) g.seen_ms = monoMs();
+    fn now() u64 {
+        return monoMs();
+    }
+    /// A rollback is waiting (also remembers when it was first seen).
+    pub fn rollbackSeen(c: *Clock) bool {
+        if (c.seen_ms != null) return true;
+        if (c.dir.len == 0) return false;
+        if (cancelled(@ptrCast(&c.dir))) {
+            c.seen_ms = now();
+            return true;
+        }
         return false;
+    }
+    pub fn expired(c: *Clock) bool {
+        _ = c.rollbackSeen();
+        const t = now();
+        if (t >= c.end_ms) return true;
+        if (c.seen_ms) |s0| return t - s0 > member_grace_ms;
+        return false;
+    }
+    pub fn why(c: *Clock) []const u8 {
+        return if (c.seen_ms != null and now() < c.end_ms) "stopped: a rollback of it was waiting" else "out of time";
+    }
+    /// For local work: stops when the clock has run out.
+    fn localF(ctx: ?*anyopaque) bool {
+        const c: *Clock = @ptrCast(@alignCast(ctx orelse return false));
+        return c.expired();
+    }
+    /// For a download: stops at once when a rollback is seen.
+    fn downloadF(ctx: ?*anyopaque) bool {
+        const c: *Clock = @ptrCast(@alignCast(ctx orelse return false));
+        return c.rollbackSeen() or c.expired();
+    }
+    pub fn local(c: *Clock) sys.Cancel {
+        return .{ .ctx = @ptrCast(c), .f = localF };
+    }
+    pub fn download(c: *Clock) sys.Cancel {
+        return .{ .ctx = @ptrCast(c), .f = downloadF };
     }
 };
 
@@ -106,11 +148,15 @@ const env = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_AL
 
 /// `dpkg-deb -f FILE` names package `p` (name, version, architecture).
 pub fn verify(a: std.mem.Allocator, file: []const u8, p: dpkg.Pkg) bool {
+    return verifyC(a, file, p, null);
+}
+
+fn verifyC(a: std.mem.Allocator, file: []const u8, p: dpkg.Pkg, cancel: ?sys.Cancel) bool {
     const fz = a.dupeSentinel(u8, file, 0) catch return false;
     const argv = [_:null]?[*:0]const u8{ "/usr/bin/dpkg-deb", "-f", fz, "Package", "Version", "Architecture" };
     const out = a.alloc(u8, 4096) catch return false;
-    const r = sys.runCapture(&argv, &env, null, out, 30_000) catch return false;
-    if (r.status != 0) return false;
+    const r = sys.runCaptureCancel(&argv, &env, null, out, 30_000, true, null, cancel) catch return false;
+    if (r.status != 0 or r.cancelled or r.timed_out) return false;
     var name: ?[]const u8 = null;
     var version: ?[]const u8 = null;
     var arch: ?[]const u8 = null;
@@ -129,31 +175,42 @@ fn eqlOpt(x: ?[]const u8, y: []const u8) bool {
 }
 
 /// Copy `src` to `dirfd/name` (through a temp name, fsynced): its sha256.
-fn copyInto(src: [*:0]const u8, dirfd: sys.fd_t, name: [:0]const u8, buf: []u8) ?[64]u8 {
-    const in = sys.open(src, sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return null;
+const Copied = union(enum) { sha: [64]u8, failed, out_of_time };
+
+/// `src` into `dirfd/name` with its sha256: a hard link where the
+/// filesystem allows (apt's cache and the state dir on one filesystem;
+/// apt replaces a cached .deb by rename, never in place), else a copy;
+/// the hash by our own read either way, every MiB under the clock.
+fn copyInto(src: [*:0]const u8, dirfd: sys.fd_t, name: [:0]const u8, buf: []u8, clk: *Clock) Copied {
+    const in = sys.open(src, sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return .failed;
     defer sys.close(in);
     var tb: [300]u8 = undefined;
     const tmp = sys.bufPrintZ(&tb, ".{s}.tmp", .{name});
     sys.unlinkat(dirfd, tmp, 0) catch {};
-    const out = sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644) catch return null;
+    var linked = true;
+    sys.linkat(sys.AT_FDCWD, src, dirfd, tmp, 0) catch {
+        linked = false;
+    };
+    const out: sys.fd_t = if (linked) -1 else sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o644) catch return .failed;
     var ok = false;
     defer {
-        sys.close(out);
+        if (out >= 0) sys.close(out);
         if (!ok) sys.unlinkat(dirfd, tmp, 0) catch {};
     }
     var h = Sha256.init(.{});
     while (true) {
-        const n = sys.read(in, buf) catch return null;
+        if (clk.expired()) return .out_of_time;
+        const n = sys.read(in, buf) catch return .failed;
         if (n == 0) break;
         h.update(buf[0..n]);
-        sys.writeAll(out, buf[0..n]) catch return null;
+        if (out >= 0) sys.writeAll(out, buf[0..n]) catch return .failed;
     }
-    sys.fsync(out) catch return null;
-    sys.renameat(dirfd, tmp, dirfd, name) catch return null;
+    if (out >= 0) sys.fsync(out) catch return .failed;
+    sys.renameat(dirfd, tmp, dirfd, name) catch return .failed;
     ok = true;
     var d: [32]u8 = undefined;
     h.final(&d);
-    return std.fmt.bytesToHex(d, .lower);
+    return .{ .sha = std.fmt.bytesToHex(d, .lower) };
 }
 
 /// Keep the .debs of `need` in `txdir/debs/`. Prints what it fetches,
@@ -174,7 +231,7 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
     const envz = try a.allocSentinel(?[*:0]const u8, envl.items.len, null);
     @memcpy(envz, envl.items);
     const t0 = monoMs();
-    var grace = Grace{ .dir = ko.cancel_dir orelse "" };
+    var clk = Clock{ .dir = ko.cancel_dir orelse "", .end_ms = t0 + ko.total_ms };
     // Why no more downloads are tried (null: they are).
     var stop: ?[]const u8 = if (ko.cache_only) "not in apt's archive cache (no download at boot)" else null;
     for (need) |n| {
@@ -197,18 +254,27 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
         const file = try dpkg.debName(a, n.pkg);
         const fz = try a.dupeSentinel(u8, file, 0);
         const arch_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ archives, file }, 0);
-        if (verify(a, arch_path, n.pkg)) {
-            if (copyInto(arch_path, dirfd, fz, buf)) |sha| {
-                k.deb = try std.fmt.allocPrint(a, "debs/{s}", .{file});
-                k.sha256 = sha;
-                k.source = "archives";
-                try members(a, txdir, &k, n, ko, &grace);
-                continue;
+        if (clk.expired()) {
+            k.err = try std.fmt.allocPrint(a, "not kept: {s}", .{clk.why()});
+            continue;
+        }
+        if (verifyC(a, arch_path, n.pkg, clk.local())) {
+            switch (copyInto(arch_path, dirfd, fz, buf, &clk)) {
+                .sha => |sha| {
+                    k.deb = try std.fmt.allocPrint(a, "debs/{s}", .{file});
+                    k.sha256 = sha;
+                    k.source = "archives";
+                    try members(a, txdir, &k, n, &clk);
+                    continue;
+                },
+                .out_of_time => {
+                    k.err = try std.fmt.allocPrint(a, "not kept: {s}", .{clk.why()});
+                    continue;
+                },
+                .failed => {},
             }
         }
-        if (stop == null) if (ko.cancel_dir) |_| if (cancelled(@ptrCast(@constCast(&ko.cancel_dir.?)))) {
-            stop = "not fetched: a rollback of the session started";
-        };
+        if (stop == null and clk.rollbackSeen()) stop = "not fetched: a rollback of the session started";
         const used = monoMs() - t0;
         if (stop == null and used >= ko.total_ms) stop = try std.fmt.allocPrint(a, "not fetched: the downloads took {d} s in all", .{ko.total_ms / 1000});
         if (stop) |why| {
@@ -222,19 +288,25 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
         const spec = try std.fmt.allocPrintSentinel(a, "{s}:{s}={s}", .{ n.pkg.name, n.pkg.arch, n.pkg.version }, 0);
         const argv = [_:null]?[*:0]const u8{ "/usr/bin/apt-get", "download", "-q", "-o", "Acquire::http::Timeout=20", "-o", "Acquire::Retries=0", spec };
         const ob = try a.alloc(u8, 2048);
-        const cancel: ?sys.Cancel = if (ko.cancel_dir != null) .{ .ctx = @ptrCast(@constCast(&ko.cancel_dir.?)), .f = cancelled } else null;
-        const r = sys.runCaptureCancel(&argv, envz, tmpd, ob, limit, true, null, cancel) catch {
+        const r = sys.runCaptureCancel(&argv, envz, tmpd, ob, limit, true, null, clk.download()) catch {
             k.err = "apt-get download could not be started";
             continue;
         };
         const got = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ tmpd, file }, 0);
-        if (r.status == 0 and !r.cancelled and !r.timed_out and verify(a, got, n.pkg)) {
-            if (copyInto(got, dirfd, fz, buf)) |sha| {
-                k.deb = try std.fmt.allocPrint(a, "debs/{s}", .{file});
-                k.sha256 = sha;
-                k.source = "download";
-                try members(a, txdir, &k, n, ko, &grace);
-            } else k.err = "copy failed";
+        if (r.status == 0 and !r.cancelled and !r.timed_out and verifyC(a, got, n.pkg, clk.local())) {
+            switch (copyInto(got, dirfd, fz, buf, &clk)) {
+                .sha => |sha| {
+                    k.deb = try std.fmt.allocPrint(a, "debs/{s}", .{file});
+                    k.sha256 = sha;
+                    k.source = "download";
+                    try members(a, txdir, &k, n, &clk);
+                },
+                .out_of_time => k.err = try std.fmt.allocPrint(a, "not kept: {s}", .{clk.why()}),
+                .failed => k.err = "copy failed",
+            }
+        } else if (r.cancelled and !clk.rollbackSeen()) {
+            k.err = try std.fmt.allocPrint(a, "not fetched: the downloads took {d} s in all", .{ko.total_ms / 1000});
+            stop = k.err;
         } else if (r.cancelled) {
             k.err = "download cancelled: a rollback of the session started";
             stop = "not fetched: a rollback of the session started";
@@ -257,13 +329,12 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
 /// The members of the kept .deb that `n`'s paths need: one pass over it
 /// hashing those members; a second only for the targets of hard links
 /// among them (the target comes first in the archive, the link names it).
-fn members(a: std.mem.Allocator, txdir: []const u8, k: *Kept, n: txpkg.Need, ko: KeepOpts, grace: *Grace) error{OutOfMemory}!void {
+fn members(a: std.mem.Allocator, txdir: []const u8, k: *Kept, n: txpkg.Need, clk: *Clock) error{OutOfMemory}!void {
     if (n.paths.len == 0) return;
     const deb = try std.fmt.allocPrint(a, "{s}/{s}", .{ txdir, k.deb.? });
     // A rollback waiting for session end does not cancel this pass (its
-    // result is what that rollback needs): it bounds it, one clock for
-    // the whole session end (Grace).
-    const cancel: ?sys.Cancel = if (ko.cancel_dir != null) .{ .ctx = @ptrCast(grace), .f = Grace.f } else null;
+    // result is what that rollback needs): the clock bounds it.
+    const cancel: ?sys.Cancel = clk.local();
     var want: std.StringHashMapUnmanaged(void) = .empty;
     for (n.paths) |np| try want.put(a, try member.memberName(a, np.line), {});
     var ps = try member.pass(a, deb, &want, null, 120_000, cancel);

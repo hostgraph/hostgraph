@@ -163,6 +163,8 @@ reads events. Never add a feature that bypasses the event log.
 /var/lib/hostgraph/tx/<rollback txid>/       # a rollback is a transaction too (kind "rollback", rolls_back):
   meta.json, events.jsonl, undo/             #   its log is the WAL, undo/ holds what it overwrote
   debs/              # .debs of the versions it took away whose files it could not save (its end, D24)
+  keeping            # its end keeps those .debs after releasing its locks (its pid); a rollback of it
+                     #   waits for that as for a session end, `--script` refuses
   rollback.sh        # only when its plan is not the session's (--to, chains); BLOBS=../<session txid>
   completed          # written by `rollback.sh --pending` when the script finished it (no binary)
   needs_person       # a pending run (rollback.sh --pending, recover --boot/--late) stopped (reason:
