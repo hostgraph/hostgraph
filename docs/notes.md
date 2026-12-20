@@ -3286,6 +3286,23 @@ f5f9f70 to 2474a9b:
   all four. The skips are kernel features (`file_setattr`, `setxattrat`
   on all but 7.0, Landlock ABI 1 on 5.15). `rb-pkg-admin` passes
   everywhere with no special rule.
+- **Review after the matrix (fixed after 2474a9b):** (1) the
+  rollback's own keep (`apt-get download` of the versions it took away)
+  ran before its summary and the marker's removal: an unreachable mirror
+  would have added up to 120 s to a deadline's lateness. It now runs
+  after both (lock still held). `pkg-fetch-cancel` part 2, hanging
+  mirror via `rollback --test-apt-config`: summary 1.2 s, marker gone
+  1.2 s, exit 61.3 s; part 1 (session end's download cancelled) 1.4 s.
+  (2) the session end's member-pass grace (8 s) was per package; one
+  clock for the whole session end now (the `.deb` copy before a pass is
+  still not bounded by it). (3) `rollback.sh` found a skipped file's
+  package by `grep -Fx` in the live `info/*.list`, missing aliased and
+  diverted names (the ownedPaths gap again); the binary now decides it
+  when writing the script (`PCS`, per package through the mapping).
+  `member_owned` legs in rb-pkg-alias and rb-pkg-divert: a conflict on
+  the package's file reported under its package (binary and
+  rollback.sh), and the file left with the package part while dpkg's
+  lock is held (unattended, exit 4).
 
 ## Known gaps
 

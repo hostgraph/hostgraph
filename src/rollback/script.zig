@@ -20,6 +20,7 @@ const vmodel = @import("../view/model.zig");
 const pathclass = @import("../pathclass.zig");
 const dpkg = @import("../pkg/dpkg.zig");
 const txpkg = @import("../pkg/txpkg.zig");
+const pkgrb = @import("../pkg/rb.zig");
 const Value = model.Value;
 const Step = planmod.Step;
 
@@ -51,6 +52,9 @@ pub const Options = struct {
     /// unattended `--pending` run leaves on a database conflict or a
     /// running dpkg (D17).
     pkg_paths: ?*const std.StringHashMapUnmanaged(void) = null,
+    /// Per package, the paths it owned (`pkgrb.ownedEach`): which skipped
+    /// step is whose (PCS).
+    pkg_owned: []const pkgrb.Owned = &.{},
 };
 
 /// A unit rollback.sh judges as a whole (docs/rollback.md -> Network ->
@@ -369,7 +373,13 @@ const Gen = struct {
         if (g.m.meta.get("packages")) |pk| for (try txpkg.readChanges(g.a, pk)) |ch| {
             const f = ch.from orelse continue;
             if (!f.hasFiles() or !dpkg.validName(f.name) or !dpkg.validArch(f.arch) or !dpkg.validVersion(f.version)) continue;
-            try g.print("pc_{d}() {{ PCN={s} PCA={s} PCV={s}; }}\n", .{ c, f.name, f.arch, f.version });
+            // The steps on paths it owned, through the mapping (aliases,
+            // diversions), decided here: rollback.sh matches no list.
+            var pcs: std.ArrayList(u8) = .empty;
+            for (g.o.pkg_owned) |ow| if (std.mem.eql(u8, ow.name, f.name) and std.mem.eql(u8, ow.arch, ch.arch)) {
+                for (g.p.steps, 0..) |st, i| if (ow.set.contains(st.path)) try pcs.print(g.a, "{s}{d}", .{ if (pcs.items.len > 0) " " else "", i });
+            };
+            try g.print("pc_{d}() {{ PCN={s} PCA={s} PCV={s} PCS='{s}'; }}\n", .{ c, f.name, f.arch, f.version, pcs.items });
             c += 1;
         };
         try g.print("NPC={d}\n", .{c});

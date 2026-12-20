@@ -94,13 +94,10 @@ fn readList(a: std.mem.Allocator, path: []const u8, set: *std.StringHashMapUnman
     };
 }
 
-/// Every path a changed package owned before the session (its saved
-/// info/*.list) or owns now (the live one): rollback treats them and the
-/// package database as one unit.
-pub fn ownedPaths(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, changes: []const dpkg.Change) std.StringHashMapUnmanaged(void) {
-    var set: std.StringHashMapUnmanaged(void) = .empty;
-    // The same live path <-> list line mapping as session end (D24):
-    // merged-/usr aliases, diversions before the session and now.
+/// The live path <-> list line mappings (D24): merged-/usr aliases with
+/// the diversions now, and with the diversions before the session (its
+/// saved original of `/var/lib/dpkg/diversions`).
+fn listMaps(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8) []const member.Map {
     const aliases = member.liveAliases(a) catch &.{};
     var maps: std.ArrayList(member.Map) = .empty;
     if (view.readAll(a, "/var/lib/dpkg/diversions", 64 << 20)) |t| {
@@ -114,23 +111,49 @@ pub fn ownedPaths(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8
         const t = view.readAll(a, std.fmt.allocPrint(a, "{s}/undo/{s}/{s}", .{ txdir, sha[0..2], sha }) catch continue, 64 << 20) catch continue;
         maps.append(a, .{ .aliases = aliases, .diversions = member.parseDiversions(a, t) catch &.{} }) catch {};
     }
-    for (changes) |c| {
-        if (!dpkg.validName(c.name) or !dpkg.validArch(c.arch)) continue;
-        for ([_][]const u8{
-            std.fmt.allocPrint(a, "{s}{s}.list", .{ info_dir, c.name }) catch continue,
-            std.fmt.allocPrint(a, "{s}{s}:{s}.list", .{ info_dir, c.name, c.arch }) catch continue,
-        }) |lp| {
-            readList(a, lp, &set, maps.items, c.name);
-            for (m.objs.items) |*o| {
-                if (o.origin != .pre or !std.mem.eql(u8, o.original_path, lp)) continue;
-                const orig = o.original orelse continue;
-                const sha = Value.str(orig.get("sha256")) orelse continue;
-                if (sha.len < 3) continue;
-                readList(a, std.fmt.allocPrint(a, "{s}/undo/{s}/{s}", .{ txdir, sha[0..2], sha }) catch continue, &set, maps.items, c.name);
-            }
+    return maps.items;
+}
+
+/// The paths package NAME:ARCH owned before the session (its saved
+/// info/*.list) or owns now (the live one), as written and as capture
+/// names them.
+fn ownedOne(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, maps: []const member.Map, name: []const u8, arch: []const u8, set: *std.StringHashMapUnmanaged(void)) void {
+    if (!dpkg.validName(name) or !dpkg.validArch(arch)) return;
+    for ([_][]const u8{
+        std.fmt.allocPrint(a, "{s}{s}.list", .{ info_dir, name }) catch return,
+        std.fmt.allocPrint(a, "{s}{s}:{s}.list", .{ info_dir, name, arch }) catch return,
+    }) |lp| {
+        readList(a, lp, set, maps, name);
+        for (m.objs.items) |*o| {
+            if (o.origin != .pre or !std.mem.eql(u8, o.original_path, lp)) continue;
+            const orig = o.original orelse continue;
+            const sha = Value.str(orig.get("sha256")) orelse continue;
+            if (sha.len < 3) continue;
+            readList(a, std.fmt.allocPrint(a, "{s}/undo/{s}/{s}", .{ txdir, sha[0..2], sha }) catch continue, set, maps, name);
         }
     }
+}
+
+/// Every path a changed package owned before the session or owns now:
+/// rollback treats them and the package database as one unit.
+pub fn ownedPaths(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, changes: []const dpkg.Change) std.StringHashMapUnmanaged(void) {
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    const maps = listMaps(a, m, txdir);
+    for (changes) |c| ownedOne(a, m, txdir, maps, c.name, c.arch, &set);
     return set;
+}
+
+/// The same per package (rollback.sh's skipped files, by package).
+pub const Owned = struct { name: []const u8, arch: []const u8, set: std.StringHashMapUnmanaged(void) };
+pub fn ownedEach(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, changes: []const dpkg.Change) []const Owned {
+    var out: std.ArrayList(Owned) = .empty;
+    const maps = listMaps(a, m, txdir);
+    for (changes) |c| {
+        var o = Owned{ .name = c.name, .arch = c.arch, .set = .empty };
+        ownedOne(a, m, txdir, maps, c.name, c.arch, &o.set);
+        out.append(a, o) catch {};
+    }
+    return out.items;
 }
 
 // --------------------------------------------------------------- checks

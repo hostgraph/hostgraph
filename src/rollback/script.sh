@@ -3155,8 +3155,8 @@ pkg_after() {
 }
 
 # pkg_skipped: package files the rollback skipped (conflicts left as
-# they are), per package they belonged to before the session (its
-# info/*.list as the rollback put it back), with the repair command.
+# they are), per package they belonged to before the session (PCS), with
+# the repair command.
 pkg_skipped() {
 	[ -n "$NOTRUN" ] || return 0
 	_ps_n=0
@@ -3170,14 +3170,12 @@ pkg_skipped() {
 			_ps_seen="$_ps_seen$_ps "
 			eval "_ps_v=\$V_$_ps"
 			[ "$_ps_v" = skipped ] || continue
+			# PCS: the steps on paths the package owned (decided when this
+			# script was written, through aliases and diversions).
+			case " $PCS " in *" $_ps "*) ;; *) continue ;; esac
 			load "$_ps"
-			case $P in *"$NL"* | '') continue ;; esac
-			for _ps_l in "/var/lib/dpkg/info/$PCN.list" "/var/lib/dpkg/info/$PCN:$PCA.list"; do
-				[ -f "$_ps_l" ] && grep -Fxq -- "$P" "$_ps_l" 2> /dev/null || continue
-				_ps_c=$((_ps_c + 1))
-				[ -n "$_ps_f" ] || _ps_f=$P
-				break
-			done
+			_ps_c=$((_ps_c + 1))
+			[ -n "$_ps_f" ] || _ps_f=$P
 		done
 		[ $_ps_c -gt 0 ] || continue
 		_ps_more=

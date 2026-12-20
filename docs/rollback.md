@@ -594,8 +594,7 @@ the early part installs it (durably), reloads and queues it (`start
 **The late part** (the same resume): the files the early part left
 (cut short, skipped, or a step that failed) and the package files from
 kept `.debs` with their directories' times, the links as files with
-them; then the rollback's end keeps the newer `.debs` (apt's cache
-only); then R2': a boot that changed something
+them; then R2': a boot that changed something
 reboots (R5 permitting), a clean boot finishes the rollback (the dpkg
 checks, `final` events, verification, the report, the marker removed,
 exit 0, or 4 with conflicts left: they are named). The late part starts
@@ -1020,11 +1019,18 @@ session", or "its unit file goes" for an install).
     part runs them, counted as changes, then R2'.
   - **The rollback's end keeps the newer `.deb`.** A rollback takes
     away versions whose files it could not save either (the same copy
-    limit): after every other step it reads its own log as a
+    limit): once it has finished (after the report, the summary line and
+    the pending marker's removal, so a download never delays the
+    rollback a deadline waits for) it reads its own log as a
     transaction and keeps those packages' `.debs`, with their members,
     in its own `debs/` (apt's cache, else a download: 60 s per package,
-    120 s in all; at boot apt's cache only, never in the early part),
-    `meta.json` `packages.debs`. A rollback of that rollback then puts
+    120 s in all; at boot apt's cache only, in the clean boot that
+    finishes it, never in the early part), `meta.json` `packages.debs`.
+    The state dir's rollback lock is held until then: another rollback
+    meanwhile is refused (exit 2) or, unattended, deferred (exit 5) and
+    retried. A crash during the keep loses only the `.debs`: the
+    rollback is complete (`pkg-fetch-cancel` part 2: summary after
+    1.2 s, exit after the hanging mirror's 60 s). A rollback of that rollback then puts
     those files back from them, by the binary or by the rollback's own
     `rollback.sh` (`hostgraph rollback R --script`). One it cannot keep
     is said in the report: "packages: P V: no .deb kept (...): a

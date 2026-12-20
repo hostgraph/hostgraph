@@ -103,6 +103,8 @@ const Opts = struct {
     /// the access rules (pathclass.test_ssh). Recorded in meta.json
     /// `test`, adopted on resume.
     test_ssh_units: ?[]const u8 = null,
+    /// Test only: APT_CONFIG for the rollback's end downloads (D24).
+    test_apt_config: ?[]const u8 = null,
     test_sshd_config: ?[]const u8 = null,
     /// Hidden, test only (failpoints `--test-crash-at early-slow:MS`, `early-hang:N`):
     /// at boot the early part takes MS more per plan step (its deadline
@@ -333,6 +335,10 @@ fn parse(args: []const [*:0]const u8) ?Opts {
             if (i >= args.len) return null;
             o.test_sshd_config = std.mem.span(args[i]);
             if (o.test_sshd_config.?.len < 2 or o.test_sshd_config.?[0] != '/') return null;
+        } else if (std.mem.eql(u8, a, "--test-apt-config")) {
+            i += 1;
+            if (i >= args.len) return null;
+            o.test_apt_config = std.mem.span(args[i]);
         } else if (std.mem.eql(u8, a, "--test-crash-wait")) {
             i += 1;
             if (i >= args.len) return null;
@@ -1575,16 +1581,15 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
 /// the members, as session end does: 60 s per download, 120 s in all, no
 /// download at boot. `packages.debs` in its meta.json; the report names
 /// what could not be kept and the repair after a rollback of it.
-fn keepTaken(gpa: std.mem.Allocator, a: std.mem.Allocator, mw: *MetaW, lg: *exec.Log, rdir: []const u8, at_boot: bool, txt: *std.ArrayList(u8)) void {
+fn keepTaken(gpa: std.mem.Allocator, a: std.mem.Allocator, mw: *MetaW, lg: *exec.Log, rdir: []const u8, at_boot: bool, apt_config: ?[]const u8, txt: *std.ArrayList(u8)) void {
     lg.w.flush();
-    mw.write();
     const meta_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{rdir}) catch return, 64 << 20) catch return;
     const ev_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{rdir}) catch return, 16 << 30) catch return;
     const rm = model.load(gpa, meta_bytes, ev_bytes) catch return;
     defer rm.deinit();
     const x = (pkgend.analyze(a, rm, rdir) catch return) orelse return;
     if (x.need.len == 0) return;
-    const kept = debs.keep(a, rdir, x.need, .{ .cache_only = at_boot, .say = false, .total_ms = 120_000 }) catch |e| {
+    const kept = debs.keep(a, rdir, x.need, .{ .cache_only = at_boot, .say = false, .total_ms = 120_000, .apt_config = apt_config }) catch |e| {
         txt.print(a, "packages: the .debs of the versions this rollback took away were not kept ({s}): a rollback of it cannot put their unsaved files back\n", .{@errorName(e)}) catch {};
         return;
     };
@@ -2363,10 +2368,6 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         sysctlrb.resultText(sp, &sysctl_txt);
     }
     mw.sysctl = sysctlJson(a, sp);
-    // The .debs of the package versions this rollback took away (D24):
-    // a rollback of this rollback takes their files from them. After
-    // every other step; at boot from apt's cache only.
-    if (code == EXIT_OK and pk != null) keepTaken(gpa, a, &mw, &lg, rtx.dir, at_boot, &pkg_txt);
     var sum = MetaW.Summary{ .steps = p.steps.len, .ran = 0, .done = 0, .skipped = 0, .failed = 0, .verified = verified, .mismatches = mism.items.len };
     for (r.status) |s| switch (s.tag) {
         .ran, .forced => sum.ran += 1,
@@ -2477,7 +2478,17 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     }) catch "";
     // Unattended: the summary where the first line went (not `wall`).
     if (o.unattended != null) announce(a, envp, std.fmt.allocPrint(a, "hostgraph: {s} (unattended; hostgraph show {s})", .{ sumline, control.shortId(rtx.id) }) catch sumline, false);
+    // The .debs of the package versions this rollback took away (D24): a
+    // rollback of this rollback takes their files from them. After every
+    // step, the marker's removal and the report (a download must not delay
+    // the rollback a deadline waits for); at boot from apt's cache only.
+    const keep_now = pk != null and code != EXIT_ERROR and not_made == null and blocked == null;
+    var keep_txt: std.ArrayList(u8) = .empty;
     if (o.json) {
+        if (keep_now) {
+            keepTaken(gpa, a, &mw, &lg, rtx.dir, at_boot, o.test_apt_config, &keep_txt);
+            mw.write();
+        }
         emitJson(a, m, p, r.status, id, rtx.id, 0, verified, mism.items, mw.packages, mw.units, mw.sysctl, mw.network, code);
         return code;
     }
@@ -2497,6 +2508,11 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         var ta: [32]u8 = undefined;
         const targ = if (mw.to) |c| std.fmt.bufPrint(&ta, " --to {d}", .{c.n}) catch "" else "";
         out(std.fmt.allocPrint(a, "{s}\nrun 'hostgraph rollback {s}{s}' again, or 'hostgraph recover', to resume\n", .{ r.failure orelse "", control.shortId(id), targ }) catch "");
+    }
+    if (keep_now) {
+        keepTaken(gpa, a, &mw, &lg, rtx.dir, at_boot, o.test_apt_config, &keep_txt);
+        mw.write();
+        out(keep_txt.items);
     }
     return code;
 }
@@ -2566,11 +2582,14 @@ fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m:
     } else |_| {}
     // The package part's paths (an unattended --pending run, D17).
     var pkp: ?std.StringHashMapUnmanaged(void) = null;
+    var pko: []const pkgrb.Owned = &.{};
     if (pkgend.analyze(arena.allocator(), m, txdir) catch null) |pk| if (pk.changes) |ch| {
         pkp = pkgrb.ownedPaths(arena.allocator(), m, txdir, ch);
+        pko = pkgrb.ownedEach(arena.allocator(), m, txdir, ch);
     };
     const text = try script.render(gpa, m, p, .{
         .pkg_paths = if (pkp) |*x| x else null,
+        .pkg_owned = pko,
         .version = session.VERSION,
         .window_ns = exec.ctimeWindow(exec.recordedResolution(m) orelse sys.coarseResolutionNs()),
         .name = name,

@@ -8,8 +8,16 @@
 # finished), `rollback --unattended expired` starts: it writes
 # `rollback-started` in the session's directory, the download is killed,
 # session end finishes and records why there is no .deb, and the
-# rollback runs (big.bin: original not saved, exit 4). The whole
-# rollback is timed (the lateness a deadline would see).
+# rollback runs (big.bin: original not saved, exit 4). Timed from the
+# rollback's start to its summary line (the lateness a deadline would
+# see).
+# Part 2: the rollback's own end. With the 1.0 .deb in apt's cache
+# (nothing to fetch at session end) the unattended rollback puts big.bin
+# back from its member, overwriting the 2.0 file it cannot save, so its
+# end fetches the 2.0 .deb (D24, for a rollback of it) from the same
+# hanging mirror (`rollback --test-apt-config`). That comes after the
+# report and the marker's removal: timed to the summary line and to the
+# exit (the download's 60 s limit).
 source "$E2E/lib.sh"
 setup pkg-fetch-cancel
 pkg_setup
@@ -21,14 +29,16 @@ rm -f /var/cache/apt/archives/hostgraph-testpkg_1.0_all.deb
 R=$S/repo
 A=$S/apt
 mkdir -p "$R" "$A/lists/partial" "$A/cache/archives/partial" "$A/none"
-cp "$PKGS/hostgraph-testpkg_1.0_all.deb" "$R/"
+cp "$PKGS/hostgraph-testpkg_1.0_all.deb" "$PKGS/hostgraph-testpkg_2.0_all.deb" "$R/"
 (
     cd "$R"
-    dpkg-deb -f hostgraph-testpkg_1.0_all.deb
-    echo "Filename: ./hostgraph-testpkg_1.0_all.deb"
-    echo "Size: $(stat -c %s hostgraph-testpkg_1.0_all.deb)"
-    echo "SHA256: $(sha256sum < hostgraph-testpkg_1.0_all.deb | cut -d' ' -f1)"
-    echo
+    for v in 1.0 2.0; do
+        dpkg-deb -f hostgraph-testpkg_${v}_all.deb
+        echo "Filename: ./hostgraph-testpkg_${v}_all.deb"
+        echo "Size: $(stat -c %s hostgraph-testpkg_${v}_all.deb)"
+        echo "SHA256: $(sha256sum < hostgraph-testpkg_${v}_all.deb | cut -d' ' -f1)"
+        echo
+    done
 ) > "$R/Packages"
 {
     echo "Dir::Etc::SourceList \"$A/sources.list\";"
@@ -38,8 +48,8 @@ cp "$PKGS/hostgraph-testpkg_1.0_all.deb" "$R/"
 } > "$S/apt.conf"
 echo "deb [trusted=yes] file:$R ./" > "$A/sources.list"
 APT_CONFIG=$S/apt.conf apt-get update -q > "$S/update.out" 2>&1 || { cat "$S/update.out"; die "apt-get update of the private source failed"; }
-rm "$R/hostgraph-testpkg_1.0_all.deb"
-mkfifo "$R/hostgraph-testpkg_1.0_all.deb"
+rm "$R/hostgraph-testpkg_1.0_all.deb" "$R/hostgraph-testpkg_2.0_all.deb"
+mkfifo "$R/hostgraph-testpkg_1.0_all.deb" "$R/hostgraph-testpkg_2.0_all.deb"
 
 hg --max-copy-size 1048576 --test-apt-config "$S/apt.conf" -- dpkg -i --force-confold "$PKGS/hostgraph-testpkg_2.0_all.deb" > "$S/session.out" 2>&1 &
 SPID=$!
@@ -48,17 +58,63 @@ grep -q '^hostgraph: fetching hostgraph-testpkg 1.0 ' "$S/session.out" || { cat 
 TX=$(basename "$(txdir)")
 sleep 2 # the download is under way
 t0=$(date +%s%N)
+rb "$TX" --unattended expired --test-apt-config "$S/apt.conf" > "$S/rb.out" 2>&1 &
+RBPID=$!
+t1=
+for _ in $(seq 1200); do
+    if grep -q '^rolled back' "$S/rb.out"; then t1=$(date +%s%N); break; fi
+    kill -0 $RBPID 2>/dev/null || break
+    sleep 0.05
+done
+[ -n "$t1" ] || t1=$(date +%s%N)
 rc=0
-rb "$TX" --unattended expired > "$S/rb.out" 2>&1 || rc=$?
-t1=$(date +%s%N)
+wait $RBPID || rc=$?
+t2=$(date +%s%N)
 wait $SPID || true
 [ $rc = 4 ] || { cat "$S/rb.out"; die "rollback exit $rc, wanted 4 (big.bin not saved)"; }
+[ -z "$(ls /var/lib/hostgraph/pending 2>/dev/null)" ] || die "a pending marker is left"
 grep -q '^hostgraph: hostgraph-testpkg 1.0: no .deb kept (download cancelled: a rollback of the session started)' "$S/session.out" || { cat "$S/session.out"; die "no line for the cancelled download"; }
 ms=$(((t1 - t0) / 1000000))
-echo "rollback with the stop: $ms ms (the download alone would have waited up to 60 s)"
-[ $ms -lt 20000 ] || { cat "$S/rb.out"; die "the rollback took $ms ms: it waited for the download"; }
+ems=$(((t2 - t0) / 1000000))
+echo "rollback with the stop: $ms ms to its summary, $ems ms to its exit (the session end's download alone would have waited up to 60 s)"
+[ $ms -lt 20000 ] || { cat "$S/rb.out"; die "the rollback took $ms ms to its summary: it waited for a download"; }
 python3 - "$STATE/tx/$TX/meta.json" << 'PY' || die "meta.json packages.debs"
 import json, sys
 [d] = json.load(open(sys.argv[1]))['packages']['debs']
 assert d['deb'] is None and d['error'] == 'download cancelled: a rollback of the session started', d
 PY
+
+# Part 2: the rollback's own end fetches from the hanging mirror, after
+# its summary and the marker's removal.
+cp "$PKGS/hostgraph-testpkg_1.0_all.deb" /var/cache/apt/archives/
+systemctl reset-failed hostgraph-testpkg.service > /dev/null 2>&1 || true
+hg --max-copy-size 1048576 --test-apt-config "$S/apt.conf" -- dpkg -i --force-confold "$PKGS/hostgraph-testpkg_2.0_all.deb" > "$S/session2.out" 2>&1 || { cat "$S/session2.out"; die "2: session failed"; }
+rm -f /var/cache/apt/archives/hostgraph-testpkg_1.0_all.deb
+systemctl stop hostgraph-testpkg.service
+TX=$(basename "$(txdir)")
+t0=$(date +%s%N)
+"$HG_BIN" rollback --state-dir "$STATE" "$TX" --unattended expired --test-apt-config "$S/apt.conf" > "$S/rb2.out" 2>&1 &
+RBPID=$!
+t1= tm= seen=
+for _ in $(seq 2400); do
+    # The marker: seen once, then its removal timed.
+    if [ -n "$(ls /var/lib/hostgraph/pending 2>/dev/null)" ]; then seen=1; elif [ -n "$seen" ] && [ -z "$tm" ]; then tm=$(date +%s%N); fi
+    if [ -z "$t1" ] && grep -q '^rolled back' "$S/rb2.out"; then t1=$(date +%s%N); fi
+    kill -0 $RBPID 2>/dev/null || break
+    sleep 0.05
+done
+rc=0
+wait $RBPID || rc=$?
+t2=$(date +%s%N)
+[ $rc = 0 ] || { cat "$S/rb2.out"; die "2: rollback exit $rc"; }
+[ -n "$t1" ] || { cat "$S/rb2.out"; die "2: no summary line before the exit"; }
+[ -n "$tm" ] || die "2: the marker was not seen removed before the exit"
+[ $(((tm - t0) / 1000000)) -lt 20000 ] || die "2: the marker was removed after the download"
+grep -qx "  /usr/share/hostgraph-testpkg/big.bin  (hostgraph-testpkg 1.0)" "$S/rb2.out" || { cat "$S/rb2.out"; die "2: big.bin not from the package archive"; }
+grep -q '^packages: hostgraph-testpkg 2.0: no .deb kept (.*): a rollback of this rollback cannot put /usr/share/hostgraph-testpkg/big.bin back; to repair after one: apt-get install --reinstall hostgraph-testpkg=2.0$' "$S/rb2.out" || { cat "$S/rb2.out"; die "2: the rollback's end does not say what it could not keep"; }
+sl=$(grep -n '^rolled back' "$S/rb2.out" | cut -d: -f1)
+kl=$(grep -n '^packages: hostgraph-testpkg 2.0: no .deb kept' "$S/rb2.out" | cut -d: -f1)
+[ "$kl" -gt "$sl" ] || { cat "$S/rb2.out"; die "2: the keep's line comes before the summary"; }
+echo "2: the rollback's end: $(((t1 - t0) / 1000000)) ms to its summary, the marker gone after $(((tm - t0) / 1000000)) ms, $(((t2 - t0) / 1000000)) ms to its exit (its own download of 2.0 from the hanging mirror)"
+[ $(((t1 - t0) / 1000000)) -lt 20000 ] || die "2: the summary waited for the download"
+echo "pkg-fetch-cancel ok"

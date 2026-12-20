@@ -7,3 +7,4 @@ setup rb-pkg-divert
 pkg_setup
 source "$E2E/cases/pkg-member.sh"
 member_case divert
+member_owned

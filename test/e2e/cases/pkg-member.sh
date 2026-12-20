@@ -169,3 +169,53 @@ member_case() {
     done
     echo "rb-pkg-$1 ok"
 }
+
+# member_owned: the case's file is the package's (its info/*.list names
+# it as dpkg lists it: /lib/... or the diverted name), so it is one unit
+# with the package's database (ownedPaths through the mapping):
+#   1. changed after the session (a conflict), --skip-conflicts: left,
+#      reported under its package with the repair command (binary and
+#      rollback.sh);
+#   2. dpkg's lock held outside, unattended: the package part is left,
+#      and the file with it (as the session left it), exit 4.
+member_owned() {
+    local how p hold rc
+    p=${MEMBER_PATHS%% *}
+    for how in binary sh; do
+        dpkg --purge hostgraph-testpkg > /dev/null 2>&1 || true
+        member_install
+        member_session
+        echo "changed after the session" >> "$p"
+        rc=0
+        if [ $how = binary ]; then
+            rb "$TX" --skip-conflicts > "$S/rb.out" 2>&1 || rc=$?
+        else
+            sh "$STATE/tx/$TX/rollback.sh" --skip-conflicts > "$S/rb.out" 2>&1 || rc=$?
+        fi
+        [ $rc = 4 ] || { cat "$S/rb.out"; die "owned $how: rollback exit $rc, want 4"; }
+        grep -q "^packages: hostgraph-testpkg 1.0: 1 file skipped, not put back ($p); to repair: apt-get install --reinstall hostgraph-testpkg=1.0\$" "$S/rb.out" ||
+            { cat "$S/rb.out"; die "owned $how: $p is not reported under its package"; }
+        tail -c 26 "$p" | grep -q "changed after the session" || die "owned $how: the conflict was not left"
+    done
+    dpkg --purge hostgraph-testpkg > /dev/null 2>&1 || true
+    member_install
+    member_session
+    after=$(sha "$p")
+    python3 -c 'import fcntl,time,sys; f=open("/var/lib/dpkg/lock-frontend","w"); fcntl.lockf(f, fcntl.LOCK_EX); open(sys.argv[1],"w").close(); time.sleep(300)' "$S/held" &
+    hold=$!
+    for _ in $(seq 100); do [ -e "$S/held" ] && break; sleep 0.05; done
+    [ -e "$S/held" ] || { kill $hold; die "owned: the lock is not held"; }
+    rc=0
+    rb "$TX" --unattended expired > "$S/rb.out" 2>&1 || rc=$?
+    kill $hold 2>/dev/null; wait $hold 2>/dev/null || true
+    rm -f "$S/held"
+    [ $rc = 4 ] || { cat "$S/rb.out"; die "owned busy: exit $rc, want 4"; }
+    grep -q "^packages: dpkg or apt is running (pid $hold holds /var/lib/dpkg/lock-frontend)" "$S/rb.out" || { cat "$S/rb.out"; die "owned busy: the left package part is not reported"; }
+    [ "$(sha "$p")" = "$after" ] || { cat "$S/rb.out"; die "owned busy: $p was put back while the package part was left"; }
+    # The rest of the rollback, once dpkg is free.
+    rc=0
+    rb "$TX" > "$S/rb2.out" 2>&1 || rc=$?
+    [ $rc = 0 ] || [ $rc = 4 ] || { cat "$S/rb2.out"; die "owned busy: the finishing rollback exit $rc"; }
+    [ "$(dpkg-query -W -f '${Version}' hostgraph-testpkg)" = 1.0 ] || die "owned busy: not back at 1.0 after the finishing rollback"
+    echo "owned: conflict reported under its package (binary, sh), left with the package part when dpkg is busy"
+}

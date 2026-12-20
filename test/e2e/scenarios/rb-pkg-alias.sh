@@ -7,3 +7,4 @@ setup rb-pkg-alias
 pkg_setup
 source "$E2E/cases/pkg-member.sh"
 member_case alias
+member_owned

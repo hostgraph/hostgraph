@@ -174,6 +174,7 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
     const envz = try a.allocSentinel(?[*:0]const u8, envl.items.len, null);
     @memcpy(envz, envl.items);
     const t0 = monoMs();
+    var grace = Grace{ .dir = ko.cancel_dir orelse "" };
     // Why no more downloads are tried (null: they are).
     var stop: ?[]const u8 = if (ko.cache_only) "not in apt's archive cache (no download at boot)" else null;
     for (need) |n| {
@@ -201,7 +202,7 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
                 k.deb = try std.fmt.allocPrint(a, "debs/{s}", .{file});
                 k.sha256 = sha;
                 k.source = "archives";
-                try members(a, txdir, &k, n, ko);
+                try members(a, txdir, &k, n, ko, &grace);
                 continue;
             }
         }
@@ -232,7 +233,7 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
                 k.deb = try std.fmt.allocPrint(a, "debs/{s}", .{file});
                 k.sha256 = sha;
                 k.source = "download";
-                try members(a, txdir, &k, n, ko);
+                try members(a, txdir, &k, n, ko, &grace);
             } else k.err = "copy failed";
         } else if (r.cancelled) {
             k.err = "download cancelled: a rollback of the session started";
@@ -256,13 +257,13 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
 /// The members of the kept .deb that `n`'s paths need: one pass over it
 /// hashing those members; a second only for the targets of hard links
 /// among them (the target comes first in the archive, the link names it).
-fn members(a: std.mem.Allocator, txdir: []const u8, k: *Kept, n: txpkg.Need, ko: KeepOpts) error{OutOfMemory}!void {
+fn members(a: std.mem.Allocator, txdir: []const u8, k: *Kept, n: txpkg.Need, ko: KeepOpts, grace: *Grace) error{OutOfMemory}!void {
     if (n.paths.len == 0) return;
     const deb = try std.fmt.allocPrint(a, "{s}/{s}", .{ txdir, k.deb.? });
     // A rollback waiting for session end does not cancel this pass (its
-    // result is what that rollback needs): it bounds it (Grace).
-    var grace = Grace{ .dir = ko.cancel_dir orelse "" };
-    const cancel: ?sys.Cancel = if (ko.cancel_dir != null) .{ .ctx = @ptrCast(&grace), .f = Grace.f } else null;
+    // result is what that rollback needs): it bounds it, one clock for
+    // the whole session end (Grace).
+    const cancel: ?sys.Cancel = if (ko.cancel_dir != null) .{ .ctx = @ptrCast(grace), .f = Grace.f } else null;
     var want: std.StringHashMapUnmanaged(void) = .empty;
     for (n.paths) |np| try want.put(a, try member.memberName(a, np.line), {});
     var ps = try member.pass(a, deb, &want, null, 120_000, cancel);
