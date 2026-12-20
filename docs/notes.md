@@ -1837,6 +1837,38 @@ These runs had phase 2's boot unit, with no start timeout: a resume that
 hung would have hung every boot, and a power cycle would not have
 recovered the machine. None hung.
 
+### Rollback crash test, phase 3 step 5 (the boot split, commit 0943428)
+
+`test/crash/rollback-crash.sh all 20 3 1` on commit 0943428 (the boot
+split, with the WIP put-back after a reinstall, 8570446, reverted since),
+2026-12-20 01:48 to 03:52 Europe/Helsinki (logs
+`test/crash/logs/20261219T234832Z-344216`, gitignored). Every result
+`ok`, every end state identical to an uninterrupted rollback.
+
+| Target | ok | fail | random |
+|---|---|---|---|
+| hg-sandbox (7.0) | 41 | 0 | 25 |
+| hg-u24 6.8 | 40 | 0 | 24 |
+| hg-u24 5.15 (all 70 boots on 5.15.227) | 41 | 0 | 25 |
+| hg-deb13 (6.12) | 36 | 0 | 20 |
+
+Reboots the rollback requested (R2'), per failpoint (sandbox, u24 6.8,
+u24 5.15, deb13; `boots` = reboots + 1 in every result, never 2):
+- 0 everywhere: `after-end-times`, `before-pending-removal`,
+  `before-sysctl` (the crash came after the last change: the boot that
+  resumed changed nothing).
+- 1 everywhere: `after-wal`, `after-temp-write`, `before-rb-done`,
+  `before-units`, `before-net`, `after-net-action`, `pkg-after-wal`,
+  `nobin-after-wal`, `nobin-after-rename`, `nobin-pkg-after-rename`.
+- Mixed, all explained: `after-rename` 0 on hg-sandbox (plan step
+  3332), 1 elsewhere; `pkg-after-rename` 0 on hg-sandbox (step 3408) and
+  hg-u24 6.8 (3409), 1 elsewhere; `pkg-before-rb-done` 0 on hg-u24 6.8
+  (3409), 1 elsewhere. The reference plan (hg-sandbox) has 3415 steps;
+  3234 to 3414 are all `times` (181), with no other kind after
+  them: a crash inside that run leaves only times to put back, and times
+  alone are not a change (`stepped`), so that boot is clean.
+- random: 36 at 0 reboots, 58 at 1.
+
 ### Timeline (2026-12-18, Europe/Helsinki)
 
 Start and end of every run of step 1, so overlaps can be checked. From
@@ -2921,11 +2953,52 @@ part finals and the `reinstalled` mark. D5 now reads so
   restored"). Equal: it runs, and the report lists the path apart
   ("restored from the package archive; the original's content was not
   recorded"), never as plain "restored".
-- **Outcomes:** "cannot be done" (no .deb kept, the version no longer
-  downloadable, the size/mtime test fails, a conffile) is not a failed
-  step: reported as "original not saved", and it does not block the
-  reboot. An error while writing (EIO, ENOSPC) is a failed step and
-  blocks the reboot (R5). R5's "a failed reinstall" goes.
+- **Outcomes, one rule** (the maintainer's answer to the outcome cases):
+  - *Failed step* (blocks the reboot, R5): an error the machine returned
+    to our own calls, EIO, ENOSPC, EROFS, wherever it happens, the read
+    of the kept .deb included.
+  - *Cannot be done* (reported, exit 4, does not block the reboot): the
+    material is missing or wrong, and the path was not touched.
+  - The path is never left in between: bytes and all metadata go to the
+    temp name, fsync, then one rename, through the file plan's own
+    replace step (not a second one). No in-place write from a .deb.
+  Under that rule:
+  - no .deb kept, the version no longer downloadable, a conffile, the
+    size/mtime test fails: cannot be done ("original not saved", or "the
+    original was not the package's version; not restored");
+  - the kept .deb's hash differs from the record: cannot be done, "the
+    kept .deb is damaged"; so is a member missing or not a regular file
+    (it cannot happen with an intact .deb: the member was hashed when the
+    .deb was kept);
+  - the extracted bytes differ from the recorded sha256: cannot be done,
+    the temp removed;
+  - the .deb's hash is checked with the rollback's own read first: an EIO
+    there is a failed step; after it matches, `dpkg-deb` missing or
+    failing is cannot be done, and the report shows its stderr;
+    `rollback.sh` tells a failed read by `sha256sum` from a differing
+    hash (two results);
+  - a transaction kept without member records (`packages.debs[].members`,
+    before D24): cannot be done, with the repair command;
+  - only exception "restored from the package archive": exit 0, the list
+    apart in the report, the JSON and `show`.
+- **Derived files** a reinstall's maintainer scripts or triggers rewrote
+  (`/etc/ld.so.cache`, `/usr/share/info/dir`; condition 1's one
+  difference): accepted as a limit. The reinstall healed such a file by
+  accident, and only when the same package needed a .deb; an unsaved one
+  is reported like any unsaved system file. No triggers, no program runs
+  (`docs/rollback.md` -> Limits).
+- **A rollback's end keeps the newer .deb** (review (f)): as a session
+  end does, for an extraction step whose overwritten file the rollback
+  could not save. Live: after the file and unit steps, 60 s per package
+  and one total bound; at boot: apt's cache only, never in the early
+  part. When it cannot be kept, the rollback's log says the file is not
+  saved and names the repair command.
+- **Through `rollback.sh`**, both readings where they exist: every
+  extraction scenario also runs with the session rolled back by its
+  `rollback.sh`; when a rollback gets a generated `rollback.sh` of its
+  own, the rollback of the rollback with the file over the limit also
+  runs through that script. A rollback made by `rollback.sh` keeps no log
+  and cannot be rolled back: nothing to test there, the docs say so.
 - **Boot:** the early part runs the file plan without the extraction
   steps; the late part of the same boot runs them and their
   directories' times, counted as changes (`stepped`), then the reboot

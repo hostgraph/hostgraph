@@ -1501,6 +1501,13 @@ what it leaves as it is and what it does not cover.
   apply. A path that the boot reads before sshd and that is not in
   D17's forced table is skipped on a conflict (`docs/path-classes.md`
   -> Access objects).
+- Derived files: a file that a package's maintainer scripts or triggers
+  compute from other files, such as `/etc/ld.so.cache` (libc-bin's
+  ldconfig trigger) or `/usr/share/info/dir` (install-info's trigger),
+  whose original the session could not save, is reported like any
+  unsaved system file ("original not saved"). A package file put back
+  from the package archive (Packages) runs no script and no trigger, so
+  nothing rewrites such a file from the files the rollback put back.
 - Without the binary, a rollback with reinstalls is not verified again
   after its reboot (`rollback.sh` -> After a reinstall).
 - After a rollback `rollback.sh` finished, a later rollback treats paths
