@@ -81,10 +81,6 @@ pub const Options = struct {
     landlock: bool = false,
     /// `trace`: the command. Empty for `begin`.
     argv: []const [*:0]const u8 = &.{},
-    /// `trace --part-of RID`: a supervised command a rollback runs (its
-    /// fallback reinstall); meta.json `part_of`. A rollback of that
-    /// rollback rolls its parts back first (docs/rollback.md -> Packages).
-    part_of: ?[]const u8 = null,
     /// Risk zones (canonical directories; `--risk-zone`, default /etc,
     /// none with `--risk-zone none`): pre-copied at start, rescanned at
     /// checkpoints and at the end (phase 2 step 14, src/risk/zone.zig).
@@ -222,7 +218,6 @@ const Meta = struct {
         try w.fieldInt("coarse_res_ns", sys.coarseResolutionNs());
         try w.endObject();
         try w.fieldStr("kind", if (m.opts.try_ != null) "try" else @tagName(m.opts.kind));
-        if (m.opts.part_of) |r| try w.fieldStr("part_of", r);
         try w.fieldStr("status", m.status);
         try w.key("command");
         try w.beginArray();

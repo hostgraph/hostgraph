@@ -43,7 +43,7 @@ import json, sys
 m = json.load(open(sys.argv[1]))
 assert m["status"] == "incomplete", m["status"]
 assert m["packages"]["left"].startswith("dpkg or apt is running"), m["packages"]
-assert m["packages"]["reinstall"] == [], m["packages"]
+assert m["packages"]["not_saved"] == [], m["packages"]
 PY
 kill "$HOLD"; wait "$HOLD" 2>/dev/null || true; HOLD=
 rc=0; rb "$TX" > "$S/rb1b.out" 2>&1 || rc=$?

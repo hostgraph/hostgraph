@@ -3,7 +3,7 @@
 //! the file steps, in this order:
 //!
 //!   1. stop units the session started, or whose unit file goes;
-//!   (network state: step 13; the file steps; the package reinstall)
+//!   (network state: step 13; the file steps)
 //!   4. `daemon-reload` when the rollback changed unit files or systemd's
 //!      configuration;
 //!   5. `reset-failed` of units the session left failed (named by it, or
@@ -109,14 +109,6 @@ pub const Prep = struct {
     /// The snapshot the plan was judged against (the session's end for
     /// rollback.sh, else live).
     now: ?systemd.Snapshot = null,
-    /// Packages the rollback reinstalled from a kept .deb (name, arch):
-    /// their maintainer scripts may start units.
-    reinstalled: std.ArrayList([2][]const u8) = .empty,
-
-    pub fn noteReinstalled(pp: *Prep, name: []const u8, arch: []const u8) void {
-        pp.reinstalled.append(pp.a, .{ name, arch }) catch {};
-    }
-
     fn add(pp: *Prep, r: Result) void {
         pp.results.append(pp.a, r) catch {};
         if (r.outcome == .failed or r.outcome == .skipped) pp.ok = false;
@@ -580,7 +572,7 @@ fn unitFileThere(a: std.mem.Allocator, unit: []const u8) bool {
     return false;
 }
 
-/// Steps 4-7, after the file steps (and the package reinstall). `p`, `st`:
+/// Steps 4-7, after the file steps. `p`, `st`:
 /// the file plan and its outcome (which paths went back).
 /// Unattended (D17): after a forced sshd or PAM file, sshd reads its
 /// configuration again, even when other unit steps were skipped. Under
@@ -638,14 +630,13 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
         if (pp.sc != null) restarts(pp, lg, p, st, acted);
         return;
     }
-    // A unit stopped before the files that runs again (a reinstall's
-    // maintainer script started it).
+    // A unit stopped before the files that runs again (something
+    // started it while the files went back).
     if (!pp.o.no_units) for (pp.plan.stop) |x| {
         if (!isActive(pp, x.unit)) continue;
         const r = stopUnit(pp, lg, x.unit);
         pp.add(.{ .verb = "stop", .unit = x.unit, .reason = "active again after the files", .outcome = outcomeOf(pp, r), .detail = r.out });
     };
-    if (!pp.o.no_units) reinstallStarted(pp, lg);
     for (pp.plan.reset_failed) |x| resetFailed(pp, lg, x);
     for (pp.plan.enablement) |x| enablement(pp, lg, x);
     for (pp.plan.start) |x| {
@@ -712,33 +703,6 @@ fn enablement(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {
         const s = systemctl(pp, lg, &.{ "start", x.unit }, true);
         pp.started.put(pp.a, x.unit, {}) catch {};
         pp.add(.{ .verb = "start", .unit = x.unit, .reason = "its enablement went back", .outcome = outcomeOf(pp, s), .detail = s.out });
-    }
-}
-
-/// Units of a reinstalled package that its maintainer scripts started,
-/// inactive in the state the rollback goes back to: stopped.
-fn reinstallStarted(pp: *Prep, lg: ?*exec.Log) void {
-    if (pp.reinstalled.items.len == 0 or !pp.same_boot) return;
-    const base = pp.base orelse return;
-    const a = pp.a;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    for (pp.plan.stop) |x| seen.put(a, x.unit, {}) catch {};
-    for (pp.reinstalled.items) |pk| {
-        for ([_][]const u8{
-            std.fmt.allocPrint(a, "/var/lib/dpkg/info/{s}.list", .{pk[0]}) catch continue,
-            std.fmt.allocPrint(a, "/var/lib/dpkg/info/{s}:{s}.list", .{ pk[0], pk[1] }) catch continue,
-        }) |lp| {
-            const text = view.readAll(a, lp, 256 << 20) catch continue;
-            var it = std.mem.splitScalar(u8, text, '\n');
-            while (it.next()) |line| {
-                const u = topUnitFile(line) orelse continue;
-                if (seen.contains(u) or pp.started.contains(u) or base.active(u)) continue;
-                seen.put(a, u, {}) catch {};
-                if (!isActive(pp, u)) continue;
-                const r = stopUnit(pp, lg, u);
-                pp.add(.{ .verb = "stop", .unit = u, .reason = if (pp.at_checkpoint) "started by the reinstall, inactive at the checkpoint" else "started by the reinstall, inactive before the session", .outcome = outcomeOf(pp, r), .detail = r.out });
-            }
-        }
     }
 }
 

@@ -1,17 +1,14 @@
-# The reinstall must not overwrite a restored original (phase 3 step 5,
-# item 2 of the boot split's review). A package file that is not a
-# conffile (one.txt) was edited by the admin before the session; the
-# package has a file over --max-copy-size (big.bin), so its .deb is kept
-# and the rollback reinstalls it after the files; the session upgrades
-# the package. The reinstall writes the package's one.txt over the
-# admin's version the file pass put back: right after the reinstall, in
-# the same run, the original goes back again (a state equal to the
-# reinstall's record is known, not finished). Wanted end state: the
-# admin's one.txt, the package at 1.0, big.bin the 1.0 one. two.txt
-# (removed by the upgrade, recreated by the reinstall) differs only in
-# its mode: 0600, set by the admin; also put back.
-# Binary and rollback.sh; then at boot (the late part reinstalls, puts
-# the original back, wants the reboot; the boot after it is clean).
+# An admin's edit of a package file is not overwritten by the package's
+# version (phase 3 step 5, item 2 of the boot split's review; D24). A
+# package file that is not a conffile (one.txt) was edited by the admin
+# before the session; the package has a file over --max-copy-size
+# (big.bin), put back from its member in the kept .deb; the session
+# upgrades the package. Nothing reinstalls the package, so nothing writes
+# the package's one.txt over the admin's version the file pass put back.
+# Wanted end state: the admin's one.txt, the package at 1.0, big.bin the
+# 1.0 one, two.txt with the admin's mode (0600). Binary and rollback.sh;
+# then at boot (the early part leaves big.bin to the late part, which
+# puts it back and wants the reboot; the boot after it is clean).
 source "$E2E/lib.sh"
 setup rb-pkg-admin
 pkg_setup
@@ -19,7 +16,7 @@ PD=/var/lib/hostgraph/pending
 admin_cleanup() {
     pkg_cleanup
     local f
-    for f in $PD/* $PD-parts/*; do grep -qx "state_dir=$(realpath "$STATE")" "$f" 2>/dev/null && rm -f "$f"; done
+    for f in $PD/*; do grep -qx "state_dir=$(realpath "$STATE")" "$f" 2>/dev/null && rm -f "$f"; done
     return 0
 }
 CLEANUP_HOOK=admin_cleanup
@@ -55,7 +52,7 @@ prepare() {
 after() {
     [ "$(dpkg-query -W -f '${Version}' hostgraph-testpkg)" = 1.0 ] || die "$1: not back at 1.0"
     [ "$(sha "$BIG")" = "$BIG1" ] || die "$1: big.bin is not the 1.0 one"
-    [ "$(sha "$ONE")" = "$ADMIN" ] || { cat "$ONE"; die "$1: one.txt is not the admin's version (the reinstall overwrote it)"; }
+    [ "$(sha "$ONE")" = "$ADMIN" ] || { cat "$ONE"; die "$1: one.txt is not the admin's version"; }
     [ "$(stat -c %a "$TWO")" = 600 ] || die "$1: two.txt's mode is not the admin's (0600): $(stat -c %a "$TWO")"
     ! systemctl is-active --quiet hostgraph-testpkg.service || systemctl stop hostgraph-testpkg.service
 }
@@ -69,20 +66,22 @@ for how in binary sh; do
         sh "$(txdir)/rollback.sh" > "$S/rb.out" 2>&1 || rc=$?
     fi
     cat "$S/rb.out"
-    grep -q '^packages: hostgraph-testpkg 1.0 reinstalled from ' "$S/rb.out" || die "$how: no reinstall"
+    ! grep -q reinstall "$S/rb.out" || die "$how: a reinstall"
+    grep -qx "  $BIG  (hostgraph-testpkg 1.0)" "$S/rb.out" || die "$how: big.bin is not from the package archive"
     after $how
-    grep -q "$ONE.*the reinstall put the package's version over the original" "$S/rb.out" || die "$how: one.txt is not put back after the reinstall"
     [ $rc = 0 ] || die "$how: rollback exit $rc"
-    grep -q 'verify:' "$S/rb.out" && die "$how: a verify line"
-    echo "$how: the admin's one.txt back after the reinstall"
+    grep -q '^verify:' "$S/rb.out" && die "$how: a verify line"
+    # The admin's one.txt is not the package's: dpkg --verify says so.
+    grep -qx 'packages: dpkg --verify: 1 difference on paths put back as they were before the session' "$S/rb.out" || [ $how = sh ] || die "$how: the dpkg --verify line"
+    echo "$how: the admin's one.txt back, big.bin from the package archive"
     dpkg --purge hostgraph-testpkg > /dev/null
 done
 
 # At boot (another boot, faked): crashed before its first action; the
-# early part puts the files back (no reinstall), the late part
-# reinstalls, puts one.txt back again in the same run and wants the
-# reboot; after it (the marks moved to an earlier boot) the late part
-# finds a clean boot: exit 0, no second reboot.
+# early part puts the files back but big.bin, the late part puts big.bin
+# back from the .deb and wants the reboot; after it (the marks moved to
+# an earlier boot) the late part finds a clean boot: exit 0, no second
+# reboot.
 prepare
 fake_boot "$TX"
 rc=0; rb "$TX" --unattended expired --test-crash-at before-units > "$S/rbk.out" 2>&1 || rc=$?
@@ -92,20 +91,21 @@ M=$(marker_of "$TX"); RID=$(basename "$M")
 rc=0; "$HG_BIN" recover --late --test-crash-at no-reboot > "$S/rec2.out" 2>&1 || rc=$?
 cat "$S/rec1.out" "$S/rec2.out"
 [ $rc = 0 ] || die "boot: recover --late exit $rc"
-grep -q "$ONE.*the reinstall put the package's version over the original" "$S/rec2.out" || die "boot: one.txt is not put back after the reinstall"
-grep -q "test: the reboot is not requested" "$S/rec2.out" || die "boot: no reboot wanted after the reinstall"
+grep -q "package files from kept .debs are put back in the late part" "$S/rec1.out" || die "boot: the early part did not leave big.bin to the late part"
+grep -qx "  $BIG  (hostgraph-testpkg 1.0)" "$S/rec2.out" || die "boot: the late part did not put big.bin back"
+grep -q "test: the reboot is not requested" "$S/rec2.out" || die "boot: no reboot wanted after the late part changed big.bin"
 [ "$(sha "$ONE")" = "$ADMIN" ] || die "boot: one.txt is not the admin's version before the reboot"
 B=$(cat /proc/sys/kernel/random/boot_id)
-for f in early files_done stepped rebooted reinstalled; do
+for f in early files_done stepped rebooted; do
     [ -f "$STATE/tx/$RID/$f" ] && sed -i "s/$B/00000000-0000-4000-8000-0000000000bb/g" "$STATE/tx/$RID/$f"
 done
 systemctl stop hostgraph-testpkg.service
 rc=0; "$HG_BIN" recover --late --test-crash-at no-reboot > "$S/rec3.out" 2>&1 || rc=$?
 cat "$S/rec3.out"
 [ $rc = 0 ] && [ ! -e "$M" ] || die "boot: after the reboot (exit $rc)"
-grep -q "test: the reboot is not requested" "$S/rec3.out" && die "boot: a second reboot (the boot after the reinstall is not clean)"
-grep -q 'CONFLICT\|SKIPPED\|forced\|verify:' "$S/rec3.out" && die "boot: the boot after the reboot changed or reported something"
+grep -q "test: the reboot is not requested" "$S/rec3.out" && die "boot: a second reboot (the boot after the first is not clean)"
+grep -q 'CONFLICT\|SKIPPED\|forced\|^verify:' "$S/rec3.out" && die "boot: the boot after the reboot changed or reported something"
 after boot
-echo "boot: the late part put the admin's one.txt back after the reinstall; the boot after its reboot is clean"
+echo "boot: the late part put big.bin back from the .deb; the admin's one.txt stays; the boot after its reboot is clean"
 dpkg --purge hostgraph-testpkg > /dev/null
 pkg_cleanup

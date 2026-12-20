@@ -1493,8 +1493,10 @@ pending_rtx() {
 not_restored() { NOTREST="$NOTREST  $1  ($2)
 "; }
 
-# blob SHA: BLOB, the saved original, checked against its hash.
+# blob SHA: BLOB, the saved original, checked against its hash. A
+# package file from a kept .deb (OEXT, D24): ext_blob.
 blob() {
+	[ -n "$OEXT" ] && { ext_blob "$1"; return; }
 	BLOB=$UNDO/${1%"${1#??}"}/$1
 	[ -f "$BLOB" ] || { ACT_ERR="saved original is missing"; return 2; }
 	# Hashed once per run (BV_<sha> 1; blobs_check hashes them in groups).
@@ -1504,6 +1506,133 @@ blob() {
 		[ "$SHA" = "$1" ] || { ACT_ERR="saved original is corrupted (hash mismatch); nothing written"; return 2; }
 		eval "BV_$1=1"
 	fi
+	return 0
+}
+
+# ext_blob SHA: BLOB, a package file's content from the member of a kept
+# .deb (D24), staged once per .deb (ext_stage) in the session's
+# members/<sha256>. 2: cannot be done (the material is missing or wrong;
+# the path untouched); 1: a failed step (an error the machine returned to
+# our own calls: the read of the .deb, the staging).
+ext_blob() {
+	ACT_ERR="not put back from the package archive: no member recorded"
+	[ -n "$1" ] || return 2
+	BLOB=$ETX/members/$1
+	if [ ! -f "$BLOB" ]; then
+		ext_stage "$OEXT"
+		eval "_eb_f=\${EX_FAIL_$1-} _eb_w=\${EX_WHY_$1-}"
+		[ -n "$_eb_w" ] && ACT_ERR=$_eb_w
+		[ "$_eb_f" = 1 ] && return 1
+		[ -z "$_eb_w" ] && [ -f "$BLOB" ] || {
+			[ -n "$_eb_w" ] || ACT_ERR="not put back from the package archive: the kept .deb is damaged (member missing or not a regular file)"
+			return 2
+		}
+	fi
+	eval "_bv=\${BV_$1-}"
+	if [ "$_bv" != 1 ]; then
+		_eb_h=$(sha256sum < "$BLOB" 2>/dev/null) || { ACT_ERR="reading $BLOB failed"; return 1; }
+		[ "${_eb_h%% *}" = "$1" ] || { ACT_ERR="not put back from the package archive: the staged member's sha256 differs from the record"; return 2; }
+		eval "BV_$1=1"
+	fi
+	return 0
+}
+
+# ext_report: package files this run put back from kept .debs (D24): not
+# an exception, listed apart.
+ext_report() {
+	[ "$NEXT" -gt 0 ] || return 0
+	_er_h=0 _er_n=0
+	while [ $_er_n -lt "$NSTEPS" ]; do
+		eval "_er_v=\$V_$_er_n"
+		s_$_er_n
+		_er_n=$((_er_n + 1))
+		case $_er_v in ran | forced) ;; *) continue ;; esac
+		ob "$JO"
+		[ -n "$OEXT" ] || continue
+		e_$OEXT
+		[ $_er_h = 1 ] || say "restored from the package archive (the original's content was not recorded; size and mtime matched the package's):"
+		_er_h=1
+		say "  $JP  ($EPKG $EVER)"
+	done
+}
+
+# ext_all DEB CODE WHY: the outcome of every member wanted from DEB.
+ext_all() {
+	_ea_j=0
+	while [ $_ea_j -lt "$NEXT" ]; do
+		e_$_ea_j
+		_ea_j=$((_ea_j + 1))
+		[ "$EDEB" = "$1" ] && [ -n "$ESHA" ] || continue
+		[ "$2" = 1 ] && eval "EX_FAIL_$ESHA=1"
+		eval "EX_WHY_$ESHA=\$3"
+	done
+}
+
+# ext_stage K: the members e_K's .deb holds for this plan, staged in one
+# pass: the .deb's hash by our own read first, then `dpkg-deb
+# --fsys-tarfile | tar -x` of exactly those members (no wildcards,
+# anchored names) into a temp directory; each one with the recorded
+# sha256 is synced and renamed to members/<sha256>. EX_WHY_<sha256> (and
+# EX_FAIL_<sha256> 1 for a failed step) for the rest.
+ext_stage() {
+	e_$1
+	_es_deb=$EDEB _es_sha=$EDSHA
+	[ -n "$_es_deb" ] || { ext_all "$_es_deb" 2 "not put back from the package archive: no kept .deb"; return 0; }
+	case " $EX_DEBS " in *" $_es_deb "*) return 0 ;; esac
+	EX_DEBS="$EX_DEBS $_es_deb "
+	_es_d=$ETX/$_es_deb
+	[ -f "$_es_d" ] || { ext_all "$_es_deb" 2 "not put back from the package archive: the kept .deb $_es_deb is missing"; return 0; }
+	_es_h=$(sha256sum < "$_es_d" 2>/dev/null) || { ext_all "$_es_deb" 1 "reading the kept .deb $_es_d failed"; return 0; }
+	[ "${_es_h%% *}" = "$_es_sha" ] || { ext_all "$_es_deb" 2 "not put back from the package archive: the kept .deb is damaged ($_es_deb: its sha256 differs from the record)"; return 0; }
+	has dpkg-deb || { ext_all "$_es_deb" 2 "not put back from the package archive: dpkg-deb is not installed"; return 0; }
+	has tar || { ext_all "$_es_deb" 2 "not put back from the package archive: tar is not installed"; return 0; }
+	mkdir -p -- "$ETX/members" 2>/dev/null && chmod 700 -- "$ETX/members" 2>/dev/null ||
+		{ ext_all "$_es_deb" 1 "cannot create $ETX/members"; return 0; }
+	_es_t=$ETX/members/.stage-$$
+	rm -rf -- "$_es_t" "$_es_t.list" "$_es_t.err" "$_es_t.rc"
+	{ mkdir -m 700 -- "$_es_t" && : > "$_es_t.list"; } 2>/dev/null || { ext_all "$_es_deb" 1 "cannot create $_es_t"; return 0; }
+	_es_j=0
+	while [ $_es_j -lt "$NEXT" ]; do
+		e_$_es_j
+		_es_j=$((_es_j + 1))
+		[ "$EDEB" = "$_es_deb" ] && [ -n "$ESHA" ] || continue
+		[ -f "$ETX/members/$ESHA" ] && continue
+		printf '%s\000' "$EDATA" >> "$_es_t.list" || { ext_all "$_es_deb" 1 "cannot write $_es_t.list"; rm -rf -- "$_es_t" "$_es_t.list"; return 0; }
+	done
+	# dpkg-deb's exit status and stderr apart from tar's.
+	_es_te=$( { { LC_ALL=C dpkg-deb --fsys-tarfile "$_es_d" 2> "$_es_t.err"; echo $? > "$_es_t.rc"; } |
+		LC_ALL=C tar -x -C "$_es_t" --no-same-owner --no-same-permissions --no-wildcards --anchored --null --verbatim-files-from -T "$_es_t.list"; } 2>&1)
+	_es_rc=$(cat "$_es_t.rc" 2>/dev/null) || _es_rc=
+	if [ "$_es_rc" != 0 ]; then
+		_es_e=$(head -c 400 "$_es_t.err" 2>/dev/null | tr '\n' ' ')
+		ext_all "$_es_deb" 2 "not put back from the package archive: dpkg-deb --fsys-tarfile failed${_es_e:+: $_es_e}"
+		rm -rf -- "$_es_t" "$_es_t.list" "$_es_t.err" "$_es_t.rc"
+		return 0
+	fi
+	# tar's other complaints than a member not in the archive: an error of
+	# the machine (a write that failed).
+	_es_tf=$(printf '%s\n' "$_es_te" | grep -v 'Not found in archive' | grep -v 'Exiting with failure status due to previous errors' | grep . | head -n 3 | tr '\n' ' ')
+	_es_j=0
+	while [ $_es_j -lt "$NEXT" ]; do
+		e_$_es_j
+		_es_j=$((_es_j + 1))
+		[ "$EDEB" = "$_es_deb" ] && [ -n "$ESHA" ] || continue
+		[ -f "$ETX/members/$ESHA" ] && continue
+		_es_f=$_es_t/${EDATA#./}
+		if [ -f "$_es_f" ] && [ ! -L "$_es_f" ]; then
+			_es_x=$(sha256sum < "$_es_f" 2>/dev/null) || { eval "EX_FAIL_$ESHA=1 EX_WHY_$ESHA=\"reading the staged member failed\""; continue; }
+			if [ "${_es_x%% *}" = "$ESHA" ]; then
+				syncp "$_es_f" && mv -f -T -- "$_es_f" "$ETX/members/$ESHA" 2>/dev/null ||
+					eval "EX_FAIL_$ESHA=1 EX_WHY_$ESHA=\"cannot stage \$ETX/members/\$ESHA\""
+			else
+				eval "EX_WHY_$ESHA=\"not put back from the package archive: the extracted bytes of \$EDATA differ from the recorded sha256\""
+			fi
+		elif [ -n "$_es_tf" ]; then
+			eval "EX_FAIL_$ESHA=1 EX_WHY_$ESHA=\"staging from the kept .deb failed: \$_es_tf\""
+		fi
+	done
+	syncp "$ETX/members"
+	rm -rf -- "$_es_t" "$_es_t.list" "$_es_t.err" "$_es_t.rc"
 	return 0
 }
 
@@ -1519,7 +1648,7 @@ blobs_check() {
 		case $_bk_v in ready | forced) ;; *) continue ;; esac
 		case $JK in restore | recreate | replace) ;; *) continue ;; esac
 		ob "$JO"
-		[ "$OK" = file ] && [ -n "$OSHA" ] || continue
+		[ "$OK" = file ] && [ -n "$OSHA" ] && [ -z "$OEXT" ] || continue
 		eval "_bk=\${BV_$OSHA-}"
 		[ -z "$_bk" ] || continue
 		eval "BV_$OSHA=0"
@@ -1832,6 +1961,7 @@ act_restore() {
 		# Other names share the inode (they get the content back too), or
 		# a mount point (cannot be renamed over): in place.
 		if { [ "$_ar_n" -gt 1 ] && [ $_ar_fo = 0 ]; } || [ "$_ar_mnt" = "$P" ]; then
+			[ -n "$OEXT" ] && { ACT_ERR="not put back from the package archive: other names share the file now (a file from a .deb is never written in place)"; return 2; }
 			flush
 			in_place "$1" "$P" "$O"
 			return
@@ -2467,7 +2597,7 @@ cp_find() {
 # ------------------------------------------------------------ main
 
 main() {
-	DRY=0 MODE=stop PENDING= _m_modes=0 _m_to=0 _m_toarg= NO_UNITS=0 AT_BOOT=0 STEPPED=0 LINKS_DONE=0 PK_FAIL= U_FAIL=
+	DRY=0 MODE=stop PENDING= _m_modes=0 _m_to=0 _m_toarg= NO_UNITS=0 AT_BOOT=0 STEPPED=0 LINKS_DONE=0 U_FAIL=
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--dry-run) DRY=1 ;;
@@ -2523,6 +2653,10 @@ main() {
 	# says, for a rollback's own script), else in the state dir.
 	UNDO=$STATE_DIR/tx/$TX/undo
 	[ -n "$_m_here" ] && [ -d "$_m_here/$BLOBS/undo" ] && UNDO=$_m_here/$BLOBS/undo
+	# The session's directory: kept .debs, members staged from them (D24).
+	ETX=$STATE_DIR/tx/$TX
+	[ -n "$_m_here" ] && [ -f "$_m_here/$BLOBS/meta.json" ] && ETX=$_m_here/$BLOBS
+	EX_DEBS=
 
 	# A Hostgraph rollback of this transaction that did not finish has a
 	# pending marker; `hostgraph recover` finishes it (or this script with
@@ -2591,8 +2725,6 @@ main() {
 		_m_n=$((_m_n + 1))
 	done
 	KN=0 NOTREST= CLEARED=0 ENDED=0 STRICT=0 NOTRUN=
-	# After this rollback's reinstall and a reboot: the report only.
-	[ $DRY = 0 ] && reinst_after
 	if [ -z "$PENDING" ] || ! pending_times; then decide_times; fi
 	[ -n "$PENDING" ] && [ $DRY = 0 ] && pending_kept
 	PROG_NEXT=
@@ -2695,7 +2827,6 @@ main() {
 		[ $AT_BOOT = 1 ] && unit_links
 		# The binary may have ended its steps but not its directory times.
 		[ -n "$PENDING" ] && end_times
-		# A run that ended before (or after) its packages' reinstall.
 		PK_BAD= _m_rc=0
 		if [ "$PKG_DB" = 1 ] && [ -z "$PKG_LEFT" ]; then
 			[ "$NPK" -gt 0 ] && dpkg_busy && refuse "dpkg or apt is running ($DB_BUSY is locked); roll back when it is done"
@@ -2854,6 +2985,7 @@ main() {
 		say "verification found differences:"
 		printf '%s' "$BAD"
 	fi
+	ext_report
 	PK_BAD=
 	[ "$PKG_DB" = 1 ] && [ -z "$PKG_LEFT" ] && pkg_after
 	pkg_left_report
@@ -2987,49 +3119,22 @@ dpkg_busy() {
 	return 1
 }
 
-# pkg_after: after the files, a package rollback reinstalls from the .deb
-# session end kept each package whose files could not all be saved (if it
-# is installed at that version and dpkg --verify reports the path), never
-# at boot (--pending: maintainer scripts expect a running system), then
-# runs dpkg --audit. PK_BAD: something is not as before the session.
+# pkg_after: after the files, package files whose original was not saved
+# and that no step takes from a kept .deb (D24): left, with the command
+# that repairs them; then dpkg --audit. PK_BAD: something is not as
+# before the session.
 pkg_after() {
-	PK_REIN=
 	command -v dpkg > /dev/null 2>&1 || return 0
 	_pk_n=0
 	while [ $_pk_n -lt "$NPK" ]; do
 		pk_$_pk_n
 		_pk_n=$((_pk_n + 1))
-		_pk_v=$(dpkg-query -W -f '${Version} ${db:Status-Status}' "$PKN:$PKA" 2> /dev/null) || _pk_v=
-		[ "$_pk_v" = "$PKV installed" ] || continue
-		_pk_l=$(dpkg --verify "$PKN:$PKA" 2> /dev/null)
-		case "$NL$_pk_l$NL" in *" $PKP$NL"*) ;; *) continue ;; esac
-		_pk_deb= _pk_cmd="apt-get install --reinstall $PKN=$PKV"
-		if [ -n "$PKD" ] && [ -n "$_m_here" ] && [ -f "$_m_here/$BLOBS/$PKD" ]; then
-			_pk_deb=$_m_here/$BLOBS/$PKD
-			_pk_cmd="dpkg -i --force-confold $_pk_deb"
-		fi
-		if [ -z "$_pk_deb" ]; then
-			say "packages: $PKN $PKV: $PKP not put back (its original was not saved, no .deb); to repair: $_pk_cmd"
-			PK_BAD=1
-			continue
-		fi
-		_pk_s=$(sha256sum < "$_pk_deb" 2> /dev/null) || _pk_s=
-		if [ "${_pk_s%% *}" != "$PKS" ]; then
-			say "packages: $PKN $PKV: the kept .deb changed since the session; to repair: apt-get install --reinstall $PKN=$PKV"
-			PK_BAD=1
-			continue
-		fi
-		mark_stepped
-		if DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold --force-confdef "$_pk_deb" > /dev/null 2>&1 < /dev/null; then
-			say "packages: $PKN $PKV reinstalled from $_pk_deb ($PKP was not saved)"
-			PK_REIN="$PK_REIN $PKN:$PKA"
-		else
-			say "packages: $PKN $PKV: reinstall failed; to repair: $_pk_cmd"
-			PK_BAD=1
-			[ -n "$PK_FAIL" ] || PK_FAIL="the reinstall of $PKN $PKV failed (dpkg -i $_pk_deb)"
-		fi
+		[ "$PKX" -gt 0 ] && continue
+		_pk_w=
+		if [ -z "$PKD" ]; then _pk_w="; no .deb kept"; elif [ "$NEXT" = 0 ]; then _pk_w="; the transaction records no members of its .debs (kept before D24)"; fi
+		say "packages: $PKN $PKV: $PKP not put back (its original was not saved$_pk_w); to repair: apt-get install --reinstall $PKN=$PKV"
+		PK_BAD=1
 	done
-	[ -n "$PK_REIN" ] && reinst_mark
 	pkg_skipped
 	_pk_a=$(dpkg --audit 2>&1)
 	if [ -n "$_pk_a" ]; then
@@ -3123,23 +3228,6 @@ unit_do() {
 	say "units: $_ud_v $UN failed: ${_ud_o##*"$NL"}"
 	U_BAD=1
 	return 1
-}
-
-# reinstall_started: units of a package reinstalled from debs/ that its
-# maintainer scripts started, inactive in the state rolled back to: stopped.
-reinstall_started() {
-	for _rs_p in ${PK_REIN-}; do
-		for _rs_l in "/var/lib/dpkg/info/${_rs_p%%:*}.list" "/var/lib/dpkg/info/$_rs_p.list"; do
-			[ -f "$_rs_l" ] || continue
-			for _rs_u in $(sed -n 's#^\(/usr\)\{0,1\}/lib/systemd/system/\([A-Za-z0-9@_.:-]*\.\(service\|socket\|timer\|path\)\)$#\2#p' "$_rs_l"); do
-				case " $U_BASE $U_STARTED " in *" $_rs_u "*) continue ;; esac
-				systemctl is-active --quiet -- "$_rs_u" 2>/dev/null < /dev/null || continue
-				UN=$_rs_u UR="started by the reinstall, inactive before the session"
-				unit_do stop
-				U_STARTED="$U_STARTED $_rs_u "
-			done
-		done
-	done
 }
 
 # units_list PHASE: the actions of PHASE (pre, post), as the dry run shows them.
@@ -3630,8 +3718,8 @@ units_run() {
 			U_BAD=1
 		fi
 	fi
-	# A unit stopped before the files that runs again (a reinstall's
-	# maintainer script started it).
+	# A unit stopped before the files that runs again (something started
+	# it while the files went back).
 	if [ "$1" = post ] && [ "$NO_UNITS" = 0 ]; then
 		_ur_n=0
 		while [ $_ur_n -lt "$NUA" ]; do
@@ -3644,7 +3732,6 @@ units_run() {
 			unit_do stop
 		done
 	fi
-	[ "$1" = post ] && [ "$NO_UNITS" = 0 ] && [ "$BOOT_CHANGED" = 0 ] && reinstall_started
 	_ur_n=0
 	while [ $_ur_n -lt "$NUA" ]; do
 		ua_$_ur_n
@@ -3708,49 +3795,6 @@ units_run() {
 		[ "$BOOT_CHANGED" = 1 ] && [ "$NUA" -gt 0 ] && say "units: the host rebooted since the session: active states were not compared"
 	fi
 	return 0
-}
-
-# reinst_mark: reinstalls of this run succeeded: the `reinstalled` mark
-# (synced) with this pass's result. Without the binary nothing records
-# what a reinstall's maintainer scripts changed, so a later run makes no
-# file pass after it (reinst_after); it reports this pass's exceptions.
-reinst_mark() {
-	[ -n "${RTX_DIR:-}" ] || return 0
-	[ -f "$RTX_DIR/reinstalled" ] && return 0
-	_rm_x=0
-	{ [ "${SKIPPED:-0}" -gt 0 ] || [ -n "${BAD:-}" ] || [ -n "${NOTREST:-}" ] || [ -n "${U_BAD:-}" ]; } && _rm_x=1
-	printf 'v=1\nboot=%s\nby=rollback.sh\nat=%s\ndone=%s\nalready=%s\nskipped=%s\nverified=%s\nexceptions=%s\n' \
-		"$_m_boot" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${RAN:-0}" "${ALREADY:-0}" "${SKIPPED:-0}" "${VER:-0}" "$_rm_x" > "$RTX_DIR/.reinstalled.tmp" &&
-		syncp "$RTX_DIR/.reinstalled.tmp" &&
-		mv -f -T -- "$RTX_DIR/.reinstalled.tmp" "$RTX_DIR/reinstalled" && syncp "$RTX_DIR" ||
-		warn "cannot write $RTX_DIR/reinstalled"
-}
-
-# reinst_after: a pending run in a later boot than the one in which this
-# rollback reinstalled packages (the `reinstalled` mark): no file pass
-# (without the binary a reinstall's changes are not recorded, so they
-# would read as conflicts); the dpkg checks, the report, the end. Its
-# limit: the files are not verified again after that boot
-# (docs/rollback.md -> Limits).
-reinst_after() {
-	[ -n "${RTX_DIR:-}" ] && [ -f "$RTX_DIR/reinstalled" ] || return 0
-	_ra_b=$(mark_boot reinstalled)
-	[ -n "$_ra_b" ] && [ "$_ra_b" != "$_m_boot" ] || return 0
-	_ra() { sed -n "s/^$1=//p" "$RTX_DIR/reinstalled"; }
-	RAN=$(_ra done) ALREADY=$(_ra already) SKIPPED=$(_ra skipped) VER=$(_ra verified)
-	say "packages: this rollback reinstalled packages in an earlier boot ($_ra_b); without the binary it is not verified again after that boot: no file pass, only the dpkg checks and the report"
-	PK_BAD=
-	[ "$PKG_DB" = 1 ] && pkg_after
-	_m_rc=0
-	[ "$(_ra exceptions)" = 1 ] && say "the pass before the reboot ended with exceptions (see the journal of boot $_ra_b)" && _m_rc=4
-	[ -n "$PK_BAD" ] && _m_rc=4
-	_m_w="rolled back"
-	[ $_m_rc = 4 ] && _m_w="rolled back with exceptions"
-	say "$_m_w $SHORT$TO_AT (not verified again after the reinstall's boot): ${RAN:-0} step$(plural "${RAN:-0}") done, ${ALREADY:-0} already done, ${SKIPPED:-0} skipped; ${VER:-0} path$(plural "${VER:-0}") verified before the reboot"
-	[ $AT_BOOT = 1 ] && boot_end
-	if [ $_m_rc = 0 ]; then _m_st=finished; else _m_st=incomplete; fi
-	finish_pending $_m_st $_m_rc "${RAN:-0}" "${ALREADY:-0}" "${SKIPPED:-0}" "${VER:-0}"
-	exit $_m_rc
 }
 
 mark_stepped() {
@@ -3930,9 +3974,9 @@ boot_end() {
 		return 0
 	fi
 	_be_why=
-	if [ -n "${PK_FAIL:-}" ] || [ -n "${U_FAIL:-}" ]; then
+	if [ -n "${U_FAIL:-}" ]; then
 		# A reboot would not finish it: a person continues the rollback.
-		_be_why=${PK_FAIL:-$U_FAIL}
+		_be_why=$U_FAIL
 		needs_person_why failed
 		rm -f -- "$PENDING" && syncp "${PENDING%/*}"
 		_be_l="hostgraph: rollback of $SHORT: not rebooted: $_be_why; a person is needed: 'hostgraph rollback $SHORT' (or sh $0) continues it"

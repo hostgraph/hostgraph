@@ -33,6 +33,8 @@ const live = @import("live.zig");
 const pathclass = @import("../pathclass.zig");
 const tz = @import("../view/tz.zig");
 const vmodel = @import("../view/model.zig");
+const member = @import("../pkg/member.zig");
+const jsonread = @import("../view/jsonread.zig");
 const Value = model.Value;
 const Step = planmod.Step;
 const FL_IA = planmod.FL_IA;
@@ -65,7 +67,7 @@ const Look = union(enum) {
     live: struct { st: live.State, path: []const u8 },
 };
 
-pub const Error = live.Error || error{ BlobCorrupt, BlobMissing, TimesRefused, Action, Log };
+pub const Error = live.Error || error{ BlobCorrupt, BlobMissing, TimesRefused, ExtInPlace, Action, Log };
 
 /// Test failpoints (`--test-crash-at POINT:N --test-crash-mode kill|sysrq`):
 /// the process dies at POINT of plan step N, as a crash or power loss
@@ -147,12 +149,6 @@ pub const Run = struct {
     /// Paths the changed packages owned before the session or own now
     /// (`cmd/rollback.zig` fills it from their info/*.list files).
     pkg_paths: std.StringHashMapUnmanaged(void) = .empty,
-    /// A resumed rollback: per path its finished parts (supervised
-    /// reinstalls of an earlier run, exit 0) touched, the state the last
-    /// of them left there (its `final` record; null: nothing there). A
-    /// step judged a conflict whose paths are exactly as recorded there
-    /// is done; verify compares such paths with it (partFinal).
-    part_finals: std.StringHashMapUnmanaged(?Value) = .empty,
     /// At boot (R1): the enablement links as files, run once by `run`
     /// after the entry steps and before the directory times (the first
     /// `times` or `flag` step, or the end), so the one place that sets
@@ -255,6 +251,17 @@ pub const Run = struct {
     progress_next_ns: u64 = 0,
     /// Error text of the step that stopped the run.
     failure: ?[]const u8 = null,
+    /// The early part of the boot split: steps that take a package file
+    /// from a kept .deb (`Step.ext`), and the times and flags of their
+    /// directories (`deferred`), are left to the late part.
+    skip_ext: bool = false,
+    deferred: []bool = &.{},
+    /// Per step (D24): why an extraction step cannot be done (the
+    /// material is missing or wrong; skipped, the path untouched), or why
+    /// it failed (an error the machine returned to our own calls).
+    ext_why: []?[]const u8 = &.{},
+    ext_fail: []?[]const u8 = &.{},
+    ext_staged: bool = false,
 
     pub const Phase = enum { all, log, temp, act };
 
@@ -313,7 +320,139 @@ pub const Run = struct {
         }
         var start_of: std.StringHashMapUnmanaged(u32) = .empty;
         for (p.start, 0..) |sp, o| if (sp) |path| try start_of.put(a, path, @intCast(o));
-        return .{ .a = a, .m = m, .p = p, .host = try live.Host.init(a, max_hash), .mode = mode, .txdir = txdir, .want = want, .status = st, .ia_end = ia_end, .ia_orig = ia_orig, .last_ts_of = last_ts_of, .times_why = times_why, .ctime_window_ns = ctimeWindow(recordedResolution(m) orelse sys.coarseResolutionNs()), .start_of = start_of };
+        // Package files from a kept .deb (D24): their original is the
+        // recorded metadata with the member's content (one name: the
+        // `before` of a dpkg-renamed file counts dpkg's backup link).
+        var host = try live.Host.init(a, max_hash);
+        for (p.steps) |pst| if (pst.ext) |x| {
+            const ob = &m.objs.items[pst.obj];
+            if (ob.original) |orig| ob.original = try withContent(a, orig, p.ext[x].sha256);
+            try host.hash_paths.put(a, pst.path, {});
+        };
+        const ext_why = try a.alloc(?[]const u8, p.steps.len);
+        @memset(ext_why, null);
+        const ext_fail = try a.alloc(?[]const u8, p.steps.len);
+        @memset(ext_fail, null);
+        return .{
+            .ext_why = ext_why,
+            .ext_fail = ext_fail, .a = a, .m = m, .p = p, .host = host, .mode = mode, .txdir = txdir, .want = want, .status = st, .ia_end = ia_end, .ia_orig = ia_orig, .last_ts_of = last_ts_of, .times_why = times_why, .ctime_window_ns = ctimeWindow(recordedResolution(m) orelse sys.coarseResolutionNs()), .start_of = start_of };
+    }
+
+    /// `orig` with content `sha` and one link (D24).
+    fn withContent(a: std.mem.Allocator, orig: Value, sha: []const u8) !Value {
+        if (orig != .object) return orig;
+        var fs: std.ArrayList(jsonread.Field) = .empty;
+        for (orig.object) |f| {
+            if (std.mem.eql(u8, f.key, "sha256") or std.mem.eql(u8, f.key, "nlink")) continue;
+            try fs.append(a, f);
+        }
+        try fs.append(a, .{ .key = "sha256", .value = .{ .string = sha } });
+        try fs.append(a, .{ .key = "nlink", .value = .{ .number = "1" } });
+        return .{ .object = fs.items };
+    }
+
+    /// The early part (boot split): extraction steps, and the times and
+    /// flags of the directories they change and their own flags, wait for
+    /// the late part.
+    pub fn deferExt(r: *Run) !void {
+        r.skip_ext = true;
+        r.deferred = try r.a.alloc(bool, r.p.steps.len);
+        @memset(r.deferred, false);
+        var dirs: std.StringHashMapUnmanaged(void) = .empty;
+        var objs: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        for (r.p.steps) |st| if (st.ext != null) {
+            try objs.put(r.a, st.obj, {});
+            if (std.fs.path.dirname(st.path)) |d| try dirs.put(r.a, d, {});
+        };
+        if (objs.count() == 0) return;
+        for (r.p.steps, 0..) |st, i| switch (st.kind) {
+            .times => r.deferred[i] = dirs.contains(st.path),
+            .flag, .unflag => r.deferred[i] = dirs.contains(st.path) or objs.contains(st.obj),
+            else => r.deferred[i] = st.ext != null,
+        };
+    }
+
+    /// Whether the plan has extraction steps left for the late part.
+    pub fn extLeft(r: *const Run) bool {
+        for (r.p.steps, 0..) |st, i| if (st.ext != null and r.status[i].tag == .todo) return true;
+        return false;
+    }
+
+    /// Stage the members the extraction steps need (D24): per kept .deb,
+    /// its sha256 by our own read, then one pass of `dpkg-deb
+    /// --fsys-tarfile` writing each wanted member's bytes as a blob
+    /// (`<txdir>/members/<sha256>`, through a temp, fsynced) when they
+    /// have the recorded hash. Each step's outcome: ready, cannot be done
+    /// (`ext_why`), or failed (`ext_fail`).
+    fn stageExt(r: *Run) Error!void {
+        r.ext_staged = true;
+        const a = r.a;
+        const dirz = try std.fmt.allocPrintSentinel(a, "{s}/members", .{r.txdir}, 0);
+        var debs_seen: std.StringHashMapUnmanaged(void) = .empty;
+        for (r.p.steps) |st0| {
+            const x0 = st0.ext orelse continue;
+            const deb = r.p.ext[x0].deb;
+            if ((try debs_seen.getOrPut(a, deb)).found_existing) continue;
+            const e = r.p.ext[x0];
+            // The steps that take members of this .deb.
+            var mine: std.ArrayList(usize) = .empty;
+            for (r.p.steps, 0..) |st, i| if (st.ext) |x| if (std.mem.eql(u8, r.p.ext[x].deb, deb)) try mine.append(a, i);
+            const setAll = struct {
+                fn f(rr: *Run, is: []const usize, why: []const u8, failed: bool) void {
+                    for (is) |i| if (failed) {
+                        rr.ext_fail[i] = why;
+                    } else {
+                        rr.ext_why[i] = why;
+                    };
+                }
+            }.f;
+            const deb_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ r.txdir, deb });
+            const have = member.hashFile(deb_path, r.host.buf) catch {
+                setAll(r, mine.items, try std.fmt.allocPrint(a, "reading the kept .deb {s} failed (errno {d})", .{ deb, sys.last_errno }), true);
+                continue;
+            } orelse {
+                setAll(r, mine.items, try std.fmt.allocPrint(a, "not put back from the package archive: the kept .deb {s} is missing", .{deb}), false);
+                continue;
+            };
+            if (!std.mem.eql(u8, &have, e.deb_sha256)) {
+                setAll(r, mine.items, try std.fmt.allocPrint(a, "not put back from the package archive: the kept .deb is damaged ({s}: its sha256 differs from the record)", .{deb}), false);
+                continue;
+            }
+            sys.mkdirat(sys.AT_FDCWD, dirz, 0o700) catch if (sys.last_errno != sys.EEXIST) {
+                setAll(r, mine.items, try std.fmt.allocPrint(a, "cannot create {s} (errno {d})", .{ dirz, sys.last_errno }), true);
+                continue;
+            };
+            const dfd = sys.open(dirz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch {
+                setAll(r, mine.items, try std.fmt.allocPrint(a, "cannot open {s} (errno {d})", .{ dirz, sys.last_errno }), true);
+                continue;
+            };
+            defer sys.close(dfd);
+            // Wanted: data members whose blob is not staged yet.
+            var want: std.StringHashMapUnmanaged([64]u8) = .empty;
+            for (mine.items) |i| {
+                const x = r.p.ext[r.p.steps[i].ext.?];
+                if (x.sha256.len != 64) continue;
+                if (r.checkBlob(x.sha256)) |_| continue else |_| {}
+                var h: [64]u8 = undefined;
+                @memcpy(&h, x.sha256);
+                try want.put(a, x.data, h);
+            }
+            if (want.count() == 0) continue;
+            const ps = try member.pass(a, deb_path, false, .{ .dirfd = dfd, .want = &want }, 600_000);
+            for (mine.items) |i| {
+                const x = r.p.ext[r.p.steps[i].ext.?];
+                if (r.checkBlob(x.sha256)) |_| continue else |_| {}
+                if (ps.write_errno != 0) {
+                    r.ext_fail[i] = try std.fmt.allocPrint(a, "staging {s} from the kept .deb failed: {s}", .{ x.data, ps.err orelse "write error" });
+                } else if (ps.mismatch.contains(x.data)) {
+                    r.ext_why[i] = try std.fmt.allocPrint(a, "not put back from the package archive: the extracted bytes of {s} differ from the recorded sha256", .{x.data});
+                } else if (ps.err) |why| {
+                    r.ext_why[i] = try std.fmt.allocPrint(a, "not put back from the package archive: {s}{s}{s}", .{ why, if (ps.stderr.len > 0) ": " else "", ps.stderr });
+                } else {
+                    r.ext_why[i] = try std.fmt.allocPrint(a, "not put back from the package archive: the kept .deb is damaged (member {s} is missing or not a regular file)", .{x.data});
+                }
+            }
+        }
     }
 
     fn wantOf(r: *Run, o: u32) ?live.Want {
@@ -711,10 +850,6 @@ pub const Run = struct {
         // Configuration in /run after a reboot: the boot rebuilt /run, the
         // session's changes there are gone (docs/path-classes.md).
         if (r.boot_changed and isRunConfig(r.p.steps[i])) return .{ .done = "the reboot since the session discarded its changes in /run" };
-        // As this rollback's own reinstall left it (an earlier run): its
-        // part's `final` record. The reinstall is this rollback's newer
-        // word on the path, whatever the plan's own condition says.
-        if (r.asPartLeft(r.p.steps[i])) return .{ .done = "as this rollback's reinstall in an earlier run left it" };
         const v = try r.evaluateStep(i);
         if (v == .conflict) {
             if (r.sameContent(i)) |why| return .{ .done = why };
@@ -769,37 +904,6 @@ pub const Run = struct {
         }
         r.same_content[s.obj] = true;
         return "the original's content and metadata are there (written again after the session or after the rollback put it back); its times are left as they are";
-    }
-
-    /// The state this rollback's finished reinstall left at `path` (its
-    /// part's `final` record), if a part touched it: null outside them,
-    /// .{null} when the part left nothing there.
-    fn partFinal(r: *const Run, path: []const u8) ??Value {
-        return r.part_finals.get(path);
-    }
-
-    /// The live state at `path` equals the part's record (content
-    /// hashed, times included: dpkg sets them from the archive).
-    fn asPartRecord(r: *Run, path: []const u8, rec: ?Value) bool {
-        const l = r.look(path, true) catch return false;
-        const f = rec orelse return l == .absent;
-        if (l != .live) return false;
-        return live.differsExcept(r.a, &l.live.st, f, true, 0) == null;
-    }
-
-    /// Every name of the step a finished part touched is as that part
-    /// left it, and at least one did (the reinstall's result, not a
-    /// change after it).
-    fn asPartLeft(r: *Run, s: Step) bool {
-        if (r.part_finals.count() == 0) return false;
-        var any = false;
-        for ([2]?[]const u8{ s.path, s.from }) |np| {
-            const nm = np orelse continue;
-            const rec = r.partFinal(nm) orelse continue;
-            if (!r.asPartRecord(nm, rec)) return false;
-            any = true;
-        }
-        return any;
     }
 
     fn isRunConfig(s: Step) bool {
@@ -1226,6 +1330,11 @@ pub const Run = struct {
                 try r.endTimes(lg);
                 times_done = true;
             }
+            if (r.skip_ext and r.deferred.len > 0 and r.deferred[i]) {
+                // The late part's (boot split): left as it is here.
+                i += 1;
+                continue;
+            }
             const v = try r.evaluate(i);
             switch (v) {
                 .done => |why| {
@@ -1247,6 +1356,24 @@ pub const Run = struct {
                     continue;
                 },
                 .ready => {},
+            }
+            if (s.ext != null) {
+                if (!r.ext_staged) try r.stageExt();
+                if (r.ext_fail[i]) |why| {
+                    // An error of the machine: a failed step (R5).
+                    if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
+                    r.status[i] = .{ .tag = .failed, .why = why };
+                    try lg.skipped(i, s, why);
+                    r.failure = why;
+                    return;
+                }
+                if (r.ext_why[i]) |why| {
+                    // The material is missing or wrong: the path untouched.
+                    r.status[i] = .{ .tag = .skipped, .why = why };
+                    try lg.skipped(i, s, why);
+                    i += 1;
+                    continue;
+                }
             }
             try b.add(r, i, v, s);
             i += 1;
@@ -1357,11 +1484,12 @@ pub const Run = struct {
         const s = r.p.steps[it.i];
         r.cleared_ia = false;
         r.act(it.i, s, it.v) catch |e| switch (e) {
-            error.BlobCorrupt, error.BlobMissing, error.TimesRefused => {
+            error.BlobCorrupt, error.BlobMissing, error.TimesRefused, error.ExtInPlace => {
                 it.out = .skipped;
                 it.why = switch (e) {
                     error.BlobCorrupt => "saved original is corrupted (hash mismatch); nothing written",
                     error.BlobMissing => "saved original is missing",
+                    error.ExtInPlace => "not put back from the package archive: other names share the file now (a file from a .deb is never written in place)",
                     else => "the directory is immutable or append-only (not planned to be cleared); its times are kept",
                 };
                 return;
@@ -1910,10 +2038,11 @@ pub const Run = struct {
         // In place when other names share the inode (they get the content
         // back too) and it is still the original object; else atomic.
         if (cur.kind == .file and same_kind and cur.nlink > 1 and !foreign) {
+            if (s.ext != null) return error.ExtInPlace;
             pe.* = .{ .how = .in_place };
             return;
         }
-        pe.* = .{ .how = .put, .over = true, .in_place_ok = cur.kind == .file and same_kind };
+        pe.* = .{ .how = .put, .over = true, .in_place_ok = cur.kind == .file and same_kind and s.ext == null };
     }
 
     fn writeInPlace(r: *Run, i: usize, s: Step, pd: Parent) Error!void {
@@ -1942,7 +2071,11 @@ pub const Run = struct {
         if (sha.len != 64) return error.BlobMissing;
         for (sha) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.BlobMissing;
         const p = try std.fmt.allocPrintSentinel(r.a, "{s}/undo/{s}/{s}", .{ r.txdir, sha[0..2], sha }, 0);
-        return sys.open(p, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch error.BlobMissing;
+        return sys.open(p, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch {
+            // A member staged from a kept .deb (D24).
+            const q = try std.fmt.allocPrintSentinel(r.a, "{s}/members/{s}", .{ r.txdir, sha }, 0);
+            return sys.open(q, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch error.BlobMissing;
+        };
     }
 
     fn copy(r: *Run, from: sys.fd_t, to: sys.fd_t, what: []const u8) Error!void {
@@ -2173,13 +2306,6 @@ pub const Run = struct {
             const o: u32 = @intCast(i);
             const p = r.p.start[o] orelse continue;
             if (!ok[o]) continue;
-            // A path this rollback's reinstall touched: as it left it.
-            if (r.partFinal(p)) |rec| {
-                if (r.asPartRecord(p, rec)) {
-                    verified += 1;
-                } else try out.append(r.a, .{ .path = p, .why = "not as this rollback's reinstall left it" });
-                continue;
-            }
             const l = r.look(p, check_content[o]) catch {
                 try out.append(r.a, .{ .path = p, .why = "cannot examine" });
                 continue;
@@ -2207,7 +2333,6 @@ pub const Run = struct {
         for (r.p.steps, r.status) |s, st| {
             if (s.kind != .times) continue;
             if (r.boot_changed and isRunConfig(s)) continue;
-            if (r.partFinal(s.path) != null) continue; // the reinstall's times
             if (!(st.tag == .ran or st.tag == .forced or (st.tag == .done and st.why.len == 0))) continue;
             const want = r.m.obj(s.obj).origTimes() orelse continue;
             const st_now = (r.host.lookup(s.path, false) catch null) orelse {
@@ -2224,13 +2349,6 @@ pub const Run = struct {
             if (s.kind != .remove and s.kind != .unlink) continue;
             if (r.boot_changed and isRunConfig(s)) continue;
             if (st.tag != .ran and st.tag != .done and st.tag != .forced) continue;
-            // A name this rollback's reinstall touched: as it left it.
-            if (r.partFinal(s.path)) |rec| {
-                if (r.asPartRecord(s.path, rec)) {
-                    verified += 1;
-                } else try out.append(r.a, .{ .path = s.path, .why = "not as this rollback's reinstall left it" });
-                continue;
-            }
             const l = r.look(s.path, false) catch continue;
             if (r.holds(l, s.obj)) {
                 try out.append(r.a, .{ .path = s.path, .why = "still there" });

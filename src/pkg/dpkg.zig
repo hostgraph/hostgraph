@@ -15,6 +15,20 @@ pub const Pkg = struct {
     /// half-installed, unpacked, half-configured, triggers-awaited,
     /// triggers-pending, installed).
     state: []const u8,
+    /// The `Conffiles:` lines (" PATH MD5 [obsolete]"), as in the file.
+    conffiles: []const u8 = "",
+
+    /// Whether `path` is one of its conffiles (dpkg names them by their
+    /// path as the package ships it).
+    pub fn isConffile(p: Pkg, path: []const u8) bool {
+        var it = std.mem.splitScalar(u8, p.conffiles, '\n');
+        while (it.next()) |line| {
+            var w = std.mem.tokenizeAny(u8, line, " \t");
+            const f = w.next() orelse continue;
+            if (std.mem.eql(u8, f, path)) return true;
+        }
+        return false;
+    }
 
     /// The package's files are on the system (all states but
     /// not-installed and config-files).
@@ -33,14 +47,28 @@ pub fn parse(a: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]Pkg {
     var out: std.ArrayList(Pkg) = .empty;
     var cur: Pkg = .{ .name = "", .arch = "", .version = "", .state = "" };
     var lines = std.mem.splitScalar(u8, text, '\n');
+    var in_conf = false;
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (line.len == 0) {
             if (cur.name.len > 0) try out.append(a, cur);
             cur = .{ .name = "", .arch = "", .version = "", .state = "" };
+            in_conf = false;
             continue;
         }
-        if (line[0] == ' ' or line[0] == '\t') continue; // continuation
+        if (line[0] == ' ' or line[0] == '\t') { // continuation
+            if (in_conf) {
+                const off = @intFromPtr(raw.ptr) - @intFromPtr(text.ptr);
+                if (cur.conffiles.len == 0) {
+                    cur.conffiles = text[off .. off + raw.len];
+                } else {
+                    const start = @intFromPtr(cur.conffiles.ptr) - @intFromPtr(text.ptr);
+                    cur.conffiles = text[start .. off + raw.len];
+                }
+            }
+            continue;
+        }
+        in_conf = false;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const key = line[0..colon];
         const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
@@ -50,6 +78,8 @@ pub fn parse(a: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]Pkg {
             cur.arch = val;
         } else if (std.ascii.eqlIgnoreCase(key, "Version")) {
             cur.version = val;
+        } else if (std.ascii.eqlIgnoreCase(key, "Conffiles")) {
+            in_conf = true;
         } else if (std.ascii.eqlIgnoreCase(key, "Status")) {
             var it = std.mem.tokenizeAny(u8, val, " \t");
             _ = it.next();
@@ -393,4 +423,16 @@ test "names, versions and .deb file names" {
     const n = try debName(t.allocator, .{ .name = "bash", .arch = "amd64", .version = "1:5.2-3", .state = "installed" });
     defer t.allocator.free(n);
     try t.expectEqualStrings("bash_1%3a5.2-3_amd64.deb", n);
+}
+
+test "conffiles of a stanza" {
+    const t = std.testing;
+    const txt = "Package: p\nStatus: install ok installed\nConffiles:\n /etc/p/a.conf 0123\n /etc/p/b.conf 4567 obsolete\nVersion: 1\n\nPackage: q\nVersion: 2\n";
+    const ps = try parse(t.allocator, txt);
+    defer t.allocator.free(ps);
+    try t.expect(ps[0].isConffile("/etc/p/a.conf"));
+    try t.expect(ps[0].isConffile("/etc/p/b.conf"));
+    try t.expect(!ps[0].isConffile("/etc/p"));
+    try t.expectEqualStrings("1", ps[0].version);
+    try t.expect(!ps[1].isConffile("/etc/p/a.conf"));
 }

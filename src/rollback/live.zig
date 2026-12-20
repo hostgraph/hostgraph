@@ -110,6 +110,9 @@ pub const Host = struct {
     buf: []u8,
     /// Regular files above this are not hashed (their sha256 is unknown).
     max_hash: u64,
+    /// Paths hashed whatever their size: package files a rollback takes
+    /// from a kept .deb (D24), compared with the member's sha256.
+    hash_paths: std.StringHashMapUnmanaged(void) = .empty,
     /// errno of the last Unreadable.
     errno: u16 = 0,
 
@@ -176,7 +179,7 @@ pub const Host = struct {
         st.xattrs = b.xattrs;
         st.flags = b.flags;
         st.fsx = b.fsx;
-        if (st.kind == .file and st.size <= h.max_hash) st.sha256 = h.hashFd(fd);
+        if (st.kind == .file and (st.size <= h.max_hash or h.hash_paths.contains(path))) st.sha256 = h.hashFd(fd);
         return st;
     }
 

@@ -9,9 +9,18 @@ const std = @import("std");
 const dpkg = @import("dpkg.zig");
 const model = @import("../rollback/model.zig");
 const Value = @import("../view/jsonread.zig").Value;
+const member = @import("member.zig");
 
 pub const status_path = "/var/lib/dpkg/status";
 const info_dir = "/var/lib/dpkg/info/";
+
+/// A path of a changed package whose original was not saved.
+pub const NeedPath = struct {
+    /// As capture names it (live), and as the package's list does.
+    path: []const u8,
+    line: []const u8,
+    why: []const u8,
+};
 
 /// A changed package that owned a path rollback cannot put back as a file.
 pub const Need = struct {
@@ -19,6 +28,16 @@ pub const Need = struct {
     /// The first such path, and why its original was not saved.
     path: []const u8,
     why: []const u8,
+    /// Every such path (conffiles left out: never taken from the .deb).
+    paths: []const NeedPath = &.{},
+};
+
+/// The mapping's inputs from the live system (`member.Map`): the
+/// merged-/usr aliases, and `/var/lib/dpkg/diversions` as it is now (used
+/// when the session did not change it; else its saved original).
+pub const Live = struct {
+    aliases: []const [2][]const u8 = &.{},
+    diversions: ?[]const u8 = null,
 };
 
 pub const Result = struct {
@@ -57,7 +76,7 @@ fn originalAt(m: *const model.Model, path: []const u8) ?*model.Obj {
 }
 
 /// null: the session did not touch the package database's status file.
-pub fn analyze(a: std.mem.Allocator, m: *const model.Model, blobs: Blobs) error{OutOfMemory}!?Result {
+pub fn analyze(a: std.mem.Allocator, m: *const model.Model, blobs: Blobs, lv: Live) error{OutOfMemory}!?Result {
     const orig = originalAt(m, status_path) orelse return null;
     var r: Result = .{ .before = null, .changes = null, .need = &.{} };
     const before_text = if (shaOf(orig.original)) |sha| blobs.get(sha) else null;
@@ -73,6 +92,7 @@ pub fn analyze(a: std.mem.Allocator, m: *const model.Model, blobs: Blobs) error{
     const changes = try dpkg.diff(a, before, after);
     r.changes = changes;
 
+    const mp = member.Map{ .aliases = lv.aliases, .diversions = try member.parseDiversions(a, diversionsBefore(m, blobs) orelse lv.diversions orelse "") };
     var need: std.ArrayList(Need) = .empty;
     for (changes) |c| {
         const from = c.from orelse continue;
@@ -81,22 +101,37 @@ pub fn analyze(a: std.mem.Allocator, m: *const model.Model, blobs: Blobs) error{
             .upgraded, .downgraded, .removed, .purged, .state => {},
             .installed => continue,
         }
-        const list = try ownedPaths(a, m, blobs, from) orelse continue;
+        const list = try ownedPaths(a, m, blobs, from, mp) orelse continue;
+        var paths: std.ArrayList(NeedPath) = .empty;
+        var first: ?NeedPath = null;
         for (m.objs.items) |*o| {
             const why = o.uncaptured orelse continue;
             if (o.origin != .pre) continue;
-            if (!list.contains(o.original_path)) continue;
-            try need.append(a, .{ .pkg = from, .path = o.original_path, .why = why });
-            break;
+            const line = list.get(o.original_path) orelse continue;
+            const np = NeedPath{ .path = o.original_path, .line = line, .why = why };
+            if (first == null) first = np;
+            if (from.isConffile(line)) continue;
+            try paths.append(a, np);
         }
+        const f = first orelse continue;
+        try need.append(a, .{ .pkg = from, .path = f.path, .why = f.why, .paths = paths.items });
     }
     r.need = try need.toOwnedSlice(a);
     return r;
 }
 
-/// The paths package `p` owned before the session: its saved
-/// `info/<name>.list` (or `<name>:<arch>.list`, multi-arch: same).
-fn ownedPaths(a: std.mem.Allocator, m: *const model.Model, blobs: Blobs, p: dpkg.Pkg) error{OutOfMemory}!?std.StringHashMapUnmanaged(void) {
+/// `/var/lib/dpkg/diversions` before the session: its saved original
+/// (null: the session did not change it, or it was not saved).
+fn diversionsBefore(m: *const model.Model, blobs: Blobs) ?[]const u8 {
+    const o = originalAt(m, "/var/lib/dpkg/diversions") orelse return null;
+    return blobs.get(shaOf(o.original) orelse return null);
+}
+
+/// The paths package `p` owned before the session, live path -> list
+/// line: its saved `info/<name>.list` (or `<name>:<arch>.list`,
+/// multi-arch: same) through the mapping (merged-/usr aliases,
+/// diversions).
+fn ownedPaths(a: std.mem.Allocator, m: *const model.Model, blobs: Blobs, p: dpkg.Pkg, mp: member.Map) error{OutOfMemory}!?std.StringHashMapUnmanaged([]const u8) {
     const names = [_][]const u8{
         try std.fmt.allocPrint(a, "{s}{s}.list", .{ info_dir, p.name }),
         try std.fmt.allocPrint(a, "{s}{s}:{s}.list", .{ info_dir, p.name, p.arch }),
@@ -104,10 +139,7 @@ fn ownedPaths(a: std.mem.Allocator, m: *const model.Model, blobs: Blobs, p: dpkg
     for (names) |n| {
         const o = originalAt(m, n) orelse continue;
         const text = blobs.get(shaOf(o.original) orelse continue) orelse continue;
-        var set: std.StringHashMapUnmanaged(void) = .empty;
-        var it = std.mem.splitScalar(u8, text, '\n');
-        while (it.next()) |line| if (line.len > 0) try set.put(a, line, {});
-        return set;
+        return try mp.owned(a, text, p.name);
     }
     return null;
 }
@@ -247,7 +279,7 @@ test "analyze: changes from the saved status files, a .deb for an uncaptured fil
         }
     };
     var dummy: u8 = 0;
-    const r = (try analyze(a, m, .{ .ctx = &dummy, .getFn = Map.get })).?;
+    const r = (try analyze(a, m, .{ .ctx = &dummy, .getFn = Map.get }, .{})).?;
     try t.expectEqual(@as(usize, 2), r.before.?.len);
     try t.expectEqual(@as(usize, 1), r.changes.?.len);
     try t.expectEqual(dpkg.Kind.upgraded, r.changes.?[0].kind);

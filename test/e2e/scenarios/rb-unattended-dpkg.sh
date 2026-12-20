@@ -30,7 +30,7 @@ python3 - "$STATE/tx/$RID/meta.json" <<'PY' || die "meta.json"
 import json, sys
 m = json.load(open(sys.argv[1]))
 assert m["packages"]["db_conflict"] == "/var/lib/dpkg/status", m["packages"]
-assert m["packages"]["reinstall"] == [], m["packages"]
+assert m["packages"]["not_saved"] == [], m["packages"]
 assert all(o["outcome"] == "done" for o in m["network"]["objects"]), m["network"]
 PY
 echo "a package changed after the session: the package steps skipped, the network back"

@@ -80,7 +80,7 @@ r = [m for m in (json.load(open(p)) for p in glob.glob('$STATE/tx/*/meta.json'))
 assert len(r) == 1, r
 pk = r[0]['packages']
 assert pk['dpkg_query'] == 'as before' and pk['dpkg_audit'] == 'clean', pk
-assert pk['dpkg_verify_problems'] == [] and pk['reinstall'] == [], pk
+assert pk['dpkg_verify_problems'] == [] and pk['not_saved'] == [], pk
 PY
     fi
     # The postinst started the service: the rollback stops it before its

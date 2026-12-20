@@ -10,6 +10,7 @@ const view = @import("../cmd/view.zig");
 const dpkg = @import("dpkg.zig");
 const txpkg = @import("txpkg.zig");
 const debs = @import("debs.zig");
+const member = @import("member.zig");
 
 const BlobCtx = struct {
     a: std.mem.Allocator,
@@ -29,7 +30,10 @@ const BlobCtx = struct {
 pub fn analyze(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8) !?txpkg.Result {
     const ctx = try a.create(BlobCtx);
     ctx.* = .{ .a = a, .txdir = txdir };
-    return txpkg.analyze(a, m, .{ .ctx = ctx, .getFn = BlobCtx.get });
+    return txpkg.analyze(a, m, .{ .ctx = ctx, .getFn = BlobCtx.get }, .{
+        .aliases = try member.liveAliases(a),
+        .diversions = view.readAll(a, "/var/lib/dpkg/diversions", 64 << 20) catch null,
+    });
 }
 
 /// meta.json `packages` for the finished transaction `id`, with the .debs

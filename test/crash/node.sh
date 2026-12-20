@@ -277,7 +277,7 @@ no_final_both() {
 
 newest_tx() { ls -d "$STATE"/tx/* 2>/dev/null | LC_ALL=C sort | tail -n 1 | xargs -r basename; }
 # The newest rollback of transaction $1 (meta.json kind and rolls_back:
-# not a part, a supervised reinstall of it, that may be newer).
+# the newest such transaction).
 rb_tx() {
     python3 - "$STATE/tx" "$1" <<'PY' || true
 import json, os, sys

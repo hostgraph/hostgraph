@@ -21,7 +21,7 @@ PY
         rc=0
         if [ $how = binary ]; then rb "$TX" > "$S/rb.out" 2>&1 || rc=$?; else sh "$(txdir)/rollback.sh" > "$S/rb.out" 2>&1 || rc=$?; fi
         [ $rc = 4 ] || { cat "$S/rb.out"; die "$how run $run: rollback exit $rc, want 4"; }
-        grep -q '^packages: hostgraph-testpkg 1.0: /usr/share/hostgraph-testpkg/big.bin not put back (its original was not saved, no .deb.*); to repair: apt-get install --reinstall hostgraph-testpkg=1.0$' "$S/rb.out" ||
+        grep -q '^packages: hostgraph-testpkg 1.0: /usr/share/hostgraph-testpkg/big.bin not put back (its original was not saved; no .deb kept); to repair: apt-get install --reinstall hostgraph-testpkg=1.0$' "$S/rb.out" ||
             { cat "$S/rb.out"; die "$how run $run: no repair line"; }
     done
     [ "$(dpkg-query -W -f '${Version} ${db:Status-Status}' hostgraph-testpkg)" = "1.0 installed" ] || die "$how: database not back"

@@ -2,8 +2,8 @@
 //! locks while the package database is put back, the paths the changed
 //! packages own (one unit with the database), the checks after it
 //! (`dpkg-query -W` against the saved status, `dpkg --audit`, `dpkg
-//! --verify`), the reinstall from the .deb cache of a package whose files
-//! could not all be saved, and what the report names: maintainer scripts
+//! --verify`), package files neither saved nor in a kept .deb (D24: the
+//! repair command), and what the report names: maintainer scripts
 //! that wrote to app-data, processes still using replaced files.
 const std = @import("std");
 const pathclass = @import("../pathclass.zig");
@@ -180,7 +180,7 @@ fn queryDiff(a: std.mem.Allocator, before: []const dpkg.Pkg, live: []const u8) !
     return out.items;
 }
 
-// ------------------------------------------------------------ reinstall
+// ------------------------------------------------------- unsaved files
 
 pub const Item = struct {
     pkg: dpkg.Pkg,
@@ -190,22 +190,32 @@ pub const Item = struct {
     sha256: ?[]const u8 = null,
 };
 
-pub const Outcome = enum { reinstalled, not_needed, failed, no_deb, at_boot };
-
-pub const Reinstall = struct {
+/// A package file whose original was not saved and that no plan step
+/// takes from a kept .deb (D24): left as it is; the report names the
+/// command that repairs it.
+pub const NotSaved = struct {
     item: Item,
-    outcome: Outcome,
     detail: []const u8 = "",
-    /// The supervised transaction the reinstall ran in (`trace
-    /// --part-of`), once it started; set by the caller.
-    part: ?[]const u8 = null,
 
-    /// The command that repairs it by hand.
-    pub fn command(r: Reinstall, a: std.mem.Allocator) []const u8 {
-        if (r.item.deb) |d| return std.fmt.allocPrint(a, "dpkg -i --force-confold {s}", .{d}) catch "";
+    pub fn command(r: NotSaved, a: std.mem.Allocator) []const u8 {
         return std.fmt.allocPrint(a, "apt-get install --reinstall {s}={s}", .{ r.item.pkg.name, r.item.pkg.version }) catch "";
     }
 };
+
+/// The items (one per package) none of whose unsaved files a step of `p`
+/// takes from a kept .deb.
+pub fn notSaved(a: std.mem.Allocator, its: []const Item, p: planmod.Plan) []NotSaved {
+    var out: std.ArrayList(NotSaved) = .empty;
+    for (its) |it| {
+        const covered = for (p.steps) |s| {
+            if (s.ext) |x| if (std.mem.eql(u8, p.ext[x].pkg, it.pkg.name)) break true;
+        } else false;
+        if (covered) continue;
+        const detail: []const u8 = if (it.deb == null) "no .deb kept" else if (p.ext.len == 0) "the transaction records no members of its .debs (kept before D24)" else "";
+        out.append(a, .{ .item = it, .detail = detail }) catch {};
+    }
+    return out.items;
+}
 
 /// The items of meta.json `packages.debs` (session end), else of the
 /// analysis (a .deb found in apt's archive cache now, or none).
@@ -241,35 +251,6 @@ pub fn items(a: std.mem.Allocator, txdir: []const u8, meta: Value, need: []const
     return out.items;
 }
 
-fn hashFile(a: std.mem.Allocator, path: []const u8) ?[64]u8 {
-    const z = a.dupeSentinel(u8, path, 0) catch return null;
-    const fd = sys.open(z, sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return null;
-    defer sys.close(fd);
-    const buf = a.alloc(u8, 1 << 20) catch return null;
-    var h = Sha256.init(.{});
-    while (true) {
-        const n = sys.read(fd, buf) catch return null;
-        if (n == 0) break;
-        h.update(buf[0..n]);
-    }
-    var d: [32]u8 = undefined;
-    h.final(&d);
-    return std.fmt.bytesToHex(d, .lower);
-}
-
-/// The package is installed at the item's version and `dpkg --verify`
-/// reports the item's path: its files are not what the package ships.
-fn needsReinstall(a: std.mem.Allocator, it: Item) ?bool {
-    const spec = std.fmt.allocPrintSentinel(a, "{s}:{s}", .{ it.pkg.name, it.pkg.arch }, 0) catch return null;
-    const q = run(a, &.{ "/usr/bin/dpkg-query", "-W", "-f", "${Version} ${db:Status-Status}", spec.ptr }, 60_000) orelse return null;
-    const want = std.fmt.allocPrint(a, "{s} installed", .{it.pkg.version}) catch return null;
-    if (q.status != 0 or !std.mem.eql(u8, std.mem.trim(u8, q.out, "\n "), want)) return false;
-    const v = run(a, &.{ "/usr/bin/dpkg", "--verify", spec.ptr }, 300_000) orelse return null;
-    var lines = std.mem.splitScalar(u8, v.out, '\n');
-    while (lines.next()) |line| if (verifyPath(line)) |p| if (std.mem.eql(u8, p, it.path)) return true;
-    return false;
-}
-
 /// The path of a `dpkg --verify` line ("??5??????   /usr/bin/x",
 /// "??5?????? c /etc/x.conf", "missing     /usr/share/x").
 fn verifyPath(line: []const u8) ?[]const u8 {
@@ -277,92 +258,8 @@ fn verifyPath(line: []const u8) ?[]const u8 {
     return line[i + 1 ..];
 }
 
-/// How the reinstall is supervised: `EXE trace --state-dir DIR --part-of
-/// RID -- dpkg -i ...`, a transaction of its own that belongs to the
-/// rollback RID, so a rollback of that rollback undoes what dpkg and the
-/// maintainer scripts did (D3).
-pub const Supervise = struct {
-    /// This binary: /proc/self/exe (works while the file is replaced).
-    exe: [:0]const u8 = "/proc/self/exe",
-    state_dir: []const u8,
-    rid: []const u8,
-    /// Called right before a reinstall runs (the boot split's `stepped`
-    /// mark: a reinstall changes files, R2).
-    before_run: ?*const fn (?*anyopaque) void = null,
-    ctx: ?*anyopaque = null,
-};
-
-/// The argv that runs `dpkg -i --force-confold --force-confdef DEB` as a
-/// part of the rollback.
-pub fn reinstallArgv(a: std.mem.Allocator, sv: Supervise, deb: []const u8) ![]?[*:0]const u8 {
-    const v = [_][]const u8{ "trace", "--state-dir", sv.state_dir, "--part-of", sv.rid, "--", "/usr/bin/dpkg", "-i", "--force-confold", "--force-confdef", deb };
-    const argv = try a.alloc(?[*:0]const u8, v.len + 2);
-    argv[0] = sv.exe.ptr;
-    for (v, 1..) |x, i| argv[i] = (try a.dupeSentinel(u8, x, 0)).ptr;
-    argv[v.len + 1] = null;
-    return argv;
-}
-
-/// Reinstall each item's package from its .deb where its files are not
-/// what it ships (idempotent: a rerun finds it reinstalled), supervised
-/// (`sv`). `boot`: not run, the report gives the command (the boot split's
-/// early part: maintainer scripts expect a running system; the late part
-/// runs them, after basic.target).
-pub fn reinstall(a: std.mem.Allocator, its: []const Item, locks: *Locks, boot: bool, sv: Supervise) []Reinstall {
-    var out: std.ArrayList(Reinstall) = .empty;
-    for (its) |it| {
-        var r = Reinstall{ .item = it, .outcome = .failed };
-        defer out.append(a, r) catch {};
-        const needed = needsReinstall(a, it) orelse {
-            r.detail = "dpkg-query or dpkg --verify could not be run";
-            continue;
-        };
-        if (!needed) {
-            r.outcome = .not_needed;
-            continue;
-        }
-        const deb = it.deb orelse {
-            r.outcome = .no_deb;
-            continue;
-        };
-        if (it.sha256) |want| {
-            const got = hashFile(a, deb) orelse {
-                r.outcome = .no_deb;
-                r.detail = "the kept .deb cannot be read";
-                continue;
-            };
-            if (!std.mem.eql(u8, &got, want)) {
-                r.outcome = .no_deb;
-                r.detail = "the kept .deb changed since the session (hash differs)";
-                continue;
-            }
-        }
-        if (boot) {
-            r.outcome = .at_boot;
-            continue;
-        }
-        locks.releaseDb();
-        const argv = reinstallArgv(a, sv, deb) catch continue;
-        if (sv.before_run) |f| f(sv.ctx);
-        const e2 = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive", "DPKG_FRONTEND_LOCKED=1" };
-        const ob = a.alloc(u8, 1 << 20) catch continue;
-        const res = sys.runCapture(@ptrCast(argv.ptr), &e2, null, ob, 600_000) catch {
-            r.detail = "the supervised dpkg could not be started";
-            continue;
-        };
-        if (res.status != 0) {
-            r.detail = lastToolLine(res.out);
-            continue;
-        }
-        r.outcome = if (needsReinstall(a, it) orelse true) .failed else .reinstalled;
-        if (r.outcome == .failed) r.detail = "dpkg --verify still reports it";
-    }
-    return out.items;
-}
-
-/// The last line of the supervised dpkg's output that `trace` did not
-/// print (its own lines start with "hostgraph: "); else the last line
-/// (`trace` refused to start).
+/// The last line of a tool's output that is not one of Hostgraph's own
+/// ("hostgraph: ..."); else the last line.
 pub fn lastToolLine(out: []const u8) []const u8 {
     const t = std.mem.trimEnd(u8, out, "\n ");
     var last: ?[]const u8 = null;
@@ -372,11 +269,6 @@ pub fn lastToolLine(out: []const u8) []const u8 {
         if (l.len > 0 and !std.mem.startsWith(u8, l, "hostgraph: ")) return l;
     }
     return last orelse "";
-}
-
-test lastToolLine {
-    try std.testing.expectEqualStrings("dpkg: error processing x", lastToolLine("a\ndpkg: error processing x\nhostgraph: session 1 ended\nhostgraph: see 'hostgraph show 1 --tree'.\n"));
-    try std.testing.expectEqualStrings("hostgraph: missing: cgroup v2", lastToolLine("hostgraph: missing: cgroup v2\n"));
 }
 
 /// Package files a rollback skipped (conflicts left as they are, as
@@ -547,18 +439,6 @@ fn usesGone(a: std.mem.Allocator, pid: i32, gone: []const exec.Gone) ?[]const u8
         if (goneAt(gone, st.dev_major, st.dev_minor, st.ino)) |p| return p;
     }
     return null;
-}
-
-test reinstallArgv {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const v = try reinstallArgv(arena.allocator(), .{ .state_dir = "/var/lib/hostgraph", .rid = "R1" }, "/x/a.deb");
-    try std.testing.expectEqualStrings("/proc/self/exe", std.mem.span(v[0].?));
-    try std.testing.expectEqualStrings("--part-of", std.mem.span(v[4].?));
-    try std.testing.expectEqualStrings("R1", std.mem.span(v[5].?));
-    try std.testing.expectEqualStrings("/usr/bin/dpkg", std.mem.span(v[7].?));
-    try std.testing.expectEqualStrings("/x/a.deb", std.mem.span(v[11].?));
-    try std.testing.expect(v[12] == null);
 }
 
 test "maps line of a deleted file" {

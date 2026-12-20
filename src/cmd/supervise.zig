@@ -168,7 +168,6 @@ fn mainKind(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
     var fsync_policy: FsyncPolicy = .group;
     var fsync_interval: u32 = 50;
     var use_landlock = false;
-    var part_of: ?[]const u8 = null;
     var test_apt_config: ?[]const u8 = null;
     var zones: std.ArrayList([]const u8) = .empty;
     var zones_given = false;
@@ -187,14 +186,6 @@ fn mainKind(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
             i += 1;
             if (i >= args.len) die("--max-copy-size needs a value", .{});
             max_copy = parseSize(std.mem.span(args[i])) orelse die("bad --max-copy-size", .{});
-        } else if (std.mem.eql(u8, a, "--part-of") and kind == .trace) {
-            // Internal: the supervised reinstall of a rollback (the
-            // rollback's txid). Not in the usage text.
-            i += 1;
-            if (i >= args.len) die("--part-of needs a transaction id", .{});
-            const r = std.mem.span(args[i]);
-            if (!validTxid(r)) die("bad --part-of {s}", .{r});
-            part_of = r;
         } else if (std.mem.eql(u8, a, "--test-apt-config")) {
             @import("../testhooks.zig").check(a);
             i += 1;
@@ -254,7 +245,6 @@ fn mainKind(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
         .landlock = use_landlock,
         .argv = argv,
         .envp = envp,
-        .part_of = part_of,
         .risk_zones = if (zones_given) zones.items else &.{"/etc"},
         .try_ = try_opts,
         .test_apt_config = test_apt_config,

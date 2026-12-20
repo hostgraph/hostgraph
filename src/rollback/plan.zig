@@ -122,6 +122,30 @@ pub const Step = struct {
     /// session, which the rollback reports ("moved back with changes made
     /// after the session"), comparing it with its `final`.
     moved_only: bool = false,
+    /// restore, recreate, replace: the original's bytes come from a member
+    /// of the package's kept .deb (D24; index into `Plan.ext`), not from
+    /// the undo store. Such a step comes after every other content step,
+    /// before the directory times.
+    ext: ?u32 = null,
+};
+
+/// A package file whose original was not saved, as session end recorded
+/// the member of the kept .deb it can be taken from (`meta.json`
+/// `packages.debs[].members[]`, D24).
+pub const Ext = struct {
+    path: []const u8,
+    pkg: []const u8,
+    version: []const u8,
+    /// The .deb, relative to the transaction directory, and its sha256.
+    deb: []const u8,
+    deb_sha256: []const u8,
+    member: []const u8,
+    /// The member whose bytes it has (a hard link's target).
+    data: []const u8,
+    sha256: []const u8,
+    size: u64,
+    /// "SEC.NSEC", as event times.
+    mtime: []const u8,
 };
 
 pub const FL_IMMUTABLE: u32 = 0x10;
@@ -154,6 +178,9 @@ pub const Left = struct {
         /// the session inherited (open before it), like a redirected
         /// output file: a full rollback does not restore it either.
         inherited,
+        /// Its original was not saved, and its size or mtime differ from
+        /// the kept .deb's member (D24): it was not the package's version.
+        not_package,
     };
 };
 
@@ -166,9 +193,15 @@ pub const Plan = struct {
     start: []const ?[]const u8 = &.{},
     /// The whole transaction cannot be rolled back (yet).
     refused: ?[]const u8 = null,
+    /// Members of kept .debs (`Options.ext`); `Step.ext` indexes it.
+    ext: []const Ext = &.{},
 };
 
-pub const Options = struct {};
+pub const Options = struct {
+    /// Package files whose originals were not saved, and the members of
+    /// the kept .debs that hold them (D24).
+    ext: []const Ext = &.{},
+};
 
 pub const Error = error{OutOfMemory};
 
@@ -205,6 +238,15 @@ const Builder = struct {
     /// (a pre-session object at or beneath a name they had then): the plan
     /// is built again with them moved back.
     unpin: std.ArrayList(u32) = .empty,
+    /// Per object: the member of a kept .deb its bytes can come from
+    /// (D24: pre-session, not saved, size and mtime the member's); and
+    /// those whose size or mtime differ from the member's.
+    ext_of: []?u32 = &.{},
+    not_pkg: []bool = &.{},
+    exts: []const Ext = &.{},
+    /// Paths where the replay left a session object because the original
+    /// there could not be put back (it stays): the object.
+    kept_at: std.StringHashMapUnmanaged(u32) = .empty,
 
     fn set(b: *Builder, p: []const u8, o: u32) !void {
         const g = try b.cur.getOrPut(b.a, p);
@@ -343,6 +385,12 @@ const Builder = struct {
             }
         }
         if (ob.uncaptured) |r| {
+            // From the package archive: one step after the others (extSteps).
+            if (b.ext_of.len > 0 and b.ext_of[o] != null) return false;
+            if (b.not_pkg.len > 0 and b.not_pkg[o]) {
+                try b.leaveObj(ob.original_path, step, .not_package, r, o);
+                return false;
+            }
             try b.leaveObj(ob.original_path, step, .uncaptured, r, o);
             return false;
         }
@@ -453,7 +501,10 @@ const Builder = struct {
                 if (rb.origin == .created) return; // the session destroyed its own object
                 if (!try b.mayRestore(r, e.step) or !try b.haveOriginal(r, e.step, true)) {
                     // The session's object stays where the original was.
-                    if (!back and b.cur.get(to) == o) b.clear(to);
+                    if (!back and b.cur.get(to) == o) {
+                        b.clear(to);
+                        try b.kept_at.put(b.a, to, o);
+                    }
                     return;
                 }
                 try b.needName(to, &.{});
@@ -548,7 +599,7 @@ const Builder = struct {
     /// `remove P X` followed by `recreate P O` or `move S -> P` (nothing in
     /// between touching P, its parents or anything beneath it) becomes one
     /// atomic step: P is never missing.
-    fn merge(b: *Builder) void {
+    fn merge(b: *Builder) !void {
         var i: usize = 0;
         while (i < b.steps.items.len) {
             const s = b.steps.items[i];
@@ -563,6 +614,8 @@ const Builder = struct {
             if (hit) |h| {
                 const t = &b.steps.items[h];
                 if (t.kind == .keep and std.mem.eql(u8, t.path, s.path)) {
+                    // The session's object stays where the original was.
+                    try b.kept_at.put(b.a, s.path, s.obj);
                     _ = b.steps.orderedRemove(h);
                     _ = b.steps.orderedRemove(i);
                     continue;
@@ -581,6 +634,46 @@ const Builder = struct {
         while (i < b.steps.items.len) {
             if (b.steps.items[i].kind == .keep) _ = b.steps.orderedRemove(i) else i += 1;
         }
+    }
+
+    /// Package files put back from a kept .deb (D24): one step per object
+    /// at its start path, after every other content step and before the
+    /// directory times. What the replay left there decides the step: the
+    /// session's object that took its place (replace), nothing
+    /// (recreate), or the original itself, written in place (restore,
+    /// through a temp name all the same). Anything else there, or other
+    /// names of it: not put back.
+    fn extSteps(b: *Builder) !void {
+        var more: std.ArrayList(Step) = .empty;
+        for (b.ext_of, 0..) |eo, i| {
+            const idx = eo orelse continue;
+            const o: u32 = @intCast(i);
+            const ob = b.m.obj(o);
+            const p = ob.original_path;
+            if (!try b.mayRestore(o, ob.first_step)) continue;
+            const r = ob.uncaptured orelse "";
+            var st = Step{ .kind = .recreate, .path = p, .obj = o, .of = ob.first_seq, .step = ob.first_step, .late = true, .ext = idx };
+            if (b.kept_at.get(p)) |x| {
+                st.kind = .replace;
+                st.displaces = x;
+            } else if (b.cur.get(p)) |x| {
+                if (x != o or b.nnames[o] != 1) {
+                    try b.leaveObj(p, ob.first_step, .uncaptured, try std.fmt.allocPrint(b.a, "{s}; not put back from the package archive: {s}", .{ r, if (x != o) "another object is at its path" else "it has other names" }), o);
+                    continue;
+                }
+                st.kind = .restore;
+            }
+            b.where[o] = p;
+            try more.append(b.a, st);
+        }
+        if (more.items.len == 0) return;
+        std.mem.sort(Step, more.items, {}, byPath);
+        var at: usize = b.steps.items.len;
+        for (b.steps.items, 0..) |s, k| if (s.kind == .times) {
+            at = k;
+            break;
+        };
+        try b.steps.insertSlice(b.a, at, more.items);
     }
 
     /// i/a flags of each object as the session left it: its `final`
@@ -728,12 +821,11 @@ fn deepestFirst(_: void, x: Step, y: Step) bool {
 
 /// The plan lives in the model's arena (freed by `Model.deinit`).
 pub fn plan(m: *Model, opts: Options) Error!Plan {
-    _ = opts;
     const stay = try eligible(m);
     // Each pass that finds a directory it must move back after all builds
     // the plan again without letting it stay (at most once per directory).
     while (true) {
-        const r = try pass(m, stay);
+        const r = try pass(m, stay, opts);
         if (r.unpin.len == 0) return r.plan;
         for (r.unpin) |o| stay[o] = false;
     }
@@ -761,7 +853,7 @@ fn eligible(m: *Model) ![]bool {
 
 const Pass = struct { plan: Plan, unpin: []const u32 };
 
-fn pass(m: *Model, stay: []const bool) Error!Pass {
+fn pass(m: *Model, stay: []const bool, opts: Options) Error!Pass {
     const al = m.alloc();
     const n = m.objs.items.len;
     var b = Builder{
@@ -779,6 +871,27 @@ fn pass(m: *Model, stay: []const bool) Error!Pass {
     @memset(b.recreated, false);
     @memset(b.vname, null);
     @memset(b.ppos, null);
+    // Package files from kept .debs (D24): a full rollback only (`--to`
+    // goes back to a checkpoint, not to the package's version before the
+    // session).
+    if (opts.ext.len > 0 and m.range.after == null) {
+        b.exts = opts.ext;
+        b.ext_of = try al.alloc(?u32, n);
+        b.not_pkg = try al.alloc(bool, n);
+        @memset(b.ext_of, null);
+        @memset(b.not_pkg, false);
+        var by: std.StringHashMapUnmanaged(u32) = .empty;
+        for (opts.ext, 0..) |x, k| try by.put(al, x.path, @intCast(k));
+        for (m.objs.items, 0..) |ob, k| {
+            if (ob.origin != .pre or ob.uncaptured == null or !std.mem.eql(u8, ob.kind, "file")) continue;
+            const orig = ob.original orelse continue;
+            const idx = by.get(ob.original_path) orelse continue;
+            const x = opts.ext[idx];
+            const size_ok = if (Value.int(orig.get("size"))) |sz| sz == x.size else false;
+            const mtime_ok = if (Value.str(orig.get("mtime"))) |mt| std.mem.eql(u8, mt, x.mtime) else false;
+            if (size_ok and mtime_ok) b.ext_of[k] = idx else b.not_pkg[k] = true;
+        }
+    }
     // In byte order, so an object with several names starts with the same
     // `where` on every run (its original name wins anyway).
     var names: std.ArrayList([]const u8) = .empty;
@@ -797,7 +910,8 @@ fn pass(m: *Model, stay: []const bool) Error!Pass {
     }
     try b.restores();
     try b.times();
-    b.merge();
+    try b.merge();
+    try b.extSteps();
     try b.flagSteps();
     b.refuseUnidentified();
     for (m.inherited_held.items) |path| try b.leave(path, 0, .inherited, "");
@@ -832,7 +946,7 @@ fn pass(m: *Model, stay: []const bool) Error!Pass {
             };
         }
     }
-    return .{ .plan = .{ .steps = b.steps.items, .left = b.left.items, .start = start }, .unpin = b.unpin.items };
+    return .{ .plan = .{ .steps = b.steps.items, .left = b.left.items, .start = start, .ext = b.exts }, .unpin = b.unpin.items };
 }
 
 // ------------------------------------------------------------------ text
@@ -905,10 +1019,31 @@ pub fn body(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p:
         }
         try out.appendSlice(gpa, "  ");
         try stepLine(out, gpa, s);
+        if (s.ext) |x| try out.print(gpa, "  (from the package archive: {s} {s})", .{ p.ext[x].pkg, p.ext[x].version });
         if (status) |st| try statusTag(out, gpa, st[idx]);
         try out.append(gpa, '\n');
     }
     try tail(out, gpa, m, p, false, zone);
+    try fromArchive(out, gpa, p, status);
+}
+
+/// Package files a rollback put back from the kept .debs (D24): not an
+/// exception, listed apart: the original's content was not recorded, the
+/// file is the package's version with the original's metadata.
+pub fn fromArchive(out: *std.ArrayList(u8), gpa: std.mem.Allocator, p: Plan, status: ?[]const Status) !void {
+    // Put back (ran, forced), then still to do (a dry run, the early part).
+    for ([_]bool{ true, false }) |done| {
+        var header = true;
+        for (p.steps, 0..) |s, i| {
+            const x = s.ext orelse continue;
+            const tag: Status.Tag = if (status) |st| st[i].tag else .todo;
+            const is_done = tag == .ran or tag == .forced;
+            if (is_done != done or (!done and tag != .todo)) continue;
+            if (header) try out.appendSlice(gpa, if (done) "restored from the package archive (the original's content was not recorded; size and mtime matched the package's):\n" else "to be restored from the package archive (the original's content was not recorded; size and mtime match the package's):\n");
+            header = false;
+            try out.print(gpa, "  {s}  ({s} {s})\n", .{ s.path, p.ext[x].pkg, p.ext[x].version });
+        }
+    }
 }
 
 /// The default report: only steps that conflict, were forced, skipped or
@@ -930,6 +1065,7 @@ pub fn problems(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model
         try out.append(gpa, '\n');
     }
     try tail(out, gpa, m, p, true, zone);
+    try fromArchive(out, gpa, p, status);
 }
 
 /// An event timestamp (ISO, UTC) as local time with seconds.
@@ -1008,6 +1144,7 @@ pub fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p:
                 .no_original => try out.print(gpa, "  {s}  (original state not recorded)\n", .{l.path}),
                 .unidentified => try out.print(gpa, "  {s}  (created in the session, identity unknown: {s})\n", .{ l.path, l.detail }),
                 .inherited => try out.print(gpa, "  {s}  (open for writing since before the session, never restored)\n", .{l.path}),
+                .not_package => try out.print(gpa, "  {s}  (the original was not the package's version; not restored: {s}, and its size or mtime differ from the kept .deb's)\n", .{ l.path, l.detail }),
             }
         }
     }

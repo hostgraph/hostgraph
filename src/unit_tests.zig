@@ -47,6 +47,7 @@ test {
     _ = @import("rollback/bootsplit.zig");
     _ = @import("pkg/dpkg.zig");
     _ = @import("pkg/txpkg.zig");
+    _ = @import("pkg/member.zig");
     _ = @import("pkg/rb.zig");
     _ = @import("try/arm.zig");
     _ = @import("try/record.zig");

@@ -85,7 +85,7 @@ next_boot() {
     local f id
     NB=$((NB + 1))
     id=$(printf '00000000-0000-4000-8000-%012d' $NB)
-    for f in early files_done stepped rebooted needs_person reinstalled; do
+    for f in early files_done stepped rebooted needs_person; do
         [ -f "$STATE/tx/$1/$f" ] && sed -i "s/$BOOT/$id/g" "$STATE/tx/$1/$f"
     done
     return 0

@@ -9,6 +9,9 @@ const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const dpkg = @import("dpkg.zig");
 const txpkg = @import("txpkg.zig");
+const member = @import("member.zig");
+const planmod = @import("../rollback/plan.zig");
+const Value = @import("../view/jsonread.zig").Value;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const archives = "/var/cache/apt/archives";
@@ -49,10 +52,28 @@ fn monoMs() u64 {
     return @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
 }
 
+/// A member of a kept .deb that a rollback may take out (D24):
+/// `meta.json` `packages.debs[].members[]`.
+pub const Member = struct {
+    /// The live path (as capture names it) and the member's name in the
+    /// archive (`./usr/x`); `data`: the member whose bytes it has (its
+    /// target when it is a hard link, else itself).
+    path: []const u8,
+    member: []const u8,
+    data: []const u8,
+    sha256: ?[64]u8 = null,
+    size: u64 = 0,
+    mtime_s: i64 = 0,
+    mtime_ns: u32 = 0,
+    /// Why it cannot be taken out (not in the archive, not a file).
+    err: ?[]const u8 = null,
+};
+
 pub const Kept = struct {
     pkg: dpkg.Pkg,
     path: []const u8,
     why: []const u8,
+    members: []const Member = &.{},
     /// `debs/<file>` relative to the transaction directory; null: none.
     deb: ?[]const u8 = null,
     sha256: ?[64]u8 = null,
@@ -155,6 +176,7 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
                 k.deb = try std.fmt.allocPrint(a, "debs/{s}", .{file});
                 k.sha256 = sha;
                 k.source = "archives";
+                try members(a, txdir, &k, n);
                 continue;
             }
         }
@@ -185,6 +207,7 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
                 k.deb = try std.fmt.allocPrint(a, "debs/{s}", .{file});
                 k.sha256 = sha;
                 k.source = "download";
+                try members(a, txdir, &k, n);
             } else k.err = "copy failed";
         } else if (r.cancelled) {
             k.err = "download cancelled: a rollback of the session started";
@@ -203,6 +226,45 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
     }
     sys.fsync(dirfd) catch {};
     return out.toOwnedSlice(a);
+}
+
+/// The members of the kept .deb that `n`'s paths need, from one pass
+/// over it (every regular member hashed).
+fn members(a: std.mem.Allocator, txdir: []const u8, k: *Kept, n: txpkg.Need) error{OutOfMemory}!void {
+    if (n.paths.len == 0) return;
+    const deb = try std.fmt.allocPrint(a, "{s}/{s}", .{ txdir, k.deb.? });
+    const ps = try member.pass(a, deb, true, null, 120_000);
+    var out: std.ArrayList(Member) = .empty;
+    for (n.paths) |np| {
+        const name = try member.memberName(a, np.line);
+        var mr = Member{ .path = np.path, .member = name, .data = name };
+        defer out.append(a, mr) catch {};
+        if (ps.err) |e| {
+            mr.err = if (ps.stderr.len > 0) try std.fmt.allocPrint(a, "{s}: {s}", .{ e, ps.stderr }) else e;
+            continue;
+        }
+        const info = ps.entries.get(name) orelse {
+            mr.err = "not in the archive";
+            continue;
+        };
+        var d = info;
+        if (info.typ == '1') {
+            mr.data = info.link;
+            d = ps.entries.get(info.link) orelse {
+                mr.err = "a hard link to a member not in the archive";
+                continue;
+            };
+        }
+        if (d.sha256 == null) {
+            mr.err = "not a regular file in the archive";
+            continue;
+        }
+        mr.sha256 = d.sha256;
+        mr.size = d.size;
+        mr.mtime_s = info.mtime_s;
+        mr.mtime_ns = info.mtime_ns;
+    }
+    k.members = out.items;
 }
 
 fn lastLine(s: []const u8) []const u8 {
@@ -226,7 +288,59 @@ pub fn writeKept(w: anytype, kept: []const Kept) !void {
         if (k.sha256) |*s| try w.fieldStr("sha256", s) else try w.fieldNull("sha256");
         try w.fieldOptStr("source", k.source);
         try w.fieldOptStr("error", k.err);
+        if (k.deb != null) {
+            try w.key("members");
+            try w.beginArray();
+            for (k.members) |mr| {
+                try w.beginObject();
+                try w.fieldStr("path", mr.path);
+                try w.fieldStr("member", mr.member);
+                try w.fieldStr("data", mr.data);
+                if (mr.sha256) |*h| try w.fieldStr("sha256", h) else try w.fieldNull("sha256");
+                try w.fieldInt("size", mr.size);
+                var tb: [40]u8 = undefined;
+                try w.fieldStr("mtime", std.fmt.bufPrint(&tb, "{d}.{d:0>9}", .{ mr.mtime_s, mr.mtime_ns }) catch "");
+                try w.fieldOptStr("error", mr.err);
+                try w.endObject();
+            }
+            try w.endArray();
+        }
         try w.endObject();
     }
     try w.endArray();
+}
+
+/// The members a rollback can take out of kept .debs (`meta.json`
+/// `packages.debs[].members[]`, D24), for the plan. A transaction kept
+/// before D24 has none: its unsaved package files stay "original not
+/// saved".
+pub fn readExt(a: std.mem.Allocator, meta: Value) []const planmod.Ext {
+    var out: std.ArrayList(planmod.Ext) = .empty;
+    const pk = meta.get("packages") orelse return &.{};
+    const arr = pk.get("debs") orelse return &.{};
+    if (arr != .array) return &.{};
+    for (arr.array) |d| {
+        const deb = Value.str(d.get("deb")) orelse continue;
+        const dsha = Value.str(d.get("sha256")) orelse continue;
+        const ms = d.get("members") orelse continue;
+        if (ms != .array) continue;
+        for (ms.array) |mr| {
+            if (Value.str(mr.get("error")) != null) continue;
+            const sha = Value.str(mr.get("sha256")) orelse continue;
+            const size = Value.int(mr.get("size")) orelse continue;
+            out.append(a, .{
+                .path = Value.str(mr.get("path")) orelse continue,
+                .pkg = Value.str(d.get("name")) orelse "",
+                .version = Value.str(d.get("version")) orelse "",
+                .deb = deb,
+                .deb_sha256 = dsha,
+                .member = Value.str(mr.get("member")) orelse continue,
+                .data = Value.str(mr.get("data")) orelse continue,
+                .sha256 = sha,
+                .size = @intCast(@max(0, size)),
+                .mtime = Value.str(mr.get("mtime")) orelse continue,
+            }) catch return out.items;
+        }
+    }
+    return out.items;
 }

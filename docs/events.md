@@ -15,6 +15,9 @@ tx/<txid>/
   debs/            sessions that changed packages only: the .deb of each package
                    whose files were not all saved, in the version before the
                    session (meta.json `packages.debs`), mode 0600
+  members/<sha256> a rollback's staging of package files from debs/ (D24):
+                   the bytes of a member, named by their sha256, mode 0600,
+                   synced; written by the rollback (binary or rollback.sh)
   shellrc          bash sessions only: the rcfile with the prompt marker and step hooks
   systemd-before.txt  the units' state at the start (PID 1 is systemd only): written
                    and synced before the command starts; also in rollback
@@ -67,8 +70,6 @@ tx/<txid>/
                    changed a file, link or package (see Resuming)
   rebooted         rollback transactions only: the boots its reboots were
                    requested in, at most two (see Resuming)
-  reinstalled      rollback transactions only: the boot of its reinstall
-                   (see Resuming)
 ```
 
 The `systemd-*.txt` files are text, one item per line (`src/units/systemd.zig`):
@@ -721,10 +722,7 @@ zone): per zone the pre-copy's summary, `zone`, `entries`, `files`,
 `bytes` (content copied), `tar_bytes`, `capped` (files with their hash
 only), `not_covered` (mount points beneath it), `ms`; or `zone` and
 `error`. `stats` counts `external_events`, `risk_originals` (originals
-copied from the tar into `undo/`) `risk_rescan_ns`, `risk_wait_ns` (the start waiting for the pre-copy after the other snapshots) and `risk_load_ns` (reading its manifest); for the walks of directories the session created, `created_rescan_candidates` (paths looked at), `created_rescan_dirs` (directories walked), `created_rescan_entries` (entries visited), `created_rescan_ns` (all walks) and `created_rescan_end_ns` (the end's). `part_of` (only when set): the
-rollback this transaction belongs to, a supervised command that
-rollback ran (`trace --part-of RID`, the fallback reinstall; see
-Rollback transactions). `stats` holds counters
+copied from the tar into `undo/`) `risk_rescan_ns`, `risk_wait_ns` (the start waiting for the pre-copy after the other snapshots) and `risk_load_ns` (reading its manifest); for the walks of directories the session created, `created_rescan_candidates` (paths looked at), `created_rescan_dirs` (directories walked), `created_rescan_entries` (entries visited), `created_rescan_ns` (all walks) and `created_rescan_end_ns` (the end's). `stats` holds counters
 (`src/tx/stats.zig`): notifications, events, captured and deduplicated
 files, bytes copied, `fsyncs` in total and per kind with total nanoseconds
 (`fsync_undo_blob`, `fsync_undo_blob_dir`, `fsync_undo_dir`, `fsync_event`,
@@ -816,8 +814,21 @@ architecture and checked with `dpkg-deb -f`; `download`: fetched with
 download that timed out; null: none) and `error` (why there is none,
 e.g. "download cancelled: a rollback of the session started": a
 rollback that found the supervisor still in session end wrote
-`rollback-started` in this directory, which cancels the downloads). Rollback reinstalls these packages from their `.deb` after the
-files (`docs/rollback.md` -> Packages).
+`rollback-started` in this directory, which cancels the downloads).
+With a `deb`, `members` lists what a rollback can take from it (D24),
+one object per path whose original was not saved (every such path of
+the package, not only the first; conffiles excluded): `path` (the live
+path), `member` (its name in the .deb's data tar, `./usr/...`: the
+path dpkg lists, before diversions and aliased directories), `data`
+(the member whose bytes it has: itself, or a hard link's target),
+`sha256` and `size` of those bytes, `mtime` (`"SEC.NSEC"`, as event
+times: the member's), and `error` (null, or why it has no record, e.g.
+not in the .deb or not a regular file). Rollback puts such a path back
+from the member when the original's recorded `size` and `mtime` are the
+member's: the content from the .deb, everything else from the recorded
+original; otherwise the original was not the package's version and it
+is not restored (`docs/rollback.md` -> Packages). A transaction without
+`members` (kept before D24) gets none of this.
 
 ## Rollback transactions
 
@@ -850,11 +861,11 @@ seen), `status` (`running`, then `finished`: done and verified,
 error stopped it, rerun to resume) with `end` and `exit_code`,
 `summary` (`steps`, `ran`, `done` (found already done), `skipped`,
 `failed`, `verified`, `mismatches`), `packages` (a rollback of package
-changes, after its file steps: `changes` as in the session, `reinstall`:
-one object per package whose files were not all saved, with `name`,
-`arch`, `version`, `path`, `outcome` (`reinstalled`, `not_needed`: the
-file is as the package has it, `failed`, `no_deb`, `at_boot`: not done
-at boot), `detail` and `command` (the repair, by hand); `skipped`: one
+changes, after its file steps: `changes` as in the session,
+`not_saved`: one object per package with files whose original was not
+saved that no step took from a kept .deb, with `name`, `arch`,
+`version`, `path` (the first), `detail` (e.g. "no .deb kept") and
+`command` (the repair, by hand); `skipped`: one
 object per package with files the rollback skipped (conflicts), with
 `name`, `arch`, `version` (before the session), `paths` and `command`;
 `dpkg_query`
@@ -866,7 +877,7 @@ session already), `app_data` (what maintainer scripts wrote to
 application data, not restored), `processes` (processes that still
 map or hold a file the rollback removed or replaced) and, only for an
 unattended rollback that went on past a package database conflict,
-`db_conflict` (its path; no reinstall, no dpkg checks) and
+`db_conflict` (its path; no dpkg checks) and
 `access_forced` (the package's access files put back anyway: the
 package database and they now disagree)), `units` (always:
 `not_handled`, only when units were not rolled back, says why, e.g. "PID
@@ -915,12 +926,7 @@ plan steps, `times` kind, whose directory was unchanged since the session
 ended when the rollback started: decided once, before the first action,
 and read back on resume; absent, with `"planned": false`, while the
 rollback has only stopped what its session left running: phase 3 step 3,
-below), `parts` (the transactions it ran supervised
-after its own steps, oldest first: each fallback reinstall `dpkg -i` is
-`hostgraph trace --part-of <this txid> -- dpkg -i ...`, a session of its
-own with `part_of`; a rollback of this rollback rolls them back first,
-newest first; `packages.reinstall[].part` names the one per package),
-and `clock` as in a session.
+below), and `clock` as in a session.
 
 Its `events.jsonl` is the rollback's write-ahead log. Each plan step logs
 its mutation in the ops a session uses, before the action, with `rb_step`
@@ -1055,17 +1061,14 @@ directory, `key=value` lines, synced and renamed into place
 - `files_done`: `v=1`, `boot`, `mono_ns` (CLOCK_MONOTONIC), `at`;
   written when the early part's file plan ran to its end.
 - `stepped`: `v=1`, `boot`, `by` (`hostgraph`, `rollback.sh`), `at`;
-  written before the first change of a boot (a plan step that runs, an
-  enablement link, a reinstall; not a directory's times alone). R2''s
+  written before the first change of a boot (a plan step that runs, a
+  package file taken from a kept .deb included, an enablement link; not
+  a directory's times alone). R2''s
   "did the rollback change anything in this boot" is `boot` = this boot.
 - `rebooted`: `v=2`, `boots` (the boots the reboots were requested in,
   oldest first, space-separated, at most two), `boot` (the last of
   them), `by`, `at`; durable before each request. `v=1` (one reboot,
   `boot` only) is read as one boot.
-- `reinstalled`: `v=1`, `boot`, `by`, `at`; written by `rollback.sh`
-  also with its pass's result (`done`, `already`, `skipped`,
-  `verified`, `exceptions`), which its run after the reboot reports
-  without a file pass (docs/rollback.md -> `rollback.sh`).
 
 After the early part `meta.json` says `interrupted`; it has no `final`
 events (the late part of the clean boot writes them). An enablement
@@ -1073,16 +1076,15 @@ link put back or removed as a file is a `symlink` or `unlink` event
 without `rb_step` and `rb_of` (`before` with the link's target,
 `parent_before`), synced before the change; the late part gives it a
 `final`, and a rollback of the rollback puts it back as for any such
-event. A reinstall's paths, after the reboot, are compared with the
-reinstall part's `final` events.
+event.
 
 A pending run that **stops** (`rollback.sh --pending` exiting 1, 2 or 3:
 a failed step, a refusal, conflicts; `recover --boot` or `--late` with a
 resume exiting 2 or 3) would stop the same way at every boot: it writes
 `needs_person` into the rollback's transaction directory (`key=value`
 lines: `v=1`, `by` (`rollback.sh` or `hostgraph`), `exit_code`, `at`
-(UTC); the boot parts' own stops have `reason` (`failed`: a step or a
-reinstall failed; `limit`: it changed something again after its two
+(UTC); the boot parts' own stops have `reason` (`failed`: a step
+failed; `limit`: it changed something again after its two
 reboots; `reboot`: the reboot was not made, a passphrase or a failed
 request, and the marker stays), `boot` and `why` instead of
 `exit_code`), synced and renamed into place, then removes the marker

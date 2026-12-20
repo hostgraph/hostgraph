@@ -140,7 +140,10 @@ reads events. Never add a feature that bypasses the event log.
                      #   the rest group-committed); ends with `final` events (end state per path)
   undo/ab/ab3f...    # original file contents, content-addressed by sha256
                      #   (+ the end content of /var/lib/dpkg/status)
-  debs/              # .debs (version before the session) of packages whose files were not all saved
+  debs/              # .debs (version before the session) of packages whose files were not all saved;
+                     #   meta.json `packages.debs[].members`: per unsaved path its member (sha256,
+                     #   size, mtime), what a rollback takes from the .deb (D24)
+  members/<sha256>   # a rollback's staging of those members (dpkg-deb --fsys-tarfile, checked, synced)
   systemd-before.txt # units' state (list-units + unit links) at start; -after.txt at end,
                      #   systemd-cp-N.txt at checkpoint N (rollback of units, 2b step 11)
   sysctl-before.txt  # /proc/sys values at start; -after.txt at end, sysctl-cp-N.txt at
@@ -168,15 +171,10 @@ reads events. Never add a feature that bypasses the event log.
                      #   outcome) and its end (boot, CLOCK_MONOTONIC)
   stepped, rebooted  # the last boot in which the rollback changed something; the boots its reboots
                      #   were requested in (at most 2, R2'), durable before each request
-  reinstalled        # its reinstall's boot (by hostgraph, or rollback.sh with the pass's result)
-                     # meta.json `parts`: its supervised reinstalls, sessions of their own
-                     #   (`trace --part-of`, meta.json `part_of`), rolled back first by its rollback
 /var/lib/hostgraph/bin/hostgraph             # the boot unit's own copy of the binary (written durably by every
                                              # rollback and `recover --install-unit`; a newer copy is kept)
 /var/lib/hostgraph/pending/<rollback txid>   # marker of a running rollback, whatever --state-dir is;
                                              # resumed by `hostgraph recover` / hostgraph-recover.service
-/var/lib/hostgraph/pending-parts/<rollback txid>  # a rollback of that rollback between its parts and its own
-                                             # marker: `recover` prints the command that finishes it
 <state dir>/rollback.lock                     # one rollback at a time per state dir
 ```
 
@@ -245,16 +243,21 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    pending marker (`/var/lib/hostgraph/pending/`) is durable before the
    first action; `hostgraph recover` resumes it, at boot through the boot
    units, two parts of the same rollback: `hostgraph-recover.service`
-   (before `sysinit.target`: the file plan, enablement links as files;
-   its only call to systemd is the reboot request) and
-   `hostgraph-recover-late.service` (after `basic.target`, nothing waits
-   for it: the rest), which runs `rollback.sh --pending` when the binary
-   is gone. A rollback at boot ends only in a clean boot, one in which it
-   changed no file, link or package; a boot in which it changed something
-   ends in a full reboot, at most two per rollback (after the second, a
-   boot that is not clean either ends the rollback: a person is needed).
-   Only a step that failed, a failed reinstall or a disk waiting for a
-   typed passphrase blocks the reboot; a skipped conflict does not. A
+   (before `sysinit.target`: the file plan without the package files
+   taken from kept .debs, enablement links as files; its only call to
+   systemd is the reboot request) and `hostgraph-recover-late.service`
+   (after `basic.target`, nothing waits for it: the rest, those package
+   files and their directories' times first, counted as changes), which
+   runs `rollback.sh --pending` when the binary is gone. A rollback at
+   boot ends only in a clean boot, one in which it changed no file, link
+   or package; a boot in which it changed something ends in a full
+   reboot, at most two per rollback (after the second, a boot that is
+   not clean either ends the rollback: a person is needed). Only a step
+   that failed (an error the machine returned to the rollback's own
+   calls, the read of a kept .deb included) or a disk waiting for a
+   typed passphrase blocks the reboot; a skipped conflict, or a package
+   file that cannot be taken from its .deb (missing or wrong material,
+   the path untouched), does not. A
    recovery that hangs delays the boot and never blocks it. An armed
    `try` that is not confirmed is rolled back at boot by the same two
    parts. A pending run that stops would stop at every boot: it records
@@ -508,8 +511,10 @@ src/
     txpkg.zig           # pure: a transaction's package diff (saved status vs its end), per step
     debs.zig            # session end: keep the .debs of packages whose files were not all saved
     end.zig             # session end: meta.json `packages` (diff + debs)
-    rb.zig              # rollback: dpkg locks, reinstall from debs/ (supervised: a part), dpkg checks, app-data and
-                        #   process reports
+    member.zig          # live path <-> .deb member (aliased dirs, diversions, hard links), a tar
+                        #   reader over `dpkg-deb --fsys-tarfile`: members hashed, staged as blobs
+    rb.zig              # rollback: dpkg locks, dpkg checks, unsaved package files (repair command),
+                        #   app-data and process reports
   sysctl/
     sysctl.zig          # /proc/sys keys and paths, value read and compare, snapshots (take, save, parse)
     plan.zig            # pure: what a rollback writes back (written keys, outside changes, D6), verdicts
@@ -715,7 +720,7 @@ they would test Docker rather than Hostgraph.
      `test/remote.sh` and the crash and boot tests use: any other build,
      releases included, refuses them with exit 2, `src/testhooks.zig`):
      `rollback --test-crash-at POINT[:N] [--test-crash-mode
-     kill|sysrq] [--test-crash-in-part]` (failpoints, `docs/rollback.md`
+     kill|sysrq]` (failpoints, `docs/rollback.md`
      -> Failpoints; also the boot split's `early-slow:MS`,
      `early-hang:N`, `boot-passphrase`; `--test-crash-at` may repeat);
      `recover --test-crash-at early-steps:N` (the boot split's early

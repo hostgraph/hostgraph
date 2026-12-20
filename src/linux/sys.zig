@@ -653,6 +653,49 @@ pub fn runCaptureCancel(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const 
     return .{ .status = status, .out = out[0..n], .timed_out = timed_out, .cancelled = cancelled };
 }
 
+/// Start `argv` in its own process group: stdin /dev/null, stdout into a
+/// pipe whose read end is returned (close-on-exec), stderr into
+/// `err_fd` (null: /dev/null). Reap it with waitStatus.
+pub fn spawnPipe(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, err_fd: ?fd_t) Error!struct { pid: i32, fd: fd_t } {
+    var p: [2]fd_t = undefined;
+    _ = try check(linux.syscall2(.pipe2, @intFromPtr(&p), O_CLOEXEC));
+    const pid = fork() catch |e| {
+        close(p[0]);
+        close(p[1]);
+        return e;
+    };
+    if (pid == 0) {
+        _ = linux.syscall2(.setpgid, 0, 0);
+        if (open("/dev/null", O_RDONLY | O_CLOEXEC, 0)) |n| {
+            _ = linux.syscall2(.dup2, @bitCast(@as(isize, n)), 0);
+        } else |_| {}
+        _ = linux.syscall2(.dup2, @bitCast(@as(isize, p[1])), 1);
+        if (err_fd) |f| {
+            _ = linux.syscall2(.dup2, @bitCast(@as(isize, f)), 2);
+        } else if (open("/dev/null", O_WRONLY | O_CLOEXEC, 0)) |n| {
+            _ = linux.syscall2(.dup2, @bitCast(@as(isize, n)), 2);
+        } else |_| {}
+        execve(argv[0].?, argv, envp) catch {};
+        exit(127);
+    }
+    _ = linux.syscall2(.setpgid, @bitCast(@as(isize, pid)), @bitCast(@as(isize, pid)));
+    close(p[1]);
+    return .{ .pid = pid, .fd = p[0] };
+}
+
+/// Wait for `pid`: its exit status, 128+signal when killed.
+pub fn waitStatus(pid: i32) Error!u8 {
+    var info: SigInfo = undefined;
+    while (true) {
+        waitid(P_PID, pid, &info, WEXITED) catch |e| {
+            if (last_errno == EINTR) continue;
+            return e;
+        };
+        break;
+    }
+    return if (info.code == 1) @intCast(info.status & 0xff) else @intCast(128 + @as(u32, @intCast(info.status & 0x7f)));
+}
+
 pub const PR_SET_NO_NEW_PRIVS = 38;
 pub const PR_SET_CHILD_SUBREAPER = 36;
 pub const PR_SET_PDEATHSIG = 1;

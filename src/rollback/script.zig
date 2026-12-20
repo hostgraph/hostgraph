@@ -315,10 +315,40 @@ const Gen = struct {
             try g.q(deb);
             try g.w(" PKS=");
             try g.q(sha);
-            try g.w("; }\n");
+            // Its unsaved files the plan takes from a kept .deb (D24).
+            var x: usize = 0;
+            for (g.p.steps) |st| if (st.ext) |k| {
+                if (std.mem.eql(u8, g.p.ext[k].pkg, name)) x += 1;
+            };
+            try g.print(" PKX={d}; }}\n", .{x});
             n += 1;
         };
         try g.print("NPK={d}\n", .{n});
+        // Members of kept .debs (D24): e_K sets EDEB (`debs/<file>` in the
+        // session's directory), EDSHA (its sha256), EDATA (the tar member
+        // whose bytes the file gets: a hard link's target), ESHA (their
+        // sha256), EPKG EVER.
+        for (g.p.ext, 0..) |e, k| {
+            const file = if (std.mem.startsWith(u8, e.deb, "debs/")) e.deb[5..] else "";
+            const deb_ok = file.len > 0 and std.mem.indexOfAny(u8, file, "/\n") == null and file[0] != '.';
+            const sha_ok = e.sha256.len == 64 and for (e.sha256) |ch| {
+                if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) break false;
+            } else true;
+            try g.print("e_{d}() {{ EDEB=", .{k});
+            try g.q(if (deb_ok) e.deb else "");
+            try g.w(" EDSHA=");
+            try g.q(e.deb_sha256);
+            try g.w(" EDATA=");
+            try g.q(e.data);
+            try g.w(" ESHA=");
+            try g.q(if (sha_ok) e.sha256 else "");
+            try g.w(" EPKG=");
+            try g.q(e.pkg);
+            try g.w(" EVER=");
+            try g.q(e.version);
+            try g.w("; }\n");
+        }
+        try g.print("NEXT={d}\n", .{g.p.ext.len});
         // Packages that had files before the session: a skipped file of
         // one gets the repair command.
         var c: usize = 0;
@@ -571,7 +601,8 @@ const Gen = struct {
         try g.w(
             \\
             \\# ------------------------------------------------------------ objects
-            \\# o_N: OK kind; OR 1 if its original state is recorded: OMODE OUID OGID
+            \\# o_N: OEXT the e_K of a package file from a kept .deb (D24); OK kind;
+            \\# OR 1 if its original state is recorded: OMODE OUID OGID
             \\# OSHA OSIZE ONL (link count) OLINK, OXA its xattrs (name=base64, sorted; OXAR 1 if
             \\# recorded, OXAN the names, OXAU names not readable then), OFL its
             \\# flags (lsattr letters; OFLR 1 if recorded), OPROJ, OAT/OMT atime and
@@ -879,16 +910,23 @@ const Gen = struct {
         try g.print("o_{d}() {{\n", .{i});
         // Original state.
         const orig = ob.original;
+        // A package file from a kept .deb (D24): the member's content,
+        // one name, the rest as recorded.
+        var ext: ?u32 = null;
+        for (g.p.steps) |st| if (st.ext != null and st.obj == i) {
+            ext = st.ext;
+        };
         try g.w("\t");
+        if (ext) |k| try g.print("OEXT={d} ", .{k}) else try g.w("OEXT= ");
         if (orig) |r| {
             try g.assign("OK", Value.str(r.get("kind")) orelse ob.kind, " ");
             try g.w("OR=1 ");
             try g.num("OMODE", r.get("mode"));
             try g.num("OUID", r.get("uid"));
             try g.num("OGID", r.get("gid"));
-            try g.assign("OSHA", Value.str(r.get("sha256")) orelse "", " ");
+            try g.assign("OSHA", if (ext) |k| g.p.ext[k].sha256 else Value.str(r.get("sha256")) orelse "", " ");
             try g.num("OSIZE", r.get("size"));
-            try g.num("ONL", r.get("nlink"));
+            if (ext != null) try g.w("ONL=1 ") else try g.num("ONL", r.get("nlink"));
             try g.assign("OLINK", Value.str(r.get("link")) orelse "", "\n\t");
             try g.xattrs(r);
             try g.flags("OFLR", "OFL", r);
