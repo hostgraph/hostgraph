@@ -11,6 +11,7 @@ const sys = @import("../linux/sys.zig");
 const dpkg = @import("dpkg.zig");
 const txpkg = @import("txpkg.zig");
 const debs = @import("debs.zig");
+const member = @import("member.zig");
 const model = @import("../rollback/model.zig");
 const planmod = @import("../rollback/plan.zig");
 const exec = @import("../rollback/exec.zig");
@@ -82,10 +83,15 @@ pub fn lock() LockResult {
 
 // ---------------------------------------------------------- owned paths
 
-fn readList(a: std.mem.Allocator, path: []const u8, set: *std.StringHashMapUnmanaged(void)) void {
+/// A list file's lines, each also as capture names it (`maps`: aliased
+/// directories, diversions before the session and now).
+fn readList(a: std.mem.Allocator, path: []const u8, set: *std.StringHashMapUnmanaged(void), maps: []const member.Map, pkg: []const u8) void {
     const text = view.readAll(a, path, 256 << 20) catch return;
     var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |line| if (line.len > 0) set.put(a, line, {}) catch return;
+    while (it.next()) |line| if (line.len > 0) {
+        set.put(a, line, {}) catch return;
+        for (maps) |mp| set.put(a, mp.liveOf(a, line, pkg) catch return, {}) catch return;
+    };
 }
 
 /// Every path a changed package owned before the session (its saved
@@ -93,19 +99,34 @@ fn readList(a: std.mem.Allocator, path: []const u8, set: *std.StringHashMapUnman
 /// package database as one unit.
 pub fn ownedPaths(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, changes: []const dpkg.Change) std.StringHashMapUnmanaged(void) {
     var set: std.StringHashMapUnmanaged(void) = .empty;
+    // The same live path <-> list line mapping as session end (D24):
+    // merged-/usr aliases, diversions before the session and now.
+    const aliases = member.liveAliases(a) catch &.{};
+    var maps: std.ArrayList(member.Map) = .empty;
+    if (view.readAll(a, "/var/lib/dpkg/diversions", 64 << 20)) |t| {
+        maps.append(a, .{ .aliases = aliases, .diversions = member.parseDiversions(a, t) catch &.{} }) catch {};
+    } else |_| maps.append(a, .{ .aliases = aliases }) catch {};
+    for (m.objs.items) |*o| {
+        if (o.origin != .pre or !std.mem.eql(u8, o.original_path, "/var/lib/dpkg/diversions")) continue;
+        const orig = o.original orelse continue;
+        const sha = Value.str(orig.get("sha256")) orelse continue;
+        if (sha.len < 3) continue;
+        const t = view.readAll(a, std.fmt.allocPrint(a, "{s}/undo/{s}/{s}", .{ txdir, sha[0..2], sha }) catch continue, 64 << 20) catch continue;
+        maps.append(a, .{ .aliases = aliases, .diversions = member.parseDiversions(a, t) catch &.{} }) catch {};
+    }
     for (changes) |c| {
         if (!dpkg.validName(c.name) or !dpkg.validArch(c.arch)) continue;
         for ([_][]const u8{
             std.fmt.allocPrint(a, "{s}{s}.list", .{ info_dir, c.name }) catch continue,
             std.fmt.allocPrint(a, "{s}{s}:{s}.list", .{ info_dir, c.name, c.arch }) catch continue,
         }) |lp| {
-            readList(a, lp, &set);
+            readList(a, lp, &set, maps.items, c.name);
             for (m.objs.items) |*o| {
                 if (o.origin != .pre or !std.mem.eql(u8, o.original_path, lp)) continue;
                 const orig = o.original orelse continue;
                 const sha = Value.str(orig.get("sha256")) orelse continue;
                 if (sha.len < 3) continue;
-                readList(a, std.fmt.allocPrint(a, "{s}/undo/{s}/{s}", .{ txdir, sha[0..2], sha }) catch continue, &set);
+                readList(a, std.fmt.allocPrint(a, "{s}/undo/{s}/{s}", .{ txdir, sha[0..2], sha }) catch continue, &set, maps.items, c.name);
             }
         }
     }
@@ -185,34 +206,50 @@ fn queryDiff(a: std.mem.Allocator, before: []const dpkg.Pkg, live: []const u8) !
 pub const Item = struct {
     pkg: dpkg.Pkg,
     path: []const u8,
+    /// Every path of it whose original was not saved (meta.json
+    /// `packages.debs[].paths`; `path` alone in older records).
+    paths: []const []const u8 = &.{},
+    /// Session end recorded the members of its .deb (D24).
+    has_members: bool = false,
     /// Absolute path of the kept .deb, and its recorded hash.
     deb: ?[]const u8 = null,
     sha256: ?[]const u8 = null,
 };
 
-/// A package file whose original was not saved and that no plan step
-/// takes from a kept .deb (D24): left as it is; the report names the
-/// command that repairs it.
+/// Package files whose original was not saved and for which the plan
+/// has no step taking them from a kept .deb (D24): left as they are; the
+/// report names them with the command that repairs them. A step that
+/// could not take one (skipped) is reported with the skipped files.
 pub const NotSaved = struct {
     item: Item,
+    paths: []const []const u8,
     detail: []const u8 = "",
 
     pub fn command(r: NotSaved, a: std.mem.Allocator) []const u8 {
         return std.fmt.allocPrint(a, "apt-get install --reinstall {s}={s}", .{ r.item.pkg.name, r.item.pkg.version }) catch "";
     }
+
+    /// "/a/b" or "/a/b, +2".
+    pub fn pathsText(r: NotSaved, a: std.mem.Allocator) []const u8 {
+        if (r.paths.len <= 1) return if (r.paths.len == 1) r.paths[0] else "";
+        return std.fmt.allocPrint(a, "{s}, +{d}", .{ r.paths[0], r.paths.len - 1 }) catch r.paths[0];
+    }
 };
 
-/// The items (one per package) none of whose unsaved files a step of `p`
-/// takes from a kept .deb.
-pub fn notSaved(a: std.mem.Allocator, its: []const Item, p: planmod.Plan) []NotSaved {
+/// Per package, its unsaved paths no step of `p` takes from a kept .deb.
+/// None for a rollback to a checkpoint (`--to`: such a path is a
+/// conflict there).
+pub fn notSaved(a: std.mem.Allocator, its: []const Item, p: planmod.Plan, to_checkpoint: bool) []NotSaved {
     var out: std.ArrayList(NotSaved) = .empty;
+    if (to_checkpoint) return out.items;
+    var covered: std.StringHashMapUnmanaged(void) = .empty;
+    for (p.steps) |s| if (s.ext != null) covered.put(a, s.path, {}) catch {};
     for (its) |it| {
-        const covered = for (p.steps) |s| {
-            if (s.ext) |x| if (std.mem.eql(u8, p.ext[x].pkg, it.pkg.name)) break true;
-        } else false;
-        if (covered) continue;
-        const detail: []const u8 = if (it.deb == null) "no .deb kept" else if (p.ext.len == 0) "the transaction records no members of its .debs (kept before D24)" else "";
-        out.append(a, .{ .item = it, .detail = detail }) catch {};
+        var left: std.ArrayList([]const u8) = .empty;
+        for (it.paths) |x| if (!covered.contains(x)) left.append(a, x) catch {};
+        if (left.items.len == 0) continue;
+        const detail: []const u8 = if (it.deb == null) "no .deb kept" else if (!it.has_members) "the session recorded no members of its .deb" else "";
+        out.append(a, .{ .item = it, .paths = left.items, .detail = detail }) catch {};
     }
     return out.items;
 }
@@ -230,7 +267,11 @@ pub fn items(a: std.mem.Allocator, txdir: []const u8, meta: Value, need: []const
                 .state = "installed",
             };
             if (!dpkg.validName(p.name) or !dpkg.validVersion(p.version) or !dpkg.validArch(p.arch)) continue;
-            var it = Item{ .pkg = p, .path = Value.str(d.get("path")) orelse "" };
+            var it = Item{ .pkg = p, .path = Value.str(d.get("path")) orelse "", .has_members = d.get("members") != null };
+            var ps: std.ArrayList([]const u8) = .empty;
+            if (d.get("paths")) |pv| if (pv == .array) for (pv.array) |x| if (Value.str(x)) |y| ps.append(a, y) catch {};
+            if (ps.items.len == 0) ps.append(a, it.path) catch {};
+            it.paths = ps.items;
             if (Value.str(d.get("deb"))) |rel| if (std.mem.startsWith(u8, rel, "debs/") and std.mem.indexOf(u8, rel, "/..") == null) {
                 it.deb = std.fmt.allocPrint(a, "{s}/{s}", .{ txdir, rel }) catch null;
                 it.sha256 = Value.str(d.get("sha256"));
@@ -241,7 +282,12 @@ pub fn items(a: std.mem.Allocator, txdir: []const u8, meta: Value, need: []const
     };
     for (need) |n| {
         if (!dpkg.validName(n.pkg.name) or !dpkg.validVersion(n.pkg.version) or !dpkg.validArch(n.pkg.arch)) continue;
-        var it = Item{ .pkg = n.pkg, .path = n.path };
+        var it = Item{ .pkg = n.pkg, .path = n.path, .paths = &.{} };
+        {
+            const ps = a.alloc([]const u8, @max(n.paths.len, 1)) catch continue;
+            if (n.paths.len == 0) ps[0] = n.path else for (n.paths, ps) |x, *y| y.* = x.path;
+            it.paths = ps;
+        }
         if (dpkg.debName(a, n.pkg)) |f| {
             const p = std.fmt.allocPrint(a, "{s}/{s}", .{ debs.archives, f }) catch "";
             if (p.len > 0 and debs.verify(a, p, n.pkg)) it.deb = p;
@@ -287,12 +333,16 @@ pub const Skipped = struct {
 pub fn skippedFiles(a: std.mem.Allocator, changes: []const dpkg.Change, skipped: []const []const u8) []Skipped {
     var out: std.ArrayList(Skipped) = .empty;
     if (skipped.len == 0) return out.items;
+    // The live list as the rollback put it back, through the mapping
+    // (aliases, the diversions it put back).
+    const dv = view.readAll(a, "/var/lib/dpkg/diversions", 64 << 20) catch "";
+    const maps = [_]member.Map{.{ .aliases = member.liveAliases(a) catch &.{}, .diversions = member.parseDiversions(a, dv) catch &.{} }};
     for (changes) |c| {
         const p = c.from orelse continue;
         if (!p.hasFiles() or !dpkg.validName(p.name) or !dpkg.validArch(p.arch) or !dpkg.validVersion(p.version)) continue;
         var set: std.StringHashMapUnmanaged(void) = .empty;
-        readList(a, std.fmt.allocPrint(a, "{s}{s}.list", .{ info_dir, p.name }) catch continue, &set);
-        readList(a, std.fmt.allocPrint(a, "{s}{s}:{s}.list", .{ info_dir, p.name, p.arch }) catch continue, &set);
+        readList(a, std.fmt.allocPrint(a, "{s}{s}.list", .{ info_dir, p.name }) catch continue, &set, &maps, p.name);
+        readList(a, std.fmt.allocPrint(a, "{s}{s}:{s}.list", .{ info_dir, p.name, p.arch }) catch continue, &set, &maps, p.name);
         var paths: std.ArrayList([]const u8) = .empty;
         for (skipped) |path| if (set.contains(path)) paths.append(a, path) catch {};
         if (paths.items.len > 0) out.append(a, .{ .pkg = p, .paths = paths.items }) catch {};

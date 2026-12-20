@@ -798,6 +798,12 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
         const pc = try txpkg.readChanges(a, pk);
         if (pc.len > 0) try o.line(&.{ "packages ", try fitMiddle(a, try safe(a, try txpkg.summary(a, pc, 3)), o.st.width - 9, o.st) });
     }
+    // A rollback's package files put back from kept .debs (D24).
+    if (mt.raw.get("from_package")) |fp| if (fp == .array and fp.array.len > 0) {
+        const first = Value.str(fp.array[0].get("path")) orelse "?";
+        const more = if (fp.array.len > 1) try std.fmt.allocPrint(a, ", +{d}", .{fp.array.len - 1}) else "";
+        try o.line(&.{ "from .deb", " ", try fitMiddle(a, try std.fmt.allocPrint(a, "{s}{s}: restored from the package archive (the original's content was not recorded)", .{ try safe(a, first), more }), o.st.width - 10, o.st) });
+    };
     if (m.finals.count() > 0) {
         try o.line(&.{"lines    counted against the files now (edited later: changed after the session)"});
     } else try o.line(&.{"lines    counted against the files as they are now"});

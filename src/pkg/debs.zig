@@ -73,6 +73,9 @@ pub const Kept = struct {
     pkg: dpkg.Pkg,
     path: []const u8,
     why: []const u8,
+    /// Every path of the package whose original was not saved (conffiles
+    /// left out); `path` when the analysis has no list.
+    paths: []const []const u8 = &.{},
     members: []const Member = &.{},
     /// `debs/<file>` relative to the transaction directory; null: none.
     deb: ?[]const u8 = null,
@@ -158,6 +161,11 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
     var stop: ?[]const u8 = if (ko.cache_only) "not in apt's archive cache (no download at boot)" else null;
     for (need) |n| {
         var k: Kept = .{ .pkg = n.pkg, .path = n.path, .why = n.why };
+        {
+            const ps = try a.alloc([]const u8, n.paths.len);
+            for (n.paths, ps) |x, *y| y.* = x.path;
+            k.paths = ps;
+        }
         defer {
             if (k.err) |e| if (ko.say) sys.stderrPrint("hostgraph: {s} {s}: no .deb kept ({s}): {s} cannot be put back if this is rolled back (to repair then: apt-get install --reinstall {s}={s})\n", .{ n.pkg.name, n.pkg.version, e, n.path, n.pkg.name, n.pkg.version });
             out.append(a, k) catch {};
@@ -176,7 +184,7 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
                 k.deb = try std.fmt.allocPrint(a, "debs/{s}", .{file});
                 k.sha256 = sha;
                 k.source = "archives";
-                try members(a, txdir, &k, n);
+                try members(a, txdir, &k, n, ko);
                 continue;
             }
         }
@@ -207,7 +215,7 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
                 k.deb = try std.fmt.allocPrint(a, "debs/{s}", .{file});
                 k.sha256 = sha;
                 k.source = "download";
-                try members(a, txdir, &k, n);
+                try members(a, txdir, &k, n, ko);
             } else k.err = "copy failed";
         } else if (r.cancelled) {
             k.err = "download cancelled: a rollback of the session started";
@@ -228,12 +236,30 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
     return out.toOwnedSlice(a);
 }
 
-/// The members of the kept .deb that `n`'s paths need, from one pass
-/// over it (every regular member hashed).
-fn members(a: std.mem.Allocator, txdir: []const u8, k: *Kept, n: txpkg.Need) error{OutOfMemory}!void {
+/// The members of the kept .deb that `n`'s paths need: one pass over it
+/// hashing those members; a second only for the targets of hard links
+/// among them (the target comes first in the archive, the link names it).
+fn members(a: std.mem.Allocator, txdir: []const u8, k: *Kept, n: txpkg.Need, ko: KeepOpts) error{OutOfMemory}!void {
     if (n.paths.len == 0) return;
     const deb = try std.fmt.allocPrint(a, "{s}/{s}", .{ txdir, k.deb.? });
-    const ps = try member.pass(a, deb, true, null, 120_000);
+    const cancel: ?sys.Cancel = if (ko.cancel_dir != null) .{ .ctx = @ptrCast(@constCast(&ko.cancel_dir.?)), .f = cancelled } else null;
+    var want: std.StringHashMapUnmanaged(void) = .empty;
+    for (n.paths) |np| try want.put(a, try member.memberName(a, np.line), {});
+    var ps = try member.pass(a, deb, &want, null, 120_000, cancel);
+    if (ps.err == null) {
+        var targets: std.StringHashMapUnmanaged(void) = .empty;
+        var it = want.keyIterator();
+        while (it.next()) |nm| if (ps.entries.get(nm.*)) |info| if (info.typ == '1') if (ps.entries.get(info.link)) |t| if (t.sha256 == null) {
+            try targets.put(a, info.link, {});
+        };
+        if (targets.count() > 0) {
+            const ps2 = try member.pass(a, deb, &targets, null, 120_000, cancel);
+            if (ps2.err != null) ps = ps2 else {
+                var ti = targets.keyIterator();
+                while (ti.next()) |nm| if (ps2.entries.get(nm.*)) |info| try ps.entries.put(a, nm.*, info);
+            }
+        }
+    }
     var out: std.ArrayList(Member) = .empty;
     for (n.paths) |np| {
         const name = try member.memberName(a, np.line);
@@ -284,6 +310,10 @@ pub fn writeKept(w: anytype, kept: []const Kept) !void {
         try w.fieldStr("version", k.pkg.version);
         try w.fieldStr("path", k.path);
         try w.fieldStr("why", k.why);
+        try w.key("paths");
+        try w.beginArray();
+        if (k.paths.len == 0) try w.str(k.path) else for (k.paths) |x| try w.str(x);
+        try w.endArray();
         try w.fieldOptStr("deb", k.deb);
         if (k.sha256) |*s| try w.fieldStr("sha256", s) else try w.fieldNull("sha256");
         try w.fieldOptStr("source", k.source);
@@ -321,6 +351,9 @@ pub fn readExt(a: std.mem.Allocator, meta: Value) []const planmod.Ext {
     if (arr != .array) return &.{};
     for (arr.array) |d| {
         const deb = Value.str(d.get("deb")) orelse continue;
+        // `debs/<file>`, nothing else: it is joined to the directory.
+        const file = if (std.mem.startsWith(u8, deb, "debs/")) deb[5..] else continue;
+        if (file.len == 0 or file[0] == '.' or std.mem.indexOfAny(u8, file, "/\n") != null) continue;
         const dsha = Value.str(d.get("sha256")) orelse continue;
         const ms = d.get("members") orelse continue;
         if (ms != .array) continue;

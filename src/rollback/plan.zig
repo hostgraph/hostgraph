@@ -247,6 +247,11 @@ const Builder = struct {
     /// Paths where the replay left a session object because the original
     /// there could not be put back (it stays): the object.
     kept_at: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Objects taken from a kept .deb: the names the replay found them at
+    /// (each of a hard link's names gets its own step), and the member
+    /// recorded for a path.
+    ext_names: std.AutoHashMapUnmanaged(u32, std.ArrayList([]const u8)) = .empty,
+    ext_by_path: std.StringHashMapUnmanaged(u32) = .empty,
 
     fn set(b: *Builder, p: []const u8, o: u32) !void {
         const g = try b.cur.getOrPut(b.a, p);
@@ -434,7 +439,10 @@ const Builder = struct {
             .create, .mkdir, .symlink => try b.undoCreate(e, o),
             .link => {
                 if (e.raw.get("id") == null) return b.undoCreate(e, o); // O_TMPFILE
-                // A name the session added to an existing object.
+                // A name the session added to an existing object (dpkg's
+                // `.dpkg-tmp` backup): not one of its names before the
+                // session, no step from the package archive for it.
+                b.dropExt(o, path);
                 if (!try b.mayRemoveCreated(path, e.seq)) return b.leave(path, e.step, .class, pathclass.classify(path).name());
                 if (b.cur.get(path) != null) {
                     try b.needName(path, &.{});
@@ -444,8 +452,10 @@ const Builder = struct {
             },
             .unlink, .rmdir => {
                 if (ob.origin == .created) return;
-                if (!try b.mayRestore(o, e.step) or !try b.haveOriginal(o, e.step, true))
+                if (!try b.mayRestore(o, e.step) or !try b.haveOriginal(o, e.step, true)) {
+                    try b.noteExt(o, path);
                     return b.add(.{ .kind = .keep, .path = path, .obj = o, .of = e.seq, .step = e.step });
+                }
                 // Only a step that puts the original back needs the name.
                 try b.needName(path, &.{});
                 if (b.displaceable(path, o)) |x| {
@@ -500,6 +510,7 @@ const Builder = struct {
                 const rb = m.obj(r);
                 if (rb.origin == .created) return; // the session destroyed its own object
                 if (!try b.mayRestore(r, e.step) or !try b.haveOriginal(r, e.step, true)) {
+                    try b.noteExt(r, to);
                     // The session's object stays where the original was.
                     if (!back and b.cur.get(to) == o) {
                         b.clear(to);
@@ -567,7 +578,10 @@ const Builder = struct {
             // log names) still hold the session's object.
             const p = (if (b.recreated[o]) b.anyName(o, &b.fresh) else b.where[o]) orelse continue;
             if (!try b.mayRestore(o, ob.first_step)) continue;
-            if (!try b.haveOriginal(o, ob.first_step, false)) continue;
+            if (!try b.haveOriginal(o, ob.first_step, false)) {
+                try b.noteExt(o, p);
+                continue;
+            }
             const s = Step{ .kind = .restore, .path = p, .obj = o, .of = ob.first_seq, .step = ob.first_step, .late = true, .held = ob.held };
             if (std.mem.eql(u8, ob.kind, "dir")) try dirs.append(b.a, s) else try files.append(b.a, s);
         }
@@ -636,35 +650,64 @@ const Builder = struct {
         }
     }
 
-    /// Package files put back from a kept .deb (D24): one step per object
-    /// at its start path, after every other content step and before the
-    /// directory times. What the replay left there decides the step: the
-    /// session's object that took its place (replace), nothing
-    /// (recreate), or the original itself, written in place (restore,
-    /// through a temp name all the same). Anything else there, or other
-    /// names of it: not put back.
+    /// A name the replay found an object taken from a kept .deb at.
+    fn noteExt(b: *Builder, o: u32, path: []const u8) !void {
+        if (b.ext_of.len == 0 or b.ext_of[o] == null) return;
+        const gop = try b.ext_names.getOrPut(b.a, o);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        for (gop.value_ptr.items) |x| if (std.mem.eql(u8, x, path)) return;
+        try gop.value_ptr.append(b.a, path);
+    }
+
+    /// The replay runs backwards: a name noted at its unlink that a
+    /// `link` earlier in the session made is not the object's before it.
+    fn dropExt(b: *Builder, o: u32, path: []const u8) void {
+        const l = b.ext_names.getPtr(o) orelse return;
+        for (l.items, 0..) |x, k| if (std.mem.eql(u8, x, path)) {
+            _ = l.orderedRemove(k);
+            return;
+        };
+    }
+
+    /// Package files put back from a kept .deb (D24): one step per name
+    /// the object had (a hard link's names are copies afterwards), after
+    /// every other content step and before the directory times. What the
+    /// replay left at a name decides the step: the session's object that
+    /// took its place (replace), nothing (recreate), or the original
+    /// itself with no other name, changed in place (restore, through a
+    /// temp name all the same). Anything else there, other names, or a
+    /// name with no member recorded: not put back (left, reported).
     fn extSteps(b: *Builder) !void {
         var more: std.ArrayList(Step) = .empty;
         for (b.ext_of, 0..) |eo, i| {
-            const idx = eo orelse continue;
+            if (eo == null) continue;
             const o: u32 = @intCast(i);
             const ob = b.m.obj(o);
-            const p = ob.original_path;
             if (!try b.mayRestore(o, ob.first_step)) continue;
             const r = ob.uncaptured orelse "";
-            var st = Step{ .kind = .recreate, .path = p, .obj = o, .of = ob.first_seq, .step = ob.first_step, .late = true, .ext = idx };
-            if (b.kept_at.get(p)) |x| {
-                st.kind = .replace;
-                st.displaces = x;
-            } else if (b.cur.get(p)) |x| {
-                if (x != o or b.nnames[o] != 1) {
-                    try b.leaveObj(p, ob.first_step, .uncaptured, try std.fmt.allocPrint(b.a, "{s}; not put back from the package archive: {s}", .{ r, if (x != o) "another object is at its path" else "it has other names" }), o);
+            const noted: []const []const u8 = if (b.ext_names.get(o)) |l| l.items else &.{};
+            const names: []const []const u8 = if (noted.len > 0) noted else &.{ob.original_path};
+            var placed = false;
+            for (names) |p| {
+                const idx = b.ext_by_path.get(p) orelse {
+                    try b.leaveObj(p, ob.first_step, .uncaptured, try std.fmt.allocPrint(b.a, "{s}; not put back from the package archive: no member of the kept .deb for this name", .{r}), o);
                     continue;
+                };
+                var st = Step{ .kind = .recreate, .path = p, .obj = o, .of = ob.first_seq, .step = ob.first_step, .late = true, .ext = idx };
+                if (b.kept_at.get(p)) |x| {
+                    st.kind = .replace;
+                    st.displaces = x;
+                } else if (b.cur.get(p)) |x| {
+                    if (x != o or b.nnames[o] != 1 or names.len != 1) {
+                        try b.leaveObj(p, ob.first_step, .uncaptured, try std.fmt.allocPrint(b.a, "{s}; not put back from the package archive: {s}", .{ r, if (x != o) "another object is at its path" else "it has other names" }), o);
+                        continue;
+                    }
+                    st.kind = .restore;
                 }
-                st.kind = .restore;
+                if (!placed) b.where[o] = p;
+                placed = true;
+                try more.append(b.a, st);
             }
-            b.where[o] = p;
-            try more.append(b.a, st);
         }
         if (more.items.len == 0) return;
         std.mem.sort(Step, more.items, {}, byPath);
@@ -882,6 +925,7 @@ fn pass(m: *Model, stay: []const bool, opts: Options) Error!Pass {
         @memset(b.not_pkg, false);
         var by: std.StringHashMapUnmanaged(u32) = .empty;
         for (opts.ext, 0..) |x, k| try by.put(al, x.path, @intCast(k));
+        b.ext_by_path = by;
         for (m.objs.items, 0..) |ob, k| {
             if (ob.origin != .pre or ob.uncaptured == null or !std.mem.eql(u8, ob.kind, "file")) continue;
             const orig = ob.original orelse continue;
@@ -1949,4 +1993,70 @@ test "plan --to: the checkpoint's state, held files marked, unsaved states refus
     const pf = try plan(f, .{});
     for (pf.steps) |st| try t.expect(st.refused == null and !st.held);
     try t.expectEqual(@as(usize, 1), pf.left.len);
+}
+
+fn planTextExt(t: anytype, log: []const u8, ext: []const Ext) ![]const u8 {
+    const m = try model.loadRange(t.allocator, model.test_meta, log, .{});
+    defer m.deinit();
+    const p = try plan(m, .{ .ext = ext });
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(t.allocator);
+    const zone = tz.Zone.utc;
+    try body(&out, t.allocator, m, p, null, &zone);
+    return std.heap.page_allocator.dupe(u8, out.items);
+}
+
+fn testExt(path: []const u8, size: u64, mtime: []const u8) Ext {
+    return .{ .path = path, .pkg = "p", .version = "1.0", .deb = "debs/p_1.0_all.deb", .deb_sha256 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", .member = path, .data = path, .sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .size = size, .mtime = mtime };
+}
+
+test "plan: package files from a kept .deb (D24): dpkg's replace, a purge, not the package's version, hard links" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = TestLog{ .a = a };
+    const bef = "{\"kind\":\"file\",\"mode\":420,\"uid\":0,\"gid\":0,\"size\":9,\"nlink\":2,\"ino\":1001,\"mtime\":\"5.000000000\"}";
+    // dpkg over /e/p/big (object 1, not saved): backup link, new file,
+    // rename over, backup removed.
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"link\",\"path\":\"/e/p/big.dpkg-tmp\",\"target\":\"/e/p/big\",\"id\":{s},\"before\":null,\"after\":null", .{try l.id(1, "file")}));
+    const cseq = l.seq;
+    try createEv(&l, 1, "/e/p/big.dpkg-new", 10);
+    const useq = l.seq;
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"uncaptured\",\"for\":\"rename\",\"path\":\"/e/p/big\",\"reason\":\"size 9 exceeds --max-copy-size 1\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), bef }));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/p/big.dpkg-new\",\"to\":\"/e/p/big\",\"id\":{s},\"prior\":{d},\"to_prior\":{d},\"to_id\":{s},\"before\":null,\"after\":null", .{ try l.id(10, "file"), cseq, useq, try l.id(1, "file") }));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"/e/p/big.dpkg-tmp\",\"id\":{s},\"prior\":{d},\"before\":null,\"after\":null", .{ try l.id(1, "file"), useq }));
+    // A purge: /e/p/gone (object 2) and the two names of object 3.
+    for ([_][]const u8{ "/e/p/gone", "/e/p/h1", "/e/p/h2" }, [_]u32{ 2, 3, 3 }) |p, n| {
+        try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"uncaptured\",\"for\":\"unlink\",\"path\":\"{s}\",\"reason\":\"size 9 exceeds --max-copy-size 1\",\"id\":{s},\"before\":{s},\"after\":null", .{ p, try l.id(n, "file"), bef }));
+        try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"{s}\",\"id\":{s},\"prior\":{d},\"before\":null,\"after\":null", .{ p, try l.id(n, "file"), l.seq - 1 }));
+    }
+    try finalEvs(&l, &.{ .{ "/e/p/big", "10", "file" }, .{ "/e/p/big.dpkg-new", "", "" }, .{ "/e/p/big.dpkg-tmp", "", "" }, .{ "/e/p/gone", "", "" }, .{ "/e/p/h1", "", "" }, .{ "/e/p/h2", "", "" } });
+    const ext = [_]Ext{
+        testExt("/e/p/big", 9, "5.000000000"),
+        // Another mtime than the original's: not the package's version.
+        testExt("/e/p/gone", 9, "6.000000000"),
+        testExt("/e/p/h1", 9, "5.000000000"),
+        testExt("/e/p/h2", 9, "5.000000000"),
+    };
+    const txt = try planTextExt(t, l.buf.items, &ext);
+    defer std.heap.page_allocator.free(txt);
+    errdefer std.debug.print("{s}\n", .{txt});
+    const has = struct {
+        fn f(s: []const u8, x: []const u8) !usize {
+            return std.mem.indexOf(u8, s, x) orelse error.TestExpectedEqual;
+        }
+    }.f;
+    const big = try has(txt, "  replace   /e/p/big  (original back, the session's file goes)  (from the package archive: p 1.0)\n");
+    // Each name of a hard link gets its own step.
+    _ = try has(txt, "  recreate  /e/p/h1  (removed in the session)  (from the package archive: p 1.0)\n");
+    _ = try has(txt, "  recreate  /e/p/h2  (removed in the session)  (from the package archive: p 1.0)\n");
+    _ = try has(txt, "  /e/p/gone  (the original was not the package's version; not restored: size 9 exceeds --max-copy-size 1, and its size or mtime differ from the kept .deb's)\n");
+    // After the other content steps, before the directory times.
+    if (std.mem.indexOf(u8, txt, "  times ")) |ti| try t.expect(big < ti);
+    try t.expect(std.mem.indexOf(u8, txt, "/e/p/gone  (removed") == null);
+    // dpkg's backup name is the session's, not the object's before it.
+    try t.expect(std.mem.indexOf(u8, txt, "big.dpkg-tmp  (original not saved") == null);
+    // The list apart.
+    _ = try has(txt, "to be restored from the package archive (the original's content was not recorded; size and mtime match the package's):\n  /e/p/big  (p 1.0)\n  /e/p/h1  (p 1.0)\n  /e/p/h2  (p 1.0)\n");
 }

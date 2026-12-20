@@ -338,10 +338,12 @@ pub const Stage = struct {
 
 const env = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C" };
 
-/// One pass over `deb`'s data (`dpkg-deb --fsys-tarfile`): every regular
-/// member's size, mtime and (`hash_all`) sha256; with `stage`, the
-/// wanted members written as blobs when their bytes have the wanted hash.
-pub fn pass(a: std.mem.Allocator, deb: []const u8, hash_all: bool, stage: ?Stage, timeout_ms: u64) error{OutOfMemory}!Pass {
+/// One pass over `deb`'s data (`dpkg-deb --fsys-tarfile`): every
+/// member's size and mtime, the sha256 of the regular members named in
+/// `hash`; with `stage`, the wanted members written as blobs when their
+/// bytes have the wanted hash. Stops after `timeout_ms`, or when `cancel`
+/// says so (checked per entry and per 1 MiB read).
+pub fn pass(a: std.mem.Allocator, deb: []const u8, hash: ?*const std.StringHashMapUnmanaged(void), stage: ?Stage, timeout_ms: u64, cancel: ?sys.Cancel) error{OutOfMemory}!Pass {
     var r: Pass = .{};
     const dz = try a.dupeSentinel(u8, deb, 0);
     const errfd = sys.memfdCreate("dpkg-deb-stderr") catch null;
@@ -363,13 +365,11 @@ pub fn pass(a: std.mem.Allocator, deb: []const u8, hash_all: bool, stage: ?Stage
                 error.OutOfMemory => return error.OutOfMemory,
             };
             const e = maybe orelse break :walk null;
-            if (timeout_ms > 0) {
-                const now = sys.clockMonotonic();
-                if (@as(u64, @intCast(now.sec - t0.sec)) * 1000 > timeout_ms) break :walk "dpkg-deb took too long";
-            }
+            if (stopWhy(t0, timeout_ms, cancel)) |why| break :walk why;
             var info = Info{ .size = e.size, .mtime_s = e.mtime_s, .mtime_ns = e.mtime_ns, .typ = e.typ, .link = e.link };
             const want: ?[64]u8 = if (stage) |s| s.want.get(e.name) else null;
-            if (e.isFile() and (hash_all or want != null)) {
+            const hashed = if (hash) |hs| hs.contains(e.name) else false;
+            if (e.isFile() and (hashed or want != null)) {
                 var h = Sha256.init(.{});
                 var tmp: ?[:0]u8 = null;
                 var out: ?sys.fd_t = null;
@@ -393,6 +393,13 @@ pub fn pass(a: std.mem.Allocator, deb: []const u8, hash_all: bool, stage: ?Stage
                         };
                     };
                     if (n == 0) break;
+                    if (stopWhy(t0, timeout_ms, cancel)) |why| {
+                        if (out) |o| {
+                            sys.close(o);
+                            sys.unlinkat(stage.?.dirfd, tmp.?, 0) catch {};
+                        }
+                        break :walk why;
+                    }
                     h.update(dbuf[0..n]);
                     if (out) |o| sys.writeAll(o, dbuf[0..n]) catch {
                         r.write_errno = sys.last_errno;
@@ -454,6 +461,18 @@ pub fn pass(a: std.mem.Allocator, deb: []const u8, hash_all: bool, stage: ?Stage
     r.err = walk_err;
     if (r.err == null and r.status != 0) r.err = if (r.status == 127) "dpkg-deb is missing" else try std.fmt.allocPrint(a, "dpkg-deb failed (exit {d})", .{r.status});
     return r;
+}
+
+pub const cancelled_why = "cancelled: a rollback of the session started";
+
+fn stopWhy(t0: sys.timespec, timeout_ms: u64, cancel: ?sys.Cancel) ?[]const u8 {
+    if (cancel) |c| if (c.f(c.ctx)) return cancelled_why;
+    if (timeout_ms > 0) {
+        const now = sys.clockMonotonic();
+        const ms = @as(i64, now.sec - t0.sec) * 1000 + @divTrunc(@as(i64, now.nsec) - @as(i64, t0.nsec), 1_000_000);
+        if (ms > timeout_ms) return "dpkg-deb took too long";
+    }
+    return null;
 }
 
 /// The sha256 of file `path` by our own read: null when it does not

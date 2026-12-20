@@ -194,6 +194,8 @@ const Gen = struct {
     o: Options,
     /// Start path -> objects (startAncestors).
     starts_at: ?std.StringHashMapUnmanaged(std.ArrayList(u32)) = null,
+    /// Object -> its member of a kept .deb (`Step.ext`).
+    ext_of: ?std.AutoHashMapUnmanaged(u32, u32) = null,
 
     fn w(g: *Gen, s: []const u8) !void {
         try g.out.appendSlice(g.gpa, s);
@@ -315,12 +317,27 @@ const Gen = struct {
             try g.q(deb);
             try g.w(" PKS=");
             try g.q(sha);
-            // Its unsaved files the plan takes from a kept .deb (D24).
-            var x: usize = 0;
-            for (g.p.steps) |st| if (st.ext) |k| {
-                if (std.mem.eql(u8, g.p.ext[k].pkg, name)) x += 1;
-            };
-            try g.print(" PKX={d}; }}\n", .{x});
+            // Its unsaved paths no step takes from a kept .deb (D24):
+            // PKU how many, PKU1 the first; PKM 1 if session end recorded
+            // the members of its .deb. None for --to (conflicts there).
+            var nu: usize = 0;
+            var first: []const u8 = "";
+            if (g.m.range.after == null) {
+                var ps: std.ArrayList([]const u8) = .empty;
+                if (d.get("paths")) |pv| if (pv == .array) for (pv.array) |x| if (Value.str(x)) |y| try ps.append(g.a, y);
+                if (ps.items.len == 0) try ps.append(g.a, path);
+                for (ps.items) |x| {
+                    const cov = for (g.p.steps) |st| {
+                        if (st.ext != null and std.mem.eql(u8, st.path, x)) break true;
+                    } else false;
+                    if (cov or std.mem.indexOfScalar(u8, x, '\n') != null) continue;
+                    if (nu == 0) first = x;
+                    nu += 1;
+                }
+            }
+            try g.print(" PKU={d} PKU1=", .{nu});
+            try g.q(first);
+            try g.print(" PKM={d}; }}\n", .{@intFromBool(d.get("members") != null)});
             n += 1;
         };
         try g.print("NPK={d}\n", .{n});
@@ -912,10 +929,12 @@ const Gen = struct {
         const orig = ob.original;
         // A package file from a kept .deb (D24): the member's content,
         // one name, the rest as recorded.
-        var ext: ?u32 = null;
-        for (g.p.steps) |st| if (st.ext != null and st.obj == i) {
-            ext = st.ext;
-        };
+        if (g.ext_of == null) {
+            var mp: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+            for (g.p.steps) |st| if (st.ext) |k| try mp.put(g.a, st.obj, k);
+            g.ext_of = mp;
+        }
+        const ext: ?u32 = g.ext_of.?.get(i);
         try g.w("\t");
         if (ext) |k| try g.print("OEXT={d} ", .{k}) else try g.w("OEXT= ");
         if (orig) |r| {

@@ -104,14 +104,26 @@ pub fn analyze(a: std.mem.Allocator, m: *const model.Model, blobs: Blobs, lv: Li
         const list = try ownedPaths(a, m, blobs, from, mp) orelse continue;
         var paths: std.ArrayList(NeedPath) = .empty;
         var first: ?NeedPath = null;
-        for (m.objs.items) |*o| {
-            const why = o.uncaptured orelse continue;
-            if (o.origin != .pre) continue;
-            const line = list.get(o.original_path) orelse continue;
-            const np = NeedPath{ .path = o.original_path, .line = line, .why = why };
-            if (first == null) first = np;
-            if (from.isConffile(line)) continue;
-            try paths.append(a, np);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        // Every name of an object whose original was not saved that the
+        // package lists: its first name, and the others the log names it
+        // by (a hard link's; dpkg's `.dpkg-tmp` is in no list).
+        const Add = struct {
+            fn f(al: std.mem.Allocator, lst: *const std.StringHashMapUnmanaged([]const u8), fr: dpkg.Pkg, o: *const model.Obj, path: []const u8, sn: *std.StringHashMapUnmanaged(void), out: *std.ArrayList(NeedPath), fst: *?NeedPath) !void {
+                const why = o.uncaptured orelse return;
+                if (o.origin != .pre) return;
+                const line = lst.get(path) orelse return;
+                if ((try sn.getOrPut(al, path)).found_existing) return;
+                const np = NeedPath{ .path = path, .line = line, .why = why };
+                if (fst.* == null) fst.* = np;
+                if (fr.isConffile(line)) return;
+                try out.append(al, np);
+            }
+        };
+        for (m.objs.items) |*o| try Add.f(a, &list, from, o, o.original_path, &seen, &paths, &first);
+        for (m.events) |*e| {
+            if (e.obj) |o| if (e.path) |p| try Add.f(a, &list, from, m.obj(o), p, &seen, &paths, &first);
+            if (e.to_obj) |o| if (e.to) |p| try Add.f(a, &list, from, m.obj(o), p, &seen, &paths, &first);
         }
         const f = first orelse continue;
         try need.append(a, .{ .pkg = from, .path = f.path, .why = f.why, .paths = paths.items });

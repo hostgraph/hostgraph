@@ -1622,7 +1622,7 @@ ext_stage() {
 		if [ -f "$_es_f" ] && [ ! -L "$_es_f" ]; then
 			_es_x=$(sha256sum < "$_es_f" 2>/dev/null) || { eval "EX_FAIL_$ESHA=1 EX_WHY_$ESHA=\"reading the staged member failed\""; continue; }
 			if [ "${_es_x%% *}" = "$ESHA" ]; then
-				syncp "$_es_f" && mv -f -T -- "$_es_f" "$ETX/members/$ESHA" 2>/dev/null ||
+				chmod 600 -- "$_es_f" 2>/dev/null && syncp "$_es_f" && mv -f -T -- "$_es_f" "$ETX/members/$ESHA" 2>/dev/null ||
 					eval "EX_FAIL_$ESHA=1 EX_WHY_$ESHA=\"cannot stage \$ETX/members/\$ESHA\""
 			else
 				eval "EX_WHY_$ESHA=\"not put back from the package archive: the extracted bytes of \$EDATA differ from the recorded sha256\""
@@ -3120,8 +3120,8 @@ dpkg_busy() {
 }
 
 # pkg_after: after the files, package files whose original was not saved
-# and that no step takes from a kept .deb (D24): left, with the command
-# that repairs them; then dpkg --audit. PK_BAD: something is not as
+# and that no step takes from a kept .deb (D24; PKU, per path): left,
+# with the command that repairs them; then dpkg --audit. PK_BAD: something is not as
 # before the session.
 pkg_after() {
 	command -v dpkg > /dev/null 2>&1 || return 0
@@ -3129,10 +3129,11 @@ pkg_after() {
 	while [ $_pk_n -lt "$NPK" ]; do
 		pk_$_pk_n
 		_pk_n=$((_pk_n + 1))
-		[ "$PKX" -gt 0 ] && continue
-		_pk_w=
-		if [ -z "$PKD" ]; then _pk_w="; no .deb kept"; elif [ "$NEXT" = 0 ]; then _pk_w="; the transaction records no members of its .debs (kept before D24)"; fi
-		say "packages: $PKN $PKV: $PKP not put back (its original was not saved$_pk_w); to repair: apt-get install --reinstall $PKN=$PKV"
+		[ "$PKU" -gt 0 ] || continue
+		_pk_w= _pk_m=
+		if [ -z "$PKD" ]; then _pk_w="; no .deb kept"; elif [ "$PKM" = 0 ]; then _pk_w="; the session recorded no members of its .deb"; fi
+		[ "$PKU" -gt 1 ] && _pk_m=", +$((PKU - 1))"
+		say "packages: $PKN $PKV: $PKU1$_pk_m not put back (its original was not saved$_pk_w); to repair: apt-get install --reinstall $PKN=$PKV"
 		PK_BAD=1
 	done
 	pkg_skipped

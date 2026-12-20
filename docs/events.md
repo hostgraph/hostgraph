@@ -806,7 +806,8 @@ after, null when not known to dpkg then) with `from_state` / `to_state`
 not all saved (an `uncaptured` original of a path the package listed
 before the session, e.g. over `--max-copy-size`), one entry per package:
 `name`, `arch`, `version` (before the session), `path` and `why` (the
-first such path and why it was not saved), `deb` (`debs/<file>` in this
+first such path and why it was not saved), `paths` (every such path,
+each name of a hard link, conffiles included), `deb` (`debs/<file>` in this
 directory, or null), `sha256` of that file, `source` (`archives`: copied
 from `/var/cache/apt/archives`, matched by name, version and
 architecture and checked with `dpkg-deb -f`; `download`: fetched with
@@ -817,8 +818,9 @@ rollback that found the supervisor still in session end wrote
 `rollback-started` in this directory, which cancels the downloads).
 With a `deb`, `members` lists what a rollback can take from it (D24),
 one object per path whose original was not saved (every such path of
-the package, not only the first; conffiles excluded): `path` (the live
-path), `member` (its name in the .deb's data tar, `./usr/...`: the
+the package, not only the first, every name of a hard link; conffiles
+excluded): `path` (the live path, as capture names it: through the
+diversions before the session and the merged-/usr aliases), `member` (its name in the .deb's data tar, `./usr/...`: the
 path dpkg lists, before diversions and aliased directories), `data`
 (the member whose bytes it has: itself, or a hard link's target),
 `sha256` and `size` of those bytes, `mtime` (`"SEC.NSEC"`, as event
@@ -860,12 +862,15 @@ seen), `status` (`running`, then `finished`: done and verified,
 `incomplete`: steps skipped or verification failed, `interrupted`: an
 error stopped it, rerun to resume) with `end` and `exit_code`,
 `summary` (`steps`, `ran`, `done` (found already done), `skipped`,
-`failed`, `verified`, `mismatches`), `packages` (a rollback of package
+`failed`, `verified`, `mismatches`), `from_package` (package files the
+rollback put back from a kept .deb's member, D24: `path`, `package`,
+`version`, `sha256` of the member; what `show` lists as "restored from
+the package archive"; written by the binary only), `packages` (a rollback of package
 changes, after its file steps: `changes` as in the session,
 `not_saved`: one object per package with files whose original was not
 saved that no step took from a kept .deb, with `name`, `arch`,
-`version`, `path` (the first), `detail` (e.g. "no .deb kept") and
-`command` (the repair, by hand); `skipped`: one
+`version`, `path` (the first), `paths` (every such path), `detail`
+(e.g. "no .deb kept") and `command` (the repair, by hand); `skipped`: one
 object per package with files the rollback skipped (conflicts), with
 `name`, `arch`, `version` (before the session), `paths` and `command`;
 `dpkg_query`

@@ -946,7 +946,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     const net_todo = np.todo() > 0;
     const sysctl_todo = sp.todo() > 0 or net_todo;
     // Network objects outside a conflict's table run with --skip-conflicts.
-    const nothing = lo == null and todo == 0 and unfinished == null and ((pkgrb.notSaved(a, pk_items, p).len == 0 and !units_todo and !sysctl_todo) or (conflicts > 0 and !(net_todo and o.mode != .stop)));
+    const nothing = lo == null and todo == 0 and unfinished == null and ((pkgrb.notSaved(a, pk_items, p, m.range.after != null).len == 0 and !units_todo and !sysctl_todo) or (conflicts > 0 and !(net_todo and o.mode != .stop)));
     // With leftovers (step 3) conflicts are judged twice. Before the stop
     // (now), provisionally: one that no process still running can have
     // caused stops the rollback with nothing stopped; one that such a
@@ -1470,10 +1470,10 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
     // from a kept .deb (D24: no member recorded): left as they are, with
     // the command that repairs them. A step that could not take one is
     // among the skipped files above.
-    const ns: []pkgrb.NotSaved = if (skipped_pkgs) &.{} else pkgrb.notSaved(a, its, p);
+    const ns: []pkgrb.NotSaved = if (skipped_pkgs) &.{} else pkgrb.notSaved(a, its, p, m.range.after != null);
     for (ns) |q| {
         ok = false;
-        txt.print(a, "packages: {s} {s}: {s} not put back (its original was not saved{s}{s}); to repair: {s}\n", .{ q.item.pkg.name, q.item.pkg.version, q.item.path, if (q.detail.len > 0) "; " else "", q.detail, q.command(a) }) catch {};
+        txt.print(a, "packages: {s} {s}: {s} not put back (its original was not saved{s}{s}); to repair: {s}\n", .{ q.item.pkg.name, q.item.pkg.version, q.pathsText(a), if (q.detail.len > 0) "; " else "", q.detail, q.command(a) }) catch {};
     }
     const ck = if (skipped_pkgs) pkgrb.Check{} else pkgrb.check(a, x.before, x.changes orelse &.{}, &not_back);
     if (ck.query) |q| {
@@ -1509,7 +1509,10 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
             w.fieldStr("name", q.item.pkg.name) catch break :blk;
             w.fieldStr("arch", q.item.pkg.arch) catch break :blk;
             w.fieldStr("version", q.item.pkg.version) catch break :blk;
-            w.fieldStr("path", q.item.path) catch break :blk;
+            w.key("paths") catch break :blk;
+            w.beginArray() catch break :blk;
+            for (q.paths) |qp| w.str(qp) catch break :blk;
+            w.endArray() catch break :blk;
             w.fieldStr("detail", q.detail) catch break :blk;
             w.fieldStr("command", q.command(a)) catch break :blk;
             w.endObject() catch break :blk;
@@ -1566,8 +1569,8 @@ fn packagesHeader(txt: *std.ArrayList(u8), a: std.mem.Allocator, m: *const model
     if (x.changes) |ch| {
         if (ch.len > 0) txt.print(a, "  packages: {s}: back as {s}\n", .{ txpkg.summary(a, ch, 3) catch "", base(a, m) }) catch {};
     } else txt.print(a, "  packages: the package database goes back as it was {s} (what changed is not known: no end state)\n", .{base(a, m)}) catch {};
-    for (pkgrb.notSaved(a, its, p)) |q| txt.print(a, "  packages: {s} {s}: {s} was not saved{s}{s}: the report gives the command to repair it\n", .{
-        q.item.pkg.name, q.item.pkg.version, q.item.path, if (q.detail.len > 0) "; " else "", q.detail,
+    for (pkgrb.notSaved(a, its, p, m.range.after != null)) |q| txt.print(a, "  packages: {s} {s}: {s} not saved{s}{s}: the report gives the command to repair it\n", .{
+        q.item.pkg.name, q.item.pkg.version, q.pathsText(a), if (q.detail.len > 0) "; " else "", q.detail,
     }) catch {};
 }
 
@@ -1760,6 +1763,9 @@ const MetaW = struct {
     exit_code: ?u8 = null,
     lg: ?*exec.Log = null,
     summary: ?Summary = null,
+    /// Package files put back from kept .debs (D24): `from_package`.
+    plan: ?planmod.Plan = null,
+    step_status: []const planmod.Status = &.{},
     hostname: []const u8 = "",
     os: []const u8 = "",
     kernel: []const u8 = "",
@@ -1940,6 +1946,27 @@ const MetaW = struct {
             inline for (comptime std.meta.fieldNames(Summary)) |f| try w.fieldInt(f, @field(s, f));
             try w.endObject();
         }
+        if (mw.plan) |p| if (mw.step_status.len == p.steps.len) {
+            // Restored from the package archive: the original's content
+            // was not recorded (D24).
+            var any = false;
+            for (p.steps, mw.step_status) |st, x| {
+                const k = st.ext orelse continue;
+                if (x.tag != .ran and x.tag != .forced and x.tag != .done) continue;
+                if (!any) {
+                    try w.key("from_package");
+                    try w.beginArray();
+                }
+                any = true;
+                try w.beginObject();
+                try w.fieldStr("path", st.path);
+                try w.fieldStr("package", p.ext[k].pkg);
+                try w.fieldStr("version", p.ext[k].version);
+                try w.fieldStr("sha256", p.ext[k].sha256);
+                try w.endObject();
+            }
+            if (any) try w.endArray();
+        };
         var devs: std.ArrayList(fsmap.Dev) = .empty;
         if (mw.lg) |lg| {
             var it = lg.devs.iterator();
@@ -2294,6 +2321,8 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     };
     if (code == EXIT_OK and (sum.skipped > 0 or mism.items.len > 0 or !pkg_ok or !up.ok or !sp.ok or netrb.exceptions(np))) code = EXIT_INCOMPLETE;
     mw.summary = sum;
+    mw.plan = p;
+    mw.step_status = r.status;
     // The late part (R2'): a boot in which the rollback changed something
     // ends in a reboot, at most two per rollback, when the machine is
     // known to come back by itself (R5); else a person is needed. A
@@ -2700,6 +2729,8 @@ fn earlyEnd(a: std.mem.Allocator, o: Opts, mw: *MetaW, p: planmod.Plan, r: *exec
     sum.verified = nver;
     sum.mismatches = mism.items.len;
     mw.summary = sum;
+    mw.plan = p;
+    mw.step_status = r.status;
     mw.units = unitsJson(a, up);
     if (wants) mw.reboot_state = "wanted";
     // rb_done and the other group-committed events of this part.

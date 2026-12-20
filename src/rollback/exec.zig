@@ -352,8 +352,9 @@ pub const Run = struct {
     }
 
     /// The early part (boot split): extraction steps, and the times and
-    /// flags of the directories they change and their own flags, wait for
-    /// the late part.
+    /// i/a flags set again on the directories they change and on their own
+    /// objects, wait for the late part (an `unflag` runs: other steps in
+    /// that directory need it).
     pub fn deferExt(r: *Run) !void {
         r.skip_ext = true;
         r.deferred = try r.a.alloc(bool, r.p.steps.len);
@@ -367,7 +368,8 @@ pub const Run = struct {
         if (objs.count() == 0) return;
         for (r.p.steps, 0..) |st, i| switch (st.kind) {
             .times => r.deferred[i] = dirs.contains(st.path),
-            .flag, .unflag => r.deferred[i] = dirs.contains(st.path) or objs.contains(st.obj),
+            .flag => r.deferred[i] = dirs.contains(st.path) or objs.contains(st.obj),
+            .unflag => {},
             else => r.deferred[i] = st.ext != null,
         };
     }
@@ -438,7 +440,7 @@ pub const Run = struct {
                 try want.put(a, x.data, h);
             }
             if (want.count() == 0) continue;
-            const ps = try member.pass(a, deb_path, false, .{ .dirfd = dfd, .want = &want }, 600_000);
+            const ps = try member.pass(a, deb_path, null, .{ .dirfd = dfd, .want = &want }, 600_000, null);
             for (mine.items) |i| {
                 const x = r.p.ext[r.p.steps[i].ext.?];
                 if (r.checkBlob(x.sha256)) |_| continue else |_| {}
