@@ -490,6 +490,9 @@ boot, in two parts (The boot split, below):
   and so is anything at that path that is not a root-owned regular file
   writable only by root. `bin/` is root's, mode 0755. Sessions cannot
   write beneath `/var/lib/hostgraph` (`docs/path-classes.md`).
+  `recover --install-unit` also writes `try`'s backstop units
+  (`hostgraph-try.service`, `hostgraph-try.timer`; never enabled, the
+  timer started only while a `try` is armed), as arming does.
 - Its output goes to the journal and the **console**. Both print
   `step N/M` about every 5 seconds while they work, so a long recovery
   is visible on the console.

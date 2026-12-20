@@ -325,7 +325,7 @@ hostgraph trace -- ./deploy.sh
 | `hostgraph show TX [--tree] [--all] [--json]` | What a session changed; `TX` is the full id, the short id or a unique prefix |
 | `hostgraph rollback TX [--to N\|LABEL] [--dry-run] [-v] [--skip-conflicts \| --force] [--no-units] [--json]` | Put the host back. Exit 3: conflicts, nothing changed; 4: done with exceptions |
 | `hostgraph rollback TX --script` | Write `TX`'s `rollback.sh` again (e.g. for a session that crashed) |
-| `hostgraph recover [--install-unit]` | Finish interrupted rollbacks (run at boot by `hostgraph-recover.service`); install that unit |
+| `hostgraph recover [--install-unit]` | Finish interrupted rollbacks (run at boot by `hostgraph-recover.service`); install that unit (and `try`'s backstop units) |
 | `hostgraph probe [--json]` | What this kernel supports |
 | `hostgraph --version` | Version, target and Zig version |
 

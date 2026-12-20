@@ -85,8 +85,8 @@ Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits.
 
 ## Half-done
 
-- **`try`** (step 5, second half), not committed since f1f8657; the
-  working tree holds:
+- **`try`** (step 5, second half), committed as intermediate work (A
+  and B not accepted; `try-bound` red):
   - committed before: `src/try/*`, `src/linux/sockdiag.zig`, `hostgraph
     try`, arming, `_watch`, `recover --armed`, `hostgraph confirm`;
   - **the decision** (`src/try/decision.zig`, `docs/try.md` -> The

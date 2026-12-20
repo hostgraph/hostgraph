@@ -144,8 +144,8 @@ for rnd in range(ROUNDS):
             die(f"round {rnd}: confirmed, but file {content!r}, rollbacks {rbs}, rolled_back {n['rolled_back']}")
         if "rolling back (unattended)" in j:
             die(f"round {rnd}: confirmed, but the watcher's journal has a rollback:\n{j}")
-        if "was confirmed at" in j and ("was confirmed at " + d["ts"]) not in j:
-            die(f"round {rnd}: the watcher's journal names another decision than {d['ts']}:\n{j}")
+        if ("was confirmed at " + d["ts"]) not in j:
+            die(f"round {rnd}: the watcher's journal does not say it was confirmed at {d['ts']}:\n{j}")
         bias_ms += 8
     else:
         if cf.returncode == 0 or "too late" not in cout:
