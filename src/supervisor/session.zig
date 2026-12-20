@@ -1038,10 +1038,11 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     // .debs of those whose files were not all saved. After `finished`: a
     // crash here loses only what show and rollback compute again.
     // A download is cancelled once a rollback has stopped the session
-    // (`stopped`): a `try`'s deadline does not wait for it.
+    // or started (`stopped`, `rollback-started`): a `try`'s deadline does
+    // not wait for it.
     var spb: [4200]u8 = undefined;
-    const stopped_path = sys.bufPrintZ(&spb, "{s}/tx/{s}/stopped", .{ opts.state_dir, tx.id });
-    if (pkgend.packagesJson(gpa, opts.state_dir, tx.id, .{ .apt_config = opts.test_apt_config, .cancel_path = stopped_path })) |pj| {
+    const txd = std.fmt.bufPrint(&spb, "{s}/tx/{s}", .{ opts.state_dir, tx.id }) catch "";
+    if (pkgend.packagesJson(gpa, opts.state_dir, tx.id, .{ .apt_config = opts.test_apt_config, .cancel_dir = if (txd.len > 0) txd else null })) |pj| {
         meta.packages_json = pj;
         meta.write(gpa);
     }

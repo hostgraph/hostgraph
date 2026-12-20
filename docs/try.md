@@ -51,3 +51,28 @@ Ubuntu 24.04 and Debian 13; not exhaustive):
   `/etc/kernel/cmdline`, `/etc/initramfs-tools/**`, `/etc/lvm/**`,
   `/etc/mdadm/**`: what the initramfs and the boot loader read. Kernel
   and boot changes are phase 6.
+
+### Session end does not delay the deadline
+
+Session end keeps the `.deb` of a package whose files were not all
+saved, fetching it with `apt-get download` when apt's archive cache
+lacks it (`docs/rollback.md` -> Packages). The `try` clock starts when
+the session's root exits, before that; at the deadline, the unattended
+rollback finds the supervisor still in session end and writes
+`rollback-started` in the session's directory: the download is
+cancelled, session end records why and finishes, and the rollback goes
+on after 10 s at most (measured: the whole rollback 1.3 s with a
+hanging mirror, scenario `pkg-fetch-cancel`). The package's unsaved
+files then have no `.deb`: "original not saved".
+
+### A `.deb` that could not be fetched at session end
+
+When session end could not keep a package's `.deb` (the mirror did not
+answer, or the deadline cancelled the download), the rollback reports
+the package's unsaved files as "original not saved" with the repair
+command (`apt-get install --reinstall P=V`). It does not fetch that
+`.deb` again at its own end, when access may be back (in a lockout, the
+network works again after the file and unit steps): putting those files
+back then would be a second file pass after the units, outside the file
+plan that the restarts and the boot split are built around. A person
+runs the repair command once the host is reachable.

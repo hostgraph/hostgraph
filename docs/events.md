@@ -812,8 +812,11 @@ first such path and why it was not saved), `deb` (`debs/<file>` in this
 directory, or null), `sha256` of that file, `source` (`archives`: copied
 from `/var/cache/apt/archives`, matched by name, version and
 architecture and checked with `dpkg-deb -f`; `download`: fetched with
-`apt-get download P:A=V` within 60 s; null: none) and `error` (why there
-is none). Rollback reinstalls these packages from their `.deb` after the
+`apt-get download P:A=V` within 60 s, 300 s for all, and none after a
+download that timed out; null: none) and `error` (why there is none,
+e.g. "download cancelled: a rollback of the session started": a
+rollback that found the supervisor still in session end wrote
+`rollback-started` in this directory, which cancels the downloads). Rollback reinstalls these packages from their `.deb` after the
 files (`docs/rollback.md` -> Packages).
 
 ## Rollback transactions

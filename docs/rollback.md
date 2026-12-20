@@ -322,6 +322,18 @@ processes is handled the same way, without the `stopped` file and the
 wait: they are stopped, then the plan is made from the log as the crash
 left it, and the cgroup is removed.
 
+A session whose root has ended but whose supervisor is still in its
+session end (keeping `.deb`s with `apt-get download`, writing
+`rollback.sh`) is not waited for: the rollback writes
+`rollback-started` in the session's directory, which cancels a download
+under way and any not started (session end records "download cancelled:
+a rollback of the session started" in `meta.json` `packages.debs` and on
+the terminal, and finishes), waits 10 s at most for the supervisor to
+exit, and goes on either way. A `stopped` file cancels the downloads the
+same way. A `try`'s deadline is not delayed by session end (scenario
+`pkg-fetch-cancel`: the whole unattended rollback 1.3 s with the
+download hanging).
+
 ## Unattended rollback
 
 `hostgraph rollback TX --unattended REASON` (phase 3 step 4, D17).
@@ -949,7 +961,10 @@ session", or "its unit file goes" for an install).
   listed, e.g. over `--max-copy-size`): session end keeps the package's
   `.deb` in the version before the session in the transaction's `debs/`
   (from apt's archive cache, else `apt-get download`, `meta.json`
-  `packages.debs`). After the file steps, the rollback reinstalls it
+  `packages.debs`): 60 s per package, 300 s for all of them, and a
+  download that timed out ends the fetching (the mirror is not
+  answering); a package not kept is said on the terminal with its
+  repair command. After the file steps, the rollback reinstalls it
   (`dpkg -i --force-confold --force-confdef`, a same-version reinstall,
   with the locks it holds handed to dpkg) when the package is installed
   at that version and `dpkg --verify` reports the path, after checking

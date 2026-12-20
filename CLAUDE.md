@@ -155,6 +155,8 @@ reads events. Never add a feature that bypasses the event log.
   rollback-to-N.sh   # one per checkpoint N: the plan of `rollback --to N`
   stopped            # a rollback stopped what the session left running (its txid): end_reason
                      #   leftovers_stopped (phase 3 step 3)
+  rollback-started   # a rollback of the session started while its supervisor was still in session
+                     #   end: cancels session end's .deb downloads (never delays the rollback)
 /var/lib/hostgraph/tx/<rollback txid>/       # a rollback is a transaction too (kind "rollback", rolls_back):
   meta.json, events.jsonl, undo/             #   its log is the WAL, undo/ holds what it overwrote
   rollback.sh        # only when its plan is not the session's (--to, chains); BLOBS=../<session txid>

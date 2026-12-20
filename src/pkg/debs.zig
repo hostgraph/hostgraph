@@ -20,10 +20,11 @@ pub const download_total_ms: u64 = 300_000;
 pub const KeepOpts = struct {
     /// Test only (`--test-apt-config`): APT_CONFIG for apt-get download.
     apt_config: ?[]const u8 = null,
-    /// A file whose existence cancels the downloads (the session's
-    /// `stopped`: a rollback has stopped the session, and a `try`'s
-    /// deadline does not wait for a download).
-    cancel_path: ?[:0]const u8 = null,
+    /// The transaction directory whose `stopped` (a rollback stopped the
+    /// session) or `rollback-started` (a rollback of it started while
+    /// session end runs) cancels the downloads: a `try`'s deadline does
+    /// not wait for one.
+    cancel_dir: ?[]const u8 = null,
     /// apt's archive cache only, no download (a rollback at boot).
     cache_only: bool = false,
     per_ms: u64 = download_timeout_ms,
@@ -33,9 +34,14 @@ pub const KeepOpts = struct {
 };
 
 fn cancelled(ctx: ?*anyopaque) bool {
-    const p: [*:0]const u8 = @ptrCast(ctx orelse return false);
-    var st: sys.Statx = undefined;
-    return if (sys.statx(sys.AT_FDCWD, p, sys.AT_SYMLINK_NOFOLLOW, &st)) |_| true else |_| false;
+    const d: *const []const u8 = @ptrCast(@alignCast(ctx orelse return false));
+    for ([_][]const u8{ "stopped", "rollback-started" }) |n| {
+        var b: [4200]u8 = undefined;
+        const p = sys.bufPrintZ(&b, "{s}/{s}", .{ d.*, n });
+        var st: sys.Statx = undefined;
+        if (sys.statx(sys.AT_FDCWD, p, sys.AT_SYMLINK_NOFOLLOW, &st)) |_| return true else |_| {}
+    }
+    return false;
 }
 
 fn monoMs() u64 {
@@ -152,8 +158,8 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
                 continue;
             }
         }
-        if (stop == null) if (ko.cancel_path) |cp| if (cancelled(@constCast(cp.ptr))) {
-            stop = "not fetched: a rollback stopped the session";
+        if (stop == null) if (ko.cancel_dir) |_| if (cancelled(@ptrCast(@constCast(&ko.cancel_dir.?)))) {
+            stop = "not fetched: a rollback of the session started";
         };
         const used = monoMs() - t0;
         if (stop == null and used >= ko.total_ms) stop = try std.fmt.allocPrint(a, "not fetched: the downloads took {d} s in all", .{ko.total_ms / 1000});
@@ -168,7 +174,7 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
         const spec = try std.fmt.allocPrintSentinel(a, "{s}:{s}={s}", .{ n.pkg.name, n.pkg.arch, n.pkg.version }, 0);
         const argv = [_:null]?[*:0]const u8{ "/usr/bin/apt-get", "download", "-q", "-o", "Acquire::http::Timeout=20", "-o", "Acquire::Retries=0", spec };
         const ob = try a.alloc(u8, 2048);
-        const cancel: ?sys.Cancel = if (ko.cancel_path) |cp| .{ .ctx = @constCast(cp.ptr), .f = cancelled } else null;
+        const cancel: ?sys.Cancel = if (ko.cancel_dir != null) .{ .ctx = @ptrCast(@constCast(&ko.cancel_dir.?)), .f = cancelled } else null;
         const r = sys.runCaptureCancel(&argv, envz, tmpd, ob, limit, true, null, cancel) catch {
             k.err = "apt-get download could not be started";
             continue;
@@ -181,8 +187,8 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
                 k.source = "download";
             } else k.err = "copy failed";
         } else if (r.cancelled) {
-            k.err = "download cancelled: a rollback stopped the session";
-            stop = "not fetched: a rollback stopped the session";
+            k.err = "download cancelled: a rollback of the session started";
+            stop = "not fetched: a rollback of the session started";
         } else if (r.timed_out) {
             k.err = try std.fmt.allocPrint(a, "apt-get download timed out after {d} s", .{(limit + 999) / 1000});
             // The mirror is not answering: the next download would wait

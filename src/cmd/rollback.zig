@@ -447,6 +447,27 @@ fn hostgraphAlive(pid: i64) bool {
     return std.mem.startsWith(u8, std.fs.path.basename(target), "hostgraph");
 }
 
+/// A session whose root has ended but whose supervisor is still in its
+/// session end (fetching .debs, writing rollback.sh): the rollback does
+/// not wait for that. `<txdir>/rollback-started` makes its downloads
+/// stop (debs.KeepOpts.cancel_dir); the rollback then waits 10 s at
+/// most for the supervisor to finish the record, and goes on either way.
+/// A session still running is the stop's (stopThenResume, `stopped`).
+fn endSessionEnd(a: std.mem.Allocator, txdir: []const u8) void {
+    const mb = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return, 64 << 20) catch return;
+    const meta = @import("../view/jsonread.zig").parse(a, mb) catch return;
+    if (std.mem.eql(u8, Value.str(meta.get("status")) orelse "", "running")) return;
+    const sup = meta.get("supervisor") orelse return;
+    const pid = Value.int(sup.get("pid")) orelse return;
+    if (!hostgraphAlive(pid)) return;
+    const dz = a.dupeSentinel(u8, txdir, 0) catch return;
+    const dfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return;
+    defer sys.close(dfd);
+    const fd = sys.openat(dfd, "rollback-started", sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return;
+    sys.close(fd);
+    _ = leftovers.waitExit(@intCast(pid), 10_000);
+}
+
 fn runningPid(meta: Value) ?i64 {
     if (!std.mem.eql(u8, Value.str(meta.get("status")) orelse "", "running")) return null;
     const sup = meta.get("supervisor") orelse return null;
@@ -742,6 +763,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         .many => |xs| return refuse("{s} is ambiguous ({d} transactions match)", .{ o.tx.?, xs.len }),
     };
     const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, id }) catch return EXIT_ERROR;
+    if (!o.script and !o.dry_run) endSessionEnd(a, txdir);
     const meta_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return EXIT_ERROR, 64 << 20) catch
         return refuse("cannot read {s}/meta.json", .{txdir});
     const ev_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return EXIT_ERROR, 16 << 30) catch
