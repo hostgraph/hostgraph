@@ -91,6 +91,12 @@ TX1=$TX
 # state dir's and dpkg's): during the download a person's commands run
 # (list, show, a rollback of another transaction, dpkg's lock), output
 # recorded; `--script` of the rollback refuses while it keeps.
+# Part 1 left big.bin as 2.0's file (its original was not saved): 1.0
+# again first, so the original is the 1.0 member (size and mtime match).
+# Without it, part 2 passed only when the two builds' big.bin got the
+# same mtime second (hg-u24 6.8, bd26afb: they did not).
+dpkg -i "$PKGS/hostgraph-testpkg_1.0_all.deb" > /dev/null
+systemctl stop hostgraph-testpkg.service
 cp "$PKGS/hostgraph-testpkg_1.0_all.deb" /var/cache/apt/archives/
 systemctl reset-failed hostgraph-testpkg.service > /dev/null 2>&1 || true
 hg --max-copy-size 1048576 --test-apt-config "$S/apt.conf" -- dpkg -i --force-confold "$PKGS/hostgraph-testpkg_2.0_all.deb" > "$S/session2.out" 2>&1 || { cat "$S/session2.out"; die "2: session failed"; }

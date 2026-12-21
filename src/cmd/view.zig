@@ -447,7 +447,12 @@ fn tryState(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?TrySta
     };
     const mp = std.fmt.allocPrintSentinel(a, "/var/lib/hostgraph/armed/{s}", .{id}, 0) catch return null;
     if (sys.statx(sys.AT_FDCWD, mp, 0, &stx)) |_| return .{ .word = "waiting", .line = "try: waiting for confirmation (hostgraph confirm)" } else |_| {}
-    return .{ .word = "not armed", .line = "try: never armed, or ended before its deadline" };
+    // Not armed, no decision: aborted (nothing was run), else the marker
+    // was removed by hand.
+    var b: [1 << 16]u8 = undefined;
+    const recs = sys.readFile(tj, &b) catch "";
+    if (std.mem.find(u8, recs, "\"type\":\"aborted\"") != null) return .{ .word = "aborted", .line = "try: aborted before its command ran (nothing was run)" };
+    return .{ .word = "not armed", .line = "try: not armed and not decided (its marker was removed)" };
 }
 
 /// The transaction a rollback transaction rolls back.

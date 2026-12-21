@@ -28,7 +28,7 @@ i=0
 until journalctl --sync 2>/dev/null; journalctl -u "$UNIT" -o cat --no-pager | grep -q "the rollback of ${TX: -6} is deferred (another rollback is running on this host); retrying every 10 s"; do
     i=$((i + 1)); [ $i -lt 50 ] || { journalctl -u "$UNIT" -o cat --no-pager; die "no deferral line in the watcher's journal"; }; sleep 0.1
 done
-pkill -P $LPID sleep 2>/dev/null || true; kill $LPID; wait $LPID 2>/dev/null || true; LPID=
+pkill -P $LPID sleep 2>/dev/null || true; kill $LPID 2>/dev/null || true; wait $LPID 2>/dev/null || true; LPID=
 i=0; until grep -q '"type":"rolled_back"' "$STATE/tx/$TX/try.jsonl"; do i=$((i + 1)); [ $i -lt 300 ] || die "not rolled back after the lock was freed"; sleep 0.1; done
 [ "$(cat "$F")" = orig ] || die "the file is not back"
 i=0; until [ ! -e "$ARMED/$TX" ]; do i=$((i + 1)); [ $i -lt 50 ] || die "the marker stays"; sleep 0.1; done
