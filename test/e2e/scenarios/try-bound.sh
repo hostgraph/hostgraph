@@ -116,7 +116,7 @@ if command -v nft > /dev/null; then
     grep -q "^taken_by=rollback$" "$STATE/tx/$TX/end_snapshots" || die "snapshots: end_snapshots: $(cat "$STATE/tx/$TX/end_snapshots" 2>&1)"
     grep -q "^parts=units,sysctl,network$" "$STATE/tx/$TX/end_snapshots" || die "snapshots: parts: $(cat "$STATE/tx/$TX/end_snapshots")"
     grep -q "hgtbound" "$STATE/tx/$TX/net/after.txt" || die "snapshots: net/after.txt lacks the table"
-    grep -q "its end snapshots (units,sysctl,network) were taken by this rollback at .*, after it stopped the session and killed its supervisor" "$S/j-snapshots.txt" || { cat "$S/j-snapshots.txt"; die "snapshots: the report"; }
+    grep -q "its end snapshots (units,sysctl,network) were taken by rollback [0-9a-f]\{6\} at .*, after it stopped the session and killed its supervisor" "$S/j-snapshots.txt" || { cat "$S/j-snapshots.txt"; die "snapshots: the report"; }
     ! ip netns exec hgtbound nft list table inet hgtbound > /dev/null 2>&1 || die "snapshots: the table is still there"
     HG_NS=
     ip netns del hgtbound

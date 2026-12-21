@@ -50,6 +50,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         } else probe.printHuman(&p);
         return 0;
     }
+    // A `--test-*` option before `--` (after it: the session's command)
+    // is a test hook: refused (exit 2) by a build without them, whatever
+    // command would parse it (src/testhooks.zig lists them).
+    for (rest) |r| {
+        const x = std.mem.span(r);
+        if (std.mem.eql(u8, x, "--")) break;
+        if (@import("testhooks.zig").isOption(x)) @import("testhooks.zig").check(x);
+    }
     if (std.mem.eql(u8, cmd, "trace")) return supervise.main(gpa, .trace, rest, envp);
     if (std.mem.eql(u8, cmd, "begin")) return supervise.main(gpa, .shell, rest, envp);
     if (std.mem.eql(u8, cmd, "try")) return supervise.mainTry(gpa, rest, envp);

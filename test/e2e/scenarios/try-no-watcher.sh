@@ -39,7 +39,7 @@ while kill -0 $TP 2> /dev/null && [ $i -lt 150 ]; do
         [ -d "$d" ] || continue
         [ -e "$d/meta.json" ] || die "$(basename "$d") is visible without its meta.json: $(ls "$d")"
     done
-    TX=$(ls "$STATE/tx" 2> /dev/null | head -n 1)
+    TX=$(ls "$STATE/tx" 2> /dev/null | head -n 1 || true)
     if [ $seen = 0 ] && [ -n "$TX" ] && [ -e "/var/lib/hostgraph/armed/$TX" ]; then
         seen=1
         grep -q '"status":"arming"' "$STATE/tx/$TX/meta.json" || die "meta.json is not arming: $(cat "$STATE/tx/$TX/meta.json")"

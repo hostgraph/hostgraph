@@ -359,14 +359,15 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         const chg_boot: u64 = if (chg.wall_ns == 0) 0 else if (ago <= 0) now_boot else now_boot -| @as(u64, @intCast(ago));
         if (st.login) |l| if (l.pid == p.pid and l.start_ticks == p.start_ticks) if (!o.from_any)
             return refuse("this is the SSH connection that ran the try: confirm from a new one", .{});
-        if (chg.wall_ns != 0 and !login.startedAfter(start_boot, chg_boot, WINDOW_NS)) {
+        const ord = if (chg.wall_ns == 0) login.Order.newer else login.order(start_boot, chg_boot, WINDOW_NS);
+        if (ord != .newer) {
             if (!o.from_any) {
                 var w: std.ArrayList(u8) = .empty;
                 w.print(a, "step {d}, {s}", .{ chg.step, chg.op }) catch {};
                 if (chg.what.len > 0) w.print(a, " {s}", .{chg.what}) catch {};
-                return refuse("this SSH connection is older than the last change ({s}, {s}; multiplexed?): open a new one", .{ w.items, hms(&cb, chg.wall_ns) });
+                return refuse("{s}", .{login.orderRefusal(a, ord, w.items, hms(&cb, chg.wall_ns), start_boot, chg_boot) orelse "this SSH connection is not newer than the last change: open a new one"});
             }
-            kind = "old";
+            kind = if (ord == .older) "old" else "close";
         }
         if (peerOf(a, p.pid)) |pr| {
             addr = pr.addr;
@@ -396,6 +397,8 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     if (decision.read(a, txdir)) |d| if (d.kind == .confirmed) return refuse("{s} was already confirmed at {s} ({s})", .{ short, d.ts, d.by });
     // The session's root still running (a `loss` or `max` clock).
     var ended_running = false;
+    // This confirm ended the session's root (at its prompt, or --end): its pid.
+    var ended_root: ?i32 = null;
     if (!st.root_exited) {
         const meta = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return EXIT_ERROR, 64 << 20) catch "";
         const mv = jsonread.parse(a, meta) catch Value.null;
@@ -425,8 +428,11 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
                 ended_running = true;
             } else return refuse("step {d} `{s}` is still running in the old shell, pid {d}: --wait waits for it, --end ends it now", .{ r.step, r.line, root });
         }
-        if (!rootExited(a, txdir) and !endRoot(a, txdir, txid, root))
-            return refuse("the session's root (pid {d}) did not end; nothing was confirmed", .{root});
+        if (!rootExited(a, txdir)) {
+            if (!endRoot(a, txdir, txid, root))
+                return refuse("the session's root (pid {d}) did not end; nothing was confirmed", .{root});
+            ended_root = root;
+        }
     }
 
     // The health checks (D16): every one must pass, the banner probe
@@ -438,8 +444,21 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         const rs = checks.runAll(a, l.config, .confirm, txdir, l.start_ports);
         checks.recordAll(a, txdir, .confirm, rs);
         for (rs) |r| if (r.notice) |n| sys.stderrPrint("hostgraph: {s}\n", .{n});
-        if (checks.firstFailure(a, rs)) |why|
-            return refuse("a check fails ({s}): nothing was confirmed; the clock keeps running", .{why});
+        if (checks.firstFailure(a, rs)) |why| {
+            // When the rollback comes: the deadline of the clock that runs
+            // (the root's exit keeps the earliest start, clock.zig).
+            var db: [32]u8 = undefined;
+            const when: []const u8 = if (st.clock.deadline()) |dl| blk: {
+                const nb = watch.bootNs();
+                const nw = sys.clockRealtime();
+                const left: i128 = @as(i128, dl) - @as(i128, nb);
+                const at = @as(i128, nw.sec) * std.time.ns_per_s + nw.nsec + left;
+                break :blk std.fmt.allocPrint(a, "{s} (in {d} s)", .{ hms(&db, at), @max(0, @divFloor(left, std.time.ns_per_s)) }) catch "at its deadline";
+            } else "at its deadline";
+            if (ended_root) |r|
+                return refuse("a check fails ({s}): nothing was confirmed. The session has ended (this confirm ended its root, pid {d}); it is rolled back at {s} unless confirmed: confirm again once the check passes", .{ why, r, when });
+            return refuse("a check fails ({s}): nothing was confirmed; the clock keeps running: rolled back at {s} unless confirmed", .{ why, when });
+        }
         const names = l.config.names(a) catch &.{};
         sys.stderrPrint("hostgraph: checks: {s}: passed.\n", .{std.mem.join(a, ", ", names) catch ""});
     };

@@ -124,37 +124,91 @@ back, a reboot, B2 clean); the crash test's `try` case is step 7's.
 `confirm --end` (and a root at its prompt) ends the session's root
 before the decision: if the deadline wins meanwhile, the rollback would
 end it the same way (SIGHUP to the root first), so a lost `confirm` has
-done nothing the winner does not do.
+done nothing the winner does not do. Every refusal that does not depend
+on the session having ended (the login rules, a wrong TX, a decided
+`try`) comes first. The health checks run after the root ended, so a
+check that fails then refuses with the session already ended; the
+refusal says so and when it is rolled back: "a check fails (...):
+nothing was confirmed. The session has ended (this confirm ended its
+root, pid N); it is rolled back at HH:MM:SS UTC (in N s) unless
+confirmed: confirm again once the check passes". The deadline does not
+move: the root's exit keeps the earliest start (`try-check-fail` leg 4).
+
+The last-change rule of the login (D15) has three outcomes
+(`src/try/login.zig` `order`). The connection's per-connection sshd
+started in a 10 ms tick, so its real start lies in [start, start +
+10 ms); the window is 20 ms.
+- **Newer**: it started more than 20 ms after the last change. Accepted.
+- **Older**: even its latest possible start lies more than 20 ms before
+  the change. "this SSH connection is older than the last change (step
+  N, OP PATH, HH:MM:SS UTC; multiplexed?): open a new one".
+- **Too close** (the rest): "this connection started within N ms of the
+  last change (step N, OP PATH, HH:MM:SS UTC): too close to tell which
+  came first; open a new connection and confirm again".
+
+`--from-any` records `old` or `close`. Timing cannot force the middle
+case in a scenario: the unit tests cover the three.
 
 ## The supervisor killed
 
 A supervisor that dies without ending the session (killed, out of
-memory) leaves no `final` events and no end snapshots. Its watcher sees
-the pidfd become readable with no `root_exit` record and takes the end
-snapshots the supervisor could not: `systemd-after.txt`,
-`sysctl-after.txt`, `net/after.txt` (in the session's network
-namespace: the watcher joins it), each only where its start snapshot
-exists and its end one is missing, through a temp name, then
-`<txdir>/end_snapshots` (`taken_by=watcher`, `at`, `late`, `parts`).
-Then it starts the `crash` clock. A watcher restarted by the backstop
-after the supervisor died takes them late (`late=1`): what others
-changed since counts as the session's. The rollback reads them as it
-reads a session end's (the network's changes are known, D18 for `try`)
-and its report says who took them. The session's own processes can
-change little after the supervisor died (its filtered calls fail with
-ENOSYS): what they still can is a unit through systemd's D-Bus and a
-write through a file already open; a unit changed that way after the
-snapshot is in no diff. `try-crash`.
+memory) leaves no `final` events and no end snapshots. One rule decides
+who takes them: **whoever establishes the session's end E takes the end
+snapshots at E** (`docs/rollback.md` -> The session's end).
 
-The deadline's rollback that kills a supervisor itself (it did not
-finish the session's end within 30 s, How late a deadline rollback can
-be) takes the snapshots the same way (`taken_by=rollback`), right after
-the kill and only when its stop emptied the session's cgroup: at E, with
-nothing of the session left to change anything. The watcher cannot (it
-is waiting for that rollback). The report: "its end snapshots (PARTS)
-were taken by this rollback at TS, after it stopped the session and
-killed its supervisor". `try-bound` leg 6 (`--test-hang-end
-before-snapshots`, an nft table in a namespace of the try's own).
+- **The watcher** sees the pidfd become readable with no `root_exit`
+  record. It takes the snapshots the supervisor could not:
+  `systemd-after.txt`, `sysctl-after.txt` and `net/after.txt` (in the
+  session's network namespace: the watcher joins it), each only where
+  its start snapshot exists and its end one is missing, through a temp
+  name. Then it writes `<txdir>/end_snapshots` (`taken_by=watcher`,
+  `at`, `late`, `parts`, `cgroup_empty`) and starts the `crash` clock. A
+  watcher restarted by the backstop after the supervisor died takes them
+  late (`late=1`): what others changed since counts as the session's.
+- **The watcher's stand only if the session's cgroup was already empty
+  then** (`cgroup_empty=1`): no process of the session could change
+  anything after them. Otherwise the session's processes still ran.
+  What they can still change is little (their filtered calls fail with
+  ENOSYS), but it includes a unit through systemd's D-Bus and a write
+  through a file already open.
+- **The rollback that empties the cgroup** (E case 2: the deadline's,
+  the boot's, a person's) takes them again at E. It retakes every part
+  the watcher took while processes ran, right after E is durable and
+  before it acts. `end_snapshots` then says `taken_by=rollback`,
+  `after=stop`, `rollback`, `replaced=watcher`, `replaced_at` and
+  `replaced_parts`. The report: "its end snapshots (PARTS) were taken
+  again by rollback R at TS, its end (it emptied the session's cgroup);
+  its watcher's, at TS0, came while processes of the session still ran".
+  A session with no watcher's snapshots (a crashed `trace` whose
+  leftovers a person's rollback stops) gets them the same way ("were
+  taken by rollback R at TS, its end (...; the supervisor was gone)").
+- **The deadline's rollback that kills a supervisor itself** (it did not
+  finish the session's end within 30 s, How late a deadline rollback can
+  be) takes them the same way (`after=kill`), right after the kill and
+  only when its stop emptied the session's cgroup: at E, with nothing of
+  the session left to change anything. The watcher cannot (it is
+  waiting for that rollback). The report: "its end snapshots (PARTS)
+  were taken by rollback R at TS, after it stopped the session and
+  killed its supervisor".
+- **Snapshots the supervisor took in its own session end stand.** It
+  takes them after the cgroup emptied (a session end cut short after
+  them, `--test-hang-end before-finals`).
+- **When no rollback empties the cgroup** (it did not empty in its time,
+  or its processes ended on their own before any rollback), the
+  watcher's stand. The report then says "... while processes of the
+  session still ran; no rollback emptied its cgroup, so they were not
+  taken again". A unit those processes changed after them is in no diff.
+- **Not in the session's network namespace** (a person's rollback from
+  another namespace): the network part is not taken again (said on
+  stderr). The watcher's, taken in the session's namespace, stands.
+
+The rollback reads these snapshots as it reads a session end's (the
+network's changes are known, D18 for `try`). Scenarios:
+- `try-crash`: legs 1 and 2 retake at E; in leg 3 a leftover starts a
+  unit the session named through D-Bus after the watcher's snapshots,
+  and the rollback stops it.
+- `try-bound` leg 6 (`--test-hang-end before-snapshots`, an nft table in
+  a namespace of the try's own).
 
 ## Health checks
 
@@ -210,7 +264,8 @@ When they run:
 3. **At `confirm`**, after the root ended, before the decision: every
    check must pass, the banner probe included; one that fails refuses
    ("a check fails (...): nothing was confirmed; the clock keeps
-   running", exit 2). These runs do not count toward the watcher's
+   running: rolled back at HH:MM:SS UTC (in N s) unless confirmed",
+   exit 2; after `confirm --end`, see above). These runs do not count toward the watcher's
    failures. `confirm` runs them in the session's network namespace (it
    joins the marker's `netns`; one that is gone leaves its own, and it
    says so).
@@ -307,6 +362,29 @@ Ubuntu 24.04 and Debian 13; not exhaustive):
   `/etc/kernel/cmdline`, `/etc/initramfs-tools/**`, `/etc/lvm/**`,
   `/etc/mdadm/**`: what the initramfs and the boot loader read. Kernel
   and boot changes are phase 6.
+
+### An armed `try` at boot without its binary
+
+The boot units roll back an armed `try` of an earlier boot through the
+binary (`recover --boot`, `--late`). When no binary runs at boot, the
+late unit's `rollback.sh --pending` finishes only what has a pending
+marker. A `try` cut by a crash has no `rollback.sh` (its session never
+ended) and no pending marker, so it is not rolled back. Its armed marker
+stays, and `list` shows it as crashed.
+
+Accepted for 3a: the boot units run `/var/lib/hostgraph/bin/hostgraph`
+first, the copy every rollback and `recover --install-unit` write
+durably. The session cannot change it: `/var/lib/hostgraph/**` is
+Hostgraph's own whatever `--state-dir` is, guarded at capture.
+`recover-bin` leg 6 shows a session under another state dir denied when
+it overwrites the copy, moves it away and removes it. So "no binary at
+boot" needs a cause outside the session: a person or a process outside
+it, a disk error, a binary that no longer runs on the kernel. The guard
+is a safety guard, not enforcement (invariant 7). A unit the session
+asks PID 1 to start runs outside the session and outside the guard. So
+does anything the session leaves for a later boot (a timer, cloud-init).
+The gap is a design question for the review before v0.2.0
+(`docs/notes.md`).
 
 ### How late a deadline rollback can be
 

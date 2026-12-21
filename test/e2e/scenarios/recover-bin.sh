@@ -12,7 +12,9 @@
 #    replaces an older copy. (Older and newer: the binary with its version
 #    string patched in place, same length.)
 # 6. A session under another --state-dir cannot write beneath
-#    /var/lib/hostgraph (spike 1d's rule): `denied`, the copy unchanged.
+#    /var/lib/hostgraph (spike 1d's rule): `denied`, the copy unchanged
+#    (overwritten, moved away, removed: the reason an armed `try` at boot
+#    without its binary needs a cause outside the session).
 # 7. Version skew (the boot split, phase 3 step 5): an early unit written
 #    by a binary without the split, no late unit, an unattended rollback
 #    interrupted. The early part installs the late unit and queues it; the
@@ -143,6 +145,7 @@ hg -- sh -c '
   mkdir /var/lib/hostgraph/hg-e2e-dir && echo "mkdir succeeded"
   echo x > /var/lib/hostgraph/bin/hostgraph && echo "overwrite succeeded"
   mv /var/lib/hostgraph/bin/hostgraph /var/tmp/hg-e2e-stolen && echo "mv succeeded"
+  rm -f /var/lib/hostgraph/bin/hostgraph && echo "rm succeeded"
   true' > "$S/guard.out" 2>&1
 cat "$S/guard.out"
 ! grep -q succeeded "$S/guard.out" || die "6: a mutation beneath /var/lib/hostgraph went through"
@@ -150,7 +153,9 @@ cat "$S/guard.out"
 cmp -s "$COPY" "$BIN" || die "6: the session changed the copy"
 pycheck <<'PY'
 d = [e for e in tx.events if e['op'] == 'denied']
-assert len(d) == 4, [(e['for'], e['path']) for e in d]
+assert len(d) == 5, [(e['for'], e['path']) for e in d]
+# The boot unit's copy: overwritten, moved away, removed: all denied.
+assert len([e for e in d if e['path'] == '/var/lib/hostgraph/bin/hostgraph']) == 3, [(e['for'], e['path']) for e in d]
 assert all(e['path'].startswith('/var/lib/hostgraph/') for e in d), d
 assert all(e['reason'] == "Hostgraph's own directory is off-limits to the session" for e in d), d
 assert tx.meta['status'] == 'finished'

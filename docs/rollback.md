@@ -291,7 +291,10 @@ prove it (`src/rollback/sessend.zig`). In order:
    of what the session left running, also an unattended rollback's stop
    of the whole session): that instant, in `<rollback txdir>/session_end`
    and meta.json, durable before anything else, the supervisor's kill
-   included.
+   included. With the supervisor gone, the rollback that sets it also
+   takes the end snapshots (units, sysctl, network) at E, again where
+   a watcher took them while processes of the session still ran
+   (`docs/try.md` -> The supervisor killed).
 3. **`boot`**: the session's boot is over (its boot id differs): the
    start of the first later boot in which the rollback ran, recorded on
    that pass (by the binary, or by `rollback.sh --pending`) and kept on

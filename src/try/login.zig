@@ -93,7 +93,36 @@ pub fn ttyKind(tty_nr: u32) Tty {
 /// [start, start + tick); `window_ns` (20 ms) is added so that a doubt
 /// refuses.
 pub fn startedAfter(start_boot_ns: u64, change_boot_ns: u64, window_ns: u64) bool {
-    return start_boot_ns > change_boot_ns + window_ns;
+    return order(start_boot_ns, change_boot_ns, window_ns) == .newer;
+}
+
+/// The connection against the last change (D15, three outcomes):
+/// `newer` (started more than `window_ns` after it), `older` (even its
+/// latest possible start, `start + tick`, lies more than `window_ns`
+/// before it), else `close`: too close to tell which came first.
+pub const Order = enum { newer, close, older };
+
+pub fn order(start_boot_ns: u64, change_boot_ns: u64, window_ns: u64) Order {
+    if (start_boot_ns > change_boot_ns + window_ns) return .newer;
+    if (start_boot_ns + ticksToNs(1) + window_ns < change_boot_ns) return .older;
+    return .close;
+}
+
+/// `confirm`'s refusal for a connection that is not `newer` (null for
+/// `newer`). `what`: the change ("step 1, chown /root/.bash_history"),
+/// `at`: its time, `start_boot_ns` and `change_boot_ns` as for `order`.
+pub fn orderRefusal(a: std.mem.Allocator, o: Order, what: []const u8, at: []const u8, start_boot_ns: u64, change_boot_ns: u64) ?[]const u8 {
+    return switch (o) {
+        .newer => null,
+        .older => std.fmt.allocPrint(a, "this SSH connection is older than the last change ({s}, {s}; multiplexed?): open a new one", .{ what, at }) catch null,
+        .close => blk: {
+            const d = if (start_boot_ns > change_boot_ns) start_boot_ns - change_boot_ns else change_boot_ns - start_boot_ns;
+            // Its real start lies up to a tick after `start`: the larger distance.
+            const far = @max(d, if (start_boot_ns + ticksToNs(1) > change_boot_ns) start_boot_ns + ticksToNs(1) - change_boot_ns else 0);
+            const n = @max(1, (far + 999_999) / 1_000_000);
+            break :blk std.fmt.allocPrint(a, "this connection started within {d} ms of the last change ({s}, {s}): too close to tell which came first; open a new connection and confirm again", .{ n, what, at }) catch null;
+        },
+    };
 }
 
 pub const CLK_TCK: u64 = 100;
@@ -186,6 +215,41 @@ test startedAfter {
     try std.testing.expect(startedAfter(ticksToNs(1000), 9_000 * ms, 20 * ms));
     try std.testing.expect(!startedAfter(ticksToNs(1000), 9_985 * ms, 20 * ms));
     try std.testing.expect(!startedAfter(ticksToNs(1000), 10_000 * ms, 20 * ms));
+}
+
+test "order: newer, close, older" {
+    const ms = 1_000_000;
+    const t = ticksToNs(1000); // 10 000 ms
+    try std.testing.expectEqual(Order.newer, order(t, 9_979 * ms, 20 * ms));
+    try std.testing.expectEqual(Order.close, order(t, 9_980 * ms, 20 * ms));
+    try std.testing.expectEqual(Order.close, order(t, 10_000 * ms, 20 * ms));
+    // Its latest possible start, 10 010 ms, plus the window: 10 030 ms.
+    try std.testing.expectEqual(Order.close, order(t, 10_030 * ms, 20 * ms));
+    try std.testing.expectEqual(Order.older, order(t, 10_031 * ms, 20 * ms));
+}
+
+test "orderRefusal: the three texts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ms = 1_000_000;
+    const t = ticksToNs(1000);
+    const what = "step 1, chown /root/.bash_history";
+    try std.testing.expect(orderRefusal(a, .newer, what, "07:01:27", t, 9_000 * ms) == null);
+    try std.testing.expectEqualStrings(
+        "this SSH connection is older than the last change (step 1, chown /root/.bash_history, 07:01:27; multiplexed?): open a new one",
+        orderRefusal(a, .older, what, "07:01:27", t, 11_000 * ms).?,
+    );
+    // Started 5 ms after the change (by its tick: 5 to 15 ms): within 15 ms.
+    try std.testing.expectEqualStrings(
+        "this connection started within 15 ms of the last change (step 1, chown /root/.bash_history, 07:01:27): too close to tell which came first; open a new connection and confirm again",
+        orderRefusal(a, .close, what, "07:01:27", t, 9_995 * ms).?,
+    );
+    // The change 25 ms after its tick: within 25 ms.
+    try std.testing.expectEqualStrings(
+        "this connection started within 25 ms of the last change (step 1, chown /root/.bash_history, 07:01:27): too close to tell which came first; open a new connection and confirm again",
+        orderRefusal(a, .close, what, "07:01:27", t, 10_025 * ms).?,
+    );
 }
 
 test {

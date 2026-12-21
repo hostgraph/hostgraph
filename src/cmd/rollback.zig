@@ -585,30 +585,45 @@ fn sessionEnd(a: std.mem.Allocator, m: *model.Model, r: *exec.Run, txdir: []cons
     return e;
 }
 
-/// The watcher took the end snapshots (`end_snapshots`, a `try` whose
-/// supervisor died): who, when, late or not, for the report.
+/// Who took the end snapshots of a session whose supervisor died
+/// (`end_snapshots`: its watcher, or the rollback that established E),
+/// when, and whether they were taken again at E, for the report.
 fn snapNote(a: std.mem.Allocator, txdir: []const u8, zone: anytype) ?[]const u8 {
-    const pth = std.fmt.allocPrint(a, "{s}/{s}", .{ txdir, @import("../try/watch.zig").END_SNAPSHOTS }) catch return null;
-    const body = view.readAll(a, pth, 1 << 12) catch return null;
-    var at: []const u8 = "?";
-    var parts: []const u8 = "";
-    var late = false;
-    var by: []const u8 = "watcher";
-    var it = std.mem.splitScalar(u8, body, '\n');
-    while (it.next()) |l| {
-        if (std.mem.startsWith(u8, l, "taken_by=")) by = l[9..];
-        if (std.mem.startsWith(u8, l, "at=")) at = l[3..];
-        if (std.mem.startsWith(u8, l, "parts=")) parts = l[6..];
-        if (std.mem.eql(u8, l, "late=1")) late = true;
-    }
+    const e = @import("../try/watch.zig").readEndSnaps(a, txdir) orelse return null;
+    if (e.parts.len == 0) return null;
     var lb: [64]u8 = undefined;
-    const when = a.dupe(u8, planmod.localTs(&lb, zone, at)) catch at;
-    if (parts.len == 0) return null;
-    if (std.mem.eql(u8, by, "rollback")) return std.fmt.allocPrint(a, "its end snapshots ({s}) were taken by this rollback at {s}, after it stopped the session and killed its supervisor", .{ parts, when }) catch null;
+    const when = a.dupe(u8, planmod.localTs(&lb, zone, e.at)) catch e.at;
+    if (std.mem.eql(u8, e.taken_by, "rollback")) {
+        const by = if (e.rollback.len > 0) std.fmt.allocPrint(a, "rollback {s}", .{control.shortId(e.rollback)}) catch "this rollback" else "this rollback";
+        if (e.replaced.len > 0) {
+            var lb2: [64]u8 = undefined;
+            const was = a.dupe(u8, planmod.localTs(&lb2, zone, e.replaced_at)) catch e.replaced_at;
+            return std.fmt.allocPrint(a, "its end snapshots ({s}) were taken again by {s} at {s}, its end (it emptied the session's cgroup); its {s}'s, at {s}, came while processes of the session still ran", .{ e.parts, by, when, e.replaced, was }) catch null;
+        }
+        if (std.mem.eql(u8, e.after, "stop"))
+            return std.fmt.allocPrint(a, "its end snapshots ({s}) were taken by {s} at {s}, its end (it emptied the session's cgroup; the supervisor was gone)", .{ e.parts, by, when }) catch null;
+        return std.fmt.allocPrint(a, "its end snapshots ({s}) were taken by {s} at {s}, after it stopped the session and killed its supervisor", .{ e.parts, by, when }) catch null;
+    }
+    if (e.cgroup_empty == false)
+        return std.fmt.allocPrint(a, "its end snapshots ({s}) were taken by its watcher at {s}, after its supervisor died, while processes of the session still ran; no rollback emptied its cgroup, so they were not taken again{s}", .{
+            e.parts, when,
+            if (e.late) " (late: the watcher was restarted; changes by others since the supervisor died count as the session's)" else "",
+        }) catch null;
     return std.fmt.allocPrint(a, "its end snapshots ({s}) were taken by its watcher at {s}, after its supervisor died{s}", .{
-        parts, when,
-        if (late) " (late: the watcher was restarted; changes by others since the supervisor died count as the session's)" else "",
+        e.parts, when,
+        if (e.late) " (late: the watcher was restarted; changes by others since the supervisor died count as the session's)" else "",
     }) catch null;
+}
+
+/// `pid` is in this process's network namespace (0, or unreadable: yes).
+fn sameNetns(pid: i32) bool {
+    if (pid <= 0) return true;
+    var pb: [64]u8 = undefined;
+    var a: sys.Statx = undefined;
+    var b: sys.Statx = undefined;
+    sys.statx(sys.AT_FDCWD, "/proc/self/ns/net", 0, &a) catch return true;
+    sys.statx(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/{d}/ns/net", .{pid}), 0, &b) catch return true;
+    return a.ino == b.ino and a.dev_major == b.dev_major and a.dev_minor == b.dev_minor;
 }
 
 fn markRollbackStarted(txdir: []const u8) void {
@@ -1788,6 +1803,9 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
     txt.print(a, "rollback {s} of {s}:\n", .{ control.shortId(rtx.id), control.shortId(id) }) catch {};
     stopText(&txt, a, l, false);
     say(txt.items);
+    // The session's network namespace, before its processes go: the end
+    // snapshots taken at E (below) need it for their network part.
+    const net_ok = sameNetns(if (l.root != 0) l.root else if (l.procs.len > 0) @intCast(l.procs[0].pid) else 0);
     // The root first, as a hangup would end it (its shell hangs up its jobs).
     if (l.root != 0) _ = leftovers.hangupRoot(id, l.root, 5_000);
     const res = leftovers.stop(a, id, 10_000);
@@ -1807,6 +1825,10 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
             sys.stderrPrint("hostgraph: cannot write {s}/" ++ sessend.NAME ++ " ({s}, errno {d}): the session's end falls back to its last event\n", .{ rtx.dir, @errorName(err), sys.last_errno });
         mw.session_end = se;
         mw.write();
+        // Its supervisor gone: this stop established E, so it takes the
+        // end snapshots at E (a watcher's, taken while these processes
+        // ran, again), before anything acts.
+        if (l.sup == 0) _ = @import("../try/watch.zig").takeEndSnapshotsOf(a, txdir, "rollback", false, .{ .rollback = rtx.id, .after = "stop", .net_ok = net_ok });
     } else say("  the cgroup did not empty: the session's end is not this stop (its last event, or the end of its boot)\n");
     // Unattended (a deadline, a failed check, the boot): bounded. The
     // supervisor gets SESSION_END_MS to finish the record (`finished`:
@@ -1838,7 +1860,7 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
             // that killed it (the watcher is in this rollback): after the
             // stop (the cgroup empty) and the kill, at E; in this
             // process's network namespace (the watcher's: the session's).
-            if (res.empty) @import("../try/watch.zig").takeEndSnapshotsOf(a, txdir, "rollback", false);
+            if (res.empty) _ = @import("../try/watch.zig").takeEndSnapshotsOf(a, txdir, "rollback", false, .{ .rollback = rtx.id, .after = "kill", .net_ok = net_ok });
         }
     } else |_| {};
     if (o.unattended == null and l.sup != 0 and !leftovers.waitExit(l.sup, 120_000)) {

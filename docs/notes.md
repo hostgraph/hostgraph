@@ -2929,6 +2929,20 @@ classes that are never restored, or everything the boot reads, by
 some definition that can be computed). `/boot/**` and the initramfs's
 inputs are phase 6's either way.
 
+### Open design question: an armed `try` at boot without the binary (review before v0.2.0)
+
+An armed `try` cut by a crash is rolled back at boot only by the binary
+(the boot units run the copy in `/var/lib/hostgraph/bin/` first).
+`rollback.sh --pending` handles `pending/` only, and such a `try` has
+no `rollback.sh` (its session never ended). Accepted for 3a by the
+maintainer: the copy is beneath `/var/lib/hostgraph`, which the
+session's guard denies (`recover-bin` leg 6: overwrite, move, remove),
+so a missing binary needs a cause outside the session (`docs/try.md`
+-> Limits). For the review: whether the boot without a binary must
+roll back an armed `try` too. Doing so means a script for a session
+that has none (written at arming and kept current, or a generic one
+that plans from the log, which is the binary's work).
+
 ### D24: files from the .deb, not a reinstall (decided, phase 3 step 5)
 
 Decided by the maintainer after the paper review below: the rollback no

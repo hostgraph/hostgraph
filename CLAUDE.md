@@ -165,8 +165,10 @@ reads events. Never add a feature that bypasses the event log.
   checks             # a `try`: its health checks (ssh, units, cmd=..., failures, the ssh ports at the start);
                      #   written before the marker, read by the watcher and confirm (docs/try.md -> Health checks)
   deferred           # a `try`: why its unattended rollback waits (exit 5), for the wall lines; a message
-  end_snapshots      # a `try` whose supervisor died: its watcher took the end snapshots (taken_by, at,
-                     #   late, parts); systemd-after.txt, sysctl-after.txt, net/after.txt are then its
+  end_snapshots      # a session whose supervisor died: who took the end snapshots (taken_by watcher|rollback,
+                     #   at, late, parts, cgroup_empty; a rollback that emptied the cgroup retakes a
+                     #   watcher's taken while processes ran: replaced, after); the -after files are then
+                     #   theirs (whoever establishes E takes them at E, docs/try.md -> The supervisor killed)
   decision           # a `try`: confirmed | expired | requested (a person's rollback before the deadline)
                      #   | check_failed (a health check failed N times in a row),
                      #   made once (synced temp, link, directory synced)

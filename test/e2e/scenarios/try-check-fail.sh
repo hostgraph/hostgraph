@@ -10,6 +10,8 @@
 #    start); `--check-failures 1`: the clock's start alone rolls back.
 # 3. A check that fails at confirm: nothing confirmed, the clock runs; it
 #    passes again, confirm keeps the change.
+# 4. The same after `confirm --end` ended the root: the refusal says the
+#    session has ended and when it is rolled back.
 # timeout: 600
 source "$E2E/lib.sh"
 setup try-check-fail
@@ -113,4 +115,24 @@ touch "$S/ok"
 grep -q "^kind=confirmed$" "$STATE/tx/$TX/decision" || die "3: not confirmed"
 [ "$(cat "$E/f")" = kept ] || die "3: the change is gone"
 echo "3: confirm refused while a check fails; confirmed once it passes"
+
+# 4. `confirm --end` ends the root first, then a check fails: the refusal
+#    says the session has ended and when it is rolled back (a `max`
+#    clock, after its 1 min, gives the deadline while the command runs).
+touch "$S/ok"
+"${T[@]}" --max-duration 1m --check "test -e $S/ok" -- sh -c "rm $S/ok; echo e4 > $E/f; sleep 100" > "$S/4.out" 2>&1 &
+TP=$!
+tn_wait 20 "4: no change" grep -qx e4 "$E/f"
+TX=$(hg_newtx)
+tn_wait 80 "4: no max clock" grep -q '"type":"clock".*"source":"max"' "$STATE/tx/$TX/try.jsonl"
+rc=0
+"$HG_BIN" confirm --state-dir "$STATE" --from-any --end "$TX" > "$S/4c.out" 2>&1 || rc=$?
+[ $rc = 2 ] || { cat "$S/4c.out"; die "4: confirm exit $rc"; }
+grep -q "a check fails (test -e $S/ok (exit 1)): nothing was confirmed. The session has ended (this confirm ended its root, pid [0-9]*); it is rolled back at [0-9:]* UTC (in [0-9]* s) unless confirmed: confirm again once the check passes" "$S/4c.out" || { cat "$S/4c.out"; die "4: confirm's message"; }
+[ ! -e "$STATE/tx/$TX/decision" ] || die "4: a decision"
+wait $TP || true
+touch "$S/ok"
+"$HG_BIN" confirm --state-dir "$STATE" --from-any "$TX" > "$S/4d.out" 2>&1 || { cat "$S/4d.out"; die "4: confirm after"; }
+grep -q "^kind=confirmed$" "$STATE/tx/$TX/decision" || die "4: not confirmed"
+echo "4: confirm --end, then a failing check: the session has ended, rolled back at its deadline unless confirmed"
 echo "try-check-fail: ok"

@@ -405,7 +405,7 @@ const W = struct {
     /// restarted watcher: changes by others since the supervisor died
     /// are then taken for the session's).
     fn takeEndSnapshots(w: *W) void {
-        takeEndSnapshotsOf(w.a, w.txdir, "watcher", w.sup_gone_at_start);
+        _ = takeEndSnapshotsOf(w.a, w.txdir, "watcher", w.sup_gone_at_start, null);
     }
 
     fn warn(w: *W, d: u64, now: u64) void {
@@ -700,58 +700,158 @@ pub fn sameProcess(pid: u32, start_ticks: u64) bool {
     return p.start_ticks == start_ticks;
 }
 
-/// The end snapshots a supervisor that died could not take (units,
-/// sysctl, network: in the caller's network namespace, the session's for
-/// the watcher and the rollback it runs), each only where its start
-/// snapshot exists and the end one is missing, through a temp name; then
-/// `end_snapshots` (`taken_by`, `at`, `late`, `parts`), only when one was
-/// taken. `late`: changes by others since the supervisor died are taken
-/// for the session's (a restarted watcher).
-pub fn takeEndSnapshotsOf(a: std.mem.Allocator, txdir: []const u8, taken_by: []const u8, late: bool) void {
-    const dz = a.dupeSentinel(u8, txdir, 0) catch return;
-    const dirfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return;
+/// Whether the session's cgroup (`/sys/fs/cgroup/hostgraph/<txid>`) has
+/// no process now: `populated 0`, or the cgroup is gone.
+pub fn cgroupEmpty(txid: []const u8) bool {
+    var pb: [256]u8 = undefined;
+    var buf: [256]u8 = undefined;
+    const body = sys.readFile(sys.bufPrintZ(&pb, "/sys/fs/cgroup/hostgraph/{s}/cgroup.events", .{txid}), &buf) catch return sys.last_errno == sys.ENOENT;
+    return std.mem.indexOf(u8, body, "populated 0") != null;
+}
+
+/// `end_snapshots` as written: who took them, when, which parts, whether
+/// the session's cgroup was empty then (old records lack it: null).
+pub const EndSnaps = struct {
+    taken_by: []const u8 = "",
+    at: []const u8 = "",
+    parts: []const u8 = "",
+    late: bool = false,
+    cgroup_empty: ?bool = null,
+    /// A rollback that took them again at E: whose it replaced, and when
+    /// those were taken.
+    replaced: []const u8 = "",
+    replaced_at: []const u8 = "",
+    /// `kill` (the rollback killed the supervisor) or `stop` (it emptied
+    /// the cgroup of a session whose supervisor was gone).
+    after: []const u8 = "",
+    rollback: []const u8 = "",
+};
+
+pub fn readEndSnaps(a: std.mem.Allocator, txdir: []const u8) ?EndSnaps {
+    const pth = std.fmt.allocPrint(a, "{s}/{s}", .{ txdir, END_SNAPSHOTS }) catch return null;
+    const body = @import("../cmd/view.zig").readAll(a, pth, 1 << 12) catch return null;
+    var e = EndSnaps{};
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |l| {
+        const eq = std.mem.findScalar(u8, l, '=') orelse continue;
+        const k = l[0..eq];
+        const v = l[eq + 1 ..];
+        if (std.mem.eql(u8, k, "taken_by")) e.taken_by = v;
+        if (std.mem.eql(u8, k, "at")) e.at = v;
+        if (std.mem.eql(u8, k, "parts")) e.parts = v;
+        if (std.mem.eql(u8, k, "late")) e.late = std.mem.eql(u8, v, "1");
+        if (std.mem.eql(u8, k, "cgroup_empty")) e.cgroup_empty = std.mem.eql(u8, v, "1");
+        if (std.mem.eql(u8, k, "replaced")) e.replaced = v;
+        if (std.mem.eql(u8, k, "replaced_at")) e.replaced_at = v;
+        if (std.mem.eql(u8, k, "after")) e.after = v;
+        if (std.mem.eql(u8, k, "rollback")) e.rollback = v;
+    }
+    return e;
+}
+
+fn hasPart(parts: []const u8, p: []const u8) bool {
+    var it = std.mem.splitScalar(u8, parts, ',');
+    while (it.next()) |x| if (std.mem.eql(u8, x, p)) return true;
+    return false;
+}
+
+/// How a rollback that established E (case 2) takes the end snapshots.
+pub const AtE = struct {
+    /// The rollback's txid.
+    rollback: []const u8,
+    /// `kill` or `stop` (EndSnaps.after).
+    after: []const u8,
+    /// This process is in the session's network namespace: false leaves
+    /// the network part as it is (said on stderr).
+    net_ok: bool = true,
+};
+
+/// The end snapshots of a session whose supervisor died (one rule:
+/// whoever establishes E takes them at E; docs/try.md -> The supervisor
+/// killed). Units, sysctl, network (in the caller's network namespace),
+/// each only where its start snapshot exists, through a temp name; then
+/// `end_snapshots` (`taken_by`, `at`, `late`, `parts`, `cgroup_empty`).
+/// - The watcher (`at_e` null): the parts missing, with whether the
+///   session's cgroup was empty (`late`: changes by others since the
+///   supervisor died are taken for the session's).
+/// - A rollback that emptied the cgroup (`at_e`): the parts missing, and
+///   again every part the watcher took while the cgroup still held
+///   processes (`replaced`, `replaced_at`); a watcher's taken with the
+///   cgroup empty stands, as do the supervisor's own (its session end
+///   runs after the cgroup emptied). Called before the rollback acts.
+/// Returns whether anything was taken.
+pub fn takeEndSnapshotsOf(a: std.mem.Allocator, txdir: []const u8, taken_by: []const u8, late: bool, at_e: ?AtE) bool {
+    const dz = a.dupeSentinel(u8, txdir, 0) catch return false;
+    const dirfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return false;
     defer sys.close(dirfd);
-    if (present(dirfd, END_SNAPSHOTS)) return;
+    const txid = txdir[if (std.mem.findScalarLast(u8, txdir, '/')) |k| k + 1 else 0..];
+    const prev = readEndSnaps(a, txdir);
+    // Parts to take again: the watcher's, taken while processes ran.
+    var again: []const u8 = "";
+    if (prev) |pv| {
+        if (at_e == null) return false; // the watcher's, once
+        if (std.mem.eql(u8, pv.taken_by, "rollback")) return false; // at E already
+        if (pv.cgroup_empty orelse false) {
+            sys.stderrPrint("hostgraph: {s}: the end snapshots its watcher took at {s} stand (the session's cgroup was empty then)\n", .{ taken_by, pv.at });
+            return false;
+        }
+        again = pv.parts;
+    }
+    const empty = if (at_e != null) true else cgroupEmpty(txid);
     var parts: std.ArrayList(u8) = .empty;
     const t0 = sys.clockRealtime();
-    if (present(dirfd, "systemd-before.txt") and !present(dirfd, "systemd-after.txt")) {
+    if (present(dirfd, "systemd-before.txt") and (!present(dirfd, "systemd-after.txt") or hasPart(again, "units"))) {
         if (@import("../units/systemd.zig").save(a, dirfd, "systemd-after.txt")) |why|
             sys.stderrPrint("hostgraph: {s}: no units end snapshot: {s}\n", .{ taken_by, why })
         else
             addPart(a, &parts, "units");
     }
-    if (present(dirfd, "sysctl-before.txt") and !present(dirfd, "sysctl-after.txt")) {
+    if (present(dirfd, "sysctl-before.txt") and (!present(dirfd, "sysctl-after.txt") or hasPart(again, "sysctl"))) {
         if (@import("../sysctl/sysctl.zig").save(a, dirfd, "sysctl-after.txt")) |why|
             sys.stderrPrint("hostgraph: {s}: no sysctl end snapshot: {s}\n", .{ taken_by, why })
         else
             addPart(a, &parts, "sysctl");
     }
-    if (present(dirfd, "net/before.txt") and !present(dirfd, "net/after.txt")) {
-        const r = @import("../net/snapshot.zig").save(a, dirfd, "after");
-        if (r.err) |e| sys.stderrPrint("hostgraph: {s}: no network end snapshot: {s}\n", .{ taken_by, e }) else addPart(a, &parts, "network");
+    if (present(dirfd, "net/before.txt") and (!present(dirfd, "net/after.txt") or hasPart(again, "network"))) {
+        if (at_e != null and !at_e.?.net_ok) {
+            sys.stderrPrint("hostgraph: {s}: not in the session's network namespace: its network end snapshot is not taken here\n", .{taken_by});
+        } else {
+            const r = @import("../net/snapshot.zig").save(a, dirfd, "after");
+            if (r.err) |e| sys.stderrPrint("hostgraph: {s}: no network end snapshot: {s}\n", .{ taken_by, e }) else addPart(a, &parts, "network");
+        }
     }
     if (parts.items.len == 0) {
-        // Session end had taken them all before the supervisor died.
-        sys.stderrPrint("hostgraph: {s}: the session's end snapshots are all there (session end took them)\n", .{taken_by});
-        return;
+        if (prev == null) sys.stderrPrint("hostgraph: {s}: the session's end snapshots are all there (session end took them)\n", .{taken_by});
+        return false;
     }
     var tb: [24]u8 = undefined;
-    const body = std.fmt.allocPrint(a, "v=1\ntaken_by={s}\nat={s}\nlate={d}\nparts={s}\n", .{
-        taken_by, json.formatTs(&tb, t0.sec, t0.nsec), @intFromBool(late), parts.items,
-    }) catch return;
-    const tmp = std.fmt.allocPrintSentinel(a, ".{s}.{d}.tmp", .{ END_SNAPSHOTS, sys.getpid() }, 0) catch return;
+    var body: std.ArrayList(u8) = .empty;
+    body.print(a, "v=1\ntaken_by={s}\nat={s}\nlate={d}\nparts={s}\ncgroup_empty={d}\n", .{
+        taken_by, json.formatTs(&tb, t0.sec, t0.nsec), @intFromBool(late), parts.items, @intFromBool(empty),
+    }) catch return false;
+    if (at_e) |e| {
+        body.print(a, "after={s}\nrollback={s}\n", .{ e.after, e.rollback }) catch return false;
+        if (prev) |pv| body.print(a, "replaced={s}\nreplaced_at={s}\nreplaced_parts={s}\n", .{ pv.taken_by, pv.at, pv.parts }) catch return false;
+    }
+    const tmp = std.fmt.allocPrintSentinel(a, ".{s}.{d}.tmp", .{ END_SNAPSHOTS, sys.getpid() }, 0) catch return false;
     {
-        const fd = sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return;
+        const fd = sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return false;
         defer sys.close(fd);
-        sys.writeAll(fd, body) catch return;
+        sys.writeAll(fd, body.items) catch return false;
         sys.fsync(fd) catch {};
     }
-    sys.renameat(dirfd, tmp, dirfd, END_SNAPSHOTS) catch return;
+    sys.renameat(dirfd, tmp, dirfd, END_SNAPSHOTS) catch return false;
     sys.fsync(dirfd) catch {};
-    sys.stderrPrint("hostgraph: {s}: the session's end snapshots taken ({s}){s}\n", .{
-        taken_by, parts.items,
-        if (late) "; late: the supervisor was gone when this watcher started" else "",
-    });
+    if (prev) |pv| {
+        sys.stderrPrint("hostgraph: {s}: the session's end snapshots taken again at its end ({s}); its watcher's, at {s}, came while processes of the session still ran\n", .{ taken_by, parts.items, pv.at });
+    } else {
+        sys.stderrPrint("hostgraph: {s}: the session's end snapshots taken ({s}){s}{s}\n", .{
+            taken_by, parts.items,
+            if (late) "; late: the supervisor was gone when this watcher started" else "",
+            if (!empty) "; processes of the session still run: the rollback that stops them takes them again" else "",
+        });
+    }
+    return true;
 }
 
 /// `hostgraph _watch TXID`.
