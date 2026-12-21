@@ -83,7 +83,7 @@ echo "2: back after a confirm"
 
 # 3. After an abort.
 echo orig > "$F"
-kanew() { local t; t=$(tn_newtx); [ -n "$t" ] && grep -q '"type":"keepalive".*"new"' "$STATE/tx/$t/try.jsonl" 2> /dev/null; }
+kanew() { local t; t=$(tn_newtx); [ -n "$t" ] && [ "$t" != "${TN_PREV:-}" ] && grep -q '"type":"keepalive".*"new"' "$STATE/tx/$t/try.jsonl" 2> /dev/null; }
 tn_bg k3 "$HG_BIN try --state-dir $STATE --test-confirm-ms 60000 --test-watcher-slow -- sh -c 'echo new > $F'; sleep 30"
 tn_wait 20 "3: keepalive not set" kanew
 TX=$(tn_newtx)

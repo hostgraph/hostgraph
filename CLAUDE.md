@@ -162,6 +162,8 @@ reads events. Never add a feature that bypasses the event log.
                      #   end: cancels session end's .deb downloads (never delays the rollback)
   try.jsonl          # a `try`: its record (armed, watcher, clock, confirmed, expired, rolled_back, ...)
   deferred           # a `try`: why its unattended rollback waits (exit 5), for the wall lines; a message
+  end_snapshots      # a `try` whose supervisor died: its watcher took the end snapshots (taken_by, at,
+                     #   late, parts); systemd-after.txt, sysctl-after.txt, net/after.txt are then its
   decision           # a `try`: confirmed | expired | requested (a person's rollback before the deadline),
                      #   made once (synced temp, link, directory synced)
                      #   before anything acts on it; the arbiter between confirm and the deadline

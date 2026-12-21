@@ -17,7 +17,7 @@ ARMED=/var/lib/hostgraph/armed
 CLEANUP_HOOK='for m in $ARMED/*; do grep -q "^state_dir=.*/try-decision-kill/" "$m" 2>/dev/null && { systemctl stop "hostgraph-try-$(basename "$m" | tail -c 7).service" 2>/dev/null; rm -f "$m"; }; done; true'
 F=$E/f
 
-newtx() { ls -t "$STATE/tx" | while read -r t; do grep -q '"kind":"rollback"' "$STATE/tx/$t/meta.json" || { echo "$t"; break; }; done; }
+newtx() { hg_newtx; }
 rbcount() { grep -l "\"rolls_back\":\"$1\"" "$STATE"/tx/*/meta.json 2>/dev/null | wc -l; }
 nrec() { grep -c "\"type\":\"$2\"" "$STATE/tx/$1/try.jsonl" || true; }
 waitgone() { local i=0; while [ -e "$ARMED/$1" ]; do i=$((i + 1)); [ $i -lt 600 ] || die "$2: the marker of $1 stays"; sleep 0.1; done; }

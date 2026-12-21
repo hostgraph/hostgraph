@@ -3404,6 +3404,64 @@ f5f9f70 to 2474a9b:
   filled the driver's disk (the compiler then crashed with "DWARF TODO:
   NoSpaceLeft"). Removed; it rebuilds.
 
+### `try`: Q1, Q2, the boot, the scenarios (phase 3 step 5)
+
+- **Matrix on bd26afb** (`test/remote.sh all`): hg-sandbox 118 pass;
+  hg-deb13 116 pass, 2 skip; hg-u24 6.8 1 fail (`pkg-fetch-cancel`);
+  hg-u24 5.15 1 fail (`try-deferred`); leak check clean on all four.
+  Both failures were scenario bugs, fixed in bd9783b and da92754, then
+  passed on hg-u24 6.8 and 5.15 at da92754. `pkg-fetch-cancel` part 2
+  passed only when the 1.0 and 2.0 builds' `big.bin` had the same mtime
+  second (part 1 leaves 2.0's file; part 2 now reinstalls 1.0 first);
+  `try-deferred` killed a `flock` that may have exited already.
+- **`try-bound`** (bd26afb, all four): every leg as wanted. The last
+  write, a write after the finals and a write with a later exec are
+  rolled back (E case `stopped`, exit 0); a plain file changed after E
+  is a conflict ("outside", exit 4); an access object changed after E
+  is forced back (exit 0). The rollback ends 30.3-30.8 s after the
+  deadline (the supervisor's 30 s).
+- **`try-race`** (bd26afb, per kernel now: `/var/tmp/hg-e2e-logs/<kernel>`).
+  Deadline mode, 200 rounds, confirmed / expired: hg-sandbox 102 / 98,
+  hg-u24 6.8 101 / 99, hg-u24 5.15 104 / 96, hg-deb13 102 / 98. Person
+  mode (Q2), 100 rounds, confirmed / requested (of the confirmed, then
+  rolled back by an ordinary rollback): hg-sandbox 48 / 52 (39),
+  hg-u24 6.8 49 / 51 (39), hg-u24 5.15 50 / 50 (30), hg-deb13 48 / 52
+  (34). Where the two meet (deadline mode), `confirm` started 32-33 ms
+  before the deadline on hg-sandbox, 29-34 ms on hg-deb13, 3-6 ms on
+  hg-u24 5.15 (person mode: 30-32, 19-32, 3-5 ms before the rollback);
+  hg-u24 6.8's ranges were not kept (the driver's copy and the machine's
+  log were replaced by later runs before they were read).
+- **A crashed `try` at a real boot** (`test/boot/split.sh arm try`,
+  hg-sandbox): da92754 and 657ae5e, both PASS. B1's early part decided
+  `expired`, E case `boot` (B1's start), the file back, a reboot; B2
+  clean. On da92754 the rollback began with conflicts `stop` in its
+  marker and meta.json (the resume forced `skip_conflicts`;
+  `rollback.sh --pending` would not have): fixed in 657ae5e, which
+  prints `skip_conflicts` from B1 on. hg-sandbox boots in ~6 s: B1 ran
+  from 00:26:35 to 00:26:41, B2 started at 00:26:47.
+- **The namespace harness** (`test/e2e/trynet.sh`): `ip netns exec`
+  remounts `/sys` in a mount namespace of its own, without cgroup2, so a
+  `try` started from an sshd launched that way refuses to run ("missing:
+  cgroup v2"): sshd starts with `nsenter --net`. With `UsePAM no`, sshd
+  refuses a key login to root on the cloud images (root's password is
+  locked); `UsePAM yes`. A silent cut is tc netem on the host end of the
+  veth, one connection by its client port (a u32 filter). The `prio`
+  qdisc's default priomap sends ssh's `af21` traffic to band 3, which
+  would cut new logins too, so every priority maps to band 2.
+  `sch_netem` stays loaded after a run (modules are not in the
+  fingerprint).
+- **Found by the scenarios before they ran**: `confirm` read the root's
+  pid at meta.json's top level, where it is not (`supervisor.root_pid`),
+  and the supervisor wrote meta.json after the clone only when a new
+  filesystem appeared. So `confirm` during a `loss` or `max` clock always
+  refused ("the session's root (pid 0) did not end"). An abort after the
+  watcher set keepalive (its record later than `try` waited) left the
+  login socket with the try's values: `try` now puts them back from the
+  record.
+- **Unexplained**: one run on hg-sandbox (3525610 plus edits) lost
+  `try-request.log` and `try-deferred.log` from the log directory; three
+  later runs did not, and the journal names neither file.
+
 ## Known gaps
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no

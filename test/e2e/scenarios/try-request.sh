@@ -16,7 +16,7 @@ CLEANUP_HOOK='for m in $ARMED/*; do grep -q "^state_dir=.*/try-request/" "$m" 2>
 F=$E/f
 G=$E/g
 
-newtx() { ls -t "$STATE/tx" | while read -r t; do grep -q '"kind":"rollback"' "$STATE/tx/$t/meta.json" || { echo "$t"; break; }; done; }
+newtx() { hg_newtx; }
 nrec() { grep -c "\"type\":\"$2\"" "$STATE/tx/$1/try.jsonl" || true; }
 unit() { echo "hostgraph-try-$(echo "$1" | tail -c 7).service"; }
 waitwatcher() { local i=0; until grep -q '"type":"watcher"' "$STATE/tx/$1/try.jsonl" 2>/dev/null; do i=$((i + 1)); [ $i -lt 100 ] || die "$2: no watcher"; sleep 0.1; done; }

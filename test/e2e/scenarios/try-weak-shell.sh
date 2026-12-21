@@ -15,13 +15,13 @@ setup try-weak-shell
 TM="tmux -L hgt-weak"
 CLEANUP_HOOK='$TM kill-server 2> /dev/null; for m in /var/lib/hostgraph/armed/*; do grep -q "^state_dir=$STATE\$" "$m" 2> /dev/null && { systemctl stop "hostgraph-try-$(basename "$m" | tail -c 7).service"; rm -f "$m"; }; done; true'
 ntx() { ls "$STATE/tx" 2> /dev/null | wc -l; }
-newtx() { ls -t "$STATE/tx" 2> /dev/null | while read -r t; do [ -e "$STATE/tx/$t/meta.json" ] && ! grep -q '"kind":"rollback"' "$STATE/tx/$t/meta.json" && { echo "$t"; break; }; done; }
+newtx() { hg_newtx; }
 waitfor() { local secs=$1 what=$2 i=0; shift 2; until "$@"; do i=$((i + 1)); [ $i -lt $((secs * 10)) ] || die "$what"; sleep 0.1; done; }
 ended() { grep -q '"type":"rolled_back"\|"type":"confirmed"' "$STATE/tx/$1/try.jsonl"; }
 
 # 1. A non-bash shell.
 rc=0; SHELL=/bin/sh "$HG_BIN" try --state-dir "$STATE" --confirm 30s < /dev/null > "$S/1.out" 2>&1 || rc=$?
-[ $rc != 0 ] && grep -qx "hostgraph: try: /bin/sh has no typed-line hooks (bash has): give --max-duration DUR" "$S/1.out" || { cat "$S/1.out"; die "1: not refused ($rc)"; }
+[ $rc != 0 ] && grep -q "^hostgraph: try: .*sh has no typed-line hooks (bash has): give --max-duration DUR$" "$S/1.out" || { cat "$S/1.out"; die "1: not refused ($rc)"; }
 [ "$(ntx)" = 0 ] && [ -z "$(ls /var/lib/hostgraph/armed)" ] || die "1: something was armed"
 SHELL=/bin/sh "$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 3000 --max-duration 1m < /dev/null > "$S/1b.out" 2>&1 || { cat "$S/1b.out"; die "1: refused with --max-duration"; }
 grep -q "hostgraph: try: maximum duration 1m" "$S/1b.out" || { cat "$S/1b.out"; die "1: no maximum line"; }
@@ -44,9 +44,11 @@ echo "3: try -- CMD without a terminal: runs"
 
 # 4. tmux.
 command -v tmux > /dev/null || { echo "4: no tmux: skipped"; echo "try-weak-shell: ok"; exit 0; }
-n0=$(ntx)
+prev=$(newtx)
 $TM new-session -d -s w -x 200 -y 50 "SHELL=/bin/bash $HG_BIN try --state-dir $STATE --test-confirm-ms 3000 2> $S/4.err; sleep 3600"
-waitfor 20 "4: no session" test "$(ntx)" -gt "$n0"
+# A newer session with its meta.json (the directory comes first).
+newer() { [ "$(newtx)" != "$prev" ]; }
+waitfor 20 "4: no session" newer
 TX=$(newtx)
 waitfor 20 "4: no watcher" grep -q '"type":"watcher"' "$STATE/tx/$TX/try.jsonl"
 $TM send-keys -t w "exit" Enter

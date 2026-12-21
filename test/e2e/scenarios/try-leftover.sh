@@ -16,7 +16,7 @@ setup try-leftover
 CLEANUP_HOOK='for m in /var/lib/hostgraph/armed/*; do grep -q "^state_dir=.*/try-leftover/" "$m" 2>/dev/null && { systemctl stop "hostgraph-try-$(basename "$m" | tail -c 7).service" 2>/dev/null; rm -f "$m"; }; done; [ -n "${TPID:-}" ] && kill $TPID 2>/dev/null; [ -n "${WPID:-}" ] && kill "$WPID" 2>/dev/null; [ -s "$S/w.pid" ] && kill "$(cat "$S/w.pid")" 2>/dev/null; true'
 F=$E/f
 G=$E/g
-newtx() { ls -t "$STATE/tx" | while read -r t; do grep -q '"kind":"rollback"' "$STATE/tx/$t/meta.json" || { echo "$t"; break; }; done; }
+newtx() { hg_newtx; }
 rec() { grep -c "\"type\":\"$2\"" "$STATE/tx/$1/try.jsonl" || true; }
 waitfor() { local secs=$1 what=$2 i=0; shift 2; until "$@"; do i=$((i + 1)); [ $i -lt $((secs * 10)) ] || die "$what"; sleep 0.1; done; }
 

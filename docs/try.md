@@ -98,7 +98,9 @@ installed one runs) the late unit's fallback runs `rollback.sh
 --pending` for `pending/` markers only: an armed `try` is then not
 rolled back at boot; its marker stays for `hostgraph recover`. Tested by
 `try-boot` (the marker's boot changed to stand for an earlier one);
-at a real boot by `test/boot/try-crash.sh` (owed).
+at a real boot by `test/boot/split.sh arm try` (a `try` cut by sysrq b
+after its last write: B1 decides `expired`, E is case 3, the file goes
+back, a reboot, B2 clean); the crash test's `try` case is step 7's.
 
 `confirm --end` (and a root at its prompt) ends the session's root
 before the decision: if the deadline wins meanwhile, the rollback would
@@ -109,6 +111,26 @@ A person's `hostgraph rollback TX` of a `try` that is armed and not
 decided is refused ("a try waiting for confirmation"): it would race
 `confirm`. Once the deadline decided, it continues that rollback (the
 watcher's "a person is needed").
+
+## The supervisor killed
+
+A supervisor that dies without ending the session (killed, out of
+memory) leaves no `final` events and no end snapshots. Its watcher sees
+the pidfd become readable with no `root_exit` record and takes the end
+snapshots the supervisor could not: `systemd-after.txt`,
+`sysctl-after.txt`, `net/after.txt` (in the session's network
+namespace: the watcher joins it), each only where its start snapshot
+exists and its end one is missing, through a temp name, then
+`<txdir>/end_snapshots` (`taken_by=watcher`, `at`, `late`, `parts`).
+Then it starts the `crash` clock. A watcher restarted by the backstop
+after the supervisor died takes them late (`late=1`): what others
+changed since counts as the session's. The rollback reads them as it
+reads a session end's (the network's changes are known, D18 for `try`)
+and its report says who took them. The session's own processes can
+change little after the supervisor died (its filtered calls fail with
+ENOSYS): what they still can is a unit through systemd's D-Bus and a
+write through a file already open; a unit changed that way after the
+snapshot is in no diff. `try-crash`.
 
 ## The backstop units
 

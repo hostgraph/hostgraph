@@ -19,7 +19,7 @@ CLEANUP_HOOK='for m in $ARMED/*; do grep -q "^state_dir=.*/try-boot/" "$m" 2>/de
 F=$E/f
 FAKE=00000000-0000-4000-8000-000000000000
 
-newtx() { ls -t "$STATE/tx" | while read -r t; do grep -q '"kind":"rollback"' "$STATE/tx/$t/meta.json" || { echo "$t"; break; }; done; }
+newtx() { hg_newtx; }
 rbcount() { grep -l "\"rolls_back\":\"$1\"" "$STATE"/tx/*/meta.json 2>/dev/null | wc -l; }
 nrec() { grep -c "\"type\":\"$2\"" "$STATE/tx/$1/try.jsonl" || true; }
 unit() { echo "hostgraph-try-$(echo "$1" | tail -c 7).service"; }

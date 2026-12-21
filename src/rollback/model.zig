@@ -330,6 +330,9 @@ pub const Model = struct {
     /// `final` events (sessend.zig, cases 2 and 3): its time and what set
     /// it, for the report.
     end_note: ?[]const u8 = null,
+    /// Who took the end snapshots of a session whose supervisor died (a
+    /// `try`'s watcher, `end_snapshots`), for the report.
+    snap_note: ?[]const u8 = null,
     /// Seq and timestamp of the last event before the `final` events (any
     /// op: exec and step markers count).
     last_seq: u64 = 0,

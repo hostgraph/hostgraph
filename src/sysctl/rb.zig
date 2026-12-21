@@ -94,7 +94,9 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool) 
         written.append(a, .{ .rel = rel, .before = before, .end = if (x.end_known) x.end else null, .of = x.of, .step = x.step }) catch {};
     }
     const start = if (m.range.after) |s| cpSnap(a, m, txdir, s) else readSnap(a, txdir, "sysctl-before.txt");
-    const end = if (m.range.until) |u| cpSnap(a, m, txdir, u) else if (m.has_final) readSnap(a, txdir, "sysctl-after.txt") else null;
+    // The end: the session end's, or the watcher's for a `try` whose
+    // supervisor died (written through a temp name, never half).
+    const end = if (m.range.until) |u| cpSnap(a, m, txdir, u) else readSnap(a, txdir, "sysctl-after.txt");
     return planmod.plan(a, .{
         .written = written.items,
         .start = start,

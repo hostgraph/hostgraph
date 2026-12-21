@@ -114,6 +114,22 @@ cleanup() {
 
 hg() { "$HG_BIN" trace --state-dir "$STATE" "$@"; }
 
+# The newest session (not a rollback) in $STATE, by name: txids begin
+# with their start time, and a rollback writes into its session's
+# directory, so modification times do not order them. No pipe: under
+# pipefail, a reader that stops early fails the caller with ls's SIGPIPE
+# (`TX=$(...)` then exits the scenario without a word).
+hg_newtx() {
+    local t
+    for t in $(ls -r "$STATE/tx" 2> /dev/null); do
+        [ -e "$STATE/tx/$t/meta.json" ] || continue
+        grep -q '"kind":"rollback"' "$STATE/tx/$t/meta.json" && continue
+        echo "$t"
+        return 0
+    done
+    return 0
+}
+
 netns_setup() {
     NETNS=hgt-$NAME
     export NETNS

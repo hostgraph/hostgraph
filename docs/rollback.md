@@ -1373,7 +1373,8 @@ value before, synced before the write continues, like a saved original
 A parameter set outside the session's tree (systemd-sysctl, a daemon)
 is in no event, so a session also takes snapshots of `/proc/sys`:
 `sysctl-before.txt`, `sysctl-after.txt`, `sysctl-cp-N.txt` (7-15 ms
-each for about 1000 keys, `docs/notes.md` -> Sysctl).
+each for about 1000 keys, `docs/notes.md` -> Sysctl). A crashed session
+has no `sysctl-after.txt` unless a `try`'s watcher took it.
 
 **What goes back.**
 
@@ -1520,7 +1521,8 @@ done: the network was set up again at boot from the files the rollback
 restores (`/etc/nftables.conf`, `/etc/iptables/rules.v*`, `/etc/ufw`,
 netplan). The plan lists the objects and says why. A crashed session has
 no end snapshot (`net/after.txt` is written through a temp name at the
-end only): its network changes are not known and not put back, reported
+end only; a `try`'s watcher writes it when the supervisor died,
+`docs/try.md` -> The supervisor killed): its network changes are not known and not put back, reported
 when its log shows network activity (a commit, a legacy replace, a
 network tool, a `net` event; `net/before.txt` has the state before it).
 A session that touched no path has no `final` events but ended cleanly

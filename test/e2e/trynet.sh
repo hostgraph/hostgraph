@@ -88,8 +88,27 @@ tn_ssh_opts() { # OPTS... -- CMD...
     "${TN_SSH[@]}" "${opts[@]}" root@$TN_IP "$@"
 }
 
+# Before a client that starts a `try`: the previous try of $STATE
+# disarmed (else the new one is refused), and the newest session noted
+# (tn_watching waits for a newer one).
+tn_settle() {
+    case "$*" in *"$HG_BIN try "*) ;; *) return 0 ;; esac
+    local i=0
+    while tn_armed_here; do
+        i=$((i + 1)); [ $i -lt 300 ] || die "a try of this scenario is still armed"; sleep 0.1
+    done
+    TN_PREV=$(tn_newtx)
+}
+
+tn_armed_here() {
+    local m
+    for m in /var/lib/hostgraph/armed/*; do grep -qx "state_dir=$STATE" "$m" 2> /dev/null && return 0; done
+    return 1
+}
+
 tn_bg() { # NAME ARGS...: a client in the background, its stdin a fifo
     local name=$1; shift
+    tn_settle "$@"
     rm -f "$TN_DIR/$name.in"; mkfifo "$TN_DIR/$name.in"
     sleep 1000000 > "$TN_DIR/$name.in" &
     echo $! > "$TN_DIR/$name.keeper"
@@ -99,6 +118,7 @@ tn_bg() { # NAME ARGS...: a client in the background, its stdin a fifo
 
 tn_bg_tty() { # NAME CMD: as tn_bg, with a remote terminal
     local name=$1; shift
+    tn_settle "$@"
     rm -f "$TN_DIR/$name.in"; mkfifo "$TN_DIR/$name.in"
     sleep 1000000 > "$TN_DIR/$name.in" &
     echo $! > "$TN_DIR/$name.keeper"
@@ -145,8 +165,9 @@ tn_clock() { python3 -c 'import json, sys
 c = [r for r in map(json.loads, open(sys.argv[1])) if r["type"] == "clock"][-1]
 print(c["source"], c.get("signal") or "-", c["start_boot_ns"], c["deadline_boot_ns"])' "$STATE/tx/$1/try.jsonl"; }
 tn_root() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["supervisor"]["root_pid"])' "$STATE/tx/$1/meta.json"; }
-# The newest session has a watcher record.
-tn_watching() { local t; t=$(tn_newtx); [ -n "$t" ] && grep -q '"type":"watcher"' "$STATE/tx/$t/try.jsonl" 2> /dev/null; }
+# A session newer than the one before the last client (tn_settle) has a
+# watcher record.
+tn_watching() { local t; t=$(tn_newtx); [ -n "$t" ] && [ "$t" != "${TN_PREV:-}" ] && grep -q '"type":"watcher"' "$STATE/tx/$t/try.jsonl" 2> /dev/null; }
 
 tn_down() {
     [ -n "${TN_DIR:-}" ] || return 0
@@ -160,8 +181,7 @@ tn_down() {
     true
 }
 
-# The newest session (not a rollback) in $STATE.
-tn_newtx() { ls -t "$STATE/tx" 2> /dev/null | while read -r t; do [ -e "$STATE/tx/$t/meta.json" ] && ! grep -q '"kind":"rollback"' "$STATE/tx/$t/meta.json" && { echo "$t"; break; }; done; }
+tn_newtx() { hg_newtx; }
 tn_unit() { echo "hostgraph-try-$(echo "$1" | tail -c 7).service"; }
 tn_wait() { # SECS WHAT CMD...: until CMD succeeds
     local secs=$1 what=$2 i=0; shift 2

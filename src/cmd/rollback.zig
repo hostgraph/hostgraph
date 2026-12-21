@@ -563,8 +563,9 @@ fn writeSessionEnd(a: std.mem.Allocator, dirfd: sys.fd_t, r: sessend.Rec) !void 
 /// (an earlier run's stop, or its first pass in a later boot), else case
 /// 3 now if the session's boot is over, else none (case 4). Sets the
 /// run's threshold and the report's note.
-fn sessionEnd(a: std.mem.Allocator, m: *model.Model, r: *exec.Run, rdir: ?[]const u8, zone: anytype) ?sessend.Rec {
+fn sessionEnd(a: std.mem.Allocator, m: *model.Model, r: *exec.Run, txdir: []const u8, rdir: ?[]const u8, zone: anytype) ?sessend.Rec {
     if (m.has_final) return null;
+    m.snap_note = snapNote(a, txdir, zone);
     var bb: [64]u8 = undefined;
     const now_boot = bootId(&bb);
     var rec: ?sessend.Rec = if (rdir) |d| readSessionEnd(a, d) else null;
@@ -582,6 +583,29 @@ fn sessionEnd(a: std.mem.Allocator, m: *model.Model, r: *exec.Run, rdir: ?[]cons
     m.end_note = std.fmt.allocPrint(a, "{s} ({s})", .{ w, sessend.why(e.case) }) catch null;
     r.end_conflict = std.fmt.allocPrint(a, "changed after the session's end ({s}: {s})", .{ w, sessend.why(e.case) }) catch r.end_conflict;
     return e;
+}
+
+/// The watcher took the end snapshots (`end_snapshots`, a `try` whose
+/// supervisor died): who, when, late or not, for the report.
+fn snapNote(a: std.mem.Allocator, txdir: []const u8, zone: anytype) ?[]const u8 {
+    const pth = std.fmt.allocPrint(a, "{s}/{s}", .{ txdir, @import("../try/watch.zig").END_SNAPSHOTS }) catch return null;
+    const body = view.readAll(a, pth, 1 << 12) catch return null;
+    var at: []const u8 = "?";
+    var parts: []const u8 = "";
+    var late = false;
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |l| {
+        if (std.mem.startsWith(u8, l, "at=")) at = l[3..];
+        if (std.mem.startsWith(u8, l, "parts=")) parts = l[6..];
+        if (std.mem.eql(u8, l, "late=1")) late = true;
+    }
+    var lb: [64]u8 = undefined;
+    const when = a.dupe(u8, planmod.localTs(&lb, zone, at)) catch at;
+    if (parts.len == 0) return null;
+    return std.fmt.allocPrint(a, "its end snapshots ({s}) were taken by its watcher at {s}, after its supervisor died{s}", .{
+        parts, when,
+        if (late) " (late: the watcher was restarted; changes by others since the supervisor died count as the session's)" else "",
+    }) catch null;
 }
 
 fn markRollbackStarted(txdir: []const u8) void {
@@ -1349,7 +1373,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
 
     // The session's end E without `final` events (sessend.zig): recorded
     // by this rollback's earlier run, or the session's boot is over.
-    r.end_rec = sessionEnd(a, m, &r, if (unfinished) |u| std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, u.id }) catch null else null, r.zone);
+    r.end_rec = sessionEnd(a, m, &r, txdir, if (unfinished) |u| std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, u.id }) catch null else null, r.zone);
     // Before the stop (step 3): conflicts a process still running may have
     // caused are provisional, judged again after the stop.
     if (lo) |l| r.running = runningMask(a, m, l);

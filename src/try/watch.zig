@@ -24,6 +24,7 @@ const linux = std.os.linux;
 const sys = @import("../linux/sys.zig");
 const sockdiag = @import("../linux/sockdiag.zig");
 const jsonread = @import("../view/jsonread.zig");
+const json = @import("../events/json.zig");
 const Value = jsonread.Value;
 const arm = @import("arm.zig");
 const record = @import("record.zig");
@@ -147,6 +148,9 @@ const W = struct {
     rec_off: u64 = 0,
     sup_fd: sys.fd_t = -1,
     sup_gone: bool = false,
+    /// The supervisor was gone when this watcher started (a restart):
+    /// end snapshots taken now are late.
+    sup_gone_at_start: bool = false,
     ka_fd: sys.fd_t = -1,
 
     fn rec(w: *W, t: record.Type, f: ?*record.Fields) void {
@@ -363,10 +367,79 @@ const W = struct {
         }
         // The root's exit was recorded before the session's end.
         w.followRecords(now);
-        if (w.st.root_exited) return;
-        sys.stderrPrint("hostgraph: watcher: the supervisor of {s} is gone without ending the session\n", .{w.txid});
+        if (w.sessionEnded()) return;
+        sys.stderrPrint("hostgraph: watcher: the supervisor of {s} is gone without ending the session{s}\n", .{
+            w.txid, if (w.st.root_exited) " (its root had exited)" else "",
+        });
         w.restoreKeepalive();
-        w.clockChange(w.st.clock.onCrash(now), now);
+        // Also when the root had exited: leftovers still ran, or session
+        // end was cut short before its snapshots.
+        w.takeEndSnapshots();
+        // An exit clock already runs once the root exited.
+        if (!w.st.root_exited) w.clockChange(w.st.clock.onCrash(now), now);
+    }
+
+    /// meta.json has the session's end (written by session end, last).
+    fn sessionEnded(w: *W) bool {
+        const p = std.fmt.allocPrint(w.a, "{s}/meta.json", .{w.txdir}) catch return false;
+        const body = @import("../cmd/view.zig").readAll(w.a, p, 64 << 20) catch return false;
+        const v = jsonread.parse(w.a, body) catch return false;
+        const e = v.get("end") orelse return false;
+        return !Value.isNull(e);
+    }
+
+    /// The supervisor died without ending the session: the end snapshots
+    /// it could not take (units, sysctl, network: this watcher runs in
+    /// the session's network namespace), each only where its start
+    /// snapshot exists and the end one is missing, through a temp name.
+    /// `end_snapshots` says who took them, when, and whether late (a
+    /// restarted watcher: changes by others since the supervisor died
+    /// are then taken for the session's).
+    fn takeEndSnapshots(w: *W) void {
+        const dz = w.a.dupeSentinel(u8, w.txdir, 0) catch return;
+        const dirfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return;
+        defer sys.close(dirfd);
+        if (present(dirfd, END_SNAPSHOTS)) return;
+        var parts: std.ArrayList(u8) = .empty;
+        const t0 = sys.clockRealtime();
+        if (present(dirfd, "systemd-before.txt") and !present(dirfd, "systemd-after.txt")) {
+            if (@import("../units/systemd.zig").save(w.a, dirfd, "systemd-after.txt")) |why|
+                sys.stderrPrint("hostgraph: watcher: no units end snapshot: {s}\n", .{why})
+            else
+                addPart(w.a, &parts, "units");
+        }
+        if (present(dirfd, "sysctl-before.txt") and !present(dirfd, "sysctl-after.txt")) {
+            if (@import("../sysctl/sysctl.zig").save(w.a, dirfd, "sysctl-after.txt")) |why|
+                sys.stderrPrint("hostgraph: watcher: no sysctl end snapshot: {s}\n", .{why})
+            else
+                addPart(w.a, &parts, "sysctl");
+        }
+        if (present(dirfd, "net/before.txt") and !present(dirfd, "net/after.txt")) {
+            const r = @import("../net/snapshot.zig").save(w.a, dirfd, "after");
+            if (r.err) |e| sys.stderrPrint("hostgraph: watcher: no network end snapshot: {s}\n", .{e}) else addPart(w.a, &parts, "network");
+        }
+        if (parts.items.len == 0) {
+            // Session end had taken them all before the supervisor died.
+            sys.stderrPrint("hostgraph: watcher: the session's end snapshots are all there (session end took them)\n", .{});
+            return;
+        }
+        var tb: [24]u8 = undefined;
+        const body = std.fmt.allocPrint(w.a, "v=1\ntaken_by=watcher\nat={s}\nlate={d}\nparts={s}\n", .{
+            json.formatTs(&tb, t0.sec, t0.nsec), @intFromBool(w.sup_gone_at_start), parts.items,
+        }) catch return;
+        const tmp = std.fmt.allocPrintSentinel(w.a, ".{s}.{d}.tmp", .{ END_SNAPSHOTS, sys.getpid() }, 0) catch return;
+        {
+            const fd = sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return;
+            defer sys.close(fd);
+            sys.writeAll(fd, body) catch return;
+            sys.fsync(fd) catch {};
+        }
+        sys.renameat(dirfd, tmp, dirfd, END_SNAPSHOTS) catch return;
+        sys.fsync(dirfd) catch {};
+        sys.stderrPrint("hostgraph: watcher: the session's end snapshots taken ({s}){s}\n", .{
+            parts.items,
+            if (w.sup_gone_at_start) "; late: the supervisor was gone when this watcher started" else "",
+        });
     }
 
     fn warn(w: *W, d: u64, now: u64) void {
@@ -556,6 +629,22 @@ pub fn restoreKeepaliveOf(a: std.mem.Allocator, txdir: []const u8, by: []const u
     w.restoreKeepalive();
 }
 
+/// `<txdir>/end_snapshots`: the watcher took the end snapshots of a
+/// session whose supervisor died (key=value lines: taken_by, at, late,
+/// parts).
+pub const END_SNAPSHOTS = "end_snapshots";
+
+fn present(dirfd: sys.fd_t, name: [*:0]const u8) bool {
+    var stx: sys.Statx = undefined;
+    sys.statx(dirfd, name, sys.AT_SYMLINK_NOFOLLOW, &stx) catch return false;
+    return true;
+}
+
+fn addPart(a: std.mem.Allocator, l: *std.ArrayList(u8), p: []const u8) void {
+    if (l.items.len > 0) l.append(a, ',') catch return;
+    l.appendSlice(a, p) catch {};
+}
+
 pub fn shortId(txid: []const u8) []const u8 {
     return if (txid.len > 6) txid[txid.len - 6 ..] else txid;
 }
@@ -615,6 +704,7 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
         return w.expire();
     }
     // The supervisor: a pidfd, checked to be the process that armed it.
+    w.sup_gone_at_start = !sameProcess(m.pid, m.start_ticks);
     if (sameProcess(m.pid, m.start_ticks)) {
         w.sup_fd = sys.pidfdOpen(@intCast(m.pid)) catch -1;
         if (w.sup_fd >= 0 and !sameProcess(m.pid, m.start_ticks)) {
