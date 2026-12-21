@@ -3514,6 +3514,48 @@ f5f9f70 to 2474a9b:
   On Ubuntu `ssh.socket` gives a bare port, so the IPv4 path was right.
   Fixed in 164adbd, which also makes the listener check honour
   `IPV6_V6ONLY` (sshd's own `[::]` socket does not take IPv4).
+- **One cause, found twice**: a `try` is visible (its directory with
+  try.jsonl: the armed and watcher records) before its meta.json, which
+  its session writes when it starts. `hg_newtx` skipped it until
+  meta.json existed (try-keepalive leg 3 saw its `try` only after the
+  abort); d3cf437 made it see the `try` early, and then `tn_root`, which
+  read meta.json at once, failed on all four targets. The rule is now
+  stated once, in trynet.sh above `tn_newtx`: `tn_newtx`/`tn_watching`
+  see a `try` early; anything that reads its meta.json waits for it
+  (`tn_root`) or runs after the command ran (try-crash's supervisor pid,
+  try-leftover's `finished`, try-check-fail's `ended`, polled). Swept:
+  no other reader.
+- **Matrix on 6d9ed35** (`test/remote.sh all`, ended 07:39 Europe/Helsinki;
+  with 164adbd, the IPv6 listener fix, and the `tn_root` wait): green.
+  hg-sandbox 137 pass (56m41s); hg-u24 6.8 135 pass, 2 skip (52m08s);
+  hg-u24 5.15 134 pass, 3 skip (52m04s); hg-deb13 135 pass, 2 skip
+  (51m46s); leak check clean on all four. Skips: `file-setattr` and
+  `xattrat` (not in the kernel) on the three older kernels, `landlock`
+  (ABI 1) on 5.15. Before it, at 8f71e0c on hg-deb13 alone:
+  try-check-pre, try-check-ssh, try-confirm-running, try-leftover,
+  try-silent pass.
+- **Matrix on 3c05740** (the ssh check without IPv6; ended 09:26
+  Europe/Helsinki): hg-sandbox 137 pass, hg-u24 6.8 135 pass 2 skip,
+  hg-deb13 135 pass 2 skip; hg-u24 5.15 133 pass, 1 fail, 3 skip:
+  `try-keepalive` leg 4, `confirm` refused, "this SSH connection is
+  older than the last change (step 1, chown /root/.bash_history,
+  07:01:27 UTC)". Leak check clean on all four. The journal: the
+  shell's exit clock at 07:01:27.913 UTC, the confirming connection's
+  pam session at 07:01:28.100. The scenario typed `exit` and connected
+  as soon as the exit clock was recorded, so the per-connection sshd was
+  forked some 20-40 ms after bash's history write: inside D15's 20 ms
+  window plus up to 10 ms of `/proc` start-tick rounding, which refuses
+  by design. A scenario bug: legs 4 and 5 wait 0.2 s now. Product
+  behaviour as specified; a person never confirms that fast.
+- **`try-race`** (6d9ed35). Deadline mode, 200 rounds, confirmed /
+  expired, `confirm`'s start from the deadline (confirmed range /
+  expired range): hg-sandbox 102 / 98, -94..-34 / -31..24 ms; hg-u24
+  6.8 101 / 99, -99..-37 / -37..21; hg-u24 5.15 103 / 97, -74..-6 /
+  -6..53; hg-deb13 102 / 98, -91..-32 / -32..30. Person mode, 100
+  rounds, confirmed / requested (confirmed, then rolled back):
+  hg-sandbox 48 / 52 (33), -92..-29 / -31..23 ms; hg-u24 6.8 47 / 53
+  (35), -103..-18 / -36..23; hg-u24 5.15 50 / 50 (31), -47..-5 /
+  -4..53; hg-deb13 48 / 52 (29), -71..-29 / -32..44.
 - **`try-race`** (3d39b10, each kernel its own log). Deadline mode, 200
   rounds, confirmed / expired, and where `confirm` started relative to
   the deadline (the confirmed range, then the expired range):
