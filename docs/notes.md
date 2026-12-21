@@ -3698,7 +3698,8 @@ try-dec-confirmed, try-dec-requested on hg-sandbox (kernel 7.0), run
 2026-12-21 13:38-13:46 UTC (15:38-15:46 Helsinki), on aad4cbb with the step 7 hooks and
 harness uncommitted (the same code committed as e5c688e; only docs
 changed during the run). Log: `test/crash/logs/20261221T133820Z-412765`.
-- ok: try-pre-change (decided `expired` by `recover (boot)`, nothing to
+- Preliminary (a run on an uncommitted tree is not a result; owed
+  again at a commit): ok: try-pre-change (decided `expired` by `recover (boot)`, nothing to
   roll back, the host equals the state before), try-dec-expired (the
   watcher's decision, the boot rolled back, identical, one reboot),
   try-dec-confirmed (the boot followed `confirmed`: nothing rolled
@@ -3721,15 +3722,48 @@ changed during the run). Log: `test/crash/logs/20261221T133820Z-412765`.
   set) calls a ctime at or after E a conflict. The rollback's own
   change counts as one after the session's end. The check before the
   run (overlay) passes the same step.
-  Reached only when a session has no `final` events and a proven E
-  (case 2 by a rollback whose supervisor was gone, case 3 at a later
-  boot) and an object has more than one step. try-crash and try-boot
-  pass because their objects have one step each; the try-window
-  reference has its supervisor alive (session end writes `final`
-  events after the stop), so it does not reach the rule. `rollback.sh`
-  has the same rule (`script.sh`, `changed_after`): not run yet.
+  Reproduced without a crash on hg-sandbox at e5c688e (2026-12-21
+  14:50-14:51 UTC): a `trace` session renames a file that existed and
+  then sets an xattr on it (`mv a b; setxattr b user.x`).
+  - E = a rollback's stop (the supervisor killed, a leftover running):
+    the dry run marks the metadata step provisional; the rollback moves
+    `b` back to `a`, then skips the metadata step "changed after the
+    session's end (14:50:26 ...) (ctime 14:50:26)": exit 4, `a` keeps
+    `user.x`.
+  - No E (the supervisor killed, the cgroup empty by itself, a later
+    event on another file `c`): the dry run judges `a`'s metadata step
+    ready; the run (`--skip-conflicts`, past `c`'s designed "cannot
+    tell which" conflict) moves it back and skips it, "changed after
+    the session's last event (ctime 14:51:15)": exit 4, `a` keeps
+    `user.x`. So the last-event branch (D4, phase 2) has it too; the
+    tag v0.1.0-alpha.1 has the same rule and the same run-time
+    re-judging (code read, its binary not run).
+  Reached when a session has no `final` events (a crashed session, a
+  dead supervisor) and an object has more than one plan step: the run
+  re-judges each step on the live host, where the rollback's own
+  earlier step moved the ctime. With `final` events the condition is
+  the recorded end state, which ctime does not enter. try-crash and
+  try-boot pass because their objects have one step each; the
+  try-window reference had its supervisor alive (`final` events after
+  the stop). `rollback.sh` has the same rule (`script.sh`,
+  `changed_after`): not run.
   Not fixed: it changes how a step's condition is judged (invariant 5);
   a design answer first.
+
+### confirm's refusal on a failing check names the wrong time by default
+
+`try-check-fail` leg 4 at b8cf034 (hg-sandbox, 2026-12-21 13:12 UTC):
+`confirm --end` refused as specified ("... it is rolled back at T
+unless confirmed ..."), and the `try` was then rolled back before T.
+The watcher runs the checks from the clock's start (the `max` clock
+included) every 10 s (`src/try/watch.zig`), so a check that keeps
+failing decides `check_failed` at its `--check-failures`-th run (3 by
+default: about 20 s after the clock's start), before T. Inferred from
+the code and "too late: rolling back since 13:12:12" before T; the
+decision file was not kept. The leg now passes `--check-failures 1000`,
+which tests the text but hides this. The refusal without `--end`
+("the clock keeps running: rolled back at T unless confirmed") has the
+same gap. Text change proposed, not made.
 
 ## Known gaps
 

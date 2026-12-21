@@ -42,9 +42,9 @@ where it is.
     try-dec-confirmed / -expired / -requested, and boot-* (early-files,
     early-reboot, between, late, early-hang);
   - its hooks: `docs/rollback.md` -> Failpoints and CLAUDE.md.
-  - First runs on hg-sandbox: try-pre-change and the three decision
-    modes are ok; try-window fails (`docs/notes.md` -> Step 7: first
-    runs).
+  - First runs on hg-sandbox, on an uncommitted tree, so preliminary:
+    try-pre-change and the three decision modes are ok; try-window fails
+    (`docs/notes.md` -> Step 7: first runs).
 - **Results:** `docs/notes.md` -> `try` (every matrix with its commit).
 
 ## Does not work
@@ -52,13 +52,17 @@ where it is.
 Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 `docs/try.md` -> Limits.
 
-- **A rollback of a session without `final` events but with a proven E
-  skips steps.** This is a crashed `try` at boot, or a rollback that
-  stopped a session whose supervisor was gone. For an object with more
-  than one plan step, the rollback's own first step moves the object's
-  ctime past E. Its later steps are then skipped as "changed after the
-  session's end". Found by try-window; cause and scope in
-  `docs/notes.md` -> Step 7: first runs. `rollback.sh` has the same rule.
+- **A rollback of a session without `final` events skips steps.** This
+  covers a crashed `trace` or `try`, a dead supervisor, and the boot.
+  For an object with more than one plan step, the rollback's own first
+  step moves the object's ctime past E (or past the last event). Its
+  later steps are then skipped as changed after the session. Found by
+  try-window; reproduced without a crash, both with E and without
+  (`docs/notes.md` -> Step 7: first runs). It is in v0.1.0-alpha.1 by
+  code reading. `rollback.sh` has the same rule.
+- `confirm`'s refusal on a failing check says "rolled back at T". But a
+  check that keeps failing rolls the `try` back at its third run, about
+  20 s after the clock's start (`docs/notes.md` -> confirm's refusal).
 - An armed `try` at boot without a working binary is not rolled back.
   It is accepted for 3a (option (a)); the reason is in `docs/try.md` ->
   Limits. It is a design question for the review before v0.2.0
@@ -104,8 +108,11 @@ Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 
 ## Questions
 
-- How to judge "changed after E" for an object this rollback (this run
-  or an earlier one) has already changed.
+- How to judge "changed after the session" (E or the last event) for an
+  object this rollback, in this run or an earlier one, has already
+  changed.
+- `confirm`'s refusal text when a check fails: should it name the
+  earlier rollback by `check_failed`?
 - D15 and record-only paths: should a never-restored path move the last
   change? Recommended: no (the reasoning is in the report). The fix is
   one line.
