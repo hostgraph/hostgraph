@@ -3886,6 +3886,10 @@ pass except try-confirm once: leg 1 opened its second login 26 ms after
 the session's own write (a restorable file: "too close to tell", by
 design, not the record-only change). Fixed in 820c831 (0.2 s before
 that login); 5 of 5 at 820c831 (17:15-17:17 UTC).
+At 7c8bf44 (leg 5 added: after `confirm --end` and a failing check,
+confirmed once it passes), hg-u24 6.8 and 5.15, 2026-12-21
+18:26-18:47 UTC: try-check-fail, try-confirm and try-keepalive (5
+times) pass on both, leak clean; the machine ended on 6.8.
 
 ## Known gaps
 
