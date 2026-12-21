@@ -3482,10 +3482,17 @@ f5f9f70 to 2474a9b:
   client has already exited (the last command of an `&&` list counts).
   Fixed in trynet.sh; lib.sh's `setup` now installs an ERR trap that
   names the command, file and line of any such stop.
-- **try-keepalive leg 3**: the watcher's `keepalive` record is durable
-  before its `setsockopt` (the old values first, by design); a scenario
-  that reads `ss` as soon as the record appears can see the old timer.
-  It polls now.
+- **try-keepalive leg 3** (`--test-watcher-slow`): the scenario saw
+  its `try` only after the abort, 10 s late, and read the restored
+  timer. `hg_newtx` skipped a transaction directory without meta.json,
+  and a `try` writes meta.json when its session starts, after the
+  watcher's record (late on purpose here). It now also takes a
+  directory with try.jsonl. Its readings and timestamps are logged.
+  Also, the watcher's `keepalive` record is durable before its
+  `setsockopt` (the old values first, by design), so the scenario polls
+  until the timer shows the values. Legs 4 and 5 grepped `try`'s lines,
+  which it prints after the watcher's record, without waiting. All
+  pass at 3d39b10.
 - **Health checks (step 6), first run** (ab9d282, hg-sandbox):
   `try-check-pre` 11.1 s, `try-check-fail` 32.6 s, `try-check-ssh`
   45.7 s, all pass; the netns scenarios with the default checks on (the
