@@ -1016,7 +1016,8 @@ maximum duration above, and `try` says so.
     any mutation, `net`, `sysctl`, an `exec` of a daemon client
     (`isDaemonClient`: `systemctl`, `service`, ...), an `external`
     event at its change's ctime (not at its detection). Other `exec`s,
-    record-only events and markers do not count. The process's start
+    record-only events (except class `runtime`: `/run/nologin`,
+    `/run/sshd`; `docs/try.md`) and markers do not count. The process's start
     time (`/proc/PID/stat`, boot-time ticks of 10 ms) is compared with
     the event's time through the `clock` record's pair of readings,
     with a 20 ms window that errs toward refusal. A new channel over a

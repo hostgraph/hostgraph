@@ -133,10 +133,8 @@ tn_wait 10 "4: no fallback maximum" grep -q "hostgraph: try: maximum duration .*
 back_seen 4 k4
 tn_in k4 exit
 tn_wait 20 "4: no exit clock" grep -q '"source":"exit"' "$STATE/tx/$TX/try.jsonl"
-# The shell's last change (its history) is milliseconds old: a connection
-# within D15's 20 ms (+10 ms of /proc start ticks) of it is refused as
-# "older", by design. hg-u24 5.15 met it once.
-sleep 0.2
+# The shell's history write at its exit is record-only (shell-history):
+# it does not move D15's last change, so no wait before the new login.
 tn_ssh "$CF $TX" > "$S/c4.out" 2>&1 || { cat "$S/c4.out"; die "4: confirm"; }
 tn_kill k4
 echo "4: --no-keepalive: unacked output, the idle limit and a maximum duration"
@@ -151,10 +149,8 @@ grep '"type":"keepalive"' "$STATE/tx/$TX/try.jsonl" | grep -q '"refused":"pidfd_
 back_seen 5 k5
 tn_in k5 exit
 tn_wait 20 "5: no exit clock" grep -q '"source":"exit"' "$STATE/tx/$TX/try.jsonl"
-# The shell's last change (its history) is milliseconds old: a connection
-# within D15's 20 ms (+10 ms of /proc start ticks) of it is refused as
-# "older", by design. hg-u24 5.15 met it once.
-sleep 0.2
+# The shell's history write at its exit is record-only (shell-history):
+# it does not move D15's last change, so no wait before the new login.
 tn_ssh "$CF $TX" > "$S/c5.out" 2>&1 || { cat "$S/c5.out"; die "5: confirm"; }
 tn_kill k5
 echo "5: pidfd_getfd refused: said, recorded, the same fallback"

@@ -3780,6 +3780,48 @@ changed during the run). Log: `test/crash/logs/20261221T133820Z-412765`.
   Not fixed: it changes how a step's condition is judged (invariant 5);
   a design answer first.
 
+### The skipped second step: how a session with `final` events judges it (for the design answer)
+
+Asked before building on the proposal "the rollback takes the missing
+end record once, before its first change". Read in d85368a
+(`src/rollback/exec.zig`, `src/rollback/script.sh`).
+
+- With `final` events, a step's condition on an object the session left
+  is `vsFinal` -> `live.differsExcept` against its `final`: type, mode,
+  owner, group, content (sha256; size alone when it was too large to
+  hash), link target, xattrs, inode flags, project id, mtime. Never
+  ctime. The rollback's own move back of a renamed file changes none of
+  them, so the object's next step is `ready`. rollback.sh is the same
+  (`final_differs`, `FS=1`).
+- It excuses the rollback's own changes in two places, each by
+  attribute and from the plan, before any step runs, not by time:
+  - a directory's mtime is not compared (the rollback's entry changes
+    move it). Directory times are judged once, before the first action
+    (`decideTimes`: mtime and ctime against the `final`, or ctime
+    against E or the last event), recorded in the rollback's meta.json
+    `dir_times` and the `dir_times` file. A resumed run, the boot parts
+    and `rollback.sh --pending` read them back and do not judge again
+    ("its times are kept, as decided when this rollback started").
+  - the i/a flags the plan's `unflag` steps clear (`ia_end`, from the
+    plan) are left out of the comparison with the `final`; those its
+    `flag` steps set again (`ia_orig`) out of the one with the original.
+- The notes on moved-only objects (`decideNotes`, ctime against the
+  `final`'s ctime) are also judged once, before any step.
+So no time rule is judged again at a later step there. The cause of the
+skipped step is the no-`final` branch alone. But the finals branch does
+excuse the rollback's own changes by rule: two attribute exclusions.
+Their cost: a change made after the session to a directory's mtime
+alone, or to the session's i/a bits alone, is not seen by the step
+(the directory's times step and the `unflag` step judge it instead).
+Directory times are already decided once, persisted and reused, which
+is the shape the proposal asks for.
+
+`has_final` also changes the plan, not only the verdicts
+(`plan.zig` `eligible`: created directories; the end note;
+rollback.sh's `HAS_FINAL`). A record the rollback takes cannot pose as
+the session's `final` events in the model. It has to be the rollback's
+own input to the verdicts alone.
+
 ### confirm's refusal on a failing check names the wrong time by default
 
 `try-check-fail` leg 4 at b8cf034 (hg-sandbox, 2026-12-21 13:12 UTC):

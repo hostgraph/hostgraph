@@ -154,6 +154,15 @@ started in a 10 ms tick, so its real start lies in [start, start +
 `--from-any` records `old` or `close`. Timing cannot force the middle
 case in a scenario: the unit tests cover the three.
 
+The last change is the newest event that changes state (phase 3, D15).
+A record-only event does not count when its class holds nothing a login
+reads: logs, shell history (the shell's history write at its exit),
+caches, application data. A `runtime` one counts: `/run` holds what
+logins read (`/run/nologin`, which `pam_nologin` reads, `/run/sshd`),
+and rollback never restores it, so a connection older than such a
+change proves nothing about a new one. `/etc/nologin` is restorable and
+an access object (`docs/path-classes.md`); it counts like any change.
+
 ## The supervisor killed
 
 A supervisor that dies without ending the session (killed, out of

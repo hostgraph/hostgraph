@@ -32,6 +32,7 @@ const view = @import("view.zig");
 const Value = jsonread.Value;
 const event = @import("../events/event.zig");
 const checks = @import("../try/checks.zig");
+const pathclass = @import("../pathclass.zig");
 
 const EXIT_OK = 0;
 const EXIT_ERROR = 1;
@@ -168,6 +169,44 @@ fn changes(op: []const u8) bool {
     return false;
 }
 
+/// An event that cannot move the last change (D15): every path of it is
+/// record-only (`record_only`, the class's name) in a class whose state
+/// no login reads: logs, shell history, caches, application data,
+/// Hostgraph's own. Not `runtime`: `/run` holds what logins and sshd
+/// read (`/run/nologin`, `/run/sshd`), and a change there that blocks a
+/// login is never rolled back either, so a connection older than it
+/// proves nothing about a new one.
+fn neverAffectsLogin(v: Value) bool {
+    const c = Value.str(v.get("record_only")) orelse return false;
+    return !std.mem.eql(u8, c, pathclass.Class.runtime.name());
+}
+
+test neverAffectsLogin {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { line: []const u8, skip: bool }{
+        // The class's name, a string (a boolean test passed silently).
+        .{ .line = "{\"op\":\"write\",\"path\":\"/root/.bash_history\",\"record_only\":\"shell-history\"}", .skip = true },
+        .{ .line = "{\"op\":\"write\",\"path\":\"/var/log/x.log\",\"record_only\":\"log\"}", .skip = true },
+        .{ .line = "{\"op\":\"create\",\"path\":\"/var/cache/x\",\"record_only\":\"cache\"}", .skip = true },
+        .{ .line = "{\"op\":\"write\",\"path\":\"/var/lib/postgresql/x\",\"record_only\":\"app-data\"}", .skip = true },
+        // /run: what logins read; never restored, so it counts.
+        .{ .line = "{\"op\":\"create\",\"path\":\"/run/nologin\",\"record_only\":\"runtime\"}", .skip = false },
+        .{ .line = "{\"op\":\"rmdir\",\"path\":\"/run/sshd\",\"record_only\":\"runtime\"}", .skip = false },
+        // Restorable: no `record_only`.
+        .{ .line = "{\"op\":\"create\",\"path\":\"/etc/nologin\"}", .skip = false },
+    };
+    for (cases) |c| try t.expectEqual(c.skip, neverAffectsLogin(try jsonread.parse(a, c.line)));
+    // The class of each path, as capture records it.
+    try t.expectEqualStrings("runtime", pathclass.classify("/run/nologin").name());
+    try t.expectEqualStrings("runtime", pathclass.classify("/run/sshd").name());
+    try t.expectEqualStrings("shell-history", pathclass.classify("/root/.bash_history").name());
+    try t.expectEqual(pathclass.Class.system, pathclass.classify("/etc/nologin"));
+    try t.expect(pathclass.isAccess("/etc/nologin"));
+}
+
 fn lastChange(a: std.mem.Allocator, txdir: []const u8) Change {
     var best: Change = .{};
     const p = std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return best;
@@ -178,7 +217,7 @@ fn lastChange(a: std.mem.Allocator, txdir: []const u8) Change {
         if (l.len == 0) continue;
         const v = jsonread.parse(a, l) catch continue;
         const op = Value.str(v.get("op")) orelse continue;
-        if (Value.boolean(v.get("record_only"))) continue;
+        if (neverAffectsLogin(v)) continue;
         var what: []const u8 = Value.str(v.get("path")) orelse "";
         if (std.mem.eql(u8, op, "exec")) {
             const av = v.get("argv") orelse continue;
