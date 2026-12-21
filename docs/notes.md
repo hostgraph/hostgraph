@@ -3547,6 +3547,19 @@ f5f9f70 to 2474a9b:
   window plus up to 10 ms of `/proc` start-tick rounding, which refuses
   by design. A scenario bug: legs 4 and 5 wait 0.2 s now. Product
   behaviour as specified; a person never confirms that fast.
+- **Matrix on 373a30f** (the last commit of step 6; ended 11:14
+  Europe/Helsinki): green. hg-sandbox 137 pass (56m55s); hg-u24 6.8 135
+  pass, 2 skip (52m10s); hg-u24 5.15 134 pass, 3 skip (53m05s);
+  hg-deb13 135 pass, 2 skip (51m13s); leak check clean on all four.
+  `try-race`, deadline mode, confirmed / expired, confirm's start from
+  the deadline (confirmed range / expired range): hg-sandbox 101 / 99,
+  -98..-32 / -33..13 ms; hg-u24 6.8 102 / 98, -98..-35 / -37..28; hg-u24
+  5.15 103 / 97, -82..-4 / -6..62; hg-deb13 101 / 99, -99..-30 /
+  -35..24. Person mode, confirmed / requested (confirmed, then rolled
+  back), ranges from the rollback: hg-sandbox 48 / 52 (30), -78..-23 /
+  -28..32; hg-u24 6.8 48 / 52 (38), -107..-24 / -34..38; hg-u24 5.15
+  50 / 50 (34), -62..-6 / -3..45; hg-deb13 48 / 52 (40), -96..-27 /
+  -31..26.
 - **`try-race`** (6d9ed35). Deadline mode, 200 rounds, confirmed /
   expired, `confirm`'s start from the deadline (confirmed range /
   expired range): hg-sandbox 102 / 98, -94..-34 / -31..24 ms; hg-u24

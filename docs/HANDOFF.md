@@ -2,59 +2,59 @@
 
 ## Phase
 
-Phase 3: steps 1–5 are done. Step 5's `try` is done as the maintainer
-accepted it: A, B's bound, C, Q1 (the session's end E) and Q2 (a
-person's rollback of an armed `try`). Step 6 (health checks) is
-written, and every `try` scenario passes on hg-sandbox. The matrix
-result for step 6 is in `docs/notes.md` (`try`: Q1, Q2, ...) when it
-has run. Phase 2 is done. v0.1.0-alpha.1 is published on GitHub by the
-maintainer; its tag stays where it is.
+Phase 3: steps 1–6 are done, and the e2e matrix is green on all four
+targets. Step 5 is done as the maintainer accepted it, including Q1
+(the session's end E) and Q2 (a person's rollback of an armed `try`).
+Step 6 is the health checks. Step 7 (crash tests) has not started: it
+waits for the maintainer's go on the proposal in the last report.
+v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
+where it is.
 
 ## Works
 
 - Phases 1 and 2 and steps 1–4 as documented (`docs/events.md`,
-  `docs/rollback.md`, `docs/path-classes.md`). Test hooks only in
+  `docs/rollback.md`, `docs/path-classes.md`). Test hooks exist only in
   `-Dtest-hooks` builds (`src/testhooks.zig`).
 - The boot split (R1–R5, R2'), D24 (package files from the kept `.deb`),
-  hard links of one file, one clock for session end and the rollback's
-  end: `docs/rollback.md`, `docs/notes.md` -> The boot split.
+  hard links of one file, and one clock for session end and the
+  rollback's end: `docs/rollback.md`; `docs/notes.md` -> The boot split.
 - **`try`** (`docs/try.md`):
   - arming, and the watcher (a systemd unit in the session's network
     namespace);
-  - the loss signals (D13: idle, unacked output, keepalive) and the
+  - the loss signals (D13: idle, unacked output, keepalive), and the
     `loss`, `exit`, `crash` and `max` clocks;
   - `confirm` (login rules, `--wait`, `--end`) and the backstop units;
   - the decision (`<txdir>/decision`: confirmed, expired, requested,
     check_failed; one exclusive link);
-  - Q2, a person's `hostgraph rollback` of an armed `try` (`requested`);
-  - B's 60 s bound (the supervisor killed after 30 s);
+  - Q2, a person's rollback (`requested`);
+  - B's 60 s bound;
   - Q1, the session's end E (`docs/rollback.md` -> The session's end);
-  - armed markers at boot (`recover --boot/--late`, tested by `try-boot`
-    and at a real boot by `test/boot/split.sh arm try`);
+  - armed markers at boot (`try-boot`, and `test/boot/split.sh arm try`
+    at a real boot);
   - deferral lines on wall and in the journal.
-- **End snapshots of a dead supervisor**: taken by the watcher when the
-  supervisor dies, or by the deadline's rollback that killed it
-  (`end_snapshots`, `taken_by`; `docs/try.md` -> The supervisor
-  killed; `try-crash`, `try-bound` leg 6).
-- **Health checks** (step 6, D16, `src/try/checks.zig`, `docs/try.md`
+- **End snapshots of a dead supervisor**: taken by the watcher, or by
+  the deadline's rollback that killed the supervisor (`end_snapshots`,
+  `taken_by`; `try-crash`, `try-bound` leg 6).
+- **Health checks** (step 6, D16, `src/try/checks.zig`; `docs/try.md`
   -> Health checks): `ssh`, `units` and `--check CMD`. They run:
   - before the session (a failure refuses the start);
-  - by the watcher at the start of an exit or crash clock and every
-    10 s after (N failures in a row decide `check_failed` and roll
-    back);
-  - at `confirm` (all must pass, in the session's network namespace).
+  - at the start of an exit or crash clock and every 10 s after (N
+    failures in a row decide `check_failed` and roll back);
+  - at `confirm`.
 
-  Scenarios: `try-check-pre`, `try-check-fail` (hostgraph-testpkgd),
-  `try-check-ssh` (a test sshd in a namespace, banner probes counted).
+  The listener check honours `IPV6_V6ONLY` and skips IPv6 on a kernel
+  without it. The banner probe uses the listener's family. Scenarios:
+  `try-check-pre`, `try-check-fail`, `try-check-ssh`.
 - **The `try` harness** (`test/e2e/trynet.sh`):
-  - the test sshd is a transient unit in the namespace (`$TN_TRY`
-    passes `--test-ssh-units`/`--test-sshd-config`);
+  - the test sshd is a transient unit in a namespace (`$TN_TRY`);
   - a silent cut is tc netem;
-  - an ERR trap names any `set -e` stop (lib.sh);
+  - an ERR trap names any `set -e` stop;
+  - a `try` is visible before its meta.json (the rule is stated above
+    `tn_newtx`);
   - host-run `try` scenarios pass `--checks none`.
-- **Results with commits:** `docs/notes.md` -> `try`: Q1, Q2, ... (the
-  last full matrix before step 6: bd26afb, green after two scenario
-  fixes; the step 6 runs on hg-sandbox: ab9d282, 9ced9ff, 3d39b10).
+- **Results:** `docs/notes.md` -> `try`: Q1, Q2, the boot, the
+  scenarios. That section holds every matrix with its commit, `try-race`
+  per kernel, and the reds and their causes.
 
 ## Does not work
 
@@ -66,48 +66,51 @@ Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 - A name of a file the log never mentions is not linked again (listed
   apart, exit 0).
 - A rollback finished by `rollback.sh` cannot be rolled back (refused).
-- `rb-leftover` case 6 is flaky (1 in 4, timing of a dry run).
+- `rb-leftover` case 6 is flaky (1 in 4, the timing of a dry run).
 - Not rolled back: kernel modules, mounts, tc qdiscs.
 - An armed `try` at boot without a working binary is not rolled back
   (the late unit's `rollback.sh --pending` handles `pending/` only).
-- E: a boot in which no rollback ran counts as the session's (case 3
-  is the first boot in which the rollback ran).
-- A supervisor that survives SIGKILL (hung disk) defers the deadline's
+- E: a boot in which no rollback ran counts as the session's.
+- A supervisor that survives SIGKILL (a hung disk) defers the deadline's
   rollback; no scenario covers it.
-- `confirm --end` ends the root before the checks run; a check that
-  then fails refuses the confirm with the root already ended (the clock
-  keeps running).
-- A health-check run blocks the watcher's loop (bounded: `docs/try.md`
-  -> How late a deadline rollback can be).
+- `confirm --end` ends the root before the checks; a check that then
+  fails refuses with the root already ended (the clock keeps running).
+- A health-check run blocks the watcher's loop. It is bounded:
+  `docs/try.md` -> How late a deadline rollback can be.
 - The banner probe counts toward OpenSSH's `PerSourcePenalties` (two
   per `try`).
+- The ssh check's no-IPv6 path has only a unit test (no test machine
+  boots with `ipv6.disable=1`).
 - A real outage during the client's keystroke chaff is seen by unacked
-  output (90 s), not keepalive (~50 s) (`docs/notes.md`).
+  output (90 s), not keepalive (~50 s).
 
 ## Half-done
 
-Nothing in the code. The matrix run of step 6 (3d39b10) has to be
-read, and the result recorded, before step 6 counts as done.
+Nothing.
 
 ## Next
 
-1. The step 6 matrix: read it, fix a red scenario, rerun that target
-   (each target and kernel has its own log name), commit per the matrix
-   rule.
-2. Step 7: crash tests on all four targets, including the owed `try`
-   case (a `try` cut by sysrq b, rolled back at boot) and the variant
-   with `--max-copy-size` below big.bin's 2 MiB.
-3. Step 8 onward per `docs/phases/phase-3.md`.
+1. Step 7, after the maintainer's go on the proposal. It needs:
+   - `try` crash modes: in the window, during the deadline's rollback,
+     and between the marker and the first change;
+   - a crash in each part of the boot split, plus a timed-out early
+     part;
+   - the owed case 3 check (the last command's file put back);
+   - the `--max-copy-size` < 2 MiB variant;
+   - the no-binary decision.
+2. Step 8 (the 3a Goal, risky) onward, per `docs/phases/phase-3.md`.
 
 ## Questions
 
 - Whether the rollback that killed the supervisor should take the end
   snapshots (implemented as the baseline, `taken_by=rollback`).
-- `try-check-ssh`, "no probe lines between the end and the
-  confirmation": read as "none from the 10 s runs". The probe at the
-  clock's start is there (one line).
+- `try-check-ssh`'s "no probe lines between the end and the
+  confirmation" is read as "none from the 10 s runs"; the probe at the
+  clock's start is there.
 - Whether `confirm`'s failed checks should count toward the watcher's
   failures (now they only refuse the confirm).
+- Step 7: whether no-binary iterations include armed `try`s (a known
+  gap today) or stay ordinary rollbacks only.
 - Whether the hash of an unsaved original should be recorded at
   capture (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
