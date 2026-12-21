@@ -50,12 +50,14 @@ set_seen() { # LEG NAME: the try's values on sshd's side, once the watcher
     tn_wait 20 "$1: no keepalive record" grep -q '"type":"keepalive".*"new"' "$STATE/tx/$TX/try.jsonl"
     # The record is durable before the setsockopt (the old values first):
     # until the timer shows the new values.
-    local t i
+    local t i seen=
     for i in 1 2 3 4 5 6 7 8 9 10; do
         t=$(katimer "$2")
+        seen="$seen $(date -u +%T.%3N)=$t"
         [ "$t" -ge 0 ] && [ "$t" -le 30 ] && break
         sleep 0.5
     done
+    echo "$1: readings:$seen"
     if ! { [ "$t" -ge 0 ] && [ "$t" -le 30 ]; }; then
         echo "at $(date -u +%T.%N), client port $(tn_port "$2"), sshd's connections:"
         nsenter --net=/run/netns/$TN_NS ss -Htnoi state established "sport = :$TN_PORT"
@@ -108,6 +110,7 @@ echo orig > "$F"
 kanew() { local t; t=$(tn_newtx); [ -n "$t" ] && [ "$t" != "${TN_PREV:-}" ] && grep -q '"type":"keepalive".*"new"' "$STATE/tx/$t/try.jsonl" 2> /dev/null; }
 tn_bg k3 "$TN_TRY --state-dir $STATE --test-confirm-ms 60000 --test-watcher-slow -- sh -c 'echo new > $F'; sleep 30"
 tn_wait 20 "3: keepalive not set" kanew
+echo "3: the keepalive record seen at $(date -u +%T.%3N)"
 TX=$(tn_newtx)
 set_seen 3 k3
 tn_wait 30 "3: not aborted" grep -q '"type":"aborted"' "$STATE/tx/$TX/try.jsonl"
