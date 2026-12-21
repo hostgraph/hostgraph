@@ -151,11 +151,14 @@ before-snapshots`, an nft table in a namespace of the try's own).
   every listener of the effective configuration (the socket's `Listen=`
   when the socket is active, else `sshd -T`'s `listenaddress`, or its
   `port`s on every address) has a listening socket (sock_diag in the
-  checker's network namespace, no connection). A port set other than
+  checker's network namespace, no connection; a `[::]` socket takes
+  IPv4 only when it is dual-stack, as sock_diag's `IPV6_V6ONLY` says:
+  sshd's own are not; a bare port is taken by either family). A port set other than
   the start's is a notice, not a failure: "ssh now listens on 2299 (was
   22): confirm from a new login on 2299". The banner probe (a TCP
-  connect to the first listener, loopback for a wildcard, that reads
-  `SSH-` within 5 s; sshd logs a line for it) runs only when the clock
+  connect to the first listener, loopback of its family for a wildcard,
+  both for a bare port, that reads `SSH-` within 5 s; sshd logs a line
+  for it) runs only when the clock
   starts and at `confirm`.
 - `units` (built in, with systemd): no unit is failed that was not
   failed in `systemd-before.txt`; Hostgraph's own units

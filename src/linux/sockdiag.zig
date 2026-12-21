@@ -20,6 +20,9 @@ const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 const IPPROTO_TCP = 6;
 const INET_DIAG_INFO: u16 = 2;
+/// An AF_INET6 socket's IPV6_V6ONLY (a u8; sent with every AF_INET6
+/// socket).
+const INET_DIAG_SKV6ONLY: u16 = 11;
 
 pub const AF_INET: u8 = 2;
 pub const AF_INET6: u8 = 10;
@@ -70,6 +73,8 @@ pub const Sock = struct {
     uid: u32,
     inode: u32,
     tcp: ?TcpInfo = null,
+    /// AF_INET6 only: IPV6_V6ONLY (null: not reported).
+    v6only: ?bool = null,
 
     pub fn srcAddr(s: *const Sock) []const u8 {
         return if (s.family == AF_INET) s.src[0..4] else s.src[0..16];
@@ -131,6 +136,7 @@ pub fn parseReplies(a: std.mem.Allocator, b: []const u8, out: *std.ArrayList(Soc
             const at = std.mem.readInt(u16, m[ao + 2 ..][0..2], .little);
             if (al < 4 or ao + al > m.len) break;
             if (at == INET_DIAG_INFO) s.tcp = TcpInfo.parse(m[ao + 4 .. ao + al]);
+            if (at == INET_DIAG_SKV6ONLY and al >= 5) s.v6only = m[ao + 4] != 0;
             ao += std.mem.alignForward(usize, al, 4);
         }
         try out.append(a, s);

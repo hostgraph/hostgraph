@@ -177,20 +177,26 @@ pub fn parseSocketListen(a: std.mem.Allocator, text: []const u8) ![]Listen {
     return ls.items;
 }
 
-/// A listening socket covers `l`: the same port, and the same address,
-/// or a wildcard of the same family, or `::` (dual-stack).
+/// A listening socket covers `l`: the same port, and the same address or
+/// a wildcard that takes it. `[::]` takes IPv4 only when it is
+/// dual-stack (sshd sets IPV6_V6ONLY on its own IPv6 listeners); a bare
+/// port (a socket unit's) is taken by a wildcard of either family (a
+/// host without IPv6 has only `0.0.0.0`).
 pub fn covers(l: Listen, s: sockdiag.Sock) bool {
     if (s.sport != l.port) return false;
     var b: [64]u8 = undefined;
     const sa = sockdiag.fmtAddr(&b, s.family, s.srcAddr());
-    const s_wild = std.mem.eql(u8, sa, "0.0.0.0") or std.mem.eql(u8, sa, "::");
-    if (std.mem.eql(u8, sa, "::")) return true;
-    if (l.wildcard()) {
-        if (l.addr.len == 0) return s_wild;
-        return s_wild and (s.family == sockdiag.AF_INET6) == l.v6;
+    const any4 = s.family == sockdiag.AF_INET and std.mem.eql(u8, sa, "0.0.0.0");
+    const any6 = s.family == sockdiag.AF_INET6 and std.mem.eql(u8, sa, "::");
+    const dual = any6 and !(s.v6only orelse false);
+    if (l.addr.len == 0) return any4 or any6;
+    const l6 = std.mem.findScalar(u8, l.addr, ':') != null;
+    if (l6) {
+        if (std.mem.eql(u8, l.addr, "::")) return any6;
+        return any6 or (s.family == sockdiag.AF_INET6 and std.mem.eql(u8, sa, l.addr));
     }
-    if (s_wild) return (s.family == sockdiag.AF_INET6) == l.v6 or s.family == sockdiag.AF_INET6;
-    return std.mem.eql(u8, sa, l.addr);
+    if (std.mem.eql(u8, l.addr, "0.0.0.0")) return any4 or dual;
+    return any4 or dual or (s.family == sockdiag.AF_INET and std.mem.eql(u8, sa, l.addr));
 }
 
 /// The listeners no socket covers.
@@ -439,11 +445,47 @@ fn sshRun(a: std.mem.Allocator, c: Config, phase: Phase, start_ports: []const u8
     return r;
 }
 
-/// Connects to `l` (loopback for a wildcard) and reads `SSH-`: null when
-/// it does, else why not.
+/// Where the banner probe connects for a listener: its address, or
+/// loopback of its family for a wildcard (sshd sets IPV6_V6ONLY on its
+/// IPv6 listeners: `[::]` alone does not take 127.0.0.1); a bare port
+/// (a socket unit, dual-stack or not) both.
+pub const Target = struct { v6: bool, addr: []const u8 };
+
+pub fn probeTargets(l: Listen) [2]?Target {
+    if (l.addr.len == 0) return .{ .{ .v6 = false, .addr = "127.0.0.1" }, .{ .v6 = true, .addr = "::1" } };
+    if (std.mem.eql(u8, l.addr, "0.0.0.0")) return .{ .{ .v6 = false, .addr = "127.0.0.1" }, null };
+    if (std.mem.eql(u8, l.addr, "::")) return .{ .{ .v6 = true, .addr = "::1" }, null };
+    if (std.mem.findScalar(u8, l.addr, ':') != null) return .{ .{ .v6 = true, .addr = l.addr }, null };
+    return .{ .{ .v6 = false, .addr = l.addr }, null };
+}
+
+test probeTargets {
+    const t = std.testing;
+    const a = probeTargets(parseListen("[::]:22").?);
+    try t.expect(a[0].?.v6 and a[1] == null);
+    try t.expectEqualStrings("::1", a[0].?.addr);
+    const b = probeTargets(parseListen("0.0.0.0:22").?);
+    try t.expectEqualStrings("127.0.0.1", b[0].?.addr);
+    const c = probeTargets(parseListen("22").?);
+    try t.expect(!c[0].?.v6 and c[1].?.v6);
+    const d = probeTargets(parseListen("10.0.0.5:22").?);
+    try t.expectEqualStrings("10.0.0.5", d[0].?.addr);
+}
+
+/// The banner probe on `l`: null when a target answers `SSH-`, else why
+/// the first did not.
 fn banner(l: Listen) ?[]const u8 {
-    const v6 = l.v6 and !(l.addr.len > 0 and std.mem.findScalar(u8, l.addr, ':') == null);
-    const fam: u32 = if (v6 and l.addr.len > 0 and !std.mem.eql(u8, l.addr, "::")) 10 else 2;
+    var first: ?[]const u8 = null;
+    for (probeTargets(l)) |t0| {
+        const t = t0 orelse continue;
+        const why = bannerAt(t, l.port) orelse return null;
+        if (first == null) first = why;
+    }
+    return first;
+}
+
+fn bannerAt(t: Target, port: u16) ?[]const u8 {
+    const fam: u32 = if (t.v6) 10 else 2;
     const fd_rc = linux.syscall3(.socket, fam, sys.SOCK_STREAM | sys.SOCK_CLOEXEC | sys.SOCK_NONBLOCK, 0);
     const fd_s: isize = @bitCast(fd_rc);
     if (fd_s < 0) return "socket failed";
@@ -453,16 +495,15 @@ fn banner(l: Listen) ?[]const u8 {
     if (fam == 2) {
         var sa = std.mem.zeroes(linux.sockaddr.in);
         sa.family = 2;
-        sa.port = std.mem.nativeToBig(u16, l.port);
-        var ip: [4]u8 = .{ 127, 0, 0, 1 };
-        if (l.addr.len > 0 and !std.mem.eql(u8, l.addr, "0.0.0.0")) ip = parse4(l.addr) orelse return "bad address";
+        sa.port = std.mem.nativeToBig(u16, port);
+        const ip = parse4(t.addr) orelse return "bad address";
         sa.addr = @bitCast(ip);
         rc = linux.syscall3(.connect, @intCast(fd), @intFromPtr(&sa), @sizeOf(linux.sockaddr.in));
     } else {
         var sa = std.mem.zeroes(linux.sockaddr.in6);
         sa.family = 10;
-        sa.port = std.mem.nativeToBig(u16, l.port);
-        sa.addr = parse6(l.addr) orelse return "bad address";
+        sa.port = std.mem.nativeToBig(u16, port);
+        sa.addr = parse6(t.addr) orelse return "bad address";
         rc = linux.syscall3(.connect, @intCast(fd), @intFromPtr(&sa), @sizeOf(linux.sockaddr.in6));
     }
     const e = linux.errno(rc);
@@ -497,11 +538,6 @@ fn parse4(s: []const u8) ?[4]u8 {
 }
 
 fn parse6(s: []const u8) ?[16]u8 {
-    var out = std.mem.zeroes([16]u8);
-    if (s.len == 0 or std.mem.eql(u8, s, "::")) {
-        out[15] = 1; // a wildcard: probe ::1
-        return out;
-    }
     const a = std.Io.net.Ip6Address.parse(s, 0) catch return null;
     return a.bytes;
 }
@@ -709,6 +745,7 @@ fn sock6any(port: u16) sockdiag.Sock {
     var s = std.mem.zeroes(sockdiag.Sock);
     s.family = sockdiag.AF_INET6;
     s.sport = port;
+    s.v6only = false;
     return s;
 }
 
@@ -728,6 +765,14 @@ test covers {
     try t.expect(!covers(parseListen("10.251.1.3:22").?, lo));
     try t.expect(!covers(parseListen("0.0.0.0:2222").?, any4));
     try t.expect(covers(parseListen("22").?, any4));
+    try t.expect(covers(parseListen("22").?, sock6any(22)));
+    // sshd's own [::] listener (IPV6_V6ONLY) does not take IPv4.
+    var only6 = sock6any(22);
+    only6.v6only = true;
+    try t.expect(!covers(parseListen("0.0.0.0:22").?, only6));
+    try t.expect(!covers(parseListen("10.251.1.2:22").?, only6));
+    try t.expect(covers(parseListen("[::]:22").?, only6));
+    try t.expect(!covers(parseListen("[::]:22").?, any4));
     const m = try missing(a, &.{ parseListen("0.0.0.0:22").?, parseListen("0.0.0.0:2222").? }, &.{any4});
     try t.expectEqual(@as(usize, 1), m.len);
     try t.expectEqual(@as(u16, 2222), m[0].port);
