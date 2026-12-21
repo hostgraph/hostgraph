@@ -145,7 +145,19 @@ pub const Host = struct {
         return try h.stateOf(fd, path, full);
     }
 
+    /// Metadata with xattrs and flags, without the content hash (the end
+    /// record's pass, exec.zig decideEnd).
+    pub fn lookupMeta(h: *Host, path: []const u8) Error!?State {
+        const fd = try h.openPath(path) orelse return null;
+        defer sys.close(fd);
+        return try h.stateOfX(fd, path, true, false);
+    }
+
     pub fn stateOf(h: *Host, fd: sys.fd_t, path: []const u8, full: bool) Error!State {
+        return h.stateOfX(fd, path, full, true);
+    }
+
+    fn stateOfX(h: *Host, fd: sys.fd_t, path: []const u8, full: bool, hash: bool) Error!State {
         var stx: sys.Statx = undefined;
         sys.fstatx(fd, &stx) catch {
             h.errno = sys.last_errno;
@@ -179,7 +191,7 @@ pub const Host = struct {
         st.xattrs = b.xattrs;
         st.flags = b.flags;
         st.fsx = b.fsx;
-        if (st.kind == .file and (st.size <= h.max_hash or h.hash_paths.contains(path))) st.sha256 = h.hashFd(fd);
+        if (hash and st.kind == .file and (st.size <= h.max_hash or h.hash_paths.contains(path))) st.sha256 = h.hashFd(fd);
         return st;
     }
 

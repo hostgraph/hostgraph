@@ -43,6 +43,7 @@ test {
     _ = @import("rollback/live.zig");
     _ = @import("rollback/exec.zig");
     _ = @import("rollback/sessend.zig");
+    _ = @import("rollback/endrec.zig");
     _ = @import("rollback/script.zig");
     _ = @import("rollback/leftovers.zig");
     _ = @import("rollback/unattended.zig");

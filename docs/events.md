@@ -58,6 +58,11 @@ tx/<txid>/
                    `error`
   dir_times        rollback transactions only: which `times` steps the rollback
                    applies, decided before its first action (see Resuming)
+  end_record       rollback transactions of a session without `final` events:
+                   the session's end record the rollback took before its first
+                   change, every step's judgment (see The end record); a
+                   standalone rollback.sh keeps its own next to the script,
+                   `rollback.sh.end_record` (`rollback-to-N.sh.end_record`)
   completed        rollback transactions only: written by `rollback.sh --pending`
                    when it finished a rollback the binary did not (see Resuming)
   needs_person     rollback transactions only: a pending run (`rollback.sh
@@ -973,7 +978,53 @@ plan steps, `times` kind, whose directory was unchanged since the session
 ended when the rollback started: decided once, before the first action,
 and read back on resume; absent, with `"planned": false`, while the
 rollback has only stopped what its session left running: phase 3 step 3,
-below), and `clock` as in a session.
+below), `end_record` (a session without `final` events: the end record
+its steps are judged by, see The end record: `taken_by` `hostgraph` or
+`rollback.sh` (one it adopted from a standalone script), `at` when it was
+taken, `at_resume` true when it was built at a resume of a rollback that
+started without one, `objects` judged, `changed` after the session's
+end, `missing` not found where the session left them, `ms` how long this
+run's pass took, 0 when it read the record), and `clock` as in a session.
+
+### The end record
+
+`<rollback txdir>/end_record`, for a session without `final` events
+(`docs/rollback.md` -> The session's end): written once, before the
+rollback's first change and its pending marker (a temp name, synced,
+renamed, the directory synced), and never again; a resume, a boot part
+and `rollback.sh --pending` read it. `key=value` lines first: `v=1`,
+`steps` and `objs` (the plan's step and object counts: a record for
+another plan is refused, never replaced), `taken_by` (`hostgraph` or
+`rollback.sh`), `at_ns` (when, CLOCK_REALTIME ns), `case` (E's case:
+`stopped`, `boot`, `last_event`), `at_resume` (`1`: built at a resume of
+a rollback that started without one); then one line per object a step
+judges (the plan object's index, fields split by `|`), and `end` last (a
+cut file is refused):
+
+```
+3|s|file|420|0|0|5|2026-12-21 20:29:17.123456789 +0000|<xattrs_sha256>|<flags>|<project id>
+4|c|end|2026-12-21 20:29:18.000000001 +0000
+5|m
+6|a
+```
+
+- `s`: the session's: its state when the record was taken, the `final`
+  layout without content: kind, mode, uid, gid, size, mtime (as `stat -c
+  %y` prints it with TZ=UTC0), the xattrs hash (empty: not read), the
+  flags rollback compares as `lsattr` letters (`-`: not read), the
+  project id (empty: not read). Content is its size and mtime (the
+  window it covers is the rollback's own run).
+- `c`: changed at or after the session's end: why (`end` after E, `last`
+  after the last event, `at_end` cannot be told from the session's own
+  last change, `no_ns` rollback.sh's stat prints no nanoseconds; then
+  `-` for the time) and the ctime it was judged by.
+- `m`: not found where the session left it when the record was taken
+  (a conflict if a step finds it).
+- `a`: a record built at a resume: a step of the rollback had acted on
+  it (its log), so it had judged it ready: the session's.
+
+A step judges the object by the record with the same comparison as a
+`final` (directory mtimes and the i/a bits its steps clear left out).
 
 Its `events.jsonl` is the rollback's write-ahead log. Each plan step logs
 its mutation in the ops a session uses, before the action, with `rb_step`

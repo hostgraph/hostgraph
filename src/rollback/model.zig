@@ -333,6 +333,9 @@ pub const Model = struct {
     /// Who took the end snapshots of a session whose supervisor died (a
     /// `try`'s watcher, `end_snapshots`), for the report.
     snap_note: ?[]const u8 = null,
+    /// Without `final` events: who took the session's end record a
+    /// rollback judges by, and when (rollback.zig endrecNote).
+    endrec_note: ?[]const u8 = null,
     /// Seq and timestamp of the last event before the `final` events (any
     /// op: exec and step markers count).
     last_seq: u64 = 0,

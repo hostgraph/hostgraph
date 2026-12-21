@@ -29,6 +29,7 @@ const debs = @import("../pkg/debs.zig");
 const dpkg = @import("../pkg/dpkg.zig");
 const decision = @import("../try/decision.zig");
 const sessend = @import("../rollback/sessend.zig");
+const endrec = @import("../rollback/endrec.zig");
 const userinfo = @import("../userinfo.zig");
 const model = @import("../rollback/model.zig");
 const riskzone = @import("../risk/zone.zig");
@@ -592,6 +593,54 @@ fn sessionEnd(a: std.mem.Allocator, m: *model.Model, r: *exec.Run, txdir: []cons
     m.end_note = std.fmt.allocPrint(a, "{s} ({s})", .{ w, sessend.why(e.case) }) catch null;
     r.end_conflict = std.fmt.allocPrint(a, "changed after the session's end ({s}: {s})", .{ w, sessend.why(e.case) }) catch r.end_conflict;
     return e;
+}
+
+/// Where a standalone rollback.sh of this plan keeps its end record: next
+/// to the script in the session's directory (a chain's plan: none).
+fn scriptRecordPath(a: std.mem.Allocator, txdir: []const u8, m: *const model.Model) ?[]const u8 {
+    if (m.range.until != null) return null;
+    if (m.range.after != null) {
+        const cp = script.checkpointOf(m) orelse return null;
+        return std.fmt.allocPrint(a, "{s}/rollback-to-{d}.sh." ++ endrec.NAME, .{ txdir, cp.n }) catch null;
+    }
+    return std.fmt.allocPrint(a, "{s}/rollback.sh." ++ endrec.NAME, .{txdir}) catch null;
+}
+
+const LoadEnd = union(enum) { ok, absent, bad: []const u8 };
+
+/// An end record into the run (its verdicts; never taken again).
+fn loadEndRecord(a: std.mem.Allocator, r: *exec.Run, m: *const model.Model, p: planmod.Plan, path: []const u8) LoadEnd {
+    if (!pathExists(path)) return .absent;
+    const body = view.readAll(a, path, 256 << 20) catch return .{ .bad = "unreadable" };
+    const want = endrec.judged(a, m, p) catch return .{ .bad = "unreadable (out of memory)" };
+    const rec = endrec.parse(a, body, p.steps.len, p.start.len, want) catch |e| return .{ .bad = switch (e) {
+        error.OtherPlan => "for another plan",
+        else => "malformed or cut",
+    } };
+    r.endrec = rec.v;
+    r.endrec_head = rec.head;
+    r.endrec_at_ns = rec.head.at_ns;
+    return .ok;
+}
+
+/// The report's line on the end record: who took it, when, what it found.
+fn endrecNote(a: std.mem.Allocator, r: *const exec.Run, zone: anytype) ?[]const u8 {
+    if (r.endrec == null) return null;
+    const c = r.endCounts();
+    var fb: [24]u8 = undefined;
+    var lb: [64]u8 = undefined;
+    const when = a.dupe(u8, planmod.localTs(&lb, zone, json.formatTs(&fb, @divFloor(r.endrec_at_ns, 1_000_000_000), @mod(r.endrec_at_ns, 1_000_000_000)))) catch "?";
+    const found = std.fmt.allocPrint(a, "{d} object{s} judged, {d} changed after its end, {d} not found where it left them", .{ c.judged, plural(c.judged), c.changed, c.missing }) catch "";
+    const by: []const u8 = if (r.endrec_head) |h|
+        (if (r.endrec_own)
+            (if (h.at_resume) std.fmt.allocPrint(a, "taken by this rollback at a resume, {s} (it started without one: what it had acted on counts as the session's)", .{when}) catch "" else std.fmt.allocPrint(a, "taken by this rollback before its first change, {s}", .{when}) catch "")
+        else
+            std.fmt.allocPrint(a, "taken by {s} before its first change, {s}", .{ h.taken_by, when }) catch "")
+    else if (r.endrec_acted != null)
+        std.fmt.allocPrint(a, "taken at this resume, {s} (this rollback started without one: what it had acted on counts as the session's)", .{when}) catch ""
+    else
+        std.fmt.allocPrint(a, "taken by this rollback before its first change, {s}", .{when}) catch "";
+    return std.fmt.allocPrint(a, "the session's end state, not recorded by the session: {s}; {s}; steps judge by it, not by time", .{ by, found }) catch null;
 }
 
 /// Who took the end snapshots of a session whose supervisor died
@@ -1418,6 +1467,25 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // The session's end E without `final` events (sessend.zig): recorded
     // by this rollback's earlier run, or the session's boot is over.
     r.end_rec = sessionEnd(a, m, &r, txdir, if (unfinished) |u| std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, u.id }) catch null else null, r.zone);
+    // The session's end record (endrec.zig), without `final` events: a
+    // resumed rollback reads its own and never judges by time again; one
+    // that started without (an older binary) builds it now, what it acted
+    // on counting as the session's (rule 5); a new one adopts a standalone
+    // rollback.sh's of the same plan; else check() takes it.
+    if (!m.has_final) {
+        const planned_u = if (unfinished) |u| planned(u.meta) else false;
+        if (planned_u) {
+            const path = std.fmt.allocPrint(a, "{s}/tx/{s}/" ++ endrec.NAME, .{ o.state_dir, unfinished.?.id }) catch return EXIT_ERROR;
+            switch (loadEndRecord(a, &r, m, p, path)) {
+                .ok => r.endrec_own = true,
+                .absent => r.endrec_acted = endrec.acted(a, p, earlier_ev) catch return EXIT_ERROR,
+                .bad => |why| return refuse("{s} is {s}: this rollback judges the session's objects by it, never by time again; nothing was changed", .{ path, why }),
+            }
+        } else if (scriptRecordPath(a, txdir, m)) |path| switch (loadEndRecord(a, &r, m, p, path)) {
+            .ok, .absent => {},
+            .bad => |why| return refuse("{s} is {s}: rollback.sh judged the session's objects by it; nothing was changed", .{ path, why }),
+        };
+    }
     // Before the stop (step 3): conflicts a process still running may have
     // caused are provisional, judged again after the stop.
     if (lo) |l| r.running = runningMask(a, m, l);
@@ -1429,6 +1497,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         return EXIT_ERROR;
     };
     if (file_conflicts > 0) nameLaterTransactions(a, &r, o.state_dir, ids, id);
+    m.endrec_note = endrecNote(a, &r, r.zone);
     // A kernel parameter changed after the session is a conflict too
     // (forceable).
     // (forced, it is something to do).
@@ -2431,6 +2500,8 @@ const MetaW = struct {
     /// for cases `stopped` and `boot` (adopted on resume).
     session_end_case: ?sessend.Case = null,
     session_end: ?sessend.Rec = null,
+    /// The session's end record this rollback judges by (endrec.zig).
+    end_record: ?struct { taken_by: []const u8, at_ns: i64, at_resume: bool, objects: usize, changed: usize, missing: usize, ms: u64 } = null,
     /// Unattended (D17): `unattended: {reason, at, accounts}`; `at` stays
     /// the first run's.
     unattended: ?unattended.Reason = null,
@@ -2566,6 +2637,20 @@ const MetaW = struct {
                 try w.fieldStr("at", json.formatTs(&eb, @divFloor(e.rt_ns, 1_000_000_000), @mod(e.rt_ns, 1_000_000_000)));
                 try w.fieldStr("boot", e.boot);
             }
+            try w.endObject();
+        }
+        if (mw.end_record) |er| {
+            try w.key("end_record");
+            try w.beginObject();
+            try w.fieldStr("taken_by", er.taken_by);
+            var eb: [24]u8 = undefined;
+            try w.fieldStr("at", json.formatTs(&eb, @divFloor(er.at_ns, 1_000_000_000), @mod(er.at_ns, 1_000_000_000)));
+            try w.fieldBool("at_resume", er.at_resume);
+            try w.fieldInt("objects", er.objects);
+            try w.fieldInt("changed", er.changed);
+            try w.fieldInt("missing", er.missing);
+            // How long this run's pass took (0: read from a file).
+            try w.fieldInt("ms", er.ms);
             try w.endObject();
         }
         if (mw.end) |e| try w.fieldStr("end", json.formatTs(&tb, e.sec, e.nsec)) else try w.fieldNull("end");
@@ -2836,6 +2921,29 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     mw.session_end = r.end_rec;
     if (r.end_rec) |e| if (readSessionEnd(a, rtx.dir) == null) writeSessionEnd(a, rtx.dirfd, e) catch |err|
         sys.stderrPrint("hostgraph: cannot write {s}/" ++ sessend.NAME ++ " ({s}, errno {d}): a resume would decide the session's end again\n", .{ rtx.dir, @errorName(err), sys.last_errno });
+    // The session's end record (no `final` events), durable before the
+    // first change: a resume, a later boot and rollback.sh --pending judge
+    // by it and never by time again. Not written: the rollback does not
+    // start (nothing changed).
+    if (!m.has_final) {
+        const at_resume = r.endrec_acted != null or (if (r.endrec_head) |h| r.endrec_own and h.at_resume else false);
+        const by: []const u8 = if (r.endrec_head) |h| h.taken_by else "hostgraph";
+        if (!r.endrec_own) {
+            const ok = if (r.endRecord(by, mw.session_end_case.?, at_resume)) |rec|
+                (if (endrec.format(a, rec)) |body| writeTxFile(a, o.state_dir, rtx.id, endrec.NAME, body) else |_| false)
+            else
+                false;
+            if (!ok) {
+                sys.stderrPrint("hostgraph: cannot write {s}/" ++ endrec.NAME ++ " (errno {d}): the session's end state, which every step is judged by, is not durable; nothing was changed\n", .{ rtx.dir, sys.last_errno });
+                mw.status = "interrupted";
+                mw.exit_code = EXIT_ERROR;
+                mw.write();
+                return EXIT_ERROR;
+            }
+        }
+        const c = r.endCounts();
+        mw.end_record = .{ .taken_by = by, .at_ns = r.endrec_at_ns, .at_resume = at_resume, .objects = c.judged, .changed = c.changed, .missing = c.missing, .ms = r.endrec_ms };
+    }
     mw.write();
     // The same decision for rollback.sh --pending (the boot unit without
     // the binary), durable before the marker that sends it there.

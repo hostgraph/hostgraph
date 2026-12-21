@@ -1372,8 +1372,9 @@ pub fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p:
     var tb: [64]u8 = undefined;
     if (!m.has_final) if (m.end_note) |n| {
         try out.print(gpa, "the session did not end cleanly (no final events): its end is {s}; changes after it are conflicts\n", .{n});
-    } else try out.print(gpa, "the session did not end cleanly (no final events): changes from seq {d} ({s}) on are judged by identity and ctime\n", .{ m.last_seq, localTs(&tb, zone, m.last_ts) });
+    } else try out.print(gpa, "the session did not end cleanly (no final events): changes from seq {d} ({s}) on are conflicts (ctime, judged once before the first change)\n", .{ m.last_seq, localTs(&tb, zone, m.last_ts) });
     if (m.snap_note) |n| try out.print(gpa, "{s}\n", .{n});
+    if (!m.has_final) if (m.endrec_note) |n| try out.print(gpa, "{s}\n", .{n});
 }
 
 /// What every rollback leaves different from before the session, printed
@@ -1670,7 +1671,7 @@ test "plan: pre-session file moved into a new directory that is renamed" {
         \\  move back /e/m -> /e/n
         \\  move back /e/n/f -> /e/f
         \\  remove    /e/n  (new in the session)
-        \\the session did not end cleanly (no final events): changes from seq 3 (2026-12-10 09:15:03 UTC) on are judged by identity and ctime
+        \\the session did not end cleanly (no final events): changes from seq 3 (2026-12-10 09:15:03 UTC) on are conflicts (ctime, judged once before the first change)
         \\
     , txt);
 }
@@ -1979,7 +1980,7 @@ test "plan: exchange, mv over a pre-session file, rmdir, uncaptured, edit beneat
         \\  restore   /e/etc/c  (changed in step 5)
         \\left as they are:
         \\  /e/big  (original not saved: file over --max-copy-size)
-        \\the session did not end cleanly (no final events): changes from seq 9 (2026-12-10 09:15:09 UTC) on are judged by identity and ctime
+        \\the session did not end cleanly (no final events): changes from seq 9 (2026-12-10 09:15:09 UTC) on are conflicts (ctime, judged once before the first change)
         \\
     , txt);
 }
@@ -2043,7 +2044,7 @@ test "plan: immutable and append-only flags are steps of their own" {
         \\  restore   /e/f  (changed in step 1)
         \\  restore   /e/d  (changed in step 2)
         \\  set +i    /e/f  (as before the session)
-        \\the session did not end cleanly (no final events): changes from seq 5 (2026-12-10 09:15:05 UTC) on are judged by identity and ctime
+        \\the session did not end cleanly (no final events): changes from seq 5 (2026-12-10 09:15:05 UTC) on are conflicts (ctime, judged once before the first change)
         \\
     , txt);
 }

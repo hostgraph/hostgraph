@@ -35,6 +35,7 @@ const tz = @import("../view/tz.zig");
 const vmodel = @import("../view/model.zig");
 const member = @import("../pkg/member.zig");
 const jsonread = @import("../view/jsonread.zig");
+const endrec = @import("endrec.zig");
 const Value = model.Value;
 const Step = planmod.Step;
 const FL_IA = planmod.FL_IA;
@@ -212,6 +213,23 @@ pub const Run = struct {
     end_conflict: []const u8 = "changed after the session's end",
     /// E itself (the rollback records it, `session_end`, meta.json).
     end_rec: ?@import("sessend.zig").Rec = null,
+    /// No `final` events: the session's end record this rollback takes
+    /// (endrec.zig), per plan object its verdict, judged once before the
+    /// first change (decideEnd) or read from the rollback's `end_record`;
+    /// null: not taken yet. Steps judge by it, never by time.
+    endrec: ?[]?endrec.Verdict = null,
+    /// When it was taken (CLOCK_REALTIME, ns), and how long the pass took
+    /// (ms; 0 when read from a file).
+    endrec_at_ns: i64 = 0,
+    endrec_ms: u64 = 0,
+    /// A record built at a resume of a rollback that started without one
+    /// (an older binary): per object, whether a step of it has an action
+    /// in the log; those objects count as the session's.
+    endrec_acted: ?[]const bool = null,
+    /// The record was read from a file (its header): this rollback's own
+    /// `end_record` (`endrec_own`), or a standalone rollback.sh's.
+    endrec_head: ?endrec.Head = null,
+    endrec_own: bool = false,
     /// Before the stop of what a session left running: per object, whether
     /// a process still running in the session may have changed it (null:
     /// none runs). Its changes after the session's last event are then
@@ -630,28 +648,129 @@ pub const Run = struct {
             if (live.differsExcept(r.a, &x.st, f, x.st.kind != .dir, r.ia_end[o])) |d| return d;
             return null;
         }
-        if (!r.m.has_final) if (r.end_ns) |e| {
-            // E proven (stopped, boot): before it the session's, after it
-            // a conflict.
-            if (changedSinceNs(x.st.ctime, e, r.ctime_window_ns)) {
-                if (r.running) |rn| if (rn[o]) return provisional_why;
-                return r.end_conflict;
-            }
-            return null;
-        };
-        if (!r.m.has_final) {
-            // A crashed session (D4): anything changed at or after its last
-            // event.
-            if (changedSince(x.st.ctime, r.m.last_ts, r.ctime_window_ns)) {
-                if (r.running) |rn| if (rn[o]) return provisional_why;
-                // Its own last change was about the session's last event:
-                // the two cannot be told apart.
-                if (atEnd(r.last_ts_of[o], r.m.last_ts, r.ctime_window_ns))
-                    return "changed at or after the session's last event, which changed it too (cannot tell which; --force if it was the session)";
-                return "changed after the session's last event";
-            }
+        if (r.m.has_final) return null;
+        // No `final` events: the end record this rollback took before its
+        // first change (decideEnd), in the final's place; never time.
+        const rec = r.endrec orelse return "not judged: the end record was not taken";
+        const v = rec[o] orelse return "not judged: not in the end record";
+        switch (v) {
+            .state => |s| {
+                const f = endrec.asFinal(r.a, s) catch return "not judged: out of memory";
+                return live.differsExcept(r.a, &x.st, f, x.st.kind != .dir, r.ia_end[o]);
+            },
+            .changed => |c| {
+                if (c.why == .provisional) return provisional_why;
+                var tb: [64]u8 = undefined;
+                const ct = tz.format(&tb, r.zone, c.ctime.sec, true);
+                return std.fmt.allocPrint(r.a, "{s} (ctime {s})", .{ r.whyText(c.why), ct }) catch r.whyText(c.why);
+            },
+            .missing => return "not found where the session left it when this rollback started",
+            .acted => return null,
         }
-        return null;
+    }
+
+    fn whyText(r: *const Run, w: endrec.Why) []const u8 {
+        return switch (w) {
+            .end => r.end_conflict,
+            .last => "changed after the session's last event",
+            .at_end => "changed at or after the session's last event, which changed it too (cannot tell which; --force if it was the session)",
+            .no_ns => "changed after the session's last event? (cannot tell: this stat does not print nanoseconds; --force if not)",
+            .provisional => provisional_why,
+        };
+    }
+
+    /// The session's end record (endrec.zig), when the session has no
+    /// `final` events and none was taken or read yet: every object a step
+    /// judges, where the session left it, its ctime against E (cases 2
+    /// and 3) or the last event (case 4), once. Before: its state now is
+    /// the session's end state; at or after: a conflict. A resume without
+    /// a record (endrec_acted): an object this rollback acted on is the
+    /// session's.
+    pub fn decideEnd(r: *Run) Error!void {
+        if (r.m.has_final or r.endrec != null) return;
+        const t0 = sys.clockMonotonic();
+        const want = try endrec.judged(r.a, r.m, r.p);
+        const v = try r.a.alloc(?endrec.Verdict, want.len);
+        @memset(v, null);
+        for (want, 0..) |w, i| {
+            if (w) v[i] = try r.judgeEnd(@intCast(i));
+        }
+        r.endrec = v;
+        const now = sys.clockRealtime();
+        r.endrec_at_ns = @as(i64, now.sec) * 1_000_000_000 + now.nsec;
+        const t1 = sys.clockMonotonic();
+        const d = (@as(i64, t1.sec) - t0.sec) * 1_000_000_000 + (@as(i64, t1.nsec) - t0.nsec);
+        r.endrec_ms = @intCast(@max(@divFloor(d, 1_000_000), 0));
+    }
+
+    fn judgeEnd(r: *Run, o: u32) Error!endrec.Verdict {
+        // A resume without a record: what this rollback acted on, it had
+        // judged ready (the session's).
+        if (r.endrec_acted) |x| if (o < x.len and x[o]) return .acted;
+        const p = model.endPath(r.m, o) orelse return .missing;
+        {
+            const st = r.host.lookupMeta(p) catch |e| switch (e) {
+                error.Symlink, error.Unreadable => return .missing,
+                else => return e,
+            } orelse return .missing;
+            if (!r.holds(.{ .live = .{ .st = st, .path = p } }, o)) return .missing;
+            if (r.endChanged(st.ctime, o)) |why| return .{ .changed = .{ .why = why, .ctime = st.ctime } };
+            var xah: ?[]const u8 = null;
+            if (st.xattrs) |xs| {
+                const h = try event.xattrsHash(r.a, xs);
+                xah = try r.a.dupe(u8, &h);
+            }
+            return .{ .state = .{
+                .kind = @tagName(st.kind),
+                .mode = st.mode,
+                .uid = st.uid,
+                .gid = st.gid,
+                .size = st.size,
+                .mtime = st.mtime,
+                .xah = xah,
+                .flags = if (st.flags) |f| f & live.FLAGS_MODIFIABLE else null,
+                .projid = if (st.fsx) |fx| fx.projid else null,
+            } };
+        }
+    }
+
+    /// The time rule, used once per object by decideEnd: why a ctime is
+    /// not the session's, or null.
+    fn endChanged(r: *Run, ctime: event.Time, o: u32) ?endrec.Why {
+        const running = if (r.running) |rn| o < rn.len and rn[o] else false;
+        if (r.end_ns) |e| {
+            if (!changedSinceNs(ctime, e, r.ctime_window_ns)) return null;
+            return if (running) .provisional else .end;
+        }
+        if (!changedSince(ctime, r.m.last_ts, r.ctime_window_ns)) return null;
+        if (running) return .provisional;
+        // Its own last change was about the session's last event: the two
+        // cannot be told apart.
+        if (atEnd(r.last_ts_of[o], r.m.last_ts, r.ctime_window_ns)) return .at_end;
+        return .last;
+    }
+
+    /// The record as written to `end_record` (the rollback's, or one it
+    /// adopted).
+    pub fn endRecord(r: *const Run, taken_by: []const u8, case: @import("sessend.zig").Case, at_resume: bool) ?endrec.Record {
+        const v = r.endrec orelse return null;
+        return .{ .head = .{ .steps = r.p.steps.len, .objs = r.p.start.len, .taken_by = taken_by, .at_ns = r.endrec_at_ns, .case = case, .at_resume = at_resume }, .v = v };
+    }
+
+    pub const EndCounts = struct { judged: usize = 0, changed: usize = 0, missing: usize = 0 };
+
+    pub fn endCounts(r: *const Run) EndCounts {
+        var c: EndCounts = .{};
+        const v = r.endrec orelse return c;
+        for (v) |x| if (x) |y| {
+            c.judged += 1;
+            switch (y) {
+                .changed => c.changed += 1,
+                .missing => c.missing += 1,
+                else => {},
+            }
+        };
+        return c;
     }
 
     /// For every `times` step not decided yet: is its directory, where the
@@ -710,6 +829,8 @@ pub const Run = struct {
         };
         var tb: [64]u8 = undefined;
         const ct = tz.format(&tb, r.zone, x.st.ctime.sec, true);
+        // The end record's verdicts carry the ctime they were judged by.
+        if (std.mem.startsWith(u8, what, "not found ") or std.mem.startsWith(u8, what, "not judged") or std.mem.indexOf(u8, what, " (ctime ") != null) return what;
         if (std.mem.startsWith(u8, what, "changed ")) return std.fmt.allocPrint(r.a, "{s} (ctime {s})", .{ what, ct });
         return std.fmt.allocPrint(r.a, "{s} changed after the session (ctime {s})", .{ what, ct });
     }
@@ -1242,6 +1363,7 @@ pub const Run = struct {
 
     fn checkOnce(r: *Run) Error!usize {
         r.ops.clearRetainingCapacity();
+        try r.decideEnd();
         try r.decideTimes();
         try r.decideNotes();
         var conflicts: usize = 0;

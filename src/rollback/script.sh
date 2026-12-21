@@ -731,24 +731,45 @@ final_differs() {
 		return
 	fi
 	[ "$HAS_FINAL" = 1 ] && return 1
-	# A crashed session: anything changed at or after its last event.
-	if [ $HAVE_NS = 0 ]; then
-		WHY="changed after the session's last event? (cannot tell: this stat does not print nanoseconds; --force if not)"
+	# No `final` events: the end record (end_record), in the final's
+	# place; never time.
+	eval "_fd_r=\${ER_$1-}"
+	case $_fd_r in
+	s\|*)
+		_fd_s=$IFS
+		IFS='|'
+		set -- $_fd_r
+		IFS=$_fd_s
+		E_KIND=$2 E_MODE=$3 E_UID=$4 E_GID=$5 E_SHA= E_SIZE=$6 E_LINK= E_MTS=$7
+		E_XAR=0 E_XA= E_XAU= E_XAH=${8-} E_FLR=1 E_FL=${9-} E_PROJ=${10-}
+		[ "$E_FL" = - ] && E_FLR=0 E_FL=
+		_fd_mt=1
+		[ "$S_KIND" = dir ] && _fd_mt=0
+		differs $_fd_mt "$FFLM"
+		return
+		;;
+	c\|*)
+		_fd_w=${_fd_r#c|} _fd_c=${_fd_r##*|}
+		case ${_fd_w%%|*} in
+		end) WHY="changed after the session's end ($END_WHY)" ;;
+		at_end) WHY="changed at or after the session's last event, which changed it too (cannot tell which; --force if it was the session)" ;;
+		no_ns) WHY="changed after the session's last event? (cannot tell: this stat does not print nanoseconds; --force if not)" ;;
+		*) WHY="changed after the session's last event" ;;
+		esac
+		[ "$_fd_c" = - ] || WHY="$WHY (ctime ${_fd_c%.*} UTC)"
 		return 0
-	fi
-	expr "x$S_CT" \>= "x$CT_THR" >/dev/null || return 1
-	if [ $END_SET = 1 ]; then
-		WHY="changed after the session's end ($END_WHY)"
-	elif [ "$ATEND" = 1 ]; then
-		WHY="changed at or after the session's last event, which changed it too (cannot tell which; --force if it was the session)"
-	else
-		WHY="changed after the session's last event"
-	fi
+		;;
+	m) WHY="not found where the session left it when this rollback started"; return 0 ;;
+	a) return 1 ;;
+	esac
+	WHY="not judged: not in the end record"
 	return 0
 }
 
 # changed_after WHAT: the reason, with the ctime of the live object.
 changed_after() {
+	# The end record's verdicts carry the ctime they were judged by.
+	case $1 in *" (ctime "* | "not found "* | "not judged"* | *"(cannot tell: this stat"*) printf '%s' "$1"; return ;; esac
 	case $1 in
 	"changed "*) printf '%s (ctime %s UTC)' "$1" "${S_CT%.*}" ;;
 	*) printf '%s changed after the session (ctime %s UTC)' "$1" "${S_CT%.*}" ;;
@@ -1523,8 +1544,146 @@ session_end() {
 	else
 		END_WHY="$(ns_stat $_se_thr): the session's boot is over: the start of the first later boot this rollback ran in"
 	fi
-	END_SET=1
+	END_SET=1 ER_CASE=$_se_c
 	say "the session did not end cleanly (no final events): its end is $END_WHY; changes after it are conflicts"
+}
+
+# end_record: no `final` events (docs/rollback.md -> The session's end):
+# the session's end record every step is judged by, never by time. Read
+# if this rollback has one (--pending: the interrupted rollback's,
+# RTX_DIR/end_record; else this script's, from an earlier run, next to
+# it: $0.end_record); else taken now, once, before any step is checked:
+# for every object a step judges (ENDREC_OBJS), where the session left it
+# (OEP), its ctime against E (CT_THR) or the last event. Before: its state
+# now is the session's (ER_O="s|kind|mode|uid|gid|size|mtime|xattrs
+# hash|flags|project"); at or after: "c|why|ctime"; not there: "m". A
+# --pending run without one (the binary that started was older): what
+# that rollback acted on (its log) is the session's ("a"). Written by
+# end_record_write after pass 1, before the first change.
+ER_FILE= ER_NEW=0 ER_BY= ER_AT= ER_RES=0 ER_CASE=last_event ER_ACTED=
+end_record() {
+	[ "$HAS_FINAL" = 0 ] || return 0
+	if [ -n "$PENDING" ] && [ -n "$RTX_DIR" ]; then
+		ER_FILE=$RTX_DIR/end_record
+	else
+		ER_FILE=$_m_here/${0##*/}.end_record
+	fi
+	if [ -f "$ER_FILE" ]; then
+		er_read && { er_say; return 0; }
+		refuse "$ER_FILE is $ER_BAD: this rollback judges the session's objects by it, never by time again; nothing was changed"
+	fi
+	ER_NEW=1 ER_BY=rollback.sh ER_AT=$(date +%s%N)
+	if [ -n "$PENDING" ] && [ -n "$RTX_DIR" ]; then
+		ER_RES=1
+		[ -f "$RTX_DIR/events.jsonl" ] && er_acted
+	fi
+	for _er_o in $ENDREC_OBJS; do
+		if in_list "$_er_o" "$ER_ACTED"; then
+			eval "ER_$_er_o=a"
+			continue
+		fi
+		ob "$_er_o"
+		_er_v=m
+		if [ -n "$OEP" ] && nosym "$OEP" && st "$OEP"; then
+			L=live LP=$OEP
+			if holds "$_er_o"; then
+				if [ $HAVE_NS = 0 ]; then
+					_er_v="c|no_ns|-"
+				elif expr "x$S_CT" \>= "x$CT_THR" >/dev/null; then
+					if [ $END_SET = 1 ]; then
+						_er_v="c|end|$S_CT"
+					elif [ "$ATEND" = 1 ]; then
+						_er_v="c|at_end|$S_CT"
+					else
+						_er_v="c|last|$S_CT"
+					fi
+				else
+					_er_x= _er_f=- _er_p=
+					if [ $HAVE_XA = 1 ]; then xa_hash "$OEP" && _er_x=$XAH; fi
+					if [ $HAVE_FL = 1 ] && [ "$S_KIND" != symlink ]; then
+						fl "$OEP" "$FLMASK" && _er_f=$FL
+						proj "$OEP" && _er_p=$PROJ
+					fi
+					_er_v="s|$S_KIND|$S_MODE|$S_UID|$S_GID|$S_SIZE|$S_MT|$_er_x|$_er_f|$_er_p"
+				fi
+			fi
+		fi
+		eval "ER_$_er_o=\$_er_v"
+	done
+	er_say
+}
+
+# er_read: ER_O from ER_FILE, if it is whole and for this plan (else
+# false, ER_BAD why).
+er_read() {
+	ER_BAD="malformed or cut"
+	[ "$(sed -n 's/^v=//p' "$ER_FILE")" = 1 ] && [ "$(tail -n 1 "$ER_FILE")" = end ] || return 1
+	if [ "$(sed -n 's/^steps=//p' "$ER_FILE")" != "$NSTEPS" ] || [ "$(sed -n 's/^objs=//p' "$ER_FILE")" != "$NANN" ]; then
+		ER_BAD="for another plan"
+		return 1
+	fi
+	ER_BY=$(sed -n 's/^taken_by=//p' "$ER_FILE") ER_AT=$(sed -n 's/^at_ns=//p' "$ER_FILE")
+	ER_RES=$(sed -n 's/^at_resume=//p' "$ER_FILE")
+	while IFS= read -r _er_l; do
+		case $_er_l in *"|"*) ;; *) continue ;; esac
+		_er_o=${_er_l%%|*}
+		case $_er_o in "" | *[!0-9]*) return 1 ;; esac
+		eval "ER_$_er_o=\${_er_l#*|}"
+	done < "$ER_FILE"
+	for _er_o in $ENDREC_OBJS; do
+		eval "_er_v=\${ER_$_er_o-}"
+		[ -n "$_er_v" ] || { ER_BAD="for another plan"; return 1; }
+	done
+}
+
+# er_acted: ER_ACTED, the objects of the steps the interrupted rollback's
+# log has actions of (rb_step on an event other than its outcome, an
+# identity or a final; quotes inside a JSON string are escaped).
+er_acted() {
+	for _ea_n in $(sed -e '/"op":"rb_done"/d' -e '/"op":"rb_skipped"/d' -e '/"op":"identity"/d' -e '/"op":"final"/d' \
+		-n -e 's/.*"rb_step":\([0-9]*\).*/\1/p' "$RTX_DIR/events.jsonl" | sort -un); do
+		[ "$_ea_n" -lt "$NSTEPS" ] || continue
+		s_$_ea_n
+		ER_ACTED="$ER_ACTED $JO $JX $JY"
+	done
+}
+
+er_say() {
+	_es_n=0 _es_c=0 _es_m=0
+	for _er_o in $ENDREC_OBJS; do
+		_es_n=$((_es_n + 1))
+		eval "_er_v=\$ER_$_er_o"
+		case $_er_v in c\|*) _es_c=$((_es_c + 1)) ;; m) _es_m=$((_es_m + 1)) ;; esac
+	done
+	_es_w=?
+	case $ER_AT in "" | *[!0-9]*) ;; *) _es_w="$(ns_stat "$ER_AT")" ;; esac
+	if [ $ER_NEW = 1 ]; then
+		_es_b="taken by this run before its first change, ${_es_w%.*} UTC"
+		[ "$ER_RES" = 1 ] && _es_b="taken at this resume, ${_es_w%.*} UTC (the rollback started without one: what it had acted on counts as the session's)"
+	else
+		_es_b="taken by $ER_BY before its first change, ${_es_w%.*} UTC"
+		[ "$ER_RES" = 1 ] && _es_b="taken by $ER_BY at a resume, ${_es_w%.*} UTC (the rollback started without one: what it had acted on counts as the session's)"
+	fi
+	say "the session's end state, not recorded by the session: $_es_b; $_es_n object$(plural $_es_n) judged, $_es_c changed after its end, $_es_m not found where it left them; steps judge by it, not by time"
+}
+
+# end_record_write: the record taken by this run, durable before the
+# first change (a temp name, synced, renamed, its directory synced).
+# Not written: the script does not start.
+end_record_write() {
+	[ "$HAS_FINAL" = 0 ] && [ $ER_NEW = 1 ] && [ $DRY = 0 ] || return 0
+	_ew_t=${ER_FILE%/*}/.${ER_FILE##*/}.tmp
+	if {
+		printf 'v=1\nsteps=%s\nobjs=%s\ntaken_by=rollback.sh\nat_ns=%s\ncase=%s\nat_resume=%s\n' "$NSTEPS" "$NANN" "$ER_AT" "$ER_CASE" "$ER_RES" &&
+			for _er_o in $ENDREC_OBJS; do eval "printf '%s|%s\n' \"\$_er_o\" \"\$ER_$_er_o\""; done &&
+			echo end
+	} > "$_ew_t" 2>/dev/null && syncp "$_ew_t" && mv -f -- "$_ew_t" "$ER_FILE" && syncp "${ER_FILE%/*}"; then
+		ER_NEW=0
+		return 0
+	fi
+	rm -f -- "$_ew_t"
+	warn "cannot write $ER_FILE: the session's end state, which every step is judged by, is not durable; nothing was changed"
+	exit 1
 }
 
 # pending_rtx: RTX_DIR, the rollback transaction the --pending marker names
@@ -2893,6 +3052,7 @@ main() {
 	RTHR=
 	[ $HAVE_NS = 1 ] && RTHR=$(date -u -d '-1 second' '+%Y-%m-%d %H:%M:%S.%N +0000' 2>/dev/null)
 	LSTAMP= CUR= PFP= PFS=
+	end_record
 
 	# Pass 1: every step as the steps before it would leave the host.
 	OVERLAY=1
@@ -3018,6 +3178,9 @@ main() {
 		PKG_LEFT="dpkg or apt is running ($DB_BUSY is locked)"
 		say "packages: $PKG_LEFT: the package steps and the files they cover are left (access files excepted)"
 	fi
+
+	# The end record taken by this run: durable before the first change.
+	end_record_write
 
 	# Pass 2: each step run, on pass 1's verdict if it still holds
 	# (trusted), else checked again against the host first. DEV: a step

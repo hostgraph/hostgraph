@@ -26,7 +26,7 @@ of a real run (by default only conflicts, skipped and failed steps).
 | Exit | Meaning |
 |---|---|
 | 0 | done and verified, or nothing to do |
-| 1 | error: the rollback stopped and stays pending; the same command (or `hostgraph recover`) resumes it |
+| 1 | error: the rollback stopped and stays pending; the same command (or `hostgraph recover`) resumes it; or the end record of a session without `final` events could not be written (The session's end): nothing changed |
 | 2 | usage, or refused (running session, running or unfinished rollback, a chain rule, damaged files) |
 | 3 | conflicts: nothing was changed |
 | 4 | finished with exceptions: steps skipped (`--skip-conflicts`), verification found a mismatch, packages are not as they were (a package file not put back: not saved and no usable member of a kept `.deb`, or not the package's version; `dpkg --audit` or `dpkg-query` not clean), or a unit action failed. Files restored from the package archive alone are not an exception |
@@ -310,6 +310,46 @@ a person's rollback: refused, `--skip-conflicts`, `--force`). One rule
 for both. The rollback's meta.json (`session_end: {case, at, boot}`) and
 its report ("its end is TS (what set it); changes after it are
 conflicts") say which case set E.
+
+**Whoever establishes E takes the session's missing end record at E**:
+the end snapshots (units, sysctl, network; `docs/try.md` -> The
+supervisor killed) and, for the files, the end record
+(`src/rollback/endrec.zig`). Time decides once. The rollback of a session
+without `final` events judges every object a step compares with the
+session's end state (what a restore overwrites, what a replace or move
+displaces, a file a remove takes away), where the session left it, by
+its ctime against E (cases 2 and 3) or the last event (case 4), once,
+before its first change. Before: the object's state then is recorded as
+the session's end state (the `final` layout without content: its size
+and mtime stand for the content over the rollback's own run). At or
+after: it is a conflict ("changed after the session's end (...) (ctime
+TS)"), judged by D17. Not where the session left it: a conflict if a
+step finds it. The record is the rollback's own (`<rollback
+txdir>/end_record`, `docs/events.md` -> The end record), durable before
+its first change and its pending marker; it feeds the judgment only:
+the session still has no `final` events and the plan is the same. From
+there every step is judged by state, by the same comparison as with
+`final` events, never by ctime: the rollback's own earlier step (a move
+back changes the object's ctime) is not a change after the session, and
+the dry run and the real run agree. A resume, a later boot and
+`rollback.sh --pending` read the record and never judge by time again;
+`rollback.sh` run by hand takes its own the same way and keeps it next
+to the script (`rollback.sh.end_record`), and a rerun of it, or a later
+`hostgraph rollback` of the same plan, reuses it. A new rollback after
+a finished one takes a new record: what is left to do then was a
+conflict of the first one (or was not reached by a failed step, which
+keeps the first one pending: its resume reads the record). A record that cannot
+be written: the rollback does not start (nothing changed, exit 1). A
+record for another plan or cut: refused (exit 2), never taken again. A
+rollback started by a binary without the record, resumed by one with
+it: the objects of steps with an action in its log count as the
+session's (it acted only on what it had judged ready), the others are
+judged by time at the resume as at a start, then the record is written
+(meta.json `end_record.at_resume`). The report says who took it and
+when ("the session's end state, not recorded by the session: taken by
+this rollback before its first change, TS; N objects judged, K changed
+after its end, M not found where it left them"). Directory times are
+decided the same way, once (`dir_times`, Directory times).
 
 - **The cgroup does not empty in its time** (processes `cgroup.kill`
   does not end within 5 s: uninterruptible sleep): case 2 does not apply.
@@ -769,6 +809,7 @@ stays and the next boot resumes.
 | Conflicts, in a rollback started without `--skip-conflicts` or `--force` (never an unattended one) | removed | `exit_code=3` | 3 | `hostgraph rollback TX --skip-conflicts` or `--force`, as the conflicts call for |
 | A refusal (the marker or plan not usable, a usage error) | removed | `exit_code=2` | 2 | reads the refusal, `hostgraph rollback TX` |
 | A step that failed (an error, not a skip) in the late part or `rollback.sh --pending`: the rollback is interrupted at it | removed | `exit_code=1` | 1 | reads the error, fixes its cause, `hostgraph rollback TX` |
+| The end record cannot be written (a session without `final` events, a resume of a rollback started without one; The session's end): nothing changed | removed | `exit_code=1` | 1 | frees the state dir's disk, `hostgraph rollback TX` |
 | A unit action that failed, in a boot that changed something (the rollback ran to its end) | removed | `reason=failed` | 4 | the same |
 | A disk waits for a typed passphrase (R5) | **stays** | `reason=reboot` | 4 | reboots and types the passphrase: the boot parts after it finish |
 | The reboot request failed, or the `rebooted` mark could not be written | **stays** | `reason=reboot` | 4 | reboots: the boot parts after it finish |

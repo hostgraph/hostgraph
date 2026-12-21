@@ -157,6 +157,7 @@ reads events. Never add a feature that bypasses the event log.
   rollback.sh        # POSIX sh, coreutils (+ dpkg, systemctl, nft/iptables/ipset/ip in 2b);
                      #   written at session end
   rollback-to-N.sh   # one per checkpoint N: the plan of `rollback --to N`
+  rollback.sh.end_record  # a standalone rollback.sh's end record (a session without `final` events)
   stopped            # a rollback stopped what the session left running (its txid): end_reason
                      #   leftovers_stopped (phase 3 step 3)
   rollback-started   # a rollback of the session started while its supervisor was still in session
@@ -183,6 +184,9 @@ reads events. Never add a feature that bypasses the event log.
   completed          # written by `rollback.sh --pending` when the script finished it (no binary)
   session_end        # the session's end E without `final` events: the stop that emptied its cgroup,
                      #   or the first pass in a later boot (docs/rollback.md -> The session's end)
+  end_record         # without `final` events: the session's end record, every object a step judges
+                     #   (its state, or changed after E), taken once before the first change; steps
+                     #   judge by it, never by time (a standalone rollback.sh: <script>.end_record)
   needs_person       # a pending run (rollback.sh --pending, recover --boot/--late) stopped (reason:
                      #   failed, limit; reboot: the marker stays): `list` shows needs_person,
                      #   `hostgraph rollback TX` continues it (docs/rollback.md -> A pending run that stops)
@@ -282,7 +286,10 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    parts. A pending run that stops would stop at every boot: it records
    that a person is needed and removes the marker, unless a reboot by a
    person alone can finish it (a disk passphrase).
-   `rollback.sh` itself keeps no log: idempotence alone.
+   `rollback.sh` itself keeps no log: idempotence alone. It may write
+   judgments made once before its first change (the session's end
+   record, like `dir_times`), never a log of its steps; a state dir it
+   cannot write them to: it does not start.
 6. **Application data is not ours.** `/var/lib/postgresql`, `/var/lib/mysql`,
    etc. are excluded by default; changes there are recorded, never restored.
 7. **The supervisor records; only the kernel enforces.** seccomp CONTINUE is
@@ -518,6 +525,8 @@ src/
     exec.zig            # evaluate steps (overlay for dry run), run them with a WAL (batches,
                         #   temps, link of an unchanged other name), verify; end state of a plan
     script.zig          # pure: plan -> rollback.sh (data per step and object)
+    endrec.zig          # pure: the session's end record without `final` events (judged objects, the
+                        #   record's format, a resume's acted objects; docs/events.md -> The end record)
     leftovers.zig       # what a session left running: its cgroup's processes, stopped by pidfd
                         #   (membership checked), cgroup.kill; a crashed session's cgroup removed
     unattended.zig      # pure: `--unattended` reasons, first line, account names, the ssh reload's choice

@@ -61,6 +61,21 @@ run_suite() { ssh -o BatchMode=yes "$1" "cd /root/hostgraph && HG_TARGET=$1 test
 
 zig build -Drelease -Dtest-hooks
 
+# An older binary for rb-end-record (a rollback started by a build without
+# the end record, resumed by this one): OLD_COMMIT built with test hooks
+# from `git archive` (no worktree, no change to the clone), cached, and
+# shipped as zig-out/bin/hostgraph-old.
+OLD_COMMIT=91cd5ba
+old_cache=${XDG_CACHE_HOME:-$HOME/.cache}/hostgraph-old/$OLD_COMMIT
+if [ ! -x "$old_cache/hostgraph" ]; then
+    rm -rf "$old_cache.src" && mkdir -p "$old_cache.src"
+    git archive "$OLD_COMMIT" | tar -x -C "$old_cache.src"
+    (cd "$old_cache.src" && zig build -Drelease -Dtest-hooks --prefix "$old_cache.out") > /dev/null
+    mkdir -p "$old_cache" && cp "$old_cache.out/bin/hostgraph" "$old_cache/hostgraph"
+    rm -rf "$old_cache.src" "$old_cache.out"
+fi
+cp "$old_cache/hostgraph" zig-out/bin/hostgraph-old
+
 # --- one target: live output (the dev loop)
 if [ ${#targets[@]} -eq 1 ]; then
     t=${targets[0]}

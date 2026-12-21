@@ -21,6 +21,7 @@ const pathclass = @import("../pathclass.zig");
 const dpkg = @import("../pkg/dpkg.zig");
 const txpkg = @import("../pkg/txpkg.zig");
 const pkgrb = @import("../pkg/rb.zig");
+const endrec = @import("endrec.zig");
 const Value = model.Value;
 const Step = planmod.Step;
 
@@ -583,6 +584,14 @@ const Gen = struct {
             try times.print(g.a, "{d}", .{i});
         };
         try g.assign("TIMES_STEPS", times.items, "\n");
+        // Objects a step judges against the session's end state: without
+        // `final` events, the end record's (end_record).
+        var ers: std.ArrayList(u8) = .empty;
+        if (!m.has_final) for (try endrec.judged(g.a, m, p), 0..) |j, o| if (j) {
+            if (ers.items.len > 0) try ers.append(g.a, ' ');
+            try ers.print(g.a, "{d}", .{o});
+        };
+        try g.assign("ENDREC_OBJS", ers.items, "\n");
         try g.assign("RECDIRS", try g.recDirs(), "\n");
         // Objects the plan puts back (verify); a_O has where.
         var starts: std.ArrayList(u8) = .empty;
@@ -638,7 +647,8 @@ const Gen = struct {
             \\# mtime (epoch, for touch), OMTS the mtime as `stat -c %y` prints it;
             \\# OTAT/OTMT/OTMTS the times to put back (directories: the earliest
             \\# record); OFLM the flag letters compared with the original. IINO IMNT
-            \\# IBT IGEN its identity. FS 1 if its state at session end is recorded:
+            \\# IBT IGEN its identity; OEP where the session left it (judged by the
+            \\# end record, ENDREC_OBJS). FS 1 if its state at session end is recorded:
             \\# FK FMODE FUID FGID FSHA FSIZE FLINK FXAH (xattrs hash) FFLR FFL
             \\# FPROJ FMTS FCTS; FFLM the flag letters compared with it. ATEND 1 if
             \\# its last event is within the ctime window of the session's last
@@ -946,6 +956,7 @@ const Gen = struct {
             if (s.other) |x| used[x] = true;
             if (parentAtEnd(m, s)) |x| used[x] = true;
         }
+        const judged = try endrec.judged(g.a, m, g.p);
         // Per object: timestamp of its last event (crashed sessions).
         const last_ts_of = try g.a.alloc([]const u8, n);
         @memset(last_ts_of, "");
@@ -956,11 +967,11 @@ const Gen = struct {
         }
         for (0..n) |i| {
             if (!used[i]) continue;
-            try g.object(@intCast(i), ia_orig[i], ia_end[i], last_ts_of[i]);
+            try g.object(@intCast(i), ia_orig[i], ia_end[i], last_ts_of[i], i < judged.len and judged[i]);
         }
     }
 
-    fn object(g: *Gen, i: u32, ia_orig: u32, ia_end: u32, last_ts: []const u8) !void {
+    fn object(g: *Gen, i: u32, ia_orig: u32, ia_end: u32, last_ts: []const u8, judged: bool) !void {
         const m = g.m;
         const ob = m.obj(i);
         try g.print("o_{d}() {{\n", .{i});
@@ -1024,7 +1035,10 @@ const Gen = struct {
         try g.assign("IINO", ino, " ");
         try g.assign("IMNT", mnt, " ");
         try g.assign("IBT", bt, " ");
-        try g.assign("IGEN", gen, "\n\t");
+        try g.assign("IGEN", gen, " ");
+        // Where the session left it, for the end record (a session
+        // without `final` events; ENDREC_OBJS).
+        try g.assign("OEP", if (!m.has_final and judged) model.endPath(m, i) orelse "" else "", "\n\t");
         // State at session end.
         if (ob.final) |f| {
             try g.w("FS=1 ");
@@ -1258,21 +1272,7 @@ fn qInto(out: *std.ArrayList(u8), a: std.mem.Allocator, s: []const u8) !void {
     try out.append(a, '\'');
 }
 
-/// Inode flags rollback compares (live.FLAGS_MODIFIABLE) as lsattr letters.
-const flag_letters = [_]struct { bit: u32, c: u8 }{
-    .{ .bit = 0x1, .c = 's' },     .{ .bit = 0x2, .c = 'u' },     .{ .bit = 0x4, .c = 'c' },
-    .{ .bit = 0x8, .c = 'S' },     .{ .bit = 0x10, .c = 'i' },    .{ .bit = 0x20, .c = 'a' },
-    .{ .bit = 0x40, .c = 'd' },    .{ .bit = 0x80, .c = 'A' },    .{ .bit = 0x8000, .c = 't' },
-    .{ .bit = 0x10000, .c = 'D' }, .{ .bit = 0x20000, .c = 'T' },
-};
-
-/// Flags as sorted lsattr letters (only those rollback compares).
-fn letters(a: std.mem.Allocator, f: u32) ![]const u8 {
-    var t: std.ArrayList(u8) = .empty;
-    for (flag_letters) |x| if (f & x.bit != 0) try t.append(a, x.c);
-    std.mem.sort(u8, t.items, {}, std.sort.asc(u8));
-    return t.items;
-}
+const letters = endrec.letters;
 
 /// FLMASK (script.sh) without the bits in `ia` (16 i, 32 a).
 fn maskWithout(a: std.mem.Allocator, ia: u32) ![]const u8 {
@@ -1300,25 +1300,7 @@ fn statTimeOf(a: std.mem.Allocator, s: ?[]const u8) ![]const u8 {
     return statTime(a, t.sec, t.nsec);
 }
 
-/// "2020-09-13 12:26:40.123456789 +0000": how `stat -c %y` prints a time
-/// with TZ=UTC0.
-pub fn statTime(a: std.mem.Allocator, sec: i64, nsec: u32) ![]const u8 {
-    const days = @divFloor(sec, 86400);
-    const sod: u32 = @intCast(sec - days * 86400);
-    // Civil from days (H. Hinnant).
-    const z = days + 719468;
-    const era = @divFloor(z, 146097);
-    const doe: i64 = z - era * 146097;
-    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp = @divFloor(5 * doy + 2, 153);
-    const d = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const mo = if (mp < 10) mp + 3 else mp - 9;
-    const y = yoe + era * 400 + @intFromBool(mo <= 2);
-    return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>9} +0000", .{
-        @as(u64, @intCast(y)), @as(u64, @intCast(mo)), @as(u64, @intCast(d)), sod / 3600, sod / 60 % 60, sod % 60, nsec,
-    });
-}
+pub const statTime = endrec.statTime;
 
 fn shortId(txid: []const u8) []const u8 {
     const dash = std.mem.findScalarLast(u8, txid, '-') orelse return txid;
