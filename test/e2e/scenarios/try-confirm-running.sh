@@ -54,7 +54,7 @@ echo "1: the old shell at its prompt: ended and confirmed"
 # 2. and 3. A command running.
 start s2 ""
 tn_in s2 "sleep 100"
-sleep 2
+sleep 5 # the client's keystroke chaff ends first (try-silent)
 tn_cut s2
 lossclock 2 keepalive
 rc=0; tn_ssh "$CF $TX" > "$S/c2.out" 2>&1 || rc=$?
@@ -73,7 +73,7 @@ echo "3: --wait: confirmed after the command's end"
 # 4. --end.
 start s4 ""
 tn_in s4 "sleep 600"
-sleep 2
+sleep 5 # the same
 tn_cut s4
 lossclock 4 keepalive
 tn_ssh "$CF --end $TX" > "$S/c4.out" 2>&1 || { cat "$S/c4.out"; die "4: confirm --end refused"; }

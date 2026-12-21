@@ -48,10 +48,12 @@ set_seen() { # LEG NAME: the try's values on sshd's side, once the watcher
     # set them (its record); polled: right after a keystroke the socket
     # shows the retransmit timer (`on`), not keepalive
     tn_wait 20 "$1: no keepalive record" grep -q '"type":"keepalive".*"new"' "$STATE/tx/$TX/try.jsonl"
+    # The record is durable before the setsockopt (the old values first):
+    # until the timer shows the new values.
     local t i
     for i in 1 2 3 4 5 6 7 8 9 10; do
         t=$(katimer "$2")
-        [ "$t" -ge 0 ] && break
+        [ "$t" -ge 0 ] && [ "$t" -le 30 ] && break
         sleep 0.5
     done
     [ "$t" -ge 0 ] && [ "$t" -le 30 ] || die "$1: sshd's keepalive timer $t s while the try runs, wanted <= 30"
@@ -61,7 +63,7 @@ back_seen() { # LEG NAME
     local t i
     for i in 1 2 3 4 5 6 7 8 9 10; do
         t=$(katimer "$2")
-        [ "$t" -ge 0 ] && break
+        [ "$t" -gt 3600 ] && break
         sleep 0.5
     done
     [ "$t" -gt 3600 ] || die "$1: sshd's keepalive timer $t s after the restore, wanted > 1 h"
