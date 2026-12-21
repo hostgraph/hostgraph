@@ -431,6 +431,9 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     // The health checks (D16): every one must pass, the banner probe
     // included; a failure confirms nothing and the clock keeps running.
     if (checks.load(a, txdir)) |l| if (l.config.any()) {
+        // In the session's network namespace, as the watcher's.
+        if (checks.enterNetns(a, m.netns)) |why|
+            sys.stderrPrint("hostgraph: confirm: the checks run in this login's network namespace (the session's: {s})\n", .{why});
         const rs = checks.runAll(a, l.config, .confirm, txdir, l.start_ports);
         checks.recordAll(a, txdir, .confirm, rs);
         for (rs) |r| if (r.notice) |n| sys.stderrPrint("hostgraph: {s}\n", .{n});

@@ -582,6 +582,27 @@ pub fn cmdCheck(a: std.mem.Allocator, cmd: []const u8) Result {
     return .{ .name = cmd, .ok = r.status == 0, .exit = @intCast(r.status), .output = r.out, .ms = ms };
 }
 
+/// Joins the session's network namespace (the marker's `netns`: a
+/// /run/netns name or the supervisor's /proc path; empty: PID 1's) for
+/// the checks of a process that runs outside it (`confirm`). Null when
+/// joined or already there, else why not.
+pub fn enterNetns(a: std.mem.Allocator, marker_netns: []const u8) ?[]const u8 {
+    const path = if (marker_netns.len > 0) marker_netns else "/proc/1/ns/net";
+    const pz = a.dupeSentinel(u8, path, 0) catch return "out of memory";
+    var want: sys.Statx = undefined;
+    var have: sys.Statx = undefined;
+    sys.statx(sys.AT_FDCWD, pz, 0, &want) catch return std.fmt.allocPrint(a, "{s} is gone", .{path}) catch "gone";
+    if (sys.statx(sys.AT_FDCWD, "/proc/self/ns/net", 0, &have)) |_| {
+        if (have.ino == want.ino and have.dev_major == want.dev_major and have.dev_minor == want.dev_minor) return null;
+    } else |_| {}
+    const fd = sys.open(pz, sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return std.fmt.allocPrint(a, "{s}: errno {d}", .{ path, sys.last_errno }) catch "open";
+    defer sys.close(fd);
+    const CLONE_NEWNET: usize = 0x40000000;
+    const e = sys.errnoOf(linux.syscall2(.setns, @intCast(fd), CLONE_NEWNET));
+    if (e != 0) return std.fmt.allocPrint(a, "setns {s}: errno {d}", .{ path, e }) catch "setns";
+    return null;
+}
+
 /// Every check of `c` once. `txdir`: the session's (for `units`; empty
 /// before it). `start_ports`: the ssh port set at the start.
 pub fn runAll(a: std.mem.Allocator, c: Config, phase: Phase, txdir: []const u8, start_ports: []const u8) []Result {

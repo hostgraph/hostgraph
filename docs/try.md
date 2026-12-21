@@ -180,8 +180,9 @@ When they run:
    check must pass, the banner probe included; one that fails refuses
    ("a check fails (...): nothing was confirmed; the clock keeps
    running", exit 2). These runs do not count toward the watcher's
-   failures. `confirm` runs them in its own network namespace (an SSH
-   login's: the host's, as the session's in every supported use).
+   failures. `confirm` runs them in the session's network namespace (it
+   joins the marker's `netns`; one that is gone leaves its own, and it
+   says so).
 
 Every run is a `check` record in try.jsonl: `name`, `phase` (`before`,
 `start`, `interval`, `confirm`), `ok`, `exit` (-1: killed or not run),
