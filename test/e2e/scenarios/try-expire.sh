@@ -15,7 +15,7 @@ tn_up 11
 F=$E/f
 echo orig > "$F"
 
-tn_ssh "$HG_BIN try --state-dir $STATE --test-confirm-ms 4000 -- sh -c 'nft add table inet hgtexp && nft add chain inet hgtexp c && echo new > $F'" > "$S/try.out" 2>&1 || { cat "$S/try.out"; die "try failed"; }
+tn_ssh "$TN_TRY --state-dir $STATE --test-confirm-ms 4000 -- sh -c 'nft add table inet hgtexp && nft add chain inet hgtexp c && echo new > $F'" > "$S/try.out" 2>&1 || { cat "$S/try.out"; die "try failed"; }
 TX=$(tn_newtx)
 [ -n "$TX" ] || die "no session"
 ip netns exec $TN_NS nft list table inet hgtexp > /dev/null || die "the session's table is not there"

@@ -5,9 +5,10 @@ confirmation are written with phase 3 step 9. This file holds, for now,
 the decision between `confirm` and the deadline, and what an unattended
 rollback cannot restore or how late it can be.
 
-## The decision: confirmed, expired or requested
+## The decision: confirmed, expired, requested or check_failed
 
-Exactly one of `confirm`, the deadline and a person's rollback wins, and
+Exactly one of `confirm`, the deadline, a person's rollback and the
+health checks wins, and
 the record says which: `<txdir>/decision`, one per `try`, made by one exclusive
 operation (`src/try/decision.zig`):
 
@@ -16,7 +17,7 @@ operation (`src/try/decision.zig`):
 2. `link(2)` to `decision`: `EEXIST` means someone decided first;
 3. the directory fsynced.
 
-Content: `kind=confirmed|expired|requested`, `ts` (UTC), `by`
+Content: `kind=confirmed|expired|requested|check_failed`, `ts` (UTC), `by`
 (`confirm`, `watcher`, `backstop`, `rollback --unattended REASON`,
 `recover (boot)`, `hostgraph rollback (NAME, uid N)`), `pid`,
 `start_ticks` (the decider's start, `/proc/PID/stat` field 22), `boot`
@@ -40,6 +41,10 @@ Who takes it:
 - the watcher at the deadline, as `expired`, before it runs the
   rollback. If `confirm` won it logs "was confirmed at TS (confirm);
   nothing to roll back" and stops.
+- the watcher, as `check_failed`, when a health check failed
+  `--check-failures` times in a row (see Health checks), before the
+  deadline; the backstop and `rollback --unattended` that find it roll
+  back as `check-failed`.
 - the backstop, as `expired`, when it rolls back a `try` whose watcher
   does not start; `rollback --unattended` itself (the boot, the
   backstop), as `expired`, before anything else. A dry run only reads it.
@@ -107,11 +112,6 @@ before the decision: if the deadline wins meanwhile, the rollback would
 end it the same way (SIGHUP to the root first), so a lost `confirm` has
 done nothing the winner does not do.
 
-A person's `hostgraph rollback TX` of a `try` that is armed and not
-decided is refused ("a try waiting for confirmation"): it would race
-`confirm`. Once the deadline decided, it continues that rollback (the
-watcher's "a person is needed").
-
 ## The supervisor killed
 
 A supervisor that dies without ending the session (killed, out of
@@ -131,6 +131,72 @@ change little after the supervisor died (its filtered calls fail with
 ENOSYS): what they still can is a unit through systemd's D-Bus and a
 write through a file already open; a unit changed that way after the
 snapshot is in no diff. `try-crash`.
+
+## Health checks
+
+`try` runs health checks (phase 3 step 6, D16; `src/try/checks.zig`):
+
+- `ssh` (built in; on when the ssh service or socket is enabled or
+  active): `sshd -T` succeeds; the service or `ssh.socket` is active;
+  every listener of the effective configuration (the socket's `Listen=`
+  when the socket is active, else `sshd -T`'s `listenaddress`, or its
+  `port`s on every address) has a listening socket (sock_diag in the
+  checker's network namespace, no connection). A port set other than
+  the start's is a notice, not a failure: "ssh now listens on 2299 (was
+  22): confirm from a new login on 2299". The banner probe (a TCP
+  connect to the first listener, loopback for a wildcard, that reads
+  `SSH-` within 5 s; sshd logs a line for it) runs only when the clock
+  starts and at `confirm`.
+- `units` (built in, with systemd): no unit is failed that was not
+  failed in `systemd-before.txt`; Hostgraph's own units
+  (`hostgraph-try*`, `hostgraph-recover*`) do not count.
+- `--check CMD` (repeatable, one line): `/bin/sh -c CMD`, stdin
+  `/dev/null`, cwd `/`, a minimal environment, 10 s (its process group
+  killed after), as root, unsupervised (no event: not the session's
+  change); exit 0 passes.
+
+`--checks ssh|units|ssh,units|none` picks the built-ins (default: both
+where they apply). `--check-failures N` (default 3, from 1).
+
+When they run:
+1. **Before the session**, each once, by `try`: one that fails refuses
+   the start (exit 2, "a check fails before the session (NAME (exit N):
+   OUTPUT); nothing was run"); no transaction is made. Passing: "checks
+   before the session: ssh, units, CMD: passed." The configuration goes
+   to `<txdir>/checks` (synced, before the marker) and these runs to
+   try.jsonl (`phase: before`).
+2. **By the watcher**, while an `exit` or `crash` clock runs (the root
+   has exited, or the supervisor died): at the clock's start (`start`,
+   with the banner probe), then every 10 s (`interval`). Never during
+   a `loss` or `max` clock while the root runs. A check that fails
+   `--check-failures` times in a row (the clock's start counts) takes the
+   decision `check_failed`, writes a `check_failed` record (`check`,
+   `output`, `failures`) and runs `rollback --unattended check-failed`
+   (D17, as at the deadline). Each failure before that is said on the
+   session's terminal, in the journal and on wall: "check failed: CMD
+   (exit 7), 1 of 3"; the last: "..., 3 of 3: rolling back TX
+   (unattended)". A run that passes resets its count.
+3. **At `confirm`**, after the root ended, before the decision: every
+   check must pass, the banner probe included; one that fails refuses
+   ("a check fails (...): nothing was confirmed; the clock keeps
+   running", exit 2). These runs do not count toward the watcher's
+   failures. `confirm` runs them in its own network namespace (an SSH
+   login's: the host's, as the session's in every supported use).
+
+Every run is a `check` record in try.jsonl: `name`, `phase` (`before`,
+`start`, `interval`, `confirm`), `ok`, `exit` (-1: killed or not run),
+`ms`, `ports` (`ssh`), `output` (the first 4 KiB). A notice is a `notice`
+record (`check`, `text`), said once per change. `list` shows
+`(check_failed)`, `show` a line "try: a health check failed: rolled
+back before the deadline at TS by watcher".
+
+What a check cannot show: that a new connection gets through the
+firewall from outside (the confirmation does, D15), or that a service
+answers correctly (validators are phase 4). Tested by `try-check-pre`,
+`try-check-fail` (hostgraph-testpkgd: `--check`, `units`,
+`--check-failures 1`, confirm refused while a check fails) and
+`try-check-ssh` (a test sshd in a network namespace: a broken config,
+a port move; the banner probes counted in sshd's log).
 
 ## The backstop units
 

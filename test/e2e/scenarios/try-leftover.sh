@@ -59,7 +59,7 @@ CLEANUP_HOOK="$CLEANUP_HOOK; tn_disarm"
 tn_up 20
 echo orig > "$F"; echo orig > "$G"
 rm -f "$S/w.pid"
-tn_bg_tty s3 "$HG_BIN try --state-dir $STATE --test-confirm-ms 15000 --max-duration 1m"
+tn_bg_tty s3 "$TN_TRY --state-dir $STATE --test-confirm-ms 15000 --max-duration 1m"
 tn_wait 20 "3: no watcher" tn_watching
 TX=$(tn_newtx)
 ROOT=$(tn_root "$TX")

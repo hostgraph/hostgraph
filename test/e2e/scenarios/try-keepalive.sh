@@ -44,19 +44,32 @@ back = [k for k in ks[1:] if k.get("restored")]
 assert back and back[-1].get("now") == ks[0]["old"], (leg, ks)
 EOF
 }
-set_seen() { # LEG NAME: the try's values on sshd's side
-    local t; t=$(katimer "$2")
+set_seen() { # LEG NAME: the try's values on sshd's side, once the watcher
+    # set them (its record); polled: right after a keystroke the socket
+    # shows the retransmit timer (`on`), not keepalive
+    tn_wait 20 "$1: no keepalive record" grep -q '"type":"keepalive".*"new"' "$STATE/tx/$TX/try.jsonl"
+    local t i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        t=$(katimer "$2")
+        [ "$t" -ge 0 ] && break
+        sleep 0.5
+    done
     [ "$t" -ge 0 ] && [ "$t" -le 30 ] || die "$1: sshd's keepalive timer $t s while the try runs, wanted <= 30"
     echo "REPORT: $1: while armed, sshd's keepalive timer $t s"
 }
 back_seen() { # LEG NAME
-    local t; t=$(katimer "$2")
+    local t i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        t=$(katimer "$2")
+        [ "$t" -ge 0 ] && break
+        sleep 0.5
+    done
     [ "$t" -gt 3600 ] || die "$1: sshd's keepalive timer $t s after the restore, wanted > 1 h"
     echo "REPORT: $1: after the restore, sshd's keepalive timer $t s"
 }
 
 # 1. After the root's exit.
-tn_bg k1 "$HG_BIN try --state-dir $STATE --test-confirm-ms 60000 -- sh -c 'echo new > $F; sleep 3'; sleep 20"
+tn_bg k1 "$TN_TRY --state-dir $STATE --test-confirm-ms 60000 -- sh -c 'echo new > $F; sleep 3'; sleep 20"
 tn_wait 20 "1: no watcher" tn_watching
 TX=$(tn_newtx)
 set_seen 1 k1
@@ -68,7 +81,7 @@ tn_kill k1
 echo "1: back after the root's exit"
 
 # 2. After a confirm.
-tn_bg_tty k2 "$HG_BIN try --state-dir $STATE --confirm 2m --idle 1m; sleep 30"
+tn_bg_tty k2 "$TN_TRY --state-dir $STATE --confirm 2m --idle 1m; sleep 30"
 tn_wait 20 "2: no watcher" tn_watching
 TX=$(tn_newtx)
 tn_in k2 "echo new > $F"
@@ -84,7 +97,7 @@ echo "2: back after a confirm"
 # 3. After an abort.
 echo orig > "$F"
 kanew() { local t; t=$(tn_newtx); [ -n "$t" ] && [ "$t" != "${TN_PREV:-}" ] && grep -q '"type":"keepalive".*"new"' "$STATE/tx/$t/try.jsonl" 2> /dev/null; }
-tn_bg k3 "$HG_BIN try --state-dir $STATE --test-confirm-ms 60000 --test-watcher-slow -- sh -c 'echo new > $F'; sleep 30"
+tn_bg k3 "$TN_TRY --state-dir $STATE --test-confirm-ms 60000 --test-watcher-slow -- sh -c 'echo new > $F'; sleep 30"
 tn_wait 20 "3: keepalive not set" kanew
 TX=$(tn_newtx)
 set_seen 3 k3
@@ -98,7 +111,7 @@ tn_kill k3
 echo "3: back after an abort"
 
 # 4. --no-keepalive.
-tn_bg_tty k4 "$HG_BIN try --state-dir $STATE --test-confirm-ms 60000 --no-keepalive; sleep 5"
+tn_bg_tty k4 "$TN_TRY --state-dir $STATE --test-confirm-ms 60000 --no-keepalive; sleep 5"
 tn_wait 20 "4: no watcher" tn_watching
 TX=$(tn_newtx)
 grep -q "hostgraph: try: --no-keepalive: a lost connection is seen by unacked output and the idle limit only" "$TN_DIR/k4.out" || { cat "$TN_DIR/k4.out"; die "4: try's line"; }
@@ -112,7 +125,7 @@ tn_kill k4
 echo "4: --no-keepalive: unacked output, the idle limit and a maximum duration"
 
 # 5. pidfd_getfd refused.
-tn_bg_tty k5 "$HG_BIN try --state-dir $STATE --test-confirm-ms 60000 --test-refuse-getfd; sleep 5"
+tn_bg_tty k5 "$TN_TRY --state-dir $STATE --test-confirm-ms 60000 --test-refuse-getfd; sleep 5"
 tn_wait 20 "5: no watcher" tn_watching
 TX=$(tn_newtx)
 grep -q "hostgraph: try: keepalive refused on the login socket (errno 1): a lost connection is seen by unacked output and the idle limit only" "$TN_DIR/k5.out" || { cat "$TN_DIR/k5.out"; die "5: try's line"; }

@@ -20,6 +20,10 @@
 #                    other connections pass (tn_netem_ok: available)
 #   tn_heal          let everything through again
 #   tn_down          the namespace, its sshd and clients gone
+#   $TN_TRY          `$HG_BIN try` with the test sshd standing for the
+#                    host's in the ssh health check (--test-ssh-units,
+#                    --test-sshd-config): the sshd is a transient unit,
+#                    hgt-sshd-<N>.service, in the namespace
 #
 # The namespace is in /run/netns, so `try` arms its watcher with
 # NetworkNamespacePath=/run/netns/hgt<N> (docs/try.md).
@@ -63,9 +67,15 @@ PidFile $TN_DIR/sshd.pid
 AcceptEnv LANG LC_*
 EOF
     mkdir -p /run/sshd
-    # nsenter, not `ip netns exec`: that one remounts /sys in a mount
-    # namespace of its own, without cgroup2 (hostgraph refuses to run).
-    nsenter --net=/run/netns/$TN_NS /usr/sbin/sshd -f "$TN_DIR/sshd_config" -E "$TN_DIR/sshd.log" || die "the test sshd did not start"
+    # A transient unit in the namespace (NetworkNamespacePath: no mount
+    # namespace of its own, cgroup2 stays, which `ip netns exec` would
+    # take away): the ssh health check sees it as the host's ssh unit.
+    TN_UNIT=hgt-sshd-$1.service
+    systemctl stop $TN_UNIT 2> /dev/null || true
+    systemctl reset-failed $TN_UNIT 2> /dev/null || true
+    systemd-run --quiet --unit=$TN_UNIT --collect -p NetworkNamespacePath=/run/netns/$TN_NS \
+        /usr/sbin/sshd -D -f "$TN_DIR/sshd_config" -E "$TN_DIR/sshd.log" || die "the test sshd did not start"
+    TN_TRY="$HG_BIN try --test-ssh-units ,$TN_UNIT --test-sshd-config $TN_DIR/sshd_config"
     local i=0
     until ip netns exec $TN_NS ss -Hltn "sport = :$TN_PORT" | grep -q .; do
         i=$((i + 1)); [ $i -lt 50 ] || die "the test sshd does not listen"; sleep 0.1
@@ -173,7 +183,7 @@ tn_down() {
     [ -n "${TN_DIR:-}" ] || return 0
     local f
     for f in "$TN_DIR"/*.keeper "$TN_DIR"/*.pid; do [ -f "$f" ] && kill "$(cat "$f")" 2> /dev/null; done
-    [ -f "$TN_DIR/sshd.pid" ] && kill "$(cat "$TN_DIR/sshd.pid" 2> /dev/null)" 2> /dev/null
+    [ -n "${TN_UNIT:-}" ] && systemctl stop "$TN_UNIT" 2> /dev/null
     # Every process still in the namespace (logins, sessions).
     ip netns pids $TN_NS 2> /dev/null | xargs -r kill -9 2> /dev/null
     ip netns del $TN_NS 2> /dev/null || true

@@ -51,7 +51,7 @@ outage() { # LEG SECS SIGNAL EVIDENCE
 }
 
 echo orig > "$F"
-tn_bg_tty sh "$HG_BIN try --state-dir $STATE --confirm 2m"
+tn_bg_tty sh "$TN_TRY --state-dir $STATE --confirm 2m"
 tn_wait 20 "no watcher" tn_watching
 TX=$(tn_newtx)
 tn_in sh "echo new > $F"
@@ -78,7 +78,7 @@ echo "1-2: confirmed after the shell's exit: nothing rolled back"
 
 # 3. Longer than DUR.
 echo orig > "$F"
-tn_bg_tty sh3 "$HG_BIN try --state-dir $STATE --test-confirm-ms 15000"
+tn_bg_tty sh3 "$TN_TRY --state-dir $STATE --test-confirm-ms 15000"
 tn_wait 20 "3: no watcher" tn_watching
 TX=$(tn_newtx)
 tn_in sh3 "echo new > $F"

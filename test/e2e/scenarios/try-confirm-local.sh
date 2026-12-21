@@ -13,7 +13,7 @@ echo orig > "$F"
 INNER="ssh -i $TN_DIR/id -p $TN_PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes"
 CF="$HG_BIN confirm --state-dir $STATE"
 
-tn_ssh "$HG_BIN try --state-dir $STATE --test-confirm-ms 30000 -- sh -c 'echo new > $F'" > "$S/try.out" 2>&1 || { cat "$S/try.out"; die "try failed"; }
+tn_ssh "$TN_TRY --state-dir $STATE --test-confirm-ms 30000 -- sh -c 'echo new > $F'" > "$S/try.out" 2>&1 || { cat "$S/try.out"; die "try failed"; }
 TX=$(tn_newtx)
 for addr in 127.0.0.1 $TN_IP; do
     rc=0; tn_ssh "$INNER root@$addr '$CF $TX'" > "$S/c-$addr.out" 2>&1 || rc=$?

@@ -22,6 +22,7 @@ const decision = @import("decision.zig");
 const units = @import("units.zig");
 const login = @import("login.zig");
 const watch = @import("watch.zig");
+const checks = @import("checks.zig");
 const keepalive = @import("keepalive.zig");
 const sockdiag = @import("../linux/sockdiag.zig");
 const tools = @import("../net/tools.zig");
@@ -53,6 +54,11 @@ pub const Opts = struct {
     /// arm.Marker.
     test_watcher_slow: bool = false,
     test_refuse_getfd: bool = false,
+    /// Health checks (phase 3 step 6): what runs, the ssh port set and
+    /// the runs before the session (recorded once the tx dir exists).
+    checks: checks.Config = .{},
+    check_ports: []const u8 = "",
+    check_before: []const checks.Result = &.{},
 };
 
 /// Finds the login `try` runs from: the per-connection sshd above this
@@ -164,6 +170,15 @@ pub fn armSession(a: std.mem.Allocator, o: Opts, txid: []const u8, txdir: []cons
             sys.stderrPrint("hostgraph: try: cannot write {s}/" ++ record.NAME ++ " ({s}, errno {d}); nothing was run\n", .{ txdir, @errorName(e), sys.last_errno });
             return null;
         };
+    }
+    // The health checks: what the watcher and confirm run, then the runs
+    // before the session (`try` ran them before the tx dir existed).
+    if (o.checks.any()) {
+        checks.save(a, txdir, o.checks, o.check_ports) catch |e| {
+            sys.stderrPrint("hostgraph: try: cannot write {s}/" ++ checks.FILE ++ " ({s}, errno {d}); nothing was run\n", .{ txdir, @errorName(e), sys.last_errno });
+            return null;
+        };
+        checks.recordAll(a, txdir, .before, o.check_before);
     }
     arm.write(a, arm.ARMED_DIR, .{
         .tx = txid,

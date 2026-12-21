@@ -26,15 +26,21 @@ run() { # NAME OPTS LINE SIGNAL...
     local n=$1 opts=$2 line=$3 w ok= src sig start dl cut0 root
     shift 3
     echo orig > "$F"
-    tn_bg_tty "$n" "$HG_BIN try --state-dir $STATE --test-confirm-ms 15000 $opts"
+    tn_bg_tty "$n" "$TN_TRY --state-dir $STATE --test-confirm-ms 15000 $opts"
     tn_wait 20 "$n: no watcher" tn_watching
     TX=$(tn_newtx)
     tn_in "$n" "echo new > $F"
     tn_wait 10 "$n: no change" grep -qx new "$F"
     [ -z "$line" ] || tn_in "$n" "$line"
-    sleep 2
+    # 5 s: the client's keystroke chaff (OpenSSH >= 9.5, up to ~3 s after
+    # the last input) and sshd's answers end first; an answer whose ACK
+    # the cut drops stays in flight, and no keepalive probe goes out
+    # while data is in flight (only unacked output could then fire).
+    sleep 5
     cut0=$(tn_boot_ns)
     tn_cut "$n"
+    sleep 3
+    echo "REPORT: $n: 3 s after the cut, sshd's side: $(nsenter --net=/run/netns/$TN_NS ss -Htnoi state established "sport = :$TN_PORT" "dport = :$(tn_port "$n")" | grep -oE 'timer:\([^)]*\)|unacked:[0-9]+|bytes_sent:[0-9]+|bytes_acked:[0-9]+' | tr '\n' ' ')"
     tn_wait 240 "$n: no clock" grep -q '"type":"clock"' "$STATE/tx/$TX/try.jsonl"
     read -r src sig start dl < <(tn_clock "$TX")
     [ "$src" = loss ] || die "$n: clock source $src: $(cat "$STATE/tx/$TX/try.jsonl")"

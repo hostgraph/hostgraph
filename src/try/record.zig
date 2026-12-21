@@ -35,6 +35,9 @@ pub const Type = enum {
     /// A person's `hostgraph rollback` took the decision (`requested`).
     requested,
     aborted,
+    /// A check failed `--check-failures` times in a row: the decision
+    /// `check_failed` (its name and output).
+    check_failed,
     rolled_back,
     root_exit,
 };

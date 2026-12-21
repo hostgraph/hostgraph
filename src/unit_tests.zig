@@ -57,6 +57,7 @@ test {
     _ = @import("try/login.zig");
     _ = @import("try/units.zig");
     _ = @import("try/clock.zig");
+    _ = @import("try/checks.zig");
     _ = @import("try/loss.zig");
     _ = @import("try/keepalive.zig");
     _ = @import("try/watch.zig");

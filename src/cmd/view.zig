@@ -443,6 +443,7 @@ fn tryState(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?TrySta
             .confirmed => "confirmed",
             .expired => "expired (the deadline passed)",
             .requested => "rollback requested before the deadline",
+            .check_failed => "a health check failed: rolled back before the deadline",
         }, d.ts, d.by }) catch "",
     };
     const mp = std.fmt.allocPrintSentinel(a, "/var/lib/hostgraph/armed/{s}", .{id}, 0) catch return null;

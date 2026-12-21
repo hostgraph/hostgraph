@@ -120,6 +120,7 @@ pub fn main(gpa: std.mem.Allocator) u8 {
                         if (decision.deciderAlive(d)) continue;
                         reason = "requested";
                     },
+                    .check_failed => reason = "check-failed",
                     .expired => {},
                 },
             }

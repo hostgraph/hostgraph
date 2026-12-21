@@ -31,6 +31,7 @@ const vmodel = @import("../view/model.zig");
 const view = @import("view.zig");
 const Value = jsonread.Value;
 const event = @import("../events/event.zig");
+const checks = @import("../try/checks.zig");
 
 const EXIT_OK = 0;
 const EXIT_ERROR = 1;
@@ -427,6 +428,18 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
             return refuse("the session's root (pid {d}) did not end; nothing was confirmed", .{root});
     }
 
+    // The health checks (D16): every one must pass, the banner probe
+    // included; a failure confirms nothing and the clock keeps running.
+    if (checks.load(a, txdir)) |l| if (l.config.any()) {
+        const rs = checks.runAll(a, l.config, .confirm, txdir, l.start_ports);
+        checks.recordAll(a, txdir, .confirm, rs);
+        for (rs) |r| if (r.notice) |n| sys.stderrPrint("hostgraph: {s}\n", .{n});
+        if (checks.firstFailure(a, rs)) |why|
+            return refuse("a check fails ({s}): nothing was confirmed; the clock keeps running", .{why});
+        const names = l.config.names(a) catch &.{};
+        sys.stderrPrint("hostgraph: checks: {s}: passed.\n", .{std.mem.join(a, ", ", names) catch ""});
+    };
+
     // The decision: one exclusive, durable operation; nothing acts before it.
     switch (decision.take(a, txdir, .confirmed, "confirm") catch |e|
         return refuse("cannot write {s}/" ++ decision.NAME ++ " ({s}, errno {d}); nothing was confirmed", .{ txdir, @errorName(e), sys.last_errno })) {
@@ -514,6 +527,8 @@ fn tooLateMsg(a: std.mem.Allocator, txid: []const u8, txdir: []const u8) ?[]cons
     // Who decided: the deadline, or a person's rollback (Q2).
     const why = if (d.kind == .requested)
         std.fmt.allocPrint(a, "requested by {s} at {s}", .{ d.by, d.ts }) catch "requested"
+    else if (d.kind == .check_failed)
+        std.fmt.allocPrint(a, "a health check failed at {s}", .{d.ts}) catch "a health check failed"
     else
         std.fmt.allocPrint(a, "the deadline passed at {s}", .{d.ts}) catch "the deadline passed";
     if (record.last(recs, .rolled_back)) |r| {

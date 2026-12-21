@@ -1189,12 +1189,13 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
                 // A person's request: the record says so (meta.json's
                 // reason), the policy is the same.
                 if (d.kind == .requested) o.unattended = .requested;
+                if (d.kind == .check_failed) o.unattended = .check_failed;
                 // Expired and already rolled back (the watcher and the
                 // backstop both ran it): nothing more.
                 const rec = @import("../try/record.zig");
                 const recs = rec.readAll(a, txdir) catch &.{};
                 if (rec.last(recs, .rolled_back)) |r| {
-                    out(std.fmt.allocPrint(a, "hostgraph: {s} expired at {s} and was rolled back ({s}); nothing more to do\n", .{ id, d.ts, Value.str(r.get("ts")) orelse "?" }) catch "");
+                    out(std.fmt.allocPrint(a, "hostgraph: {s} was decided at {s} ({s}) and rolled back ({s}); nothing more to do\n", .{ id, d.ts, @tagName(d.kind), Value.str(r.get("ts")) orelse "?" }) catch "");
                     return EXIT_OK;
                 }
             },

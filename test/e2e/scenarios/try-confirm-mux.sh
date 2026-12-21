@@ -15,7 +15,7 @@ CF="$HG_BIN confirm --state-dir $STATE"
 
 "${TN_SSH[@]}" -o ControlMaster=yes -o ControlPath="$TN_DIR/cm" -o ControlPersist=120 -fN root@$TN_IP || die "no control master"
 sleep 1.1
-tn_ssh "$HG_BIN try --state-dir $STATE --test-confirm-ms 30000 -- sh -c 'echo new > $F'" > "$S/try.out" 2>&1 || { cat "$S/try.out"; die "try failed"; }
+tn_ssh "$TN_TRY --state-dir $STATE --test-confirm-ms 30000 -- sh -c 'echo new > $F'" > "$S/try.out" 2>&1 || { cat "$S/try.out"; die "try failed"; }
 TX=$(tn_newtx)
 rc=0; tn_ssh_opts -o ControlMaster=no -o ControlPath="$TN_DIR/cm" -- "$CF $TX" > "$S/c-mux.out" 2>&1 || rc=$?
 [ $rc != 0 ] && grep -q "this SSH connection is older than the last change (.*; multiplexed?): open a new one" "$S/c-mux.out" || { cat "$S/c-mux.out"; die "a channel over the old master was not refused ($rc)"; }

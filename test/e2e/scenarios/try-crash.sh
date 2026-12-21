@@ -25,7 +25,7 @@ F=$E/f
 NFT() { nsenter --net=/run/netns/$TN_NS nft "$@"; }
 
 echo orig > "$F"
-tn_bg c "$HG_BIN try --state-dir $STATE --test-confirm-ms 20000 -- sh -c 'nft add table inet hgtcrash && nft add chain inet hgtcrash c && echo new > $F; sleep 600'"
+tn_bg c "$TN_TRY --state-dir $STATE --test-confirm-ms 20000 -- sh -c 'nft add table inet hgtcrash && nft add chain inet hgtcrash c && echo new > $F; sleep 600'"
 tn_wait 20 "no change" grep -qx new "$F"
 TX=$(tn_newtx)
 NFT list table inet hgtcrash > /dev/null || die "no table in the namespace"
@@ -50,7 +50,7 @@ echo "rolled back at the deadline: the table and the file; no cgroup left"
 
 # 2. Killed after the root's exit, a job still running.
 echo orig > "$F"
-tn_bg c2 "$HG_BIN try --state-dir $STATE --test-confirm-ms 20000 -- sh -c 'nft add table inet hgtcrash && echo new > $F; nohup sleep 600 > /dev/null 2>&1 &'"
+tn_bg c2 "$TN_TRY --state-dir $STATE --test-confirm-ms 20000 -- sh -c 'nft add table inet hgtcrash && echo new > $F; nohup sleep 600 > /dev/null 2>&1 &'"
 tn_wait 20 "2: no change" grep -qx new "$F"
 TX=$(tn_newtx)
 tn_wait 10 "2: no exit clock" grep -q '"type":"clock".*"source":"exit"' "$STATE/tx/$TX/try.jsonl"

@@ -14,7 +14,7 @@ F=$E/f
 echo orig > "$F"
 CF="$HG_BIN confirm --state-dir $STATE"
 
-tn_ssh "$HG_BIN try --state-dir $STATE --test-confirm-ms 30000 -- sh -c 'echo new > $F'" > "$S/try.out" 2>&1 || { cat "$S/try.out"; die "try failed"; }
+tn_ssh "$TN_TRY --state-dir $STATE --test-confirm-ms 30000 -- sh -c 'echo new > $F'" > "$S/try.out" 2>&1 || { cat "$S/try.out"; die "try failed"; }
 TX=$(tn_newtx)
 # Detached: setsid -f forks, the parent exits, the child is reparented.
 tn_ssh "setsid -f sh -c '$CF $TX > $S/pane.out 2>&1; echo \$? > $S/pane.rc' < /dev/null > /dev/null 2>&1"

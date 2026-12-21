@@ -34,6 +34,7 @@ const clockmod = @import("clock.zig");
 const loss = @import("loss.zig");
 const keepalive = @import("keepalive.zig");
 const units = @import("units.zig");
+const checks = @import("checks.zig");
 const tools = @import("../net/tools.zig");
 
 pub const RETRY_MS: u64 = 10_000;
@@ -126,7 +127,7 @@ pub fn replay(recs: []const Value) State {
             },
             .clock_cancelled => st.clock.loss = null,
             .warned => st.warned_for = i(r.get("deadline_boot_ns")),
-            .expired, .requested => st.expired = true,
+            .expired, .requested, .check_failed => st.expired = true,
             .confirmed, .aborted, .rolled_back => st.ended = t,
             .root_exit => st.root_exited = true,
             else => {},
@@ -148,6 +149,14 @@ const W = struct {
     rec_off: u64 = 0,
     sup_fd: sys.fd_t = -1,
     sup_gone: bool = false,
+    /// Health checks (phase 3 step 6): what `try` chose, the ssh port
+    /// set at the start, failures in a row, the next run.
+    checks: checks.Config = .{},
+    start_ports: []const u8 = "",
+    counters: checks.Counters = .{},
+    checks_started: bool = false,
+    next_check: u64 = 0,
+    last_notice: []const u8 = "",
     /// The supervisor was gone when this watcher started (a restart):
     /// end snapshots taken now are late.
     sup_gone_at_start: bool = false,
@@ -471,6 +480,7 @@ const W = struct {
                 .confirmed => return w.confirmedBy(d),
                 .requested => return w.requestedBy(d),
                 .expired => {},
+                .check_failed => return w.rollbackLoop("check-failed"),
             },
         }
         if (!w.st.expired) {
@@ -478,6 +488,76 @@ const W = struct {
             w.rec(.expired, null);
         }
         return w.rollbackLoop("expired");
+    }
+
+    /// The checks' turn: the root has exited (an `exit` clock, or a
+    /// `crash` clock: the supervisor died). Never during a `loss` or
+    /// `max` clock while the root runs.
+    fn checksDue(w: *W) bool {
+        if (!w.checks.any()) return false;
+        const f = w.st.clock.firm orelse return false;
+        return f.source == .exit or f.source == .crash or w.st.root_exited;
+    }
+
+    /// One run of every check (`start`: with the banner probe), recorded;
+    /// a failure says so on the terminal and in wall; the failure rule
+    /// (`--check-failures` in a row, the clock's start included) returns
+    /// the rollback's exit code, else null. A run's memory is its own
+    /// (a run every 10 s for up to 24 h).
+    fn runChecks(w: *W, phase: checks.Phase) ?u8 {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const ra = arena.allocator();
+        const rs = checks.runAll(ra, w.checks, phase, w.txdir, w.start_ports);
+        checks.recordAll(ra, w.txdir, phase, rs);
+        const hit = w.counters.update(w.a, rs, w.checks.failures) catch null;
+        for (rs) |r| {
+            if (r.notice) |n| if (!std.mem.eql(u8, n, w.last_notice)) {
+                w.last_notice = w.a.dupe(u8, n) catch "";
+                w.say("hostgraph: {s}: {s}", .{ shortId(w.txid), n });
+            };
+            if (r.ok) continue;
+            if (hit) |h| if (std.mem.eql(u8, h, r.name)) continue;
+            var eb: [32]u8 = undefined;
+            w.say("hostgraph: check failed: {s} ({s}), {d} of {d}", .{ r.name, checks.exitText(&eb, r), w.counters.count(r.name), w.checks.failures });
+        }
+        if (hit) |h| for (rs) |r| if (std.mem.eql(u8, r.name, h)) {
+            const name = w.a.dupe(u8, r.name) catch r.name;
+            const output = w.a.dupe(u8, r.output) catch "";
+            var eb: [32]u8 = undefined;
+            w.say("hostgraph: check failed: {s} ({s}), {d} of {d}: rolling back {s} (unattended)", .{ name, checks.exitText(&eb, r), w.checks.failures, w.checks.failures, shortId(w.txid) });
+            return w.checkFailed(name, output);
+        };
+        return null;
+    }
+
+    /// A check failed `--check-failures` times in a row: the decision
+    /// `check_failed` (unless `confirm` or a person decided first), its
+    /// record, then the unattended rollback (`check-failed`), before the
+    /// deadline.
+    fn checkFailed(w: *W, name: []const u8, output: []const u8) u8 {
+        const out = decision.take(w.a, w.txdir, .check_failed, "watcher") catch |e| {
+            sys.stderrPrint("hostgraph: watcher: cannot write {s}/" ++ decision.NAME ++ " ({s}, errno {d}); retrying\n", .{ w.txdir, @errorName(e), sys.last_errno });
+            return 1;
+        };
+        switch (out) {
+            .won => {},
+            .lost => |d| switch (d.kind) {
+                .confirmed => return w.confirmedBy(d),
+                .requested => return w.requestedBy(d),
+                .expired => return w.rollbackLoop("expired"),
+                .check_failed => {},
+            },
+        }
+        if (!w.st.expired) {
+            w.st.expired = true;
+            const f = record.Fields.init(w.a);
+            f.w.fieldStr("check", name) catch {};
+            f.w.fieldStr("output", output[0..@min(output.len, checks.OUTPUT_MAX)]) catch {};
+            f.w.fieldInt("failures", w.checks.failures) catch {};
+            w.rec(.check_failed, f);
+        }
+        return w.rollbackLoop("check-failed");
     }
 
     /// A person's rollback took the decision (`requested`): it runs the
@@ -688,6 +768,10 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
         return 0;
     }
     if (w.st.clock.dur_ns == 0) w.st.clock.dur_ns = m.confirm_ms * std.time.ns_per_ms;
+    if (checks.load(a, txdir)) |l| {
+        w.checks = l.config;
+        w.start_ports = l.start_ports;
+    }
     w.idle = .{ .limit_ms = w.st.idle_ms, .prompt_since = null };
     // Lines already read by the replay are not followed again.
     w.rec_off = fileSize(a, txdir, record.NAME);
@@ -739,6 +823,7 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
             .confirmed => return w.confirmedBy(d),
             .requested => return w.requestedBy(d),
             .expired => {},
+            .check_failed => return w.rollbackLoop("check-failed"),
         };
         if (w.st.ended) |e| {
             // Confirmed: the login socket's keepalive values go back.
@@ -755,6 +840,16 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
         if (w.st.max_ms > 0 and now >= w.st.start_ns + w.st.max_ms * std.time.ns_per_ms)
             w.clockChange(w.st.clock.onMax(w.st.start_ns + w.st.max_ms * std.time.ns_per_ms), now);
         var wake: u64 = next_sample;
+        if (w.st.clock.deadline()) |d| if (now >= d) return w.expire();
+        if (w.checksDue()) {
+            if (now >= w.next_check) {
+                const phase: checks.Phase = if (w.checks_started) .interval else .start;
+                w.checks_started = true;
+                if (w.runChecks(phase)) |code| return code;
+                w.next_check = bootNs() + checks.INTERVAL_MS * std.time.ns_per_ms;
+            }
+            wake = @min(wake, w.next_check);
+        }
         if (w.st.clock.deadline()) |d| {
             if (now >= d) return w.expire();
             const wa = clockmod.warnAt(d);

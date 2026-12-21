@@ -11,6 +11,7 @@ const FsyncPolicy = @import("../capture/capture.zig").FsyncPolicy;
 const arm = @import("../try/arm.zig");
 const arming = @import("../try/arming.zig");
 const login = @import("../try/login.zig");
+const checks = @import("../try/checks.zig");
 
 pub const usage_trace =
     \\  hostgraph trace [OPTIONS] -- COMMAND [ARGS...]
@@ -19,10 +20,12 @@ pub const usage_trace =
     \\               --fsync group|all, --fsync-interval MS, --landlock,
     \\               --risk-zone DIR (repeatable; default /etc; none: no pre-copy)
     \\  hostgraph try --confirm DUR [OPTIONS] [--idle DUR] [--max-duration DUR]
-    \\                [--no-keepalive] [-- COMMAND [ARGS...]]
+    \\                [--no-keepalive] [--check CMD]... [--checks ssh,units|none]
+    \\                [--check-failures N] [-- COMMAND [ARGS...]]
     \\                                 as trace (a shell, as begin, without COMMAND),
     \\                                 rolled back unless confirmed within DUR (90s,
-    \\                                 5m, 1h) of the end or of a lost connection
+    \\                                 5m, 1h) of the end or of a lost connection,
+    \\                                 or when a health check fails N times (3)
     \\
 ;
 
@@ -90,6 +93,8 @@ pub fn mainTry(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     var rest: std.ArrayList([*:0]const u8) = .empty;
     var o: arming.Opts = .{ .confirm_ms = 0, .shell = true };
     var idle_given = false;
+    var builtins: ?checks.Builtins = null;
+    var cmds: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = std.mem.span(args[i]);
@@ -135,8 +140,32 @@ pub fn mainTry(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             i += 1;
             if (i >= args.len) die("--test-confirm-ms needs a number", .{});
             o.confirm_ms = std.fmt.parseInt(u64, std.mem.span(args[i]), 10) catch die("--test-confirm-ms: not a number", .{});
-        } else if (std.mem.eql(u8, a, "--check") or std.mem.eql(u8, a, "--checks")) {
-            die("{s}: health checks are not there yet (phase 3 step 6)", .{a});
+        } else if (std.mem.eql(u8, a, "--check")) {
+            i += 1;
+            if (i >= args.len) die("--check needs a command (run with sh -c)", .{});
+            const v = std.mem.span(args[i]);
+            if (v.len == 0 or std.mem.findScalar(u8, v, '\n') != null) die("--check: one line of shell, not empty", .{});
+            cmds.append(gpa, v) catch die("out of memory", .{});
+        } else if (std.mem.eql(u8, a, "--checks")) {
+            i += 1;
+            if (i >= args.len) die("--checks needs a list: ssh, units, ssh,units or none", .{});
+            builtins = checks.parseBuiltins(std.mem.span(args[i])) orelse die("--checks {s}: the built-ins are ssh and units (or none)", .{std.mem.span(args[i])});
+        } else if (std.mem.eql(u8, a, "--check-failures")) {
+            i += 1;
+            if (i >= args.len) die("--check-failures needs a number", .{});
+            o.checks.failures = std.fmt.parseInt(u32, std.mem.span(args[i]), 10) catch die("--check-failures: a number from 1", .{});
+            if (o.checks.failures < 1) die("--check-failures: a number from 1", .{});
+        } else if (std.mem.eql(u8, a, "--test-ssh-units")) {
+            // A test sshd stands for the host's in the ssh check.
+            @import("../testhooks.zig").check(a);
+            i += 1;
+            if (i >= args.len) die("--test-ssh-units SOCKET,SERVICE", .{});
+            o.checks.ssh_units = std.mem.span(args[i]);
+        } else if (std.mem.eql(u8, a, "--test-sshd-config")) {
+            @import("../testhooks.zig").check(a);
+            i += 1;
+            if (i >= args.len) die("--test-sshd-config PATH", .{});
+            o.checks.sshd_config = std.mem.span(args[i]);
         } else {
             rest.append(gpa, args[i]) catch die("out of memory", .{});
         }
@@ -166,6 +195,27 @@ pub fn mainTry(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         defer arena.deinit();
         if (@import("rollback.zig").passphraseWhy(arena.allocator())) |why|
             sys.stderrPrint("hostgraph: try: a rollback at boot will not reboot by itself here ({s}): it would wait for a person\n", .{why});
+    }
+    // Health checks (D16): which, then each once before the session; one
+    // that already fails can judge nothing and refuses the start.
+    o.checks.cmds = cmds.items;
+    if (builtins) |b| {
+        o.checks.ssh = b.ssh;
+        o.checks.units = b.units;
+    } else {
+        o.checks.units = @import("../units/systemd.zig").booted();
+        o.checks.ssh = checks.sshUnitPresent(gpa, o.checks);
+    }
+    if (o.checks.any()) {
+        const rs = checks.runAll(gpa, o.checks, .before, "", "");
+        const names = o.checks.names(gpa) catch die("out of memory", .{});
+        const list = std.mem.join(gpa, ", ", names) catch die("out of memory", .{});
+        if (checks.firstFailure(gpa, rs)) |why| die("try: a check fails before the session ({s}); nothing was run", .{why});
+        for (rs) |r| if (std.mem.eql(u8, r.name, "ssh")) {
+            o.check_ports = r.ports;
+        };
+        o.check_before = rs;
+        sys.stderrPrint("hostgraph: checks before the session: {s}: passed.\n", .{list});
     }
     const l = arming.findLogin(gpa);
     o.login = l.login;

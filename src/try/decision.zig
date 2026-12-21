@@ -25,10 +25,22 @@ pub const Kind = enum {
     confirmed,
     expired,
     requested,
+    /// A health check failed `--check-failures` times in a row (phase 3
+    /// step 6): the watcher rolls back before the deadline.
+    check_failed,
 
-    /// Rolled back (expired or requested): everything but `confirmed`.
+    /// Rolled back: everything but `confirmed`.
     pub fn rollsBack(k: Kind) bool {
         return k != .confirmed;
+    }
+
+    /// The unattended rollback's reason for this decision.
+    pub fn reason(k: Kind) [:0]const u8 {
+        return switch (k) {
+            .confirmed, .expired => "expired",
+            .requested => "requested",
+            .check_failed => "check-failed",
+        };
     }
 };
 

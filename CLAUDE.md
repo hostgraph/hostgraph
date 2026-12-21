@@ -160,11 +160,14 @@ reads events. Never add a feature that bypasses the event log.
                      #   leftovers_stopped (phase 3 step 3)
   rollback-started   # a rollback of the session started while its supervisor was still in session
                      #   end: cancels session end's .deb downloads (never delays the rollback)
-  try.jsonl          # a `try`: its record (armed, watcher, clock, confirmed, expired, rolled_back, ...)
+  try.jsonl          # a `try`: its record (armed, watcher, clock, check, notice, confirmed, expired, rolled_back, ...)
+  checks             # a `try`: its health checks (ssh, units, cmd=..., failures, the ssh ports at the start);
+                     #   written before the marker, read by the watcher and confirm (docs/try.md -> Health checks)
   deferred           # a `try`: why its unattended rollback waits (exit 5), for the wall lines; a message
   end_snapshots      # a `try` whose supervisor died: its watcher took the end snapshots (taken_by, at,
                      #   late, parts); systemd-after.txt, sysctl-after.txt, net/after.txt are then its
-  decision           # a `try`: confirmed | expired | requested (a person's rollback before the deadline),
+  decision           # a `try`: confirmed | expired | requested (a person's rollback before the deadline)
+                     #   | check_failed (a health check failed N times in a row),
                      #   made once (synced temp, link, directory synced)
                      #   before anything acts on it; the arbiter between confirm and the deadline
                      #   (docs/try.md -> The decision)
@@ -756,6 +759,8 @@ they would test Docker rather than Hostgraph.
      an access object followed by the ssh reload, its units the ssh
      units; the host's `ssh.*` units are then not acted on as such).
      Recorded in the rollback's `meta.json` `test`, adopted on resume.
+     `try --test-ssh-units ,SERVICE --test-sshd-config PATH`: the same
+     test sshd for the `ssh` health check (`$TN_TRY` in trynet.sh).
    - **Reboot tests** (manual, crash or reboot the machine; one-shot,
      recoverable by a power cycle): `test/crash/reboot-units.sh`,
      `test/boot/split.sh` (the boot split: a test sshd's socket moved,

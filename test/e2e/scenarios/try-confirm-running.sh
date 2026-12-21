@@ -22,7 +22,7 @@ CF="$HG_BIN confirm --state-dir $STATE"
 
 start() { # NAME OPTS: a shell try that wrote the file
     echo orig > "$F"
-    tn_bg_tty "$1" "$HG_BIN try --state-dir $STATE --confirm 2m $2"
+    tn_bg_tty "$1" "$TN_TRY --state-dir $STATE --confirm 2m $2"
     tn_wait 20 "$1: no watcher" tn_watching
     TX=$(tn_newtx)
     ROOT=$(tn_root "$TX")
