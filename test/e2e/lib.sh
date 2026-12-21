@@ -128,8 +128,13 @@ hg() { "$HG_BIN" trace --state-dir "$STATE" "$@"; }
 hg_newtx() {
     local t
     for t in $(ls -r "$STATE/tx" 2> /dev/null); do
-        [ -e "$STATE/tx/$t/meta.json" ] || continue
-        grep -q '"kind":"rollback"' "$STATE/tx/$t/meta.json" && continue
+        # A `try` has try.jsonl (its armed record) before meta.json: its
+        # session starts after the watcher's record.
+        if [ -e "$STATE/tx/$t/meta.json" ]; then
+            grep -q '"kind":"rollback"' "$STATE/tx/$t/meta.json" && continue
+        else
+            [ -e "$STATE/tx/$t/try.jsonl" ] || continue
+        fi
         echo "$t"
         return 0
     done
