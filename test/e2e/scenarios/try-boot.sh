@@ -73,6 +73,9 @@ fakeboot "$TX" 3
 [ ! -e "$STATE/tx/$TX/decision" ] || die "3: decided already"
 recover 3
 grep -qx "by=recover (boot)" "$STATE/tx/$TX/decision" && grep -qx kind=expired "$STATE/tx/$TX/decision" || die "3: the boot did not decide"
+# The rollback it begins is unattended from its first pass: conflicts
+# skipped, in its marker (what rollback.sh --pending reads) and meta.json.
+grep -q "resuming rollback .* of ${TX: -6} (state dir .*, skip_conflicts" "$S/rec-3.out" || { cat "$S/rec-3.out"; die "3: not resumed with conflicts skipped"; }
 [ "$(cat "$F")" = orig ] || { cat "$S/rec-3.out"; die "3: not rolled back"; }
 [ ! -e "$ARMED/$TX" ] && [ "$(nrec "$TX" expired)" = 1 ] && [ "$(nrec "$TX" rolled_back)" = 1 ] || die "3: marker or records"
 echo "3: no decision: the boot took it and rolled back"

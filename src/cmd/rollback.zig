@@ -698,7 +698,9 @@ fn beginPending(gpa: std.mem.Allocator, a: std.mem.Allocator, state_dir: []const
         .a = a,
         .rtx = &rtx,
         .rolls_back = id,
-        .mode = .stop,
+        // Unattended: conflicts skipped (access objects forced), as
+        // `--unattended` sets it; the marker says so for rollback.sh.
+        .mode = .skip_conflicts,
         .state_dir = state_dir,
         .start = sys.clockRealtime(),
         .hostname = a.dupe(u8, cstr(&uts.nodename)) catch "",
@@ -717,7 +719,7 @@ fn beginPending(gpa: std.mem.Allocator, a: std.mem.Allocator, state_dir: []const
         if (writeScript(gpa, state_dir, id)) |p| gpa.free(p) else |e|
             sys.stderrPrint("hostgraph: recover: cannot write {s} ({s}); without the binary this rollback cannot be resumed\n", .{ sh, @errorName(e) });
     }
-    try writeMarker(a, rtx.id, id, mw.state_canon, .stop, sh, null, ur);
+    try writeMarker(a, rtx.id, id, mw.state_canon, .skip_conflicts, sh, null, ur);
     return a.dupe(u8, rtx.id);
 }
 
