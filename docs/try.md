@@ -409,11 +409,13 @@ listeners not checked, the record says so; Health checks) is tested by
 a unit test only, not at a real boot: unverified. No test machine boots
 without IPv6, and making one would mean a GRUB change or a change to
 the host's sshd. On such a host the stock Ubuntu `ssh.socket`
-(`ListenStream=[::]:22` beside `0.0.0.0:22`) does not start: systemd
-fails a socket unit when one of its listeners cannot be opened (read in
-systemd v255's `socket.c`, not seen at a boot). So a host that boots
-without IPv6 and accepts SSH has changed its `ssh.socket` already, or
-runs sshd without socket activation.
+(`ListenStream=[::]:22` beside `0.0.0.0:22`) starts on IPv4 alone:
+systemd drops an IPv6 `ListenStream=` when `/proc/net/if_inet6` is
+missing ("Binding to IPv6 address not available since kernel does not
+support IPv6.", `socket_address_parse_and_warn` and
+`config_parse_socket_listen` in systemd v255; read in the source, not
+seen at a boot). The `ssh` check then meets a socket without `[::]`
+listeners, and the IPv6 listeners of `sshd -T` are not checked.
 
 ### How late a deadline rollback can be
 

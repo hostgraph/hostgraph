@@ -13,6 +13,7 @@
 # 4. The same after `confirm --end` ended the root: the refusal says the
 #    session has ended and when it is rolled back, or sooner (the check's
 #    name, K of N in a row); the watcher's check then rolls it back.
+# 5. The same refusal, then the check passes: confirm keeps the change.
 # timeout: 600
 source "$E2E/lib.sh"
 setup try-check-fail
@@ -150,4 +151,25 @@ EOF2
 wait $TP || true
 [ "$(cat "$E/f")" = kept ] || die "4: the change is still there"
 echo "4: confirm --end, then a failing check: the session has ended, rolled back at its deadline unless confirmed, or sooner (K of 3); the watcher's check rolled it back before the deadline"
+# 5. The refusal's promise after `confirm --end`: once the check passes,
+#    a second confirm keeps the change. --check-failures 1000: the
+#    watcher's runs must not decide `check_failed` in that window (leg 4
+#    shows they do by default).
+touch "$S/ok"
+"${T[@]}" --max-duration 1m --check-failures 1000 --check "test -e $S/ok" -- sh -c "rm $S/ok; echo e5 > $E/f; sleep 100" > "$S/5.out" 2>&1 &
+TP=$!
+tn_wait 20 "5: no change" grep -qx e5 "$E/f"
+TX=$(hg_newtx)
+tn_wait 80 "5: no max clock" grep -q '"type":"clock".*"source":"max"' "$STATE/tx/$TX/try.jsonl"
+rc=0
+"$HG_BIN" confirm --state-dir "$STATE" --from-any --end "$TX" > "$S/5c.out" 2>&1 || rc=$?
+[ $rc = 2 ] || { cat "$S/5c.out"; die "5: confirm exit $rc"; }
+grep -q "The session has ended (this confirm ended its root, pid [0-9]*); it is rolled back at .* of 1000 in a row): confirm again once the check passes$" "$S/5c.out" || { cat "$S/5c.out"; die "5: confirm's message"; }
+[ ! -e "$STATE/tx/$TX/decision" ] || die "5: a decision"
+wait $TP || true
+touch "$S/ok"
+"$HG_BIN" confirm --state-dir "$STATE" --from-any "$TX" > "$S/5d.out" 2>&1 || { cat "$S/5d.out"; die "5: confirm after"; }
+grep -q "^kind=confirmed$" "$STATE/tx/$TX/decision" || die "5: not confirmed"
+[ "$(cat "$E/f")" = e5 ] || die "5: the change is gone"
+echo "5: after confirm --end and a failing check, confirmed once the check passes"
 echo "try-check-fail: ok"
