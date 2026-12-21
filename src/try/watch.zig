@@ -222,7 +222,11 @@ const W = struct {
             return;
         }
         const f = record.Fields.init(w.a);
-        const fd = w.openLoginSocket(l) orelse {
+        const got: ?sys.fd_t = if (w.m.test_refuse_getfd) blk: {
+            sys.last_errno = 1; // EPERM, as pidfd_getfd under Yama ptrace_scope 3
+            break :blk null;
+        } else w.openLoginSocket(l);
+        const fd = got orelse {
             f.w.fieldStr("refused", "pidfd_getfd") catch {};
             f.w.fieldInt("errno", sys.last_errno) catch {};
             w.rec(.keepalive, f);
@@ -539,6 +543,19 @@ fn writeValues(f: *record.Fields, key: []const u8, v: keepalive.Values) void {
     f.w.endObject() catch {};
 }
 
+/// Puts the login socket's keepalive values back from the records, when
+/// a `keepalive` record holds old values and none says they are back:
+/// for `try` after it stopped a watcher that came too late (an abort).
+/// `by` goes into the record.
+pub fn restoreKeepaliveOf(a: std.mem.Allocator, txdir: []const u8, by: []const u8) void {
+    const recs = record.readAll(a, txdir) catch return;
+    const st = replay(recs);
+    if (st.keepalive_old == null or st.keepalive_restored) return;
+    var w: W = .{ .a = a, .txid = "", .txdir = txdir, .state_dir = "", .st = st, .m = .{ .tx = "", .state_dir = "", .confirm_ms = 0, .pid = 0, .start_ticks = 0, .boot = "" } };
+    sys.stderrPrint("hostgraph: {s}: the login socket's keepalive values go back (the watcher had set them)\n", .{by});
+    w.restoreKeepalive();
+}
+
 pub fn shortId(txid: []const u8) []const u8 {
     return if (txid.len > 6) txid[txid.len - 6 ..] else txid;
 }
@@ -612,6 +629,10 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
         w.st.max_ms = w.st.max_fallback_ms;
         var db: [32]u8 = undefined;
         sys.stderrPrint("hostgraph: watcher: no keepalive on a login socket: the shell's maximum duration is {s}\n", .{arm.fmtDur(&db, w.st.max_ms)});
+    }
+    if (w.m.test_watcher_slow and w.st.watchers == 0) {
+        sys.stderrPrint("hostgraph: watcher: test: the watcher record comes late (--test-watcher-slow)\n", .{});
+        sleepMs(@import("arming.zig").WATCHER_WAIT_MS + 5_000);
     }
     w.rec(.watcher, watcherFields(a, w.st.watchers));
     if (w.sup_fd < 0) w.supervisorGone(bootNs());

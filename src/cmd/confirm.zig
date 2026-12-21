@@ -397,7 +397,8 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     if (!st.root_exited) {
         const meta = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return EXIT_ERROR, 64 << 20) catch "";
         const mv = jsonread.parse(a, meta) catch Value.null;
-        const root: i32 = @intCast(Value.int(mv.get("root_pid")) orelse 0);
+        const root: i32 = @intCast(Value.int(if (mv.get("supervisor")) |sv| sv.get("root_pid") else null) orelse 0);
+        if (root <= 0) return refuse("{s}/meta.json names no root process yet; nothing was confirmed", .{txdir});
         const shell = blk: {
             const ar = record.last(recs, .armed) orelse break :blk false;
             break :blk Value.boolean(ar.get("shell"));

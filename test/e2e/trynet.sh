@@ -10,7 +10,15 @@
 #                    (BatchMode, no ControlMaster unless ARGS say so)
 #   tn_bg NAME ARGS...  the same in the background: $S/tn/NAME.out, pid in
 #                    $S/tn/NAME.pid; a fifo keeps its stdin open (tn_in NAME)
+#   tn_bg_tty NAME CMD  tn_bg with a remote terminal (ssh -tt): a shell
+#                    `try` reads the lines tn_in writes as typed lines
 #   tn_in NAME TEXT  write a line to that connection's stdin
+#   tn_cut NAME      drop that connection's packets toward sshd (tc netem
+#                    on the host end of the veth, matched by the client's
+#                    port): sshd's packets still reach the client, its
+#                    ACKs and answers are lost, so sshd sees silence;
+#                    other connections pass (tn_netem_ok: available)
+#   tn_heal          let everything through again
 #   tn_down          the namespace, its sshd and clients gone
 #
 # The namespace is in /run/netns, so `try` arms its watcher with
@@ -89,7 +97,56 @@ tn_bg() { # NAME ARGS...: a client in the background, its stdin a fifo
     echo $! > "$TN_DIR/$name.pid"
 }
 
+tn_bg_tty() { # NAME CMD: as tn_bg, with a remote terminal
+    local name=$1; shift
+    rm -f "$TN_DIR/$name.in"; mkfifo "$TN_DIR/$name.in"
+    sleep 1000000 > "$TN_DIR/$name.in" &
+    echo $! > "$TN_DIR/$name.keeper"
+    "${TN_SSH[@]}" -tt -o ControlMaster=no -o ControlPath=none root@$TN_IP "$@" < "$TN_DIR/$name.in" > "$TN_DIR/$name.out" 2>&1 &
+    echo $! > "$TN_DIR/$name.pid"
+}
+
 tn_in() { printf '%s\n' "$2" > "$TN_DIR/$1.in"; }
+
+# The client port of connection NAME (its ssh process's socket).
+tn_port() {
+    local pid; pid=$(cat "$TN_DIR/$1.pid")
+    ss -Htnp state established "dport = :$TN_PORT" | grep "pid=$pid," | sed -E 's/^[^ ]+ +[^ ]+ +10\.251\.[0-9]+\.1:([0-9]+) .*/\1/' | head -n 1
+}
+tn_netem_ok() {
+    modprobe sch_netem 2> /dev/null
+    tc qdisc add dev ${TN_NS}h root netem loss 0% 2> /dev/null || return 1
+    tc qdisc del dev ${TN_NS}h root 2> /dev/null
+    true
+}
+tn_cut() {
+    local port; port=$(tn_port "$1")
+    [ -n "$port" ] || die "tn_cut: no port for $1"
+    # Every priority to band 2 (1:2), not the default priomap (ssh's
+    # af21 would land in band 3, cut with it); the filter alone selects
+    # band 3, the netem one.
+    tc qdisc replace dev ${TN_NS}h root handle 1: prio bands 3 priomap 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+    tc qdisc replace dev ${TN_NS}h parent 1:3 handle 30: netem loss 100%
+    tc filter replace dev ${TN_NS}h parent 1: protocol ip prio 1 u32 match ip sport "$port" 0xffff flowid 1:3
+}
+tn_heal() { tc qdisc del dev ${TN_NS}h root 2> /dev/null || true; }
+tn_kill() { # NAME: the client and its stdin's keeper
+    local f
+    for f in "$TN_DIR/$1.pid" "$TN_DIR/$1.keeper"; do [ -f "$f" ] && kill "$(cat "$f")" 2> /dev/null; rm -f "$f"; done
+    true
+}
+# CLOCK_BOOTTIME in ns (the watcher's clock); sleep until one.
+tn_boot_ns() { python3 -c 'import time; print(time.clock_gettime_ns(time.CLOCK_BOOTTIME))'; }
+tn_until_boot() { python3 -c 'import sys, time
+d = (int(sys.argv[1]) - time.clock_gettime_ns(time.CLOCK_BOOTTIME)) / 1e9
+time.sleep(max(d, 0))' "$1"; }
+# The last `clock` record of TX: source signal start_boot_ns deadline_boot_ns.
+tn_clock() { python3 -c 'import json, sys
+c = [r for r in map(json.loads, open(sys.argv[1])) if r["type"] == "clock"][-1]
+print(c["source"], c.get("signal") or "-", c["start_boot_ns"], c["deadline_boot_ns"])' "$STATE/tx/$1/try.jsonl"; }
+tn_root() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["supervisor"]["root_pid"])' "$STATE/tx/$1/meta.json"; }
+# The newest session has a watcher record.
+tn_watching() { local t; t=$(tn_newtx); [ -n "$t" ] && grep -q '"type":"watcher"' "$STATE/tx/$t/try.jsonl" 2> /dev/null; }
 
 tn_down() {
     [ -n "${TN_DIR:-}" ] || return 0
@@ -104,7 +161,7 @@ tn_down() {
 }
 
 # The newest session (not a rollback) in $STATE.
-tn_newtx() { ls -t "$STATE/tx" 2> /dev/null | while read -r t; do grep -q '"kind":"rollback"' "$STATE/tx/$t/meta.json" || { echo "$t"; break; }; done; }
+tn_newtx() { ls -t "$STATE/tx" 2> /dev/null | while read -r t; do [ -e "$STATE/tx/$t/meta.json" ] && ! grep -q '"kind":"rollback"' "$STATE/tx/$t/meta.json" && { echo "$t"; break; }; done; }
 tn_unit() { echo "hostgraph-try-$(echo "$1" | tail -c 7).service"; }
 tn_wait() { # SECS WHAT CMD...: until CMD succeeds
     local secs=$1 what=$2 i=0; shift 2

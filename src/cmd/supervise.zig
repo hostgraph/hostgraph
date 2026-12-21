@@ -115,6 +115,12 @@ pub fn mainTry(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             }
         } else if (std.mem.eql(u8, a, "--no-keepalive")) {
             o.keepalive = false;
+        } else if (std.mem.eql(u8, a, "--test-watcher-slow")) {
+            @import("../testhooks.zig").check(a);
+            o.test_watcher_slow = true;
+        } else if (std.mem.eql(u8, a, "--test-refuse-getfd")) {
+            @import("../testhooks.zig").check(a);
+            o.test_refuse_getfd = true;
         } else if (std.mem.eql(u8, a, "--test-no-watcher")) {
             @import("../testhooks.zig").check(a);
             o.test_no_watcher = true;

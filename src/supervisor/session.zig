@@ -876,12 +876,12 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     // their state at the end goes into `final` events too.
     for (inherited[0..n_inherited]) |*f| handler.noteInherited(f.path[0..f.path_len], capmeta.idOf(&f.stx, null));
     // The filesystem map is kept current in meta.json while the session
-    // runs (a crashed session has no other).
+    // runs (a crashed session has no other). Written once here in any
+    // case: the root's pid (`supervisor.root_pid`) is what `confirm`
+    // ends during a `loss` or `max` clock.
     meta.devs = &handler.devs;
-    if (handler.new_devs) {
-        handler.new_devs = false;
-        meta.write(gpa);
-    }
+    handler.new_devs = false;
+    meta.write(gpa);
     var ctl = Ctl{ .gpa = gpa, .kind = opts.kind, .handler = &handler, .procs = &procs, .meta = &meta, .root_pid = pid };
 
     var root_done = false;

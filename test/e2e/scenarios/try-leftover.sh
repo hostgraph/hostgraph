@@ -4,7 +4,12 @@
 #    session's end E) and its writes are rolled back too.
 # 2. A confirmation while the writer runs is accepted; the session ends
 #    when the writer exits (meta.json finished), nothing rolled back.
-# (A shell `try` whose maximum duration passes with a nohup job: later.)
+# 3. A shell `try` (in a network namespace, trynet.sh: a terminal over a
+#    test sshd) whose maximum duration (1m) passes with the shell open
+#    and a nohup job: a `max` clock starts and nothing is ended; 2 s
+#    before the deadline the shell and the job still run; at the deadline
+#    both are gone and their writes rolled back.
+# timeout: 600
 source "$E2E/lib.sh"
 setup try-leftover
 [ "$(cat /proc/1/comm)" = systemd ] || skip "try needs systemd as PID 1"
@@ -47,4 +52,30 @@ wait $TPID 2> /dev/null || true; TPID=
 [ "$(cat "$F")" = new ] && [ "$(grep -c w "$G")" = 10 ] || die "2: the session's changes are not kept"
 [ "$(rec "$TX" confirmed)" = 1 ] && [ "$(rec "$TX" rolled_back)" = 0 ] || die "2: records"
 echo "2: confirmed while the writer runs; the session ended with it"
+
+# 3. A shell try's maximum duration.
+source "$E2E/trynet.sh"
+CLEANUP_HOOK="$CLEANUP_HOOK; tn_disarm"
+tn_up 20
+echo orig > "$F"; echo orig > "$G"
+rm -f "$S/w.pid"
+tn_bg_tty s3 "$HG_BIN try --state-dir $STATE --test-confirm-ms 15000 --max-duration 1m"
+tn_wait 20 "3: no watcher" tn_watching
+TX=$(tn_newtx)
+ROOT=$(tn_root "$TX")
+tn_in s3 "echo new > $F; nohup sh -c 'echo \$\$ > $S/w.pid; while :; do echo w >> $G; sleep 1; done' > /dev/null 2>&1 &"
+waitfor 10 "3: the job does not write" grep -q w "$G"
+WPID=$(cat "$S/w.pid")
+waitfor 90 "3: no max clock" grep -q '"type":"clock".*"source":"max"' "$STATE/tx/$TX/try.jsonl"
+read -r src sig start dl < <(tn_clock "$TX")
+[ "$src" = max ] || die "3: clock $src"
+tn_until_boot $((dl - 2000000000))
+kill -0 "$ROOT" 2> /dev/null && kill -0 "$WPID" 2> /dev/null || die "3: something ended before the deadline (shell $ROOT, job $WPID)"
+[ "$(rec "$TX" rolled_back)" = 0 ] || die "3: rolled back before the deadline"
+waitfor 90 "3: not rolled back" grep -q '"type":"rolled_back"' "$STATE/tx/$TX/try.jsonl"
+! kill -0 "$ROOT" 2> /dev/null && ! kill -0 "$WPID" 2> /dev/null || die "3: the shell or the job still runs"
+WPID=
+[ "$(cat "$F")" = orig ] && [ "$(cat "$G")" = orig ] || die "3: not back: f $(cat "$F"), g $(head -c 40 "$G")"
+tn_kill s3
+echo "3: the maximum duration: nothing ended before the deadline; both stopped and rolled back"
 echo "try-leftover: ok"

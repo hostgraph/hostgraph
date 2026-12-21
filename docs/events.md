@@ -743,7 +743,10 @@ across `sudo` and `su`; null when unset, e.g. started from a service), and
 caller's word, not proof. Also records the
 host (`hostname`, `os`, `kernel`), the full `hostgraph probe` result, and
 supervisor settings (`no_new_privs` and why, fsync policy, max copy size,
-state dir, Landlock ABI and decision). `rollback_data` (an int, written at
+state dir, Landlock ABI and decision) and its processes (`supervisor.pid`,
+`supervisor.root_pid`: the session's root, in meta.json from just after
+the clone, while the session runs; `confirm` ends it during a `loss` or
+`max` clock). `rollback_data` (an int, written at
 start) is the version of the data rollback relies on: object identities,
 full metadata, `identity`, `final` and `held` events, capture intervals.
 `1` is the first; `2` adds directory times (`parent_before`) and `clock`

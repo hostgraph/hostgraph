@@ -741,7 +741,9 @@ they would test Docker rather than Hostgraph.
      part runs out of time at plan step N) and `no-reboot` (everything
      as for a reboot, its marks included, but no request);
      `try --test-no-watcher`, `try --test-confirm-ms MS` (a deadline
-     under 30 s), `try --test-crash-at watcher-after-decision`,
+     under 30 s), `try --test-watcher-slow` (the watcher's record after
+     `try` gave up: an abort with keepalive set), `try
+     --test-refuse-getfd` (the login socket's `pidfd_getfd` fails), `try --test-crash-at watcher-after-decision`,
      `confirm --test-crash-at after-decision`, `trace`/`try
      --test-hang-end before-finals|after-finals` (session end hangs);
      `hostgraph _crypttab FILE CMDLINE | --cases` (R5's crypttab check),

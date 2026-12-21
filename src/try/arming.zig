@@ -49,6 +49,10 @@ pub const Opts = struct {
     test_no_watcher: bool = false,
     /// Test failpoint (`--test-crash-at watcher-after-decision`).
     test_crash_after_decision: bool = false,
+    /// Test failpoints (`--test-watcher-slow`, `--test-refuse-getfd`):
+    /// arm.Marker.
+    test_watcher_slow: bool = false,
+    test_refuse_getfd: bool = false,
 };
 
 /// Finds the login `try` runs from: the per-connection sshd above this
@@ -173,6 +177,8 @@ pub fn armSession(a: std.mem.Allocator, o: Opts, txid: []const u8, txdir: []cons
         .netns = netnsPath(a),
         .unit = unit,
         .test_crash_after_decision = o.test_crash_after_decision,
+        .test_watcher_slow = o.test_watcher_slow,
+        .test_refuse_getfd = o.test_refuse_getfd,
     }) catch |e| {
         sys.stderrPrint("hostgraph: try: cannot write the marker {s}/{s} ({s}, errno {d}); nothing was run\n", .{ arm.ARMED_DIR, txid, @errorName(e), sys.last_errno });
         abort(a, txid, txdir, "no marker");
@@ -225,6 +231,9 @@ pub fn armSession(a: std.mem.Allocator, o: Opts, txid: []const u8, txdir: []cons
     }
     sys.stderrPrint("hostgraph: try: no watcher within {d} s ({s}): nothing was run\n", .{ WATCHER_WAIT_MS / 1000, unit });
     _ = systemctl(a, &.{ "stop", unit });
+    // A watcher that set keepalive before it was stopped: the old values
+    // go back from its record (written before the change).
+    watch.restoreKeepaliveOf(a, txdir, "try");
     abort(a, txid, txdir, "no watcher");
     return null;
 }
