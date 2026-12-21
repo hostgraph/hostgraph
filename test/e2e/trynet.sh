@@ -176,7 +176,17 @@ time.sleep(max(d, 0))' "$1"; }
 tn_clock() { python3 -c 'import json, sys
 c = [r for r in map(json.loads, open(sys.argv[1])) if r["type"] == "clock"][-1]
 print(c["source"], c.get("signal") or "-", c["start_boot_ns"], c["deadline_boot_ns"])' "$STATE/tx/$1/try.jsonl"; }
-tn_root() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["supervisor"]["root_pid"])' "$STATE/tx/$1/meta.json"; }
+# The session's root pid. A `try`'s meta.json comes after its watcher's
+# record (tn_watching can be true before it): waited for, up to 20 s.
+tn_root() {
+    local i
+    for i in $(seq 1 100); do
+        python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["supervisor"]["root_pid"])' "$STATE/tx/$1/meta.json" 2> /dev/null && return 0
+        sleep 0.2
+    done
+    echo "tn_root: no root pid in $STATE/tx/$1/meta.json after 20 s" >&2
+    return 1
+}
 # A session newer than the one before the last client (tn_settle) has a
 # watcher record.
 tn_watching() { local t; t=$(tn_newtx); [ -n "$t" ] && [ "$t" != "${TN_PREV:-}" ] && grep -q '"type":"watcher"' "$STATE/tx/$t/try.jsonl" 2> /dev/null; }
