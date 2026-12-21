@@ -176,12 +176,15 @@ time.sleep(max(d, 0))' "$1"; }
 tn_clock() { python3 -c 'import json, sys
 c = [r for r in map(json.loads, open(sys.argv[1])) if r["type"] == "clock"][-1]
 print(c["source"], c.get("signal") or "-", c["start_boot_ns"], c["deadline_boot_ns"])' "$STATE/tx/$1/try.jsonl"; }
-# The session's root pid. A `try`'s meta.json comes after its watcher's
-# record (tn_watching can be true before it): waited for, up to 20 s.
+# The session's root pid: meta.json has it once the command was started
+# (`arming`, then the snapshots, come first; tn_watching can be true
+# before it): waited for, up to 20 s.
 tn_root() {
     local i
     for i in $(seq 1 100); do
-        python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["supervisor"]["root_pid"])' "$STATE/tx/$1/meta.json" 2> /dev/null && return 0
+        python3 -c 'import json, sys
+p = json.load(open(sys.argv[1]))["supervisor"]["root_pid"]
+sys.exit(1) if p <= 0 else print(p)' "$STATE/tx/$1/meta.json" 2> /dev/null && return 0
         sleep 0.2
     done
     echo "tn_root: no root pid in $STATE/tx/$1/meta.json after 20 s" >&2
@@ -203,10 +206,6 @@ tn_down() {
     true
 }
 
-# The harness rule: a `try` is visible (try.jsonl, the armed and watcher
-# records) before its meta.json, which its session writes when it starts.
-# tn_newtx and tn_watching see it early; anything that reads its meta.json
-# waits for it (tn_root) or runs after the command has run.
 tn_newtx() { hg_newtx; }
 tn_unit() { echo "hostgraph-try-$(echo "$1" | tail -c 7).service"; }
 tn_wait() { # SECS WHAT CMD...: until CMD succeeds

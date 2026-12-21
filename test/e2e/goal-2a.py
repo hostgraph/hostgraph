@@ -104,12 +104,12 @@ def session(checkpoint):
     say("# hostgraph begin")
     print(out, end="" if out.endswith("\n") else "\n", flush=True)
     check(st == 0, "session exited 0")
-    txs = sorted(os.listdir(os.path.join(STATE, "tx")))
+    txs = sorted([t for t in os.listdir(os.path.join(STATE, "tx")) if not t.startswith(".")])
     return txs[-1].rsplit("-", 1)[1]
 
 
 def ntx():
-    return len(os.listdir(os.path.join(STATE, "tx")))
+    return len([t for t in os.listdir(os.path.join(STATE, "tx")) if not t.startswith(".")])
 
 
 def main():
@@ -165,7 +165,7 @@ def main():
     say()
     say("=== 3. the same session again, rolled back by rollback.sh with the binary deleted")
     tx = session(checkpoint=True)
-    txid = [t for t in os.listdir(os.path.join(STATE, "tx")) if t.endswith("-" + tx)][0]
+    txid = [t for t in [t for t in os.listdir(os.path.join(STATE, "tx")) if not t.startswith(".")] if t.endswith("-" + tx)][0]
     real = os.path.join(ROOT, "zig-out", "bin", "hostgraph")
     away = os.path.join(W, "hostgraph.away")
     os.rename(real, away)  # put back below, whatever happens
@@ -182,7 +182,7 @@ def main():
 
     say()
     say("=== durations (meta.json start/end; rollback.sh: wall clock)")
-    for t in sorted(os.listdir(os.path.join(STATE, "tx"))):
+    for t in sorted([t for t in os.listdir(os.path.join(STATE, "tx")) if not t.startswith(".")]):
         with open(os.path.join(STATE, "tx", t, "meta.json")) as f:
             m = json.load(f)
         def ts(x):

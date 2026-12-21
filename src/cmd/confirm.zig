@@ -331,6 +331,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     const short = control.shortId(txid);
     const m = arm.read(a, arm.ARMED_DIR, txid) catch return refuse("cannot read the marker {s}/{s}", .{ arm.ARMED_DIR, txid });
     const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, m.tx }) catch return EXIT_ERROR;
+    if (armingLive(a, txdir)) return refuse("{s} is still arming (its watcher is starting; its command has not run): confirm once it runs", .{short});
     var recs = record.readAll(a, txdir) catch &.{};
     var st = watch.replay(recs);
     if (tooLateMsg(a, txid, txdir)) |msg| return refuse("{s}", .{msg});
@@ -506,6 +507,16 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     return EXIT_OK;
 }
 
+/// meta.json says `arming` (before its marker) and its supervisor runs.
+fn armingLive(a: std.mem.Allocator, txdir: []const u8) bool {
+    const mb = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return false, 64 << 20) catch return false;
+    const meta = jsonread.parse(a, mb) catch return false;
+    if (!std.mem.eql(u8, Value.str(meta.get("status")) orelse "", "arming")) return false;
+    const sup = meta.get("supervisor") orelse return false;
+    const pid = Value.int(sup.get("pid")) orelse return false;
+    return @import("../cmd/rollback.zig").hostgraphAlive(pid);
+}
+
 /// TX is not armed: what its decision says, when the state dir has it.
 fn notArmed(a: std.mem.Allocator, o: Opts) u8 {
     const ids = view.txids(a, o.state_dir) catch &.{};
@@ -516,6 +527,7 @@ fn notArmed(a: std.mem.Allocator, o: Opts) u8 {
     };
     const t = hit orelse return refuse("{s} is not waiting for confirmation (hostgraph list)", .{o.tx.?});
     const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, t }) catch return EXIT_ERROR;
+    if (armingLive(a, txdir)) return refuse("{s} is still arming (its watcher is starting; its command has not run): confirm once it runs", .{control.shortId(t)});
     const d = decision.read(a, txdir) orelse return refuse("{s} is not waiting for confirmation (hostgraph list)", .{control.shortId(t)});
     if (d.kind == .confirmed) return refuse("{s} was already confirmed at {s} ({s})", .{ control.shortId(t), d.ts, d.by });
     return refuse("{s}", .{tooLateMsg(a, t, txdir) orelse "too late"});

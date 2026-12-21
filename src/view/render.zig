@@ -63,10 +63,10 @@ pub const Files = struct {
     blob: *const fn (ctx: *anyopaque, sha256: []const u8) Blob,
 };
 
-/// Derived status: meta's, except a `running` session whose supervisor is
-/// gone is `crashed`.
+/// Derived status: meta's, except a `running` or `arming` session whose
+/// supervisor is gone is `crashed`.
 pub fn status(m: *const Model, supervisor_alive: bool) []const u8 {
-    if (std.mem.eql(u8, m.meta.status, "running") and !supervisor_alive) return "crashed";
+    if ((std.mem.eql(u8, m.meta.status, "running") or std.mem.eql(u8, m.meta.status, "arming")) and !supervisor_alive) return "crashed";
     return m.meta.status;
 }
 

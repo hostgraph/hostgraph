@@ -8,7 +8,8 @@ with `jq` and coreutils must be able to read it without Hostgraph.
 
 ```
 tx/<txid>/
-  meta.json        written at start (status "running"), rewritten atomically at the end
+  meta.json        written at start (status "running"; a `try` "arming" first), rewritten
+                   atomically at the end; the directory appears with it (below)
   events.jsonl     mode 0600
   undo/ab/ab3f...  original contents, named by sha256, mode 0600, never hardlinks
                    (also the end content of /var/lib/dpkg/status, see End state)
@@ -703,6 +704,16 @@ and every later command is attributed to it.
 ## meta.json
 
 `mode` is `transact` for every supervised session (originals are saved).
+A session's directory is made as `tx/.<txid>` (no reader lists a name
+that starts with a dot) and renamed to `tx/<txid>` once its first
+meta.json is durable: no transaction is visible without its meta.json.
+A `try` writes it first as `status: "arming"` (before `try.jsonl` and
+the armed marker, while its watcher starts and the snapshots are taken),
+then `running` before its command starts; `arming` with its supervisor
+gone is `crashed`, as `running` is (nothing of its command ran: the
+boot rolls back an empty session), and while its supervisor runs,
+`confirm` and a person's `rollback` refuse ("still arming"). A failure
+before the first meta.json leaves `tx/.<txid>` (nothing ran).
 Written as `status: "running"` at start, atomically rewritten at the end with
 `status: "finished"` (or `"error"`), `end`, `exit_code`, `stats`, and
 `leftover_pids` (processes that outlived the session root). `kind` is
@@ -1182,7 +1193,7 @@ use the same escaping as the log (`\udc80`–`\udcff` for non-UTF-8 bytes).
 | Field | Meaning |
 |---|---|
 | `v`, `view` | `1`, `"show"` |
-| `txid`, `status` | `status` is meta's, except `crashed`: meta says `running` but the supervisor pid no longer runs a `hostgraph` binary |
+| `txid`, `status` | `status` is meta's, except `crashed`: meta says `running` (or `arming`) but the supervisor pid no longer runs a `hostgraph` binary |
 | `lines_against` | `"current files"`: line counts compare the saved original with the file as it is now; `changed_since_session` on a change says the file differs from its `final` state |
 | `log_partial_tail`, `log_bad_lines` | the log ended without a newline (ignored); lines that did not parse (skipped) |
 | `meta` | `meta.json` as is |

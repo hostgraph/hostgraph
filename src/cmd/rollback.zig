@@ -462,7 +462,7 @@ const CrashedOwned = struct {
 };
 
 /// The process `pid` from a meta.json runs a hostgraph binary.
-fn hostgraphAlive(pid: i64) bool {
+pub fn hostgraphAlive(pid: i64) bool {
     if (pid <= 0) return false;
     var pb: [64]u8 = undefined;
     var lb: [4096]u8 = undefined;
@@ -486,7 +486,7 @@ fn endSessionEnd(a: std.mem.Allocator, txdir: []const u8) void {
     }
     const mb = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return, 64 << 20) catch return;
     const meta = @import("../view/jsonread.zig").parse(a, mb) catch return;
-    if (std.mem.eql(u8, Value.str(meta.get("status")) orelse "", "running")) return;
+    if (txmod.Tx.openStatus(Value.str(meta.get("status")) orelse "")) return;
     const sup = meta.get("supervisor") orelse return;
     const pid = Value.int(sup.get("pid")) orelse return;
     if (!hostgraphAlive(pid)) return;
@@ -510,7 +510,7 @@ fn waitFinished(a: std.mem.Allocator, txdir: []const u8, pidfd: sys.fd_t, ms: i3
     while (true) {
         if (view.readAll(a, mp, 64 << 20)) |mb| {
             if (@import("../view/jsonread.zig").parse(a, mb)) |meta| {
-                if (Value.str(meta.get("status"))) |st| if (!std.mem.eql(u8, st, "running")) return true;
+                if (Value.str(meta.get("status"))) |st| if (!txmod.Tx.openStatus(st)) return true;
             } else |_| {} // read during a rewrite: next round
         } else |_| {}
         if (left <= 0) return false;
@@ -620,8 +620,16 @@ fn markRollbackStarted(txdir: []const u8) void {
     sys.close(fd);
 }
 
+/// meta.json says `arming` and its supervisor runs.
+fn armingLive(a: std.mem.Allocator, txdir: []const u8) bool {
+    const mb = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return false, 64 << 20) catch return false;
+    const meta = @import("../view/jsonread.zig").parse(a, mb) catch return false;
+    if (!std.mem.eql(u8, Value.str(meta.get("status")) orelse "", "arming")) return false;
+    return runningPid(meta) != null;
+}
+
 fn runningPid(meta: Value) ?i64 {
-    if (!std.mem.eql(u8, Value.str(meta.get("status")) orelse "", "running")) return null;
+    if (!txmod.Tx.openStatus(Value.str(meta.get("status")) orelse "")) return null;
     const sup = meta.get("supervisor") orelse return null;
     const pid = Value.int(sup.get("pid")) orelse return null;
     return if (hostgraphAlive(pid)) pid else null;
@@ -1139,6 +1147,10 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     // While the marker is there (confirm finishing), a confirmed try is
     // kept: refused. Once it is gone, a confirmed session is rolled back
     // like any other.
+    // A `try` still arming (meta.json `arming`, its supervisor alive):
+    // its watcher is starting and nothing has run; a person waits.
+    if (o.unattended == null and armingLive(a, txdir))
+        return refuse("{s} is a try still arming (its watcher is starting; its command has not run): try again in a few seconds; nothing was changed", .{control.shortId(id)});
     if (o.unattended == null and !o.dry_run and !o.script and isTry(a, txdir)) if (decision.read(a, txdir)) |d| if (d.kind == .confirmed) {
         const tryarm = @import("../try/arm.zig");
         if (tryarm.read(a, tryarm.ARMED_DIR, id)) |_|
@@ -1297,7 +1309,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         // SIGHUP to its root first (step 3).
         lo = leftoversOf(a, m, id, pid) orelse (if (o.unattended != null) wholeSession(a, m, id, pid) else null) orelse
             return refuse("{s} is still running (pid {d}); end it first", .{ id, pid });
-    } else if (std.mem.eql(u8, Value.str(m.meta.get("status")) orelse "", "running")) {
+    } else if (txmod.Tx.openStatus(Value.str(m.meta.get("status")) orelse "")) {
         // Crashed (its supervisor died) with processes still in its cgroup:
         // stopped first too, then planned (no supervisor ends the log).
         lo = leftoversOf(a, m, id, null);
@@ -2847,7 +2859,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     // A crashed session (its supervisor died, its meta.json says
     // `running`): what is still in its cgroup is stopped, logged first,
     // and the empty cgroup goes (step 3).
-    if (code == EXIT_OK and std.mem.eql(u8, Value.str(m.meta.get("status")) orelse "", "running")) {
+    if (code == EXIT_OK and txmod.Tx.openStatus(Value.str(m.meta.get("status")) orelse "")) {
         const procs = leftovers.list(a, id);
         if (procs.len > 0) {
             var argv: std.ArrayList([]const u8) = .empty;

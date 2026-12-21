@@ -13,8 +13,25 @@ pub const Tx = struct {
     dirfd: sys.fd_t = -1,
     undofd: sys.fd_t = -1,
     eventsfd: sys.fd_t = -1,
+    /// Under its hidden name until the first meta.json (createStaged).
+    staged: bool = false,
 
     pub fn create(tx: *Tx, state_dir: []const u8) !void {
+        return tx.createAt(state_dir, false);
+    }
+
+    /// Like `create`, but the directory is made under a hidden name
+    /// (`tx/.<txid>`, which no reader lists) and renamed to `tx/<txid>`
+    /// by the first `writeMeta`: a session's transaction is never
+    /// visible without its meta.json (a `try`'s is `arming` before its
+    /// try.jsonl and armed marker exist). `dir` is the final path from
+    /// the start; until then everything goes through `dirfd`. A failure
+    /// before the first meta.json leaves the hidden directory.
+    pub fn createStaged(tx: *Tx, state_dir: []const u8) !void {
+        return tx.createAt(state_dir, true);
+    }
+
+    fn createAt(tx: *Tx, state_dir: []const u8, staged: bool) !void {
         try mkdirP(state_dir, 0o700);
         var b: [4096]u8 = undefined;
         const txroot = sys.bufPrintZ(&b, "{s}/tx", .{state_dir});
@@ -29,8 +46,11 @@ pub const Tx = struct {
         tx.id = std.fmt.bufPrint(&tx.id_buf, "{s}.{d:0>3}Z-{x}", .{ c[0 .. c.len - 1], @as(u64, @intCast(@divFloor(now.nsec, 1_000_000))), rnd }) catch unreachable;
         const dir = sys.bufPrintZ(&tx.dir_buf, "{s}/tx/{s}", .{ state_dir, tx.id });
         tx.dir = dir;
-        try sys.mkdirat(sys.AT_FDCWD, dir, 0o700);
-        tx.dirfd = try sys.open(dir, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+        var sb: [4096]u8 = undefined;
+        const at = if (staged) sys.bufPrintZ(&sb, "{s}/tx/.{s}", .{ state_dir, tx.id }) else dir;
+        try sys.mkdirat(sys.AT_FDCWD, at, 0o700);
+        tx.dirfd = try sys.open(at, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+        tx.staged = staged;
         try sys.mkdirat(tx.dirfd, "undo", 0o700);
         tx.undofd = try sys.openat(tx.dirfd, "undo", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
         tx.eventsfd = try sys.openat(tx.dirfd, "events.jsonl", sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | sys.O_APPEND | sys.O_CLOEXEC, 0o600);
@@ -85,6 +105,28 @@ pub const Tx = struct {
         try sys.fsync(fd);
         try sys.renameat(tx.dirfd, "meta.json.tmp", tx.dirfd, "meta.json");
         try sys.fsync(tx.dirfd);
+        if (tx.staged) try tx.publish();
+    }
+
+    /// `tx/.<txid>` -> `tx/<txid>`, durable (createStaged).
+    fn publish(tx: *Tx) !void {
+        const slash = std.mem.findScalarLast(u8, tx.dir, '/') orelse return error.Sys;
+        var rb: [4096]u8 = undefined;
+        var hb: [4096]u8 = undefined;
+        const root = sys.bufPrintZ(&rb, "{s}", .{tx.dir[0..slash]});
+        const hidden = sys.bufPrintZ(&hb, "{s}/.{s}", .{ tx.dir[0..slash], tx.id });
+        try sys.renameat(sys.AT_FDCWD, hidden, sys.AT_FDCWD, tx.dir_buf[0..tx.dir.len :0]);
+        tx.staged = false;
+        const fd = try sys.open(root, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
+        defer sys.close(fd);
+        try sys.fsync(fd);
+    }
+
+    /// The session's record is open: `running`, or `arming` (a `try`
+    /// before its watcher runs). With its supervisor gone, either is a
+    /// crashed session.
+    pub fn openStatus(st: []const u8) bool {
+        return std.mem.eql(u8, st, "running") or std.mem.eql(u8, st, "arming");
     }
 };
 

@@ -5,6 +5,20 @@ confirmation are written with phase 3 step 9. This file holds, for now,
 the decision between `confirm` and the deadline, and what an unattended
 rollback cannot restore or how late it can be.
 
+## Arming
+
+A `try`'s transaction appears with its meta.json, status `arming`
+(the directory is renamed into `tx/` once that is durable;
+`docs/events.md` -> meta.json). Then come try.jsonl's `armed` record
+and the armed marker, the backstop's timer, the watcher and its record,
+and the snapshots; meta.json says `running` before the command starts.
+So `list`, `show`, `confirm`, `rollback` and the boot never meet a `try`
+without its meta.json. While its supervisor runs, `list` says `arming`,
+and `confirm` and a person's `rollback` refuse ("still arming": nothing
+has run, nothing is decided). With its supervisor gone it is `crashed`:
+the boot rolls it back as any armed `try` (an empty session).
+`try-no-watcher` leg 2.
+
 ## The decision: confirmed, expired, requested or check_failed
 
 Exactly one of `confirm`, the deadline, a person's rollback and the

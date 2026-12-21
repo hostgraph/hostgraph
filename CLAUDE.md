@@ -135,7 +135,8 @@ reads events. Never add a feature that bypasses the event log.
 
 ```
 /var/lib/hostgraph/tx/<txid>/
-  meta.json          # txid, start/end, mode, kind, command, host info, kernel, filesystems
+  meta.json          # txid, start/end, mode, kind, command, host info, kernel, filesystems;
+                     #   the dir appears with it (made as tx/.<txid>); a `try`'s says `arming` first
   events.jsonl       # append-only; synced per invariant 1 (originals before the mutation,
                      #   the rest group-committed); ends with `final` events (end state per path)
   undo/ab/ab3f...    # original file contents, content-addressed by sha256

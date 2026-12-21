@@ -1019,7 +1019,7 @@ pub fn concurrentPaths(a: std.mem.Allocator, state_dir: []const u8, own: []const
         const mv = jsonread.parse(a, meta) catch continue;
         const status = Value.str(mv.get("status")) orelse "";
         const end = Value.str(mv.get("end"));
-        if (std.mem.eql(u8, status, "running")) {
+        if (std.mem.eql(u8, status, "running") or std.mem.eql(u8, status, "arming")) {
             // Still running, or crashed (then it ran meanwhile only if its
             // log changed after our start).
             const pid = if (mv.get("supervisor")) |sv| Value.int(sv.get("pid")) else null;

@@ -195,12 +195,19 @@ const Meta = struct {
     net_listener: ?*const netlisten.Listener = null,
 
     fn write(m: *const Meta, gpa: std.mem.Allocator) void {
+        _ = m.writeChecked(gpa);
+    }
+
+    /// false: meta.json was not written (said on stderr).
+    fn writeChecked(m: *const Meta, gpa: std.mem.Allocator) bool {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
-        m.encode(&buf, gpa) catch return;
+        m.encode(&buf, gpa) catch return false;
         m.tx.writeMeta(buf.items) catch {
             sys.stderrPrint("hostgraph: cannot write meta.json (errno {d})\n", .{sys.last_errno});
+            return false;
         };
+        return true;
     }
 
     fn encode(m: *const Meta, buf: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
@@ -566,7 +573,8 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     };
 
     var tx = Tx{};
-    tx.create(opts.state_dir) catch {
+    // Hidden until its first meta.json (a `try`'s says `arming`).
+    tx.createStaged(opts.state_dir) catch {
         sys.stderrPrint("hostgraph: cannot create transaction directory under {s} (errno {d})\n", .{ opts.state_dir, sys.last_errno });
         return EXIT_INTERNAL;
     };
@@ -681,6 +689,16 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     // Before the snapshots and the risk-zone pre-copy: the units arming
     // installs and starts are part of the state before the session.
     if (opts.try_) |to| {
+        // meta.json first (`arming`), then try.jsonl and the marker: no
+        // reader meets a `try` without its meta.json (the directory is
+        // hidden until this write, Tx.createStaged).
+        meta.status = "arming";
+        if (!meta.writeChecked(gpa)) {
+            sys.stderrPrint("hostgraph: try: not armed, nothing was run\n", .{});
+            _ = sys.unlinkat(sys.AT_FDCWD, cg_path, sys.AT_REMOVEDIR) catch {};
+            return EXIT_INTERNAL;
+        }
+        meta.status = "running";
         const ar = arming.armSession(gpa, to, tx.id, tx.dir, opts.state_dir) orelse {
             meta.status = "aborted";
             meta.end = sys.clockRealtime();

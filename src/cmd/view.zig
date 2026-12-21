@@ -159,7 +159,9 @@ pub fn txids(gpa: std.mem.Allocator, state_dir: []const u8) ![][]const u8 {
     var it = sys.DirIter{ .buf = &buf, .fd = fd };
     var out: std.ArrayList([]const u8) = .empty;
     while (try it.next()) |e| {
-        if (e.name.len < 8 or std.mem.findScalar(u8, e.name, '-') == null) continue;
+        // `.<txid>`: a session's directory before its first meta.json
+        // (Tx.createStaged); never listed.
+        if (e.name.len < 8 or e.name[0] == '.' or std.mem.findScalar(u8, e.name, '-') == null) continue;
         try out.append(gpa, try gpa.dupe(u8, e.name));
     }
     std.mem.sort([]const u8, out.items, {}, struct {

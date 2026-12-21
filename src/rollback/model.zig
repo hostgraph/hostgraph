@@ -1080,7 +1080,7 @@ pub fn isBeneath(p: []const u8, dir: []const u8) bool {
 }
 
 fn replay(m: *Model, later: []const []const u8) !void {
-    var r = Replay{ .m = m, .a = m.alloc(), .skip_finals = std.mem.eql(u8, Value.str(m.meta.get("status")) orelse "", "running") };
+    var r = Replay{ .m = m, .a = m.alloc(), .skip_finals = @import("../tx/tx.zig").Tx.openStatus(Value.str(m.meta.get("status")) orelse "") };
     for (m.events) |*e| try r.event(e);
     for (later) |log| try r.laterFinals(log);
     // A crashed session has no `final`: its end values stay unknown.
