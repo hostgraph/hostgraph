@@ -30,7 +30,7 @@ TJ() { cat "$STATE/tx/$TX/try.jsonl"; }
 outage() { # LEG SECS SIGNAL EVIDENCE
     local leg=$1 secs=$2 sig=$3 ev=$4 cut0 src s start dl
     local n0; n0=$(grep -c '"type":"clock_cancelled"' "$STATE/tx/$TX/try.jsonl" || true)
-    sleep 2
+    sleep 5 # the client's keystroke chaff ends first (try-silent)
     cut0=$(tn_boot_ns)
     tn_cut sh
     tn_wait $((secs - 2)) "$leg: no clock within the cut" sh -c "grep -c '\"type\":\"clock\"' $STATE/tx/$TX/try.jsonl | grep -qx $((leg))"

@@ -69,7 +69,7 @@ setup() {
     # calling functions. Inherited by functions (-E); only the main shell
     # speaks (in a `$(...)` the caller may handle the failure).
     set -E
-    trap '[ "$BASHPID" = "$$" ] && echo "STOP (set -e, rc $?): ${BASH_SOURCE[0]##*/}:$LINENO: $BASH_COMMAND${FUNCNAME[0]:+ (in ${FUNCNAME[*]})}" >&2' ERR
+    trap 'hg_err_rc=$?; [ "$BASHPID" = "$$" ] && echo "STOP (set -e, rc $hg_err_rc): ${BASH_SOURCE[0]##*/}:$LINENO: $BASH_COMMAND${FUNCNAME[0]:+ (in ${FUNCNAME[*]})}" >&2' ERR
     if [ $allow_tmpfs = 0 ] && [ "$(stat -f -c %T "$S")" = tmpfs ]; then
         die "$S is on tmpfs; use a disk-backed HG_E2E_DIR or setup $NAME --allow-tmpfs"
     fi

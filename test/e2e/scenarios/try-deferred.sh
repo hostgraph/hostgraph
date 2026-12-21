@@ -15,7 +15,7 @@ CLEANUP_HOOK='for m in $ARMED/*; do grep -q "^state_dir=.*/try-deferred/" "$m" 2
 F=$E/f
 
 echo orig > "$F"
-"$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 3000 -- sh -c "echo new > $F" > "$S/t.out" 2>&1 || { cat "$S/t.out"; die "try failed"; }
+"$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 3000 -- sh -c "echo new > $F" > "$S/t.out" 2>&1 || { cat "$S/t.out"; die "try failed"; }
 TX=$(ls "$STATE/tx" | head -n 1)
 # -o: the lock is flock's own (not its command's): killing flock frees it.
 flock -o "$STATE/rollback.lock" sleep 60 &

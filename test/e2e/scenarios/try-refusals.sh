@@ -11,16 +11,16 @@ F=$E/f
 echo orig > "$F"
 
 # 1. Nested.
-rc=0; "$HG_BIN" trace --state-dir "$STATE/outer" -- "$HG_BIN" try --state-dir "$STATE/inner" --test-confirm-ms 20000 -- sh -c "echo new > $F" > "$S/n.out" 2>&1 || rc=$?
+rc=0; "$HG_BIN" trace --state-dir "$STATE/outer" -- "$HG_BIN" try --checks none --state-dir "$STATE/inner" --test-confirm-ms 20000 -- sh -c "echo new > $F" > "$S/n.out" 2>&1 || rc=$?
 grep -q "already inside session .*; nested sessions are not supported" "$S/n.out" || { cat "$S/n.out"; die "1: not refused as nested"; }
 [ "$(cat "$F")" = orig ] || die "1: the inner command ran"
 [ ! -d "$STATE/inner/tx" ] || [ -z "$(ls "$STATE/inner/tx")" ] || die "1: a transaction was made"
 echo "1: nested: refused"
 
 # 2. A second try while one is armed.
-"$HG_BIN" try --state-dir "$STATE/a" --test-confirm-ms 30000 -- sh -c "echo new > $F" > "$S/a.out" 2>&1 || { cat "$S/a.out"; die "2: the first try failed"; }
+"$HG_BIN" try --checks none --state-dir "$STATE/a" --test-confirm-ms 30000 -- sh -c "echo new > $F" > "$S/a.out" 2>&1 || { cat "$S/a.out"; die "2: the first try failed"; }
 TXA=$(ls "$STATE/a/tx" | head -n 1)
-rc=0; "$HG_BIN" try --state-dir "$STATE/b" --test-confirm-ms 30000 -- sh -c "echo second > $F" > "$S/b.out" 2>&1 || rc=$?
+rc=0; "$HG_BIN" try --checks none --state-dir "$STATE/b" --test-confirm-ms 30000 -- sh -c "echo second > $F" > "$S/b.out" 2>&1 || rc=$?
 [ $rc != 0 ] && grep -q "try ${TXA: -6} is waiting for confirmation: confirm it (hostgraph confirm ${TXA: -6}) or let it roll back first" "$S/b.out" || { cat "$S/b.out"; die "2: the second try was not refused ($rc)"; }
 [ "$(cat "$F")" = new ] || die "2: the second command ran"
 [ ! -d "$STATE/b/tx" ] || [ -z "$(ls "$STATE/b/tx")" ] || die "2: the second try made a transaction"

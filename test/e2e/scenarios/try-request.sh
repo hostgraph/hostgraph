@@ -48,7 +48,7 @@ EOF
 
 # 1. To its end.
 echo orig > "$F"; echo orig > "$G"
-"$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 60000 -- sh -c "echo new > $F; echo new > $G" > "$S/t1.out" 2>&1 || { cat "$S/t1.out"; die "1: try failed"; }
+"$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 60000 -- sh -c "echo new > $F; echo new > $G" > "$S/t1.out" 2>&1 || { cat "$S/t1.out"; die "1: try failed"; }
 TX=$(newtx)
 waitwatcher "$TX" 1
 rc=0; "$HG_BIN" rollback --state-dir "$STATE" "$TX" > "$S/r1.out" 2>&1 || rc=$?
@@ -61,7 +61,7 @@ echo "1: a person's rollback before the deadline: rolled back, recorded as reque
 
 # 2. Killed mid-way, the watcher finishes it.
 echo orig > "$F"; echo orig > "$G"
-"$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 60000 -- sh -c "echo new > $F; echo new > $G" > "$S/t2.out" 2>&1 || { cat "$S/t2.out"; die "2: try failed"; }
+"$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 60000 -- sh -c "echo new > $F; echo new > $G" > "$S/t2.out" 2>&1 || { cat "$S/t2.out"; die "2: try failed"; }
 TX=$(newtx)
 waitwatcher "$TX" 2
 rc=0; "$HG_BIN" rollback --state-dir "$STATE" "$TX" --test-crash-at after-rename:0 > "$S/r2.out" 2>&1 || rc=$?

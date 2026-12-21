@@ -111,7 +111,7 @@ for rnd in range(ROUNDS):
         fh.write("orig\n")
     before = txids()
     t = subprocess.run(
-        [HG, "try", "--state-dir", STATE, "--test-confirm-ms", str(CMS), "--", "sh", "-c", f"echo r{rnd} > {F}"],
+        [HG, "try", "--checks", "none", "--state-dir", STATE, "--test-confirm-ms", str(CMS), "--", "sh", "-c", f"echo r{rnd} > {F}"],
         capture_output=True, text=True)
     if t.returncode != 0:
         die(f"round {rnd}: try failed ({t.returncode}): {t.stderr}")

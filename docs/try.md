@@ -190,6 +190,12 @@ record (`check`, `text`), said once per change. `list` shows
 `(check_failed)`, `show` a line "try: a health check failed: rolled
 back before the deadline at TS by watcher".
 
+The banner probe is a connection that closes without authenticating:
+OpenSSH 9.8 and later count it in `PerSourcePenalties` (`noauth`, 1 s
+each, enforced past 15 s) for 127.0.0.1 (or the listener's address).
+Two per `try` (the clock's start and `confirm`) stay far below that;
+`--checks none` (or `units`) turns the ssh built-in off.
+
 What a check cannot show: that a new connection gets through the
 firewall from outside (the confirmation does, D15), or that a service
 answers correctly (validators are phase 4). Tested by `try-check-pre`,
@@ -308,6 +314,12 @@ install; it is then rolled back without its end state, judged by E
 checks (ctimes instead of the end state), not a partial one.
 
 **Outside the bound**, named:
+- **A health-check run in progress at the deadline** (Health checks):
+  the watcher runs the checks in its own loop, so the deadline, a
+  `confirm`'s decision and the supervisor's death are seen when the run
+  ends: at most `sshd -T` (10 s) plus the ssh unit queries (up to 3 x 10 s),
+  the banner probe (5 s), `list-units` (20 s) and 10 s per `--check`; a
+  few hundred ms when nothing hangs (sock_diag and the unit queries).
 - **Another rollback holding the state dir's lock** (`rollback.lock`):
   the deadline's rollback defers (exit 5) and the watcher retries every
   10 s, saying so on the terminals every 5 minutes. A rollback of

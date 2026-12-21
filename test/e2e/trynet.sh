@@ -162,7 +162,9 @@ tn_cut() {
 tn_heal() { tc qdisc del dev ${TN_NS}h root 2> /dev/null || true; }
 tn_kill() { # NAME: the client and its stdin's keeper
     local f
-    for f in "$TN_DIR/$1.pid" "$TN_DIR/$1.keeper"; do [ -f "$f" ] && kill "$(cat "$f")" 2> /dev/null; rm -f "$f"; done
+    # `|| true`: under set -e a failing last command of an && list stops
+    # the scenario (a client that already exited).
+    for f in "$TN_DIR/$1.pid" "$TN_DIR/$1.keeper"; do [ -f "$f" ] && kill "$(cat "$f")" 2> /dev/null || true; rm -f "$f"; done
     true
 }
 # CLOCK_BOOTTIME in ns (the watcher's clock); sleep until one.
@@ -182,8 +184,8 @@ tn_watching() { local t; t=$(tn_newtx); [ -n "$t" ] && [ "$t" != "${TN_PREV:-}" 
 tn_down() {
     [ -n "${TN_DIR:-}" ] || return 0
     local f
-    for f in "$TN_DIR"/*.keeper "$TN_DIR"/*.pid; do [ -f "$f" ] && kill "$(cat "$f")" 2> /dev/null; done
-    [ -n "${TN_UNIT:-}" ] && systemctl stop "$TN_UNIT" 2> /dev/null
+    for f in "$TN_DIR"/*.keeper "$TN_DIR"/*.pid; do [ -f "$f" ] && kill "$(cat "$f")" 2> /dev/null || true; done
+    [ -z "${TN_UNIT:-}" ] || systemctl stop "$TN_UNIT" 2> /dev/null || true
     # Every process still in the namespace (logins, sessions).
     ip netns pids $TN_NS 2> /dev/null | xargs -r kill -9 2> /dev/null
     ip netns del $TN_NS 2> /dev/null || true

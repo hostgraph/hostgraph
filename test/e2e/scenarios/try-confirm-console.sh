@@ -24,7 +24,7 @@ onvt() { # OUT CMD: CMD on tty63, its output in OUT, its exit code in OUT.rc
 echo orig > "$F"
 # No SSH login above the try either (setsid, reparented): its watcher
 # touches no connection of the runner's.
-setsid -f "$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 60000 -- sh -c "echo new > $F" < /dev/null > "$S/try.out" 2>&1
+setsid -f "$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 60000 -- sh -c "echo new > $F" < /dev/null > "$S/try.out" 2>&1
 waitfor 20 "no change" grep -qx new "$F"
 TX=$(ls -t "$STATE/tx" | head -n 1)
 waitfor 20 "no clock" grep -q '"type":"clock"' "$STATE/tx/$TX/try.jsonl"

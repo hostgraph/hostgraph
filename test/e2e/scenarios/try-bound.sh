@@ -32,7 +32,7 @@ leg() {
     local name=$1 hang=$2 file=$3 cmd=$4 outside=$5 want_exit=$6 want=$7
     echo orig > "$file"
     rm -rf "$STATE"
-    "$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 2000 --test-hang-end "$hang" -- sh -c "$cmd" > "$S/t-$name.out" 2>&1 &
+    "$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 2000 --test-hang-end "$hang" -- sh -c "$cmd" > "$S/t-$name.out" 2>&1 &
     TPID=$!
     local i=0
     until [ -d "$STATE/tx" ] && [ -n "$(ls "$STATE/tx")" ]; do i=$((i + 1)); [ $i -lt 100 ] || die "$name: no session"; sleep 0.1; done

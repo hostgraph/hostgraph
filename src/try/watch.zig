@@ -771,6 +771,16 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
     if (checks.load(a, txdir)) |l| {
         w.checks = l.config;
         w.start_ports = l.start_ports;
+        // A restarted watcher: the failure counts and the clock's first
+        // run from the records (the banner probe is not repeated).
+        for (recs) |r| {
+            if (!std.mem.eql(u8, Value.str(r.get("type")) orelse "", "check")) continue;
+            const ph = Value.str(r.get("phase")) orelse "";
+            if (!std.mem.eql(u8, ph, "start") and !std.mem.eql(u8, ph, "interval")) continue;
+            w.checks_started = true;
+            const one = [_]checks.Result{.{ .name = Value.str(r.get("name")) orelse "", .ok = Value.boolean(r.get("ok")) }};
+            _ = w.counters.update(a, &one, std.math.maxInt(u32)) catch {};
+        }
     }
     w.idle = .{ .limit_ms = w.st.idle_ms, .prompt_since = null };
     // Lines already read by the replay are not followed again.

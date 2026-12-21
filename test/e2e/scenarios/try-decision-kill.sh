@@ -26,7 +26,7 @@ journal() { journalctl --sync 2>/dev/null; journalctl -u "hostgraph-try-$(echo "
 
 # 1. confirm killed after its decision; the watcher follows.
 echo orig > "$F"
-"$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 6000 -- sh -c "echo new > $F" > "$S/t1.out" 2>&1 || { cat "$S/t1.out"; die "1: try failed"; }
+"$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 6000 -- sh -c "echo new > $F" > "$S/t1.out" 2>&1 || { cat "$S/t1.out"; die "1: try failed"; }
 TX=$(newtx)
 waitclock "$TX" 1
 rc=0; "$HG_BIN" confirm "$TX" --from-any --test-crash-at after-decision > "$S/c1.out" 2>&1 || rc=$?
@@ -50,7 +50,7 @@ echo "1: confirm killed after its decision: the watcher followed it ($TS)"
 # 2. The watcher stopped, confirm killed after its decision; the boot's
 #    rollback follows the decision.
 echo orig > "$F"
-"$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 20000 -- sh -c "echo new > $F" > "$S/t2.out" 2>&1 || { cat "$S/t2.out"; die "2: try failed"; }
+"$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 20000 -- sh -c "echo new > $F" > "$S/t2.out" 2>&1 || { cat "$S/t2.out"; die "2: try failed"; }
 TX=$(newtx)
 waitclock "$TX" 2
 systemctl stop "hostgraph-try-$(echo "$TX" | tail -c 7).service"
@@ -68,7 +68,7 @@ echo "2: the watcher stopped: rollback --unattended boot followed the confirmati
 # 3. The watcher killed after its decision (expired); its restart follows;
 #    a late confirm says too late.
 echo orig > "$F"
-"$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 2000 --test-crash-at watcher-after-decision -- sh -c "echo new > $F" > "$S/t3.out" 2>&1 || { cat "$S/t3.out"; die "3: try failed"; }
+"$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 2000 --test-crash-at watcher-after-decision -- sh -c "echo new > $F" > "$S/t3.out" 2>&1 || { cat "$S/t3.out"; die "3: try failed"; }
 TX=$(newtx)
 i=0; until [ -e "$STATE/tx/$TX/decision" ]; do i=$((i + 1)); [ $i -lt 100 ] || die "3: no decision"; sleep 0.1; done
 grep -qx kind=expired "$STATE/tx/$TX/decision" || die "3: not expired"

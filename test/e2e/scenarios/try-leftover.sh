@@ -22,7 +22,7 @@ waitfor() { local secs=$1 what=$2 i=0; shift 2; until "$@"; do i=$((i + 1)); [ $
 
 # 1. Stopped and rolled back at the deadline.
 echo orig > "$F"; echo orig > "$G"
-"$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 4000 -- sh -c "echo new > $F; nohup sh -c 'echo \$\$ > $S/w.pid; while :; do echo w >> $G; sleep 0.3; done' > /dev/null 2>&1 &" > "$S/t1.out" 2>&1 &
+"$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 4000 -- sh -c "echo new > $F; nohup sh -c 'echo \$\$ > $S/w.pid; while :; do echo w >> $G; sleep 0.3; done' > /dev/null 2>&1 &" > "$S/t1.out" 2>&1 &
 TPID=$!
 waitfor 10 "1: the writer does not write" grep -q w "$G"
 WPID=$(cat "$S/w.pid")   # the rollback removes the file (the session made it)
@@ -40,7 +40,7 @@ echo "1: the writer stopped at the deadline, its writes rolled back"
 
 # 2. Confirmed while the writer runs.
 echo orig > "$F"; echo orig > "$G"
-"$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 30000 -- sh -c "echo new > $F; nohup sh -c 'echo \$\$ > $S/w.pid; i=0; while [ \$i -lt 10 ]; do echo w >> $G; sleep 0.3; i=\$((i+1)); done' > /dev/null 2>&1 &" > "$S/t2.out" 2>&1 &
+"$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 30000 -- sh -c "echo new > $F; nohup sh -c 'echo \$\$ > $S/w.pid; i=0; while [ \$i -lt 10 ]; do echo w >> $G; sleep 0.3; i=\$((i+1)); done' > /dev/null 2>&1 &" > "$S/t2.out" 2>&1 &
 TPID=$!
 waitfor 10 "2: the writer does not write" grep -q w "$G"
 TX=$(newtx)

@@ -21,7 +21,7 @@ waitfor() { local secs=$1 what=$2 i=0; shift 2; until "$@"; do i=$((i + 1)); [ $
 
 # 1. Stopped while the session is open.
 echo orig > "$F"
-"$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 5000 -- sh -c "echo new > $F; sleep 45" > "$S/t1.out" 2>&1 &
+"$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 5000 -- sh -c "echo new > $F; sleep 45" > "$S/t1.out" 2>&1 &
 TPID=$!
 havetx() { test -n "$(newtx)"; }
 waitfor 10 "1: no session" havetx
@@ -38,7 +38,7 @@ echo "1: stopped while the session runs: restarted, rolled back at the deadline"
 
 # 2. Stopped after the clock started.
 echo orig > "$F"
-"$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 20000 -- sh -c "echo new > $F" > "$S/t2.out" 2>&1 || { cat "$S/t2.out"; die "2: try failed"; }
+"$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 20000 -- sh -c "echo new > $F" > "$S/t2.out" 2>&1 || { cat "$S/t2.out"; die "2: try failed"; }
 TX=$(newtx)
 waitfor 10 "2: no clock" grep -q '"type":"clock"' "$STATE/tx/$TX/try.jsonl"
 systemctl stop "$(unit "$TX")"
@@ -50,7 +50,7 @@ echo "2: stopped after the clock started: restarted, rolled back at the deadline
 
 # 3. The restart fails.
 echo orig > "$F"
-"$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 3000 -- sh -c "echo new > $F" > "$S/t3.out" 2>&1 || { cat "$S/t3.out"; die "3: try failed"; }
+"$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 3000 -- sh -c "echo new > $F" > "$S/t3.out" 2>&1 || { cat "$S/t3.out"; die "3: try failed"; }
 TX=$(newtx)
 U=$(unit "$TX")
 systemctl stop "$U"

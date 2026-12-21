@@ -7,7 +7,7 @@ setup try-no-watcher
 CLEANUP_HOOK='for m in /var/lib/hostgraph/armed/*; do grep -q "^state_dir=.*/try-no-watcher/" "$m" 2>/dev/null && { systemctl stop "hostgraph-try-$(basename "$m" | tail -c 7).service" 2>/dev/null; rm -f "$m"; }; done; true'
 F=$E/f
 echo orig > "$F"
-rc=0; "$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 20000 --test-no-watcher -- sh -c "echo new > $F" > "$S/t.out" 2>&1 || rc=$?
+rc=0; "$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 20000 --test-no-watcher -- sh -c "echo new > $F" > "$S/t.out" 2>&1 || rc=$?
 [ $rc != 0 ] || { cat "$S/t.out"; die "try succeeded without a watcher"; }
 grep -q "no watcher within .*: nothing was run" "$S/t.out" || { cat "$S/t.out"; die "no refusal line"; }
 [ "$(cat "$F")" = orig ] || die "the command ran"

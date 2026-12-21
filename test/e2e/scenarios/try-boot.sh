@@ -29,7 +29,7 @@ recover() { "$HG_BIN" recover > "$S/rec-$1.out" 2>&1 || { cat "$S/rec-$1.out"; d
 
 # 1. expired, already decided.
 echo orig > "$F"
-"$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 2000 --test-crash-at watcher-after-decision -- sh -c "echo new > $F" > "$S/t1.out" 2>&1 || { cat "$S/t1.out"; die "1: try failed"; }
+"$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 2000 --test-crash-at watcher-after-decision -- sh -c "echo new > $F" > "$S/t1.out" 2>&1 || { cat "$S/t1.out"; die "1: try failed"; }
 TX=$(newtx)
 i=0; until [ -e "$STATE/tx/$TX/decision" ]; do i=$((i + 1)); [ $i -lt 1000 ] || die "1: no decision"; sleep 0.01; done
 systemctl stop "$(unit "$TX")"
@@ -49,7 +49,7 @@ echo "1: an expired decision picked up by recover: rolled back"
 
 # 2. confirmed, the confirm killed after its decision.
 echo orig > "$F"
-"$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 30000 -- sh -c "echo new > $F" > "$S/t2.out" 2>&1 || { cat "$S/t2.out"; die "2: try failed"; }
+"$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 30000 -- sh -c "echo new > $F" > "$S/t2.out" 2>&1 || { cat "$S/t2.out"; die "2: try failed"; }
 TX=$(newtx)
 waitclock "$TX" 2
 systemctl stop "$(unit "$TX")"
@@ -65,7 +65,7 @@ echo "2: a confirmed decision followed by recover: kept"
 
 # 3. no decision.
 echo orig > "$F"
-"$HG_BIN" try --state-dir "$STATE" --test-confirm-ms 30000 -- sh -c "echo new > $F" > "$S/t3.out" 2>&1 || { cat "$S/t3.out"; die "3: try failed"; }
+"$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 30000 -- sh -c "echo new > $F" > "$S/t3.out" 2>&1 || { cat "$S/t3.out"; die "3: try failed"; }
 TX=$(newtx)
 waitclock "$TX" 3
 systemctl stop "$(unit "$TX")"
