@@ -3780,6 +3780,39 @@ changed during the run). Log: `test/crash/logs/20261221T133820Z-412765`.
   Not fixed: it changes how a step's condition is judged (invariant 5);
   a design answer first.
 
+### Step 7: shake-down of the modes the skipped-step fix does not touch (hg-sandbox)
+
+Not the gate (that is the full run after the fix): one iteration each,
+to shake down the hooks and node.sh. Kernel 7.0. Times UTC (Helsinki
++2).
+- d85368a, 16:52-17:16 (`logs/20261221T165231Z-416833`): ok
+  try-rb-after-wal, try-rb-after-rename, try-rb-before-units,
+  try-rb-before-pending-removal, boot-early-files, boot-early-reboot,
+  boot-between, boot-late, boot-early-hang. **fail
+  try-nobin-rb-after-rename**: identical, but finished by the binary,
+  not rollback.sh. The boot unit falls back to the binary that installed
+  it (`/root/hostgraph/zig-out/bin/hostgraph`, the try's); the mode
+  removed only the boot unit's copy. A harness bug: the person's nobin
+  modes run from a copy and remove it too. Fixed in 92a5603 (the try
+  runs from a copy, removed with the boot unit's).
+- 92a5603, 17:18-17:35 (`...T171833Z-419641`): try-nobin-rb-after-rename
+  twice, ok, by rollback.sh.
+- 92a5603, 17:35-17:52 (`...T173556Z-420357`), `CRASH_MAXCOPY=1048576`:
+  pkg-after-wal, pkg-after-rename, pkg-before-rb-done, nobin-after-wal,
+  nobin-pkg-after-rename: ok. **Not a result for the .deb path**: the
+  session installed 1.0 and upgraded to 2.0 itself, so the package
+  was not installed before it, the rollback removes it, and no .deb is
+  ever read whatever the max copy size; the fingerprint listed package
+  files by name only. A harness design error (e5c688e). Fixed in
+  57fd12d: under `CRASH_MAXCOPY` 1.0 is installed before the session
+  (its .deb in apt's archives), the check wants big.bin's kept member,
+  the fingerprint hashes the package files.
+- 57fd12d, 17:54-18:15 (`...T175456Z-421174`), `CRASH_MAXCOPY=1048576`:
+  the same five, try-dec-expired, boot-late: ok (the member kept in
+  each session that ended; big.bin's content back).
+- 57fd12d, 18:15-18:19 (`...T181501Z-421887`), default max copy size:
+  pkg-after-rename, try-dec-expired: ok with the new fingerprint.
+
 ### The skipped second step: how a session with `final` events judges it (for the design answer)
 
 Asked before building on the proposal "the rollback takes the missing
@@ -3835,7 +3868,19 @@ the code and "too late: rolling back since 13:12:12" before T; the
 decision file was not kept. The leg now passes `--check-failures 1000`,
 which tests the text but hides this. The refusal without `--end`
 ("the clock keeps running: rolled back at T unless confirmed") has the
-same gap. Text change proposed, not made.
+same gap. Fixed in 8738087: both refusals say "unless confirmed, or
+sooner if CHECK keeps failing (K of N in a row)" (K: the watcher's
+count, from try.jsonl); leg 4 runs without `--check-failures 1000` and
+sees the watcher's `check_failed` before the deadline. hg-u24 (6.8) at
+8738087, 2026-12-21 17:01-17:05 UTC: try-check-fail, try-check-pre,
+try-check-ssh pass, leak clean.
+
+D15's record-only skip (bbba7ba): try-keepalive without its 0.2 s waits
+3 of 3 on hg-u24 at bbba7ba (17:08-17:15 UTC), the confirm scenarios
+pass except try-confirm once: leg 1 opened its second login 26 ms after
+the session's own write (a restorable file: "too close to tell", by
+design, not the record-only change). Fixed in 820c831 (0.2 s before
+that login); 5 of 5 at 820c831 (17:15-17:17 UTC).
 
 ## Known gaps
 

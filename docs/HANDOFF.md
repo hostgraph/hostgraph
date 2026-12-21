@@ -2,11 +2,11 @@
 
 ## Phase
 
-Phase 3: steps 1–6 are done and accepted. Step 7 (crash tests) is built
-and stopped at its first surprise: a crashed `try` rolled back at boot
-skips steps (Does not work, first item). It waits for a design answer.
-v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
-where it is.
+Phase 3: steps 1–6 are done and accepted. Step 7 (crash tests) is built.
+It waits for the design answer on the skipped second step (Does not
+work, first item): the fix comes first, then the full run on four
+targets. v0.1.0-alpha.1 is published on GitHub by the maintainer; its
+tag stays where it is.
 
 ## Works
 
@@ -26,25 +26,29 @@ where it is.
   - `confirm`, the decision, a person's rollback (`requested`), B's 60 s
     bound, the session's end E, armed markers at boot, the deferral lines;
   - D15's three outcomes: older, within the margin, newer (unit-tested
-    in `src/try/login.zig`). `confirm --end` refuses on a failing check
-    and says the session has ended and when it is rolled back.
-- **End snapshots** (Q1): whoever establishes E takes them at E. The
+    in `src/try/login.zig`). Record-only events do not move the last
+    change, except class `runtime` (`/run/nologin`, `/run/sshd`):
+    `docs/try.md`, unit test in `src/cmd/confirm.zig`;
+  - a failing check at `confirm` refuses with "rolled back at TS unless
+    confirmed, or sooner if CHECK keeps failing (K of N in a row)", also
+    after `confirm --end` (`try-check-fail` legs 3 and 4; leg 4 then
+    sees the watcher's `check_failed` before the deadline).
+- **End snapshots**: whoever establishes E takes them at E. The
   watcher's snapshot stands only if the cgroup was already empty; the
-  rollback that empties it takes them again and says so. `try-crash`
-  leg 3 shows a leftover starting a unit through D-Bus after the
-  supervisor died, and the rollback putting it back.
+  rollback that empties it takes them again and says so (`try-crash`
+  leg 3).
 - **Health checks** (step 6): `ssh`, `units`, `--check CMD`
   (`docs/try.md` -> Health checks). Scenarios: `try-check-pre`,
   `try-check-fail`, `try-check-ssh`.
 - **Step 7 harness** (`test/crash/node.sh`, `rollback-crash.sh`,
-  `CRASH_STEP7`, `CRASH_MAXCOPY`):
-  - modes try-window, try-pre-change, try-rb-*, try-nobin-rb-*,
-    try-dec-confirmed / -expired / -requested, and boot-* (early-files,
-    early-reboot, between, late, early-hang);
-  - its hooks: `docs/rollback.md` -> Failpoints and CLAUDE.md.
-  - First runs on hg-sandbox, on an uncommitted tree, so preliminary:
-    try-pre-change and the three decision modes are ok; try-window fails
-    (`docs/notes.md` -> Step 7: first runs).
+  `CRASH_STEP7`, `CRASH_MAXCOPY`): modes try-window(-random),
+  try-pre-change, try-rb-*, try-nobin-rb-*, try-dec-confirmed /
+  -expired / -requested, boot-*; hooks in `docs/rollback.md` ->
+  Failpoints. Shake-down on hg-sandbox, one iteration each, at a commit
+  (`docs/notes.md` -> Step 7: shake-down): every try-rb-*,
+  try-nobin-rb-after-rename, every boot-*, the pkg-* and nobin
+  failpoints under `CRASH_MAXCOPY` ok. Under `CRASH_MAXCOPY`, 1.0 is
+  installed before the session, so big.bin comes from the kept .deb.
 - **Results:** `docs/notes.md` -> `try` (every matrix with its commit).
 
 ## Does not work
@@ -52,27 +56,23 @@ where it is.
 Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 `docs/try.md` -> Limits.
 
-- **A rollback of a session without `final` events skips steps.** This
-  covers a crashed `trace` or `try`, a dead supervisor, and the boot.
-  For an object with more than one plan step, the rollback's own first
-  step moves the object's ctime past E (or past the last event). Its
-  later steps are then skipped as changed after the session. Found by
-  try-window; reproduced without a crash, both with E and without
-  (`docs/notes.md` -> Step 7: first runs). It is in v0.1.0-alpha.1 by
-  code reading. `rollback.sh` has the same rule.
-- `confirm`'s refusal on a failing check says "rolled back at T". But a
-  check that keeps failing rolls the `try` back at its third run, about
-  20 s after the clock's start (`docs/notes.md` -> confirm's refusal).
+- **A rollback of a session without `final` events skips the second step
+  on an object.** The rollback's own first step (a move back) changes
+  its ctime; the next step is judged again by ctime against E or the
+  last event and skipped as changed after the session (exit 4). Covers a
+  crashed `trace` or `try`, a dead supervisor, the boot. In
+  v0.1.0-alpha.1 (its release binary and rollback.sh run:
+  `docs/releases/v0.2.0.md` -> Known problems). With `final` events the
+  steps are judged by state, not affected (`docs/notes.md` -> The
+  skipped second step). Not fixed: design answer pending.
+- A `/run/nologin` the session creates is never removed by a rollback
+  (class `runtime`, record-only, not an access object). It blocks
+  non-root logins until the next boot (Questions).
 - An armed `try` at boot without a working binary is not rolled back.
   It is accepted for 3a (option (a)); the reason is in `docs/try.md` ->
-  Limits. It is a design question for the review before v0.2.0
-  (`docs/notes.md`).
-- `confirm`'s last change (D15) counts record-only events. The skip in
-  `src/cmd/confirm.zig` tests `record_only` as a boolean, but it is a
-  string, so it never skips. Not changed, waiting for the answer in
-  Questions.
-- The ssh check's no-IPv6 path has only a unit test. It is unverified at
-  a real boot: on hg-u24 the boot is not safe as asked (Questions).
+  Limits. It is a design question for the review before v0.2.0.
+- The ssh check's no-IPv6 path has only a unit test, unverified at a
+  real boot (`docs/try.md` -> Limits -> A host without IPv6).
 - Derived files over the copy limit are not rewritten after a package
   file is put back from its `.deb`.
 - A file name the log never mentions is not linked again.
@@ -89,36 +89,31 @@ Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 
 ## Half-done
 
-- Step 7: the modes are built and committed. Only five have run, once
-  each, on hg-sandbox. try-rb-*, try-nobin-rb-*, try-window-random,
-  boot-* and the `CRASH_MAXCOPY` run have not run at all. The full run
-  on four targets waits for the fix above.
+- Step 7: try-window and try-window-random wait for the fix (try-window
+  failed on it). The modes that ran before the commits that hold them
+  (try-pre-change, try-dec-*) are owed again at a commit; the full run
+  on four targets waits for the fix.
 - The review transcript (`docs/phases/`: a `try` confirmed, one expired,
-  one ended by a failed check, on hg-sandbox) is not written yet.
+  one ended by a failed check, on hg-sandbox): at step 7's final commit.
 
 ## Next
 
-1. The design answer for the skipped steps, then the fix, in both the
-   binary and `rollback.sh`. Add a scenario for an object with two steps
-   in a crashed session, so it is not only the crash test that finds it.
-2. Step 7: one iteration of each mode not yet run on hg-sandbox, then the
-   full run on all four targets (`docs/notes.md` -> Step 7 proposal).
+1. The design answer for the skipped second step, then the fix in the
+   binary and `rollback.sh`, an e2e scenario with the two-step object
+   (with E and without, binary and rollback.sh, killed between the two
+   steps and resumed, across a reboot), try-window ok.
+2. The matrix, then step 7 in full on the four targets.
 3. The transcript, at the final commit of step 7.
 4. Step 8 (the 3a Goal, risky) onward, per `docs/phases/phase-3.md`.
 
 ## Questions
 
-- How to judge "changed after the session" (E or the last event) for an
-  object this rollback, in this run or an earlier one, has already
-  changed.
-- `confirm`'s refusal text when a check fails: should it name the
-  earlier rollback by `check_failed`?
-- D15 and record-only paths: should a never-restored path move the last
-  change? Recommended: no (the reasoning is in the report). The fix is
-  one line.
-- The no-IPv6 boot on hg-u24. Ubuntu 24.04's `ssh.socket` listens on
-  `[::]:22` explicitly, so a boot with `ipv6.disable=1` is expected to
-  leave SSH down until a power cycle. Which way, if any?
+- The skipped second step: the design (the rollback takes the missing
+  end record once, before its first change) and the points raised in
+  the report: the record is not the session's `final` (it changes the
+  plan), a resume without it, its write failing.
+- `/run/nologin`: class `run-config` and an access object (restored in
+  the session's boot, forced unattended)?
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
