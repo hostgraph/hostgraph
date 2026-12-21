@@ -399,7 +399,7 @@ prepare() {
          nft -f "$6" && ip -4 route add blackhole 198.51.100.0/24 table 177 &&
          ip -4 route add 203.0.113.0/24 dev lo table 177'
     local sargs=(sh "$HERE/workload.py" "$T1" "$T2" "$W/pkg/hostgraph-testpkg_1.0_all.deb" "$W/pkg/hostgraph-testpkg_2.0_all.deb" "$W/hgcrash.nft" "$dropin")
-    local try=("$HG" try --state-dir "$STATE" "${MAXCOPY[@]}" --checks none --no-keepalive "${TRY_ARGS[@]}")
+    local try=("${TRY_BIN:-$HG}" try --state-dir "$STATE" "${MAXCOPY[@]}" --checks none --no-keepalive "${TRY_ARGS[@]}")
     export CRASH_HG=$HG CRASH_HGCHECK=$E2E/hgcheck.py
     case $SESS in
     trace)
@@ -684,7 +684,16 @@ cmd_arm7() {
         esac
         # The deadline after the session's end: time for the dry run.
         TRY_ARGS=(--confirm 90s --test-rollback-crash-at "$at")
-        [ "${mode#try-nobin-}" = "$mode" ] || TRY_ARGS+=(--test-rollback-crash-wait "$W/nobin.removed")
+        if [ "${mode#try-nobin-}" != "$mode" ]; then
+            TRY_ARGS+=(--test-rollback-crash-wait "$W/nobin.removed")
+            # Run from a copy, as nobin-*: the watcher's rollback runs it
+            # and installs the boot unit with it as the fallback, which
+            # goes with the boot unit's copy.
+            rm -rf "$NOBIN"
+            mkdir -p "$NOBIN"
+            cp "$HG" "$NOBIN/hostgraph"
+            TRY_BIN=$NOBIN/hostgraph
+        fi
         SESS=try
         # The reference's plan picks the step (the try's marker names it
         # before its session runs); the try's own plan must agree.
@@ -703,8 +712,8 @@ PY
             # --pending finishes it (option (a), docs/try.md -> Limits).
             setsid bash -c '
                 for i in $(seq 2400); do grep -ls "^state_dir=$1\$" '"$PENDING"'/* > /dev/null 2>&1 && break; sleep 0.05; done
-                rm -f /var/lib/hostgraph/bin/hostgraph; sync /var/lib/hostgraph/bin
-                echo removed > "$2"; sync "$2"' nobin "$STATE" "$W/nobin.removed" < /dev/null > /dev/null 2>&1 &
+                rm -f /var/lib/hostgraph/bin/hostgraph "$3/hostgraph"; sync /var/lib/hostgraph/bin "$3"
+                echo removed > "$2"; sync "$2"' nobin "$STATE" "$W/nobin.removed" "$NOBIN" < /dev/null > /dev/null 2>&1 &
         fi
         echo "armed mode=$mode at=$at" ;;
     try-dec-confirmed)
