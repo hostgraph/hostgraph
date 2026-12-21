@@ -3627,9 +3627,10 @@ f5f9f70 to 2474a9b:
   not by a fixed margin. hg-u24 5.15 is ~30 ms later than the others in
   both modes, as at bd26afb.
 
-### Step 7 crash tests: proposal (waiting for the maintainer's go)
+### Step 7 crash tests: proposal (go given with (a); built, first runs below)
 
-Nothing below is built. `test/crash/rollback-crash.sh` and `node.sh`
+The modes below are built (`test/crash/node.sh` try-*, boot-*;
+`CRASH_STEP7`); results in "Step 7: first runs". `test/crash/rollback-crash.sh` and `node.sh`
 gain these modes beside phase 2's 13 failpoints, 20 random and 3
 no-binary iterations (counts per target, all four targets).
 
@@ -3689,6 +3690,46 @@ handles `pending/` only, and a crashed `try` has no `rollback.sh`.
   new design.
 
 Recommended: (a) for 3a.
+
+### Step 7: first runs (hg-sandbox, stopped at the first surprise)
+
+One iteration each of try-window, try-pre-change, try-dec-expired,
+try-dec-confirmed, try-dec-requested on hg-sandbox (kernel 7.0), run
+2026-12-21 13:38-13:46 UTC (15:38-15:46 Helsinki), on aad4cbb with the step 7 hooks and
+harness uncommitted (the same code committed as e5c688e; only docs
+changed during the run). Log: `test/crash/logs/20261221T133820Z-412765`.
+- ok: try-pre-change (decided `expired` by `recover (boot)`, nothing to
+  roll back, the host equals the state before), try-dec-expired (the
+  watcher's decision, the boot rolled back, identical, one reboot),
+  try-dec-confirmed (the boot followed `confirmed`: nothing rolled
+  back, the session's files kept; a person's rollback after it:
+  identical), try-dec-requested (the record and decision `requested`,
+  no `expired` record, the boot rolled back, identical).
+- **fail: try-window.** The `try` crashed while armed (root exited, a
+  leftover holding the session: no `final` events). The boot decided
+  `expired`, E = the boot (case 3, 13:40:16 UTC). The early part ran
+  3361 steps and skipped 28 as "changed after the session's end (... the
+  start of the first later boot this rollback ran in) (ctime
+  13:40:26-29)"; the late unit exited 4, the rollback is `incomplete`,
+  28 files differ (xattrs the session set, contents).
+  Cause: each of the 28 objects has two plan steps. Example
+  d00/f06.conf: step 697 renames it back (WAL seq 1465, 13:40:26.793),
+  which sets its ctime; step 1998, its metadata (the session's
+  `user.b` xattr), is judged at run time against the live host
+  (`Run.run` -> `evaluate`; `r.ops` cleared, no overlay) and
+  `vsFinal`'s E branch (`src/rollback/exec.zig`: no `final`, `end_ns`
+  set) calls a ctime at or after E a conflict. The rollback's own
+  change counts as one after the session's end. The check before the
+  run (overlay) passes the same step.
+  Reached only when a session has no `final` events and a proven E
+  (case 2 by a rollback whose supervisor was gone, case 3 at a later
+  boot) and an object has more than one step. try-crash and try-boot
+  pass because their objects have one step each; the try-window
+  reference has its supervisor alive (session end writes `final`
+  events after the stop), so it does not reach the rule. `rollback.sh`
+  has the same rule (`script.sh`, `changed_after`): not run yet.
+  Not fixed: it changes how a step's condition is judged (invariant 5);
+  a design answer first.
 
 ## Known gaps
 
