@@ -90,6 +90,21 @@ cleanup() {
             rm -f "$f" ;;
         esac
     done
+    # A session of the scenario still running (a `try` whose supervisor
+    # the scenario killed): its processes and its cgroup go. A failure if
+    # the scenario passed.
+    local t cg
+    for t in "$S"/state/tx/* "$S"/state/*/tx/*; do
+        [ -d "$t" ] || continue
+        cg=/sys/fs/cgroup/hostgraph/${t##*/}
+        [ -d "$cg" ] || continue
+        if [ -s "$cg/cgroup.procs" ]; then
+            if [ $rc = 0 ]; then echo "FAIL: session ${t##*/} still runs: $(tr '\n' ' ' < "$cg/cgroup.procs")" >&2; rc=1; fi
+            echo 1 > "$cg/cgroup.kill" 2>/dev/null || true
+            for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$cg/cgroup.procs" ] || break; sleep 0.2; done
+        fi
+        rmdir "$cg" 2>/dev/null || true
+    done
     chattr -R -i -a "$E" 2>/dev/null || true
     rm -rf "$S" "$E"
     rmdir /etc/hostgraph-test 2>/dev/null || true

@@ -131,7 +131,9 @@ w other "$HG_BIN" rollback --state-dir "$STATE" "$TX1"
 w dpkglock python3 -c 'import fcntl; f=open("/var/lib/dpkg/lock-frontend","w"); fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB); print("dpkg lock-frontend free")'
 w script "$HG_BIN" rollback --state-dir "$STATE" "$RID" --script
 [ $rc_list = 0 ] && [ $rc_show = 0 ] || die "2: list or show failed during the download"
-[ $rc_other = 0 ] || [ $rc_other = 4 ] || die "2: a rollback of another transaction did not run during the download (exit $rc_other)"
+# It ran (its plan, not a wait for a lock): 0 or 4, or 3 since the
+# reinstall of 1.0 above made big.bin a conflict for session 1's plan.
+case $rc_other in 0 | 3 | 4) grep -q '^rolling back ' "$S/w-other.out" ;; *) false ;; esac || die "2: a rollback of another transaction did not run during the download (exit $rc_other)"
 [ $rc_dpkglock = 0 ] || die "2: dpkg's lock is held during the download"
 [ $rc_script = 2 ] && grep -q "is still keeping .debs at its end (pid $RBPID)" "$S/w-script.out" || die "2: --script of the keeping rollback: exit $rc_script"
 kill -0 $RBPID 2>/dev/null || die "2: the rollback ended before the commands were done (the download did not hang)"

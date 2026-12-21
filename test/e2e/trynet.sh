@@ -23,6 +23,8 @@ tn_up() {
     TN_IP=10.251.$1.2
     TN_DIR=$S/tn
     mkdir -p "$TN_DIR"
+    # First: whatever fails below, the namespace and the veth go.
+    CLEANUP_HOOK="${CLEANUP_HOOK:-true}; tn_down"
     command -v sshd > /dev/null || [ -x /usr/sbin/sshd ] || skip "no sshd"
     ip netns del $TN_NS 2> /dev/null || true
     ip netns add $TN_NS
@@ -45,13 +47,17 @@ AuthorizedKeysFile $TN_DIR/authorized_keys
 PermitRootLogin prohibit-password
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-UsePAM no
+# PAM: with UsePAM no, sshd refuses an account whose password is locked
+# (root's on the cloud images) even for a key.
+UsePAM yes
 StrictModes no
 PidFile $TN_DIR/sshd.pid
 AcceptEnv LANG LC_*
 EOF
     mkdir -p /run/sshd
-    ip netns exec $TN_NS /usr/sbin/sshd -f "$TN_DIR/sshd_config" -E "$TN_DIR/sshd.log" || die "the test sshd did not start"
+    # nsenter, not `ip netns exec`: that one remounts /sys in a mount
+    # namespace of its own, without cgroup2 (hostgraph refuses to run).
+    nsenter --net=/run/netns/$TN_NS /usr/sbin/sshd -f "$TN_DIR/sshd_config" -E "$TN_DIR/sshd.log" || die "the test sshd did not start"
     local i=0
     until ip netns exec $TN_NS ss -Hltn "sport = :$TN_PORT" | grep -q .; do
         i=$((i + 1)); [ $i -lt 50 ] || die "the test sshd does not listen"; sleep 0.1
@@ -59,7 +65,6 @@ EOF
     TN_SSH=(ssh -i "$TN_DIR/id" -p $TN_PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
         -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=10)
     tn_ssh true || die "no login to the test sshd"
-    CLEANUP_HOOK="${CLEANUP_HOOK:-true}; tn_down"
 }
 
 tn_ssh() {
@@ -90,7 +95,7 @@ tn_down() {
     [ -n "${TN_DIR:-}" ] || return 0
     local f
     for f in "$TN_DIR"/*.keeper "$TN_DIR"/*.pid; do [ -f "$f" ] && kill "$(cat "$f")" 2> /dev/null; done
-    [ -f "$TN_DIR/sshd.pid" ] && kill "$(cat "$TN_DIR/sshd.pid")" 2> /dev/null
+    [ -f "$TN_DIR/sshd.pid" ] && kill "$(cat "$TN_DIR/sshd.pid" 2> /dev/null)" 2> /dev/null
     # Every process still in the namespace (logins, sessions).
     ip netns pids $TN_NS 2> /dev/null | xargs -r kill -9 2> /dev/null
     ip netns del $TN_NS 2> /dev/null || true
