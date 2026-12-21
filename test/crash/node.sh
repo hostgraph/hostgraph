@@ -1002,7 +1002,15 @@ PY
     fi
     local tryx=""
     case $mode in try-*) tryx=" decision=${dec:--} decided_by=\"${dby:--}\" armed_left=$armed_left" ;; esac
-    echo "result $result mode=$mode$tryx unit_ran=$unit_ran by=$by rerun=$rerun ended_first=$ended_first identical=$same no_final_mtimes=$exempt other_diffs=$other unit_s=$unit_s rebooted=$rebooted reboots=$(echo $b1 | wc -w) boots=$gboots boot_kernels=${bk:--} r_state=$r_state$chained kernel=$(uname -r) ${reasons:+reasons=\"${reasons%; }\"}"
+    # The end record's pass (a session without final events: try-window*,
+    # try-pre-change): objects judged and how long it took.
+    local erx=""
+    if [ -n "$rid" ] && [ -f "$STATE/tx/$rid/meta.json" ]; then
+        erx=$(python3 -c 'import json, sys
+e = json.load(open(sys.argv[1])).get("end_record")
+print(" endrec=%d/%dms" % (e["objects"], e.get("ms", 0)) if e else "")' "$STATE/tx/$rid/meta.json" 2> /dev/null || true)
+    fi
+    echo "result $result mode=$mode$tryx$erx unit_ran=$unit_ran by=$by rerun=$rerun ended_first=$ended_first identical=$same no_final_mtimes=$exempt other_diffs=$other unit_s=$unit_s rebooted=$rebooted reboots=$(echo $b1 | wc -w) boots=$gboots boot_kernels=${bk:--} r_state=$r_state$chained kernel=$(uname -r) ${reasons:+reasons=\"${reasons%; }\"}"
 }
 
 # The `try` part of check (step 7): the decision, its record, the armed
