@@ -19,6 +19,9 @@
 #      build, zig-out/bin/hostgraph-old: test/remote.sh builds it), killed
 #      between the steps, resumed by this one: the record built at the
 #      resume, what that rollback acted on counting as the session's
+#   7  rollback.sh without nanoseconds (its mktemp fails): every object
+#      "cannot tell", --force; the binary reads that record (it was once
+#      "malformed or cut", refused for ever)
 # Across a real reboot (case 3): the crash test's end-record modes
 # (test/crash/node.sh).
 source "$E2E/lib.sh"
@@ -77,6 +80,9 @@ body = open(sys.argv[2]).read().split("\n")
 head = dict(l.split("=", 1) for l in body if "=" in l and "|" not in l)
 assert head["v"] == "1" and head["taken_by"] == sys.argv[3] and head["case"] == sys.argv[4], head
 assert head["at_resume"] == sys.argv[5], head
+# The pass's time: in the record, and the same in meta.json whichever run
+# wrote it (a resume reads it).
+assert head["ms"].isdigit() and er["ms"] == int(head["ms"]), (head, er)
 assert body[-2] == "end", body[-3:]
 assert sys.argv[5] == "1" or any("|s|file|" in l for l in body), body
 PY
@@ -126,7 +132,7 @@ grep -q "^the session's end state, not recorded by the session: taken by this ru
 back 2
 F=$STATE/tx/$TX/rollback.sh.end_record
 [ -f "$F" ] || die "2: no $F"
-grep -qx "taken_by=rollback.sh" "$F" && grep -qx "case=last_event" "$F" && grep -qx end "$F" || die "2: $F: $(cat "$F")"
+grep -qx "taken_by=rollback.sh" "$F" && grep -Eqx "ms=[0-9]+" "$F" && grep -qx "case=last_event" "$F" && grep -qx end "$F" || die "2: $F: $(cat "$F")"
 grep -q "^[0-9]*|s|file|420|0|0|5|" "$F" || die "2: $F has no state of the file: $(cat "$F")"
 rc=0; sh "$STATE/tx/$TX/rollback.sh" > "$S/two2.out" 2>&1 || rc=$?
 cat "$S/two2.out"
@@ -200,3 +206,16 @@ back 6
 rec_meta 6 "$RID" hostgraph stopped 1
 grep -q '^[0-9]*|a$' "$STATE/tx/$RID/end_record" || die "6: no object counted by the log: $(cat "$STATE/tx/$RID/end_record")"
 echo "6: started without a record (an older binary), resumed: the record built at the resume"
+
+# -- 7: a record without times
+session seven L
+rb "$TX" --script > /dev/null
+rc=0; TMPDIR=/nonexistent sh "$STATE/tx/$TX/rollback.sh" --force > "$S/seven.sh.out" 2>&1 || rc=$?
+cat "$S/seven.sh.out"
+[ $rc = 0 ] || die "7: rollback.sh --force without mktemp: exit $rc"
+grep -q '^[0-9]*|c|no_ns|-$' "$STATE/tx/$TX/rollback.sh.end_record" || die "7: the record: $(cat "$STATE/tx/$TX/rollback.sh.end_record")"
+rc=0; rb "$TX" --dry-run > "$S/seven.out" 2>&1 || rc=$?
+cat "$S/seven.out"
+[ $rc = 0 ] && grep -q "taken by rollback.sh before its first change" "$S/seven.out" || die "7: the binary does not read the record (exit $rc)"
+grep -q "^dry run: 0 to do, .*, 0 conflicts" "$S/seven.out" || die "7: the dry run after rollback.sh"
+echo "7: rollback.sh without nanoseconds: the binary reads its record"

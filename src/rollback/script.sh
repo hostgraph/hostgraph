@@ -1560,7 +1560,7 @@ session_end() {
 # --pending run without one (the binary that started was older): what
 # that rollback acted on (its log) is the session's ("a"). Written by
 # end_record_write after pass 1, before the first change.
-ER_FILE= ER_NEW=0 ER_BY= ER_AT= ER_RES=0 ER_CASE=last_event ER_ACTED=
+ER_FILE= ER_NEW=0 ER_BY= ER_AT= ER_MS= ER_RES=0 ER_CASE=last_event ER_ACTED=
 end_record() {
 	[ "$HAS_FINAL" = 0 ] || return 0
 	if [ -n "$PENDING" ] && [ -n "$RTX_DIR" ]; then
@@ -1573,6 +1573,8 @@ end_record() {
 		refuse "$ER_FILE is $ER_BAD: this rollback judges the session's objects by it, never by time again; nothing was changed"
 	fi
 	ER_NEW=1 ER_BY=rollback.sh ER_AT=$(date +%s%N)
+	# A date without %N: whole seconds, so the binary can read the record.
+	case $ER_AT in "" | *[!0-9]*) ER_AT=$(date +%s)000000000 ;; esac
 	if [ -n "$PENDING" ] && [ -n "$RTX_DIR" ]; then
 		ER_RES=1
 		[ -f "$RTX_DIR/events.jsonl" ] && er_acted
@@ -1610,6 +1612,9 @@ end_record() {
 		fi
 		eval "ER_$_er_o=\$_er_v"
 	done
+	# How long the pass ran (without %N in date: not said).
+	_er_t=$(date +%s%N)
+	case $ER_AT$_er_t in *[!0-9]*) ;; *) ER_MS=$(((_er_t - ER_AT) / 1000000)) ;; esac
 	er_say
 }
 
@@ -1675,6 +1680,7 @@ end_record_write() {
 	_ew_t=${ER_FILE%/*}/.${ER_FILE##*/}.tmp
 	if {
 		printf 'v=1\nsteps=%s\nobjs=%s\ntaken_by=rollback.sh\nat_ns=%s\ncase=%s\nat_resume=%s\n' "$NSTEPS" "$NANN" "$ER_AT" "$ER_CASE" "$ER_RES" &&
+			{ [ -z "$ER_MS" ] || printf 'ms=%s\n' "$ER_MS"; } &&
 			for _er_o in $ENDREC_OBJS; do eval "printf '%s|%s\n' \"\$_er_o\" \"\$ER_$_er_o\""; done &&
 			echo end
 	} > "$_ew_t" 2>/dev/null && syncp "$_ew_t" && mv -f -- "$_ew_t" "$ER_FILE" && syncp "${ER_FILE%/*}"; then

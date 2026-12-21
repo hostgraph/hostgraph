@@ -983,8 +983,9 @@ its steps are judged by, see The end record: `taken_by` `hostgraph` or
 `rollback.sh` (one it adopted from a standalone script), `at` when it was
 taken, `at_resume` true when it was built at a resume of a rollback that
 started without one, `objects` judged, `changed` after the session's
-end, `missing` not found where the session left them, `ms` how long this
-run's pass took, 0 when it read the record), and `clock` as in a session.
+end, `missing` not found where the session left them, `ms` how long the
+pass that took the record ran, from the record when a later run read it;
+null when the record does not say), and `clock` as in a session.
 
 ### The end record
 
@@ -997,7 +998,9 @@ and `rollback.sh --pending` read it. `key=value` lines first: `v=1`,
 another plan is refused, never replaced), `taken_by` (`hostgraph` or
 `rollback.sh`), `at_ns` (when, CLOCK_REALTIME ns), `case` (E's case:
 `stopped`, `boot`, `last_event`), `at_resume` (`1`: built at a resume of
-a rollback that started without one); then one line per object a step
+a rollback that started without one), `ms` (how long the pass that took
+it ran; missing in a record from before the field, and from a
+`rollback.sh` whose `date` has no `%N`); then one line per object a step
 judges (the plan object's index, fields split by `|`), and `end` last (a
 cut file is refused):
 

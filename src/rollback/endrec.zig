@@ -64,8 +64,9 @@ pub const State = struct {
 pub const Verdict = union(enum) {
     /// The session's: its state when the record was taken.
     state: State,
-    /// Changed at or after the session's end.
-    changed: struct { why: Why, ctime: event.Time },
+    /// Changed at or after the session's end. `ctime`: null for `no_ns`
+    /// only (rollback.sh had no time to judge by, and writes `-`).
+    changed: struct { why: Why, ctime: ?event.Time },
     /// Not found where the session left it when the record was taken.
     missing,
     /// A record built at a resume of a rollback that started without one
@@ -84,6 +85,9 @@ pub const Head = struct {
     case: sessend.Case,
     /// Built at a resume of a rollback that started without one.
     at_resume: bool = false,
+    /// How long the pass that took it ran; null: not in the file (one
+    /// written before the field).
+    ms: ?u64 = null,
 };
 
 pub const Record = struct {
@@ -244,6 +248,7 @@ pub fn format(a: std.mem.Allocator, r: Record) ![]u8 {
     try o.print(a, "v={d}\nsteps={d}\nobjs={d}\ntaken_by={s}\nat_ns={d}\ncase={s}\nat_resume={d}\n", .{
         VERSION, r.head.steps, r.head.objs, r.head.taken_by, r.head.at_ns, @tagName(r.head.case), @intFromBool(r.head.at_resume),
     });
+    if (r.head.ms) |ms| try o.print(a, "ms={d}\n", .{ms});
     for (r.v, 0..) |x, i| {
         const v = x orelse continue;
         switch (v) {
@@ -257,7 +262,8 @@ pub fn format(a: std.mem.Allocator, r: Record) ![]u8 {
             },
             .changed => |c| {
                 if (c.why == .provisional) return error.Provisional;
-                try o.print(a, "{d}|c|{s}|{s}\n", .{ i, @tagName(c.why), try statTime(a, c.ctime.sec, c.ctime.nsec) });
+                if (c.ctime == null and c.why != .no_ns) return error.BadField;
+                try o.print(a, "{d}|c|{s}|{s}\n", .{ i, @tagName(c.why), if (c.ctime) |t| try statTime(a, t.sec, t.nsec) else "-" });
             },
             .missing => try o.print(a, "{d}|m\n", .{i}),
             .acted => try o.print(a, "{d}|a\n", .{i}),
@@ -308,6 +314,8 @@ pub fn parse(a: std.mem.Allocator, body: []const u8, steps: usize, objs: usize, 
                 h.case = std.meta.stringToEnum(sessend.Case, x) orelse return error.Bad;
             } else if (std.mem.eql(u8, k, "at_resume")) {
                 h.at_resume = std.mem.eql(u8, x, "1");
+            } else if (std.mem.eql(u8, k, "ms")) {
+                h.ms = std.fmt.parseInt(u64, x, 10) catch return error.Bad;
             }
             continue;
         }
@@ -343,7 +351,8 @@ pub fn parse(a: std.mem.Allocator, body: []const u8, steps: usize, objs: usize, 
         } else if (std.mem.eql(u8, tag, "c")) {
             const why = std.meta.stringToEnum(Why, f.next() orelse return error.Bad) orelse return error.Bad;
             if (why == .provisional) return error.Bad;
-            const ct = parseStatTime(f.next() orelse return error.Bad) orelse return error.Bad;
+            const ts = f.next() orelse return error.Bad;
+            const ct: ?event.Time = if (why == .no_ns and std.mem.eql(u8, ts, "-")) null else parseStatTime(ts) orelse return error.Bad;
             if (f.next() != null) return error.Bad;
             v[o] = .{ .changed = .{ .why = why, .ctime = ct } };
         } else if (std.mem.eql(u8, tag, "m")) {
@@ -387,6 +396,22 @@ test "letters" {
     try t.expectEqual(@as(?u32, null), fromLetters("e"));
 }
 
+test "a record rollback.sh wrote without nanoseconds" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const want = [_]bool{true};
+    // As script.sh writes it when stat prints none (or mktemp failed).
+    const body = "v=1\nsteps=1\nobjs=1\ntaken_by=rollback.sh\nat_ns=1600000000000000000\ncase=last_event\nat_resume=0\n0|c|no_ns|-\nend\n";
+    const r = try parse(a, body, 1, 1, &want);
+    try t.expectEqual(Why.no_ns, r.v[0].?.changed.why);
+    try t.expect(r.v[0].?.changed.ctime == null);
+    try t.expectEqualStrings(body, try format(a, r));
+    // Any other verdict has its time.
+    try t.expectError(error.Bad, parse(a, try std.mem.replaceOwned(u8, a, body, "no_ns", "last"), 1, 1, &want));
+}
+
 test "format and parse" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -398,7 +423,7 @@ test "format and parse" {
     v[2] = .{ .changed = .{ .why = .end, .ctime = .{ .sec = 1600000001, .nsec = 0 } } };
     v[3] = .missing;
     v[4] = .{ .state = .{ .kind = "dir", .mode = 0o755, .uid = 1, .gid = 2, .size = 4096, .mtime = .{ .sec = 7, .nsec = 0 } } };
-    const r = Record{ .head = .{ .steps = 9, .objs = 5, .taken_by = "hostgraph", .at_ns = 42, .case = .stopped }, .v = v };
+    const r = Record{ .head = .{ .steps = 9, .objs = 5, .taken_by = "hostgraph", .at_ns = 42, .case = .stopped, .ms = 17 }, .v = v };
     const body = try format(a, r);
     try t.expect(std.mem.indexOf(u8, body, "0|s|file|420|0|0|3|2020-09-13 12:26:40.000000005 +0000|" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ "|A|0\n") != null);
     try t.expect(std.mem.indexOf(u8, body, "4|s|dir|493|1|2|4096|1970-01-01 00:00:07.000000000 +0000||-|\n") != null);
@@ -406,6 +431,10 @@ test "format and parse" {
     const back = try parse(a, body, 9, 5, &want);
     try t.expectEqualStrings("hostgraph", back.head.taken_by);
     try t.expectEqual(sessend.Case.stopped, back.head.case);
+    try t.expectEqual(@as(?u64, 17), back.head.ms);
+    // A record written before the field.
+    const old = try std.mem.replaceOwned(u8, a, body, "ms=17\n", "");
+    try t.expectEqual(@as(?u64, null), (try parse(a, old, 9, 5, &want)).head.ms);
     try t.expectEqual(@as(u32, 0x80), back.v[0].?.state.flags.?);
     try t.expect(back.v[1] == null);
     try t.expectEqual(Why.end, back.v[2].?.changed.why);

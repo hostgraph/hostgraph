@@ -75,6 +75,7 @@ er = m["end_record"]
 assert er["taken_by"] == "hostgraph" and not er["at_resume"] and er["objects"] >= 1 and er["changed"] == 0 and er["missing"] == 0, er
 assert m["session_end"]["case"] == "boot", m["session_end"]
 body = open(sys.argv[2]).read().split("\n")
+assert "ms=%s" % er["ms"] in body, (er, body[:10])
 assert "case=boot" in body and body[-2] == "end" and any("|s|file|" in l for l in body), body
 assert "case=boot" in open(sys.argv[3]).read()
 PY

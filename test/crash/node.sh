@@ -1008,7 +1008,7 @@ PY
     if [ -n "$rid" ] && [ -f "$STATE/tx/$rid/meta.json" ]; then
         erx=$(python3 -c 'import json, sys
 e = json.load(open(sys.argv[1])).get("end_record")
-print(" endrec=%d/%dms" % (e["objects"], e.get("ms", 0)) if e else "")' "$STATE/tx/$rid/meta.json" 2> /dev/null || true)
+print(" endrec=%d/%sms" % (e["objects"], e.get("ms")) if e else "")' "$STATE/tx/$rid/meta.json" 2> /dev/null || true)
     fi
     echo "result $result mode=$mode$tryx$erx unit_ran=$unit_ran by=$by rerun=$rerun ended_first=$ended_first identical=$same no_final_mtimes=$exempt other_diffs=$other unit_s=$unit_s rebooted=$rebooted reboots=$(echo $b1 | wc -w) boots=$gboots boot_kernels=${bk:--} r_state=$r_state$chained kernel=$(uname -r) ${reasons:+reasons=\"${reasons%; }\"}"
 }

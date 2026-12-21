@@ -620,6 +620,7 @@ fn loadEndRecord(a: std.mem.Allocator, r: *exec.Run, m: *const model.Model, p: p
     r.endrec = rec.v;
     r.endrec_head = rec.head;
     r.endrec_at_ns = rec.head.at_ns;
+    r.endrec_ms = rec.head.ms;
     return .ok;
 }
 
@@ -2501,7 +2502,7 @@ const MetaW = struct {
     session_end_case: ?sessend.Case = null,
     session_end: ?sessend.Rec = null,
     /// The session's end record this rollback judges by (endrec.zig).
-    end_record: ?struct { taken_by: []const u8, at_ns: i64, at_resume: bool, objects: usize, changed: usize, missing: usize, ms: u64 } = null,
+    end_record: ?struct { taken_by: []const u8, at_ns: i64, at_resume: bool, objects: usize, changed: usize, missing: usize, ms: ?u64 } = null,
     /// Unattended (D17): `unattended: {reason, at, accounts}`; `at` stays
     /// the first run's.
     unattended: ?unattended.Reason = null,
@@ -2649,8 +2650,8 @@ const MetaW = struct {
             try w.fieldInt("objects", er.objects);
             try w.fieldInt("changed", er.changed);
             try w.fieldInt("missing", er.missing);
-            // How long this run's pass took (0: read from a file).
-            try w.fieldInt("ms", er.ms);
+            // How long the pass that took it ran, whichever run did.
+            if (er.ms) |ms| try w.fieldInt("ms", ms) else try w.fieldNull("ms");
             try w.endObject();
         }
         if (mw.end) |e| try w.fieldStr("end", json.formatTs(&tb, e.sec, e.nsec)) else try w.fieldNull("end");

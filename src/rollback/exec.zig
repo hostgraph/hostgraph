@@ -218,10 +218,11 @@ pub const Run = struct {
     /// first change (decideEnd) or read from the rollback's `end_record`;
     /// null: not taken yet. Steps judge by it, never by time.
     endrec: ?[]?endrec.Verdict = null,
-    /// When it was taken (CLOCK_REALTIME, ns), and how long the pass took
-    /// (ms; 0 when read from a file).
+    /// When it was taken (CLOCK_REALTIME, ns), and how long the pass that
+    /// took it ran (ms; from the file when it was read; null: the file
+    /// does not say).
     endrec_at_ns: i64 = 0,
-    endrec_ms: u64 = 0,
+    endrec_ms: ?u64 = null,
     /// A record built at a resume of a rollback that started without one
     /// (an older binary): per object, whether a step of it has an action
     /// in the log; those objects count as the session's.
@@ -661,7 +662,8 @@ pub const Run = struct {
             .changed => |c| {
                 if (c.why == .provisional) return provisional_why;
                 var tb: [64]u8 = undefined;
-                const ct = tz.format(&tb, r.zone, c.ctime.sec, true);
+                const at = c.ctime orelse return r.whyText(c.why);
+                const ct = tz.format(&tb, r.zone, at.sec, true);
                 return std.fmt.allocPrint(r.a, "{s} (ctime {s})", .{ r.whyText(c.why), ct }) catch r.whyText(c.why);
             },
             .missing => return "not found where the session left it when this rollback started",
@@ -754,7 +756,7 @@ pub const Run = struct {
     /// adopted).
     pub fn endRecord(r: *const Run, taken_by: []const u8, case: @import("sessend.zig").Case, at_resume: bool) ?endrec.Record {
         const v = r.endrec orelse return null;
-        return .{ .head = .{ .steps = r.p.steps.len, .objs = r.p.start.len, .taken_by = taken_by, .at_ns = r.endrec_at_ns, .case = case, .at_resume = at_resume }, .v = v };
+        return .{ .head = .{ .steps = r.p.steps.len, .objs = r.p.start.len, .taken_by = taken_by, .at_ns = r.endrec_at_ns, .case = case, .at_resume = at_resume, .ms = r.endrec_ms }, .v = v };
     }
 
     pub const EndCounts = struct { judged: usize = 0, changed: usize = 0, missing: usize = 0 };
