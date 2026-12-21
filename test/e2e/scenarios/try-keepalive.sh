@@ -56,7 +56,14 @@ set_seen() { # LEG NAME: the try's values on sshd's side, once the watcher
         [ "$t" -ge 0 ] && [ "$t" -le 30 ] && break
         sleep 0.5
     done
-    [ "$t" -ge 0 ] && [ "$t" -le 30 ] || die "$1: sshd's keepalive timer $t s while the try runs, wanted <= 30"
+    if ! { [ "$t" -ge 0 ] && [ "$t" -le 30 ]; }; then
+        echo "at $(date -u +%T.%N), client port $(tn_port "$2"), sshd's connections:"
+        nsenter --net=/run/netns/$TN_NS ss -Htnoi state established "sport = :$TN_PORT"
+        echo "client side:"; ss -Htnp state established "dport = :$TN_PORT"
+        echo "try.jsonl:"; cat "$STATE/tx/$TX/try.jsonl"
+        echo "the client's output:"; cat "$TN_DIR/$2.out"
+        die "$1: sshd's keepalive timer $t s while the try runs, wanted <= 30"
+    fi
     echo "REPORT: $1: while armed, sshd's keepalive timer $t s"
 }
 back_seen() { # LEG NAME

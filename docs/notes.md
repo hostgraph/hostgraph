@@ -3461,6 +3461,39 @@ f5f9f70 to 2474a9b:
 - **Unexplained**: one run on hg-sandbox (3525610 plus edits) lost
   `try-request.log` and `try-deferred.log` from the log directory; three
   later runs did not, and the journal names neither file.
+- **The client's keystroke chaff decides which loss signal fires**
+  (OpenSSH >= 9.5 `ObscureKeystrokeTiming`, on by default with a pty):
+  after input the client sends chaff for up to ~3 s and sshd answers. A
+  cut 2 s after the last typed line could drop the client's ACK of an
+  answer: sshd's data stays in flight, the kernel sends no keepalive
+  probe while `packets_out` (`tcp_keepalive_timer`), and only unacked
+  output (90 s) or the idle limit can fire. That is why keepalive "did
+  not fire first" (try-silent run 1: idle at 57.9 s; run 3 and
+  try-confirm-running leg 4: unacked at ~92 s). With 5 s before the cut
+  (ab9d282, hg-sandbox 7.0): sshd's side 3 s after the cut shows
+  `timer:(keepalive,21sec,0)` and every byte acked, and keepalive starts
+  the clock at 47-50 s (try-silent runs 1 and 3, try-outage leg 2). The
+  product's rule is right in both cases (unacked output covers the
+  first); the scenarios wait 5 s. A real outage during chaff behaves
+  the same: unacked output at 90 s instead of keepalive at ~50 s.
+- **Scenarios that ended with exit 1 and no word** (try-crash,
+  try-outage, try-confirm-running, try-leftover part 3; 222d177):
+  `tn_kill`'s `[ -f "$f" ] && kill ...` stops a `set -e` script when the
+  client has already exited (the last command of an `&&` list counts).
+  Fixed in trynet.sh; lib.sh's `setup` now installs an ERR trap that
+  names the command, file and line of any such stop.
+- **try-keepalive leg 3**: the watcher's `keepalive` record is durable
+  before its `setsockopt` (the old values first, by design); a scenario
+  that reads `ss` as soon as the record appears can see the old timer.
+  It polls now.
+- **Health checks (step 6), first run** (ab9d282, hg-sandbox):
+  `try-check-pre` 11.1 s, `try-check-fail` 32.6 s, `try-check-ssh`
+  45.7 s, all pass; the netns scenarios with the default checks on (the
+  test sshd a transient unit) pass as before. Scenarios that run `try`
+  in the host's namespace pass `--checks none` (try-race's ~600 banner
+  probes would meet the host sshd's `PerSourcePenalties`, and try-bound's
+  and try-race's numbers stay comparable); `try-check-pre` leg 4 and
+  `test/boot/split.sh` keep the defaults against the machine's sshd.
 
 ## Known gaps
 
