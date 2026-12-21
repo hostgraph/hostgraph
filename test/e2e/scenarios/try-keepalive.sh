@@ -126,8 +126,9 @@ echo "3: back after an abort"
 tn_bg_tty k4 "$TN_TRY --state-dir $STATE --test-confirm-ms 60000 --no-keepalive; sleep 5"
 tn_wait 20 "4: no watcher" tn_watching
 TX=$(tn_newtx)
-grep -q "hostgraph: try: --no-keepalive: a lost connection is seen by unacked output and the idle limit only" "$TN_DIR/k4.out" || { cat "$TN_DIR/k4.out"; die "4: try's line"; }
-grep -q "hostgraph: try: maximum duration .* (no keepalive signal)" "$TN_DIR/k4.out" || { cat "$TN_DIR/k4.out"; die "4: no fallback maximum"; }
+# try says these after the watcher's record: waited for.
+tn_wait 10 "4: try's line" grep -q "hostgraph: try: --no-keepalive: a lost connection is seen by unacked output and the idle limit only" "$TN_DIR/k4.out"
+tn_wait 10 "4: no fallback maximum" grep -q "hostgraph: try: maximum duration .* (no keepalive signal)" "$TN_DIR/k4.out"
 ! grep -q '"type":"keepalive"' "$STATE/tx/$TX/try.jsonl" || die "4: a keepalive record"
 back_seen 4 k4
 tn_in k4 exit
@@ -140,8 +141,8 @@ echo "4: --no-keepalive: unacked output, the idle limit and a maximum duration"
 tn_bg_tty k5 "$TN_TRY --state-dir $STATE --test-confirm-ms 60000 --test-refuse-getfd; sleep 5"
 tn_wait 20 "5: no watcher" tn_watching
 TX=$(tn_newtx)
-grep -q "hostgraph: try: keepalive refused on the login socket (errno 1): a lost connection is seen by unacked output and the idle limit only" "$TN_DIR/k5.out" || { cat "$TN_DIR/k5.out"; die "5: try's line"; }
-grep -q "hostgraph: try: maximum duration .* (no keepalive signal)" "$TN_DIR/k5.out" || { cat "$TN_DIR/k5.out"; die "5: no fallback maximum"; }
+tn_wait 10 "5: try's line" grep -q "hostgraph: try: keepalive refused on the login socket (errno 1): a lost connection is seen by unacked output and the idle limit only" "$TN_DIR/k5.out"
+tn_wait 10 "5: no fallback maximum" grep -q "hostgraph: try: maximum duration .* (no keepalive signal)" "$TN_DIR/k5.out"
 grep '"type":"keepalive"' "$STATE/tx/$TX/try.jsonl" | grep -q '"refused":"pidfd_getfd","errno":1' || die "5: record: $(grep keepalive "$STATE/tx/$TX/try.jsonl")"
 back_seen 5 k5
 tn_in k5 exit
