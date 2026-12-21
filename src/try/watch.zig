@@ -405,50 +405,7 @@ const W = struct {
     /// restarted watcher: changes by others since the supervisor died
     /// are then taken for the session's).
     fn takeEndSnapshots(w: *W) void {
-        const dz = w.a.dupeSentinel(u8, w.txdir, 0) catch return;
-        const dirfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return;
-        defer sys.close(dirfd);
-        if (present(dirfd, END_SNAPSHOTS)) return;
-        var parts: std.ArrayList(u8) = .empty;
-        const t0 = sys.clockRealtime();
-        if (present(dirfd, "systemd-before.txt") and !present(dirfd, "systemd-after.txt")) {
-            if (@import("../units/systemd.zig").save(w.a, dirfd, "systemd-after.txt")) |why|
-                sys.stderrPrint("hostgraph: watcher: no units end snapshot: {s}\n", .{why})
-            else
-                addPart(w.a, &parts, "units");
-        }
-        if (present(dirfd, "sysctl-before.txt") and !present(dirfd, "sysctl-after.txt")) {
-            if (@import("../sysctl/sysctl.zig").save(w.a, dirfd, "sysctl-after.txt")) |why|
-                sys.stderrPrint("hostgraph: watcher: no sysctl end snapshot: {s}\n", .{why})
-            else
-                addPart(w.a, &parts, "sysctl");
-        }
-        if (present(dirfd, "net/before.txt") and !present(dirfd, "net/after.txt")) {
-            const r = @import("../net/snapshot.zig").save(w.a, dirfd, "after");
-            if (r.err) |e| sys.stderrPrint("hostgraph: watcher: no network end snapshot: {s}\n", .{e}) else addPart(w.a, &parts, "network");
-        }
-        if (parts.items.len == 0) {
-            // Session end had taken them all before the supervisor died.
-            sys.stderrPrint("hostgraph: watcher: the session's end snapshots are all there (session end took them)\n", .{});
-            return;
-        }
-        var tb: [24]u8 = undefined;
-        const body = std.fmt.allocPrint(w.a, "v=1\ntaken_by=watcher\nat={s}\nlate={d}\nparts={s}\n", .{
-            json.formatTs(&tb, t0.sec, t0.nsec), @intFromBool(w.sup_gone_at_start), parts.items,
-        }) catch return;
-        const tmp = std.fmt.allocPrintSentinel(w.a, ".{s}.{d}.tmp", .{ END_SNAPSHOTS, sys.getpid() }, 0) catch return;
-        {
-            const fd = sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return;
-            defer sys.close(fd);
-            sys.writeAll(fd, body) catch return;
-            sys.fsync(fd) catch {};
-        }
-        sys.renameat(dirfd, tmp, dirfd, END_SNAPSHOTS) catch return;
-        sys.fsync(dirfd) catch {};
-        sys.stderrPrint("hostgraph: watcher: the session's end snapshots taken ({s}){s}\n", .{
-            parts.items,
-            if (w.sup_gone_at_start) "; late: the supervisor was gone when this watcher started" else "",
-        });
+        takeEndSnapshotsOf(w.a, w.txdir, "watcher", w.sup_gone_at_start);
     }
 
     fn warn(w: *W, d: u64, now: u64) void {
@@ -741,6 +698,60 @@ pub fn sameProcess(pid: u32, start_ticks: u64) bool {
     const body = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}), &sb) catch return false;
     const p = @import("login.zig").parseStat(body) orelse return false;
     return p.start_ticks == start_ticks;
+}
+
+/// The end snapshots a supervisor that died could not take (units,
+/// sysctl, network: in the caller's network namespace, the session's for
+/// the watcher and the rollback it runs), each only where its start
+/// snapshot exists and the end one is missing, through a temp name; then
+/// `end_snapshots` (`taken_by`, `at`, `late`, `parts`), only when one was
+/// taken. `late`: changes by others since the supervisor died are taken
+/// for the session's (a restarted watcher).
+pub fn takeEndSnapshotsOf(a: std.mem.Allocator, txdir: []const u8, taken_by: []const u8, late: bool) void {
+    const dz = a.dupeSentinel(u8, txdir, 0) catch return;
+    const dirfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return;
+    defer sys.close(dirfd);
+    if (present(dirfd, END_SNAPSHOTS)) return;
+    var parts: std.ArrayList(u8) = .empty;
+    const t0 = sys.clockRealtime();
+    if (present(dirfd, "systemd-before.txt") and !present(dirfd, "systemd-after.txt")) {
+        if (@import("../units/systemd.zig").save(a, dirfd, "systemd-after.txt")) |why|
+            sys.stderrPrint("hostgraph: {s}: no units end snapshot: {s}\n", .{ taken_by, why })
+        else
+            addPart(a, &parts, "units");
+    }
+    if (present(dirfd, "sysctl-before.txt") and !present(dirfd, "sysctl-after.txt")) {
+        if (@import("../sysctl/sysctl.zig").save(a, dirfd, "sysctl-after.txt")) |why|
+            sys.stderrPrint("hostgraph: {s}: no sysctl end snapshot: {s}\n", .{ taken_by, why })
+        else
+            addPart(a, &parts, "sysctl");
+    }
+    if (present(dirfd, "net/before.txt") and !present(dirfd, "net/after.txt")) {
+        const r = @import("../net/snapshot.zig").save(a, dirfd, "after");
+        if (r.err) |e| sys.stderrPrint("hostgraph: {s}: no network end snapshot: {s}\n", .{ taken_by, e }) else addPart(a, &parts, "network");
+    }
+    if (parts.items.len == 0) {
+        // Session end had taken them all before the supervisor died.
+        sys.stderrPrint("hostgraph: {s}: the session's end snapshots are all there (session end took them)\n", .{taken_by});
+        return;
+    }
+    var tb: [24]u8 = undefined;
+    const body = std.fmt.allocPrint(a, "v=1\ntaken_by={s}\nat={s}\nlate={d}\nparts={s}\n", .{
+        taken_by, json.formatTs(&tb, t0.sec, t0.nsec), @intFromBool(late), parts.items,
+    }) catch return;
+    const tmp = std.fmt.allocPrintSentinel(a, ".{s}.{d}.tmp", .{ END_SNAPSHOTS, sys.getpid() }, 0) catch return;
+    {
+        const fd = sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return;
+        defer sys.close(fd);
+        sys.writeAll(fd, body) catch return;
+        sys.fsync(fd) catch {};
+    }
+    sys.renameat(dirfd, tmp, dirfd, END_SNAPSHOTS) catch return;
+    sys.fsync(dirfd) catch {};
+    sys.stderrPrint("hostgraph: {s}: the session's end snapshots taken ({s}){s}\n", .{
+        taken_by, parts.items,
+        if (late) "; late: the supervisor was gone when this watcher started" else "",
+    });
 }
 
 /// `hostgraph _watch TXID`.

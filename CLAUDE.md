@@ -750,7 +750,7 @@ they would test Docker rather than Hostgraph.
      `try` gave up: an abort with keepalive set), `try
      --test-refuse-getfd` (the login socket's `pidfd_getfd` fails), `try --test-crash-at watcher-after-decision`,
      `confirm --test-crash-at after-decision`, `trace`/`try
-     --test-hang-end before-finals|after-finals` (session end hangs);
+     --test-hang-end before-snapshots|before-finals|after-finals` (session end hangs);
      `hostgraph _crypttab FILE CMDLINE | --cases` (R5's crypttab check),
      `hostgraph _risk-zone` (the risk zone's pre-copy and rescan);
      `rollback

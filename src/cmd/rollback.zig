@@ -593,8 +593,10 @@ fn snapNote(a: std.mem.Allocator, txdir: []const u8, zone: anytype) ?[]const u8 
     var at: []const u8 = "?";
     var parts: []const u8 = "";
     var late = false;
+    var by: []const u8 = "watcher";
     var it = std.mem.splitScalar(u8, body, '\n');
     while (it.next()) |l| {
+        if (std.mem.startsWith(u8, l, "taken_by=")) by = l[9..];
         if (std.mem.startsWith(u8, l, "at=")) at = l[3..];
         if (std.mem.startsWith(u8, l, "parts=")) parts = l[6..];
         if (std.mem.eql(u8, l, "late=1")) late = true;
@@ -602,6 +604,7 @@ fn snapNote(a: std.mem.Allocator, txdir: []const u8, zone: anytype) ?[]const u8 
     var lb: [64]u8 = undefined;
     const when = a.dupe(u8, planmod.localTs(&lb, zone, at)) catch at;
     if (parts.len == 0) return null;
+    if (std.mem.eql(u8, by, "rollback")) return std.fmt.allocPrint(a, "its end snapshots ({s}) were taken by this rollback at {s}, after it stopped the session and killed its supervisor", .{ parts, when }) catch null;
     return std.fmt.allocPrint(a, "its end snapshots ({s}) were taken by its watcher at {s}, after its supervisor died{s}", .{
         parts, when,
         if (late) " (late: the watcher was restarted; changes by others since the supervisor died count as the session's)" else "",
@@ -1819,6 +1822,11 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
             }) catch "");
             mw.supervisor_killed = true;
             mw.write();
+            // Its end snapshots, which it could not take, by the rollback
+            // that killed it (the watcher is in this rollback): after the
+            // stop (the cgroup empty) and the kill, at E; in this
+            // process's network namespace (the watcher's: the session's).
+            if (res.empty) @import("../try/watch.zig").takeEndSnapshotsOf(a, txdir, "rollback", false);
         }
     } else |_| {};
     if (o.unattended == null and l.sup != 0 and !leftovers.waitExit(l.sup, 120_000)) {

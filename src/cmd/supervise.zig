@@ -258,8 +258,8 @@ fn mainKind(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
             // Session end hangs (a deadline rollback's bound, docs/try.md).
             @import("../testhooks.zig").check(a);
             i += 1;
-            if (i >= args.len) die("--test-hang-end needs before-finals or after-finals", .{});
-            test_hang_end = std.meta.stringToEnum(session.HangEnd, std.mem.span(args[i])) orelse die("--test-hang-end: before-finals or after-finals", .{});
+            if (i >= args.len) die("--test-hang-end needs before-snapshots, before-finals or after-finals", .{});
+            test_hang_end = std.meta.stringToEnum(session.HangEnd, std.mem.span(args[i])) orelse die("--test-hang-end: before-snapshots, before-finals or after-finals", .{});
         } else if (std.mem.eql(u8, a, "--test-apt-config")) {
             @import("../testhooks.zig").check(a);
             i += 1;

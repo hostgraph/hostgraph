@@ -16,7 +16,10 @@
 # 4. a plain file changed after E (by the scenario, while the rollback
 #    waits for the supervisor): a conflict, skipped, exit 4;
 # 5. an access object (/etc/security/..., no PAM module reads it)
-#    changed after E: forced back.
+#    changed after E: forced back;
+# 6. hung before its end snapshots, an nft table added in a network
+#    namespace of its own: the rollback that killed the supervisor takes
+#    them (`end_snapshots`, taken_by=rollback), the table goes.
 source "$E2E/lib.sh"
 setup try-bound
 [ "$(cat /proc/1/comm)" = systemd ] || skip "try needs systemd as PID 1"
@@ -32,7 +35,7 @@ leg() {
     local name=$1 hang=$2 file=$3 cmd=$4 outside=$5 want_exit=$6 want=$7
     echo orig > "$file"
     rm -rf "$STATE"
-    "$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 2000 --test-hang-end "$hang" -- sh -c "$cmd" > "$S/t-$name.out" 2>&1 &
+    ${HG_NS:-} "$HG_BIN" try --checks none --state-dir "$STATE" --test-confirm-ms 2000 --test-hang-end "$hang" -- sh -c "$cmd" > "$S/t-$name.out" 2>&1 &
     TPID=$!
     local i=0
     until [ -d "$STATE/tx" ] && [ -n "$(ls "$STATE/tx")" ]; do i=$((i + 1)); [ $i -lt 100 ] || die "$name: no session"; sleep 0.1; done
@@ -103,6 +106,21 @@ leg after-finals after-finals "$F" "echo new > $F" 0 0 orig
 leg later-exec before-finals "$F" "echo new > $F; sleep 0.5; /bin/true" 0 0 orig
 leg plain-after-E before-finals "$F" "echo new > $F" 1 4 outside
 leg access-after-E before-finals "$SEC" "echo new > $SEC" 1 0 orig
+if command -v nft > /dev/null; then
+    # 6. In a namespace of its own (the watcher's unit joins the try's).
+    ip netns del hgtbound 2> /dev/null || true
+    ip netns add hgtbound
+    CLEANUP_HOOK="$CLEANUP_HOOK; ip netns del hgtbound 2> /dev/null; true"
+    HG_NS="nsenter --net=/run/netns/hgtbound"
+    leg snapshots before-snapshots "$F" "nft add table inet hgtbound && echo new > $F" 0 0 orig
+    grep -q "^taken_by=rollback$" "$STATE/tx/$TX/end_snapshots" || die "snapshots: end_snapshots: $(cat "$STATE/tx/$TX/end_snapshots" 2>&1)"
+    grep -q "^parts=units,sysctl,network$" "$STATE/tx/$TX/end_snapshots" || die "snapshots: parts: $(cat "$STATE/tx/$TX/end_snapshots")"
+    grep -q "hgtbound" "$STATE/tx/$TX/net/after.txt" || die "snapshots: net/after.txt lacks the table"
+    grep -q "its end snapshots (units,sysctl,network) were taken by this rollback at .*, after it stopped the session and killed its supervisor" "$S/j-snapshots.txt" || { cat "$S/j-snapshots.txt"; die "snapshots: the report"; }
+    ! ip netns exec hgtbound nft list table inet hgtbound > /dev/null 2>&1 || die "snapshots: the table is still there"
+    HG_NS=
+    ip netns del hgtbound
+fi
 grep -q "changed after the session's end" "$S/j-plain-after-E.txt" || { cat "$S/j-plain-after-E.txt"; die "plain-after-E: not a conflict after the session's end"; }
 rm -f "$SEC"
 echo "REPORT: leg  started  done (s after the deadline)  exit  E  file  | wanted: exit  file"

@@ -132,6 +132,16 @@ ENOSYS): what they still can is a unit through systemd's D-Bus and a
 write through a file already open; a unit changed that way after the
 snapshot is in no diff. `try-crash`.
 
+The deadline's rollback that kills a supervisor itself (it did not
+finish the session's end within 30 s, How late a deadline rollback can
+be) takes the snapshots the same way (`taken_by=rollback`), right after
+the kill and only when its stop emptied the session's cgroup: at E, with
+nothing of the session left to change anything. The watcher cannot (it
+is waiting for that rollback). The report: "its end snapshots (PARTS)
+were taken by this rollback at TS, after it stopped the session and
+killed its supervisor". `try-bound` leg 6 (`--test-hang-end
+before-snapshots`, an nft table in a namespace of the try's own).
+
 ## Health checks
 
 `try` runs health checks (phase 3 step 6, D16; `src/try/checks.zig`):

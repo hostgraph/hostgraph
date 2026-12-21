@@ -975,6 +975,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
 
     sys.close(listener);
     netl.drain(&handler);
+    if (opts.test_hang_end == .@"before-snapshots") hangForever("before its end snapshots");
     // Units at the end, before `finished`.
     meta.systemd_after = if (meta.systemd_before == null) snapshotUnits(gpa, &tx, &stats, "systemd-after.txt") else meta.systemd_before;
     meta.sysctl_after = if (meta.sysctl_before == null) snapshotSysctl(gpa, &tx, &stats, "sysctl-after.txt") else meta.sysctl_before;
@@ -1205,7 +1206,7 @@ fn writeValue(w: *json.W, v: @import("../view/jsonread.zig").Value) !void {
     }
 }
 
-pub const HangEnd = enum { none, @"before-finals", @"after-finals" };
+pub const HangEnd = enum { none, @"before-snapshots", @"before-finals", @"after-finals" };
 
 fn hangForever(where: []const u8) noreturn {
     sys.stderrPrint("hostgraph: test: session end hangs {s} (--test-hang-end)\n", .{where});
