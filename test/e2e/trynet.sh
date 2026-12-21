@@ -203,6 +203,10 @@ tn_down() {
     true
 }
 
+# The harness rule: a `try` is visible (try.jsonl, the armed and watcher
+# records) before its meta.json, which its session writes when it starts.
+# tn_newtx and tn_watching see it early; anything that reads its meta.json
+# waits for it (tn_root) or runs after the command has run.
 tn_newtx() { hg_newtx; }
 tn_unit() { echo "hostgraph-try-$(echo "$1" | tail -c 7).service"; }
 tn_wait() { # SECS WHAT CMD...: until CMD succeeds

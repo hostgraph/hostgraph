@@ -200,6 +200,34 @@ pub fn covers(l: Listen, s: sockdiag.Sock) bool {
 }
 
 /// The listeners no socket covers.
+/// The listeners without the IPv6 ones (a bare port stays: either
+/// family takes it).
+pub fn withoutV6(a: std.mem.Allocator, ls: []const Listen) ![]Listen {
+    var out: std.ArrayList(Listen) = .empty;
+    for (ls) |l| if (std.mem.findScalar(u8, l.addr, ':') == null) try out.append(a, l);
+    return out.items;
+}
+
+test withoutV6 {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const r = try withoutV6(arena.allocator(), &.{ parseListen("[::]:22").?, parseListen("0.0.0.0:22").?, parseListen("2222").? });
+    try t.expectEqual(@as(usize, 2), r.len);
+    try t.expectEqualStrings("0.0.0.0", r[0].addr);
+    try t.expectEqual(@as(u16, 2222), r[1].port);
+}
+
+/// The checker's network namespace can make an IPv6 socket (not with
+/// `ipv6.disable=1`: EAFNOSUPPORT).
+fn ipv6Available() bool {
+    const rc = linux.syscall3(.socket, 10, sys.SOCK_STREAM | sys.SOCK_CLOEXEC, 0);
+    const fd: isize = @bitCast(rc);
+    if (fd < 0) return linux.errno(rc) != .AFNOSUPPORT;
+    sys.close(@intCast(fd));
+    return true;
+}
+
 pub fn missing(a: std.mem.Allocator, ls: []const Listen, socks: []const sockdiag.Sock) ![]Listen {
     var out: std.ArrayList(Listen) = .empty;
     outer: for (ls) |l| {
@@ -421,6 +449,11 @@ fn sshRun(a: std.mem.Allocator, c: Config, phase: Phase, start_ports: []const u8
     if (ls.len == 0) ls = parseSshdT(a, t.out) catch &.{};
     if (ls.len == 0) return fail(a, "no port in the effective configuration", .{});
     const ports = portSet(a, ls) catch "";
+    // A kernel without IPv6 (`ipv6.disable=1`: no AF_INET6 socket) has
+    // no `[::]` to bind: sshd goes on with the others, so do we.
+    const no_v6 = !ipv6Available();
+    if (no_v6) ls = withoutV6(a, ls) catch ls;
+    if (ls.len == 0) return fail(a, "no IPv4 listener in the effective configuration, and this kernel has no IPv6", .{});
     const socks = sockdiag.listening(a) catch return fail(a, "the listening sockets cannot be read (sock_diag)", .{});
     const miss = missing(a, ls, socks) catch &.{};
     if (miss.len > 0) {
@@ -442,6 +475,7 @@ fn sshRun(a: std.mem.Allocator, c: Config, phase: Phase, start_ports: []const u8
             r.output = std.fmt.allocPrint(a, "banner probe on port {d}: {s}", .{ ls[0].port, why }) catch "banner probe failed";
         } else r.output = std.fmt.allocPrint(a, "ports {s}; banner on port {d}", .{ ports, ls[0].port }) catch "";
     } else r.output = std.fmt.allocPrint(a, "ports {s}", .{ports}) catch "";
+    if (no_v6 and r.ok) r.output = std.fmt.allocPrint(a, "{s} (no IPv6 in this kernel: IPv6 listeners not checked)", .{r.output}) catch r.output;
     return r;
 }
 

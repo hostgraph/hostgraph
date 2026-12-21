@@ -46,7 +46,8 @@ echo "3: try -- CMD without a terminal: runs"
 command -v tmux > /dev/null || { echo "4: no tmux: skipped"; echo "try-weak-shell: ok"; exit 0; }
 prev=$(newtx)
 $TM new-session -d -s w -x 200 -y 50 "SHELL=/bin/bash $HG_BIN try --checks none --state-dir $STATE --test-confirm-ms 3000 2> $S/4.err; sleep 3600"
-# A newer session with its meta.json (the directory comes first).
+# A newer `try` (its directory with try.jsonl; meta.json comes with the
+# session, after the watcher's record: nothing here reads it).
 newer() { [ "$(newtx)" != "$prev" ]; }
 waitfor 20 "4: no session" newer
 TX=$(newtx)

@@ -153,7 +153,11 @@ before-snapshots`, an nft table in a namespace of the try's own).
   `port`s on every address) has a listening socket (sock_diag in the
   checker's network namespace, no connection; a `[::]` socket takes
   IPv4 only when it is dual-stack, as sock_diag's `IPV6_V6ONLY` says:
-  sshd's own are not; a bare port is taken by either family). A port set other than
+  sshd's own are not; a bare port is taken by either family; on a
+  kernel without IPv6, `ipv6.disable=1`, where sshd cannot bind `[::]`
+  and goes on without it, the IPv6 listeners are not checked, and the
+  record says so: tested by a unit test only, as no test machine boots
+  without IPv6). A port set other than
   the start's is a notice, not a failure: "ssh now listens on 2299 (was
   22): confirm from a new login on 2299". The banner probe (a TCP
   connect to the first listener, loopback of its family for a wildcard,
