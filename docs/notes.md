@@ -2686,6 +2686,21 @@ only (`hg5-*`), removed after.
   and immaterial: `list-jobs | grep hg5` before the removal showed only
   hg5-early, though hg5-gone2's failed job proves one was queued.
 
+### A raw D-Bus call on /run/systemd/private in the same write as BEGIN (systemd 259)
+
+hg-sandbox, 2026-12-21, systemd 259.9-0ubuntu0.1, as root, no session
+involved. A client that connects to `/run/systemd/private`, authenticates
+(`\0AUTH EXTERNAL 30`, `OK ...`) and then sends `BEGIN\r\n` and a
+`StartUnit` method call in one `sendto` gets no reply, and PID 1 does
+nothing (no job, no journal line), for as long as the connection stays
+open and quiet. Closing the connection makes PID 1 act on it. With
+`BEGIN\r\n` sent alone and the call 0.2 s later, the reply (a job path)
+comes within ms, inside a session as outside it. So the call that arrives
+in the same read as BEGIN is seen only at the socket's next event.
+try-crash leg 3's `dbus.py` (a leftover that starts a unit after the
+supervisor died: only unfiltered calls) sends them apart; until then the
+leg failed with "the leftover did not start the unit" on every run.
+
 ### unmask --no-reload, then start (systemd 259, no reboot)
 
 hg-sandbox, 2026-12-19, a dummy unit in `/usr/local/lib/systemd/system`,

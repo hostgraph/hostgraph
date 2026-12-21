@@ -118,9 +118,11 @@ echo "3: confirm refused while a check fails; confirmed once it passes"
 
 # 4. `confirm --end` ends the root first, then a check fails: the refusal
 #    says the session has ended and when it is rolled back (a `max`
-#    clock, after its 1 min, gives the deadline while the command runs).
+#    clock, after its 1 min, gives the deadline while the command runs;
+#    --check-failures 1000: the watcher's own runs of the failing check
+#    do not decide check_failed in that minute).
 touch "$S/ok"
-"${T[@]}" --max-duration 1m --check "test -e $S/ok" -- sh -c "rm $S/ok; echo e4 > $E/f; sleep 100" > "$S/4.out" 2>&1 &
+"${T[@]}" --max-duration 1m --check-failures 1000 --check "test -e $S/ok" -- sh -c "rm $S/ok; echo e4 > $E/f; sleep 100" > "$S/4.out" 2>&1 &
 TP=$!
 tn_wait 20 "4: no change" grep -qx e4 "$E/f"
 TX=$(hg_newtx)

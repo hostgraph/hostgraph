@@ -92,7 +92,7 @@ crash_units_cleanup() {
     systemctl daemon-reload || true
     systemctl reset-failed $U.service > /dev/null 2>&1 || true
 }
-CLEANUP_HOOK='tn_disarm; crash_units_cleanup'
+CLEANUP_HOOK='tn_disarm; crash_units_cleanup; tn_down'
 mkdir -p $UD
 printf '[Service]\nExecStart=/bin/sleep 600\n' > $UD/$U.service
 systemctl daemon-reload
@@ -120,14 +120,39 @@ def call(member, args):
 msg = call("StartUnit", [unit, "replace"])
 auth = b"\0AUTH EXTERNAL " + str(os.getuid()).encode().hex().encode() + b"\r\n"
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+print("dbus.py: waiting", flush=True)
 while not os.path.exists(trig):
     time.sleep(0.1)
+print("dbus.py: triggered", flush=True)
 s.connect("/run/systemd/private")
 s.sendall(auth)
 assert s.recv(4096).startswith(b"OK"), "no auth"
-s.sendall(b"BEGIN\r\n" + msg)
-r = s.recv(4096)
-print("dbus.py: reply type", r[1] if len(r) > 1 else None, flush=True)
+# BEGIN alone first: PID 1 (sd-bus) does not see a message that came
+# in the same read as BEGIN until the socket's next event.
+s.sendall(b"BEGIN\r\n")
+time.sleep(0.2)
+s.sendall(msg)
+print("dbus.py: StartUnit sent", flush=True)
+# The reply (signals PID 1 broadcasts come first): a method return or
+# an error, by its reply serial.
+s.settimeout(5)
+buf = b""
+end = time.time() + 5
+try:
+    while time.time() < end:
+        while len(buf) >= 16:
+            blen, _, flen = struct.unpack_from("<III", buf, 4)
+            total = 16 + flen + ((-flen) % 8) + blen
+            if len(buf) < total:
+                break
+            m, buf = buf[:total], buf[total:]
+            if m[1] in (2, 3):
+                print("dbus.py: reply type", m[1], repr(m[16:16 + flen + ((-flen) % 8) + min(blen, 200)]), flush=True)
+                end = 0
+        if end:
+            buf += s.recv(65536)
+except Exception as e:
+    print("dbus.py: no reply:", e, flush=True)
 time.sleep(600)
 PY
 echo orig > "$F"
@@ -142,7 +167,12 @@ tn_wait 20 "3: no end snapshots" test -s "$STATE/tx/$TX/end_snapshots"
 grep -qx taken_by=watcher "$STATE/tx/$TX/end_snapshots" && grep -qx cgroup_empty=0 "$STATE/tx/$TX/end_snapshots" || die "3: end_snapshots: $(cat "$STATE/tx/$TX/end_snapshots")"
 ! grep -q "$U.service.*active running" "$STATE/tx/$TX/systemd-after.txt" || die "3: the watcher's snapshot has the unit active"
 touch "$TRIG"
-tn_wait 10 "3: the leftover did not start the unit" sh -c "[ \"\$(systemctl is-active $U.service)\" = active ]"
+i=0
+until [ "$(systemctl is-active $U.service)" = active ]; do
+    i=$((i + 1))
+    [ $i -lt 100 ] || { cat "$TN_DIR/c3.out"; die "3: the leftover did not start the unit"; }
+    sleep 0.1
+done
 grep -q '"type":"rolled_back"' "$STATE/tx/$TX/try.jsonl" && die "3: rolled back before the leftover's change"
 tn_wait 120 "3: not rolled back" grep -q '"type":"rolled_back"' "$STATE/tx/$TX/try.jsonl"
 [ "$(systemctl is-active $U.service)" != active ] || { tn_journal "$TX" | tail -30; die "3: the unit the leftover started is still active"; }
