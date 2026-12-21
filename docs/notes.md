@@ -3891,6 +3891,57 @@ confirmed once it passes), hg-u24 6.8 and 5.15, 2026-12-21
 18:26-18:47 UTC: try-check-fail, try-confirm and try-keepalive (5
 times) pass on both, leak clean; the machine ended on 6.8.
 
+### The end record: first runs (phase 3 step 7, Q1)
+
+The fix for the skipped second step (the session's end record, taken
+once before the first change; `docs/rollback.md` -> The session's end,
+`docs/events.md` -> The end record) at 101d17f:
+
+- `rb-end-record` on hg-u24 (6.8.0-151), 2026-12-21 20:40 UTC: pass,
+  leak clean. Legs: the two-step object with E (case stopped) and
+  without (case last_event), binary and rollback.sh, a conflict after
+  the session (exit 3, then `--force`), killed between the two steps and
+  resumed by `recover` and by `rollback.sh --pending`, and a resume of a
+  rollback started by the binary before the change (91cd5ba,
+  `hostgraph-old`, built by `test/remote.sh`): "taken at this resume".
+- `test/boot/end-record.sh` on hg-u24 (6.8.0-151), 20:41-20:44 UTC:
+  pass. Case 3 in the later boot: `bin` every step done; `sh` killed
+  between the steps, `rollback.sh --pending` read the binary's record
+  (not taken again); `crash` (sysrq b at after-rename:0): the early
+  part redid all 3 steps (the rename had not reached the disk), one
+  reboot (R2'), a clean boot, the late part finished it; all judged
+  from the record.
+- Step 7's try modes on hg-u24 (6.8.0-151) at 1052b28 (the crash check
+  adds `endrec=objects/ms`), 20:45-20:54 UTC: try-window,
+  try-window-random, try-pre-change, try-dec-confirmed, -expired,
+  -requested all ok (identical to the reference). The try-window
+  rollbacks judged 2282 objects. **The pass's time is not measured
+  yet:** the early part takes the record, the late part reads it and
+  writes meta.json `end_record.ms` 0. To do: the pass's time in the
+  record file's head, kept by later runs; then the number here, with
+  its bounds (B's 60 s, the early part's 75 s).
+- The hg-sandbox full suite started at 101d17f is not a result: the
+  worktree moved to 1052b28 while it ran.
+
+### /run/sshd put back restarts the host's ssh.service (Q2, stopped)
+
+`rb-run-login` leg 3 (uncommitted tree, hg-deb13, 6.12.118, 2026-12-21
+20:49 UTC): the session removed the test sshd's /run/sshd in a private
+mount namespace (a transient unit with TemporaryFileSystem=/run, the
+session and rollbacks through `nsenter -m`); a person's rollback put it
+back, and the unit step's restart rule (`src/units/rb.zig` `affected`:
+a restored path under a service's `*Directory=`, ExecStart paths,
+EnvironmentFile) restarted every active service naming /run/sshd: the
+host's `ssh.service` (`RuntimeDirectory=sshd`) and the test unit (its
+ExecStart names /run/sshd; the restart gave it a new private /run). The
+host's sshd came back by itself, connections survived. A private /run
+does not isolate a rollback from the host's units. Before /run/sshd was
+run-config it was never restored, so the rule never fired. Proposed:
+`RuntimeDirectory=` never triggers a restart (systemd makes it at the
+unit's start, sshd checks /run/sshd per connection); the test unit
+starts through a script so its ExecStart names no /run path. Waits
+for the maintainer.
+
 ## Known gaps
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no

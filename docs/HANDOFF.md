@@ -2,137 +2,152 @@
 
 ## Phase
 
-Phase 3: steps 1–6 are done and accepted. Step 7 (crash tests) is built.
-It waits for the design answer on the skipped second step (Does not
-work, first item): the fix comes first, then the full run on four
-targets. v0.1.0-alpha.1 is published on GitHub by the maintainer; its
-tag stays where it is.
+Phase 3: steps 1–6 are done and accepted. Step 7 (crash tests) is
+built. Its blocker, the skipped second step, is fixed and committed (the
+end record). Q2 (/run login paths, D15 as one rule) is half-built,
+uncommitted, and stopped on a surprise that needs the maintainer
+(Questions, first item). v0.1.0-alpha.1 is published on GitHub by the
+maintainer; its tag stays where it is. This clone has no remote: never
+add one or push.
 
 ## Works
 
-- Phases 1 and 2 and steps 1–4 as documented (`docs/events.md`,
-  `docs/rollback.md`, `docs/path-classes.md`). Test hooks exist only in
-  `-Dtest-hooks` builds: every `--test-*` option is listed in
-  `src/testhooks.zig` (`options`, a unit test checks the list against
-  the parsers), and a build without hooks refuses each one (exit 2).
-- The boot split (R1–R5, R2'), D24, hard links of one file: see
-  `docs/rollback.md` and `docs/notes.md` -> The boot split.
-- **`try`** (`docs/try.md`):
-  - arming: meta.json (`arming`) exists before try.jsonl and the armed
-    marker. A session's tx dir appears with its meta.json (made as
-    `tx/.<txid>`). `list` shows `arming`; `confirm` and `rollback`
-    refuse while it lasts (`try-no-watcher` leg 2);
-  - the watcher, the loss signals (D13) and the clocks;
-  - `confirm`, the decision, a person's rollback (`requested`), B's 60 s
-    bound, the session's end E, armed markers at boot, the deferral lines;
-  - D15's three outcomes: older, within the margin, newer (unit-tested
-    in `src/try/login.zig`). Record-only events do not move the last
-    change, except class `runtime` (`/run/nologin`, `/run/sshd`):
-    `docs/try.md`, unit test in `src/cmd/confirm.zig`;
-  - a failing check at `confirm` refuses with "rolled back at TS unless
-    confirmed, or sooner if CHECK keeps failing (K of N in a row)", also
-    after `confirm --end` (`try-check-fail` legs 3 and 4; leg 4 then
-    sees the watcher's `check_failed` before the deadline).
-- **End snapshots**: whoever establishes E takes them at E. The
-  watcher's snapshot stands only if the cgroup was already empty; the
-  rollback that empties it takes them again and says so (`try-crash`
-  leg 3).
-- **Health checks** (step 6): `ssh`, `units`, `--check CMD`
-  (`docs/try.md` -> Health checks). Scenarios: `try-check-pre`,
-  `try-check-fail`, `try-check-ssh`.
-- **Step 7 harness** (`test/crash/node.sh`, `rollback-crash.sh`,
-  `CRASH_STEP7`, `CRASH_MAXCOPY`): modes try-window(-random),
-  try-pre-change, try-rb-*, try-nobin-rb-*, try-dec-confirmed /
-  -expired / -requested, boot-*; hooks in `docs/rollback.md` ->
-  Failpoints. Shake-down on hg-sandbox, one iteration each, at a commit
-  (`docs/notes.md` -> Step 7: shake-down): every try-rb-*,
-  try-nobin-rb-after-rename, every boot-*, the pkg-* and nobin
-  failpoints under `CRASH_MAXCOPY` ok. Under `CRASH_MAXCOPY`, 1.0 is
-  installed before the session, so big.bin comes from the kept .deb.
-- **Results:** `docs/notes.md` -> `try` (every matrix with its commit).
+- Phases 1 and 2 and phase 3 steps 1–6 as documented (`docs/events.md`,
+  `docs/rollback.md`, `docs/path-classes.md`, `docs/try.md`). Test
+  hooks only in `-Dtest-hooks` builds (`src/testhooks.zig`).
+- **The end record** (committed; `src/rollback/endrec.zig`,
+  `docs/events.md` -> The end record, `docs/rollback.md` -> The
+  session's end): a session without `final` events gets its end state
+  taken once by the rollback before its first change, in
+  `<rollback tx>/end_record` (a standalone `rollback.sh`:
+  `<script>.end_record`). Per judged object: its state (stat fields,
+  xattrs hash, flags; no content hash), or changed after E, or missing.
+  Every step is judged by the same function as with `final` events,
+  with the record in the final's place: no ctime at run time. A resume,
+  `rollback.sh --pending` and a rerun of `rollback.sh` read it; an
+  unusable record refuses (exit 2); a failed write: nothing changed,
+  exit 1 (stops table row in `docs/rollback.md`). A resume of a rollback
+  started without one: objects with a WAL entry count as the session's,
+  the rest judged by time, then the record is written (meta.json
+  `end_record.at_resume`). Invariant 5 in CLAUDE.md says `rollback.sh`
+  may write such judgments.
+- Its evidence (`docs/notes.md` -> The end record: first runs):
+  `rb-end-record` and the reboot test `test/boot/end-record.sh` (case 3,
+  a sysrq crash between the steps, boot units) pass on hg-u24; step 7's
+  try-window, try-window-random, try-pre-change, try-dec-* crash modes
+  all ok on hg-u24.
+- `test/remote.sh` also builds the binary of the commit before the end
+  record (`hostgraph-old`, cached in `~/.cache/hostgraph-old/`) for
+  rb-end-record's resume leg.
+- Step 7 harness: `test/crash/node.sh`, `rollback-crash.sh`
+  (`CRASH_STEP7`, `CRASH_MAXCOPY`); the check's result line has
+  `endrec=objects/ms`.
+- Results of earlier steps: `docs/notes.md` -> `try`, Step 7 sections.
 
 ## Does not work
 
-Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
-`docs/try.md` -> Limits.
+Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
+Limits; `docs/try.md` -> Limits.
 
-- **A rollback of a session without `final` events skips the second step
-  on an object.** The rollback's own first step (a move back) changes
-  its ctime; the next step is judged again by ctime against E or the
-  last event and skipped as changed after the session (exit 4). Covers a
-  crashed `trace` or `try`, a dead supervisor, the boot. In
-  v0.1.0-alpha.1 (its release binary and rollback.sh run:
-  `docs/releases/v0.2.0.md` -> Known problems). With `final` events the
-  steps are judged by state, not affected (`docs/notes.md` -> The
-  skipped second step). Not fixed: design answer pending.
-- A `/run/nologin` the session creates is never removed by a rollback
-  (class `runtime`, record-only, not an access object). It blocks
-  non-root logins until the next boot (Questions).
-- An armed `try` at boot without a working binary is not rolled back.
-  It is accepted for 3a (option (a)); the reason is in `docs/try.md` ->
-  Limits. It is a design question for the review before v0.2.0.
-- The ssh check's no-IPv6 path has only a unit test, unverified at a
-  real boot (`docs/try.md` -> Limits -> A host without IPv6).
+- **The end record's pass time is not measured.** meta.json
+  `end_record.ms` is 0 after a boot rollback: the early part takes the
+  record, the late part reads it and rewrites meta.json. Fix: put the
+  pass's time in the record file's head and keep it.
+- **A rollback that puts back /run/sshd restarts the host's
+  ssh.service** (only with the uncommitted Q2 change; `docs/notes.md`
+  -> /run/sshd put back restarts the host's ssh.service). Cause: the
+  restart rule in `src/units/rb.zig` `affected` (`RuntimeDirectory=`).
+- In the committed code, a `/run/nologin` the session creates is never
+  removed (class `runtime`); D15 counts `runtime` events. Q2 changes both
+  (Half-done).
+- An armed `try` at boot without a working binary is not rolled back
+  (accepted for 3a, design review before v0.2.0).
+- The ssh check's no-IPv6 path is verified only by a unit test (Q3,
+  step 8).
 - Derived files over the copy limit are not rewritten after a package
-  file is put back from its `.deb`.
-- A file name the log never mentions is not linked again.
-- A rollback finished by `rollback.sh` cannot be rolled back.
-- Not rolled back: kernel modules, mounts, tc qdiscs.
+  file is put back from its `.deb`; a file name the log never mentions
+  is not linked again; a rollback finished by `rollback.sh` cannot be
+  rolled back; kernel modules, mounts, tc qdiscs are not rolled back.
 - E: a boot in which no rollback ran counts as the session's.
 - A supervisor that survives SIGKILL defers the deadline's rollback; no
-  scenario covers it.
-- A health-check run blocks the watcher's loop (bounded: `docs/try.md`
-  -> How late a deadline rollback can be).
-- The banner probe counts toward OpenSSH's `PerSourcePenalties`.
-- A real outage during keystroke chaff is seen by unacked output (90 s),
-  not keepalive.
+  scenario covers it. A health-check run blocks the watcher's loop
+  (bounded). The banner probe counts toward OpenSSH's
+  `PerSourcePenalties`. A real outage during keystroke chaff is seen by
+  unacked output (90 s), not keepalive.
 
 ## Half-done
 
-- Step 7: try-window and try-window-random wait for the fix (try-window
-  failed on it). The modes that ran before the commits that hold them
-  (try-pre-change, try-dec-*) are owed again at a commit; the full run
-  on four targets waits for the fix.
-- The review transcript (`docs/phases/`: a `try` confirmed, one expired,
-  one ended by a failed check, on hg-sandbox): at step 7's final commit.
+Uncommitted (Q2), on top of the last commit:
+
+- `src/pathclass.zig`: `run_config_login` (`/run/nologin`,
+  `/var/run/nologin`, `/run/sshd`, `/var/run/sshd`) are `run-config`;
+  the same paths are access objects (sshd: `/run/sshd/**`; login
+  control: `/run/nologin`). Unit tests updated.
+- `src/cmd/confirm.zig`: D15 is one rule: any record-only event is
+  skipped (`recordOnly`, was `neverAffectsLogin` with a `runtime`
+  exception); unit test rewritten.
+- Docs: `docs/path-classes.md` (tables, the list of other /run paths
+  sshd, PAM and login read, none added), `docs/try.md` (D15 text),
+  `docs/phases/phase-3.md` (D15 wording).
+- `test/e2e/scenarios/try-confirm-daemon.sh` (new): passes on hg-deb13
+  in the dev loop (not a result).
+- `test/e2e/scenarios/rb-run-login.sh` (new): legs 1 (/run/nologin,
+  `nobody` refused, root in, rollback) and 2 (changed after: a person
+  stops, unattended forces) pass on hg-deb13 in the dev loop; leg 3
+  (/run/sshd) fails and restarted the host's ssh.service. Do not run it
+  again before the maintainer's answer.
+- `zig build test` passes on this tree.
+
+Also open: the release note `docs/releases/v0.2.0.md` still lists the
+skipped second step under Known problems; it moves to Fixes once the
+matrix is green at the commit with the fix. The review transcript
+(`docs/phases/`) is due at step 7's final commit.
 
 ## Next
 
-1. The design answer for the skipped second step, then the fix in the
-   binary and `rollback.sh`, an e2e scenario with the two-step object
-   (with E and without, binary and rollback.sh, killed between the two
-   steps and resumed, across a reboot), try-window ok.
-2. The matrix, then step 7 in full on the four targets.
-3. The transcript, at the final commit of step 7.
-4. Step 8 (the 3a Goal, risky) onward, per `docs/phases/phase-3.md`.
+1. The maintainer's answer on the restart rule (Questions). Then fix it,
+   change rb-run-login's test unit to start through a script (its
+   ExecStart then names no /run path), run the Q2 scenarios, commit.
+2. The end record's pass time kept in the record file; measure it on
+   the crash workload (try-window: 2282 objects); the number in
+   `docs/notes.md` with its bounds (B's 60 s, the early part's 75 s).
+3. `test/remote.sh all` from `/home/dev/hg-matrix` detached at the
+   commit (do not move that worktree while a run uses it); then the
+   release note entry to Fixes.
+4. Step 7 in full on the four targets (`test/crash/rollback-crash.sh
+   all`, defaults).
+5. The transcript at step 7's final commit; HANDOFF and notes.
+6. Step 8 (the 3a Goal, risky), per `docs/phases/phase-3.md`, with Q3.
 
 ## Questions
 
-- The skipped second step: the design (the rollback takes the missing
-  end record once, before its first change) and the points raised in
-  the report: the record is not the session's `final` (it changes the
-  plan), a resume without it, its write failing, its cost before the
-  first change (hashing every object, inside the 60 s bound and the
-  early part's 75 s), and a standalone `rollback.sh` that writes
-  verdicts (invariant 5 says it keeps no log).
-- `/run/nologin`: class `run-config` and an access object (restored in
-  the session's boot, forced unattended)?
+- **The restart rule and /run/sshd.** Proposed: `RuntimeDirectory=`
+  never triggers a restart (systemd makes it at the unit's start; sshd
+  checks /run/sshd per connection; nothing else under a runtime
+  directory is restored). Or another rule for the ssh units.
+- Q3, decided, not yet in the docs: the no-IPv6 boot on hg-u24 is
+  reopened at step 8, with the maintainer at the panel: one additive
+  GRUB entry booted once, the saved default untouched; before it, show
+  the diff of grub.cfg and `grub-editenv list`. It waits for its own go.
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
 
 ## Run
 
-From `/home/dev/hostgraph` on the driver server (no remote; the
-maintainer pushes):
+From `/home/dev/hostgraph` on the driver server:
 
 ```
 zig build && zig build test
-test/remote.sh hg-sandbox [scenario...]   # e2e + leak check
-test/remote.sh all                        # whole matrix (from /home/dev/hg-matrix, detached at the commit)
-CRASH_STEP7="try-window" test/crash/rollback-crash.sh hg-sandbox 0 0 0   # crashes the machine
-ssh hg-sandbox bash /root/hostgraph/test/boot/split.sh arm CASE   # CASE incl. try; then ready, check, cleanup
+test/remote.sh hg-sandbox [scenario...]   # e2e + leak check (dev loop)
+test/remote.sh all                        # whole matrix: from /home/dev/hg-matrix, detached at the commit
+CRASH_STEP7="try-window" test/crash/rollback-crash.sh hg-u24 0 0 0   # crashes the machine
+ssh hg-u24 bash /root/hostgraph/test/boot/end-record.sh prepare     # then reboot, booted, later, ready, check, cleanup
 ```
 
-Risky runs must be recoverable by a power cycle (no console):
-`docs/phases/phase-3.md` -> Risky work.
+Standing rules: every risky run recoverable by a panel power cycle (no
+console); the host's sshd and network are never the subject (use the
+test sshd); stop at the first surprise and report; a result names its
+commit, and a run during which the tree changed is not one; times for
+the maintainer in Europe/Helsinki. Details: `docs/phases/phase-3.md` ->
+Risky work.
