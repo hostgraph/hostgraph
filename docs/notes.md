@@ -3849,6 +3849,11 @@ alone, or to the session's i/a bits alone, is not seen by the step
 Directory times are already decided once, persisted and reused, which
 is the shape the proposal asks for.
 
+Run: the same two-step object in a session that ends normally (`mv a
+b; setxattr b user.x`, 4 `final` events), hg-sandbox at 7c8bf44,
+2026-12-21 18:27 UTC: `hostgraph rollback` and `rollback.sh` each "3
+steps done, 0 skipped", exit 0; `a` back without `user.x`.
+
 `has_final` also changes the plan, not only the verdicts
 (`plan.zig` `eligible`: created directories; the end note;
 rollback.sh's `HAS_FINAL`). A record the rollback takes cannot pose as

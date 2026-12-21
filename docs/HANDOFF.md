@@ -111,7 +111,10 @@ Full list: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 - The skipped second step: the design (the rollback takes the missing
   end record once, before its first change) and the points raised in
   the report: the record is not the session's `final` (it changes the
-  plan), a resume without it, its write failing.
+  plan), a resume without it, its write failing, its cost before the
+  first change (hashing every object, inside the 60 s bound and the
+  early part's 75 s), and a standalone `rollback.sh` that writes
+  verdicts (invariant 5 says it keeps no log).
 - `/run/nologin`: class `run-config` and an access object (restored in
   the session's boot, forced unattended)?
 - Whether the hash of an unsaved original should be recorded at capture
