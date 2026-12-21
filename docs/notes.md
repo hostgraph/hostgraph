@@ -3751,7 +3751,7 @@ changed during the run). Log: `test/crash/logs/20261221T133820Z-412765`.
     the session's last event (ctime 14:51:15)": exit 4, `a` keeps
     `user.x`. So the last-event branch (D4, phase 2) has it too; the
     tag v0.1.0-alpha.1 has the same rule and the same run-time
-    re-judging (code read, its binary not run).
+    re-judging (its binary run, below).
   Reached when a session has no `final` events (a crashed session, a
   dead supervisor) and an object has more than one plan step: the run
   re-judges each step on the live host, where the rollback's own
@@ -3760,7 +3760,23 @@ changed during the run). Log: `test/crash/logs/20261221T133820Z-412765`.
   try-boot pass because their objects have one step each; the
   try-window reference had its supervisor alive (`final` events after
   the stop). `rollback.sh` has the same rule (`script.sh`,
-  `changed_after`): not run.
+  `changed_after`).
+  Run with the v0.1.0-alpha.1 release binary (the tarball in
+  `zig-out/release`, SHA256SUMS `de3730c8...`, binary `67e16f61...`)
+  and with d85368a, on hg-u24 (Ubuntu 24.04, 6.8), 2026-12-21
+  16:55-16:56 UTC (18:55 Helsinki): a `trace` session `mv a b;
+  setxattr b user.x; sleep 1; sleep 3`, the supervisor killed during
+  the last sleep, the cgroup empty by itself (no E; the last event,
+  the second sleep's exec, about 1 s after the xattr). Each binary,
+  then the `rollback.sh` it writes (`rollback TX --script`): the dry
+  run says "3 to do, 0 conflicts"; the run moves `b` back to `a` and
+  skips the restore, "[SKIPPED: changed after the session's last
+  event (ctime ...)]", exit 4; `a` keeps `user.x`. Four runs, the same
+  result. d85368a with E (a leftover `sleep 600`, the rollback's
+  stop): the same skip, "changed after the session's end ... (this
+  rollback emptied the session's cgroup)", exit 4. alpha.1 has no
+  stop of leftovers (no E), so only the last-event case applies to
+  it. The e2e scenario for the fix will carry the same steps.
   Not fixed: it changes how a step's condition is judged (invariant 5);
   a design answer first.
 

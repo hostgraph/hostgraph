@@ -11,7 +11,8 @@
 # 3. A check that fails at confirm: nothing confirmed, the clock runs; it
 #    passes again, confirm keeps the change.
 # 4. The same after `confirm --end` ended the root: the refusal says the
-#    session has ended and when it is rolled back.
+#    session has ended and when it is rolled back, or sooner (the check's
+#    name, K of N in a row); the watcher's check then rolls it back.
 # timeout: 600
 source "$E2E/lib.sh"
 setup try-check-fail
@@ -108,7 +109,7 @@ TX=$(hg_newtx)
 rc=0
 "$HG_BIN" confirm --state-dir "$STATE" --from-any "$TX" > "$S/3c.out" 2>&1 || rc=$?
 [ $rc = 2 ] || { cat "$S/3c.out"; die "3: confirm exit $rc"; }
-grep -q "a check fails (test -e $S/ok (exit 1)): nothing was confirmed; the clock keeps running" "$S/3c.out" || { cat "$S/3c.out"; die "3: confirm's message"; }
+grep -q "a check fails (test -e $S/ok (exit 1)): nothing was confirmed; the clock keeps running: rolled back at [0-9:]* UTC (in [0-9]* s) unless confirmed, or sooner if test -e $S/ok keeps failing ([01] of 3 in a row)$" "$S/3c.out" || { cat "$S/3c.out"; die "3: confirm's message"; }
 [ ! -e "$STATE/tx/$TX/decision" ] || die "3: a decision"
 touch "$S/ok"
 "$HG_BIN" confirm --state-dir "$STATE" --from-any "$TX" > "$S/3d.out" 2>&1 || { cat "$S/3d.out"; die "3: confirm after"; }
@@ -118,11 +119,13 @@ echo "3: confirm refused while a check fails; confirmed once it passes"
 
 # 4. `confirm --end` ends the root first, then a check fails: the refusal
 #    says the session has ended and when it is rolled back (a `max`
-#    clock, after its 1 min, gives the deadline while the command runs;
-#    --check-failures 1000: the watcher's own runs of the failing check
-#    do not decide check_failed in that minute).
+#    clock, after its 1 min, gives the deadline while the command runs),
+#    or sooner, with the check's name and the watcher's failures in a row
+#    (0 or 1 of 3: confirm runs right after the clock starts; its own run
+#    does not count). Then the watcher's runs of the failing check decide
+#    `check_failed` before the deadline, as the refusal said.
 touch "$S/ok"
-"${T[@]}" --max-duration 1m --check-failures 1000 --check "test -e $S/ok" -- sh -c "rm $S/ok; echo e4 > $E/f; sleep 100" > "$S/4.out" 2>&1 &
+"${T[@]}" --max-duration 1m --check "test -e $S/ok" -- sh -c "rm $S/ok; echo e4 > $E/f; sleep 100" > "$S/4.out" 2>&1 &
 TP=$!
 tn_wait 20 "4: no change" grep -qx e4 "$E/f"
 TX=$(hg_newtx)
@@ -130,11 +133,21 @@ tn_wait 80 "4: no max clock" grep -q '"type":"clock".*"source":"max"' "$STATE/tx
 rc=0
 "$HG_BIN" confirm --state-dir "$STATE" --from-any --end "$TX" > "$S/4c.out" 2>&1 || rc=$?
 [ $rc = 2 ] || { cat "$S/4c.out"; die "4: confirm exit $rc"; }
-grep -q "a check fails (test -e $S/ok (exit 1)): nothing was confirmed. The session has ended (this confirm ended its root, pid [0-9]*); it is rolled back at [0-9:]* UTC (in [0-9]* s) unless confirmed: confirm again once the check passes" "$S/4c.out" || { cat "$S/4c.out"; die "4: confirm's message"; }
-[ ! -e "$STATE/tx/$TX/decision" ] || die "4: a decision"
+grep -q "a check fails (test -e $S/ok (exit 1)): nothing was confirmed. The session has ended (this confirm ended its root, pid [0-9]*); it is rolled back at [0-9:]* UTC (in [0-9]* s) unless confirmed, or sooner if test -e $S/ok keeps failing ([01] of 3 in a row): confirm again once the check passes$" "$S/4c.out" || { cat "$S/4c.out"; die "4: confirm's message"; }
+tn_wait 60 "4: not rolled back" rolled
+python3 - "$STATE/tx/$TX" "test -e $S/ok" <<'EOF2' || die "4: verdict"
+import json, sys
+d, check = sys.argv[1:]
+dec = dict(l.split("=", 1) for l in open(d + "/decision").read().splitlines())
+assert dec["kind"] == "check_failed" and dec["by"] == "watcher", dec
+recs = [json.loads(l) for l in open(d + "/try.jsonl")]
+cf = [r for r in recs if r["type"] == "check_failed"]
+assert len(cf) == 1 and cf[0]["check"] == check and cf[0]["failures"] == 3, cf
+assert not [r for r in recs if r["type"] == "expired"], "expired"
+rb = [r for r in recs if r["type"] == "rolled_back"]
+assert rb and rb[-1]["exit_code"] == 0, rb
+EOF2
 wait $TP || true
-touch "$S/ok"
-"$HG_BIN" confirm --state-dir "$STATE" --from-any "$TX" > "$S/4d.out" 2>&1 || { cat "$S/4d.out"; die "4: confirm after"; }
-grep -q "^kind=confirmed$" "$STATE/tx/$TX/decision" || die "4: not confirmed"
-echo "4: confirm --end, then a failing check: the session has ended, rolled back at its deadline unless confirmed"
+[ "$(cat "$E/f")" = kept ] || die "4: the change is still there"
+echo "4: confirm --end, then a failing check: the session has ended, rolled back at its deadline unless confirmed, or sooner (K of 3); the watcher's check rolled it back before the deadline"
 echo "try-check-fail: ok"

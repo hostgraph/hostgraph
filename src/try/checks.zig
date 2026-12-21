@@ -29,6 +29,7 @@ const sys = @import("../linux/sys.zig");
 const sockdiag = @import("../linux/sockdiag.zig");
 const systemd = @import("../units/systemd.zig");
 const record = @import("record.zig");
+const jsonread = @import("../view/jsonread.zig");
 
 pub const INTERVAL_MS: u64 = 10_000;
 pub const CMD_TIMEOUT_MS: u64 = 10_000;
@@ -702,6 +703,48 @@ pub fn recordAll(a: std.mem.Allocator, txdir: []const u8, phase: Phase, rs: []co
             _ = record.append(a, txdir, .notice, g, false) catch {};
         }
     }
+}
+
+/// The watcher's failures in a row of check `name`, from the record
+/// (`check` records of its runs: `start`, `interval`; `confirm`'s runs do
+/// not count, as for the watcher's own counter).
+pub fn inARow(recs: []const jsonread.Value, name: []const u8) u32 {
+    var n: u32 = 0;
+    for (recs) |v| {
+        if (!std.mem.eql(u8, jsonread.Value.str(v.get("type")) orelse "", "check")) continue;
+        if (!std.mem.eql(u8, jsonread.Value.str(v.get("name")) orelse "", name)) continue;
+        const ph = jsonread.Value.str(v.get("phase")) orelse "";
+        if (!std.mem.eql(u8, ph, "start") and !std.mem.eql(u8, ph, "interval")) continue;
+        n = if (jsonread.Value.boolean(v.get("ok"))) 0 else n + 1;
+    }
+    return n;
+}
+
+test inARow {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const body =
+        \\{"v":1,"seq":0,"type":"check","name":"ssh","phase":"before","ok":false}
+        \\{"v":1,"seq":1,"type":"check","name":"ssh","phase":"start","ok":false}
+        \\{"v":1,"seq":2,"type":"check","name":"units","phase":"start","ok":false}
+        \\{"v":1,"seq":3,"type":"check","name":"ssh","phase":"interval","ok":true}
+        \\{"v":1,"seq":4,"type":"check","name":"ssh","phase":"interval","ok":false}
+        \\{"v":1,"seq":5,"type":"check","name":"ssh","phase":"confirm","ok":false}
+        \\{"v":1,"seq":6,"type":"check","name":"ssh","phase":"interval","ok":false}
+        \\
+    ;
+    const recs = try record.parseAll(arena.allocator(), body);
+    try t.expectEqual(@as(u32, 2), inARow(recs, "ssh"));
+    try t.expectEqual(@as(u32, 1), inARow(recs, "units"));
+    try t.expectEqual(@as(u32, 0), inARow(recs, "cmd"));
+    try t.expectEqual(@as(u32, 0), inARow(recs[0..4], "ssh"));
+}
+
+/// The name of the first failing result.
+pub fn firstFailingName(rs: []const Result) ?[]const u8 {
+    for (rs) |r| if (!r.ok) return r.name;
+    return null;
 }
 
 /// `exit N`, or for a command that did not finish `killed after 10 s`

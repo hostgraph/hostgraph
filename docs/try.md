@@ -131,8 +131,13 @@ check that fails then refuses with the session already ended; the
 refusal says so and when it is rolled back: "a check fails (...):
 nothing was confirmed. The session has ended (this confirm ended its
 root, pid N); it is rolled back at HH:MM:SS UTC (in N s) unless
-confirmed: confirm again once the check passes". The deadline does not
-move: the root's exit keeps the earliest start (`try-check-fail` leg 4).
+confirmed, or sooner if CHECK keeps failing (K of N in a row): confirm
+again once the check passes". The deadline does not move: the root's
+exit keeps the earliest start. "Or sooner": the watcher keeps running
+the checks, and N failures in a row of its runs (`--check-failures`)
+roll the `try` back before the deadline; K is its count so far, from
+try.jsonl (`try-check-fail` leg 4: the refusal, then the watcher's
+`check_failed` before the deadline).
 
 The last-change rule of the login (D15) has three outcomes
 (`src/try/login.zig` `order`). The connection's per-connection sshd
@@ -225,7 +230,7 @@ network's changes are known, D18 for `try`). Scenarios:
   kernel without IPv6, `ipv6.disable=1`, where sshd cannot bind `[::]`
   and goes on without it, the IPv6 listeners are not checked, and the
   record says so: tested by a unit test only, as no test machine boots
-  without IPv6). A port set other than
+  without IPv6; Limits -> A host without IPv6). A port set other than
   the start's is a notice, not a failure: "ssh now listens on 2299 (was
   22): confirm from a new login on 2299". The banner probe (a TCP
   connect to the first listener, loopback of its family for a wildcard,
@@ -264,8 +269,10 @@ When they run:
 3. **At `confirm`**, after the root ended, before the decision: every
    check must pass, the banner probe included; one that fails refuses
    ("a check fails (...): nothing was confirmed; the clock keeps
-   running: rolled back at HH:MM:SS UTC (in N s) unless confirmed",
-   exit 2; after `confirm --end`, see above). These runs do not count toward the watcher's
+   running: rolled back at HH:MM:SS UTC (in N s) unless confirmed, or
+   sooner if CHECK keeps failing (K of N in a row)", exit 2; CHECK is
+   the first failing check, K the watcher's failures of it in a row;
+   after `confirm --end`, see above). These runs do not count toward the watcher's
    failures. `confirm` runs them in the session's network namespace (it
    joins the marker's `netns`; one that is gone leaves its own, and it
    says so).
@@ -385,6 +392,19 @@ asks PID 1 to start runs outside the session and outside the guard. So
 does anything the session leaves for a later boot (a timer, cloud-init).
 The gap is a design question for the review before v0.2.0
 (`docs/notes.md`).
+
+### A host without IPv6
+
+The `ssh` check on a kernel booted with `ipv6.disable=1` (the IPv6
+listeners not checked, the record says so; Health checks) is tested by
+a unit test only, not at a real boot: unverified. No test machine boots
+without IPv6, and making one would mean a GRUB change or a change to
+the host's sshd. On such a host the stock Ubuntu `ssh.socket`
+(`ListenStream=[::]:22` beside `0.0.0.0:22`) does not start: systemd
+fails a socket unit when one of its listeners cannot be opened (read in
+systemd v255's `socket.c`, not seen at a boot). So a host that boots
+without IPv6 and accepts SSH has changed its `ssh.socket` already, or
+runs sshd without socket activation.
 
 ### How late a deadline rollback can be
 

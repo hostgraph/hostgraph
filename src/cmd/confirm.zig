@@ -463,9 +463,14 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
                 const at = @as(i128, nw.sec) * std.time.ns_per_s + nw.nsec + left;
                 break :blk std.fmt.allocPrint(a, "{s} (in {d} s)", .{ hms(&db, at), @max(0, @divFloor(left, std.time.ns_per_s)) }) catch "at its deadline";
             } else "at its deadline";
+            // Or sooner: the watcher's runs of the failing check, N in a
+            // row roll it back (this run does not count).
+            const name = checks.firstFailingName(rs).?;
+            const now = record.readAll(a, txdir) catch &.{};
+            const sooner = std.fmt.allocPrint(a, "or sooner if {s} keeps failing ({d} of {d} in a row)", .{ name, checks.inARow(now, name), l.config.failures }) catch "or sooner if it keeps failing";
             if (ended_root) |r|
-                return refuse("a check fails ({s}): nothing was confirmed. The session has ended (this confirm ended its root, pid {d}); it is rolled back at {s} unless confirmed: confirm again once the check passes", .{ why, r, when });
-            return refuse("a check fails ({s}): nothing was confirmed; the clock keeps running: rolled back at {s} unless confirmed", .{ why, when });
+                return refuse("a check fails ({s}): nothing was confirmed. The session has ended (this confirm ended its root, pid {d}); it is rolled back at {s} unless confirmed, {s}: confirm again once the check passes", .{ why, r, when, sooner });
+            return refuse("a check fails ({s}): nothing was confirmed; the clock keeps running: rolled back at {s} unless confirmed, {s}", .{ why, when, sooner });
         }
         const names = l.config.names(a) catch &.{};
         sys.stderrPrint("hostgraph: checks: {s}: passed.\n", .{std.mem.join(a, ", ", names) catch ""});
