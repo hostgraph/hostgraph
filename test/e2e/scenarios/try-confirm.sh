@@ -30,7 +30,10 @@ tn_bg run1 "$TN_TRY --state-dir $STATE --test-confirm-ms 20000 -- sh -c 'echo ne
 tn_wait 10 "1: no change" grep -qx new "$F"
 TX=$(tn_newtx)
 # The second connection: after the change, before the exit; confirm runs
-# on it after the exit (the clock started).
+# on it after the exit (the clock started). Not within D15's window of
+# the change (20 ms + 10 ms of /proc start ticks: "too close to tell",
+# by design; hg-u24 at bbba7ba met it, 26 ms).
+sleep 0.2
 tn_bg c1 "sleep 4; $CF $TX"
 wait "$(cat "$TN_DIR/c1.pid")" || { cat "$TN_DIR/c1.out"; die "1: confirm refused"; }
 grep -q "confirmed" "$TN_DIR/c1.out" || { cat "$TN_DIR/c1.out"; die "1: confirm said"; }
