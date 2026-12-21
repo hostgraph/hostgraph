@@ -112,8 +112,10 @@ RUNIT_DROPIN=/etc/systemd/system/$RUNIT.d/v.conf
 PENDING=/var/lib/hostgraph/pending
 TO=${CRASH_TO:-}
 case $TO in "" | 1) ;; *) echo "node.sh: CRASH_TO must be 1 or empty" >&2; exit 2 ;; esac
-# CRASH_MAXCOPY=BYTES: the sessions run with --max-copy-size BYTES (step
-# 7: below big.bin's 2 MiB, the package file comes from its kept .deb).
+# CRASH_MAXCOPY=BYTES: the sessions run with --max-copy-size BYTES, and
+# hostgraph-testpkg 1.0 is installed before them (the session upgrades
+# it): below big.bin's 2 MiB, the package file comes from its kept .deb
+# (check: the member was kept; the fingerprint hashes the package files).
 MAXCOPY=()
 [ -z "${CRASH_MAXCOPY:-}" ] || MAXCOPY=(--max-copy-size "$CRASH_MAXCOPY")
 ARMED=/var/lib/hostgraph/armed
@@ -136,7 +138,7 @@ fp() { python3 "$E2E/hgcheck.py" treefp "$T1"; echo "== $T2"; python3 "$E2E/hgch
 pkgfp() {
     echo "== packages"
     python3 - <<'PY'
-import glob, hashlib, json, pwd, subprocess
+import glob, hashlib, json, os, pwd, subprocess
 def h(p):
     try:
         return hashlib.sha256(open(p, "rb").read()).hexdigest()
@@ -152,6 +154,9 @@ out = {
                                 "/etc/systemd/system/multi-user.target.wants/hostgraph-testpkg*", "/var/lib/dpkg/info/hostgraph-testpkg*")
                     for p in glob.glob(g)),
 }
+# Their contents too (big.bin from a kept .deb under CRASH_MAXCOPY).
+out["contents"] = {p: h(p) for d in ("/etc/hostgraph-testpkg", "/usr/share/hostgraph-testpkg")
+                   for p in sorted(glob.glob(d + "/**", recursive=True)) if os.path.isfile(p) and not os.path.islink(p)}
 try:
     out["user"] = pwd.getpwnam("hostgraph-testpkg").pw_uid
 except KeyError:
@@ -183,6 +188,7 @@ pkg_reset() {
         dpkg --purge hostgraph-testpkg > /dev/null 2>&1 || true
     fi
     rm -f /var/mail/hostgraph-testpkg
+    rm -f /var/cache/apt/archives/hostgraph-testpkg_1.0_all.deb
     # A rollback stopped after it put dpkg's status back but before the
     # package's files went leaves files dpkg no longer knows: remove them,
     # so the next iteration starts clean (the failed one is reported).
@@ -377,6 +383,18 @@ prepare() {
     pkg_reset
     "$E2E/pkg/build.sh" "$W/pkg" > "$W/pkg-build.log" 2>&1 || { cat "$W/pkg-build.log"; die "building hostgraph-testpkg failed"; }
     python3 "$HERE/workload.py" setup "$T1" "$T2"
+    # CRASH_MAXCOPY: 1.0 is installed before the session (its unit
+    # disabled, as a first install leaves it), its .deb in apt's archives;
+    # the session upgrades it, so big.bin (2 MiB) over the max copy size is
+    # not saved and goes back from the 1.0 .deb kept at the session's end
+    # (D24). Without it the session installs both versions: nothing to
+    # take from a .deb.
+    local pre=$W/pkg/hostgraph-testpkg_1.0_all.deb
+    if [ ${#MAXCOPY[@]} -gt 0 ]; then
+        dpkg -i "$pre" > "$W/pre-install.log" 2>&1 < /dev/null || { cat "$W/pre-install.log"; die "installing hostgraph-testpkg 1.0 before the session failed"; }
+        cp "$pre" /var/cache/apt/archives/
+        pre=""
+    fi
     local dropin=""
     if [ -z "$TO" ]; then r_setup; dropin=$RUNIT_DROPIN; else r_reset; fi
     fp > "$REF/before.fp"
@@ -394,11 +412,11 @@ prepare() {
     # the session stays open (no `final` events).
     local script='{ [ -z "$7" ] || printf "%s\n" "[Service]" "Environment=HGR=session" > "$7"; } &&
          python3 "$1" mutate "$2" "$3" &&
-         dpkg -i "$4" > /dev/null 2>&1 < /dev/null && dpkg -i "$5" > /dev/null 2>&1 < /dev/null &&
+         { [ -z "$4" ] || dpkg -i "$4" > /dev/null 2>&1 < /dev/null; } && dpkg -i "$5" > /dev/null 2>&1 < /dev/null &&
          systemctl enable --now hostgraph-testpkg.service > /dev/null 2>&1 &&
          nft -f "$6" && ip -4 route add blackhole 198.51.100.0/24 table 177 &&
          ip -4 route add 203.0.113.0/24 dev lo table 177'
-    local sargs=(sh "$HERE/workload.py" "$T1" "$T2" "$W/pkg/hostgraph-testpkg_1.0_all.deb" "$W/pkg/hostgraph-testpkg_2.0_all.deb" "$W/hgcrash.nft" "$dropin")
+    local sargs=(sh "$HERE/workload.py" "$T1" "$T2" "$pre" "$W/pkg/hostgraph-testpkg_2.0_all.deb" "$W/hgcrash.nft" "$dropin")
     local try=("${TRY_BIN:-$HG}" try --state-dir "$STATE" "${MAXCOPY[@]}" --checks none --no-keepalive "${TRY_ARGS[@]}")
     export CRASH_HG=$HG CRASH_HGCHECK=$E2E/hgcheck.py
     case $SESS in
@@ -886,6 +904,24 @@ cmd_check() {
         [ "$st" = finished ] || reasons+="rollback status $st; "
     else
         reasons+="no rollback transaction; "
+    fi
+    # CRASH_MAXCOPY below big.bin's 2 MiB: the session (ended: not
+    # try-window, try-pre-change) kept the 1.0 .deb with big.bin's member;
+    # the fingerprint's contents show it came back.
+    if [ ${#MAXCOPY[@]} -gt 0 ] && [ "${CRASH_MAXCOPY}" -lt 2097152 ]; then
+        case $mode in
+        try-window* | try-pre-change) ;;
+        *)
+            python3 - "$STATE/tx/$(cat "$W/tx")/meta.json" <<'PY' || reasons+="no kept .deb member for big.bin; "
+import json, sys
+m = json.load(open(sys.argv[1]))
+ok = any(mb.get("path") == "/usr/share/hostgraph-testpkg/big.bin" and not mb.get("error")
+         for d in (m.get("packages") or {}).get("debs") or [] if d.get("deb")
+         for mb in d.get("members") or [])
+sys.exit(0 if ok else 1)
+PY
+            ;;
+        esac
     fi
     case $mode in
     nobin-* | try-nobin-*)

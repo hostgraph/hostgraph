@@ -36,8 +36,8 @@
 # try-nobin-rb-*), at a decision (try-dec-confirmed, -expired,
 # -requested); a boot part crashed once more at boot (boot-*); see
 # test/crash/node.sh. CRASH_MAXCOPY=BYTES: every session runs with
-# --max-copy-size BYTES (below 2 MiB: the package file comes from its
-# kept .deb).
+# --max-copy-size BYTES and upgrades hostgraph-testpkg 1.0, installed
+# before it (below 2 MiB: the package file comes from its kept .deb).
 #
 # A crash before the rollback was durably started is rerun and counted
 # separately; a failpoint that was never reached (no crash) is retried.
