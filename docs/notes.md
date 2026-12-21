@@ -3915,11 +3915,15 @@ once before the first change; `docs/rollback.md` -> The session's end,
   adds `endrec=objects/ms`), 20:45-20:54 UTC: try-window,
   try-window-random, try-pre-change, try-dec-confirmed, -expired,
   -requested all ok (identical to the reference). The try-window
-  rollbacks judged 2282 objects. **The pass's time is not measured
-  yet:** the early part takes the record, the late part reads it and
-  writes meta.json `end_record.ms` 0. To do: the pass's time in the
-  record file's head, kept by later runs; then the number here, with
-  its bounds (B's 60 s, the early part's 75 s).
+  rollbacks judged 2282 objects.
+- **The pass's time.** It is in the record file's head (`ms`) and later
+  runs keep it (before, meta.json said 0 after a boot rollback: the
+  early part takes the record, the late part only reads it). try-window
+  on hg-u24 (6.8.0-151), 2026-12-21 22:46 UTC, in the early part of the
+  boot after the crash (nothing cached): **2282 objects in 122 ms**
+  (0.05 ms each), 0.2% of the bound B's 60 s and of the early part's
+  75 s. Measured on the uncommitted tree on top of df7689b; step 7's
+  runs print it for every target.
 - The hg-sandbox full suite started at 101d17f is not a result: the
   worktree moved to 1052b28 while it ran.
 
@@ -3939,8 +3943,99 @@ does not isolate a rollback from the host's units. Before /run/sshd was
 run-config it was never restored, so the rule never fired. Proposed:
 `RuntimeDirectory=` never triggers a restart (systemd makes it at the
 unit's start, sshd checks /run/sshd per connection); the test unit
-starts through a script so its ExecStart names no /run path. Waits
-for the maintainer.
+starts through a script so its ExecStart names no /run path.
+
+Decided and fixed as proposed (`docs/rollback.md` -> Units, item 9).
+
+- **A dry run does not decide restarts**: it prints "restart active
+  services the restored files affect (decided after the files)" and
+  names none, so "the dry run lists no action on a host unit" was true
+  of the build that restarted ssh.service as well. `--no-units` runs the
+  same decision and lists each restart without doing it: leg 3 now
+  rolls a first session back with it before the real rollback of a
+  second one.
+- **The runner checks the rule** (`test/e2e/hostunits.sh`). Proven once
+  on hg-sandbox (2026-12-21 22:42 UTC, from a copy of the test tree,
+  `HG_HOST_UNITS=hgt-guard.service`, a `sleep` with `ExecReload=true`):
+  a scenario that restarts it fails by name (new InvocationID), one that
+  reloads it too (same InvocationID, a later state change), a listed one
+  passes with its reason printed, one that does nothing passes; the
+  host's ssh units were unchanged.
+- **A runner started from a copy rewrites the boot units**: they name
+  the installing binary's path as their fallback, so after the copy was
+  deleted that path was dead (the first choice,
+  `/var/lib/hostgraph/bin/hostgraph`, still worked). `recover
+  --install-unit` from `/root/hostgraph` put it back.
+
+### The end record not taken by its own rollback at its start (design question, step 7)
+
+`/code-review high` over e5c688e (the last green matrix) to the
+uncommitted tree on df7689b, 2026-12-21: six findings, all real. Two had
+causes of their own and are fixed (1: the binary refused, for ever, a
+record rollback.sh wrote without nanoseconds, `N|c|no_ns|-`; also when
+only its `mktemp` failed. 6: confirm's leftover refusal told the user to
+kill a daemon that wrote once and idles; the text now names the
+condition). The other four, each reproduced on hg-sandbox (7.0.0-38)
+22:52 UTC, wait for a design answer, not four patches:
+
+- **2. A resume without a record misses what lies beneath a directory
+  the rollback already moved back.** Session: `mv d d2; echo new >
+  d2/conf`, supervisor killed. The older binary (91cd5ba) is killed after
+  moving d2 back; this binary's resume: "restore d/conf [CONFLICT: not
+  found where the session left it when this rollback started]", exit 3.
+  Only the directory counts as acted on (`endrec.acted`); `judgeEnd`
+  looks at the session's path. The older binary's ctime check at the
+  step's path judged such a file ready (by code, not run).
+- **3. The same resume with a session process still running cannot
+  start**: "cannot write .../end_record (errno 2) ... nothing was
+  changed", exit 1, at every try. Its verdict is provisional and may not
+  be written; the stop comes later (`execute`). Reproduced with
+  v0.1.0-alpha.1, which leaves such processes running.
+- **4. The binary adopts a hand-run rollback.sh's record, judged by a
+  worse end.** The script does not stop what the session left running
+  and knows only the last event. A leftover's own later write is
+  `c|last` in its record; `hostgraph rollback` then stops the leftover
+  (E is that stop, the write is before it) and still reports the
+  conflict: exit 3 with the processes stopped. Without the script's run
+  before it: every step done. No older version involved.
+- **5. A rollback.sh from before the record stays.** `execute` writes
+  the session's script only when there is none. Record written, killed
+  between the two steps, `rollback.sh --pending` by the old script:
+  "CONFLICT: changed after the session's last event", exit 3, the xattr
+  left. The skipped second step again, through the boot fallback.
+
+One cause: the record is right only when the rollback that judges by it
+took it, after the stop of what the session left running and before its
+own first change. 2 and 5 are the original finding again (the rollback's
+own earlier step taken for a change after the session); 3 and 4 are the
+stop on the wrong side of the record. 2, 3 and 5 need a rollback or a
+script from before the record (an upgrade in between); 4 does not.
+
+**Proposal: one rule, "stop, then record, then change; what was changed
+before the record is known from the rollback's own log, never from
+time".**
+- Every path that takes a record first stops the session's processes (3:
+  also a planned resume; a cgroup that does not empty: provisional
+  verdicts are written as conflicts).
+- A record taken at a resume looks for each object where the rollback's
+  log says it is now (its completed moves applied to the session's
+  paths), in the binary and in rollback.sh (2).
+- An adopted record keeps its "the session's" verdicts (they hold a
+  state, compared as ever); its "changed" and "cannot tell" ones are
+  judged again when this rollback knows a better end (`stopped`, `boot`)
+  or has nanoseconds (4).
+- For a session without `final` events the script the marker names is
+  written by the binary that writes the record, always, before the
+  marker (5).
+Cost: `decideEnd`/`judgeEnd` and `loadEndRecord`, `er_acted` in
+script.sh, a leg per finding in rb-end-record. The alternative, refusing
+to resume a rollback that has no record, is smaller but leaves a host
+upgraded in the middle of a boot recovery to a person.
+
+A trap met while reproducing: a scenario-like script whose cleanup hook
+failed left two pending markers and three writer processes on
+hg-sandbox (removed; the markers would have been resumed at the next
+boot).
 
 ## Known gaps
 
