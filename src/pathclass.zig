@@ -130,6 +130,16 @@ pub const run_config_dirs = [_][]const u8{
     "/run/systemd/network", // networkd configuration (.network, .netdev, .link)
 };
 
+/// What a login reads in /run (D17's "login control" and "ssh"): restored
+/// within the same boot as the other run-config paths, and access objects.
+/// A session that creates /run/nologin blocks every non-root login
+/// (pam_nologin); one that removes sshd's privilege separation directory
+/// fails every new connection ("Missing privilege separation directory").
+pub const run_config_login = [_][]const u8{
+    "/run/nologin", "/var/run/nologin",
+    "/run/sshd",    "/var/run/sshd",
+};
+
 /// Dependency lock files of software projects (`<name>.lock`): content,
 /// not locks. Matched before the runtime `*.lock` rule.
 pub const project_lockfiles = [_][]const u8{
@@ -148,6 +158,7 @@ pub const rules = blk: {
     // to that tree, and a name rule never decides a path inside a
     // record-only tree (capture relies on it: subtreeRecordOnly).
     for (run_config_dirs) |d| r = r ++ [_]Rule{.{ .class = .run_config, .match = .{ .tree = d } }};
+    for (run_config_login) |d| r = r ++ [_]Rule{.{ .class = .run_config, .match = .{ .tree = d } }};
     r = r ++ [_]Rule{
         .{ .class = .runtime, .match = .{ .tree = "/run" } },
         .{ .class = .runtime, .match = .{ .tree = "/var/run" } },
@@ -297,6 +308,14 @@ test classify {
     try t.expectEqual(Class.runtime, classify("/run/systemd/transient/run-x.service"));
     try t.expectEqual(Class.runtime, classify("/run/systemd/generator/x.mount"));
     try t.expect(!recordOnly(.run_config));
+    // What a login reads in /run: run-config, access objects.
+    for ([_][]const u8{ "/run/nologin", "/var/run/nologin", "/run/sshd", "/var/run/sshd", "/run/sshd/x" }) |x| {
+        try t.expectEqual(Class.run_config, classify(x));
+        try t.expect(isAccess(x));
+    }
+    try t.expectEqual(Class.runtime, classify("/run/sshd.pid"));
+    try t.expectEqual(Class.runtime, classify("/run/nologin.d/x"));
+    try t.expect(!isAccess("/run/sshd.pid"));
     // Spike 1d: Hostgraph's own directory, whatever the state dir.
     try t.expectEqual(Class.hostgraph, classify("/var/lib/hostgraph"));
     try t.expectEqual(Class.hostgraph, classify("/var/lib/hostgraph/pending/x"));
@@ -357,6 +376,9 @@ pub const Access = union(enum) {
 
 pub const access_table = [_]Access{
     .{ .path = .{ .p = "/etc/ssh", .tree = true } },
+    // sshd's privilege separation directory (run-config).
+    .{ .path = .{ .p = "/run/sshd", .tree = true } },
+    .{ .path = .{ .p = "/var/run/sshd", .tree = true } },
     // ssh.service's EnvironmentFile (SSHD_OPTS).
     .{ .path = .{ .p = "/etc/default/ssh" } },
     .{ .prefix = .{ .dir = "/root/.ssh", .prefix = "authorized_keys" } },
@@ -370,6 +392,8 @@ pub const access_table = [_]Access{
     .{ .path = .{ .p = "/etc/sudoers" } },
     .{ .path = .{ .p = "/etc/sudoers.d", .tree = true } },
     .{ .path = .{ .p = "/etc/nologin" } },
+    .{ .path = .{ .p = "/run/nologin" } },
+    .{ .path = .{ .p = "/var/run/nologin" } },
     .{ .path = .{ .p = "/etc/hosts.allow" } },
     .{ .path = .{ .p = "/etc/hosts.deny" } },
     .{ .path = .{ .p = "/etc/nsswitch.conf" } },

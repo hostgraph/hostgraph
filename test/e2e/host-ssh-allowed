@@ -1,0 +1,4 @@
+# Scenarios that must touch the host's ssh.service or ssh.socket, one per
+# line: "NAME: REASON". run.sh fails every other scenario after which they
+# changed (hostunits.sh). A test sshd (trynet.sh, --test-ssh-units) needs
+# no entry: use one.

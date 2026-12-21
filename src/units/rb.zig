@@ -708,12 +708,13 @@ fn enablement(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {
 
 // ------------------------------------------------------------ restarts
 
+/// Not RuntimeDirectory=: systemd makes that directory itself at the
+/// unit's start, so putting it back is all a restart would do for it.
 const dir_props = [_]struct { prop: []const u8, root: []const u8 }{
     .{ .prop = "StateDirectory", .root = "/var/lib" },
     .{ .prop = "CacheDirectory", .root = "/var/cache" },
     .{ .prop = "LogsDirectory", .root = "/var/log" },
     .{ .prop = "ConfigurationDirectory", .root = "/etc" },
-    .{ .prop = "RuntimeDirectory", .root = "/run" },
 };
 const path_props = [_][]const u8{ "ExecStart", "ExecStartPre", "ExecStartPost", "ExecReload", "EnvironmentFiles", "WorkingDirectory", "RootDirectory" };
 
@@ -1201,6 +1202,30 @@ test "paths in property values" {
     const e = pathsIn(a, "/etc/default/ssh (ignore_errors=yes)");
     try T.expectEqualStrings("/etc/default/ssh", e[0]);
     try T.expectEqualStrings("/srv/app", pathsIn(a, "-/srv/app")[0]);
+}
+
+test "affected: a runtime directory put back affects no unit" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const none: std.StringHashMapUnmanaged([]const u8) = .empty;
+    // Debian 13's ssh.service, with a state directory added.
+    var props: std.StringHashMapUnmanaged([]const u8) = .empty;
+    try props.put(a, "FragmentPath", "/usr/lib/systemd/system/ssh.service");
+    try props.put(a, "ExecStart", "{ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D $SSHD_OPTS ; ignore_errors=no }");
+    try props.put(a, "EnvironmentFiles", "/etc/default/ssh (ignore_errors=yes)");
+    try props.put(a, "RuntimeDirectory", "sshd");
+    try props.put(a, "StateDirectory", "hgt-state");
+    var run: std.StringHashMapUnmanaged(void) = .empty;
+    try run.put(a, "/run/sshd", {});
+    try run.put(a, "/run/sshd/x", {});
+    try T.expect(affected(a, &props, &run, &none) == null);
+    // What systemd does not make again: a file under StateDirectory=.
+    var state: std.StringHashMapUnmanaged(void) = .empty;
+    try state.put(a, "/var/lib/hgt-state/db", {});
+    try T.expectEqualStrings("/var/lib/hgt-state/db put back (StateDirectory)", affected(a, &props, &state, &none).?);
+    // Nor is the property asked for or judged at all.
+    for (dir_props) |dp| try T.expect(!std.mem.eql(u8, dp.prop, "RuntimeDirectory"));
 }
 
 test "top unit files" {

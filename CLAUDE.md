@@ -576,6 +576,8 @@ test/
   e2e/goal-2a.py        # the phase 2a Goal end to end with the default state dir (transcript)
   e2e/fingerprint.sh    # host state fingerprint for leak detection (+ .ignore)
   e2e/bootheal.sh       # a host firewall test's safety net at the next boot (/etc/ufw back, before ufw)
+  e2e/hostunits.sh      # the host's ssh.service and ssh.socket compared around each scenario (run.sh);
+                        #   host-ssh-allowed: scenarios that must touch them, with the reason
   e2e/pkg/              # sources of hostgraph-testpkg and hostgraph-testpkgd (a daemon), built with dpkg-deb
   e2e/scenarios/*.sh    # one scenario per file
   e2e/cases/*.sh        # case lists shared by scenarios (rb-ops, rb-dirrename, rb-hardlink -> rb-script)
@@ -740,6 +742,11 @@ they would test Docker rather than Hostgraph.
      (hashes of `/etc`, `dpkg-query -W`, enabled units, `sysctl -a` minus
      volatile keys) and compares after. Any difference fails the run, even if
      every scenario passed.
+   - **The host's sshd is never the subject**, and the runner checks it:
+     the host's `ssh.service` and `ssh.socket` (InvocationID, last state
+     change) are compared around every scenario; a difference fails that
+     scenario by name, unless `test/e2e/host-ssh-allowed` lists it with
+     its reason. Use a test sshd (`trynet.sh`, `--test-ssh-units`).
    - Scenarios that need a newer kernel feature exit 77 (SKIP) when the
      syscall is missing; the runner reports them separately.
    - Before risky work (from phase 2: breaking sshd, the network, the boot

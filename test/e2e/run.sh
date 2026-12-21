@@ -61,6 +61,12 @@ echo "host: $(hostname)  kernel: $(uname -r)  $(. /etc/os-release && echo "$PRET
 "$E2E/pkg/build.sh" "$LOGS/pkg" > "$LOGS/pkg-build.log" 2>&1 || { echo "run.sh: building hostgraph-testpkg failed:"; cat "$LOGS/pkg-build.log"; exit 1; }
 export HG_TESTPKG_DEB="$LOGS/pkg/hostgraph-testpkg.deb"   # 1.0; 2.0 next to it
 
+# The host's ssh units before the first scenario; then each scenario's
+# "after" is the next one's "before", so no change falls between two.
+. "$E2E/hostunits.sh"
+hu_before=$(hostunits_take)
+case $hu_before in *unreadable*) echo "run.sh: cannot read the host's ssh units: $hu_before" >&2; exit 2 ;; esac
+
 pass=0; fail=0; skip=0; failed=()
 for s in "${scenarios[@]}"; do
     f="$E2E/scenarios/$s.sh"
@@ -71,6 +77,18 @@ for s in "${scenarios[@]}"; do
     timeout --kill-after=10 "${tmo:-300}" bash "$f" > "$LOGS/$s.log" 2>&1
     rc=$?
     dur=$(awk -v a="$start" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1fs", b-a}')
+    hu_after=$(hostunits_take)
+    if [ "$hu_after" != "$hu_before" ]; then
+        hu_diff=$(diff <(echo "$hu_before") <(echo "$hu_after") | grep '^[<>]')
+        if hu_why=$(hostunits_reason "$s"); then
+            echo "note  $s changed the host's ssh units, as listed ($hu_why)"
+        else
+            { echo "FAIL: the host's ssh units changed during this scenario (< before, > after; test/e2e/hostunits.sh); its own exit code: $rc"
+              echo "$hu_diff"; } >> "$LOGS/$s.log"
+            rc="host ssh changed, own exit $rc"
+        fi
+    fi
+    hu_before=$hu_after
     case $rc in
         # A scenario's `REPORT: ` lines (counts, tables) follow its result,
         # so they reach the driver's log too.

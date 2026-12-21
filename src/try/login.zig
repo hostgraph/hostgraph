@@ -125,6 +125,55 @@ pub fn orderRefusal(a: std.mem.Allocator, o: Order, what: []const u8, at: []cons
     };
 }
 
+/// `confirm`'s refusal when the last change comes from a process of the
+/// session that still runs: "open a new connection" alone would be false
+/// advice, a new one is refused too as long as it keeps changing files.
+/// Whether it still does is not known here (a daemon may write once at
+/// its start), so the text says on what it depends.
+/// `what` and `at` as for `orderRefusal`.
+pub fn leftoverRefusal(a: std.mem.Allocator, what: []const u8, at: []const u8, comm: []const u8, pid: i32) ?[]const u8 {
+    return std.fmt.allocPrint(a, "this SSH connection is not newer than the last change ({s}, {s}), which comes from {s}, pid {d}, a process of the session that is still running. A new connection confirms only if {s} has stopped changing files; while it goes on, every new one is refused too. Then either stop it (kill {d}) and confirm from a new connection, or confirm with --from-any, which gives up the proof that a login still works after the last change and leaves {s} running", .{ what, at, comm, pid, comm, pid, comm }) catch null;
+}
+
+/// Who made a change, by the log: the pid that made it, then its
+/// ancestors as the events name them (`ppids`: a process's parent at its
+/// last event), nearest first. The writer itself is often gone: a daemon
+/// that runs `date > FILE` writes through a child.
+pub fn ancestry(a: std.mem.Allocator, pid: i32, ppids: *const std.AutoHashMapUnmanaged(i32, i32)) []const i32 {
+    var out: std.ArrayList(i32) = .empty;
+    var cur = pid;
+    while (cur > 1 and out.items.len < 64) {
+        if (std.mem.findScalar(i32, out.items, cur) != null) break;
+        out.append(a, cur) catch break;
+        cur = ppids.get(cur) orelse break;
+    }
+    return out.items;
+}
+
+test ancestry {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: std.AutoHashMapUnmanaged(i32, i32) = .empty;
+    try m.put(a, 50, 40);
+    try m.put(a, 40, 30);
+    try std.testing.expectEqualSlices(i32, &.{ 50, 40, 30 }, ancestry(a, 50, &m));
+    try std.testing.expectEqualSlices(i32, &.{7}, ancestry(a, 7, &m));
+    // Reused pids can make a loop.
+    try m.put(a, 30, 50);
+    try std.testing.expectEqualSlices(i32, &.{ 50, 40, 30 }, ancestry(a, 50, &m));
+    try std.testing.expectEqual(@as(usize, 0), ancestry(a, 0, &m).len);
+}
+
+test leftoverRefusal {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings(
+        "this SSH connection is not newer than the last change (step 1, write /etc/x, 07:01:27 UTC), which comes from sh, pid 812, a process of the session that is still running. A new connection confirms only if sh has stopped changing files; while it goes on, every new one is refused too. Then either stop it (kill 812) and confirm from a new connection, or confirm with --from-any, which gives up the proof that a login still works after the last change and leaves sh running",
+        leftoverRefusal(arena.allocator(), "step 1, write /etc/x", "07:01:27 UTC", "sh", 812).?,
+    );
+}
+
 pub const CLK_TCK: u64 = 100;
 
 pub fn ticksToNs(t: u64) u64 {

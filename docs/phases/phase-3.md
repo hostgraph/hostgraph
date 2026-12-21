@@ -1015,9 +1015,11 @@ maximum duration above, and `try` says so.
     The last recorded change is the newest event that changes state:
     any mutation, `net`, `sysctl`, an `exec` of a daemon client
     (`isDaemonClient`: `systemctl`, `service`, ...), an `external`
-    event at its change's ctime (not at its detection). Other `exec`s,
-    record-only events (except class `runtime`: `/run/nologin`,
-    `/run/sshd`; `docs/try.md`) and markers do not count. The process's start
+    event at its change's ctime (not at its detection): the last event
+    on a path the rollback would put back. Other `exec`s, record-only
+    events (a daemon's writes under `/run` and into logs while the clock
+    runs; `/run/nologin` and `/run/sshd` are `run-config`, so they count;
+    `docs/try.md`) and markers do not count. The process's start
     time (`/proc/PID/stat`, boot-time ticks of 10 ms) is compared with
     the event's time through the `clock` record's pair of readings,
     with a 20 ms window that errs toward refusal. A new channel over a
@@ -1041,8 +1043,9 @@ maximum duration above, and `try` says so.
     `confirm` prints the change it compared with.
   - **A leftover that keeps changing restorable files** makes every
     login older than the last change, so confirm refuses until it stops
-    (`--from-any` records `old`). Log writers do not count, being
-    record-only.
+    (`--from-any` records `old`). The refusal names the process, the
+    path and both ways out, not "open a new one" (`docs/try.md`). Log
+    writers do not count, being record-only.
 - **The root still running** (a `loss` or `max` clock). Ending the
   root first, then confirming, would kill a running command (perhaps
   `apt` mid-dpkg) and confirm its half-done state. So:
@@ -1279,6 +1282,19 @@ two changes:
 
 First on hg-deb13 at an agreed time with the maintainer available to
 reboot from the panel, then the other three targets.
+
+**The no-IPv6 boot (Q3, decided).** The `ssh` health check's path for a
+kernel without IPv6 (`docs/try.md` -> A host without IPv6) is verified
+by a unit test only. It gets one real boot on hg-u24, as part of this
+step, with the maintainer at the panel:
+- one additive GRUB entry with `ipv6.disable=1`, booted once
+  (`grub-reboot`); the saved default stays untouched, so a power cycle
+  boots the normal kernel command line;
+- before the boot, the diff of `grub.cfg` and `grub-editenv list` are
+  shown to the maintainer;
+- the entry is removed afterwards, and `grub.cfg` compared with the copy
+  from before.
+It waits for its own go, apart from the Goal's.
 
 ### 9. Docs for 3a
 

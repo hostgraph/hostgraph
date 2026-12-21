@@ -161,6 +161,9 @@ const Change = struct {
     /// Wall time, ns since the epoch, rounded up (errs toward refusal).
     wall_ns: i128 = 0,
     ts: []const u8 = "",
+    /// Who made it, by the log: its pid, then its ancestors (login.ancestry);
+    /// empty for an `external` event (its pid is the supervisor's).
+    by: []const i32 = &.{},
 };
 
 fn changes(op: []const u8) bool {
@@ -170,18 +173,20 @@ fn changes(op: []const u8) bool {
 }
 
 /// An event that cannot move the last change (D15): every path of it is
-/// record-only (`record_only`, the class's name) in a class whose state
-/// no login reads: logs, shell history, caches, application data,
-/// Hostgraph's own. Not `runtime`: `/run` holds what logins and sshd
-/// read (`/run/nologin`, `/run/sshd`), and a change there that blocks a
-/// login is never rolled back either, so a connection older than it
-/// proves nothing about a new one.
-fn neverAffectsLogin(v: Value) bool {
-    const c = Value.str(v.get("record_only")) orelse return false;
-    return !std.mem.eql(u8, c, pathclass.Class.runtime.name());
+/// record-only (`record_only`, the class's name: logs, runtime, shell
+/// history, caches, application data, Hostgraph's own), so the rollback
+/// never puts it back. The last change is the last event on a path the
+/// rollback would put back. What a login reads in /run (`/run/nologin`,
+/// `/run/sshd`) is run-config, not record-only, so it counts. A daemon
+/// the session started keeps writing under /run and into logs while the
+/// clock runs: if those writes counted, no login could ever be newer than
+/// the last change.
+fn recordOnly(v: Value) bool {
+    const x = v.get("record_only") orelse return false;
+    return x == .string or (x == .bool and x.bool);
 }
 
-test neverAffectsLogin {
+test recordOnly {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -192,32 +197,42 @@ test neverAffectsLogin {
         .{ .line = "{\"op\":\"write\",\"path\":\"/var/log/x.log\",\"record_only\":\"log\"}", .skip = true },
         .{ .line = "{\"op\":\"create\",\"path\":\"/var/cache/x\",\"record_only\":\"cache\"}", .skip = true },
         .{ .line = "{\"op\":\"write\",\"path\":\"/var/lib/postgresql/x\",\"record_only\":\"app-data\"}", .skip = true },
-        // /run: what logins read; never restored, so it counts.
-        .{ .line = "{\"op\":\"create\",\"path\":\"/run/nologin\",\"record_only\":\"runtime\"}", .skip = false },
-        .{ .line = "{\"op\":\"rmdir\",\"path\":\"/run/sshd\",\"record_only\":\"runtime\"}", .skip = false },
-        // Restorable: no `record_only`.
+        // A daemon's writes under /run: never put back, never counted.
+        .{ .line = "{\"op\":\"write\",\"path\":\"/run/x.pid\",\"record_only\":\"runtime\"}", .skip = true },
+        // Restorable: no `record_only` (/run/nologin is run-config).
+        .{ .line = "{\"op\":\"create\",\"path\":\"/run/nologin\"}", .skip = false },
+        .{ .line = "{\"op\":\"rmdir\",\"path\":\"/run/sshd\"}", .skip = false },
         .{ .line = "{\"op\":\"create\",\"path\":\"/etc/nologin\"}", .skip = false },
     };
-    for (cases) |c| try t.expectEqual(c.skip, neverAffectsLogin(try jsonread.parse(a, c.line)));
-    // The class of each path, as capture records it.
-    try t.expectEqualStrings("runtime", pathclass.classify("/run/nologin").name());
-    try t.expectEqualStrings("runtime", pathclass.classify("/run/sshd").name());
+    for (cases) |c| try t.expectEqual(c.skip, recordOnly(try jsonread.parse(a, c.line)));
+    // The class of each path, as capture records it (record_only is set
+    // for record-only classes only).
+    try t.expectEqualStrings("runtime", pathclass.classify("/run/x.pid").name());
+    try t.expect(pathclass.recordOnly(pathclass.classify("/run/x.pid")));
     try t.expectEqualStrings("shell-history", pathclass.classify("/root/.bash_history").name());
+    for ([_][]const u8{ "/run/nologin", "/run/sshd", "/etc/nologin" }) |p| {
+        try t.expect(!pathclass.recordOnly(pathclass.classify(p)));
+        try t.expect(pathclass.isAccess(p));
+    }
+    try t.expectEqual(pathclass.Class.run_config, pathclass.classify("/run/nologin"));
     try t.expectEqual(pathclass.Class.system, pathclass.classify("/etc/nologin"));
-    try t.expect(pathclass.isAccess("/etc/nologin"));
 }
 
 fn lastChange(a: std.mem.Allocator, txdir: []const u8) Change {
     var best: Change = .{};
     const p = std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return best;
     const body = view.readAll(a, p, 16 << 30) catch return best;
+    // A process's parent at its last event.
+    var ppids: std.AutoHashMapUnmanaged(i32, i32) = .empty;
     var it = std.mem.splitScalar(u8, body, '\n');
     while (it.next()) |l| {
         if (it.peek() == null) break; // cut short
         if (l.len == 0) continue;
         const v = jsonread.parse(a, l) catch continue;
         const op = Value.str(v.get("op")) orelse continue;
-        if (neverAffectsLogin(v)) continue;
+        const pid = std.math.cast(i32, Value.int(v.get("pid")) orelse 0) orelse 0;
+        if (Value.int(v.get("ppid"))) |pp| ppids.put(a, pid, std.math.cast(i32, pp) orelse 0) catch {};
+        if (recordOnly(v)) continue;
         var what: []const u8 = Value.str(v.get("path")) orelse "";
         if (std.mem.eql(u8, op, "exec")) {
             const av = v.get("argv") orelse continue;
@@ -246,9 +261,39 @@ fn lastChange(a: std.mem.Allocator, txdir: []const u8) Change {
             .what = what,
             .wall_ns = wall,
             .ts = ts,
+            .by = if (std.mem.eql(u8, op, "external")) &.{} else login.ancestry(a, pid, &ppids),
         };
     }
     return best;
+}
+
+/// The process of the session, still running, that the last change comes
+/// from: the one that made it or its nearest living ancestor. Not the
+/// session's root `root` (a shell at its prompt changes nothing more; a
+/// running command has its own refusal), nor a process younger than the
+/// change (a reused pid).
+fn stillRunning(a: std.mem.Allocator, txid: []const u8, root: i32, by: []const i32, chg_boot: u64) ?login.Proc {
+    for (by) |pid| {
+        if (pid == root) return null;
+        var cb: [4096]u8 = undefined;
+        const of = control.sessionOf(pid, &cb) orelse continue;
+        if (!std.mem.eql(u8, of, txid)) continue;
+        var pb: [48]u8 = undefined;
+        var sb: [1024]u8 = undefined;
+        const st = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}), &sb) catch continue;
+        var p = login.parseStat(st) orelse continue;
+        if (login.ticksToNs(p.start_ticks) > chg_boot + WINDOW_NS) continue;
+        p.comm = a.dupe(u8, p.comm) catch continue;
+        return p;
+    }
+    return null;
+}
+
+/// The session's root pid (meta.json), 0 while it names none.
+fn rootPid(a: std.mem.Allocator, txdir: []const u8) i32 {
+    const meta = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return 0, 64 << 20) catch return 0;
+    const mv = jsonread.parse(a, meta) catch return 0;
+    return std.math.cast(i32, Value.int(if (mv.get("supervisor")) |sv| sv.get("root_pid") else null) orelse 0) orelse 0;
 }
 
 /// The step running in the shell: the last `step` marker without its
@@ -412,6 +457,8 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
                 var w: std.ArrayList(u8) = .empty;
                 w.print(a, "step {d}, {s}", .{ chg.step, chg.op }) catch {};
                 if (chg.what.len > 0) w.print(a, " {s}", .{chg.what}) catch {};
+                if (stillRunning(a, m.tx, rootPid(a, txdir), chg.by, chg_boot)) |lp|
+                    if (login.leftoverRefusal(a, w.items, hms(&cb, chg.wall_ns), lp.comm, @intCast(lp.pid))) |msg| return refuse("{s}", .{msg});
                 return refuse("{s}", .{login.orderRefusal(a, ord, w.items, hms(&cb, chg.wall_ns), start_boot, chg_boot) orelse "this SSH connection is not newer than the last change: open a new one"});
             }
             kind = if (ord == .older) "old" else "close";
@@ -447,9 +494,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     // This confirm ended the session's root (at its prompt, or --end): its pid.
     var ended_root: ?i32 = null;
     if (!st.root_exited) {
-        const meta = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return EXIT_ERROR, 64 << 20) catch "";
-        const mv = jsonread.parse(a, meta) catch Value.null;
-        const root: i32 = @intCast(Value.int(if (mv.get("supervisor")) |sv| sv.get("root_pid") else null) orelse 0);
+        const root = rootPid(a, txdir);
         if (root <= 0) return refuse("{s}/meta.json names no root process yet; nothing was confirmed", .{txdir});
         const shell = blk: {
             const ar = record.last(recs, .armed) orelse break :blk false;

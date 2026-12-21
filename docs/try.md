@@ -154,14 +154,37 @@ started in a 10 ms tick, so its real start lies in [start, start +
 `--from-any` records `old` or `close`. Timing cannot force the middle
 case in a scenario: the unit tests cover the three.
 
-The last change is the newest event that changes state (phase 3, D15).
-A record-only event does not count when its class holds nothing a login
-reads: logs, shell history (the shell's history write at its exit),
-caches, application data. A `runtime` one counts: `/run` holds what
-logins read (`/run/nologin`, which `pam_nologin` reads, `/run/sshd`),
-and rollback never restores it, so a connection older than such a
-change proves nothing about a new one. `/etc/nologin` is restorable and
-an access object (`docs/path-classes.md`); it counts like any change.
+When the last change comes from a process of the session that still runs
+(a daemon it left behind), "open a new one" would be false advice: while
+that process keeps changing files, a new connection is refused too. The
+refusal (older and too close alike) then names it: "this SSH connection
+is not newer than the last change (step N, OP PATH, HH:MM:SS UTC), which
+comes from COMM, pid P, a process of the session that is still running. A
+new connection confirms only if COMM has stopped changing files; while it
+goes on, every new one is refused too. Then either stop it (kill P) and
+confirm from a new connection, or confirm with --from-any, which gives up
+the proof that a login still works after the last change and leaves COMM
+running". `confirm` cannot know whether it goes on (a daemon that wrote
+once at its start and idles does not stand in the way of a new
+connection), so the text names the condition. The process is the one that made the change or,
+when that one is gone (a shell loop's `date > FILE` writes through a
+child), its nearest ancestor by the log that still runs in the session's
+cgroup. The session's root is never named here: a shell at its prompt
+changes nothing more, and a running command has its own refusal
+(`--wait`, `--end`). An `external` change names no process.
+
+The last change is the newest event that changes state on a path the
+rollback would put back (phase 3, D15): one rule, no exception. A
+record-only event never counts: logs, runtime state in `/run`, shell
+history (the shell's history write at its exit), caches, application
+data. A daemon the session started keeps writing under `/run` and into
+its logs while the clock runs; if those writes counted, no login could
+ever be newer than the last change (scenario `try-confirm-daemon`).
+What a login reads in `/run` is not runtime: `/run/nologin` (pam_nologin)
+and `/run/sshd` (sshd's privilege separation directory) are `run-config`
+and access objects (`docs/path-classes.md`), restored within the
+session's boot, forced by an unattended rollback, and they count like
+`/etc/nologin`.
 
 ## The supervisor killed
 
@@ -415,7 +438,9 @@ missing ("Binding to IPv6 address not available since kernel does not
 support IPv6.", `socket_address_parse_and_warn` and
 `config_parse_socket_listen` in systemd v255; read in the source, not
 seen at a boot). The `ssh` check then meets a socket without `[::]`
-listeners, and the IPv6 listeners of `sshd -T` are not checked.
+listeners, and the IPv6 listeners of `sshd -T` are not checked. A boot
+without IPv6 on hg-u24 is planned with the 3a Goal
+(`docs/phases/phase-3.md` -> step 8, The no-IPv6 boot).
 
 ### How late a deadline rollback can be
 

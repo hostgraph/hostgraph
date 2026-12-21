@@ -1290,8 +1290,10 @@ units when it stops on a conflict) and after the pending marker:
    `Listen*` only when it starts): its unit file or a
    drop-in ("its unit file or a drop-in changed"), its `ExecStart*`,
    `ExecReload`, `EnvironmentFiles`, `WorkingDirectory`,
-   `RootDirectory`, a file below its `ConfigurationDirectory` or
-   `StateDirectory` (and the other `*Directory` settings), or a file of
+   `RootDirectory`, a file below its `ConfigurationDirectory`,
+   `StateDirectory`, `CacheDirectory` or `LogsDirectory` (not
+   `RuntimeDirectory=`: systemd makes that directory at the unit's
+   start, so putting it back is all a restart would do for it), or a file of
    the package that ships its unit file (`dpkg-query -S`, `info/*.list`;
    also a file ucf manages for that package, such as `sshd_config`, from
    `/var/lib/ucf/registry`).
@@ -1390,8 +1392,9 @@ whose unit file a package ships when it puts back a file of that
 package: a package the session changed, the owner of a restored
 conffile (dpkg's status, `Conffiles:`), or the package ucf manages a
 restored file for (`/var/lib/ucf/registry`). A service whose `ExecStart*`,
-`EnvironmentFiles`, `WorkingDirectory` or `*Directory` names a restored
-path, and that neither rule reaches, is restarted by the binary only.
+`EnvironmentFiles`, `WorkingDirectory` or one of item 9's `*Directory`
+settings names a restored path, and that neither rule reaches, is
+restarted by the binary only.
 After a reboot it skips restarts that only configuration in `/run`
 caused. Template units are not restarted by name, so neither is a
 per-connection instance (it is not named in the report either: the
