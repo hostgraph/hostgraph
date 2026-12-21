@@ -3501,6 +3501,34 @@ f5f9f70 to 2474a9b:
   probes would meet the host sshd's `PerSourcePenalties`, and try-bound's
   and try-race's numbers stay comparable); `try-check-pre` leg 4 and
   `test/boot/split.sh` keep the defaults against the machine's sshd.
+- **Matrix on 3d39b10** (step 6, `test/remote.sh all`): hg-sandbox 135
+  pass, 2 fail; hg-u24 6.8 133 pass, 2 fail, 2 skip; hg-u24 5.15 132
+  pass, 2 fail, 3 skip; hg-deb13 132 pass, 3 fail, 2 skip; leak check
+  clean on all four. Two causes. (1) `try-confirm-running` and
+  `try-leftover` on all four: `tn_root` read the `try`'s meta.json at
+  once, and since d3cf437 `tn_watching` sees the `try` before it (a
+  scenario bug of that commit; `tn_root` waits now). (2) `try-check-pre`
+  leg 4 on hg-deb13: `confirm`'s banner probe said "bad address". Debian
+  13's sshd has no socket unit, and its first listener is `[::]:22`; the
+  probe took the IPv4 path for a `::` wildcard and parsed `::` as IPv4.
+  On Ubuntu `ssh.socket` gives a bare port, so the IPv4 path was right.
+  Fixed in 164adbd, which also makes the listener check honour
+  `IPV6_V6ONLY` (sshd's own `[::]` socket does not take IPv4).
+- **`try-race`** (3d39b10, each kernel its own log). Deadline mode, 200
+  rounds, confirmed / expired, and where `confirm` started relative to
+  the deadline (the confirmed range, then the expired range):
+  hg-sandbox 103 / 97, -92..-33 / -32..27 ms; hg-u24 6.8 102 / 98,
+  -90..-35 / -36..24 ms; hg-u24 5.15 103 / 97, -82..-6 / -5..54 ms;
+  hg-deb13 103 / 97, -91..-29 / -34..27 ms. Person mode (Q2), 100
+  rounds, confirmed / requested (of the confirmed, then rolled back):
+  hg-sandbox 48 / 52 (36), hg-u24 6.8 48 / 52 (35), hg-u24 5.15 50 / 50
+  (41), hg-deb13 48 / 52 (34); `confirm`'s start relative to the
+  person's rollback (confirmed range / requested range): hg-sandbox
+  -71..-26 / -29..37, hg-u24 6.8 -87..-36 / -36..18, hg-u24 5.15
+  -65..-2 / -5..48, hg-deb13 -82..-32 / -30..32 ms. The ranges meet
+  (and on hg-u24 6.8 touch at -36 ms): who wins is decided by the link,
+  not by a fixed margin. hg-u24 5.15 is ~30 ms later than the others in
+  both modes, as at bd26afb.
 
 ## Known gaps
 
