@@ -3589,6 +3589,20 @@ f5f9f70 to 2474a9b:
   meet the same refusal, and its text ("older than the last change ...;
   multiplexed?") is then false for it (question to the maintainer:
   wording, or printing the margin).
+- **hg-sandbox at b8cf034** (the changed scenarios; ended 15:14
+  Europe/Helsinki, 2026-12-21): 8 pass, 2 fail, leak check failed.
+  try-crash leg 3: the test's raw D-Bus call was never acted on (BEGIN
+  and the call in one write, "A raw D-Bus call ..." above); its cleanup
+  hook dropped `tn_down`, which left the namespace's veth: the leak.
+  try-check-fail leg 4: the watcher decided `check_failed` before the
+  test's second confirm ("confirm's refusal ..." below). Fixed in the
+  test at aad4cbb.
+- **Matrix on e5c688e** (step 7's hooks and harness, with aad4cbb's
+  test fixes; ended 17:39 Europe/Helsinki, 2026-12-21): green.
+  hg-sandbox 137 pass (59m22s); hg-u24 6.8 135 pass, 2 skip (54m27s);
+  hg-u24 5.15 134 pass, 3 skip (54m37s); hg-deb13 135 pass, 2 skip
+  (53m26s); leak check clean on all four. Skips: file-setattr,
+  xattrat (and landlock on 5.15), as before.
 - **Matrix on 373a30f** (the last commit of step 6; ended 11:14
   Europe/Helsinki): green. hg-sandbox 137 pass (56m55s); hg-u24 6.8 135
   pass, 2 skip (52m10s); hg-u24 5.15 134 pass, 3 skip (53m05s);
