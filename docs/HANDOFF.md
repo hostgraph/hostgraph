@@ -6,7 +6,8 @@ Phase 3: steps 1–6 are done, and the e2e matrix is green on all four
 targets. Step 5 is done as the maintainer accepted it, including Q1
 (the session's end E) and Q2 (a person's rollback of an armed `try`).
 Step 6 is the health checks. Step 7 (crash tests) has not started: it
-waits for the maintainer's go on the proposal in the last report.
+waits for the maintainer's go on the proposal in `docs/notes.md` ->
+Step 7 crash tests: proposal.
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is.
 
@@ -30,7 +31,7 @@ where it is.
   - B's 60 s bound;
   - Q1, the session's end E (`docs/rollback.md` -> The session's end);
   - armed markers at boot (`try-boot`, and `test/boot/split.sh arm try`
-    at a real boot);
+    at a real boot, rerun after step 6);
   - deferral lines on wall and in the journal.
 - **End snapshots of a dead supervisor**: taken by the watcher, or by
   the deadline's rollback that killed the supervisor (`end_snapshots`,
@@ -90,7 +91,8 @@ Nothing.
 
 ## Next
 
-1. Step 7, after the maintainer's go on the proposal. It needs:
+1. Step 7, after the maintainer's go on the proposal (`docs/notes.md`
+   -> Step 7 crash tests: proposal). It needs:
    - `try` crash modes: in the window, during the deadline's rollback,
      and between the marker and the first change;
    - a crash in each part of the boot split, plus a timed-out early
@@ -110,7 +112,17 @@ Nothing.
 - Whether `confirm`'s failed checks should count toward the watcher's
   failures (now they only refuse the confirm).
 - Step 7: whether no-binary iterations include armed `try`s (a known
-  gap today) or stay ordinary rollbacks only.
+  gap today) or stay ordinary rollbacks only (the proposal recommends
+  the latter).
+- `confirm` within D15's window of a change, from a fresh connection (a
+  script that confirms at once): refused as "older than the last change
+  (...; multiplexed?)", which is false for it. Should the wording change,
+  or the margin be printed? (`docs/notes.md`, the 3c05740 matrix.)
+- The no-IPv6 skip of the ssh check was not asked for and has only a
+  unit test: keep it, or revert it to a Limits line?
+- The harness rule for a `try` visible before its meta.json (one cause
+  that was patched twice), stated in trynet.sh: accept it, or design it
+  differently?
 - Whether the hash of an unsaved original should be recorded at
   capture (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.

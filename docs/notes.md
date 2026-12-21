@@ -3439,6 +3439,12 @@ f5f9f70 to 2474a9b:
   `rollback.sh --pending` would not have): fixed in 657ae5e, which
   prints `skip_conflicts` from B1 on. hg-sandbox boots in ~6 s: B1 ran
   from 00:26:35 to 00:26:41, B2 started at 00:26:47.
+- **Again after step 6** (`test/boot/split.sh arm try`, hg-sandbox,
+  9acbe1a, the default checks against the host's sshd): PASS. Armed and
+  crashed at 11:17:00 Europe/Helsinki, ready 30 s later. B1: `expired`
+  (reason boot), E case `boot` at B1's start (11:17:05.623), the early
+  part 1 step done, a reboot; B2 clean, the late part finished it (exit
+  0, 2 resumes, 1 reboot).
 - **The namespace harness** (`test/e2e/trynet.sh`): `ip netns exec`
   remounts `/sys` in a mount namespace of its own, without cgroup2, so a
   `try` started from an sshd launched that way refuses to run ("missing:
@@ -3541,12 +3547,19 @@ f5f9f70 to 2474a9b:
   older than the last change (step 1, chown /root/.bash_history,
   07:01:27 UTC)". Leak check clean on all four. The journal: the
   shell's exit clock at 07:01:27.913 UTC, the confirming connection's
-  pam session at 07:01:28.100. The scenario typed `exit` and connected
-  as soon as the exit clock was recorded, so the per-connection sshd was
-  forked some 20-40 ms after bash's history write: inside D15's 20 ms
-  window plus up to 10 ms of `/proc` start-tick rounding, which refuses
-  by design. A scenario bug: legs 4 and 5 wait 0.2 s now. Product
-  behaviour as specified; a person never confirms that fast.
+  pam session at 07:01:28.100. The cause is inferred, not measured: the
+  scenario typed `exit` and connected as soon as the exit clock was
+  recorded, and sshd forks the per-connection process at accept, well
+  before pam, so that process may have started within D15's 20 ms
+  window (plus up to 10 ms of `/proc` start-tick rounding) of bash's
+  history write, which refuses. Its start time and the margin `confirm`
+  computed were not captured, and the refusal was not reproduced; the
+  leg had passed on all four at 3d39b10 and 6d9ed35. Legs 4 and 5 wait
+  0.2 s now (green at 373a30f: one run, no proof). Open: a script that
+  runs `try -- CMD` and confirms at once over a fresh connection can
+  meet the same refusal, and its text ("older than the last change ...;
+  multiplexed?") is then false for it (question to the maintainer:
+  wording, or printing the margin).
 - **Matrix on 373a30f** (the last commit of step 6; ended 11:14
   Europe/Helsinki): green. hg-sandbox 137 pass (56m55s); hg-u24 6.8 135
   pass, 2 skip (52m10s); hg-u24 5.15 134 pass, 3 skip (53m05s);
@@ -3584,6 +3597,69 @@ f5f9f70 to 2474a9b:
   (and on hg-u24 6.8 touch at -36 ms): who wins is decided by the link,
   not by a fixed margin. hg-u24 5.15 is ~30 ms later than the others in
   both modes, as at bd26afb.
+
+### Step 7 crash tests: proposal (waiting for the maintainer's go)
+
+Nothing below is built. `test/crash/rollback-crash.sh` and `node.sh`
+gain these modes beside phase 2's 13 failpoints, 20 random and 3
+no-binary iterations (counts per target, all four targets).
+
+- **`try-window`** (3: two at a fixed point after the exit clock, one at
+  a random delay within the window). The workload runs under
+  `hostgraph try --confirm 30m -- ...`. Its last command writes a file
+  after the session's last exec, so the case 3 check covers the last
+  command's file (owed by Q1). sysrq b comes while the `try` is armed.
+  - Check: B1's `recover --boot` decides `expired` (by the boot), E
+    case `boot`, the file back.
+  - The end state equals a reference: the same `try`, uncrashed, rolled
+    back by `rollback --unattended expired`.
+- **`try-rb-POINT`** (4: after-wal, after-rename, before-units,
+  before-pending-removal). The deadline's rollback (the watcher's,
+  unattended) crashes at POINT.
+  - New hook: `try --test-rollback-crash-at POINT`, recorded in the
+    armed marker and passed by the watcher to its rollback.
+  - Check: resumed at boot; the end state equals the uncrashed one.
+- **`try-pre-change`** (1). sysrq b after the armed marker is durable,
+  before the session's first change. New hook: `try --test-crash-at
+  after-marker`.
+  - Check: decided `expired` at boot; nothing to roll back; the host
+    equals the state before it.
+- **Boot split parts** (5). A boot-time failpoint fires once, at boot:
+  `boot-crash:early-files:N` (plan step N of the early part),
+  `boot-crash:early-reboot` (before the early part's reboot request, its
+  only systemd call), `boot-crash:between` (`files_done` written, before
+  the late part), `boot-crash:late:N`; and a timed-out early part
+  (`early-hang:N`, existing).
+  - Each is recorded in meta.json `test`. A durable mark, written before
+    the sysrq, makes it one-shot.
+- **`--max-copy-size` below big.bin's 2 MiB** (1 run of the failpoints,
+  `pkg-*` only). The package file comes from the kept `.deb` (D24) in
+  the late part.
+
+Estimate: about 65 iterations per target, against 41 at step 5, so
+about 3.5 h with the four machines in parallel.
+
+**Recoverable by a power cycle.** Every mode reboots by sysrq (one-shot,
+no boot configuration changed). A boot-time failpoint fires only once,
+by its durable mark. node.sh's guard unit holds both boot units from the
+fifth boot of an iteration (a loop ends there). The host's sshd and
+network are never the subject: test paths, the test package, a test
+nft table and test routes. `try-*` modes pass `--checks none`, so no
+probe hits the host's sshd at every boot.
+
+**Decision for the maintainer: no-binary and armed `try`.** The phase
+file wants no-binary iterations, but an armed `try` at boot without a
+binary is not rolled back: the late unit's `rollback.sh --pending`
+handles `pending/` only, and a crashed `try` has no `rollback.sh`.
+- (a) No-binary iterations stay ordinary rollbacks (as today), plus one
+  `try-rb-POINT` without the binary. Its rollback already has a pending
+  marker and a script, so `--pending` finishes it. The armed-at-boot gap
+  stays in Limits.
+- (b) Close the gap first: `rollback.sh --pending` also takes armed
+  markers. This needs a script for a session that has none, so it is
+  new design.
+
+Recommended: (a) for 3a.
 
 ## Known gaps
 
