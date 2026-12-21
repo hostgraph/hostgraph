@@ -1009,12 +1009,19 @@ next), `before-sysctl` (files, packages and units done, no kernel
 parameter other than `net.*` written), `before-stop` (the stop of what
 the session left running logged, its marker and `stopped` written, no
 signal sent), `after-stop` (they are stopped and the session ended, no
-plan made).
+plan made), `after-decision` (a person's rollback of an armed `try`: its
+`requested` decision and record durable, no pending marker yet).
 Boot split failpoints (phase 3 step 5), recorded in `meta.json` `test`
 and adopted on resume: `early-slow:MS` (each plan step of the early
 part takes MS longer: its own 75 s deadline), `early-hang:N` (the early
 part hangs at plan step N until the unit's start timeout sends
-SIGTERM), `boot-passphrase` (R5 takes a disk to wait for a typed
+SIGTERM), `boot-crash:early-files:N`, `boot-crash:early-reboot`,
+`boot-crash:between`, `boot-crash:late:N` (the machine crashes, sysrq
+b, once: at plan step N of the early part, before the early part's
+reboot request with its `rebooted` marks written, between the parts
+with `files_done` written, at plan step N of the late part; N counts
+from 1; `<rollback txdir>/test-boot-crash`, synced before the crash,
+makes it one-shot), `boot-passphrase` (R5 takes a disk to wait for a typed
 passphrase: no reboot), `boot-ext-eio` and `boot-ext-enospc` (in a boot
 part only, so a person's run after it finishes: an extraction step
 fails with EIO on the read of the kept `.deb`, or ENOSPC on its temp

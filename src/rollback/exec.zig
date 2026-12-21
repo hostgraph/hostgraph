@@ -80,7 +80,7 @@ pub const Crash = struct {
     /// until FILE exists (the crash test removes the binary first).
     wait: ?[*:0]const u8 = null,
 
-    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal, before_units, before_sysctl, before_net, after_net_action, before_stop, after_stop };
+    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal, before_units, before_sysctl, before_net, after_net_action, before_stop, after_stop, after_decision };
     pub const How = enum { kill, sysrq };
 
     /// "after-rename:17", "before-pending-removal".
@@ -114,6 +114,23 @@ pub const Crash = struct {
         sys.exit(137);
     }
 };
+
+/// Test only (the boot-crash failpoints): unless `mark` exists, make it
+/// (synced, its directory too), then crash the machine (sysrq b, no
+/// sync). A failpoint fires once per rollback.
+pub fn bootCrashOnce(mark: [:0]const u8, what: []const u8) void {
+    const fd = sys.open(mark, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o600) catch return;
+    sys.fsync(fd) catch {};
+    sys.close(fd);
+    const slash = std.mem.findScalarLast(u8, mark, '/') orelse return;
+    var db: [4096]u8 = undefined;
+    if (sys.open(sys.bufPrintZ(&db, "{s}", .{mark[0..slash]}), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0)) |dfd| {
+        sys.fsync(dfd) catch {};
+        sys.close(dfd);
+    } else |_| {}
+    sys.stderrPrint("hostgraph: test: boot-crash {s}: the machine crashes (sysrq)\n", .{what});
+    (Crash{ .point = .after_wal, .mode = .sysrq }).now();
+}
 
 /// A file a rollback removed, by identity: the kernel names a deleted file
 /// by where it was when it went, which need not be the plan's name.
@@ -242,6 +259,11 @@ pub const Run = struct {
     /// timeout ends it).
     test_slow_ms: u64 = 0,
     test_hang: usize = 0,
+    /// Test only (`boot-crash:early-files:N`, `boot-crash:late:N`): at plan
+    /// step N, a crash (sysrq b), once: `test_crash_mark` is made durable
+    /// first, and a run that finds it goes on.
+    test_crash_step: usize = 0,
+    test_crash_mark: ?[:0]const u8 = null,
     slow_at: ?usize = null,
     /// Resuming: objects an earlier run put back, found rewritten with
     /// their original content since (only the times differ): verified
@@ -1344,6 +1366,10 @@ pub const Run = struct {
                 r.timed_out = true;
                 return;
             }
+            if (r.test_crash_step != 0 and i + 1 == r.test_crash_step) if (r.test_crash_mark) |mk| {
+                if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
+                bootCrashOnce(mk, "at a plan step");
+            };
             if (r.deadline_ns != 0 and r.test_hang != 0 and i + 1 == r.test_hang) {
                 if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
                 sys.stderrPrint("hostgraph: test: the early part hangs at plan step {d} (failpoint early-hang)\n", .{i + 1});

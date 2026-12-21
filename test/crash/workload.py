@@ -111,9 +111,13 @@ def setup(root, big):
     for i in range(20 if big else 4):
         os.symlink("f%02d.conf" % (i % 10) if big else "k00.conf",
                    os.path.join(root, dirs[(i * 4) % len(dirs)] if big else dirs[i], "link%d" % i))
+    # The file a `try` session that stays open writes last (node.sh
+    # try-window): it existed before the session.
+    with open(os.path.join(root, "zz-last-write"), "wb") as fh:
+        fh.write(b"before\n")
     # Fixed times, deepest first (setting a file's times changes nothing
     # in its directory).
-    paths = [os.path.join(root, f) for f in files]
+    paths = [os.path.join(root, f) for f in files] + [os.path.join(root, "zz-last-write")]
     for d in dirs:
         for n in os.listdir(os.path.join(root, d)):
             if n.startswith("link"):

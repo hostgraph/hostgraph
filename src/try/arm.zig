@@ -44,6 +44,15 @@ pub const Marker = struct {
     /// `pidfd_getfd` of the login socket fails (EPERM), as under Yama
     /// `ptrace_scope` 3.
     test_refuse_getfd: bool = false,
+    /// Test only (`try --test-crash-mode sysrq`): the watcher's crash
+    /// after its decision reboots the machine (sysrq b) instead of
+    /// killing itself.
+    test_crash_sysrq: bool = false,
+    /// Test only (`try --test-rollback-crash-at POINT[:N]`,
+    /// `--test-rollback-crash-wait FILE`): the watcher's rollback gets
+    /// `--test-crash-at POINT[:N] --test-crash-mode sysrq` (and the wait).
+    test_rollback_crash: []const u8 = "",
+    test_rollback_wait: []const u8 = "",
 };
 
 pub const ParseError = error{ BadMarker, OutOfMemory };
@@ -53,10 +62,16 @@ fn badValue(s: []const u8) bool {
 }
 
 pub fn format(a: std.mem.Allocator, m: Marker) ![]u8 {
-    for ([_][]const u8{ m.tx, m.state_dir, m.boot, m.netns, m.unit }) |v| if (badValue(v)) return error.BadMarker;
-    return std.fmt.allocPrint(a, "v=1\ntx={s}\nstate_dir={s}\nconfirm_ms={d}\nidle_ms={d}\nmax_ms={d}\npid={d}\nstart_ticks={d}\nboot={s}\nnetns={s}\nunit={s}\n{s}{s}{s}", .{
-        m.tx,                                                                           m.state_dir,                                            m.confirm_ms,                                            m.idle_ms, m.max_ms, m.pid, m.start_ticks, m.boot, m.netns, m.unit,
-        if (m.test_crash_after_decision) "test_crash=watcher-after-decision\n" else "", if (m.test_watcher_slow) "test_watcher=slow\n" else "", if (m.test_refuse_getfd) "test_getfd=refused\n" else "",
+    for ([_][]const u8{ m.tx, m.state_dir, m.boot, m.netns, m.unit, m.test_rollback_crash, m.test_rollback_wait }) |v| if (badValue(v)) return error.BadMarker;
+    var t: std.ArrayList(u8) = .empty;
+    if (m.test_crash_after_decision) try t.appendSlice(a, "test_crash=watcher-after-decision\n");
+    if (m.test_crash_sysrq) try t.appendSlice(a, "test_crash_mode=sysrq\n");
+    if (m.test_watcher_slow) try t.appendSlice(a, "test_watcher=slow\n");
+    if (m.test_refuse_getfd) try t.appendSlice(a, "test_getfd=refused\n");
+    if (m.test_rollback_crash.len > 0) try t.print(a, "test_rollback_crash={s}\n", .{m.test_rollback_crash});
+    if (m.test_rollback_wait.len > 0) try t.print(a, "test_rollback_wait={s}\n", .{m.test_rollback_wait});
+    return std.fmt.allocPrint(a, "v=1\ntx={s}\nstate_dir={s}\nconfirm_ms={d}\nidle_ms={d}\nmax_ms={d}\npid={d}\nstart_ticks={d}\nboot={s}\nnetns={s}\nunit={s}\n{s}", .{
+        m.tx, m.state_dir, m.confirm_ms, m.idle_ms, m.max_ms, m.pid, m.start_ticks, m.boot, m.netns, m.unit, t.items,
     });
 }
 
@@ -97,6 +112,12 @@ pub fn parse(body: []const u8) ParseError!Marker {
             m.test_watcher_slow = std.mem.eql(u8, v, "slow");
         } else if (std.mem.eql(u8, k, "test_getfd")) {
             m.test_refuse_getfd = std.mem.eql(u8, v, "refused");
+        } else if (std.mem.eql(u8, k, "test_crash_mode")) {
+            m.test_crash_sysrq = std.mem.eql(u8, v, "sysrq");
+        } else if (std.mem.eql(u8, k, "test_rollback_crash")) {
+            m.test_rollback_crash = v;
+        } else if (std.mem.eql(u8, k, "test_rollback_wait")) {
+            m.test_rollback_wait = v;
         }
     }
     if (!v1 or m.tx.len == 0 or m.state_dir.len == 0 or m.confirm_ms == 0) return error.BadMarker;

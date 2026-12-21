@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Rollback crash test (phase 2, steps 6 and 7). Run from
+# Rollback crash test (phase 2, steps 6 and 7; phase 3 step 7). Run from
 # the clone /home/dev/hostgraph on the driver server.
 #
-#   [CRASH_TO=1] test/crash/rollback-crash.sh <target>[,<target>...]|all [RANDOM [NOBIN [FAILPOINTS]]]
+#   [CRASH_TO=1] [CRASH_STEP7=...] [CRASH_MAXCOPY=N] test/crash/rollback-crash.sh <target>[,<target>...]|all [RANDOM [NOBIN [FAILPOINTS]]]
 #
 # CRASH_TO=1: the crashed rollback is a rollback --to 1 (the workload's
 # checkpoint), and after each recovery a full rollback follows it
@@ -29,6 +29,15 @@
 # hostgraph-recover.service ran, nothing is pending, the jobs the boot
 # queued have run, the fingerprint (files, package, unit, test network
 # objects) equals the reference (test/crash/node.sh check).
+#
+# Then phase 3 step 7's modes (CRASH_STEP7="MODE..." for some, "" for
+# none; not with CRASH_TO): a `try` of the workload crashed while armed
+# (try-window, try-pre-change), in its deadline's rollback (try-rb-*,
+# try-nobin-rb-*), at a decision (try-dec-confirmed, -expired,
+# -requested); a boot part crashed once more at boot (boot-*); see
+# test/crash/node.sh. CRASH_MAXCOPY=BYTES: every session runs with
+# --max-copy-size BYTES (below 2 MiB: the package file comes from its
+# kept .deb).
 #
 # A crash before the rollback was durably started is rerun and counted
 # separately; a failpoint that was never reached (no crash) is retried.
@@ -66,7 +75,9 @@ NODE=/root/hostgraph/test/crash/node.sh
 WAIT=${CRASH_WAIT:-1200}
 TO=${CRASH_TO:-}
 case $TO in "" | 1) ;; *) echo "CRASH_TO must be 1 or empty" >&2; exit 2 ;; esac
-NODE="CRASH_TO=$TO bash $NODE"
+MAXCOPY=${CRASH_MAXCOPY:-}
+case $MAXCOPY in *[!0-9]*) echo "CRASH_MAXCOPY must be a number of bytes" >&2; exit 2 ;; esac
+NODE="CRASH_TO=$TO CRASH_MAXCOPY=$MAXCOPY bash $NODE"
 PROVIDER_WAIT=${CRASH_PROVIDER_WAIT:-3600}
 
 usage() { echo "usage: test/crash/rollback-crash.sh <target>[,<target>...]|all [RANDOM [NOBIN [FAILPOINTS]]]" >&2; exit 2; }
@@ -94,6 +105,15 @@ for m in $FAILPOINT_MODES; do
     esac
 done
 NOBIN_MODES="nobin-after-wal nobin-pkg-after-rename nobin-after-rename nobin-before-rb-done"
+# Phase 3 step 7 (node.sh's header): a `try` crashed while armed, in its
+# deadline's rollback or at a decision; a boot part crashed. Not with
+# CRASH_TO. CRASH_STEP7="" leaves them out.
+STEP7_ALL="try-window try-window-random try-rb-after-wal try-rb-after-rename try-rb-before-units try-rb-before-pending-removal try-nobin-rb-after-rename try-pre-change try-dec-confirmed try-dec-expired try-dec-requested boot-early-files boot-early-reboot boot-between boot-late boot-early-hang"
+STEP7_MODES=${CRASH_STEP7-try-window try-window try-window-random try-rb-after-wal try-rb-after-rename try-rb-before-units try-rb-before-pending-removal try-nobin-rb-after-rename try-pre-change try-dec-confirmed try-dec-expired try-dec-requested boot-early-files boot-early-reboot boot-between boot-late boot-early-hang}
+for m in $STEP7_MODES; do
+    case " $STEP7_ALL " in *" $m "*) ;; *) echo "CRASH_STEP7: unknown mode $m" >&2; exit 2 ;; esac
+done
+[ -z "$TO" ] || STEP7_MODES=
 # The modes of one target, in order.
 PLAN=
 [ "$FAILPOINTS" = 0 ] || PLAN=$FAILPOINT_MODES
@@ -101,6 +121,7 @@ i=0
 while [ $i -lt "$RANDOM_N" ]; do PLAN="$PLAN random"; i=$((i + 1)); done
 i=0
 while [ $i -lt "$NOBIN" ]; do PLAN="$PLAN $(set -- $NOBIN_MODES; shift $((i % $#)); echo "$1")"; i=$((i + 1)); done
+PLAN="$PLAN $STEP7_MODES"
 
 rssh() { local a=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 "$a" "$@"; }
 
@@ -127,7 +148,7 @@ zig build -Drelease -Dtest-hooks || exit 1
 [ ! -e "$LOGS" ] || { echo "rollback-crash.sh: $LOGS exists" >&2; exit 1; }
 mkdir -p "$LOGS" || exit 1
 ln -sfn "$RUN" "$ROOT/test/crash/logs/latest"
-printf 'targets=%s random=%s nobin=%s failpoints=%s to=%s commit=%s\n' "$1" "$RANDOM_N" "$NOBIN" "$FAILPOINTS" "${TO:-full}" \
+printf 'targets=%s random=%s nobin=%s failpoints=%s to=%s maxcopy=%s step7=%s commit=%s\n' "$1" "$RANDOM_N" "$NOBIN" "$FAILPOINTS" "${TO:-full}" "${MAXCOPY:-default}" "$(echo $STEP7_MODES | wc -w)" \
     "$(git rev-parse --short HEAD 2>/dev/null)$(git diff --quiet HEAD 2>/dev/null || echo +dirty)" > "$LOGS/run.txt"
 
 # wait_up ALIAS: until it answers; false (and OUT, a result's reasons)
@@ -295,7 +316,9 @@ wait
 # every test machine unreachable (provider), not counted as failed.
 # chained (CRASH_TO=1): the full rollback after the recovered --to gave
 # the state before the session (also after rollback.sh finished the --to).
-printf '\n%-14s %9s %6s %9s %9s %6s %11s %5s %9s %11s %11s %7s %4s\n' target failpoint random recovered identical reruns ended-first nobin nobin-rec nobin-ident unreachable chained fail
+# step7: of the failpoint crashes, step 7's (try-*, boot-*; try-nobin-*
+# count as nobin).
+printf '\n%-14s %9s %5s %6s %9s %9s %6s %11s %5s %9s %11s %11s %7s %4s\n' target failpoint step7 random recovered identical reruns ended-first nobin nobin-rec nobin-ident unreachable chained fail
 rc=0
 for t in $targets; do
     f=$LOGS/$t.results
@@ -310,12 +333,13 @@ for t in $targets; do
             ok = (res == "ok")
             if (!ok) fail++
             if (ok && v["chained"] == "ok") ch++
-            if (mode ~ /^nobin-/) {
+            if (mode ~ /(^|-)nobin-/) {
                 nb++
                 if (ok && v["unit_ran"] == "yes" && v["by"] == "rollback.sh") nbrec++
                 if (ok && v["identical"] == "yes") nbid++
             } else {
                 if (mode == "random") rnd++; else fp++
+                if (mode ~ /^(try|boot)-/) s7++
                 if (ok) {
                     if (v["unit_ran"] == "yes") rec++
                     if (v["identical"] == "yes") ident++
@@ -325,7 +349,7 @@ for t in $targets; do
             }
             delete v
         }
-        END { printf "%-14s %9d %6d %9d %9d %6d %11d %5d %9d %11d %11d %7d %4d\n", t, fp, rnd, rec, ident, rer, ef, nb, nbrec, nbid, unr, ch, fail; exit (fail > 0 || n == 0) }
+        END { printf "%-14s %9d %5d %6d %9d %9d %6d %11d %5d %9d %11d %11d %7d %4d\n", t, fp, s7, rnd, rec, ident, rer, ef, nb, nbrec, nbid, unr, ch, fail; exit (fail > 0 || n == 0) }
     ' "$f" || rc=1
 done
 grep -hE 'result (fail|unreachable)' "$LOGS"/*.results 2>/dev/null | sed 's/^/  /'

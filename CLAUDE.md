@@ -570,7 +570,8 @@ test/
   e2e/pkg/              # sources of hostgraph-testpkg and hostgraph-testpkgd (a daemon), built with dpkg-deb
   e2e/scenarios/*.sh    # one scenario per file
   e2e/cases/*.sh        # case lists shared by scenarios (rb-ops, rb-dirrename, rb-hardlink -> rb-script)
-  crash/rollback-crash.sh  # rollback crash test (sysrq b) on the matrix, run from the driver's clone;
+  crash/rollback-crash.sh  # rollback crash test (sysrq b) on the matrix, run from the driver's clone
+                        #   (phase 3 step 7: a `try` crashed while armed, at a decision, in its rollback; boot parts);
                         #   logs in test/crash/logs/<run>/ (one per run, logs/latest)
   crash/node.sh         # its steps on the machine (reference, arm, check, cleanup)
   crash/reboot-units.sh # units across a real reboot (sysrq b, boot unit), manual, on the machine
@@ -751,8 +752,14 @@ they would test Docker rather than Hostgraph.
      `try --test-no-watcher`, `try --test-confirm-ms MS` (a deadline
      under 30 s), `try --test-watcher-slow` (the watcher's record after
      `try` gave up: an abort with keepalive set), `try
-     --test-refuse-getfd` (the login socket's `pidfd_getfd` fails), `try --test-crash-at watcher-after-decision`,
-     `confirm --test-crash-at after-decision`, `trace`/`try
+     --test-refuse-getfd` (the login socket's `pidfd_getfd` fails), `try --test-crash-at watcher-after-decision|after-marker`
+     (`--test-crash-mode sysrq`: the machine crashes),
+     `try --test-rollback-crash-at POINT[:N] [--test-rollback-crash-wait FILE]`
+     (the watcher's rollback crashes, sysrq; the crash test),
+     `confirm --test-crash-at after-decision [--test-crash-mode sysrq]`,
+     `rollback --test-crash-at after-decision` (a person's `requested`
+     before its marker) and `boot-crash:...` (a boot part crashes once),
+     `trace`/`try
      --test-hang-end before-snapshots|before-finals|after-finals` (session end hangs);
      `hostgraph _crypttab FILE CMDLINE | --cases` (R5's crypttab check),
      `hostgraph _risk-zone` (the risk zone's pre-copy and rescan);
@@ -803,7 +810,7 @@ test/remote.sh hg-u24 goal dpkg  # selected scenarios
 test/remote.sh all               # the whole kernel matrix (test/matrix/targets), summary table
 test/remote.sh hg-u24@5.15,hg-deb13 goal   # chosen targets; @kernel boots it first
 test/matrix/boot-kernel.sh hg-u24 5.15|default [--arm-only]   # switch a machine's kernel, verified
-[CRASH_TO=1] [CRASH_FAILPOINTS="..."] test/crash/rollback-crash.sh all [RANDOM [NOBIN [FAILPOINTS]]]   # rollback crash test: sysrq b, boot recovery (crashes the machines); CRASH_TO=1: rollback --to 1, then full
+[CRASH_TO=1] [CRASH_FAILPOINTS="..."] [CRASH_STEP7="..."] [CRASH_MAXCOPY=N] test/crash/rollback-crash.sh all [RANDOM [NOBIN [FAILPOINTS]]]   # rollback crash test: sysrq b, boot recovery (crashes the machines); CRASH_TO=1: rollback --to 1, then full; CRASH_STEP7: phase 3 step 7's try and boot-part modes (default all; "" none)
 python3 /root/hostgraph/test/e2e/goal-2a.py /root/hostgraph   # on a test machine: the 2a Goal, real output (uses /var/lib/hostgraph, /etc/hostgraph-test/demo)
 bash /root/hostgraph/test/goal/apache2.sh   # on a test machine: the 2b Goal (apache2 install + rollback; default state dir)
 test/machines/provision.sh ALIAS ROLE        # bring a recreated machine to a known state

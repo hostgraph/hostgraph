@@ -430,8 +430,8 @@ const W = struct {
         };
         switch (out) {
             .won => if (w.m.test_crash_after_decision) {
-                sys.stderrPrint("hostgraph: test: watcher killed after the decision\n", .{});
-                sys.kill(sys.getpid(), sys.SIGKILL) catch {};
+                sys.stderrPrint("hostgraph: test: watcher {s} after the decision\n", .{if (w.m.test_crash_sysrq) "crashes the machine (sysrq)" else "killed"});
+                arming.crashNow(w.m.test_crash_sysrq);
             },
             .lost => |d| switch (d.kind) {
                 .confirmed => return w.confirmedBy(d),
@@ -598,12 +598,20 @@ const W = struct {
         const exe_z = w.a.dupeSentinel(u8, exe, 0) catch return 127;
         const sd = w.a.dupeSentinel(u8, w.state_dir, 0) catch return 127;
         const tx = w.a.dupeSentinel(u8, w.txid, 0) catch return 127;
-        const argv = [_:null]?[*:0]const u8{ exe_z.ptr, "rollback", "--state-dir", sd.ptr, tx.ptr, "--unattended", reason.ptr };
+        var av: std.ArrayList(?[*:0]const u8) = .empty;
+        av.appendSlice(w.a, &.{ exe_z.ptr, "rollback", "--state-dir", sd.ptr, tx.ptr, "--unattended", reason.ptr }) catch return 127;
+        // Test only (the crash test): the marker's failpoint for it.
+        if (w.m.test_rollback_crash.len > 0) {
+            av.appendSlice(w.a, &.{ "--test-crash-at", (w.a.dupeSentinel(u8, w.m.test_rollback_crash, 0) catch return 127).ptr, "--test-crash-mode", "sysrq" }) catch return 127;
+            if (w.m.test_rollback_wait.len > 0) av.appendSlice(w.a, &.{ "--test-crash-wait", (w.a.dupeSentinel(u8, w.m.test_rollback_wait, 0) catch return 127).ptr }) catch return 127;
+        }
+        av.append(w.a, null) catch return 127;
+        const argv: [*:null]const ?[*:0]const u8 = @ptrCast(av.items.ptr);
         // JOURNAL_STREAM: the rollback's stderr is this unit's journal
         // stream (it then does not write its lines to the journal twice).
         const js = journalStream(w.a);
         const envp = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", js };
-        return sys.runWait(&argv, &envp) catch 127;
+        return sys.runWait(argv, &envp) catch 127;
     }
 
     /// The marker goes (durably), and the backstop's timer with the last one.

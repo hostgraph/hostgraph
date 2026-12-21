@@ -26,6 +26,37 @@
 #                              is deleted (durably) once the pending marker
 #                              exists: the boot unit must fall back to
 #                              rollback.sh --pending (nobin-pkg-POINT too)
+#     try-*                    (step 7) the workload session as a `try`
+#                              (--checks none, --no-keepalive):
+#       try-window[-random]    the machine crashes while it is armed, its
+#                              root still open after its last write (a
+#                              file that existed: its original is synced);
+#                              -random: 0-5 s later. At boot: `expired`
+#                              (by the boot), E case `boot`, the file back
+#       try-pre-change         crashes once its armed marker is durable,
+#                              before anything of the session (try
+#                              --test-crash-at after-marker): nothing to
+#                              roll back
+#       try-rb-POINT           its deadline (30 s) comes; the watcher's
+#                              rollback crashes at POINT (try
+#                              --test-rollback-crash-at; a step from the
+#                              reference's plan); try-nobin-rb-POINT: the
+#                              binaries removed first (rollback.sh)
+#       try-dec-confirmed      confirm --from-any crashes after its
+#                              decision: the boot follows it, nothing is
+#                              rolled back (then a person's rollback)
+#       try-dec-expired        the watcher crashes after its decision
+#       try-dec-requested      a person's rollback crashes after its
+#                              decision, before its pending marker; the
+#                              boot rolls back, the record says requested
+#     boot-POINT               (step 7) the rollback crashes at
+#                              before-units; at boot a boot part crashes
+#                              once more: early-files (a plan step of the
+#                              early part), early-reboot (before its
+#                              reboot request), between (files_done
+#                              written), late (a plan step of the late
+#                              part); early-hang: the early part hangs at
+#                              a step until its start timeout
 #   node.sh script             after reference: the workload session again,
 #                              rolled back by its rollback.sh (no binary):
 #                              time, result against the reference
@@ -81,6 +112,14 @@ RUNIT_DROPIN=/etc/systemd/system/$RUNIT.d/v.conf
 PENDING=/var/lib/hostgraph/pending
 TO=${CRASH_TO:-}
 case $TO in "" | 1) ;; *) echo "node.sh: CRASH_TO must be 1 or empty" >&2; exit 2 ;; esac
+# CRASH_MAXCOPY=BYTES: the sessions run with --max-copy-size BYTES (step
+# 7: below big.bin's 2 MiB, the package file comes from its kept .deb).
+MAXCOPY=()
+[ -z "${CRASH_MAXCOPY:-}" ] || MAXCOPY=(--max-copy-size "$CRASH_MAXCOPY")
+ARMED=/var/lib/hostgraph/armed
+# A file the try-window session writes last (it existed before:
+# workload.py setup).
+LASTF=$T1/zz-last-write
 TOARGS=()
 [ -z "$TO" ] || TOARGS=(--to "$TO")
 # The workload's list of directories without a `final` that the rollback
@@ -293,12 +332,44 @@ for x in sorted(os.listdir(d), reverse=True):
 PY
 }
 our_markers() { grep -ls "^state_dir=$STATE\$" "$PENDING"/* 2>/dev/null || true; }
+# Armed markers of our `try`s (their watchers stopped, removed: prepare
+# and cleanup).
+our_armed() { grep -ls "^state_dir=$STATE\$" "$ARMED"/* 2>/dev/null || true; }
+disarm_ours() {
+    local m u
+    for m in $(our_armed); do
+        u=$(sed -n 's/^unit=//p' "$m")
+        [ -z "$u" ] || systemctl stop "$u" > /dev/null 2>&1 || true
+        rm -f "$m"
+    done
+}
+# The session transaction of this iteration (not a rollback).
+session_tx() {
+    python3 - "$STATE/tx" <<'PY' || true
+import json, os, sys
+d = sys.argv[1]
+for x in sorted(os.listdir(d) if os.path.isdir(d) else [], reverse=True):
+    try:
+        m = json.load(open(os.path.join(d, x, "meta.json")))
+    except Exception:
+        continue
+    if m.get("kind") != "rollback":
+        print(x)
+        break
+PY
+}
 
 # The workload's tree and its session; TX in $W/tx. Everything synced, so
-# a crash afterwards loses nothing of it.
+# a crash afterwards loses nothing of it. SESS: trace, or a `try` (with
+# TRY_ARGS): try (in the foreground, to its session's end), try-open (in
+# the background, the session left open after the root's exit), try-bg
+# (in the background, 2 s later; nothing waited for).
+SESS=trace
+TRY_ARGS=()
 prepare() {
     [ "$(stat -f -c %T /var/tmp)" != tmpfs ] || die "/var/tmp is tmpfs"
     for m in $(our_markers); do rm -f "$m"; done
+    disarm_ours
     [ ! -e "$T1" ] || chattr -R -i -a "$T1" 2>/dev/null || true
     [ ! -e "$T2" ] || chattr -R -i -a "$T2" 2>/dev/null || true
     rm -rf "$W" "$T2"
@@ -317,25 +388,58 @@ prepare() {
     local t0 t1
     t0=$(now)
     # The workload, then (after its checkpoint) the package, its unit and
-    # the test network objects.
-    CRASH_HG=$HG CRASH_HGCHECK=$E2E/hgcheck.py "$HG" trace --state-dir "$STATE" -- bash -c \
-        '{ [ -z "$7" ] || printf "%s\n" "[Service]" "Environment=HGR=session" > "$7"; } &&
+    # the test network objects. try-open: then a leftover (sleep, its exec
+    # seen before the next line), a last write to a file that existed (a
+    # builtin: no exec after it), and the root exits: the exit clock runs,
+    # the session stays open (no `final` events).
+    local script='{ [ -z "$7" ] || printf "%s\n" "[Service]" "Environment=HGR=session" > "$7"; } &&
          python3 "$1" mutate "$2" "$3" &&
          dpkg -i "$4" > /dev/null 2>&1 < /dev/null && dpkg -i "$5" > /dev/null 2>&1 < /dev/null &&
          systemctl enable --now hostgraph-testpkg.service > /dev/null 2>&1 &&
          nft -f "$6" && ip -4 route add blackhole 198.51.100.0/24 table 177 &&
-         ip -4 route add 203.0.113.0/24 dev lo table 177' sh \
-        "$HERE/workload.py" "$T1" "$T2" "$W/pkg/hostgraph-testpkg_1.0_all.deb" "$W/pkg/hostgraph-testpkg_2.0_all.deb" \
-        "$W/hgcrash.nft" "$dropin" > "$W/session.out" 2>&1 ||
-        { tail -n 30 "$W/session.out"; die "session failed"; }
-    [ "$(systemctl is-active hostgraph-testpkg.service)" = active ] || die "the session did not start hostgraph-testpkg"
-    nft list table inet hgcrash > /dev/null || die "the session did not add the test table"
-    [ "$(ip -4 route show table 177 | wc -l)" = 2 ] || die "the session did not add the test routes"
+         ip -4 route add 203.0.113.0/24 dev lo table 177'
+    local sargs=(sh "$HERE/workload.py" "$T1" "$T2" "$W/pkg/hostgraph-testpkg_1.0_all.deb" "$W/pkg/hostgraph-testpkg_2.0_all.deb" "$W/hgcrash.nft" "$dropin")
+    local try=("$HG" try --state-dir "$STATE" "${MAXCOPY[@]}" --checks none --no-keepalive "${TRY_ARGS[@]}")
+    export CRASH_HG=$HG CRASH_HGCHECK=$E2E/hgcheck.py
+    case $SESS in
+    trace)
+        "$HG" trace --state-dir "$STATE" "${MAXCOPY[@]}" -- bash -c "$script" "${sargs[@]}" > "$W/session.out" 2>&1 ||
+            { tail -n 30 "$W/session.out"; die "session failed"; } ;;
+    try)
+        # Returns at the session's end; the clock runs from the root's exit.
+        "${try[@]}" -- bash -c "$script" "${sargs[@]}" > "$W/session.out" 2>&1 < /dev/null ||
+            { tail -n 30 "$W/session.out"; die "try session failed"; } ;;
+    try-open)
+        script="$script"' && { sleep 900 & until read -r c < /proc/$!/comm && [ "$c" = sleep ]; do :; done; printf "last\n" > "$8"; }'
+        setsid "${try[@]}" -- bash -c "$script" "${sargs[@]}" "$LASTF" > "$W/session.out" 2>&1 < /dev/null &
+        local i tx
+        for i in $(seq 1200); do
+            tx=$(newest_tx || true)
+            [ -n "$tx" ] && grep -q '"type":"clock".*"source":"exit"' "$STATE/tx/$tx/try.jsonl" 2> /dev/null && break
+            sleep 0.5
+        done
+        grep -qx last "$LASTF" || { tail -n 30 "$W/session.out"; die "the try session did not make its last write"; }
+        grep -q '"type":"clock".*"source":"exit"' "$STATE/tx/$tx/try.jsonl" || { tail -n 30 "$W/session.out"; die "no exit clock"; } ;;
+    try-bg)
+        # Started 2 s later, after this ssh session ended (try-pre-change
+        # crashes the machine at once).
+        setsid bash -c 'sleep 2; exec "$@"' try "${try[@]}" -- bash -c "$script" "${sargs[@]}" > "$W/session.out" 2>&1 < /dev/null &
+        return 0 ;;
+    esac
     t1=$(now)
     secs "$t0" "$t1" > "$W/session_s"
     newest_tx > "$W/tx"
-    "$HG" rollback --state-dir "$STATE" "$(cat "$W/tx")" "${TOARGS[@]}" --dry-run --json > "$W/plan.json" ||
-        die "dry run failed"
+    case $SESS in
+    trace)
+        "$HG" rollback --state-dir "$STATE" "$(cat "$W/tx")" "${TOARGS[@]}" --dry-run --json > "$W/plan.json" ||
+            die "dry run failed" ;;
+    try)
+        # The plan the deadline's rollback makes (a dry run only reads the
+        # decision), and the state the session left.
+        "$HG" rollback --state-dir "$STATE" "$(cat "$W/tx")" --unattended expired --dry-run --json > "$W/plan.json" ||
+            die "dry run failed"
+        fp > "$W/session.fp" ;;
+    esac
     sync
 }
 
@@ -349,6 +453,7 @@ cmd_reference() {
     t1=$(now)
     secs "$t0" "$t1" > "$REF/rollback_s"
     fp > "$REF/reference.fp"
+    cp "$W/plan.json" "$REF/plan.json"
     # The state before this session: each iteration's start is compared
     # with it (an earlier iteration's leftovers fail the next one too).
     cp "$REF/before.fp" "$REF/clean.fp"
@@ -378,7 +483,29 @@ cmd_reference() {
         [ "$o2" = 0 ] || die "reference: the full rollback after --to: $o2 differences from the state before the session other than the expected directory mtimes"
         chained=" chained_no_final_mtimes=$e2"
     fi
-    echo "reference kernel=$(uname -r) to=${TO:-full} session_s=$(cat "$REF/session_s") rollback_s=$(cat "$REF/rollback_s") steps=$(steps_of any | wc -l) no_final=$want$chained $(tail -n 1 "$W/session.out")"
+    local steps last
+    steps=$(steps_of any | wc -l)
+    last=$(tail -n 1 "$W/session.out")
+    local tw=""
+    if [ -z "$TO" ]; then
+        # try-window's reference (step 7): the same session as a `try`,
+        # left open after the root's exit, rolled back uncrashed by a
+        # person (`requested`: the deadline's policy; its leftover
+        # stopped, E the stop). The session has no `final` events.
+        SESS=try-open TRY_ARGS=(--confirm 30m)
+        prepare
+        local ttx
+        ttx=$(cat "$W/tx")
+        "$HG" rollback --state-dir "$STATE" "$ttx" > "$W/rb-try.out" 2>&1 || { tail -n 30 "$W/rb-try.out"; die "try-window reference rollback failed"; }
+        [ ! -e "$ARMED/$ttx" ] || die "try-window reference: still armed"
+        fp > "$REF/try-window.fp"
+        local te to_
+        read -r te to_ < <(fpcmp "$REF/before.fp" "$REF/try-window.fp" "$REF/no_final.json")
+        cp "$W/fpdiff" "$REF/try-window.fpdiff" 2> /dev/null || true
+        tw=" try_window_vs_before=$te,$to_"
+        SESS=trace
+    fi
+    echo "reference kernel=$(uname -r) to=${TO:-full} session_s=$(cat "$REF/session_s") rollback_s=$(cat "$REF/rollback_s") steps=$steps no_final=$want$chained$tw $last"
 }
 
 # Plan steps (indices) that reach failpoint $1: of a kind that does, and
@@ -387,7 +514,7 @@ cmd_reference() {
 # acts on nothing, and the failpoints after the action never fire for it.
 # $2 = pkg: only steps on dpkg's database.
 steps_of() {
-    python3 - "$W/plan.json" "$1" "${2:-}" <<'EOF'
+    python3 - "${PLAN_JSON:-$W/plan.json}" "$1" "${2:-}" <<'EOF'
 import json, sys
 plan = json.load(open(sys.argv[1]))
 point = sys.argv[2]
@@ -410,6 +537,13 @@ EOF
 
 cmd_arm() {
     local mode=$1 point bin=$HG n="" at only=""
+    echo "$mode" > /var/tmp/hg-crash-mode.tmp
+    case $mode in
+    try-* | boot-*)
+        [ -z "$TO" ] || die "$mode runs without CRASH_TO"
+        cmd_arm7 "$mode"
+        return ;;
+    esac
     prepare
     local tx
     tx=$(cat "$W/tx")
@@ -517,6 +651,102 @@ print("step_kind=%s of=%d after=%s" % (st[n]["kind"], len(st), ",".join("%s:%d" 
     fi
 }
 
+# A plan step (1-based for the boot failpoints: n + 1) of failpoint
+# POINT's kinds, at random; die if none.
+pick_step() {
+    local cand
+    cand=$(steps_of "$1")
+    [ -n "$cand" ] || die "no step reaches $1"
+    printf '%s\n' "$cand" | shuf -n 1
+}
+
+# Step 7's modes (node.sh's header). Every crash comes from a process
+# started in the background (setsid), so this ssh session ends first.
+cmd_arm7() {
+    local mode=$1 tx at="" n="" d
+    case $mode in
+    try-window | try-window-random)
+        SESS=try-open TRY_ARGS=(--confirm 30m)
+        prepare
+        if [ $mode = try-window ]; then d=1; else d=$(python3 -c 'import random; print("%.3f" % random.uniform(1, 10))'); fi
+        setsid bash -c "sleep $d; echo b > /proc/sysrq-trigger" < /dev/null > /dev/null 2>&1 &
+        echo "armed mode=$mode delay=$d" ;;
+    try-pre-change)
+        SESS=try-bg TRY_ARGS=(--confirm 30m --test-crash-at after-marker --test-crash-mode sysrq)
+        prepare
+        echo "armed mode=$mode" ;;
+    try-rb-* | try-nobin-rb-*)
+        local point=${mode#try-rb-}
+        point=${point#try-nobin-rb-}
+        case $point in
+        before-units | before-pending-removal) at=$point ;;
+        *) n=$(PLAN_JSON=$REF/plan.json pick_step "$point"); at=$point:$n ;;
+        esac
+        # The deadline after the session's end: time for the dry run.
+        TRY_ARGS=(--confirm 90s --test-rollback-crash-at "$at")
+        [ "${mode#try-nobin-}" = "$mode" ] || TRY_ARGS+=(--test-rollback-crash-wait "$W/nobin.removed")
+        SESS=try
+        # The reference's plan picks the step (the try's marker names it
+        # before its session runs); the try's own plan must agree.
+        prepare
+        if [ -n "$n" ]; then
+            python3 - "$REF/plan.json" "$W/plan.json" "$n" <<'PY' || die "the try's plan differs from the reference's at step $n"
+import json, sys
+a, b, n = json.load(open(sys.argv[1]))["steps"], json.load(open(sys.argv[2]))["steps"], int(sys.argv[3])
+k = lambda s: (s["kind"], s["path"], s.get("status"))
+sys.exit(0 if len(a) == len(b) and k(a[n]) == k(b[n]) else 1)
+PY
+        fi
+        if [ "${mode#try-nobin-}" != "$mode" ]; then
+            # Once the watcher's rollback has its pending marker, the
+            # boot unit's copy goes, durably: the late unit's rollback.sh
+            # --pending finishes it (option (a), docs/try.md -> Limits).
+            setsid bash -c '
+                for i in $(seq 2400); do grep -ls "^state_dir=$1\$" '"$PENDING"'/* > /dev/null 2>&1 && break; sleep 0.05; done
+                rm -f /var/lib/hostgraph/bin/hostgraph; sync /var/lib/hostgraph/bin
+                echo removed > "$2"; sync "$2"' nobin "$STATE" "$W/nobin.removed" < /dev/null > /dev/null 2>&1 &
+        fi
+        echo "armed mode=$mode at=$at" ;;
+    try-dec-confirmed)
+        SESS=try TRY_ARGS=(--confirm 5m)
+        prepare
+        tx=$(cat "$W/tx")
+        setsid bash -c 'sleep 2; exec "$@"' c "$HG" confirm --state-dir "$STATE" --from-any --test-crash-at after-decision --test-crash-mode sysrq "$tx" > "$W/confirm.out" 2>&1 < /dev/null &
+        echo "armed mode=$mode" ;;
+    try-dec-expired)
+        SESS=try TRY_ARGS=(--confirm 30s --test-crash-at watcher-after-decision --test-crash-mode sysrq)
+        prepare
+        echo "armed mode=$mode" ;;
+    try-dec-requested)
+        SESS=try TRY_ARGS=(--confirm 5m)
+        prepare
+        tx=$(cat "$W/tx")
+        setsid bash -c 'sleep 2; exec "$@"' r "$HG" rollback --state-dir "$STATE" "$tx" --test-crash-at after-decision --test-crash-mode sysrq > "$W/rb.out" 2>&1 < /dev/null &
+        echo "armed mode=$mode" ;;
+    boot-*)
+        # A person's rollback crashes at before-units (its marker and
+        # meta.json durable, nothing acted on); at boot a boot part
+        # crashes once more at POINT (or the early part hangs).
+        local bp
+        prepare
+        tx=$(cat "$W/tx")
+        case ${mode#boot-} in
+        early-files) bp=boot-crash:early-files:$(( $(pick_step after-wal) + 1 )) ;;
+        early-reboot) bp=boot-crash:early-reboot ;;
+        between) bp=boot-crash:between ;;
+        late) bp=boot-crash:late:$(( $(pick_step any) + 1 )) ;;
+        early-hang) bp=early-hang:$(( $(pick_step after-wal) + 1 )) ;;
+        *) die "unknown mode $mode" ;;
+        esac
+        rm -f "$W/rb.exit"
+        setsid bash -c '"$@" > '"$W"'/rb.out 2>&1; echo $? > '"$W"'/rb.exit' rb "$HG" rollback --state-dir "$STATE" "$tx" \
+            --test-crash-at before-units --test-crash-mode sysrq --test-crash-at "$bp" < /dev/null > /dev/null 2>&1 &
+        echo "armed mode=$mode at=$bp" ;;
+    *) die "unknown mode $mode" ;;
+    esac
+    date +%s > "$W/armed_at"
+}
+
 cmd_script() {
     [ -f "$REF/reference.fp" ] || die "no reference: run node.sh reference first"
     prepare
@@ -532,6 +762,22 @@ cmd_script() {
 }
 
 cmd_status() {
+    local m tx
+    m=$(cat /var/tmp/hg-crash-mode.tmp 2> /dev/null || true)
+    case $m in
+    try-*)
+        # No crash: the try ended (rolled back or confirmed), or 10 min
+        # passed since it was armed.
+        tx=$(session_tx)
+        if [ -n "$tx" ] && grep -qE '"type":"(rolled_back|confirmed)"' "$STATE/tx/$tx/try.jsonl" 2> /dev/null; then
+            echo "ended try: $(grep -oE '"type":"(rolled_back|confirmed)"' "$STATE/tx/$tx/try.jsonl" | tail -n 1)"
+        elif [ -f "$W/armed_at" ] && [ $(( $(date +%s) - $(cat "$W/armed_at") )) -gt 600 ]; then
+            echo "ended: no crash 10 min after arm"
+        else
+            echo running
+        fi
+        return ;;
+    esac
     if [ -e "$W/rb.exit" ]; then
         echo "ended exit=$(cat "$W/rb.exit")"
         tail -n 5 "$W/rb.out"
@@ -547,7 +793,8 @@ rb_status() {
 
 cmd_check() {
     local mode=$1 tx rid st reasons="" rerun=0 unit_ran=no by=binary ended_first=0
-    tx=$(cat "$W/tx")
+    tx=$(cat "$W/tx" 2> /dev/null || true)
+    [ -n "$tx" ] || tx=$(session_tx)
     rid=$(rb_tx "$tx")
     # The boot units: the early part before sysinit.target, the late part
     # (rollback.sh without the binary, the rest of an unattended
@@ -581,7 +828,10 @@ cmd_check() {
         bk=$(awk '{print $2}' "$GUARD_D/boots.log" | paste -sd, -)
         gboots=$(wc -l < "$GUARD_D/boots.log")
         ! grep -q ' rearm-failed$' "$GUARD_D/boots.log" || reasons+="the guard could not set the one-boot override at boot; "
-        [ "$gboots" = $(( $(echo $b1 | wc -w) + 1 )) ] || reasons+="$gboots boots since the crash, $(echo $b1 | wc -w) reboot(s) requested; "
+        # A boot-crash failpoint's crash at boot is one more boot.
+        local xb=0
+        case $mode in boot-early-files | boot-between | boot-late) xb=1 ;; esac
+        [ "$gboots" = $(( $(echo $b1 | wc -w) + 1 + xb )) ] || reasons+="$gboots boots since the crash, $(echo $b1 | wc -w) reboot(s) requested${xb/1/, one boot-crash}; "
     else
         reasons+="no guard record of the boots; "
     fi
@@ -598,6 +848,12 @@ cmd_check() {
     u1=$(systemctl show -p ExecMainExitTimestampMonotonic --value hostgraph-recover.service)
     [ "${u0:-0}" = 0 ] || [ "${u1:-0}" = 0 ] || unit_s=$(python3 -c "import sys; print('%.1f' % ((int(sys.argv[2]) - int(sys.argv[1])) / 1e6))" "$u0" "$u1")
     [ -z "$(our_markers)" ] || reasons+="marker left; "
+    case $mode in
+    boot-early-files | boot-early-reboot | boot-between | boot-late)
+        [ -n "$rid" ] && [ -e "$STATE/tx/$rid/test-boot-crash" ] || reasons+="the boot-crash failpoint did not fire; " ;;
+    esac
+    local armed_left=no
+    case $mode in try-*) check_try ;; esac
     if [ $unit_ran = no ] && [ -n "$rid" ] && [ "$(rb_status "$rid")" = finished ] && [ -z "$(our_markers)" ]; then
         # A random crash after the rollback had ended.
         [ "$mode" = random ] || reasons+="rollback ended without a crash at its failpoint; "
@@ -623,7 +879,7 @@ cmd_check() {
         reasons+="no rollback transaction; "
     fi
     case $mode in
-    nobin-*)
+    nobin-* | try-nobin-*)
         [ -e "$W/nobin.removed" ] || reasons+="crashed before the binary was removed; "
         if [ $rerun = 0 ] && [ $ended_first = 0 ]; then
             [ $by = rollback.sh ] || reasons+="not finished by rollback.sh; "
@@ -645,10 +901,21 @@ cmd_check() {
     fp > "$W/after.fp"
     # Exactly as the reference, except the mtimes of the directories
     # without a `final` (both runs give them the time they ran).
-    local same=yes exempt other
-    no_final "$W/no_final.json"
-    cmp -s "$W/no_final.json" "$REF/no_final.json" || reasons+="no_final differs from the reference's; "
-    read -r exempt other < <(fpcmp "$(expected)" "$W/after.fp" "$REF/no_final.json")
+    local same=yes exempt other exp_fp exp_nf=$REF/no_final.json
+    case $mode in
+    try-pre-change)
+        # Nothing of the session ran: the state before it, exactly.
+        exp_fp=$REF/before.fp
+        echo '[]' > "$W/none.json"
+        exp_nf=$W/none.json ;;
+    try-window*) exp_fp=$REF/try-window.fp ;;
+    *) exp_fp=$(expected) ;;
+    esac
+    if [ "$mode" != try-pre-change ]; then
+        no_final "$W/no_final.json"
+        cmp -s "$W/no_final.json" "$REF/no_final.json" || reasons+="no_final differs from the reference's; "
+    fi
+    read -r exempt other < <(fpcmp "$exp_fp" "$W/after.fp" "$exp_nf")
     [ "$other" = 0 ] || same=no
     [ "$other" = 0 ] || reasons+="fingerprint: $other paths differ from the reference; "
     [ ! -f "$W/dirty_start" ] || reasons+="the host was not clean at the start: $(cat "$W/dirty_start") paths differed from the reference run's start (an earlier iteration's leftovers; dirty.fpdiff); "
@@ -688,7 +955,58 @@ cmd_check() {
         cp -a "$STATE" "$keep"/state 2>/dev/null || true
         reasons+="evidence in $keep; "
     fi
-    echo "result $result mode=$mode unit_ran=$unit_ran by=$by rerun=$rerun ended_first=$ended_first identical=$same no_final_mtimes=$exempt other_diffs=$other unit_s=$unit_s rebooted=$rebooted reboots=$(echo $b1 | wc -w) boots=$gboots boot_kernels=${bk:--} r_state=$r_state$chained kernel=$(uname -r) ${reasons:+reasons=\"${reasons%; }\"}"
+    local tryx=""
+    case $mode in try-*) tryx=" decision=${dec:--} decided_by=\"${dby:--}\" armed_left=$armed_left" ;; esac
+    echo "result $result mode=$mode$tryx unit_ran=$unit_ran by=$by rerun=$rerun ended_first=$ended_first identical=$same no_final_mtimes=$exempt other_diffs=$other unit_s=$unit_s rebooted=$rebooted reboots=$(echo $b1 | wc -w) boots=$gboots boot_kernels=${bk:--} r_state=$r_state$chained kernel=$(uname -r) ${reasons:+reasons=\"${reasons%; }\"}"
+}
+
+# The `try` part of check (step 7): the decision, its record, the armed
+# marker, the session's end; try-dec-confirmed: nothing rolled back, the
+# session's changes kept, then a person's rollback (the check goes on
+# from it). Sets check's dec, dby, armed_left, reasons, rid, rerun.
+check_try() {
+    local want=expired j=$STATE/tx/$tx/try.jsonl
+    case $mode in try-dec-confirmed) want=confirmed ;; try-dec-requested) want=requested ;; esac
+    dec=$(sed -n 's/^kind=//p' "$STATE/tx/$tx/decision" 2> /dev/null)
+    dby=$(sed -n 's/^by=//p' "$STATE/tx/$tx/decision" 2> /dev/null)
+    [ "$dec" = "$want" ] || reasons+="decision ${dec:-none}, want $want; "
+    case $mode in
+    try-window* | try-pre-change) [ "$dby" = "recover (boot)" ] || reasons+="decided by ${dby:-nobody}, want recover (boot); " ;;
+    try-dec-expired | try-rb-* | try-nobin-rb-*) [ "$dby" = watcher ] || reasons+="decided by ${dby:-nobody}, want the watcher; " ;;
+    try-dec-confirmed) [ "$dby" = confirm ] || reasons+="decided by ${dby:-nobody}, want confirm; " ;;
+    esac
+    [ $unit_ran = yes ] || reasons+="the boot units did not run (an armed try); "
+    if [ -e "$ARMED/$tx" ]; then
+        if [ "${mode#try-nobin-}" != "$mode" ]; then
+            # Option (a): rollback.sh --pending finishes the rollback and
+            # leaves the armed marker; `recover` with the binary back
+            # settles it (docs/try.md -> Limits).
+            armed_left=yes
+            "$HG" recover > "$W/recover.out" 2>&1 || true
+            [ ! -e "$ARMED/$tx" ] || reasons+="armed marker left after recover; "
+        else
+            reasons+="armed marker left; "
+        fi
+    fi
+    case $mode in
+    try-window*)
+        local ec
+        ec=$(sed -n 's/^case=//p' "$STATE/tx/$rid/session_end" 2> /dev/null)
+        [ "$ec" = boot ] || reasons+="the session's end case ${ec:-none}, want boot; "
+        grep -qx before "$LASTF" || reasons+="the last write's file is not back; " ;;
+    try-dec-requested)
+        grep -q '"type":"requested"' "$j" || reasons+="no requested record; "
+        ! grep -q '"type":"expired"' "$j" || reasons+="an expired record; " ;;
+    try-dec-confirmed)
+        [ -z "$rid" ] || reasons+="rolled back though confirmed ($rid); "
+        grep -q '"type":"confirmed"' "$j" || reasons+="no confirmed record; "
+        # The session's files kept (packages and units: another boot).
+        fp > "$W/kept.fp"
+        cmp -s <(sed '/^== packages$/,$d' "$W/session.fp") <(sed '/^== packages$/,$d' "$W/kept.fp") || reasons+="the confirmed session's files changed; "
+        "$HG" rollback --state-dir "$STATE" "$tx" > "$W/rerun.out" 2>&1 || reasons+="the person's rollback after confirm: exit $?; "
+        rerun=1
+        rid=$(rb_tx "$tx") ;;
+    esac
 }
 
 # ready: booted, the boot units done, and the rollback at its end (its
@@ -793,6 +1111,7 @@ GUARD
 cmd_cleanup() {
     cmd_guard off
     for m in $(our_markers); do rm -f "$m"; done
+    disarm_ours
     [ ! -e "$T1" ] || chattr -R -i -a "$T1" 2>/dev/null || true
     [ ! -e "$T2" ] || chattr -R -i -a "$T2" 2>/dev/null || true
     pkg_reset
@@ -800,7 +1119,7 @@ cmd_cleanup() {
     sh "$E2E/bootheal.sh" remove crash
     rm -rf "$HEALDIR"
     systemctl stop "$NETHEAL.timer" "$NETHEAL.service" > /dev/null 2>&1 || true
-    rm -rf "$W" "$T2" "$REF" "$NOBIN"
+    rm -rf "$W" "$T2" "$REF" "$NOBIN" /var/tmp/hg-crash-mode.tmp
     rmdir /etc/hostgraph-test 2>/dev/null || true
     "$HG" recover --install-unit > /dev/null
 }

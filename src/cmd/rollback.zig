@@ -115,6 +115,12 @@ const Opts = struct {
     /// Recorded in meta.json `test`, adopted on resume (so at boot).
     test_early_slow_ms: u64 = 0,
     test_early_hang: usize = 0,
+    /// Failpoints `boot-crash:early-files:N`, `boot-crash:early-reboot`,
+    /// `boot-crash:between`, `boot-crash:late:N` (the crash test, step 7):
+    /// a crash (sysrq b) at that point of a boot part, once per rollback
+    /// (`<rollback txdir>/test-boot-crash`, durable before it). Recorded
+    /// in meta.json `test`, adopted on resume.
+    test_boot_crash: ?[]const u8 = null,
     /// Failpoint `boot-passphrase`: R5's check answers that a disk waits
     /// for a passphrase (adopted on resume).
     test_passphrase: bool = false,
@@ -334,6 +340,9 @@ fn parse(args: []const [*:0]const u8) ?Opts {
                 o.test_passphrase = true;
             } else if (std.mem.eql(u8, v, "boot-ext-eio") or std.mem.eql(u8, v, "boot-ext-enospc")) {
                 o.test_ext_err = v["boot-ext-".len..];
+            } else if (std.mem.startsWith(u8, v, "boot-crash:")) {
+                o.test_boot_crash = v["boot-crash:".len..];
+                _ = bootCrashOf(o.test_boot_crash.?) orelse return null;
             } else if (std.mem.startsWith(u8, v, "early-slow:") or std.mem.startsWith(u8, v, "early-hang:")) {
                 const n = std.fmt.parseInt(u64, v["early-slow:".len..], 10) catch return null;
                 if (n == 0) return null;
@@ -1188,6 +1197,9 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
                     f.w.fieldStr("by", by) catch {};
                     f.w.fieldInt("pid", d.pid) catch {};
                     _ = tryrec.append(a, txdir, .requested, f, true) catch {};
+                    // Test only: the decision and its record durable, no
+                    // pending marker yet (the boot picks it up).
+                    if (o.test_crash) |c| if (c.point == .after_decision) c.now();
                     requested_here = true;
                     const nn = @min(id.len, requested_buf.len);
                     @memcpy(requested_buf[0..nn], id[0..nn]);
@@ -1281,6 +1293,7 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
         if (o.test_sshd_config == null) o.test_sshd_config = Value.str(t.get("sshd_config"));
         if (o.test_early_slow_ms == 0) o.test_early_slow_ms = @intCast(@max(0, Value.int(t.get("early_slow_ms")) orelse 0));
         if (o.test_early_hang == 0) o.test_early_hang = @intCast(@max(0, Value.int(t.get("early_hang")) orelse 0));
+        if (o.test_boot_crash == null) o.test_boot_crash = Value.str(t.get("boot_crash"));
         if (Value.boolean(t.get("passphrase"))) o.test_passphrase = true;
         if (o.test_ext_err == null) o.test_ext_err = Value.str(t.get("ext_err"));
     };
@@ -2384,6 +2397,7 @@ const MetaW = struct {
     test_sshd_config: ?[]const u8 = null,
     test_early_slow_ms: u64 = 0,
     test_early_hang: usize = 0,
+    test_boot_crash: ?[]const u8 = null,
     test_passphrase: bool = false,
     test_ext_err: ?[]const u8 = null,
     end: ?sys.timespec = null,
@@ -2492,12 +2506,13 @@ const MetaW = struct {
         try w.fieldStr("status", mw.status);
         try w.fieldStr("start", mw.start_str orelse json.formatTs(&tb, mw.start.sec, mw.start.nsec));
         try w.fieldInt("resumes", mw.resumes);
-        if (mw.test_early_steps > 0 or mw.test_ssh_units != null or mw.test_sshd_config != null or mw.test_early_slow_ms > 0 or mw.test_early_hang > 0 or mw.test_passphrase or mw.test_ext_err != null) {
+        if (mw.test_early_steps > 0 or mw.test_ssh_units != null or mw.test_sshd_config != null or mw.test_early_slow_ms > 0 or mw.test_early_hang > 0 or mw.test_boot_crash != null or mw.test_passphrase or mw.test_ext_err != null) {
             try w.key("test");
             try w.beginObject();
             if (mw.test_early_steps > 0) try w.fieldInt("early_steps", mw.test_early_steps);
             if (mw.test_early_slow_ms > 0) try w.fieldInt("early_slow_ms", mw.test_early_slow_ms);
             if (mw.test_early_hang > 0) try w.fieldInt("early_hang", mw.test_early_hang);
+            if (mw.test_boot_crash) |x| try w.fieldStr("boot_crash", x);
             if (mw.test_passphrase) try w.fieldBool("passphrase", true);
             if (mw.test_ext_err) |x| try w.fieldStr("ext_err", x);
             if (mw.test_ssh_units) |x| try w.fieldStr("ssh_units", x);
@@ -2803,6 +2818,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     mw.test_sshd_config = o.test_sshd_config;
     mw.test_early_slow_ms = o.test_early_slow_ms;
     mw.test_early_hang = o.test_early_hang;
+    mw.test_boot_crash = o.test_boot_crash;
     mw.test_passphrase = o.test_passphrase;
     mw.test_ext_err = o.test_ext_err;
     if (o.test_passphrase) test_passphrase = true;
@@ -2925,6 +2941,13 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         r.test_slow_ms = o.test_early_slow_ms;
         r.test_hang = o.test_early_hang;
     }
+    // Test only: a boot part's crash at a plan step, once (step 7).
+    if (o.test_boot_crash) |x| if (bootCrashOf(x)) |bc| {
+        if ((early and bc.point == .early_files) or (o.boot == .late and bc.point == .late)) {
+            r.test_crash_step = bc.n;
+            r.test_crash_mark = std.fmt.allocPrintSentinel(a, "{s}/" ++ BOOT_CRASH_MARK, .{rtx.dir}, 0) catch null;
+        }
+    };
     // R1: at boot the enablement goes back as files, after the entry
     // steps and before the directory times (Run.links).
     if (at_boot) {
@@ -3427,6 +3450,10 @@ fn earlyEnd(a: std.mem.Allocator, o: Opts, mw: *MetaW, p: planmod.Plan, r: *exec
     if (code == EXIT_OK and !r.timed_out) {
         const body = bootsplit.formatFilesDone(a, .{ .boot = boot, .mono_ns = stats_mod.monoNs() }, nowTs(&tb)) catch "";
         if (!writeTxFile(a, o.state_dir, rid, "files_done", body)) sys.stderrPrint("hostgraph: cannot write {s}/tx/{s}/files_done (errno {d})\n", .{ o.state_dir, rid, sys.last_errno });
+        // Test only: between the parts (files_done durable), once.
+        if (o.test_boot_crash) |x| if (bootCrashOf(x)) |bc| if (bc.point == .between) {
+            if (std.fmt.allocPrintSentinel(a, "{s}/tx/{s}/" ++ BOOT_CRASH_MARK, .{ o.state_dir, rid }, 0)) |mk| exec.bootCrashOnce(mk, "between the parts") else |_| {}
+        };
     }
     var sum = MetaW.Summary{ .steps = p.steps.len, .ran = 0, .done = 0, .skipped = 0, .failed = 0, .verified = 0, .mismatches = 0 };
     var todo: usize = 0;
@@ -4322,6 +4349,8 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
                 return worst;
             }
             announce(a, envp, std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: the files are back; rebooting, so the boot starts from them", .{ids.items}) catch "hostgraph: recover: rebooting", true);
+            // Test only: before the request (the marks durable), once.
+            for (wanting.items) |x| if (bootCrashAt(a, x.state_dir, x.rid, .early_reboot)) |mk| exec.bootCrashOnce(mk, "before the reboot request");
             if (requestReboot(a)) |err| {
                 why = std.fmt.allocPrint(a, "the reboot request failed: {s}", .{err}) catch "the reboot request failed";
             } else return EXIT_OK;
@@ -4650,4 +4679,35 @@ test "chainFor: refusals, reruns and chains" {
     // An earlier rollback whose state cannot be read stops the chain.
     const nolog = [_]Prior{pr("20261210T100000.000Z-nolog9", to2, 20, .finished)};
     try std.testing.expectEqualStrings("cannot read it", chainFor(a, &none, &nolog, 0, id).refused);
+}
+
+/// `<rollback txdir>/test-boot-crash`: a boot-crash failpoint fired.
+const BOOT_CRASH_MARK = "test-boot-crash";
+
+pub const BootCrash = struct {
+    point: enum { early_files, early_reboot, between, late },
+    n: usize = 0,
+};
+
+/// "early-files:N", "early-reboot", "between", "late:N".
+fn bootCrashOf(v: []const u8) ?BootCrash {
+    if (std.mem.eql(u8, v, "early-reboot")) return .{ .point = .early_reboot };
+    if (std.mem.eql(u8, v, "between")) return .{ .point = .between };
+    inline for (.{ .{ "early-files:", .early_files }, .{ "late:", .late } }) |x| if (std.mem.startsWith(u8, v, x[0])) {
+        const n = std.fmt.parseInt(usize, v[x[0].len..], 10) catch return null;
+        if (n == 0) return null;
+        return .{ .point = x[1], .n = n };
+    };
+    return null;
+}
+
+/// The mark's path if rollback `rid`'s meta.json `test.boot_crash` is at
+/// `point` (a pending run's, read from its record).
+fn bootCrashAt(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, point: @FieldType(BootCrash, "point")) ?[:0]const u8 {
+    const mb = readTxFile(a, state_dir, rid, "meta.json") orelse return null;
+    const mv = @import("../view/jsonread.zig").parse(a, mb) catch return null;
+    const t = mv.get("test") orelse return null;
+    const bc = bootCrashOf(Value.str(t.get("boot_crash")) orelse return null) orelse return null;
+    if (bc.point != point) return null;
+    return std.fmt.allocPrintSentinel(a, "{s}/tx/{s}/" ++ BOOT_CRASH_MARK, .{ state_dir, rid }, 0) catch null;
 }

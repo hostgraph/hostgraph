@@ -50,6 +50,16 @@ pub const Opts = struct {
     test_no_watcher: bool = false,
     /// Test failpoint (`--test-crash-at watcher-after-decision`).
     test_crash_after_decision: bool = false,
+    /// Test failpoint (`--test-crash-at after-marker`): the supervisor
+    /// crashes once the armed marker is durable, before the backstop, the
+    /// watcher and the session's first change.
+    test_crash_after_marker: bool = false,
+    /// `--test-crash-mode sysrq`: those crashes reboot the machine.
+    test_crash_sysrq: bool = false,
+    /// `--test-rollback-crash-at`, `--test-rollback-crash-wait`: the
+    /// watcher's rollback crashes (sysrq) at that failpoint.
+    test_rollback_crash: []const u8 = "",
+    test_rollback_wait: []const u8 = "",
     /// Test failpoints (`--test-watcher-slow`, `--test-refuse-getfd`):
     /// arm.Marker.
     test_watcher_slow: bool = false,
@@ -194,6 +204,9 @@ pub fn armSession(a: std.mem.Allocator, o: Opts, txid: []const u8, txdir: []cons
         .test_crash_after_decision = o.test_crash_after_decision,
         .test_watcher_slow = o.test_watcher_slow,
         .test_refuse_getfd = o.test_refuse_getfd,
+        .test_crash_sysrq = o.test_crash_sysrq,
+        .test_rollback_crash = o.test_rollback_crash,
+        .test_rollback_wait = o.test_rollback_wait,
     }) catch |e| {
         sys.stderrPrint("hostgraph: try: cannot write the marker {s}/{s} ({s}, errno {d}); nothing was run\n", .{ arm.ARMED_DIR, txid, @errorName(e), sys.last_errno });
         abort(a, txid, txdir, "no marker");
@@ -203,6 +216,11 @@ pub fn armSession(a: std.mem.Allocator, o: Opts, txid: []const u8, txdir: []cons
         abort(a, txid, txdir, "the marker cannot be read back");
         return null;
     };
+    if (o.test_crash_after_marker) {
+        // The marker is durable (arm.write syncs it and its directory).
+        sys.stderrPrint("hostgraph: test: crash after the armed marker (--test-crash-at after-marker{s})\n", .{if (o.test_crash_sysrq) ", sysrq" else ""});
+        crashNow(o.test_crash_sysrq);
+    }
     // 2. The backstop: its units (with the boot units and the binary's
     // copy, which the watcher runs), then its timer.
     if (rollback_cmd.installUnit(a)) |line| sys.stderrPrint("{s}\n", .{line});
@@ -336,4 +354,15 @@ pub fn rootExit(a: std.mem.Allocator, txdir: []const u8, status: u8) void {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+/// A test crash: sysrq b (an immediate reboot, no sync), else SIGKILL.
+pub fn crashNow(sysrq: bool) noreturn {
+    if (sysrq) {
+        if (sys.open("/proc/sysrq-trigger", sys.O_WRONLY | sys.O_CLOEXEC, 0)) |fd| {
+            _ = sys.writeAll(fd, "b") catch {};
+        } else |_| {}
+    }
+    _ = sys.kill(sys.getpid(), sys.SIGKILL) catch {};
+    sys.exit(137);
 }

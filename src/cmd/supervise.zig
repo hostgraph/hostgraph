@@ -132,8 +132,28 @@ pub fn mainTry(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         } else if (std.mem.eql(u8, a, "--test-crash-at")) {
             @import("../testhooks.zig").check(a);
             i += 1;
-            if (i >= args.len or !std.mem.eql(u8, std.mem.span(args[i]), "watcher-after-decision")) die("--test-crash-at: watcher-after-decision", .{});
-            o.test_crash_after_decision = true;
+            const v = if (i < args.len) std.mem.span(args[i]) else "";
+            if (std.mem.eql(u8, v, "watcher-after-decision")) {
+                o.test_crash_after_decision = true;
+            } else if (std.mem.eql(u8, v, "after-marker")) {
+                o.test_crash_after_marker = true;
+            } else die("--test-crash-at: watcher-after-decision or after-marker", .{});
+        } else if (std.mem.eql(u8, a, "--test-crash-mode")) {
+            @import("../testhooks.zig").check(a);
+            i += 1;
+            const v = if (i < args.len) std.mem.span(args[i]) else "";
+            if (std.mem.eql(u8, v, "sysrq")) o.test_crash_sysrq = true else if (!std.mem.eql(u8, v, "kill")) die("--test-crash-mode: kill or sysrq", .{});
+        } else if (std.mem.eql(u8, a, "--test-rollback-crash-at")) {
+            // The watcher's rollback crashes (sysrq) at this failpoint.
+            @import("../testhooks.zig").check(a);
+            i += 1;
+            if (i >= args.len) die("--test-rollback-crash-at POINT[:N]", .{});
+            o.test_rollback_crash = std.mem.span(args[i]);
+        } else if (std.mem.eql(u8, a, "--test-rollback-crash-wait")) {
+            @import("../testhooks.zig").check(a);
+            i += 1;
+            if (i >= args.len) die("--test-rollback-crash-wait FILE", .{});
+            o.test_rollback_wait = std.mem.span(args[i]);
         } else if (std.mem.eql(u8, a, "--test-confirm-ms")) {
             // A deadline under 30 s, for the race between confirm and it.
             @import("../testhooks.zig").check(a);

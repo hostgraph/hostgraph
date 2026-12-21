@@ -54,8 +54,10 @@ const Opts = struct {
     from_any: bool = false,
     /// Where a `try` that is no longer armed is looked up (its decision).
     state_dir: []const u8 = "/var/lib/hostgraph",
-    /// Test only: SIGKILL right after the decision is durable.
+    /// Test only: SIGKILL right after the decision is durable
+    /// (`--test-crash-mode sysrq`: sysrq b, the machine reboots).
     test_crash_after_decision: bool = false,
+    test_crash_sysrq: bool = false,
     wait: bool = false,
     end: bool = false,
 };
@@ -70,6 +72,12 @@ fn parse(args: []const [*:0]const u8) ?Opts {
             i += 1;
             if (i >= args.len or !std.mem.eql(u8, std.mem.span(args[i]), "after-decision")) return null;
             o.test_crash_after_decision = true;
+        } else if (std.mem.eql(u8, x, "--test-crash-mode")) {
+            @import("../testhooks.zig").check(x);
+            i += 1;
+            if (i >= args.len) return null;
+            const v = std.mem.span(args[i]);
+            if (std.mem.eql(u8, v, "sysrq")) o.test_crash_sysrq = true else if (!std.mem.eql(u8, v, "kill")) return null;
         } else if (std.mem.eql(u8, x, "--state-dir")) {
             i += 1;
             if (i >= args.len) return null;
@@ -474,8 +482,8 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         },
     }
     if (o.test_crash_after_decision) {
-        sys.stderrPrint("hostgraph: test: killed after the decision (--test-crash-at after-decision)\n", .{});
-        sys.kill(sys.getpid(), sys.SIGKILL) catch {};
+        sys.stderrPrint("hostgraph: test: {s} after the decision (--test-crash-at after-decision)\n", .{if (o.test_crash_sysrq) "the machine crashes (sysrq)" else "killed"});
+        @import("../try/arming.zig").crashNow(o.test_crash_sysrq);
     }
     const f = record.Fields.init(a);
     f.w.fieldStr("kind", kind) catch {};
