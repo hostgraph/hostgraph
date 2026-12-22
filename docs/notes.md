@@ -3902,8 +3902,8 @@ once before the first change; `docs/rollback.md` -> The session's end,
   without (case last_event), binary and rollback.sh, a conflict after
   the session (exit 3, then `--force`), killed between the two steps and
   resumed by `recover` and by `rollback.sh --pending`, and a resume of a
-  rollback started by the binary before the change (91cd5ba,
-  `hostgraph-old`, built by `test/remote.sh`): "taken at this resume".
+  rollback started by the binary before the change (91cd5ba):
+  "taken at this resume" (since withdrawn, below).
 - `test/boot/end-record.sh` on hg-u24 (6.8.0-151), 20:41-20:44 UTC:
   pass. Case 3 in the later boot: `bin` every step done; `sh` killed
   between the steps, `rollback.sh --pending` read the binary's record
@@ -3967,7 +3967,7 @@ Decided and fixed as proposed (`docs/rollback.md` -> Units, item 9).
   `/var/lib/hostgraph/bin/hostgraph`, still worked). `recover
   --install-unit` from `/root/hostgraph` put it back.
 
-### The end record not taken by its own rollback at its start (design question, step 7)
+### The end record not taken by its own rollback at its start (step 7, decided)
 
 `/code-review high` over e5c688e (the last green matrix) to the
 uncommitted tree on df7689b, 2026-12-21: six findings, all real. Two had
@@ -3976,7 +3976,7 @@ record rollback.sh wrote without nanoseconds, `N|c|no_ns|-`; also when
 only its `mktemp` failed. 6: confirm's leftover refusal told the user to
 kill a daemon that wrote once and idles; the text now names the
 condition). The other four, each reproduced on hg-sandbox (7.0.0-38)
-22:52 UTC, wait for a design answer, not four patches:
+22:52 UTC, had one cause and one design answer:
 
 - **2. A resume without a record misses what lies beneath a directory
   the rollback already moved back.** Session: `mv d d2; echo new >
@@ -4011,26 +4011,97 @@ own earlier step taken for a change after the session); 3 and 4 are the
 stop on the wrong side of the record. 2, 3 and 5 need a rollback or a
 script from before the record (an upgrade in between); 4 does not.
 
-**Proposal: one rule, "stop, then record, then change; what was changed
-before the record is known from the rollback's own log, never from
-time".**
-- Every path that takes a record first stops the session's processes (3:
-  also a planned resume; a cgroup that does not empty: provisional
-  verdicts are written as conflicts).
-- A record taken at a resume looks for each object where the rollback's
-  log says it is now (its completed moves applied to the session's
-  paths), in the binary and in rollback.sh (2).
-- An adopted record keeps its "the session's" verdicts (they hold a
-  state, compared as ever); its "changed" and "cannot tell" ones are
-  judged again when this rollback knows a better end (`stopped`, `boot`)
-  or has nanoseconds (4).
-- For a session without `final` events the script the marker names is
-  written by the binary that writes the record, always, before the
-  marker (5).
-Cost: `decideEnd`/`judgeEnd` and `loadEndRecord`, `er_acted` in
-script.sh, a leg per finding in rb-end-record. The alternative, refusing
-to resume a rollback that has no record, is smaller but leaves a host
-upgraded in the middle of a boot recovery to a person.
+**Decided** (`docs/rollback.md` -> The session's end): the end record
+belongs to one rollback, which takes it at its start: stop the session's
+processes, judge, write the record, change. It is read only to continue
+that rollback. So 2 and 3: nothing is built at a resume any more; a
+rollback that changed something without a record is refused and finished
+with the version that started it. 4: `rollback.sh` stops the session's
+processes first, and marks its record finished at its end. 5: every
+rollback writes its own `rollback.sh` before the marker names it.
+Rejected: rebuilding from an older rollback's log what it had done.
+Tests: `rb-end-record` legs 2 and 5 to 10; `hostgraph-old` is gone.
+
+Found while building it:
+
+- **A process the stop cannot end made the rollback loop for ever**
+  (uninterruptible sleep; a write to a frozen loop filesystem). The run
+  after the failed stop found the process again and stopped it again,
+  15 s a turn, nothing rolled back, an unattended (deadline) rollback
+  included. Reproduced on hg-sandbox: 3 turns in 50 s, then killed. Now
+  tried once; what that process may still change is left, the rest goes
+  back (`rb-unkillable`).
+- **What a process writes on SIGTERM was a conflict**: E was taken the
+  moment the cgroup was empty, and a ctime within the window before E
+  (three coarse ticks and 1 ms) counts as after it. E is now taken the
+  window later (rollback.sh: 0.1 s): any instant between the empty
+  cgroup and the first change is an end.
+- v0.1.0-alpha.1 has no copy of its binary in `/var/lib/hostgraph/bin`,
+  so the way out needs its release binary.
+
+The published v0.1.0-alpha.1 (the release tarball, sha256 `de3730c8...`
+as in `SHA256SUMS`) by hand on hg-sandbox, 2026-12-21 23:21 UTC: a
+session that moves a directory and edits a file beneath it, renames a
+file and changes its mode, and rewrites 3000 files. The only difference
+left is the size of the directory `many` itself (ext4 does not shrink a
+directory):
+
+```
+hostgraph 0.1.0-alpha.1 (x86_64-linux, zig 0.17.1)
+hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1)
+=== 1. a crashed session
+alpha.1's rollback killed: 1023 of 3000 files back; log: 4103 events; status "status":"running"
+--- this version:
+hostgraph: rollback 15aec7 of 97a1db, started by hostgraph 0.1.0-alpha.1, changed something and has no record of the session's end state (/var/tmp/hgt-alpha1/state/tx/20261221T232140.054Z-15aec7/end_record): hostgraph 0.1.0-alpha.1-dev cannot tell its changes from later ones; nothing was changed.
+  Finish it with hostgraph 0.1.0-alpha.1 (HOSTGRAPH below: the path of that version's binary, from its release):
+    HOSTGRAPH rollback --state-dir /var/tmp/hgt-alpha1/state 97a1db --dry-run    shows what is left
+    HOSTGRAPH rollback --state-dir /var/tmp/hgt-alpha1/state 97a1db --force      finishes it; what changed after the session is overwritten too
+exit 2
+--- the way out: --dry-run (its end)
+exit 3
+dry run: 1978 to do, 1028 already done, 1 conflict, it can be forced; nothing changed
+--- the way out: --force
+exit 0
+the session did not end cleanly (no final events): changes from seq 3012 (2026-12-21 23:21:36 UTC) on are judged by identity and ctime
+rolled back 97a1db: 3006 steps done, 1 already done, 0 skipped, 0 failed; 3005 paths verified
+rollback transaction 20261221T232140.054Z-15aec7 (hostgraph show 15aec7)
+5c5
+< ./many d 755 65536 
+---
+> ./many d 755 69632 
+--- this version, after it:
+dry run: 0 to do, 3007 already done, 0 conflicts; nothing changed
+=== 2. a session that ended (final events)
+alpha.1's rollback killed: 1022 of 3000 files back; log: 4098 events; status "status":"running"
+--- this version resumes it:
+exit 0
+resuming rollback 7cff44: rolling back d4e4a7 (trace, root, started 2026-12-21 23:21:42 UTC): 3005 actions
+rolled back d4e4a7: 3005 steps done, 0 already done, 0 skipped, 0 failed; 3004 paths verified
+rollback transaction 20261221T232204.731Z-7cff44 (hostgraph show 7cff44)
+5c5
+< ./many d 755 65536 
+---
+> ./many d 755 69632
+```
+
+The second review (changes since e5c688e) found four more, all fixed:
+
+1. `hostgraph rollback` ignored a record that `rollback.sh --pending`
+   had taken for a rollback still `"planned": false`, and took its own
+   over the script's changes. The record itself now says that the
+   rollback has started (`rb-end-record` leg 12).
+2. A stopped pending run advises `sh .../tx/RID/rollback.sh`; without
+   `--pending` that run took a second record. A rollback's own script now
+   goes on with that rollback while it is unfinished (leg 13).
+3. The way out for a rollback without a record left out `--to N` (and,
+   in the script, `--state-dir`); the older version refuses another
+   target (leg 14).
+4. `confirm` advised to kill the command still running in the old shell
+   when it had made the last change (`try-confirm-running` leg 5;
+   `docs/try.md`).
+
+1 and 2 are one cause, two readers that did not recognize the rollback
+they continue; the rule decided above answers it, no new design.
 
 A trap met while reproducing: a scenario-like script whose cleanup hook
 failed left two pending markers and three writer processes on
@@ -4044,6 +4115,26 @@ alpha.2): `hostgraph recover` can remove the pending marker of a
 rollback that is still running (manual recover during a live rollback,
 or a reused pid after a power loss during a boot-time resume); see
 "`recover` removed a live rollback's marker".
+
+`confirm`:
+
+- **`confirm --wait` judges the login before it waits** (found while
+  fixing the second review's fourth finding, step 7; not fixed, a
+  question for D15). The login is compared with the last change, then
+  the command goes on for minutes and may change more; `confirm` then
+  takes the decision without comparing again, and prints and records
+  "newer than the last change" with the change from before the wait.
+  Phase 3's text says that `--wait` waits, ends the root and confirms.
+  Judged again after the wait, a command that changes files to its end
+  would always need a new connection. Read in `src/cmd/confirm.zig`, not
+  reproduced.
+- **An `external` change is dated by the file's ctime now**
+  (`lastChange`): a file made outside the session while it runs, then
+  written by the session, is named as "step 0, external PATH" at the
+  session's last write. `confirm` refuses all the same, but says "open a
+  new one" instead of naming the command that writes. Seen in
+  `try-confirm-running` leg 5 on hg-u24 and hg-sandbox (the test made
+  the file just after the start).
 
 Capture and correctness:
 

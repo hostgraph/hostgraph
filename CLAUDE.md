@@ -157,7 +157,9 @@ reads events. Never add a feature that bypasses the event log.
   rollback.sh        # POSIX sh, coreutils (+ dpkg, systemctl, nft/iptables/ipset/ip in 2b);
                      #   written at session end
   rollback-to-N.sh   # one per checkpoint N: the plan of `rollback --to N`
-  rollback.sh.end_record  # a standalone rollback.sh's end record (a session without `final` events)
+  rollback.sh.end_record, .session_end  # an interrupted standalone rollback.sh's (a session without `final`
+                     #   events): a rerun or `hostgraph rollback` goes on with them; it ran to its end:
+                     #   renamed to *.finished, the next rollback takes its own
   stopped            # a rollback stopped what the session left running (its txid): end_reason
                      #   leftovers_stopped (phase 3 step 3)
   rollback-started   # a rollback of the session started while its supervisor was still in session
@@ -180,13 +182,14 @@ reads events. Never add a feature that bypasses the event log.
   debs/              # .debs of the versions it took away whose files it could not save (its end, D24)
   keeping            # its end keeps those .debs after releasing its locks (its pid); a rollback of it
                      #   waits for that as for a session end, `--script` refuses
-  rollback.sh        # only when its plan is not the session's (--to, chains); BLOBS=../<session txid>
+  rollback.sh        # every rollback's own, from its plan, before the marker names it; BLOBS=../<session txid>
   completed          # written by `rollback.sh --pending` when the script finished it (no binary)
   session_end        # the session's end E without `final` events: the stop that emptied its cgroup,
                      #   or the first pass in a later boot (docs/rollback.md -> The session's end)
   end_record         # without `final` events: the session's end record, every object a step judges
-                     #   (its state, or changed after E), taken once before the first change; steps
-                     #   judge by it, never by time (a standalone rollback.sh: <script>.end_record)
+                     #   (its state, or changed after E). It belongs to this rollback: stop the session's
+                     #   processes, judge, write it, change; steps judge by it, never by time; read only
+                     #   to continue this rollback, never built later (changed something without one: refused)
   needs_person       # a pending run (rollback.sh --pending, recover --boot/--late) stopped (reason:
                      #   failed, limit; reboot: the marker stays): `list` shows needs_person,
                      #   `hostgraph rollback TX` continues it (docs/rollback.md -> A pending run that stops)
@@ -526,7 +529,7 @@ src/
                         #   temps, link of an unchanged other name), verify; end state of a plan
     script.zig          # pure: plan -> rollback.sh (data per step and object)
     endrec.zig          # pure: the session's end record without `final` events (judged objects, the
-                        #   record's format, a resume's acted objects; docs/events.md -> The end record)
+                        #   record's format, whether a rollback has started; docs/events.md -> The end record)
     leftovers.zig       # what a session left running: its cgroup's processes, stopped by pidfd
                         #   (membership checked), cgroup.kill; a crashed session's cgroup removed
     unattended.zig      # pure: `--unattended` reasons, first line, account names, the ssh reload's choice

@@ -1,15 +1,19 @@
 //! The session's missing end record (docs/rollback.md -> The session's
 //! end): a session without `final` events has no state to judge an
-//! object by, only time. The rollback that has to judge it takes the end
-//! record itself, once, before its first change: for every object a step
-//! judges "as the session left it", its ctime against E (cases 2 and 3)
-//! or the session's last event (case 4). Before: the object's state then
-//! is the session's end state (the `final` layout without a content
-//! hash: content is its size and mtime, over the window of the rollback's
-//! own run). At or after: a conflict, with why and that ctime. From then
-//! on every step is judged by state, as with `final` events; a resumed
-//! run, a later boot and `rollback.sh --pending` read the record and never
-//! judge by time again.
+//! object by, only time. The record belongs to one rollback, which takes
+//! it at its start, in this order: stop the session's processes, judge,
+//! write the record, change. It is read only to continue that same
+//! rollback (a resumed run, a later boot, `rollback.sh --pending`), and
+//! never built later: a rollback that has changed something without one
+//! is refused.
+//!
+//! Judged: for every object a step compares "as the session left it", its
+//! ctime against E (cases 2 and 3) or the session's last event (case 4).
+//! Before: the object's state then is the session's end state (the
+//! `final` layout without a content hash: content is its size and mtime,
+//! over the window of the rollback's own run). At or after: a conflict,
+//! with why and that ctime. From then on every step is judged by state,
+//! as with `final` events, never by time again.
 //!
 //! The record feeds the judgment only: it is not the session's `final`
 //! events and does not change the plan (`has_final` stays false).
@@ -42,6 +46,9 @@ pub const Why = enum {
     at_end,
     /// rollback.sh only: stat prints no nanoseconds.
     no_ns,
+    /// A process of the session that the stop could not end (it sleeps
+    /// uninterruptibly) may still change it.
+    running,
     /// In memory only (never written): a process the session left running
     /// may have changed it; judged again after its stop.
     provisional,
@@ -69,10 +76,6 @@ pub const Verdict = union(enum) {
     changed: struct { why: Why, ctime: ?event.Time },
     /// Not found where the session left it when the record was taken.
     missing,
-    /// A record built at a resume of a rollback that started without one
-    /// (rule 5): a step of this rollback had acted on it, so it had judged
-    /// it ready: the session's.
-    acted,
 };
 
 pub const Head = struct {
@@ -83,8 +86,6 @@ pub const Head = struct {
     /// When it was taken (CLOCK_REALTIME, ns).
     at_ns: i64,
     case: sessend.Case,
-    /// Built at a resume of a rollback that started without one.
-    at_resume: bool = false,
     /// How long the pass that took it ran; null: not in the file (one
     /// written before the field).
     ms: ?u64 = null,
@@ -116,27 +117,34 @@ pub fn judged(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan) ![]b
     return out;
 }
 
-/// Per plan object: whether a step of it (its object, what it displaces,
-/// the other of an exchange) has an action in the rollback's log `wal`
-/// (events with `rb_step`, other than its outcome, identities and finals).
-pub fn acted(a: std.mem.Allocator, p: planmod.Plan, wal: []const u8) ![]bool {
-    const out = try a.alloc(bool, p.start.len);
-    @memset(out, false);
+/// Whether a rollback's log holds an action: any event but the stop of
+/// what the session left running, which comes before the record. A log
+/// without one: that rollback has not started. (A torn last line was not
+/// durable, so nothing that needed it happened.)
+pub fn holdsAction(a: std.mem.Allocator, wal: []const u8) bool {
     var it = std.mem.splitScalar(u8, wal, '\n');
     while (it.next()) |line| {
         if (line.len == 0) continue;
         const v = jsonread.parse(a, line) catch continue;
-        const n = Value.int(v.get("rb_step")) orelse continue;
-        const op = Value.str(v.get("op")) orelse continue;
-        if (std.mem.eql(u8, op, "rb_done") or std.mem.eql(u8, op, "rb_skipped") or
-            std.mem.eql(u8, op, "identity") or std.mem.eql(u8, op, "final")) continue;
-        if (n < 0 or n >= p.steps.len) continue;
-        const s = p.steps[@intCast(n)];
-        out[s.obj] = true;
-        if (s.displaces) |x| out[x] = true;
-        if (s.other) |x| out[x] = true;
+        if (std.mem.eql(u8, Value.str(v.get("op")) orelse "", "exec")) if (v.get("argv")) |av| {
+            if (av == .array and av.array.len > 0 and std.mem.eql(u8, Value.str(av.array[0]) orelse "", "stop")) continue;
+        };
+        return true;
     }
-    return out;
+    return false;
+}
+
+test holdsAction {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stop = "{\"v\":1,\"seq\":0,\"op\":\"exec\",\"path\":\"/sys/fs/cgroup/hostgraph/x\",\"argv\":[\"stop\",\"12\"]}\n";
+    try t.expect(!holdsAction(a, ""));
+    try t.expect(!holdsAction(a, stop));
+    try t.expect(!holdsAction(a, stop ++ "{\"v\":1,\"seq\":1,\"op\":\"ren"));
+    try t.expect(holdsAction(a, stop ++ "{\"v\":1,\"seq\":1,\"op\":\"rename\",\"path\":\"/a\",\"rb_step\":0}\n"));
+    try t.expect(holdsAction(a, "{\"v\":1,\"seq\":0,\"op\":\"exec\",\"path\":\"/usr/bin/systemctl\",\"argv\":[\"systemctl\",\"stop\",\"x\"]}\n"));
 }
 
 /// A judged object's state as a `final` without a content hash, for
@@ -245,8 +253,8 @@ pub fn parseStatTime(s: []const u8) ?event.Time {
 pub fn format(a: std.mem.Allocator, r: Record) ![]u8 {
     if (std.mem.findAny(u8, r.head.taken_by, "\n=|") != null) return error.BadField;
     var o: std.ArrayList(u8) = .empty;
-    try o.print(a, "v={d}\nsteps={d}\nobjs={d}\ntaken_by={s}\nat_ns={d}\ncase={s}\nat_resume={d}\n", .{
-        VERSION, r.head.steps, r.head.objs, r.head.taken_by, r.head.at_ns, @tagName(r.head.case), @intFromBool(r.head.at_resume),
+    try o.print(a, "v={d}\nsteps={d}\nobjs={d}\ntaken_by={s}\nat_ns={d}\ncase={s}\n", .{
+        VERSION, r.head.steps, r.head.objs, r.head.taken_by, r.head.at_ns, @tagName(r.head.case),
     });
     if (r.head.ms) |ms| try o.print(a, "ms={d}\n", .{ms});
     for (r.v, 0..) |x, i| {
@@ -266,7 +274,6 @@ pub fn format(a: std.mem.Allocator, r: Record) ![]u8 {
                 try o.print(a, "{d}|c|{s}|{s}\n", .{ i, @tagName(c.why), if (c.ctime) |t| try statTime(a, t.sec, t.nsec) else "-" });
             },
             .missing => try o.print(a, "{d}|m\n", .{i}),
-            .acted => try o.print(a, "{d}|a\n", .{i}),
         }
     }
     try o.appendSlice(a, "end\n");
@@ -312,8 +319,6 @@ pub fn parse(a: std.mem.Allocator, body: []const u8, steps: usize, objs: usize, 
                 h.at_ns = std.fmt.parseInt(i64, x, 10) catch return error.Bad;
             } else if (std.mem.eql(u8, k, "case")) {
                 h.case = std.meta.stringToEnum(sessend.Case, x) orelse return error.Bad;
-            } else if (std.mem.eql(u8, k, "at_resume")) {
-                h.at_resume = std.mem.eql(u8, x, "1");
             } else if (std.mem.eql(u8, k, "ms")) {
                 h.ms = std.fmt.parseInt(u64, x, 10) catch return error.Bad;
             }
@@ -358,9 +363,6 @@ pub fn parse(a: std.mem.Allocator, body: []const u8, steps: usize, objs: usize, 
         } else if (std.mem.eql(u8, tag, "m")) {
             if (f.next() != null) return error.Bad;
             v[o] = .missing;
-        } else if (std.mem.eql(u8, tag, "a")) {
-            if (f.next() != null) return error.Bad;
-            v[o] = .acted;
         } else return error.Bad;
     }
     if (!ended or seen != 7) return error.Bad;
@@ -403,7 +405,7 @@ test "a record rollback.sh wrote without nanoseconds" {
     const a = arena.allocator();
     const want = [_]bool{true};
     // As script.sh writes it when stat prints none (or mktemp failed).
-    const body = "v=1\nsteps=1\nobjs=1\ntaken_by=rollback.sh\nat_ns=1600000000000000000\ncase=last_event\nat_resume=0\n0|c|no_ns|-\nend\n";
+    const body = "v=1\nsteps=1\nobjs=1\ntaken_by=rollback.sh\nat_ns=1600000000000000000\ncase=last_event\n0|c|no_ns|-\nend\n";
     const r = try parse(a, body, 1, 1, &want);
     try t.expectEqual(Why.no_ns, r.v[0].?.changed.why);
     try t.expect(r.v[0].?.changed.ctime == null);

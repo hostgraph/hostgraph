@@ -754,13 +754,13 @@ final_differs() {
 		end) WHY="changed after the session's end ($END_WHY)" ;;
 		at_end) WHY="changed at or after the session's last event, which changed it too (cannot tell which; --force if it was the session)" ;;
 		no_ns) WHY="changed after the session's last event? (cannot tell: this stat does not print nanoseconds; --force if not)" ;;
+		running) WHY="a process of the session that could not be stopped may still change it" ;;
 		*) WHY="changed after the session's last event" ;;
 		esac
 		[ "$_fd_c" = - ] || WHY="$WHY (ctime ${_fd_c%.*} UTC)"
 		return 0
 		;;
 	m) WHY="not found where the session left it when this rollback started"; return 0 ;;
-	a) return 1 ;;
 	esac
 	WHY="not judged: not in the end record"
 	return 0
@@ -1500,33 +1500,142 @@ progress() {
 	fi
 }
 
-# session_end: with --pending, the session's end E (docs/rollback.md ->
-# The session's end) when the binary recorded it (RTX_DIR/session_end:
-# the stop emptied the cgroup, or the first pass in a later boot), or,
-# none recorded, in a later boot than the session's: this boot's start,
-# recorded now (case boot). E becomes CT_THR (less the ctime window),
-# moved back by a clock step; the error falls on the side of a conflict.
-# Without it (a run by hand, the session's boot): the last event.
+# own_files: where this rollback keeps the session's end (SE_FILE) and
+# the end record (ER_FILE): in the transaction directory of the rollback
+# it goes on with (RTX_DIR), else next to this script
+# (<script>.session_end, <script>.end_record) until it ran to its end
+# (own_finished).
+own_files() {
+	if [ -n "$RTX_DIR" ]; then
+		SE_FILE=$RTX_DIR/session_end ER_FILE=$RTX_DIR/end_record
+	else
+		SE_FILE=$_m_here/${0##*/}.session_end ER_FILE=$_m_here/${0##*/}.end_record
+	fi
+}
+
+# own_finished: this script, run by hand, ran to its end: its record
+# (and E) are finished, renamed, so a later rollback is a new one and
+# takes its own; only an interrupted run's are read again.
+own_finished() {
+	[ "$HAS_FINAL" = 0 ] || return 0
+	_of_n=0
+	for _of_f in "$ER_FILE" "$SE_FILE"; do
+		[ -f "$_of_f" ] || continue
+		_of_n=1
+		mv -f -T -- "$_of_f" "$_of_f.finished" || warn "cannot mark $_of_f finished: a later rollback would go on with it; remove it"
+	done
+	[ $_of_n = 0 ] || syncp "$_m_here"
+}
+
+# hg_cmd: the binary's command that continues this rollback: its state dir
+# and its target (another target is refused).
+hg_cmd() {
+	printf 'hostgraph rollback'
+	[ "$STATE_DIR" = /var/lib/hostgraph ] || printf ' --state-dir %s' "$STATE_DIR"
+	printf ' %s%s' "$SHORT" "${TO_N:+ --to $TO_N}"
+}
+
+# record_lost: a rollback this script goes on with has no end record. Its log
+# holds an action (any event but the stop of the session's processes): it
+# changed something, and what it changed cannot be told from a change
+# after the session: refused. No action: it has not started.
+record_lost() {
+	[ "$HAS_FINAL" = 0 ] && [ -n "$RTX_DIR" ] && [ ! -f "$ER_FILE" ] || return 0
+	[ -f "$RTX_DIR/events.jsonl" ] || return 0
+	grep '}$' "$RTX_DIR/events.jsonl" | grep -Evq '"argv": ?\["stop"' || return 0
+	_rl_v=$(sed -n 's/.*"supervisor": *{[^}]*"version": *"\([^"]*\)".*/\1/p' "$RTX_DIR/meta.json")
+	refuse "rollback ${RTX_DIR##*/} of $SHORT, started by hostgraph ${_rl_v:-?}, changed something and has no record of the session's end state ($ER_FILE): this script cannot tell its changes from later ones; nothing was changed. Finish it with hostgraph ${_rl_v:-of the version that started it}: '$(hg_cmd) --dry-run' shows what is left, '$(hg_cmd) --force' finishes it"
+}
+
+# stop_session: what the session left running goes first, before anything
+# is judged, as the binary does: SIGTERM to every process in its cgroup
+# (membership read again right before each signal), cgroup.kill after
+# 10 s. The instant the cgroup is empty is E. It does not empty: this
+# script does not start. (Only a crashed session can have any: the
+# supervisor of another waits for them.)
+ss_empty() { # TENTHS: wait until the cgroup is empty (or gone)
+	_sw_n=$1
+	while [ -f "$SS_CG/cgroup.events" ] && ! grep -qx 'populated 0' "$SS_CG/cgroup.events" 2>/dev/null; do
+		[ "$_sw_n" -gt 0 ] || return 1
+		_sw_n=$((_sw_n - 1))
+		sleep 0.1
+	done
+}
+SS_CG= SS_DONE=0
+stop_session() {
+	[ "$HAS_FINAL" = 0 ] && [ ! -f "$ER_FILE" ] || return 0
+	SS_CG=/sys/fs/cgroup/hostgraph/$TX
+	ss_empty 0 && return 0
+	grep -qx "0::/hostgraph/$TX" /proc/$$/cgroup 2>/dev/null &&
+		refuse "this shell is a process of the session, which is stopped first: run this from another login; nothing was changed"
+	_ss_l= _ss_n=0
+	for _ss_p in $(cat "$SS_CG/cgroup.procs" 2>/dev/null); do
+		_ss_l="$_ss_l $_ss_p ($(cat "/proc/$_ss_p/comm" 2>/dev/null))"
+		_ss_n=$((_ss_n + 1))
+	done
+	if [ $DRY = 1 ]; then
+		say "the session's supervisor died; still in its cgroup, stopped first by a run:$_ss_l; judged below as if they were stopped now"
+		SS_DONE=2
+		return 0
+	fi
+	say "the session's supervisor died; still in its cgroup, stopped first (SIGTERM, cgroup.kill after 10 s):$_ss_l"
+	for _ss_p in $(cat "$SS_CG/cgroup.procs" 2>/dev/null); do
+		grep -qx "0::/hostgraph/$TX" "/proc/$_ss_p/cgroup" 2>/dev/null && kill -TERM "$_ss_p" 2>/dev/null
+	done
+	if ! ss_empty 100; then
+		say "  not empty after 10 s: cgroup.kill"
+		echo 1 2>/dev/null > "$SS_CG/cgroup.kill"
+		ss_empty 50 || {
+			warn "the session's processes could not be stopped:$(for _ss_p in $(cat "$SS_CG/cgroup.procs"); do printf ' %s (%s)' "$_ss_p" "$(cat "/proc/$_ss_p/comm" 2>/dev/null)"; done): they may still change what this would put back; not started, nothing was changed"
+			exit 1
+		}
+	fi
+	# Past the ctime window and /proc/uptime's 10 ms: what a process wrote
+	# on SIGTERM is before E.
+	sleep 0.1
+	SS_DONE=1
+}
+
+# session_end: the session's end E (docs/rollback.md -> The session's
+# end), for a session without `final` events, in the binary's order: as
+# recorded by this rollback (SE_FILE); the instant stop_session emptied
+# the cgroup (case stopped); in a later boot than the session's, this
+# boot's start (case boot); recorded before anything is judged. E becomes
+# CT_THR (less the ctime window), moved back by a clock step; the error
+# falls on the side of a conflict. Else the session's last event.
 END_SET=0 END_WHY=
 ns_stat() {
 	_ns_s=$(($1 / 1000000000)) _ns_n=$(($1 % 1000000000))
 	printf '%s.%09d +0000' "$(date -u -d "@$_ns_s" '+%Y-%m-%d %H:%M:%S')" "$_ns_n"
 }
 session_end() {
-	[ "$HAS_FINAL" = 0 ] && [ -n "$RTX_DIR" ] || return 0
+	[ "$HAS_FINAL" = 0 ] || return 0
 	_se_now=$(date +%s%N) _se_up=$(cut -d' ' -f1 /proc/uptime)
 	case $_se_now$_se_up in *[!0-9.]* | "") return 0 ;; esac
 	_se_bt=$(echo "$_se_up" | tr -d .)0000000
 	_se_off=$((_se_now - _se_bt))
-	_se_f=$RTX_DIR/session_end
-	if [ ! -f "$_se_f" ]; then
-		[ "$BOOT_CHANGED" = 1 ] && [ -n "$_m_boot" ] || return 0
-		[ $DRY = 1 ] && return 0
-		printf 'case=boot\nrt_ns=%s\nbt_ns=0\nboot=%s\n' "$_se_off" "$_m_boot" > "$RTX_DIR/.session_end.tmp" &&
-			syncp "$RTX_DIR/.session_end.tmp" && mv -f -- "$RTX_DIR/.session_end.tmp" "$_se_f" && syncp "$RTX_DIR" || return 0
+	if [ -f "$SE_FILE" ]; then
+		_se_c=$(sed -n 's/^case=//p' "$SE_FILE") _se_rt=$(sed -n 's/^rt_ns=//p' "$SE_FILE")
+		_se_rbt=$(sed -n 's/^bt_ns=//p' "$SE_FILE") _se_b=$(sed -n 's/^boot=//p' "$SE_FILE")
+	else
+		_se_b=$_m_boot
+		if [ $SS_DONE != 0 ]; then
+			_se_c=stopped _se_rt=$_se_now _se_rbt=$_se_bt
+		elif [ "$BOOT_CHANGED" = 1 ] && [ -n "$_m_boot" ]; then
+			_se_c=boot _se_rt=$_se_off _se_rbt=0
+		else
+			return 0
+		fi
+		if [ $DRY = 0 ]; then
+			_se_t=${SE_FILE%/*}/.${SE_FILE##*/}.tmp
+			if ! { printf 'case=%s\nrt_ns=%s\nbt_ns=%s\nboot=%s\n' "$_se_c" "$_se_rt" "$_se_rbt" "$_se_b" > "$_se_t" &&
+				syncp "$_se_t" && mv -f -T -- "$_se_t" "$SE_FILE" && syncp "${SE_FILE%/*}"; } 2>/dev/null; then
+				rm -f -- "$_se_t"
+				warn "cannot write $SE_FILE: the session's end, which every change is judged by, is not durable; not started, nothing was changed"
+				exit 1
+			fi
+		fi
 	fi
-	_se_c=$(sed -n 's/^case=//p' "$_se_f") _se_rt=$(sed -n 's/^rt_ns=//p' "$_se_f")
-	_se_rbt=$(sed -n 's/^bt_ns=//p' "$_se_f") _se_b=$(sed -n 's/^boot=//p' "$_se_f")
 	case $_se_c in stopped | boot) ;; *) return 0 ;; esac
 	case $_se_rt$_se_rbt in *[!0-9]* | "") return 0 ;; esac
 	# /proc/uptime has 10 ms: 10 ms more towards a conflict.
@@ -1539,6 +1648,8 @@ session_end() {
 		[ "$_se_rt" -lt $_se_thr ] && _se_thr=$_se_rt
 	fi
 	CT_THR=$(ns_stat $((_se_thr - CT_WIN_NS)))
+	# A dry run stops nothing: they write on while it judges.
+	[ $SS_DONE = 2 ] && CT_THR="9999-12-31 23:59:59.000000000 +0000"
 	if [ "$_se_c" = stopped ]; then
 		END_WHY="$(ns_stat $_se_thr): this rollback emptied the session's cgroup"
 	else
@@ -1549,25 +1660,18 @@ session_end() {
 }
 
 # end_record: no `final` events (docs/rollback.md -> The session's end):
-# the session's end record every step is judged by, never by time. Read
-# if this rollback has one (--pending: the interrupted rollback's,
-# RTX_DIR/end_record; else this script's, from an earlier run, next to
-# it: $0.end_record); else taken now, once, before any step is checked:
-# for every object a step judges (ENDREC_OBJS), where the session left it
-# (OEP), its ctime against E (CT_THR) or the last event. Before: its state
-# now is the session's (ER_O="s|kind|mode|uid|gid|size|mtime|xattrs
-# hash|flags|project"); at or after: "c|why|ctime"; not there: "m". A
-# --pending run without one (the binary that started was older): what
-# that rollback acted on (its log) is the session's ("a"). Written by
-# end_record_write after pass 1, before the first change.
-ER_FILE= ER_NEW=0 ER_BY= ER_AT= ER_MS= ER_RES=0 ER_CASE=last_event ER_ACTED=
+# the session's end record every step is judged by, never by time. It
+# belongs to one rollback, which takes it at its start: stop the
+# session's processes, judge, write the record, change. Read (ER_FILE) to
+# continue that rollback; else taken now, once, before any step is
+# checked: for every object a step judges (ENDREC_OBJS), where the session
+# left it (OEP), its ctime against E (CT_THR) or the last event. Before:
+# its state now is the session's (ER_O="s|kind|mode|uid|gid|size|mtime|
+# xattrs hash|flags|project"); at or after: "c|why|ctime"; not there: "m".
+# Written by end_record_write after pass 1, before the first change.
+ER_NEW=0 ER_BY= ER_AT= ER_MS= ER_CASE=last_event
 end_record() {
 	[ "$HAS_FINAL" = 0 ] || return 0
-	if [ -n "$PENDING" ] && [ -n "$RTX_DIR" ]; then
-		ER_FILE=$RTX_DIR/end_record
-	else
-		ER_FILE=$_m_here/${0##*/}.end_record
-	fi
 	if [ -f "$ER_FILE" ]; then
 		er_read && { er_say; return 0; }
 		refuse "$ER_FILE is $ER_BAD: this rollback judges the session's objects by it, never by time again; nothing was changed"
@@ -1575,15 +1679,7 @@ end_record() {
 	ER_NEW=1 ER_BY=rollback.sh ER_AT=$(date +%s%N)
 	# A date without %N: whole seconds, so the binary can read the record.
 	case $ER_AT in "" | *[!0-9]*) ER_AT=$(date +%s)000000000 ;; esac
-	if [ -n "$PENDING" ] && [ -n "$RTX_DIR" ]; then
-		ER_RES=1
-		[ -f "$RTX_DIR/events.jsonl" ] && er_acted
-	fi
 	for _er_o in $ENDREC_OBJS; do
-		if in_list "$_er_o" "$ER_ACTED"; then
-			eval "ER_$_er_o=a"
-			continue
-		fi
 		ob "$_er_o"
 		_er_v=m
 		if [ -n "$OEP" ] && nosym "$OEP" && st "$OEP"; then
@@ -1628,7 +1724,6 @@ er_read() {
 		return 1
 	fi
 	ER_BY=$(sed -n 's/^taken_by=//p' "$ER_FILE") ER_AT=$(sed -n 's/^at_ns=//p' "$ER_FILE")
-	ER_RES=$(sed -n 's/^at_resume=//p' "$ER_FILE")
 	while IFS= read -r _er_l; do
 		case $_er_l in *"|"*) ;; *) continue ;; esac
 		_er_o=${_er_l%%|*}
@@ -1638,18 +1733,6 @@ er_read() {
 	for _er_o in $ENDREC_OBJS; do
 		eval "_er_v=\${ER_$_er_o-}"
 		[ -n "$_er_v" ] || { ER_BAD="for another plan"; return 1; }
-	done
-}
-
-# er_acted: ER_ACTED, the objects of the steps the interrupted rollback's
-# log has actions of (rb_step on an event other than its outcome, an
-# identity or a final; quotes inside a JSON string are escaped).
-er_acted() {
-	for _ea_n in $(sed -e '/"op":"rb_done"/d' -e '/"op":"rb_skipped"/d' -e '/"op":"identity"/d' -e '/"op":"final"/d' \
-		-n -e 's/.*"rb_step":\([0-9]*\).*/\1/p' "$RTX_DIR/events.jsonl" | sort -un); do
-		[ "$_ea_n" -lt "$NSTEPS" ] || continue
-		s_$_ea_n
-		ER_ACTED="$ER_ACTED $JO $JX $JY"
 	done
 }
 
@@ -1664,10 +1747,8 @@ er_say() {
 	case $ER_AT in "" | *[!0-9]*) ;; *) _es_w="$(ns_stat "$ER_AT")" ;; esac
 	if [ $ER_NEW = 1 ]; then
 		_es_b="taken by this run before its first change, ${_es_w%.*} UTC"
-		[ "$ER_RES" = 1 ] && _es_b="taken at this resume, ${_es_w%.*} UTC (the rollback started without one: what it had acted on counts as the session's)"
 	else
 		_es_b="taken by $ER_BY before its first change, ${_es_w%.*} UTC"
-		[ "$ER_RES" = 1 ] && _es_b="taken by $ER_BY at a resume, ${_es_w%.*} UTC (the rollback started without one: what it had acted on counts as the session's)"
 	fi
 	say "the session's end state, not recorded by the session: $_es_b; $_es_n object$(plural $_es_n) judged, $_es_c changed after its end, $_es_m not found where it left them; steps judge by it, not by time"
 }
@@ -1679,7 +1760,7 @@ end_record_write() {
 	[ "$HAS_FINAL" = 0 ] && [ $ER_NEW = 1 ] && [ $DRY = 0 ] || return 0
 	_ew_t=${ER_FILE%/*}/.${ER_FILE##*/}.tmp
 	if {
-		printf 'v=1\nsteps=%s\nobjs=%s\ntaken_by=rollback.sh\nat_ns=%s\ncase=%s\nat_resume=%s\n' "$NSTEPS" "$NANN" "$ER_AT" "$ER_CASE" "$ER_RES" &&
+		printf 'v=1\nsteps=%s\nobjs=%s\ntaken_by=rollback.sh\nat_ns=%s\ncase=%s\n' "$NSTEPS" "$NANN" "$ER_AT" "$ER_CASE" &&
 			{ [ -z "$ER_MS" ] || printf 'ms=%s\n' "$ER_MS"; } &&
 			for _er_o in $ENDREC_OBJS; do eval "printf '%s|%s\n' \"\$_er_o\" \"\$ER_$_er_o\""; done &&
 			echo end
@@ -1692,9 +1773,30 @@ end_record_write() {
 	exit 1
 }
 
+# own_rtx: run by hand, and this is the script of a rollback of $TX that
+# did not finish (a pending run stopped, its marker removed): RTX_DIR, and
+# this run goes on with that rollback, by its records and with the
+# conflict choice it started with.
+own_rtx() {
+	grep -Eq '"kind": ?"rollback"' "$_m_here/meta.json" 2>/dev/null &&
+		grep -Eq "\"rolls_back\": ?\"$TX\"" "$_m_here/meta.json" &&
+		grep -Eq '"status": ?"(running|interrupted)"' "$_m_here/meta.json" &&
+		[ ! -f "$_m_here/completed" ] || return 0
+	RTX_DIR=$_m_here
+	say "goes on with rollback $(cd "$_m_here" && basename "$(pwd -P)"), which did not finish"
+	[ $_m_modes = 0 ] || return 0
+	if grep -Eq '"conflicts": ?"skip_conflicts"' "$RTX_DIR/meta.json"; then
+		MODE=skip
+	elif grep -Eq '"conflicts": ?"force"' "$RTX_DIR/meta.json"; then
+		MODE=force
+	fi
+	[ "$MODE" = stop ] || say "conflicts: as the interrupted rollback started (--$([ "$MODE" = skip ] && echo skip-conflicts || echo force))"
+}
+
 # pending_rtx: RTX_DIR, the rollback transaction the --pending marker names
-# (a rollback of $TX), or false.
+# (a rollback of $TX), or false. Run by hand: own_rtx's.
 pending_rtx() {
+	[ -n "$PENDING" ] || { [ -n "$RTX_DIR" ]; return; }
 	_pr_r=$(sed -n 's/^rollback=//p' "$PENDING")
 	_pr_s=$(sed -n 's/^state_dir=//p' "$PENDING")
 	RTX_DIR=$_pr_s/tx/$_pr_r
@@ -2970,6 +3072,7 @@ main() {
 	[ "$(id -u)" = 0 ] || refuse "must run as root"
 	tools
 	# The session's boot: active states and /run compare only within it.
+	RTX_DIR=
 	BOOT_CHANGED=0 U_BAD= U_STARTED= SC_BAD= NET_BAD= UNATT=0 PKG_LEFT=
 	_m_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || _m_boot=
 	{ [ -n "$S_BOOT" ] && [ "$_m_boot" = "$S_BOOT" ]; } || BOOT_CHANGED=1
@@ -3011,7 +3114,6 @@ main() {
 		fi
 		# The rollback's directory: its boot marks (stepped, rebooted).
 		pending_rtx || RTX_DIR=
-		session_end
 		# Whatever stops this run from here on (a conflict, a refusal, a
 		# failed step) needs a person: recorded, and the marker removed,
 		# so the boot does not repeat the same stop (pending_exit).
@@ -3033,6 +3135,7 @@ main() {
 			fi
 		done
 		set -f
+		own_rtx
 	fi
 
 	if [ -n "$REFUSED" ]; then refuse "rollback of $TX refused: $REFUSED"; fi
@@ -3043,6 +3146,10 @@ main() {
 	say "$_m_w $SHORT ($TITLE)$TO_SHOW: $_m_na action$(plural "$_m_na")$_m_ng, by rollback.sh"
 	tool_notes
 	left
+	own_files
+	record_lost
+	stop_session
+	session_end
 
 	_m_n=0
 	while [ $_m_n -lt "$NSTEPS" ]; do
@@ -3050,8 +3157,8 @@ main() {
 		_m_n=$((_m_n + 1))
 	done
 	KN=0 NOTREST= CLEARED=0 ENDED=0 STRICT=0 NOTRUN=
-	if [ -z "$PENDING" ] || ! pending_times; then decide_times; fi
-	[ -n "$PENDING" ] && [ $DRY = 0 ] && pending_kept
+	pending_times || decide_times
+	[ -n "$RTX_DIR" ] && [ $DRY = 0 ] && pending_kept
 	PROG_NEXT=
 
 	# Reads are cached for objects older than this (see mut).
@@ -3135,6 +3242,7 @@ main() {
 			_m_n=$((_m_n + 1))
 		done
 		if [ $_m_conf -gt 0 ] && [ $DRY = 0 ]; then
+			[ $SS_DONE = 1 ] && say "the session's processes were stopped; nothing else was changed"
 			say "stopped before changing anything: $_m_conf conflict$(plural $_m_conf), $_m_forceable can be forced."
 			say "  --skip-conflicts runs every step that does not depend on a conflict; --force also overwrites those that can be forced"
 			exit 3
@@ -3152,7 +3260,7 @@ main() {
 		# times (one place sets them, the links' directories included).
 		[ $AT_BOOT = 1 ] && unit_links
 		# The binary may have ended its steps but not its directory times.
-		[ -n "$PENDING" ] && end_times
+		[ -n "$RTX_DIR" ] && end_times
 		PK_BAD= _m_rc=0
 		if [ "$PKG_DB" = 1 ] && [ -z "$PKG_LEFT" ]; then
 			[ "$NPK" -gt 0 ] && dpkg_busy && refuse "dpkg or apt is running ($DB_BUSY is locked); roll back when it is done"
@@ -4308,8 +4416,8 @@ boot_end() {
 		_be_why=$U_FAIL
 		needs_person_why failed
 		rm -f -- "$PENDING" && syncp "${PENDING%/*}"
-		_be_l="hostgraph: rollback of $SHORT: not rebooted: $_be_why; a person is needed: 'hostgraph rollback $SHORT' (or sh $0) continues it"
-		say "boot: this boot started before the rollback had put the files back, and it did not reboot: $_be_why; a person is needed: 'hostgraph rollback $SHORT' continues it, then a reboot completes it"
+		_be_l="hostgraph: rollback of $SHORT: not rebooted: $_be_why; a person is needed: '$(hg_cmd)' (or sh $0) continues it"
+		say "boot: this boot started before the rollback had put the files back, and it did not reboot: $_be_why; a person is needed: '$(hg_cmd)' continues it, then a reboot completes it"
 		printf '%s\n' "$_be_l" | wall 2> /dev/null
 		has logger && logger -t hostgraph -- "$_be_l" 2> /dev/null
 		trap - EXIT
@@ -4377,7 +4485,7 @@ pending_exit() {
 		mv -f -T -- "$RTX_DIR/.needs_person.tmp" "$RTX_DIR/needs_person" &&
 		syncp "$RTX_DIR"; then
 		rm -f -- "$PENDING" && syncp "${PENDING%/*}" &&
-			warn "a person is needed (exit $1): the pending marker $PENDING was removed so the boot does not repeat this; sh $0 or 'hostgraph rollback $SHORT' continues it"
+			warn "a person is needed (exit $1): the pending marker $PENDING was removed so the boot does not repeat this; sh $0 or '$(hg_cmd)' continues it"
 	else
 		rm -f -- "$RTX_DIR/.needs_person.tmp"
 		warn "cannot write $RTX_DIR/needs_person; marker kept"
@@ -4386,7 +4494,7 @@ pending_exit() {
 }
 
 finish_pending() {
-	[ -n "$PENDING" ] || return 0
+	[ -n "$PENDING$RTX_DIR" ] || { own_finished; return 0; }
 	if ! pending_rtx; then
 		warn "$PENDING names no rollback transaction of $TX; marker kept"
 		return 0
@@ -4404,10 +4512,11 @@ finish_pending() {
 			syncp "$_fp_d"
 	}; then
 		rm -f -- "$_fp_d/.completed.tmp"
-		warn "cannot write $_fp_d/completed; marker kept"
+		warn "cannot write $_fp_d/completed${PENDING:+; marker kept}"
 		return 0
 	fi
 	say "recorded the end in $_fp_d/completed"
+	[ -n "$PENDING" ] || { rm -f -- "$_fp_d/needs_person"; return 0; }
 	rm -f -- "$PENDING" && syncp "${PENDING%/*}" && say "removed the pending marker $PENDING"
 	return 0
 }

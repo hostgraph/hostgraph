@@ -72,7 +72,7 @@ rec_ok() { # NAME RID
 import json, sys
 m = json.load(open(sys.argv[1]))
 er = m["end_record"]
-assert er["taken_by"] == "hostgraph" and not er["at_resume"] and er["objects"] >= 1 and er["changed"] == 0 and er["missing"] == 0, er
+assert er["taken_by"] == "hostgraph" and er["objects"] >= 1 and er["changed"] == 0 and er["missing"] == 0, er
 assert m["session_end"]["case"] == "boot", m["session_end"]
 body = open(sys.argv[2]).read().split("\n")
 assert "ms=%s" % er["ms"] in body, (er, body[:10])
@@ -123,7 +123,7 @@ later)
     [ $rc = 137 ] || die "sh: not killed at after-rename:0 (exit $rc)"
     rid=$(newest sh)
     cp "$ST/sh/tx/$rid/end_record" "$W/sh.rec"
-    sh "$ST/sh/tx/$tx/rollback.sh" --pending "$PENDING/$rid" > "$W/sh.pending" 2>&1; rc=$?
+    sh "$ST/sh/tx/$rid/rollback.sh" --pending "$PENDING/$rid" > "$W/sh.pending" 2>&1; rc=$?
     cat "$W/sh.pending"
     [ $rc = 0 ] || die "sh: rollback.sh --pending exit $rc"
     ! grep -q SKIPPED "$W/sh.pending" || die "sh: a step skipped"

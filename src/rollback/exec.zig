@@ -223,10 +223,6 @@ pub const Run = struct {
     /// does not say).
     endrec_at_ns: i64 = 0,
     endrec_ms: ?u64 = null,
-    /// A record built at a resume of a rollback that started without one
-    /// (an older binary): per object, whether a step of it has an action
-    /// in the log; those objects count as the session's.
-    endrec_acted: ?[]const bool = null,
     /// The record was read from a file (its header): this rollback's own
     /// `end_record` (`endrec_own`), or a standalone rollback.sh's.
     endrec_head: ?endrec.Head = null,
@@ -236,6 +232,9 @@ pub const Run = struct {
     /// none runs). Its changes after the session's last event are then
     /// `provisional` conflicts.
     running: ?[]const bool = null,
+    /// The stop could not end them (uninterruptible sleep): what they may
+    /// still change is a conflict of its own (`running`), not provisional.
+    stop_failed: bool = false,
     /// Conflicts of the last check that are provisional.
     provisional: usize = 0,
     /// Crashed sessions: how far before the last event a ctime still counts
@@ -629,6 +628,7 @@ pub const Run = struct {
     }
 
     fn runningObj(r: *const Run, s: Step) bool {
+        if (r.stop_failed) return false;
         const rn = r.running orelse return false;
         for ([_]?u32{ s.obj, s.displaces, s.other }) |x| if (x) |o| if (o < rn.len and rn[o]) return true;
         return false;
@@ -667,7 +667,6 @@ pub const Run = struct {
                 return std.fmt.allocPrint(r.a, "{s} (ctime {s})", .{ r.whyText(c.why), ct }) catch r.whyText(c.why);
             },
             .missing => return "not found where the session left it when this rollback started",
-            .acted => return null,
         }
     }
 
@@ -677,6 +676,7 @@ pub const Run = struct {
             .last => "changed after the session's last event",
             .at_end => "changed at or after the session's last event, which changed it too (cannot tell which; --force if it was the session)",
             .no_ns => "changed after the session's last event? (cannot tell: this stat does not print nanoseconds; --force if not)",
+            .running => "a process of the session that could not be stopped may still change it",
             .provisional => provisional_why,
         };
     }
@@ -685,9 +685,7 @@ pub const Run = struct {
     /// `final` events and none was taken or read yet: every object a step
     /// judges, where the session left it, its ctime against E (cases 2
     /// and 3) or the last event (case 4), once. Before: its state now is
-    /// the session's end state; at or after: a conflict. A resume without
-    /// a record (endrec_acted): an object this rollback acted on is the
-    /// session's.
+    /// the session's end state; at or after: a conflict.
     pub fn decideEnd(r: *Run) Error!void {
         if (r.m.has_final or r.endrec != null) return;
         const t0 = sys.clockMonotonic();
@@ -706,9 +704,6 @@ pub const Run = struct {
     }
 
     fn judgeEnd(r: *Run, o: u32) Error!endrec.Verdict {
-        // A resume without a record: what this rollback acted on, it had
-        // judged ready (the session's).
-        if (r.endrec_acted) |x| if (o < x.len and x[o]) return .acted;
         const p = model.endPath(r.m, o) orelse return .missing;
         {
             const st = r.host.lookupMeta(p) catch |e| switch (e) {
@@ -740,6 +735,8 @@ pub const Run = struct {
     /// not the session's, or null.
     fn endChanged(r: *Run, ctime: event.Time, o: u32) ?endrec.Why {
         const running = if (r.running) |rn| o < rn.len and rn[o] else false;
+        // Whatever its ctime: the process is still there.
+        if (running and r.stop_failed) return .running;
         if (r.end_ns) |e| {
             if (!changedSinceNs(ctime, e, r.ctime_window_ns)) return null;
             return if (running) .provisional else .end;
@@ -754,9 +751,9 @@ pub const Run = struct {
 
     /// The record as written to `end_record` (the rollback's, or one it
     /// adopted).
-    pub fn endRecord(r: *const Run, taken_by: []const u8, case: @import("sessend.zig").Case, at_resume: bool) ?endrec.Record {
+    pub fn endRecord(r: *const Run, taken_by: []const u8, case: @import("sessend.zig").Case) ?endrec.Record {
         const v = r.endrec orelse return null;
-        return .{ .head = .{ .steps = r.p.steps.len, .objs = r.p.start.len, .taken_by = taken_by, .at_ns = r.endrec_at_ns, .case = case, .at_resume = at_resume, .ms = r.endrec_ms }, .v = v };
+        return .{ .head = .{ .steps = r.p.steps.len, .objs = r.p.start.len, .taken_by = taken_by, .at_ns = r.endrec_at_ns, .case = case, .ms = r.endrec_ms }, .v = v };
     }
 
     pub const EndCounts = struct { judged: usize = 0, changed: usize = 0, missing: usize = 0 };

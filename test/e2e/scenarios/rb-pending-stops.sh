@@ -38,7 +38,7 @@ rc=0; nsrb "$TX" --unattended expired --test-crash-at before-units > "$S/rb1.out
 M=$(marker_of "$TX")
 [ -n "$M" ] && grep -qx 'unattended=expired' "$M" || die "1: the marker does not say unattended"
 RID=$(basename "$M")
-rc=0; nsrun sh "$STATE/tx/$TX/rollback.sh" --pending "$M" > "$S/sh1.out" 2>&1 || rc=$?
+rc=0; nsrun sh "$STATE/tx/$RID/rollback.sh" --pending "$M" > "$S/sh1.out" 2>&1 || rc=$?
 cat "$S/sh1.out"
 [ $rc = 4 ] || die "1: rollback.sh --pending exit $rc, want 4"
 ! nsrun nft list table inet hgp > /dev/null 2>&1 || die "1: the network object was not forced"
@@ -59,7 +59,7 @@ rc=0; rb "$TX2" --test-crash-at before-units > "$S/rb2.out" 2>&1 || rc=$?
 [ $rc = 137 ] || { cat "$S/rb2.out"; die "2: not killed (exit $rc)"; }
 M=$(marker_of "$TX2"); RID2=$(basename "$M")
 echo g3 > "$D/g.conf"
-rc=0; sh "$STATE/tx/$TX2/rollback.sh" --pending "$M" > "$S/sh2.out" 2>&1 || rc=$?
+rc=0; sh "$STATE/tx/$RID2/rollback.sh" --pending "$M" > "$S/sh2.out" 2>&1 || rc=$?
 cat "$S/sh2.out"
 [ $rc = 3 ] || die "2: exit $rc, want 3"
 [ ! -e "$M" ] || die "2: the marker is left (the boot would repeat the stop)"

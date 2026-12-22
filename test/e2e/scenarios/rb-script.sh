@@ -44,11 +44,14 @@ SH=dash
 # $S/sh.out, exit status in RC.
 RBENV=
 rbsh() {
-    local tx=$1
+    local tx=$1 f
     shift
     RC=0
+    f=$STATE/tx/$tx/rollback.sh
+    # A pending rollback's own script, as its marker names it.
+    [ "${1:-}" != --pending ] || f=$(sed -n 's/^rollback_sh=//p' "$2")
     # shellcheck disable=SC2086
-    env -i PATH="$BIN" $RBENV "$SH" "$STATE/tx/$tx/rollback.sh" "$@" > "$S/sh.out" 2>&1 || RC=$?
+    env -i PATH="$BIN" $RBENV "$SH" "$f" "$@" > "$S/sh.out" 2>&1 || RC=$?
 }
 
 # scheck DIR CMD: CMD in a session, then its rollback.sh twice.

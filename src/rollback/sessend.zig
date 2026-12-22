@@ -12,7 +12,8 @@
 //!      session, D4).
 //! Cases 2 and 3 are kept in the rollback transaction's `session_end`
 //! (key=value lines, read by `rollback.sh --pending` too) and in its
-//! meta.json. Pure.
+//! meta.json; a `rollback.sh` run by hand keeps its own next to the
+//! script (`<script>.session_end`). Pure.
 
 const std = @import("std");
 

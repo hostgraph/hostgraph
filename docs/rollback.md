@@ -291,7 +291,8 @@ prove it (`src/rollback/sessend.zig`). In order:
    of what the session left running, also an unattended rollback's stop
    of the whole session): that instant, in `<rollback txdir>/session_end`
    and meta.json, durable before anything else, the supervisor's kill
-   included. With the supervisor gone, the rollback that sets it also
+   included. E is taken a ctime window after the cgroup emptied, so
+   what a process wrote on SIGTERM is before it. With the supervisor gone, the rollback that sets it also
    takes the end snapshots (units, sysctl, network) at E, again where
    a watcher took them while processes of the session still ran
    (`docs/try.md` -> The supervisor killed).
@@ -300,8 +301,11 @@ prove it (`src/rollback/sessend.zig`). In order:
    that pass (by the binary, or by `rollback.sh --pending`) and kept on
    resume and across the boot split's reboots.
 4. **`last_event`**: none of these: the session's last event (a crashed
-   session in its own boot; `rollback.sh` run by hand, which keeps no
-   record).
+   session in its own boot with nothing left running).
+
+`rollback.sh` establishes E in the same order, also run by hand: it
+stops what the session left running first, and keeps E next to the
+script (`rollback.sh.session_end`, the format of `session_end`).
 
 A change (ctime) before E is the session's: the object is as the
 session left it. A change after E is a conflict, judged as any other
@@ -311,51 +315,88 @@ for both. The rollback's meta.json (`session_end: {case, at, boot}`) and
 its report ("its end is TS (what set it); changes after it are
 conflicts") say which case set E.
 
-**Whoever establishes E takes the session's missing end record at E**:
-the end snapshots (units, sysctl, network; `docs/try.md` -> The
-supervisor killed) and, for the files, the end record
-(`src/rollback/endrec.zig`). Time decides once. The rollback of a session
-without `final` events judges every object a step compares with the
-session's end state (what a restore overwrites, what a replace or move
-displaces, a file a remove takes away), where the session left it, by
-its ctime against E (cases 2 and 3) or the last event (case 4), once,
-before its first change. Before: the object's state then is recorded as
-the session's end state (the `final` layout without content: its size
-and mtime stand for the content over the rollback's own run). At or
-after: it is a conflict ("changed after the session's end (...) (ctime
-TS)"), judged by D17. Not where the session left it: a conflict if a
-step finds it. The record is the rollback's own (`<rollback
-txdir>/end_record`, `docs/events.md` -> The end record), durable before
-its first change and its pending marker; it feeds the judgment only:
-the session still has no `final` events and the plan is the same. From
-there every step is judged by state, by the same comparison as with
-`final` events, never by ctime: the rollback's own earlier step (a move
-back changes the object's ctime) is not a change after the session, and
-the dry run and the real run agree. A resume, a later boot and
-`rollback.sh --pending` read the record and never judge by time again;
-`rollback.sh` run by hand takes its own the same way and keeps it next
-to the script (`rollback.sh.end_record`), and a rerun of it, or a later
-`hostgraph rollback` of the same plan, reuses it. A new rollback after
-a finished one takes a new record: what is left to do then was a
-conflict of the first one (or was not reached by a failed step, which
-keeps the first one pending: its resume reads the record). A record that cannot
-be written: the rollback does not start (nothing changed, exit 1). A
-record for another plan or cut: refused (exit 2), never taken again. A
-rollback started by a binary without the record, resumed by one with
-it: the objects of steps with an action in its log count as the
-session's (it acted only on what it had judged ready), the others are
-judged by time at the resume as at a start, then the record is written
-(meta.json `end_record.at_resume`). The report says who took it and
-when ("the session's end state, not recorded by the session: taken by
-this rollback before its first change, TS; N objects judged, K changed
-after its end, M not found where it left them"). Directory times are
+**The end record belongs to one rollback.** A session without `final`
+events has no state to compare an object with, only time. The rollback
+takes the missing end record itself, at its start, in this order: **stop
+the session's processes, judge, write the record, change**. It is read
+only to continue that same rollback, and never built later.
+
+- **Stop**: What the session left running (below). The rollback that
+  empties the cgroup also takes the end snapshots (units, sysctl,
+  network) at E (`docs/try.md` -> The supervisor killed); `rollback.sh`
+  does not (its unit, sysctl and network data are from when it was
+  written).
+- **Judge** (`src/rollback/endrec.zig`): every object a step compares
+  with the session's end state (what a restore overwrites, what a
+  replace or move displaces, a file a remove takes away), where the
+  session left it, by its ctime against E (cases 2 and 3) or the last
+  event (case 4), once. Before: the object's state then is recorded as
+  the session's end state (the `final` layout without content: its size
+  and mtime stand for the content over the rollback's own run). At or
+  after: a conflict ("changed after the session's end (...) (ctime
+  TS)"), judged by D17. Not where the session left it: a conflict if a
+  step finds it.
+- **Write**: `<rollback txdir>/end_record` (`docs/events.md` -> The end
+  record), durable before the first change and the pending marker. It
+  cannot be written: the rollback does not start (nothing changed, exit
+  1).
+- **Change**: every step is judged by state, by the same comparison as
+  with `final` events, never by ctime: the rollback's own earlier step (a
+  move back changes the object's ctime) is not a change after the
+  session, and the dry run and the real run agree. The record feeds the
+  judgment only: the session still has no `final` events and the plan is
+  the same.
+
+Who reads it: a resume, a later boot and `rollback.sh --pending` of that
+rollback. A new rollback after a finished one takes a new record: what is
+left to do then was a conflict of the first one (or was not reached by a
+failed step, which keeps the first one pending: its resume reads the
+record).
+
+- **`rollback.sh` run by hand** is a rollback too: its record is
+  `rollback.sh.end_record`, next to the script. When it ran to its end
+  (exit 0 or 4) it renames the record and E to `....finished`, and the
+  next rollback, a rerun or `hostgraph rollback`, is a new one. A script
+  that was interrupted left them: a rerun goes on with them, and so does
+  `hostgraph rollback` of the same plan, which copies them into its
+  transaction and removes the script's once its own marker is durable.
+  An interrupted script records no decision on directory times: they are
+  decided again, and kept where it had changed the directory.
+- **The record decides that a rollback has started**, whoever took it:
+  `rollback.sh --pending` may take it for a rollback the binary had only
+  prepared (`"planned": false`); `hostgraph rollback` then goes on with
+  it. The other way round, a rollback's own script run by hand without
+  `--pending` (a pending run stopped, its marker removed) goes on with
+  that rollback: its record, its directory times, the conflict choice it
+  started with, `completed` at the end. Once the rollback is over, the
+  script is a new one with its own record.
+- **A rollback without a record that changed something** (its log holds
+  an event other than the stop) is refused, exit 2, nothing changed: what
+  it changed cannot be told from a change after the session. Only
+  v0.1.0-alpha.1 leaves one, when its rollback of a crashed session was
+  interrupted before an upgrade. The message names the version that
+  started it and how to finish it with that version (`--dry-run`, then
+  `--force`, with the checkpoint and the state dir of that rollback). At boot: The marker and the person, below. One whose log
+  holds no action has not started: it starts normally. With `final`
+  events no record is needed, and a rollback alpha.1 started resumes.
+- **A record for another plan, or cut**: refused (exit 2), never taken
+  again.
+
+The report says who took it and when ("the session's end state, not
+recorded by the session: taken by this rollback before its first change,
+TS; N objects judged, K changed after its end, M not found where it left
+them"). Directory times are
 decided the same way, once (`dir_times`, Directory times).
 
 - **The cgroup does not empty in its time** (processes `cgroup.kill`
   does not end within 5 s: uninterruptible sleep): case 2 does not apply.
   E is case 3 or 4; what those processes hold open for writing, or have
-  an event on, is a provisional conflict (theirs), so it is not put
-  back. An unattended rollback then kills the supervisor after its 30 s
+  an event on, is a conflict whatever its ctime ("a process of the
+  session that could not be stopped may still change it", `running` in
+  the record), so it is not put back; the rest is. The stop is tried once
+  per run. `rollback.sh` does not start then (exit 1, the processes
+  named, nothing changed): it cannot tell what they hold open
+  (`rb-unkillable`). An unattended rollback then kills the supervisor after its 30 s
   as before, the session judged by its last event.
 - **A boot in which no rollback ran** between the session's boot and the
   rollback's counts as the session's in case 3: what changed in it is
@@ -400,7 +441,11 @@ past conflicts) are the processes stopped:
 1. Its rollback transaction is created with `"planned": false`; the stop
    is logged first, as a synced `exec` event (`argv` `stop` and the
    pids); then the pending marker and the session's `stopped` file (the
-   rollback's txid).
+   rollback's txid). The marker names the rollback's own `rollback.sh`,
+   written before it when the supervisor is gone (the log is finished);
+   with the supervisor alive there is no plan yet, and the script is
+   written after the session's end: a machine that crashes in between
+   and has no binary needs a person.
 2. Each process gets SIGTERM through a pidfd, after a check that it is
    still in the session's cgroup (pid reuse); after 10 s, `cgroup.kill`.
 3. The supervisor sees the cgroup empty and ends the session as usual
@@ -434,6 +479,14 @@ deciding directory times then, since no plan was made before. A crash
 before the signal (`before-stop`) leaves the processes running and the
 marker: `recover` or `rollback` reopens that same transaction (never a
 second one), logs the stop again and goes on.
+
+`rollback.sh` of a crashed session stops them too, before it judges
+anything: SIGTERM to each process still in the cgroup (membership read
+again right before the signal; a shell has no pidfd), `cgroup.kill` after
+10 s. It has no first check: conflicts are judged after the stop only,
+and exit 3 then says that the processes were stopped. `--dry-run` names
+them and judges as if they were stopped then. Run from a shell of the
+session itself, it refuses.
 
 What refuses a rollback regardless of the stop refuses it before
 anything is stopped: another session of the chain running, dpkg or apt
@@ -809,7 +862,8 @@ stays and the next boot resumes.
 | Conflicts, in a rollback started without `--skip-conflicts` or `--force` (never an unattended one) | removed | `exit_code=3` | 3 | `hostgraph rollback TX --skip-conflicts` or `--force`, as the conflicts call for |
 | A refusal (the marker or plan not usable, a usage error) | removed | `exit_code=2` | 2 | reads the refusal, `hostgraph rollback TX` |
 | A step that failed (an error, not a skip) in the late part or `rollback.sh --pending`: the rollback is interrupted at it | removed | `exit_code=1` | 1 | reads the error, fixes its cause, `hostgraph rollback TX` |
-| The end record cannot be written (a session without `final` events, a resume of a rollback started without one; The session's end): nothing changed | removed | `exit_code=1` | 1 | frees the state dir's disk, `hostgraph rollback TX` |
+| It changed something and has no end record (a session without `final` events, a rollback started by v0.1.0-alpha.1; The session's end): nothing changed | removed | `exit_code=2` | 2 | finishes it with the version the message names: `rollback TX --dry-run`, then `--force` |
+| The end record cannot be written (a session without `final` events; The session's end): nothing changed | removed | `exit_code=1` | 1 | frees the state dir's disk, `hostgraph rollback TX` |
 | A unit action that failed, in a boot that changed something (the rollback ran to its end) | removed | `reason=failed` | 4 | the same |
 | A disk waits for a typed passphrase (R5) | **stays** | `reason=reboot` | 4 | reboots and types the passphrase: the boot parts after it finish |
 | The reboot request failed, or the `rebooted` mark could not be written | **stays** | `reason=reboot` | 4 | reboots: the boot parts after it finish |
@@ -945,9 +999,12 @@ hashes) as shell functions, and the undo blobs stay in `undo/`.
   the rollback's `dir_times`, keeps the times the binary recorded for
   directories it changed, and at the end writes `completed` into the
   rollback's transaction directory and removes the marker.
-- A binary rollback whose plan is not the session's (a `--to`, or a full
-  rollback after one) writes its own `rollback.sh` into its transaction
-  directory (`BLOBS=../<session txid>`) before the marker, which names it.
+- Every binary rollback writes its own `rollback.sh`, from its own plan,
+  into its transaction directory (`BLOBS=../<session txid>`) before the
+  marker, which names it: the session's may be from an older version, or
+  missing (a crashed session, a deadline during session end). 0.13 s and
+  4 MB for 3000 files. `rollback R --script` of a rollback that has not
+  finished is refused: it would replace that script by one that undoes R.
 - Same result as the binary in every `rb-script` case, on uutils
   (hg-sandbox) and GNU coreutils; the cost is time (seconds for small
   plans, minutes for thousands of steps: `docs/notes.md` -> Rollback
@@ -1318,8 +1375,8 @@ finished rollback of the same range had put back, and that differs now
 (started or enabled by hand after it), was changed after that rollback:
 the binary leaves it and says so ("units: U: started after an earlier
 rollback of the session, left as it is"), judged from that rollback's
-`systemd-after.txt`. `rollback.sh` keeps no record: a rerun of it acts on
-such a unit again. The rollback logs each
+`systemd-after.txt`. `rollback.sh` keeps no unit snapshot: a rerun of it
+acts on such a unit again. The rollback logs each
 `systemctl` it runs as an `exec` event (synced, step 0) before running it,
 and takes its own `systemd-before.txt` and `systemd-after.txt`: a
 rollback of the rollback sees what it did (D3). Report lines: "units:

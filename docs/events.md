@@ -62,7 +62,9 @@ tx/<txid>/
                    the session's end record the rollback took before its first
                    change, every step's judgment (see The end record); a
                    standalone rollback.sh keeps its own next to the script,
-                   `rollback.sh.end_record` (`rollback-to-N.sh.end_record`)
+                   `rollback.sh.end_record` (`rollback-to-N.sh.end_record`),
+                   and E in `rollback.sh.session_end`; both renamed to
+                   `....finished` when it ran to its end
   completed        rollback transactions only: written by `rollback.sh --pending`
                    when it finished a rollback the binary did not (see Resuming)
   needs_person     rollback transactions only: a pending run (`rollback.sh
@@ -980,9 +982,8 @@ and read back on resume; absent, with `"planned": false`, while the
 rollback has only stopped what its session left running: phase 3 step 3,
 below), `end_record` (a session without `final` events: the end record
 its steps are judged by, see The end record: `taken_by` `hostgraph` or
-`rollback.sh` (one it adopted from a standalone script), `at` when it was
-taken, `at_resume` true when it was built at a resume of a rollback that
-started without one, `objects` judged, `changed` after the session's
+`rollback.sh` (an interrupted standalone script's, which this rollback
+continues), `at` when it was taken, `objects` judged, `changed` after the session's
 end, `missing` not found where the session left them, `ms` how long the
 pass that took the record ran, from the record when a later run read it;
 null when the record does not say), and `clock` as in a session.
@@ -997,8 +998,7 @@ and `rollback.sh --pending` read it. `key=value` lines first: `v=1`,
 `steps` and `objs` (the plan's step and object counts: a record for
 another plan is refused, never replaced), `taken_by` (`hostgraph` or
 `rollback.sh`), `at_ns` (when, CLOCK_REALTIME ns), `case` (E's case:
-`stopped`, `boot`, `last_event`), `at_resume` (`1`: built at a resume of
-a rollback that started without one), `ms` (how long the pass that took
+`stopped`, `boot`, `last_event`), `ms` (how long the pass that took
 it ran; missing in a record from before the field, and from a
 `rollback.sh` whose `date` has no `%N`); then one line per object a step
 judges (the plan object's index, fields split by `|`), and `end` last (a
@@ -1008,7 +1008,6 @@ cut file is refused):
 3|s|file|420|0|0|5|2026-12-21 20:29:17.123456789 +0000|<xattrs_sha256>|<flags>|<project id>
 4|c|end|2026-12-21 20:29:18.000000001 +0000
 5|m
-6|a
 ```
 
 - `s`: the session's: its state when the record was taken, the `final`
@@ -1019,12 +1018,11 @@ cut file is refused):
   window it covers is the rollback's own run).
 - `c`: changed at or after the session's end: why (`end` after E, `last`
   after the last event, `at_end` cannot be told from the session's own
-  last change, `no_ns` rollback.sh's stat prints no nanoseconds; then
-  `-` for the time) and the ctime it was judged by.
+  last change, `running` a process of the session that the stop could
+  not end may still change it, `no_ns` rollback.sh's stat prints no
+  nanoseconds; then `-` for the time) and the ctime it was judged by.
 - `m`: not found where the session left it when the record was taken
   (a conflict if a step finds it).
-- `a`: a record built at a resume: a step of the rollback had acted on
-  it (its log), so it had judged it ready: the session's.
 
 A step judges the object by the record with the same comparison as a
 `final` (directory mtimes and the i/a bits its steps clear left out).
@@ -1116,10 +1114,9 @@ already back) and a sync, then `meta.json`.
 **Resuming.** While a rollback runs, `/var/lib/hostgraph/pending/<its
 txid>` exists (`key=value` lines: `v`, `rollback`, `rolls_back`,
 `state_dir`, `conflicts`, `rollback_sh`, and `to` for `--to N`); it is
-removed after verification. `rollback_sh` is the script with this
-rollback's plan: the session's `rollback.sh` or `rollback-to-N.sh`, or the
-rollback's own `rollback.sh` when its plan is not one of those (a full
-rollback after a `--to`). The transaction's scripts refuse to run while a
+removed after verification. `rollback_sh` is the rollback's own
+`rollback.sh`, written from its plan into its transaction directory
+before the marker names it. The transaction's scripts refuse to run while a
 marker names its transaction, unless given `--pending MARKER` (the boot
 unit's fallback when the binary is gone), and then only the script the
 marker names (same device and inode). Then it takes the conflict

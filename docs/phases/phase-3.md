@@ -1437,6 +1437,13 @@ workload's expected counts (`no_final`, `no_final_to` in
 is forced, in the binary and in `rollback.sh`. The scenarios that grep
 for it and `docs/rollback.md` change with it.
 
+### 16a. The dry run names the restarts (recorded at step 7's review)
+
+`rollback --dry-run` does not name the services the rollback would
+restart ("decided after the files"). A preview that leaves out a restart
+is incomplete. `--no-units` runs the same decision and lists them
+without doing them; the dry run needs it without changing a file.
+
 ### 17. Crash tests part 3b, matrix
 
 After steps 14 and 15, the full crash test and `CRASH_TO=1` on all four
