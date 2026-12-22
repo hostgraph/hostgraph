@@ -979,7 +979,10 @@ const Replay = struct {
                 var i: ?u32 = m.names.get(p);
                 if (key) |k| {
                     if (r.by_id.get(k)) |j| i = j;
-                    if (i) |x| if (m.obj(x).id == null) try r.setId(x, k, if (e.raw.get("id")) |v| Value.str(v.get("dev")) else null);
+                    // Not when the session said it could not prove which
+                    // object its create made (`identity` with null): what is
+                    // there at the end may be anybody's.
+                    if (i) |x| if (m.obj(x).id == null and m.obj(x).identity_null == null) try r.setId(x, k, if (e.raw.get("id")) |v| Value.str(v.get("dev")) else null);
                 }
                 if (i) |x| {
                     const o = m.obj(x);

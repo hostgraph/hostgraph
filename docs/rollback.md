@@ -1821,6 +1821,20 @@ what it leaves as it is and what it does not cover.
   `--max-copy-size` (an `uncaptured` event in the rollback's log, no copy),
   and whatever `rollback.sh` overwrites, by hand or `--pending`: it keeps
   no copies.
+- **A replacement right after a create.** An object is the session's by
+  proof (`docs/events.md` -> Object identity), but the proof is a window:
+  a file that somebody else makes *and* puts over the session's new one
+  between the reply to the create and the first look that finds an object
+  there is taken for the session's, and removed. How long that is, on a
+  real `apt full-upgrade`: hg-u24
+  (117 packages, 48 791 objects) half within 0.11 ms, 99 % within 1.2 ms,
+  the longest 16 ms; hg-deb13 (17 packages, 4 308 objects) 0.12 to
+  0.17 ms, 1.7 ms, 16 ms (`docs/notes.md` -> Identity by proof).
+- **A created object without proof stays**: on filesystems without birth
+  times (ext4 with 128-byte inodes) or with another machine's or a
+  daemon's (NFS, CIFS, FUSE), and when the clock was set back during the
+  create. The rollback names it ("created in the session, identity
+  unknown: ...").
 - What a step puts back is a new inode: inode numbers and ctime change.
   ctime cannot be restored at all.
 - Hard links: an original put back anew is a hard link of another name

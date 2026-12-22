@@ -155,13 +155,9 @@ written again.
 
 "Created in the session" follows the object, not the path. The supervisor
 learns the identity of each object the session creates (dev, ino and birth
-time from `statx`, or the inode generation from `FS_IOC_GETVERSION` where
-the filesystem has no birth time) at the next notification after the
-create; one not there yet (the create failed, or has not completed in
-another process) is looked for again at each later notification, and
-at session end its `identity` says absent (`id` null), so later events
-at its path may come before that `identity`. An object born before the
-session started is never counted. A
+time from `statx`) after the create, and only by proof (see Object
+identity); without it the object is not counted. While the create is still
+in its call, later events at its path may come before its `identity`. A
 rename moves the object, so the property moves with it; a directory created
 in the session stops counting once a pre-session object is moved or linked
 anywhere beneath it. An object whose last name is removed leaves the set,
@@ -302,16 +298,46 @@ everything beneath it). Events name the object they act on:
   one is replaced or exchanged.
 - Objects the session creates do not exist yet when their event is written
   (`create`, `mkdir`, `mknod`, `symlink`, and `link` of an `O_TMPFILE`,
-  the one `link` without `id`). Their identity is looked up at the start
-  of the next notification after the create, or at session end, and
+  the one `link` without `id`). Their identity is learned afterwards and
   written as an `identity` event: `path`, `id`, and `of` (the `seq` of the
   create). Rule: every such event has exactly one `identity` event, and it
-  comes before any later event on that path (a rename or removal of the
-  new object included, since every rename and removal is itself a
-  notification). When the object is never found (the create failed, or it
-  was removed or moved by something outside the session before the
-  lookup), `id` is `null` and `reason` says why. A session that did not
-  end cleanly can lack the `identity` events of its last creates.
+  comes before any later event of the same thread. When nothing proves
+  which object the call made, `id` is `null` and `reason` says why;
+  rollback then leaves what is at the path, and names it, whatever its
+  `final` event says. A session that did not end cleanly can lack the
+  `identity` events of its last creates.
+
+**An object is the session's only by proof**: it was born between the
+supervisor's reply to the notification and the moment the call is known to
+have returned (`src/capture/objset.zig`).
+
+- **Start**: `CLOCK_REALTIME_COARSE`, read just before the reply (not the
+  event's `ts`: an fdatasync can lie between them). Birth times come from
+  this clock, which never reads less than it did, so nothing is
+  subtracted; a filesystem that stores less than nanoseconds has the start
+  rounded down to what it stores (vfat, exfat: 10 ms, ntfs3: 100 ns). An
+  older object, renamed over the new one, is not the session's.
+- **End**: the same thread's next notification; or the thread is gone; or
+  `/proc/TID/syscall` shows it asleep in another call. "running", or the
+  same call, proves nothing, and it is looked at again later. (A thread
+  that computes on without any call after a create that failed keeps its
+  window open.)
+- **Looks**: at every notification, and from the supervisor's loop 1, 3,
+  7, 15 ms ... after the reply, at last every 128 ms, until the object is
+  found or the window has ended; then once more, and an object born after
+  the end is not the session's. No other notification waits for a look.
+- **`O_TMPFILE` + `linkat(fd, "")`**: the identity is the fd's, taken
+  before the call.
+- **No birth times**: on a tmpfs (5.15) the mount's inode counter takes
+  the clock's place: every new inode gets the next number, and the numbers
+  of two unnamed files, made before the reply and after the end, bracket
+  the session's. Elsewhere (ext4 with 128-byte inodes) nothing proves it:
+  `id` null.
+- **Birth times of another clock** (NFS, CIFS, 9p, FUSE; any filesystem
+  not in the list in `objset.zig`): `id` null.
+- **The clock set** inside the window: forth changes nothing; back puts
+  the object's birth outside, `id` null (an object found before the step
+  keeps its identity). Never does it make an older object the session's.
 
 ## Checkpoints and capture intervals
 
@@ -788,7 +814,8 @@ mountinfo line, so `mount_point` is the mount that contains the path, and
 `subvol_id` is looked up when the device is first seen in the session
 (so a subvolume deleted later keeps it). `subvol_id: null` means it could
 not be learned; rollback refuses paths on that device. `stats` also counts
-`identity_events`, `held_events` (and `held_ns`), `final_events`,
+`identity_events`, `identity_found_p50_us`, `_p99_us` and `_max_us` (from
+the reply to a create until its object was found), `held_events` (and `held_ns`), `final_events`,
 `final_ns` and `final_bytes_hashed`, and for record-only paths
 `record_only`, `record_only_bytes` and `final_record_only`.
 

@@ -880,7 +880,6 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         .state_dir = state_canon,
         .self_exe = opts.self_exe,
         .created = .{ .gpa = gpa },
-        .pending = .{ .gpa = gpa },
         .start = meta.start,
         .cgroup = cg_path,
         .net_hook = &netl,
@@ -925,6 +924,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     while (!(root_done and !populated)) {
         var timeout: i64 = if (root_done) 200 else -1;
         if (writer.msUntilDue(interval)) |due| timeout = if (timeout < 0) due else @min(timeout, due);
+        if (handler.lookDue()) |due| timeout = if (timeout < 0) due else @min(timeout, due);
         server.fillPoll(fds[NBASE..NWIN]);
         windows.fillPoll(fds[NWIN..]);
         fds[3].fd = netl.fd; // opened lazily
@@ -944,6 +944,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
             // No task uses the filter any more (5.8+ reports POLLHUP).
             fds[0].fd = -1;
         }
+        handler.look(.timer);
         if (fds[1].revents & sys.POLLIN != 0) {
             var si: [128]u8 = undefined;
             while (sys.read(sigfd, &si)) |_| {} else |_| {}
@@ -959,7 +960,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
             if (info.pid == pid) {
                 root_done = true;
                 root_done_at = monoMs();
-                handler.learnPending();
+                handler.look(.now);
                 root_status = sys.shellStatus(&info);
                 if (info.code == sys.CLD_KILLED or info.code == sys.CLD_DUMPED) root_signal = @bitCast(info.status);
                 hung_up = stdin_tty and ttyHungUp();
@@ -978,7 +979,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         writer.flushIfDue(interval);
         if (root_done and populated and !leftover_reported and monoMs() - root_done_at >= leftover_grace_ms) {
             leftover_reported = true;
-            handler.learnPending();
+            handler.look(.now);
             // Units, kernel parameters, network: before L, so that a change
             // by somebody else in between is not taken for the session's.
             const snap = sys.clockRealtime();
@@ -1001,6 +1002,8 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     }
 
     sys.close(listener);
+    handler.look(.end);
+    handler.foundStats();
     netl.drain(&handler);
     if (opts.test_hang_end == .@"before-snapshots") hangForever("before its end snapshots");
     // Units at the end, before `finished`.

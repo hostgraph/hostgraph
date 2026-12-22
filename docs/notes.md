@@ -4339,6 +4339,28 @@ failed left two pending markers and three writer processes on
 hg-sandbox (removed; the markers would have been resumed at the next
 boot).
 
+### Identity by proof: numbers (phase 3 step 7)
+
+`test/bench/full-upgrade.sh`: a real `apt-get full-upgrade` in a chroot
+copy of the machine's own system (no service of the host restarted, no
+boot loader touched), the same upgrade for every run; before = a451c79.
+"Found": from the reply to a create to the look that found its object.
+
+| Machine | Packages, objects made | Before | After | Found p50 / p99 / max |
+|---|---|---|---|---|
+| hg-u24, 6.8 | 117, 48 791 | 257.8 s | 258.6 s | 0.11 / 1.2 / 15.9 ms |
+| hg-deb13, 6.12 | 17, 4 308 | 44.0, 43.1 s | 42.4, 43.6 s | 0.17 / 1.6 / 9.4 ms; 0.12 / 1.7 / 16.4 ms |
+
+The upgrade takes no longer. The `untracked` ones (4 and 2) are creates
+that failed.
+
+**tmpfs without birth times (5.15)**: `/run/nologin` made by a session
+could not be proven its own and stayed (`rb-run-login` failed on 5.15).
+A tmpfs mount numbers its inodes from one counter in the order they are
+made: 3 000 creates of four kinds between two `O_TMPFILE` probes, and
+5 000 with the create on another CPU: all in order; the probe does not
+change the directory's mtime.
+
 ## Known gaps
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no
@@ -4525,14 +4547,14 @@ Capture and correctness:
   `--fsync-interval` ms (50) of exec/create/change-of-captured-path events,
   and removals/renames/xattr changes of session-created objects, can be
   lost in a power failure. Rollback may then leave leftover objects behind.
-- **Identity of a created object is learned one notification late**
-  (`src/capture/objset.zig`): the create's event precedes the syscall, so
-  the supervisor stats the path at the next notification. If a process
-  outside the session swaps another object into that path in between, it
-  is taken for the session's. With birth time this can only be an object
-  born after the session started (never a pre-session one); on a
-  filesystem without birth time (generation fallback) it could be a
-  pre-session object. No filesystem in the matrix lacks birth time.
+- **Identity of a created object has a window** (`docs/events.md` ->
+  Object identity): a file somebody else makes and renames over a new one
+  before the first look is taken for the session's; the numbers are in
+  `docs/rollback.md` -> Limits. The exact answer (the inode the call made,
+  from the kernel) is phase 5: eBPF, fexit on `security_inode_init_security`
+  or the create paths, or `fanotify` FID events.
+- **vfat**: `id` holds an inode number the kernel makes up; it changes
+  when the inode leaves the cache. Not looked at further.
 - **`kill -9` of the supervisor** leaves the empty cgroup directory and
   `meta.json` with `status: running`. Fail-closed holds (the session gets
   `ENOSYS`). Rollback treats it as crashed once no hostgraph process with

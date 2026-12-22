@@ -202,12 +202,17 @@ pub const Handler = struct {
     linked: std.AutoHashMapUnmanaged(LinkKey, void) = .empty,
     /// Objects created in the session (group-commit rule, invariant 1).
     created: objset.Set,
-    /// Created paths whose object is stat'ed at the next notification.
-    pending: objset.Pending,
+    /// Creates whose object is not known yet, one per thread at most, and
+    /// the one of the notification being handled (before its reply).
+    pending: std.ArrayList(objset.Pending) = .empty,
+    fresh: ?objset.Pending = null,
     /// Session start (realtime): an object born before it is never treated
     /// as created in the session.
     start: sys.timespec,
     warned_log_failure: bool = false,
+    /// Per created object whose identity was found: µs from the reply to
+    /// the look that found it (what a replacement would have to beat).
+    found_us: std.ArrayList(u32) = .empty,
     /// Steps that changed something (for the end-of-session summary).
     changed_steps: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Every path the session touched (all capture intervals): the paths
@@ -272,24 +277,35 @@ pub const Handler = struct {
         h.stats.notifications += 1;
         _ = h.arena.reset(.retain_capacity);
         const v = h.process(n);
-        switch (v) {
-            .drop => h.stats.stale_notifications += 1,
-            .cont => h.respond(n.id, 0, sys.SECCOMP_USER_NOTIF_FLAG_CONTINUE),
-            .fail => |e| h.respond(n.id, -e, 0),
+        if (h.fresh) |*it| {
+            it.from_ino = inodeCount(it.path);
+            it.from = sys.clockRealtimeCoarse();
         }
+        const ran = switch (v) {
+            .drop => blk: {
+                h.stats.stale_notifications += 1;
+                break :blk false;
+            },
+            .cont => h.respond(n.id, 0, sys.SECCOMP_USER_NOTIF_FLAG_CONTINUE),
+            .fail => |e| h.respond(n.id, -e, 0) and false,
+        };
+        if (h.fresh) |*it| h.replied(it, ran);
         const t1 = sys.clockMonotonic();
         const ns: u64 = @intCast((t1.sec - t0.sec) * 1_000_000_000 + (t1.nsec - t0.nsec));
         h.stats.handle_ns += ns;
         h.stats.max_handle_ns = @max(h.stats.max_handle_ns, ns);
     }
 
-    fn respond(h: *Handler, id: u64, err: i32, flags: u32) void {
+    /// False: the call does not run (now).
+    fn respond(h: *Handler, id: u64, err: i32, flags: u32) bool {
         var resp = sys.SeccompNotifResp{ .id = id, .val = 0, .err = err, .flags = flags };
         _ = sys.ioctl(h.listener, sys.SECCOMP_IOCTL_NOTIF_SEND, @intFromPtr(&resp)) catch {
             // ENOENT: the tracee died or was interrupted by a signal; the
             // syscall will be restarted and notified again.
             h.stats.stale_notifications += 1;
+            return false;
         };
+        return true;
     }
 
     fn readStatus(h: *Handler, pid: i32) ?Status {
@@ -325,7 +341,7 @@ pub const Handler = struct {
         };
         if (st.tgid != h.procs.root) h.ensureAncestors(st.ppid, 0);
         _ = h.procs.observe(st.tgid, st.ppid, st.name, h.startKey(st.tgid, st.ppid)) catch return .cont;
-        if (h.pending.items.items.len > 0) h.pending.resolve(h, lookupPending, false);
+        h.look(.{ .notified = tid });
         var c = Call{
             .h = h,
             .n = n,
@@ -339,57 +355,168 @@ pub const Handler = struct {
         return c.run();
     }
 
-    /// A created path: learn its object's identity (objset.Pending) and
-    /// record it as an `identity` event (group-committed: losing it can only
-    /// make rollback unable to prove the object is the session's). Every
-    /// create gets exactly one `identity` event: with `id` once the object
-    /// is found, or, on the last lookup, with `id: null` and a reason.
-    fn lookupPending(h: *Handler, it: *const objset.Pending.Item, last: bool) objset.Lookup {
-        const path = it.path;
+    /// The create of the notification just handled is answered: its window
+    /// has begun. `ran` false: the call never ran, it made nothing.
+    fn replied(h: *Handler, fresh: *objset.Pending, ran: bool) void {
+        var it = fresh.*;
+        h.fresh = null;
+        if (ran) {
+            it.replied = PassStats.monoNs();
+            it.later(it.replied);
+            if (h.pending.append(h.gpa, it)) return else |_| {}
+        }
+        h.identityEvent(&it, null, if (ran) "out of memory" else "the call did not run: its thread was gone or interrupted");
+        h.gpa.free(it.path);
+    }
+
+    /// Why the pending creates are looked at.
+    pub const Look = union(enum) {
+        /// This thread's next notification: its last call has returned.
+        notified: i32,
+        /// The poll loop: only those whose time has come.
+        timer,
+        /// Now, whatever their time (a checkpoint, the command's end, L).
+        now,
+        /// The session's processes are gone, so is every thread.
+        end,
+    };
+
+    /// Learn the identity of created objects and record each as an
+    /// `identity` event (group-committed: losing it can only make rollback
+    /// unable to prove the object is the session's). Every create gets
+    /// exactly one: with `id` once its object is found, or with `id: null`
+    /// and a reason by the last look, after its call has returned.
+    pub fn look(h: *Handler, why: Look) void {
+        if (h.pending.items.len == 0) return;
+        const now = PassStats.monoNs();
+        var i: usize = 0;
+        while (i < h.pending.items.len) {
+            const it = &h.pending.items[i];
+            const due = now >= it.next;
+            if (why == .timer and !due) {
+                i += 1;
+                continue;
+            }
+            // The proof first, then the clock, then the look: what is born
+            // after the proof is not this call's.
+            const over = switch (why) {
+                .notified => |tid| tid == it.tid or (due and returned(it)),
+                .timer, .now => returned(it),
+                .end => true,
+            };
+            const to = sys.clockRealtime();
+            const to_ino = if (it.from_ino != null) inodeCount(it.path) else null;
+            var rb: [128]u8 = undefined;
+            const no = h.lookAt(it, to, to_ino, &rb);
+            if (no != null and !over) {
+                if (due) it.later(now);
+                i += 1;
+                continue;
+            }
+            if (no) |reason| {
+                h.stats.created_untracked += 1;
+                h.identityEvent(it, null, reason);
+            } else h.found_us.append(h.gpa, @intCast(@min((PassStats.monoNs() - it.replied) / 1000, std.math.maxInt(u32)))) catch {};
+            h.gpa.free(it.path);
+            _ = h.pending.orderedRemove(i);
+        }
+    }
+
+    /// The looks' numbers for meta.json (once, at session end).
+    pub fn foundStats(h: *Handler) void {
+        const v = h.found_us.items;
+        if (v.len == 0) return;
+        std.mem.sort(u32, v, {}, std.sort.asc(u32));
+        h.stats.identity_found_p50_us = v[(v.len - 1) / 2];
+        h.stats.identity_found_p99_us = v[(v.len - 1) * 99 / 100];
+        h.stats.identity_found_max_us = v[v.len - 1];
+    }
+
+    /// Milliseconds until a pending create is to be looked at, for poll.
+    pub fn lookDue(h: *const Handler) ?i64 {
+        var next: u64 = std.math.maxInt(u64);
+        for (h.pending.items) |it| next = @min(next, it.next);
+        if (next == std.math.maxInt(u64)) return null;
+        const now = PassStats.monoNs();
+        return if (next <= now) 0 else @intCast((next - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
+    }
+
+    /// The inode counter of the tmpfs that holds `path`, if that tmpfs has
+    /// no birth times: the number of a file without a name, made in the
+    /// directory and gone at once (no directory or name changes by it).
+    fn inodeCount(path: []const u8) ?objset.InodeCount {
+        const dir = pathutil.splitParent(path).dir;
         var zb: [PATH_MAX + 1]u8 = undefined;
-        if (path.len >= zb.len) {
-            h.identityEvent(it, null, "path too long to look up");
-            return .gone;
-        }
-        @memcpy(zb[0..path.len], path);
-        zb[path.len] = 0;
-        const pz: [*:0]const u8 = @ptrCast(&zb);
+        if (dir.len == 0 or dir.len >= zb.len) return null;
+        @memcpy(zb[0..dir.len], dir);
+        zb[dir.len] = 0;
+        const dz: [*:0]const u8 = @ptrCast(&zb);
+        if ((sys.statfsType(dz) catch return null) != 0x01021994) return null;
         var stx: sys.Statx = undefined;
-        sys.statx(sys.AT_FDCWD, pz, sys.AT_SYMLINK_NOFOLLOW, &stx) catch {
-            if (sys.last_errno == sys.ENOENT or sys.last_errno == sys.ENOTDIR) {
-                if (last) h.identityEvent(it, null, "absent: the create failed, or the object was removed or moved before it was seen");
-                return .missing;
-            }
-            var rb: [64]u8 = undefined;
-            h.identityEvent(it, null, std.fmt.bufPrint(&rb, "unreadable: errno {d}", .{sys.last_errno}) catch "unreadable");
-            return .gone;
+        sys.statx(sys.AT_FDCWD, dz, 0, &stx) catch return null;
+        if (stx.mask & sys.STATX_BTIME != 0) return null;
+        const fd = sys.open(dz, sys.O_TMPFILE | sys.O_RDWR | sys.O_CLOEXEC, 0o600) catch return null;
+        defer sys.close(fd);
+        sys.fstatx(fd, &stx) catch return null;
+        return .{ .dev_major = stx.dev_major, .dev_minor = stx.dev_minor, .ino = stx.ino };
+    }
+
+    /// The create's call is known to have returned: its thread is gone, or
+    /// sleeps in another call (objset.callReturned).
+    fn returned(it: *const objset.Pending) bool {
+        var pb: [48]u8 = undefined;
+        var buf: [256]u8 = undefined;
+        const text = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/syscall", .{it.tid}), &buf) catch {
+            var stx: sys.Statx = undefined;
+            sys.statx(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/{d}", .{it.tid}), 0, &stx) catch return sys.last_errno == sys.ENOENT;
+            return false;
         };
-        const gen = if (stx.mask & sys.STATX_BTIME == 0) meta.generationOf(pz, stx.mode) else null;
-        const id = meta.idOf(&stx, if (gen != null) pz else null);
-        h.identityEvent(it, id, null);
-        // The session's own object, by identity, wherever a rename takes
-        // it (the rescans' ownership rule).
-        h.touched_ids.put(h.gpa, idKey(id), {}) catch {};
-        const k = objset.keyOf(&stx, gen);
-        if (k) |key| {
-            if (objset.bornAfter(key, h.start)) {
-                h.created.add(key);
-                h.stats.created_tracked += 1;
-                return .found;
-            }
+        return objset.callReturned(text, it.nr);
+    }
+
+    /// The object at the created path, if it is the one the call made
+    /// (recorded then); else why not.
+    fn lookAt(h: *Handler, it: *const objset.Pending, to: sys.timespec, to_ino: ?objset.InodeCount, rb: []u8) ?[]const u8 {
+        var zb: [PATH_MAX + 1]u8 = undefined;
+        if (it.path.len >= zb.len) return "path too long to look up";
+        @memcpy(zb[0..it.path.len], it.path);
+        zb[it.path.len] = 0;
+        const fd = sys.open(@ptrCast(&zb), sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch {
+            if (sys.last_errno == sys.ENOENT or sys.last_errno == sys.ENOTDIR)
+                return "absent: the create failed, or the object was removed or moved before it was seen";
+            return std.fmt.bufPrint(rb, "unreadable: errno {d}", .{sys.last_errno}) catch "unreadable";
+        };
+        defer sys.close(fd);
+        var stx: sys.Statx = undefined;
+        sys.fstatx(fd, &stx) catch return std.fmt.bufPrint(rb, "unreadable: errno {d}", .{sys.last_errno}) catch "unreadable";
+        const other = "the object there was not born during the call";
+        if (it.from_ino) |f| {
+            if (!f.between(to_ino, &stx)) return other;
+        } else {
+            if (stx.mask & sys.STATX_BTIME == 0)
+                return "the filesystem has no birth times: nothing proves that the object there is the session's";
+            const gran = objset.birthGranularity(sys.fstatfsType(fd) catch 0) orelse
+                return "the filesystem's birth times are not this kernel's: nothing proves that the object there is the session's";
+            if (!objset.bornWithin(objset.birthOf(&stx), it.from, to, gran)) return other;
         }
-        h.stats.created_untracked += 1;
-        return .found;
+        h.learned(it, meta.idOf(&stx, null), objset.keyOf(&stx, null));
+        return null;
     }
 
-    /// The session's command has ended: no event may follow for hours, and
-    /// what somebody puts at a created name by then is not the session's.
-    /// An object not there yet (its create in flight) stays pending.
-    pub fn learnPending(h: *Handler) void {
-        if (h.pending.items.items.len > 0) h.pending.resolve(h, lookupPending, false);
+    /// An object the session made, by identity: its `identity` event, and
+    /// what tells it from others from now on.
+    fn learned(h: *Handler, it: *const objset.Pending, id: event.Id, key: ?objset.Key) void {
+        h.identityEvent(it, id, null);
+        // The session's own object, wherever a rename takes it (the
+        // rescans' ownership rule).
+        h.touched_ids.put(h.gpa, idKey(id), {}) catch {};
+        if (key) |k| {
+            h.created.add(k);
+            h.stats.created_tracked += 1;
+        } else h.stats.created_untracked += 1;
     }
 
-    fn identityEvent(h: *Handler, it: *const objset.Pending.Item, id: ?event.Id, reason: ?[]const u8) void {
+    fn identityEvent(h: *Handler, it: *const objset.Pending, id: ?event.Id, reason: ?[]const u8) void {
         var cb: [64][]const u8 = undefined;
         _ = h.emit(.{
             .seq = 0,
@@ -1025,7 +1152,7 @@ pub const Handler = struct {
         // by its identity would look like someone else's (at the end every
         // one is resolved; at a checkpoint an object not there yet stays
         // pending).
-        if (h.pending.items.items.len > 0) h.pending.resolve(h, lookupPending, end);
+        h.look(if (end) .end else .now);
         var sc = Scan{ .arena = std.heap.ArenaAllocator.init(h.gpa) };
         defer sc.arena.deinit();
         h.scan = &sc;
@@ -1220,7 +1347,7 @@ pub const Handler = struct {
     pub fn writeFinal(h: *Handler) void {
         const t0 = PassStats.monoNs();
         defer h.stats.final_ns += PassStats.monoNs() - t0;
-        if (h.pending.items.items.len > 0) h.pending.resolve(h, lookupPending, true);
+        h.look(.end);
         var list: std.ArrayList([]const u8) = .empty;
         defer list.deinit(h.gpa);
         var it = h.all_paths.keyIterator();
@@ -1740,7 +1867,14 @@ const Call = struct {
         ev.parent_before = c.parentTimes(path);
         const seq = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
         c.h.mark(path, seq);
-        if (new_object) c.h.pending.add(c.h, Handler.lookupPending, path, seq, c.tgid, c.h.procs.stepOf(c.tgid));
+        if (new_object) c.h.fresh = .{
+            .path = c.h.gpa.dupe(u8, path) catch return .{ .fail = sys.EIO },
+            .of = seq,
+            .pid = c.tgid,
+            .step = c.h.procs.stepOf(c.tgid),
+            .tid = c.tid,
+            .nr = c.n.data.nr,
+        };
         return .cont;
     }
 
@@ -1816,8 +1950,8 @@ const Call = struct {
     /// subscribed before the process can commit anything.
     fn netlinkSocket(c: *Call) Verdict {
         const proto = c.u32Arg(2);
-        const bit: u8 = if (proto == @intFromEnum(syscalls.NetlinkProto.netfilter)) 2 else 1;
-        if (proto == @intFromEnum(syscalls.NetlinkProto.netfilter)) if (c.h.net_hook) |hk| hk.ensure();
+        const bit: u8 = if (proto == @backingInt(syscalls.NetlinkProto.netfilter)) 2 else 1;
+        if (proto == @backingInt(syscalls.NetlinkProto.netfilter)) if (c.h.net_hook) |hk| hk.ensure();
         const p = c.h.procs.get(c.tgid) orelse return .cont;
         if (p.netlink & bit != 0) return .cont;
         p.netlink |= bit;
@@ -2173,10 +2307,22 @@ const Call = struct {
             // linkat(fd, "", ..., AT_EMPTY_PATH): typically an O_TMPFILE fd.
             if (flags & sys.AT_EMPTY_PATH == 0) return .cont;
             ev.target = c.fdLinkName(odir) orelse "(unknown fd)";
-            // Usually an O_TMPFILE inode, created in the session (if not,
-            // its birth time says so and it is not tracked). Its identity
-            // is recorded as for a new object.
-            return c.create(ev, dst.path, true);
+            // Usually an O_TMPFILE inode. Its identity is known from the fd
+            // before the call: recorded at once, not looked up at the name
+            // (whatever is there later, this is the object the call names).
+            // resolveFd takes no fd without a name: opened here.
+            var pb: [64]u8 = undefined;
+            var src = Target{ .exists = true, .fd = sys.open(sys.bufPrintZ(&pb, "/proc/{d}/fd/{d}", .{ c.tid, odir }), sys.O_PATH | sys.O_CLOEXEC, 0) catch return .cont };
+            defer src.deinit();
+            sys.fstatx(src.fd, &src.stx) catch return .{ .fail = sys.EIO };
+            const v = c.create(ev, dst.path, true);
+            if (c.h.fresh) |*it| {
+                defer c.h.gpa.free(it.path);
+                const key = c.h.targetKey(&src);
+                c.h.learned(it, meta.idOfFd(src.fd, &src.stx), if (key) |k| (if (objset.bornAfter(k, c.h.start)) k else null) else null);
+                c.h.fresh = null;
+            }
+            return v;
         }
         var src = c.resolvePath(odir, old, flags & sys.AT_SYMLINK_FOLLOW != 0) orelse return .cont;
         defer src.deinit();
@@ -2383,7 +2529,7 @@ const Call = struct {
         defer t.deinit();
         if (!t.exists) return .cont;
         const fs = for (r.fs) |f| {
-            if (t.fstype == @intFromEnum(f)) break f;
+            if (t.fstype == @backingInt(f)) break f;
         } else return .cont;
         var ev = c.base(.uncaptured, t.path);
         ev.ioctl = r.name;
@@ -2434,7 +2580,6 @@ const Call = struct {
         return c.touch(ev, &t);
     }
 };
-
 
 fn setTime(sec: i64, nsec: i64) event.SetTime {
     if (nsec == sys.UTIME_NOW) return .now;

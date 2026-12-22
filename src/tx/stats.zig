@@ -102,14 +102,20 @@ pub const Stats = struct {
     /// group-committed because all their paths are record-only (D8).
     deferred_record_only: u64 = 0,
     /// Objects created in the session whose identity was learned (tracked),
-    /// or could not be (no birth time or generation, born before the
-    /// session per its birth time, stat failed): their events are synced.
+    /// or could not be (the create failed, no proof): the events of an
+    /// object there are synced.
     created_tracked: u64 = 0,
     created_untracked: u64 = 0,
 
     // Phase 2 capture data.
     /// `identity` events (objects created in the session, identity learned).
     identity_events: u64 = 0,
+    /// Created objects: µs from the reply to the create until the look that
+    /// found the object (median, 99th percentile, longest): what another
+    /// process would have to beat to be taken for the session.
+    identity_found_p50_us: u64 = 0,
+    identity_found_p99_us: u64 = 0,
+    identity_found_max_us: u64 = 0,
     /// `held` events (files open for writing at a checkpoint) and time spent.
     held_events: u64 = 0,
     held_ns: u64 = 0,

@@ -107,9 +107,7 @@ problems to Fixes once the matrix is green.
 ## Next
 
 0. In this order, each from a scenario that fails first, each its own
-   commit: a created
-   object's identity by proof (born between the reply and the moment the
-   syscall is known to have returned); a full rollback from an incomplete
+   commit: a full rollback from an incomplete
    `--to N` (table of cases in `docs/notes.md` first; a row that needs an
    exception stops for the maintainer); the generator: a write in the last
    milliseconds before a kill accepted only inside the computed clock

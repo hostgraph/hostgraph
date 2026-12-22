@@ -758,6 +758,13 @@ pub fn clockRealtime() timespec {
     return ts;
 }
 
+/// CLOCK_REALTIME_COARSE (5): the clock file timestamps come from.
+pub fn clockRealtimeCoarse() timespec {
+    var ts: timespec = undefined;
+    _ = linux.syscall2(.clock_gettime, 5, @intFromPtr(&ts));
+    return ts;
+}
+
 /// Resolution of CLOCK_REALTIME_COARSE (5), the clock file timestamps
 /// come from: one jiffy. 0 if unknown.
 pub fn coarseResolutionNs() i64 {

@@ -233,7 +233,10 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
      before the session started, counts as pre-session. A directory created
      in the session counts as pre-session once a pre-session object is
      moved or linked beneath it. When in doubt, sync
-     (`src/capture/objset.zig`).
+     (`src/capture/objset.zig`). "Created in the session" needs proof:
+     born between the reply to the create and the call's known return
+     (`docs/events.md` → Object identity); no proof means not the
+     session's, for rollback too.
    - Group-committed events (also `exec`, creates, `identity`, `final`,
      changes to paths whose original is already saved, events of
      record-only paths): one fdatasync at most every
@@ -604,6 +607,8 @@ test/
                         #   test machines only; deb-extract.py: a path's state as JSON)
   bench/dpkg-trace.sh   # what a same-version `dpkg -i` writes besides package files and dpkg's database
                         #   (traced; changes the host; test machines only; dpkg-trace.py classifies)
+  bench/full-upgrade.sh # a real apt full-upgrade in a chroot copy of the machine: time per binary, how
+                        #   soon created objects are identified (KEEP=1: the session stays for more)
   bench/risk-zone.sh    # risk-zone pre-copy cost: manifest, blobs, tar, rescan (step 14)
   goal/lockout.sh       # the 2b lockout Goal over SSH from the driver (cuts SSH: agreed time only;
                         #   REHEARSAL=1 cuts nothing)
