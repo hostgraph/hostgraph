@@ -121,6 +121,9 @@ pub const Obj = struct {
     final: ?Value = null,
     final_path: ?[]const u8 = null,
     final_seen: bool = false,
+    /// The `final` event found another object at the name (somebody
+    /// replaced it, with no event of the session): theirs.
+    final_other: bool = false,
     /// `final` is not the session's: the state an earlier rollback of it
     /// (its txid) left (Range.later).
     final_of: ?[]const u8 = null,
@@ -984,6 +987,9 @@ const Replay = struct {
                         o.final = st;
                         o.final_path = p;
                     }
+                    if (key) |k| if (o.id) |id| {
+                        o.final_other = !std.mem.eql(u8, k, id);
+                    };
                     o.final_seen = true;
                 }
                 return;
@@ -1142,6 +1148,7 @@ const Replay = struct {
             }
             const o = m.obj(i.?);
             o.final = st;
+            o.final_other = false;
             o.final_path = p;
             o.final_seen = true;
             o.final_of = rid;

@@ -382,6 +382,13 @@ pub const Handler = struct {
         return .found;
     }
 
+    /// The session's command has ended: no event may follow for hours, and
+    /// what somebody puts at a created name by then is not the session's.
+    /// An object not there yet (its create in flight) stays pending.
+    pub fn learnPending(h: *Handler) void {
+        if (h.pending.items.items.len > 0) h.pending.resolve(h, lookupPending, false);
+    }
+
     fn identityEvent(h: *Handler, it: *const objset.Pending.Item, id: ?event.Id, reason: ?[]const u8) void {
         var cb: [64][]const u8 = undefined;
         _ = h.emit(.{

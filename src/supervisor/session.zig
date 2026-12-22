@@ -959,6 +959,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
             if (info.pid == pid) {
                 root_done = true;
                 root_done_at = monoMs();
+                handler.learnPending();
                 root_status = sys.shellStatus(&info);
                 if (info.code == sys.CLD_KILLED or info.code == sys.CLD_DUMPED) root_signal = @bitCast(info.status);
                 hung_up = stdin_tty and ttyHungUp();
@@ -977,6 +978,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         writer.flushIfDue(interval);
         if (root_done and populated and !leftover_reported and monoMs() - root_done_at >= leftover_grace_ms) {
             leftover_reported = true;
+            handler.learnPending();
             // Units, kernel parameters, network: before L, so that a change
             // by somebody else in between is not taken for the session's.
             const snap = sys.clockRealtime();

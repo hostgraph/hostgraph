@@ -1096,7 +1096,7 @@ const Gen = struct {
         try g.assign("OEP", end_path orelse "", "\n\t");
         // State at session end.
         if (ob.final) |f| {
-            try g.w("FS=1 ");
+            try g.w(if (ob.final_other) "FS=1 FOT=1 " else "FS=1 FOT=0 ");
             try g.assign("FK", Value.str(f.get("kind")) orelse "file", " ");
             try g.num("FMODE", f.get("mode"));
             try g.num("FUID", f.get("uid"));
@@ -1110,7 +1110,7 @@ const Gen = struct {
             try g.assign("FMTS", try statTimeOf(g.a, Value.str(f.get("mtime"))), " ");
             try g.assign("FCTS", try statTimeOf(g.a, Value.str(f.get("ctime"))), " ");
         } else {
-            try g.w("FS=0 FK= FMODE= FUID= FGID= FSHA= FSIZE= FLINK=\n\tFXAH= FFLR=0 FFL= FPROJ= FMTS= FCTS= ");
+            try g.w("FS=0 FOT=0 FK= FMODE= FUID= FGID= FSHA= FSIZE= FLINK=\n\tFXAH= FFLR=0 FFL= FPROJ= FMTS= FCTS= ");
         }
         try g.assign("FFLM", try maskWithout(g.a, ia_end), "");
         try g.w("\n}\n");
@@ -1443,7 +1443,7 @@ test "render: data, overlay functions and quoting" {
     try t.expect(std.mem.indexOf(u8, s, "OK='file' OR=1 OMODE=420 OUID=0 OGID=0 OSHA='bb' OSIZE=3 ONL=1 OPN=1 OLINK=''\n\tOXAR=1 OXA='' OXAN='' OXAU=''\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "OMTS='1970-01-01 00:00:05.000000000 +0000'") != null);
     try t.expect(std.mem.indexOf(u8, s, "IINO='1002' IMNT='/' IBT='1970-01-01 00:16:40.000000002 +0000' IGEN='' OKEY='253:1 1002 1000.000000002' OKY='253_1_1002_1000_000000002' OREF='session' ORV='session' OEP='/e/g'") != null);
-    try t.expect(std.mem.indexOf(u8, s, "FS=1 FK='file' FMODE=420 FUID=0 FGID=0 FSHA='cc' FSIZE=1 FLINK=''") != null);
+    try t.expect(std.mem.indexOf(u8, s, "FS=1 FOT=0 FK='file' FMODE=420 FUID=0 FGID=0 FSHA='cc' FSIZE=1 FLINK=''") != null);
     try t.expect(std.mem.indexOf(u8, s, "FFLR=1 FFL='i' FPROJ= FMTS='1970-01-01 00:00:07.000000000 +0000' FCTS='1970-01-01 00:00:08.000000000 +0000' FFLM='ADSTacdstu'\n}") != null);
     // The library follows the data.
     try t.expect(std.mem.endsWith(u8, s, "main \"$@\"\n"));

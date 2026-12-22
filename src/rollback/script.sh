@@ -1157,10 +1157,11 @@ chk_remove() {
 		# is never removed.
 		if later_put_holds "$1" "$P"; then
 			done_ ""
-		elif ob "$O" && [ "$FS" = 1 ] && look "$P" "$1" && ! final_differs "$O" && same_dir_as_left "$1"; then
+		elif ob "$O" && [ "$FS" = 1 ] && [ "$FOT" = 0 ] && look "$P" "$1" && ! final_differs "$O" && same_dir_as_left "$1"; then
 			# Hostgraph knows the copies rollbacks of other transactions put
 			# back; this script does not read them. A copy of what the
-			# session left is likely one: never skipped without a word.
+			# session left is likely one: never skipped without a word. Not
+			# what the session's end already found there instead (FOT).
 			conflict_ "another object, the same as the session left it (put back by another rollback?); --force removes it" 1
 		else
 			done_ "the session's object is gone; another one is there now (kept)"

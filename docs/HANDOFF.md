@@ -76,8 +76,6 @@ Limits; `docs/try.md` -> Limits.
 
 In the working tree, uncommitted, built and passed once on one machine:
 
-- created objects' identities at the command's end and at L (`rb-left`,
-  legs c and ck);
 - the generator (`test/e2e/gen-end.py`, `rb-end-gen`), `rollback.sh` in a
   boot under a second old (`rb-session-end`).
 

@@ -14,6 +14,10 @@
 #      file (its open is the last event): its own, no conflict
 #   h  the leftover holds a.conf open and writes after L: the session's
 #   n  the leftover opens a.conf after L (an event): the session's
+#   c  the session's last act creates n.conf, somebody replaces it after L:
+#      theirs, whatever the mode (ck: the supervisor killed). Its identity
+#      was once learned at the next event: theirs was logged as the
+#      session's, and removed by --force
 # All but q and r also by rollback.sh (q and r have none: the session runs).
 # timeout: 400
 source "$E2E/lib.sh"
@@ -48,7 +52,7 @@ theirs() { # the edit survives a plain run and --skip-conflicts, not --force
     run 0 --force; is orig
 }
 for BY in bin sh; do
-    for L in q r w wr k kr u h n; do
+    for L in q r w wr k kr u h n c ck; do
         W=$L-$BY
         case $W in q-sh | r-sh) continue ;; esac
         case $L in
@@ -59,15 +63,17 @@ for BY in bin sh; do
             session "sleep 882" "exec dd if=$S/$W/fifo of=$S/$W/t/a.conf bs=64" ;;
         h) session "exec 5>> $S/$W/t/a.conf; until [ -e $S/$W/go ]; do sleep 0.1; done; echo late >&5; sleep 883" ;;
         n) session "until [ -e $S/$W/go ]; do sleep 0.1; done; echo late >> $S/$W/t/a.conf; sleep 884" ;;
+        c*) session "sleep 886" "sleep 0.3; echo session > $S/$W/t/n.conf" ;;
         *) session "sleep 885" ;;
         esac
         case $L in
         q | w | k) echo admin > "$D/t/a.conf" ;;
         r | wr | kr) sed -i s/session/admin/ "$D/t/a.conf" ;;
         h | n) touch "$D/go" ;;
+        c*) echo admin > "$D/t/n.adm"; mv "$D/t/n.adm" "$D/t/n.conf" ;;
         esac
         sleep 0.5
-        case $L in k*) kill -9 $SUP; ended; [ $BY = bin ] || rb "$TX" --script > /dev/null ;; esac
+        case $L in k* | ck) kill -9 $SUP; ended; [ $BY = bin ] || rb "$TX" --script > /dev/null ;; esac
         case $L:$BY in w*:* | *:sh) ended ;; esac
         case $L in
         q | r)
@@ -76,6 +82,14 @@ for BY in bin sh; do
             run 4 --skip-conflicts; is admin; b
             run 0 --force; is orig ;;
         w* | k*) theirs ;;
+        c*)
+            v=; [ $BY = sh ] || v=-v
+            for x in --dry-run "" --force; do
+                run 0 $x $v
+                [ "$(cat "$D/t/n.conf" 2>&1)" = admin ] || bad "$W $x: somebody else's n.conf: '$(cat "$D/t/n.conf" 2>&1)'"
+                [ "$x" = --force ] || grep -q "n.conf .*another one is there now (kept)" "$D/o" || bad "$W $x: does not say that n.conf is kept"
+            done
+            is orig; b ;;
         *) run 0; is orig; b ;;
         esac
         ended

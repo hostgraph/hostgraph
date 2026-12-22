@@ -1167,8 +1167,9 @@ pub const Run = struct {
                     // A copy of what the session left: likely put back by a
                     // rollback of another transaction that recreated it
                     // (only replacements are followed, loadSuccessors).
-                    // Never skipped without a word.
-                    if (l == .live and r.m.obj(s.obj).final != null and r.vsFinal(l, s.obj) == null and try r.sameDirAsLeft(s.path))
+                    // Never skipped without a word. Not what the session's
+                    // end already found there instead of its object.
+                    if (l == .live and r.m.obj(s.obj).final != null and !r.m.obj(s.obj).final_other and r.vsFinal(l, s.obj) == null and try r.sameDirAsLeft(s.path))
                         return conflict("another object, the same as the session left it (put back by another rollback?); --force removes it", true);
                     if (r.earlier_runs) return .{ .done = "" };
                     return .{ .done = "the session's object is gone; another one is there now (kept)" };
