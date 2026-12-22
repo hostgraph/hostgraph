@@ -646,7 +646,7 @@ done < %s/ctl
         args = [] if mode is None else [mode]
         if mode is None and r.random() < 0.35:
             args = ["--skip-conflicts"]
-        if q.has_cp and mode is None and not q.full_done and r.random() < 0.4:
+        if q.has_cp and mode is None and not q.full_done and r.random() < 0.4 and not q.full_open:
             args += ["--to", "1"]
         if not q.later and q.ended and q.a.later and r.random() < 0.25 and q.pending is None:
             time.sleep(1.1)  # whole seconds: the boot starts after what was done
@@ -702,6 +702,8 @@ done < %s/ctl
             # It stopped the leftover, then found the conflict: unfinished,
             # to be finished before one further back (Chains).
             q.pending, q.pending_to1 = [a for a in args], True
+        if res["rc"] == 3 and by == "bin" and "--to" not in args and was_alive and not q.alive():
+            q.full_open = True  # the same, a full one: only itself again
         if res["rc"] in (0, 4):
             q.pending = None
             if "--to" not in args:
@@ -721,6 +723,7 @@ done < %s/ctl
     def go(q):
         q.t0 = time.time()
         q.pending = None
+        q.full_open = False
         q.full_done = q.judged = q.to1_bin = q.to1_sh = q.pending_to1 = False
         q.fds, q.term_obj = {}, None
         q.session()
