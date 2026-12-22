@@ -116,13 +116,17 @@ tn_armed_here() {
     return 1
 }
 
+# What a scenario runs in the background dies with its shell, whatever ends
+# that (a SIGKILL of timeout, a cut run): cleanup is then never called, and
+# a client's keeper (`sleep 1000000`) once stayed for good.
+TN_BOUND=(setpriv --pdeathsig KILL)
 tn_bg() { # NAME ARGS...: a client in the background, its stdin a fifo
     local name=$1; shift
     tn_settle "$@"
     rm -f "$TN_DIR/$name.in"; mkfifo "$TN_DIR/$name.in"
-    sleep 1000000 > "$TN_DIR/$name.in" &
+    "${TN_BOUND[@]}" sleep 1000000 <> "$TN_DIR/$name.in" &
     echo $! > "$TN_DIR/$name.keeper"
-    "${TN_SSH[@]}" -o ControlMaster=no -o ControlPath=none root@$TN_IP "$@" < "$TN_DIR/$name.in" > "$TN_DIR/$name.out" 2>&1 &
+    "${TN_BOUND[@]}" "${TN_SSH[@]}" -o ControlMaster=no -o ControlPath=none root@$TN_IP "$@" < "$TN_DIR/$name.in" > "$TN_DIR/$name.out" 2>&1 &
     echo $! > "$TN_DIR/$name.pid"
 }
 
@@ -130,9 +134,9 @@ tn_bg_tty() { # NAME CMD: as tn_bg, with a remote terminal
     local name=$1; shift
     tn_settle "$@"
     rm -f "$TN_DIR/$name.in"; mkfifo "$TN_DIR/$name.in"
-    sleep 1000000 > "$TN_DIR/$name.in" &
+    "${TN_BOUND[@]}" sleep 1000000 <> "$TN_DIR/$name.in" &
     echo $! > "$TN_DIR/$name.keeper"
-    "${TN_SSH[@]}" -tt -o ControlMaster=no -o ControlPath=none root@$TN_IP "$@" < "$TN_DIR/$name.in" > "$TN_DIR/$name.out" 2>&1 &
+    "${TN_BOUND[@]}" "${TN_SSH[@]}" -tt -o ControlMaster=no -o ControlPath=none root@$TN_IP "$@" < "$TN_DIR/$name.in" > "$TN_DIR/$name.out" 2>&1 &
     echo $! > "$TN_DIR/$name.pid"
 }
 

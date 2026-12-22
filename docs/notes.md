@@ -4312,6 +4312,15 @@ limit. The pass of row 6 runs in the early boot part (75 s): to be measured
 cold, after a reboot, on a session with a real apt full-upgrade; above
 15 s on any target: stop and ask.
 
+**A `sleep 1000000` left on hg-deb13**: the keeper of a test
+connection's stdin (`tn_bg`, `tn_bg_tty`). Every path of a scenario kills
+it but one: the scenario's shell killed by SIGKILL (`timeout
+--kill-after`, a run cut with the machine frozen), then no cleanup runs.
+Reproduced so, by both functions; that it was the case then is not
+proven. Clients and keepers now die with the scenario's shell
+(`setpriv --pdeathsig KILL`), and `procleft.py` names a scenario that
+leaves a process.
+
 **A generator** checks the table: random sequences with a printed seed (the
 session writes, a leftover writes with and without an open fd, somebody
 edits, the leftover ends or is stopped, the supervisor is killed, a run
@@ -4447,6 +4456,14 @@ Capture and correctness:
   that original's `nlink` is one too high per such link (hl1.bin: 4 for
   2 names). The model counts links of a pre-session object made before
   its original was recorded (`added_links`) and subtracts them.
+- **The walk of open files at a checkpoint is narrower than the one at
+  L.** `checkpointCapture` reads each process's own fd table; a file held
+  only by a thread with a table of its own (`unshare(CLONE_FILES)`) or
+  only through a shared writable mapping is not saved as `held`, and a
+  write through it after the checkpoint is not undone by `--to`. The walk
+  at L and before a stop (`leftovers.zig`, `jd_held`) sees both, and all
+  of `/proc/PID/maps` (it once read 1 MiB); what it cannot read makes
+  every object count as reachable (`rb-left`, legs m, t, xm, xt).
 - **Inherited writable fds** are recorded as `uncaptured` (regular files only);
   writes through them are not seen. At a checkpoint they are saved like
   any held file, but `rollback --to` leaves them as they are (listed:

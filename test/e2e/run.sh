@@ -6,7 +6,7 @@
 #   test/e2e/run.sh NAME...      selected scenarios (file names without .sh)
 #
 # Exit 0 only if every scenario passed or was skipped (exit 77, feature not in
-# this kernel) and the host fingerprint is unchanged.
+# this kernel), left no process, and the host fingerprint is unchanged.
 set -u
 E2E=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$E2E/../.." && pwd)
@@ -67,6 +67,11 @@ export HG_TESTPKG_DEB="$LOGS/pkg/hostgraph-testpkg.deb"   # 1.0; 2.0 next to it
 hu_before=$(hostunits_take)
 case $hu_before in *unreadable*) echo "run.sh: cannot read the host's ssh units: $hu_before" >&2; exit 2 ;; esac
 
+# The processes before the first scenario: one that a scenario leaves
+# running fails it by name (procleft.py), as a leak would the run.
+PROCS=$LOGS/procs-before.txt
+python3 "$E2E/procleft.py" take "$PROCS" && cp "$PROCS" "$PROCS.start" || { echo "run.sh: cannot list the processes" >&2; exit 2; }
+
 pass=0; fail=0; skip=0; failed=()
 for s in "${scenarios[@]}"; do
     f="$E2E/scenarios/$s.sh"
@@ -89,6 +94,11 @@ for s in "${scenarios[@]}"; do
         fi
     fi
     hu_before=$hu_after
+    if ! pl=$(python3 "$E2E/procleft.py" left "$PROCS" 2>&1); then
+        { echo "FAIL: processes left running by this scenario (test/e2e/procleft.py); its own exit code: $rc"
+          echo "$pl"; } >> "$LOGS/$s.log"
+        rc="processes left, own exit $rc"
+    fi
     case $rc in
         # A scenario's `REPORT: ` lines (counts, tables) follow its result,
         # so they reach the driver's log too.
@@ -114,6 +124,12 @@ if ! diff -u "$LOGS/fingerprint-before.txt" "$LOGS/fingerprint-after.txt" > "$LO
     leak=1
     echo "LEAK  host state changed during the suite:"
     sed 's/^/    | /' "$LOGS/fingerprint.diff" | head -n 60
+fi
+
+if ! python3 "$E2E/procleft.py" left "$PROCS.start" > "$LOGS/procs-left.txt" 2>&1; then
+    leak=1
+    echo "LEAK  processes of the suite still running (pid cgroup command):"
+    sed 's/^/    | /' "$LOGS/procs-left.txt" | head -n 40
 fi
 
 echo "summary: $pass passed, $fail failed, $skip skipped, leak check $([ $leak = 0 ] && echo clean || echo FAILED)  (logs: $LOGS)"

@@ -579,6 +579,7 @@ test/
   e2e/hgcheck.py        # event/undo assertions used by scenarios
   e2e/hgpty.py          # drive interactive sessions through a pty (begin-* scenarios)
   e2e/goal-2a.py        # the phase 2a Goal end to end with the default state dir (transcript)
+  e2e/procleft.py       # processes a scenario left running (+ .ignore): fails it by name
   e2e/fingerprint.sh    # host state fingerprint for leak detection (+ .ignore)
   e2e/bootheal.sh       # a host firewall test's safety net at the next boot (/etc/ufw back, before ufw)
   e2e/tryshell.sh       # helpers of the `confirm` scenarios with an old shell (try-confirm-idle, -late)

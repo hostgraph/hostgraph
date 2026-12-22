@@ -221,6 +221,13 @@ root that is no shell is CMD, running until it ends.
   that this connection is not newer than it, to let it finish and confirm
   from a new connection, and what `--from-any` gives up; never to kill it
   (`try-confirm-running` leg 5).
+- **Keeping a program started with `nohup` after a lost connection.**
+  It has the old shell's session id, so the shell counts as busy, and
+  `--end` would end the program too. End the shell alone: `kill -HUP P`,
+  P the shell's pid that `confirm` names, then a plain `confirm`. The
+  hangup goes to the shell and its jobs, which `nohup` ignores; without
+  the shell nothing is asked about the program any more, and it goes on
+  after the confirm (bash and sh: `try-confirm-idle`, legs h and i).
 - **`--wait`** waits until the shell is idle, then judges the login
   again, before the root is ended (and once more before the decision, as
   always). If what ran changed something, the login is too old now:

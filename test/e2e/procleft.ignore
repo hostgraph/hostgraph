@@ -1,0 +1,4 @@
+# Units of the host that may start while the suite runs (procleft.py): a
+# regex on the cgroup, then the reason.
+/systemd-(hostnamed|timedated|localed)\.service$ started by D-Bus when asked, ends when idle
+/(apt-daily|apt-daily-upgrade|dpkg-db-backup|logrotate|man-db|motd-news|e2scrub_all|fstrim|update-notifier-[a-z]*|systemd-tmpfiles-clean|sysstat-[a-z]*|fwupd-refresh|fwupd|ua-timer|packagekit)\.service$ a timer or D-Bus of the host

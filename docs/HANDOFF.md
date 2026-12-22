@@ -34,6 +34,8 @@ where it is. This clone has no remote: never add one or push.
   `try-confirm-late`. It refuses when the session's log is not complete
   after 5 s; a deferral's reason goes to the journal once, then every 5
   minutes.
+- The runner fails a scenario by name when it leaves a process running
+  (`test/e2e/procleft.py`), and the run when one is left at its end.
 - The runner compares the host's ssh.service and ssh.socket around every
   scenario (`test/e2e/hostunits.sh`, `host-ssh-allowed`: empty).
 - Step 7 harness: `test/crash/node.sh`, `rollback-crash.sh`
@@ -74,8 +76,6 @@ Limits; `docs/try.md` -> Limits.
 - A crashed session that changed the network, in its own boot: nothing of
   it is put back, and both say so, but the binary ends with exit 0 and
   `rollback.sh` with 4 (`docs/notes.md` -> Known gaps, Rollback).
-- The leak check does not see processes; the walk of open files (`heldForWrite`) does not say when
-  it could not see everything.
 - Somebody else's edit, made while the session's command runs, to an
   object the session changed counts as the session's (`docs/rollback.md`
   -> Limits). `rollback.sh` saves nothing it overwrites, and a file over
@@ -102,15 +102,12 @@ Limits; `docs/try.md` -> Limits.
 Nothing half-written. Not run at this state: the full suite, the matrix, anything
 on 5.15, `test/boot/end-record.sh`, step 7, the hash pass's time.
 `docs/releases/v0.2.0.md`: the skipped second step moves from Known
-problems to Fixes once the matrix is green. The scenario
-`try-confirm-running` once left its test connection's `sleep` behind
-(hg-deb13); why is not found.
+problems to Fixes once the matrix is green.
 
 ## Next
 
 0. In this order, each from a scenario that fails first, each its own
-   commit: the two points at the end of the open list above, and a
-   leg in `try-confirm-idle` for keeping a nohup program; a created
+   commit: a created
    object's identity by proof (born between the reply and the moment the
    syscall is known to have returned); a full rollback from an incomplete
    `--to N` (table of cases in `docs/notes.md` first; a row that needs an
