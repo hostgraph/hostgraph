@@ -38,6 +38,9 @@ where it is. This clone has no remote: never add one or push.
   scenario (`test/e2e/hostunits.sh`, `host-ssh-allowed`: empty).
 - Step 7 harness: `test/crash/node.sh`, `rollback-crash.sh`
   (`CRASH_STEP7`, `CRASH_MAXCOPY`).
+- After a reboot the session's runtime state (network, kernel parameters,
+  `/run` configuration, active states) is reported, and is no exception
+  (`rb-reboot-state`).
 - `rollback.sh` and the binary run whatever does not conflict, of any kind
   (`rb-skip-only`). The generator `test/e2e/gen-end.py` (`rb-end-gen`):
   random sequences around a session's end; 44 violations in 120 at
@@ -63,8 +66,10 @@ Limits; `docs/try.md` -> Limits.
     session's, and a rollback removes it without `--force`.
   - *Seeds 5478, 6117 (`stuck`)*: after an incomplete `--to N` (exit 4)
     every rollback further back is refused until it is finished, and some
-    never can be: a conflict that cannot be forced (a file moved away), a
-    session that changed the network, after a reboot.
+    never can be: a conflict that cannot be forced (a file moved away).
+- A crashed session that changed the network, in its own boot: nothing of
+  it is put back, and both say so, but the binary ends with exit 0 and
+  `rollback.sh` with 4 (`docs/notes.md` -> Known gaps, Rollback).
 - `rollback.sh` writes `stepped` without a sync; the leak check does not
   see processes; the walk of open files (`heldForWrite`) does not say when
   it could not see everything.
@@ -101,9 +106,7 @@ problems to Fixes once the matrix is green. The scenario
 ## Next
 
 0. In this order, each from a scenario that fails first, each its own
-   commit: after a reboot runtime state (network, kernel parameters,
-   `/run` configuration) is reported and never makes a rollback
-   incomplete; the three points at the end of the open list above, and a
+   commit: the three points at the end of the open list above, and a
    leg in `try-confirm-idle` for keeping a nohup program; a created
    object's identity by proof (born between the reply and the moment the
    syscall is known to have returned); a full rollback from an incomplete

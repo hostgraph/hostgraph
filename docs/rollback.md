@@ -1490,6 +1490,13 @@ session wrote in `/run` (the `run-config` class, `docs/path-classes.md`)
 is put back only in the same boot: after a reboot its steps count as
 done ("the reboot since the session discarded its changes in /run").
 
+**After a reboot, one rule** for the session's runtime state (network,
+kernel parameters, configuration in `/run`, active states of units), in
+the binary and `rollback.sh`: nothing of it is left to undo, the boot
+made it anew. What differs is reported and left, and is no exception: it
+does not make a rollback incomplete (`rb-reboot-state`). In the session's
+own boot an object that cannot go back is one (exit 4).
+
 **At boot**, the early part (`recover --boot`) runs before
 `sysinit.target`; starts and stops are queued with `--no-block` (the
 jobs run after it), and nothing is restarted (services start after it,
@@ -1603,7 +1610,8 @@ back failed" (exit 4). Values compare with whitespace collapsed
 through the dotted name (a key with a `.` in a component, such as an
 interface name `eth0.100`, is a path).
 
-**After a reboot** (`boot_id` differs from the session's) nothing is
+**After a reboot** (`boot_id` differs from the session's; the rule for
+all runtime state: Units, After a reboot) nothing is
 written: the reboot reset the runtime values, and the files the rollback
 restores apply at boot. At boot (the boot unit, ordered before
 systemd-sysctl, Recovery at boot) that is all there is to it. A rollback
@@ -1697,9 +1705,10 @@ its outcome (`done`, `already`, `todo`, `conflict`, `left`, `cannot`,
 rollback does not put network changes back (reported).
 
 **After a reboot** (`boot_id` differs from the session's) nothing is
-done: the network was set up again at boot from the files the rollback
-restores (`/etc/nftables.conf`, `/etc/iptables/rules.v*`, `/etc/ufw`,
-netplan). The plan lists the objects and says why. A crashed session has
+done: the boot set the network up again from the files it found
+(`/etc/nftables.conf`, `/etc/iptables/rules.v*`, `/etc/ufw`, netplan).
+The plan lists the objects and says why; the exit code stays 0 (After a
+reboot). A crashed session has
 no end snapshot (`net/after.txt` is written through a temp name at the
 end only; a `try`'s watcher writes it when the supervisor died,
 `docs/try.md` -> The supervisor killed): its network changes are not known and not put back, reported

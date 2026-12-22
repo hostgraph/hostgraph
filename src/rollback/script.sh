@@ -4200,12 +4200,14 @@ net_check() {
 # whole, as the binary leaves it). NET_BAD: one was not put back.
 net_run() {
 	NET_BAD=
-	[ -n "$NET_WHY" ] && { say "network: $NET_WHY"; NET_BAD=1; }
-	[ "$NNG" -gt 0 ] || return 0
+	# After a reboot nothing of it is left to undo: reported, no exception.
 	if [ "$BOOT_CHANGED" = 1 ]; then
-		say "network: the host rebooted since the session: the network was set up again at boot, from the restored files; nothing is done"
+		[ -z "$NET_WHY" ] && [ "$NNG" = 0 ] ||
+			say "network: the host rebooted since the session: the boot set the network up again from the files it found; nothing is put back"
 		return 0
 	fi
+	[ -n "$NET_WHY" ] && { say "network: $NET_WHY"; NET_BAD=1; }
+	[ "$NNG" -gt 0 ] || return 0
 	NTMP=$(mktemp) || refuse "cannot create a temporary file"
 	_nr_n=0
 	while [ $_nr_n -lt "$NNG" ]; do

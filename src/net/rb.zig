@@ -85,6 +85,8 @@ pub fn earlierKeys(pp: *Prep, events: []const u8) void {
     }
 }
 
+const rebooted = "the host rebooted since the session: the boot set the network up again from the files it found; nothing is put back";
+
 /// The network plan of `m` (transaction dir `txdir`, its log `events`),
 /// judged against the live state. `earlier_events`: the log of the
 /// interrupted run this one resumes.
@@ -109,7 +111,9 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
         .none => return pp,
         .no_end => {
             // Said only when the session may have changed the network.
-            pp.why_not = if (running)
+            pp.why_not = if (!pp.same_boot)
+                rebooted
+            else if (running)
                 "judged after the stop: what the session left running may still change it"
             else
                 "the session has no end snapshot of the network (it did not end normally): its network changes are not known, nothing is put back (net/before.txt has the state before it)";
@@ -131,7 +135,7 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
         // Compared anyway, for the report; never acted on. The boot set
         // the network up from the files it found (the session's, if it
         // started before the rollback put them back).
-        pp.why_not = "the host rebooted since the session: the boot set the network up again from the files it found; nothing is put back";
+        pp.why_not = rebooted;
         if (at_boot) return pp;
     }
     const live = snapshot.take(a) catch {
@@ -314,8 +318,7 @@ fn labelA(a: std.mem.Allocator, it: planmod.Item) []const u8 {
 /// Plan lines ("  network: ...").
 pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
     const a = pp.a;
-    if (pp.why_not.len > 0 and pp.plan.items.len > 0) txt.print(a, "  network: {s}\n", .{pp.why_not}) catch {};
-    if (pp.why_not.len > 0 and pp.plan.items.len == 0) txt.print(a, "  network: {s}\n", .{pp.why_not}) catch {};
+    if (pp.why_not.len > 0) txt.print(a, "  network: {s}\n", .{pp.why_not}) catch {};
     for (pp.plan.items) |it| {
         const what = switch (it.change.what) {
             .added => "remove",
@@ -363,7 +366,7 @@ fn inParts(a: std.mem.Allocator, eo: *const diff.Objects, s: *const snapshot.Sna
 /// Report lines after the run.
 pub fn resultText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
     const a = pp.a;
-    if (pp.why_not.len > 0 and pp.plan.items.len > 0) txt.print(a, "network: {s}\n", .{pp.why_not}) catch {};
+    if (pp.why_not.len > 0) txt.print(a, "network: {s}\n", .{pp.why_not}) catch {};
     for (pp.results.items) |r| switch (r.outcome) {
         .done => {
             if (r.action.backend == .ip) {
@@ -402,9 +405,13 @@ fn inActions(pp: *const Prep, it: planmod.Item) bool {
     return false;
 }
 
-/// Exceptions after the run (items not put back, failures).
+/// Exceptions after the run (items not put back, failures). After a
+/// reboot nothing of the session's runtime state is left to undo: what
+/// differs is reported, and is no exception (as for kernel parameters and
+/// configuration in /run; docs/rollback.md -> After a reboot).
 pub fn exceptions(pp: *const Prep) bool {
     if (!pp.ok) return true;
+    if (!pp.same_boot) return false;
     for (pp.plan.items) |it| {
         if (it.verdict == .done) continue;
         if (it.cannot != null or it.blocked != null) return true;
