@@ -229,6 +229,14 @@ fn errOut(s: []const u8) void {
 /// as the watcher's and the boot unit's are), to the journal and the
 /// console. Best effort: none of it may stop the rollback.
 fn announce(a: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8, line: []const u8, to_wall: bool) void {
+    if (retry_out.on) {
+        if (retry_out.n < retry_out.lines.len) {
+            retry_out.lines[retry_out.n] = .{ .line = std.heap.page_allocator.dupe(u8, line) catch line, .to_wall = to_wall };
+            retry_out.envp = envp;
+            retry_out.n += 1;
+        }
+        return;
+    }
     if (to_wall) if (a.alloc(u8, 4096)) |ob| {
         _ = nettools.runIn(a, "wall", &.{line}, ob, null, 5_000) catch {};
     } else |_| {};
@@ -238,6 +246,69 @@ fn announce(a: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8, line: []co
         defer sys.close(fd);
         _ = sys.writeAll(fd, std.fmt.allocPrint(a, "{s}\r\n", .{line}) catch line) catch {};
     } else |_| {}
+}
+
+/// How long a deferral's reason is not said again, and what the retry
+/// that ends with it would say (docs/try.md -> The watcher).
+const DEFERRED_SAY_S: i64 = @divExact(@import("../try/watch.zig").DEFERRED_WALL_MS, 1000);
+
+/// The output of a retry of a deferred unattended rollback: kept back
+/// until it has changed something or ends otherwise than with the same
+/// reason, or the journal and every terminal would get it every 10 s.
+var retry_out: struct {
+    on: bool = false,
+    /// Ended with a reason already said: dropped.
+    drop: bool = false,
+    file: sys.fd_t = -1,
+    stdout: sys.fd_t = -1,
+    stderr: sys.fd_t = -1,
+    lines: [4]struct { line: []const u8, to_wall: bool } = undefined,
+    envp: [*:null]const ?[*:0]const u8 = undefined,
+    n: usize = 0,
+} = .{};
+
+fn holdOutput() void {
+    retry_out = .{};
+    retry_out.file = sys.memfdCreate("hostgraph-retry") catch return;
+    retry_out.stdout = @intCast(sys.fcntl(1, sys.F_DUPFD_CLOEXEC, 10) catch return sys.close(retry_out.file));
+    retry_out.stderr = @intCast(sys.fcntl(2, sys.F_DUPFD_CLOEXEC, 10) catch {
+        sys.close(retry_out.stdout);
+        return sys.close(retry_out.file);
+    });
+    sys.dup2(retry_out.file, 1) catch {};
+    sys.dup2(retry_out.file, 2) catch {};
+    retry_out.on = true;
+}
+
+/// The terminal and the journal again, with what was kept back (unless
+/// dropped).
+fn releaseOutput(a: std.mem.Allocator) void {
+    if (!retry_out.on) return;
+    retry_out.on = false;
+    sys.dup2(retry_out.stdout, 1) catch {};
+    sys.dup2(retry_out.stderr, 2) catch {};
+    defer for ([_]sys.fd_t{ retry_out.file, retry_out.stdout, retry_out.stderr }) |fd| sys.close(fd);
+    if (retry_out.drop) return;
+    var buf: [4096]u8 = undefined;
+    var off: u64 = 0;
+    while (true) {
+        const n = sys.pread(retry_out.file, &buf, off) catch break;
+        if (n == 0) break;
+        errOut(buf[0..n]);
+        off += n;
+    }
+    for (retry_out.lines[0..retry_out.n]) |x| announce(a, retry_out.envp, x.line, x.to_wall);
+}
+
+/// The reason the session's last deferral gave, while it need not be said
+/// again (`deferred`'s mtime: when it was said).
+fn saidLately(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?[]const u8 {
+    const p = std.fmt.allocPrintSentinel(a, "{s}/tx/{s}/deferred", .{ state_dir, id }, 0) catch return null;
+    var stx: sys.Statx = undefined;
+    sys.statx(sys.AT_FDCWD, p, sys.AT_SYMLINK_NOFOLLOW, &stx) catch return null;
+    const age = sys.clockRealtime().sec - event.Time.of(&stx.mtime).sec;
+    if (age < 0 or age >= DEFERRED_SAY_S) return null;
+    return view.readAll(a, p, 4096) catch null;
 }
 
 /// One line to the journal (its native protocol: a datagram of
@@ -276,11 +347,18 @@ const relative_state_dir_msg = "--state-dir must be an absolute path, not {s}: t
 /// a refusal (exit 2).
 fn retryLater(a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8, id: []const u8, why: []const u8) u8 {
     if (o.unattended == null) return refuse("{s}", .{why});
+    // The same reason: once, then every 5 minutes.
+    if (saidLately(a, o.state_dir, id)) |last| if (std.mem.eql(u8, last, why)) {
+        retry_out.drop = true;
+        return EXIT_RETRY;
+    };
+    retry_out.drop = false;
     const line = std.fmt.allocPrint(a, "hostgraph: {s}: unattended rollback deferred: {s}; it is retried", .{ control.shortId(id), why }) catch why;
     sys.stderrPrint("{s}\n", .{line});
     if (getenv(envp, "JOURNAL_STREAM") == null) journalLine(a, line);
     // For the watcher's and the backstop's wall line: why it waits (a
-    // message, not synced; `deferred` in the session's directory).
+    // message, not synced; `deferred` in the session's directory). Written
+    // only when it is said: its mtime is that time.
     if (std.fmt.allocPrintSentinel(a, "{s}/tx/{s}", .{ o.state_dir, id }, 0)) |dz| {
         if (sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0)) |dfd| {
             defer sys.close(dfd);
@@ -774,7 +852,7 @@ fn armingLive(a: std.mem.Allocator, txdir: []const u8) bool {
     return runningPid(meta) != null;
 }
 
-fn runningPid(meta: Value) ?i64 {
+pub fn runningPid(meta: Value) ?i64 {
     if (!txmod.Tx.openStatus(Value.str(meta.get("status")) orelse "")) return null;
     const sup = meta.get("supervisor") orelse return null;
     const pid = Value.int(sup.get("pid")) orelse return null;
@@ -1266,11 +1344,16 @@ fn runOne(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8
     defer if (ran.lock) |fd| sys.close(fd);
     var o = o_in;
     o.ran = &ran;
-    const code = runPlan(gpa, o, envp);
-    if (o.dry_run or o.script) return code;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    return settle(arena.allocator(), o, envp, &ran, code);
+    const a = arena.allocator();
+    if (o.unattended != null and !o.dry_run and !o.json and o.boot == .none) {
+        if (saidLately(a, o.state_dir, o.tx.?) != null) holdOutput();
+    }
+    defer releaseOutput(a);
+    const code = runPlan(gpa, o, envp);
+    if (o.dry_run or o.script) return code;
+    return settle(a, o, envp, &ran, code);
 }
 
 /// The one end of every run that may leave a pending marker (docs/
@@ -2913,6 +2996,7 @@ fn onNewDev(lg: *exec.Log) void {
 /// the boot split's `stepped` mark, this boot (R2: a boot in which a file
 /// changed did not start from the restored files).
 fn onFirstChange(lg: *exec.Log) void {
+    releaseOutput(lg.a);
     markStepped(@ptrCast(@alignCast(lg.ctx.?)));
 }
 

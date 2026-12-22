@@ -143,10 +143,28 @@ try.jsonl (`try-check-fail` leg 4: the refusal, then the watcher's
 session has ended (its root by this `confirm`, or before) and after the
 health checks, right before the decision is taken: whatever changed until
 then counts, a shell's EXIT trap, what a command writes on SIGTERM, what
-a daemon wrote while a check ran. It waits until those events are in the
-log (the group commit's interval; with nothing of the session left
-running, its end, up to 5 s: the end finds what others changed in the
-risk zone). The judgment at the start only refuses sooner. Refused here:
+a daemon wrote while a check ran. The judgment at the start only refuses
+sooner.
+
+It judges by a complete log or not at all. What a process of the session
+does is in the log before the call goes on; what the session's end adds
+(changes by others in the risk zone) is there only once the end is
+written. So with nothing of the session left running, `confirm` waits
+for the end, up to 5 s. Not written by then:
+- the supervisor lives: "nothing was confirmed: the session is ending and
+  its log is not complete after 5 s, so its last change is not known",
+  exit 2, no decision, the clock keeps running;
+- the supervisor died, so the end never comes: the login must be newer
+  than its death, as the watcher recorded it (`notice` with
+  `supervisor_gone` in `try.jsonl`; no such record yet: refused). What
+  the log lacks was there by then.
+
+`--from-any` skips this too. Tested by `try-confirm-incomplete`. Limit:
+while something of the session still runs there is no end yet, and what
+others changed in the risk zone since the last checkpoint is not in the
+log and not judged.
+
+Refused by the last judgment:
 "nothing was confirmed: the session has ended (this confirm ended its
 root, pid N), and its last change (step N, OP PATH, HH:MM:SS UTC) is not
 older than this SSH connection, which proves nothing about it. It is
@@ -392,10 +410,18 @@ The next `try` installs them again.
 
 **Deferred.** An unattended rollback that cannot run yet (another
 rollback holds the state dir's lock; the session's supervisor survived
-SIGKILL, B) exits 5 and writes why to `<txdir>/deferred` (a message, not
-synced) and the journal. The watcher says it on wall at once and every
-5 min ("the rollback of TX is deferred (WHY); retrying every 10 s"), the
-backstop at each run ("... the backstop retries in 30 s").
+SIGKILL, B; an error of the machine before anything changed) exits 5 and
+writes why to `<txdir>/deferred` (a message, not synced) and the journal.
+The watcher says it on wall ("the rollback of TX is deferred (WHY);
+retrying every 10 s"), the backstop at each run ("... the backstop
+retries in 30 s").
+
+The retries have no limit, so the same reason is said once, then every
+5 min, in the journal and on wall; a new reason at once. A retry within
+5 min of the last word (`deferred`'s mtime) keeps its output back: it is
+dropped when the retry ends with the same reason, and comes out in full
+before the retry's first change or when it ends in any other way. Tested
+by `try-deferred` and `rb-marker-unchanged` leg 3.
 
 ## Limits
 

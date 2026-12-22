@@ -97,7 +97,16 @@ run record --unattended expired
 [ $rc = 5 ] || bad "3: exit $rc, want 5 (deferred)"
 grep -q "end_record" "$STATE/tx/$TX/deferred" 2> /dev/null || bad "3: \`deferred\` does not say why"
 [ -n "$(marker)" ] || bad "3: the marker is gone: a machine error drops the rollback"
+# Run again every 10 s: the same reason is said once, then every 5 minutes
+# (the time it was last said is `deferred`'s mtime), with nothing else.
+again() { rc=0; rb "$TX" --unattended expired > "$D/retry.out" 2>&1 || rc=$?; [ $rc = 5 ] || bad "3: retry: exit $rc, want 5"; }
+for i in 1 2; do again; [ ! -s "$D/retry.out" ] || bad "3: retry $i says it again ($(wc -l < "$D/retry.out") lines)"; done
+touch -d "6 minutes ago" "$STATE/tx/$TX/deferred"
+again; grep -q "unattended rollback deferred" "$D/retry.out" || bad "3: after 5 minutes nothing is said"
+echo "another reason" > "$STATE/tx/$TX/deferred"
+again; grep -q "unattended rollback deferred" "$D/retry.out" || bad "3: a new reason is not said"
 finish rb "$TX" --unattended expired
+grep -q "was not confirmed in time: rolling back" "$D/again.out" && grep -q "rolled back $(echo "$TX" | tail -c 7)" "$D/again.out" || bad "3: the retry that rolls back does not say so"
 
 session 4 F
 rc=0; rb "$TX" --test-crash-at before-rb-done:0 > "$D/crash.out" 2>&1 || rc=$?

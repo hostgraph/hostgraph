@@ -433,6 +433,12 @@ pub fn flock(fd: fd_t, op: u32) Error!void {
     _ = try check(linux.syscall2(.flock, @bitCast(@as(isize, fd)), op));
 }
 
+pub const F_DUPFD_CLOEXEC = 1030;
+
+pub fn dup2(old: fd_t, new: fd_t) Error!void {
+    _ = try check(linux.syscall2(.dup2, @bitCast(@as(isize, old)), @bitCast(@as(isize, new))));
+}
+
 pub fn fcntl(fd: fd_t, cmd: i32, arg: usize) Error!usize {
     return check(linux.syscall3(.fcntl, @bitCast(@as(isize, fd)), @bitCast(@as(isize, cmd)), arg));
 }

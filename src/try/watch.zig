@@ -380,6 +380,11 @@ const W = struct {
         sys.stderrPrint("hostgraph: watcher: the supervisor of {s} is gone without ending the session{s}\n", .{
             w.txid, if (w.st.root_exited) " (its root had exited)" else "",
         });
+        // `confirm` accepts no login made before this: the log lacks what
+        // the session's end would have added.
+        const f = record.Fields.init(w.a);
+        f.w.fieldBool("supervisor_gone", true) catch {};
+        w.rec(.notice, f);
         w.restoreKeepalive();
         // Also when the root had exited: leftovers still ran, or session
         // end was cut short before its snapshots.
@@ -540,8 +545,10 @@ const W = struct {
     fn rollbackLoop(w: *W, reason: [:0]const u8) u8 {
         // The rollback's own first line says it, as a wall line too (step 4).
         var fails: u32 = 0;
-        // The first deferral reaches wall at once, then every 5 min.
+        // The first deferral reaches wall at once, a new reason too, the
+        // same one every 5 min.
         var last_wall: u64 = 0;
+        var last_why: []const u8 = "";
         while (true) {
             const code = w.runRollback(reason);
             switch (code) {
@@ -555,9 +562,11 @@ const W = struct {
                 },
                 5 => {
                     const now = bootNs();
-                    if (last_wall == 0 or now - last_wall >= DEFERRED_WALL_MS * std.time.ns_per_ms) {
+                    const why = deferredWhy(w.a, w.txdir);
+                    if (last_wall == 0 or now - last_wall >= DEFERRED_WALL_MS * std.time.ns_per_ms or !std.mem.eql(u8, why, last_why)) {
                         last_wall = now;
-                        w.say("hostgraph: the rollback of {s} is deferred ({s}); retrying every 10 s", .{ shortId(w.txid), deferredWhy(w.a, w.txdir) });
+                        last_why = why;
+                        w.say("hostgraph: the rollback of {s} is deferred ({s}); retrying every 10 s", .{ shortId(w.txid), why });
                     }
                 },
                 else => {

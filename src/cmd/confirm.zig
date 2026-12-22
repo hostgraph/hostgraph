@@ -46,7 +46,8 @@ const EXIT_REFUSED = 2;
 const WINDOW_NS: u64 = 20 * std.time.ns_per_ms;
 /// Ending a root at its prompt: SIGHUP, SIGKILL after this.
 const END_KILL_MS: u64 = 10_000;
-/// How long the last judgment waits for the session's end to be written.
+/// How long the last judgment waits for the session's end to be written
+/// (then it refuses).
 const END_LOG_MS: u64 = 5_000;
 /// How long it waits for the watcher to end on its own.
 const WATCHER_END_MS: u64 = 10_000;
@@ -289,7 +290,10 @@ const Judged = struct {
 };
 
 fn judge(a: std.mem.Allocator, txdir: []const u8, p: login.Proc) Judged {
-    const chg = lastChange(a, txdir);
+    return judgeBy(a, lastChange(a, txdir), p);
+}
+
+fn judgeBy(a: std.mem.Allocator, chg: Change, p: login.Proc) Judged {
     // Through this moment's pair of clock readings.
     const wall = sys.clockRealtime();
     const boot = watch.bootNs();
@@ -305,25 +309,51 @@ fn judge(a: std.mem.Allocator, txdir: []const u8, p: login.Proc) Judged {
     };
 }
 
-/// Until what the session did up to now is in its log, for a judgment by
-/// it: its last events reach the file within the group commit's interval,
-/// and with nothing of it left running its end (which finds what others
-/// changed in the risk zone) writes the last ones: up to `END_LOG_MS`.
-fn logSettled(a: std.mem.Allocator, txid: []const u8, txdir: []const u8) void {
-    const p = std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return;
+/// Whether a judgment by the session's log can stand.
+const LogState = union(enum) {
+    /// It holds everything up to now. What a process of the session does
+    /// is in the file before the call goes on; only what the session's end
+    /// adds (changes by others in the risk zone) comes later, and with
+    /// something of the session still running there is no end yet.
+    complete,
+    /// The session is ending, and its end is not written after END_LOG_MS.
+    ending,
+    /// Its supervisor died before writing the end, which never comes: when
+    /// the watcher saw it (wall clock ns; null: not recorded yet).
+    dead: ?i128,
+};
+
+/// Waits up to END_LOG_MS for the log to be complete.
+fn logState(a: std.mem.Allocator, txid: []const u8, txdir: []const u8) LogState {
+    const p = std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return .ending;
     var waited: u64 = 0;
     while (true) : (waited += 100) {
-        var interval: u64 = 50;
-        if (view.readAll(a, p, 64 << 20)) |b| if (jsonread.parse(a, b)) |m| {
-            if (m.get("supervisor")) |s| if (Value.int(s.get("fsync_interval_ms"))) |x| {
-                interval = @intCast(@max(0, x));
-            };
-            if (Value.str(m.get("status"))) |st| if (!txmod.Tx.openStatus(st)) return;
-        } else |_| {} else |_| {}
-        const enough = if (leftovers.populated(a, txid) orelse false) interval + 150 else @max(interval + 150, END_LOG_MS);
-        if (waited >= enough) return;
+        // Its processes first: one that ends in between is seen as ending.
+        const runs = leftovers.populated(a, txid) orelse false;
+        const meta = metaOf(a, p);
+        if (meta) |m| if (!txmod.Tx.openStatus(Value.str(m.get("status")) orelse "")) return .complete;
+        const alive = if (meta) |m| @import("rollback.zig").runningPid(m) != null else true;
+        if (runs and alive) return .complete;
+        const gone = if (alive) null else goneAt(a, txdir);
+        if (gone != null) return .{ .dead = gone };
+        if (waited >= END_LOG_MS) return if (alive) .ending else .{ .dead = null };
         sleepMs(100);
     }
+}
+
+fn metaOf(a: std.mem.Allocator, p: []const u8) ?Value {
+    return jsonread.parse(a, view.readAll(a, p, 64 << 20) catch return null) catch null;
+}
+
+/// When the watcher saw that the supervisor is gone (its `notice` with
+/// `supervisor_gone`).
+fn goneAt(a: std.mem.Allocator, txdir: []const u8) ?i128 {
+    const recs = record.readAll(a, txdir) catch return null;
+    for (recs) |v| if (Value.boolean(v.get("supervisor_gone"))) {
+        const ms = vmodel.parseTsMs(Value.str(v.get("ts")) orelse continue) orelse continue;
+        return @as(i128, ms + 1) * std.time.ns_per_ms;
+    };
+    return null;
 }
 
 /// When the deadline rolls it back: "13:05:38 UTC (in 211 s)". The root's
@@ -691,7 +721,6 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
                 // something after this login, and an idle shell need not
                 // end for that refusal.
                 if (proc) |p| if (!o.from_any and !rootExited(a, txdir)) {
-                    logSettled(a, m.tx, txdir);
                     const j = judge(a, txdir, p);
                     if (j.order != .newer)
                         return refuse("{s}", .{login.waitedRefusal(a, j.what, hms(&cb, j.chg.wall_ns)) orelse "this SSH connection is not newer than the last change any more"});
@@ -738,7 +767,18 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     // D15, the judgment that counts, as late as it can be: what changed
     // something until now (a command ended by --end, a shell as it exited,
     // a daemon while a check ran) makes this login too old.
-    logSettled(a, m.tx, txdir);
+    // By a complete log only: what is not in it cannot be judged.
+    if (proc != null and !o.from_any) switch (logState(a, m.tx, txdir)) {
+        .complete => {},
+        .ending => return refuse("nothing was confirmed: {s} is ending and its log is not complete after {d} s, so its last change is not known. It is rolled back at {s} unless confirmed: confirm again once it has ended (hostgraph list)", .{ short, END_LOG_MS / 1000, deadlineText(a, st) }),
+        .dead => |at| {
+            // Its end will not be written. What is missing from the log was
+            // there when it died, so a login made after that proves access.
+            const t = at orelse return refuse("nothing was confirmed: the supervisor of {s} died and its log is not complete; its watcher has not recorded when. It is rolled back at {s} unless confirmed: confirm again from a new connection", .{ short, deadlineText(a, st) });
+            if (judgeBy(a, .{ .wall_ns = t }, proc.?).order != .newer)
+                return refuse("nothing was confirmed: the supervisor of {s} died at {s} before it completed the log, and this SSH connection is not newer than that. It is rolled back at {s} unless confirmed: confirm from a new connection", .{ short, hms(&cb, t), deadlineText(a, st) });
+        },
+    };
     if (proc) |p| {
         const j = judge(a, txdir, p);
         if (j.order != .newer) {
