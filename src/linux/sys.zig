@@ -36,6 +36,7 @@ pub const fd_t = i32;
 pub const EPERM = 1;
 pub const ENOENT = 2;
 pub const ESRCH = 3;
+pub const ENODEV = 19;
 pub const EINTR = 4;
 pub const EIO = 5;
 pub const E2BIG = 7;
@@ -999,6 +1000,13 @@ pub fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) [:0]u8 {
 }
 
 /// Read a whole small file (procfs, sysfs) into buf.
+/// Whether two threads share one table of fds. False when the kernel
+/// does not say (no kcmp, a thread gone).
+pub fn sameFiles(a: i32, b: i32) bool {
+    const KCMP_FILES = 2;
+    return linux.syscall5(.kcmp, @intCast(a), @intCast(b), KCMP_FILES, 0, 0) == 0;
+}
+
 pub fn readFile(path: [*:0]const u8, buf: []u8) Error![]u8 {
     const fd = try open(path, O_RDONLY | O_CLOEXEC, 0);
     defer close(fd);

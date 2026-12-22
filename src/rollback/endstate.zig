@@ -398,6 +398,8 @@ pub const Judge = struct {
     when: When,
     /// Without L: what the processes there now hold open for writing.
     held: []const []const u8 = &.{},
+    /// Not everything they hold could be seen: any object may be held.
+    held_all: bool = false,
 
     pub const When = enum {
         /// Processes of the session run and will be stopped: only what
@@ -510,6 +512,7 @@ pub const Judge = struct {
     }
 
     fn isHeld(j: *const Judge, o: u32) bool {
+        if (j.held_all) return true;
         const k = j.m.obj(o).id orelse return false;
         for (j.held) |h| if (k.len > h.len and std.mem.startsWith(u8, k, h) and k[h.len] == ' ') return true;
         return false;

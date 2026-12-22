@@ -1757,7 +1757,7 @@ session_end() {
 # Read in groups of 100 paths, one program each (prefetch).
 judge() {
 	[ "$HAS_FINAL" = 0 ] && [ $HAVE_NS = 1 ] && [ "$NJ" -gt 0 ] || return 0
-	JW=$1 JHELD=
+	JW=$1 JHELD= JHELD_ALL=
 	[ -n "$SE_OFF" ] || clocks
 	[ $JW = after ] || [ -n "$LEFT_THR" ] || jd_held
 	PF_ANN=jd_ann LSTAMP=
@@ -1869,25 +1869,45 @@ jd_why() {
 
 # jd_held: JHELD, "INODE FILE" lines of what the processes in the
 # session's cgroup hold open or mapped shared for writing (a session whose
-# supervisor died before it recorded that).
+# supervisor died before it recorded that). JHELD_ALL: something of them
+# could not be read, not because it ended: any object may be held.
 jd_held() {
+	JHELD_ALL=
 	for _jh_p in $(cat "$SS_CG/cgroup.procs" 2>/dev/null); do
+		# Every thread: one may have a table of fds of its own.
 		set +f
-		for _jh_f in "/proc/$_jh_p/fdinfo"/*; do
-			_jh_o=$(sed -n 's/^flags:[^0-9]*0*//p' "$_jh_f" 2>/dev/null)
-			case $_jh_o in *[1267] | *5) ;; *) continue ;; esac
-			_jh_f=/proc/$_jh_p/fd/${_jh_f##*/}
-			[ -f "$_jh_f" ] && JHELD="$JHELD$(stat -L -c %i -- "$_jh_f" 2>/dev/null) $_jh_f$NL"
-		done
+		_jh_l=$(grep -l '^flags:[[:space:]]*[0-7]*[1-35-7]$' "/proc/$_jh_p/task"/*/fdinfo/* 2>&1)
 		set -f
-		while read -r _jh_r _jh_m _jh_o _jh_o _jh_i _jh_o; do
-			case $_jh_m in ?w?s) JHELD="$JHELD$_jh_i /proc/$_jh_p/map_files/$_jh_r$NL" ;; esac
+		while read -r _jh_f; do
+			case $_jh_f in
+			"") continue ;;
+			/proc/*/fdinfo/*) ;;
+			*": No such file or directory" | *": No such process") continue ;;
+			*) JHELD_ALL=1; continue ;;
+			esac
+			_jh_f=${_jh_f%/fdinfo/*}/fd/${_jh_f##*/}
+			[ -f "$_jh_f" ] && JHELD="$JHELD$(stat -L -c %i -- "$_jh_f" 2>/dev/null) $_jh_f$NL"
 		done <<EOF
-$(cat "/proc/$_jh_p/maps" 2>/dev/null)
+$_jh_l
 EOF
+		_jh_l=$(grep '^[^ ]* .w.s ' "/proc/$_jh_p/maps" 2>&1)
+		while read -r _jh_r _jh_m _jh_o _jh_o _jh_i _jh_o; do
+			case $_jh_m in
+			"") ;;
+			?w?s) JHELD="$JHELD$_jh_i /proc/$_jh_p/map_files/$_jh_r$NL" ;;
+			*) case $_jh_l in *": No such file or directory" | *": No such process") ;; *) JHELD_ALL=1 ;; esac ;;
+			esac
+		done <<EOF
+$_jh_l
+EOF
+		# A leader that ended has no address space; its threads' is not
+		# named by map_files.
+		grep -q '^State:[[:space:]]*Z' "/proc/$_jh_p/status" 2>/dev/null && [ -d "/proc/$_jh_p/task" ] &&
+			[ "$(ls "/proc/$_jh_p/task" 2>/dev/null | wc -l)" -gt 1 ] && JHELD_ALL=1
 	done
 }
 jd_isheld() {
+	[ -z "$JHELD_ALL" ] || return 0
 	case "$NL$JHELD" in *"$NL$S_INO "*) ;; *) return 1 ;; esac
 	while read -r _ji_i _ji_f; do
 		[ "$_ji_i" = "$S_INO" ] && [ "$LP" -ef "$_ji_f" ] && return 0

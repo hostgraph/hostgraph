@@ -734,7 +734,9 @@ const EndJudge = struct {
                 m.snap_note = snapNote(a, j.txdir, j.zone);
             }
             if (all.left == null) if (j.lo) |l| {
-                jd.held = leftovers.heldForWrite(a, l.procs);
+                const x = leftovers.heldForWrite(a, l.procs);
+                jd.held = x.held;
+                jd.held_all = !x.whole;
             };
             // Every object of the log at once, not only those of this plan.
             for (all.objs.items, 0..) |*ob, i| {

@@ -14,6 +14,9 @@
 #      file (its open is the last event): its own, no conflict
 #   h  the leftover holds a.conf open and writes after L: the session's
 #   n  the leftover opens a.conf after L (an event): the session's
+#   m  as h, but through a shared mapping only, after 1 MiB of
+#      /proc/PID/maps; t: an fd in one thread's own table (heldhide.py);
+#      xm, xt: the supervisor killed before L: the rollback itself looks
 #   c  the session's last act creates n.conf, somebody replaces it after L:
 #      theirs, whatever the mode (ck: the supervisor killed). Its identity
 #      was once learned at the next event: theirs was logged as the
@@ -22,7 +25,7 @@
 # timeout: 400
 source "$E2E/lib.sh"
 setup rb-left
-CLEANUP_HOOK='pkill -f "^sleep 88[0-9]$" 2> /dev/null'
+CLEANUP_HOOK='pkill -f "^sleep 88[0-9]$" 2> /dev/null; pkill -f "^python3 .*heldhide.py" 2> /dev/null'
 bad() { echo "BAD: $*"; echo "$*" >> "$S/bad"; }
 session() { # LEG LEFTOVER [LAST]: a.conf is changed, LEFTOVER left running
     D=$S/$W; mkdir -p "$D/t"; echo orig > "$D/t/a.conf"; echo w0 > "$D/t/w.conf"; echo orig > "$D/t/b.conf"
@@ -52,7 +55,7 @@ theirs() { # the edit survives a plain run and --skip-conflicts, not --force
     run 0 --force; is orig
 }
 for BY in bin sh; do
-    for L in q r w wr k kr u h n c ck; do
+    for L in q r w wr k kr u h m t xm xt n c ck; do
         W=$L-$BY
         case $W in q-sh | r-sh) continue ;; esac
         case $L in
@@ -62,6 +65,14 @@ for BY in bin sh; do
             { sleep 0.5; echo one; sleep 3; echo two; } > "$S/$W/fifo" &
             session "sleep 882" "exec dd if=$S/$W/fifo of=$S/$W/t/a.conf bs=64" ;;
         h) session "exec 5>> $S/$W/t/a.conf; until [ -e $S/$W/go ]; do sleep 0.1; done; echo late >&5; sleep 883" ;;
+        m) session "exec python3 $E2E/heldhide.py maps $S/$W/t/a.conf $S/$W/go" ;;
+        t) session "exec python3 $E2E/heldhide.py thread $S/$W/t/a.conf $S/$W/go" ;;
+        x?)
+            case $L in xm) x=maps ;; *) x=thread ;; esac
+            D=$S/$W; mkdir -p "$D/t"; echo orig > "$D/t/a.conf"; echo orig > "$D/t/b.conf"; STATE=$S/state/$W; export STATE
+            "$HG_BIN" trace --state-dir "$STATE" -- sh -c "echo session > $D/t/b.conf; echo session > $D/t/a.conf; python3 $E2E/heldhide.py $x $D/t/a.conf $D/go & exec sleep 888" > "$D/trace.out" 2>&1 &
+            SUP=$!; sleep 1.5; kill -9 $SUP; TX=$(hg_newtx)
+            [ $BY = bin ] || rb "$TX" --script > /dev/null ;;
         n) session "until [ -e $S/$W/go ]; do sleep 0.1; done; echo late >> $S/$W/t/a.conf; sleep 884" ;;
         c*) session "sleep 886" "sleep 0.3; echo session > $S/$W/t/n.conf" ;;
         *) session "sleep 885" ;;
@@ -69,12 +80,13 @@ for BY in bin sh; do
         case $L in
         q | w | k) echo admin > "$D/t/a.conf" ;;
         r | wr | kr) sed -i s/session/admin/ "$D/t/a.conf" ;;
-        h | n) touch "$D/go" ;;
+        h | m | t | x? | n) touch "$D/go" ;;
         c*) echo admin > "$D/t/n.adm"; mv "$D/t/n.adm" "$D/t/n.conf" ;;
         esac
         sleep 0.5
         case $L in k* | ck) kill -9 $SUP; ended; [ $BY = bin ] || rb "$TX" --script > /dev/null ;; esac
-        case $L:$BY in w*:* | *:sh) ended ;; esac
+        # (x: the rollback stops them.)
+        case $L:$BY in w*:* | [!x]*:sh) ended ;; esac
         case $L in
         q | r)
             run 3; is admin
