@@ -157,8 +157,12 @@ reads events. Never add a feature that bypasses the event log.
   rollback.sh        # POSIX sh, coreutils (+ dpkg, systemctl, nft/iptables/ipset/ip in 2b);
                      #   written at session end
   rollback-to-N.sh   # one per checkpoint N: the plan of `rollback --to N`
-  rollback.sh.end_record, .session_end  # an interrupted standalone rollback.sh's (a session without `final`
-                     #   events): a rerun or `hostgraph rollback` goes on with them; it ran to its end:
+  session_end        # a session without `final` events: its end E (the stop that emptied its cgroup, the
+                     #   start of the first later boot a rollback ran in, or its last event), created once
+                     #   (exclusive) by the first run that judges by it, binary or script; nobody moves it
+                     #   (docs/rollback.md -> The session's end)
+  rollback.sh.end_record  # a standalone rollback.sh's (a session without `final` events), interrupted or
+                     #   incomplete: a rerun or `hostgraph rollback` goes on with it; after exit 0
                      #   renamed to *.finished, the next rollback takes its own
   stopped            # a rollback stopped what the session left running (its txid): end_reason
                      #   leftovers_stopped (phase 3 step 3)
@@ -184,12 +188,11 @@ reads events. Never add a feature that bypasses the event log.
                      #   waits for that as for a session end, `--script` refuses
   rollback.sh        # every rollback's own, from its plan, before the marker names it; BLOBS=../<session txid>
   completed          # written by `rollback.sh --pending` when the script finished it (no binary)
-  session_end        # the session's end E without `final` events: the stop that emptied its cgroup,
-                     #   or the first pass in a later boot (docs/rollback.md -> The session's end)
   end_record         # without `final` events: the session's end record, every object a step judges
                      #   (its state, or changed after E). It belongs to this rollback: stop the session's
                      #   processes, judge, write it, change; steps judge by it, never by time; read only
-                     #   to continue this rollback, never built later (changed something without one: refused)
+                     #   to continue this rollback, a rerun after exit 4 included, never built later
+                     #   (changed something without one: refused)
   needs_person       # a pending run (rollback.sh --pending, recover --boot/--late) stopped (reason:
                      #   failed, limit; reboot: the marker stays): `list` shows needs_person,
                      #   `hostgraph rollback TX` continues it (docs/rollback.md -> A pending run that stops)
@@ -579,6 +582,7 @@ test/
   e2e/goal-2a.py        # the phase 2a Goal end to end with the default state dir (transcript)
   e2e/fingerprint.sh    # host state fingerprint for leak detection (+ .ignore)
   e2e/bootheal.sh       # a host firewall test's safety net at the next boot (/etc/ufw back, before ufw)
+  e2e/tryshell.sh       # helpers of the `confirm` scenarios with an old shell (try-confirm-idle, -late)
   e2e/hostunits.sh      # the host's ssh.service and ssh.socket compared around each scenario (run.sh);
                         #   host-ssh-allowed: scenarios that must touch them, with the reason
   e2e/pkg/              # sources of hostgraph-testpkg and hostgraph-testpkgd (a daemon), built with dpkg-deb
@@ -769,7 +773,7 @@ they would test Docker rather than Hostgraph.
      part runs out of time at plan step N) and `no-reboot` (everything
      as for a reboot, its marks included, but no request);
      `try --test-no-watcher`, `try --test-confirm-ms MS` (a deadline
-     under 30 s), `try --test-watcher-slow` (the watcher's record after
+     under 30 s), `try --test-max-ms MS` (a `max` clock under 1 m), `try --test-watcher-slow` (the watcher's record after
      `try` gave up: an abort with keepalive set), `try
      --test-refuse-getfd` (the login socket's `pidfd_getfd` fails), `try --test-crash-at watcher-after-decision|after-marker`
      (`--test-crash-mode sysrq`: the machine crashes),

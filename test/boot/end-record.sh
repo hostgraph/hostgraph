@@ -68,7 +68,7 @@ back() { # NAME
 # The rollback's meta.json and end_record: taken by hostgraph in this
 # boot's rollback, E case boot.
 rec_ok() { # NAME RID
-    python3 - "$ST/$1/tx/$2/meta.json" "$ST/$1/tx/$2/end_record" "$ST/$1/tx/$2/session_end" <<'PY' || die "$1: the end record"
+    python3 - "$ST/$1/tx/$2/meta.json" "$ST/$1/tx/$2/end_record" "$ST/$1/tx/$(cat "$W/$1.tx")/session_end" <<'PY' || die "$1: the end record"
 import json, sys
 m = json.load(open(sys.argv[1]))
 er = m["end_record"]
@@ -76,7 +76,7 @@ assert er["taken_by"] == "hostgraph" and er["objects"] >= 1 and er["changed"] ==
 assert m["session_end"]["case"] == "boot", m["session_end"]
 body = open(sys.argv[2]).read().split("\n")
 assert "ms=%s" % er["ms"] in body, (er, body[:10])
-assert "case=boot" in body and body[-2] == "end" and any("|s|file|" in l for l in body), body
+assert "case=boot" in body and body[-2] == "end" and any("|s|file|" in l or "|l|file|" in l for l in body), body
 assert "case=boot" in open(sys.argv[3]).read()
 PY
 }

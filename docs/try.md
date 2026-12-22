@@ -139,6 +139,23 @@ roll the `try` back before the deadline; K is its count so far, from
 try.jsonl (`try-check-fail` leg 4: the refusal, then the watcher's
 `check_failed` before the deadline).
 
+**The login is judged last.** The judgment that counts is made after the
+session has ended (its root by this `confirm`, or before) and after the
+health checks, right before the decision is taken: whatever changed until
+then counts, a shell's EXIT trap, what a command writes on SIGTERM, what
+a daemon wrote while a check ran. It waits until those events are in the
+log (the group commit's interval; with nothing of the session left
+running, its end, up to 5 s: the end finds what others changed in the
+risk zone). The judgment at the start only refuses sooner. Refused here:
+"nothing was confirmed: the session has ended (this confirm ended its
+root, pid N), and its last change (step N, OP PATH, HH:MM:SS UTC) is not
+older than this SSH connection, which proves nothing about it. It is
+rolled back at HH:MM:SS UTC (in N s) unless confirmed: confirm from a new
+connection"; a process that made the change and still runs is named, as
+below. No decision is written, the clock keeps running, and a new
+connection confirms. `--from-any` skips both judgments' refusals and
+records what the last one said. Tested by `try-confirm-late`.
+
 The last-change rule of the login (D15) has three outcomes
 (`src/try/login.zig` `order`). The connection's per-connection sshd
 started in a 10 ms tick, so its real start lies in [start, start +
@@ -157,31 +174,47 @@ case in a scenario: the unit tests cover the three.
 When the last change comes from a process of the session that still runs
 (a daemon it left behind), "open a new one" would be false advice: while
 that process keeps changing files, a new connection is refused too. The
-refusal (older and too close alike) then names it: "this SSH connection
-is not newer than the last change (step N, OP PATH, HH:MM:SS UTC), which
-comes from COMM, pid P, a process of the session that is still running. A
-new connection confirms only if COMM has stopped changing files; while it
-goes on, every new one is refused too. Then either stop it (kill P) and
-confirm from a new connection, or confirm with --from-any, which gives up
-the proof that a login still works after the last change and leaves COMM
-running". `confirm` cannot know whether it goes on (a daemon that wrote
-once at its start and idles does not stand in the way of a new
-connection), so the text names the condition. The process is the one that made the change or,
+refusal (older and too close alike) then states facts, and gives no
+advice about the process (it may be a daemon, or dpkg): "this SSH
+connection is not newer than the last change (step N, OP PATH, HH:MM:SS
+UTC), which comes from COMM, pid P, a process of the session that is
+still running. A login made after its last write is accepted; while it
+goes on writing, none is. --from-any accepts this login, and gives up the
+proof that a login still works after the last change". The process is the one that made the change or,
 when that one is gone (a shell loop's `date > FILE` writes through a
 child), its nearest ancestor by the log that still runs in the session's
 cgroup. The session's root is never named here: a shell at its prompt
 changes nothing more. An `external` change names no process.
 
-When the last change comes from the command still running in the old
-shell (or CMD), the refusal names the command, and never says to kill
-it (it may be dpkg in the middle of an upgrade): "this SSH connection is
-not newer than the last change (...), and step N `LINE` is still running
-in the old shell, pid P: let it finish, then confirm from a new
-connection (the clock keeps running). From this one: --from-any --wait
-confirms once it has ended, --from-any --end ends it now; both give up
-the proof that a login still works after the last change". `--wait` and
-`--end` alone do not help there: they do not make this login newer
-(`try-confirm-running` leg 5).
+**When the old shell is idle.** `confirm` ends an idle shell, and only
+an idle one. The kernel says which: a shell is idle only if no other
+process in the session's cgroup has the shell's session id (field 6 of
+`/proc/PID/stat`; zombies do not count). A foreground command, a
+background job (`apt &`) and a stopped one have it, in any shell; a
+daemon that called `setsid` has left, does not count, and goes on. What
+is seen is looked at again 300 ms later, so a prompt's own helper does
+not count. bash's step marker adds the typed line to the message, and a
+line open with no other process (a loop of builtins) is running too. A
+root that is no shell is CMD, running until it ends.
+
+- **Not idle**: refused, naming the typed line or the processes: "sleep
+  (pid N) is still running in the old shell, pid P: --wait waits for it,
+  --end ends it now". If it also made the last change, the refusal says
+  that this connection is not newer than it, to let it finish and confirm
+  from a new connection, and what `--from-any` gives up; never to kill it
+  (`try-confirm-running` leg 5).
+- **`--wait`** waits until the shell is idle, then judges the login
+  again, before the root is ended (and once more before the decision, as
+  always). If what ran changed something, the login is too old now:
+  refused, the change named, nothing ended or confirmed; a new connection
+  confirms. A login already too old before the wait is refused at once:
+  it cannot become newer.
+- **`--end`** ends the root, then every process that still has its
+  session id (an sh may die and leave its command running): SIGTERM,
+  SIGKILL after 10 s. What runs even then is named in the output.
+
+Tested by `try-confirm-idle` (sh, bash; a silent command, a background
+job, a setsid daemon, a write at the command's end).
 
 The last change is the newest event that changes state on a path the
 rollback would put back (phase 3, D15): one rule, no exception. A

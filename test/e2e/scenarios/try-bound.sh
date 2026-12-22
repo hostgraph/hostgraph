@@ -62,9 +62,9 @@ if outside == "1":
     # After E (the stop's session_end), while the rollback waits 30 s for
     # the supervisor.
     end = time.monotonic() + 40
-    while time.monotonic() < end and not (rbdir() and os.path.exists(os.path.join(rbdir(), "session_end"))):
+    while time.monotonic() < end and not os.path.exists(os.path.join(txdir, "session_end")):
         time.sleep(0.05)
-    assert rbdir() and os.path.exists(os.path.join(rbdir(), "session_end")), "no session_end"
+    assert os.path.exists(os.path.join(txdir, "session_end")), "no session_end"
     time.sleep(0.1)
     with open(path, "w") as fh:
         fh.write("outside\n")
@@ -97,7 +97,7 @@ EOF
     journalctl --sync 2>/dev/null
     journalctl -u "hostgraph-try-$(echo "$TX" | tail -c 7).service" -o cat --no-pager > "$S/j-$name.txt"
     grep -q "did not finish session .*'s end within 30 s: killed" "$S/j-$name.txt" || { cat "$S/j-$name.txt"; die "$name: no kill line"; }
-    grep -q "its end is .* (this rollback emptied the session's cgroup); changes after it are conflicts" "$S/j-$name.txt" || { cat "$S/j-$name.txt"; die "$name: the report does not name E"; }
+    grep -q "its end is .* (a rollback emptied the session's cgroup); changes after it are conflicts" "$S/j-$name.txt" || { cat "$S/j-$name.txt"; die "$name: the report does not name E"; }
     grep -E "SKIPPED|FORCED|forced" "$S/j-$name.txt" | sed 's/^/    /' || true
 }
 

@@ -1044,7 +1044,7 @@ check_try() {
     case $mode in
     try-window*)
         local ec
-        ec=$(sed -n 's/^case=//p' "$STATE/tx/$rid/session_end" 2> /dev/null)
+        ec=$(sed -n 's/^case=//p' "$STATE/tx/$tx/session_end" 2> /dev/null)
         [ "$ec" = boot ] || reasons+="the session's end case ${ec:-none}, want boot; "
         grep -qx before "$LASTF" || reasons+="the last write's file is not back; " ;;
     try-dec-requested)

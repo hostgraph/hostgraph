@@ -1043,21 +1043,26 @@ maximum duration above, and `try` says so.
     `confirm` prints the change it compared with.
   - **A leftover that keeps changing restorable files** makes every
     login older than the last change, so confirm refuses until it stops
-    (`--from-any` records `old`). The refusal names the process, the
-    path and both ways out, not "open a new one" (`docs/try.md`). Log
+    (`--from-any` records `old`). The refusal states facts: the process,
+    the path, the time, that a login made after its last write is
+    accepted, and what `--from-any` gives up; no advice to stop the
+    process, and not "open a new one" (`docs/try.md`). Log
     writers do not count, being record-only.
 - **The root still running** (a `loss` or `max` clock). Ending the
   root first, then confirming, would kill a running command (perhaps
   `apt` mid-dpkg) and confirm its half-done state. So:
-  - if the old shell is at its prompt (between a step's end and the
-    next typed line), `confirm` ends the root (SIGHUP, SIGKILL after
-    10 s), then confirms;
+  - if the old shell is idle, `confirm` ends the root (SIGHUP, SIGKILL
+    after 10 s), then confirms. Idle, by the kernel: no other process in
+    the session's cgroup has the shell's session id. bash's step marker
+    only adds the typed line to the message (`docs/try.md`);
   - if a typed command or CMD is running, `confirm` refuses and names
     it ("step 4 `apt full-upgrade` is still running in the old shell,
-    pid 2231"). `--wait` waits for that step (or CMD) to end, then ends
-    the root and confirms; the clock keeps running, so a hang still
-    rolls back at the deadline. `--end` ends the root now and confirms,
-    recorded as `ended_running`.
+    pid 2231"), or the processes. `--wait` waits for them to end, judges
+    the login again (a command that changed files makes it too old: a
+    new connection is asked for), then ends the root and confirms; the
+    clock keeps running, so a hang still rolls back at the deadline.
+    `--end` ends the root and those processes now and confirms, recorded
+    as `ended_running`.
 - **A console login** (no sshd ancestor, the controlling terminal a
   virtual or serial console: `/dev/ttyN`, `ttyS*`, `hvc*`) is refused
   unless `--from-any`, and is then recorded as `console`.
@@ -1533,8 +1538,10 @@ decisions by number.
   process must have started after the session's last recorded change
   (the maintainer's rule, after the second review), which also refuses
   multiplexed channels opened earlier, and its client address, read
-  from its socket, must not belong to the host. While the root still
-  runs, `confirm` ends an old shell at its prompt, but refuses one
+  from its socket, must not belong to the host. That judgment is made
+  last: after the root has ended and the health checks passed, right
+  before the decision (an earlier one only refuses sooner). While the
+  root still runs, `confirm` ends an idle old shell, but refuses one
   running a command unless `--wait` or `--end`. A console login counts only with `--from-any`,
   recorded as `console`. A shell with no sshd above it is refused, with
   the hint to run `ssh HOST hostgraph confirm TX`. `--from-any` is the

@@ -576,6 +576,8 @@ const Gen = struct {
             const ns = @as(i128, ms) * 1_000_000 - g.o.window_ns;
             thr = try statTime(g.a, @intCast(@divFloor(ns, 1_000_000_000)), @intCast(@mod(ns, 1_000_000_000)));
         };
+        // The last event itself (case 4 of the session's end), ns.
+        try g.print("LAST_NS={d}\n", .{if (m.has_final) 0 else (vmodel.parseTsMs(m.last_ts) orelse 0) * 1_000_000});
         try g.assign("CT_THR", thr, "\n");
         try g.print("CT_WIN_NS={d}\n", .{g.o.window_ns});
         var times: std.ArrayList(u8) = .empty;
@@ -647,8 +649,8 @@ const Gen = struct {
             \\# mtime (epoch, for touch), OMTS the mtime as `stat -c %y` prints it;
             \\# OTAT/OTMT/OTMTS the times to put back (directories: the earliest
             \\# record); OFLM the flag letters compared with the original. IINO IMNT
-            \\# IBT IGEN its identity; OEP where the session left it (judged by the
-            \\# end record, ENDREC_OBJS). FS 1 if its state at session end is recorded:
+            \\# IBT IGEN its identity; OEP where the session left it, OEA else where
+            \\# a step looks for it (judged by the end record, ENDREC_OBJS). FS 1 if its state at session end is recorded:
             \\# FK FMODE FUID FGID FSHA FSIZE FLINK FXAH (xattrs hash) FFLR FFL
             \\# FPROJ FMTS FCTS; FFLM the flag letters compared with it. ATEND 1 if
             \\# its last event is within the ctime window of the session's last
@@ -1038,7 +1040,8 @@ const Gen = struct {
         try g.assign("IGEN", gen, " ");
         // Where the session left it, for the end record (a session
         // without `final` events; ENDREC_OBJS).
-        try g.assign("OEP", if (!m.has_final and judged) model.endPath(m, i) orelse "" else "", "\n\t");
+        try g.assign("OEP", if (!m.has_final and judged) model.endPath(m, i) orelse "" else "", " ");
+        try g.assign("OEA", if (!m.has_final and judged) endrec.otherPath(m, g.p, i) orelse "" else "", "\n\t");
         // State at session end.
         if (ob.final) |f| {
             try g.w("FS=1 ");

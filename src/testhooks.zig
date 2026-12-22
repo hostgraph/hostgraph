@@ -19,6 +19,7 @@ pub const on: bool = @import("build_options").test_hooks;
 pub const options = [_]struct { opt: []const u8, cmds: []const u8 }{
     .{ .opt = "--test-apt-config", .cmds = "trace, begin, try; rollback" },
     .{ .opt = "--test-confirm-ms", .cmds = "try" },
+    .{ .opt = "--test-max-ms", .cmds = "try" },
     .{ .opt = "--test-crash-at", .cmds = "try (watcher-after-decision, after-marker), confirm (after-decision), rollback, recover" },
     .{ .opt = "--test-crash-mode", .cmds = "try, confirm, rollback" },
     .{ .opt = "--test-rollback-crash-at", .cmds = "try (the watcher's rollback)" },

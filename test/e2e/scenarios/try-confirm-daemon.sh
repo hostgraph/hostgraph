@@ -9,14 +9,15 @@
 # 2. The same daemon also writes a restorable file every second: that
 #    moves the last change, so a new connection is never newer than it:
 #    refused, twice, and the refusal names the daemon (the process still
-#    running, not the child that wrote and is gone), the path and the ways
-#    out, and does not advise a new connection. With the daemon stopped,
+#    running, not the child that wrote and is gone), the path and when a
+#    login is accepted, facts only: no advice to kill it or to open a new
+#    connection. With the daemon stopped,
 #    a fresh connection confirms.
 # 3. The other way out: --from-any confirms while the daemon runs,
 #    recorded as `old` or `close`; the daemon goes on.
 # 4. A daemon that writes once and idles: a login older than its write is
-#    refused, the text saying that a new connection confirms if the
-#    daemon has stopped changing files; a new one confirms while it runs.
+#    refused, the text saying that a login made after its last write is
+#    accepted; a new one confirms while it runs.
 source "$E2E/lib.sh"
 setup try-confirm-daemon
 [ "$(cat /proc/1/comm)" = systemd ] || skip "try needs systemd as PID 1"
@@ -78,7 +79,8 @@ for n in 1 2; do # a second new connection is refused too, as the refusal says
     rc=0; wait "$(cat "$TN_DIR/c2.$n.pid")" || rc=$?
     [ $rc = 2 ] || { cat "$TN_DIR/c2.$n.out"; die "2: confirm $n while the daemon writes a restorable file: exit $rc, want 2"; }
     grep -Eq "not newer than the last change \(step [0-9]+, [a-z]+ $G, .*\), which comes from sh, pid $DP, a process of the session that is still running" "$TN_DIR/c2.$n.out" || { cat "$TN_DIR/c2.$n.out"; die "2: refusal $n does not name the daemon (sh, pid $DP) and $G"; }
-    grep -q "A new connection confirms only if sh has stopped changing files; while it goes on, every new one is refused too. Then either stop it (kill $DP) and confirm from a new connection, or confirm with --from-any, which gives up the proof" "$TN_DIR/c2.$n.out" || { cat "$TN_DIR/c2.$n.out"; die "2: refusal $n does not name the ways out"; }
+    grep -q "A login made after its last write is accepted; while it goes on writing, none is. --from-any accepts this login, and gives up the proof" "$TN_DIR/c2.$n.out" || { cat "$TN_DIR/c2.$n.out"; die "2: refusal $n does not say when a login is accepted"; }
+    ! grep -Eq "kill|stop it" "$TN_DIR/c2.$n.out" || { cat "$TN_DIR/c2.$n.out"; die "2: refusal $n says to stop the process"; }
     ! grep -Eq "open a new (one|connection)" "$TN_DIR/c2.$n.out" || { cat "$TN_DIR/c2.$n.out"; die "2: refusal $n advises a new connection, which is refused too"; }
 done
 [ ! -e "$STATE/tx/$TX/decision" ] || die "2: decided by the refused confirm"
@@ -119,7 +121,7 @@ tn_wait 15 "4: no exit clock" grep -q '"type":"clock".*"source":"exit"' "$STATE/
 rc=0; wait "$(cat "$TN_DIR/c4.pid")" || rc=$?
 DP=$(cat "$S/daemon.pid")
 # Its write's child is gone; the daemon (now sleep) is its parent.
-[ $rc = 2 ] && grep -q "$G, .*, which comes from sleep, pid $DP, .*A new connection confirms only if sleep has stopped changing files" "$TN_DIR/c4.out" || { cat "$TN_DIR/c4.out"; die "4: confirm from the older login (exit $rc)"; }
+[ $rc = 2 ] && grep -q "$G, .*, which comes from sleep, pid $DP, .*A login made after its last write is accepted" "$TN_DIR/c4.out" || { cat "$TN_DIR/c4.out"; die "4: confirm from the older login (exit $rc)"; }
 kill -0 "$DP" || die "4: the daemon does not run any more"
 tn_ssh "$CF $TX" > "$S/c4b.out" 2>&1 || { cat "$S/c4b.out"; die "4: a new connection refused although the daemon wrote only once"; }
 kept 4 "$TX"

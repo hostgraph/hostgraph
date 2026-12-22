@@ -63,8 +63,9 @@ tx/<txid>/
                    change, every step's judgment (see The end record); a
                    standalone rollback.sh keeps its own next to the script,
                    `rollback.sh.end_record` (`rollback-to-N.sh.end_record`),
-                   and E in `rollback.sh.session_end`; both renamed to
-                   `....finished` when it ran to its end
+                   renamed to `....finished` after exit 0
+  session_end      a session without `final` events: its end E, recorded once
+                   by the first rollback that judged by it (see A partial end)
   completed        rollback transactions only: written by `rollback.sh --pending`
                    when it finished a rollback the binary did not (see Resuming)
   needs_person     rollback transactions only: a pending run (`rollback.sh
@@ -878,10 +879,12 @@ resume; `docs/try.md` -> How late a deadline rollback can be).
 `running` has no complete end, whatever `final` events its log holds
 (the supervisor died, or was killed, while writing them): rollback
 ignores them and judges the session by its end E (`docs/rollback.md` ->
-The session's end): `<rollback txdir>/session_end` (`case=stopped|boot`,
-`rt_ns`, `bt_ns`, `boot`; synced before the first action, read by
-`rollback.sh --pending`) and the rollback's meta.json `session_end:
-{case, at, boot}` (`case` also `finals` or `last_event`).
+The session's end): `<session txdir>/session_end`
+(`case=stopped|boot|last_event`, `rt_ns`, `bt_ns`, `boot`), created once
+(a synced temp, `link`, the directory synced) by the first run that judges
+by it, the binary or `rollback.sh`, before it judges, and read by every
+later one. The rollback's meta.json says which E it judged by:
+`session_end: {case, at, boot}` (`case` also `finals`).
 
 `hostgraph rollback TX` is itself a transaction (phase 2, D3) in the same
 state dir, with the same files (`debs/` and `members/` included, D24),
@@ -994,9 +997,10 @@ null when the record does not say), and `clock` as in a session.
 (`docs/rollback.md` -> The session's end): written once, before the
 rollback's first change and its pending marker (a temp name, synced,
 renamed, the directory synced), and never again; a resume, a boot part
-and `rollback.sh --pending` read it. `key=value` lines first: `v=1`,
+and `rollback.sh --pending` read it, and so does a rerun to the same
+target after exit 4, which writes a copy into its own transaction. `key=value` lines first: `v=1`,
 `steps` and `objs` (the plan's step and object counts: a record for
-another plan is refused, never replaced), `taken_by` (`hostgraph` or
+another plan is refused at a resume, never replaced), `taken_by` (`hostgraph` or
 `rollback.sh`), `at_ns` (when, CLOCK_REALTIME ns), `case` (E's case:
 `stopped`, `boot`, `last_event`), `ms` (how long the pass that took
 it ran; missing in a record from before the field, and from a
@@ -1016,6 +1020,9 @@ cut file is refused):
   flags rollback compares as `lsattr` letters (`-`: not read), the
   project id (empty: not read). Content is its size and mtime (the
   window it covers is the rollback's own run).
+- `l`: the same, and it changed after the session's last event, before E
+  in a later boot (`case=boot`): counted as the session's, and listed in
+  the report.
 - `c`: changed at or after the session's end: why (`end` after E, `last`
   after the last event, `at_end` cannot be told from the session's own
   last change, `running` a process of the session that the stop could

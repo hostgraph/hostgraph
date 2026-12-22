@@ -6,7 +6,9 @@
 //! `local`, `console`, `none`). With the session's root still running:
 //! at its prompt, the root is ended first; a command running refuses,
 //! unless `--wait` (for that step's end) or `--end` (now, recorded as
-//! `ended_running`).
+//! `ended_running`). The judgment that counts comes last: once the root
+//! has ended and the health checks have passed, right before the
+//! decision; the one at the start only refuses sooner.
 //!
 //! Exactly one of `confirmed` and the deadline's rollback wins: the
 //! decision file (decision.zig), created by one exclusive operation and
@@ -23,6 +25,7 @@ const login = @import("../try/login.zig");
 const keepalive = @import("../try/keepalive.zig");
 const units = @import("../try/units.zig");
 const decision = @import("../try/decision.zig");
+const leftovers = @import("../rollback/leftovers.zig");
 const sockdiag = @import("../linux/sockdiag.zig");
 const control = @import("../supervisor/control.zig");
 const tools = @import("../net/tools.zig");
@@ -33,6 +36,7 @@ const Value = jsonread.Value;
 const event = @import("../events/event.zig");
 const checks = @import("../try/checks.zig");
 const pathclass = @import("../pathclass.zig");
+const txmod = @import("../tx/tx.zig");
 
 const EXIT_OK = 0;
 const EXIT_ERROR = 1;
@@ -42,6 +46,8 @@ const EXIT_REFUSED = 2;
 const WINDOW_NS: u64 = 20 * std.time.ns_per_ms;
 /// Ending a root at its prompt: SIGHUP, SIGKILL after this.
 const END_KILL_MS: u64 = 10_000;
+/// How long the last judgment waits for the session's end to be written.
+const END_LOG_MS: u64 = 5_000;
 /// How long it waits for the watcher to end on its own.
 const WATCHER_END_MS: u64 = 10_000;
 
@@ -267,6 +273,69 @@ fn lastChange(a: std.mem.Allocator, txdir: []const u8) Change {
     return best;
 }
 
+/// The login `p` against the session's last change (D15), now.
+const Judged = struct {
+    chg: Change,
+    /// The change and the connection's start on CLOCK_BOOTTIME.
+    chg_boot: u64,
+    start_boot: u64,
+    order: login.Order,
+    /// "step 4, write /etc/x".
+    what: []const u8,
+
+    fn kind(j: Judged) []const u8 {
+        return if (j.order == .older) "old" else "close";
+    }
+};
+
+fn judge(a: std.mem.Allocator, txdir: []const u8, p: login.Proc) Judged {
+    const chg = lastChange(a, txdir);
+    // Through this moment's pair of clock readings.
+    const wall = sys.clockRealtime();
+    const boot = watch.bootNs();
+    const ago: i128 = @as(i128, wall.sec) * std.time.ns_per_s + wall.nsec - chg.wall_ns;
+    const chg_boot: u64 = if (chg.wall_ns == 0) 0 else if (ago <= 0) boot else boot -| @as(u64, @intCast(ago));
+    const start_boot = login.ticksToNs(p.start_ticks);
+    return .{
+        .chg = chg,
+        .chg_boot = chg_boot,
+        .start_boot = start_boot,
+        .order = if (chg.wall_ns == 0) .newer else login.order(start_boot, chg_boot, WINDOW_NS),
+        .what = std.fmt.allocPrint(a, "step {d}, {s}{s}{s}", .{ chg.step, chg.op, if (chg.what.len > 0) " " else "", chg.what }) catch chg.op,
+    };
+}
+
+/// Until what the session did up to now is in its log, for a judgment by
+/// it: its last events reach the file within the group commit's interval,
+/// and with nothing of it left running its end (which finds what others
+/// changed in the risk zone) writes the last ones: up to `END_LOG_MS`.
+fn logSettled(a: std.mem.Allocator, txid: []const u8, txdir: []const u8) void {
+    const p = std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return;
+    var waited: u64 = 0;
+    while (true) : (waited += 100) {
+        var interval: u64 = 50;
+        if (view.readAll(a, p, 64 << 20)) |b| if (jsonread.parse(a, b)) |m| {
+            if (m.get("supervisor")) |s| if (Value.int(s.get("fsync_interval_ms"))) |x| {
+                interval = @intCast(@max(0, x));
+            };
+            if (Value.str(m.get("status"))) |st| if (!txmod.Tx.openStatus(st)) return;
+        } else |_| {} else |_| {}
+        const enough = if (leftovers.populated(a, txid) orelse false) interval + 150 else @max(interval + 150, END_LOG_MS);
+        if (waited >= enough) return;
+        sleepMs(100);
+    }
+}
+
+/// When the deadline rolls it back: "13:05:38 UTC (in 211 s)". The root's
+/// exit keeps the earliest start (clock.zig), so the deadline stays.
+fn deadlineText(a: std.mem.Allocator, st: watch.State) []const u8 {
+    const dl = st.clock.deadline() orelse return "its deadline";
+    var db: [32]u8 = undefined;
+    const nw = sys.clockRealtime();
+    const left: i128 = @as(i128, dl) - @as(i128, watch.bootNs());
+    return std.fmt.allocPrint(a, "{s} (in {d} s)", .{ hms(&db, @as(i128, nw.sec) * std.time.ns_per_s + nw.nsec + left), @max(0, @divFloor(left, std.time.ns_per_s)) }) catch "its deadline";
+}
+
 /// The process of the session, still running, that the last change comes
 /// from: the one that made it or its nearest living ancestor. Not the
 /// session's root `root` (a shell at its prompt changes nothing more; a
@@ -326,11 +395,107 @@ fn isShell(recs: []const Value) bool {
     return Value.boolean(ar.get("shell"));
 }
 
-/// What runs while the session's root does: the shell's typed line, or
-/// CMD (step 0 when no step names it). Null: a shell at its prompt.
-fn runningNow(a: std.mem.Allocator, txdir: []const u8, recs: []const Value) ?Running {
-    if (runningStep(a, txdir)) |r| return r;
-    return if (isShell(recs)) null else .{ .step = 0, .line = "the command" };
+/// What keeps the session's root from being idle. The kernel says it: a
+/// shell is idle only if no other process in the session's cgroup has its
+/// session id (a daemon that called setsid has left). bash's step marker
+/// adds the typed line; a line open with no process beside the shell is a
+/// loop of builtins, running too. A root that is no shell is CMD itself.
+const Busy = struct {
+    step: ?Running = null,
+    cmd: bool = false,
+    procs: []const login.Proc = &.{},
+
+    fn any(b: Busy) bool {
+        return b.cmd or b.step != null or b.procs.len > 0;
+    }
+
+    /// "step 4 `apt full-upgrade`", "the command", "sleep (pid 812), cat
+    /// (pid 813)": the processes when no line names them.
+    fn name(b: Busy, a: std.mem.Allocator) []const u8 {
+        if (b.step) |r| return std.fmt.allocPrint(a, "step {d} `{s}`", .{ r.step, r.line }) catch "a command";
+        if (b.cmd) return "the command";
+        return procNames(a, b.procs);
+    }
+
+    /// Whether the change (its step, and the pids that made it) is its.
+    fn made(b: Busy, chg: Change) bool {
+        if (b.cmd) return true;
+        if (b.step) |r| if (r.step == chg.step) return true;
+        for (b.procs) |p| for (chg.by) |pid| if (pid == @as(i32, @intCast(p.pid))) return true;
+        return false;
+    }
+};
+
+fn procNames(a: std.mem.Allocator, procs: []const login.Proc) []const u8 {
+    var o: std.ArrayList(u8) = .empty;
+    for (procs, 0..) |p, i| {
+        if (i == 5) {
+            o.print(a, " and {d} more", .{procs.len - 5}) catch {};
+            break;
+        }
+        o.print(a, "{s}{s} (pid {d})", .{ if (i > 0) ", " else "", p.comm, p.pid }) catch {};
+    }
+    return o.items;
+}
+
+fn statOf(a: std.mem.Allocator, pid: i32) ?login.Proc {
+    var pb: [48]u8 = undefined;
+    var sb: [1024]u8 = undefined;
+    const b = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}), &sb) catch return null;
+    var p = login.parseStat(b) orelse return null;
+    p.comm = a.dupe(u8, p.comm) catch return null;
+    return p;
+}
+
+/// The other processes in the session's cgroup with session id `sid`.
+fn withSid(a: std.mem.Allocator, txid: []const u8, root: i32, sid: i32) []const login.Proc {
+    var o: std.ArrayList(login.Proc) = .empty;
+    for (leftovers.list(a, txid)) |x| {
+        if (x.pid == root) continue;
+        const p = statOf(a, x.pid) orelse continue;
+        if (p.sid != sid or p.state == 'Z') continue;
+        o.append(a, p) catch break;
+    }
+    return o.items;
+}
+
+fn busyNow(a: std.mem.Allocator, txid: []const u8, txdir: []const u8, recs: []const Value, root: i32) Busy {
+    var b: Busy = .{ .step = runningStep(a, txdir), .cmd = !isShell(recs) };
+    const r = statOf(a, root) orelse return b;
+    b.procs = withSid(a, txid, root, r.sid);
+    // A prompt's own helpers (PROMPT_COMMAND) come and go: what is still
+    // there a moment later counts.
+    if (b.procs.len > 0 and b.step == null and !b.cmd) {
+        sleepMs(300);
+        var o: std.ArrayList(login.Proc) = .empty;
+        for (withSid(a, txid, root, r.sid)) |p| for (b.procs) |q| if (p.pid == q.pid and p.start_ticks == q.start_ticks) {
+            o.append(a, p) catch {};
+        };
+        b.procs = o.items;
+        b.step = runningStep(a, txdir);
+    }
+    return b;
+}
+
+/// `--end`: what still runs with the old shell's session id once the root
+/// is gone (an sh may die and leave its command): SIGTERM, SIGKILL after
+/// END_KILL_MS, each through a pidfd whose process is still the
+/// session's. What is left then is returned.
+fn endProcs(a: std.mem.Allocator, txid: []const u8, root: i32, sid: i32) []const login.Proc {
+    var waited: u64 = 0;
+    while (true) : (waited += 100) {
+        const left = withSid(a, txid, root, sid);
+        if (left.len == 0 or waited >= END_KILL_MS + 5_000) return left;
+        if (waited == 0 or waited >= END_KILL_MS) for (left) |p| {
+            const fd = sys.pidfdOpen(@intCast(p.pid)) catch continue;
+            defer sys.close(fd);
+            var b: [4096]u8 = undefined;
+            const of = control.sessionOf(@intCast(p.pid), &b) orelse continue;
+            if (!std.mem.eql(u8, of, txid)) continue;
+            sys.pidfdSendSignal(fd, if (waited == 0) sys.SIGTERM else sys.SIGKILL) catch {};
+        };
+        sleepMs(100);
+    }
 }
 
 /// Local time of a wall-clock instant, HH:MM:SS (UTC when no zone).
@@ -449,36 +614,34 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     var kind: []const u8 = "new";
     var addr: []const u8 = "";
     var proc: ?login.Proc = null;
-    const chg = lastChange(a, txdir);
-    const now_wall = sys.clockRealtime();
-    const now_boot = watch.bootNs();
-    const now_wall_ns: i128 = @as(i128, now_wall.sec) * std.time.ns_per_s + now_wall.nsec;
+    // For the record: the change the login was judged against.
+    var chg: Change = .{};
     var cb: [32]u8 = undefined;
     if (login.perConnection(self_chain)) |k| {
         const p = self_chain[k];
         proc = p;
-        const start_boot = login.ticksToNs(p.start_ticks);
-        // The change in CLOCK_BOOTTIME, through this moment's pair of readings.
-        const ago: i128 = now_wall_ns - chg.wall_ns;
-        const chg_boot: u64 = if (chg.wall_ns == 0) 0 else if (ago <= 0) now_boot else now_boot -| @as(u64, @intCast(ago));
         if (st.login) |l| if (l.pid == p.pid and l.start_ticks == p.start_ticks) if (!o.from_any)
             return refuse("this is the SSH connection that ran the try: confirm from a new one", .{});
-        const ord = if (chg.wall_ns == 0) login.Order.newer else login.order(start_boot, chg_boot, WINDOW_NS);
-        if (ord != .newer) {
+        // The early judgment: it only refuses sooner. A login too old now
+        // cannot become newer; the one that counts is right before the
+        // decision, below.
+        const j = judge(a, txdir, p);
+        chg = j.chg;
+        if (j.order != .newer) {
             if (!o.from_any) {
-                var w: std.ArrayList(u8) = .empty;
-                w.print(a, "step {d}, {s}", .{ chg.step, chg.op }) catch {};
-                if (chg.what.len > 0) w.print(a, " {s}", .{chg.what}) catch {};
-                // The command still running made it: it has its own refusal,
-                // never the advice to kill it (dpkg in the middle of an
-                // upgrade), and waiting does not make this login newer.
-                if (!st.root_exited) if (runningNow(a, txdir, recs)) |r| if (r.step == 0 or r.step == chg.step)
-                    if (login.runningRefusal(a, w.items, hms(&cb, chg.wall_ns), r.step, r.line, rootPid(a, txdir))) |msg| return refuse("{s}", .{msg});
-                if (stillRunning(a, m.tx, rootPid(a, txdir), chg.by, chg_boot)) |lp|
-                    if (login.leftoverRefusal(a, w.items, hms(&cb, chg.wall_ns), lp.comm, @intCast(lp.pid))) |msg| return refuse("{s}", .{msg});
-                return refuse("{s}", .{login.orderRefusal(a, ord, w.items, hms(&cb, chg.wall_ns), start_boot, chg_boot) orelse "this SSH connection is not newer than the last change: open a new one"});
+                // What runs in the old shell made it: it has its own
+                // refusal, and waiting does not make this login newer.
+                if (!st.root_exited) {
+                    const root = rootPid(a, txdir);
+                    const bz = busyNow(a, m.tx, txdir, recs, root);
+                    if (bz.any() and bz.made(chg))
+                        if (login.runningRefusal(a, j.what, hms(&cb, chg.wall_ns), bz.name(a), root)) |msg| return refuse("{s}", .{msg});
+                }
+                if (stillRunning(a, m.tx, rootPid(a, txdir), chg.by, j.chg_boot)) |lp|
+                    if (login.leftoverRefusal(a, j.what, hms(&cb, chg.wall_ns), lp.comm, @intCast(lp.pid))) |msg| return refuse("{s}", .{msg});
+                return refuse("{s}", .{login.orderRefusal(a, j.order, j.what, hms(&cb, chg.wall_ns), j.start_boot, j.chg_boot) orelse "this SSH connection is not newer than the last change: open a new one"});
             }
-            kind = if (ord == .older) "old" else "close";
+            kind = j.kind();
         }
         if (peerOf(a, p.pid)) |pr| {
             addr = pr.addr;
@@ -514,28 +677,37 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         const root = rootPid(a, txdir);
         if (root <= 0) return refuse("{s}/meta.json names no root process yet; nothing was confirmed", .{txdir});
         const shell = isShell(recs);
-        if (runningNow(a, txdir, recs)) |r| {
+        const sid: i32 = if (statOf(a, root)) |r| r.sid else 0;
+        const bz = busyNow(a, m.tx, txdir, recs, root);
+        if (bz.any()) {
             if (o.wait) {
-                sys.stderrPrint("hostgraph: waiting for step {d} `{s}` to end (the clock keeps running)\n", .{ r.step, r.line });
-                while (runningStep(a, txdir) != null and !rootExited(a, txdir)) {
+                sys.stderrPrint("hostgraph: waiting for {s} to end (the clock keeps running)\n", .{bz.name(a)});
+                while (!rootExited(a, txdir) and (!shell or busyNow(a, m.tx, txdir, recs, root).any())) {
                     recs = record.readAll(a, txdir) catch recs;
                     if (tooLateMsg(a, txid, txdir)) |msg| return refuse("{s}", .{msg});
-                    if (!shell) break;
                     sleepMs(500);
                 }
-                if (!shell) while (!rootExited(a, txdir)) {
-                    recs = record.readAll(a, txdir) catch recs;
-                    if (tooLateMsg(a, txid, txdir)) |msg| return refuse("{s}", .{msg});
-                    sleepMs(500);
+                // Again before the root is ended: what ran may have changed
+                // something after this login, and an idle shell need not
+                // end for that refusal.
+                if (proc) |p| if (!o.from_any and !rootExited(a, txdir)) {
+                    logSettled(a, m.tx, txdir);
+                    const j = judge(a, txdir, p);
+                    if (j.order != .newer)
+                        return refuse("{s}", .{login.waitedRefusal(a, j.what, hms(&cb, j.chg.wall_ns)) orelse "this SSH connection is not newer than the last change any more"});
                 };
             } else if (o.end) {
                 ended_running = true;
-            } else return refuse("step {d} `{s}` is still running in the old shell, pid {d}: --wait waits for it, --end ends it now", .{ r.step, r.line, root });
+            } else return refuse("{s} is still running in the old shell, pid {d}: --wait waits for it, --end ends it now", .{ bz.name(a), root });
         }
         if (!rootExited(a, txdir)) {
             if (!endRoot(a, txdir, txid, root))
                 return refuse("the session's root (pid {d}) did not end; nothing was confirmed", .{root});
             ended_root = root;
+        }
+        if (ended_running and sid != 0) {
+            const left = endProcs(a, m.tx, root, sid);
+            if (left.len > 0) sys.stderrPrint("hostgraph: --end: still running, although killed: {s}\n", .{procNames(a, left)});
         }
     }
 
@@ -549,16 +721,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         checks.recordAll(a, txdir, .confirm, rs);
         for (rs) |r| if (r.notice) |n| sys.stderrPrint("hostgraph: {s}\n", .{n});
         if (checks.firstFailure(a, rs)) |why| {
-            // When the rollback comes: the deadline of the clock that runs
-            // (the root's exit keeps the earliest start, clock.zig).
-            var db: [32]u8 = undefined;
-            const when: []const u8 = if (st.clock.deadline()) |dl| blk: {
-                const nb = watch.bootNs();
-                const nw = sys.clockRealtime();
-                const left: i128 = @as(i128, dl) - @as(i128, nb);
-                const at = @as(i128, nw.sec) * std.time.ns_per_s + nw.nsec + left;
-                break :blk std.fmt.allocPrint(a, "{s} (in {d} s)", .{ hms(&db, at), @max(0, @divFloor(left, std.time.ns_per_s)) }) catch "at its deadline";
-            } else "at its deadline";
+            const when = deadlineText(a, st);
             // Or sooner: the watcher's runs of the failing check, N in a
             // row roll it back (this run does not count).
             const name = checks.firstFailingName(rs).?;
@@ -571,6 +734,26 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         const names = l.config.names(a) catch &.{};
         sys.stderrPrint("hostgraph: checks: {s}: passed.\n", .{std.mem.join(a, ", ", names) catch ""});
     };
+
+    // D15, the judgment that counts, as late as it can be: what changed
+    // something until now (a command ended by --end, a shell as it exited,
+    // a daemon while a check ran) makes this login too old.
+    logSettled(a, m.tx, txdir);
+    if (proc) |p| {
+        const j = judge(a, txdir, p);
+        if (j.order != .newer) {
+            if (!o.from_any) {
+                if (tooLateMsg(a, txid, txdir)) |msg| return refuse("{s}", .{msg});
+                const from = if (stillRunning(a, m.tx, rootPid(a, txdir), j.chg.by, j.chg_boot)) |lp|
+                    std.fmt.allocPrint(a, "{s}, pid {d}", .{ lp.comm, lp.pid }) catch ""
+                else
+                    "";
+                return refuse("{s}", .{login.lateRefusal(a, j.what, hms(&cb, j.chg.wall_ns), ended_root, from, deadlineText(a, st)) orelse "nothing was confirmed: the session has ended, and this SSH connection is not newer than its last change: confirm from a new connection"});
+            }
+            kind = j.kind();
+        }
+        chg = j.chg;
+    } else chg = lastChange(a, txdir);
 
     // The decision: one exclusive, durable operation; nothing acts before it.
     switch (decision.take(a, txdir, .confirmed, "confirm") catch |e|

@@ -676,7 +676,7 @@ ok = (m.get("session_end") or {}).get("case") == "boot" and (m.get("unattended")
 sys.exit(0 if ok else 1)
 EOF
         recover_log "$B1" | grep -q "was armed in an earlier boot and not confirmed: rollback" || { echo "B1: recover did not start the try's rollback"; bad=1; }
-        recover_log "$B1" | grep -q "its end is .* (the session's boot is over: the start of the first later boot this rollback ran in)" || { echo "B1: the report does not name E (case boot)"; bad=1; }
+        recover_log "$B1" | grep -q "its end is .* (the session's boot is over: the start of the first later boot a rollback ran in)" || { echo "B1: the report does not name E (case boot)"; bad=1; }
         ;;
     mask)
         ssh_back

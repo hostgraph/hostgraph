@@ -5,7 +5,8 @@
 //! write the record, change. It is read only to continue that same
 //! rollback (a resumed run, a later boot, `rollback.sh --pending`), and
 //! never built later: a rollback that has changed something without one
-//! is refused.
+//! is refused. A rerun to the same target after an incomplete rollback
+//! (exit 4) is a later run of the same rollback, and reads it too.
 //!
 //! Judged: for every object a step compares "as the session left it", its
 //! ctime against E (cases 2 and 3) or the session's last event (case 4).
@@ -66,6 +67,9 @@ pub const State = struct {
     /// The flags rollback compares (live.FLAGS_MODIFIABLE; null: not read).
     flags: ?u32 = null,
     projid: ?u32 = null,
+    /// E is a later boot's start (case 3) and it changed after the
+    /// session's last event: counted as the session's, and listed.
+    late: bool = false,
 };
 
 pub const Verdict = union(enum) {
@@ -115,6 +119,24 @@ pub fn judged(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan) ![]b
         else => {},
     };
     return out;
+}
+
+/// Where a step judges object `o`, when that is not where the log says
+/// the session left it (`endPath`): the object is looked for there too. A
+/// last rename that was logged and never ran (the machine or the
+/// supervisor died before the syscall, or it failed) left the object at
+/// its old name, which is the path of the step that puts it back.
+pub fn otherPath(m: *const model.Model, p: planmod.Plan, o: u32) ?[]const u8 {
+    const end = model.endPath(m, o) orelse "";
+    for (p.steps) |s| {
+        const here = switch (s.kind) {
+            .restore, .remove => s.obj == o,
+            .replace, .move => s.displaces == o,
+            else => false,
+        };
+        if (here and !std.mem.eql(u8, s.path, end)) return s.path;
+    }
+    return null;
 }
 
 /// Whether a rollback's log holds an action: any event but the stop of
@@ -262,7 +284,7 @@ pub fn format(a: std.mem.Allocator, r: Record) ![]u8 {
         switch (v) {
             .state => |s| {
                 if (std.mem.findAny(u8, s.kind, "|\n") != null) return error.BadField;
-                try o.print(a, "{d}|s|{s}|{d}|{d}|{d}|{d}|{s}|{s}|", .{ i, s.kind, s.mode, s.uid, s.gid, s.size, try statTime(a, s.mtime.sec, s.mtime.nsec), s.xah orelse "" });
+                try o.print(a, "{d}|{s}|{s}|{d}|{d}|{d}|{d}|{s}|{s}|", .{ i, if (s.late) "l" else "s", s.kind, s.mode, s.uid, s.gid, s.size, try statTime(a, s.mtime.sec, s.mtime.nsec), s.xah orelse "" });
                 if (s.flags) |f| try o.appendSlice(a, try letters(a, f)) else try o.append(a, '-');
                 try o.append(a, '|');
                 if (s.projid) |pj| try o.print(a, "{d}", .{pj});
@@ -330,7 +352,7 @@ pub fn parse(a: std.mem.Allocator, body: []const u8, steps: usize, objs: usize, 
         const o = std.fmt.parseInt(usize, f.next().?, 10) catch return error.Bad;
         if (o >= objs) return error.Bad;
         const tag = f.next() orelse return error.Bad;
-        if (std.mem.eql(u8, tag, "s")) {
+        if (std.mem.eql(u8, tag, "s") or std.mem.eql(u8, tag, "l")) {
             const kind = f.next() orelse return error.Bad;
             const mode = std.fmt.parseInt(u32, f.next() orelse return error.Bad, 10) catch return error.Bad;
             const uid = std.fmt.parseInt(u32, f.next() orelse return error.Bad, 10) catch return error.Bad;
@@ -352,6 +374,7 @@ pub fn parse(a: std.mem.Allocator, body: []const u8, steps: usize, objs: usize, 
                 .xah = if (xah.len > 0) xah else null,
                 .flags = if (std.mem.eql(u8, fl, "-")) null else (fromLetters(fl) orelse return error.Bad),
                 .projid = if (pj.len == 0) null else (std.fmt.parseInt(u32, pj, 10) catch return error.Bad),
+                .late = tag[0] == 'l',
             } };
         } else if (std.mem.eql(u8, tag, "c")) {
             const why = std.meta.stringToEnum(Why, f.next() orelse return error.Bad) orelse return error.Bad;

@@ -36,6 +36,10 @@
 #      --pending: the same record, not a second one; then `completed`
 #   14 a rollback to a checkpoint without its record: the way out names
 #      the checkpoint and the state dir, in the binary and the script
+#   15 the session's last rename was logged and never happened (it failed;
+#      a crash before the syscall is the same): the file is judged where
+#      it is, and goes back, by the binary and the script
+#   16 leg 13 with an unattended rollback: by hand it stays unattended
 # Across a real reboot (case 3): the crash test's end-record modes
 # (test/crash/node.sh).
 source "$E2E/lib.sh"
@@ -286,7 +290,8 @@ echo "8: a session with final events: resumed without a record"
 
 # -- 9: rollback.sh stops the session's processes first
 # w.py FILE: writes on through a file opened in the session, and once more
-# when it is told to stop.
+# when it is told to stop. Every 2 ms: a dry run, which stops nothing,
+# always finds a write between its judgment and its check of the step.
 cat > "$S/w.py" <<'PY'
 import signal, sys, time
 f = open(sys.argv[1], "a")
@@ -294,7 +299,7 @@ def bye(*_):
     f.write("bye"); f.flush(); sys.exit(0)
 signal.signal(signal.SIGTERM, bye)
 while True:
-    f.write("x"); f.flush(); time.sleep(0.2)
+    f.write("x"); f.flush(); time.sleep(0.002)
 PY
 writer() { # NAME: a session that left w.py writing to t/a, crashed
     D=$S/$1; rm -rf "$D"; mkdir -p "$D/t"
@@ -311,12 +316,13 @@ writer nine
 rc=0; sh "$STATE/tx/$TX/rollback.sh" --dry-run > "$S/nine.dry" 2>&1 || rc=$?
 cat "$S/nine.dry"
 [ $rc = 0 ] && grep -q "still in its cgroup, stopped first by a run: .*(python3)" "$S/nine.dry" || die "9: dry run (exit $rc)"
+grep -q "^dry run: 1 to do, 0 already done, 0 conflicts" "$S/nine.dry" || die "9: the dry run's end"
 grep -q python3 <(ps -o comm= -p "$(tr '\n' ',' < "/sys/fs/cgroup/hostgraph/$TX/cgroup.procs" | sed 's/,$//')") || die "9: the dry run stopped it"
 rc=0; sh "$STATE/tx/$TX/rollback.sh" > "$S/nine.out" 2>&1 || rc=$?
 cat "$S/nine.out"
 [ $rc = 0 ] && ! grep -q SKIPPED "$S/nine.out" || die "9: rollback.sh exit $rc"
-grep -q "its end is .*: this rollback emptied the session's cgroup" "$S/nine.out" || die "9: E is not the stop"
-grep -qx "case=stopped" "$STATE/tx/$TX/rollback.sh.end_record.finished" && grep -qx "case=stopped" "$STATE/tx/$TX/rollback.sh.session_end.finished" || die "9: E in its files"
+grep -q "its end is .*: a rollback emptied the session's cgroup" "$S/nine.out" || die "9: E is not the stop"
+grep -qx "case=stopped" "$STATE/tx/$TX/rollback.sh.end_record.finished" && grep -qx "case=stopped" "$STATE/tx/$TX/session_end" || die "9: E in its files"
 back 9
 rc=0; rb "$TX" > "$S/nine.rb" 2>&1 || rc=$?
 cat "$S/nine.rb"
@@ -393,7 +399,7 @@ SH
 chmod 755 "$S"/bin12/*
 midway() {
     session "$1" A
-    rc=0; rb "$TX" --test-crash-at after-stop > "$S/$1.out" 2>&1 || rc=$?
+    rc=0; rb "$TX" ${MW:-} --test-crash-at after-stop > "$S/$1.out" 2>&1 || rc=$?
     [ $rc = 137 ] || { cat "$S/$1.out"; die "$1: not killed at after-stop (exit $rc)"; }
     RID=$(newest_rb); RX=$STATE/tx/$RID
     [ ! -e "$RX/end_record" ] && grep -Eq '"planned": ?false' "$RX/meta.json" || die "$1: the rollback has planned"
@@ -447,3 +453,34 @@ rc=0; sh "$RX/rollback.sh" --pending "$PENDING/$RID" > "$S/fourteen.b" 2>&1 || r
 cat "$S/fourteen.b"
 [ $rc = 2 ] && grep -q "'hostgraph rollback --state-dir $STATE ${TX##*-} --to 1 --force' finishes it" "$S/fourteen.b" || die "14: the way out (script), exit $rc"
 echo "14: a rollback to a checkpoint without its record: the way out names the checkpoint"
+
+# -- 15: a last rename that never happened
+norename() { # NAME
+    D=$S/$1; rm -rf "$D"; mkdir -p "$D/t"; echo orig > "$D/t/a"
+    STATE=$S/state/$1; export STATE
+    "$HG_BIN" trace --state-dir "$STATE" -- sh -c "echo new > $D/t/a; setpriv --reuid 65534 --clear-groups python3 -c 'import os; os.rename(\"$D/t/a\", \"$D/t/b\")'; sleep 1; sleep 3" > "$D/trace.out" 2>&1 &
+    local sup=$! i
+    for i in $(seq 100); do grep -q PermissionError "$D/trace.out" && break; sleep 0.1; done
+    sleep 0.5; kill -9 $sup; wait $sup 2> /dev/null || true; sleep 4
+    TX=$(hg_newtx)
+    grep -q "\"op\":\"rename\".*$D/t/b" "$STATE/tx/$TX/events.jsonl" || die "$1: the rename was not logged"
+    [ -e "$D/t/a" ] && [ ! -e "$D/t/b" ] || die "$1: the rename happened"
+}
+norename fifteen
+rb "$TX" --script > /dev/null
+rc=0; sh "$STATE/tx/$TX/rollback.sh" > "$S/fifteen.sh" 2>&1 || rc=$?
+cat "$S/fifteen.sh"
+[ $rc = 0 ] && [ "$(cat "$D/t/a")" = orig ] || die "15: rollback.sh exit $rc"
+norename fifteenb
+rc=0; rb "$TX" > "$S/fifteen.rb" 2>&1 || rc=$?
+cat "$S/fifteen.rb"
+[ $rc = 0 ] && [ "$(cat "$D/t/a")" = orig ] || die "15: rollback exit $rc"
+echo "15: a rename logged but never done: the file judged where it is, put back"
+
+# -- 16: unattended, continued by its script by hand
+MW="--unattended expired" midway sixteen
+rc=0; sh "$RX/rollback.sh" > "$S/sixteen.res" 2>&1 || rc=$?
+cat "$S/sixteen.res"
+[ $rc = 0 ] && grep -q "^unattended: as the interrupted rollback started (access objects forced)" "$S/sixteen.res" || die "16: exit $rc"
+[ "$(cat "$D/t/a")" = orig ] && [ -f "$RX/completed" ] || die "16: not rolled back"
+echo "16: an unattended rollback continued by hand stays unattended"

@@ -208,6 +208,9 @@ pub const Run = struct {
     /// ctimes are compared with (clock steps applied); null: no `final`
     /// events and no such E, the last event is (case 4).
     end_ns: ?i64 = null,
+    /// Case 4 as recorded: the last event's instant on this boot's clock
+    /// (null: `m.last_ts` as it is).
+    last_ns: ?i64 = null,
     /// The conflict for a change after it ("changed after the session's
     /// end (TS: what set it)").
     end_conflict: []const u8 = "changed after the session's end",
@@ -704,14 +707,15 @@ pub const Run = struct {
     }
 
     fn judgeEnd(r: *Run, o: u32) Error!endrec.Verdict {
-        const p = model.endPath(r.m, o) orelse return .missing;
-        {
+        for ([2]?[]const u8{ model.endPath(r.m, o), endrec.otherPath(r.m, r.p, o) }) |at| {
+            const p = at orelse continue;
             const st = r.host.lookupMeta(p) catch |e| switch (e) {
-                error.Symlink, error.Unreadable => return .missing,
+                error.Symlink, error.Unreadable => continue,
                 else => return e,
-            } orelse return .missing;
-            if (!r.holds(.{ .live = .{ .st = st, .path = p } }, o)) return .missing;
+            } orelse continue;
+            if (!r.holds(.{ .live = .{ .st = st, .path = p } }, o)) continue;
             if (r.endChanged(st.ctime, o)) |why| return .{ .changed = .{ .why = why, .ctime = st.ctime } };
+            const by_boot = if (r.end_rec) |e| e.case == .boot else false;
             var xah: ?[]const u8 = null;
             if (st.xattrs) |xs| {
                 const h = try event.xattrsHash(r.a, xs);
@@ -727,8 +731,10 @@ pub const Run = struct {
                 .xah = xah,
                 .flags = if (st.flags) |f| f & live.FLAGS_MODIFIABLE else null,
                 .projid = if (st.fsx) |fx| fx.projid else null,
+                .late = by_boot and clearlyAfter(st.ctime, r.m.last_ts, r.ctime_window_ns),
             } };
         }
+        return .missing;
     }
 
     /// The time rule, used once per object by decideEnd: why a ctime is
@@ -741,12 +747,18 @@ pub const Run = struct {
             if (!changedSinceNs(ctime, e, r.ctime_window_ns)) return null;
             return if (running) .provisional else .end;
         }
-        if (!changedSince(ctime, r.m.last_ts, r.ctime_window_ns)) return null;
+        if (!r.sinceLast(ctime)) return null;
         if (running) return .provisional;
         // Its own last change was about the session's last event: the two
         // cannot be told apart.
         if (atEnd(r.last_ts_of[o], r.m.last_ts, r.ctime_window_ns)) return .at_end;
         return .last;
+    }
+
+    /// Case 4: a ctime at or after the session's last event.
+    fn sinceLast(r: *const Run, ctime: event.Time) bool {
+        if (r.last_ns) |l| return changedSinceNs(ctime, l, r.ctime_window_ns);
+        return changedSince(ctime, r.m.last_ts, r.ctime_window_ns);
     }
 
     /// The record as written to `end_record` (the rollback's, or one it
@@ -816,7 +828,7 @@ pub const Run = struct {
                 return try r.changedAfter(.{ .live = x }, "changed after the session's end; its times are kept");
             return "";
         }
-        if (changedSince(x.st.ctime, r.m.last_ts, r.ctime_window_ns))
+        if (r.sinceLast(x.st.ctime))
             return try r.changedAfter(.{ .live = x }, "changed at or after the session's last event; its times are kept");
         return "";
     }
@@ -2704,6 +2716,12 @@ fn changedSince(ctime: event.Time, last_ts: []const u8, window_ns: i64) bool {
     const last_ms = vmodel.parseTsMs(last_ts) orelse return true;
     const c = ctime.sec * 1_000_000_000 + @as(i64, ctime.nsec);
     return c >= last_ms * 1_000_000 - window_ns;
+}
+
+/// A ctime past the window after the session's last event: not its own.
+fn clearlyAfter(ctime: event.Time, last_ts: []const u8, window_ns: i64) bool {
+    const last_ms = vmodel.parseTsMs(last_ts) orelse return false;
+    return ctime.sec * 1_000_000_000 + @as(i64, ctime.nsec) > last_ms * 1_000_000 + window_ns;
 }
 
 /// A ctime clearly before `end_ns`: earlier than the coarse clock's

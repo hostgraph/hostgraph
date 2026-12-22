@@ -43,7 +43,7 @@ cat "$S/sh.out"
 [ $rc = 1 ] || die "1: rollback.sh exit $rc, want 1"
 grep -q "the session's processes could not be stopped: $P (python3): .*not started, nothing was changed" "$S/sh.out" || die "1: not said"
 [ "$(cat "$S/a")" = new ] || die "1: something was changed"
-[ ! -e "$STATE/tx/$TX/rollback.sh.end_record" ] && [ ! -e "$STATE/tx/$TX/rollback.sh.session_end" ] || die "1: a record was written"
+[ ! -e "$STATE/tx/$TX/rollback.sh.end_record" ] && [ ! -e "$STATE/tx/$TX/session_end" ] || die "1: a record was written"
 echo "1: rollback.sh does not start"
 
 rc=0; timeout 60 "$HG_BIN" rollback --state-dir "$STATE" "$TX" --unattended expired > "$S/rb.out" 2>&1 || rc=$?

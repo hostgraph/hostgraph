@@ -11,6 +11,10 @@ pub const Proc = struct {
     pid: u32,
     ppid: u32,
     comm: []const u8,
+    /// Field 3: `Z` is a zombie.
+    state: u8 = '?',
+    /// Field 6: the session id.
+    sid: i32 = 0,
     /// argv joined with spaces (the process title sshd sets).
     title: []const u8 = "",
     /// Field 22: clock ticks since boot (CLOCK_BOOTTIME on 5.3 and later).
@@ -32,8 +36,12 @@ pub fn parseStat(body: []const u8) ?Proc {
     var ppid: u32 = 0;
     var tty: u32 = 0;
     var start: u64 = 0;
+    var state: u8 = '?';
+    var sid: i32 = 0;
     while (it.next()) |t| : (f += 1) {
         switch (f) {
+            3 => state = t[0],
+            6 => sid = std.fmt.parseInt(i32, t, 10) catch return null,
             4 => ppid = std.fmt.parseInt(u32, t, 10) catch return null,
             7 => tty = @bitCast(std.fmt.parseInt(i32, t, 10) catch return null),
             22 => {
@@ -44,7 +52,7 @@ pub fn parseStat(body: []const u8) ?Proc {
         }
     }
     if (f != 22) return null;
-    return .{ .pid = pid, .ppid = ppid, .comm = body[lp + 1 .. rp], .start_ticks = start, .tty_nr = tty };
+    return .{ .pid = pid, .ppid = ppid, .comm = body[lp + 1 .. rp], .start_ticks = start, .tty_nr = tty, .state = state, .sid = sid };
 }
 
 fn isSshd(p: Proc) bool {
@@ -126,30 +134,53 @@ pub fn orderRefusal(a: std.mem.Allocator, o: Order, what: []const u8, at: []cons
 }
 
 /// `confirm`'s refusal when the last change comes from a process of the
-/// session that still runs: "open a new connection" alone would be false
-/// advice, a new one is refused too as long as it keeps changing files.
-/// Whether it still does is not known here (a daemon may write once at
-/// its start), so the text says on what it depends.
-/// `what` and `at` as for `orderRefusal`.
+/// session that still runs. Facts only: what it is, what it changed and
+/// when, when a login is accepted, what --from-any gives up. Never what
+/// to do with the process: it may be a daemon, or dpkg in the middle of
+/// an upgrade. `what` and `at` as for `orderRefusal`.
 pub fn leftoverRefusal(a: std.mem.Allocator, what: []const u8, at: []const u8, comm: []const u8, pid: i32) ?[]const u8 {
-    return std.fmt.allocPrint(a, "this SSH connection is not newer than the last change ({s}, {s}), which comes from {s}, pid {d}, a process of the session that is still running. A new connection confirms only if {s} has stopped changing files; while it goes on, every new one is refused too. Then either stop it (kill {d}) and confirm from a new connection, or confirm with --from-any, which gives up the proof that a login still works after the last change and leaves {s} running", .{ what, at, comm, pid, comm, pid, comm }) catch null;
+    return std.fmt.allocPrint(a, "this SSH connection is not newer than the last change ({s}, {s}), which comes from {s}, pid {d}, a process of the session that is still running. A login made after its last write is accepted; while it goes on writing, none is. --from-any accepts this login, and gives up the proof that a login still works after the last change", .{ what, at, comm, pid }) catch null;
 }
 
-/// The refusal when the last change was made by the command still running
-/// in the old shell (`step` 0: CMD). It is not to be killed, and once it
-/// has ended this login is still the older one: a new one confirms.
-pub fn runningRefusal(a: std.mem.Allocator, what: []const u8, at: []const u8, step: u64, line: []const u8, root: i32) ?[]const u8 {
-    const name = if (step == 0) line else std.fmt.allocPrint(a, "step {d} `{s}`", .{ step, line }) catch return null;
-    return std.fmt.allocPrint(a, "this SSH connection is not newer than the last change ({s}, {s}), and {s} is still running in the old shell, pid {d}: let it finish, then confirm from a new connection (the clock keeps running). From this one: --from-any --wait confirms once it has ended, --from-any --end ends it now; both give up the proof that a login still works after the last change", .{ what, at, name, root }) catch null;
+/// The same when the old shell is not idle and what runs in it (`busy`:
+/// "step 4 `apt full-upgrade`", "dpkg (pid 812)") made the change.
+pub fn runningRefusal(a: std.mem.Allocator, what: []const u8, at: []const u8, busy: []const u8, root: i32) ?[]const u8 {
+    return std.fmt.allocPrint(a, "this SSH connection is not newer than the last change ({s}, {s}), and {s} is still running in the old shell, pid {d}: let it finish, then confirm from a new connection (the clock keeps running). --from-any accepts this login (with --wait once it has ended, with --end by ending it now), and gives up the proof that a login still works after the last change", .{ what, at, busy, root }) catch null;
 }
 
-test runningRefusal {
+/// `confirm --wait`: the command changed something while it ran, so the
+/// login is older than the last change now.
+pub fn waitedRefusal(a: std.mem.Allocator, what: []const u8, at: []const u8) ?[]const u8 {
+    return std.fmt.allocPrint(a, "what ran in the old shell has ended, and it changed something while this login waited ({s}, {s}): this SSH connection is not newer than the last change any more. Nothing was ended or confirmed (the clock keeps running): confirm from a new connection", .{ what, at }) catch null;
+}
+
+/// `confirm`'s last judgment, right before the decision: something
+/// changed after this login was made. The old shell has ended (`ended`:
+/// this confirm ended it, that pid); `from`: a process of the session
+/// that made the change and still runs; `when`: when the deadline rolls
+/// it back.
+pub fn lateRefusal(a: std.mem.Allocator, what: []const u8, at: []const u8, ended: ?i32, from: []const u8, when: []const u8) ?[]const u8 {
+    const by = if (ended) |r| std.fmt.allocPrint(a, " (this confirm ended its root, pid {d})", .{r}) catch return null else "";
+    const who = if (from.len > 0) std.fmt.allocPrint(a, ", which comes from {s}, a process of the session that is still running (a login made after its last write is accepted)", .{from}) catch return null else "";
+    return std.fmt.allocPrint(a, "nothing was confirmed: the session has ended{s}, and its last change ({s}, {s}){s} is not older than this SSH connection, which proves nothing about it. It is rolled back at {s} unless confirmed: confirm from a new connection", .{ by, what, at, who, when }) catch null;
+}
+
+test "refusals: a running process is never to be killed" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectEqualStrings(
-        "this SSH connection is not newer than the last change (step 4, write /etc/x, 07:01:27 UTC), and step 4 `apt full-upgrade` is still running in the old shell, pid 2231: let it finish, then confirm from a new connection (the clock keeps running). From this one: --from-any --wait confirms once it has ended, --from-any --end ends it now; both give up the proof that a login still works after the last change",
-        runningRefusal(arena.allocator(), "step 4, write /etc/x", "07:01:27 UTC", 4, "apt full-upgrade", 2231).?,
-    );
+    const a = arena.allocator();
+    const all = [_][]const u8{
+        leftoverRefusal(a, "step 1, write /etc/x", "07:01:27 UTC", "sh", 812).?,
+        runningRefusal(a, "step 4, write /etc/x", "07:01:27 UTC", "step 4 `apt full-upgrade`", 2231).?,
+        waitedRefusal(a, "step 4, write /etc/x", "07:01:27 UTC").?,
+        lateRefusal(a, "step 4, write /etc/x", "07:01:27 UTC", 2231, "sh, pid 812", "07:05:00 UTC (in 211 s)").?,
+        lateRefusal(a, "step 4, write /etc/x", "07:01:27 UTC", null, "", "07:05:00 UTC (in 211 s)").?,
+    };
+    for (all) |t| {
+        try std.testing.expect(std.mem.find(u8, t, "/etc/x, 07:01:27 UTC") != null);
+        try std.testing.expect(std.mem.find(u8, t, "kill") == null and std.mem.find(u8, t, "stop it") == null);
+    }
+    try std.testing.expect(std.mem.find(u8, all[0], "which comes from sh, pid 812, a process of the session that is still running") != null);
 }
 
 /// Who made a change, by the log: the pid that made it, then its
@@ -180,15 +211,6 @@ test ancestry {
     try m.put(a, 30, 50);
     try std.testing.expectEqualSlices(i32, &.{ 50, 40, 30 }, ancestry(a, 50, &m));
     try std.testing.expectEqual(@as(usize, 0), ancestry(a, 0, &m).len);
-}
-
-test leftoverRefusal {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    try std.testing.expectEqualStrings(
-        "this SSH connection is not newer than the last change (step 1, write /etc/x, 07:01:27 UTC), which comes from sh, pid 812, a process of the session that is still running. A new connection confirms only if sh has stopped changing files; while it goes on, every new one is refused too. Then either stop it (kill 812) and confirm from a new connection, or confirm with --from-any, which gives up the proof that a login still works after the last change and leaves sh running",
-        leftoverRefusal(arena.allocator(), "step 1, write /etc/x", "07:01:27 UTC", "sh", 812).?,
-    );
 }
 
 pub const CLK_TCK: u64 = 100;

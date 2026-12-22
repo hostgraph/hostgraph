@@ -154,6 +154,11 @@ pub fn mainTry(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             i += 1;
             if (i >= args.len) die("--test-rollback-crash-wait FILE", .{});
             o.test_rollback_wait = std.mem.span(args[i]);
+        } else if (std.mem.eql(u8, a, "--test-max-ms")) {
+            @import("../testhooks.zig").check(a);
+            i += 1;
+            if (i >= args.len) die("--test-max-ms needs a number", .{});
+            o.max_ms = std.fmt.parseInt(u64, std.mem.span(args[i]), 10) catch die("--test-max-ms: not a number", .{});
         } else if (std.mem.eql(u8, a, "--test-confirm-ms")) {
             // A deadline under 30 s, for the race between confirm and it.
             @import("../testhooks.zig").check(a);

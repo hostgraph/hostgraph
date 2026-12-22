@@ -3,8 +3,9 @@
 ## Phase
 
 Phase 3: steps 1–6 are done and accepted. Step 7 (crash tests) is built
-and waits for its full run; everything in front of it is committed: the
-/run login paths, D15 as one rule, and the end record's decided rule.
+and waits for its full run. In front of it: the session's end E and
+`confirm`'s rules; what is known about the end moves into one file per
+session (decided, `docs/notes.md` -> The session's end in one file).
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -13,28 +14,26 @@ where it is. This clone has no remote: never add one or push.
 - Phases 1 and 2 and phase 3 steps 1–6 as documented (`docs/events.md`,
   `docs/rollback.md`, `docs/path-classes.md`, `docs/try.md`). Test
   hooks only in `-Dtest-hooks` builds (`src/testhooks.zig`).
-- **The end record belongs to one rollback** (`docs/rollback.md` -> The
-  session's end, `docs/events.md` -> The end record,
-  `src/rollback/endrec.zig`): stop the session's processes, judge, write
-  the record, change; read only to continue that rollback, by the binary
-  or its script. A rollback that changed something without one is
-  refused. `rollback.sh` by hand works in the same order. Every rollback
-  writes its own `rollback.sh` before its marker names it.
-  `rb-end-record` (14 legs; leg 8: a session with `final` events resumes
-  without a record), `rb-unkillable`.
-- `confirm` names what stands behind the last change: a leftover process
-  or the command still running (`docs/try.md`).
+- **E is a fact about the session**: one file in its
+  transaction directory, created once by the first run that judges by it,
+  binary or `rollback.sh`; the end record (`src/rollback/endrec.zig`) is
+  the rollback's (`docs/rollback.md` -> The session's end; its replacement
+  is decided, `docs/notes.md` -> The session's end in one file). `rb-session-end`, `rb-end-record`.
+- **A run that changed nothing leaves no marker** (`settle`
+  in `src/cmd/rollback.zig`, decided by the rollback's log); unattended,
+  a machine's error is retried (exit 5). `rb-marker-unchanged`.
+- `confirm`: a shell is idle by the kernel's session id;
+  refusals state facts; `--end` ends what it names; the login is judged
+  last, right before the decision (`docs/try.md`). `try-confirm-idle`,
+  `try-confirm-late`.
 - The runner compares the host's ssh.service and ssh.socket around every
   scenario (`test/e2e/hostunits.sh`, `host-ssh-allowed`: empty).
 - Step 7 harness: `test/crash/node.sh`, `rollback-crash.sh`
   (`CRASH_STEP7`, `CRASH_MAXCOPY`).
-- Verified on the dev loop with this tree: `rb-end-record`,
-  `rb-unkillable`, `rb-script`, `rb-pending-stops`, `rb-checkpoint`,
-  `rb-leftover-resume`, `rb-recover-live`, `recover-bin`,
-  `try-confirm-running`, `try-confirm-daemon`, each on at least one
-  machine. The other `rb-*` and `try-*` scenarios passed just before the
-  second review's fixes. The last green matrix is at e5c688e
-  (`docs/notes.md`).
+- Verified with this tree: all 92 `rb-*`, `try-*`,
+  `recover*` and `pkg-fetch*` scenarios pass, each on one machine (30 on
+  hg-sandbox, 31 on hg-deb13, 31 on hg-u24 with 6.8), leak checks clean;
+  the unit tests pass. Not the matrix: its last green run is at e5c688e.
 
 ## Does not work
 
@@ -45,9 +44,15 @@ Limits; `docs/try.md` -> Limits.
   `--no-units` lists them without doing them (3b, step 16a).
 - An interrupted v0.1.0-alpha.1 rollback of a crashed session is refused
   (exit 2) and finished with alpha.1's binary (release notes).
-- `confirm --wait` compares the login with the last change before it
-  waits, not after; an `external` change is dated by the file's ctime now
-  (`docs/notes.md` -> Known gaps, `confirm`).
+- The fourth review's findings 2 to 8 (`docs/notes.md`): they wait for
+  the one-file design.
+- With a process of the session still running, somebody's edit of a file
+  the session changed can be overwritten, by the first run without a word
+  if that process keeps logging, by `--skip-conflicts` otherwise; and a
+  session that set a kernel parameter is refused (exit 3) though nobody
+  changed anything (`docs/notes.md`).
+- An `external` change is dated by the file's ctime now (`docs/notes.md`
+  -> Known gaps, `confirm`).
 - An armed `try` at boot without a working binary is not rolled back
   (accepted for 3a, design review before v0.2.0).
 - The ssh check's no-IPv6 path is verified only by a unit test (Q3,
@@ -65,14 +70,22 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-Nothing uncommitted. Not run at this state: the full matrix, hg-u24 on
-5.15, `test/boot/end-record.sh`, step 7. `docs/releases/v0.2.0.md` lists
-the skipped second step under Known problems; it moves to Fixes once the
+Nothing half-written. The one-file design is decided and not begun; the
+fourth review's findings 2 to 8 wait for it.
+Not run at this state: the full matrix, anything on 5.15,
+`test/boot/end-record.sh`, step 7. `docs/releases/v0.2.0.md` lists the
+skipped second step under Known problems; it moves to Fixes once the
 matrix is green. The review transcript (`docs/phases/`) is due at step
 7's final commit.
 
 ## Next
 
+0. `confirm` refuses when the session's log is not complete; a deferral's
+   reason goes to the journal once, then every 5 minutes. Then the
+   one-file design: L and the file for objects, binary and script; the old
+   files go; units, kernel parameters and network at L; the generator;
+   findings 6 to 8 (7 on btrfs). Each from a scenario that fails first.
+   Then `/code-review high` since e5c688e and the commit.
 1. `test/remote.sh all` from `/home/dev/hg-matrix` detached at the
    commit (do not move that worktree while a run uses it); then the
    release note entry to Fixes.
@@ -86,9 +99,6 @@ matrix is green. The review transcript (`docs/phases/`) is due at step
 
 ## Questions
 
-- `confirm --wait`: judge the login again after the wait (then a command
-  that changes files to its end always needs a new connection), or keep
-  it as it is (D15)?
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
