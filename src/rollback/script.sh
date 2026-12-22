@@ -1601,6 +1601,8 @@ ss_empty() { # TENTHS: wait until the cgroup is empty (or gone)
 		sleep 0.1
 	done
 }
+# SS_DONE: 1 stopped; 2 a dry run that found some to stop (3: with the
+# session's end on record, so what is left is judged all the same).
 SS_CG= SS_DONE=0
 stop_session() {
 	[ "$HAS_FINAL" = 0 ] || return 0
@@ -1617,6 +1619,8 @@ stop_session() {
 		say "the session's supervisor died; still in its cgroup, stopped first by a run:$_ss_l; judged below as if they were stopped now"
 		SS_DONE=2
 		judge before
+		# An end on record stands: judged by it, as after the stop.
+		[ -z "$ES_E" ] || SS_DONE=3
 		return 0
 	fi
 	# dpkg or apt running outside the session refuses the rollback: before
@@ -3700,9 +3704,10 @@ dpkg_busy() {
 		grep -q " $_db_k " /proc/locks && return 0
 		# btrfs: st_dev is the subvolume's anonymous device, /proc/locks
 		# names the superblock's. A POSIX lock on the same inode number
-		# counts (a false alarm only delays the rollback).
-		[ "$(stat -f -c %T -- "$DB_BUSY" 2>/dev/null)" = btrfs ] &&
-			grep -q "^[0-9]*: POSIX .* [0-9a-f]*:[0-9a-f]*:$2 " /proc/locks && return 0
+		# counts (a false alarm only delays the rollback), its holder too.
+		[ "$(stat -f -c %T -- "$DB_BUSY" 2>/dev/null)" = btrfs ] || continue
+		DB_PID=$(sed -n "s/^[0-9]*: POSIX *[A-Z]* *[A-Z]* *\([0-9]*\) [0-9a-f]*:[0-9a-f]*:$2 .*/\1/p" /proc/locks | head -n 1)
+		[ -z "$DB_PID" ] || return 0
 	done
 	return 1
 }

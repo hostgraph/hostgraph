@@ -267,7 +267,7 @@ pub fn save(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: [*:0]const u8) ?[]con
         sys.fsync(fd) catch return "cannot sync the snapshot";
     }
     sys.renameat(dirfd, tmp, dirfd, name) catch return "cannot write the snapshot";
-    sys.fsync(dirfd) catch {};
+    sys.fsync(dirfd) catch return "cannot sync the snapshot";
     return null;
 }
 

@@ -215,8 +215,10 @@ pub fn save(gpa: std.mem.Allocator, dirfd: sys.fd_t, tag: []const u8) Result {
         r.err = "cannot write the snapshot";
         return r;
     };
-    sys.fsync(netfd) catch {};
-    sys.fsync(dirfd) catch {};
+    for ([_]sys.fd_t{ netfd, dirfd }) |d| sys.fsync(d) catch {
+        r.err = "cannot sync the snapshot";
+        return r;
+    };
     return r;
 }
 

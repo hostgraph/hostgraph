@@ -3007,22 +3007,18 @@ fn onNewDev(lg: *exec.Log) void {
 /// Before the first change of this run (a file, a link):
 /// the boot split's `stepped` mark, this boot (R2: a boot in which a file
 /// changed did not start from the restored files).
-fn onFirstChange(lg: *exec.Log) void {
+fn onFirstChange(lg: *exec.Log) bool {
     releaseOutput(lg.a);
-    markStepped(@ptrCast(@alignCast(lg.ctx.?)));
-}
-
-fn onReinstall(ctx: ?*anyopaque) void {
-    markStepped(@ptrCast(@alignCast(ctx.?)));
-}
-
-fn markStepped(mw: *MetaW) void {
-    if (mw.stepped) return;
-    mw.stepped = true;
+    const mw: *MetaW = @ptrCast(@alignCast(lg.ctx.?));
+    if (mw.stepped) return true;
     var tb: [24]u8 = undefined;
-    const body = bootsplit.formatMark(mw.a, .{ .boot = mw.boot_id, .by = "hostgraph" }, nowTs(&tb)) catch return;
-    if (!writeTxFile(mw.a, mw.state_dir, mw.rtx.id, "stepped", body))
-        sys.stderrPrint("hostgraph: cannot write {s}/stepped (errno {d}); a boot part would not know that a file changed in this boot\n", .{ mw.rtx.dir, sys.last_errno });
+    const body = bootsplit.formatMark(mw.a, .{ .boot = mw.boot_id, .by = "hostgraph" }, nowTs(&tb)) catch return false;
+    if (!writeTxFile(mw.a, mw.state_dir, mw.rtx.id, "stepped", body)) {
+        sys.stderrPrint("hostgraph: cannot write {s}/stepped durably (errno {d}): a boot part would not know that a file changed in this boot; no file is changed\n", .{ mw.rtx.dir, sys.last_errno });
+        return false;
+    }
+    mw.stepped = true;
+    return true;
 }
 
 fn readMark(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, name: []const u8) ?bootsplit.BootMark {
@@ -3972,7 +3968,8 @@ fn parseTestSsh(x: []const u8) ?pathclass.TestSsh {
 }
 
 /// A small file in a rollback's transaction directory, durable (temp
-/// name, fsync, rename, fsync of the directory).
+/// name, fsync, rename, fsync of the directory). False: not written, or
+/// it may be gone after a crash.
 fn writeTxFile(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, name: []const u8, body: []const u8) bool {
     const dz = std.fmt.allocPrintSentinel(a, "{s}/tx/{s}", .{ state_dir, rid }, 0) catch return false;
     const dfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return false;
@@ -3986,7 +3983,7 @@ fn writeTxFile(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, nam
         sys.fsync(fd) catch return false;
     }
     sys.renameat(dfd, tmp, dfd, nz) catch return false;
-    sys.fsync(dfd) catch {};
+    sys.fsync(dfd) catch return false;
     return true;
 }
 
@@ -4069,21 +4066,9 @@ fn writeAttempt(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, x:
 }
 
 fn writeNeedsPerson(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, code: u8) bool {
-    const dz = std.fmt.allocPrintSentinel(a, "{s}/tx/{s}", .{ state_dir, rid }, 0) catch return false;
-    const dfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return false;
-    defer sys.close(dfd);
-    const now = sys.clockRealtime();
     var tb: [24]u8 = undefined;
-    const body = std.fmt.allocPrint(a, "v=1\nby=hostgraph\nexit_code={d}\nat={s}\n", .{ code, json.formatTs(&tb, now.sec, now.nsec) }) catch return false;
-    const fd = sys.openat(dfd, ".needs_person.tmp", sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return false;
-    {
-        defer sys.close(fd);
-        sys.writeAll(fd, body) catch return false;
-        sys.fsync(fd) catch return false;
-    }
-    sys.renameat(dfd, ".needs_person.tmp", dfd, "needs_person") catch return false;
-    sys.fsync(dfd) catch {};
-    return true;
+    const body = std.fmt.allocPrint(a, "v=1\nby=hostgraph\nexit_code={d}\nat={s}\n", .{ code, nowTs(&tb) }) catch return false;
+    return writeTxFile(a, state_dir, rid, "needs_person", body);
 }
 
 fn removeMarker(a: std.mem.Allocator, rid: []const u8) void {

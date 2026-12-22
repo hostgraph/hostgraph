@@ -4156,7 +4156,8 @@ The fourth review (changes since e5c688e, uncommitted, with E in the
 session's directory and `confirm`'s rule from the kernel) found nine. The
 table in `docs/rollback.md` did not cover them, which stopped for a design
 answer. Fixed since: 1 and 9 on their own, 2 to 5 by the one-file design
-(what they read wrong no longer exists); 6 to 8 are open.
+(what they read wrong no longer exists), 6 to 8 with scenarios that fail
+without the fix (`rb-dry-end`, `rb-stop-dpkg` on btrfs, `rb-sync-fail`).
 "Seen": shown by a throwaway scenario on hg-deb13 or hg-sandbox; the
 others are read in the code.
 
@@ -4182,7 +4183,12 @@ others are read in the code.
 7. On btrfs `rollback.sh` does not see that the holder of dpkg's lock is
    the session's own process, and refuses instead of stopping it.
 8. `writeTxFile` ignores a failed directory fsync, so a rollback can
-   change files with an end record that is not durable.
+   change files with an end record that is not durable. Since the one-file
+   design it writes the marks of the boot split and `needs_person`: a
+   rollback whose `stepped` is not durable now stops before its first
+   change; the snapshots of units, parameters and network say so too.
+   `decision.follow` still ignores it, on purpose: a `try` whose decision
+   cannot be synced again must still be rolled back.
 9. After a stop, when `end_record` or the marker cannot be written, the
    command says "nothing was changed" and leaves the pending marker: the
    next boot runs the rollback unasked. Fixed as a property, in one

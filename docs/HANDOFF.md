@@ -51,7 +51,6 @@ Limits; `docs/try.md` -> Limits.
   `--no-units` lists them without doing them (3b, step 16a).
 - An interrupted v0.1.0-alpha.1 rollback of a crashed session is refused
   (exit 2) and finished with alpha.1's binary (release notes).
-- The fourth review's findings 6 to 8 (`docs/notes.md`).
 - Somebody else's edit, made while the session's command runs, to an
   object the session changed counts as the session's (`docs/rollback.md`
   -> Limits). `rollback.sh` saves nothing it overwrites, and a file over
@@ -77,9 +76,6 @@ Limits; `docs/try.md` -> Limits.
 
 In the working tree, uncommitted, built and passed once on one machine:
 
-- findings 6 to 8 of the fourth review: `rollback.sh`'s dry run with E on
-  record (`rb-dry-end`), dpkg's lock on btrfs (`rb-stop-dpkg`), failed
-  syncs (`rb-sync-fail`);
 - `--skip-conflicts` and `--force` run whatever they can, of any kind
   (`rb-skip-only`);
 - created objects' identities at the command's end and at L (`rb-left`,

@@ -2677,8 +2677,9 @@ pub const Log = struct {
     on_new_dev: ?*const fn (*Log) void = null,
     /// Called once, before the first event of a change to the host (a
     /// file, a link, a directory; not rb_done, identities, finals or
-    /// commands): the boot split's `stepped` mark (R2).
-    on_first_change: ?*const fn (*Log) void = null,
+    /// commands): the boot split's `stepped` mark (R2). False: it could not
+    /// be made durable, and nothing is changed.
+    on_first_change: ?*const fn (*Log) bool = null,
     changed: bool = false,
     ctx: ?*anyopaque = null,
 
@@ -2851,8 +2852,8 @@ pub const Log = struct {
 
     fn emit(l: *Log, e: event.Event, sync: bool) Error!void {
         if (!l.changed and isChange(e.op)) {
+            if (l.on_first_change) |f| if (!f(l)) return error.Log;
             l.changed = true;
-            if (l.on_first_change) |f| f(l);
         }
         _ = l.w.append(e, sync) catch return error.Log;
     }
