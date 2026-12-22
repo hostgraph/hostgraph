@@ -88,6 +88,10 @@ tools() {
 	has getfattr && has setfattr && HAVE_XA=1
 	HAVE_FL=0
 	has lsattr && has chattr && HAVE_FL=1
+	# uutils' `sync FILE` calls sync(), which reports no error; its -f
+	# (syncfs) does. GNU's `sync FILE` is an fsync.
+	SYNC_F=
+	case $(sync --version 2> /dev/null) in *uutils*) SYNC_F=-f ;; esac
 	# Times are compared as `stat -c %y` prints them, to the nanosecond.
 	# A stat that cannot print nanoseconds is never used to compare
 	# times: directory times are then left alone.
@@ -2346,21 +2350,25 @@ settimes() {
 	return 0
 }
 
-# syncp PATH...: the files' and directories' data and metadata on disk.
+# syncp PATH...: the files' and directories' data and metadata on disk;
+# 1 when the machine says they are not.
 # uutils' sync (0.10) rejects names that are not UTF-8 (so does its
 # mkfifo): such a path is synced from inside its directory under a plain
-# name ("." for a directory itself), or else everything is synced.
+# name ("." for a directory itself), or else everything is synced (its
+# errors are not reported).
 syncp() {
-	sync -- "$@" 2>/dev/null && return 0
+	[ $# -gt 0 ] || return 0
+	sync $SYNC_F -- "$@" 2>/dev/null && return 0
 	for _sy in "$@"; do
 		if [ -d "$_sy" ] && [ ! -L "$_sy" ]; then
-			(cd -- "$_sy" && sync -- .) 2>/dev/null && continue
+			(cd -- "$_sy" && sync $SYNC_F -- .) 2>/dev/null && continue
+			return 1
 		else
-			(cd -- "${_sy%/*}/" && sync -- "${_sy##*/}") 2>/dev/null && continue
+			(cd -- "${_sy%/*}/" && sync $SYNC_F -- "${_sy##*/}") 2>/dev/null && continue
+			case ${_sy##*/} in *[!\ -~]*) sync ;; *) return 1 ;; esac
 		fi
-		sync
-		return
 	done
+	return 0
 }
 
 rm_temp() { [ -d "$1" ] && [ ! -L "$1" ] && rmdir -- "$1" 2>/dev/null || rm -f -- "$1" 2>/dev/null; }
@@ -2598,15 +2606,15 @@ act_exchange() {
 		# 1, the first rename done; 2, the second too).
 		if [ "$_ax_s" = 0 ]; then
 			mv -T -- "$P" "$XT" || { ACT_ERR="exchange $P <-> $F: failed"; return 1; }
-			syncp "$_ax_d1"
+			syncp "$_ax_d1" || { ACT_ERR="sync $_ax_d1: failed; what was at $P is at $XT (run it again)"; return 1; }
 		fi
 		if [ "$_ax_s" != 2 ]; then
 			mv -T -- "$F" "$P" || { ACT_ERR="exchange $P <-> $F: failed; what was at $P is at $XT (run it again)"; return 1; }
-			syncp "$_ax_d1" "$_ax_d2"
+			syncp "$_ax_d1" "$_ax_d2" || { ACT_ERR="sync $_ax_d1: failed; what goes to $F is at $XT (run it again)"; return 1; }
 		fi
 		mv -T -- "$XT" "$F" || { ACT_ERR="exchange $P <-> $F: failed; what goes to $F is at $XT (run it again)"; return 1; }
 	fi
-	syncp "$_ax_d1" "$_ax_d2"
+	syncp "$_ax_d1" "$_ax_d2" || { ACT_ERR="sync $_ax_d1: failed (run it again)"; return 1; }
 	_ax_dir=0
 	ob "$O"
 	[ "$OK" = dir ] && _ax_dir=1
@@ -2795,7 +2803,7 @@ flush() {
 			q_rename || flush_fail "$_fl"
 			_fl=$((_fl + 1))
 		done
-		q_dirs_sync
+		q_dirs_sync || SYNC_BAD=1
 	else
 		# A group failed: each entry on its own, in order (redoing what
 		# the groups did is harmless).
@@ -3230,7 +3238,7 @@ main() {
 	tools
 	# The session's boot: active states and /run compare only within it.
 	RTX_DIR=
-	BOOT_CHANGED=0 U_BAD= U_STARTED= SC_BAD= NET_BAD= UNATT=0 PKG_LEFT=
+	BOOT_CHANGED=0 SYNC_BAD= U_BAD= U_STARTED= SC_BAD= NET_BAD= UNATT=0 PKG_LEFT=
 	_m_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || _m_boot=
 	{ [ -n "$S_BOOT" ] && [ "$_m_boot" = "$S_BOOT" ]; } || BOOT_CHANGED=1
 	# The session's saved originals: next to the script (or where BLOBS
@@ -3385,9 +3393,10 @@ main() {
 	if [ $DRY = 1 ]; then net_check all; else net_check conflicts; fi
 	# Kernel parameters: conflicts stop the rollback as a file's do.
 	if [ $DRY = 1 ]; then sysctl_check all; else sysctl_check conflicts; fi
-	# Nothing but conflicts: no reason to run, unless a unit is to do.
+	# Nothing but conflicts: no reason to run, unless a unit is to do or
+	# a rollback goes on (it ends with them, as the binary's: exit 4).
 	if [ $DRY = 1 ] || { [ $_m_conf -gt 0 ] && [ $MODE = stop ]; } ||
-		{ [ $_m_todo = 0 ] && ! { [ $_m_conf -gt 0 ] && units_todo; }; }; then
+		{ [ $_m_todo = 0 ] && ! { [ $_m_conf -gt 0 ] && { [ -n "$RTX_DIR" ] || units_todo; }; }; }; then
 		_m_n=0
 		while [ $_m_n -lt "$NSTEPS" ]; do
 			eval "_m_v=\$V_$_m_n"
@@ -3458,9 +3467,21 @@ main() {
 	# (trusted), else checked again against the host first. DEV: a step
 	# went otherwise than pass 1 decided; every later one is checked again.
 	OVERLAY=0
-	clean_temps
 	blobs_check
 	if [ $AT_BOOT = 0 ]; then
+		# The mark of a change comes before anything is acted on, units
+		# and network included (at boot nothing comes before the files).
+		_m_n=0
+		while [ -n "$RTX_DIR" ] && [ $STEPPED = 0 ] && [ $_m_n -lt "$NSTEPS" ]; do
+			eval "_m_v=\$V_$_m_n"
+			case $_m_v in ready | forced)
+				load $_m_n
+				case $K in times | keep) ;; *) mark_stepped ;; esac
+				;;
+			esac
+			_m_n=$((_m_n + 1))
+		done
+		clean_temps
 		# Units the session started (and disables): before any file step.
 		units_run pre
 		# The network and the net.* keys: after the unit stops, before
@@ -3468,6 +3489,8 @@ main() {
 		# access). At boot none of them (R3).
 		net_run
 		sysctl_run net
+	else
+		clean_temps
 	fi
 	RAN=0 RANF=0 ALREADY=0 SKIPPED=0 _m_n=0 DEV=0 KLAST=
 	while [ $_m_n -lt "$NSTEPS" ]; do
@@ -3570,6 +3593,10 @@ main() {
 	# temps and directories are synced as they go. A rerun after a crash
 	# checks every step again.
 	sync
+	if [ -n "$SYNC_BAD" ]; then
+		say "stopped: the machine could not write changed directories to disk; run it again to go on"
+		exit 1
+	fi
 	CUR=
 
 	verify
@@ -4430,9 +4457,21 @@ mark_stepped() {
 	[ "$STEPPED" = 1 ] && return 0
 	STEPPED=1
 	[ -n "${RTX_DIR:-}" ] || return 0
-	printf 'v=1\nboot=%s\nby=rollback.sh\nat=%s\n' "$_m_boot" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RTX_DIR/.stepped.tmp" &&
-		mv -f -T -- "$RTX_DIR/.stepped.tmp" "$RTX_DIR/stepped" ||
-		warn "cannot write $RTX_DIR/stepped"
+	printf 'v=1\nboot=%s\nby=rollback.sh\nat=%s\n' "$_m_boot" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tx_file stepped && return 0
+	warn "cannot write $RTX_DIR/stepped durably: a boot part would not know that a file changed in this boot; no file is changed"
+	exit 1
+}
+
+# tx_file NAME: stdin as the file NAME of the rollback's transaction
+# directory, durable (temp name, sync, rename, sync of the directory),
+# else 1: not written, or it may be gone after a crash.
+tx_file() {
+	cat > "$RTX_DIR/.$1.tmp" &&
+		syncp "$RTX_DIR/.$1.tmp" &&
+		mv -f -T -- "$RTX_DIR/.$1.tmp" "$RTX_DIR/$1" &&
+		syncp "$RTX_DIR" && return 0
+	rm -f -- "$RTX_DIR/.$1.tmp"
+	return 1
 }
 
 # mark_boot NAME: the boot a mark of the rollback names (stepped, rebooted).
@@ -4606,8 +4645,12 @@ boot_end() {
 	if [ -n "${U_FAIL:-}" ]; then
 		# A reboot would not finish it: a person continues the rollback.
 		_be_why=$U_FAIL
-		needs_person_why failed
-		rm -f -- "$PENDING" && syncp "${PENDING%/*}"
+		# Without the record the marker stays: the next boot says it again.
+		if needs_person_why failed; then
+			rm -f -- "$PENDING" && syncp "${PENDING%/*}"
+		else
+			say "marker kept: $PENDING"
+		fi
 		_be_l="hostgraph: rollback of $SHORT: not rebooted: $_be_why; a person is needed: '$(hg_cmd)' (or sh $0) continues it"
 		say "boot: this boot started before the rollback had put the files back, and it did not reboot: $_be_why; a person is needed: '$(hg_cmd)' continues it, then a reboot completes it"
 		printf '%s\n' "$_be_l" | wall 2> /dev/null
@@ -4620,14 +4663,10 @@ boot_end() {
 	else
 		_be_new=$_m_boot
 		[ -n "$_be_bs" ] && _be_new="$_be_bs $_m_boot"
-		if printf 'v=2\nboots=%s\nboot=%s\nby=rollback.sh\nat=%s\n' "$_be_new" "$_m_boot" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RTX_DIR/.rebooted.tmp" &&
-			syncp "$RTX_DIR/.rebooted.tmp" &&
-			mv -f -T -- "$RTX_DIR/.rebooted.tmp" "$RTX_DIR/rebooted" &&
-			syncp "$RTX_DIR"; then
+		if printf 'v=2\nboots=%s\nboot=%s\nby=rollback.sh\nat=%s\n' "$_be_new" "$_m_boot" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tx_file rebooted; then
 			say "boot: the rollback changed files in this boot, which started before they were back: the machine reboots ($((_be_n + 1)) of at most 2), and the boot parts after it finish the rollback"
 			exit 6
 		fi
-		rm -f -- "$RTX_DIR/.rebooted.tmp"
 		_be_why="cannot write $RTX_DIR/rebooted"
 	fi
 	needs_person_why reboot
@@ -4642,10 +4681,9 @@ boot_end() {
 # needs_person_why REASON: the rollback's `needs_person` record with
 # REASON (reboot, failed, limit) and _be_why, durable.
 needs_person_why() {
-	printf 'v=1\nby=rollback.sh\nreason=%s\nboot=%s\nwhy=%s\nat=%s\n' "$1" "$_m_boot" "$_be_why" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RTX_DIR/.needs_person.tmp" &&
-		syncp "$RTX_DIR/.needs_person.tmp" &&
-		mv -f -T -- "$RTX_DIR/.needs_person.tmp" "$RTX_DIR/needs_person" &&
-		syncp "$RTX_DIR" || warn "cannot write $RTX_DIR/needs_person"
+	printf 'v=1\nby=rollback.sh\nreason=%s\nboot=%s\nwhy=%s\nat=%s\n' "$1" "$_m_boot" "$_be_why" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tx_file needs_person && return 0
+	warn "cannot write $RTX_DIR/needs_person"
+	return 1
 }
 
 # finish_pending STATUS EXIT DONE ALREADY SKIPPED VERIFIED: the rollback
@@ -4672,14 +4710,10 @@ pending_exit() {
 	[ -n "$PENDING" ] && [ -f "$PENDING" ] || return 0
 	pending_rtx || return 0
 	[ -f "$RTX_DIR/completed" ] && return 0
-	if printf 'v=1\nby=rollback.sh\nexit_code=%s\nat=%s\n' "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RTX_DIR/.needs_person.tmp" &&
-		syncp "$RTX_DIR/.needs_person.tmp" &&
-		mv -f -T -- "$RTX_DIR/.needs_person.tmp" "$RTX_DIR/needs_person" &&
-		syncp "$RTX_DIR"; then
+	if printf 'v=1\nby=rollback.sh\nexit_code=%s\nat=%s\n' "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tx_file needs_person; then
 		rm -f -- "$PENDING" && syncp "${PENDING%/*}" &&
 			warn "a person is needed (exit $1): the pending marker $PENDING was removed so the boot does not repeat this; sh $0 or '$(hg_cmd)' continues it"
 	else
-		rm -f -- "$RTX_DIR/.needs_person.tmp"
 		warn "cannot write $RTX_DIR/needs_person; marker kept"
 	fi
 	return 0

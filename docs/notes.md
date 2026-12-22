@@ -78,6 +78,13 @@ Observed by the maintainer:
 - **uutils `sort -t=` means an empty separator** (clap reads `-t=X` as
   `-t X`, so `-t=` gives `""`), not `=`. Write `sort -t '='`, which both
   accept.
+- **uutils `sync FILE` (0.10.0) is `sync()`**: every filesystem, and
+  sync(2) reports no error (GNU: open and fsync the file). `sync -f`
+  (syncfs) does report one, at the same cost (200 calls on one directory:
+  0.5 s against 0.7 s), `sync -d` is fdatasync, which on a directory does
+  not have to commit a rename. `rollback.sh` uses `-f` where
+  `sync --version` says uutils; before, a file it could not make durable
+  counted as written there. Reproduce: `strace -f -e inject=syncfs:error=EIO sync -f DIR`.
 - **uutils `sync` and `mkfifo` (0.10.0) reject arguments that are not
   UTF-8**: `sync -- "$(printf 'bad\377')"` fails with "invalid UTF-8 was
   detected" (exit 1), as does `mkfifo`. `stat`, `sha256sum`, `cat`,

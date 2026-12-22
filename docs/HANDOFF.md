@@ -38,6 +38,10 @@ where it is. This clone has no remote: never add one or push.
   scenario (`test/e2e/hostunits.sh`, `host-ssh-allowed`: empty).
 - Step 7 harness: `test/crash/node.sh`, `rollback-crash.sh`
   (`CRASH_STEP7`, `CRASH_MAXCOPY`).
+- Every file a later run decides by is durable or counts as not written,
+  in the binary and `rollback.sh`; the mark of a change (`stepped`) comes
+  before the first one, else the run stops (`rb-sync-fail`,
+  `rb-bootsplit` 13b).
 - After a reboot the session's runtime state (network, kernel parameters,
   `/run` configuration, active states) is reported, and is no exception
   (`rb-reboot-state`).
@@ -70,8 +74,7 @@ Limits; `docs/try.md` -> Limits.
 - A crashed session that changed the network, in its own boot: nothing of
   it is put back, and both say so, but the binary ends with exit 0 and
   `rollback.sh` with 4 (`docs/notes.md` -> Known gaps, Rollback).
-- `rollback.sh` writes `stepped` without a sync; the leak check does not
-  see processes; the walk of open files (`heldForWrite`) does not say when
+- The leak check does not see processes; the walk of open files (`heldForWrite`) does not say when
   it could not see everything.
 - Somebody else's edit, made while the session's command runs, to an
   object the session changed counts as the session's (`docs/rollback.md`
@@ -106,7 +109,7 @@ problems to Fixes once the matrix is green. The scenario
 ## Next
 
 0. In this order, each from a scenario that fails first, each its own
-   commit: the three points at the end of the open list above, and a
+   commit: the two points at the end of the open list above, and a
    leg in `try-confirm-idle` for keeping a nohup program; a created
    object's identity by proof (born between the reply and the moment the
    syscall is known to have returned); a full rollback from an incomplete

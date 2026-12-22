@@ -446,6 +446,21 @@ rb "$TX" --script > /dev/null 2>&1 || die "13: rollback --script"
 SH=$(sed -n 's/^rollback_sh=//p' "$M")
 chattr +i $CW || skip "13: chattr +i not supported here"
 T13=$(date '+%Y-%m-%d %H:%M:%S')
+# (Run three times: the last with nothing left to do but the skipped
+# directory, once exit 3 by rollback.sh.)
+# needs_person cannot be written (a directory has its name): the marker
+# stays, by both; without either nobody would be told at the next boot.
+mkdir "$STATE/tx/$RID/needs_person"
+for x in sh bin; do
+    rc=0
+    if [ $x = sh ]; then PATH="$S/bin:$PATH" sh "$SH" --pending "$M" --at-boot > "$S/$x.13b.out" 2>&1 || rc=$?
+    else PATH="$S/bin:$PATH" "$HG_BIN" recover --late > "$S/$x.13b.out" 2>&1 || rc=$?; fi
+    sed "s/^/13b $x: /" "$S/$x.13b.out"
+    [ $rc = 4 ] || die "13b $x: exit $rc, want 4"
+    [ -e "$M" ] || die "13b $x: needs_person could not be written, and the marker is gone"
+    grep -q "marker kept" "$S/$x.13b.out" || die "13b $x: does not say that the marker is kept"
+done
+rmdir "$STATE/tx/$RID/needs_person"
 rc=0; PATH="$S/bin:$PATH" sh "$SH" --pending "$M" --at-boot > "$S/sh13.out" 2>&1 || rc=$?
 chattr -i $CW
 cat "$S/sh13.out"

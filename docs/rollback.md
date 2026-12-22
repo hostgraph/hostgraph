@@ -779,7 +779,10 @@ made or removed. A skipped
 conflict is not a change, nor is a step already as the rollback wants
 it (Conflicts: the same content with other times), nor a directory's times put back alone (they
 change nothing a boot reads). The first change of a boot writes the
-`stepped` mark (this boot's id) durably before it acts; the question
+`stepped` mark (this boot's id) durably before it acts (outside a boot
+part before the unit stops and the network too); a mark that cannot be
+made durable stops the run there, exit 1, nothing changed
+(`rb-sync-fail`). The question
 "did the rollback change anything in this boot" is that mark. No
 timestamps.
 
@@ -953,6 +956,15 @@ as yes.
   reason in `deferred`, the watcher runs it again. Never dropped.
 
 Tested by `rb-marker-unchanged`.
+
+**What cannot be recorded.** Every file a later run decides by
+(`stepped`, `rebooted`, `needs_person`, `completed`, `end_state`) is
+written through a temp name, synced, renamed, its directory synced, by
+the binary and by `rollback.sh`; a failure of any of the four counts as
+not written. `needs_person` not written: the marker stays, so the next
+boot says it again. The script's `sync FILE` is an fsync with GNU
+coreutils; uutils' calls `sync()`, which reports no error, so the script
+uses its `sync -f` (syncfs) there.
 
 `needs_person` holds `key=value` lines (`docs/events.md` -> Rollback
 transactions). With the marker kept, `list` shows `needs_person` only in

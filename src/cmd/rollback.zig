@@ -3235,6 +3235,13 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     // At boot nothing runs before the files (R1, R3): no unit call, no
     // network or kernel-parameter step (another boot than the session's:
     // it reset them, and the restored files apply at the boot after them).
+    // The mark of a change comes before anything is acted on, units and
+    // network included.
+    if (code == EXIT_OK and !at_boot) for (p.steps, r.status) |st, x| {
+        if (st.kind == .times or st.kind == .keep or (x.tag != .todo and x.tag != .forced)) continue;
+        if (!onFirstChange(&lg)) code = EXIT_ERROR;
+        break;
+    };
     if (code == EXIT_OK and !at_boot) unitsrb.stopPhase(up, &lg);
     // The network next, with the net.* kernel parameters: a firewall,
     // route or forwarding setting the session changed can cut access.
@@ -3392,13 +3399,17 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
             announce(a, envp, std.fmt.allocPrint(a, "hostgraph: rollback of {s}: {s}; a person is needed (hostgraph show {s})", .{ control.shortId(id), why, control.shortId(rtx.id) }) catch why, true);
         },
     };
+    // `needs_person` could not be written: the marker stays.
+    var unrecorded = false;
     if (blocked) |why| {
         if (code == EXIT_OK) code = EXIT_INCOMPLETE;
         mw.reboot_state = "not_made";
         mw.reboot_why = why;
         boot_line = std.fmt.allocPrint(a, "boot: this boot started before the rollback had put the files back, and it did not reboot: {s}; a person is needed: 'hostgraph rollback {s}' continues it, then a reboot completes it ({s})\n", .{ why, control.shortId(id), bootReadersText(a, p, r, true).? }) catch "";
-        if (!writeNeedsPersonWhy(a, o.state_dir, rtx.id, "failed", boot, why))
-            sys.stderrPrint("hostgraph: cannot write {s}/needs_person (errno {d})\n", .{ rtx.dir, sys.last_errno });
+        if (!writeNeedsPersonWhy(a, o.state_dir, rtx.id, "failed", boot, why)) {
+            unrecorded = true;
+            sys.stderrPrint("hostgraph: cannot write {s}/needs_person (errno {d}); marker kept: the next boot says it again\n", .{ rtx.dir, sys.last_errno });
+        }
         announce(a, envp, std.fmt.allocPrint(a, "hostgraph: rollback of {s}: not rebooted: {s}; a person is needed: 'hostgraph rollback {s}' continues it (hostgraph show {s})", .{ control.shortId(id), why, control.shortId(id), control.shortId(rtx.id) }) catch why, true);
     }
     if (not_made) |why| {
@@ -3428,7 +3439,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     // error keeps the marker, so recover (or a rerun) resumes; at boot
     // `recover --late` removes it (a person is needed). The one marker
     // kept on purpose: R5's reboot not made.
-    if (code != EXIT_ERROR and not_made == null) {
+    if (code != EXIT_ERROR and not_made == null and !unrecorded) {
         if (o.test_crash) |c| if (c.point == .before_pending_removal) c.now();
         removeMarker(a, rtx.id);
     }
