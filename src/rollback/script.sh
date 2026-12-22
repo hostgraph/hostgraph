@@ -4225,8 +4225,12 @@ net_eval() {
 # _m_todo, _m_done, _m_conf, _m_forceable; prints with $1 = all (dry
 # run) or conflicts.
 net_check() {
-	[ "$NNG" -gt 0 ] || return 0
 	[ "$BOOT_CHANGED" = 0 ] || return 0
+	if [ "$1" = all ]; then
+		[ -z "$NET_WHY" ] || say "  network: $NET_WHY"
+		net_unknown "  "
+	fi
+	[ "$NNG" -gt 0 ] || return 0
 	NTMP=$(mktemp) || refuse "cannot create a temporary file"
 	_nc_n=0
 	while [ $_nc_n -lt "$NNG" ]; do
@@ -4269,6 +4273,7 @@ net_run() {
 		return 0
 	fi
 	[ -n "$NET_WHY" ] && { say "network: $NET_WHY"; NET_BAD=1; }
+	net_unknown ""
 	[ "$NNG" -gt 0 ] || return 0
 	NTMP=$(mktemp) || refuse "cannot create a temporary file"
 	_nr_n=0

@@ -106,8 +106,9 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool, 
         .left => readSnap(a, txdir, "sysctl-left.txt"),
     };
     // A session that crashed has no value per key: the snapshot of the
-    // rollback that emptied its cgroup, for what was left running wrote.
-    const at_stop: ?sysctl.Snapshot = if (!m.has_final and at_l != null and !running) blk: {
+    // rollback that emptied its cgroup, for what was left running wrote
+    // (without L: for all of them).
+    const at_stop: ?sysctl.Snapshot = if (!m.has_final and !running) blk: {
         const e = @import("../try/watch.zig").readEndSnaps(a, txdir) orelse break :blk null;
         break :blk if (e.after.len > 0) after else null;
     } else null;

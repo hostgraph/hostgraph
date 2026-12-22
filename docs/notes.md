@@ -4333,6 +4333,34 @@ the dry run and the real run agree except where the dry run says
 provisional. It must find the known defects on the code before the
 design. A violation without a row in the table stops the work.
 
+What it accepts as a conflict of the session's own change is computed per
+sequence, not excused in general (row 5 and 3b, a supervisor killed):
+
+- the ctime is within the clock window of the session's last event (three
+  coarse ticks and 1 ms: 4 ms at 1000 Hz, 13 ms at 250 Hz);
+- later than that, only for the object of the last event itself, up to the
+  kill (the write that was under way: the event's sync lies between the
+  event's time and the write; 8 ms seen on hg-u24), and for a file the
+  session's command keeps writing through one open file (no event);
+- a kernel parameter or link with no snapshot at L nor at the end.
+
+The general excuses it had before ("the supervisor died before L", "a
+write in the last 0.5 s") hid two defects, both fixed (`rb-left-state`,
+`nol` and `nete`): a rollback that stopped the leftovers of a session
+killed before L took the end snapshots, but judged a kernel parameter as
+"unknown" in the same run (a conflict; the next run knew it); and
+`rollback.sh` did not name a link the leftover changed with no snapshot
+at the end (row 11: left, and said), nor in a dry run why the network is
+left at all.
+
+**The generator's regression seeds** (`rb-end-gen`): every sequence that
+ever ended in a violation, defects first. They hold as long as
+`gen-end.py` draws from its random numbers in the same order. Checked by
+running them on old code: 19 of the 22 of real defects break a rule at
+c865b5c; six at 62c6d91. The program must be called `hostgraph`: a
+rollback recognizes a live supervisor by that name, and with another one
+takes it for dead (`gen-end.py` refuses it).
+
 
 A trap met while reproducing: a scenario-like script whose cleanup hook
 failed left two pending markers and three writer processes on

@@ -102,6 +102,9 @@ pub const Net = struct {
     acts: []const NetAct = &.{},
     /// Why nothing is done (a crashed session).
     why_not: []const u8 = "",
+    /// Objects the session's leftovers changed, with no state at its end:
+    /// left, and said.
+    unknown: []const []const u8 = &.{},
 };
 
 /// A kernel parameter rollback.sh writes back: `rel` under /proc/sys,
@@ -468,6 +471,16 @@ const Gen = struct {
     fn net(g: *Gen) !void {
         const n = g.o.net orelse Net{};
         try g.assign("NET_WHY", n.why_not, "\n");
+        try g.w("net_unknown() {\n\t:\n");
+        if (n.unknown.len > 0) {
+            var l: std.ArrayList(u8) = .empty;
+            for (n.unknown[0..@min(n.unknown.len, 8)], 0..) |k, i| try l.print(g.a, "{s}{s}", .{ if (i > 0) ", " else "", k });
+            if (n.unknown.len > 8) try l.print(g.a, " and {d} more", .{n.unknown.len - 8});
+            try g.w("\tsay \"$1\"");
+            try g.q(try std.fmt.allocPrint(g.a, "network: {s}: left: what the session left running may have changed this, and the state at the session's end is not known", .{l.items}));
+            try g.w("\n");
+        }
+        try g.w("}\n");
         for (n.groups, 0..) |x, i| {
             try g.print("ng_{d}() {{ NK=", .{i});
             try g.q(x.kind);

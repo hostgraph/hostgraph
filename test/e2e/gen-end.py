@@ -23,7 +23,7 @@ simulated; by the binary or rollback.sh, full or --to 1. After each run:
 
 Sequence K of seed N is `--seed N+K --count 1`. Exit 1: a violation.
 """
-import argparse, ctypes, json, os, random, re, shutil, signal, subprocess, sys, threading, time
+import argparse, ctypes, datetime, json, os, random, re, shutil, signal, subprocess, sys, threading, time
 
 TTL = "/proc/sys/net/ipv4/ip_default_ttl"
 LIBC = ctypes.CDLL(None, use_errno=True)
@@ -39,8 +39,10 @@ class NotReady(Exception):
     pass
 
 
-class Stuck(Exception):
-    pass
+def ts_ns(ts):
+    """An event's `ts` (UTC, milliseconds) in ns."""
+    d = datetime.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=datetime.timezone.utc)
+    return int(d.timestamp()) * 10 ** 9 + d.microsecond * 1000
 
 
 def uptime():
@@ -90,8 +92,10 @@ class Obj:
         o.mixed = False                  # the leftover wrote over somebody's edit
         o.replaced = False               # ... which replaced what the leftover holds
         o.edit_after_rb = o.boot_edit = False
-        o.t_left = 0                     # the leftover's last write
-        o.in_flight = False              # ... right before the supervisor died
+        o.at_last = False                # row 5: its ctime is in the clock window of the last event
+        o.slow = False                   # the session's command writes it through one open file for a while
+        o.late = False                   # changed by the session after that window (rows 3b, 5): so, or
+                                         # by the write under way when the supervisor died
 
 
 class Seq:
@@ -107,6 +111,7 @@ class Seq:
         q.t_dead = None
         q.state = q.d + "/state"
         q.no_id = False                  # n0's identity is not in the log
+        q.pid_at_last = False            # as Obj.at_last, for left.pid
 
     # ---------------------------------------------------------- helpers
     def say(q, s):
@@ -182,6 +187,7 @@ class Seq:
         slow = [o for o in q.objs[:4] if o.touched and len(o.names) == 1]
         if slow and r.random() < 0.3:
             o = r.choice(slow)
+            o.slow = True
             o.sess = "slow\nslow2\n"
             o.in2 = o.wrote = True
             cmds.append("exec 7> %s/t/%s; echo slow >&7; read -t 0.4 x < /dev/zero 2>/dev/null; sleep 0.4; echo slow2 >&7; exec 7>&-" % (q.d, o.names[-1]))
@@ -323,8 +329,32 @@ done < %s/ctl
         q.sup.wait(20)
         q.sup_dead = True
         q.say("the supervisor is killed")
+        # Row 5: the session's last event, and what changed within the
+        # clock window of it (three coarse ticks and the log's millisecond,
+        # as exec.zig ctimeWindow), computed from the log and the files.
+        lines = open("%s/tx/%s/events.jsonl" % (q.state, q.tx)).read().split("\n")[:-1]
+        last = max(ts_ns(json.loads(l)["ts"]) for l in lines)
+        window = 3 * q.meta()["clock"]["coarse_res_ns"] + 1000000
+
+        # The write that was under way when the supervisor died: the object
+        # of the last event. Its sync lies between the event's time and the
+        # write, and can take longer than the window (8 ms seen).
+        killed = time.time_ns()
+        ev = json.loads(lines[-1])
+        own = [x for x in (ev.get("path"), ev.get("to")) if x]
+
+        def after_last(p):
+            try:
+                return os.stat(p).st_ctime_ns - last
+            except OSError:
+                return None
         for o in q.objs:
-            o.in_flight = time.time() - o.t_left < 0.5
+            d = after_last(q.path(o)) if o.kind in ("file", "new") else None
+            o.at_last = d is not None and abs(d) <= window
+            o.late = d is not None and d > window and (o.slow or q.path(o) in own and d <= killed - last)
+        d = after_last(q.d + "/left.pid")
+        q.pid_at_last = d is not None and abs(d) <= window
+        q.say("the last event: at its time changed: %s; after it: %s" % (" ".join([o.name for o in q.objs if o.at_last] + ["left.pid"] * q.pid_at_last) or "nothing", " ".join(o.name for o in q.objs if o.late) or "nothing"))
         # A create whose identity died with it: left where it is.
         ev = [json.loads(l) for l in open("%s/tx/%s/events.jsonl" % (q.state, q.tx)) if l.endswith("\n")]
         made = {e["seq"] for e in ev if e["op"] == "create" and e["path"].endswith("/t/n0")}
@@ -394,7 +424,6 @@ done < %s/ctl
         if o.edited:
             o.mixed = True
         o.verdict = None
-        o.t_left = time.time()
         q.say("the leftover writes %s (%s)" % (o.name, "held open" if k == "h" else "a new open"))
 
     def left_ends(q):
@@ -450,16 +479,20 @@ done < %s/ctl
             return False  # not found where the session left it
         if o.kind == "new" and (q.no_id or q.to1_sh and o.cp is not None) or q.to1_sh and len(o.names) > 1:
             return False  # rollback.sh --to 1 leaves no record of its copy
-        if o.kind == "mtu" and q.no_l:
-            return False  # no end snapshot of the network
+        if o.kind == "mtu" and not q.final and not q.stopped and (q.no_l or o.reached):
+            return False  # no end snapshot of the network (row 11: left, and said)
         return not (o.kind in ("ttl", "mtu") and q.later)
 
     def never_conflict(q, o):
         """P2."""
-        if o.edited or q.no_l or o.kind == "new" and q.no_id:
+        if o.edited or o.kind == "new" and q.no_id:
             return False
-        if o.in_flight and not q.stopped:
-            return False  # row 5: later than the last event, by its sync
+        if o.at_last and not q.stopped and not q.boot_end:
+            return False  # row 5: not to be told from a change after the last event
+        if o.late and not q.boot_end and not (o.held and q.stopped):
+            return False  # rows 3b, 5: clearly after the last event, by the session
+        if q.no_l and o.kind in ("ttl", "mtu") and not q.stopped:
+            return False  # no snapshot at L or at the end
         if q.reachable(o) and not q.final and not q.stopped and (o.late_held or o.kind in ("ttl", "mtu")):
             return False  # row 5 (no end but the last event), 10
         return True
@@ -565,8 +598,9 @@ done < %s/ctl
             o = next(o for o in q.objs if o.name == n)
             if q.never_conflict(o) and not o.back:
                 q.violation("P2", "%s, which only the session changed, is a conflict" % n)
-        # (left.pid: the last event of a session killed right after it, row 5.)
-        if res["rc"] == 3 and not res["conf"] and not (res.get("pid") and q.no_l):
+        if res.get("pid") and (not q.pid_at_last or q.stopped or q.boot_end):
+            q.violation("P2", "left.pid, which only the session changed, is a conflict")
+        if res["rc"] == 3 and not res["conf"] and not res.get("pid"):
             q.violation("P2", "exit 3 without a conflict")
         # P3: verdicts stand while nobody changes the object.
         for o in q.objs:
@@ -628,23 +662,9 @@ done < %s/ctl
         if q.pending is not None:  # an interrupted rollback is continued as it was begun
             args = q.pending
             by = "bin"
-        # (rollback.sh knows only the session.)
-        if q.short and "--to" not in args and (by == "bin" or mode == "--force"):
+        # (rollback.sh knows only the session, not what a --to 1 before it did.)
+        if q.to1_bin and "--to" not in args:
             by = "bin"
-            # The rollback to 1 left steps out: one further back is refused
-            # until it is finished (docs/rollback.md -> Chains).
-            was = {o.name: q.read(o) for o in q.objs}
-            res = q.run(args, by, later=q.later)
-            if res["rc"] != 2 or "is incomplete" not in res["err"] + res["out"] or was != {o.name: q.read(o) for o in q.objs}:
-                q.violation("exit", "after an incomplete --to 1: exit %d" % res["rc"])
-            if mode != "--force":
-                return
-            if q.rollback_to1() in (3, 4):
-                # Not to be finished (a network change after a reboot, a
-                # file moved away): refused for ever. Counted, an open
-                # question (docs/HANDOFF.md).
-                raise Stuck("%s refused: --to 1 cannot be finished" % by)
-            q.short = False
         before = {o.name: q.read(o) for o in q.objs}
         dry = None
         if r.random() < 0.5 or mode == "dry":
@@ -687,7 +707,6 @@ done < %s/ctl
             if "--to" not in args:
                 q.full_done = True
             else:
-                q.short = res["rc"] == 4 and by == "bin"
                 q.to1_bin = q.to1_bin or by == "bin"
                 q.to1_sh = q.to1_sh or by == "sh"
         # (rollback.sh does not call what --force overwrites a conflict.)
@@ -698,18 +717,11 @@ done < %s/ctl
                 q.violation("P4", "the dry run's conflicts %s, the run's %s" % (sorted(sure(dry)), sorted(sure(res))))
         q.judge(res, args, False, before)
 
-    def rollback_to1(q):
-        before = {o.name: q.read(o) for o in q.objs}
-        args = ["--force", "--to", "1"]
-        res = q.run(args, "bin", later=q.later)
-        q.judge(res, args, False, before)
-        return res["rc"]
-
     # ---------------------------------------------------------- a sequence
     def go(q):
         q.t0 = time.time()
         q.pending = None
-        q.full_done = q.judged = q.short = q.to1_bin = q.to1_sh = q.pending_to1 = False
+        q.full_done = q.judged = q.to1_bin = q.to1_sh = q.pending_to1 = False
         q.fds, q.term_obj = {}, None
         q.session()
         r = q.r
@@ -782,19 +794,23 @@ def main():
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--count", type=int, default=300)
     ap.add_argument("--jobs", type=int, default=8)
-    ap.add_argument("--no-zone-opt", action="store_true")
+    ap.add_argument("--no-zone-opt", action="store_true", help="for a binary without --risk-zone")
+    ap.add_argument("--seeds", help="these sequences only: N,N,...")
     ap.add_argument("-v", action="store_true")
     a = ap.parse_args()
     if a.seed is None:
         a.seed = random.SystemRandom().randrange(10 ** 8)
+    if os.path.basename(os.path.realpath(a.bin)) != "hostgraph":
+        sys.exit("--bin: the program must be called hostgraph (a supervisor is recognized by it)")
     a.boot_id = a.dir + "/boot_id"
     os.makedirs(a.dir, exist_ok=True)
     open(a.boot_id, "w").write("11111111-2222-3333-4444-555555555555\n")
     a.later = subprocess.run(["true"], preexec_fn=later_boot(a.boot_id, uptime())).returncode == 0
-    print("seed %d, %d sequences, %d at a time%s" % (a.seed, a.count, a.jobs, "" if a.later else "; no later boot (no time namespaces)"), flush=True)
-    seeds = list(range(a.seed, a.seed + a.count))
+    seeds = [int(x) for x in a.seeds.split(",")] if a.seeds else list(range(a.seed, a.seed + a.count))
+    a.count = len(seeds)
+    print("%s, %d sequences, %d at a time%s" % ("given seeds" if a.seeds else "seed %d" % a.seed, a.count, a.jobs, "" if a.later else "; no later boot (no time namespaces)"), flush=True)
     lock = threading.Lock()
-    stat = {"ok": 0, "violation": 0, "not ready": 0, "stuck": 0}
+    stat = {"ok": 0, "violation": 0, "not ready": 0}
     kinds = {}
 
     def worker(i):
@@ -813,8 +829,6 @@ def main():
                     what, why = "ok", ""
                 except Violation as e:
                     what, why = "violation", str(e)
-                except Stuck as e:
-                    what, why = "stuck", str(e)
                 except (NotReady, subprocess.TimeoutExpired) as e:
                     what, why = "not ready", str(e)
                 except Exception as e:  # the generator's own mistake
@@ -830,7 +844,7 @@ def main():
                         if what != "ok" and hasattr(q, "last"):
                             print("\n".join("      > " + l for l in q.last.splitlines()[-25:] if not l.startswith("{")))
                         sys.stdout.flush()
-                if what in ("ok", "stuck"):
+                if what == "ok":
                     shutil.rmtree(q.d, ignore_errors=True)
         finally:
             subprocess.run(["ip", "netns", "del", ns])

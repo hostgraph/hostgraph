@@ -522,8 +522,15 @@ fn scriptDataE(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     const changes = try diff.diff(a, &so, &eo);
     const ats = try a.alloc(attr.Attribution, changes.len);
     for (changes, 0..) |ch, i| ats[i] = attr.attribute(a, &ends.log, ch.source, ch.key) catch .{ .by = .external };
-    const its = try planmod.items(a, changes, ats, &eo, &eo);
-    if (its.len == 0) return .{};
+    var known: std.ArrayList(planmod.Item) = .empty;
+    for (try planmod.items(a, changes, ats, &eo, &eo)) |it| {
+        const skip = for (ends.unknown) |k| {
+            if (std.mem.eql(u8, k, it.change.key)) break true;
+        } else false;
+        if (!skip) try known.append(a, it);
+    }
+    const its = known.items;
+    if (its.len == 0) return .{ .unknown = ends.unknown };
     const p = try planmod.plan(a, its, &so, .stop);
 
     var gs = Groups{ .a = a, .s = &ends.s, .x = &ends, .so = &so, .eo = &eo, .its = p.items };
@@ -566,7 +573,7 @@ fn scriptDataE(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
             else => try acts.append(a, .{ .groups = groups.items, .label = x.label, .tool = x.backend.tool(), .args = x.args, .input = x.input }),
         }
     }
-    return .{ .groups = gs.list.items, .acts = acts.items };
+    return .{ .groups = gs.list.items, .acts = acts.items, .unknown = ends.unknown };
 }
 
 fn builtinChain(c: []const u8) bool {

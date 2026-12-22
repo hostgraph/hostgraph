@@ -44,8 +44,8 @@ where it is. This clone has no remote: never add one or push.
   (`rb-reboot-state`).
 - `rollback.sh` and the binary run whatever does not conflict, of any kind
   (`rb-skip-only`). The generator `test/e2e/gen-end.py` (`rb-end-gen`):
-  random sequences around a session's end; 44 violations in 120 at
-  c865b5c.
+  random sequences around a session's end, after a fixed set of every
+  sequence that once broke a rule (`docs/notes.md`).
 - An object is the session's by proof: born between the reply to its
   create and the call's return (`identity-proof`; `docs/events.md` ->
   Object identity; numbers in `docs/notes.md`).
@@ -99,11 +99,10 @@ problems to Fixes once the matrix is green.
 
 ## Next
 
-0. The generator: a write in the last milliseconds before a kill accepted
-   only inside the computed clock window, violation seeds kept as
-   regression cases, 300 finished sequences per target. Then the full
-   suite, the pass's time cold after a real apt full-upgrade (above 15 s:
-   stop and ask), `/code-review high` since e5c688e and the commit.
+0. The generator with 300 finished sequences per target at one commit;
+   the full suite; the pass's time cold after a real apt full-upgrade
+   (above 15 s: stop and ask); `/code-review high` since e5c688e and the
+   commit.
 1. `test/remote.sh all` from `/home/dev/hg-matrix` detached at the
    commit (do not move that worktree while a run uses it); then the
    release note entry to Fixes.
