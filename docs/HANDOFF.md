@@ -3,10 +3,8 @@
 ## Phase
 
 Phase 3: steps 1–6 are done and accepted. Step 7 (crash tests) is built
-and waits for its full run. In front of it: what a session left when it
-ended is in one file per session; units, kernel parameters and network
-are judged by a snapshot at L (`docs/notes.md` -> The session's end in
-one file).
+and waits for its full run. **Stopped for two answers of the maintainer**
+(Questions 1 and 2) before the matrix.
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -28,9 +26,8 @@ where it is. This clone has no remote: never add one or push.
 - **A run that changed nothing leaves no marker** (`settle`
   in `src/cmd/rollback.zig`, decided by the rollback's log); unattended,
   a machine's error is retried (exit 5). `rb-marker-unchanged`.
-- `confirm` judges the login last, right before the decision, and refuses
-  on a log not complete after 5 s (`docs/try.md`; `try-confirm-idle`,
-  `try-confirm-late`).
+- `confirm` judges the login last and refuses on a log not complete after
+  5 s (`docs/try.md`; `try-confirm-idle`, `try-confirm-late`).
 - The runner fails a scenario by name when it leaves a process running
   (`procleft.py`) or touches the host's ssh units (`hostunits.sh`).
 - Step 7 harness: `test/crash/node.sh`, `rollback-crash.sh`
@@ -62,6 +59,14 @@ where it is. This clone has no remote: never add one or push.
 Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
+- **When the supervisor cannot look at a path (out of file descriptors),
+  the change goes through with no event and the original is lost.** Same
+  cause: a failed read of an object or of Hostgraph's own files counts as
+  "not there" (`docs/notes.md` -> Known gaps, first entry).
+- **A rollback of a large session is slow to start**: judging it took
+  32.7 s cold on hg-sandbox (limit 15 s), its first change came after
+  about 2 minutes; the early boot part has 75 s (`docs/notes.md` -> The
+  pass that judges ...).
 - `rollback --dry-run` names no restart ("decided after the files");
   `--no-units` lists them without doing them (3b, step 16a).
 - An interrupted v0.1.0-alpha.1 rollback of a crashed session is refused
@@ -73,8 +78,6 @@ Limits; `docs/try.md` -> Limits.
   object the session changed counts as the session's (`docs/rollback.md`
   -> Limits). `rollback.sh` saves nothing it overwrites, and a file over
   `--max-copy-size` is not saved by the binary either.
-- An `external` change is dated by the file's ctime now (`docs/notes.md`
-  -> Known gaps, `confirm`).
 - An armed `try` at boot without a working binary is not rolled back
   (accepted for 3a, design review before v0.2.0).
 - The ssh check's no-IPv6 path is verified only by a unit test (Q3,
@@ -83,7 +86,6 @@ Limits; `docs/try.md` -> Limits.
   file is put back from its `.deb`; a file name the log never mentions
   is not linked again; a rollback finished by `rollback.sh` cannot be
   rolled back; kernel modules, mounts, tc qdiscs are not rolled back.
-- E: a boot in which no rollback ran counts as the session's.
 - A supervisor that survives SIGKILL defers the deadline's rollback; no
   scenario covers it. A health-check run blocks the watcher's loop
   (bounded). The banner probe counts toward OpenSSH's
@@ -92,17 +94,20 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-Nothing half-written. Not run at this state: the full suite, the matrix, anything
-on 5.15 but `identity-proof`, `test/boot/end-record.sh`, step 7, the hash pass's time.
+Nothing half-written. The review before the matrix: findings 1, 2, 3, 4, 6
+fixed; 5, 7, 8 wait for Question 2. Not run at this state: the full
+suite, the matrix, the generator (330 sequences per target were clean
+before these fixes), any scenario on hg-u24, `test/boot/end-record.sh`,
+step 7. hg-u24 keeps the upgrade session for measuring again
+(`/var/lib/hgt-up`, `/root/hg-up`; remove with `full-upgrade.sh 0`).
 `docs/releases/v0.2.0.md`: the skipped second step moves from Known
 problems to Fixes once the matrix is green.
 
 ## Next
 
-0. The generator with 300 finished sequences per target at one commit;
-   the full suite; the pass's time cold after a real apt full-upgrade
-   (above 15 s: stop and ask); `/code-review high` since e5c688e and the
-   commit.
+0. The maintainer's answers to Questions 1 and 2; build them (a failing
+   test first), measure the pass again; the generator again;
+   `/code-review high` on what is new since the last review; commit.
 1. `test/remote.sh all` from `/home/dev/hg-matrix` detached at the
    commit (do not move that worktree while a run uses it); then the
    release note entry to Fixes.
@@ -116,6 +121,15 @@ problems to Fixes once the matrix is green.
 
 ## Questions
 
+1. The judging pass is over its 15 s limit. Recommended: find earlier steps
+   by path (prototype: same plan, half the time) and read several files at
+   once; every object is still hashed.
+2. "Could not look" counted as "is not there". Recommended: in capture, a
+   call whose path the supervisor failed to look at fails with EIO; one
+   reader for Hostgraph's own files, where only ENOENT means absent and
+   any other error stops the run (unattended: retried); no line in
+   `end_state` for an object that could not be read, a conflict in that
+   run only.
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.

@@ -265,11 +265,10 @@ const Reducer = struct {
                 const nt = try x.now(to);
                 const ip = try x.take(p, to);
                 const it = try x.take(to, p);
-                // Swapped now too: each name keeps its place.
-                if (!real) {
-                    try x.set(to, np);
-                    try x.set(p, nt);
-                }
+                // Swapped now too: each name keeps its place (`take` has
+                // removed it).
+                try x.set(p, if (real) np else nt);
+                try x.set(to, if (real) nt else np);
                 for ([_][]Pair{ ip, it }, [_][]const u8{ np, nt }, [_][]const u8{ nt, np }) |l, o, w| for (l) |q|
                     try x.set(q.k, if (real and model.isBeneath(q.v, o)) try std.mem.concat(x.a, u8, &.{ w, q.v[o.len..] }) else q.v);
             },
@@ -632,4 +631,31 @@ test "reduce: a rename over a file; its original goes with what stays" {
     var kinds: std.ArrayList(u8) = .empty;
     for (p.steps) |s| try kinds.print(a, "{s} {s}; ", .{ @tagName(s.kind), s.path });
     try t.expectEqualStrings("recreate /e/b; restore /e/a; ", kinds.items);
+}
+
+test "follow: an exchange that stays keeps where its names are" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var x: Reducer = undefined;
+    x.a = a;
+    x.tr = .empty;
+    const ev = struct {
+        fn f(g: std.mem.Allocator, extra: []const u8, p: []const u8, to: []const u8) !model.Ev {
+            const raw = try J.parse(g, try std.fmt.allocPrint(g, "{{\"seq\":1{s}}}", .{extra}));
+            return .{ .seq = 1, .step = 0, .op = .rename, .eff = .rename, .path = p, .to = to, .raw = raw };
+        }
+    }.f;
+    // mv /e/a /e/p, undone; then /e/p and /e/q exchanged, not undone.
+    try x.follow(&try ev(a, "", "/e/a", "/e/p"), .none);
+    try t.expectEqualStrings("/e/a", try x.now("/e/p"));
+    try x.follow(&try ev(a, ",\"exchange\":true", "/e/p", "/e/q"), .all);
+    try t.expectEqualStrings("/e/a", try x.now("/e/p"));
+    try t.expectEqualStrings("/e/q", try x.now("/e/q"));
+    try t.expectEqualStrings("/e/a/f", try x.now("/e/p/f"));
+    // Undone too: each name is where the other was.
+    try x.follow(&try ev(a, ",\"exchange\":true", "/e/p", "/e/q"), .none);
+    try t.expectEqualStrings("/e/q", try x.now("/e/p"));
+    try t.expectEqualStrings("/e/a", try x.now("/e/q"));
 }

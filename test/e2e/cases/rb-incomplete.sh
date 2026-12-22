@@ -190,6 +190,25 @@ legs() {
         cat "$S/keep" > "$D/f"; touch -r "$S/keep" "$D/f"; cat "$S/keepm" > "$D/m"; touch -r "$S/keepm" "$D/m"
         run 0; asbefore
     elif [ $BY = bin ]; then
+        # The full rollback dies before it changed anything, right after its
+        # record exists: what --to 1 left out is still in its plan.
+        begin dies; session "echo one > g" "echo two > n; echo two > g"
+        cp -p "$D/n" "$S/keep"; echo admin > "$D/n"
+        run 4 --to 1 --skip-conflicts; cat "$S/keep" > "$D/n"; touch -r "$S/keep" "$D/n"
+        local rc=0; nsrb "$TX" --test-crash-at after-meta > "$S/o" 2>&1 || rc=$?
+        [ $rc = 137 ] || bad "$W: exit $rc, no kill"
+        run 0; asbefore
+
+        # A directory on the way is a symlink by now: that step's conflict,
+        # not the end of every rollback.
+        begin sym; mkdir "$D/x.d"; mv "$D/d" "$D/x.d/d"; NM="x.d x.d/d"
+        session "echo one > g" "mv x.d/d d2; echo two > d2/n; echo two > g"
+        mv "$D/x.d" "$D/y"; ln -s y "$D/x.d"
+        run 4 --to 1 --skip-conflicts
+        run 3; grep -q "x.d/d.*CONFLICT.*symlink" "$S/o" || bad "$W: the symlink is not named"
+        run 4 --skip-conflicts; [ "$(cat "$D/g")" = orig ] || bad "$W: g did not go back"
+        rm "$D/x.d"; mv "$D/y" "$D/x.d"; run 0; asbefore
+
         begin resumed; session "echo one > f; echo one > g" "echo two > f; echo two > g"
         local rc=0; nsrb "$TX" --to 1 --test-crash-at after-rename:0 > "$S/o" 2>&1 || rc=$?
         [ $rc = 137 ] || bad "$W: exit $rc, no kill"

@@ -4378,6 +4378,7 @@ boot loader touched), the same upgrade for every run; before = a451c79.
 |---|---|---|---|---|
 | hg-sandbox, 7.0 | 159, 70 628 | 415.5, 428.5 s | 426.1, 405.3 s | 0.13 / 1.5 / 21.8 ms; 0.10 / 1.6 / 17.8 ms |
 | hg-u24, 6.8 | 117, 48 791 | 257.8, 255.9 s | 258.6, 274.4 s | 0.11 / 1.2 / 15.9 ms; 0.12 / 1.2 / 13.3 ms |
+| hg-u24, 5.15 | 117, 48 779 | 272.6 s | 266.4 s | 0.14 / 1.2 / 9.1 ms |
 | hg-deb13, 6.12 | 17, 4 308 | 44.0, 43.1 s | 42.4, 43.6 s | 0.17 / 1.6 / 9.4 ms; 0.12 / 1.7 / 16.4 ms |
 
 The runs of one binary differ by up to 6 % (hg-u24, after: 258.6 and
@@ -4385,7 +4386,7 @@ The runs of one binary differ by up to 6 % (hg-u24, after: 258.6 and
 excluded. The supervisor's own time for the notifications: 162 and 163 s
 before, 167 and 175 s after on hg-u24; 248 and 258 s before, 254 and
 244 s after on hg-sandbox. The `untracked` ones (4 and 2) are creates that failed.
-Not measured on 5.15.
+5.15: one pair of runs (179 and 170 s for the notifications).
 
 **tmpfs without birth times (5.15)**: `/run/nologin` made by a session
 could not be proven its own and stayed (`rb-run-login` failed on 5.15).
@@ -4393,6 +4394,62 @@ A tmpfs mount numbers its inodes from one counter in the order they are
 made: 3 000 creates of four kinds between two `O_TMPFILE` probes, and
 5 000 with the create on another CPU: all in order; the probe does not
 change the directory's mtime.
+
+### The pass that judges a session without `final` events, cold (stopped)
+
+A real `apt full-upgrade` in a session (`test/bench/full-upgrade.sh`,
+`KEEP=1`), made one whose supervisor was killed (no `final` events, no end
+snapshots), page cache dropped or the machine rebooted before:
+
+| Machine | Objects judged | Pass, cold | Same, warm |
+|---|---|---|---|
+| hg-deb13, 6.12 | 3 583 | 3.8 s | not measured |
+| hg-u24, 5.15 | 40 733 | 22.0, 18.9 s | 3.4 s |
+| hg-u24, 6.8 | 40 733 | 22.4 s | 3.5 s |
+| hg-sandbox, 7.0 | 63 141 | **32.7 s** | not measured |
+
+Above the limit of 15 s: stopped for the maintainer's answer. hg-deb13 and
+hg-sandbox after a reboot; hg-u24 with the cache dropped, a dry run of the
+prototype below (the pass itself is the same code).
+
+*Where it goes.* Mostly waiting for the disk, one small file after
+another. Reading the same files cold and nothing else: hg-u24 (39 819
+files, 627 MB) 17.2 s, 4 at a time 8.4 s, 16 at a time 6.5 s; hg-sandbox
+(55 016 files, 1 962 MB) 13.4, 5.6, 4.3 s. SHA-256 without the CPU's SHA
+instructions does about 240 MB/s: some 2.6 s and 8 s of it.
+
+*The pass is not the largest part.* hg-sandbox's rollback made its first
+change about 2 minutes after its start and used 2.2 to 2.7 GB of memory;
+the early boot part has 75 s. A dry run on hg-u24, 5.15, cold: 55.6 s
+without `final` events, 50.7 s with them, so every large rollback has it,
+not only a crashed session's. 60 to 64 % of the CPU time (warm) is
+`Run.resolve` (`src/rollback/exec.zig`), which goes through every earlier
+step for each path looked at: quadratic in the steps (73 126 here). A
+prototype outside the tree that finds those steps by path: 32.2 s cold
+instead of 58.5, 13.0 s warm instead of 41.6, the same plan. The check of
+the plan is 5 s of that. Not built.
+
+### The review before the step 7 matrix (changes since e5c688e, at cba3f7f)
+
+Eight findings, each checked in the code. Fixed, each with a test that
+failed first:
+
+1. A full rollback after an incomplete `--to N` that died between its
+   first `meta.json` and `from.jsonl` was resumed as if nothing had gone
+   before it; what `--to N` had left out stayed (`rb-incomplete`, `dies`).
+2. A network object left as it is because its state at the session's end
+   is not known was named by the dry run only (`rb-left-state`, `nete`);
+   the JSON report has it as `unknown`. The exit code stays 0 (open
+   question, Known gaps).
+3. A process that made a change while the snapshots at L were taken and
+   ended before the walk was in no list (`snap_pids` in `left`; unit test
+   "what the session left running can reach").
+4. A directory on a moved path that is a symlink by now ended the whole
+   rollback, also a first one, in the batches (`rb-incomplete`, `sym`).
+6. After an exchange that stays in effect, `from.zig` lost where its two
+   names were (unit test "follow: an exchange that stays ...").
+
+Not fixed: 5, 7 and 8 have one cause (Known gaps, "Could not look").
 
 ### A rollback after an incomplete one (phase 3 step 7)
 
@@ -4462,6 +4519,30 @@ session's end, row 9); the message names the version that can finish it.
 waits for a disk or a lock, is resumable.
 
 ## Known gaps
+
+**"Could not look" counts as "is not there"** (one cause, found in three
+places by the review before the step 7 matrix; open, a design question to
+the maintainer, not patched one by one). Also in v0.1.0-alpha.1 (the
+first one checked with its binary).
+
+- *Capture.* About 20 handlers in `src/capture/capture.zig` answer
+  `orelse return .cont` when the supervisor could not resolve a path:
+  right when the kernel will fail the call too (ENOENT), wrong when the
+  supervisor itself failed (EMFILE, ENFILE, ENOMEM, EIO). Reproducer: a
+  session waits; `prlimit --pid SUPERVISOR --nofile=N:4096` with N = its
+  highest fd + 1; the session opens an existing file with
+  `O_WRONLY|O_TRUNC` and writes. The write succeeds, no event of any kind
+  names the file, the rollback says "rolled back", exit 0, and the original
+  is lost (breaks invariant 3). With one or two more fds it is an
+  `uncaptured` event, as it should be. The same with `linkat(fd, "",
+  AT_EMPTY_PATH)`.
+- *The end record.* `Judge` in `src/rollback/endstate.zig` writes a line
+  that stands for good ("missing", or without a hash) after a read that
+  failed once.
+- *Hostgraph's own files.* `from.jsonl`, `meta.json` and `events.jsonl` of
+  other transactions, the boot marks (`early`, `files_done`, `stepped`,
+  `rebooted`), `try` records, end snapshots: unreadable is taken as absent,
+  and a decision follows from it.
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no
 alpha.2): `hostgraph recover` can remove the pending marker of a

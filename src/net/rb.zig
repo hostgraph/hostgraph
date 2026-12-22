@@ -401,6 +401,7 @@ fn inParts(a: std.mem.Allocator, eo: *const diff.Objects, s: *const snapshot.Sna
 pub fn resultText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
     const a = pp.a;
     if (pp.why_not.len > 0) txt.print(a, "network: {s}\n", .{pp.why_not}) catch {};
+    unknownText(pp, txt, "");
     for (pp.results.items) |r| switch (r.outcome) {
         .done => {
             if (r.action.backend == .ip) {
@@ -473,6 +474,14 @@ pub fn writeJson(pp: *const Prep, w: *json.W) !void {
         try w.endObject();
     }
     try w.endArray();
+    if (pp.unknown.len > 0) {
+        // Left: changed by what the session left running, its state at the
+        // session's end not known.
+        try w.key("unknown");
+        try w.beginArray();
+        for (pp.unknown) |k| try w.str(k);
+        try w.endArray();
+    }
     try w.key("actions");
     try w.beginArray();
     for (pp.results.items) |r| {

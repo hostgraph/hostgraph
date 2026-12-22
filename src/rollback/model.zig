@@ -190,6 +190,8 @@ pub const Left = struct {
     /// When the supervisor began its snapshots of units, kernel parameters
     /// and network, right before L; 0: it took none.
     snap_ns: i64,
+    /// Processes that were there then and had ended at the walk.
+    snap_pids: []const i64 = &.{},
 
     /// An event is logged before its syscall runs: one by a process still
     /// there at L, logged this long before it, may have run after the walk
@@ -199,6 +201,8 @@ pub const Left = struct {
     fn of(a: std.mem.Allocator, e: *const Ev) !?Left {
         var pids: std.ArrayList(i64) = .empty;
         if (e.raw.get("procs")) |ps| if (ps == .array) for (ps.array) |p| try pids.append(a, Value.int(p.get("pid")) orelse continue);
+        var snap_pids: std.ArrayList(i64) = .empty;
+        if (e.raw.get("snap_pids")) |ps| if (ps == .array) for (ps.array) |p| try snap_pids.append(a, Value.int(p) orelse continue);
         var held: std.ArrayList([]const u8) = .empty;
         if (e.raw.get("held")) |hs| if (hs == .array) for (hs.array) |h| try held.append(a, Value.str(h) orelse continue);
         return .{
@@ -210,13 +214,23 @@ pub const Left = struct {
             .held = held.items,
             .unstable = Value.boolean(e.raw.get("unstable")),
             .snap_ns = Value.int(e.raw.get("snap_ns")) orelse 0,
+            .snap_pids = snap_pids.items,
         };
     }
 
     /// As `since`, for what the snapshots hold: its syscall may have run
     /// after they began.
     fn sinceSnap(l: *const Left, raw: Value) bool {
-        return l.after(raw, if (l.snap_ns > 0) @min(l.snap_ns, l.rt_ns) else l.rt_ns);
+        if (l.snap_ns == 0) return l.after(raw, l.rt_ns);
+        const from_ns = @min(l.snap_ns, l.rt_ns);
+        if (l.after(raw, from_ns)) return true;
+        // By one that ended before the walk: whoever logs an event while
+        // the snapshots are taken is what the command left running, the
+        // command itself is gone.
+        const ns = (@import("../view/model.zig").parseTsMs(Value.str(raw.get("ts")) orelse return true) orelse return true) * std.time.ns_per_ms;
+        if (ns >= from_ns) return true;
+        const pid = Value.int(raw.get("pid")) orelse return false;
+        return ns >= from_ns - IN_FLIGHT_NS and std.mem.indexOfScalar(i64, l.snap_pids, pid) != null;
     }
 
     /// `e` is by a process it left, and its syscall may have run after L.
@@ -1753,6 +1767,15 @@ test "what the session left running can reach" {
     const m2 = try load(t.allocator, test_meta, near);
     defer m2.deinit();
     try t.expect(m2.obj(m2.names.get("/e/a").?).reach);
+    // For the snapshots: a process that was there when they began and had
+    // ended at the walk (`snap_pids`), and any while they were taken.
+    const ts = try tsNsOf("2026-12-10T09:15:00.050Z");
+    for ([_]struct { []const u8, i64, bool }{ .{ "", ts, false }, .{ ",\"snap_pids\":[100]", ts, true }, .{ "", ts - 60 * std.time.ns_per_ms, true } }) |x| {
+        const raw = try J.parse(a, try std.fmt.allocPrint(a, "{{\"seq\":9,\"op\":\"left\",\"rt_ns\":{d},\"bt_ns\":5,\"boot\":\"b\",\"procs\":[{{\"pid\":7,\"comm\":\"x\"}}],\"held\":[],\"snap_ns\":{d}{s}}}", .{ ts + 900 * std.time.ns_per_ms, x[1], x[0] }));
+        const lf = (try Left.of(a, &.{ .seq = 9, .step = 0, .op = .left, .eff = .left, .path = null, .to = null, .raw = raw })).?;
+        const e = try J.parse(a, "{\"seq\":3,\"pid\":100,\"ts\":\"2026-12-10T09:15:00.000Z\"}");
+        try t.expectEqual(x[2], lf.sinceSnap(e));
+    }
 }
 
 fn tsNsOf(s: []const u8) !i64 {

@@ -3261,18 +3261,21 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         mw.judged = @intCast(@max(0, Value.int(x.get("judged")) orelse 0));
         mw.judged_ms = @intCast(@max(0, Value.int(x.get("ms")) orelse 0));
     };
-    mw.write();
-
     // What it starts from, decided once: a resume finds a host this run
-    // has changed. Durable before the marker (and the first change).
+    // has changed. Durable before the meta.json that says it is planned (a
+    // resume without it would take it for one of an older version), the
+    // marker and the first change.
     if (chain.from) |t| if (!started) if (!writeTxFile(a, o.state_dir, rtx.id, from_mod.NAME, t)) {
         o.ran.?.why.set(std.fmt.allocPrint(a, "cannot write {s}/" ++ from_mod.NAME ++ " (errno {d})", .{ rtx.dir, sys.last_errno }) catch "");
         sys.stderrPrint("hostgraph: cannot write {s}/" ++ from_mod.NAME ++ " (errno {d}); nothing was changed\n", .{ rtx.dir, sys.last_errno });
+        mw.planned = false;
         mw.status = "interrupted";
         mw.exit_code = EXIT_ERROR;
         mw.write();
         return EXIT_ERROR;
     };
+    mw.write();
+    if (o.test_crash) |c| if (c.point == .after_meta) c.now();
 
     // The script the boot unit falls back to without the binary: this
     // rollback's own, from its own plan, durable before the marker names

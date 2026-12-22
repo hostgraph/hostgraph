@@ -81,7 +81,7 @@ pub const Crash = struct {
     /// until FILE exists (the crash test removes the binary first).
     wait: ?[*:0]const u8 = null,
 
-    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal, before_units, before_sysctl, before_net, after_net_action, before_stop, after_stop, after_decision };
+    pub const Point = enum { after_wal, after_temp_write, after_rename, before_rb_done, after_end_times, before_pending_removal, before_units, before_sysctl, before_net, after_net_action, before_stop, after_stop, after_decision, after_meta };
     pub const How = enum { kill, sysrq };
 
     /// "after-rename:17", "before-pending-removal".
@@ -1220,16 +1220,25 @@ pub const Run = struct {
         g.value_ptr.* = false;
         const s = r.p.steps[j];
         const to = try r.nowAt(j, s.path);
-        const l = try r.onHost(to);
+        const l = r.onHost(to) catch |e| return notMoved(e);
         var done = r.holds(l, s.obj);
         if (done) if (s.kind == .exchange) {
-            const o = try r.onHost(try r.nowAt(j, s.from.?));
+            const o = r.onHost(try r.nowAt(j, s.from.?)) catch |e| return notMoved(e);
             done = if (s.other) |x| r.holds(o, x) else o != .absent;
         } else {
-            done = !r.holds(try r.onHost(s.from.?), s.obj);
+            done = !r.holds(r.onHost(s.from.?) catch |e| return notMoved(e), s.obj);
         };
         try r.moved_now.put(r.a, j, done);
         return done;
+    }
+
+    /// A path that cannot be looked at (a directory on it is a symlink now):
+    /// the move is not done; its own step says why.
+    fn notMoved(e: Error) Error!bool {
+        return switch (e) {
+            error.Symlink, error.Unreadable => false,
+            else => e,
+        };
     }
 
     fn onHost(r: *Run, p: []const u8) Error!Look {
@@ -1586,7 +1595,12 @@ pub const Run = struct {
         /// The live inode at `p` (not a directory: those are not linked;
         /// their relations are the paths'), if any.
         fn inode(r: *Run, p: []const u8) Error!?[2]u64 {
-            const st = try r.host.lookup(p, false) orelse return null;
+            const st = (r.host.lookup(p, false) catch |e| switch (e) {
+                // Nothing is changed through a path that cannot be looked
+                // at: its own step is a conflict.
+                error.Symlink, error.Unreadable => return null,
+                else => return e,
+            }) orelse return null;
             if (st.kind == .dir) return null;
             return .{ st.dev, st.ino };
         }

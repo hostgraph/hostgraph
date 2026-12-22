@@ -1045,7 +1045,8 @@ been the binary or `rollback.sh --pending`, which records nothing.
 Only the newest rollback is judged. What was in effect before it is in its
 **`from.jsonl`**, written into the transaction directory of every
 rollback that starts from another one, durable before its pending marker:
-a resume reads it, since the host has changed by then. One JSON object per
+and before the `meta.json` that says the rollback is planned: a resume
+reads it, since the host has changed by then. One JSON object per
 line; paths escaped as in `events.jsonl`:
 
 | Line | Meaning |
@@ -1223,7 +1224,8 @@ parameter other than `net.*` written), `before-stop` (the stop of what
 the session left running logged, its marker and `stopped` written, no
 signal sent), `after-stop` (they are stopped and the session ended, no
 plan made), `after-decision` (a person's rollback of an armed `try`: its
-`requested` decision and record durable, no pending marker yet).
+`requested` decision and record durable, no pending marker yet),
+`after-meta` (its first `meta.json` written, no marker yet).
 Boot split failpoints (phase 3 step 5), recorded in `meta.json` `test`
 and adopted on resume: `early-slow:MS` (each plan step of the early
 part takes MS longer: its own 75 s deadline), `early-hang:N` (the early
@@ -1865,7 +1867,8 @@ what it leaves as it is and what it does not cover.
   (117 packages, 48 791 objects) half within 0.11 ms, 99 % within 1.2 ms,
   the longest 16 ms; hg-sandbox (159 packages, 70 628 objects) 0.13 ms,
   1.5 ms, 22 ms; hg-deb13 (17 packages, 4 308 objects) 0.12 to
-  0.17 ms, 1.7 ms, 16 ms (`docs/notes.md` -> Identity by proof).
+  0.17 ms, 1.7 ms, 16 ms; hg-u24 with 5.15 (117 packages, 48 779
+  objects) 0.14 ms, 1.2 ms, 9 ms (`docs/notes.md` -> Identity by proof).
 - **A created object without proof stays**: on filesystems without birth
   times (ext4 with 128-byte inodes) or with another machine's or a
   daemon's (NFS, CIFS, FUSE), and when the clock was set back during the

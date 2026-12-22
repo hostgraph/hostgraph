@@ -93,6 +93,8 @@ pub const Left = struct {
     /// CLOCK_REALTIME, ns, when the snapshots of units, kernel parameters
     /// and network (`*-left.txt`), taken before the walk, began.
     snap_ns: i64 = 0,
+    /// Processes that were there then and had ended at the walk.
+    snap_pids: []const i32 = &.{},
 };
 
 /// Timestamp as "sec.nsec" in JSON.
@@ -689,6 +691,12 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
         try w.endArray();
         if (l.unstable) try w.fieldBool("unstable", true);
         if (l.snap_ns > 0) try w.fieldInt("snap_ns", l.snap_ns);
+        if (l.snap_pids.len > 0) {
+            try w.key("snap_pids");
+            try w.beginArray();
+            for (l.snap_pids) |p| try w.int(p);
+            try w.endArray();
+        }
     }
     if (e.op == .step) {
         try w.fieldOptStr("line", e.line);

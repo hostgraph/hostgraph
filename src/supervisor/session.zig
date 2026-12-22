@@ -983,10 +983,16 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
             // Units, kernel parameters, network: before L, so that a change
             // by somebody else in between is not taken for the session's.
             const snap = sys.clockRealtime();
+            // Who is there now: one that ends before the walk may still
+            // change something while the snapshots are taken. (One that
+            // ended before this had made its changes before them.)
+            var pids_arena = std.heap.ArenaAllocator.init(gpa);
+            defer pids_arena.deinit();
+            const there = @import("../rollback/leftovers.zig").list(pids_arena.allocator(), tx.id);
             if (meta.systemd_before == null) if (snapshotUnits(gpa, &tx, &stats, "systemd-left.txt")) |why| noSnapAtL("unit", why);
             if (meta.sysctl_before == null) if (snapshotSysctl(gpa, &tx, &stats, "sysctl-left.txt")) |why| noSnapAtL("sysctl", why);
             if (meta.net_before) |b| if (b.err == null) if (snapshotNet(gpa, &tx, &stats, "left").err) |why| noSnapAtL("network", why);
-            recordLeft(gpa, tx.id, &handler, @as(i64, snap.sec) * std.time.ns_per_s + snap.nsec);
+            recordLeft(gpa, tx.id, &handler, @as(i64, snap.sec) * std.time.ns_per_s + snap.nsec, there);
             listCgroupProcs(cg_path, gpa, &leftovers);
             meta.leftover_pids = leftovers.items;
             var lb: [1024]u8 = undefined;
@@ -1159,7 +1165,7 @@ fn readPopulated(evfd: sys.fd_t) ?bool {
 /// holds open for writing, synced. Taken in the notification loop, so an
 /// open by one of them is answered before it or logged after it. Not
 /// logged (the handler says so): a rollback judges as without it.
-fn recordLeft(gpa: std.mem.Allocator, txid: []const u8, h: *capture.Handler, snap_ns: i64) void {
+fn recordLeft(gpa: std.mem.Allocator, txid: []const u8, h: *capture.Handler, snap_ns: i64, there: []const @import("../rollback/leftovers.zig").Proc) void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1170,6 +1176,8 @@ fn recordLeft(gpa: std.mem.Allocator, txid: []const u8, h: *capture.Handler, sna
         x.* = p.pid;
         c.* = p.comm;
     }
+    var ended: std.ArrayList(i32) = .empty;
+    for (there) |p| if (std.mem.indexOfScalar(i32, pids, p.pid) == null) ended.append(a, p.pid) catch return;
     // After the walk: a process it did not find had ended by then.
     const rt = sys.clockRealtime();
     const bt = sys.clockBoottime();
@@ -1193,6 +1201,7 @@ fn recordLeft(gpa: std.mem.Allocator, txid: []const u8, h: *capture.Handler, sna
             .held = w.held,
             .unstable = w.unstable,
             .snap_ns = snap_ns,
+            .snap_pids = ended.items,
         },
     }, true) catch {};
 }

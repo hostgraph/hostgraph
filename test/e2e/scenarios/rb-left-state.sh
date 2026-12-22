@@ -149,5 +149,7 @@ for BY in bin sh; do
     run 0 --dry-run
     grep -q "network: .*link hgls0.*: left: what the session left running" "$D/o" || bad "$W $BY: the link is not named"
 done
+BY=bin; run 0
+grep -q "network: .*link hgls0.*: left: what the session left running" "$D/o" || bad "$W: the link is not named after the rollback"
 [ ! -e "$S/bad" ] || die "$(wc -l < "$S/bad") wrong: $(tr '\n' ';' < "$S/bad")"
 echo "a parameter, a link, units: after the session's command ended, only what the leftover changed is the session's"
