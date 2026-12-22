@@ -59,7 +59,7 @@ pub const Objects = struct {
     list: std.ArrayList(Obj) = .empty,
     index: std.StringHashMapUnmanaged(usize) = .empty,
 
-    fn add(o: *Objects, a: std.mem.Allocator, source: Source, key: []const u8, text: []const u8) !void {
+    pub fn add(o: *Objects, a: std.mem.Allocator, source: Source, key: []const u8, text: []const u8) !void {
         const g = try o.index.getOrPut(a, key);
         if (g.found_existing) {
             // Duplicate keys (two identical rules): append to the text.
@@ -95,6 +95,58 @@ pub fn objects(a: std.mem.Allocator, s: *const snapshot.Snap) !Objects {
     if (s.get("rule4.json")) |t| try parseRules(a, &o, t, "rule4");
     if (s.get("rule6.json")) |t| try parseRules(a, &o, t, "rule6");
     return o;
+}
+
+/// The objects a session left: as in `left` (the snapshot at the end of
+/// its command), but as in `after` (its end) where `late(ctx, object)`
+/// says that a process it left running changed it since. No `after`:
+/// those keys go to `unknown`, and are as in `left`.
+pub fn leftOf(a: std.mem.Allocator, left: *const Objects, after: ?*const Objects, ctx: anytype, unknown: *std.ArrayList([]const u8)) !Objects {
+    var o = Objects{};
+    for (left.list.items) |x| {
+        if (ctx.late(x)) {
+            const e = after orelse {
+                try unknown.append(a, x.key);
+                try o.add(a, x.source, x.key, x.text);
+                continue;
+            };
+            if (e.get(x.key)) |y| try o.add(a, y.source, y.key, y.text);
+        } else try o.add(a, x.source, x.key, x.text);
+    }
+    if (after) |e| for (e.list.items) |y| {
+        if (left.get(y.key) == null and ctx.late(y)) try o.add(a, y.source, y.key, y.text);
+    };
+    return o;
+}
+
+test leftOf {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = Objects{};
+    var e = Objects{};
+    try l.add(a, .link, "link x", "1400");
+    try l.add(a, .link, "link y", "1400");
+    try l.add(a, .link, "link gone", "1");
+    try e.add(a, .link, "link x", "1450");
+    try e.add(a, .link, "link y", "1450");
+    try e.add(a, .link, "link new", "1");
+    try e.add(a, .link, "link admin", "1");
+    const Ctx = struct {
+        pub fn late(_: @This(), x: Obj) bool {
+            return !std.mem.eql(u8, x.key, "link y") and !std.mem.eql(u8, x.key, "link admin");
+        }
+    };
+    var unknown: std.ArrayList([]const u8) = .empty;
+    const o = try leftOf(a, &l, &e, Ctx{}, &unknown);
+    try t.expectEqualStrings("1450", o.get("link x").?.text);
+    try t.expectEqualStrings("1400", o.get("link y").?.text);
+    try t.expect(o.get("link gone") == null and o.get("link new") != null and o.get("link admin") == null);
+    try t.expectEqual(@as(usize, 0), unknown.items.len);
+    const p = try leftOf(a, &l, null, Ctx{}, &unknown);
+    try t.expectEqual(@as(usize, 2), unknown.items.len);
+    try t.expectEqualStrings("1400", p.get("link x").?.text);
 }
 
 /// Changes from `s` to `e`, in `e`'s order then removed objects in `s`'s.

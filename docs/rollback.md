@@ -376,6 +376,28 @@ nobody can tell who made a change after the last event: "changed after the
 session's last recorded event, cannot tell by whom; --force if it was the
 session".
 
+**What has no ctime** is judged by a snapshot, not by time. Right before L
+the supervisor takes one of units, kernel parameters and network
+(`systemd-left.txt`, `sysctl-left.txt`, `net/left.txt`), as at a
+checkpoint. What the session left is, per object, that snapshot; for an
+object that a process left running changed after it (an event of its), the
+end snapshot. The snapshots stand, so every run judges the same, before
+the stop and after it, with a supervisor or without, in no file but these;
+session end's `netstate` events and `rollback.sh`'s data are made the same
+way. After a reboot nothing of the three is put back.
+
+| # | Kind | Changed since by nothing left running | Written after L by a process left running |
+|---|---|---|---|
+| 10 | kernel parameters | not as at L: a conflict. A key the session did not write is as at L too, unless a process left running started or reloaded a service since | the end value; before the stop: judged after it; no end value (the supervisor dead, the process ended by itself): a conflict, what the session left is unknown |
+| 11 | network | the same, per object (a table the session created: everything in it) | the same, by the nf_tables commits and the tools it ran; no end snapshot: left, and said |
+| 12 | units | as at L is the session's; another state now is left as it is, reported | those it named to `systemctl`, and those a start or stop was still under way for at L: as at the end |
+
+Without L (the supervisor died first) or without its snapshot they are
+judged by the end snapshots, as before L existed: somebody else's change
+while the leftover ran counts as the session's (Limits). A file under
+`/proc/sys` that a process left running holds open since before L is not
+seen: what it writes there then is a conflict.
+
 Two rows need to know which run came before:
 
 | # | Case | Judged by | Why the file is not enough |

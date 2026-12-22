@@ -3856,7 +3856,7 @@ sc_eval() {
 	sc_norm "$SL"
 	_sc_now=$SNV
 	if [ "$SN" = 0 ]; then
-		SCV=conflict SCW="the session crashed: the value it left is unknown (now $_sc_now)"
+		SCV=conflict SCW="the value the session left is unknown (now $_sc_now)"
 		return
 	fi
 	if sc_same "$SL" "$SE"; then SCV=run; return; fi

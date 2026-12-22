@@ -15,6 +15,7 @@ const planmod = @import("plan.zig");
 const tools = @import("tools.zig");
 const nfdel = @import("nfdel.zig");
 const model = @import("../rollback/model.zig");
+const netend = @import("end.zig");
 const exec = @import("../rollback/exec.zig");
 const view = @import("../cmd/view.zig");
 const json = @import("../events/json.zig");
@@ -39,6 +40,11 @@ pub const Prep = struct {
     start: diff.Objects = .{},
     /// Parts not compared (missing in a snapshot or the live state).
     dropped: []const []const u8 = &.{},
+    /// Objects that what the session left running may have changed after
+    /// its command ended, not as at the start: what it left is not known
+    /// (`running`: judged after the stop).
+    unknown: []const []const u8 = &.{},
+    running: bool = false,
     /// Objects an earlier run of this rollback acted on (resume): its own
     /// half-done work is not a conflict.
     earlier: std.StringHashMapUnmanaged(void) = .empty,
@@ -49,7 +55,7 @@ pub const Prep = struct {
     ok: bool = true,
 
     pub fn any(pp: *const Prep) bool {
-        return pp.plan.items.len > 0 or pp.why_not.len > 0;
+        return pp.plan.items.len > 0 or pp.why_not.len > 0 or pp.unknown.len > 0;
     }
 
     pub fn todo(pp: *const Prep) usize {
@@ -64,11 +70,6 @@ pub const Prep = struct {
 fn readTx(a: std.mem.Allocator, txdir: []const u8, name: []const u8) ?[]const u8 {
     const p = std.fmt.allocPrint(a, "{s}/net/{s}", .{ txdir, name }) catch return null;
     return view.readAll(a, p, snapshot.max_out * 2) catch null;
-}
-
-fn cpName(a: std.mem.Allocator, m: *const model.Model, seq: u64) ?[]const u8 {
-    for (m.checkpoints.items) |c| if (c.seq == seq) return std.fmt.allocPrint(a, "cp-{d}.txt", .{c.n}) catch null;
-    return null;
 }
 
 /// The keys of objects an earlier run (its log `events`) acted on.
@@ -88,8 +89,9 @@ pub fn earlierKeys(pp: *Prep, events: []const u8) void {
 /// judged against the live state. `earlier_events`: the log of the
 /// interrupted run this one resumes.
 /// `at_boot`: a boot part (R1, R3): no live snapshot (no program runs),
-/// nothing compared or put back.
-pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, events: []const u8, mode: exec.Mode, earlier_events: []const u8, at_boot: bool) Prep {
+/// nothing compared or put back. `running`: what the session left running
+/// runs, and will be stopped.
+pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, events: []const u8, mode: exec.Mode, earlier_events: []const u8, at_boot: bool, running: bool) Prep {
     var pp = Prep{ .a = a };
     var bb: [64]u8 = undefined;
     const sess_boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
@@ -103,33 +105,28 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
             pp.why_not = "network changes of a rollback are not rolled back (its net/before.txt has the state before it)";
         return pp;
     }
-    // Start: the session's (or the checkpoint's); end: the session's (or
-    // the checkpoint an earlier rollback went back to).
-    const s_name = if (m.range.after) |s| cpName(a, m, s) orelse return pp else "before.txt";
-    const s_text = readTx(a, txdir, s_name) orelse return pp; // no network snapshots (before step 13)
-    // after.txt is written at session end only (a session that touched
-    // no file has an end but no final events).
-    const e_name: ?[]const u8 = if (m.range.until) |u| cpName(a, m, u) else "after.txt";
-    const e_text = if (e_name) |n| readTx(a, txdir, n) else null;
-    const s = (snapshot.parse(a, s_text) catch null) orelse return pp;
-    const log = attr.fromEvents(a, events, attr.listenerOf(m.meta)) catch return pp;
-    const e = (if (e_text) |t| snapshot.parse(a, t) catch null else null) orelse {
-        // Said only when the session may have changed the network.
-        if (netActivity(&log)) pp.why_not = "the session has no end snapshot of the network (it did not end normally): its network changes are not known, nothing is put back (net/before.txt has the state before it)";
-        return pp;
+    const x = switch (netend.load(a, m, txdir, events, attr.listenerOf(m.meta)) catch return pp) {
+        .none => return pp,
+        .no_end => {
+            // Said only when the session may have changed the network.
+            pp.why_not = if (running)
+                "judged after the stop: what the session left running may still change it"
+            else
+                "the session has no end snapshot of the network (it did not end normally): its network changes are not known, nothing is put back (net/before.txt has the state before it)";
+            return pp;
+        },
+        .ends => |x| x,
     };
-    var dropped: std.ArrayList([]const u8) = .empty;
-    const c1 = snapshot.common(a, &s, &e, &dropped) catch return pp;
-    const so = diff.objects(a, &c1.s) catch return pp;
-    const eo1 = diff.objects(a, &c1.e) catch return pp;
-    const changes1 = diff.diff(a, &so, &eo1) catch return pp;
+    var dropped = x.dropped;
+    const log = x.log;
+    const changes1 = diff.diff(a, &x.so, &x.eo) catch return pp;
     var mine: usize = 0;
     for (changes1) |ch| {
         const at = attr.attribute(a, &log, ch.source, ch.key) catch continue;
         if (at.by != .external) mine += 1;
     }
     // Nothing of the session's: no live snapshot needed.
-    if (mine == 0) return pp;
+    if (mine == 0 and x.unknown.len == 0) return pp;
     if (!pp.same_boot) {
         // Compared anyway, for the report; never acted on. The boot set
         // the network up from the files it found (the session's, if it
@@ -145,8 +142,9 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
         pp.why_not = "the live network state cannot be read";
         return pp;
     };
-    const c2 = snapshot.common(a, &c1.s, &l, &dropped) catch return pp;
-    const c3 = snapshot.common(a, &c1.e, &c2.e, &dropped) catch return pp;
+    // Every part of the end is one of the start (netend.load): what the live
+    // state lacks goes from all three.
+    const c2 = snapshot.common(a, &x.s, &l, &dropped) catch return pp;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var uniq: std.ArrayList([]const u8) = .empty;
     for (dropped.items) |d| if (!seen.contains(d)) {
@@ -155,12 +153,29 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     };
     pp.dropped = uniq.items;
     pp.start = diff.objects(a, &c2.s) catch return pp;
-    const eo = diff.objects(a, &c3.s) catch return pp;
-    const lo = diff.objects(a, &c3.e) catch return pp;
+    const lo = diff.objects(a, &c2.e) catch return pp;
+    const eo = inParts(a, &x.eo, &c2.s) catch return pp;
+    // What a process left running changed, with no snapshot at its end.
+    var known: std.ArrayList([]const u8) = .empty;
+    for (x.unknown) |k| {
+        const p = if (pp.start.get(k)) |o| o.text else "";
+        const q = if (lo.get(k)) |o| o.text else "";
+        if (!std.mem.eql(u8, p, q)) known.append(a, k) catch {};
+    }
+    pp.unknown = known.items;
+    pp.running = running;
     const changes = diff.diff(a, &pp.start, &eo) catch return pp;
     const ats = a.alloc(attr.Attribution, changes.len) catch return pp;
     for (changes, 0..) |ch, i| ats[i] = attr.attribute(a, &log, ch.source, ch.key) catch .{ .by = .external };
-    const its = planmod.items(a, changes, ats, &lo, &eo) catch return pp;
+    const all = planmod.items(a, changes, ats, &lo, &eo) catch return pp;
+    var kept: std.ArrayList(planmod.Item) = .empty;
+    for (all) |it| {
+        const skip = for (x.unknown) |k| {
+            if (std.mem.eql(u8, k, it.change.key)) break true;
+        } else false;
+        if (!skip) kept.append(a, it) catch return pp;
+    }
+    const its = kept.items;
     earlierKeys(&pp, earlier_events);
     for (its) |*it| if (it.verdict == .conflict and pp.earlier.contains(it.change.key)) {
         it.verdict = .todo;
@@ -317,7 +332,32 @@ pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
             .conflict => txt.print(a, "  network: {s}: a conflict: changed after the session\n", .{labelA(a, it)}) catch {},
         }
     }
+    unknownText(pp, txt, "  ");
     for (pp.dropped) |d| txt.print(a, "  network: {s} not compared\n", .{d}) catch {};
+}
+
+fn unknownText(pp: *const Prep, txt: *std.ArrayList(u8), indent: []const u8) void {
+    for (pp.unknown) |k| txt.print(pp.a, "{s}network: {s}: {s}\n", .{ indent, k, if (pp.running) "judged after the stop: what the session left running may still change it" else "left: what the session left running changed it, and its state at the session's end is not known" }) catch {};
+}
+
+/// Of `eo`, the objects of the parts `s` has.
+fn inParts(a: std.mem.Allocator, eo: *const diff.Objects, s: *const snapshot.Snap) !diff.Objects {
+    var o = diff.Objects{};
+    for (eo.list.items) |x| {
+        const legacy = x.source == .legacy;
+        const v6 = std.mem.indexOf(u8, x.key, " ip6 ") != null;
+        const f: []const u8 = switch (x.source) {
+            .nft => "nft.txt",
+            .iptables_nft, .legacy => if (v6) (if (legacy) "ip6tables-legacy.txt" else "ip6tables-nft.txt") else (if (legacy) "iptables-legacy.txt" else "iptables-nft.txt"),
+            .ipset => "ipset.txt",
+            .link => "link.json",
+            .addr => "addr.json",
+            .route => if (std.mem.startsWith(u8, x.key, "route6")) "route6.json" else "route4.json",
+            .rule => if (std.mem.startsWith(u8, x.key, "rule6")) "rule6.json" else "rule4.json",
+        };
+        if (s.sections.get(f) != null) try o.add(a, x.source, x.key, x.text);
+    }
+    return o;
 }
 
 /// Report lines after the run.
@@ -431,27 +471,21 @@ pub fn scriptData(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8
 
 fn scriptDataE(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, events: []const u8) !script.Net {
     if (std.mem.eql(u8, Value.str(m.meta.get("kind")) orelse "", "rollback")) return .{};
-    const s_name = if (m.range.after) |x| cpName(a, m, x) orelse return .{} else "before.txt";
-    const s_text = readTx(a, txdir, s_name) orelse return .{};
-    const e_name: []const u8 = if (m.range.until) |u| cpName(a, m, u) orelse return .{} else "after.txt";
-    const s = (try snapshot.parse(a, s_text)) orelse return .{};
-    const log = try attr.fromEvents(a, events, attr.listenerOf(m.meta));
-    const e = (if (readTx(a, txdir, e_name)) |t| try snapshot.parse(a, t) else null) orelse {
-        if (!netActivity(&log)) return .{};
-        return .{ .why_not = "the session has no end snapshot of the network (it did not end normally): its network changes are not known, nothing is put back" };
+    const ends = switch (try netend.load(a, m, txdir, events, attr.listenerOf(m.meta))) {
+        .none => return .{},
+        .no_end => return .{ .why_not = "the session has no end snapshot of the network (it did not end normally): its network changes are not known, nothing is put back" },
+        .ends => |x| x,
     };
-    var dropped: std.ArrayList([]const u8) = .empty;
-    const c = try snapshot.common(a, &s, &e, &dropped);
-    const so = try diff.objects(a, &c.s);
-    const eo = try diff.objects(a, &c.e);
+    const so = ends.so;
+    const eo = ends.eo;
     const changes = try diff.diff(a, &so, &eo);
     const ats = try a.alloc(attr.Attribution, changes.len);
-    for (changes, 0..) |ch, i| ats[i] = attr.attribute(a, &log, ch.source, ch.key) catch .{ .by = .external };
+    for (changes, 0..) |ch, i| ats[i] = attr.attribute(a, &ends.log, ch.source, ch.key) catch .{ .by = .external };
     const its = try planmod.items(a, changes, ats, &eo, &eo);
     if (its.len == 0) return .{};
     const p = try planmod.plan(a, its, &so, .stop);
 
-    var gs = Groups{ .a = a, .s = &c.s, .e = &c.e, .so = &so, .eo = &eo, .its = p.items };
+    var gs = Groups{ .a = a, .s = &ends.s, .x = &ends, .so = &so, .eo = &eo, .its = p.items };
     // Link groups first: addresses and routes name theirs.
     for (p.items, 0..) |it, i| if (it.change.source == .link) {
         _ = try gs.item(i);
@@ -494,15 +528,6 @@ fn scriptDataE(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     return .{ .groups = gs.list.items, .acts = acts.items };
 }
 
-/// Whether a session's log shows anything that may change the network:
-/// an nf_tables commit, a legacy replace, a network tool run, a `net`
-/// event (a crashed session's changes are unknown only then).
-fn netActivity(log: *const attr.Log) bool {
-    if (log.commits.items.len > 0 or log.legacy.items.len > 0 or log.nf_socket_steps.items.len > 0) return true;
-    for (log.candidates) |c| if (c.items.len > 0) return true;
-    return false;
-}
-
 fn builtinChain(c: []const u8) bool {
     for ([_][]const u8{ "INPUT", "FORWARD", "OUTPUT", "PREROUTING", "POSTROUTING" }) |b| if (std.mem.eql(u8, b, c)) return true;
     return false;
@@ -518,7 +543,7 @@ fn words(a: std.mem.Allocator, key: []const u8) ![]const []const u8 {
 const Groups = struct {
     a: std.mem.Allocator,
     s: *const snapshot.Snap,
-    e: *const snapshot.Snap,
+    x: *const netend.Ends,
     so: *const diff.Objects,
     eo: *const diff.Objects,
     its: []const planmod.Item,
@@ -564,7 +589,7 @@ const Groups = struct {
                 const f = w[1];
                 const t = w[2];
                 const st = try nftBlock(a, gs.s.get("nft.txt") orelse "", f, t);
-                const et = try nftBlock(a, gs.e.get("nft.txt") orelse "", f, t);
+                const et = try nftBlock(a, gs.x.text(c.key, w.len < 4 or gs.tableComesOrGoes(.nft, f, t)).get("nft.txt") orelse "", f, t);
                 if (w.len < 4 or gs.tableComesOrGoes(.nft, f, t))
                     return gs.add(try std.fmt.allocPrint(a, "nft {s} {s}", .{ f, t }), .{
                         .kind = "nft",
@@ -593,7 +618,7 @@ const Groups = struct {
                 const kind: []const u8 = if (legacy) (if (v6) "leg6" else "leg4") else (if (v6) "ipt6" else "ipt4");
                 const file = try std.fmt.allocPrint(a, "{s}tables-{s}.txt", .{ f, if (legacy) "legacy" else "nft" });
                 const st = try saveBlock(a, gs.s.get(file) orelse "", t, legacy);
-                const et = try saveBlock(a, gs.e.get(file) orelse "", t, legacy);
+                const et = try saveBlock(a, gs.x.text(c.key, w.len < off + 4 or gs.tableComesOrGoes(c.source, f, t)).get(file) orelse "", t, legacy);
                 const lg: []const u8 = if (legacy) "legacy " else "";
                 if (w.len < off + 4 or gs.tableComesOrGoes(c.source, f, t))
                     return gs.add(try std.fmt.allocPrint(a, "{s} {s}", .{ kind, t }), .{
@@ -616,7 +641,7 @@ const Groups = struct {
                 // ipset S | ipset S element E
                 const name = w[1];
                 const st = try ipsetText(a, gs.s.get("ipset.txt") orelse "", name);
-                const et = try ipsetText(a, gs.e.get("ipset.txt") orelse "", name);
+                const et = try ipsetText(a, gs.x.text(c.key, false).get("ipset.txt") orelse "", name);
                 if (w.len < 4 or st.len == 0 or et.len == 0)
                     return gs.add(try std.fmt.allocPrint(a, "ipset {s}", .{name}), .{
                         .kind = "ipset",

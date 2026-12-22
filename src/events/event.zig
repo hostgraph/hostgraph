@@ -90,6 +90,9 @@ pub const Left = struct {
     held: []const []const u8,
     /// The walk never saw the same twice: anything may be held open.
     unstable: bool = false,
+    /// CLOCK_REALTIME, ns, when the snapshots of units, kernel parameters
+    /// and network (`*-left.txt`), taken before the walk, began.
+    snap_ns: i64 = 0,
 };
 
 /// Timestamp as "sec.nsec" in JSON.
@@ -685,6 +688,7 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
         for (l.held) |h| try w.str(h);
         try w.endArray();
         if (l.unstable) try w.fieldBool("unstable", true);
+        if (l.snap_ns > 0) try w.fieldInt("snap_ns", l.snap_ns);
     }
     if (e.op == .step) {
         try w.fieldOptStr("line", e.line);

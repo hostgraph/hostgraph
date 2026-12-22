@@ -277,12 +277,12 @@ rmdir "$cg"
 [ -f "$T/sysctl-after.txt" ] && die "10: a killed supervisor wrote sysctl-after.txt"
 rollback bin
 [ $RC = 3 ] || { cat "$S/rb.out"; die "10 bin: exit $RC, want 3"; }
-expect_prefix "vm.swappiness: a conflict: the session crashed: the value it left is unknown (now $V1)" "10 bin"
+expect_prefix "vm.swappiness: a conflict: the value the session left is unknown (now $V1)" "10 bin"
 is $K1 "$V1" "10 bin"
 rb "$(basename "$T")" --script > /dev/null 2>&1 || die "10: --script failed"
 rollback sh
 [ $RC = 3 ] || { cat "$S/rb.out"; die "10 sh: exit $RC, want 3"; }
-expect_prefix "vm.swappiness: a conflict: the session crashed: the value it left is unknown (now $V1)" "10 sh"
+expect_prefix "vm.swappiness: a conflict: the value the session left is unknown (now $V1)" "10 sh"
 rollback sh --force
 [ $RC = 0 ] || { cat "$S/rb.out"; die "10 sh force: exit $RC"; }
 is $K1 "$O1" "10 sh force"

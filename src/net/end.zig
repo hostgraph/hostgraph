@@ -11,59 +11,149 @@ const event = @import("../events/event.zig");
 const snapshot = @import("snapshot.zig");
 const diff = @import("diff.zig");
 const attr = @import("attr.zig");
+const model = @import("../rollback/model.zig");
 
 pub const Summary = struct {
     changes: usize = 0,
     session: usize = 0,
 };
 
-fn readAt(a: std.mem.Allocator, dirfd: sys.fd_t, name: [*:0]const u8) ![]u8 {
-    const fd = try sys.openat(dirfd, name, sys.O_RDONLY | sys.O_CLOEXEC, 0);
-    defer sys.close(fd);
-    var out: std.ArrayList(u8) = .empty;
-    var buf: [65536]u8 = undefined;
-    while (true) {
-        const n = try sys.read(fd, &buf);
-        if (n == 0) break;
-        try out.appendSlice(a, buf[0..n]);
-    }
-    return out.items;
-}
+/// The snapshots of a transaction's range as objects, and who changed
+/// what: one place for session end, rollback and rollback.sh. The end is
+/// what the session left (docs/rollback.md -> The session's end, row 11):
+/// as at L, except what a process it left running changed after L.
+pub const Ends = struct {
+    /// The parts usable in all of them: the start, and the snapshot the
+    /// end is from: at L if there is one.
+    s: snapshot.Snap,
+    e: snapshot.Snap,
+    so: diff.Objects,
+    eo: diff.Objects,
+    /// With L, and something changed after it by what was left running:
+    /// the end snapshot, for those objects.
+    late: ?struct { e: snapshot.Snap, o: diff.Objects } = null,
+    log: attr.Log,
+    dropped: std.ArrayList([]const u8),
+    /// Keys what the session left running may have changed after L, with
+    /// no snapshot at its end.
+    unknown: []const []const u8 = &.{},
 
-/// The changes between two snapshot texts of a transaction, with their
-/// attribution (also used by `show` and rollback).
-pub const Analysis = struct {
-    changes: []const diff.Change,
-    attributions: []const attr.Attribution,
-    dropped: []const []const u8,
+    /// The snapshot that holds object `key` (a table: everything in it) as
+    /// the end has it. A table that no snapshot holds so: the one at L,
+    /// which then differs from the live state (a conflict).
+    pub fn text(x: *const Ends, key: []const u8, whole_table: bool) *const snapshot.Snap {
+        const l = if (x.late) |*l| l else return &x.e;
+        if (!whole_table) {
+            const p = if (x.eo.get(key)) |o| o.text else return if (l.o.get(key) == null) &l.e else &x.e;
+            const q = if (l.o.get(key)) |o| o.text else return &x.e;
+            return if (std.mem.eql(u8, p, q)) &l.e else &x.e;
+        }
+        const t = diff.tableOf(key) orelse key;
+        return if (sub(&x.eo, &l.o, key, t) and sub(&l.o, &x.eo, key, t)) &l.e else &x.e;
+    }
+
+    /// Every object of `p` in the table of `key` is in `q`, the same.
+    fn sub(p: *const diff.Objects, q: *const diff.Objects, key: []const u8, t: []const u8) bool {
+        const legacy = std.mem.startsWith(u8, key, "legacy ");
+        for (p.list.items) |o| {
+            if (std.mem.startsWith(u8, o.key, "legacy ") != legacy) continue;
+            if (!std.mem.eql(u8, diff.tableOf(o.key) orelse continue, t)) continue;
+            const y = q.get(o.key) orelse return false;
+            if (!std.mem.eql(u8, y.text, o.text)) return false;
+        }
+        return true;
+    }
 };
 
-pub fn analyze(a: std.mem.Allocator, before: []const u8, after: []const u8, events: []const u8, listener: attr.Listener) !?Analysis {
-    const s = (try snapshot.parse(a, before)) orelse return null;
-    const e = (try snapshot.parse(a, after)) orelse return null;
+pub const Loaded = union(enum) {
+    /// No start snapshot (or not readable): nothing to say.
+    none,
+    /// The session may have changed the network and left no end snapshot.
+    no_end,
+    ends: Ends,
+};
+
+const Late = struct {
+    a: std.mem.Allocator,
+    log: *const attr.Log,
+    pub fn late(l: Late, x: diff.Obj) bool {
+        const at = attr.attribute(l.a, l.log, x.source, x.key) catch return true;
+        return at.by != .external;
+    }
+};
+
+pub fn load(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, events: []const u8, listener: attr.Listener) !Loaded {
+    const s_name = if (m.range.after) |x| cpName(a, m, x) orelse return .none else "before.txt";
+    const s = try snapshot.parse(a, readTx(a, txdir, s_name) orelse return .none) orelse return .none;
+    const log = try attr.fromEvents(a, events, listener);
+    const e_name: ?[]const u8 = if (m.range.until) |u| cpName(a, m, u) else "after.txt";
+    const after: ?snapshot.Snap = if (e_name) |n| (if (readTx(a, txdir, n)) |t| try snapshot.parse(a, t) else null) else null;
+    const at_l: ?snapshot.Snap = switch (m.base()) {
+        .end => null,
+        .start => s,
+        .left => if (readTx(a, txdir, "left.txt")) |t| try snapshot.parse(a, t) else null,
+    };
+    const e = at_l orelse after orelse return if (activity(&log)) .no_end else .none;
     var dropped: std.ArrayList([]const u8) = .empty;
     const c = try snapshot.common(a, &s, &e, &dropped);
-    const so = try diff.objects(a, &c.s);
-    const eo = try diff.objects(a, &c.e);
-    const changes = try diff.diff(a, &so, &eo);
-    const log = try attr.fromEvents(a, events, listener);
-    const at = try a.alloc(attr.Attribution, changes.len);
-    for (changes, 0..) |ch, i| at[i] = try attr.attribute(a, &log, ch.source, ch.key);
-    return .{ .changes = changes, .attributions = at, .dropped = dropped.items };
+    var r = Ends{ .s = c.s, .e = c.e, .so = try diff.objects(a, &c.s), .eo = try diff.objects(a, &c.e), .log = log, .dropped = dropped };
+    if (at_l == null) return .{ .ends = r };
+    const tail = try attr.fromEvents(a, try m.leftLines(a, events), listener);
+    if (!activity(&tail)) return .{ .ends = r };
+    var unknown: std.ArrayList([]const u8) = .empty;
+    if (after) |x| {
+        const c2 = try snapshot.common(a, &c.e, &x, &r.dropped);
+        const c3 = try snapshot.common(a, &c.s, &c2.e, &dropped);
+        const lo = try diff.objects(a, &c2.s);
+        r.s = c3.s;
+        r.so = try diff.objects(a, &c3.s);
+        r.e = c2.s;
+        r.late = .{ .e = c2.e, .o = try diff.objects(a, &c2.e) };
+        r.eo = try diff.leftOf(a, &lo, &r.late.?.o, Late{ .a = a, .log = &tail }, &unknown);
+    } else {
+        r.eo = try diff.leftOf(a, &r.eo, null, Late{ .a = a, .log = &tail }, &unknown);
+        r.unknown = unknown.items;
+    }
+    return .{ .ends = r };
+}
+
+fn readTx(a: std.mem.Allocator, txdir: []const u8, name: []const u8) ?[]const u8 {
+    const p = std.fmt.allocPrint(a, "{s}/net/{s}", .{ txdir, name }) catch return null;
+    return @import("../cmd/view.zig").readAll(a, p, snapshot.max_out * 2) catch null;
+}
+
+fn cpName(a: std.mem.Allocator, m: *const model.Model, seq: u64) ?[]const u8 {
+    for (m.checkpoints.items) |c| if (c.seq == seq) return std.fmt.allocPrint(a, "cp-{d}.txt", .{c.n}) catch null;
+    return null;
+}
+
+/// Whether a session's log shows anything that may change the network:
+/// an nf_tables commit, a legacy replace, a network tool run, a `net`
+/// event (a crashed session's changes are unknown only then).
+pub fn activity(log: *const attr.Log) bool {
+    if (log.commits.items.len > 0 or log.legacy.items.len > 0 or log.nf_socket_steps.items.len > 0) return true;
+    for (log.candidates) |c| if (c.items.len > 0) return true;
+    return false;
 }
 
 /// Write the `netstate` events of the session in transaction directory
-/// `dirfd` (its log flushed first, so the commit events are in it).
-pub fn write(dirfd: sys.fd_t, listener: attr.Listener, h: *capture.Handler) Summary {
+/// `txdir` (its log flushed first, so the commit events are in it).
+pub fn write(gpa: std.mem.Allocator, txdir: []const u8, listener: attr.Listener, h: *capture.Handler) Summary {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const before = readAt(a, dirfd, "net/before.txt") catch return .{};
-    const after = readAt(a, dirfd, "net/after.txt") catch return .{};
-    const events = readAt(a, dirfd, "events.jsonl") catch return .{};
-    const an = (analyze(a, before, after, events, listener) catch return .{}) orelse return .{};
-    var sum = Summary{ .changes = an.changes.len };
-    for (an.changes, an.attributions) |ch, at| {
+    const meta = @import("../cmd/view.zig").readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return .{}, 64 << 20) catch return .{};
+    const events = @import("../cmd/view.zig").readAll(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return .{}, 16 << 30) catch return .{};
+    const m = model.load(gpa, meta, events) catch return .{};
+    defer m.deinit();
+    const x = switch (load(a, m, txdir, events, listener) catch return .{}) {
+        .ends => |x| x,
+        else => return .{},
+    };
+    const changes = diff.diff(a, &x.so, &x.eo) catch return .{};
+    var sum = Summary{ .changes = changes.len };
+    for (changes) |ch| {
+        const at = attr.attribute(a, &x.log, ch.source, ch.key) catch continue;
         var ev = event.Event{
             .seq = 0,
             .ts_sec = 0,

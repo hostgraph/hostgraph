@@ -1720,8 +1720,6 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         .at_boot = o.boot != .none,
         .prev_dir = prev_dir,
     });
-    // Kernel parameters: what the range wrote, and changes outside it.
-    var sp = sysctlrb.prepare(a, m, txdir);
     r.boot_changed = !up.same_boot;
     r.crash = o.test_crash;
     if (o.boot != .none) if (o.test_ext_err) |x| {
@@ -1757,7 +1755,11 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         "";
     // Unattended: every network object the session changed is an access
     // object (D17), forced.
-    var np = netrb.prepare(a, m, txdir, ev_bytes, if (o.unattended != null) .force else o.mode, earlier_ev, o.boot != .none);
+    const stop_failed = lo != null and (o.stop_tried or started);
+    const running = lo != null and !stop_failed;
+    var np = netrb.prepare(a, m, txdir, ev_bytes, if (o.unattended != null) .force else o.mode, earlier_ev, o.boot != .none, running);
+    // Kernel parameters: what the range wrote, and changes outside it.
+    var sp = sysctlrb.prepare(a, m, txdir, running);
     if (unfinished) |u| {
         // A resumed rollback keeps the conflict choice it started with,
         // unless this run names one.
@@ -1800,7 +1802,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         .events = ev_bytes,
         .r = &r,
         .lo = lo,
-        .stop_failed = lo != null and (o.stop_tried or started),
+        .stop_failed = stop_failed,
         .judged_before = for (priors) |pr| {
             if (planned(pr.meta)) break true;
         } else false,
@@ -1916,14 +1918,14 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         // What would refuse the run after the stop refuses now, before
         // anything is stopped: another session of the chain running, dpkg
         // or apt running.
-        var running: std.ArrayList(u8) = .empty;
+        var others: std.ArrayList(u8) = .empty;
         for (ids) |x| {
             if (std.mem.eql(u8, x, id)) continue;
             const mm = readMeta(a, o.state_dir, x) orelse continue;
             if (std.mem.eql(u8, Value.str(mm.get("kind")) orelse "", "rollback")) continue;
-            if (runningPid(mm)) |pid| running.print(a, "\n  {s} (pid {d})", .{ x, pid }) catch {};
+            if (runningPid(mm)) |pid| others.print(a, "\n  {s} (pid {d})", .{ x, pid }) catch {};
         }
-        if (running.items.len > 0 and o.unattended == null) return refuse("sessions are running; end them before a rollback (nothing was stopped):{s}", .{running.items});
+        if (others.items.len > 0 and o.unattended == null) return refuse("sessions are running; end them before a rollback (nothing was stopped):{s}", .{others.items});
         if ((pk != null or touchesDpkgDb(p)) and o.unattended == null) switch (pkgrb.lock()) {
             .ok => |lk| {
                 var l2 = lk;

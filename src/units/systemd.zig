@@ -144,6 +144,50 @@ fn sameUnit(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+/// The units a session left: as in `left` (the snapshot at the end of
+/// its command), but as in `after` (its end) for those that a process it
+/// left running named after it (`late`), and those on their way to
+/// another state then (a start it had asked for, not finished).
+pub fn leftOf(a: std.mem.Allocator, left: Snapshot, after: Snapshot, late: *const std.StringHashMapUnmanaged(void)) !Snapshot {
+    var units: std.ArrayList(Unit) = .empty;
+    var moving: std.StringHashMapUnmanaged(void) = .empty;
+    for (left.units) |u| {
+        const mv = std.mem.eql(u8, u.active, "activating") or std.mem.eql(u8, u.active, "deactivating");
+        if (mv) try moving.put(a, u.name, {});
+        if (!mv and !late.contains(u.name)) try units.append(a, u);
+    }
+    for (after.units) |u| if (late.contains(u.name) or moving.contains(u.name)) try units.append(a, u);
+    var links: std.ArrayList(Link) = .empty;
+    for (left.links) |l| if (!late.contains(linkUnit(l).unit)) try links.append(a, l);
+    for (after.links) |l| if (late.contains(linkUnit(l).unit)) try links.append(a, l);
+    return .{ .units = units.items, .links = links.items };
+}
+
+test leftOf {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const u = struct {
+        fn f(n: []const u8, act: []const u8) Unit {
+            return .{ .name = n, .load = "loaded", .active = act, .sub = "x" };
+        }
+    }.f;
+    const wants = "/etc/systemd/system/multi-user.target.wants/";
+    const l = Snapshot{ .units = &.{ u("a.service", "active"), u("b.service", "active"), u("c.service", "activating") } };
+    const e = Snapshot{
+        .units = &.{ u("a.service", "inactive"), u("b.service", "inactive"), u("c.service", "active"), u("d.service", "active") },
+        .links = &.{ .{ .path = wants ++ "a.service", .target = "/x/a.service" }, .{ .path = wants ++ "b.service", .target = "/x/b.service" } },
+    };
+    var late: std.StringHashMapUnmanaged(void) = .empty;
+    try late.put(a, "b.service", {});
+    const s = try leftOf(a, l, e, &late);
+    try t.expect(s.active("a.service") and !s.active("b.service") and s.active("c.service"));
+    try t.expect(s.unit("d.service") == null);
+    try t.expectEqual(@as(usize, 1), s.links.len);
+    try t.expectEqualStrings(wants ++ "b.service", s.links[0].path);
+}
+
 // ------------------------------------------------------------ text
 
 pub fn parse(a: std.mem.Allocator, text: []const u8) !Snapshot {

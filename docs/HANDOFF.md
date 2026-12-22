@@ -4,8 +4,8 @@
 
 Phase 3: steps 1–6 are done and accepted. Step 7 (crash tests) is built
 and waits for its full run. In front of it: what a session left when it
-ended is in one file per session, built for files; units, kernel
-parameters and network follow (`docs/notes.md` -> The session's end in
+ended is in one file per session; units, kernel parameters and network
+are judged by a snapshot at L (`docs/notes.md` -> The session's end in
 one file).
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
@@ -23,7 +23,8 @@ where it is. This clone has no remote: never add one or push.
   `left`: when the session's command ended, what it left running and what
   that holds open for writing; a change after L to anything else is not
   the session's (`docs/rollback.md` -> The session's end, the table).
-  `rb-left`, `rb-end-record`, `rb-session-end`, `leftover`.
+  `rb-left`, `rb-left-state`, `rb-end-record`, `rb-session-end`,
+  `leftover`.
 - **A run that changed nothing leaves no marker** (`settle`
   in `src/cmd/rollback.zig`, decided by the rollback's log); unattended,
   a machine's error is retried (exit 5). `rb-marker-unchanged`.
@@ -51,10 +52,6 @@ Limits; `docs/try.md` -> Limits.
 - An interrupted v0.1.0-alpha.1 rollback of a crashed session is refused
   (exit 2) and finished with alpha.1's binary (release notes).
 - The fourth review's findings 6 to 8 (`docs/notes.md`).
-- Units, kernel parameters and network are not judged at L yet: with a
-  process of the session still running, a session that set a kernel
-  parameter is refused (exit 3) though nobody changed anything, and
-  after the stop somebody else's value is overwritten.
 - Somebody else's edit, made while the session's command runs, to an
   object the session changed counts as the session's (`docs/rollback.md`
   -> Limits). `rollback.sh` saves nothing it overwrites, and a file over
@@ -78,20 +75,34 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-Nothing half-written. Not run at this state: the full matrix, anything on
-5.15, `test/boot/end-record.sh`, step 7. `docs/releases/v0.2.0.md` lists
-the skipped second step under Known problems; it moves to Fixes once the
-matrix is green. The review transcript (`docs/phases/`) is due at step
-7's final commit.
+In the working tree, uncommitted, built and passed once on one machine:
+
+- `rollback.sh`: the newline variable (`rb-net-units`);
+- findings 6 to 8 of the fourth review: `rollback.sh`'s dry run with E on
+  record (`rb-dry-end`), dpkg's lock on btrfs (`rb-stop-dpkg`), failed
+  syncs (`rb-sync-fail`);
+- `--skip-conflicts` and `--force` run whatever they can, of any kind
+  (`rb-skip-only`);
+- created objects' identities at the command's end and at L (`rb-left`,
+  legs c and ck);
+- the generator (`test/e2e/gen-end.py`, `rb-end-gen`), `rollback.sh` in a
+  boot under a second old (`rb-session-end`).
+
+Each scenario failed on a tree without its fix and passes with it, on
+one machine. Not run at this state: the full suite, the matrix, anything
+on 5.15, `test/boot/end-record.sh`, step 7, the hash pass's time.
+`docs/releases/v0.2.0.md`: the skipped second step moves from Known
+problems to Fixes once the matrix is green. The scenario
+`try-confirm-running` once left its test connection's `sleep` behind
+(hg-deb13); why is not found.
 
 ## Next
 
-0. Units, kernel parameters and network at L (rows 10 to 12); the
-   generator (`docs/notes.md`), 300 sequences per target without a
-   violation; the pass's time cold after a real apt full-upgrade (above
-   15 s: stop and ask); findings 6 to 8 (7 on btrfs). Each from a
-   scenario that fails first. Then `/code-review high` since e5c688e and
-   the commit.
+0. The answers to Questions 1 and 2, each built from a scenario that
+   fails first; the generator, 300 sequences per target without a
+   violation; the full suite; the pass's time cold after a real apt
+   full-upgrade (above 15 s: stop and ask). Then `/code-review high` since
+   e5c688e and the commit.
 1. `test/remote.sh all` from `/home/dev/hg-matrix` detached at the
    commit (do not move that worktree while a run uses it); then the
    release note entry to Fixes.
@@ -105,6 +116,20 @@ matrix is green. The review transcript (`docs/phases/`) is due at step
 
 ## Questions
 
+1. **A `--to N` that cannot be finished blocks every rollback further
+   back.** After an incomplete one (exit 4) a full rollback is refused
+   until it is finished. Some never can be: a session that changed the
+   network, after a reboot (network objects are not put back then); a
+   conflict that cannot be forced (a file moved away). Also in
+   v0.1.0-alpha.1. Proposed: no refusal; a rollback further back starts
+   from what the incomplete one left (its `final` events), and what it
+   skipped is judged as if it had not run.
+2. **The identity of a created object is learned at the next event.** A
+   file somebody puts at that name before then is logged as the
+   session's, and a rollback removes it without `--force`. Also in
+   v0.1.0-alpha.1. Proposed: look within the group-commit interval
+   (50 ms) after the create until it is found, and never take an object
+   born clearly after the create for the session's.
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.

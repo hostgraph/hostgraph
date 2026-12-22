@@ -977,7 +977,13 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         writer.flushIfDue(interval);
         if (root_done and populated and !leftover_reported and monoMs() - root_done_at >= leftover_grace_ms) {
             leftover_reported = true;
-            recordLeft(gpa, tx.id, &handler);
+            // Units, kernel parameters, network: before L, so that a change
+            // by somebody else in between is not taken for the session's.
+            const snap = sys.clockRealtime();
+            if (meta.systemd_before == null) if (snapshotUnits(gpa, &tx, &stats, "systemd-left.txt")) |why| noSnapAtL("unit", why);
+            if (meta.sysctl_before == null) if (snapshotSysctl(gpa, &tx, &stats, "sysctl-left.txt")) |why| noSnapAtL("sysctl", why);
+            if (meta.net_before) |b| if (b.err == null) if (snapshotNet(gpa, &tx, &stats, "left").err) |why| noSnapAtL("network", why);
+            recordLeft(gpa, tx.id, &handler, @as(i64, snap.sec) * std.time.ns_per_s + snap.nsec);
             listCgroupProcs(cg_path, gpa, &leftovers);
             meta.leftover_pids = leftovers.items;
             var lb: [1024]u8 = undefined;
@@ -1005,7 +1011,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         // commit events.
         if (meta.net_after.?.err == null) {
             writer.flush();
-            _ = netend.write(tx.dirfd, netl.reliability(), &handler);
+            _ = netend.write(gpa, tx.dir, netl.reliability(), &handler);
         }
     };
     // Changes outside the session in the risk zone and in directories it
@@ -1148,7 +1154,7 @@ fn readPopulated(evfd: sys.fd_t) ?bool {
 /// holds open for writing, synced. Taken in the notification loop, so an
 /// open by one of them is answered before it or logged after it. Not
 /// logged (the handler says so): a rollback judges as without it.
-fn recordLeft(gpa: std.mem.Allocator, txid: []const u8, h: *capture.Handler) void {
+fn recordLeft(gpa: std.mem.Allocator, txid: []const u8, h: *capture.Handler, snap_ns: i64) void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1181,8 +1187,13 @@ fn recordLeft(gpa: std.mem.Allocator, txid: []const u8, h: *capture.Handler) voi
             .comms = comms,
             .held = w.held,
             .unstable = w.unstable,
+            .snap_ns = snap_ns,
         },
     }, true) catch {};
+}
+
+fn noSnapAtL(what: []const u8, why: []const u8) void {
+    sys.stderrPrint("hostgraph: no {s} snapshot at the end of the session's command ({s}): a rollback counts changes by others from now on as the session's\n", .{ what, why });
 }
 
 fn judgeLeft(gpa: std.mem.Allocator, txdir: []const u8, max_copy: u64) void {

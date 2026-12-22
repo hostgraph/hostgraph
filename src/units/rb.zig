@@ -161,7 +161,16 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
     pp.at_checkpoint = cp != null;
     // The session's end; after an earlier rollback to a checkpoint, the
     // state it left is not in a snapshot here: judged from the live one.
-    const end: ?systemd.Snapshot = if (m.range.until != null) null else readSnap(a, txdir, "systemd-after.txt");
+    const after: ?systemd.Snapshot = if (m.range.until != null) null else readSnap(a, txdir, "systemd-after.txt");
+    // What nothing the session left running named after L (docs/rollback.md
+    // -> The session's end, row 12): as it was at L.
+    const at_l: ?systemd.Snapshot = if (m.range.until != null) null else switch (m.base()) {
+        .end => null,
+        .start => before,
+        .left => readSnap(a, txdir, "systemd-left.txt"),
+    };
+    var late: std.StringHashMapUnmanaged(void) = .empty;
+    for (m.systemctl_left.items) |argv| systemd.namedUnits(a, argv, &late) catch {};
     var named: std.StringHashMapUnmanaged(void) = .empty;
     for (m.systemctl.items) |argv| systemd.namedUnits(a, argv, &named) catch {};
     // rollback.sh is written against the session's end (the script checks
@@ -171,12 +180,14 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
     // not compared after a reboot), the links read from disk.
     const early_now: ?systemd.Snapshot = if (o.at_boot and !o.against_end) blk: {
         const ln = systemd.takeLinks(a) catch break :blk null;
-        break :blk .{ .units = if (end) |e| e.units else before.units, .links = ln.links };
+        break :blk .{ .units = if (after orelse at_l) |e| e.units else before.units, .links = ln.links };
     } else null;
-    const now = (if (o.against_end) end else null) orelse early_now orelse systemd.take(a) catch {
+    const live = (if (o.against_end) after else null) orelse early_now orelse systemd.take(a) catch {
         pp.why_not = "systemctl list-units failed";
         return pp;
     };
+    const end: ?systemd.Snapshot = if (at_l) |l| systemd.leftOf(a, l, after orelse live, &late) catch after else after;
+    const now = if (o.against_end) end orelse live else live;
     if (o.against_end) pp.now = now;
     pp.plan = systemd.plan(a, .{
         .before = before,

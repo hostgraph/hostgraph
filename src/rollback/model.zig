@@ -182,6 +182,9 @@ pub const Left = struct {
     /// "major:minor ino", held open for writing.
     held: []const []const u8,
     unstable: bool,
+    /// When the supervisor began its snapshots of units, kernel parameters
+    /// and network, right before L; 0: it took none.
+    snap_ns: i64,
 
     /// An event is logged before its syscall runs: one by a process still
     /// there at L, logged this long before it, may have run after the walk
@@ -201,7 +204,14 @@ pub const Left = struct {
             .pids = pids.items,
             .held = held.items,
             .unstable = Value.boolean(e.raw.get("unstable")),
+            .snap_ns = Value.int(e.raw.get("snap_ns")) orelse 0,
         };
+    }
+
+    /// As `since`, for what the snapshots hold: its syscall may have run
+    /// after they began.
+    fn sinceSnap(l: *const Left, raw: Value) bool {
+        return l.after(raw, if (l.snap_ns > 0) @min(l.snap_ns, l.rt_ns) else l.rt_ns);
     }
 
     /// `e` is by a process it left, and its syscall may have run after L.
@@ -213,13 +223,17 @@ pub const Left = struct {
         // A change the supervisor found (risk zone, directories the
         // session made): the session's only when attributed to it.
         if (e.raw.get("found") != null) return e.seq > l.seq and Value.boolean(e.raw.get("attributed"));
-        if (e.seq > l.seq) return true;
-        const pid = Value.int(e.raw.get("pid")) orelse return false;
+        return l.after(e.raw, l.rt_ns);
+    }
+
+    fn after(l: *const Left, raw: Value, from_ns: i64) bool {
+        if ((Value.int(raw.get("seq")) orelse return false) > l.seq) return true;
+        const pid = Value.int(raw.get("pid")) orelse return false;
         for (l.pids) |p| {
             if (p == pid) break;
         } else return false;
-        const ms = @import("../view/model.zig").parseTsMs(e.str("ts") orelse return true) orelse return true;
-        return ms * std.time.ns_per_ms >= l.rt_ns - IN_FLIGHT_NS;
+        const ms = @import("../view/model.zig").parseTsMs(Value.str(raw.get("ts")) orelse return true) orelse return true;
+        return ms * std.time.ns_per_ms >= from_ns - IN_FLIGHT_NS;
     }
 };
 
@@ -238,6 +252,10 @@ pub const Sysctl = struct {
     /// null: unknown (a crashed session).
     end: ?[]const u8 = null,
     end_known: bool = false,
+    /// `end` is what an earlier rollback of the session left.
+    end_of_rb: bool = false,
+    /// What the session's command left running wrote it after L.
+    reach: bool = false,
     of: u64,
     step: u32,
 };
@@ -425,6 +443,48 @@ pub const Model = struct {
     daemon_steps: std.ArrayList(u32) = .empty,
     /// Kernel parameters the range wrote, in the order first written.
     sysctls: std.ArrayList(Sysctl) = .empty,
+    /// Those of `systemctl` that what the session's command left running
+    /// ran after L; whether it started or reloaded a service then.
+    systemctl_left: std.ArrayList([]const []const u8) = .empty,
+    daemon_left: bool = false,
+
+    /// What the range's end is for units, kernel parameters and network
+    /// objects that nothing left running changed after L (docs/rollback.md
+    /// -> The session's end, rows 10 to 12).
+    pub const Base = enum {
+        /// No L in the range: the range's end, for everything.
+        end,
+        /// The snapshots at L.
+        left,
+        /// The range began after L: as at its start.
+        start,
+    };
+
+    pub fn base(m: *const Model) Base {
+        const l = m.left orelse return .end;
+        if (l.snap_ns == 0) return .end;
+        if (m.range.until) |u| if (u < l.seq) return .end;
+        if (m.range.after) |x| if (x > l.seq) return .start;
+        return .left;
+    }
+
+    /// The programs and network events of the range's log by what the
+    /// session's command left running, after L (and what others committed
+    /// then): attr.zig's input.
+    pub fn leftLines(m: *const Model, a: std.mem.Allocator, events: []const u8) ![]const u8 {
+        const l = &(m.left orelse return "");
+        var o: std.ArrayList(u8) = .empty;
+        var it = std.mem.splitScalar(u8, events, '\n');
+        while (it.next()) |line| {
+            if (std.mem.indexOf(u8, line, "\"op\":\"exec\"") == null and std.mem.indexOf(u8, line, "\"op\":\"net\"") == null) continue;
+            const v = J.parse(a, line) catch continue;
+            if (!m.range.has(@intCast(@max(0, Value.int(v.get("seq")) orelse continue)))) continue;
+            if (!l.sinceSnap(v)) continue;
+            try o.appendSlice(a, line);
+            try o.append(a, '\n');
+        }
+        return o.items;
+    }
 
     pub fn sysctlAt(m: *Model, path: []const u8) ?*Sysctl {
         for (m.sysctls.items) |*x| if (std.mem.eql(u8, x.path, path)) return x;
@@ -875,8 +935,13 @@ const Replay = struct {
                     try m.step_labels.put(r.a, e.step, try std.mem.join(r.a, " ", argv));
                 if (in and argv.len > 0) {
                     const base = std.fs.path.basename(argv[0]);
-                    if (std.mem.eql(u8, base, "systemctl")) try m.systemctl.append(r.a, argv);
+                    const late = if (m.left) |*l| l.sinceSnap(e.raw) else false;
+                    if (std.mem.eql(u8, base, "systemctl")) {
+                        try m.systemctl.append(r.a, argv);
+                        if (late) try m.systemctl_left.append(r.a, argv);
+                    }
                     if (startsCode(argv)) {
+                        if (late) m.daemon_left = true;
                         if (m.daemon_steps.items.len == 0 or m.daemon_steps.items[m.daemon_steps.items.len - 1] < e.step)
                             try m.daemon_steps.append(r.a, e.step);
                     }
@@ -1047,6 +1112,7 @@ const Replay = struct {
             const x = m.sysctlAt(Value.str(v.get("path")) orelse continue) orelse continue;
             x.end = Value.str(v.get("value"));
             x.end_known = true;
+            x.end_of_rb = true;
         }
         var covered: std.AutoHashMapUnmanaged(u32, void) = .empty;
         var gone: std.ArrayList([]const u8) = .empty;
@@ -1122,8 +1188,13 @@ const Replay = struct {
             return;
         }
         if (in) {
-            if (m.sysctlAt(path) != null) return;
+            const reach = if (m.left) |*l| l.sinceSnap(e.raw) else false;
+            if (m.sysctlAt(path)) |x| {
+                x.reach = x.reach or reach;
+                return;
+            }
             try m.sysctls.append(r.a, .{
+                .reach = reach,
                 .path = path,
                 .key = e.str("key") orelse path,
                 .before = if (e.op == .uncaptured) null else e.str("value_before"),

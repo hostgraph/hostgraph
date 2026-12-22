@@ -20,6 +20,8 @@ pub const Written = struct {
     before: []const u8,
     /// The value at the range's end; null: unknown (the session crashed).
     end: ?[]const u8,
+    /// Not known yet: what the session left running may still write it.
+    later: bool = false,
     /// The first event of the key in the range, and its session step.
     of: u64,
     step: u32,
@@ -42,6 +44,7 @@ pub const Action = struct {
     want: []const u8,
     /// The value the range left; null: unknown.
     end: ?[]const u8,
+    later: bool = false,
     /// Changed outside the session's tree (from the snapshots, D6).
     external: bool = false,
     step: u32 = 0,
@@ -66,7 +69,7 @@ pub fn plan(a: std.mem.Allocator, in: Inputs) !Plan {
     var written: std.StringHashMapUnmanaged(void) = .empty;
     for (in.written) |w| {
         try written.put(a, w.rel, {});
-        try acts.append(a, .{ .rel = w.rel, .key = try sysctl.keyOf(a, w.rel), .want = w.before, .end = w.end, .step = w.step, .of = w.of, .reason = "set by the session" });
+        try acts.append(a, .{ .rel = w.rel, .key = try sysctl.keyOf(a, w.rel), .want = w.before, .end = w.end, .later = w.later, .step = w.step, .of = w.of, .reason = "set by the session" });
     }
     if (in.start) |s| if (in.end) |e| {
         // Both are sorted: merge.
@@ -117,6 +120,8 @@ pub const Verdict = union(enum) {
     run,
     /// The live value is neither the end value nor the wanted one.
     conflict: []const u8,
+    /// Judged after the stop of what the session left running.
+    later,
     /// Cannot be read now.
     skipped: []const u8,
 };
@@ -125,7 +130,8 @@ pub const Verdict = union(enum) {
 pub fn evaluate(a: std.mem.Allocator, x: Action, live: ?[]const u8) Verdict {
     const v = live orelse return .{ .skipped = "cannot read it now" };
     if (sysctl.same(v, x.want)) return .done;
-    const e = x.end orelse return .{ .conflict = std.fmt.allocPrint(a, "the session crashed: the value it left is unknown (now {s})", .{show(a, v)}) catch "the session crashed" };
+    if (x.later) return .later;
+    const e = x.end orelse return .{ .conflict = std.fmt.allocPrint(a, "the value the session left is unknown (now {s})", .{show(a, v)}) catch "the value the session left is unknown" };
     if (sysctl.same(v, e)) return .run;
     return .{ .conflict = std.fmt.allocPrint(a, "changed after the session: now {s}, the session left {s}", .{ show(a, v), show(a, e) }) catch "changed after the session" };
 }

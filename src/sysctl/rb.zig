@@ -74,7 +74,7 @@ fn cpSnap(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, seq: u
 /// (the script compares the boot itself).
 pub fn scriptData(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8) script.Sysctl {
     var pp = Prep{ .a = a };
-    const p = planOf(&pp, m, txdir, true);
+    const p = planOf(&pp, m, txdir, true, false);
     var acts: std.ArrayList(script.SysctlAct) = .empty;
     for (p.actions) |x| acts.append(a, .{ .rel = x.rel, .key = x.key, .want = x.want, .end = x.end, .external = x.external, .reason = x.reason }) catch {};
     var left: std.ArrayList(script.SysctlLeft) = .empty;
@@ -82,8 +82,26 @@ pub fn scriptData(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8
     return .{ .acts = acts.items, .left = left.items };
 }
 
-fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool) planmod.Plan {
+/// `running`: what the session left running runs, and will be stopped.
+fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool, running: bool) planmod.Plan {
     const a = pp.a;
+    const start = if (m.range.after) |s| cpSnap(a, m, txdir, s) else readSnap(a, txdir, "sysctl-before.txt");
+    // The end: the session end's, or the watcher's for a `try` whose
+    // supervisor died (written through a temp name, never half).
+    const after = if (m.range.until) |u| cpSnap(a, m, txdir, u) else readSnap(a, txdir, "sysctl-after.txt");
+    // What nothing left running wrote after L: as it was then (null: no
+    // snapshot at L, all as at the end).
+    const at_l: ?sysctl.Snapshot = switch (m.base()) {
+        .end => null,
+        .start => start,
+        .left => readSnap(a, txdir, "sysctl-left.txt"),
+    };
+    // A session that crashed has no value per key: the snapshot of the
+    // rollback that emptied its cgroup, for what was left running wrote.
+    const at_stop: ?sysctl.Snapshot = if (!m.has_final and at_l != null and !running) blk: {
+        const e = @import("../try/watch.zig").readEndSnaps(a, txdir) orelse break :blk null;
+        break :blk if (e.after.len > 0) after else null;
+    } else null;
     var written: std.ArrayList(planmod.Written) = .empty;
     for (m.sysctls.items) |x| {
         const rel = sysctl.relOf(x.path) orelse continue;
@@ -91,12 +109,17 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool) 
             pp.not_covered.append(a, .{ x.key, x.why orelse "not captured" }) catch {};
             continue;
         };
-        written.append(a, .{ .rel = rel, .before = before, .end = if (x.end_known) x.end else null, .of = x.of, .step = x.step }) catch {};
+        const e: ?[]const u8 = if (at_l != null and !x.reach and !x.end_of_rb)
+            at_l.?.get(rel)
+        else if (x.end_known) x.end else if (at_stop) |s| s.get(rel)
+            // After an earlier `--to`: as at that checkpoint (a crashed
+            // session has no `final` value).
+        else if (m.range.until != null) (if (after) |s| s.get(rel) else null) else null;
+        written.append(a, .{ .rel = rel, .before = before, .end = e, .later = running and e == null, .of = x.of, .step = x.step }) catch {};
     }
-    const start = if (m.range.after) |s| cpSnap(a, m, txdir, s) else readSnap(a, txdir, "sysctl-before.txt");
-    // The end: the session end's, or the watcher's for a `try` whose
-    // supervisor died (written through a temp name, never half).
-    const end = if (m.range.until) |u| cpSnap(a, m, txdir, u) else readSnap(a, txdir, "sysctl-after.txt");
+    // Keys the session did not write: a daemon that what was left running
+    // started after L may have set them.
+    const end = if (at_l != null and !m.daemon_left) at_l else after;
     return planmod.plan(a, .{
         .written = written.items,
         .start = start,
@@ -107,13 +130,14 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool) 
 }
 
 /// The sysctl plan of `m` (transaction dir `txdir`), judged live.
-pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8) Prep {
+/// `running`: what the session left running runs, and will be stopped.
+pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, running: bool) Prep {
     var pp = Prep{ .a = a };
     var bb: [64]u8 = undefined;
     const sess_boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
     const now_boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
     pp.same_boot = sess_boot.len > 0 and std.mem.eql(u8, sess_boot, now_boot);
-    pp.plan = planOf(&pp, m, txdir, true);
+    pp.plan = planOf(&pp, m, txdir, true, running);
     if (!pp.same_boot and pp.any()) {
         pp.rebooted = pp.plan.actions;
         pp.plan = .{ .why_not = not_applied };
@@ -154,6 +178,7 @@ pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
             .done => {},
             .run => txt.print(a, "  sysctl: set {s} back to {s} ({s})\n", .{ x.key, planmod.show(a, x.want), x.reason }) catch {},
             .conflict => |why| txt.print(a, "  sysctl: {s}: {s} conflict: {s}\n", .{ x.key, if (x.external) "possible" else "a", why }) catch {},
+            .later => txt.print(a, "  sysctl: {s}: judged after the stop: what the session left running may still write it\n", .{x.key}) catch {},
             .skipped => |why| txt.print(a, "  sysctl: {s}: skipped: {s}\n", .{ x.key, why }) catch {},
         }
     }
@@ -198,6 +223,7 @@ pub fn run(pp: *Prep, lg: ?*exec.Log, mode: exec.Mode, part: Part) void {
         const live = sysctl.readRel(a, x.rel);
         switch (planmod.evaluate(a, x, live)) {
             .done => pp.results.append(a, .{ .x = x, .outcome = .already }) catch {},
+            .later => unreachable, // run after the stop only
             .skipped => |why| {
                 pp.results.append(a, .{ .x = x, .outcome = .skipped, .detail = why }) catch {};
                 pp.ok = false;
@@ -310,6 +336,7 @@ pub fn writeJson(pp: *const Prep, w: *json.W) !void {
             .done => "already",
             .run => "todo",
             .conflict => "conflict",
+            .later => "after_stop",
             .skipped => "skipped",
         });
         switch (v) {

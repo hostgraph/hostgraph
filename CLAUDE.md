@@ -148,7 +148,9 @@ reads events. Never add a feature that bypasses the event log.
                      #   size, mtime), what a rollback takes from the .deb (D24)
   members/<sha256>   # a rollback's staging of those members (dpkg-deb --fsys-tarfile, checked, synced)
   systemd-before.txt # units' state (list-units + unit links) at start; -after.txt at end,
-                     #   systemd-cp-N.txt at checkpoint N (rollback of units, 2b step 11)
+                     #   systemd-cp-N.txt at checkpoint N (rollback of units, 2b step 11); -left.txt at L, when
+                     #   the session's command leaves processes (also sysctl-, net/left.txt): what
+                     #   nothing of it changed since is judged by it (docs/rollback.md, rows 10-12)
   sysctl-before.txt  # /proc/sys values at start; -after.txt at end, sysctl-cp-N.txt at
                      #   checkpoint N (changes outside the tree, 2b step 12)
   risk/              # risk-zone pre-copy (2b step 14): n.manifest.jsonl, n.tar (pax; deleted at

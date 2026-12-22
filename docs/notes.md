@@ -4155,7 +4155,8 @@ The third review (changes since e5c688e, with that fix) found five:
 The fourth review (changes since e5c688e, uncommitted, with E in the
 session's directory and `confirm`'s rule from the kernel) found nine. The
 table in `docs/rollback.md` did not cover them, which stopped for a design
-answer. Fixed since: 1 and 9; the others wait for the one-file design.
+answer. Fixed since: 1 and 9 on their own, 2 to 5 by the one-file design
+(what they read wrong no longer exists); 6 to 8 are open.
 "Seen": shown by a throwaway scenario on hg-deb13 or hg-sandbox; the
 others are read in the code.
 
@@ -4222,7 +4223,7 @@ these runs are wrong too: the supervisor was alive.
 
 ### The session's end in one file (phase 3 step 7)
 
-Built for files, by the supervisor, the binary and `rollback.sh`:
+Built, in the supervisor, the binary and `rollback.sh`:
 `docs/rollback.md` -> The session's end (the table), `docs/events.md` ->
 The session's end state. The third and fourth review and a throwaway
 scenario (above) had found one cause: what is known about a session's end
@@ -4248,16 +4249,29 @@ open for writing, and a snapshot of units, kernel parameters and network
 as at a checkpoint (41-55 ms for the three, only in a session that leaves
 processes).
 
-**The rest, decided, not built**: rows 10 to 12.
+Rows 10 to 12 (units, kernel parameters, network) need no judgment on
+file: a snapshot at L, and per object the end snapshot instead where a
+process left running changed it since. Before that, a session that set a
+kernel parameter and left a process running was refused (exit 3) though
+nobody changed anything, and after the stop somebody else's value was
+taken for the session's and overwritten (`rb-left-state`). The snapshot is
+taken before L, not after: an edit in between must not count as the
+session's.
 
-What has no ctime, before the stop (after it, their end snapshots
-decide, as now; after a reboot nothing of the three is put back):
+An older defect of `rollback.sh` came up with it:
 
-| # | Kind | Today | With a snapshot at L |
-|---|---|---|---|
-| 10 | kernel parameters | no value the session left is known, so every key it wrote is a conflict: exit 3 although nobody changed anything; after the stop somebody else's value is taken for the session's and overwritten | as row 3: differs from L and no process left wrote it: `not the session's`; no snapshot at L: no verdict before the stop |
-| 11 | network | no end snapshot, so nothing is judged; after the stop somebody else's change to an object of the session is taken for the session's | the same |
-| 12 | units | never a conflict ("left as it is"); after the stop as for the network, for units the session named | the same, reported as left |
+- **A second `rollback.sh` restarted a service**: the decision on
+  directory times is on record now, so a rerun sets them again after the
+  units' links changed them, and the script took that for a file step.
+  Times are no reason for a restart, as in the binary (`rb-units`).
+
+A run on 2026-12-22 was cut on all three test machines at once: the
+provider froze the VMs from about 15:22 to 15:34 UTC (one gap in all three
+journals, `jbd2` blocked for minutes, a soft lockup on hg-u24). What it
+leaves in a fingerprint until the next boot: `kernel.tainted` 16384,
+`kernel.hung_task_detect_count`, `kernel.hung_task_warnings`. Not a leak
+of a scenario; the exit code of a cut run says nothing, only its
+`summary` line does.
 
 The content's hash is part of an object's line, up to the session's copy
 limit. The pass of row 6 runs in the early boot part (75 s): to be measured
