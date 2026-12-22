@@ -129,6 +129,49 @@ pub const Step = struct {
     ext: ?u32 = null,
 };
 
+/// The moves of a plan by the name they move: where a name of an earlier
+/// step goes when later ones are done.
+pub const Moves = struct {
+    by: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+
+    pub fn init(a: std.mem.Allocator, steps: []const Step) !Moves {
+        var m = Moves{};
+        for (steps, 0..) |s, j| if (s.kind == .move or s.kind == .exchange) {
+            try m.put(a, s.from.?, @intCast(j));
+            if (s.kind == .exchange) try m.put(a, s.path, @intCast(j));
+        };
+        return m;
+    }
+
+    fn put(m: *Moves, a: std.mem.Allocator, k: []const u8, j: u32) !void {
+        const g = try m.by.getOrPut(a, k);
+        if (!g.found_existing) g.value_ptr.* = .empty;
+        try g.value_ptr.append(a, j);
+    }
+
+    /// The first step after `at` that moves `p` or a directory above it.
+    pub fn next(m: *const Moves, p: []const u8, at: usize) ?u32 {
+        if (m.by.count() == 0) return null;
+        var best: ?u32 = null;
+        var d: ?[]const u8 = p;
+        while (d) |q| : (d = std.fs.path.dirname(q)) {
+            const l = m.by.get(q) orelse continue;
+            for (l.items) |j| if (j > at) {
+                if (best == null or j < best.?) best = j;
+                break;
+            };
+        }
+        return best;
+    }
+
+    /// `p` after move step `s`.
+    pub fn after(a: std.mem.Allocator, s: Step, p: []const u8) ![]const u8 {
+        const f = s.from.?;
+        if (std.mem.eql(u8, p, f) or model.isBeneath(p, f)) return std.mem.concat(a, u8, &.{ s.path, p[f.len..] });
+        return std.mem.concat(a, u8, &.{ f, p[s.path.len..] });
+    }
+};
+
 /// A package file whose original was not saved, as session end recorded
 /// the member of the kept .deb it can be taken from (`meta.json`
 /// `packages.debs[].members[]`, D24).

@@ -118,7 +118,9 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool, 
             pp.not_covered.append(a, .{ x.key, x.why orelse "not captured" }) catch {};
             continue;
         };
-        const e: ?[]const u8 = if (at_l != null and !x.reach and !x.end_of_rb)
+        const e: ?[]const u8 = if (putBack(a, m, txdir, rel, x.at)) |v|
+            v
+        else if (at_l != null and !x.reach and !x.end_of_rb)
             at_l.?.get(rel)
         else if (x.end_known) x.end else if (at_stop) |s| s.get(rel)
             // After an earlier `--to`: as at that checkpoint (a crashed
@@ -128,7 +130,7 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool, 
     }
     // Keys the session did not write: a daemon that what was left running
     // started after L may have set them.
-    const end = if (at_l != null and !m.daemon_left) at_l else after;
+    const end = backAt(a, m, txdir, if (at_l != null and !m.daemon_left) at_l else after);
     return planmod.plan(a, .{
         .written = written.items,
         .start = start,
@@ -136,6 +138,36 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool, 
         .daemon_steps = m.daemon_steps.items,
         .same_boot = same_boot,
     }) catch .{};
+}
+
+/// After rollbacks to checkpoints: key `rel`'s value now, if one of them
+/// put it back (it is the value at that checkpoint); null: as the session
+/// left it, or changed since. `at`: the values its events give.
+fn putBack(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, rel: []const u8, at: []const ?[]const u8) ?[]const u8 {
+    const f = if (m.from) |*x| x else return null;
+    const live = sysctl.readRel(a, rel) orelse return null;
+    for (f.cps, 0..) |c, i| {
+        const v = (if (i < at.len) at[i] else null) orelse (if (cpSnap(a, m, txdir, c)) |s| s.get(rel) else null) orelse continue;
+        if (sysctl.same(live, v)) return v;
+    }
+    return null;
+}
+
+/// The end snapshot, with the keys those rollbacks put back as they are.
+fn backAt(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, end: ?sysctl.Snapshot) ?sysctl.Snapshot {
+    const f = if (m.from) |*x| x else return end;
+    const e = end orelse return end;
+    const es = a.dupe(sysctl.Entry, e.entries) catch return end;
+    for (f.cps) |c| {
+        const s = cpSnap(a, m, txdir, c) orelse continue;
+        for (es, e.entries) |*x, was| {
+            if (x.value.ptr != was.value.ptr) continue; // a newer rollback's
+            const v = s.get(x.rel) orelse continue;
+            if (sysctl.same(v, was.value)) continue;
+            if (sysctl.same(sysctl.readRel(a, x.rel) orelse continue, v)) x.value = v;
+        }
+    }
+    return .{ .entries = es };
 }
 
 /// The sysctl plan of `m` (transaction dir `txdir`), judged live.

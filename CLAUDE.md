@@ -189,6 +189,9 @@ reads events. Never add a feature that bypasses the event log.
   keeping            # its end keeps those .debs after releasing its locks (its pid); a rollback of it
                      #   waits for that as for a session end, `--script` refuses
   rollback.sh        # every rollback's own, from its plan, before the marker names it; BLOBS=../<session txid>
+  from.jsonl         # a rollback after another one of the session: what that one left in effect (its steps not
+                     #   done, names moved, states it left), decided from the host once, before the marker
+                     #   (docs/rollback.md -> Chains)
   completed          # written by `rollback.sh --pending` when the script finished it (no binary)
   needs_person       # a pending run (rollback.sh --pending, recover --boot/--late) stopped (reason:
                      #   failed, limit; reboot: the marker stays): `list` shows needs_person,
@@ -528,6 +531,8 @@ src/
   rollback/
     model.zig           # pure: replay a transaction's events into objects and their histories
     plan.zig            # pure: objects -> ordered conditional steps; render
+    from.zig            # a rollback after an earlier one: which of its steps are done (from the host),
+                        #   the session's events that stay in effect (from.jsonl)
     live.zig            # live host state of a path (no symlinks followed), identity matching
     exec.zig            # evaluate steps (overlay for dry run), run them with a WAL (batches,
                         #   temps, link of an unchanged other name), verify; end state of a plan
@@ -590,7 +595,8 @@ test/
                         #   host-ssh-allowed: scenarios that must touch them, with the reason
   e2e/pkg/              # sources of hostgraph-testpkg and hostgraph-testpkgd (a daemon), built with dpkg-deb
   e2e/scenarios/*.sh    # one scenario per file
-  e2e/cases/*.sh        # case lists shared by scenarios (rb-ops, rb-dirrename, rb-hardlink -> rb-script)
+  e2e/cases/*.sh        # case lists shared by scenarios (rb-ops, rb-dirrename, rb-hardlink -> rb-script;
+                        #   rb-incomplete -> rb-incomplete-sh)
   crash/rollback-crash.sh  # rollback crash test (sysrq b) on the matrix, run from the driver's clone
                         #   (phase 3 step 7: a `try` crashed while armed, at a decision, in its rollback; boot parts);
                         #   logs in test/crash/logs/<run>/ (one per run, logs/latest)

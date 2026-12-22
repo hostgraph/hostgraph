@@ -972,7 +972,7 @@ PY
         # checked against the host.
         local rc=0
         "$HG" rollback --state-dir "$STATE" "$tx" > "$W/full.out" 2>&1 || rc=$?
-        if [ $by = rollback.sh ] && ! grep -q 'finished by rollback.sh, which records nothing; rebuilt from its plan' "$W/full.out"; then
+        if [ $by = rollback.sh ] && ! grep -q 'left, finished by rollback.sh' "$W/full.out"; then
             chained=fail
             reasons+="full rollback after a --to by rollback.sh: not planned from the rebuilt state; "
         elif [ $rc != 0 ]; then

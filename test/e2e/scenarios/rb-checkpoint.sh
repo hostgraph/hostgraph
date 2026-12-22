@@ -6,7 +6,8 @@
 # full rollback; each leaves the tree as it was at that point. A rollback
 # to a later point after that is refused. A path whose state at the
 # checkpoint was not saved (over --max-copy-size) is a conflict --force
-# does not override; after a partial --to, going further back is refused.
+# does not override; after a partial --to, a full rollback goes on from
+# what it left.
 # A file the session inherited open for writing (the runner's log) is
 # held at the checkpoint, and left alone by --to as by a full rollback.
 # rollback.sh --to N and rollback-to-N.sh do the same without the binary.
@@ -176,7 +177,8 @@ rc=0; rb "$TX2" --to 1 --skip-conflicts > "$S/o" || rc=$?
 cat "$S/o"; [ $rc = 4 ] || die "--to 1 --skip-conflicts: exit $rc"
 [ "$(cat "$D2/f")" = "$(printf 'x\na')" ] || die "f not as at the checkpoint"
 rc=0; rb "$TX2" > "$S/o" 2>&1 || rc=$?
-cat "$S/o"; [ $rc = 2 ] && grep -q "is incomplete: a rollback further back needs the state it left" "$S/o" || die "full after a partial --to: exit $rc"
+cat "$S/o"; [ $rc = 0 ] && [ "$(cat "$D2/f")" = x ] || die "full after a partial --to: exit $rc, f: $(cat "$D2/f")"
+grep -q "^  $D2/big  (original not saved" "$S/o" || die "full after a partial --to: big not named"
 
 echo "=== rollback.sh --to"
 D3=$E/three
@@ -232,7 +234,7 @@ same "$D4" "$S/${D4##*/}.cp1"
 # (after --to 2 by the binary: a mixed chain).
 rc=0; rb "$T4" --dry-run -v > "$S/o" 2>&1 || rc=$?
 cat "$S/o"; [ $rc = 0 ] && grep -q "dry run: [1-9][0-9]* to do, [0-9]* already done, 0 conflicts" "$S/o" || die "full --dry-run after a --to finished by rollback.sh: exit $rc"
-grep -q "^  from the state rollback [0-9a-f]* (to checkpoint 1 \"port changed\") left: finished by rollback.sh, which records nothing; rebuilt from its plan" "$S/o" || die "no note on the rebuilt state"
+grep -q "^  from the state rollback [0-9a-f]* (to checkpoint 1 \"port changed\") left, finished by rollback.sh" "$S/o" || die "no note on the rebuilt state"
 same "$D4" "$S/${D4##*/}.cp1"
 rc=0; rb "$T4" > "$S/o" 2>&1 || rc=$?
 cat "$S/o"; [ $rc = 0 ] || die "full after a --to finished by rollback.sh: exit $rc"

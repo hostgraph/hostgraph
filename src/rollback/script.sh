@@ -801,7 +801,7 @@ conflict_() { V=conflict; WHY=$1; FC=$2; }
 
 # load N: step N's data as K P F O X Y G RF (s_N sets them as J*; other
 # steps' data is read the same way, through J*, right after s_J).
-load() { s_$1; K=$JK P=$JP F=$JF O=$JO X=$JX Y=$JY G=$JG RF=$JRF NM=$JNM; }
+load() { s_$1; K=$JK P=$JP F=$JF O=$JO X=$JX Y=$JY G=$JG RF=$JRF NM=$JNM NAT=$JNA; }
 
 # ann OBJ: JST JSA JIB of an object (a_O).
 ann() {
@@ -1155,7 +1155,13 @@ earlier_put_copy() {
 
 chk_remove() {
 	look "$P" "$1" || return 0
-	[ "$L" = absent ] && { done_ ""; return 0; }
+	if [ "$L" = absent ]; then
+		done_ ""
+		# Left out by an earlier run, then a directory above it was moved
+		# back: it is there still, elsewhere.
+		[ "$NAT" = 0 ] || nw_$1 || :
+		return 0
+	fi
 	if ! holds "$O" && ! earlier_put_copy "$1"; then
 		# The session's object is gone from this name; what is there now
 		# is never removed.
@@ -1194,6 +1200,15 @@ chk_remove() {
 	ready_
 }
 chk_unlink() { chk_remove "$@"; }
+
+# now_at N PATH: step N's object is at PATH, where a later step takes its
+# name.
+now_at() {
+	look "$2" "$1" || return 0
+	holds "$O" || return 1
+	conflict_ "at $2 now: its directory was moved back without it (look at it, and remove it if it is not wanted)" 0
+	return 0
+}
 
 # same_dir_as_left N: the directory holding step N's name is the one that
 # held it when the session ended (PD_N), or the session did not know it. A

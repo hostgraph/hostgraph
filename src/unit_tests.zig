@@ -44,6 +44,7 @@ test {
     _ = @import("rollback/exec.zig");
     _ = @import("rollback/sessend.zig");
     _ = @import("rollback/endstate.zig");
+    _ = @import("rollback/from.zig");
     _ = @import("rollback/script.zig");
     _ = @import("rollback/leftovers.zig");
     _ = @import("rollback/unattended.zig");

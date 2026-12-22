@@ -129,6 +129,16 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
         const at = attr.attribute(a, &log, ch.source, ch.key) catch continue;
         if (at.by != .external) mine += 1;
     }
+    // Back to a checkpoint, an object may differ although the session's end
+    // does not.
+    const cps = netend.atCheckpoints(a, m, txdir) catch return pp;
+    for (cps) |*c| {
+        const at_c = inParts(a, c, &x.s) catch return pp;
+        for (diff.diff(a, &x.so, &at_c) catch return pp) |ch| {
+            const at = attr.attribute(a, &log, ch.source, ch.key) catch continue;
+            if (at.by != .external) mine += 1;
+        }
+    }
     // Nothing of the session's: no live snapshot needed.
     if (mine == 0 and x.unknown.len == 0) return pp;
     if (!pp.same_boot) {
@@ -158,7 +168,7 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     pp.dropped = uniq.items;
     pp.start = diff.objects(a, &c2.s) catch return pp;
     const lo = diff.objects(a, &c2.e) catch return pp;
-    const eo = inParts(a, &x.eo, &c2.s) catch return pp;
+    const eo = putBack(a, inParts(a, &x.eo, &c2.s) catch return pp, cps, &c2.s, &lo) catch return pp;
     // What a process left running changed, with no snapshot at its end.
     var known: std.ArrayList([]const u8) = .empty;
     for (x.unknown) |k| {
@@ -344,6 +354,30 @@ fn unknownText(pp: *const Prep, txt: *std.ArrayList(u8), indent: []const u8) voi
 }
 
 /// Of `eo`, the objects of the parts `s` has.
+/// The end `eo` as rollbacks to checkpoints left it: an object that is now
+/// as at one of them (`cps`, the newest rollback's first) was put back
+/// there; the rest is as the session left it.
+fn putBack(a: std.mem.Allocator, eo: diff.Objects, cps: []const diff.Objects, s: *const snapshot.Snap, lo: *const diff.Objects) !diff.Objects {
+    if (cps.len == 0) return eo;
+    var o = diff.Objects{};
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    const at = try a.alloc(diff.Objects, cps.len);
+    for (cps, at) |*c, *x| x.* = try inParts(a, c, s);
+    const all = try a.alloc(*const diff.Objects, cps.len + 1);
+    all[0] = &eo;
+    for (at, all[1..]) |*x, *y| y.* = x;
+    for (all) |l| for (l.list.items) |x| {
+        if ((try seen.getOrPut(a, x.key)).found_existing) continue;
+        const now: ?[]const u8 = if (lo.get(x.key)) |q| q.text else null;
+        const from = for (at) |*c| {
+            const v: ?[]const u8 = if (c.get(x.key)) |q| q.text else null;
+            if (if (v == null) now == null else now != null and std.mem.eql(u8, v.?, now.?)) break v;
+        } else if (eo.get(x.key)) |q| q.text else null;
+        if (from) |v| try o.add(a, x.source, x.key, v);
+    };
+    return o;
+}
+
 fn inParts(a: std.mem.Allocator, eo: *const diff.Objects, s: *const snapshot.Snap) !diff.Objects {
     var o = diff.Objects{};
     for (eo.list.items) |x| {

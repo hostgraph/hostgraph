@@ -62,6 +62,9 @@ tx/<txid>/
                    object what the session left or that a change is not its
                    own, directory times), added to by the supervisor, a
                    rollback and rollback.sh (see The session's end state)
+  from.jsonl       rollback transactions that follow another rollback of the
+                   session: what that one left in effect (`docs/rollback.md`
+                   -> Chains); durable before the pending marker
   completed        rollback transactions only: written by `rollback.sh --pending`
                    when it finished a rollback the binary did not (see Resuming)
   needs_person     rollback transactions only: a pending run (`rollback.sh
@@ -1229,22 +1232,16 @@ its WAL event and the syscall logs its action again when it is redone.
 
 A resumed run's `final` events cover the paths of every earlier run of
 the same rollback too, so the last run's log describes the state the
-rollback left.
+rollback left. The paths of steps the last run left out (a conflict,
+a failure) get none: an earlier run may have changed one, and somebody
+after that.
 
-**Chained rollbacks.** After `rollback TX --to N` finished, a rollback of
+**Chained rollbacks.** After `rollback TX --to N`, a rollback of
 TX to an earlier checkpoint (or a full one) replays TX's events only up
-to checkpoint N, and takes the expected state of each object from the
-`final` events of the earlier rollbacks (matched by identity, else by
-path at the end of that range: a different identity there is the
-rollback's restored copy). An earlier rollback that `rollback.sh
---pending` finished has no `final` events: its plan is rebuilt from TX's
-events and checked against the host, and the paths of its steps found
-done, unchanged (ctime) since the `completed` record's `end`, stand in
-for them with their state now (`docs/rollback.md` -> Chains; ctimes
-compared with `completed` as described there). Refused
-(exit 2): a rollback of TX to a later point than an earlier one went to;
-one further back while the latest rollback to a later point is not
-finished (`incomplete`, or a `completed` with `status=incomplete`)
+to checkpoint N and of the rest what the newest earlier rollback did not
+undo, as its own `from.jsonl` says (`docs/rollback.md` -> Chains, with
+the format). Refused (exit 2): a rollback of TX to a later point than an
+earlier one went to, and one to another point than an unfinished one
 (`docs/phases/phase-2.md` step 7 has every rule).
 
 A later `hostgraph rollback TX` reads earlier rollbacks of TX (their

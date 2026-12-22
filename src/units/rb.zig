@@ -186,7 +186,16 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         pp.why_not = "systemctl list-units failed";
         return pp;
     };
-    const end: ?systemd.Snapshot = if (at_l) |l| systemd.leftOf(a, l, after orelse live, &late) catch after else after;
+    var end: ?systemd.Snapshot = if (at_l) |l| systemd.leftOf(a, l, after orelse live, &late) catch after else after;
+    if (m.from) |f| if (end) |e| {
+        // What earlier rollbacks to checkpoints put back is as it was then.
+        const now_live = (if (o.against_end) null else live) orelse systemd.take(a) catch live;
+        var cps: std.ArrayList(systemd.Snapshot) = .empty;
+        for (f.cps) |seq| for (m.checkpoints.items) |c| if (c.seq == seq) {
+            if (readSnap(a, txdir, std.fmt.allocPrint(a, "systemd-cp-{d}.txt", .{c.n}) catch continue)) |x| cps.append(a, x) catch {};
+        };
+        end = systemd.putBack(a, e, cps.items, now_live) catch e;
+    };
     const now = if (o.against_end) end orelse live else live;
     if (o.against_end) pp.now = now;
     pp.plan = systemd.plan(a, .{

@@ -163,6 +163,56 @@ pub fn leftOf(a: std.mem.Allocator, left: Snapshot, after: Snapshot, late: *cons
     return .{ .units = units.items, .links = links.items };
 }
 
+/// `end` as earlier rollbacks to checkpoints left it (`cps`, their
+/// snapshots, the newest rollback's first): a unit whose state, or whose
+/// links, are now as at one of them, was put back there; the rest is as
+/// the session left it.
+pub fn putBack(a: std.mem.Allocator, end: Snapshot, cps: []const Snapshot, now: Snapshot) !Snapshot {
+    var units: std.ArrayList(Unit) = .empty;
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (end.units) |u| try names.put(a, u.name, {});
+    for (cps) |c| for (c.units) |u| try names.put(a, u.name, {});
+    next: for (names.keys()) |n| {
+        for (cps) |c| if (c.active(n) == now.active(n) and c.failed(n) == now.failed(n)) {
+            if (c.unit(n)) |u| try units.append(a, u);
+            continue :next;
+        };
+        if (end.unit(n)) |u| try units.append(a, u);
+    }
+    var links: std.ArrayList(Link) = .empty;
+    var of: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (end.links) |l| try of.put(a, linkUnit(l).unit, {});
+    for (cps) |c| for (c.links) |l| try of.put(a, linkUnit(l).unit, {});
+    const none: std.StringHashMapUnmanaged(void) = .empty;
+    for (of.keys()) |u| {
+        const live = try linksOf(a, now, u, &none);
+        const from = for (cps) |c| {
+            const x = try linksOf(a, c, u, &none);
+            if (sameLinks(x, live)) break x;
+        } else try linksOf(a, end, u, &none);
+        for (from) |l| try links.append(a, l);
+    }
+    return .{ .units = units.items, .links = links.items };
+}
+
+test putBack {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const on = Unit{ .name = "a.service", .load = "loaded", .active = "active", .sub = "x" };
+    const b_on = Unit{ .name = "b.service", .load = "loaded", .active = "active", .sub = "x" };
+    const w = "/etc/systemd/system/multi-user.target.wants/";
+    const la = Link{ .path = w ++ "a.service", .target = "/x/a.service" };
+    const lb = Link{ .path = w ++ "b.service", .target = "/x/b.service" };
+    // The session started a and b and enabled both; put back to the
+    // checkpoint (nothing on): a and b's link. b runs still, a is enabled.
+    const e = try putBack(a, .{ .units = &.{ on, b_on }, .links = &.{ la, lb } }, &.{.{}}, .{ .units = &.{b_on}, .links = &.{la} });
+    try t.expect(!e.active("a.service") and e.active("b.service"));
+    try t.expectEqual(@as(usize, 1), e.links.len);
+    try t.expectEqualStrings(la.path, e.links[0].path);
+}
+
 test leftOf {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

@@ -117,6 +117,17 @@ pub fn load(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, even
     return .{ .ends = r };
 }
 
+/// After rollbacks to checkpoints: the objects at each, in the parts of
+/// `s` (what is live as at one of them, that rollback put back).
+pub fn atCheckpoints(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8) ![]diff.Objects {
+    var out: std.ArrayList(diff.Objects) = .empty;
+    if (m.from) |f| for (f.cps) |c| {
+        const sn = try snapshot.parse(a, readTx(a, txdir, cpName(a, m, c) orelse continue) orelse continue) orelse continue;
+        try out.append(a, try diff.objects(a, &sn));
+    };
+    return out.items;
+}
+
 fn readTx(a: std.mem.Allocator, txdir: []const u8, name: []const u8) ?[]const u8 {
     const p = std.fmt.allocPrint(a, "{s}/net/{s}", .{ txdir, name }) catch return null;
     return @import("../cmd/view.zig").readAll(a, p, snapshot.max_out * 2) catch null;

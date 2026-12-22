@@ -203,6 +203,7 @@ const Gen = struct {
     ext_of: ?std.AutoHashMapUnmanaged(u32, u32) = null,
     /// The names of files with several (linkIndex).
     link_index: ?planmod.LinkIndex = null,
+    moves: ?planmod.Moves = null,
 
     fn linkIndex(g: *Gen) !*const planmod.LinkIndex {
         if (g.link_index == null) g.link_index = try planmod.LinkIndex.build(g.a, g.m, g.p);
@@ -638,8 +639,9 @@ const Gen = struct {
             \\# JPD the directory object at JP's parent when the session ended,
             \\# JRF why it must not run, JE where the session left the directory
             \\# (times), JNM 1 on an object's first move back when no step
-            \\# restores it (changes after the session are reported), JD how it
-            \\# is printed. ov_N: how the step changes the
+            \\# restores it (changes after the session are reported), JNA 1 if a
+            \\# later step moves the name (nw_N: where to), JD how it is
+            \\# printed. ov_N: how the step changes the
             \\# plan's view of a path (pass 1).
             \\
         );
@@ -709,7 +711,20 @@ const Gen = struct {
         try g.assign("JRF", s.refused orelse "", " ");
         const end = if (s.kind == .times) model.endPath(m, s.obj) orelse "" else "";
         try g.assign("JE", end, " ");
-        try g.print("JNM={d}\n\t", .{@intFromBool(s.moved_only)});
+        try g.print("JNM={d} ", .{@intFromBool(s.moved_only)});
+        // Where the name goes with the moves after this step (now_at).
+        var later: std.ArrayList([]const u8) = .empty;
+        if (s.kind == .remove or s.kind == .unlink) {
+            if (g.moves == null) g.moves = try planmod.Moves.init(g.a, g.p.steps);
+            var cur = s.path;
+            var at = i;
+            while (g.moves.?.next(cur, at)) |j| {
+                at = j;
+                cur = try planmod.Moves.after(g.a, g.p.steps[j], cur);
+                try later.append(g.a, cur);
+            }
+        }
+        try g.print("JNA={d}\n\t", .{@intFromBool(later.items.len > 0)});
         var d: std.ArrayList(u8) = .empty;
         try planmod.stepLine(&d, g.a, s);
         // One line in the output: control characters as '?'.
@@ -717,6 +732,15 @@ const Gen = struct {
             c.* = '?';
         };
         try g.assign("JD", d.items, "; }\n");
+        if (later.items.len > 0) {
+            try g.print("nw_{d}() {{ ", .{i});
+            for (later.items, 0..) |dest, k| {
+                if (k > 0) try g.w(" || ");
+                try g.print("now_at {d} ", .{i});
+                try g.q(dest);
+            }
+            try g.w("; }\n");
+        }
         try g.print("ov_{d}() {{ ", .{i});
         switch (s.kind) {
             .restore => {

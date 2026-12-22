@@ -240,6 +240,9 @@ pub const Run = struct {
     /// step, EIO on the read of the kept .deb or ENOSPC on the step's
     /// temp write (the outcome rule's failed half, D24).
     test_ext_err: enum { none, eio, enospc } = .none,
+    /// The move steps (nowAt), and which are done.
+    moves: ?planmod.Moves = null,
+    moved_now: std.AutoHashMapUnmanaged(u32, bool) = .empty,
     /// Start path -> the object the plan puts there (atStart).
     start_of: std.StringHashMapUnmanaged(u32) = .empty,
     /// `times` steps: whether the directory was unchanged since the session
@@ -1157,7 +1160,14 @@ pub const Run = struct {
             },
             .remove, .unlink => {
                 const l = try r.look(s.path, s.kind == .remove);
-                if (l == .absent) return .{ .done = "" };
+                if (l == .absent) {
+                    // Left out by an earlier run, then a directory above
+                    // it was moved back: it is there still, elsewhere.
+                    const q = try r.nowAt(i, s.path);
+                    if (!std.mem.eql(u8, q, s.path) and r.holds(try r.look(q, false), s.obj))
+                        return conflict(try std.fmt.allocPrint(r.a, "at {s} now: its directory was moved back without it (look at it, and remove it if it is not wanted)", .{q}), false);
+                    return .{ .done = "" };
+                }
                 if (!r.holds(l, s.obj) and !(try r.earlierPutCopy(i, l, s))) {
                     // The session's object is gone from this name: nothing
                     // to remove. What is there now is never removed without
@@ -1187,6 +1197,44 @@ pub const Run = struct {
                 return .ready;
             },
         }
+    }
+
+    /// Where name `p` of step i is now: the later steps that move it (or
+    /// a directory above it) may be done already, by an earlier run.
+    pub fn nowAt(r: *Run, i: usize, p: []const u8) Error![]const u8 {
+        if (r.moves == null) r.moves = try planmod.Moves.init(r.a, r.p.steps);
+        var cur = p;
+        var at = i;
+        while (r.moves.?.next(cur, at)) |j| {
+            at = j;
+            if (try r.movedNow(j)) cur = try planmod.Moves.after(r.a, r.p.steps[j], cur);
+        }
+        return cur;
+    }
+
+    /// Whether move step j is done on the host (its object is where the
+    /// step, and the done ones after it, put it).
+    fn movedNow(r: *Run, j: u32) Error!bool {
+        const g = try r.moved_now.getOrPut(r.a, j);
+        if (g.found_existing) return g.value_ptr.*;
+        g.value_ptr.* = false;
+        const s = r.p.steps[j];
+        const to = try r.nowAt(j, s.path);
+        const l = try r.onHost(to);
+        var done = r.holds(l, s.obj);
+        if (done) if (s.kind == .exchange) {
+            const o = try r.onHost(try r.nowAt(j, s.from.?));
+            done = if (s.other) |x| r.holds(o, x) else o != .absent;
+        } else {
+            done = !r.holds(try r.onHost(s.from.?), s.obj);
+        };
+        try r.moved_now.put(r.a, j, done);
+        return done;
+    }
+
+    fn onHost(r: *Run, p: []const u8) Error!Look {
+        const st = try r.host.lookup(p, false) orelse return .absent;
+        return .{ .live = .{ .st = st, .path = p } };
     }
 
     fn applyVirtual(r: *Run, s: Step) !void {
@@ -1267,8 +1315,10 @@ pub const Run = struct {
         return r.checkOnce();
     }
 
-    fn checkOnce(r: *Run) Error!usize {
+    /// Every step on its own (check: the package part as one unit).
+    pub fn checkOnce(r: *Run) Error!usize {
         r.ops.clearRetainingCapacity();
+        r.moved_now.clearRetainingCapacity();
         try r.decideTimes();
         try r.decideNotes();
         var conflicts: usize = 0;
@@ -3002,7 +3052,18 @@ pub const Log = struct {
         l.w.flush();
     }
 
-    pub fn finals(l: *Log) Error!void {
+    /// The paths of the steps `r` left out are not what this rollback left:
+    /// an earlier run of it may have changed one, and somebody after that
+    /// (no `final`: its state is not known).
+    pub fn finals(l: *Log, r: *const Run) Error!void {
+        for (r.p.steps, r.status) |s, st| switch (st.tag) {
+            .conflict, .skipped, .failed => {
+                if (s.kind == .times) continue;
+                _ = l.touched.swapRemove(s.path);
+                if (s.from) |f| _ = l.touched.swapRemove(f);
+            },
+            else => {},
+        };
         // A sorted copy: sorting the map's own keys would break its index.
         const keys = l.a.dupe([]const u8, l.touched.keys()) catch return error.Log;
         std.mem.sort([]const u8, keys, {}, struct {

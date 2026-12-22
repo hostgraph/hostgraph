@@ -4348,11 +4348,16 @@ boot loader touched), the same upgrade for every run; before = a451c79.
 
 | Machine | Packages, objects made | Before | After | Found p50 / p99 / max |
 |---|---|---|---|---|
-| hg-u24, 6.8 | 117, 48 791 | 257.8 s | 258.6 s | 0.11 / 1.2 / 15.9 ms |
+| hg-sandbox, 7.0 | 159, 70 628 | 415.5, 428.5 s | 426.1, 405.3 s | 0.13 / 1.5 / 21.8 ms; 0.10 / 1.6 / 17.8 ms |
+| hg-u24, 6.8 | 117, 48 791 | 257.8, 255.9 s | 258.6, 274.4 s | 0.11 / 1.2 / 15.9 ms; 0.12 / 1.2 / 13.3 ms |
 | hg-deb13, 6.12 | 17, 4 308 | 44.0, 43.1 s | 42.4, 43.6 s | 0.17 / 1.6 / 9.4 ms; 0.12 / 1.7 / 16.4 ms |
 
-The upgrade takes no longer. The `untracked` ones (4 and 2) are creates
-that failed.
+The runs of one binary differ by up to 6 % (hg-u24, after: 258.6 and
+274.4 s), more than before and after differ; a cost under that is not
+excluded. The supervisor's own time for the notifications: 162 and 163 s
+before, 167 and 175 s after on hg-u24; 248 and 258 s before, 254 and
+244 s after on hg-sandbox. The `untracked` ones (4 and 2) are creates that failed.
+Not measured on 5.15.
 
 **tmpfs without birth times (5.15)**: `/run/nologin` made by a session
 could not be proven its own and stayed (`rb-run-login` failed on 5.15).
@@ -4361,7 +4366,7 @@ made: 3 000 creates of four kinds between two `O_TMPFILE` probes, and
 5 000 with the create on another CPU: all in order; the probe does not
 change the directory's mtime.
 
-### A rollback after an incomplete one (decided, phase 3 step 7; not built)
+### A rollback after an incomplete one (phase 3 step 7)
 
 **Rule** (the maintainer's): every step of the earlier rollback R (to
 checkpoint N) is either *done*: its object is expected as R left it; or
@@ -4370,20 +4375,9 @@ checkpoint N) is either *done*: its object is expected as R left it; or
 of the new plan. One plan, straight to the target T; R is not run again.
 An interrupted R is resumed first, as now.
 
-**How "done" is decided: from the host, not from R's log.** The new
-rollback makes R's plan again and looks at each step against the host, as
-R did. A step is done if the host is as that step wants it; anything else
-(skipped, failed, done and changed since by somebody) is not done. So one
-way for every kind of R: finished by the binary, by `rollback.sh`, with
-or without a record of what it skipped. It is decided once, at the new
-rollback's start, and written into its transaction (`from`, durable
-before its marker): a resume reads it, since the host has changed by then.
-
-**What the new plan replays**: the session's events after T, without
-those after N whose step is done. An event stays in effect if one of its
-steps is not done. The paths of the events that stay are rewritten by the
-renames that were dropped before them: R moved `b` back to `a`, so a file
-made at `b/f` and skipped is at `a/f`.
+How it works: `docs/rollback.md` -> Chains (`src/rollback/from.zig`; what
+stayed in effect is in the new rollback's `from.jsonl`). The cases, as
+written down before it was built; all of them follow from the rule:
 
 "By the rule" below: done, expected as R left it; not done, expected as
 the session left it, in the new plan. B: R ended by the binary, S: by
@@ -4394,12 +4388,12 @@ the session left it, in the new plan. B: R ended by the binary, S: by
 | a file's content and metadata | the file is as at N (all that a rollback compares) | expected as it is now; goes on to T | the events after N stay: restored straight from the session's end to T, with the original of T | yes |
 | changed by somebody after R (or while R was interrupted) | it is not as at N | - | the file differs from what the session left: a conflict; `--force` puts T back | yes |
 | not saved at checkpoint N | never (R cannot force it) | - | `--to N` again: the same conflict. Full: the session's original is there, the events after N stay, it is restored | yes |
-| made after N | the session's object is gone from where it is | not in the plan | its create stays: removed, or named as a conflict. Today it is left without a word | yes |
+| made after N | the session's object is gone from where it is | not in the plan | its create stays: removed, or named as a conflict. Before: left without a word | yes |
 | made after N, never provable (no identity), or in a class never restored | no step: R left it and named it | - | stays in effect: named again | yes |
 | removed after N | what is there is the original of N | the copy R made is the object from now on | recreated with T's original, or nothing if it was made after T | yes |
 | a rename after N | the object is at its old name, not at the new one | the rename is dropped | stays: everything beneath is expected at the session's name, and moved back once | yes |
 | ... that replaced another object, only one half done (moved back; the replaced one could not be put back) | per half | the move is dropped | the replacement stays, as a removal of the replaced object at that name | yes |
-| something skipped beneath a directory whose rename R undid | - | - | it is at the directory's old name now: looked for there. Today: `--to N` again says "already done" and "finished", and the file stays (found by hand, `hostgraph` 000f546; v0.1.0-alpha.1 too) | yes |
+| something skipped beneath a directory whose rename R undid | - | - | it is at the directory's old name now: looked for there. Before: `--to N` again said "already done" and "finished", and the file stayed (found by hand, `hostgraph` 000f546; v0.1.0-alpha.1 too) | yes |
 | hard links | each name by its own step | as files | the names left are the session's object | yes |
 | directory times | the directory has the times of N | expected with the times R left (B: R's `final`; S: now, if its ctime is before the script's end) | expected as the session left it; R changed its entries, so its times are kept, and the report says so. Never a conflict | yes |
 | packages | their files and dpkg's database are file steps; R leaves them all or does them all | as files | the whole part stays: files and database from the session's end to T | yes |
@@ -4414,15 +4408,23 @@ the session left it, in the new plan. B: R ended by the binary, S: by
 | S, incomplete, keeps no record of what it skipped | the host says it | file times after the script's end are not R's | the refusal goes | yes |
 | `rollback.sh --to N` run by hand (no rollback transaction) | nobody knows that it ran | - | not this case: as documented (Chains), its changes are changes after the session: conflicts | unchanged |
 
-**A rollback's `final` events say only what it left itself**: they are not
-written for a path that is not as the plan wants it at the end (its
-verification finds that), and after an incomplete R they are used only for
-steps the host shows as done.
+What the building showed (`rb-incomplete`, `rb-incomplete-sh`):
 
-**A resume** (the same transaction) keeps its plan and its step numbers. A
-file it had skipped, whose directory's rename it then undid, is found at
-its new name: a conflict, not "already done"; the next rollback handles it
-by the rule.
+- **Units, kernel parameters and network are not in `from.jsonl`.** Each
+  is judged at every start: as at the earlier rollback's checkpoint, or
+  as the session left it. A resume finds the same, unless somebody
+  changed the value in between; then it is a conflict, or a unit left as
+  it is.
+- **A hard link's name that `--to N` made anew is a file of its own.** The
+  full rollback after it did not know that file: the name kept N's
+  content without a word, also after a `--to N` without exceptions.
+- **A path saved at its first change and over `--max-copy-size` at a
+  later checkpoint** was "original not saved" for a full rollback too,
+  which has the original.
+- **An event with `seq` 0** is the first of a log: "after checkpoint 0"
+  must include it.
+- A `final` is not written for a step that was left out; a run whose only
+  steps left are conflicts ends with exit 3 and changes nothing.
 
 **Never resumable**: (1) a rollback of a crashed session, interrupted by
 v0.1.0-alpha.1 after its first change: no E (`docs/rollback.md` -> The

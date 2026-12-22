@@ -987,15 +987,13 @@ checkpoint number, anything else a label that exactly one checkpoint
 has. `hostgraph show TX --tree` shows where each checkpoint falls.
 
 - **Then further back.** After `--to 2`, `--to 1` or a full rollback
-  undoes the rest. It starts from the state the first rollback left (its
-  `final` events), so it only finds conflicts where something changed
-  since then (see Chains).
+  undoes the rest. It starts from what the first rollback left, the
+  steps it left out included (see Chains).
 - **Never forward.** A rollback to a later point than an earlier
   rollback of the session reached is refused: rollback does not redo
   changes. So is any rollback while one of the session's rollbacks is
   running or did not finish (resume it first: `hostgraph recover`, or
-  the same command again), and one further back while the latest
-  rollback to a later point is incomplete.
+  the same command again).
 - **Not saved at the checkpoint.** A path whose state at the checkpoint
   could not be saved (larger than `--max-copy-size`, unreadable) is a
   conflict that cannot be forced: `--to` never guesses it from an
@@ -1010,45 +1008,81 @@ has. `hostgraph show TX --tree` shows where each checkpoint falls.
 
 ## Chains
 
-Each rollback of a session after the first plans from the state the
-earlier ones left: the session's events only up to the checkpoint the
-latest earlier rollback reached, with the expected state of each object
-taken from the earlier rollbacks' `final` events (matched by identity,
-else by name: a different identity there is the copy that rollback put
-back). Rules (exit 2 when refused):
+A rollback of a session after an earlier one goes straight to its target,
+also when the earlier one was incomplete. Rules (exit 2 when refused):
 
 | Earlier rollback of the session | A new rollback to ... |
 |---|---|
 | running | anything: refused |
 | unfinished (crashed, interrupted) | the same point: resumes it; elsewhere: refused, resume it first |
-| finished to checkpoint N | N again: a rerun (usually nothing to do); further back: planned from its state; a later point: refused |
-| incomplete (skipped steps) to N | N again: a rerun; further back: refused until it is finished |
+| finished to checkpoint N | N again: a rerun (usually nothing to do); further back: planned from what it left; a later point: refused |
+| incomplete to N (steps skipped or failed) | N again, or further back: planned from what it left, the steps it left out included |
+| full, incomplete | full again: the same |
 | full | anything else: refused |
 
-**After a rollback that `rollback.sh` finished.** When the boot unit
-finishes a rollback without the binary (`rollback.sh --pending`), the
-script writes only a `completed` record: no `final` events. The binary
-then rebuilds that rollback's plan exactly as it made it (the same
-session events, checkpoint and chain), checks it against the host, and
-takes the state it left from the host now: for every step found done as
-planned, its paths (and the parents of steps that change directory
-entries), except paths whose ctime is not clearly before the script's
-end. The end is the `completed` record's `end_ns`; file times lag that
-clock by up to about two coarse-clock ticks, so a ctime within 3 ticks
-+ 1 ms before the end (the window crashed sessions use) could be a
-change made after the script, and counts as one. A path that does not
-qualify keeps the state the session left as its expectation, so a later
-step there is a conflict (or keeps a directory's times) rather than
-overwriting a change: when in doubt, a conflict. The rollback says so in its header: "from the
-state rollback X (...) left: finished by rollback.sh, which records
-nothing; rebuilt from its plan and the host now". An incomplete
-`completed` (exit 4) is refused like an incomplete rollback.
+**Every step of the earlier rollback R is done or not done, and the host
+says which.** The new rollback makes R's plan again and checks it as R
+did. A step is done if the host is as that step wants it. So R may have
+been the binary or `rollback.sh --pending`, which records nothing.
+
+- *Done*: the object is expected as it is now, and the session's events
+  after R's checkpoint that the step undid are gone.
+- *Not done* (skipped, failed, or done and changed since): the object is
+  expected as the session left it (its line in `end_state`, or its
+  `final` event), and the events stay part of the plan. If somebody's
+  change is still there it is a conflict, as in the first rollback.
+- Paths follow what R moved: a file it left out in a directory it moved
+  back is at the directory's old name now, and is looked for there.
+- A directory whose times R did not put back keeps its times, and the
+  report says so.
+- A name of a hard-linked file that R made anew is a file of its own.
+- What a checkpoint did not save, `--to` leaves out; a full rollback has
+  the session's original and restores it.
+- Units, kernel parameters and network objects: one that is now as at R's
+  checkpoint was put back there; any other is expected as the session
+  left it. After a reboot, as in any rollback.
+
+Only the newest rollback is judged. What was in effect before it is in its
+**`from.jsonl`**, written into the transaction directory of every
+rollback that starts from another one, durable before its pending marker:
+a resume reads it, since the host has changed by then. One JSON object per
+line; paths escaped as in `events.jsonl`:
+
+| Line | Meaning |
+|---|---|
+| `{"v":1,"from":[SEQ,...],"of":TXID}` | the checkpoints (seq) earlier rollbacks went back to, the newest rollback's first (0: a full one); its txid |
+| `{"moved":[[NAME,NOW],...]}` | names at the session's end that are elsewhere now, with what is beneath them; several such lines apply one after the other |
+| `{"times":{"id","atime","mtime"},"path","seq","step"}` | a directory whose times were not put back: what they were |
+| `{"keep":SEQ,...}` | an event after the first checkpoint that is still in effect (any other event on an object is not), with the fields that differ: `path`, `to`, `target`, `before`, `to_before`; `part` of a rename: `replaced` (moved back, what it replaced is still missing), `mover` (what it replaced was the session's own) |
+| `{"copy":PATH,"of":ID,"id":ID,"seq","step"}` | a name of a hard-linked file made anew |
+| `{"op":"final","rb":TXID,"path","id","state"}` | an object as that rollback left it |
+
+The header of the report names R, and how many of its steps are not done.
+Rollbacks by v0.1.0-alpha.1 have no `from.jsonl`: of two or more before
+this one, the older ones are read from their logs' `final` events (one
+finished by its `rollback.sh`: rebuilt from its plan, a path whose ctime
+is within the clock window of the script's end counting as changed).
+
+A rollback writes no `final` event for the path of a step it left out: an
+earlier run of it may have changed that path, and somebody since.
+
+**Can never be resumed**: a rollback of a crashed session that
+v0.1.0-alpha.1 began and that has no record of the session's end (the
+message names the version that can finish it), and one whose session cannot
+be read any more (`meta.json` or `events.jsonl` damaged or gone).
+
+**A resume keeps its plan.** If a file it left out has meanwhile moved with
+its directory, that step is a conflict that names where the file is now.
+The next rollback plans from there.
 
 **`rollback.sh` alone knows only the session.** `rollback.sh --to N`
 without the binary (no rollback transaction at all) leaves no record; a
 later `rollback.sh` further back sees the first run's changes as changed
 after the session (conflicts, exit 3), and so does the binary, which
-does not know that run happened.
+does not know that run happened. The other way round too: after a
+`--to N` by the binary, the session's own `rollback.sh` finds that
+rollback's changes as conflicts; the script of the new rollback, in its
+transaction directory, starts from `from.jsonl` like the binary.
 
 ## `rollback.sh`
 
@@ -1547,8 +1581,9 @@ instances are known only when the script runs).
 
 Limits:
 
-- A chain (a rollback after an earlier one, `--to` then full) has no end
-  snapshot to compare with: units are judged by their state now.
+- In a chain (a rollback after an earlier one, `--to` then full) a unit
+  that is now as at the earlier rollback's checkpoint counts as put back
+  there, whoever did it.
 - A reset failed state is not brought back by a rollback of the
   rollback: the unit stays not failed.
 - Units named only through `Also=` of an enabled unit, or started as a
@@ -1828,7 +1863,8 @@ what it leaves as it is and what it does not cover.
   there is taken for the session's, and removed. How long that is, on a
   real `apt full-upgrade`: hg-u24
   (117 packages, 48 791 objects) half within 0.11 ms, 99 % within 1.2 ms,
-  the longest 16 ms; hg-deb13 (17 packages, 4 308 objects) 0.12 to
+  the longest 16 ms; hg-sandbox (159 packages, 70 628 objects) 0.13 ms,
+  1.5 ms, 22 ms; hg-deb13 (17 packages, 4 308 objects) 0.12 to
   0.17 ms, 1.7 ms, 16 ms (`docs/notes.md` -> Identity by proof).
 - **A created object without proof stays**: on filesystems without birth
   times (ext4 with 128-byte inodes) or with another machine's or a

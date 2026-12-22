@@ -80,9 +80,9 @@ away() { # KIND
     [ "$(cat "$D/theirs")" = orig ] && [ ! -e "$D/h" ] || bad "$W: the file moved away was touched"
 }
 for BY in bin sh; do away p1; away n1; done
-# A rollback to 1 that left a conflict out, then somebody settles it: the
-# rerun finds nothing to do and finishes the rollback, so the way further
-# back is open (it was refused for ever: "finish it first").
+# A rollback to 1 that left a conflict out: further back it is still one
+# (rb-incomplete has the rest). Then somebody settles it: the rerun finds
+# nothing to do and finishes the rollback, on record.
 W=chain; D=$S/$W; mkdir -p "$D"; STATE=$S/state/$W; export STATE
 echo orig > "$D/f"; echo orig > "$D/g"
 hg -- sh -c "echo one > $D/f; $HG_BIN checkpoint one; echo two > $D/f; echo two > $D/g" > "$D/trace.out" 2>&1
@@ -93,7 +93,7 @@ step() { # WANT ARGS...
     sed "s/^/$W $*: /" "$D/o"; [ $rc = "$want" ] || bad "$W $*: exit $rc, want $want"
 }
 step 4 --to 1 --skip-conflicts
-step 2
+step 3
 echo one > "$D/f"; step 0 --to 1
 n=$(ls "$STATE/tx" | wc -l); step 0 --to 1
 [ "$(ls "$STATE/tx" | wc -l)" = "$n" ] || bad "$W: a finished rollback run again left a transaction"

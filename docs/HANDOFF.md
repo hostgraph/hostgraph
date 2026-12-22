@@ -28,16 +28,11 @@ where it is. This clone has no remote: never add one or push.
 - **A run that changed nothing leaves no marker** (`settle`
   in `src/cmd/rollback.zig`, decided by the rollback's log); unattended,
   a machine's error is retried (exit 5). `rb-marker-unchanged`.
-- `confirm`: a shell is idle by the kernel's session id;
-  refusals state facts; `--end` ends what it names; the login is judged
-  last, right before the decision (`docs/try.md`). `try-confirm-idle`,
-  `try-confirm-late`. It refuses when the session's log is not complete
-  after 5 s; a deferral's reason goes to the journal once, then every 5
-  minutes.
+- `confirm` judges the login last, right before the decision, and refuses
+  on a log not complete after 5 s (`docs/try.md`; `try-confirm-idle`,
+  `try-confirm-late`).
 - The runner fails a scenario by name when it leaves a process running
-  (`test/e2e/procleft.py`), and the run when one is left at its end.
-- The runner compares the host's ssh.service and ssh.socket around every
-  scenario (`test/e2e/hostunits.sh`, `host-ssh-allowed`: empty).
+  (`procleft.py`) or touches the host's ssh units (`hostunits.sh`).
 - Step 7 harness: `test/crash/node.sh`, `rollback-crash.sh`
   (`CRASH_STEP7`, `CRASH_MAXCOPY`).
 - Every file a later run decides by is durable or counts as not written,
@@ -50,11 +45,17 @@ where it is. This clone has no remote: never add one or push.
 - `rollback.sh` and the binary run whatever does not conflict, of any kind
   (`rb-skip-only`). The generator `test/e2e/gen-end.py` (`rb-end-gen`):
   random sequences around a session's end; 44 violations in 120 at
-  c865b5c, open ones below.
-- Verified: the unit tests; every scenario of the suite once at 59679f5's
-  content, and those of the later fixes at this tree, each on one machine
-  (hg-sandbox, hg-u24 with 6.8, hg-deb13), leak checks clean. Not the
-  matrix: its last green run is at e5c688e.
+  c865b5c.
+- An object is the session's by proof: born between the reply to its
+  create and the call's return (`identity-proof`; `docs/events.md` ->
+  Object identity; numbers in `docs/notes.md`).
+- A rollback goes on from an incomplete one straight to its target: each
+  step of the earlier one is done or not, by the host
+  (`src/rollback/from.zig`, `from.jsonl`; `docs/rollback.md` -> Chains;
+  `rb-incomplete`, `rb-incomplete-sh`).
+- Verified: the unit tests; the scenarios each change names in its commit,
+  each on one machine. Not the suite as a whole and not the matrix: its
+  last green run is at e5c688e.
 
 ## Does not work
 
@@ -65,14 +66,6 @@ Limits; `docs/try.md` -> Limits.
   `--no-units` lists them without doing them (3b, step 16a).
 - An interrupted v0.1.0-alpha.1 rollback of a crashed session is refused
   (exit 2) and finished with alpha.1's binary (release notes).
-- **Open, found by the generator (`rb-end-gen`); both also in
-  v0.1.0-alpha.1; how to fix them is decided (Next 0):**
-  - *Seed 9131*: the identity of a created object is learned at the next
-    event. A file somebody puts at that name before then is logged as the
-    session's, and a rollback removes it without `--force`.
-  - *Seeds 5478, 6117 (`stuck`)*: after an incomplete `--to N` (exit 4)
-    every rollback further back is refused until it is finished, and some
-    never can be: a conflict that cannot be forced (a file moved away).
 - A crashed session that changed the network, in its own boot: nothing of
   it is put back, and both say so, but the binary ends with exit 0 and
   `rollback.sh` with 4 (`docs/notes.md` -> Known gaps, Rollback).
@@ -100,21 +93,17 @@ Limits; `docs/try.md` -> Limits.
 ## Half-done
 
 Nothing half-written. Not run at this state: the full suite, the matrix, anything
-on 5.15, `test/boot/end-record.sh`, step 7, the hash pass's time.
+on 5.15 but `identity-proof`, `test/boot/end-record.sh`, step 7, the hash pass's time.
 `docs/releases/v0.2.0.md`: the skipped second step moves from Known
 problems to Fixes once the matrix is green.
 
 ## Next
 
-0. In this order, each from a scenario that fails first, each its own
-   commit: a full rollback from an incomplete
-   `--to N` (table of cases in `docs/notes.md` first; a row that needs an
-   exception stops for the maintainer); the generator: a write in the last
-   milliseconds before a kill accepted only inside the computed clock
-   window, violation seeds kept as regression cases, 300 finished
-   sequences per target. Then the full suite, the pass's time cold after a
-   real apt full-upgrade (above 15 s: stop and ask), `/code-review high`
-   since e5c688e and the commit.
+0. The generator: a write in the last milliseconds before a kill accepted
+   only inside the computed clock window, violation seeds kept as
+   regression cases, 300 finished sequences per target. Then the full
+   suite, the pass's time cold after a real apt full-upgrade (above 15 s:
+   stop and ask), `/code-review high` since e5c688e and the commit.
 1. `test/remote.sh all` from `/home/dev/hg-matrix` detached at the
    commit (do not move that worktree while a run uses it); then the
    release note entry to Fixes.
