@@ -3985,7 +3985,7 @@ sysctl_run() {
 # ------------------------------------------------------------- network
 # The firewall and routing state (docs/rollback.md -> Network ->
 # rollback.sh). One group per object the script reads back: ng_N loads
-# NK (probe kind), NL (label), NA1..NA4 (probe arguments), NS and NE (the
+# NK (probe kind), NLB (label), NA1..NA4 (probe arguments), NS and NE (the
 # probe's text at the session's start and end), NC (why it is not put
 # back), ND (the link group it depends on). na_N loads action N: NG (the
 # groups it puts back), NAL (label), NT (tool), NV (its arguments,
@@ -4162,21 +4162,21 @@ net_check() {
 		eval "NVR_$_nc_n=\$NVR"
 		case $NVR in
 		done) _m_done=$((_m_done + 1)) ;;
-		same) [ "$1" = all ] && say "  network: $NL: put back again (its change is not compared by rollback.sh)" ;;
+		same) [ "$1" = all ] && say "  network: $NLB: put back again (its change is not compared by rollback.sh)" ;;
 		run)
 			_m_todo=$((_m_todo + 1))
-			[ "$1" = all ] && say "  network: $NL: put back"
+			[ "$1" = all ] && say "  network: $NLB: put back"
 			;;
 		conflict)
 			if net_forcing; then
 				_m_todo=$((_m_todo + 1))
-				[ "$1" = all ] && say "  network: $NL: a conflict: $NWY (forced)"
+				[ "$1" = all ] && say "  network: $NLB: a conflict: $NWY (forced)"
 			else
 				_m_conf=$((_m_conf + 1)) _m_forceable=$((_m_forceable + 1))
-				say "  network: $NL: a conflict: $NWY"
+				say "  network: $NLB: a conflict: $NWY"
 			fi
 			;;
-		cannot | left) [ "$1" = all ] && say "  network: $NL: left: $NWY" ;;
+		cannot | left) [ "$1" = all ] && say "  network: $NLB: left: $NWY" ;;
 		esac
 		_nc_n=$((_nc_n + 1))
 	done
@@ -4251,11 +4251,11 @@ net_run() {
 		ng_$_nr_n
 		eval "_nr_v=\$NVR_$_nr_n _nr_w=\$NWY_$_nr_n _nr_l=\$NLIM_$_nr_n"
 		_nr_n=$((_nr_n + 1))
-		[ -n "$_nr_l" ] && say "network: $NL: $_nr_l"
+		[ -n "$_nr_l" ] && say "network: $NLB: $_nr_l"
 		case $_nr_v in
 		done) continue ;;
 		cannot | left | conflict)
-			say "network: $NL: not put back: $_nr_w"
+			say "network: $NLB: not put back: $_nr_w"
 			NET_BAD=1
 			continue
 			;;
@@ -4263,15 +4263,15 @@ net_run() {
 		net_probe
 		if [ $_nr_v = same ]; then
 			if [ "$NP" = "$NS" ]; then
-				say "network: $NL: put back (its change is not compared by rollback.sh)"
+				say "network: $NLB: put back (its change is not compared by rollback.sh)"
 			else
-				say "network: $NL: gone after the rollback"
+				say "network: $NLB: gone after the rollback"
 				NET_BAD=1
 			fi
 		elif [ "$NP" = "$NS" ]; then
-			say "network: $NL: as before the session"
+			say "network: $NLB: as before the session"
 		else
-			say "network: $NL: not as before the session after the rollback"
+			say "network: $NLB: not as before the session after the rollback"
 			NET_BAD=1
 		fi
 	done

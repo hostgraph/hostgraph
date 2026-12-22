@@ -77,7 +77,6 @@ Limits; `docs/try.md` -> Limits.
 
 In the working tree, uncommitted, built and passed once on one machine:
 
-- `rollback.sh`: the newline variable (`rb-net-units`);
 - findings 6 to 8 of the fourth review: `rollback.sh`'s dry run with E on
   record (`rb-dry-end`), dpkg's lock on btrfs (`rb-stop-dpkg`), failed
   syncs (`rb-sync-fail`);

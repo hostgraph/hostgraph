@@ -4258,8 +4258,25 @@ taken for the session's and overwritten (`rb-left-state`). The snapshot is
 taken before L, not after: an edit in between must not count as the
 session's.
 
-An older defect of `rollback.sh` came up with it:
+Two older defects of `rollback.sh` and the binary came up with it:
 
+- **`rollback.sh` lost its newline** (since the network step, v0.1.0-alpha.1
+  included): a network object's label was stored in `NL`, which holds the
+  script's newline. In a session that changed a network object every loop
+  over lines failed afterwards. Seen (`rb-net-units`): a unit the session
+  enabled stays enabled ("its links changed after the session"), files
+  with several xattrs are skipped ("xattrs changed after the session"),
+  then the script never ends (a loop that takes no line off its list,
+  100 % of a CPU).
+  Shell variables are global, so this is a class: of the script's 742
+  names 173 are assigned by more than one function, and an analysis (who
+  assigns a name, calls something that assigns it too, and reads it
+  afterwards; generated data functions included) gave 61 places, all
+  read. The others are results read right after the call that sets them,
+  counters shared on purpose, or saved around the call (`UR`); `NL` was
+  the only one somebody expected to keep. A unit test in `script.zig`
+  fails when the generated data and the script set the same name, but
+  for eight listed with their reason.
 - **A second `rollback.sh` restarted a service**: the decision on
   directory times is on record now, so a rerun sets them again after the
   units' links changed them, and the script took that for a file step.

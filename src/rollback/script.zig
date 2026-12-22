@@ -470,7 +470,7 @@ const Gen = struct {
         for (n.groups, 0..) |x, i| {
             try g.print("ng_{d}() {{ NK=", .{i});
             try g.q(x.kind);
-            try g.w(" NL=");
+            try g.w(" NLB=");
             try g.q(x.label);
             for (0..4) |k| {
                 try g.print(" NA{d}=", .{k + 1});
@@ -1447,4 +1447,59 @@ test "render: data, overlay functions and quoting" {
     try t.expect(std.mem.indexOf(u8, s, "FFLR=1 FFL='i' FPROJ= FMTS='1970-01-01 00:00:07.000000000 +0000' FCTS='1970-01-01 00:00:08.000000000 +0000' FFLM='ADSTacdstu'\n}") != null);
     // The library follows the data.
     try t.expect(std.mem.endsWith(u8, s, "main \"$@\"\n"));
+}
+
+// Shell variables are global: a name that a generated data function sets
+// and a function of script.sh sets too is lost for whoever expects to keep
+// it. NL, the script's newline, was a network group's label: after a
+// session with a network change every loop over lines broke. Names both
+// set on purpose are listed with the reason; any other is an error.
+test "the generated data and script.sh share no variable by accident" {
+    const allowed = [_][]const u8{
+        "JIB", "JSA", "JST", // ann: cleared, then set by the object's a_N
+        "R", "RP", // res: the default, then the step's ov_N
+        "NM", // load: the step's flag (JNM); na_N's is read right after na_N
+        "SY", // sysctl_run: the reason of the key just loaded, replaced
+        "UR", // units_run: replaced for one action, put back after it
+    };
+    const Names = std.StringHashMapUnmanaged(void);
+    const gpa = std.testing.allocator;
+    const S = struct {
+        /// NAME of every `NAME=` after one of `before`.
+        fn scan(g: std.mem.Allocator, text: []const u8, before: []const u8) !Names {
+            const upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+            var out: Names = .empty;
+            errdefer out.deinit(g);
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |raw| {
+                const l = std.mem.trimStart(u8, raw, " \t");
+                if (l.len == 0 or l[0] == '#' or std.mem.startsWith(u8, l, "//")) continue;
+                for (l, 0..) |c, eq| {
+                    if (c != '=') continue;
+                    var b = eq;
+                    while (b > 0 and std.mem.findScalar(u8, upper, l[b - 1]) != null) b -= 1;
+                    if (b == eq or std.ascii.isDigit(l[b])) continue;
+                    if (b > 0 and std.mem.findScalar(u8, before, l[b - 1]) == null) continue;
+                    try out.put(g, l[b..eq], {});
+                }
+            }
+            return out;
+        }
+    };
+    var theirs = try S.scan(gpa, @embedFile("script.sh"), " \t;(&|{");
+    defer theirs.deinit(gpa);
+    // The generator writes them as " NAME=" within its strings.
+    var ours = try S.scan(gpa, @embedFile("script.zig"), " ");
+    defer ours.deinit(gpa);
+    try std.testing.expect(theirs.count() > 150 and ours.count() > 80);
+    try std.testing.expect(theirs.contains("NL") and !ours.contains("NL"));
+    var bad: usize = 0;
+    var it = ours.keyIterator();
+    next: while (it.next()) |n| {
+        if (!theirs.contains(n.*)) continue;
+        for (allowed) |x| if (std.mem.eql(u8, x, n.*)) continue :next;
+        std.debug.print("script.zig and script.sh both set {s}\n", .{n.*});
+        bad += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), bad);
 }
