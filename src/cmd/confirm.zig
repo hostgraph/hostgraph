@@ -321,6 +321,18 @@ fn runningStep(a: std.mem.Allocator, txdir: []const u8) ?Running {
     return cur;
 }
 
+fn isShell(recs: []const Value) bool {
+    const ar = record.last(recs, .armed) orelse return false;
+    return Value.boolean(ar.get("shell"));
+}
+
+/// What runs while the session's root does: the shell's typed line, or
+/// CMD (step 0 when no step names it). Null: a shell at its prompt.
+fn runningNow(a: std.mem.Allocator, txdir: []const u8, recs: []const Value) ?Running {
+    if (runningStep(a, txdir)) |r| return r;
+    return if (isShell(recs)) null else .{ .step = 0, .line = "the command" };
+}
+
 /// Local time of a wall-clock instant, HH:MM:SS (UTC when no zone).
 fn hms(buf: []u8, wall_ns: i128) []const u8 {
     const s: i64 = @intCast(@divFloor(wall_ns, std.time.ns_per_s));
@@ -457,6 +469,11 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
                 var w: std.ArrayList(u8) = .empty;
                 w.print(a, "step {d}, {s}", .{ chg.step, chg.op }) catch {};
                 if (chg.what.len > 0) w.print(a, " {s}", .{chg.what}) catch {};
+                // The command still running made it: it has its own refusal,
+                // never the advice to kill it (dpkg in the middle of an
+                // upgrade), and waiting does not make this login newer.
+                if (!st.root_exited) if (runningNow(a, txdir, recs)) |r| if (r.step == 0 or r.step == chg.step)
+                    if (login.runningRefusal(a, w.items, hms(&cb, chg.wall_ns), r.step, r.line, rootPid(a, txdir))) |msg| return refuse("{s}", .{msg});
                 if (stillRunning(a, m.tx, rootPid(a, txdir), chg.by, chg_boot)) |lp|
                     if (login.leftoverRefusal(a, w.items, hms(&cb, chg.wall_ns), lp.comm, @intCast(lp.pid))) |msg| return refuse("{s}", .{msg});
                 return refuse("{s}", .{login.orderRefusal(a, ord, w.items, hms(&cb, chg.wall_ns), start_boot, chg_boot) orelse "this SSH connection is not newer than the last change: open a new one"});
@@ -496,13 +513,8 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     if (!st.root_exited) {
         const root = rootPid(a, txdir);
         if (root <= 0) return refuse("{s}/meta.json names no root process yet; nothing was confirmed", .{txdir});
-        const shell = blk: {
-            const ar = record.last(recs, .armed) orelse break :blk false;
-            break :blk Value.boolean(ar.get("shell"));
-        };
-        var run = runningStep(a, txdir);
-        if (!shell and run == null) run = .{ .step = 0, .line = "the command" };
-        if (run) |r| {
+        const shell = isShell(recs);
+        if (runningNow(a, txdir, recs)) |r| {
             if (o.wait) {
                 sys.stderrPrint("hostgraph: waiting for step {d} `{s}` to end (the clock keeps running)\n", .{ r.step, r.line });
                 while (runningStep(a, txdir) != null and !rootExited(a, txdir)) {

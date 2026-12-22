@@ -8,6 +8,10 @@
 #    ends the shell and confirms;
 # 4. `confirm --end` ends the shell with its command running and records
 #    `ended_running` true.
+# 5. the running command changes a restorable file every second, so no
+#    login is newer than the last change: `confirm`, `--wait` and `--end`
+#    refuse, name the command, say to let it finish and never to kill it;
+#    once it has ended a new connection confirms.
 # Nothing is rolled back in any leg; the file keeps the session's value.
 # timeout: 900
 source "$E2E/lib.sh"
@@ -81,4 +85,26 @@ kept 4 true
 tn_heal
 tn_kill s4
 echo "4: --end: the shell ended with its command, ended_running recorded"
+# 5. A command that keeps changing files.
+echo 0 > "$E/g" # before the session: made after its start, it is an external change
+start s5 ""
+# Longer than the loss clock takes to start (up to 60 s) and three
+# confirms; it ends before the deadline, 2 min after the loss.
+tn_in s5 "for i in \$(seq 110); do date > $E/g; sleep 1; done"
+sleep 5 # the same
+tn_cut s5
+lossclock 5 keepalive
+for opt in "" --wait --end; do
+    rc=0; tn_ssh "sleep 2; $CF $opt $TX" > "$S/c5.out" 2>&1 || rc=$?
+    [ $rc = 2 ] && grep -q "not newer than the last change (step [0-9]*, [a-z]* $E/g, .*), and step [0-9]* .* is still running in the old shell, pid $ROOT: let it finish, then confirm from a new connection" "$S/c5.out" || { cat "$S/c5.out"; die "5: confirm $opt: exit $rc"; }
+    ! grep -Eq "kill [0-9]" "$S/c5.out" || { cat "$S/c5.out"; die "5: confirm $opt advises to kill the command"; }
+done
+[ ! -e "$STATE/tx/$TX/decision" ] && kill -0 "$ROOT" || die "5: decided or ended"
+last() { [ $(($(date +%s) - $(stat -c %Y "$E/g"))) -ge 3 ]; }
+tn_wait 90 "5: the command does not end" last
+tn_ssh "$CF $TX" > "$S/c5b.out" 2>&1 || { cat "$S/c5b.out"; die "5: a new connection refused after the command's end"; }
+kept 5 false
+tn_heal
+tn_kill s5
+echo "5: a command that keeps changing files: refused with the command named, confirmed from a new connection after its end"
 echo "try-confirm-running: ok"

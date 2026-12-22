@@ -170,8 +170,18 @@ connection), so the text names the condition. The process is the one that made t
 when that one is gone (a shell loop's `date > FILE` writes through a
 child), its nearest ancestor by the log that still runs in the session's
 cgroup. The session's root is never named here: a shell at its prompt
-changes nothing more, and a running command has its own refusal
-(`--wait`, `--end`). An `external` change names no process.
+changes nothing more. An `external` change names no process.
+
+When the last change comes from the command still running in the old
+shell (or CMD), the refusal names the command, and never says to kill
+it (it may be dpkg in the middle of an upgrade): "this SSH connection is
+not newer than the last change (...), and step N `LINE` is still running
+in the old shell, pid P: let it finish, then confirm from a new
+connection (the clock keeps running). From this one: --from-any --wait
+confirms once it has ended, --from-any --end ends it now; both give up
+the proof that a login still works after the last change". `--wait` and
+`--end` alone do not help there: they do not make this login newer
+(`try-confirm-running` leg 5).
 
 The last change is the newest event that changes state on a path the
 rollback would put back (phase 3, D15): one rule, no exception. A

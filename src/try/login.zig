@@ -135,6 +135,23 @@ pub fn leftoverRefusal(a: std.mem.Allocator, what: []const u8, at: []const u8, c
     return std.fmt.allocPrint(a, "this SSH connection is not newer than the last change ({s}, {s}), which comes from {s}, pid {d}, a process of the session that is still running. A new connection confirms only if {s} has stopped changing files; while it goes on, every new one is refused too. Then either stop it (kill {d}) and confirm from a new connection, or confirm with --from-any, which gives up the proof that a login still works after the last change and leaves {s} running", .{ what, at, comm, pid, comm, pid, comm }) catch null;
 }
 
+/// The refusal when the last change was made by the command still running
+/// in the old shell (`step` 0: CMD). It is not to be killed, and once it
+/// has ended this login is still the older one: a new one confirms.
+pub fn runningRefusal(a: std.mem.Allocator, what: []const u8, at: []const u8, step: u64, line: []const u8, root: i32) ?[]const u8 {
+    const name = if (step == 0) line else std.fmt.allocPrint(a, "step {d} `{s}`", .{ step, line }) catch return null;
+    return std.fmt.allocPrint(a, "this SSH connection is not newer than the last change ({s}, {s}), and {s} is still running in the old shell, pid {d}: let it finish, then confirm from a new connection (the clock keeps running). From this one: --from-any --wait confirms once it has ended, --from-any --end ends it now; both give up the proof that a login still works after the last change", .{ what, at, name, root }) catch null;
+}
+
+test runningRefusal {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings(
+        "this SSH connection is not newer than the last change (step 4, write /etc/x, 07:01:27 UTC), and step 4 `apt full-upgrade` is still running in the old shell, pid 2231: let it finish, then confirm from a new connection (the clock keeps running). From this one: --from-any --wait confirms once it has ended, --from-any --end ends it now; both give up the proof that a login still works after the last change",
+        runningRefusal(arena.allocator(), "step 4, write /etc/x", "07:01:27 UTC", 4, "apt full-upgrade", 2231).?,
+    );
+}
+
 /// Who made a change, by the log: the pid that made it, then its
 /// ancestors as the events name them (`ppids`: a process's parent at its
 /// last event), nearest first. The writer itself is often gone: a daemon
