@@ -69,6 +69,27 @@ pub const Op = enum {
     /// (`by`, in `step`) ran when it changed: rollback treats it as that
     /// op; else `reason`, and rollback reports it.
     external,
+    /// The session's command has ended and left processes running (once,
+    /// synced; docs/events.md -> What the session left running): every
+    /// other process of the session had ended by `left.rt_ns`. `left`:
+    /// the processes, and what they hold open for writing then.
+    left,
+};
+
+/// Op `left`.
+pub const Left = struct {
+    /// The instant, taken after the walk: on CLOCK_REALTIME and
+    /// CLOCK_BOOTTIME, ns, and the boot.
+    rt_ns: i64,
+    bt_ns: i64,
+    boot: []const u8,
+    pids: []const i32,
+    comms: []const []const u8,
+    /// "major:minor ino" of each regular file open for writing or mapped
+    /// shared and writable.
+    held: []const []const u8,
+    /// The walk never saw the same twice: anything may be held open.
+    unstable: bool = false,
 };
 
 /// Timestamp as "sec.nsec" in JSON.
@@ -336,6 +357,9 @@ pub const Event = struct {
     before_raw: ?[]const u8 = null,
     id_raw: ?[]const u8 = null,
 
+    /// left: see Left.
+    left: ?Left = null,
+
     before: ?Before = null,
 };
 
@@ -352,12 +376,14 @@ pub fn mustSync(ev: Event) bool {
 
 /// Why `mustSync` says yes (meta.json stats count synced events by it).
 /// `checkpoint` is synced so that a reported checkpoint is durable.
-pub const SyncReason = enum { none, original, unlink, rmdir, rename, setxattr, setattr, uncaptured, checkpoint };
+pub const SyncReason = enum { none, original, unlink, rmdir, rename, setxattr, setattr, uncaptured, checkpoint, left };
 
 pub fn syncReason(ev: Event) SyncReason {
     switch (ev.op) {
         .uncaptured => return .uncaptured,
         .checkpoint => return .checkpoint,
+        // What a rollback judges by, whatever happens next.
+        .left => return .left,
         else => {},
     }
     if (ev.before != null or ev.to_before != null) return .original;
@@ -404,6 +430,8 @@ test "mustSync" {
     try t.expect(!mustSync(e));
     e.op = .checkpoint;
     try t.expect(mustSync(e));
+    e.op = .left;
+    try t.expect(mustSync(e));
     e.op = .step;
     try t.expect(!mustSync(e));
     e.op = .step_end;
@@ -426,6 +454,14 @@ test "encode parent_before" {
     try encode(&buf, gpa, .{ .seq = 1, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 7, .chain = &.{}, .op = .create, .path = "/e/n", .parent_before = pt });
     try std.testing.expect(std.mem.find(u8, buf.items, "\"parent_before\":{\"id\":{\"dev\":\"253:1\",\"ino\":7,\"btime\":\"1.000000002\",\"kind\":\"dir\"},\"atime\":\"3.000000004\",\"mtime\":\"5.000000006\",\"ctime\":\"7.000000008\"},\"before\":null") != null);
     try std.testing.expect(!mustSync(.{ .seq = 1, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 7, .chain = &.{}, .op = .create, .path = "/e/n", .parent_before = pt }));
+}
+
+test "encode left" {
+    const gpa = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try encode(&buf, gpa, .{ .seq = 9, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 2, .chain = &.{}, .op = .left, .path = null, .left = .{ .rt_ns = 5, .bt_ns = 3, .boot = "b", .pids = &.{12}, .comms = &.{"sleep"}, .held = &.{"253:1 77"} } });
+    try std.testing.expect(std.mem.find(u8, buf.items, "\"op\":\"left\",\"path\":null,\"rt_ns\":5,\"bt_ns\":3,\"boot\":\"b\",\"procs\":[{\"pid\":12,\"comm\":\"sleep\"}],\"held\":[\"253:1 77\"]") != null);
 }
 
 test "encode checkpoint and step" {
@@ -630,6 +666,25 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
     if (e.op == .checkpoint) {
         try w.fieldInt("n", e.n orelse 0);
         try w.fieldOptStr("label", e.label);
+    }
+    if (e.left) |l| {
+        try w.fieldInt("rt_ns", l.rt_ns);
+        try w.fieldInt("bt_ns", l.bt_ns);
+        try w.fieldStr("boot", l.boot);
+        try w.key("procs");
+        try w.beginArray();
+        for (l.pids, l.comms) |p, c| {
+            try w.beginObject();
+            try w.fieldInt("pid", p);
+            try w.fieldStr("comm", c);
+            try w.endObject();
+        }
+        try w.endArray();
+        try w.key("held");
+        try w.beginArray();
+        for (l.held) |h| try w.str(h);
+        try w.endArray();
+        if (l.unstable) try w.fieldBool("unstable", true);
     }
     if (e.op == .step) {
         try w.fieldOptStr("line", e.line);

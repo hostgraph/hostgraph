@@ -47,7 +47,7 @@ rc=0; rb "$TX" --dry-run > "$S/out1s" || rc=$?
 cp "$S/meta.bak" "$M"
 cat "$S/out1s"
 [ $rc = 3 ] || die "1 s tick: expected exit 3, got $rc"
-grep -q "cannot tell which" "$S/out1s" || die "1 s tick: no window conflict"
+grep -q "cannot tell by whom" "$S/out1s" || die "1 s tick: no window conflict"
 rc=0; rb "$TX" > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 0 ] || die "rollback exit $rc"
@@ -70,7 +70,7 @@ printf 'later\n' >> "$D/f"
 rc=0; rb "$TX" > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 3 ] || die "expected exit 3, got $rc"
-grep -q "changed after the session's last event" "$S/out" || die "ctime conflict not reported"
+grep -q "changed after the session's last recorded event" "$S/out" || die "ctime conflict not reported"
 
 echo "--- the session's last event changed the file: cannot tell, conflict"
 printf 'h0\n' > "$D/h"
@@ -91,7 +91,7 @@ tail -n 1 "$(txdir)/events.jsonl" | grep -q "\"path\":\"$D/h\"" || die "the last
 rc=0; rb "$TX" > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 3 ] || die "expected exit 3, got $rc"
-grep -q "$D/h .*\[CONFLICT: changed at or after the session's last event, which changed it too" "$S/out" || die "ambiguity not reported"
+grep -q "$D/h .*\[CONFLICT: changed after the session's last recorded event, cannot tell by whom; --force if it was the session" "$S/out" || die "ambiguity not reported"
 rc=0; rb "$TX" --force > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 0 ] || die "--force: expected exit 0, got $rc"

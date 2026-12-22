@@ -1002,13 +1002,13 @@ PY
     fi
     local tryx=""
     case $mode in try-*) tryx=" decision=${dec:--} decided_by=\"${dby:--}\" armed_left=$armed_left" ;; esac
-    # The end record's pass (a session without final events: try-window*,
-    # try-pre-change): objects judged and how long it took.
+    # The session's objects judged (without final events: try-window*,
+    # try-pre-change), how many and how long it took.
     local erx=""
     if [ -n "$rid" ] && [ -f "$STATE/tx/$rid/meta.json" ]; then
         erx=$(python3 -c 'import json, sys
-e = json.load(open(sys.argv[1])).get("end_record")
-print(" endrec=%d/%sms" % (e["objects"], e.get("ms")) if e else "")' "$STATE/tx/$rid/meta.json" 2> /dev/null || true)
+e = json.load(open(sys.argv[1])).get("end_state")
+print(" judged=%d/%dms" % (e["judged"], e["ms"]) if e else "")' "$STATE/tx/$rid/meta.json" 2> /dev/null || true)
     fi
     echo "result $result mode=$mode$tryx$erx unit_ran=$unit_ran by=$by rerun=$rerun ended_first=$ended_first identical=$same no_final_mtimes=$exempt other_diffs=$other unit_s=$unit_s rebooted=$rebooted reboots=$(echo $b1 | wc -w) boots=$gboots boot_kernels=${bk:--} r_state=$r_state$chained kernel=$(uname -r) ${reasons:+reasons=\"${reasons%; }\"}"
 }
@@ -1044,7 +1044,7 @@ check_try() {
     case $mode in
     try-window*)
         local ec
-        ec=$(sed -n 's/^case=//p' "$STATE/tx/$tx/session_end" 2> /dev/null)
+        ec=$(sed -n 's/^E|\([a-z_]*\)|.*/\1/p' "$STATE/tx/$tx/end_state" 2> /dev/null | head -n 1)
         [ "$ec" = boot ] || reasons+="the session's end case ${ec:-none}, want boot; "
         grep -qx before "$LASTF" || reasons+="the last write's file is not back; " ;;
     try-dec-requested)

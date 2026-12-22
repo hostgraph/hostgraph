@@ -38,7 +38,7 @@ import json, sys
 m = json.load(open(sys.argv[1]))
 assert m["status"] == "finished" and m["end_reason"] == "leftovers_stopped", m
 rm = json.load(open(sys.argv[2]))
-assert rm["status"] == "running" and rm["planned"] is False and "dir_times" not in rm, rm
+assert rm["status"] == "running" and rm["planned"] is False, rm
 PY
 
 rc=0; "$HG_BIN" recover > "$S/recover.out" 2>&1 || rc=$?
@@ -49,7 +49,7 @@ treefp "$D" | diff "$S/before.fp" - >&2 || die "the tree is not as before (direc
 python3 - "$STATE/tx/$RID/meta.json" <<'PY' || die "the rollback after recover"
 import json, sys
 rm = json.load(open(sys.argv[1]))
-assert rm["status"] == "finished" and rm["resumes"] == 0 and "planned" not in rm and "dir_times" in rm, rm
+assert rm["status"] == "finished" and rm["resumes"] == 0 and "planned" not in rm, rm
 PY
 [ "$(ls "$STATE/tx" | wc -l)" = 2 ] || die "more than one rollback transaction"
 echo "resumed by recover from the finished log"

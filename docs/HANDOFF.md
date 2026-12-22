@@ -3,9 +3,10 @@
 ## Phase
 
 Phase 3: steps 1–6 are done and accepted. Step 7 (crash tests) is built
-and waits for its full run. In front of it: the session's end E and
-`confirm`'s rules; what is known about the end moves into one file per
-session (decided, `docs/notes.md` -> The session's end in one file).
+and waits for its full run. In front of it: what a session left when it
+ended is in one file per session, built for files; units, kernel
+parameters and network follow (`docs/notes.md` -> The session's end in
+one file).
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -14,26 +15,31 @@ where it is. This clone has no remote: never add one or push.
 - Phases 1 and 2 and phase 3 steps 1–6 as documented (`docs/events.md`,
   `docs/rollback.md`, `docs/path-classes.md`, `docs/try.md`). Test
   hooks only in `-Dtest-hooks` builds (`src/testhooks.zig`).
-- **E is a fact about the session**: one file in its
-  transaction directory, created once by the first run that judges by it,
-  binary or `rollback.sh`; the end record (`src/rollback/endrec.zig`) is
-  the rollback's (`docs/rollback.md` -> The session's end; its replacement
-  is decided, `docs/notes.md` -> The session's end in one file). `rb-session-end`, `rb-end-record`.
+- **The session's end is one file per session**, `end_state` in its
+  transaction directory (`src/rollback/endstate.zig`, `script.sh`): E,
+  what the session left or that a change is not its own per object,
+  directory times. Added to only; the first line of an object stands,
+  whoever writes it (supervisor, rollback, `rollback.sh`). L, the event
+  `left`: when the session's command ended, what it left running and what
+  that holds open for writing; a change after L to anything else is not
+  the session's (`docs/rollback.md` -> The session's end, the table).
+  `rb-left`, `rb-end-record`, `rb-session-end`, `leftover`.
 - **A run that changed nothing leaves no marker** (`settle`
   in `src/cmd/rollback.zig`, decided by the rollback's log); unattended,
   a machine's error is retried (exit 5). `rb-marker-unchanged`.
 - `confirm`: a shell is idle by the kernel's session id;
   refusals state facts; `--end` ends what it names; the login is judged
   last, right before the decision (`docs/try.md`). `try-confirm-idle`,
-  `try-confirm-late`.
+  `try-confirm-late`. It refuses when the session's log is not complete
+  after 5 s; a deferral's reason goes to the journal once, then every 5
+  minutes.
 - The runner compares the host's ssh.service and ssh.socket around every
   scenario (`test/e2e/hostunits.sh`, `host-ssh-allowed`: empty).
 - Step 7 harness: `test/crash/node.sh`, `rollback-crash.sh`
   (`CRASH_STEP7`, `CRASH_MAXCOPY`).
-- Verified with this tree: all 92 `rb-*`, `try-*`,
-  `recover*` and `pkg-fetch*` scenarios pass, each on one machine (30 on
-  hg-sandbox, 31 on hg-deb13, 31 on hg-u24 with 6.8), leak checks clean;
-  the unit tests pass. Not the matrix: its last green run is at e5c688e.
+- Verified with this tree: every scenario of the suite once, each on one
+  machine (hg-sandbox, hg-u24 with 6.8, hg-deb13), leak checks clean; the
+  unit tests. Not the matrix: its last green run is at e5c688e.
 
 ## Does not work
 
@@ -44,13 +50,15 @@ Limits; `docs/try.md` -> Limits.
   `--no-units` lists them without doing them (3b, step 16a).
 - An interrupted v0.1.0-alpha.1 rollback of a crashed session is refused
   (exit 2) and finished with alpha.1's binary (release notes).
-- The fourth review's findings 2 to 8 (`docs/notes.md`): they wait for
-  the one-file design.
-- With a process of the session still running, somebody's edit of a file
-  the session changed can be overwritten, by the first run without a word
-  if that process keeps logging, by `--skip-conflicts` otherwise; and a
-  session that set a kernel parameter is refused (exit 3) though nobody
-  changed anything (`docs/notes.md`).
+- The fourth review's findings 6 to 8 (`docs/notes.md`).
+- Units, kernel parameters and network are not judged at L yet: with a
+  process of the session still running, a session that set a kernel
+  parameter is refused (exit 3) though nobody changed anything, and
+  after the stop somebody else's value is overwritten.
+- Somebody else's edit, made while the session's command runs, to an
+  object the session changed counts as the session's (`docs/rollback.md`
+  -> Limits). `rollback.sh` saves nothing it overwrites, and a file over
+  `--max-copy-size` is not saved by the binary either.
 - An `external` change is dated by the file's ctime now (`docs/notes.md`
   -> Known gaps, `confirm`).
 - An armed `try` at boot without a working binary is not rolled back
@@ -70,22 +78,20 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-Nothing half-written. The one-file design is decided and not begun; the
-fourth review's findings 2 to 8 wait for it.
-Not run at this state: the full matrix, anything on 5.15,
-`test/boot/end-record.sh`, step 7. `docs/releases/v0.2.0.md` lists the
-skipped second step under Known problems; it moves to Fixes once the
+Nothing half-written. Not run at this state: the full matrix, anything on
+5.15, `test/boot/end-record.sh`, step 7. `docs/releases/v0.2.0.md` lists
+the skipped second step under Known problems; it moves to Fixes once the
 matrix is green. The review transcript (`docs/phases/`) is due at step
 7's final commit.
 
 ## Next
 
-0. `confirm` refuses when the session's log is not complete; a deferral's
-   reason goes to the journal once, then every 5 minutes. Then the
-   one-file design: L and the file for objects, binary and script; the old
-   files go; units, kernel parameters and network at L; the generator;
-   findings 6 to 8 (7 on btrfs). Each from a scenario that fails first.
-   Then `/code-review high` since e5c688e and the commit.
+0. Units, kernel parameters and network at L (rows 10 to 12); the
+   generator (`docs/notes.md`), 300 sequences per target without a
+   violation; the pass's time cold after a real apt full-upgrade (above
+   15 s: stop and ask); findings 6 to 8 (7 on btrfs). Each from a
+   scenario that fails first. Then `/code-review high` since e5c688e and
+   the commit.
 1. `test/remote.sh all` from `/home/dev/hg-matrix` detached at the
    commit (do not move that worktree while a run uses it); then the
    release note entry to Fixes.

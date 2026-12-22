@@ -576,7 +576,7 @@ pub const Handler = struct {
             return seq;
         }
         switch (ev.op) {
-            .exec, .denied, .checkpoint, .step, .step_end, .identity, .held, .final => {},
+            .exec, .denied, .checkpoint, .step, .step_end, .identity, .held, .final, .left => {},
             // Only a commit is a change; a socket is not.
             .net => if (ev.gen != null and ev.outside_pid == null) h.changed_steps.put(h.gpa, ev.step, {}) catch {},
             .netstate => if (ev.steps) |ss| for (ss) |s| {
@@ -607,7 +607,7 @@ pub const Handler = struct {
     fn noteOwned(h: *Handler, ev: *const Event) void {
         if (ev.found != null) return; // not the session's: a rescan's record
         switch (ev.op) {
-            .external, .final, .exec, .checkpoint, .step, .step_end, .identity, .denied, .net, .netstate, .sysctl => return,
+            .external, .final, .exec, .checkpoint, .step, .step_end, .identity, .denied, .net, .netstate, .sysctl, .left => return,
             else => {},
         }
         if (ev.op == .uncaptured and ev.for_op == null) return;
@@ -965,7 +965,7 @@ pub const Handler = struct {
     fn riskTouch(h: *Handler, ev: *const Event) void {
         if (ev.found != null) return; // a risk-zone record itself
         switch (ev.op) {
-            .external, .final, .exec, .checkpoint, .step, .step_end, .identity, .held, .net, .netstate, .denied, .sysctl => return,
+            .external, .final, .exec, .checkpoint, .step, .step_end, .identity, .held, .net, .netstate, .denied, .sysctl, .left => return,
             else => {},
         }
         if (ev.op == .uncaptured and ev.for_op == null) return;

@@ -3,7 +3,7 @@
 #   1  rollback.sh: cannot stop it, says so, does not start (exit 1)
 #   2  the binary, unattended: goes on (docs/rollback.md -> The session's
 #      end, "The cgroup does not empty"): what that process may still
-#      change is a conflict (`running` in the end record), left as it is;
+#      change is a conflict (`running` in end_state), left as it is;
 #      everything else goes back; the rollback ends (exit 4). It once
 #      tried the stop again for ever and changed nothing.
 source "$E2E/lib.sh"
@@ -43,7 +43,7 @@ cat "$S/sh.out"
 [ $rc = 1 ] || die "1: rollback.sh exit $rc, want 1"
 grep -q "the session's processes could not be stopped: $P (python3): .*not started, nothing was changed" "$S/sh.out" || die "1: not said"
 [ "$(cat "$S/a")" = new ] || die "1: something was changed"
-[ ! -e "$STATE/tx/$TX/rollback.sh.end_record" ] && [ ! -e "$STATE/tx/$TX/session_end" ] || die "1: a record was written"
+! grep "^E|\||[smr]|" "$STATE/tx/$TX/end_state" 2> /dev/null || die "1: judged, although it runs"
 echo "1: rollback.sh does not start"
 
 rc=0; timeout 60 "$HG_BIN" rollback --state-dir "$STATE" "$TX" --unattended expired > "$S/rb.out" 2>&1 || rc=$?
@@ -53,6 +53,6 @@ cat "$S/rb.out"
 [ "$(cat "$S/a")" = orig ] || die "2: the other file is not back"
 grep -q "restore .*/mnt/f .*SKIPPED: a process of the session that could not be stopped may still change it" "$S/rb.out" || die "2: its file"
 RID=$(ls "$STATE/tx" | LC_ALL=C sort | tail -n 1)
-grep -q '|c|running|' "$STATE/tx/$RID/end_record" || die "2: the record: $(cat "$STATE/tx/$RID/end_record")"
+grep -q '|c|running|' "$STATE/tx/$TX/end_state" || die "2: end_state: $(cat "$STATE/tx/$TX/end_state")"
 [ -z "$(grep -l "^state_dir=$STATE$" /var/lib/hostgraph/pending/* 2> /dev/null)" ] || die "2: the marker is left"
 echo "2: unattended: goes on without that process's file"

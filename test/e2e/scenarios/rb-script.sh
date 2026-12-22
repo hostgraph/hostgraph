@@ -294,7 +294,7 @@ exec REALMV "$@"
 EOF
     chmod 755 "$S/bin-xkill/mv"
     base_ops
-    treefp "$D" --no-mtime . > "$S/xk-before-nm.fp"
+    treefp "$D" > "$S/xk-before.fp"
     hg -- bash -c "$H rename-exchange $D/f $D/g" || die "session failed"
     TX=$(basename "$(txdir)")
     BIN=$S/bin-xkill
@@ -306,14 +306,14 @@ EOF
     cat "$S/sh.out"
     [ $RC = 0 ] || die "hop $hop: dry run after the interruption: exit $RC"
     grep -q 'CONFLICT' "$S/sh.out" && die "hop $hop: a conflict after the interruption"
-    grep -q 'dry run: 1 to do' "$S/sh.out" || die "hop $hop: the exchange is not to do"
+    grep -q 'dry run: 2 to do' "$S/sh.out" || die "hop $hop: the exchange and the directory's times are not to do"
     rbsh "$TX"
     cat "$S/sh.out"
     [ $RC = 0 ] || die "hop $hop: rerun after the interruption: exit $RC"
     ls -A "$D" | grep -q '^\.hostgraph-rb-xchg-' && die "hop $hop: temp name left after the rerun"
-    # The killed run changed the directory after the session; the rerun
-    # keeps its times (no log of its own).
-    treefp "$D" --no-mtime . | diff "$S/xk-before-nm.fp" - >&2 \
+    # The killed run changed the directory after the session, but judged
+    # its times before that (end_state): the rerun puts them back.
+    treefp "$D" | diff "$S/xk-before.fp" - >&2 \
         || die "hop $hop: tree differs after the rerun"
     rbsh "$TX"
     grep -q 'nothing to do: every step is already done' "$S/sh.out" || { cat "$S/sh.out"; die "hop $hop: third run did something"; }
@@ -516,7 +516,7 @@ printf 'db\n' > "$D/status-old"
 touch -d '2021-01-02 03:04:05.5' "$D/status-old"
 touch -d '2021-01-02 03:04:06.5' "$D/status"
 touch -d '2021-01-02 03:04:05.123456789' "$D"
-treefp "$D" --no-mtime . > "$S/d-before-nm.fp"
+treefp "$D" > "$S/d-before2.fp"
 hg -- bash -c "cd $D && for v in 1 2; do rm -f status-old && ln status status-old && printf 'db \$v\n' > status-new && mv status-new status; done" \
     || die "session failed (binary variant)"
 TX=$(basename "$(txdir)")
@@ -529,15 +529,15 @@ rc=0; rb "$TX" -v > "$S/out" 2>&1 || rc=$?
 cat "$S/out"
 [ $rc = 0 ] || die "the binary after the interrupted run: exit $rc"
 grep -q "status-old  (link added in the session)  \\[done\\]" "$S/out" || die "the binary did not remove the interrupted run's copy"
-# The directory's times: decided again (the interrupted run's dir_times
-# went with its transaction), so kept.
-treefp "$D" --no-mtime . | diff "$S/d-before-nm.fp" - >&2 || die "tree differs after the binary (status-old)"
+# The directory's times: the interrupted run decided them before its first change
+# (end_state): put back.
+treefp "$D" | diff "$S/d-before2.fp" - >&2 || die "tree differs after the binary (status-old)"
 
 echo "--- pending: directory times as the binary decided them"
 # The binary is killed after it removed the session's file: the directory's
-# mtime is now the rollback's own. Its dir_times (decided before its first
-# action) still restores the directory's times; without that file the
-# script decides again and keeps them.
+# mtime is now the rollback's own. What it decided before its first action
+# (a line of the session's end_state) still puts the directory's times
+# back; without that file the script judges again and keeps them.
 for variant in file missing; do
     D=$E/t
     rm -rf "$D"
@@ -554,37 +554,20 @@ for variant in file missing; do
     M=/var/lib/hostgraph/pending/$RID
     [ -f "$M" ] || die "no pending marker after the crash"
     [ ! -e "$D/new" ] || die "the binary did not remove new before its crash"
-    DT=$STATE/tx/$RID/dir_times
-    grep -qx 'v=1' "$DT" && grep -qx 'steps=2' "$DT" && grep -qx 'times=1' "$DT" && grep -qx 'run=1' "$DT" \
-        || { cat "$DT"; die "dir_times"; }
+    DT=$STATE/tx/$TX/end_state
+    grep -q '|f|session|ok|\.$' "$DT" || { cat "$DT"; die "no line for the directory's times"; }
     [ $variant = file ] || rm -f "$DT"
     rbsh "$TX" --pending "$M"
     cat "$S/sh.out"
     [ $RC = 0 ] || die "--pending ($variant): exit $RC"
     [ -e "$M" ] && die "--pending left the marker"
     if [ $variant = file ]; then
-        grep -q "directory times: as the interrupted rollback decided ($DT)" "$S/sh.out" || die "dir_times not used"
-        treefp "$D" | diff "$S/t-before.fp" - >&2 || die "directory times not restored from dir_times"
+        treefp "$D" | diff "$S/t-before.fp" - >&2 || die "directory times not put back by end_state"
     else
-        grep -q "directory times: $DT is missing; decided again now" "$S/sh.out" || die "missing dir_times not reported"
-        treefp "$D" | diff "$S/t-before.fp" - > /dev/null && die "directory times restored without dir_times"
+        treefp "$D" | diff "$S/t-before.fp" - > /dev/null && die "directory times put back without end_state"
         treefp "$D" --no-mtime . | diff "$S/t-before-nm.fp" - >&2 || die "tree differs after --pending ($variant)"
     fi
 done
-# dir_times for another plan is not used.
-D=$E/t
-rm -rf "$D"
-mkdir -p "$D"
-hg -- bash -c "printf n > $D/new" || die "session failed"
-TX=$(basename "$(txdir)")
-rc=0; rb "$TX" --test-crash-at before-rb-done:0 --test-crash-mode kill > "$S/out" 2>&1 || rc=$?
-[ $rc = 137 ] || { cat "$S/out"; die "the binary's crash: exit $rc"; }
-RID=$(basename "$(txdir)")
-printf 'v=1\nsteps=7\ntimes=1\nrun=1\n' > "$STATE/tx/$RID/dir_times"
-rbsh "$TX" --pending "/var/lib/hostgraph/pending/$RID"
-[ $RC = 0 ] || { cat "$S/sh.out"; die "--pending (other plan): exit $RC"; }
-grep -q "directory times: .*/dir_times is for another plan; decided again now" "$S/sh.out" || { cat "$S/sh.out"; die "other plan's dir_times not refused"; }
-
 echo "--- a large plan: the script's work grows linearly with it"
 # The check pass (--dry-run) of a plan 10 times larger takes about 10
 # times longer; a scan of the whole plan per step would make it about 100

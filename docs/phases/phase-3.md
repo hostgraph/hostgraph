@@ -439,7 +439,7 @@ behind a stray `sleep`.
   `rollback.sh`); a supervisor that does not exit by then ends this
   rollback (its marker removed, `interrupted`), nothing rolled back, and
   the refusal says so. The rollback transaction says `"planned": false`
-  (and no `dir_times`) until its first plan: the run after the stop
+  until its first plan: the run after the stop
   decides directory times as a first run does, `resumes` stays 0, and a
   refusal of that run (conflicts, dpkg running) ends the rollback with
   the stop (marker removed, `interrupted`, the refusal's exit code); a

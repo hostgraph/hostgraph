@@ -977,6 +977,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         writer.flushIfDue(interval);
         if (root_done and populated and !leftover_reported and monoMs() - root_done_at >= leftover_grace_ms) {
             leftover_reported = true;
+            recordLeft(gpa, tx.id, &handler);
             listCgroupProcs(cg_path, gpa, &leftovers);
             meta.leftover_pids = leftovers.items;
             var lb: [1024]u8 = undefined;
@@ -1016,8 +1017,13 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     // one fdatasync for everything group-committed, before meta.json says
     // `finished`: a finished transaction always has its `final` events.
     if (opts.test_hang_end == .@"before-finals") hangForever("before its final events");
+    // What was changed since L by nothing the session left running is not
+    // its own: said in `end_state` before the `final` events hold it as if
+    // it were, and once more after them, for a change in between.
+    if (leftover_reported) judgeLeft(gpa, tx.dir, opts.max_copy_size);
     handler.writeFinal();
     writer.flush();
+    if (leftover_reported) judgeLeft(gpa, tx.dir, opts.max_copy_size);
     if (opts.test_hang_end == .@"after-finals") hangForever("after its final events, before finished");
     meta.devs = &handler.devs;
     meta.end = sys.clockRealtime();
@@ -1136,6 +1142,61 @@ fn readPopulated(evfd: sys.fd_t) ?bool {
     var b: [256]u8 = undefined;
     const n = sys.pread(evfd, &b, 0) catch return null;
     return @import("../capture/pathutil.zig").cgroupPopulated(b[0..n]);
+}
+
+/// Op `left`, once: what the session's command left running and what that
+/// holds open for writing, synced. Taken in the notification loop, so an
+/// open by one of them is answered before it or logged after it. Not
+/// logged (the handler says so): a rollback judges as without it.
+fn recordLeft(gpa: std.mem.Allocator, txid: []const u8, h: *capture.Handler) void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w = @import("../rollback/leftovers.zig").walk(a, txid);
+    const pids = a.alloc(i32, w.procs.len) catch return;
+    const comms = a.alloc([]const u8, w.procs.len) catch return;
+    for (w.procs, pids, comms) |p, *x, *c| {
+        x.* = p.pid;
+        c.* = p.comm;
+    }
+    // After the walk: a process it did not find had ended by then.
+    const rt = sys.clockRealtime();
+    const bt = sys.clockBoottime();
+    var bb: [64]u8 = undefined;
+    const boot = std.mem.trim(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n ");
+    _ = h.emit(.{
+        .seq = 0,
+        .ts_sec = 0,
+        .ts_nsec = 0,
+        .step = 0,
+        .pid = h.procs.supervisor,
+        .chain = &.{},
+        .op = .left,
+        .path = null,
+        .left = .{
+            .rt_ns = @as(i64, rt.sec) * std.time.ns_per_s + rt.nsec,
+            .bt_ns = @as(i64, bt.sec) * std.time.ns_per_s + bt.nsec,
+            .boot = boot,
+            .pids = pids,
+            .comms = comms,
+            .held = w.held,
+            .unstable = w.unstable,
+        },
+    }, true) catch {};
+}
+
+fn judgeLeft(gpa: std.mem.Allocator, txdir: []const u8, max_copy: u64) void {
+    const endstate = @import("../rollback/endstate.zig");
+    const rt = sys.clockRealtime();
+    const bt = sys.clockBoottime();
+    var bb: [64]u8 = undefined;
+    const clk = endstate.Clock{
+        .rt = @as(i64, rt.sec) * std.time.ns_per_s + rt.nsec,
+        .bt = @as(i64, bt.sec) * std.time.ns_per_s + bt.nsec,
+        .boot = std.mem.trim(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n "),
+    };
+    endstate.supervisorLines(gpa, txdir, max_copy, @import("../rollback/exec.zig").ctimeWindow(sys.coarseResolutionNs()), clk) catch |e|
+        sys.stderrPrint("hostgraph: cannot judge what was changed while the session's leftover processes ran ({s}, errno {d}); a rollback counts it as the session's\n", .{ @errorName(e), sys.last_errno });
 }
 
 fn listCgroupProcs(cg_path: []const u8, gpa: std.mem.Allocator, out: *std.ArrayList(i32)) void {

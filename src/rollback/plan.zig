@@ -1374,7 +1374,7 @@ pub fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p:
         try out.print(gpa, "the session did not end cleanly (no final events): its end is {s}; changes after it are conflicts\n", .{n});
     } else try out.print(gpa, "the session did not end cleanly (no final events): changes from seq {d} ({s}) on are conflicts (ctime, judged once before the first change)\n", .{ m.last_seq, localTs(&tb, zone, m.last_ts) });
     if (m.snap_note) |n| try out.print(gpa, "{s}\n", .{n});
-    if (!m.has_final) if (m.endrec_note) |n| try out.print(gpa, "{s}\n", .{n});
+    if (!m.has_final) if (m.endstate_note) |n| try out.print(gpa, "{s}\n", .{n});
 }
 
 /// What every rollback leaves different from before the session, printed

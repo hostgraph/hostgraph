@@ -56,16 +56,10 @@ tx/<txid>/
                    crashed session
     n.done         one JSON line: the summary (`meta.json` `risk_zone`) or
                    `error`
-  dir_times        rollback transactions only: which `times` steps the rollback
-                   applies, decided before its first action (see Resuming)
-  end_record       rollback transactions of a session without `final` events:
-                   the session's end record the rollback took before its first
-                   change, every step's judgment (see The end record); a
-                   standalone rollback.sh keeps its own next to the script,
-                   `rollback.sh.end_record` (`rollback-to-N.sh.end_record`),
-                   renamed to `....finished` after exit 0
-  session_end      a session without `final` events: its end E, recorded once
-                   by the first rollback that judged by it (see A partial end)
+  end_state        sessions: what is known about the session's end (E, per
+                   object what the session left or that a change is not its
+                   own, directory times), added to by the supervisor, a
+                   rollback and rollback.sh (see The session's end state)
   completed        rollback transactions only: written by `rollback.sh --pending`
                    when it finished a rollback the binary did not (see Resuming)
   needs_person     rollback transactions only: a pending run (`rollback.sh
@@ -444,6 +438,7 @@ events.
 | `utimes` | `utime`, `utimes`, `futimesat`, `utimensat` (incl. `futimens`, a null path with an fd) | `new_atime`, `new_mtime`: `"now"`, `"omit"` (unchanged) or `"<sec>.<nsec>"`. A call that omits both is not recorded. On a directory, rollback treats its `before` like a `parent_before` (a `times` step) |
 | `identity` | the identity of an object created earlier, learned now | `id`, `of` (see Object identity). Group-committed |
 | `held` | at a checkpoint, a file held open for writing | `fd`, `flags`, `before` (see Checkpoints). Synced |
+| `left` | the session's command has ended and other processes of the session have not, about 1 s after it (L, `docs/rollback.md` -> The session's end); at most once | `rt_ns`, `bt_ns` (CLOCK_REALTIME and CLOCK_BOOTTIME, taken after the walk), `boot`, `procs` (`pid`, `comm` of each), `held` (`"major:minor ino"` of every regular file one of them holds open, or mapped shared, for writing), `unstable` (true: 20 walks never found the same twice; every object then counts as reachable). `path: null`, `pid` the supervisor's. Synced |
 | `final` | at session end, once per touched path | `state` (see End state) |
 | `sysctl` | a kernel parameter: a file under `/proc/sys` opened for writing (`sysctl -w`, `echo > /proc/sys/...`) | `key` (dotted, `vm.swappiness`), `value_before` (its value when opened, trailing newline removed; `before: null`). Synced, like a captured original. The first open per capture interval; later ones carry `prior`. A write-only key (an action, e.g. `vm.drop_caches`), a value over 4 KiB, or a writer in another net, uts, ipc or user namespace than the supervisor (its value is not the host's) is `uncaptured` with `for: "sysctl"`, `key` and the reason. In rollback transactions: a value the rollback writes, `value_before` the live value it overwrites, `value` what it writes; synced before the write |
 | `net` | a process used an interface that changes network kernel state (step 13). Attribution only, group-committed: the state is in the `net/` snapshots | `via`: `netlink-route` or `netlink-netfilter` (`socket(AF_NETLINK, *, NETLINK_ROUTE / NETLINK_NETFILTER)`, at most once per process and protocol since its last exec: glibc opens route sockets for address lookups, so a socket is not a change), `iptables-legacy` / `ip6tables-legacy` (`setsockopt` table replace at `SOL_IP` / `SOL_IPV6`), `ioctl` (a socket ioctl that changes routes, links or addresses, named in `ioctl`: `SIOCADDRT`, `SIOCDELRT`, `SIOCSIF*`, `SIOCDIFADDR`, `SIOCADDMULTI`, `SIOCDELMULTI`, `SIOCBR*`, `SIOCSIFVLAN`), or `nf_tables` (a committed nf_tables transaction, D11: `gen`, its generation, and `tables`, the tables it touched as `"family name"`; `sys: "nf_tables"`). A commit by a process outside the session has `outside_pid` and `outside_name` (the event's `pid` is then the supervisor's, `step` 0, `chain` empty); `pid_from: "proc"` when the committer was known only through `/proc` (still running, in the session's cgroup). `path: null` |
@@ -867,7 +862,7 @@ whose root still runs: `["stop", "--root", "<root pid>", "<pid>",
 the session's `stopped` file, and only then signals (SIGTERM by pidfd,
 `cgroup.kill` after 10 s). Once the supervisor has ended the session it
 plans from the finished log and continues as that same transaction
-(`planned` gone, `dir_times` decided then, `resumes` 0). A rollback of
+(`planned` gone, `resumes` 0). A rollback of
 a crashed session (supervisor dead) logs the same `exec` event before
 it stops what is left in the cgroup, then removes the cgroup. An
 unattended rollback gives the supervisor 30 s after the stop to leave
@@ -879,11 +874,8 @@ resume; `docs/try.md` -> How late a deadline rollback can be).
 `running` has no complete end, whatever `final` events its log holds
 (the supervisor died, or was killed, while writing them): rollback
 ignores them and judges the session by its end E (`docs/rollback.md` ->
-The session's end): `<session txdir>/session_end`
-(`case=stopped|boot|last_event`, `rt_ns`, `bt_ns`, `boot`), created once
-(a synced temp, `link`, the directory synced) by the first run that judges
-by it, the binary or `rollback.sh`, before it judges, and read by every
-later one. The rollback's meta.json says which E it judged by:
+The session's end), recorded in its `end_state` (see The session's end
+state). The rollback's meta.json says which E it judged by:
 `session_end: {case, at, boot}` (`case` also `finals`).
 
 `hostgraph rollback TX` is itself a transaction (phase 2, D3) in the same
@@ -978,61 +970,58 @@ R2' and R5: `state` `wanted` (it changed something in this boot, its
 file plan finished), `not_made` (R5 or a failed request, with `why`),
 `made` (the last reboot was requested in an earlier boot), `limit` (it
 changed something again after both reboots); `boot` this run's boot,
-`boots` the `rebooted` mark's; absent when no boot part asked), `dir_times` (the
-plan steps, `times` kind, whose directory was unchanged since the session
-ended when the rollback started: decided once, before the first action,
-and read back on resume; absent, with `"planned": false`, while the
-rollback has only stopped what its session left running: phase 3 step 3,
-below), `end_record` (a session without `final` events: the end record
-its steps are judged by, see The end record: `taken_by` `hostgraph` or
-`rollback.sh` (an interrupted standalone script's, which this rollback
-continues), `at` when it was taken, `objects` judged, `changed` after the session's
-end, `missing` not found where the session left them, `ms` how long the
-pass that took the record ran, from the record when a later run read it;
-null when the record does not say), and `clock` as in a session.
+`boots` the `rebooted` mark's; absent when no boot part asked), `planned`
+(`false` while the rollback has only stopped what its session left
+running: phase 3 step 3, below; else absent), `end_state` (the objects this
+run judged into the session's `end_state`: `judged`, how many, and `ms`,
+how long that took; kept by a resume; absent when every object had its
+line), and `clock` as in a session.
 
-### The end record
+### The session's end state
 
-`<rollback txdir>/end_record`, for a session without `final` events
-(`docs/rollback.md` -> The session's end): written once, before the
-rollback's first change and its pending marker (a temp name, synced,
-renamed, the directory synced), and never again; a resume, a boot part
-and `rollback.sh --pending` read it, and so does a rerun to the same
-target after exit 4, which writes a copy into its own transaction. `key=value` lines first: `v=1`,
-`steps` and `objs` (the plan's step and object counts: a record for
-another plan is refused at a resume, never replaced), `taken_by` (`hostgraph` or
-`rollback.sh`), `at_ns` (when, CLOCK_REALTIME ns), `case` (E's case:
-`stopped`, `boot`, `last_event`), `ms` (how long the pass that took
-it ran; missing in a record from before the field, and from a
-`rollback.sh` whose `date` has no `%N`); then one line per object a step
-judges (the plan object's index, fields split by `|`), and `end` last (a
-cut file is refused):
+`<session txdir>/end_state` (`docs/rollback.md` -> The session's end): one
+file per session, lines of fields split by `|`, the last field `.`:
 
 ```
-3|s|file|420|0|0|5|2026-12-21 20:29:17.123456789 +0000|<xattrs_sha256>|<flags>|<project id>
-4|c|end|2026-12-21 20:29:18.000000001 +0000
-5|m
+v=1
+E|stopped|1797412147123456789|5123456789012|<boot id>|.
+O|<key>|s|file|420|0|0|5|2026-12-21 20:29:17.123456789 +0000|<xattrs_sha256>|<flags>|<project id>|<sha256>|.
+O|<key>|c|left|2026-12-21 20:29:18.000000001 +0000|.
+O|<key>|m|.
+O|<key>|f|session|ok|.
+O|<key>|f|<rollback txid>|kept|2026-12-21 20:29:18.000000001 +0000|.
 ```
 
-- `s`: the session's: its state when the record was taken, the `final`
-  layout without content: kind, mode, uid, gid, size, mtime (as `stat -c
-  %y` prints it with TZ=UTC0), the xattrs hash (empty: not read), the
-  flags rollback compares as `lsattr` letters (`-`: not read), the
-  project id (empty: not read). Content is its size and mtime (the
-  window it covers is the rollback's own run).
-- `l`: the same, and it changed after the session's last event, before E
-  in a later boot (`case=boot`): counted as the session's, and listed in
-  the report.
-- `c`: changed at or after the session's end: why (`end` after E, `last`
-  after the last event, `at_end` cannot be told from the session's own
-  last change, `running` a process of the session that the stop could
-  not end may still change it, `no_ns` rollback.sh's stat prints no
-  nanoseconds; then `-` for the time) and the ctime it was judged by.
-- `m`: not found where the session left it when the record was taken
-  (a conflict if a step finds it).
+- `E`: the session's end, only without `final` events: `stopped`, `boot`
+  or `last_event`, CLOCK_REALTIME and CLOCK_BOOTTIME in ns, the boot.
+- `O`: an object; the key is its identity in the session's log: `dev` as
+  `major:minor`, `ino`, and the birth time (`sec.nsec`), `g` and the inode
+  generation, or `-`, split by blanks.
+  - `s`: what the session left, the fields of a `final` event: kind, mode,
+    uid, gid, size, mtime (as `stat -c %y` prints it with TZ=UTC0), the
+    xattrs hash (empty: not read), the flags rollback compares as `lsattr`
+    letters (`-`: not read), the project id, the content's hash (regular
+    files up to the session's `--max-copy-size`, not of a class never
+    restored; else empty: the size is compared). `l`: the same, and it
+    changed after the session's last event on it: counted as the
+    session's, and listed.
+  - `c`: a change that is not the session's: why (`left`: after L, by
+    nothing it left running; `end`: after E; `last`: after its last
+    recorded event, nobody can tell by whom; `running`: a process of it
+    that the stop could not end may still write) and the ctime it was
+    judged by.
+  - `m`: not found where the session left it.
+  - `f`: a directory's times against its `final` event in the log named
+    (`session`, or the rollback whose state it is): they go back (`ok`), or
+    are kept, with the ctime found.
 
-A step judges the object by the record with the same comparison as a
-`final` (directory mtimes and the i/a bits its steps clear left out).
+The first `E` and an object's first line (per log, for `f`) stand. Added
+to only: in one write under `flock` (LOCK_EX) on the file, then the file
+and its directory are synced. A line without its last field was cut by a
+crash and says nothing; whoever adds next ends it first. A file with
+another version, or a whole line of an unknown form, is refused.
+v0.1.0-alpha.1 kept a rollback's directory-times decision in its own transaction
+(`dir_times` in its `meta.json`): read when such a rollback is resumed.
 
 Its `events.jsonl` is the rollback's write-ahead log. Each plan step logs
 its mutation in the ops a session uses, before the action, with `rb_step`
@@ -1127,11 +1116,8 @@ before the marker names it. The transaction's scripts refuse to run while a
 marker names its transaction, unless given `--pending MARKER` (the boot
 unit's fallback when the binary is gone), and then only the script the
 marker names (same device and inode). Then it takes the conflict
-choice from the marker (unless given), the directory-times decision from
-the rollback's `dir_times` (`key=value` lines: `v=1`, `steps` the plan's
-step count, `times` the plan's `times` steps, `run` those it applies;
-written and synced before the marker; used only if `steps` and `times`
-match the script's plan, otherwise it decides again and says so), keeps
+choice from the marker (unless given), goes by the session's `end_state`
+as every run, keeps
 the times of the directories the binary's run changed entries in as that
 run recorded them (the first `parent_before` or `to_parent_before` per
 device and inode in the rollback's `events.jsonl`, matched to the

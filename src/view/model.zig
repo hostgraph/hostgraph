@@ -42,6 +42,7 @@ pub const Op = enum {
     net,
     netstate,
     external,
+    left,
     unknown,
 };
 
@@ -508,7 +509,7 @@ fn buildProcsAndSteps(m: *Model) !void {
         // learned later, files held at a checkpoint) are not activity of a
         // process or a step.
         switch (e.op) {
-            .identity, .final, .held => continue,
+            .identity, .final, .held, .left => continue,
             .netstate => {
                 var nsteps: std.ArrayList(u32) = .empty;
                 if (e.raw.get("steps")) |sv| if (sv == .array) for (sv.array) |x| {

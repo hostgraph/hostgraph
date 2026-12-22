@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# The session's end record across real reboots (phase 3 step 7, case 3:
+# What the session left (its end_state) across real reboots (phase 3 step 7, case 3:
 # the session's boot is over; docs/rollback.md -> The session's end). The
 # two-step object of rb-end-record (a file that existed renamed, a -> b,
 # then given an xattr, in a session whose supervisor is killed: no
 # `final` events) in three trees; a reboot; in the later boot E is that
-# boot's start, and the rollback takes the end record then:
+# boot's start, and every object is judged then, once:
 #   bin    `hostgraph rollback`: every step done (the move changes the
-#          object's ctime after E; the restore is judged by the record)
+#          object's ctime after E; the restore is judged by state)
 #   sh     the same killed between the two steps (after-rename:0), then
-#          resumed by rollback.sh --pending: judged by the binary's record
+#          resumed by rollback.sh --pending: by the binary's lines
 #   crash  the same crashing the machine between the two steps (sysrq b
-#          at after-rename:0); the boot units resume it from its record
+#          at after-rename:0); the boot units resume it by the same lines
 # Manual: `reboot` and `later` restart the machine (no boot configuration
 # changed: a power cycle recovers it); nothing of the host's sshd, units
 # or network is touched. From the driver, after `test/remote.sh ALIAS
@@ -65,19 +65,17 @@ back() { # NAME
     python3 "$CHK" treefp "$W/$1/t" | diff "$W/$1/before.fp" - || die "$1: the tree is not as before"
 }
 
-# The rollback's meta.json and end_record: taken by hostgraph in this
-# boot's rollback, E case boot.
+# The session's end_state (E case boot, its file as the session left it)
+# and the rollback's meta.json.
 rec_ok() { # NAME RID
-    python3 - "$ST/$1/tx/$2/meta.json" "$ST/$1/tx/$2/end_record" "$ST/$1/tx/$(cat "$W/$1.tx")/session_end" <<'PY' || die "$1: the end record"
+    python3 - "$ST/$1/tx/$2/meta.json" "$ST/$1/tx/$(cat "$W/$1.tx")/end_state" <<'PY' || die "$1: end_state"
 import json, sys
 m = json.load(open(sys.argv[1]))
-er = m["end_record"]
-assert er["taken_by"] == "hostgraph" and er["objects"] >= 1 and er["changed"] == 0 and er["missing"] == 0, er
+assert m["end_state"]["judged"] >= 1 and m["end_state"]["ms"] >= 0, m["end_state"]
 assert m["session_end"]["case"] == "boot", m["session_end"]
-body = open(sys.argv[2]).read().split("\n")
-assert "ms=%s" % er["ms"] in body, (er, body[:10])
-assert "case=boot" in body and body[-2] == "end" and any("|s|file|" in l or "|l|file|" in l for l in body), body
-assert "case=boot" in open(sys.argv[3]).read()
+ls = open(sys.argv[2]).read().split("\n")
+assert [l.split("|")[1] for l in ls if l.startswith("E|")] == ["boot"], ls
+assert any("|s|file|" in l or "|l|file|" in l for l in ls) and not any("|c|" in l or "|m|" in l for l in ls), ls
 PY
 }
 
@@ -122,13 +120,12 @@ later)
     cat "$W/sh.out"
     [ $rc = 137 ] || die "sh: not killed at after-rename:0 (exit $rc)"
     rid=$(newest sh)
-    cp "$ST/sh/tx/$rid/end_record" "$W/sh.rec"
+    cp "$ST/sh/tx/$tx/end_state" "$W/sh.rec"
     sh "$ST/sh/tx/$rid/rollback.sh" --pending "$PENDING/$rid" > "$W/sh.pending" 2>&1; rc=$?
     cat "$W/sh.pending"
     [ $rc = 0 ] || die "sh: rollback.sh --pending exit $rc"
     ! grep -q SKIPPED "$W/sh.pending" || die "sh: a step skipped"
-    grep -q "taken by hostgraph before its first change" "$W/sh.pending" || die "sh: the record was not read"
-    cmp -s "$W/sh.rec" "$ST/sh/tx/$rid/end_record" || die "sh: the record was taken again"
+    cmp "$W/sh.rec" "$ST/sh/tx/$tx/end_state" || die "sh: judged again"
     back sh
     rec_ok sh "$rid"
     echo "sh: case 3, killed between the steps, resumed by rollback.sh --pending"
@@ -159,12 +156,12 @@ check)
     cat "$W/crash.journal"
     [ ! -e "$PENDING/$rid" ] || die "crash: still pending"
     [ ! -e "$ST/crash/tx/$rid/needs_person" ] || die "crash: a person is needed: $(cat "$ST/crash/tx/$rid/needs_person")"
-    grep -q "taken by this rollback before its first change" "$W/crash.journal" || die "crash: the boot's resume did not read the record"
+    grep -q "end_state): 1 object judged, 0 changed after its end" "$W/crash.journal" || die "crash: the boot's resume does not say what it goes by"
     ! grep -q SKIPPED "$W/crash.journal" || die "crash: a step skipped"
     python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["status"] == "finished" and m["exit_code"] == 0, (m["status"], m["exit_code"])' "$ST/crash/tx/$rid/meta.json" || die "crash: not finished"
     back crash
     rec_ok crash "$rid"
-    echo "crash: case 3, the machine crashed between the steps; the boot units resumed it from its record"
+    echo "crash: case 3, the machine crashed between the steps; the boot units resumed it by the same lines"
     ;;
 cleanup) cleanup ;;
 *) echo "usage: end-record.sh prepare|reboot|booted|later|ready|check|cleanup" >&2; exit 2 ;;

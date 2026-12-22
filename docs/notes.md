@@ -4220,66 +4220,16 @@ uncommitted tree, a process left running in each leg):
 The texts "the session did not end cleanly" and "the session crashed" in
 these runs are wrong too: the supervisor was alive.
 
-### The session's end in one file (decided, phase 3 step 7; not built)
+### The session's end in one file (phase 3 step 7)
 
-The third and fourth review and a throwaway scenario (above) found one
-cause: what is known about a session's end is spread over files that
-belong to runs, and the check before the stop judges by the session's
-last event. Until this is built, `docs/rollback.md` -> The session's end
-describes the code. The table as proposed, then what the maintainer
-decided on it (which wins where they differ).
-
-What is known about a session's end is **one file per session**,
-`<session txdir>/end_state`:
-
-- **E**, one line; the first one written stands (`stopped`, `boot` or
-  `last_event`). Only a session without `final` events needs it.
-- **One verdict per object**, keyed by the object's identity in the
-  session's log (device, inode, birth time or generation), never by a
-  plan's number: `state` (what the session left, in the layout of a
-  `final` event), `not the session's` (why, and the ctime it was judged
-  by) or `not found`. The first line of an object stands.
-
-It is only added to, synced, under the state dir's rollback lock; never
-renamed, copied or deleted. A torn last line is ignored. A run adds what
-it judged before it refuses, stops a process or changes anything. An
-object with a line is never judged by time again. A dry run reads the
-file, judges the rest as a run would, and writes nothing. It cannot be
-written: the run does not start (exit 1; unattended: retried).
-
-F: a session with `final` events, or whose supervisor is alive and will
-write them. K: without. The rows hold for the binary, `rollback.sh` by
-hand and `--pending`, for every target. **L** is the instant at which the
-supervisor listed what the session's command left running: every other
-process of the session had ended by then.
-
-| # | Session | In the file | Processes left | Boot | The object is judged by | Added |
-|---|---|---|---|---|---|---|
-| 1 | F, K | a line for it | any | any | **the line**. `state`: compared as with a `final` event. `not the session's`, `not found`: a conflict, only `--force` overwrites it (unattended: D17) | - |
-| 2 | F | no line | none | any | its `final` event | - |
-| 3 | F, K | no line, no E | running | the session's | before the stop: changed after L, and no process left has an event on it or held it open: a conflict (exit 3, nothing stopped, or the mode goes on). Anything else: decided after the stop, by row 2 (F), 4 or 5 (K) | `not the session's` |
-| 3a | F | as 3 | the command itself still runs, so no L (unattended, or a person's rollback of a `try`) | the session's | nothing before the stop: any of its processes may have made any change; then row 2 or 4 | - |
-| 3b | K | as 3 | running, and the supervisor died before L | the session's | before the stop: changed clearly after the last event, and no process left holds it open: a conflict. Without a supervisor a process can only write through what it has open already | `not the session's` |
-| 4 | K | no E | ended by the stop | the session's | time against E = the instant the cgroup was empty | E, the object |
-| 5 | K | no E | none; or the stop does not end them | the session's | time against E = the last event; what a process still there may write is `not the session's` (`rollback.sh` does not start then) | E, the object |
-| 6 | K | no E | none | later | time against E = this boot's start | E, the object |
-| 7 | K | E | any | any | time against that E | the object |
-
-Two rows need to know which run came before:
-
-| # | Case | Judged by | Why the file is not enough |
-|---|---|---|---|
-| 8 | an earlier rollback of the session put the object back | that rollback's `final` events, before the line (Chains) | the file says what the session left, not what a rollback made of it since: after `--to 1`, a full rollback would take our own work for somebody's edit |
-| 9 | v0.1.0-alpha.1 judged the session and there is no file | interrupted after it changed something: refused, exit 2. Ended: E is the last event, not row 6 | that version left no trace but its transaction; this boot's start as E would count edits made since as the session's |
-
-What has no ctime, before the stop (after it, their end snapshots
-decide, as now; after a reboot nothing of the three is put back):
-
-| # | Kind | Today | With a snapshot at L |
-|---|---|---|---|
-| 10 | kernel parameters | no value the session left is known, so every key it wrote is a conflict: exit 3 although nobody changed anything; after the stop somebody else's value is taken for the session's and overwritten | as row 3: differs from L and no process left wrote it: `not the session's`; no snapshot at L: no verdict before the stop |
-| 11 | network | no end snapshot, so nothing is judged; after the stop somebody else's change to an object of the session is taken for the session's | the same |
-| 12 | units | never a conflict ("left as it is"); after the stop as for the network, for units the session named | the same, reported as left |
+Built for files, by the supervisor, the binary and `rollback.sh`:
+`docs/rollback.md` -> The session's end (the table), `docs/events.md` ->
+The session's end state. The third and fourth review and a throwaway
+scenario (above) had found one cause: what is known about a session's end
+was spread over files that belong to runs, and the check before the stop
+judged by the session's last event. `rb-left` shows both on 658e291: with
+a process left running, somebody's edit was overwritten without a word
+(exit 0), also when that process ended by itself first.
 
 **Why L, not the last event** (rows 3, 10 to 12; a throwaway scenario on
 hg-deb13, 6.12.118, the code as it is, a process left running each time):
@@ -4298,61 +4248,34 @@ open for writing, and a snapshot of units, kernel parameters and network
 as at a checkpoint (41-55 ms for the three, only in a session that leaves
 processes).
 
-The report lists, as "counted as the session's: PATHS", what changed
-after the object's own last event and has no `not the session's` line: in
-every case, also with `final` events after a stop.
+**The rest, decided, not built**: rows 10 to 12.
 
-**Decided on it:**
+What has no ctime, before the stop (after it, their end snapshots
+decide, as now; after a reboot nothing of the three is put back):
 
-1. **L is not only for the check before the stop.** Otherwise the same
-   edit is lost when the leftover ends by itself a second before the
-   rollback: row 2 takes the `final` event, which holds the edit, and
-   rows 5 to 7 judge by the last event or E although L is known. One rule
-   instead:
-   - An object is *reachable* after L if a leftover held it open for
-     writing at L, or if the log has a leftover's event on it after L. An
-     event before L does not make it reachable: without an open fd, any
-     new write gives a new event.
-   - Not reachable: the session ended for it at L. A change clearly after
-     L is "not the session's", in every row, any boot, processes left or
-     not.
-   - Reachable: the session ended for it at E, or at its `final` event.
+| # | Kind | Today | With a snapshot at L |
+|---|---|---|---|
+| 10 | kernel parameters | no value the session left is known, so every key it wrote is a conflict: exit 3 although nobody changed anything; after the stop somebody else's value is taken for the session's and overwritten | as row 3: differs from L and no process left wrote it: `not the session's`; no snapshot at L: no verdict before the stop |
+| 11 | network | no end snapshot, so nothing is judged; after the stop somebody else's change to an object of the session is taken for the session's | the same |
+| 12 | units | never a conflict ("left as it is"); after the stop as for the network, for units the session named | the same, reported as left |
 
-   The supervisor applies it too, before it writes the `final` events of
-   a session that left processes, and adds the lines. One function in all
-   callers. L is an event in the session's log, synced: the time, the
-   processes, what they hold open for writing (the fd walk of a
-   checkpoint's `held`, without the copies; shared writable mappings as in
-   `heldForWrite`). A child forked during the walk must not escape it:
-   repeated until the list is stable.
-2. **Row 3b** durable, with an honest text: a process that has ended
-   could have written through its fd after the last event. "changed after
-   the session's last recorded event, cannot tell by whom; --force if it
-   was the session". The same in row 5 without L.
-3. **Row 3a** is a limit (`docs/rollback.md` -> Limits), for normal
-   sessions too. "What was overwritten is in the rollback's undo/" is not
-   true for a file over the copy limit, nor for `rollback.sh`.
-4. **`state` with the content's hash**: the fields, the size cap and the
-   comparison of a `final` event. The pass of row 6 runs in the early boot
-   part (75 s): measured cold, after a reboot, on a session with a real
-   apt full-upgrade. Above 15 s on any target: stop and ask.
-5. **Directory times** go into the file, with `final` events too; **every
-   object of the log is judged at once**; **`rollback.sh`** takes flock on
-   the binary's `rollback.lock` and writes no line without the check
-   before the stop (its mistake would stand for good).
-6. Rows 8 and 9 as they are; rows 10 to 12 with the snapshot at L and the
-   same rule, a commit of its own after files work.
-7. **A generator** checks it: random sequences with a printed seed (the
-   session writes, a leftover writes with and without an open fd, somebody
-   edits, the leftover ends or is stopped, the supervisor is killed, a run
-   is refused, interrupted or skips, a later boot, the binary or the
-   script, full or `--to N`), at least 300 per target. After each: an edit
-   made after L to an object that was not reachable survives everything
-   but `--force`; with L or `final` events the session's own change is
-   never a conflict; an object gets the same verdict from every later run;
-   the dry run and the real run agree except where the dry run says
-   provisional. It must find the known defects on the code before the
-   design. A violation without a row in the table stops the work.
+The content's hash is part of an object's line, up to the session's copy
+limit. The pass of row 6 runs in the early boot part (75 s): to be measured
+cold, after a reboot, on a session with a real apt full-upgrade; above
+15 s on any target: stop and ask.
+
+**A generator** checks the table: random sequences with a printed seed (the
+session writes, a leftover writes with and without an open fd, somebody
+edits, the leftover ends or is stopped, the supervisor is killed, a run
+is refused, interrupted or skips, a later boot, the binary or the
+script, full or `--to N`), at least 300 per target. After each: an edit
+made after L to an object that was not reachable survives everything
+but `--force`; with L or `final` events the session's own change is
+never a conflict; an object gets the same verdict from every later run;
+the dry run and the real run agree except where the dry run says
+provisional. It must find the known defects on the code before the
+design. A violation without a row in the table stops the work.
+
 
 A trap met while reproducing: a scenario-like script whose cleanup hook
 failed left two pending markers and three writer processes on

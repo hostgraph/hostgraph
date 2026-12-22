@@ -1,40 +1,41 @@
-# The session's missing end record (phase 3 step 7; docs/rollback.md ->
-# The session's end): a session without `final` events renames a file
-# that existed before it (a -> b), then gives it an xattr; its supervisor
-# is killed. The plan moves b back to a, then restores a. The move changes
-# the object's ctime, so a rollback that judged the restore by time again
-# skipped it as "changed after the session" (the alpha.1 bug,
-# docs/releases/v0.2.0.md). The rollback now takes the end record itself,
-# once, before its first change, and every step is judged by state.
+# What a session without `final` events left, judged once, in its
+# `end_state` file (docs/rollback.md -> The session's end): it renames a
+# file that existed before it (a -> b), then gives it an xattr; its
+# supervisor is killed. The plan moves b back to a, then restores a. The
+# move changes the object's ctime, so a rollback that judged the restore by
+# time again skipped it as "changed after the session" (the alpha.1 bug,
+# docs/releases/v0.2.0.md). Every object is judged before the first change,
+# and every step of every later run goes by that.
 #   1  no E (the session's last event), the binary: all steps done; a
 #      change after the session (chmod) is a conflict (exit 3, nothing
 #      changed), --force puts it back
-#   2  no E, rollback.sh by hand: its record next to the script, marked
-#      finished at its end; a rerun and the binary take their own
+#   2  no E, rollback.sh by hand: the same file; its rerun and the binary
+#      go by it, adding nothing
 #   3  E is the rollback's stop of a leftover (case 2), the binary
 #   4  the same killed between the two steps (after-rename:0), resumed
-#      by `hostgraph recover`: the record is read, not taken again
+#      by `hostgraph recover`: by the same lines
 #   5  the same resumed by rollback.sh --pending: the rollback's own
 #      script, not one an older version left in the session's directory
-#   6  the same with its end_record gone: refused (exit 2, nothing
-#      changed) by the binary, its dry run, rollback.sh --pending and at
-#      boot (a person is needed); the version that started it is named
-#   7  a rollback killed before its first change, without a record: it has
-#      not started: it starts normally
-#   8  a session with `final` events: no record, and its interrupted
-#      rollback resumes without one (what alpha.1 leaves)
+#   6  the same with the file gone: refused (exit 2, nothing changed) by
+#      the binary, its dry run, rollback.sh --pending and at boot (a person
+#      is needed); the version that started it is named
+#   7  a file cut by a crash in the middle of a line: that line says
+#      nothing, its object is judged now
+#   8  a session with `final` events: only directory times in the file; an
+#      interrupted rollback without the file, its directory times in its
+#      meta.json (what alpha.1 leaves), resumes and puts them back
 #   9  rollback.sh by hand stops what the session left running first: its
 #      last writes are the session's
-#   10 rollback.sh killed between the steps: its record is not finished:
-#      `hostgraph rollback` goes on with it, then it is gone
+#   10 rollback.sh killed between the steps: `hostgraph rollback` goes by
+#      its lines, the directory's times included
 #   11 rollback.sh without nanoseconds (its mktemp fails): every object
-#      "cannot tell", --force; the binary reads that record
+#      "cannot tell", --force; it writes no line, which would stand for good
 #   12 a rollback killed after the stop, before its plan ("planned": false),
-#      then its script --pending takes the record, moves the file and
-#      fails: the binary goes on with that record
+#      then its script --pending judges, moves the file and fails: the
+#      binary goes on by the same lines
 #   13 the same, continued as the script itself advises, by hand without
-#      --pending: the same record, not a second one; then `completed`
-#   14 a rollback to a checkpoint without its record: the way out names
+#      --pending; then `completed`
+#   14 a rollback to a checkpoint without the file: the way out names
 #      the checkpoint and the state dir, in the binary and the script
 #   15 the session's last rename was logged and never happened (it failed;
 #      a crash before the syscall is the same): the file is judged where
@@ -84,25 +85,27 @@ back() { # NAME: the tree is as before the session
 
 newest_rb() { ls "$STATE/tx" | LC_ALL=C sort | tail -n 1; }
 
-# rec_meta NAME RID BY CASE: the rollback's meta.json end_record
-# and its end_record file.
-rec_meta() {
-    python3 - "$STATE/tx/$2/meta.json" "$STATE/tx/$2/end_record" "$3" "$4" <<'PY' || die "$1: the end record"
-import json, sys
-m = json.load(open(sys.argv[1]))
-er = m["end_record"]
-assert er["taken_by"] == sys.argv[3], er
-assert er["objects"] >= 1 and er["changed"] == 0 and er["missing"] == 0, er
-assert m["session_end"]["case"] == sys.argv[4], m["session_end"]
-body = open(sys.argv[2]).read().split("\n")
-head = dict(l.split("=", 1) for l in body if "=" in l and "|" not in l)
-assert head["v"] == "1" and head["taken_by"] == sys.argv[3] and head["case"] == sys.argv[4], head
-# The pass's time: in the record, and the same in meta.json whichever run
-# wrote it (a resume reads it).
-assert head["ms"].isdigit() and er["ms"] == int(head["ms"]), (head, er)
-assert body[-2] == "end", body[-3:]
-assert any("|s|file|" in l for l in body), body
+# es NAME CASE: the session's end_state: E's case, the file as the session
+# left it, nothing changed. A line that was cut says nothing (leg 7).
+es() {
+    python3 - "$STATE/tx/$TX/end_state" "$2" "$1" <<'PY' || die "$1: end_state: $(cat "$STATE/tx/$TX/end_state")"
+import sys
+b = open(sys.argv[1]).read()
+assert b.endswith("\n"), "cut"
+ls = b.split("\n")[:-1]
+assert ls[0] == "v=1"
+cut = [l for l in ls[1:] if not l.endswith("|.")]
+assert len(cut) == (sys.argv[3] == "7"), cut
+ls = [l for l in ls if l not in cut]
+es = [l for l in ls if l.startswith("E|")]
+assert len(es) == 1 and es[0].split("|")[1] == sys.argv[2], es
+os = [l.split("|") for l in ls if l.startswith("O|")]
+assert any(o[2:5] == ["s", "file", "420"] and len(o[12]) == 64 for o in os), os
+assert not [o for o in os if o[2] in "cm"], os
 PY
+}
+judged() { # NAME RID: the rollback says how many objects it judged, and how long
+    python3 -c 'import json,sys; e=json.load(open(sys.argv[1]))["end_state"]; assert e["judged"] >= 1 and e["ms"] >= 0, e' "$STATE/tx/$2/meta.json" || die "$1: meta.json end_state"
 }
 
 # -- 1: no E, the binary
@@ -115,11 +118,11 @@ rc=0; rb "$TX" > "$S/one.out" 2>&1 || rc=$?
 cat "$S/one.out"
 [ $rc = 0 ] || die "1: rollback exit $rc"
 grep -q ": 3 steps done, 0 already done, 0 skipped" "$S/one.out" || die "1: not every step done"
-grep -q "^the session's end state, not recorded by the session: taken by this rollback before its first change, .*; 1 object judged, 0 changed after its end, 0 not found where it left them; steps judge by it, not by time$" "$S/one.out" ||
-    die "1: the report does not say who took the end record"
+grep -q "^the session's end state, not recorded by the session ($STATE/tx/$TX/end_state): 1 object judged, 0 changed after its end, 0 not found where it left them$" "$S/one.out" ||
+    die "1: the report does not say what it goes by"
 back 1
-rec_meta 1 "$(newest_rb)" hostgraph last_event
-echo "1: no E: every step done, judged by the end record"
+es 1 last_event; judged 1 "$(newest_rb)"
+echo "1: no E: every step done, judged by state"
 
 # A change after the session is still a conflict (judged once, by ctime).
 session onec L
@@ -127,13 +130,13 @@ chmod 600 "$D/t/b"
 rc=0; rb "$TX" > "$S/onec.out" 2>&1 || rc=$?
 cat "$S/onec.out"
 [ $rc = 3 ] || die "1c: a change after the session: exit $rc"
-grep -q "restore .*\[CONFLICT: changed after the session's last event (ctime " "$S/onec.out" || die "1c: no conflict on the restore"
+grep -q "restore .*\[CONFLICT: changed after the session's last recorded event, cannot tell by whom; --force if it was the session (ctime " "$S/onec.out" || die "1c: no conflict on the restore"
 [ -e "$D/t/b" ] && [ ! -e "$D/t/a" ] || die "1c: something changed"
 [ "$(ls "$STATE/tx" | wc -l)" = 1 ] || die "1c: a rollback transaction was made"
 rc=0; rb "$TX" --force > "$S/onef.out" 2>&1 || rc=$?
 cat "$S/onef.out"
 [ $rc = 0 ] || die "1c: --force exit $rc"
-grep -q "1 changed after its end" "$S/onef.out" || die "1c: the record does not count the change"
+grep -q "1 changed after its end" "$S/onef.out" || die "1c: the change is not counted"
 back 1c
 echo "1c: a change after the session: a conflict (exit 3, nothing changed); --force puts it back"
 
@@ -144,25 +147,22 @@ rc=0; sh "$STATE/tx/$TX/rollback.sh" > "$S/two.out" 2>&1 || rc=$?
 cat "$S/two.out"
 [ $rc = 0 ] || die "2: rollback.sh exit $rc"
 ! grep -q SKIPPED "$S/two.out" || die "2: a step skipped"
-grep -q "^the session's end state, not recorded by the session: taken by this run before its first change, .* UTC; 1 object judged, 0 changed after its end, 0 not found where it left them; steps judge by it, not by time$" "$S/two.out" ||
-    die "2: the report does not say who took the end record"
+grep -q "^the session's end state, not recorded by the session (.*/end_state): 1 object judged, 0 changed after its end, 0 not found where it left them$" "$S/two.out" ||
+    die "2: the report does not say what it goes by"
 back 2
-F=$STATE/tx/$TX/rollback.sh.end_record
-[ ! -e "$F" ] || die "2: the record is not marked finished"
-F=$F.finished
-[ -f "$F" ] || die "2: no $F"
-grep -qx "taken_by=rollback.sh" "$F" && grep -Eqx "ms=[0-9]+" "$F" && grep -qx "case=last_event" "$F" && grep -qx end "$F" || die "2: $F: $(cat "$F")"
-grep -q "^[0-9]*|s|file|420|0|0|5|" "$F" || die "2: $F has no state of the file: $(cat "$F")"
+es 2 last_event
+cp "$STATE/tx/$TX/end_state" "$S/two.es"
 rc=0; sh "$STATE/tx/$TX/rollback.sh" > "$S/two2.out" 2>&1 || rc=$?
 cat "$S/two2.out"
 [ $rc = 0 ] || die "2: the rerun: exit $rc"
-grep -q "taken by this run before its first change" "$S/two2.out" || die "2: the rerun went on with a finished record"
 grep -q "^nothing to do: every step is already done" "$S/two2.out" || die "2: the rerun"
 back 2r
 rc=0; rb "$TX" --dry-run > "$S/two3.out" 2>&1 || rc=$?
 cat "$S/two3.out"
-[ $rc = 0 ] && grep -q "taken by this rollback before its first change" "$S/two3.out" || die "2: the binary went on with a finished record (exit $rc)"
-echo "2: no E, rollback.sh: every step done; its record finished: a later rollback takes its own"
+[ $rc = 0 ] && grep -q "^dry run: 0 to do" "$S/two3.out" || die "2: the binary after it (exit $rc)"
+rb "$TX" > "$S/two4.out" 2>&1 || { cat "$S/two4.out"; die "2: the binary after it"; }
+cmp "$S/two.es" "$STATE/tx/$TX/end_state" || die "2: later runs added to end_state"
+echo "2: no E, rollback.sh: every step done; later runs go by the same lines"
 
 # -- 3: E by the stop, the binary
 session three A
@@ -171,7 +171,7 @@ cat "$S/three.out"
 [ $rc = 0 ] || die "3: rollback exit $rc"
 grep -q ": 3 steps done, 0 already done, 0 skipped" "$S/three.out" || die "3: not every step done"
 back 3
-rec_meta 3 "$(newest_rb)" hostgraph stopped
+es 3 stopped
 echo "3: E by the stop: every step done"
 
 # -- 4: killed between the two steps, resumed by recover
@@ -181,17 +181,15 @@ cat "$S/four.out"
 [ $rc = 137 ] || die "4: not killed at after-rename:0 (exit $rc)"
 RID=$(newest_rb)
 [ -f "$PENDING/$RID" ] || die "4: no marker"
-[ -f "$STATE/tx/$RID/end_record" ] || die "4: no end record before the first change"
+es "4 (before its first change)" stopped
 [ -e "$D/t/a" ] && [ ! -e "$D/t/b" ] || die "4: the move was not done before the kill"
-cp "$STATE/tx/$RID/end_record" "$S/four.rec"
+cp "$STATE/tx/$TX/end_state" "$S/four.rec"
 rc=0; "$HG_BIN" recover > "$S/four.rec.out" 2>&1 || rc=$?
 cat "$S/four.rec.out"
 [ $rc = 0 ] || die "4: recover exit $rc"
-grep -q "taken by this rollback before its first change" "$S/four.rec.out" || die "4: the resume did not read the record"
-cmp -s "$S/four.rec" "$STATE/tx/$RID/end_record" || die "4: the record was taken again"
+cmp "$S/four.rec" "$STATE/tx/$TX/end_state" || die "4: judged again"
 back 4
-rec_meta 4 "$RID" hostgraph stopped
-echo "4: killed between the steps, resumed by recover: judged by the record taken at the start"
+echo "4: killed between the steps, resumed by recover: by what was judged at the start"
 
 # -- 5: the same, resumed by rollback.sh --pending
 session five A
@@ -200,33 +198,33 @@ printf '#!/bin/sh\necho OLD SCRIPT\nexit 99\n' > "$STATE/tx/$TX/rollback.sh"
 rc=0; rb "$TX" --test-crash-at after-rename:0 > "$S/five.out" 2>&1 || rc=$?
 [ $rc = 137 ] || { cat "$S/five.out"; die "5: not killed at after-rename:0 (exit $rc)"; }
 RID=$(newest_rb)
-cp "$STATE/tx/$RID/end_record" "$S/five.rec"
+cp "$STATE/tx/$TX/end_state" "$S/five.rec"
 grep -qx "rollback_sh=.*/tx/$RID/rollback.sh" "$PENDING/$RID" || die "5: the marker does not name the rollback's own script: $(cat "$PENDING/$RID")"
 grep -q "^echo OLD SCRIPT" "$STATE/tx/$TX/rollback.sh" || die "5: the session's script was replaced"
 rc=0; sh "$(sed -n 's/^rollback_sh=//p' "$PENDING/$RID")" --pending "$PENDING/$RID" > "$S/five.sh.out" 2>&1 || rc=$?
 cat "$S/five.sh.out"
 [ $rc = 0 ] || die "5: rollback.sh --pending exit $rc"
 ! grep -q SKIPPED "$S/five.sh.out" || die "5: a step skipped"
-grep -q "taken by hostgraph before its first change" "$S/five.sh.out" || die "5: rollback.sh did not read the record"
-cmp -s "$S/five.rec" "$STATE/tx/$RID/end_record" || die "5: the record was taken again"
+cmp "$S/five.rec" "$STATE/tx/$TX/end_state" || die "5: judged again"
 [ -f "$STATE/tx/$RID/completed" ] || die "5: no completed"
 back 5
-echo "5: resumed by rollback.sh --pending: judged by the binary's record"
+echo "5: resumed by rollback.sh --pending: by what the binary judged"
 
-# -- 6: its record gone: refused
+# -- 6: end_state gone: refused
 session six A
 rc=0; rb "$TX" --test-crash-at after-rename:0 > "$S/six.out" 2>&1 || rc=$?
 [ $rc = 137 ] || { cat "$S/six.out"; die "6: not killed at after-rename:0 (exit $rc)"; }
 RID=$(newest_rb); RX=$STATE/tx/$RID
-mv "$RX/end_record" "$S/six.rec"
+ES=$STATE/tx/$TX/end_state
+mv "$ES" "$S/six.rec"
 cp "$RX/meta.json" "$S/six.meta"
 treefp "$D/t" > "$S/six.fp"
 refused() { # NAME RC FILE: exit 2, the version named, nothing changed
     cat "$3"
     [ "$2" = 2 ] || die "6: $1: exit $2, want 2"
-    grep -q "started by hostgraph $V, changed something and has no record of the session's end state ($RX/end_record).*nothing was changed" "$3" || die "6: $1: the refusal"
+    grep -q "started by hostgraph $V, changed something and has no record of the session's end state ($ES).*nothing was changed" "$3" || die "6: $1: the refusal"
     treefp "$D/t" | diff "$S/six.fp" - >&2 || die "6: $1: the tree changed"
-    [ ! -e "$RX/end_record" ] || die "6: $1: a record was made"
+    [ ! -e "$ES" ] || die "6: $1: a record was made"
 }
 V=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["supervisor"]["version"])' "$RX/meta.json")
 rc=0; rb "$TX" > "$S/six.a" 2>&1 || rc=$?
@@ -249,28 +247,34 @@ rc=0; "$HG_BIN" recover --late --test-crash-at no-reboot > "$S/six.e" 2>&1 || rc
 refused "at boot" $rc "$S/six.e"
 [ ! -e "$PENDING/$RID" ] && grep -qx exit_code=2 "$RX/needs_person" || die "6: at boot: a person is needed"
 # The record put back: it goes on.
-cp "$S/six.meta" "$RX/meta.json"; cp "$S/six.rec" "$RX/end_record"
+cp "$S/six.meta" "$RX/meta.json"; cp "$S/six.rec" "$ES"
 rc=0; rb "$TX" > "$S/six.f" 2>&1 || rc=$?
 cat "$S/six.f"
 [ $rc = 0 ] || die "6: with the record back: exit $rc"
 back 6
 echo "6: a rollback that changed something without a record: refused everywhere, at boot a person is needed"
 
-# -- 7: killed before its first change, no record: it starts normally
+# -- 7: cut in the middle of a line
 session seven A
 rc=0; rb "$TX" --test-crash-at before-units > "$S/seven.out" 2>&1 || rc=$?
 [ $rc = 137 ] || { cat "$S/seven.out"; die "7: not killed at before-units (exit $rc)"; }
-RID=$(newest_rb)
-rm "$STATE/tx/$RID/end_record"
+ES=$STATE/tx/$TX/end_state
+python3 - "$ES" <<'PY'
+import sys
+b = open(sys.argv[1]).read()
+i = b.index("|s|file|")
+i = b.rindex("\n", 0, i) + 1
+open(sys.argv[1], "w").write(b[:i + 25])
+PY
+cat "$ES"; echo
 rc=0; rb "$TX" > "$S/seven.res" 2>&1 || rc=$?
 cat "$S/seven.res"
 [ $rc = 0 ] || die "7: exit $rc"
-! grep -q "^resuming" "$S/seven.res" || die "7: resumed, although nothing had started"
 back 7
-rec_meta 7 "$RID" hostgraph stopped
-echo "7: no record and no change: started normally, the record taken at the start"
+es 7 stopped
+echo "7: a line cut by a crash says nothing; the object judged again, nothing had changed"
 
-# -- 8: a session with `final` events needs no record
+# -- 8: a session with `final` events
 D=$S/eight; mkdir -p "$D/t"; STATE=$S/state/eight; export STATE
 echo orig > "$D/t/a"; touch -d '2021-03-04 05:06:07' "$D/t/a" "$D/t"
 treefp "$D/t" > "$D/before.fp"
@@ -280,13 +284,20 @@ grep -q '"op":"final"' "$STATE/tx/$TX/events.jsonl" || die "8: no final events"
 rc=0; rb "$TX" --test-crash-at after-rename:0 > "$S/eight.out" 2>&1 || rc=$?
 [ $rc = 137 ] || { cat "$S/eight.out"; die "8: not killed at after-rename:0 (exit $rc)"; }
 RID=$(newest_rb)
-[ ! -e "$STATE/tx/$RID/end_record" ] || die "8: an end record beside final events"
+ES=$STATE/tx/$TX/end_state
+! grep -v '^v=1$' "$ES" | grep -v '|f|session|ok|\.$' || die "8: more than directory times"
+# As v0.1.0-alpha.1 leaves it: no file, the `times` steps to run in meta.json.
+rm "$ES"
+python3 - "$STATE/tx/$RID/meta.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1])); m["dir_times"] = [2]
+json.dump(m, open(sys.argv[1], "w"), separators=(",", ":"))
+PY
 rc=0; rb "$TX" > "$S/eight.res" 2>&1 || rc=$?
 cat "$S/eight.res"
 [ $rc = 0 ] && grep -q "^resuming rollback" "$S/eight.res" || die "8: the resume: exit $rc"
 back 8
-[ ! -e "$STATE/tx/$RID/end_record" ] || die "8: the resume made a record"
-echo "8: a session with final events: resumed without a record"
+echo "8: a session with final events: alpha.1's interrupted rollback resumed, directory times too"
 
 # -- 9: rollback.sh stops the session's processes first
 # w.py FILE: writes on through a file opened in the session, and once more
@@ -322,7 +333,7 @@ rc=0; sh "$STATE/tx/$TX/rollback.sh" > "$S/nine.out" 2>&1 || rc=$?
 cat "$S/nine.out"
 [ $rc = 0 ] && ! grep -q SKIPPED "$S/nine.out" || die "9: rollback.sh exit $rc"
 grep -q "its end is .*: a rollback emptied the session's cgroup" "$S/nine.out" || die "9: E is not the stop"
-grep -qx "case=stopped" "$STATE/tx/$TX/rollback.sh.end_record.finished" && grep -qx "case=stopped" "$STATE/tx/$TX/session_end" || die "9: E in its files"
+grep -q '^E|stopped|.*|\.$' "$STATE/tx/$TX/end_state" || die "9: E in end_state"
 back 9
 rc=0; rb "$TX" > "$S/nine.rb" 2>&1 || rc=$?
 cat "$S/nine.rb"
@@ -353,35 +364,29 @@ chmod 755 "$S/bin/mv"
 rc=0; PATH="$S/bin:$PATH" sh "$STATE/tx/$TX/rollback.sh" > "$S/ten.sh" 2>&1 || rc=$?
 cat "$S/ten.sh"
 [ $rc = 137 ] && [ -e "$D/t/a" ] || die "10: the script was not killed after the move (exit $rc)"
-F=$STATE/tx/$TX/rollback.sh.end_record
-[ -f "$F" ] || die "10: no record"
+es 10 last_event
+cp "$STATE/tx/$TX/end_state" "$S/ten.es"
 rc=0; rb "$TX" > "$S/ten.out" 2>&1 || rc=$?
 cat "$S/ten.out"
-[ $rc = 0 ] && grep -q "taken by rollback.sh before its first change" "$S/ten.out" || die "10: exit $rc"
-# The directory's times: a script run by hand records no decision on them,
-# so they are decided again and kept (docs/rollback.md).
-[ "$(cat "$D/t/a")" = orig ] && [ "$(ls -A "$D/t")" = a ] && [ "$(stat -c %Y "$D/t/a")" = "$(date -d '2021-03-04 05:06:07' +%s)" ] || die "10: the file is not as before"
-rec_meta 10 "$(newest_rb)" rollback.sh last_event
-[ ! -e "$F" ] || die "10: the script's record is left for a later rollback"
-echo "10: an interrupted rollback.sh: hostgraph rollback goes on with its record"
+[ $rc = 0 ] && ! grep -q SKIPPED "$S/ten.out" || die "10: exit $rc"
+back 10
+cmp "$S/ten.es" "$STATE/tx/$TX/end_state" || die "10: judged again"
+echo "10: an interrupted rollback.sh: hostgraph rollback goes by its lines, directory times too"
 
-# -- 11: a record without times
+# -- 11: without nanoseconds
 session eleven L
 rb "$TX" --script > /dev/null
 rc=0; TMPDIR=/nonexistent sh "$STATE/tx/$TX/rollback.sh" --force > "$S/eleven.sh.out" 2>&1 || rc=$?
 cat "$S/eleven.sh.out"
 [ $rc = 0 ] || die "11: rollback.sh --force without mktemp: exit $rc"
-F=$STATE/tx/$TX/rollback.sh.end_record
-grep -q '^[0-9]*|c|no_ns|-$' "$F.finished" || die "11: the record: $(cat "$F.finished")"
-# As if it had been interrupted.
-mv "$F.finished" "$F"
+grep -q "cannot tell: this stat does not print nanoseconds" "$S/eleven.sh.out" || die "11: not said"
+[ ! -e "$STATE/tx/$TX/end_state" ] || die "11: it wrote what it cannot tell: $(cat "$STATE/tx/$TX/end_state")"
 rc=0; rb "$TX" --dry-run > "$S/eleven.out" 2>&1 || rc=$?
 cat "$S/eleven.out"
-[ $rc = 0 ] && grep -q "taken by rollback.sh before its first change" "$S/eleven.out" || die "11: the binary does not read the record (exit $rc)"
-grep -q "^dry run: 0 to do, .*, 0 conflicts" "$S/eleven.out" || die "11: the dry run after rollback.sh"
-echo "11: rollback.sh without nanoseconds: the binary reads its record"
+[ $rc = 0 ] && grep -q "^dry run: 0 to do, .*, 0 conflicts" "$S/eleven.out" || die "11: the dry run after rollback.sh (exit $rc)"
+echo "11: rollback.sh without nanoseconds: nothing it cannot tell is written"
 
-# -- 12 and 13: the record rollback.sh --pending took, before the binary planned
+# -- 12 and 13: rollback.sh --pending judged, before the binary planned
 # midway NAME: the rollback stops the leftover and is killed; its script
 # --pending (the boot's fallback) records the end, moves the file, then a
 # step fails: a person is needed, the marker is gone.
@@ -402,36 +407,36 @@ midway() {
     rc=0; rb "$TX" ${MW:-} --test-crash-at after-stop > "$S/$1.out" 2>&1 || rc=$?
     [ $rc = 137 ] || { cat "$S/$1.out"; die "$1: not killed at after-stop (exit $rc)"; }
     RID=$(newest_rb); RX=$STATE/tx/$RID
-    [ ! -e "$RX/end_record" ] && grep -Eq '"planned": ?false' "$RX/meta.json" || die "$1: the rollback has planned"
+    ES=$STATE/tx/$TX/end_state
+    ! grep -q "^O|[^|]*|s|" "$ES" && grep -Eq '"planned": ?false' "$RX/meta.json" || die "$1: the rollback has planned"
     rm -f "$S/$1.moved"
     rc=0; MOVED=$S/$1.moved PATH="$S/bin12:$PATH" sh "$RX/rollback.sh" --pending "$PENDING/$RID" > "$S/$1.sh" 2>&1 || rc=$?
     cat "$S/$1.sh"
     [ $rc = 1 ] && [ -e "$D/t/a" ] && [ ! -e "$D/t/b" ] || die "$1: the script did not fail after the move (exit $rc)"
-    [ -f "$RX/end_record" ] && [ ! -e "$PENDING/$RID" ] && grep -qx exit_code=1 "$RX/needs_person" || die "$1: no record, or no person needed"
-    cp "$RX/end_record" "$S/$1.rec"
+    grep -q "^O|[^|]*|s|" "$ES" && [ ! -e "$PENDING/$RID" ] && grep -qx exit_code=1 "$RX/needs_person" || die "$1: nothing judged, or no person needed"
+    cp "$ES" "$S/$1.rec"
 }
 midway twelve
 rc=0; rb "$TX" > "$S/twelve.res" 2>&1 || rc=$?
 cat "$S/twelve.res"
-[ $rc = 0 ] && grep -q "taken by this rollback before its first change" "$S/twelve.res" && ! grep -q SKIPPED "$S/twelve.res" || die "12: exit $rc"
-rec_meta 12 "$RID" rollback.sh stopped
-cmp -s "$S/twelve.rec" "$RX/end_record" || die "12: the record was taken again"
+[ $rc = 0 ] && ! grep -q SKIPPED "$S/twelve.res" || die "12: exit $rc"
+es 12 stopped
+cmp "$S/twelve.rec" "$ES" || die "12: judged again"
 [ "$(cat "$D/t/a")" = orig ] && ! python3 -c 'import os,sys; os.getxattr(sys.argv[1], "user.x")' "$D/t/a" 2> /dev/null || die "12: the file is not as before"
-echo "12: the record its script took before the binary planned: hostgraph rollback goes on with it"
+echo "12: judged by its script before the binary planned: hostgraph rollback goes by it"
 
 midway thirteen
 grep -q "sh $RX/rollback.sh or 'hostgraph rollback --state-dir $STATE ${TX##*-}' continues it" "$S/thirteen.sh" || die "13: the advice"
 rc=0; sh "$RX/rollback.sh" > "$S/thirteen.res" 2>&1 || rc=$?
 cat "$S/thirteen.res"
 [ $rc = 0 ] && grep -q "goes on with rollback $RID, which did not finish" "$S/thirteen.res" && ! grep -q SKIPPED "$S/thirteen.res" || die "13: exit $rc"
-cmp -s "$S/thirteen.rec" "$RX/end_record" || die "13: the record was taken again"
-[ ! -e "$RX/rollback.sh.end_record" ] && [ ! -e "$RX/rollback.sh.end_record.finished" ] || die "13: a second record"
+cmp "$S/thirteen.rec" "$ES" || die "13: judged again"
 [ -f "$RX/completed" ] && [ ! -e "$RX/needs_person" ] || die "13: the rollback is not recorded as completed"
 [ "$(cat "$D/t/a")" = orig ] && ! python3 -c 'import os,sys; os.getxattr(sys.argv[1], "user.x")' "$D/t/a" 2> /dev/null || die "13: the file is not as before"
 # It is over: the script run again is a rollback of its own.
 rc=0; sh "$RX/rollback.sh" --dry-run > "$S/thirteen.again" 2>&1 || rc=$?
 ! grep -q "goes on with rollback" "$S/thirteen.again" || { cat "$S/thirteen.again"; die "13: a finished rollback is continued"; }
-echo "13: continued by its script by hand, as it advises: the same record, then completed"
+echo "13: continued by its script by hand, as it advises: the same lines, then completed"
 
 # -- 14: to a checkpoint
 D=$S/fourteen; rm -rf "$D"; mkdir -p "$D/t"; echo orig > "$D/t/a"
@@ -444,7 +449,7 @@ TX=$(hg_newtx)
 rc=0; rb "$TX" --to 1 --force --test-crash-at after-rename:0 > "$S/fourteen.out" 2>&1 || rc=$?
 [ $rc = 137 ] || { cat "$S/fourteen.out"; die "14: not killed at after-rename:0 (exit $rc)"; }
 RID=$(newest_rb); RX=$STATE/tx/$RID
-rm "$RX/end_record"
+rm "$STATE/tx/$TX/end_state"
 sed -i 's/"supervisor":{\(.*\)"version":"[^"]*"/"supervisor":{\1"version":"0.0.9-older"/' "$RX/meta.json"
 rc=0; rb "$TX" --to 1 > "$S/fourteen.a" 2>&1 || rc=$?
 cat "$S/fourteen.a"
@@ -452,7 +457,7 @@ cat "$S/fourteen.a"
 rc=0; sh "$RX/rollback.sh" --pending "$PENDING/$RID" > "$S/fourteen.b" 2>&1 || rc=$?
 cat "$S/fourteen.b"
 [ $rc = 2 ] && grep -q "'hostgraph rollback --state-dir $STATE ${TX##*-} --to 1 --force' finishes it" "$S/fourteen.b" || die "14: the way out (script), exit $rc"
-echo "14: a rollback to a checkpoint without its record: the way out names the checkpoint"
+echo "14: a rollback to a checkpoint without end_state: the way out names the checkpoint"
 
 # -- 15: a last rename that never happened
 norename() { # NAME

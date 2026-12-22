@@ -35,7 +35,7 @@ const tz = @import("../view/tz.zig");
 const vmodel = @import("../view/model.zig");
 const member = @import("../pkg/member.zig");
 const jsonread = @import("../view/jsonread.zig");
-const endrec = @import("endrec.zig");
+const endstate = @import("endstate.zig");
 const Value = model.Value;
 const Step = planmod.Step;
 const FL_IA = planmod.FL_IA;
@@ -202,42 +202,27 @@ pub const Run = struct {
     /// plan, so the other steps' comparisons leave them out.
     ia_end: []u32,
     ia_orig: []u32,
-    /// Per object: timestamp of its last event in the session.
-    last_ts_of: [][]const u8,
-    /// The session's end E (sessend.zig, cases 2 and 3) as the instant
-    /// ctimes are compared with (clock steps applied); null: no `final`
-    /// events and no such E, the last event is (case 4).
-    end_ns: ?i64 = null,
-    /// Case 4 as recorded: the last event's instant on this boot's clock
-    /// (null: `m.last_ts` as it is).
-    last_ns: ?i64 = null,
-    /// The conflict for a change after it ("changed after the session's
+    /// What the session's file says of its end (endstate.zig), per plan
+    /// object: its verdict, a directory's times against its `final` event
+    /// (null: no line). Set by the caller before `check`; steps judge by
+    /// them, never by time.
+    verdict: []?endstate.Verdict = &.{},
+    dir_times: []?endstate.Times = &.{},
+    /// The conflict for a change after E ("changed after the session's
     /// end (TS: what set it)").
     end_conflict: []const u8 = "changed after the session's end",
-    /// E itself (the rollback records it, `session_end`, meta.json).
+    /// E itself, for the rollback's meta.json.
     end_rec: ?@import("sessend.zig").Rec = null,
-    /// No `final` events: the session's end record this rollback takes
-    /// (endrec.zig), per plan object its verdict, judged once before the
-    /// first change (decideEnd) or read from the rollback's `end_record`;
-    /// null: not taken yet. Steps judge by it, never by time.
-    endrec: ?[]?endrec.Verdict = null,
-    /// When it was taken (CLOCK_REALTIME, ns), and how long the pass that
-    /// took it ran (ms; from the file when it was read; null: the file
-    /// does not say).
-    endrec_at_ns: i64 = 0,
-    endrec_ms: ?u64 = null,
-    /// The record was read from a file (its header): this rollback's own
-    /// `end_record` (`endrec_own`), or a standalone rollback.sh's.
-    endrec_head: ?endrec.Head = null,
-    endrec_own: bool = false,
-    /// Before the stop of what a session left running: per object, whether
-    /// a process still running in the session may have changed it (null:
-    /// none runs). Its changes after the session's last event are then
-    /// `provisional` conflicts.
+    /// Objects judged by this run, and how long that took (the
+    /// rollback's meta.json).
+    judged: usize = 0,
+    judged_ms: u64 = 0,
+    /// Before the stop of what the session left running: per object,
+    /// whether that may still change it (null: nothing runs, or the stop
+    /// was tried): conflicts on it are `provisional`.
     running: ?[]const bool = null,
-    /// The stop could not end them (uninterruptible sleep): what they may
-    /// still change is a conflict of its own (`running`), not provisional.
-    stop_failed: bool = false,
+    /// ... and whether it changed since the session's last event.
+    changed_since: []const bool = &.{},
     /// Conflicts of the last check that are provisional.
     provisional: usize = 0,
     /// Crashed sessions: how far before the last event a ctime still counts
@@ -376,13 +361,10 @@ pub const Run = struct {
             .flag => ia_orig[s.obj] |= s.flags,
             else => {},
         };
-        const last_ts_of = try a.alloc([]const u8, m.objs.items.len);
-        @memset(last_ts_of, "");
-        for (m.events) |*e| {
-            const ts = e.str("ts") orelse continue;
-            if (e.obj) |o| last_ts_of[o] = ts;
-            if (e.to_obj) |o| last_ts_of[o] = ts;
-        }
+        const verdict = try a.alloc(?endstate.Verdict, m.objs.items.len);
+        @memset(verdict, null);
+        const dir_times = try a.alloc(?endstate.Times, m.objs.items.len);
+        @memset(dir_times, null);
         var start_of: std.StringHashMapUnmanaged(u32) = .empty;
         for (p.start, 0..) |sp, o| if (sp) |path| try start_of.put(a, path, @intCast(o));
         // Package files from a kept .deb (D24): their original is the
@@ -400,7 +382,7 @@ pub const Run = struct {
         @memset(ext_fail, null);
         return .{
             .ext_why = ext_why,
-            .ext_fail = ext_fail, .a = a, .m = m, .p = p, .host = host, .mode = mode, .txdir = txdir, .want = want, .status = st, .ia_end = ia_end, .ia_orig = ia_orig, .last_ts_of = last_ts_of, .times_why = times_why, .ctime_window_ns = ctimeWindow(recordedResolution(m) orelse sys.coarseResolutionNs()), .start_of = start_of };
+            .ext_fail = ext_fail, .a = a, .m = m, .p = p, .host = host, .mode = mode, .txdir = txdir, .want = want, .status = st, .ia_end = ia_end, .ia_orig = ia_orig, .verdict = verdict, .dir_times = dir_times, .times_why = times_why, .ctime_window_ns = ctimeWindow(recordedResolution(m) orelse sys.coarseResolutionNs()), .start_of = start_of };
     }
 
     /// `orig` with content `sha` and one link (D24).
@@ -631,7 +613,6 @@ pub const Run = struct {
     }
 
     fn runningObj(r: *const Run, s: Step) bool {
-        if (r.stop_failed) return false;
         const rn = r.running orelse return false;
         for ([_]?u32{ s.obj, s.displaces, s.other }) |x| if (x) |o| if (o < rn.len and rn[o]) return true;
         return false;
@@ -646,191 +627,104 @@ pub const Run = struct {
             else => return null,
         };
         const ob = r.m.obj(o);
-        if (ob.final) |f| {
-            // Not a directory's mtime: earlier steps of this rollback change
-            // entries; `times` steps judge directory times (at the start).
-            if (live.differsExcept(r.a, &x.st, f, x.st.kind != .dir, r.ia_end[o])) |d| return d;
-            return null;
-        }
-        if (r.m.has_final) return null;
-        // No `final` events: the end record this rollback took before its
-        // first change (decideEnd), in the final's place; never time.
-        const rec = r.endrec orelse return "not judged: the end record was not taken";
-        const v = rec[o] orelse return "not judged: not in the end record";
-        switch (v) {
+        // Not a directory's mtime: earlier steps of this rollback change
+        // entries; `times` steps judge directory times (at the start).
+        const dir = x.st.kind == .dir;
+        // The state an earlier rollback of the session left comes first:
+        // the file says what the session left, not what was made of it since.
+        if (ob.final_of == null) if (r.verdict[o]) |v| switch (v) {
             .state => |s| {
-                const f = endrec.asFinal(r.a, s) catch return "not judged: out of memory";
-                return live.differsExcept(r.a, &x.st, f, x.st.kind != .dir, r.ia_end[o]);
+                const f = endstate.asFinal(r.a, s) catch return "not judged: out of memory";
+                return live.differsExcept(r.a, &x.st, f, !dir, r.ia_end[o]);
             },
             .changed => |c| {
-                if (c.why == .provisional) return provisional_why;
                 var tb: [64]u8 = undefined;
-                const at = c.ctime orelse return r.whyText(c.why);
-                const ct = tz.format(&tb, r.zone, at.sec, true);
+                const ct = tz.format(&tb, r.zone, c.ctime.sec, true);
                 return std.fmt.allocPrint(r.a, "{s} (ctime {s})", .{ r.whyText(c.why), ct }) catch r.whyText(c.why);
             },
-            .missing => return "not found where the session left it when this rollback started",
-        }
+            .missing => return "not found where the session left it when its end was judged",
+        };
+        if (ob.final) |f| return live.differsExcept(r.a, &x.st, f, !dir, r.ia_end[o]);
+        if (r.m.has_final) return null;
+        // Decided after the stop.
+        if (r.running != null) return if (o < r.changed_since.len and r.changed_since[o]) provisional_why else null;
+        return "not judged: its identity is not in the session's log";
     }
 
-    fn whyText(r: *const Run, w: endrec.Why) []const u8 {
+    fn whyText(r: *const Run, w: endstate.Why) []const u8 {
         return switch (w) {
+            .left => "changed after the session's command had ended, by nothing it left running",
             .end => r.end_conflict,
-            .last => "changed after the session's last event",
-            .at_end => "changed at or after the session's last event, which changed it too (cannot tell which; --force if it was the session)",
-            .no_ns => "changed after the session's last event? (cannot tell: this stat does not print nanoseconds; --force if not)",
+            .last => "changed after the session's last recorded event, cannot tell by whom; --force if it was the session",
             .running => "a process of the session that could not be stopped may still change it",
-            .provisional => provisional_why,
         };
     }
 
-    /// The session's end record (endrec.zig), when the session has no
-    /// `final` events and none was taken or read yet: every object a step
-    /// judges, where the session left it, its ctime against E (cases 2
-    /// and 3) or the last event (case 4), once. Before: its state now is
-    /// the session's end state; at or after: a conflict.
-    pub fn decideEnd(r: *Run) Error!void {
-        if (r.m.has_final or r.endrec != null) return;
-        const t0 = sys.clockMonotonic();
-        const want = try endrec.judged(r.a, r.m, r.p);
-        const v = try r.a.alloc(?endrec.Verdict, want.len);
-        @memset(v, null);
-        for (want, 0..) |w, i| {
-            if (w) v[i] = try r.judgeEnd(@intCast(i));
-        }
-        r.endrec = v;
-        const now = sys.clockRealtime();
-        r.endrec_at_ns = @as(i64, now.sec) * 1_000_000_000 + now.nsec;
-        const t1 = sys.clockMonotonic();
-        const d = (@as(i64, t1.sec) - t0.sec) * 1_000_000_000 + (@as(i64, t1.nsec) - t0.nsec);
-        r.endrec_ms = @intCast(@max(@divFloor(d, 1_000_000), 0));
+    /// The objects a step compares with what the session left (vsFinal):
+    /// what a restore overwrites, what a replace or move displaces, a file
+    /// a remove takes away.
+    pub fn compared(r: *const Run) ![]bool {
+        const out = try r.a.alloc(bool, r.m.objs.items.len);
+        @memset(out, false);
+        for (r.p.steps) |s| switch (s.kind) {
+            .restore => out[s.obj] = true,
+            .replace, .move => if (s.displaces) |x| {
+                out[x] = true;
+            },
+            .remove => if (!std.mem.eql(u8, r.m.obj(s.obj).kind, "dir")) {
+                out[s.obj] = true;
+            },
+            else => {},
+        };
+        return out;
     }
 
-    fn judgeEnd(r: *Run, o: u32) Error!endrec.Verdict {
-        for ([2]?[]const u8{ model.endPath(r.m, o), endrec.otherPath(r.m, r.p, o) }) |at| {
-            const p = at orelse continue;
-            const st = r.host.lookupMeta(p) catch |e| switch (e) {
-                error.Symlink, error.Unreadable => continue,
-                else => return e,
+    /// Lines for the directories with a `final` event that have none yet:
+    /// do their times go back (unchanged since that event)? Before the
+    /// first change, for all of them at once: from then on the rollback's
+    /// own steps change them.
+    pub fn judgeTimes(r: *Run, out: *std.ArrayList(u8)) !void {
+        for (r.m.objs.items, 0..) |*ob, i| {
+            const f = ob.final orelse continue;
+            if (r.dir_times[i] != null or !std.mem.eql(u8, ob.kind, "dir")) continue;
+            const p = ob.final_path orelse continue;
+            const st = r.host.lookup(p, false) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
             } orelse continue;
-            if (!r.holds(.{ .live = .{ .st = st, .path = p } }, o)) continue;
-            if (r.endChanged(st.ctime, o)) |why| return .{ .changed = .{ .why = why, .ctime = st.ctime } };
-            const by_boot = if (r.end_rec) |e| e.case == .boot else false;
-            var xah: ?[]const u8 = null;
-            if (st.xattrs) |xs| {
-                const h = try event.xattrsHash(r.a, xs);
-                xah = try r.a.dupe(u8, &h);
-            }
-            return .{ .state = .{
-                .kind = @tagName(st.kind),
-                .mode = st.mode,
-                .uid = st.uid,
-                .gid = st.gid,
-                .size = st.size,
-                .mtime = st.mtime,
-                .xah = xah,
-                .flags = if (st.flags) |f| f & live.FLAGS_MODIFIABLE else null,
-                .projid = if (st.fsx) |fx| fx.projid else null,
-                .late = by_boot and clearlyAfter(st.ctime, r.m.last_ts, r.ctime_window_ns),
-            } };
+            if (!r.holds(.{ .live = .{ .st = st, .path = p } }, @intCast(i))) continue;
+            const same = sameTime(st.mtime, Value.str(f.get("mtime"))) and sameTime(st.ctime, Value.str(f.get("ctime")));
+            try endstate.lineT(out, r.a, ob, .{ .kept = if (same) null else st.ctime });
         }
-        return .missing;
     }
 
-    /// The time rule, used once per object by decideEnd: why a ctime is
-    /// not the session's, or null.
-    fn endChanged(r: *Run, ctime: event.Time, o: u32) ?endrec.Why {
-        const running = if (r.running) |rn| o < rn.len and rn[o] else false;
-        // Whatever its ctime: the process is still there.
-        if (running and r.stop_failed) return .running;
-        if (r.end_ns) |e| {
-            if (!changedSinceNs(ctime, e, r.ctime_window_ns)) return null;
-            return if (running) .provisional else .end;
-        }
-        if (!r.sinceLast(ctime)) return null;
-        if (running) return .provisional;
-        // Its own last change was about the session's last event: the two
-        // cannot be told apart.
-        if (atEnd(r.last_ts_of[o], r.m.last_ts, r.ctime_window_ns)) return .at_end;
-        return .last;
-    }
-
-    /// Case 4: a ctime at or after the session's last event.
-    fn sinceLast(r: *const Run, ctime: event.Time) bool {
-        if (r.last_ns) |l| return changedSinceNs(ctime, l, r.ctime_window_ns);
-        return changedSince(ctime, r.m.last_ts, r.ctime_window_ns);
-    }
-
-    /// The record as written to `end_record` (the rollback's, or one it
-    /// adopted).
-    pub fn endRecord(r: *const Run, taken_by: []const u8, case: @import("sessend.zig").Case) ?endrec.Record {
-        const v = r.endrec orelse return null;
-        return .{ .head = .{ .steps = r.p.steps.len, .objs = r.p.start.len, .taken_by = taken_by, .at_ns = r.endrec_at_ns, .case = case, .ms = r.endrec_ms }, .v = v };
-    }
-
-    pub const EndCounts = struct { judged: usize = 0, changed: usize = 0, missing: usize = 0 };
-
-    pub fn endCounts(r: *const Run) EndCounts {
-        var c: EndCounts = .{};
-        const v = r.endrec orelse return c;
-        for (v) |x| if (x) |y| {
-            c.judged += 1;
-            switch (y) {
-                .changed => c.changed += 1,
-                .missing => c.missing += 1,
-                else => {},
-            }
-        };
-        return c;
-    }
-
-    /// For every `times` step not decided yet: is its directory, where the
-    /// session left it, unchanged since then? Judged on the live host
-    /// before any step runs (`check` calls it first).
+    /// For every `times` step not decided yet: do its directory's times go
+    /// back ("")? By the session's file; without a line for it, why not.
     pub fn decideTimes(r: *Run) Error!void {
         for (r.p.steps, 0..) |s, i| {
             if (s.kind != .times or r.times_why[i] != null) continue;
-            const p = model.endPath(r.m, s.obj) orelse {
-                r.times_why[i] = "not found where the session left it; its times are kept";
+            const ob = r.m.obj(s.obj);
+            if (ob.final_of == null) if (r.verdict[s.obj]) |v| {
+                r.times_why[i] = switch (v) {
+                    .state => "",
+                    .changed => |c| try r.timesKept(c.ctime),
+                    .missing => "not found where the session left it; its times are kept",
+                };
                 continue;
             };
-            const found = r.host.lookup(p, false) catch |e| switch (e) {
-                error.Symlink, error.Unreadable => {
-                    r.times_why[i] = "cannot be examined; its times are kept";
-                    continue;
-                },
-                else => return e,
-            };
-            const st = found orelse {
-                r.times_why[i] = "not found where the session left it; its times are kept";
-                continue;
-            };
-            const l = Look{ .live = .{ .st = st, .path = p } };
-            if (!r.holds(l, s.obj)) {
-                r.times_why[i] = "not the directory the session changed; its times are kept";
-                continue;
-            }
-            r.times_why[i] = try r.unchangedSinceEnd(l.live, s.obj);
+            if (r.dir_times[s.obj]) |t| {
+                r.times_why[i] = if (t.kept) |c| try r.timesKept(c) else "";
+            } else if (ob.final == null and r.m.has_final) {
+                r.times_why[i] = "its state at session end is not recorded; its times are kept";
+            } else if (ob.final == null and r.running != null) {
+                r.times_why[i] = "";
+            } else r.times_why[i] = "not found where the session left it; its times are kept";
         }
     }
 
-    /// "" if directory `o` (live `x`) is as the session left it, judged
-    /// against its `final` (mtime and ctime), else why its times are kept.
-    fn unchangedSinceEnd(r: *Run, x: anytype, o: u32) Error![]const u8 {
-        const ob = r.m.obj(o);
-        if (ob.final) |f| {
-            if (sameTime(x.st.mtime, Value.str(f.get("mtime"))) and sameTime(x.st.ctime, Value.str(f.get("ctime")))) return "";
-            return try r.changedAfter(.{ .live = x }, "changed after the session; its times are kept");
-        }
-        if (r.m.has_final) return "its state at session end is not recorded; its times are kept";
-        if (r.end_ns) |e| {
-            if (changedSinceNs(x.st.ctime, e, r.ctime_window_ns))
-                return try r.changedAfter(.{ .live = x }, "changed after the session's end; its times are kept");
-            return "";
-        }
-        if (r.sinceLast(x.st.ctime))
-            return try r.changedAfter(.{ .live = x }, "changed at or after the session's last event; its times are kept");
-        return "";
+    fn timesKept(r: *Run, t: event.Time) Error![]const u8 {
+        var tb: [64]u8 = undefined;
+        return std.fmt.allocPrint(r.a, "changed after the session; its times are kept (ctime {s})", .{tz.format(&tb, r.zone, t.sec, true)});
     }
 
     fn changedAfter(r: *Run, l: Look, what: []const u8) ![]const u8 {
@@ -840,7 +734,7 @@ pub const Run = struct {
         };
         var tb: [64]u8 = undefined;
         const ct = tz.format(&tb, r.zone, x.st.ctime.sec, true);
-        // The end record's verdicts carry the ctime they were judged by.
+        // The file's verdicts carry the ctime they were judged by.
         if (std.mem.startsWith(u8, what, "not found ") or std.mem.startsWith(u8, what, "not judged") or std.mem.indexOf(u8, what, " (ctime ") != null) return what;
         if (std.mem.startsWith(u8, what, "changed ")) return std.fmt.allocPrint(r.a, "{s} (ctime {s})", .{ what, ct });
         return std.fmt.allocPrint(r.a, "{s} changed after the session (ctime {s})", .{ what, ct });
@@ -1374,7 +1268,6 @@ pub const Run = struct {
 
     fn checkOnce(r: *Run) Error!usize {
         r.ops.clearRetainingCapacity();
-        try r.decideEnd();
         try r.decideTimes();
         try r.decideNotes();
         var conflicts: usize = 0;
@@ -2705,25 +2598,6 @@ pub fn ctimeWindow(res_ns: i64) i64 {
 /// timestamp, give or take the coarse clock's lag (`window_ns`). A ctime
 /// in that window cannot be told from the session's own last change, so
 /// it counts as changed after it.
-/// A ctime at or after `end_ns` less the coarse clock's window (file
-/// times lag the clock): the error falls on the side of a conflict.
-fn changedSinceNs(ctime: event.Time, end_ns: i64, window_ns: i64) bool {
-    const c = ctime.sec * 1_000_000_000 + @as(i64, ctime.nsec);
-    return c >= end_ns - window_ns;
-}
-
-fn changedSince(ctime: event.Time, last_ts: []const u8, window_ns: i64) bool {
-    const last_ms = vmodel.parseTsMs(last_ts) orelse return true;
-    const c = ctime.sec * 1_000_000_000 + @as(i64, ctime.nsec);
-    return c >= last_ms * 1_000_000 - window_ns;
-}
-
-/// A ctime past the window after the session's last event: not its own.
-fn clearlyAfter(ctime: event.Time, last_ts: []const u8, window_ns: i64) bool {
-    const last_ms = vmodel.parseTsMs(last_ts) orelse return false;
-    return ctime.sec * 1_000_000_000 + @as(i64, ctime.nsec) > last_ms * 1_000_000 + window_ns;
-}
-
 /// A ctime clearly before `end_ns`: earlier than the coarse clock's
 /// window before it. File times lag the clock that took `end_ns`, so a
 /// change after it can carry a ctime up to the window before it.
@@ -2742,13 +2616,6 @@ test "beforeEnd: the window errs toward conflict" {
     try t.expect(!beforeEnd(.{ .sec = 101, .nsec = 0 }, end, w));
 }
 
-/// An event at `ts` is within the window before the last event.
-fn atEnd(ts: []const u8, last_ts: []const u8, window_ns: i64) bool {
-    const a = vmodel.parseTsMs(ts) orelse return false;
-    const b = vmodel.parseTsMs(last_ts) orelse return false;
-    return a * 1_000_000 >= b * 1_000_000 - window_ns;
-}
-
 test "Crash.parse" {
     const t = std.testing;
     const c = Crash.parse("after-rename:17", "kill").?;
@@ -2757,24 +2624,6 @@ test "Crash.parse" {
     try t.expect(Crash.parse("nowhere:1", "kill") == null);
     try t.expect(Crash.parse("after-wal:x", "kill") == null);
     try t.expect(Crash.parse("after-wal:1", "boom") == null);
-}
-
-test changedSince {
-    const t = std.testing;
-    // last event 2026-12-10T09:15:03.120Z = 1796894103.120
-    const last = "2026-12-10T09:15:03.120Z";
-    // No window: the same millisecond counts as after.
-    try t.expect(!changedSince(.{ .sec = 1796894103, .nsec = 119_999_999 }, last, 0));
-    try t.expect(changedSince(.{ .sec = 1796894103, .nsec = 120_000_000 }, last, 0));
-    try t.expect(changedSince(.{ .sec = 1796894103, .nsec = 120_999_999 }, last, 0));
-    try t.expect(changedSince(.{ .sec = 1796894104, .nsec = 0 }, last, 0));
-    // 4 ms ticks: 13 ms window.
-    const w = ctimeWindow(4_000_000);
-    try t.expectEqual(@as(i64, 13_000_000), w);
-    try t.expect(changedSince(.{ .sec = 1796894103, .nsec = 107_000_000 }, last, w));
-    try t.expect(!changedSince(.{ .sec = 1796894103, .nsec = 106_999_999 }, last, w));
-    try t.expect(atEnd("2026-12-10T09:15:03.110Z", last, w));
-    try t.expect(!atEnd("2026-12-10T09:15:03.100Z", last, w));
 }
 
 fn atOrBeneath(p: []const u8, dir: []const u8) bool {
@@ -2792,7 +2641,7 @@ fn sameTime(t: event.Time, rec: ?[]const u8) bool {
     return ts.sec == t.sec and ts.nsec == t.nsec;
 }
 
-fn parseTime(s: []const u8) ?sys.timespec {
+pub fn parseTime(s: []const u8) ?sys.timespec {
     const dot = std.mem.findScalar(u8, s, '.') orelse return null;
     return .{
         .sec = std.fmt.parseInt(i64, s[0..dot], 10) catch return null,

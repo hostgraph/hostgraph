@@ -58,13 +58,18 @@ while time.monotonic() < end and not [r for r in recs() if r["type"] == "clock"]
 c = [r for r in recs() if r["type"] == "clock"]
 assert c, "no clock"
 deadline_wall = time.time() + (int(c[0]["start_boot_ns"]) + 2000 * 10**6 - time.clock_gettime_ns(time.CLOCK_BOOTTIME)) / 1e9
+def has_e():
+    try:
+        return any(l.startswith("E|") for l in open(os.path.join(txdir, "end_state")))
+    except FileNotFoundError:
+        return False
 if outside == "1":
-    # After E (the stop's session_end), while the rollback waits 30 s for
+    # After E (the stop's, in end_state), while the rollback waits 30 s for
     # the supervisor.
     end = time.monotonic() + 40
-    while time.monotonic() < end and not os.path.exists(os.path.join(txdir, "session_end")):
+    while time.monotonic() < end and not has_e():
         time.sleep(0.05)
-    assert os.path.exists(os.path.join(txdir, "session_end")), "no session_end"
+    assert has_e(), "no E in end_state"
     time.sleep(0.1)
     with open(path, "w") as fh:
         fh.write("outside\n")

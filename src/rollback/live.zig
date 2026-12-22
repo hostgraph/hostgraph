@@ -145,12 +145,10 @@ pub const Host = struct {
         return try h.stateOf(fd, path, full);
     }
 
-    /// Metadata with xattrs and flags, without the content hash (the end
-    /// record's pass, exec.zig decideEnd).
-    pub fn lookupMeta(h: *Host, path: []const u8) Error!?State {
-        const fd = try h.openPath(path) orelse return null;
-        defer sys.close(fd);
-        return try h.stateOfX(fd, path, true, false);
+    /// Metadata with xattrs and flags, without the content hash
+    /// (endstate.zig hashes what it takes for the session's).
+    pub fn stateMeta(h: *Host, fd: sys.fd_t, path: []const u8) Error!State {
+        return h.stateOfX(fd, path, true, false);
     }
 
     pub fn stateOf(h: *Host, fd: sys.fd_t, path: []const u8, full: bool) Error!State {

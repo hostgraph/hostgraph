@@ -103,7 +103,9 @@ One JSON object per line, schema versioned (`"v":1`). Minimum fields:
   save the original, with a reason); session markers `checkpoint`, `step` (with the
   typed line), `step_end`; rollback data `identity` (a created object's
   identity, learned after the create), `held` (a file open for writing
-  across a checkpoint, saved then), `final` (per touched path, its state at
+  across a checkpoint, saved then), `left` (L: the session's command has
+  ended, these processes of it have not, and what they hold open for
+  writing), `final` (per touched path, its state at
   session end); in rollback transactions `rb_done` / `rb_skipped` (a plan
   step's outcome), with `rb_step`, `rb_of` on every event of a step (a
   rollback logs its own mutations in the session ops: a temp `create` or
@@ -154,16 +156,14 @@ reads events. Never add a feature that bypasses the event log.
   net/before.txt     # network state (nft, iptables, ipset, ip -j link/addr/rule/route) at
                      #   start; after.txt at end, cp-N.txt at checkpoint N (2b step 13);
                      #   net/rollback.sh-N.txt: inputs of rollback.sh's network actions
-  rollback.sh        # POSIX sh, coreutils (+ dpkg, systemctl, nft/iptables/ipset/ip in 2b);
+  rollback.sh        # POSIX sh, coreutils, sed, grep, flock (+ dpkg, systemctl, nft/iptables/ipset/ip in 2b);
                      #   written at session end
   rollback-to-N.sh   # one per checkpoint N: the plan of `rollback --to N`
-  session_end        # a session without `final` events: its end E (the stop that emptied its cgroup, the
-                     #   start of the first later boot a rollback ran in, or its last event), created once
-                     #   (exclusive) by the first run that judges by it, binary or script; nobody moves it
-                     #   (docs/rollback.md -> The session's end)
-  rollback.sh.end_record  # a standalone rollback.sh's (a session without `final` events), interrupted or
-                     #   incomplete: a rerun or `hostgraph rollback` goes on with it; after exit 0
-                     #   renamed to *.finished, the next rollback takes its own
+  end_state          # what is known about the session's end: E (without `final` events), per object of the
+                     #   log what the session left or that a change is not its own, directory times;
+                     #   one file per session, added to only (flock, synced; the first line of an object
+                     #   stands), by the supervisor, a rollback, rollback.sh; steps judge by it, never
+                     #   by time (docs/rollback.md -> The session's end)
   stopped            # a rollback stopped what the session left running (its txid): end_reason
                      #   leftovers_stopped (phase 3 step 3)
   rollback-started   # a rollback of the session started while its supervisor was still in session
@@ -188,11 +188,6 @@ reads events. Never add a feature that bypasses the event log.
                      #   waits for that as for a session end, `--script` refuses
   rollback.sh        # every rollback's own, from its plan, before the marker names it; BLOBS=../<session txid>
   completed          # written by `rollback.sh --pending` when the script finished it (no binary)
-  end_record         # without `final` events: the session's end record, every object a step judges
-                     #   (its state, or changed after E). It belongs to this rollback: stop the session's
-                     #   processes, judge, write it, change; steps judge by it, never by time; read only
-                     #   to continue this rollback, a rerun after exit 4 included, never built later
-                     #   (changed something without one: refused)
   needs_person       # a pending run (rollback.sh --pending, recover --boot/--late) stopped (reason:
                      #   failed, limit; reboot: the marker stays): `list` shows needs_person,
                      #   `hostgraph rollback TX` continues it (docs/rollback.md -> A pending run that stops)
@@ -263,7 +258,8 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    Record-only paths are not saved by design; their events say so
    (`record_only`).
 4. **Rollback must not depend on Hostgraph working.** Plain files, documented
-   formats, and (from phase 2) a generated `rollback.sh` a human can read and run.
+   formats, and (from phase 2) a generated `rollback.sh` a human can read and run
+   (POSIX sh, coreutils, sed, grep, util-linux's `flock`).
 5. **Rollback steps are idempotent** and recorded in a WAL so an interrupted
    rollback (power loss) resumes after reboot. The WAL is the rollback
    transaction's own `events.jsonl` (D3); every step is conditional (runs
@@ -293,9 +289,9 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    that a person is needed and removes the marker, unless a reboot by a
    person alone can finish it (a disk passphrase).
    `rollback.sh` itself keeps no log: idempotence alone. It may write
-   judgments made once before its first change (the session's end
-   record, like `dir_times`), never a log of its steps; a state dir it
-   cannot write them to: it does not start.
+   judgments made once before its first change (the session's
+   `end_state`), never a log of its steps; a state dir it cannot write
+   them to: it does not start.
 6. **Application data is not ours.** `/var/lib/postgresql`, `/var/lib/mysql`,
    etc. are excluded by default; changes there are recorded, never restored.
 7. **The supervisor records; only the kernel enforces.** seccomp CONTINUE is
@@ -531,8 +527,9 @@ src/
     exec.zig            # evaluate steps (overlay for dry run), run them with a WAL (batches,
                         #   temps, link of an unchanged other name), verify; end state of a plan
     script.zig          # pure: plan -> rollback.sh (data per step and object)
-    endrec.zig          # pure: the session's end record without `final` events (judged objects, the
-                        #   record's format, whether a rollback has started; docs/events.md -> The end record)
+    endstate.zig        # the session's end_state file: format, append, the one judging of an object
+                        #   (L, E; supervisor, binary; script.sh judges by the same rule)
+    sessend.zig         # pure: the session's end E, clock steps
     leftovers.zig       # what a session left running: its cgroup's processes, stopped by pidfd
                         #   (membership checked), cgroup.kill; a crashed session's cgroup removed
     unattended.zig      # pure: `--unattended` reasons, first line, account names, the ssh reload's choice

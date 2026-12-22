@@ -21,7 +21,7 @@ const pathclass = @import("../pathclass.zig");
 const dpkg = @import("../pkg/dpkg.zig");
 const txpkg = @import("../pkg/txpkg.zig");
 const pkgrb = @import("../pkg/rb.zig");
-const endrec = @import("endrec.zig");
+const endstate = @import("endstate.zig");
 const Value = model.Value;
 const Step = planmod.Step;
 
@@ -33,6 +33,9 @@ pub const Options = struct {
     /// Crashed sessions: how far before the last event a ctime still
     /// counts as "at or after" it (exec.ctimeWindow).
     window_ns: i64 = 0,
+    /// The model of the session's whole log, when the plan's is a range of
+    /// it (`--to`, after an earlier rollback): what `judge` goes by.
+    whole: ?*const model.Model = null,
     /// The script's file name (comments, usage).
     name: []const u8 = "rollback.sh",
     /// The session's transaction directory (its `undo/`) relative to the
@@ -569,31 +572,36 @@ const Gen = struct {
         try g.w("\tesac\n\treturn 1\n}\n");
         try g.print("NSTEPS={d}\n", .{p.steps.len});
         try g.print("HAS_FINAL={d}\n", .{@intFromBool(m.has_final)});
-        // Crashed sessions: a ctime at or after this changed after the
-        // session's last event (or cannot be told from it).
-        var thr: []const u8 = "";
-        if (!m.has_final) if (vmodel.parseTsMs(m.last_ts)) |ms| {
-            const ns = @as(i128, ms) * 1_000_000 - g.o.window_ns;
-            thr = try statTime(g.a, @intCast(@divFloor(ns, 1_000_000_000)), @intCast(@mod(ns, 1_000_000_000)));
-        };
-        // The last event itself (case 4 of the session's end), ns.
-        try g.print("LAST_NS={d}\n", .{if (m.has_final) 0 else (vmodel.parseTsMs(m.last_ts) orelse 0) * 1_000_000});
-        try g.assign("CT_THR", thr, "\n");
+        // The last event (case 4 of the session's end), ns, and with the
+        // ctime window added: a change after that is after it.
+        const last_ns: i64 = if (m.has_final) 0 else @max(1, (vmodel.parseTsMs((g.o.whole orelse m).last_ts) orelse 0) * 1_000_000);
+        try g.print("LAST_NS={d}\n", .{last_ns});
+        try g.assign("LAST_THR", try statTimeNs(g.a, last_ns + g.o.window_ns), "\nCT_THR=\n");
         try g.print("CT_WIN_NS={d}\n", .{g.o.window_ns});
+        try g.judged();
         var times: std.ArrayList(u8) = .empty;
         for (p.steps, 0..) |s, i| if (s.kind == .times) {
             if (times.items.len > 0) try times.append(g.a, ' ');
             try times.print(g.a, "{d}", .{i});
         };
         try g.assign("TIMES_STEPS", times.items, "\n");
-        // Objects a step judges against the session's end state: without
-        // `final` events, the end record's (end_record).
-        var ers: std.ArrayList(u8) = .empty;
-        if (!m.has_final) for (try endrec.judged(g.a, m, p), 0..) |j, o| if (j) {
-            if (ers.items.len > 0) try ers.append(g.a, ' ');
-            try ers.print(g.a, "{d}", .{o});
+        // Objects a step compares with what the session left (exec.Run
+        // compared), and those of them whose `final` event counts a change
+        // after its last event on them as the session's, for a session that
+        // left processes.
+        const cmp = try g.compared();
+        var cs: std.ArrayList(u8) = .empty;
+        var ls: std.ArrayList(u8) = .empty;
+        const own = try endstate.ownLast(g.a, m);
+        const left_any = (g.o.whole orelse m).left != null;
+        for (m.objs.items, 0..) |*ob, o| if (cmp[o]) {
+            try cs.print(g.a, "{s}{d}", .{ if (cs.items.len > 0) " " else "", o });
+            if (!m.has_final or !left_any or ob.final_of != null) continue;
+            const t = parseTime(Value.str((ob.final orelse continue).get("ctime")) orelse continue) orelse continue;
+            if (t.sec * std.time.ns_per_s + t.nsec > own[o] + g.o.window_ns) try ls.print(g.a, "{s}{d}", .{ if (ls.items.len > 0) " " else "", o });
         };
-        try g.assign("ENDREC_OBJS", ers.items, "\n");
+        try g.assign("CMPOBJS", cs.items, "\n");
+        try g.assign("LATEOBJS", ls.items, "\n");
         try g.assign("RECDIRS", try g.recDirs(), "\n");
         // Objects the plan puts back (verify); a_O has where.
         var starts: std.ArrayList(u8) = .empty;
@@ -649,12 +657,11 @@ const Gen = struct {
             \\# mtime (epoch, for touch), OMTS the mtime as `stat -c %y` prints it;
             \\# OTAT/OTMT/OTMTS the times to put back (directories: the earliest
             \\# record); OFLM the flag letters compared with the original. IINO IMNT
-            \\# IBT IGEN its identity; OEP where the session left it, OEA else where
-            \\# a step looks for it (judged by the end record, ENDREC_OBJS). FS 1 if its state at session end is recorded:
+            \\# IBT IGEN its identity; OKEY its key in end_state (OKY as in a
+            \\# variable's name), OREF whose `final` event it has (ORV: the same),
+            \\# OEP where the session left it. FS 1 if its state at session end is recorded:
             \\# FK FMODE FUID FGID FSHA FSIZE FLINK FXAH (xattrs hash) FFLR FFL
-            \\# FPROJ FMTS FCTS; FFLM the flag letters compared with it. ATEND 1 if
-            \\# its last event is within the ctime window of the session's last
-            \\# (crashed sessions).
+            \\# FPROJ FMTS FCTS; FFLM the flag letters compared with it.
             \\
         );
         try g.objects();
@@ -958,22 +965,88 @@ const Gen = struct {
             if (s.other) |x| used[x] = true;
             if (parentAtEnd(m, s)) |x| used[x] = true;
         }
-        const judged = try endrec.judged(g.a, m, g.p);
-        // Per object: timestamp of its last event (crashed sessions).
-        const last_ts_of = try g.a.alloc([]const u8, n);
-        @memset(last_ts_of, "");
-        for (m.events) |*e| {
-            const ts = e.str("ts") orelse continue;
-            if (e.obj) |x| last_ts_of[x] = ts;
-            if (e.to_obj) |x| last_ts_of[x] = ts;
-        }
+        const paths = try model.endPaths(g.a, m);
         for (0..n) |i| {
             if (!used[i]) continue;
-            try g.object(@intCast(i), ia_orig[i], ia_end[i], last_ts_of[i], i < judged.len and judged[i]);
+            try g.object(@intCast(i), ia_orig[i], ia_end[i], paths[i]);
         }
     }
 
-    fn object(g: *Gen, i: u32, ia_orig: u32, ia_end: u32, last_ts: []const u8, judged: bool) !void {
+    /// exec.Run.compared.
+    fn compared(g: *Gen) ![]bool {
+        const out = try g.a.alloc(bool, g.m.objs.items.len);
+        @memset(out, false);
+        for (g.p.steps) |s| switch (s.kind) {
+            .restore => out[s.obj] = true,
+            .replace, .move => if (s.displaces) |x| {
+                out[x] = true;
+            },
+            .remove => if (!std.mem.eql(u8, g.m.obj(s.obj).kind, "dir")) {
+                out[s.obj] = true;
+            },
+            else => {},
+        };
+        return out;
+    }
+
+    /// The identity of object `ob` of `m`: IINO IMNT IBT IGEN.
+    fn identity(g: *Gen, m: *const model.Model, id: ?[]const u8) !void {
+        var ino: []const u8 = "";
+        var mnt: []const u8 = "";
+        var bt: []const u8 = "";
+        var gen: []const u8 = "";
+        if (id) |key| {
+            var it = std.mem.splitScalar(u8, key, ' ');
+            const dev = it.next() orelse "";
+            ino = it.next() orelse "";
+            const stamp = it.next() orelse "-";
+            if (m.meta.get("filesystems")) |fs| if (fs.get(dev)) |e| {
+                mnt = Value.str(e.get("mount_point")) orelse "";
+            };
+            if (std.mem.startsWith(u8, stamp, "g")) {
+                gen = stamp[1..];
+            } else if (!std.mem.eql(u8, stamp, "-")) bt = try statTimeOf(g.a, stamp);
+            // No mount point: the identity cannot be checked.
+            if (mnt.len == 0) ino = "";
+        }
+        try g.assign("IINO", ino, " ");
+        try g.assign("IMNT", mnt, " ");
+        try g.assign("IBT", bt, " ");
+        try g.assign("IGEN", gen, " ");
+    }
+
+    /// Without `final` events: L, and every object of the session's whole
+    /// log, for `judge` (script.sh).
+    fn judged(g: *Gen) !void {
+        const all = g.o.whole orelse g.m;
+        if (all.left) |l| {
+            try g.print("LEFT_RT={d} LEFT_BT={d} ", .{ l.rt_ns, l.bt_ns });
+            try g.assign("LEFT_BOOT", l.boot, "\n");
+        } else try g.w("LEFT_RT= LEFT_BT= LEFT_BOOT=\n");
+        const mc = if (g.m.meta.get("supervisor")) |sv| Value.int(sv.get("max_copy_size")) orelse 256 << 20 else 256 << 20;
+        try g.print("MAXHASH={d}\n", .{@max(0, mc)});
+        if (g.m.has_final) return g.w("NJ=0\n");
+        const paths = try model.endPaths(g.a, all);
+        const own = try endstate.ownLast(g.a, all);
+        var n: usize = 0;
+        for (all.objs.items, 0..) |*ob, i| {
+            const key = ob.id orelse continue;
+            const p = paths[i] orelse continue;
+            try g.print("j_{d}() {{ ", .{n});
+            n += 1;
+            try g.assign("JKY", key, " ");
+            try g.assign("JKV", try varName(g.a, key), " ");
+            try g.assign("JQ", p, " ");
+            try g.assign("JA", try model.beforeLastMove(g.a, all, p) orelse "", " ");
+            try g.identity(all, key);
+            try g.print("JR={d} ", .{@intFromBool(ob.reach)});
+            try g.assign("JL", try statTimeNs(g.a, own[i] + g.o.window_ns), " ");
+            try g.print("JN={d}; }}\n", .{@intFromBool(pathclass.policy(all.class(ob.original_path)).restore == .never)});
+        }
+        try g.print("NJ={d}\n", .{n});
+    }
+
+    fn object(g: *Gen, i: u32, ia_orig: u32, ia_end: u32, end_path: ?[]const u8) !void {
         const m = g.m;
         const ob = m.obj(i);
         try g.print("o_{d}() {{\n", .{i});
@@ -1015,33 +1088,12 @@ const Gen = struct {
         try g.assign("OTMT", try epoch(g.a, if (t) |x| Value.str(x.get("mtime")) else null), " ");
         try g.assign("OTMTS", try statTimeOf(g.a, if (t) |x| Value.str(x.get("mtime")) else null), " ");
         try g.assign("OFLM", try maskWithout(g.a, ia_orig), "\n\t");
-        // Identity.
-        var ino: []const u8 = "";
-        var mnt: []const u8 = "";
-        var bt: []const u8 = "";
-        var gen: []const u8 = "";
-        if (ob.id) |key| {
-            var it = std.mem.splitScalar(u8, key, ' ');
-            const dev = it.next() orelse "";
-            ino = it.next() orelse "";
-            const stamp = it.next() orelse "-";
-            if (m.meta.get("filesystems")) |fs| if (fs.get(dev)) |e| {
-                mnt = Value.str(e.get("mount_point")) orelse "";
-            };
-            if (std.mem.startsWith(u8, stamp, "g")) {
-                gen = stamp[1..];
-            } else if (!std.mem.eql(u8, stamp, "-")) bt = try statTimeOf(g.a, stamp);
-            // No mount point: the identity cannot be checked.
-            if (mnt.len == 0) ino = "";
-        }
-        try g.assign("IINO", ino, " ");
-        try g.assign("IMNT", mnt, " ");
-        try g.assign("IBT", bt, " ");
-        try g.assign("IGEN", gen, " ");
-        // Where the session left it, for the end record (a session
-        // without `final` events; ENDREC_OBJS).
-        try g.assign("OEP", if (!m.has_final and judged) model.endPath(m, i) orelse "" else "", " ");
-        try g.assign("OEA", if (!m.has_final and judged) endrec.otherPath(m, g.p, i) orelse "" else "", "\n\t");
+        try g.identity(m, ob.id);
+        try g.assign("OKEY", ob.id orelse "", " ");
+        try g.assign("OKY", if (ob.id) |k| try varName(g.a, k) else "", " ");
+        try g.assign("OREF", endstate.ref(ob), " ");
+        try g.assign("ORV", try varName(g.a, endstate.ref(ob)), " ");
+        try g.assign("OEP", end_path orelse "", "\n\t");
         // State at session end.
         if (ob.final) |f| {
             try g.w("FS=1 ");
@@ -1060,12 +1112,8 @@ const Gen = struct {
         } else {
             try g.w("FS=0 FK= FMODE= FUID= FGID= FSHA= FSIZE= FLINK=\n\tFXAH= FFLR=0 FFL= FPROJ= FMTS= FCTS= ");
         }
-        try g.assign("FFLM", try maskWithout(g.a, ia_end), " ");
-        var at_end = false;
-        if (!m.has_final) if (vmodel.parseTsMs(last_ts)) |x| if (vmodel.parseTsMs(m.last_ts)) |y| {
-            at_end = @as(i128, x) * 1_000_000 >= @as(i128, y) * 1_000_000 - g.o.window_ns;
-        };
-        try g.print("ATEND={d}\n}}\n", .{@intFromBool(at_end)});
+        try g.assign("FFLM", try maskWithout(g.a, ia_end), "");
+        try g.w("\n}\n");
     }
 
     fn num(g: *Gen, name: []const u8, v: ?Value) !void {
@@ -1275,7 +1323,7 @@ fn qInto(out: *std.ArrayList(u8), a: std.mem.Allocator, s: []const u8) !void {
     try out.append(a, '\'');
 }
 
-const letters = endrec.letters;
+const letters = endstate.letters;
 
 /// FLMASK (script.sh) without the bits in `ia` (16 i, 32 a).
 fn maskWithout(a: std.mem.Allocator, ia: u32) ![]const u8 {
@@ -1298,12 +1346,25 @@ fn epoch(a: std.mem.Allocator, s: ?[]const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "{d}.{d:0>9}", .{ t.sec, t.nsec });
 }
 
+fn statTimeNs(a: std.mem.Allocator, ns: i64) ![]const u8 {
+    return statTime(a, @divFloor(ns, std.time.ns_per_s), @intCast(@mod(ns, std.time.ns_per_s)));
+}
+
+/// `s` as part of a shell variable's name (script.sh es_read's `y`).
+fn varName(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    const o = try a.dupe(u8, s);
+    for (o) |*c| if (!std.ascii.isAlphanumeric(c.*)) {
+        c.* = '_';
+    };
+    return o;
+}
+
 fn statTimeOf(a: std.mem.Allocator, s: ?[]const u8) ![]const u8 {
     const t = parseTime(s orelse return "") orelse return "";
     return statTime(a, t.sec, t.nsec);
 }
 
-pub const statTime = endrec.statTime;
+pub const statTime = endstate.statTime;
 
 fn shortId(txid: []const u8) []const u8 {
     const dash = std.mem.findScalarLast(u8, txid, '-') orelse return txid;
@@ -1381,9 +1442,9 @@ test "render: data, overlay functions and quoting" {
     // Objects: original, identity, final with flags (i and e: only i compared).
     try t.expect(std.mem.indexOf(u8, s, "OK='file' OR=1 OMODE=420 OUID=0 OGID=0 OSHA='bb' OSIZE=3 ONL=1 OPN=1 OLINK=''\n\tOXAR=1 OXA='' OXAN='' OXAU=''\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "OMTS='1970-01-01 00:00:05.000000000 +0000'") != null);
-    try t.expect(std.mem.indexOf(u8, s, "IINO='1002' IMNT='/' IBT='1970-01-01 00:16:40.000000002 +0000' IGEN=''") != null);
+    try t.expect(std.mem.indexOf(u8, s, "IINO='1002' IMNT='/' IBT='1970-01-01 00:16:40.000000002 +0000' IGEN='' OKEY='253:1 1002 1000.000000002' OKY='253_1_1002_1000_000000002' OREF='session' ORV='session' OEP='/e/g'") != null);
     try t.expect(std.mem.indexOf(u8, s, "FS=1 FK='file' FMODE=420 FUID=0 FGID=0 FSHA='cc' FSIZE=1 FLINK=''") != null);
-    try t.expect(std.mem.indexOf(u8, s, "FFLR=1 FFL='i' FPROJ= FMTS='1970-01-01 00:00:07.000000000 +0000' FCTS='1970-01-01 00:00:08.000000000 +0000' FFLM='ADSTacdstu' ATEND=0") != null);
+    try t.expect(std.mem.indexOf(u8, s, "FFLR=1 FFL='i' FPROJ= FMTS='1970-01-01 00:00:07.000000000 +0000' FCTS='1970-01-01 00:00:08.000000000 +0000' FFLM='ADSTacdstu'\n}") != null);
     // The library follows the data.
     try t.expect(std.mem.endsWith(u8, s, "main \"$@\"\n"));
 }

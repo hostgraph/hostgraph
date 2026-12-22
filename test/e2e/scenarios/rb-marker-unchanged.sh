@@ -2,8 +2,8 @@
 # (docs/rollback.md -> Stops and the marker): with one, the next boot
 # would roll the session back although nobody asked again. Decided by
 # whether the rollback's log holds an action. A file the rollback must
-# write before its first change is made unwritable (a directory stands at
-# its temp name), after the stop of what the session left running has
+# write before its first change is made unwritable (a directory stands
+# there, or at its temp name), after the stop of what the session left running has
 # written the marker:
 #   1  a crashed session, its end state cannot be recorded: exit 1,
 #      "nothing was changed", no marker; `recover` finds nothing; the
@@ -60,8 +60,14 @@ run() {
         i=$((i + 1)); [ $i -lt 100 ] || { cat "$D/run.out"; die "$L: no marker during the stop"; }; sleep 0.02
     done
     RID=${M##*/}
-    BLOCK=$STATE/tx/$RID/.end_record.tmp
+    BLOCK=$STATE/tx/$TX/end_state
     [ "$what" = record ] || BLOCK=$PENDING/.$RID.tmp
+    if [ -e "$BLOCK" ]; then
+        # Written before the stop: only what the stop cannot change.
+        sed "s/^/$L: before the stop: /" "$BLOCK"
+        ! grep -v "^v=1$\||c|left|\||c|last|" "$BLOCK" || bad "$L: judged before the stop"
+        mv "$BLOCK" "$D/had"
+    fi
     mkdir "$BLOCK"
     rc=0; wait $pid || rc=$?
     sed "s/^/$L: /" "$D/run.out"
@@ -70,6 +76,7 @@ session" ] || die "$L: something was changed"
 }
 finish() { # CMD...: with the cause gone, the same rollback finishes
     rmdir "$BLOCK"
+    [ ! -e "$D/had" ] || mv "$D/had" "$BLOCK"
     rc=0; "$@" > "$D/again.out" 2>&1 || rc=$?
     sed "s/^/$L: /" "$D/again.out"
     [ $rc = 0 ] || bad "$L: again: exit $rc"
@@ -95,7 +102,7 @@ done
 session 3 K
 run record --unattended expired
 [ $rc = 5 ] || bad "3: exit $rc, want 5 (deferred)"
-grep -q "end_record" "$STATE/tx/$TX/deferred" 2> /dev/null || bad "3: \`deferred\` does not say why"
+grep -q "end_state" "$STATE/tx/$TX/deferred" 2> /dev/null || bad "3: \`deferred\` does not say why"
 [ -n "$(marker)" ] || bad "3: the marker is gone: a machine error drops the rollback"
 # Run again every 10 s: the same reason is said once, then every 5 minutes
 # (the time it was last said is `deferred`'s mtime), with nothing else.

@@ -69,10 +69,41 @@ pub fn heldForWrite(a: std.mem.Allocator, procs: []const Proc) []const Held {
         const maps = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/maps", .{pr.pid}), mb) catch continue;
         var li = std.mem.tokenizeScalar(u8, maps, '\n');
         while (li.next()) |l| if (sharedWritable(l)) |h| {
+            // As stat names it: on btrfs `maps` has another device.
+            var mbuf: [96]u8 = undefined;
+            var stx: sys.Statx = undefined;
+            const range = l[0 .. std.mem.findScalar(u8, l, ' ') orelse 0];
+            if (range.len > 0 and range.len < 48) if (sys.statx(sys.AT_FDCWD, sys.bufPrintZ(&mbuf, "/proc/{d}/map_files/{s}", .{ pr.pid, range }), 0, &stx)) |_| {
+                out.append(a, std.fmt.allocPrint(a, "{d}:{d} {d}", .{ stx.dev_major, stx.dev_minor, stx.ino }) catch continue) catch {};
+                continue;
+            } else |_| {};
             out.append(a, std.fmt.allocPrint(a, "{d}:{d} {d}", .{ h.maj, h.min, h.ino }) catch continue) catch {};
         };
     }
     return out.items;
+}
+
+/// What a session's command left running, and what that holds open for
+/// writing: walked until two walks in a row find the same, so that
+/// neither a child forked nor an fd passed on during a walk escapes. All
+/// walks' finds together.
+pub const Left = struct { procs: []const Proc, held: []const Held, unstable: bool };
+
+pub fn walk(a: std.mem.Allocator, txid: []const u8) Left {
+    var held: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var procs: []const Proc = list(a, txid);
+    var round: usize = 0;
+    while (round < 20) : (round += 1) {
+        const before = held.count();
+        for (heldForWrite(a, procs)) |h| held.put(a, h, {}) catch return .{ .procs = procs, .held = held.keys(), .unstable = true };
+        const now = list(a, txid);
+        const same = now.len == procs.len and for (now, procs) |x, y| {
+            if (x.pid != y.pid) break false;
+        } else true;
+        procs = now;
+        if (same and round > 0 and held.count() == before) return .{ .procs = procs, .held = held.keys(), .unstable = false };
+    }
+    return .{ .procs = procs, .held = held.keys(), .unstable = true };
 }
 
 /// `flags:` of an fdinfo file (octal).

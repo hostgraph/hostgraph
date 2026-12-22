@@ -60,6 +60,7 @@ pub const Op = enum {
     rb_skipped,
     sysctl,
     external,
+    left,
     unknown,
 };
 
@@ -120,6 +121,13 @@ pub const Obj = struct {
     final: ?Value = null,
     final_path: ?[]const u8 = null,
     final_seen: bool = false,
+    /// `final` is not the session's: the state an earlier rollback of it
+    /// (its txid) left (Range.later).
+    final_of: ?[]const u8 = null,
+    /// What the session left running may have changed it after L (Left):
+    /// held open for writing then, or the log has an event of such a
+    /// process on it since. Meaningful in a model of the whole log only.
+    reach: bool = false,
     /// Created objects: `identity` said it was never seen (`id: null`).
     identity_null: ?[]const u8 = null,
     /// Directories: times before the session first changed their entries
@@ -163,6 +171,58 @@ pub const Checkpoint = struct {
     step: u32,
 };
 
+/// Op `left` (L, docs/rollback.md -> The session's end): the session's
+/// command had ended, with all its processes but these.
+pub const Left = struct {
+    seq: u64,
+    rt_ns: i64,
+    bt_ns: i64,
+    boot: []const u8,
+    pids: []const i64,
+    /// "major:minor ino", held open for writing.
+    held: []const []const u8,
+    unstable: bool,
+
+    /// An event is logged before its syscall runs: one by a process still
+    /// there at L, logged this long before it, may have run after the walk
+    /// for what they hold open.
+    const IN_FLIGHT_NS = 100 * std.time.ns_per_ms;
+
+    fn of(a: std.mem.Allocator, e: *const Ev) !?Left {
+        var pids: std.ArrayList(i64) = .empty;
+        if (e.raw.get("procs")) |ps| if (ps == .array) for (ps.array) |p| try pids.append(a, Value.int(p.get("pid")) orelse continue);
+        var held: std.ArrayList([]const u8) = .empty;
+        if (e.raw.get("held")) |hs| if (hs == .array) for (hs.array) |h| try held.append(a, Value.str(h) orelse continue);
+        return .{
+            .seq = e.seq,
+            .rt_ns = Value.int(e.raw.get("rt_ns")) orelse return null,
+            .bt_ns = Value.int(e.raw.get("bt_ns")) orelse return null,
+            .boot = e.str("boot") orelse return null,
+            .pids = pids.items,
+            .held = held.items,
+            .unstable = Value.boolean(e.raw.get("unstable")),
+        };
+    }
+
+    /// `e` is by a process it left, and its syscall may have run after L.
+    fn since(l: *const Left, e: *const Ev) bool {
+        switch (e.op) {
+            .held, .identity, .final, .left => return false,
+            else => {},
+        }
+        // A change the supervisor found (risk zone, directories the
+        // session made): the session's only when attributed to it.
+        if (e.raw.get("found") != null) return e.seq > l.seq and Value.boolean(e.raw.get("attributed"));
+        if (e.seq > l.seq) return true;
+        const pid = Value.int(e.raw.get("pid")) orelse return false;
+        for (l.pids) |p| {
+            if (p == pid) break;
+        } else return false;
+        const ms = @import("../view/model.zig").parseTsMs(e.str("ts") orelse return true) orelse return true;
+        return ms * std.time.ns_per_ms >= l.rt_ns - IN_FLIGHT_NS;
+    }
+};
+
 /// Which events a model replays (step 7).
 /// A kernel parameter the range wrote (op `sysctl`, step 12).
 pub const Sysctl = struct {
@@ -192,6 +252,8 @@ pub const Range = struct {
     /// their `final` events are the state they left, expected instead of
     /// the session's.
     later: []const []const u8 = &.{},
+    /// Their txids, in the same order.
+    later_ids: []const []const u8 = &.{},
 
     pub fn has(r: Range, seq: u64) bool {
         if (r.after) |x| if (seq <= x) return false;
@@ -326,6 +388,8 @@ pub const Model = struct {
     partial_tail: bool = false,
     /// The session ended cleanly: there are `final` events.
     has_final: bool = false,
+    /// What the session's command left running (its first op `left`).
+    left: ?Left = null,
     /// Set by the rollback when the session's end E is proven without
     /// `final` events (sessend.zig, cases 2 and 3): its time and what set
     /// it, for the report.
@@ -333,9 +397,9 @@ pub const Model = struct {
     /// Who took the end snapshots of a session whose supervisor died (a
     /// `try`'s watcher, `end_snapshots`), for the report.
     snap_note: ?[]const u8 = null,
-    /// Without `final` events: who took the session's end record a
-    /// rollback judges by, and when (rollback.zig endrecNote).
-    endrec_note: ?[]const u8 = null,
+    /// Without `final` events: what this
+    /// rollback judges by, and when (rollback.zig EndJudge.note).
+    endstate_note: ?[]const u8 = null,
     /// Seq and timestamp of the last event before the `final` events (any
     /// op: exec and step markers count).
     last_seq: u64 = 0,
@@ -425,6 +489,34 @@ pub fn endPath(m: *const Model, o: u32) ?[]const u8 {
     return null;
 }
 
+/// Per object its name at the end of the replay, or its `final` path
+/// (endPath for all of them, without a scan per object).
+pub fn endPaths(a: std.mem.Allocator, m: *const Model) ![]?[]const u8 {
+    const out = try a.alloc(?[]const u8, m.objs.items.len);
+    @memset(out, null);
+    var it = m.names.iterator();
+    while (it.next()) |kv| {
+        // Several names (hard links): the first by order, whatever the map's.
+        const x = &out[kv.value_ptr.*];
+        if (x.* == null or std.mem.order(u8, kv.key_ptr.*, x.*.?) == .lt) x.* = kv.key_ptr.*;
+    }
+    for (m.objs.items, out) |o, *p| if (o.final_path) |f| {
+        p.* = f;
+    };
+    return out;
+}
+
+/// The name `path` had before the last rename that moved it (null: none
+/// did): where an object is when that rename was logged and never ran (the
+/// machine or the supervisor died before the syscall, or it failed).
+pub fn beforeLastMove(a: std.mem.Allocator, m: *const Model, path: []const u8) !?[]const u8 {
+    const j = m.move_index.latest(path, m.moves.items.len) orelse return null;
+    const mv = m.moves.items[j];
+    if (std.mem.eql(u8, path, mv.to) or isBeneath(path, mv.to)) return try std.mem.concat(a, u8, &.{ mv.from, path[mv.to.len..] });
+    if (mv.exchange) return try std.mem.concat(a, u8, &.{ mv.to, path[mv.from.len..] });
+    return null;
+}
+
 pub const LoadError = error{ OutOfMemory, NoRollbackData, UnknownRollbackData, BadMeta };
 
 /// Load and replay. The model keeps its own copies of both inputs.
@@ -469,7 +561,7 @@ pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const
         try evs.append(a, ev);
     }
     m.events = evs.items;
-    try replay(m, range.later);
+    try replay(m, range);
     // A session that touched no path has no final events: it ended
     // cleanly when meta.json has its end.
     if (!m.has_final and m.objs.items.len == 0 and Value.str(m.meta.get("end")) != null) m.has_final = true;
@@ -772,7 +864,7 @@ const Replay = struct {
             }
         }
         switch (e.op) {
-            .checkpoint, .step_end, .denied, .unknown, .rb_done, .rb_skipped => return,
+            .checkpoint, .step_end, .denied, .unknown, .rb_done, .rb_skipped, .left => return,
             .step => {
                 if (e.str("line")) |l| try m.step_labels.put(r.a, e.step, l);
                 return;
@@ -945,7 +1037,7 @@ const Replay = struct {
     /// identity, else by their name at the end of the range; a different
     /// identity there is a copy the rollback put back in the object's
     /// place, expected from now on.
-    fn laterFinals(r: *Replay, log: []const u8) !void {
+    fn laterFinals(r: *Replay, log: []const u8, rid: []const u8) !void {
         const m = r.m;
         // Kernel parameters the earlier rollback wrote: the value it left.
         var sit = std.mem.splitScalar(u8, log, '\n');
@@ -986,6 +1078,7 @@ const Replay = struct {
             o.final = st;
             o.final_path = p;
             o.final_seen = true;
+            o.final_of = rid;
             try covered.put(r.a, i.?, {});
         }
         for (gone.items) |p| {
@@ -995,7 +1088,24 @@ const Replay = struct {
             o.final = null;
             o.final_path = null;
             o.final_seen = true;
+            o.final_of = rid;
         }
+    }
+
+    /// Event `e`, by a process the session left running, was replayed: its
+    /// objects, and the directories whose entries it changed (Obj.reach).
+    fn reached(r: *Replay, e: *const Ev) void {
+        for ([_]?u32{ e.obj, e.to_obj }) |x| if (x) |o| {
+            r.m.obj(o).reach = true;
+        };
+        switch (e.eff) {
+            .create, .mkdir, .symlink, .link, .unlink, .rmdir, .rename => {},
+            else => return,
+        }
+        for ([_]?[]const u8{ e.path, e.to }) |x| if (x) |p| {
+            const d = std.fs.path.dirname(p) orelse continue;
+            if (r.m.names.get(d)) |o| r.m.obj(o).reach = true;
+        };
     }
 
     /// A `sysctl` event (or one `uncaptured` for it), or the `final` of a
@@ -1082,10 +1192,25 @@ pub fn isBeneath(p: []const u8, dir: []const u8) bool {
     return p.len > dir.len and std.mem.startsWith(u8, p, dir) and p[dir.len] == '/';
 }
 
-fn replay(m: *Model, later: []const []const u8) !void {
+fn replay(m: *Model, range: Range) !void {
     var r = Replay{ .m = m, .a = m.alloc(), .skip_finals = @import("../tx/tx.zig").Tx.openStatus(Value.str(m.meta.get("status")) orelse "") };
-    for (m.events) |*e| try r.event(e);
-    for (later) |log| try r.laterFinals(log);
+    for (m.events) |*e| if (e.op == .left) {
+        m.left = try Left.of(r.a, e);
+        break;
+    };
+    for (m.events) |*e| {
+        try r.event(e);
+        if (m.left) |*l| if (l.since(e)) r.reached(e);
+    }
+    if (m.left) |*l| for (m.objs.items) |*o| {
+        if (l.unstable) o.reach = true;
+        const k = o.id orelse continue;
+        for (l.held) |h| if (k.len > h.len and std.mem.startsWith(u8, k, h) and k[h.len] == ' ') {
+            o.reach = true;
+            break;
+        };
+    };
+    for (range.later, 0..) |log, i| try r.laterFinals(log, if (i < range.later_ids.len) try r.a.dupe(u8, range.later_ids[i]) else "?");
     // A crashed session has no `final`: its end values stay unknown.
 }
 
@@ -1277,6 +1402,46 @@ test "a range starts at a checkpoint: state then is the original" {
     try t.expect(to.obj(to.names.get("/e/m").?).origin == .created);
     try t.expectEqual(@as(usize, 0), to.notes.items.len);
     try t.expect(to.has_final);
+}
+
+test "what the session left running can reach" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var l = TestLog{ .a = arena.allocator() };
+    const a = l.a;
+    for ([_]struct { []const u8, u32 }{ .{ "/e/a", 1 }, .{ "/e/b", 2 }, .{ "/e/c", 3 }, .{ "/e/d/f", 4 } }) |x|
+        try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"{s}\",\"id\":{s},\"before\":{s},\"after\":null", .{ x[0], try l.id(x[1], "file"), try l.before(x[1], "file", "a0") }));
+    // L long after them; pid 100 (every event's) is still there.
+    try l.ev(0, "\"op\":\"left\",\"path\":null,\"rt_ns\":4000000000000000000,\"bt_ns\":5,\"boot\":\"b\",\"procs\":[{\"pid\":100,\"comm\":\"x\"}],\"held\":[\"253:1 1002\"],\"before\":null,\"after\":null");
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/e/c\",\"id\":{s},\"prior\":2,\"after\":null", .{try l.id(3, "file")}));
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"/e/d/g\",\"id\":{s},\"parent_before\":{{\"id\":{s}}},\"before\":{s},\"after\":null", .{ try l.id(6, "file"), try l.id(5, "dir"), try l.before(6, "file", "g0") }));
+    const m = try load(t.allocator, test_meta, l.buf.items);
+    defer m.deinit();
+    try t.expectEqual(@as(u64, 4), m.left.?.seq);
+    try t.expect(!m.obj(m.names.get("/e/a").?).reach); // an event before L is not enough
+    try t.expect(m.obj(m.names.get("/e/b").?).reach); // held
+    try t.expect(m.obj(m.names.get("/e/c").?).reach); // an event since
+    try t.expect(!m.obj(m.names.get("/e/d/f").?).reach);
+    try t.expect(m.obj(m.names.get("/e/d").?).reach); // its entries changed
+    // Found by the supervisor at the end: only an attributed one counts.
+    for ([_]bool{ false, true }) |at| {
+        const n = l.buf.items.len;
+        defer l.buf.shrinkRetainingCapacity(n);
+        try l.ev(0, try std.fmt.allocPrint(a, "\"op\":\"external\",\"path\":\"/x/n\",\"change\":\"modified\",\"for\":\"write\",\"found\":\"end\",\"attributed\":{},\"id\":{s},\"before\":{s},\"after\":null", .{ at, try l.id(8, "file"), try l.before(8, "file", "x0") }));
+        const mx = try load(t.allocator, test_meta, l.buf.items);
+        defer mx.deinit();
+        if (mx.names.get("/x/n")) |o| try t.expectEqual(at, mx.obj(o).reach) else try t.expect(!at);
+    }
+    // The same process's event right before L may have run after it.
+    const near = try std.mem.replaceOwned(u8, a, l.buf.items, "4000000000000000000", try std.fmt.allocPrint(a, "{d}", .{(try tsNsOf("2026-12-10T09:15:00.050Z"))}));
+    const m2 = try load(t.allocator, test_meta, near);
+    defer m2.deinit();
+    try t.expect(m2.obj(m2.names.get("/e/a").?).reach);
+}
+
+fn tsNsOf(s: []const u8) !i64 {
+    return (@import("../view/model.zig").parseTsMs(s) orelse return error.Bad) * std.time.ns_per_ms;
 }
 
 test "after a rollback to a checkpoint: the range ends there, its finals are expected" {

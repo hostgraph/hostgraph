@@ -47,6 +47,17 @@ session() { # NAME F|K
     if [ "$2" = F ]; then [ "$n" -gt 0 ]; else [ "$n" = 0 ]; fi || die "$1: $n final events"
     [ "$2" = F ] || rb "$TX" --script > /dev/null
 }
+# on_time FILE: its last change is within the clock window of its last
+# event (13 ms with 4 ms ticks). A write waits for its event's sync, so on
+# a loaded disk it can be later: then a run lists it, truly.
+on_time() {
+    python3 - "$STATE/tx/$TX/events.jsonl" "$1" <<'PY'
+import calendar, json, os, sys, time
+ts = [e["ts"] for e in map(json.loads, open(sys.argv[1])) if e.get("path") == sys.argv[2] and e["op"] != "final"][-1]
+t = calendar.timegm(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S")) + int(ts[20:23]) / 1000
+sys.exit(os.stat(sys.argv[2]).st_ctime - t > 0.004)
+PY
+}
 edit() { sleep 0.2; echo "admin's" > "$D/t/$1"; }
 run() { # WANT-EXIT OUT [later] ARGS: one rollback, by $BY
     local want=$1 out=$2 l= rc=0; shift 2
@@ -73,33 +84,34 @@ one() { # A|B|C bin|sh F|K: one sequence
     BY=$2; W=$1/$2/$3
     session "$1$2$3" "$3"
     [ $1 = D ] || edit a
-    SE=$STATE/tx/$TX/session_end
+    SE=$STATE/tx/$TX/end_state
     case $1 in
     D) run 0 "$D/1"; edit a ;;
     E)
+        local ot=1; on_time "$D/t/b" || ot=0
         run 0 "$D/1" later --dry-run
         [ ! -e "$SE" ] || bad "$W: a dry run wrote E"
         run 0 "$D/2" later --skip-conflicts
-        grep -qx case=boot "$SE" || bad "$W: E: $(cat "$SE")"
+        grep -q '^E|boot|' "$SE" || bad "$W: E: $(cat "$SE")"
         for o in 1 2; do
             grep -A1 "^counted as the session's" "$D/$o" | grep -qx "  $D/t/a" || { cat "$D/$o"; bad "$W: run $o does not list the edited file"; }
-            ! grep -qx "  $D/t/b" "$D/$o" || bad "$W: run $o lists a file only the session changed"
+            [ $ot = 0 ] || ! grep -qx "  $D/t/b" "$D/$o" || bad "$W: run $o lists a file only the session changed"
         done
         [ "$(cat "$D/t/a")" = "orig a" ] || bad "$W: a is not back"
         return ;;
     G)
         BY=bin; run 4 "$D/1" --skip-conflicts; BY=$2
-        rm "$SE" "$STATE"/tx/*/end_record ;;
+        rm "$SE" ;;
     A) run 4 "$D/1" --skip-conflicts ;;
     B) run 0 "$D/1" --to 1 ;;
     C) run 3 "$D/1" ;;
     esac
     kept a
-    [ "$3" = F ] || [ $1 = G ] || [ -f "$SE" ] || bad "$W: the first run recorded no E"
+    [ "$3" = F ] || [ $1 = G ] || grep -q "^E|" "$SE" || bad "$W: the first run recorded no E"
     cp "$SE" "$D/se" 2> /dev/null || true
     if [ $BY = bin ]; then run 3 "$D/2" later -v; else run 3 "$D/2" later; fi
     kept a
-    [ ! -e "$D/se" ] || cmp "$D/se" "$SE" || bad "$W: E was moved"
+    [ ! -e "$D/se" ] || cmp -n "$(stat -c %s "$D/se")" "$D/se" "$SE" || bad "$W: what was recorded was changed"
     verdicts "$D/2" > "$S/$1$2.$3"
 }
 # Independent (own files, own state dir): at the same time.

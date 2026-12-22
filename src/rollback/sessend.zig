@@ -10,16 +10,12 @@
 //!      boot in which a rollback ran;
 //!   4. `last_event`: none of these: the session's last event (a crashed
 //!      session, D4).
-//! E is a fact about the session: cases 2 to 4 are recorded once, in
-//! `<session txdir>/session_end` (key=value lines), by the first run that
-//! judges by it, the binary or rollback.sh, also one that then refuses;
-//! every later run reads it and nobody moves it (`take`: an exclusive,
-//! durable create).
+//! E is a fact about the session: cases 2 to 4 are recorded once, in its
+//! `end_state` file (endstate.zig), by the first run that judges by it,
+//! the binary or rollback.sh, also one that then refuses; every later run
+//! reads it and nobody moves it.
 
 const std = @import("std");
-const sys = @import("../linux/sys.zig");
-
-pub const NAME = "session_end";
 
 pub const Case = enum { finals, stopped, boot, last_event };
 
@@ -33,74 +29,6 @@ pub const Rec = struct {
     bt_ns: i64,
     boot: []const u8,
 };
-
-pub fn format(a: std.mem.Allocator, r: Rec) ![]u8 {
-    if (std.mem.findAny(u8, r.boot, "\n=") != null) return error.BadBoot;
-    return std.fmt.allocPrint(a, "case={s}\nrt_ns={d}\nbt_ns={d}\nboot={s}\n", .{ @tagName(r.case), r.rt_ns, r.bt_ns, r.boot });
-}
-
-/// Values are slices of `body`.
-pub fn parse(body: []const u8) ?Rec {
-    var r: Rec = .{ .case = .last_event, .rt_ns = 0, .bt_ns = 0, .boot = "" };
-    var have = false;
-    var it = std.mem.splitScalar(u8, body, '\n');
-    while (it.next()) |l| {
-        const eq = std.mem.findScalar(u8, l, '=') orelse continue;
-        const k = l[0..eq];
-        const v = l[eq + 1 ..];
-        if (std.mem.eql(u8, k, "case")) {
-            r.case = std.meta.stringToEnum(Case, v) orelse return null;
-            have = true;
-        } else if (std.mem.eql(u8, k, "rt_ns")) {
-            r.rt_ns = std.fmt.parseInt(i64, v, 10) catch return null;
-        } else if (std.mem.eql(u8, k, "bt_ns")) {
-            r.bt_ns = std.fmt.parseInt(i64, v, 10) catch return null;
-        } else if (std.mem.eql(u8, k, "boot")) {
-            r.boot = v;
-        }
-    }
-    if (!have or r.case == .finals or r.rt_ns <= 0) return null;
-    return r;
-}
-
-/// The recorded E of the session in `txdir`: null without one.
-pub fn read(a: std.mem.Allocator, txdir: []const u8) !?Rec {
-    const p = try std.fmt.allocPrintSentinel(a, "{s}/" ++ NAME, .{txdir}, 0);
-    const buf = try a.alloc(u8, 4096);
-    const body = sys.readFile(p, buf) catch {
-        if (sys.last_errno == sys.ENOENT) return null;
-        return error.Unreadable;
-    };
-    return parse(body) orelse error.Malformed;
-}
-
-/// Records E, unless a run did before: what is recorded then, durable
-/// (file and directory synced) when this returns.
-pub fn take(a: std.mem.Allocator, txdir: []const u8, r: Rec) !Rec {
-    const dfd = try sys.open(try a.dupeSentinel(u8, txdir, 0), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
-    defer sys.close(dfd);
-    if (try read(a, txdir)) |have| {
-        try sys.fsync(dfd);
-        return have;
-    }
-    var nb: [64]u8 = undefined;
-    const tmp = sys.bufPrintZ(&nb, "." ++ NAME ++ ".{d}.tmp", .{sys.getpid()});
-    {
-        // A temp left by a crash after its link is the record's inode:
-        // never written into, removed.
-        sys.unlinkat(dfd, tmp, 0) catch {};
-        const fd = try sys.openat(dfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0o600);
-        defer sys.close(fd);
-        try sys.writeAll(fd, try format(a, r));
-        try sys.fsync(fd);
-    }
-    defer sys.unlinkat(dfd, tmp, 0) catch {};
-    sys.linkat(dfd, tmp, dfd, NAME, 0) catch |e| {
-        if (sys.last_errno != sys.EEXIST) return e;
-    };
-    try sys.fsync(dfd);
-    return (try read(a, txdir)) orelse error.Unreadable;
-}
 
 /// The instant a ctime is compared with, on this boot's REALTIME clock,
 /// moved so that a clock step makes changes conflicts, never the
@@ -129,18 +57,6 @@ pub fn why(c: Case) []const u8 {
         .boot => "the session's boot is over: the start of the first later boot a rollback ran in",
         .last_event => "the session's last event (its end is not recorded)",
     };
-}
-
-test "format, parse" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const r = parse(try format(arena.allocator(), .{ .case = .stopped, .rt_ns = 1_700_000_000_123_456_789, .bt_ns = 5_000_000_000, .boot = "b1" })).?;
-    try std.testing.expectEqual(Case.stopped, r.case);
-    try std.testing.expectEqual(@as(i64, 1_700_000_000_123_456_789), r.rt_ns);
-    try std.testing.expectEqualStrings("b1", r.boot);
-    try std.testing.expectEqual(Case.last_event, parse("case=last_event\nrt_ns=5\nbt_ns=1\nboot=b\n").?.case);
-    try std.testing.expect(parse("case=finals\nrt_ns=1\n") == null);
-    try std.testing.expect(parse("case=boot\n") == null);
 }
 
 test threshold {

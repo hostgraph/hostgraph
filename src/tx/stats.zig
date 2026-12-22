@@ -85,6 +85,8 @@ pub const Stats = struct {
     synced_uncaptured_ns: u64 = 0,
     synced_checkpoint: u64 = 0,
     synced_checkpoint_ns: u64 = 0,
+    synced_left: u64 = 0,
+    synced_left_ns: u64 = 0,
     synced_policy_all: u64 = 0,
     synced_policy_all_ns: u64 = 0,
 
