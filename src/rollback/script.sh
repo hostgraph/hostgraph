@@ -1684,8 +1684,11 @@ se_thr() {
 # clocks: this boot's REALTIME less BOOTTIME (SE_OFF), and L's instant.
 SE_OFF= LEFT_THR=
 clocks() {
-	SE_NOW=$(date +%s%N) SE_BT=$(cut -d' ' -f1 /proc/uptime | tr -d .)0000000
-	case $SE_NOW$SE_BT in *[!0-9]* | "" | 0000000) SE_NOW= ;; esac
+	SE_NOW=$(date +%s%N) SE_BT=$(cut -d' ' -f1 /proc/uptime | tr -d .)
+	[ -z "$SE_BT" ] || SE_BT=${SE_BT}0000000
+	# Under a second: "0.58". A leading zero makes a number octal.
+	while case $SE_BT in 0?*) ;; *) false ;; esac; do SE_BT=${SE_BT#0}; done
+	case $SE_NOW:$SE_BT in :* | *: | *[!0-9]*:* | *:*[!0-9]*) SE_NOW= ;; esac
 	if [ -z "$SE_NOW" ]; then
 		[ "$HAS_FINAL" = 1 ] || HAVE_NS=0
 		return 0

@@ -123,5 +123,15 @@ done; done; done
 for p in $pids; do wait $p || bad "a sequence stopped"; done
 cat "$S"/???*.log
 for q in A B C D; do for b in bin sh; do same $q$b; done; done
+# rollback.sh in a boot under a second old: /proc/uptime "0.8x" became a
+# number with a leading zero, which the shell reads as octal ("Illegal
+# number", or a wrong end).
+W=young BY=sh; session young K; sleep 1.1
+until up=$(cut -d' ' -f1 /proc/uptime); case $up in *.8?) ;; *) false ;; esac; do sleep 0.02; done
+rc=0; unshare --mount --time --fork --boottime -${up%.*} sh -c 'mount --bind "$0" /proc/sys/kernel/random/boot_id && exec "$@"' "$S/boot_id" \
+    sh "$STATE/tx/$TX/rollback.sh" > "$S/young.out" 2>&1 || rc=$?
+[ $rc = 0 ] && [ "$(cat "$D/t/a")" = "orig a" ] || { cat "$S/young.out"; bad "a boot under a second old: exit $rc"; }
+e=$(sed -n 's/^E|boot|\([0-9]*\)[0-9]\{9\}|.*/\1/p' "$STATE/tx/$TX/end_state"); now=$(date +%s)
+[ -n "$e" ] && [ $((now - e)) -le 6 ] && [ $((now - e)) -ge 0 ] || bad "a boot under a second old: E: $(grep '^E' "$STATE/tx/$TX/end_state") at $now"
 [ ! -e "$S/bad" ] || die "$(wc -l < "$S/bad") wrong: $(tr '\n' ';' < "$S/bad")"
 echo "a session without final events: its first rollback fixes what later ones judge by, as with them"
