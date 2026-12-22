@@ -3381,7 +3381,9 @@ main() {
 	if [ $DRY = 1 ]; then net_check all; else net_check conflicts; fi
 	# Kernel parameters: conflicts stop the rollback as a file's do.
 	if [ $DRY = 1 ]; then sysctl_check all; else sysctl_check conflicts; fi
-	if [ $DRY = 1 ] || { [ $_m_conf -gt 0 ] && [ $MODE = stop ]; } || [ $_m_todo = 0 ]; then
+	# Nothing but conflicts: no reason to run, unless a unit is to do.
+	if [ $DRY = 1 ] || { [ $_m_conf -gt 0 ] && [ $MODE = stop ]; } ||
+		{ [ $_m_todo = 0 ] && ! { [ $_m_conf -gt 0 ] && units_todo; }; }; then
 		_m_n=0
 		while [ $_m_n -lt "$NSTEPS" ]; do
 			eval "_m_v=\$V_$_m_n"
@@ -4293,6 +4295,34 @@ units_list() {
 		[ "$UV" = reset-failed ] && { [ "$BOOT_CHANGED" = 1 ] || ! systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null; } && continue
 		say "  units: $UV $UN ($UR)"
 	done
+}
+
+# units_todo: an action on a unit is to do (a stop of one not active is
+# not; enablement counts, its links are compared when it runs).
+units_todo() {
+	[ "$NUA" -gt 0 ] && [ "$NO_UNITS" = 0 ] && [ $AT_BOOT = 0 ] && units_on || return 1
+	_ut_n=0
+	while [ $_ut_n -lt "$NUA" ]; do
+		ua_$_ut_n
+		_ut_n=$((_ut_n + 1))
+		case $UV in
+		restart) ;;
+		stop)
+			[ "$BOOT_CHANGED" = 1 ] && [ "$UA" = 0 ] && continue
+			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null && return 0
+			;;
+		start)
+			[ "$BOOT_CHANGED" = 1 ] && continue
+			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || return 0
+			;;
+		reset-failed)
+			[ "$BOOT_CHANGED" = 1 ] && continue
+			systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null && return 0
+			;;
+		*) return 0 ;;
+		esac
+	done
+	return 1
 }
 
 # units_run PHASE

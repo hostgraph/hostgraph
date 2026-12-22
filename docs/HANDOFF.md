@@ -76,8 +76,6 @@ Limits; `docs/try.md` -> Limits.
 
 In the working tree, uncommitted, built and passed once on one machine:
 
-- `--skip-conflicts` and `--force` run whatever they can, of any kind
-  (`rb-skip-only`);
 - created objects' identities at the command's end and at L (`rb-left`,
   legs c and ck);
 - the generator (`test/e2e/gen-end.py`, `rb-end-gen`), `rollback.sh` in a

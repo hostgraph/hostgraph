@@ -1833,10 +1833,13 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     // A kernel parameter changed after the session is a conflict too
     // (forceable).
     // (forced, it is something to do).
-    const sc_conf = if (o.unattended != null)
-        sysctlrb.conflictsExceptNet(&sp)
-    else
-        (if (o.mode == .force) 0 else sp.conflicts) + (if (o.mode == .force) 0 else np.conflicts());
+    const net_forced = o.unattended != null or o.mode == .force;
+    const sp_conf = if (o.unattended != null) sysctlrb.conflictsExceptNet(&sp) else if (o.mode == .force) 0 else sp.conflicts;
+    const net_conf = if (net_forced) 0 else np.conflicts();
+    const sc_conf = sp_conf + net_conf;
+    // What this run writes of the two kinds, forced conflicts included:
+    // the one count of what is to do (rollback.sh: _m_todo).
+    const writes = sp.ready() + (sp.conflicts - sp_conf) + np.todo() + (np.conflicts() - net_conf);
     const conflicts = file_conflicts + sc_conf;
     var todo: usize = 0;
     for (r.status) |s| if (s.tag == .todo or s.tag == .forced) {
@@ -1845,10 +1848,23 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     // A resumed rollback is finished even when nothing is left to do.
     // So are unit actions without any file step (`systemctl enable x`).
     const units_todo = unitsrb.pending(&up);
-    const net_todo = np.todo() > 0;
-    const sysctl_todo = sp.todo() > 0 or net_todo;
-    // Network objects outside a conflict's table run with --skip-conflicts.
-    const nothing = lo == null and todo == 0 and unfinished == null and ((pkgrb.notSaved(a, pk_items, p, m.range.after != null).len == 0 and !units_todo and !sysctl_todo) or (conflicts > 0 and !(net_todo and o.mode != .stop)));
+    const sysctl_todo = writes > 0 or sp.todo() > 0;
+    // --skip-conflicts and --force run whatever they can, of any kind (a
+    // network object outside a conflict's table): only conflicts that
+    // stay, and nothing else, is a stop.
+    const other_todo = units_todo or writes > 0;
+    // An earlier run to the same point left steps out, and nothing is left
+    // to do now: this run finishes it, on record (a rollback further back
+    // waits for that, chainFor).
+    const finishes = conflicts == 0 and priors.len > 0 and switch (priors[priors.len - 1].state) {
+        .incomplete, .script_incomplete => true,
+        else => false,
+    } and
+        priors[priors.len - 1].target == (if (cp) |c| c.seq else 0);
+    const nothing = lo == null and todo == 0 and unfinished == null and !finishes and (if (conflicts > 0)
+        o.mode == .stop or !other_todo
+    else
+        !units_todo and !sysctl_todo and pkgrb.notSaved(a, pk_items, p, m.range.after != null).len == 0);
     // With leftovers (step 3) conflicts are judged twice. Before the stop
     // (now), provisionally: one that no process still running can have
     // caused stops the rollback with nothing stopped; one that such a
@@ -1908,7 +1924,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         } else if (todo == 0 and !sysctl_todo and !o.dry_run) {
             txt.print(a, "nothing to do: {s}\n", .{if (done == p.steps.len) "every step is already done" else "no step can run"}) catch {};
         } else {
-            txt.print(a, "dry run: {d} to do, {d} already done, {d} conflict{s}{s}; nothing changed\n", .{ todo + sp.todo() + np.todo() - sc_conf, done + sp.plan.actions.len - sp.todo(), conflicts, plural(conflicts), can }) catch {};
+            txt.print(a, "dry run: {d} to do, {d} already done, {d} conflict{s}{s}; nothing changed\n", .{ todo + (sp.todo() - sp_conf) + np.todo() + (if (net_forced) np.conflicts() else 0), done + sp.plan.actions.len - sp.todo(), conflicts, plural(conflicts), can }) catch {};
             if (r.provisional > 0) txt.print(a, "  {d} of the conflicts may be the doing of a process the session left running: judged again after the stop\n", .{r.provisional}) catch {};
         }
         out(txt.items);

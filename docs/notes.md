@@ -4283,6 +4283,10 @@ Two older defects of `rollback.sh` and the binary came up with it:
   the only one somebody expected to keep. A unit test in `script.zig`
   fails when the generated data and the script set the same name, but
   for eight listed with their reason.
+- **`--skip-conflicts` stopped (exit 3) with something left to do**: the
+  binary when only units or kernel parameters were left besides the
+  conflicts, `rollback.sh` for units. Network objects were counted in
+  both (`rb-skip-only`: every pair of kinds).
 - **A second `rollback.sh` restarted a service**: the decision on
   directory times is on record now, so a rerun sets them again after the
   units' links changed them, and the script took that for a file step.

@@ -47,6 +47,15 @@ pub const Prep = struct {
         return pp.plan.actions.len > 0 or pp.plan.left.len > 0 or pp.plan.why_not.len > 0 or pp.not_covered.items.len > 0;
     }
 
+    /// Actions that can run whatever the conflicts of others.
+    pub fn ready(pp: *const Prep) usize {
+        var n: usize = 0;
+        for (pp.verdicts) |v| if (v == .run) {
+            n += 1;
+        };
+        return n;
+    }
+
     /// Actions not already as wanted at the check.
     pub fn todo(pp: *const Prep) usize {
         var n: usize = 0;
