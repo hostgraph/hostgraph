@@ -104,10 +104,11 @@ Step 7's closing points: 1 to 3 are in the code, reviewed, with unit tests
 and the changed scenarios green (`rb-end-unread`, `rb-unread`, `rb-blob`,
 `rb-marker-unchanged`). Every `rb-*` and `try-*` scenario ran on the four
 targets: one red, `rb-unread` on 5.15, a fault of the test, fixed
-(`docs/notes.md`). Not run at this state: `rb-unread` with that fix on the
-four targets; the crash test's variants `CRASH_TO=1` and
-`CRASH_MAXCOPY=1048576`; the full matrix (due at the end of 3a). Nothing of
-step 8 has run, its safety net included.
+(`docs/notes.md`) and green since; the crash test's variants `CRASH_TO=1`
+and `CRASH_MAXCOPY=1048576` are green on all four. Not run at this state:
+the full matrix (due at the end of 3a). Of step 8: the four rehearsals and
+its safety net at a real boot (hg-deb13) are due before any run that cuts
+SSH.
 
 ## Next
 
