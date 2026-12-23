@@ -1153,7 +1153,7 @@ pub const Run = struct {
     /// be forced only where a changed file could be.
     fn evaluateBlind(r: *Run, i: usize, s: Step) Error!Verdict {
         const e = r.host.errno;
-        const why = try std.fmt.allocPrint(r.a, "cannot examine its content (errno {d})", .{e});
+        const why = try std.fmt.allocPrint(r.a, "cannot examine its content (errno {d}): if it is replaced, no copy of it is kept", .{e});
         r.blind = true;
         defer r.blind = false;
         const v = r.evaluateInner(i, s) catch |x| return switch (x) {

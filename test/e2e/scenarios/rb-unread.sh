@@ -125,7 +125,7 @@ ended force
 broken "$D/a"
 rc=0; rb "$TX" > "$S/force.1" 2>&1 || rc=$?
 cat "$S/force.1"
-[ $rc = 3 ] && grep -q "$D/a .*cannot examine its content (errno 5)" "$S/force.1" || die "force: exit $rc, or a's conflict is not named"
+[ $rc = 3 ] && grep -q "$D/a .*cannot examine its content (errno 5): if it is replaced, no copy of it is kept" "$S/force.1" || die "force: exit $rc, or a's conflict is not named"
 rc=0; rb "$TX" --force > "$S/force.2" 2>&1 || rc=$?
 cat "$S/force.2"
 [ $rc = 0 ] || die "force: --force: exit $rc"

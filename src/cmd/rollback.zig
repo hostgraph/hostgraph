@@ -2329,7 +2329,12 @@ fn announceStart(a: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8, o: *O
 /// these processes after the root exited.
 /// A forced account file (D17) and the accounts or groups whose lines
 /// it overwrote.
-const AccountReport = struct { path: []const u8, names: []const []const u8 };
+const AccountReport = struct {
+    path: []const u8,
+    names: []const []const u8,
+    /// What was there could not be read: no names, and no copy of it.
+    unread: bool = false,
+};
 
 /// The forced account files of a checked plan: what each overwrites,
 /// by name only.
@@ -2342,7 +2347,11 @@ fn accountReports(a: std.mem.Allocator, p: planmod.Plan, r: *exec.Run) []const A
         defer a.free(buf);
         const pz = a.dupeSentinel(u8, s.path, 0) catch continue;
         // The names are parts of it.
-        const now = a.dupe(u8, sys.readFile(pz, buf) catch "") catch continue;
+        const got = sys.readFile(pz, buf) catch if (sys.last_errno == sys.ENOENT) "" else {
+            outl.append(a, .{ .path = s.path, .names = &.{}, .unread = true }) catch {};
+            continue;
+        };
+        const now = a.dupe(u8, got) catch continue;
         const names = unattended.accountNames(a, orig, now) catch continue;
         outl.append(a, .{ .path = s.path, .names = names }) catch {};
     }
@@ -2352,6 +2361,10 @@ fn accountReports(a: std.mem.Allocator, p: planmod.Plan, r: *exec.Run) []const A
 fn accountsText(txt: *std.ArrayList(u8), a: std.mem.Allocator, xs: []const AccountReport) void {
     for (xs) |x| {
         txt.print(a, "  forced back {s}: ", .{x.path}) catch {};
+        if (x.unread) {
+            txt.appendSlice(a, "what was there cannot be read: which accounts differed is not known, and no copy of it is kept\n") catch {};
+            continue;
+        }
         if (x.names.len == 0) {
             txt.appendSlice(a, "no account's line differs\n") catch {};
             continue;
@@ -3261,6 +3274,7 @@ const MetaW = struct {
                 try w.beginArray();
                 for (x.names) |n| try w.str(n);
                 try w.endArray();
+                if (x.unread) try w.fieldBool("unread", true);
                 try w.endObject();
             }
             try w.endArray();
@@ -5439,4 +5453,18 @@ fn bootCrashAt(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, poi
     const bc = bootCrashOf(Value.str(t.get("boot_crash")) orelse return null) orelse return null;
     if (bc.point != point) return null;
     return std.fmt.allocPrintSentinel(a, "{s}/tx/{s}/" ++ BOOT_CRASH_MARK, .{ state_dir, rid }, 0) catch null;
+}
+
+test "accountsText: an account file that could not be read is not said to be saved" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var txt: std.ArrayList(u8) = .empty;
+    accountsText(&txt, a, &.{.{ .path = "/etc/passwd", .names = &.{}, .unread = true }});
+    try t.expect(std.mem.indexOf(u8, txt.items, "no copy of it is kept") != null);
+    try t.expect(std.mem.indexOf(u8, txt.items, "saved") == null);
+    txt.clearRetainingCapacity();
+    accountsText(&txt, a, &.{.{ .path = "/etc/passwd", .names = &.{"bob"} }});
+    try t.expect(std.mem.indexOf(u8, txt.items, "the line of bob differed (what was there is saved") != null);
 }

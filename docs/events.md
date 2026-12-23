@@ -1019,7 +1019,8 @@ and was put back anyway, `--force` or unattended); `actions`: per action run, `b
 missing on one side), `unattended` (phase 3 step 4: `reason`
 `expired`, `check-failed` or `boot`; `at`, the first run's start;
 `accounts`, per forced account file its `path` and the `names` whose
-lines differed, never a hash; absent for a user-run rollback),
+lines differed, never a hash, `unread` true when what was there could
+not be read: no names, no copy of it; absent for a user-run rollback),
 `resumes` (how many times a later run continued it; `start` stays the first run's), `test` (hidden
 test options a run used: `early_steps` of `recover --test-crash-at early-steps:N`
 (`early-judged:N` leaves none: nothing was begun),
