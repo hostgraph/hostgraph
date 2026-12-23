@@ -128,7 +128,7 @@ pub const Resolver = struct {
         const scoped = resolve_flags & (RESOLVE_IN_ROOT | RESOLVE_BENEATH) != 0;
         var rw_buf: [PATH_MAX + 64]u8 = undefined;
         const path = pathutil.rewriteProcSelf(&rw_buf, path_in, r.tgid, r.tid) orelse
-            (if (scoped) null else r.devFd(&rw_buf, path_in, follow)) orelse path_in;
+            (if (scoped) null else try r.devFd(&rw_buf, path_in, follow)) orelse path_in;
 
         var links: usize = 0;
         var cur_bufs: [2][PATH_MAX + 64]u8 = undefined;
@@ -208,14 +208,24 @@ pub const Resolver = struct {
 
     /// /dev/stdout, /dev/fd/N, ...: the program's own fd, if the name is
     /// that link in its root.
-    fn devFd(r: *Resolver, buf: []u8, path: []const u8, follow: bool) ?[]const u8 {
-        const name = pathutil.devFdName(path, follow) orelse return null;
-        const root = r.baseOf(sys.AT_FDCWD, "/", 0) catch return null;
+    fn devFd(r: *Resolver, buf: []u8, path: []const u8, follow: bool) Error!?[]const u8 {
+        var name = pathutil.devFdName(path, follow) orelse return null;
+        const root = try r.baseOf(sys.AT_FDCWD, "/", 0);
         defer sys.close(root);
-        var nb: [16]u8 = undefined;
-        var to: [64]u8 = undefined;
-        const l = sys.readlinkat(root, sys.bufPrintZ(&nb, "{s}", .{name}), &to) catch return null;
-        return pathutil.rewriteDevFd(buf, path, name, l, r.tgid);
+        var cur = path;
+        var hop: [PATH_MAX]u8 = undefined;
+        while (true) {
+            var nb: [16]u8 = undefined;
+            var to: [PATH_MAX]u8 = undefined;
+            const l = sys.readlinkat(root, sys.bufPrintZ(&nb, "{s}", .{name}), &to) catch return switch (sys.last_errno) {
+                // Nothing there, or no link: a path like any other.
+                sys.ENOENT, sys.ENOTDIR, sys.EINVAL => null,
+                else => r.ours(),
+            };
+            if (pathutil.rewriteDevFd(buf, cur, name, l, r.tgid)) |x| return x;
+            cur = pathutil.devFdHop(&hop, name, l) orelse return null;
+            name = "dev/fd";
+        }
     }
 
     /// Where a path starts, opened: the tracee's root, cwd or dirfd. Paths

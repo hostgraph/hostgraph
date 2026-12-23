@@ -1804,6 +1804,8 @@ judge() {
 		jd_group
 	done
 	# Still not read: a conflict in this run, no line (it would stand).
+	# Before the stop: judged after it, if there is one (not a dry run).
+	[ $JW = after ] || { [ $SS_DONE = 2 ] && [ -z "$ES_E" ]; } || JU=
 	for _jo in $JU; do
 		j_$_jo
 		eval "EV_$JKV=\"u|\$JUE_$_jo\""

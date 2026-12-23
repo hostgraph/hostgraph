@@ -64,6 +64,14 @@ pub fn rewriteDevFd(buf: []u8, path: []const u8, name: []const u8, to: []const u
     return std.fmt.bufPrint(buf, "/proc/{d}/fd{s}{s}", .{ tgid, to[self.len..], path[1 + name.len ..] }) catch null;
 }
 
+/// A link of `name` (devFdName) that leads to another of these names:
+/// /dev/stdout -> fd/1 or /dev/fd/1. That path, or null.
+pub fn devFdHop(buf: []u8, name: []const u8, to: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "dev/fd")) return null;
+    const n = if (std.mem.startsWith(u8, to, "/dev/fd/")) to["/dev/fd/".len..] else if (std.mem.startsWith(u8, to, "fd/")) to["fd/".len..] else return null;
+    return std.fmt.bufPrint(buf, "/dev/fd/{s}", .{n}) catch null;
+}
+
 test rewriteDevFd {
     const t = std.testing;
     var b: [64]u8 = undefined;
@@ -75,6 +83,9 @@ test rewriteDevFd {
     try t.expectEqualStrings("/proc/7/fd/1", rewriteDevFd(&b, "/dev/stdout", "dev/stdout", "/proc/self/fd/1", 7).?);
     try t.expect(rewriteDevFd(&b, "/dev/stdout", "dev/stdout", "/tmp/out", 7) == null);
     try t.expect(rewriteDevFd(&b, "/dev/fd/3", "dev/fd", "/proc/self/fdinfo", 7) == null);
+    try t.expectEqualStrings("/dev/fd/1", devFdHop(&b, "dev/stdout", "fd/1").?);
+    try t.expectEqualStrings("/dev/fd/1", devFdHop(&b, "dev/stdout", "/dev/fd/1").?);
+    try t.expect(devFdHop(&b, "dev/stdout", "/tmp/out") == null);
 }
 
 /// Value of a "Key:\tvalue" line in /proc/<pid>/status.

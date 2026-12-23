@@ -657,6 +657,7 @@ done < %s/ctl
             q.say("a later boot")
         if q.pending is not None and mode is not None:
             q.pending = None  # a person gives another mode: allowed
+            by = "bin"  # (rollback.sh by hand leaves no record that it finished it)
             if q.has_cp and q.pending_to1:
                 args += ["--to", "1"]
         if q.pending is not None:  # an interrupted rollback is continued as it was begun

@@ -4620,6 +4620,12 @@ scenarios):
   through the wake that came between the two: `hashpool.zig` loads the word
   first. Not seen in 1000 runs of its test; with 1 ms between the loads the
   old order hangs and the new one does not.
+- **A content that cannot be read says nothing about whose file it is.**
+  The first version of "`--force` overrides an unreadable file" stopped
+  looking there, so a file somebody had put at the session's path was
+  forced away with a bad block in it, and could not even be saved. The step
+  is now evaluated again with only the content unknown
+  (`exec.zig` `evaluateBlind`; `rb-unread` other, move).
 - **`/dev/stdout` is what the program's root says.** In a chroot without
   `/proc` it may be a regular file; taken for the program's descriptor, its
   original was lost (`look-limits`).

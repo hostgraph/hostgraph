@@ -16,6 +16,10 @@
 #         needed for that)
 #   access  the same unattended, for an access file (D17): forced after
 #         the retries
+#   other  what cannot be read is not the session's: its file was
+#         replaced by somebody's, which --force keeps, as if it were read
+#   move  the session's file was moved away again and what stands at its
+#         place cannot be read: nothing to move, not forced either
 #   boot  a rollback a person started, killed after its first step, goes
 #         on at boot: the read is tried again there too
 #   uuid  the filesystem is on two devices with one UUID (the loop device
@@ -23,13 +27,15 @@
 #         the session: still the same files
 #   stat  a crashed session, rollback.sh: `stat` fails once and works
 #         right after: that is not "not found", which would stand
+#   stop  the same before rollback.sh stops what the session left running:
+#         judged after it, no conflict
 source "$E2E/lib.sh"
 setup rb-unread
 PENDING=/var/lib/hostgraph/pending
 command -v dmsetup > /dev/null && command -v filefrag > /dev/null || skip "no dmsetup or filefrag"
 DM=hgt-unread LOOP=
 M=$S/mnt
-CLEANUP_HOOK='umount "$M" 2> /dev/null; dmsetup remove --retry $DM 2> /dev/null; [ -z "$LOOP" ] || losetup -d "$LOOP"; grep -l "^state_dir=$S/" $PENDING/* 2>/dev/null | xargs -r rm -f'
+CLEANUP_HOOK='pkill -f "^sleep 7431$"; umount "$M" 2> /dev/null; dmsetup remove --retry $DM 2> /dev/null; [ -z "$LOOP" ] || losetup -d "$LOOP"; grep -l "^state_dir=$S/" $PENDING/* 2>/dev/null | xargs -r rm -f'
 truncate -s 64M "$S/img"
 mkfs.ext4 -q -F "$S/img"
 LOOP=$(losetup -f --show "$S/img")
@@ -138,6 +144,30 @@ back access
 heal
 echo "access: unattended, an access file is put back all the same"
 
+ended other
+hg -- sh -c "echo 'c session' > $D/c"
+TX=$(hg_newtx)
+echo "somebody's" > "$D/c.new"; mv "$D/c.new" "$D/c"
+broken "$D/c"
+rc=0; rb "$TX" --force > "$S/other.1" 2>&1 || rc=$?
+cat "$S/other.1"
+heal
+[ "$(cat "$D/c")" = "somebody's" ] || die "other: --force took somebody's file away"
+[ $rc = 0 ] || die "other: exit $rc"
+echo "other: not the session's: kept"
+
+ended move
+hg -- sh -c "mv $D/a $D/m; echo 'a new' > $D/a; echo 'b again' > $D/b"
+TX=$(hg_newtx)
+rm "$D/m"
+broken "$D/a"
+rc=0; rb "$TX" --force > "$S/move.1" 2>&1 || rc=$?
+cat "$S/move.1"
+heal
+[ $rc != 1 ] && grep -q "not found at $D/m" "$S/move.1" || die "move: exit $rc, or not said that the file is gone"
+[ "$(cat "$D/a")" = "a new" ] || die "move: a changed"
+echo "move: what is gone cannot be moved back, and nothing stops halfway"
+
 ended boot
 rc=0; rb "$TX" --test-crash-at before-rb-done:0 > "$S/boot.0" 2>&1 || rc=$?
 [ $rc = 137 ] || { cat "$S/boot.0"; die "boot: not killed after its first step (exit $rc)"; }
@@ -180,6 +210,27 @@ rc=0; PATH=$S/bin:$PATH sh "$STATE/tx/$TX/rollback.sh" > "$S/stat.2" 2>&1 || rc=
 cat "$S/stat.2"
 [ $rc = 0 ] || die "stat: readable again: exit $rc"
 back stat
+# stop: `st` fails twice (the group, then a alone), never again.
+D=$M/stop; STATE=$S/state/stop; export STATE
+mkdir -p "$D"; echo "a before" > "$D/a"; echo "b before" > "$D/b"
+"$HG_BIN" trace --state-dir "$STATE" -- sh -c "echo 'a session' > $D/a; echo 'b session' > $D/b; sleep 7431 & sleep 1 && sleep 3" > "$S/stop.trace" 2>&1 &
+sup=$!
+tn=0; until grep -q '"argv":\["sleep","3"' "$STATE"/tx/*/events.jsonl 2> /dev/null; do tn=$((tn + 1)); [ $tn -lt 100 ] || die "stop: no session"; sleep 0.1; done
+kill -9 $sup; wait $sup 2> /dev/null || true; sleep 4
+TX=$(hg_newtx)
+rb "$TX" --script > /dev/null || die "stop: --script"
+cat > "$S/bin/stat" <<EOF
+#!/bin/sh
+case "\$*" in *"-c %i "*) ;; *"$D/a"*) n=\$(cat "$S/n" 2> /dev/null || echo 0)
+    [ \$n -ge 2 ] || { echo \$((n + 1)) > "$S/n"; echo "stat: cannot statx '$D/a': Input/output error" >&2; exit 1; } ;; esac
+exec $(command -v stat) "\$@"
+EOF
+rc=0; PATH=$S/bin:$PATH sh "$STATE/tx/$TX/rollback.sh" > "$S/stop.1" 2>&1 || rc=$?
+cat "$S/stop.1"
+[ "$(cat "$S/n")" = 2 ] || die "stop: stat did not fail as the test wants"
+[ $rc = 0 ] || die "stop: exit $rc: a read that failed before the stop is held against the file after it"
+back stop
+echo "stop: judged again after the stop"
 # Only "No such file" is absent, whatever [ -e ] says.
 ln -s loop "$S/loop"
 for f in st_errno unreadable; do sed -n "/^$f() {/,/^}/p" "$STATE/tx/$TX/rollback.sh"; done > "$S/fn"

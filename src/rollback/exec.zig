@@ -279,6 +279,8 @@ pub const Run = struct {
     /// judged (id -> errno): nothing is known about them, so a conflict in
     /// this run and no line in the file.
     unread: std.StringHashMapUnmanaged(u16) = .empty,
+    /// Looks go on without a content that cannot be read (evaluateBlind).
+    blind: bool = false,
     /// The conflict for a change after E ("changed after the session's
     /// end (TS: what set it)").
     end_conflict: []const u8 = "changed after the session's end",
@@ -640,7 +642,7 @@ pub const Run = struct {
             .absent => return .absent,
             .virt => |o| return .{ .virt = o },
             .live => |lp| {
-                const st = try r.host.lookup(lp, full) orelse return .absent;
+                const st = try (if (full and r.blind) r.host.lookupForced(lp) else r.host.lookup(lp, full)) orelse return .absent;
                 return .{ .live = .{ .st = st, .path = lp } };
             },
         }
@@ -1131,8 +1133,30 @@ pub const Run = struct {
         if (s.refused) |why| return conflict(why, false);
         while (true) return r.evaluateInner(i, s) catch |e| switch (e) {
             error.Symlink => conflict("a directory on the path is now a symlink", false),
-            error.Unreadable => if (r.host.again()) continue else conflict(try std.fmt.allocPrint(r.a, "cannot examine{s} (errno {d})", .{ if (r.host.content) " its content" else "", r.host.errno }), r.host.content),
+            error.Unreadable => if (r.host.again()) continue else if (r.host.content) return r.evaluateBlind(i, s) else conflict(try std.fmt.allocPrint(r.a, "cannot examine (errno {d})", .{r.host.errno}), false),
             else => return e,
+        };
+    }
+
+    /// A file on the way whose metadata can be read and whose content
+    /// cannot: everything else decides as always (is it the session's
+    /// object at all, is what the step moves still there), its content
+    /// counts as changed. So never a step that just runs, and one that can
+    /// be forced only where a changed file could be.
+    fn evaluateBlind(r: *Run, i: usize, s: Step) Error!Verdict {
+        const e = r.host.errno;
+        const why = try std.fmt.allocPrint(r.a, "cannot examine its content (errno {d})", .{e});
+        r.blind = true;
+        defer r.blind = false;
+        const v = r.evaluateInner(i, s) catch |x| return switch (x) {
+            error.Symlink => conflict("a directory on the path is now a symlink", false),
+            error.Unreadable => conflict(try std.fmt.allocPrint(r.a, "cannot examine (errno {d})", .{r.host.errno}), false),
+            else => x,
+        };
+        return switch (v) {
+            .ready => conflict(why, true),
+            .conflict => |c| if (c.forceable) conflict(why, true) else v,
+            else => v,
         };
     }
 
