@@ -46,6 +46,8 @@ pub const State = struct {
     link: ?[]const u8 = null,
     /// Regular files up to the hash limit.
     sha256: ?[64]u8 = null,
+    /// Its content could not be read (lookupForced).
+    unread: bool = false,
     /// null: unreadable.
     xattrs: ?[]const event.Xattr = null,
     flags: ?u32 = null,
@@ -178,7 +180,19 @@ pub const Host = struct {
     pub fn lookupForced(h: *Host, path: []const u8) Error!?State {
         const fd = try h.openPath(path) orelse return null;
         defer sys.close(fd);
-        return h.stateOf(fd, path, true) catch |e| if (e == error.Unreadable and h.content) try h.stateMeta(fd, path) else return e;
+        return h.stateOf(fd, path, true) catch |e| {
+            if (e != error.Unreadable or !h.content) return e;
+            var st = try h.stateMeta(fd, path);
+            st.unread = true;
+            return st;
+        };
+    }
+
+    /// `lookup` in full without the content.
+    pub fn lookupMeta(h: *Host, path: []const u8) Error!?State {
+        const fd = try h.openPath(path) orelse return null;
+        defer sys.close(fd);
+        return try h.stateMeta(fd, path);
     }
 
     /// Metadata with xattrs and flags, without the content hash
@@ -378,6 +392,9 @@ pub fn differs(a: std.mem.Allocator, st: *const State, rec: Value, mtime: bool) 
     return differsExcept(a, st, rec, mtime, 0);
 }
 
+/// All that differs is a content that cannot be read (`State.unread`).
+pub const UNREAD = "content (cannot be read)";
+
 /// `differs`, not comparing the inode flags in `ignore_flags`.
 pub fn differsExcept(a: std.mem.Allocator, st: *const State, rec: Value, mtime: bool, ignore_flags: u32) ?[]const u8 {
     const kind = Value.str(rec.get("kind")) orelse "file";
@@ -385,7 +402,10 @@ pub fn differsExcept(a: std.mem.Allocator, st: *const State, rec: Value, mtime: 
     if (st.kind != .symlink) if (Value.int(rec.get("mode"))) |m| if (m != st.mode) return "mode";
     if (Value.int(rec.get("uid"))) |u| if (u != st.uid) return "owner";
     if (Value.int(rec.get("gid"))) |g| if (g != st.gid) return "group";
-    if (Value.str(rec.get("sha256"))) |h| {
+    if (st.unread) {
+        // UNREAD, last: nothing else differs.
+        if (Value.int(rec.get("size"))) |sz| if (sz != st.size) return "size";
+    } else if (Value.str(rec.get("sha256"))) |h| {
         const have = st.sha256 orelse return "content (not hashed)";
         if (!std.mem.eql(u8, h, &have)) return "content";
     } else if (st.kind == .file) if (Value.int(rec.get("size"))) |sz| {
@@ -416,6 +436,7 @@ pub fn differsExcept(a: std.mem.Allocator, st: *const State, rec: Value, mtime: 
         var tb: [32]u8 = undefined;
         if (!std.mem.eql(u8, m, st.mtime.format(&tb))) return "mtime";
     };
+    if (st.unread) return UNREAD;
     return null;
 }
 

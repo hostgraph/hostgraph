@@ -4625,7 +4625,9 @@ scenarios):
   looking there, so a file somebody had put at the session's path was
   forced away with a bad block in it, and could not even be saved. The step
   is now evaluated again with only the content unknown
-  (`exec.zig` `evaluateBlind`; `rb-unread` other, move).
+  (`exec.zig` `evaluateBlind`; `rb-unread` other, move). Where only the
+  content could tell a copy of the session's file from somebody's, a
+  remove is a conflict that says so, never "done" (`rb-unread` copy).
 - **`/dev/stdout` is what the program's root says.** In a chroot without
   `/proc` it may be a regular file; taken for the program's descriptor, its
   original was lost (`look-limits`).

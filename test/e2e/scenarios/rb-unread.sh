@@ -155,6 +155,18 @@ heal
 [ "$(cat "$D/c")" = "somebody's" ] || die "other: --force took somebody's file away"
 [ $rc = 0 ] || die "other: exit $rc"
 echo "other: not the session's: kept"
+# The same with a copy of the session's file: what it is cannot be told.
+ended copy
+hg -- sh -c "echo 'c session' > $D/c"
+TX=$(hg_newtx)
+cp -p "$D/c" "$D/c.new"; mv "$D/c.new" "$D/c"
+broken "$D/c"
+rc=0; rb "$TX" --force > "$S/copy.1" 2>&1 || rc=$?
+cat "$S/copy.1"
+heal
+[ "$(cat "$D/c")" = "c session" ] || die "copy: taken away"
+[ $rc != 0 ] && [ $rc != 1 ] && grep -q "whether it is a copy of the session's is not known" "$S/copy.1" || die "copy: exit $rc, and not said that nobody can tell"
+echo "copy: not known what it is: kept, and said"
 
 ended move
 hg -- sh -c "mv $D/a $D/m; echo 'a new' > $D/a; echo 'b again' > $D/b"

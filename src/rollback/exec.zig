@@ -848,7 +848,7 @@ pub const Run = struct {
     /// The i/a bits of a live object (statx, else its flags).
     fn iaOf(r: *Run, x: anytype) Error!u32 {
         if (x.st.iaBits()) |b| return b;
-        const st = try r.host.lookup(x.path, true) orelse return 0;
+        const st = try r.host.lookupMeta(x.path) orelse return 0;
         return (st.flags orelse 0) & FL_IA;
     }
 
@@ -1156,8 +1156,18 @@ pub const Run = struct {
         return switch (v) {
             .ready => conflict(why, true),
             .conflict => |c| if (c.forceable) conflict(why, true) else v,
-            else => v,
+            .done => if (try r.maybeCopy(i, s)) conflict(try std.fmt.allocPrint(r.a, "another file is there now and its content cannot be read (errno {d}): whether it is a copy of the session's is not known (kept)", .{e}), false) else v,
         };
+    }
+
+    /// Blind: a remove found another file at its path, in everything but
+    /// the content what the session left or the original was.
+    fn maybeCopy(r: *Run, i: usize, s: Step) Error!bool {
+        if (s.kind != .remove and s.kind != .unlink) return false;
+        const l = r.look(s.path, true) catch |x| return if (x == error.OutOfMemory) x else false;
+        if (l != .live or !l.live.st.unread or r.holds(l, s.obj) or r.laterPutHolds(i, l, s.path)) return false;
+        for ([_]?[]const u8{ r.vsFinal(l, s.obj), r.vsOriginal(l, s.obj) }) |d| if (d) |x| if (std.mem.eql(u8, x, live.UNREAD)) return true;
+        return false;
     }
 
     /// The early part's deadline, before any step runs.
