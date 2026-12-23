@@ -2,9 +2,8 @@
 
 ## Phase
 
-Phase 3: steps 1–6 are done and accepted. Step 7 is done; the runs that
-close it wait for the maintainer's word. Step 8 is prepared and rehearsed,
-no run has cut SSH yet.
+Phase 3: steps 1–7 are done and accepted. Step 8 (the 3a Goal) is done on
+hg-deb13; the other targets wait for the maintainer's go.
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -61,8 +60,9 @@ where it is. This clone has no remote: never add one or push.
   with them every `rb-*` and `try-*` scenario and the crash test's variants
   `CRASH_TO=1` and `CRASH_MAXCOPY=1048576`, 256 crashes, none failed. The
   unit tests at every commit.
-- Step 8's four runs as rehearsals and its safety net at a real boot, on
-  hg-deb13, SSH never cut (`docs/notes.md` -> Step 8).
+- **The 3a Goal over a real SSH connection, on hg-deb13**: expire, confirm,
+  reboot, silent, each OK without its safety net; the net alone at a real
+  boot (`docs/notes.md` -> Step 8; `docs/phases/step-8-transcript.txt`).
 
 ## Does not work
 
@@ -97,19 +97,19 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-Nothing. Not run with the present `src/`: the full matrix (due at the end
-of 3a). Never run: step 8's runs that cut SSH, the no-IPv6 boot, and the
-net healing a real lockout.
+Before the rest of step 8: `/code-review high` on the changes since
+09fdb80, then the full matrix. Never run: step 8 on hg-sandbox and hg-u24
+(6.8, 5.15), the no-IPv6 boot, the net healing a real lockout.
 
 ## Next
 
-1. Step 8 (the 3a Goal, risky), only with the maintainer's own go, one per
-   run and machine, at a time they name: `test/goal/try-lockout.sh`, its net
-   `test/goal/healnet.sh`; first expire on hg-deb13. What each run cuts and
-   what brings SSH back: `docs/phases/phase-3.md` -> step 8, The scripts.
-   The no-IPv6 boot (`test/goal/noipv6.sh hg-u24 show` prints the diff of
-   grub.cfg) has a go of its own.
-2. Step 9 (docs for 3a), the full matrix, then part 3b.
+1. Step 8 on hg-sandbox and hg-u24 (both kernels), only with the
+   maintainer's own go, one per run and machine, at a time they name:
+   `test/goal/try-lockout.sh`, its net `test/goal/healnet.sh`. What each run
+   cuts and what brings SSH back: `docs/phases/phase-3.md` -> step 8, The
+   scripts. The no-IPv6 boot (`test/goal/noipv6.sh hg-u24 show` prints the
+   diff of grub.cfg) has a go of its own.
+2. Step 9 (docs for 3a), then part 3b.
 
 A new finding is fixed only if it overwrites somebody's data, loses an
 original without saying so, or stops the automatic rollback; anything else
@@ -117,7 +117,7 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
-- Step 8: when, and the go for the first run (expire, hg-deb13).
+- Step 8 on hg-sandbox and hg-u24, and the no-IPv6 boot: when, and the go.
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.

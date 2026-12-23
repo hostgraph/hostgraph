@@ -4740,396 +4740,47 @@ units and network objects (set aside as before: 15 directories' times
 without a `final`), with at most one reboot asked for. Not run:
 `CRASH_STEP7`'s modes with `CRASH_MAXCOPY`.
 
-### Step 8: the rehearsals and the safety net at a real boot
+### Step 8: the 3a Goal on hg-deb13
 
-On hg-deb13 at dc28793, 2026-12-23 22:01-22:39 UTC (24 December, 00:01-00:39
-Helsinki), SSH never cut. Addresses are replaced by ADDRESS.
+At dc28793, 2026-12-23 22:01-23:02 UTC (24 December, 00:01-01:02 Helsinki).
+Raw output: `docs/phases/step-8-transcript.txt`. All four runs of
+`test/goal/try-lockout.sh` ended OK, the net fired in none:
 
-- `REHEARSAL=1`, all four runs: OK, the net did not fire and was disarmed.
-  `reboot`: the early part rolled back and asked for its reboot before sshd
-  started, so SSH came back in the second boot, 28 s after the session's
-  command. `silent`: with no cut the loss is the idle limit (5 min).
-- `test/goal/healnet.sh` by hand, without a session: ufw enabled with
-  22/tcp allowed, the reboot 10 s before AT. AT passed 3 s after the new
-  kernel's first line; the timers started 1 s after AT and the first stage
-  fired at once (`Persistent=true`). ufw's files, the rules and its nine
-  kernel parameters as before. The second stage rebooted once, at AT + 5 min;
-  no other boot in the 10 min after it, no timer left. After `disarm`: no
-  unit, stamp or directory.
-- Not shown by this: the net healing a real lockout (SSH was allowed all
-  the time), a power cycle instead of `systemctl reboot`, and the net firing
-  while a boot rollback runs.
+| Run | SSH was cut | The rollback's first change | What brought SSH back | Nine kernel parameters |
+|---|---|---|---|---|
+| expire | 186 s (new connections) | 0.17 s after the deadline | the `try`'s own rollback, by its watcher | as before |
+| confirm | not | none by itself: the state stayed 85 s past the deadline; then by hand | - | as before |
+| reboot | 31 s, the reboots included | not the deadline: the first boot, 1.3 s after its kernel started, 2 min 47 s before the deadline would have come | the boot units; sshd ran in the second boot | as before |
+| silent | 274 s (every connection) | 0.05 s after the deadline (the session's processes stopped), the firewall 0.26 s | the `try`'s own rollback, by its watcher | as before |
 
-The rehearsals (without the first connection's transcript):
+- The times of a cut are measured by a login every 5 s, from the session's
+  command.
+- `silent`: the loss was seen by unacknowledged output, 93.5 s after the
+  last acknowledgement; keepalive and the idle limit (5 min) were not
+  needed.
+- `reboot`: the early part put six objects back and asked for one reboot
+  before sshd started; the second boot changed nothing and ended the
+  rollback. ufw loaded the restored files in both.
+- The nine kernel parameters are those named in `/etc/ufw/sysctl.conf`,
+  compared by hand with their values before the first run. `ufw enable` had
+  changed four of them (`accept_redirects`, 1 -> 0). The script's end check
+  does not look at them.
 
-```
-22:01:19  == hg-deb13: expire (rehearsal: nothing is cut)
-kernel 6.12.118+deb13-cloud-amd64; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 9cf2303f4ef2c90c
-no ufw rule for SSH
-boot 3dc8dcb9-84af-447d-b950-bd9aaf920100
-safety net: hg-goal-net.timer at 22:10:20 UTC
-safety net: hg-goal-net-reboot.timer at 22:15:20 UTC
-22:01:22  == first connection: hostgraph try --confirm 3m
-22:01:24  == in the session: mkdir -p /etc/hostgraph-test && date > /etc/hostgraph-test/goal-try    # rehearsal
-22:01:30  == a new connection from the driver (must work)
-22:01:31    [ok] connected
-22:04:33  == the machine now
-the firewall's files are as before
-Status: inactive
-nft ruleset as before
-the safety net did not fire
-kernel 6.12.118+deb13-cloud-amd64
-kind=expired
-ts=2026-12-23T22:04:29.863Z
-by=watcher
-pid=13048
-start_ticks=254883
-boot=3dc8dcb9-84af-447d-b950-bd9aaf920100
-{"v":1,"seq":0,"ts":"2026-12-23T22:01:22.960Z","type":"armed","confirm_ms":180000,"idle_ms":1800000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":2548751347766,"tty":"/dev/pts/0","unit":"hostgraph-try-408f5e.service","login":{"pid":13016,"start_ticks":254759,"inode":30476,"peer":"ADDRESS port 45470"}}
-{"v":1,"seq":3,"ts":"2026-12-23T22:01:23.071Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
-{"v":1,"seq":4,"ts":"2026-12-23T22:01:23.075Z","type":"watcher","pid":13048,"n":0}
-{"v":1,"seq":5,"ts":"2026-12-23T22:01:29.861Z","type":"root_exit","boot_ns":2555652147372,"status":0}
-{"v":1,"seq":6,"ts":"2026-12-23T22:01:29.865Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
-{"v":1,"seq":7,"ts":"2026-12-23T22:01:29.869Z","type":"clock","source":"exit","start_boot_ns":2555652147372,"deadline_boot_ns":2735652147372,"now_boot_ns":2555652229973}
-{"v":1,"seq":32,"ts":"2026-12-23T22:03:29.862Z","type":"warned","deadline_boot_ns":2735652147372}
-{"v":1,"seq":45,"ts":"2026-12-23T22:04:29.872Z","type":"expired"}
-{"v":1,"seq":46,"ts":"2026-12-23T22:04:30.383Z","type":"rolled_back","exit_code":0}
-ID      STARTED               USER  KIND     STATUS                STEPS CHANGES
-20f784  2026-12-23 22:04 UTC  root  rollback finished                  3       3  rollback 408f5e
-408f5e  2026-12-23 22:01 UTC  root  try      rolled back (expired)     2       3
-f59f37  2026-12-13 22:33 UTC  root  shell    finished                  1       1
-d20762  2026-12-13 15:35 UTC  root  rollback finished               3477    3083  rollback 3ec905
-3ec905  2026-12-13 15:34 UTC  root  trace    rolled back               4    3093
-session  20261223T220122.944Z-408f5e  try, finished (exit), status 0
-user     root
-host     hg-deb13, …, kernel 6.12.118+deb13-cloud-amd64
-command  bash --rcfile …/shellrc -i
-started  2026-12-23 22:01:22 UTC, ran 7.0s
-changes  3 paths in 2 steps, 0 originals saved
-lines    counted against the files now (edited later: changed after the session)
+Before them, with SSH never cut:
 
-system
-  +  /etc/hostgraph-test  new dir
-  +  /etc/hostgraph-test/goal-try  new (missing now)
+- `REHEARSAL=1`, the same four runs: OK, the net did not fire. `reboot`: SSH
+  back in the second boot, 28 s after the command. `silent`: with no cut the
+  loss is the idle limit.
+- The net alone (`test/goal/healnet.sh`), by hand: ufw enabled with 22/tcp
+  allowed, the reboot 10 s before AT. AT passed 3 s after the new kernel's
+  start; the timers started 1 s after AT and the first stage fired at once
+  (`Persistent=true`). ufw's files, the rules and its kernel parameters as
+  before. The second stage rebooted once, at AT + 5 min; no other boot in the
+  10 min after it, no timer left; after `disarm` no unit, stamp or directory.
 
-(hidden: 1 shell-history; --all shows them)
-+ new  M changed  - removed  R renamed  ! original not saved  x denied
-rolled back by 20261223T220429.926Z-20f784 (hostgraph show 20f784)
-try: expired (the deadline passed) at 2026-12-23T22:04:29.863Z by watcher
-22:04:36  == safety net disarmed
-22:04:36  3a Goal, hg-deb13, expire (rehearsal): OK
-
-22:04:36  == hg-deb13: confirm (rehearsal: nothing is cut)
-kernel 6.12.118+deb13-cloud-amd64; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 9cf2303f4ef2c90c
-no ufw rule for SSH
-boot 3dc8dcb9-84af-447d-b950-bd9aaf920100
-safety net: hg-goal-net.timer at 22:13:36 UTC
-safety net: hg-goal-net-reboot.timer at 22:18:36 UTC
-22:04:39  == first connection: hostgraph try --confirm 3m
-22:04:41  == in the session: mkdir -p /etc/hostgraph-test && date > /etc/hostgraph-test/goal-try    # rehearsal
-22:04:47  == a new connection from the driver (must work)
-22:04:47    [ok] connected
-hostgraph: checks: ssh, units: passed.
-hostgraph: confirmed e63178 (from ADDRESS, sshd-session pid 14282, newer than the last change: step 1, create at 22:04:41 UTC): it will not be rolled back
-22:04:47  == past the deadline: the state must stay
-ID      STARTED               USER  KIND     STATUS                STEPS CHANGES
-e63178  2026-12-23 22:04 UTC  root  try      finished (confirmed)      2       3
-20f784  2026-12-23 22:04 UTC  root  rollback finished                  3       3  rollback 408f5e
-408f5e  2026-12-23 22:01 UTC  root  try      rolled back (expired)     2       3
-f59f37  2026-12-13 22:33 UTC  root  shell    finished                  1       1
-22:09:12    [ok] confirmed, not rolled back
-22:09:12  == the rollback by hand
-rolling back e63178 (try, root, started 2026-12-23 22:04:39 UTC): 3 actions
-rolled back e63178: 3 steps done, 0 already done, 0 skipped, 0 failed; 3 paths verified
-rollback transaction 20261223T220912.428Z-9cbe60 (hostgraph show 9cbe60)
-22:09:12  == the machine now
-the firewall's files are as before
-Status: inactive
-nft ruleset as before
-the safety net did not fire
-kernel 6.12.118+deb13-cloud-amd64
-kind=confirmed
-ts=2026-12-23T22:04:47.593Z
-by=confirm
-pid=14293
-start_ticks=275327
-boot=3dc8dcb9-84af-447d-b950-bd9aaf920100
-{"v":1,"seq":0,"ts":"2026-12-23T22:04:39.172Z","type":"armed","confirm_ms":180000,"idle_ms":1800000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":2744962875635,"tty":"/dev/pts/0","unit":"hostgraph-try-e63178.service","login":{"pid":14199,"start_ticks":274383,"inode":35687,"peer":"ADDRESS port 47026"}}
-{"v":1,"seq":3,"ts":"2026-12-23T22:04:39.275Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
-{"v":1,"seq":4,"ts":"2026-12-23T22:04:39.278Z","type":"watcher","pid":14228,"n":0}
-{"v":1,"seq":5,"ts":"2026-12-23T22:04:46.099Z","type":"root_exit","boot_ns":2751890134166,"status":0}
-{"v":1,"seq":6,"ts":"2026-12-23T22:04:46.104Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
-{"v":1,"seq":7,"ts":"2026-12-23T22:04:46.108Z","type":"clock","source":"exit","start_boot_ns":2751890134166,"deadline_boot_ns":2931890134166,"now_boot_ns":2751890212987}
-{"v":1,"seq":12,"ts":"2026-12-23T22:04:47.601Z","type":"confirmed","kind":"new","address":"ADDRESS","process":{"pid":14282,"comm":"sshd-session","start_boot_ns":2753100000000},"change":{"seq":7,"step":1,"op":"create","what":"/etc/hostgraph-test/goal-try","ts":"2026-12-23T22:04:41.117Z"},"ended_running":false,"uid":0}
-ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
-9cbe60  2026-12-23 22:09 UTC  root  rollback finished                    3       3  rollback e63178
-e63178  2026-12-23 22:04 UTC  root  try      rolled back (confirmed)     2
-20f784  2026-12-23 22:04 UTC  root  rollback finished                    3       3  rollback 408f5e
-408f5e  2026-12-23 22:01 UTC  root  try      rolled back (expired)       2
-f59f37  2026-12-13 22:33 UTC  root  shell    finished                    1
-session  20261223T220439.159Z-e63178  try, finished (exit), status 0
-user     root
-host     hg-deb13, …, kernel 6.12.118+deb13-cloud-amd64
-command  bash --rcfile …/shellrc -i
-started  2026-12-23 22:04:39 UTC, ran 7.0s
-changes  3 paths in 2 steps, 0 originals saved
-lines    counted against the files now (edited later: changed after the session)
-
-system
-  +  /etc/hostgraph-test  new dir
-  +  /etc/hostgraph-test/goal-try  new (missing now)
-
-(hidden: 1 shell-history; --all shows them)
-+ new  M changed  - removed  R renamed  ! original not saved  x denied
-rolled back by 20261223T220912.428Z-9cbe60 (hostgraph show 9cbe60)
-try: confirmed at 2026-12-23T22:04:47.593Z by confirm
-22:09:15  == safety net disarmed
-22:09:15  3a Goal, hg-deb13, confirm (rehearsal): OK
-
-22:09:15  == hg-deb13: silent (rehearsal: nothing is cut)
-kernel 6.12.118+deb13-cloud-amd64; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 9cf2303f4ef2c90c
-no ufw rule for SSH
-boot 3dc8dcb9-84af-447d-b950-bd9aaf920100
-safety net: hg-goal-net.timer at 22:23:15 UTC
-safety net: hg-goal-net-reboot.timer at 22:28:15 UTC
-22:09:18  == first connection: hostgraph try --confirm 3m --idle 5m
-22:09:20  == in the session: mkdir -p /etc/hostgraph-test && date > /etc/hostgraph-test/goal-try    # rehearsal
-22:09:25  == a new connection from the driver (must work)
-22:09:25    [ok] connected
-22:17:24  == the machine now
-the firewall's files are as before
-Status: inactive
-nft ruleset as before
-the safety net did not fire
-kernel 6.12.118+deb13-cloud-amd64
-kind=expired
-ts=2026-12-23T22:17:20.223Z
-by=watcher
-pid=14733
-start_ticks=302413
-boot=3dc8dcb9-84af-447d-b950-bd9aaf920100
-{"v":1,"seq":5,"ts":"2026-12-23T22:14:20.211Z","type":"loss","signal":"idle"}
-{"v":1,"seq":0,"ts":"2026-12-23T22:09:18.267Z","type":"armed","confirm_ms":180000,"idle_ms":300000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":3024058670860,"tty":"/dev/pts/0","unit":"hostgraph-try-b41326.service","login":{"pid":14704,"start_ticks":302292,"inode":39640,"peer":"ADDRESS port 59360"}}
-{"v":1,"seq":3,"ts":"2026-12-23T22:09:18.379Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
-{"v":1,"seq":4,"ts":"2026-12-23T22:09:18.383Z","type":"watcher","pid":14733,"n":0}
-{"v":1,"seq":5,"ts":"2026-12-23T22:14:20.211Z","type":"loss","signal":"idle"}
-{"v":1,"seq":6,"ts":"2026-12-23T22:14:20.215Z","type":"clock","source":"loss","start_boot_ns":3326002452578,"deadline_boot_ns":3506002452578,"now_boot_ns":3326002452578,"signal":"idle"}
-{"v":1,"seq":7,"ts":"2026-12-23T22:16:20.221Z","type":"warned","deadline_boot_ns":3506002452578}
-{"v":1,"seq":8,"ts":"2026-12-23T22:17:20.230Z","type":"expired"}
-{"v":1,"seq":9,"ts":"2026-12-23T22:17:20.291Z","type":"root_exit","boot_ns":3506081873550,"status":129}
-{"v":1,"seq":10,"ts":"2026-12-23T22:17:20.882Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
-{"v":1,"seq":11,"ts":"2026-12-23T22:17:20.885Z","type":"rolled_back","exit_code":0}
-ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
-15e1c3  2026-12-23 22:17 UTC  root  rollback finished                    3       3  rollback b41326
-b41326  2026-12-23 22:09 UTC  root  try      rolled back (expired)       2
-9cbe60  2026-12-23 22:09 UTC  root  rollback finished                    3       3  rollback e63178
-e63178  2026-12-23 22:04 UTC  root  try      rolled back (confirmed)     2
-20f784  2026-12-23 22:04 UTC  root  rollback finished                    3       3  rollback 408f5e
-session  20261223T220918.253Z-b41326  try, finished (stopped), status 129
-user     root
-host     hg-deb13, …, kernel 6.12.118+deb13-cloud-amd64
-command  bash --rcfile …/shellrc -i
-started  2026-12-23 22:09:18 UTC, ran 8m02s
-changes  3 paths in 2 steps, 0 originals saved
-lines    counted against the files now (edited later: changed after the session)
-
-system
-  +  /etc/hostgraph-test  new dir
-  +  /etc/hostgraph-test/goal-try  new (missing now)
-
-(hidden: 1 shell-history; --all shows them)
-+ new  M changed  - removed  R renamed  ! original not saved  x denied
-rolled back by 20261223T221720.268Z-15e1c3 (hostgraph show 15e1c3)
-try: expired (the deadline passed) at 2026-12-23T22:17:20.223Z by watcher
-[?2004hG# 22:17:26  == safety net disarmed
-22:17:26  3a Goal, hg-deb13, silent (rehearsal): OK
-
-22:17:26  == hg-deb13: reboot (rehearsal: nothing is cut)
-kernel 6.12.118+deb13-cloud-amd64; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 9cf2303f4ef2c90c
-no ufw rule for SSH
-boot 3dc8dcb9-84af-447d-b950-bd9aaf920100
-safety net: hg-goal-net.timer at 22:26:27 UTC
-safety net: hg-goal-net-reboot.timer at 22:31:27 UTC
-22:17:29  == first connection: hostgraph try --confirm 3m
-22:17:31  == in the session: mkdir -p /etc/hostgraph-test && date > /etc/hostgraph-test/goal-try    # rehearsal
-22:17:37  == a new connection from the driver (must work)
-22:17:37    [ok] connected
-22:17:37  == systemctl reboot over the first connection, inside the window
-22:17:47    SSH does not work: ssh: connect to host ADDRESS port 22: Connection timed out
- (16 s after the command)
-22:17:59    SSH works (28 s after the command)
-22:17:59  == the machine now
-the firewall's files are as before
-Status: inactive
-nft ruleset as before
-the safety net did not fire
-kernel 6.12.118+deb13-cloud-amd64
-kind=expired
-ts=2026-12-23T22:17:45.165Z
-by=recover (boot)
-pid=564
-start_ticks=437
-boot=0e3156c8-5e3b-4cd5-8e16-e410bae38247
-{"v":1,"seq":0,"ts":"2026-12-23T22:17:29.276Z","type":"armed","confirm_ms":180000,"idle_ms":1800000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":3515067334411,"tty":"/dev/pts/0","unit":"hostgraph-try-43ce6d.service","login":{"pid":16892,"start_ticks":351394,"inode":52574,"peer":"ADDRESS port 51990"}}
-{"v":1,"seq":3,"ts":"2026-12-23T22:17:29.390Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
-{"v":1,"seq":4,"ts":"2026-12-23T22:17:29.394Z","type":"watcher","pid":16921,"n":0}
-{"v":1,"seq":5,"ts":"2026-12-23T22:17:36.210Z","type":"root_exit","boot_ns":3522001395626,"status":0}
-{"v":1,"seq":6,"ts":"2026-12-23T22:17:36.214Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
-{"v":1,"seq":7,"ts":"2026-12-23T22:17:36.217Z","type":"clock","source":"exit","start_boot_ns":3522001395626,"deadline_boot_ns":3702001395626,"now_boot_ns":3522001475466}
-{"v":1,"seq":10,"ts":"2026-12-23T22:17:45.177Z","type":"expired","by":"recover (boot)","why":"armed in an earlier boot, not confirmed"}
-{"v":1,"seq":11,"ts":"2026-12-23T22:17:54.584Z","type":"rolled_back","exit_code":0,"by":"recover","rollback":"20261223T221745.185Z-62a1aa"}
-ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
-62a1aa  2026-12-23 22:17 UTC  root  rollback finished                    3       3  rollback 43ce6d
-43ce6d  2026-12-23 22:17 UTC  root  try      rolled back (expired)       2
-15e1c3  2026-12-23 22:17 UTC  root  rollback finished                    3       3  rollback b41326
-b41326  2026-12-23 22:09 UTC  root  try      rolled back (expired)       2
-9cbe60  2026-12-23 22:09 UTC  root  rollback finished                    3       3  rollback e63178
-session  20261223T221729.264Z-43ce6d  try, finished (exit), status 0
-user     root
-host     hg-deb13, …, kernel 6.12.118+deb13-cloud-amd64
-command  bash --rcfile …/shellrc -i
-started  2026-12-23 22:17:29 UTC, ran 7.0s
-changes  3 paths in 2 steps, 0 originals saved
-lines    counted against the files now (edited later: changed after the session)
-
-system
-  +  /etc/hostgraph-test  new dir
-  +  /etc/hostgraph-test/goal-try  new (missing now)
-
-(hidden: 1 shell-history; --all shows them)
-+ new  M changed  - removed  R renamed  ! original not saved  x denied
-rolled back by 20261223T221745.185Z-62a1aa (hostgraph show 62a1aa)
-try: expired (the deadline passed) at 2026-12-23T22:17:45.165Z by recover (boot)
-22:18:00  (the first connection is gone)
-22:18:01  == safety net disarmed
-22:18:01  3a Goal, hg-deb13, reboot (rehearsal): OK
-```
-
-The net:
-
-```
-86
-boot 098b27f1-3be4-4b90-bfe4-017b61587fd0
-22:18:49  == arm, AT 22:23:49
-safety net: hg-goal-net.timer at 22:23:49 UTC
-safety net: hg-goal-net-reboot.timer at 22:28:49 UTC
-NEXT                            LEFT LAST PASSED UNIT                     ACTIVATES
-Wed 2026-12-23 22:23:49 UTC 4min 58s -         - hg-goal-net.timer        hg-goal-net.service
-Wed 2026-12-23 22:28:49 UTC     9min -         - hg-goal-net-reboot.timer hg-goal-net-reboot.service
-
-2 timers listed.
-22:18:50  == ufw allow 22/tcp && ufw default deny incoming && ufw --force enable
-Rules updated
-Rules updated (v6)
-Default incoming policy changed to 'deny'
-(be sure to update your rules accordingly)
-Firewall is active and enabled on system startup
-22:18:51  == a new connection
-connected
-Status: active
-Logging: on (low)
-Default: deny (incoming), allow (outgoing), disabled (routed)
-New profiles: skip
-
-To                         Action      From
---                         ------      ----
-22/tcp                     ALLOW IN    Anywhere
-22/tcp (v6)                ALLOW IN    Anywhere (v6)
-
-ENABLED=yes
--P INPUT DROP
-# Warning: table ip filter is managed by iptables-nft, do not touch!
-# Warning: table ip6 filter is managed by iptables-nft, do not touch!
-nft lines 387
-22:18:52  SSH works with ufw active
-22:18:52  == reboot 10 s before AT
-22:23:39.277299683 reboot
-22:23:51  == after the boot, before the second stage
-22:23:51
-boot 342a7a96-ce11-4c74-bb94-058ebe502e1e
-fired:
-2026-12-23T22:23:50Z heal
-heal.log:
-2026-12-23T22:23:50Z heal
-2026-12-23T22:23:50Z heal done
-Dec 23 22:23:39.953371 hg-deb13 systemd-journald[371]: Journal stopped
-Dec 23 22:23:45.992826 hg-deb13 kernel: Linux version 6.12.118+deb13-cloud-amd64 (debian-kernel@lists.debian.org) (x86_64-lin
-Dec 23 22:23:47.077023 hg-deb13 systemd[1]: hostgraph-recover.service - Hostgraph: resume interrupted rollbacks (early part:
-Dec 23 22:23:47.108364 hg-deb13 systemd[1]: Starting ufw.service - Uncomplicated firewall...
-Dec 23 22:23:47.516995 hg-deb13 systemd[1]: Finished ufw.service - Uncomplicated firewall.
-Dec 23 22:23:50.008491 hg-deb13 systemd[1]: Started hg-goal-net-reboot.timer - Hostgraph 3a Goal: safety net (reboot).
-Dec 23 22:23:50.009649 hg-deb13 systemd[1]: Started hg-goal-net.timer - Hostgraph 3a Goal: safety net (heal).
-Dec 23 22:23:50.012456 hg-deb13 systemd[1]: Reached target timers.target - Timer Units.
-Dec 23 22:23:50.016959 hg-deb13 systemd[1]: Reached target basic.target - Basic System.
-Dec 23 22:23:50.071047 hg-deb13 systemd[1]: Starting hg-goal-net.service - Hostgraph 3a Goal: safety net (heal)...
-Dec 23 22:23:50.427120 hg-deb13 systemd[1]: Finished hg-goal-net.service - Hostgraph 3a Goal: safety net (heal).
-Dec 23 22:23:51.364429 hg-deb13 systemd[867]: Reached target timers.target - Timers.
-Dec 23 22:23:51.387882 hg-deb13 systemd[867]: Reached target basic.target - Basic System.
-== before / now:
-84a85,86
-> hg-goal-net-reboot.timer             enabled enabled
-> hg-goal-net.timer                    enabled enabled
-Status: inactive
-NEXT                            LEFT LAST                        PASSED UNIT                     ACTIVATES
-Wed 2026-12-23 22:28:49 UTC 4min 56s Wed 2026-12-23 22:18:50 UTC      - hg-goal-net-reboot.timer hg-goal-net-reboot.service
--                                  - Wed 2026-12-23 22:23:50 UTC 2s ago hg-goal-net.timer        hg-goal-net.service
-
-2 timers listed.
-22:24:01  == the kernel parameters of ufw's sysctl.conf, saved when armed / now
-9
-compared
--P INPUT ACCEPT
--P FORWARD ACCEPT
--P OUTPUT ACCEPT
--P INPUT ACCEPT
--P FORWARD ACCEPT
--P OUTPUT ACCEPT
-0
-22:39:28  == 10 min after the second stage's reboot
-fired:
-2026-12-23T22:23:50Z heal
-2026-12-23T22:28:49Z reboot
-heal.log:
-2026-12-23T22:23:50Z heal
-2026-12-23T22:23:50Z heal done
-2026-12-23T22:28:49Z reboot
-2026-12-23T22:28:49Z reboot done
-  -3 0e3156c85e3b4cd58e16e410bae38247 Wed 2026-12-23 22:17:43 UTC Wed 2026-12-23 22:17:45 UTC
-  -2 098b27f13be44b90bfe4017b61587fd0 Wed 2026-12-23 22:17:50 UTC Wed 2026-12-23 22:23:39 UTC
-  -1 342a7a96ce114c74bb94058ebe502e1e Wed 2026-12-23 22:23:45 UTC Wed 2026-12-23 22:28:50 UTC
-   0 c4c6ceb2c476402381b5418e565ffd08 Wed 2026-12-23 22:28:56 UTC Wed 2026-12-23 22:39:28 UTC
-Dec 23 22:28:49.357402 hg-deb13 systemd[1]: Stopped hg-goal-net-reboot.service - Hostgraph 3a Goal: safety net (reboot).
-Dec 23 22:28:49.363230 hg-deb13 systemd[1]: Stopped hg-goal-net-reboot.timer - Hostgraph 3a Goal: safety net (reboot).
-Dec 23 22:28:49.363846 hg-deb13 systemd[1]: Stopped hg-goal-net.timer - Hostgraph 3a Goal: safety net (heal).
-Dec 23 22:28:49.706396 hg-deb13 systemd[1]: Reached target reboot.target - System Reboot.
-Dec 23 22:28:50.012603 hg-deb13 systemd-journald[371]: Journal stopped
-== before / now:
-no difference
-kernel parameters compared
-== timers and units of the net:
-NEXT LEFT LAST PASSED UNIT ACTIVATES
-
-0 timers listed.
-ls: cannot access '/etc/systemd/system/*/hg-goal*': No such file or directory
-/etc/systemd/system/hg-goal-net-reboot.service
-/etc/systemd/system/hg-goal-net.service
-== disarm
-disarm rc 0
-ls: cannot access '/etc/systemd/system/hg-goal*': No such file or directory
-ls: cannot access '/etc/systemd/system/*/hg-goal*': No such file or directory
-ls: cannot access '/var/lib/systemd/timers/stamp-hg*': No such file or directory
-ls: cannot access '/var/tmp/hg-goal-try': No such file or directory
-ls: cannot access '/etc/ufw.hg-heal': No such file or directory
-0
-no difference to before the test
-up 10 minutes
-
-== the watch, every 4 s (a line per change)
-22:23:53  boot 342a7a96-ce11-4c74-bb94-058ebe502e1e; fired 1; net timers 2; unit files 2
-22:28:56  no SSH
-22:29:01  boot c4c6ceb2-c476-4023-81b5-418e565ffd08; fired 2; net timers 0; unit files 0
-22:39:21  end of the watch: boot c4c6ceb2-c476-4023-81b5-418e565ffd08; fired 2; net timers 0; unit files 0
-```
+Not shown by any of it: the net healing a real lockout, a power cycle
+instead of `systemctl reboot`, the net firing while a boot rollback runs.
+Not run: hg-sandbox, hg-u24 (6.8 and 5.15), the no-IPv6 boot.
 
 ### The runs that close step 7 (phase 3)
 
