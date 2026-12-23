@@ -1291,8 +1291,9 @@ two changes:
 First on hg-deb13 at an agreed time with the maintainer available to
 reboot from the panel, then the other three targets.
 
-**The scripts** (written, not run yet): `test/goal/try-lockout.sh ALIAS
-RUN`, one run per call, started only with `GO="ALIAS RUN"`;
+**The scripts** (rehearsed on hg-deb13 with `REHEARSAL=1`, and the net fired
+at a real boot: `docs/notes.md` -> Step 8; no run has cut SSH yet):
+`test/goal/try-lockout.sh ALIAS RUN`, one run per call, started only with `GO="ALIAS RUN"`;
 `test/goal/healnet.sh`, the net; `test/goal/noipv6.sh`. Times from the
 session's command, at DUR 3m:
 
@@ -1300,7 +1301,7 @@ session's command, at DUR 3m:
 |---|---|---|---|
 | expire | new connections | 3 min, at most 60 s more | 9 min; with a reboot 14 min |
 | confirm | nothing (SSH stays allowed: a login that cannot get in cannot confirm) | - | 9 and 14 min |
-| reboot | new connections, then the reboot | until sshd of the first boot; the rollback's own reboots follow, at most two | 9 and 14 min |
+| reboot | new connections, then the reboot | until sshd runs again: the early part reboots before sshd starts, so the second boot (28 s in the rehearsal); at most two reboots by the rollback | 9 and 14 min |
 | silent | everything, the driver's connection included | 90 s until the unacknowledged output is a loss (at worst the idle limit, 5 min), 3 min, at most 60 s more | 14 and 19 min |
 
 What brings SSH back, in this order: the `try` itself; the net's first
