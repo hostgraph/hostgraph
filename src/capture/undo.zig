@@ -29,6 +29,9 @@ pub const Store = struct {
     stats: *Stats,
     buf: []u8,
     tmp_counter: u64 = 0,
+    /// Errno of the last `save` that must not be answered with
+    /// `uncaptured` (see `failed`); null: none.
+    look: ?u16 = null,
     reason_buf: [128]u8 = undefined,
     /// Blobs written and fsynced (with their directory) in this
     /// transaction. A hit here may skip the copy: the blob was durable
@@ -58,7 +61,19 @@ pub const Store = struct {
     }
 
     /// Copy the regular file behind `opath_fd` (an O_PATH fd) into the store.
+    /// The original could not be read (`from_source`), or not stored: an
+    /// `uncaptured` reason. `look` is set when that is no answer to go on
+    /// with (Call.answer in capture.zig): anything about reading it except
+    /// "not permitted", and what the supervisor itself ran out of.
+    fn failed(s: *Store, from_source: bool, comptime what: []const u8) Result {
+        const e = sys.last_errno;
+        const barred = e == sys.EACCES or e == sys.EPERM;
+        if ((from_source and !barred) or e == sys.EMFILE or e == sys.ENFILE or e == sys.ENOMEM) s.look = e;
+        return s.reason(what ++ ": errno {d}", .{e});
+    }
+
     pub fn save(s: *Store, opath_fd: sys.fd_t, size_hint: u64) Result {
+        s.look = null;
         if (size_hint > s.max_copy_size) return s.reason("size {d} exceeds --max-copy-size {d}", .{ size_hint, s.max_copy_size });
 
         var pbuf: [64]u8 = undefined;
@@ -66,9 +81,9 @@ pub const Store = struct {
         const src = sys.open(proc_path, sys.O_RDONLY | sys.O_CLOEXEC | sys.O_NOATIME | sys.O_NONBLOCK, 0) catch blk: {
             if (sys.last_errno == sys.EPERM) {
                 break :blk sys.open(proc_path, sys.O_RDONLY | sys.O_CLOEXEC | sys.O_NONBLOCK, 0) catch
-                    return s.reason("open for reading failed: errno {d}", .{sys.last_errno});
+                    return s.failed(true, "open for reading failed");
             }
-            return s.reason("open for reading failed: errno {d}", .{sys.last_errno});
+            return s.failed(true, "open for reading failed");
         };
         defer sys.close(src);
 
@@ -76,7 +91,7 @@ pub const Store = struct {
         // then recognised before anything is written.
         var first: usize = 0;
         while (first < s.buf.len) {
-            const n = sys.read(src, s.buf[first..]) catch return s.reason("read failed: errno {d}", .{sys.last_errno});
+            const n = sys.read(src, s.buf[first..]) catch return s.failed(true, "read failed");
             if (n == 0) break;
             first += n;
         }
@@ -98,25 +113,25 @@ pub const Store = struct {
         s.tmp_counter += 1;
         const tname = sys.bufPrintZ(&tname_buf, ".tmp-{d}", .{s.tmp_counter});
         const tmp = sys.openat(s.dirfd, tname, sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | sys.O_CLOEXEC, 0o600) catch
-            return s.reason("undo store: create temp failed: errno {d}", .{sys.last_errno});
+            return s.failed(false, "undo store: create temp failed");
         var tmp_open = true;
         defer if (tmp_open) sys.close(tmp);
         var keep_tmp = false;
         defer if (!keep_tmp) sys.unlinkat(s.dirfd, tname, 0) catch {};
 
-        sys.writeAll(tmp, s.buf[0..first]) catch return s.reason("undo store: write failed: errno {d}", .{sys.last_errno});
+        sys.writeAll(tmp, s.buf[0..first]) catch return s.failed(false, "undo store: write failed");
         var total: u64 = first;
         while (!whole) {
-            const n = sys.read(src, s.buf) catch return s.reason("read failed: errno {d}", .{sys.last_errno});
+            const n = sys.read(src, s.buf) catch return s.failed(true, "read failed");
             if (n == 0) break;
             total += n;
             if (total > s.max_copy_size) return s.reason("file grew beyond --max-copy-size {d} while copying", .{s.max_copy_size});
             h.update(s.buf[0..n]);
-            sys.writeAll(tmp, s.buf[0..n]) catch return s.reason("undo store: write failed: errno {d}", .{sys.last_errno});
+            sys.writeAll(tmp, s.buf[0..n]) catch return s.failed(false, "undo store: write failed");
         }
         if (!s.defer_sync) {
             const t0 = stats_mod.monoNs();
-            sys.fsync(tmp) catch return s.reason("undo store: fsync failed: errno {d}", .{sys.last_errno});
+            sys.fsync(tmp) catch return s.failed(false, "undo store: fsync failed");
             s.stats.fsync(.undo_blob, stats_mod.monoNs() - t0);
         }
         sys.close(tmp);
@@ -129,7 +144,7 @@ pub const Store = struct {
         const sub: [*:0]const u8 = @ptrCast(&sub_buf);
         var new_subdir = true;
         sys.mkdirat(s.dirfd, sub, 0o700) catch {
-            if (sys.last_errno != sys.EEXIST) return s.reason("undo store: mkdir failed: errno {d}", .{sys.last_errno});
+            if (sys.last_errno != sys.EEXIST) return s.failed(false, "undo store: mkdir failed");
             new_subdir = false;
         };
 
@@ -145,7 +160,7 @@ pub const Store = struct {
                 // Left by a capture that failed after its rename: make the
                 // directory entry durable before relying on it.
                 const t1 = stats_mod.monoNs();
-                if (!fsyncDirAt(s.dirfd, sub)) return s.reason("undo store: fsync dir failed: errno {d}", .{sys.last_errno});
+                if (!fsyncDirAt(s.dirfd, sub)) return s.failed(false, "undo store: fsync dir failed");
                 s.stats.fsync(.undo_blob_dir, stats_mod.monoNs() - t1);
                 s.durable.put(s.gpa, digest, {}) catch {};
             }
@@ -157,11 +172,11 @@ pub const Store = struct {
         } else {
             keep_tmp = true;
             const t1 = stats_mod.monoNs();
-            if (!fsyncDirAt(s.dirfd, sub)) return s.reason("undo store: fsync dir failed: errno {d}", .{sys.last_errno});
+            if (!fsyncDirAt(s.dirfd, sub)) return s.failed(false, "undo store: fsync dir failed");
             s.stats.fsync(.undo_blob_dir, stats_mod.monoNs() - t1);
             if (new_subdir) {
                 const t2 = stats_mod.monoNs();
-                if (!fsyncDirAt(s.dirfd, ".")) return s.reason("undo store: fsync dir failed: errno {d}", .{sys.last_errno});
+                if (!fsyncDirAt(s.dirfd, ".")) return s.failed(false, "undo store: fsync dir failed");
                 s.stats.fsync(.undo_dir, stats_mod.monoNs() - t2);
             }
             s.durable.put(s.gpa, digest, {}) catch {}; // out of memory: no dedup, still correct

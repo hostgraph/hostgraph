@@ -138,6 +138,10 @@ class Tx:
         for e in self.events:
             if e["op"] in MARKERS or e["op"] == "uncaptured" and e.get("for") is None:
                 continue
+            # Not looked at (not permitted), or refused because of that:
+            # nothing is known of the object, at the end either.
+            if e["op"] in ("uncaptured", "denied") and "id" not in e and not e.get("before"):
+                continue
             for p in (e.get("path"), e.get("to")):
                 sd = self.meta.get("supervisor", {}).get("state_dir_canonical") or "\0"
                 if p is not None and not p.startswith(sd):

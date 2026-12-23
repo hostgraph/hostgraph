@@ -1262,12 +1262,21 @@ const Replay = struct {
             if (std.mem.eql(u8, what, "created")) if (e.path) |p| try r.m.outside_new.put(r.a, p, {});
             try r.outside.put(r.a, e.seq, {});
             const in_dir = if (e.str("under")) |u| try std.fmt.allocPrint(r.a, " in {s}, a directory the session made", .{u}) else "";
+            // What a rescan could not look at: nobody's change.
+            if (std.mem.eql(u8, what, "not compared")) return r.note(.outside, e, e.path, try std.fmt.allocPrint(r.a, "not compared at the {s}: {s}", .{ e.str("found") orelse "?", why }));
             try r.note(.outside, e, e.path, try std.fmt.allocPrint(r.a, "{s} outside the session{s} (found at {s}): {s}", .{ what, in_dir, e.str("found") orelse "?", why }));
             return;
         }
         if (e.op == .uncaptured) {
             if (e.str("ioctl")) |name| {
                 try r.note(.not_covered, e, e.path, try std.fmt.allocPrint(r.a, "{s} on {s}: not rolled back", .{ name, e.str("fstype") orelse "?" }));
+                return;
+            }
+            // Nothing is known of the object (the supervisor could not look
+            // at it): no state to replay, and what is at the path later may
+            // be something else. Said, never judged.
+            if (e.eff != .unknown and e.eff != .sysctl and e.before() == null and e.raw.get("id") == null) {
+                try r.note(.not_covered, e, e.path, try std.fmt.allocPrint(r.a, "{s}: {s}", .{ e.str("for") orelse "?", e.str("reason") orelse "not captured" }));
                 return;
             }
         }

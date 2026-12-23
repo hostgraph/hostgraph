@@ -566,7 +566,15 @@ fn crashedRiskNotes(a: std.mem.Allocator, m: *model.Model, txdir: []const u8) vo
         }
     }
     const res: u64 = @intCast(@max(1, sys.coarseResolutionNs()));
-    const diffs = riskzone.rescan(&man, a, .{ .ctx = &ctx, .f = CrashedOwned.owns }, res) catch return;
+    var unread: riskzone.Unread = .{};
+    const diffs = riskzone.rescan(&man, a, .{ .ctx = &ctx, .f = CrashedOwned.owns }, res, &unread) catch return;
+    if (unread.n > 0) m.notes.append(m.alloc(), .{
+        .kind = .outside,
+        .seq = m.last_seq,
+        .step = 0,
+        .path = m.alloc().dupe(u8, unread.first) catch return,
+        .text = std.fmt.allocPrint(m.alloc(), "not looked at (errno {d}; {d} such in the risk zone): what changed there is not known", .{ unread.errno, unread.n }) catch return,
+    }) catch return;
     for (diffs) |d| {
         const what = if (d.change == .replaced) "replaced" else @tagName(d.change);
         m.notes.append(m.alloc(), .{

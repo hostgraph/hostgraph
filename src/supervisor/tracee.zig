@@ -7,7 +7,16 @@
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
 
-pub const ReadError = error{ Fault, TooLong };
+/// Fault: the program's own address (its call fails with EFAULT), or it is
+/// gone. Look: we could not read it (`sys.last_errno`).
+pub const ReadError = error{ Fault, TooLong, Look };
+
+fn vmRead(pid: i32, buf: []u8, addr: u64) ReadError!usize {
+    return sys.processVmRead(pid, buf, addr) catch switch (sys.last_errno) {
+        sys.EFAULT, sys.ESRCH => error.Fault,
+        else => error.Look,
+    };
+}
 
 /// Read a NUL-terminated string at `addr` into buf; returns it without the
 /// NUL. Reads page by page so a string ending just before an unmapped page is
@@ -19,7 +28,7 @@ pub fn readString(pid: i32, addr: u64, buf: []u8) ReadError![]u8 {
     while (got < buf.len) {
         const page_left: usize = @intCast(4096 - (a % 4096));
         const want = @min(page_left, buf.len - got);
-        const n = sys.processVmRead(pid, buf[got .. got + want], a) catch return error.Fault;
+        const n = try vmRead(pid, buf[got .. got + want], a);
         if (n == 0) return error.Fault;
         if (std.mem.findScalar(u8, buf[got .. got + n], 0)) |i| return buf[0 .. got + i];
         got += n;
@@ -31,7 +40,7 @@ pub fn readString(pid: i32, addr: u64, buf: []u8) ReadError![]u8 {
 /// Read exactly buf.len bytes.
 pub fn readBytes(pid: i32, addr: u64, buf: []u8) ReadError!void {
     if (addr == 0) return error.Fault;
-    const n = sys.processVmRead(pid, buf, addr) catch return error.Fault;
+    const n = try vmRead(pid, buf, addr);
     if (n != buf.len) return error.Fault;
 }
 

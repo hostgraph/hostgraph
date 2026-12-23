@@ -13,6 +13,11 @@ where it is. This clone has no remote: never add one or push.
 - Phases 1 and 2 and phase 3 steps 1–6 as documented (`docs/events.md`,
   `docs/rollback.md`, `docs/path-classes.md`, `docs/try.md`). Test
   hooks only in `-Dtest-hooks` builds (`src/testhooks.zig`).
+- **"Could not look" is not "is not there"** in capture: every look that
+  fails returns its errno, one function (`Call.answer`) decides: the call
+  goes on, goes on as `uncaptured`, or fails with EIO (`docs/events.md` ->
+  When the supervisor cannot look; `look-fewfds`, `look-limits`,
+  `look-fuse` with a real user's FUSE mount).
 - **A large rollback starts fast and in little memory**: steps are found
   by path, files are read by several threads and judged by one
   (`src/rollback/hashpool.zig`), hashes of the judging pass are used again
@@ -62,8 +67,6 @@ Limits; `docs/try.md` -> Limits.
   ends with exit 0 and `rollback.sh` with 4.
 - `rollback.sh` writes a line in `end_state` after a read that failed; the
   binary does not.
-- **When the supervisor cannot look at a path (out of file descriptors),
-  the change goes through with no event and the original is lost.**
 - `rollback --dry-run` names no restart ("decided after the files");
   `--no-units` lists them without doing them (3b, step 16a).
 - An interrupted v0.1.0-alpha.1 rollback of a crashed session is refused
@@ -88,7 +91,7 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-The gaps of capture, `rollback.sh` and the exit code above are fixed in the next commits. Not run at this state: the matrix (its last green
+The two gaps of `rollback.sh` and the exit code above are fixed in the next commits. Not run at this state: the matrix (its last green
 run is at e5c688e), the generator on the final tree,
 `test/boot/end-record.sh`, step 7; measurements: half the objects,
 `rollback.sh` on the large session. `rb-sync-fail` has not run on hg-deb13

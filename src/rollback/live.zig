@@ -209,7 +209,7 @@ pub const Host = struct {
         if (stx.attributes_mask & 0x30 == 0x30) st.ia = @intCast(stx.attributes & 0x30);
         if (!full) return st;
         var b = event.Before{ .kind = st.kind, .mode = 0, .uid = 0, .gid = 0, .size = 0, .nlink = 0, .ino = 0 };
-        meta.fill(h.sa, &b, fd, path, &stx);
+        _ = meta.fill(h.sa, &b, fd, path, &stx);
         st.xattrs = b.xattrs;
         st.flags = b.flags;
         st.fsx = b.fsx;
@@ -277,7 +277,7 @@ pub const Host = struct {
         };
         const k = event.kindFromMode(stx.mode);
         var b = event.Before{ .kind = k, .mode = stx.mode & 0o7777, .uid = stx.uid, .gid = stx.gid, .size = stx.size, .nlink = stx.nlink, .ino = stx.ino };
-        meta.fill(h.sa, &b, fd, path, &stx);
+        _ = meta.fill(h.sa, &b, fd, path, &stx);
         switch (k) {
             .file => switch (store.save(fd, stx.size)) {
                 .saved => |r| {
@@ -305,7 +305,7 @@ pub const Host = struct {
         const k = event.kindFromMode(stx.mode);
         var b = event.Before{ .kind = k, .mode = stx.mode & 0o7777, .uid = stx.uid, .gid = stx.gid, .size = stx.size, .nlink = stx.nlink, .ino = stx.ino };
         id.* = meta.idOfFd(fd, &stx);
-        meta.fill(h.sa, &b, fd, path, &stx);
+        _ = meta.fill(h.sa, &b, fd, path, &stx);
         if (b.xattrs) |xs| b.xattrs_sha256 = event.xattrsHash(h.sa, xs) catch null;
         b.xattrs = null;
         b.xattrs_unreadable = &.{};

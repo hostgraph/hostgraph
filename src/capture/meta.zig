@@ -58,8 +58,9 @@ pub fn idOfFd(fd: sys.fd_t, stx: *const sys.Statx) Id {
 
 /// Fill the metadata fields of `b` (times, xattrs, flags, fsx) for the
 /// object behind `fd` (O_PATH) at canonical `path`. Allocations go to `a`
-/// (an arena: they live as long as the event).
-pub fn fill(a: std.mem.Allocator, b: *event.Before, fd: sys.fd_t, path: []const u8, stx: *const sys.Statx) void {
+/// (an arena: they live as long as the event). Returns the errno with which
+/// the object could not be opened for its flags (null: read, or it has none).
+pub fn fill(a: std.mem.Allocator, b: *event.Before, fd: sys.fd_t, path: []const u8, stx: *const sys.Statx) ?u16 {
     b.atime = Time.of(&stx.atime);
     b.mtime = Time.of(&stx.mtime);
     b.ctime = Time.of(&stx.ctime);
@@ -70,7 +71,7 @@ pub fn fill(a: std.mem.Allocator, b: *event.Before, fd: sys.fd_t, path: []const 
     else
         sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{fd}).ptr;
     if (xpath) |xp| readXattrs(a, b, xp, !is_link);
-    readFlags(b, fd, stx.mode);
+    return readFlags(b, fd, stx.mode);
 }
 
 fn listxattr(p: [*:0]const u8, follow: bool, buf: []u8) sys.Error!usize {
@@ -99,7 +100,10 @@ fn readXattrs(a: std.mem.Allocator, b: *event.Before, p: [*:0]const u8, follow: 
             b.xattrs = &.{};
             return;
         }
-        names = a.alloc(u8, need) catch return;
+        names = a.alloc(u8, need) catch {
+            b.xattrs_error = sys.ENOMEM;
+            return;
+        };
         const n = listxattr(p, follow, names) catch {
             if (sys.last_errno == sys.ERANGE and tries < 4) continue; // grew meanwhile
             b.xattrs_error = sys.last_errno;
@@ -126,14 +130,15 @@ fn readXattrs(a: std.mem.Allocator, b: *event.Before, p: [*:0]const u8, follow: 
     b.xattrs_unreadable = errs.items;
 }
 
-fn readFlags(b: *event.Before, fd: sys.fd_t, mode: u32) void {
+fn readFlags(b: *event.Before, fd: sys.fd_t, mode: u32) ?u16 {
     const fmt = mode & sys.S_IFMT;
-    if (fmt != sys.S_IFREG and fmt != sys.S_IFDIR) return;
+    if (fmt != sys.S_IFREG and fmt != sys.S_IFDIR) return null;
     var pb: [48]u8 = undefined;
-    const rfd = sys.open(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{fd}), sys.O_RDONLY | sys.O_NONBLOCK | sys.O_NOCTTY | sys.O_CLOEXEC, 0) catch return;
+    const rfd = sys.open(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{fd}), sys.O_RDONLY | sys.O_NONBLOCK | sys.O_NOCTTY | sys.O_CLOEXEC, 0) catch return sys.last_errno;
     defer sys.close(rfd);
     b.flags = getFlags(rfd);
     b.fsx = getFsx(rfd);
+    return null;
 }
 
 /// FS_IOC_GETFLAGS of an open fd (null: not supported).

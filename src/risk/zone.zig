@@ -212,7 +212,7 @@ fn record(w: *Walker, pfd: sys.fd_t, stx: *const sys.Statx, path: []const u8) !v
         .nlink = stx.nlink,
         .ino = stx.ino,
     };
-    capmeta.fill(w.a, &b, pfd, path, stx);
+    _ = capmeta.fill(w.a, &b, pfd, path, stx);
     const id = capmeta.idOfFd(pfd, stx);
     var data: []const u8 = &.{};
     var capped: ?[]const u8 = null;
@@ -526,7 +526,8 @@ fn timeStr(buf: *[32]u8, t: *const [16]u8) []const u8 {
     return Time.of(t).format(buf);
 }
 
-pub const Verdict = enum { same, changed, replaced };
+/// unread: it could not be looked at (`sys.last_errno`), nothing is known.
+pub const Verdict = enum { same, changed, replaced, unread };
 
 /// Compare a manifest entry with the live object behind `pfd` (O_PATH, at
 /// `path`). Times alone never count (a touch without a change, and a
@@ -543,7 +544,10 @@ pub fn compare(a: std.mem.Allocator, e: *const Entry, pfd: sys.fd_t, path: []con
     if (quiet and !racy) return .same;
     // Something may have changed: content, link target, xattrs, flags.
     var b = event.Before{ .kind = kind, .mode = 0, .uid = 0, .gid = 0, .size = 0, .nlink = 0, .ino = 0 };
-    capmeta.fill(a, &b, pfd, path, stx);
+    if (capmeta.fill(a, &b, pfd, path, stx)) |e_no| {
+        sys.last_errno = e_no;
+        return .unread;
+    }
     if (b.xattrs) |xs| {
         const h = event.xattrsHash(a, xs) catch return .changed;
         if (e.xattrs_sha256 == null or !std.mem.eql(u8, &h, e.xattrs_sha256.?)) return .changed;
@@ -555,12 +559,12 @@ pub fn compare(a: std.mem.Allocator, e: *const Entry, pfd: sys.fd_t, path: []con
     switch (kind) {
         .file => {
             hashed_count += 1;
-            const h = hashFd(pfd) orelse return .changed;
+            const h = hashFd(pfd) orelse return .unread;
             if (e.sha256 == null or !std.mem.eql(u8, &h, e.sha256.?)) return .changed;
         },
         .symlink => {
             var lb: [4096]u8 = undefined;
-            const l = sys.readlinkat(pfd, "", &lb) catch return .changed;
+            const l = sys.readlinkat(pfd, "", &lb) catch return .unread;
             if (e.link == null or !std.mem.eql(u8, l, e.link.?)) return .changed;
         },
         else => {},
@@ -618,6 +622,14 @@ pub const Diff = struct {
     /// created: a new subtree over the caps, reported by its top alone
     /// (why), never attributed.
     capped: ?[]const u8 = null,
+};
+
+/// What a walk could not look at: nothing is known of it, so it is no
+/// difference (never `removed`), and the caller says so.
+pub const Unread = struct {
+    n: usize = 0,
+    errno: u16 = 0,
+    first: []const u8 = "",
 };
 
 /// The caller's test: is this path, or this object, the session's own?
@@ -715,8 +727,31 @@ const Rescan = struct {
     dev_minor: u32,
     seen: std.StringHashMapUnmanaged(void) = .empty,
     out: std.ArrayList(Diff) = .empty,
+    unread: *Unread,
+    /// The paths of `unread`: nothing at or beneath them is `removed`.
+    blind: std.StringHashMapUnmanaged(void) = .empty,
     /// Beneath a new entry whose subtree is within the caps.
     in_new: bool = false,
+
+    /// `path` failed with `sys.last_errno`; true if it is gone, else it
+    /// could not be looked at.
+    fn gone(r: *Rescan, path: []const u8) !bool {
+        const e = sys.last_errno;
+        if (e == sys.ENOENT or e == sys.ENOTDIR) return true;
+        if (r.unread.n == 0) r.unread.* = .{ .errno = e, .first = try r.a.dupe(u8, path) };
+        r.unread.n += 1;
+        try r.blind.put(r.a, path, {});
+        return false;
+    }
+
+    fn isBlind(r: *const Rescan, path: []const u8) bool {
+        if (r.blind.count() == 0) return false;
+        var p = path;
+        while (true) {
+            if (r.blind.contains(p)) return true;
+            p = std.fs.path.dirname(p) orelse return false;
+        }
+    }
 
     fn skipped(r: *const Rescan, path: []const u8) bool {
         if (pathutil.isOwn(path, r.state_dir)) return true;
@@ -734,10 +769,16 @@ const Rescan = struct {
             try r.seen.put(r.a, path, {});
             return;
         }
-        const pfd = sys.openat(dirfd, name, sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch return;
+        const pfd = sys.openat(dirfd, name, sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch {
+            _ = try r.gone(path);
+            return;
+        };
         defer sys.close(pfd);
         var stx: sys.Statx = undefined;
-        sys.fstatx(pfd, &stx) catch return;
+        sys.fstatx(pfd, &stx) catch {
+            _ = try r.gone(path);
+            return;
+        };
         if (stx.dev_major != r.dev_major or stx.dev_minor != r.dev_minor) {
             // Mount points are not covered (nor what was there before).
             try r.seen.put(r.a, path, {});
@@ -759,6 +800,7 @@ const Rescan = struct {
                     const racy = isRacy(r.m.?, e, r.res_ns);
                     switch (compare(r.a, e, pfd, path, &stx, racy)) {
                         .same => {},
+                        .unread => _ = try r.gone(path),
                         .changed => try r.out.append(r.a, .{ .path = path, .change = .modified, .entry = e, .stx = stx, .id = id }),
                         .replaced => if (!r.owned.ownsGone(path, entryId(e)))
                             try r.out.append(r.a, .{ .path = path, .change = .replaced, .entry = e, .stx = stx, .id = id }),
@@ -785,9 +827,16 @@ const Rescan = struct {
         }
         if (kind == .dir) {
             var pb: [48]u8 = undefined;
-            const dfd = sys.open(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{pfd}), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return;
+            const dfd = sys.open(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{pfd}), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch {
+                _ = try r.gone(path);
+                return;
+            };
             defer sys.close(dfd);
-            const names = try r.list(dfd);
+            const names = r.list(dfd) catch |e| {
+                if (e != error.Sys) return e;
+                _ = try r.gone(path);
+                return;
+            };
             for (names) |n| {
                 const full = try std.mem.concat(r.a, u8, &.{ path, "/", n.name });
                 try r.entry(dfd, try r.a.dupeSentinel(u8, n.name, 0), full, n.kind);
@@ -802,7 +851,7 @@ const Rescan = struct {
         var db: [16384]u8 align(8) = undefined;
         var it = sys.DirIter{ .buf = &db, .fd = dfd };
         var names: std.ArrayList(Name) = .empty;
-        while (it.next() catch null) |e| try names.append(r.a, .{ .name = try r.a.dupe(u8, e.name), .kind = e.kind });
+        while (try it.next()) |e| try names.append(r.a, .{ .name = try r.a.dupe(u8, e.name), .kind = e.kind });
         std.mem.sort(Name, names.items, {}, struct {
             fn lt(_: void, x: Name, y: Name) bool {
                 return std.mem.order(u8, x.name, y.name) == .lt;
@@ -861,15 +910,19 @@ fn parseDevMinor(d: []const u8) u32 {
 /// first (deepest first), then changes, then creations (shallowest
 /// first): a reverse replay undoes creations children first and puts
 /// removed trees back parents first.
-pub fn rescan(m: *Manifest, a: std.mem.Allocator, owned: Owned, res_ns: u64) ![]Diff {
+pub fn rescan(m: *Manifest, a: std.mem.Allocator, owned: Owned, res_ns: u64, unread: *Unread) ![]Diff {
     var all: std.ArrayList(Diff) = .empty;
     for (m.zones, 0..) |z, i| {
         if (m.summaries[i].err != null) continue;
         const zz = try a.dupeSentinel(u8, z, 0);
         var rst: sys.Statx = undefined;
         const ok = if (sys.statx(sys.AT_FDCWD, zz, sys.AT_SYMLINK_NOFOLLOW, &rst)) |_| true else |_| false;
-        var r = Rescan{ .m = m, .state_dir = m.state_dir, .a = a, .owned = owned, .res_ns = res_ns, .dev_major = if (ok) rst.dev_major else 0, .dev_minor = if (ok) rst.dev_minor else 0 };
-        if (ok) try r.entry(sys.AT_FDCWD, zz, z, DT_UNKNOWN);
+        const no = sys.last_errno;
+        var r = Rescan{ .unread = unread, .m = m, .state_dir = m.state_dir, .a = a, .owned = owned, .res_ns = res_ns, .dev_major = if (ok) rst.dev_major else 0, .dev_minor = if (ok) rst.dev_minor else 0 };
+        if (ok) try r.entry(sys.AT_FDCWD, zz, z, DT_UNKNOWN) else {
+            sys.last_errno = no;
+            _ = try r.gone(z);
+        }
         try all.appendSlice(a, r.out.items);
         // What the manifest has and the walk did not find: removed.
         var it = m.entries.iterator();
@@ -877,7 +930,7 @@ pub fn rescan(m: *Manifest, a: std.mem.Allocator, owned: Owned, res_ns: u64) ![]
             const e = kv.value_ptr;
             if (e.zone != i or r.seen.contains(kv.key_ptr.*)) continue;
             const p = kv.key_ptr.*;
-            if (owned.ownsGone(p, entryId(e))) continue;
+            if (r.isBlind(p) or owned.ownsGone(p, entryId(e))) continue;
             try all.append(a, .{ .path = p, .change = .removed, .entry = e });
         }
     }
@@ -904,14 +957,20 @@ pub fn rescan(m: *Manifest, a: std.mem.Allocator, owned: Owned, res_ns: u64) ![]
 /// manifest: every entry the session does not own is `created`,
 /// shallowest first. Same exclusions as a zone: the state dir, mount
 /// points, record-only subtrees (app-data: recorded, never removed).
-pub fn rescanDirs(a: std.mem.Allocator, roots: []const []const u8, owned: Owned, state_dir: []const u8, res_ns: u64) ![]Diff {
+pub fn rescanDirs(a: std.mem.Allocator, roots: []const []const u8, owned: Owned, state_dir: []const u8, res_ns: u64, unread: *Unread) ![]Diff {
     var all: std.ArrayList(Diff) = .empty;
     for (roots) |root| {
         const rz = try a.dupeSentinel(u8, root, 0);
         var rst: sys.Statx = undefined;
-        sys.statx(sys.AT_FDCWD, rz, sys.AT_SYMLINK_NOFOLLOW, &rst) catch continue;
+        sys.statx(sys.AT_FDCWD, rz, sys.AT_SYMLINK_NOFOLLOW, &rst) catch {
+            if (sys.last_errno != sys.ENOENT and sys.last_errno != sys.ENOTDIR) {
+                if (unread.n == 0) unread.* = .{ .errno = sys.last_errno, .first = root };
+                unread.n += 1;
+            }
+            continue;
+        };
         if (rst.mode & sys.S_IFMT != sys.S_IFDIR) continue;
-        var r = Rescan{ .m = null, .state_dir = state_dir, .a = a, .owned = owned, .res_ns = res_ns, .dev_major = rst.dev_major, .dev_minor = rst.dev_minor };
+        var r = Rescan{ .unread = unread, .m = null, .state_dir = state_dir, .a = a, .owned = owned, .res_ns = res_ns, .dev_major = rst.dev_major, .dev_minor = rst.dev_minor };
         try r.entry(sys.AT_FDCWD, rz, root, DT_UNKNOWN);
         try all.appendSlice(a, r.out.items);
     }
@@ -1146,7 +1205,9 @@ pub fn debugMain(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         return 1;
     }
     var dummy: u8 = 0;
-    const diffs = rescan(&m, a, .{ .ctx = &dummy, .f = noneOwned }, @intCast(@max(1, sys.coarseResolutionNs()))) catch return 1;
+    var unread: Unread = .{};
+    const diffs = rescan(&m, a, .{ .ctx = &dummy, .f = noneOwned }, @intCast(@max(1, sys.coarseResolutionNs())), &unread) catch return 1;
+    if (unread.n > 0) sys.stderrPrint("_risk-zone: {d} paths not looked at (errno {d}), the first {s}\n", .{ unread.n, unread.errno, unread.first });
     var out: std.ArrayList(u8) = .empty;
     for (diffs) |d| {
         out.print(a, "{s} {s}", .{ @tagName(d.change), d.path }) catch return 1;

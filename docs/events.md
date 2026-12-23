@@ -475,8 +475,8 @@ events.
 | `net` | a process used an interface that changes network kernel state (step 13). Attribution only, group-committed: the state is in the `net/` snapshots | `via`: `netlink-route` or `netlink-netfilter` (`socket(AF_NETLINK, *, NETLINK_ROUTE / NETLINK_NETFILTER)`, at most once per process and protocol since its last exec: glibc opens route sockets for address lookups, so a socket is not a change), `iptables-legacy` / `ip6tables-legacy` (`setsockopt` table replace at `SOL_IP` / `SOL_IPV6`), `ioctl` (a socket ioctl that changes routes, links or addresses, named in `ioctl`: `SIOCADDRT`, `SIOCDELRT`, `SIOCSIF*`, `SIOCDIFADDR`, `SIOCADDMULTI`, `SIOCDELMULTI`, `SIOCBR*`, `SIOCSIFVLAN`), or `nf_tables` (a committed nf_tables transaction, D11: `gen`, its generation, and `tables`, the tables it touched as `"family name"`; `sys: "nf_tables"`). A commit by a process outside the session has `outside_pid` and `outside_name` (the event's `pid` is then the supervisor's, `step` 0, `chain` empty); `pid_from: "proc"` when the committer was known only through `/proc` (still running, in the session's cgroup). `path: null` |
 | `netstate` | at session end, before the `final` events: a network object that differs between `net/before.txt` and `net/after.txt` (see Network state) | `object` (its key), `source` (`nft`, `iptables_nft`, `legacy`, `ipset`, `link`, `addr`, `route`, `rule`), `change` (`added`, `removed`, `changed`), `by` (`process`, `step`, `steps`, `external`), `steps` (the session steps it is attributed to; none when external), `outside` (names of processes outside the session that also changed it, from nf_tables commits). `pid` is the supervisor's, `step` the single attributed step or 0, `path: null`. Group-committed |
 | `external` | a change no session event made, in the risk zone (phase 2 step 14, see Risk zone) or in a directory the session created (see Directories the session created): found at the session's first touch of the path (before that event; risk zone only), at a checkpoint (before its event) or at session end (before the `final` events) | `change` (`modified`, `created`, `removed`; an object replaced at a path, e.g. by a temp file and a rename, is a `removed` and a `created` event, attributed together; outside the risk zone only `created`), `for` (the op it stands for: `write`, `chmod` for a directory, `create`, `mkdir`, `symlink`, `unlink`, `rmdir`), `found` (`touch`, `checkpoint`, `end`), `attributed` (true: the session's, see Attribution under Risk zone; then `step` is the daemon client's step and `by` its argv, up to 4 words, or for rule (b) `UNIT (started by ARGV)`; false: `reason`, and `step` 0), `under` (the nearest directory above the path that the session created, when there is one, whichever walk found it), `before` and `id` as the pre-copy recorded them (or as the last checkpoint saved them) for `modified` and `removed`, the original's content in `undo/`; `id` of the new object for `created`, followed by its `identity`. `pid` is the supervisor's, `chain` empty. A path with an `external` event gets a `final` event. Group-committed |
-| `denied` | the supervisor refused the syscall with `EACCES` (writes beneath the state dir, or beneath `/var/lib/hostgraph` whatever the state dir; a safety guard, not enforcement) | `for` (the op that was refused), `reason` ("the state dir is off-limits to the session", or "Hostgraph's own directory is off-limits to the session") |
-| `uncaptured` | the mutation happened (or may happen) but the original could not be saved | `for` (the op), `reason`; `before` with metadata when known |
+| `denied` | the supervisor refused the syscall with `EACCES` (writes beneath the state dir, or beneath `/var/lib/hostgraph` whatever the state dir; a safety guard, not enforcement) | `for` (the op that was refused), `reason` ("the state dir is off-limits to the session", or "Hostgraph's own directory is off-limits to the session"); or with `EIO`, because it could not look at what the call changes (`reason` with the errno; see When the supervisor cannot look). `path` null when not known |
+| `uncaptured` | the mutation happened (or may happen) but the original could not be saved | `for` (the op), `reason`; `before` with metadata when known. Without `before` and `id`: the supervisor could not look at the object at all (see When the supervisor cannot look); `path` as far as it is known, else null; such a path has no `final` for this event, and a rollback lists it under "not covered" |
 | `checkpoint` | `hostgraph checkpoint LABEL` inside the session | `n` (1, 2, ... per session), `label` (at most 256 bytes). `path: null`, `pid` and `step` are the caller's. Synced |
 | `step` | a typed command line starts (bash sessions with the step hook) | `line` (as in bash history, a multi-line command joined by bash; `null` when the line did not reach history: `HISTCONTROL=ignorespace`/`ignoredups`, `set +o history`), `line_truncated` (over 16 KiB). `step` is the new step's number, `pid` the hook process |
 | `step_end` | the shell is back at its prompt after that line | `step` is the step that ended. Missing when the line never returned (`exit`, the hook was removed) |
@@ -534,6 +534,31 @@ An event is written before the syscall runs, so a syscall that then fails
 
 Readers must ignore fields they do not know; new optional fields do not
 change `v`.
+
+## When the supervisor cannot look
+
+"Could not look" is never "is not there". Every look a handler takes
+(the notification's thread in `/proc/TID/status`, the program's
+arguments, the path, the object, its flags and content, its directory's
+times) returns an error with an errno when it fails, and one function
+(`Call.answer`, `src/capture/capture.zig`) turns it into an answer:
+
+| Why it failed | The call | Event |
+|---|---|---|
+| the kernel fails the call for the same reason: `ENOENT`, `ENOTDIR`, `EFAULT`, `ELOOP`, `ENAMETOOLONG`, `EXDEV`, `EINVAL`, `EBADF` for what the program itself passed; or it is about nothing that has a name (a pipe, a file without any name) | goes on | none |
+| the supervisor is not permitted to (`EACCES`, `EPERM`), the program may be: a user's FUSE mount without `allow_other`, NFS with `root_squash`. Also a file changed through a descriptor whose name is gone while the file has another one | goes on | `uncaptured`, synced (`exec`: an `exec` with `argv` empty and `argv_truncated`) |
+| anything else: `EMFILE`, `ENFILE`, `ENOMEM`, `EIO`, ..., and every limit of ours (a path too long only for us) | fails with `EIO` | `denied` with the errno in `reason`, when it can be written; stderr names each errno once per session |
+
+The same holds for an original that cannot be read or, for want of a
+descriptor or memory, not stored. Originals not kept for another reason
+(`--max-copy-size`, a full or failing disk under the state dir) are
+`uncaptured` and the call goes on, as before.
+
+Where no call waits for the answer: a checkpoint that cannot look at a
+file held open for writing records `uncaptured` with `for: "held"`; a
+rescan of the risk zone or of a created directory takes nothing it could
+not look at for removed or changed, and records one `uncaptured` with
+`for: "external"`, `change: "not compared"`, their number and the first.
 
 ## Risk zone
 

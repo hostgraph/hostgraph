@@ -48,6 +48,7 @@ const isDaemonClient = @import("../view/model.zig").isDaemonClient;
 const Event = event.Event;
 const Op = event.Op;
 const Target = resolve.Target;
+const ESTALE = 116;
 const PATH_MAX = resolve.PATH_MAX;
 
 /// Which events are fdatasync'ed before the syscall continues (invariant 1).
@@ -271,6 +272,8 @@ pub const Handler = struct {
     cp_cache: ?std.StringHashMapUnmanaged([]const u8) = null,
     cp_arena: ?std.heap.ArenaAllocator = null,
     cp_at: u64 = 0,
+    /// Errnos of failed looks already said on stderr (a bit each).
+    look_said: u256 = 0,
 
     pub fn handle(h: *Handler, n: *const sys.SeccompNotif) void {
         const t0 = sys.clockMonotonic();
@@ -335,24 +338,31 @@ pub const Handler = struct {
     fn process(h: *Handler, n: *const sys.SeccompNotif) Verdict {
         const kind = syscalls.lookup(n.data.nr) orelse return .cont;
         const tid: i32 = @intCast(n.pid);
-        const st = h.readStatus(tid) orelse {
-            // The thread is gone (or /proc is not readable): nothing to record.
-            return if (tracee.idValid(h.listener, n.id)) .cont else .drop;
-        };
-        if (st.tgid != h.procs.root) h.ensureAncestors(st.ppid, 0);
-        _ = h.procs.observe(st.tgid, st.ppid, st.name, h.startKey(st.tgid, st.ppid)) catch return .cont;
-        h.look(.{ .notified = tid });
         var c = Call{
             .h = h,
             .n = n,
             .tid = tid,
-            .tgid = st.tgid,
+            .tgid = tid,
             .kind = kind,
             .a = n.data.args,
-            .res = .{ .tgid = st.tgid, .tid = tid },
+            .res = .{ .tgid = tid, .tid = tid },
         };
-        c.chain = h.procs.chain(st.tgid, &c.chain_buf);
-        return c.run();
+        return c.known() catch |e| c.answer(e);
+    }
+
+    /// An errno of a look that failed, said once per errno and session: the
+    /// program only sees EIO.
+    fn sayLook(h: *Handler, errno: u16) void {
+        const bit = @as(u256, 1) << @truncate(errno);
+        if (h.look_said & bit != 0) return;
+        h.look_said |= bit;
+        const what: []const u8 = switch (errno) {
+            sys.EMFILE => ": the supervisor is out of file descriptors",
+            sys.ENFILE => ": the host is out of file descriptors",
+            sys.ENOMEM => ": out of memory",
+            else => "",
+        };
+        sys.stderrPrint("hostgraph: could not look at what a call changes (errno {d}{s}); such calls fail with EIO, not because of the disk, so that no original is lost\n", .{ errno, what });
     }
 
     /// The create of the notification just handled is answered: its window
@@ -972,7 +982,7 @@ pub const Handler = struct {
     fn riskOriginal(h: *Handler, a: std.mem.Allocator, e: *const zone.Entry) ?[]const u8 {
         if (e.kind != .file) return "";
         if (e.capped != null) return null;
-        if (e.in_undo) return "";
+        if (e.in_undo) return if (e.sha256 != null) "" else null;
         const m = h.risk.?;
         const data = m.content(a, e) orelse return null;
         const mfd = sys.memfdCreate("hostgraph-risk") catch return null;
@@ -992,10 +1002,12 @@ pub const Handler = struct {
         };
     }
 
-    fn valueText(a: std.mem.Allocator, v: @import("../view/jsonread.zig").Value) ?[]const u8 {
+    /// `but`: a field to leave out (the hash of a content that is not in
+    /// `undo/`).
+    fn valueText(a: std.mem.Allocator, v: @import("../view/jsonread.zig").Value, but: ?[]const u8) ?[]const u8 {
         var buf: std.ArrayList(u8) = .empty;
         var w = @import("../events/json.zig").W{ .buf = &buf, .gpa = a };
-        writeValue(&w, v) catch return null;
+        writeValue(&w, v, but) catch return null;
         return buf.items;
     }
 
@@ -1044,8 +1056,8 @@ pub const Handler = struct {
         if (d.change != .created) {
             var ev = h.externalEvent(a, d.path, if (d.change == .replaced) .removed else d.change, e.?.kind, at, found);
             ev.under = under;
-            ev.before_raw = valueText(a, e.?.before);
-            ev.id_raw = valueText(a, e.?.id);
+            ev.before_raw = valueText(a, e.?.before, if (uncaptured != null) "sha256" else null);
+            ev.id_raw = valueText(a, e.?.id, null);
             if (uncaptured) |r| {
                 ev.op = .uncaptured;
                 ev.attributed = null;
@@ -1111,15 +1123,18 @@ pub const Handler = struct {
         const m = h.risk.?;
         if (h.session_paths.contains(path) or h.risk_checked.contains(path)) return;
         if (!m.covered(path)) return;
-        h.putStr(&h.risk_checked, path);
         var ar = std.heap.ArenaAllocator.init(h.gpa);
         defer ar.deinit();
         const a = ar.allocator();
         const pz = a.dupeSentinel(u8, path, 0) catch return;
         const pfd = sys.open(pz, sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch -1;
         defer if (pfd >= 0) sys.close(pfd);
+        // Not looked at is not gone: nothing to say about it.
+        if (pfd < 0 and sys.last_errno != sys.ENOENT and sys.last_errno != sys.ENOTDIR) return;
         var stx: sys.Statx = undefined;
-        const exists = pfd >= 0 and (if (sys.fstatx(pfd, &stx)) |_| true else |_| false);
+        if (pfd >= 0) sys.fstatx(pfd, &stx) catch return;
+        const exists = pfd >= 0;
+        h.putStr(&h.risk_checked, path);
         // What the session made through another name (an inode it wrote,
         // a tree it renamed or removed): its own events, as in a rescan.
         if (m.get(path)) |x| {
@@ -1130,7 +1145,7 @@ pub const Handler = struct {
             const id = meta.idOfFd(pfd, &stx);
             if (owns(h, path, id)) return;
             switch (zone.compare(a, x, pfd, path, &stx, zone.isRacy(m, x, h.clock_res_ns))) {
-                .same => {},
+                .same, .unread => {},
                 .changed => h.external(a, .{ .path = path, .change = .modified, .entry = x, .stx = stx, .id = id }, "touch"),
                 .replaced => h.external(a, .{ .path = path, .change = .replaced, .entry = x, .stx = stx, .id = id }, "touch"),
             }
@@ -1163,7 +1178,9 @@ pub const Handler = struct {
             var ar = std.heap.ArenaAllocator.init(h.gpa);
             defer ar.deinit();
             const a = ar.allocator();
-            const diffs = zone.rescan(m, a, .{ .ctx = h, .f = owns, .by_path = ownsPath, .prune = prunes, .gone = ownsGone }, h.clock_res_ns) catch &.{};
+            var unread: zone.Unread = .{};
+            const diffs = zone.rescan(m, a, .{ .ctx = h, .f = owns, .by_path = ownsPath, .prune = prunes, .gone = ownsGone }, h.clock_res_ns, &unread) catch &.{};
+            h.rescanUnread(a, unread, found);
             for (diffs) |d| {
                 h.external(a, d, found);
                 if (std.mem.eql(u8, found, "checkpoint")) h.riskAdvance(d);
@@ -1210,9 +1227,31 @@ pub const Handler = struct {
         }.lt);
         h.stats.created_rescan_dirs += roots.items.len;
         const v0 = zone.visited_count;
-        const diffs = zone.rescanDirs(a, roots.items, .{ .ctx = h, .f = ownsOrReported, .by_path = ownsPath, .prune = prunes }, h.state_dir, h.clock_res_ns) catch return;
+        var unread: zone.Unread = .{};
+        const diffs = zone.rescanDirs(a, roots.items, .{ .ctx = h, .f = ownsOrReported, .by_path = ownsPath, .prune = prunes }, h.state_dir, h.clock_res_ns, &unread) catch return;
+        h.rescanUnread(a, unread, found);
         h.stats.created_rescan_entries += zone.visited_count - v0;
         for (diffs) |d| h.external(a, d, found);
+    }
+
+    /// What a rescan could not look at: one event for all of it.
+    fn rescanUnread(h: *Handler, a: std.mem.Allocator, u: zone.Unread, found: []const u8) void {
+        if (u.n == 0) return;
+        h.stats.uncaptured += 1;
+        _ = h.emit(.{
+            .seq = 0,
+            .ts_sec = 0,
+            .ts_nsec = 0,
+            .step = 0,
+            .pid = h.procs.supervisor,
+            .chain = &.{},
+            .op = .uncaptured,
+            .path = null,
+            .for_op = .external,
+            .change = "not compared",
+            .found = found,
+            .reason = std.fmt.allocPrint(a, "{d} path{s} could not be looked at (errno {d}), the first {s}: what something else changed there is not known", .{ u.n, if (u.n == 1) "" else "s", u.errno, u.first }) catch "paths could not be looked at",
+        }, false) catch {};
     }
 
     /// After a checkpoint's rescan: the path's state now becomes its
@@ -1230,12 +1269,15 @@ pub const Handler = struct {
         var stx: sys.Statx = undefined;
         sys.fstatx(pfd, &stx) catch return;
         var b = event.Before{ .kind = event.kindFromMode(stx.mode), .mode = stx.mode & 0o7777, .uid = stx.uid, .gid = stx.gid, .size = stx.size, .nlink = stx.nlink, .ino = stx.ino };
-        meta.fill(ma, &b, pfd, d.path, &stx);
+        _ = meta.fill(ma, &b, pfd, d.path, &stx);
         var capped: ?[]const u8 = null;
         switch (b.kind) {
             .file => switch (h.store.save(pfd, stx.size)) {
                 .saved => |sv| b.sha256 = sv.sha256,
-                .uncaptured => capped = "size",
+                // Not looked at: `riskOriginal` says there is no copy.
+                .uncaptured => if (h.store.look == null) {
+                    capped = "size";
+                },
             },
             .symlink => {
                 const lb = ma.alloc(u8, PATH_MAX) catch return;
@@ -1281,27 +1323,51 @@ pub const Handler = struct {
         m.entries.put(ma, key, e) catch {};
     }
 
+    /// Open files of the session a checkpoint could not look at: what is
+    /// written through them later has no state to go back to, so say so.
+    /// A process or fd that is gone is no failure.
+    fn heldUnread(h: *Handler, pid: ?i32, errno: u16) void {
+        if (errno == sys.ENOENT or errno == sys.ESRCH) return;
+        _ = h.arena.reset(.retain_capacity);
+        const a = h.arena.allocator();
+        var cb: [64][]const u8 = undefined;
+        h.stats.uncaptured += 1;
+        _ = h.emit(.{
+            .seq = 0,
+            .ts_sec = 0,
+            .ts_nsec = 0,
+            .step = if (pid) |p| h.procs.stepOf(p) else 0,
+            .pid = pid orelse h.procs.root,
+            .chain = h.procs.chain(pid orelse h.procs.root, &cb),
+            .op = .uncaptured,
+            .path = null,
+            .for_op = .held,
+            .sys = "checkpoint",
+            .reason = std.fmt.allocPrint(a, "files held open for writing at the checkpoint could not be looked at (errno {d}): their state then is not saved", .{errno}) catch "files held open for writing at the checkpoint could not be looked at",
+        }, true) catch {};
+    }
+
     /// One fd of a session process, for checkpointCapture.
     fn heldOne(h: *Handler, pid: i32, fdn: i32, seen: *std.AutoHashMapUnmanaged([2]u64, void)) void {
         _ = h.arena.reset(.retain_capacity);
         const a = h.arena.allocator();
         var ib: [64]u8 = undefined;
         var info: [512]u8 = undefined;
-        const fi = sys.readFile(sys.bufPrintZ(&ib, "/proc/{d}/fdinfo/{d}", .{ pid, fdn }), &info) catch return;
+        const fi = sys.readFile(sys.bufPrintZ(&ib, "/proc/{d}/fdinfo/{d}", .{ pid, fdn }), &info) catch return h.heldUnread(pid, sys.last_errno);
         const fl = pathutil.fdinfoFlags(fi) orelse return;
         if (fl & sys.O_ACCMODE == sys.O_RDONLY) return;
         // O_PATH open through the magic link: exactly the object of the fd.
-        const ofd = sys.open(sys.bufPrintZ(&ib, "/proc/{d}/fd/{d}", .{ pid, fdn }), sys.O_PATH | sys.O_CLOEXEC, 0) catch return;
+        const ofd = sys.open(sys.bufPrintZ(&ib, "/proc/{d}/fd/{d}", .{ pid, fdn }), sys.O_PATH | sys.O_CLOEXEC, 0) catch return h.heldUnread(pid, sys.last_errno);
         var t = Target{ .fd = ofd, .exists = true };
         defer t.deinit();
-        sys.fstatx(ofd, &t.stx) catch return;
+        sys.fstatx(ofd, &t.stx) catch return h.heldUnread(pid, sys.last_errno);
         if (!t.isKind(sys.S_IFREG) or t.stx.nlink == 0) return; // pipes, ttys, deleted files
         const key = [2]u64{ (@as(u64, t.stx.dev_major) << 32) | t.stx.dev_minor, t.stx.ino };
         if (seen.contains(key)) return;
-        seen.put(h.gpa, key, {}) catch return;
+        seen.put(h.gpa, key, {}) catch {}; // looked at twice
         var pb: [48]u8 = undefined;
-        const pbuf: []u8 = a.alloc(u8, PATH_MAX) catch return;
-        t.path = sys.readlinkat(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{ofd}), pbuf) catch return;
+        const pbuf: []u8 = a.alloc(u8, PATH_MAX) catch return h.heldUnread(pid, sys.ENOMEM);
+        t.path = sys.readlinkat(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{ofd}), pbuf) catch return h.heldUnread(pid, sys.last_errno);
         if (t.path.len == 0 or t.path[0] != '/') return;
         if (pathutil.isOwn(t.path, h.state_dir)) return;
         t.fstype = sys.fstatfsType(ofd) catch 0;
@@ -1426,7 +1492,7 @@ pub const Handler = struct {
             b.mtime = event.Time.of(&stx.mtime);
             b.ctime = event.Time.of(&stx.ctime);
         } else {
-            meta.fill(a, &b, fd, path, &stx);
+            _ = meta.fill(a, &b, fd, path, &stx);
             if (b.xattrs) |xs| b.xattrs_sha256 = event.xattrsHash(a, xs) catch null;
             b.xattrs = null;
             b.xattrs_unreadable = &.{};
@@ -1503,7 +1569,11 @@ pub const Handler = struct {
             s.before.atime = event.Time.of(&t.stx.atime);
             s.before.mtime = event.Time.of(&t.stx.mtime);
             s.before.ctime = event.Time.of(&t.stx.ctime);
-        } else meta.fill(a, &s.before, t.fd, t.path, &t.stx);
+        } else if (meta.fill(a, &s.before, t.fd, t.path, &t.stx)) |e| {
+            // A file's content is read below, and says so itself.
+            if (copy and !barredBy(e)) s.look = e;
+            if (copy and k == .dir) s.uncaptured = std.fmt.allocPrint(a, "inode flags unreadable: errno {d}", .{e}) catch "inode flags unreadable";
+        }
         if (!copy) {
             h.stats.record_only += 1;
             if (k == .file) h.stats.record_only_bytes += t.stx.size;
@@ -1529,7 +1599,10 @@ pub const Handler = struct {
                         s.before.size = r.size;
                         s.inode = key;
                     },
-                    .uncaptured => |r| s.uncaptured = a.dupe(u8, r) catch "copy failed",
+                    .uncaptured => |r| {
+                        s.uncaptured = a.dupe(u8, r) catch "copy failed";
+                        if (h.store.look) |e| s.look = e;
+                    },
                 }
             },
             .symlink => {
@@ -1537,6 +1610,7 @@ pub const Handler = struct {
                 if (sys.readlinkat(t.fd, "", buf)) |l| {
                     s.before.link = l;
                 } else |_| {
+                    if (!barredBy(sys.last_errno)) s.look = sys.last_errno;
                     s.uncaptured = std.fmt.allocPrint(a, "symlink target unreadable: errno {d}", .{sys.last_errno}) catch "symlink target unreadable";
                 }
             },
@@ -1561,20 +1635,26 @@ pub fn checkpointCapture(h: *Handler) void {
     h.newInterval();
     if (h.cgroup.len == 0) return;
     var pb: [256]u8 = undefined;
-    const pbuf = h.gpa.alloc(u8, 1 << 16) catch return;
+    const pbuf = h.gpa.alloc(u8, 1 << 16) catch return h.heldUnread(null, sys.ENOMEM);
     defer h.gpa.free(pbuf);
-    const procs_s = sys.readFile(sys.bufPrintZ(&pb, "{s}/cgroup.procs", .{h.cgroup}), pbuf) catch return;
+    const procs_s = sys.readFile(sys.bufPrintZ(&pb, "{s}/cgroup.procs", .{h.cgroup}), pbuf) catch return h.heldUnread(null, sys.last_errno);
     var seen: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
     defer seen.deinit(h.gpa);
     var lines = std.mem.tokenizeScalar(u8, procs_s, '\n');
     while (lines.next()) |line| {
         const pid = std.fmt.parseInt(i32, std.mem.trim(u8, line, " "), 10) catch continue;
         var db: [64]u8 = undefined;
-        const dfd = sys.open(sys.bufPrintZ(&db, "/proc/{d}/fd", .{pid}), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch continue;
+        const dfd = sys.open(sys.bufPrintZ(&db, "/proc/{d}/fd", .{pid}), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch {
+            h.heldUnread(pid, sys.last_errno);
+            continue;
+        };
         defer sys.close(dfd);
         var dbuf: [4096]u8 align(8) = undefined;
         var it = sys.DirIter{ .buf = &dbuf, .fd = dfd };
-        while (it.next() catch null) |ent| {
+        while (it.next() catch blk: {
+            h.heldUnread(pid, sys.last_errno);
+            break :blk null;
+        }) |ent| {
             const fdn = std.fmt.parseInt(i32, ent.name, 10) catch continue;
             h.heldOne(pid, fdn, &seen);
         }
@@ -1591,6 +1671,9 @@ fn devKey(id: event.Id) u64 {
 const Snap = struct {
     before: event.Before,
     uncaptured: ?[]const u8 = null,
+    /// It could not be looked at (errno), and `uncaptured` is no answer
+    /// to go on with: a call fails (Call.snapshot), a checkpoint says so.
+    look: ?u16 = null,
     /// Register this inode once the event is written (content was saved).
     inode: ?InodeKey = null,
 
@@ -1613,6 +1696,129 @@ const Call = struct {
     /// The main event of this call touches only objects created in the
     /// session: an unlink/rmdir/rename/setxattr is group-committed.
     only_new: bool = false,
+    /// error.Look: why, and what the call named.
+    why: resolve.Why = .{},
+    named: ?struct { dirfd: i32, path: []const u8 } = null,
+    /// Directories whose times this call's event is the first to record
+    /// (`Handler.parents`): taken back when the call fails instead.
+    parents_new: [2][2]u64 = undefined,
+    parents_n: usize = 0,
+
+    /// Look: the supervisor could not look at something the call is about
+    /// (`why`). Gone: the notification is not valid any more.
+    const No = error{ Look, Gone };
+
+    /// The call, once its process is known.
+    fn known(c: *Call) No!Verdict {
+        const h = c.h;
+        const st = h.readStatus(c.tid) orelse return c.no(.ours, sys.last_errno);
+        if (st.tgid != h.procs.root) h.ensureAncestors(st.ppid, 0);
+        _ = h.procs.observe(st.tgid, st.ppid, st.name, h.startKey(st.tgid, st.ppid)) catch return c.no(.ours, sys.ENOMEM);
+        h.look(.{ .notified = c.tid });
+        c.tgid = st.tgid;
+        c.res.tgid = st.tgid;
+        c.chain = h.procs.chain(st.tgid, &c.chain_buf);
+        return c.run();
+    }
+
+    fn no(c: *Call, from: resolve.Why.From, errno: u16) No {
+        c.why = .{ .errno = errno, .from = from };
+        return error.Look;
+    }
+
+    /// The one place that decides what a call gets when the supervisor could
+    /// not look at what it is about: "could not look" is never "is not
+    /// there" (docs/events.md -> When the supervisor cannot look).
+    /// 1. The kernel fails the call for the same reason, or it changes
+    ///    nothing that has a name: it goes on, no event.
+    /// 2. The supervisor may not look, the program perhaps may (a user's
+    ///    FUSE mount, NFS with root_squash): it goes on, recorded as
+    ///    `uncaptured`.
+    /// 3. Anything else: it fails with EIO. Its original could not be saved.
+    fn answer(c: *Call, e: No) Verdict {
+        // No event has them: the next one that changes the directory must.
+        for (c.parents_new[0..c.parents_n]) |k| _ = c.h.parents.remove(k);
+        if (e == error.Gone or !c.valid()) return .drop;
+        const w = c.why;
+        const barred = w.from == .renamed or barredBy(w.errno);
+        if (!barred) switch (w.from) {
+            .nameless => return .cont,
+            .kernel => switch (w.errno) {
+                // Of these arguments, or of a path the program made.
+                sys.ENOENT, sys.ENOTDIR, sys.EFAULT, sys.ELOOP, sys.ENAMETOOLONG, sys.EXDEV, sys.EINVAL, sys.EBADF => return .cont,
+                else => {},
+            },
+            .ours, .renamed => {},
+        };
+        const op: Op = if (c.kind == .ioctl and syscalls.netIoctl(c.u32Arg(1)) != null) .net else opOf(c.kind);
+        const path = c.namedPath();
+        const raw = if (path == null) (if (c.named) |n| std.fmt.allocPrint(c.arena(), " (named {s})", .{n.path}) catch "" else "") else "";
+        if (op == .exec and barred) {
+            // Changes nothing: only what ran is to be recorded.
+            var ev = c.base(.exec, path);
+            ev.argv = &.{};
+            ev.argv_truncated = true;
+            _ = c.emit(ev, false);
+            return .cont;
+        }
+        var ev = c.base(if (barred) .uncaptured else .denied, path);
+        ev.for_op = op;
+        if (barred) {
+            ev.reason = (if (w.from == .renamed)
+                std.fmt.allocPrint(c.arena(), "a file changed through an open descriptor, whose name is gone and that has another one: not known which", .{})
+            else
+                std.fmt.allocPrint(c.arena(), "the supervisor is not allowed to look there (errno {d}){s}", .{ w.errno, raw })) catch "the supervisor could not look";
+            // The path is not marked as touched: beneath a mount we may not
+            // look at, it is another object's once that is gone.
+            c.h.stats.uncaptured += 1;
+            _ = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
+            return .cont;
+        }
+        ev.reason = std.fmt.allocPrint(c.arena(), "the supervisor could not look at it (errno {d}){s}: the call failed with EIO", .{ w.errno, raw }) catch "the supervisor could not look at it: the call failed with EIO";
+        _ = c.emit(ev, false);
+        c.h.sayLook(w.errno);
+        return .{ .fail = sys.EIO };
+    }
+
+    /// The path the failed look was for, absolute, as far as it is known:
+    /// as the program wrote it (a symbolic link in it is not followed),
+    /// null when that names no place without looking.
+    fn namedPath(c: *Call) ?[]const u8 {
+        const n = c.named orelse return null;
+        if (n.path.len == 0) return null;
+        const full = if (n.path[0] == '/') n.path else blk: {
+            var pb: [64]u8 = undefined;
+            const p = if (n.dirfd == sys.AT_FDCWD) sys.bufPrintZ(&pb, "/proc/{d}/cwd", .{c.tid}) else sys.bufPrintZ(&pb, "/proc/{d}/fd/{d}", .{ c.tid, n.dirfd });
+            const buf = c.arena().alloc(u8, PATH_MAX) catch return null;
+            const dir = sys.readlinkat(sys.AT_FDCWD, p, buf) catch return null;
+            if (dir.len == 0 or dir[0] != '/' or std.mem.endsWith(u8, dir, " (deleted)")) return null;
+            break :blk std.fmt.allocPrint(c.arena(), "{s}/{s}", .{ if (dir.len == 1) "" else dir, n.path }) catch return null;
+        };
+        var it = std.mem.splitScalar(u8, full[1..], '/');
+        while (it.next()) |x| if (x.len == 0 or std.mem.eql(u8, x, ".") or std.mem.eql(u8, x, "..")) return null;
+        return full;
+    }
+
+    fn opOf(k: syscalls.Kind) Op {
+        return switch (k) {
+            .execve, .execveat => .exec,
+            .open, .openat, .openat2, .creat, .open_by_handle_at => .write,
+            .truncate => .truncate,
+            .unlink, .unlinkat => .unlink,
+            .rmdir => .rmdir,
+            .rename, .renameat, .renameat2 => .rename,
+            .mkdir, .mkdirat => .mkdir,
+            .mknod, .mknodat => .create,
+            .chmod, .fchmodat, .fchmodat2, .fchmod => .chmod,
+            .chown, .lchown, .fchownat, .fchown => .chown,
+            .link, .linkat => .link,
+            .symlink, .symlinkat => .symlink,
+            .setxattr, .lsetxattr, .fsetxattr, .removexattr, .lremovexattr, .fremovexattr, .setxattrat, .removexattrat => .setxattr,
+            .file_setattr, .ioctl => .setattr,
+            .utime, .utimes, .futimesat, .utimensat => .utimes,
+            .socket, .setsockopt => .net,
+        };
+    }
 
     fn arena(c: *Call) std.mem.Allocator {
         return c.h.arena.allocator();
@@ -1643,37 +1849,65 @@ const Call = struct {
         return @truncate(c.a[i]);
     }
 
-    /// Read a path argument. null: unreadable (the syscall will fail with
-    /// EFAULT or ENAMETOOLONG itself).
-    fn readPath(c: *Call, addr: u64) ?[]const u8 {
-        const buf = c.arena().alloc(u8, PATH_MAX) catch return null;
-        return tracee.readString(c.tid, addr, buf) catch null;
+    /// Read a path argument. What the program cannot read either is its
+    /// own error (EFAULT, ENAMETOOLONG).
+    fn readPath(c: *Call, addr: u64) No![]const u8 {
+        const buf = try c.pathBuf();
+        return tracee.readString(c.tid, addr, buf) catch |e| c.badRead(e);
     }
 
-    fn pathBuf(c: *Call) []u8 {
-        return c.arena().alloc(u8, PATH_MAX) catch &.{};
+    fn readArg(c: *Call, addr: u64, buf: []u8) No!void {
+        return tracee.readBytes(c.tid, addr, buf) catch |e| c.badRead(e);
     }
 
-    fn resolvePath(c: *Call, dirfd: i32, path: []const u8, follow: bool) ?Target {
-        return c.res.resolve(dirfd, path, follow, 0, c.pathBuf()) catch null;
+    fn badRead(c: *Call, e: tracee.ReadError) No {
+        return switch (e) {
+            error.Fault => c.no(.kernel, sys.EFAULT),
+            error.TooLong => c.no(.kernel, sys.ENAMETOOLONG),
+            error.Look => c.no(.ours, sys.last_errno),
+        };
+    }
+
+    fn pathBuf(c: *Call) No![]u8 {
+        return c.arena().alloc(u8, PATH_MAX) catch c.no(.ours, sys.ENOMEM);
+    }
+
+    fn resolveWith(c: *Call, dirfd: i32, path: []const u8, follow: bool, resolve_flags: u64) No!Target {
+        c.named = .{ .dirfd = dirfd, .path = path };
+        return c.res.resolve(dirfd, path, follow, resolve_flags, try c.pathBuf()) catch {
+            c.why = c.res.why;
+            return error.Look;
+        };
+    }
+
+    fn resolvePath(c: *Call, dirfd: i32, path: []const u8, follow: bool) No!Target {
+        return c.resolveWith(dirfd, path, follow, 0);
     }
 
     /// Path argument with *at() flags: AT_EMPTY_PATH + "" means the fd itself.
-    fn resolveAt(c: *Call, dirfd: i32, path: []const u8, at_flags: u32, follow_default: bool) ?Target {
-        if (path.len == 0) {
-            if (at_flags & sys.AT_EMPTY_PATH != 0) return c.res.resolveFd(dirfd, c.pathBuf()) catch null;
-            return null;
-        }
+    fn resolveAt(c: *Call, dirfd: i32, path: []const u8, at_flags: u32, follow_default: bool) No!Target {
+        if (path.len == 0 and at_flags & sys.AT_EMPTY_PATH != 0) return c.resolveFdArg(dirfd);
         const follow = follow_default and (at_flags & sys.AT_SYMLINK_NOFOLLOW == 0);
         return c.resolvePath(dirfd, path, follow);
     }
 
-    fn resolveFdArg(c: *Call, fd: i32) ?Target {
-        return c.res.resolveFd(fd, c.pathBuf()) catch null;
+    fn resolveFdArg(c: *Call, fd: i32) No!Target {
+        c.named = null;
+        return c.res.resolveFd(fd, try c.pathBuf()) catch {
+            c.why = c.res.why;
+            return error.Look;
+        };
     }
 
-    fn snapshot(c: *Call, t: *Target, copy: bool) Snap {
-        return c.h.snap(t, copy);
+    /// The original, saved; or why the call goes on without
+    /// (`uncaptured`). One that could not be looked at fails the call.
+    fn snapshot(c: *Call, t: *Target, copy: bool) No!Snap {
+        const s = c.h.snap(t, copy);
+        if (s.look) |e| {
+            c.named = .{ .dirfd = sys.AT_FDCWD, .path = t.path };
+            return c.no(.ours, e);
+        }
+        return s;
     }
 
     fn emit(c: *Call, ev_in: Event, sync: bool) ?u64 {
@@ -1733,18 +1967,27 @@ const Call = struct {
     /// change in this capture interval (phase 2: rollback_data 2). Not for
     /// directories created in the session (rollback removes them) or the
     /// state dir. Read before the syscall runs, like `before`.
-    fn parentTimes(c: *Call, path: []const u8) ?event.ParentTimes {
+    fn parentTimes(c: *Call, path: []const u8) No!?event.ParentTimes {
         const dir = pathutil.splitParent(path).dir;
         if (dir.len == 0 or dir[0] != '/') return null;
         if (pathutil.isOwn(dir, c.h.state_dir)) return null;
-        const dz = c.arena().dupeSentinel(u8, dir, 0) catch return null;
-        const fd = sys.open(dz, sys.O_PATH | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch return null;
+        const dz = c.arena().dupeSentinel(u8, dir, 0) catch return c.no(.ours, sys.ENOMEM);
+        const fd = sys.open(dz, sys.O_PATH | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch switch (sys.last_errno) {
+            // Another mount namespace's, or gone since: not a directory
+            // of this host that rollback could give its times back.
+            sys.ENOENT, sys.ENOTDIR => return null,
+            else => return c.no(.ours, sys.last_errno),
+        };
         defer sys.close(fd);
         var stx: sys.Statx = undefined;
-        sys.fstatx(fd, &stx) catch return null;
+        sys.fstatx(fd, &stx) catch return c.no(.ours, sys.last_errno);
         const k = [2]u64{ (@as(u64, stx.dev_major) << 32) | stx.dev_minor, stx.ino };
-        const g = c.h.parents.getOrPut(c.h.gpa, k) catch return null;
+        const g = c.h.parents.getOrPut(c.h.gpa, k) catch return c.no(.ours, sys.ENOMEM);
         if (g.found_existing) return null;
+        if (c.parents_n < c.parents_new.len) {
+            c.parents_new[c.parents_n] = k;
+            c.parents_n += 1;
+        }
         var pb: [48]u8 = undefined;
         const gen = if (stx.mask & sys.STATX_BTIME == 0) meta.generationOf(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{fd}), stx.mode) else null;
         if (c.h.created.contains(objset.keyOf(&stx, gen))) return null;
@@ -1755,7 +1998,7 @@ const Call = struct {
     }
 
     /// Event for an existing object: first touch records `before`.
-    fn touch(c: *Call, ev_in: Event, t: *Target) Verdict {
+    fn touch(c: *Call, ev_in: Event, t: *Target) No!Verdict {
         if (c.guard(ev_in.op, t.path)) |v| return v;
         var ev = ev_in;
         ev.path = t.path;
@@ -1772,7 +2015,7 @@ const Call = struct {
             // that is changed now for the first time: its original, saved
             // now, goes with this event (`before`, no `prior`).
         }
-        const s = c.snapshot(t, ro == null);
+        const s = try c.snapshot(t, ro == null);
         ev.before = s.before;
         if (s.uncaptured) |r| {
             c.h.stats.uncaptured += 1;
@@ -1793,7 +2036,7 @@ const Call = struct {
     /// key: an action such as `vm.drop_caches`), one over 4 KiB, or a writer
     /// in other namespaces than the supervisor's (it would read another
     /// value) is `uncaptured` with the reason (invariant 3).
-    fn sysctlWrite(c: *Call, ev_in: Event, t: *Target, rel: []const u8) Verdict {
+    fn sysctlWrite(c: *Call, ev_in: Event, t: *Target, rel: []const u8) No!Verdict {
         var ev = ev_in;
         ev.op = .sysctl;
         ev.path = t.path;
@@ -1808,13 +2051,16 @@ const Call = struct {
             std.fmt.allocPrint(c.arena(), "sysctl written from another {s} namespace: its value is not the host's", .{sysctl.namespaceOf(rel).?}) catch "another namespace"
         else blk: {
             var pb: [48]u8 = undefined;
-            const buf = c.arena().alloc(u8, sysctl.max_value + 1) catch break :blk "out of memory";
+            const buf = c.arena().alloc(u8, sysctl.max_value + 1) catch return c.no(.ours, sys.ENOMEM);
             switch (sysctl.read(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{t.fd}), buf)) {
                 .value => |v| {
                     ev.value_before = c.arena().dupe(u8, v) catch null;
                     break :blk null;
                 },
-                .unreadable => break :blk "write-only sysctl: an action, no value to put back",
+                .unreadable => switch (sys.last_errno) {
+                    sys.EMFILE, sys.ENFILE, sys.ENOMEM => return c.no(.ours, sys.last_errno),
+                    else => break :blk "write-only sysctl: an action, no value to put back",
+                },
                 .too_long => break :blk "sysctl value over 4 KiB: not saved",
             }
         };
@@ -1854,7 +2100,7 @@ const Call = struct {
     /// Event for a path that does not exist yet (create, mkdir, link, ...).
     /// `new_object`: the syscall brings a new object into existence (not a
     /// link to an existing one): its identity is learned afterwards.
-    fn create(c: *Call, ev_in: Event, path: []const u8, new_object: bool) Verdict {
+    fn create(c: *Call, ev_in: Event, path: []const u8, new_object: bool) No!Verdict {
         if (c.guard(ev_in.op, path)) |v| return v;
         var ev = ev_in;
         ev.path = path;
@@ -1864,7 +2110,7 @@ const Call = struct {
         if (ev.op != .link or ev.id == null or ev.record_only != null) {
             ev.record_only = if (c.h.recordOnlyAt(path, null)) |cl| cl.name() else null;
         }
-        ev.parent_before = c.parentTimes(path);
+        ev.parent_before = try c.parentTimes(path);
         const seq = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
         c.h.mark(path, seq);
         if (new_object) c.h.fresh = .{
@@ -1878,16 +2124,7 @@ const Call = struct {
         return .cont;
     }
 
-    fn uncapturedNoPath(c: *Call, for_op: Op, reason: []const u8) Verdict {
-        var ev = c.base(.uncaptured, null);
-        ev.for_op = for_op;
-        ev.reason = reason;
-        c.h.stats.uncaptured += 1;
-        _ = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
-        return .cont;
-    }
-
-    fn run(c: *Call) Verdict {
+    fn run(c: *Call) No!Verdict {
         return switch (c.kind) {
             .execve => c.exec(sys.AT_FDCWD, c.a[0], c.a[1], 0),
             .execveat => c.exec(c.i32Arg(0), c.a[1], c.a[2], c.u32Arg(4)),
@@ -1952,9 +2189,10 @@ const Call = struct {
         const proto = c.u32Arg(2);
         const bit: u8 = if (proto == @backingInt(syscalls.NetlinkProto.netfilter)) 2 else 1;
         if (proto == @backingInt(syscalls.NetlinkProto.netfilter)) if (c.h.net_hook) |hk| hk.ensure();
-        const p = c.h.procs.get(c.tgid) orelse return .cont;
-        if (p.netlink & bit != 0) return .cont;
-        p.netlink |= bit;
+        if (c.h.procs.get(c.tgid)) |p| {
+            if (p.netlink & bit != 0) return .cont;
+            p.netlink |= bit;
+        }
         var ev = c.base(.net, null);
         ev.via = if (bit == 2) "netlink-netfilter" else "netlink-route";
         _ = c.emit(ev, false);
@@ -1999,10 +2237,11 @@ const Call = struct {
     /// `via: "ioctl"`), or ARP entries (`uncaptured`: the neighbour table
     /// is not snapshotted). The number means something else on an fd that
     /// is not a socket: no event.
-    fn netIoctl(c: *Call, r: *const syscalls.NetIoctl) Verdict {
+    fn netIoctl(c: *Call, r: *const syscalls.NetIoctl) No!Verdict {
         var pb: [64]u8 = undefined;
         var st: sys.Statx = undefined;
-        sys.statx(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/{d}/fd/{d}", .{ c.tid, c.i32Arg(0) }), 0, &st) catch return .cont;
+        sys.statx(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/{d}/fd/{d}", .{ c.tid, c.i32Arg(0) }), 0, &st) catch
+            return c.no(if (sys.last_errno == sys.ENOENT) .kernel else .ours, sys.last_errno);
         if (st.mode & sys.S_IFMT != sys.S_IFSOCK) return .cont;
         if (r.covered) {
             var ev = c.base(.net, null);
@@ -2023,11 +2262,11 @@ const Call = struct {
 
     // ------------------------------------------------------------ exec
 
-    fn exec(c: *Call, dirfd: i32, path_addr: u64, argv_addr: u64, flags: u32) Verdict {
-        const path = c.readPath(path_addr) orelse return .cont;
+    fn exec(c: *Call, dirfd: i32, path_addr: u64, argv_addr: u64, flags: u32) No!Verdict {
+        const path = try c.readPath(path_addr);
         const argv = tracee.readArgv(c.tid, argv_addr, c.arena()) catch tracee.Argv{ .args = &.{}, .truncated = true };
         if (!c.valid()) return .drop;
-        var t = c.resolveAt(dirfd, path, flags, true) orelse return .cont;
+        var t = try c.resolveAt(dirfd, path, flags, true);
         defer t.deinit();
         if (!t.isKind(sys.S_IFREG)) return .cont; // exec will fail
         const internal = c.h.self_exe.len > 0 and std.mem.eql(u8, t.path, c.h.self_exe) and
@@ -2055,22 +2294,22 @@ const Call = struct {
 
     // ------------------------------------------------------------ open
 
-    fn open(c: *Call, dirfd: i32, path_addr: u64, flags: u32, resolve_flags: u64) Verdict {
+    fn open(c: *Call, dirfd: i32, path_addr: u64, flags: u32, resolve_flags: u64) No!Verdict {
         if (flags & sys.O_WRITE_MASK == 0) return .cont;
         // O_PATH: the kernel ignores O_CREAT/O_TRUNC/access mode.
         if (flags & sys.O_PATH != 0) return .cont;
         // O_TMPFILE: anonymous until linkat, captured there.
         if (flags & sys.O_TMPFILE_FLAG != 0) return .cont;
-        const path = c.readPath(path_addr) orelse return .cont;
+        const path = try c.readPath(path_addr);
         if (!c.valid()) return .drop;
         const excl_create = (flags & sys.O_CREAT != 0) and (flags & sys.O_EXCL != 0);
         const follow = (flags & sys.O_NOFOLLOW == 0) and !excl_create;
-        var t = c.res.resolve(dirfd, path, follow, resolve_flags, c.pathBuf()) catch return .cont;
+        var t = try c.resolveWith(dirfd, path, follow, resolve_flags);
         defer t.deinit();
         return c.openTarget(&t, flags);
     }
 
-    fn openTarget(c: *Call, t: *Target, flags: u32) Verdict {
+    fn openTarget(c: *Call, t: *Target, flags: u32) No!Verdict {
         var ev = c.base(.write, t.path);
         ev.flags = flags;
         if (!t.exists) {
@@ -2095,24 +2334,24 @@ const Call = struct {
         }
     }
 
-    fn openat2(c: *Call) Verdict {
+    fn openat2(c: *Call) No!Verdict {
         const usize_ = c.a[3];
         if (usize_ < @sizeOf(sys.OpenHow)) return .cont; // EINVAL
         var how: sys.OpenHow = undefined;
-        tracee.readBytes(c.tid, c.a[2], std.mem.asBytes(&how)) catch return .cont;
+        try c.readArg(c.a[2], std.mem.asBytes(&how));
         const flags: u32 = @truncate(how.flags);
         if (flags & sys.O_WRITE_MASK == 0) return if (c.valid()) .cont else .drop;
         return c.open(c.i32Arg(0), c.a[1], flags, how.resolve);
     }
 
-    fn openByHandle(c: *Call) Verdict {
+    fn openByHandle(c: *Call) No!Verdict {
         const flags = c.u32Arg(2);
         if (flags & sys.O_WRITE_MASK == 0) return .cont;
         var hb: [8 + 128]u8 align(8) = undefined;
-        tracee.readBytes(c.tid, c.a[1], hb[0..8]) catch return .cont;
+        try c.readArg(c.a[1], hb[0..8]);
         const nbytes = std.mem.readInt(u32, hb[0..4], .little);
         if (nbytes > 128) return .cont; // EINVAL
-        tracee.readBytes(c.tid, c.a[1] + 8, hb[8 .. 8 + nbytes]) catch return .cont;
+        try c.readArg(c.a[1] + 8, hb[8 .. 8 + nbytes]);
         if (!c.valid()) return .drop;
         var mfd_path_buf: [64]u8 = undefined;
         const mount_fd = c.i32Arg(0);
@@ -2121,42 +2360,38 @@ const Call = struct {
         else
             sys.bufPrintZ(&mfd_path_buf, "/proc/{d}/fd/{d}", .{ c.tid, mount_fd });
         // open_by_handle_at rejects O_PATH fds (EBADF): reopen for reading.
-        const mfd = sys.open(mfd_path, sys.O_RDONLY | sys.O_NONBLOCK | sys.O_NOCTTY | sys.O_CLOEXEC, 0) catch {
-            const r = std.fmt.allocPrint(c.arena(), "open_by_handle_at: cannot open mount fd (errno {d})", .{sys.last_errno}) catch "open_by_handle_at";
-            return c.uncapturedNoPath(if (flags & sys.O_TRUNC != 0) .truncate else .write, r);
-        };
+        const mfd = sys.open(mfd_path, sys.O_RDONLY | sys.O_NONBLOCK | sys.O_NOCTTY | sys.O_CLOEXEC, 0) catch
+            return c.no(if (sys.last_errno == sys.ENOENT) .kernel else .ours, sys.last_errno);
         defer sys.close(mfd);
         const rc = std.os.linux.syscall3(.open_by_handle_at, @bitCast(@as(isize, mfd)), @intFromPtr(&hb), sys.O_PATH | sys.O_CLOEXEC);
         const e = sys.errnoOf(rc);
-        if (e != 0) {
-            const r = std.fmt.allocPrint(c.arena(), "open_by_handle_at: cannot resolve handle (errno {d})", .{e}) catch "open_by_handle_at";
-            return c.uncapturedNoPath(if (flags & sys.O_TRUNC != 0) .truncate else .write, r);
-        }
+        // ESTALE: no such file any more, for the program too.
+        if (e != 0) return c.no(.kernel, if (e == ESTALE) sys.ENOENT else e);
         const fd: sys.fd_t = @intCast(rc);
         var t = Target{ .fd = fd, .exists = true };
         defer t.deinit();
-        sys.fstatx(fd, &t.stx) catch return .cont;
+        sys.fstatx(fd, &t.stx) catch return c.no(.ours, sys.last_errno);
         var pb: [48]u8 = undefined;
-        t.path = sys.readlinkat(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{fd}), c.pathBuf()) catch return .cont;
+        t.path = sys.readlinkat(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{fd}), try c.pathBuf()) catch return c.no(.ours, sys.last_errno);
         t.fstype = sys.fstatfsType(fd) catch 0;
         return c.openTarget(&t, flags);
     }
 
     // ------------------------------------------------------------ path ops
 
-    fn truncate(c: *Call) Verdict {
-        const path = c.readPath(c.a[0]) orelse return .cont;
+    fn truncate(c: *Call) No!Verdict {
+        const path = try c.readPath(c.a[0]);
         if (!c.valid()) return .drop;
-        var t = c.resolvePath(sys.AT_FDCWD, path, true) orelse return .cont;
+        var t = try c.resolvePath(sys.AT_FDCWD, path, true);
         defer t.deinit();
         if (!t.isKind(sys.S_IFREG)) return .cont;
         return c.touch(c.base(.truncate, t.path), &t);
     }
 
-    fn unlink(c: *Call, dirfd: i32, path_addr: u64, flags: u32) Verdict {
-        const path = c.readPath(path_addr) orelse return .cont;
+    fn unlink(c: *Call, dirfd: i32, path_addr: u64, flags: u32) No!Verdict {
+        const path = try c.readPath(path_addr);
         if (!c.valid()) return .drop;
-        var t = c.resolvePath(dirfd, path, false) orelse return .cont;
+        var t = try c.resolvePath(dirfd, path, false);
         defer t.deinit();
         if (!t.exists) return .cont;
         const is_dir = t.isKind(sys.S_IFDIR);
@@ -2168,27 +2403,27 @@ const Call = struct {
         var ev = c.base(op, t.path);
         if (flags & sys.AT_REMOVEDIR != 0) {
             if (!is_dir or !dirIsEmpty(t.fd)) return .cont; // ENOTDIR / ENOTEMPTY
-            ev.parent_before = c.parentTimes(t.path);
-            const v = c.touch(ev, &t);
+            ev.parent_before = try c.parentTimes(t.path);
+            const v = try c.touch(ev, &t);
             if (v == .cont) c.h.created.remove(key);
             return v;
         }
         if (is_dir) return .cont; // EISDIR
-        ev.parent_before = c.parentTimes(t.path);
-        const v = c.touch(ev, &t);
+        ev.parent_before = try c.parentTimes(t.path);
+        const v = try c.touch(ev, &t);
         // Last name gone: the inode number may be reused by another object.
         if (v == .cont and t.stx.nlink <= 1) c.h.created.remove(key);
         return v;
     }
 
-    fn rename(c: *Call, odir: i32, old_addr: u64, ndir: i32, new_addr: u64, flags: u32) Verdict {
-        const old = c.readPath(old_addr) orelse return .cont;
-        const new = c.readPath(new_addr) orelse return .cont;
+    fn rename(c: *Call, odir: i32, old_addr: u64, ndir: i32, new_addr: u64, flags: u32) No!Verdict {
+        const old = try c.readPath(old_addr);
+        const new = try c.readPath(new_addr);
         if (!c.valid()) return .drop;
-        var src = c.resolvePath(odir, old, false) orelse return .cont;
+        var src = try c.resolvePath(odir, old, false);
         defer src.deinit();
         if (!src.exists) return .cont;
-        var dst = c.resolvePath(ndir, new, false) orelse return .cont;
+        var dst = try c.resolvePath(ndir, new, false);
         defer dst.deinit();
         const exchange = flags & sys.RENAME_EXCHANGE != 0;
         if (exchange and !dst.exists) return .cont;
@@ -2224,7 +2459,7 @@ const Call = struct {
         if (c.h.priorOf(src.path)) |p| {
             ev.prior = p;
         } else {
-            const s = c.snapshot(&src, !ro);
+            const s = try c.snapshot(&src, !ro);
             if (s.uncaptured) |r| {
                 ev.prior = c.uncapturedFor(.rename, src.path, s, r) orelse return .{ .fail = sys.EIO };
             } else {
@@ -2236,7 +2471,7 @@ const Call = struct {
         if (c.h.priorOf(dst.path)) |p| {
             ev.to_prior = p;
         } else if (dst.exists) {
-            const s = c.snapshot(&dst, !ro);
+            const s = try c.snapshot(&dst, !ro);
             if (s.uncaptured) |r| {
                 ev.to_prior = c.uncapturedFor(.rename, dst.path, s, r) orelse return .{ .fail = sys.EIO };
             } else {
@@ -2246,8 +2481,8 @@ const Call = struct {
         } else {
             ev.to_absent = true;
         }
-        ev.parent_before = c.parentTimes(src.path);
-        ev.to_parent_before = c.parentTimes(dst.path);
+        ev.parent_before = try c.parentTimes(src.path);
+        ev.to_parent_before = try c.parentTimes(dst.path);
         const seq = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
         if (src_snap) |s| s.commit(c.h, seq);
         if (dst_snap) |s| s.commit(c.h, seq);
@@ -2280,10 +2515,10 @@ const Call = struct {
         return seq;
     }
 
-    fn mknode(c: *Call, op: Op, dirfd: i32, path_addr: u64, mode: u32) Verdict {
-        const path = c.readPath(path_addr) orelse return .cont;
+    fn mknode(c: *Call, op: Op, dirfd: i32, path_addr: u64, mode: u32) No!Verdict {
+        const path = try c.readPath(path_addr);
         if (!c.valid()) return .drop;
-        var t = c.resolvePath(dirfd, path, false) orelse return .cont;
+        var t = try c.resolvePath(dirfd, path, false);
         defer t.deinit();
         if (t.exists) return .cont; // EEXIST
         var ev = c.base(op, t.path);
@@ -2295,11 +2530,11 @@ const Call = struct {
         return c.create(ev, t.path, true);
     }
 
-    fn link(c: *Call, odir: i32, old_addr: u64, ndir: i32, new_addr: u64, flags: u32) Verdict {
-        const old = c.readPath(old_addr) orelse return .cont;
-        const new = c.readPath(new_addr) orelse return .cont;
+    fn link(c: *Call, odir: i32, old_addr: u64, ndir: i32, new_addr: u64, flags: u32) No!Verdict {
+        const old = try c.readPath(old_addr);
+        const new = try c.readPath(new_addr);
         if (!c.valid()) return .drop;
-        var dst = c.resolvePath(ndir, new, false) orelse return .cont;
+        var dst = try c.resolvePath(ndir, new, false);
         defer dst.deinit();
         if (dst.exists) return .cont; // EEXIST
         var ev = c.base(.link, dst.path);
@@ -2312,10 +2547,11 @@ const Call = struct {
             // (whatever is there later, this is the object the call names).
             // resolveFd takes no fd without a name: opened here.
             var pb: [64]u8 = undefined;
-            var src = Target{ .exists = true, .fd = sys.open(sys.bufPrintZ(&pb, "/proc/{d}/fd/{d}", .{ c.tid, odir }), sys.O_PATH | sys.O_CLOEXEC, 0) catch return .cont };
+            var src = Target{ .exists = true, .fd = sys.open(sys.bufPrintZ(&pb, "/proc/{d}/fd/{d}", .{ c.tid, odir }), sys.O_PATH | sys.O_CLOEXEC, 0) catch
+                return c.no(if (sys.last_errno == sys.ENOENT) .kernel else .ours, sys.last_errno) };
             defer src.deinit();
-            sys.fstatx(src.fd, &src.stx) catch return .{ .fail = sys.EIO };
-            const v = c.create(ev, dst.path, true);
+            sys.fstatx(src.fd, &src.stx) catch return c.no(.ours, sys.last_errno);
+            const v = try c.create(ev, dst.path, true);
             if (c.h.fresh) |*it| {
                 defer c.h.gpa.free(it.path);
                 const key = c.h.targetKey(&src);
@@ -2324,7 +2560,7 @@ const Call = struct {
             }
             return v;
         }
-        var src = c.resolvePath(odir, old, flags & sys.AT_SYMLINK_FOLLOW != 0) orelse return .cont;
+        var src = try c.resolvePath(odir, old, flags & sys.AT_SYMLINK_FOLLOW != 0);
         defer src.deinit();
         if (!src.exists) return .cont;
         ev.target = src.path;
@@ -2332,7 +2568,7 @@ const Call = struct {
         const src_ro = c.h.recordOnlyAt(src.path, &src.stx);
         if (src_ro) |cl| ev.record_only = cl.name();
         const pre = !c.h.created.onlyNew(c.h.targetKey(&src));
-        const v = c.create(ev, dst.path, false);
+        const v = try c.create(ev, dst.path, false);
         // A pre-session file gets a name the session may change it through:
         // the first such change finds that name already touched (the link),
         // so remember the inode, and that change saves its original
@@ -2345,14 +2581,14 @@ const Call = struct {
 
     fn fdLinkName(c: *Call, fd: i32) ?[]const u8 {
         var pb: [64]u8 = undefined;
-        return sys.readlinkat(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/{d}/fd/{d}", .{ c.tid, fd }), c.pathBuf()) catch null;
+        return sys.readlinkat(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/{d}/fd/{d}", .{ c.tid, fd }), c.arena().alloc(u8, PATH_MAX) catch return null) catch null;
     }
 
-    fn symlink(c: *Call, target_addr: u64, ndir: i32, new_addr: u64) Verdict {
-        const target = c.readPath(target_addr) orelse return .cont;
-        const new = c.readPath(new_addr) orelse return .cont;
+    fn symlink(c: *Call, target_addr: u64, ndir: i32, new_addr: u64) No!Verdict {
+        const target = try c.readPath(target_addr);
+        const new = try c.readPath(new_addr);
         if (!c.valid()) return .drop;
-        var t = c.resolvePath(ndir, new, false) orelse return .cont;
+        var t = try c.resolvePath(ndir, new, false);
         defer t.deinit();
         if (t.exists) return .cont;
         var ev = c.base(.symlink, t.path);
@@ -2361,18 +2597,18 @@ const Call = struct {
     }
 
     /// Target of a metadata op: fd-based, or path with *at() flags.
-    fn metaTarget(c: *Call, dirfd: i32, path_addr: u64, at_flags: u32, fd_based: bool) ?Target {
+    fn metaTarget(c: *Call, dirfd: i32, path_addr: u64, at_flags: u32, fd_based: bool) No!Target {
         if (fd_based) {
-            if (!c.valid()) return null;
+            if (!c.valid()) return error.Gone;
             return c.resolveFdArg(dirfd);
         }
-        const path = c.readPath(path_addr) orelse return null;
-        if (!c.valid()) return null;
+        const path = try c.readPath(path_addr);
+        if (!c.valid()) return error.Gone;
         return c.resolveAt(dirfd, path, at_flags, true);
     }
 
-    fn chmod(c: *Call, dirfd: i32, path_addr: u64, mode: u32, at_flags: u32, fd_based: bool) Verdict {
-        var t = c.metaTarget(dirfd, path_addr, at_flags, fd_based) orelse return if (c.valid()) .cont else .drop;
+    fn chmod(c: *Call, dirfd: i32, path_addr: u64, mode: u32, at_flags: u32, fd_based: bool) No!Verdict {
+        var t = try c.metaTarget(dirfd, path_addr, at_flags, fd_based);
         defer t.deinit();
         if (!t.exists) return .cont;
         var ev = c.base(.chmod, t.path);
@@ -2380,8 +2616,8 @@ const Call = struct {
         return c.touch(ev, &t);
     }
 
-    fn chown(c: *Call, dirfd: i32, path_addr: u64, uid: u32, gid: u32, at_flags: u32, fd_based: bool) Verdict {
-        var t = c.metaTarget(dirfd, path_addr, at_flags, fd_based) orelse return if (c.valid()) .cont else .drop;
+    fn chown(c: *Call, dirfd: i32, path_addr: u64, uid: u32, gid: u32, at_flags: u32, fd_based: bool) No!Verdict {
+        var t = try c.metaTarget(dirfd, path_addr, at_flags, fd_based);
         defer t.deinit();
         if (!t.exists) return .cont;
         var ev = c.base(.chown, t.path);
@@ -2402,14 +2638,14 @@ const Call = struct {
 
     /// `value`: null for removexattr (and a setxattrat whose arguments
     /// could not be read).
-    fn xattr(c: *Call, dirfd: i32, path_addr: u64, at_flags: u32, name_addr: u64, value: ?XattrValue, fd_based: bool) Verdict {
+    fn xattr(c: *Call, dirfd: i32, path_addr: u64, at_flags: u32, name_addr: u64, value: ?XattrValue, fd_based: bool) No!Verdict {
         const remove = value == null and switch (c.kind) {
             .removexattr, .lremovexattr, .fremovexattr, .removexattrat => true,
             else => false,
         };
         var nbuf: [256]u8 = undefined;
-        const name = tracee.readString(c.tid, name_addr, &nbuf) catch return .cont;
-        const name_owned = c.arena().dupe(u8, name) catch return .cont;
+        const name = tracee.readString(c.tid, name_addr, &nbuf) catch |e| return c.badRead(e);
+        const name_owned = c.arena().dupe(u8, name) catch return c.no(.ours, sys.ENOMEM);
         // The new value, hashed (XATTR_SIZE_MAX is 64 KiB; larger fails E2BIG).
         var new_hash: ?[64]u8 = null;
         if (value) |v| if (v.size <= 65536) {
@@ -2421,7 +2657,7 @@ const Call = struct {
                 } else |_| {}
             } else |_| {}
         };
-        var t = c.metaTarget(dirfd, path_addr, at_flags, fd_based) orelse return if (c.valid()) .cont else .drop;
+        var t = try c.metaTarget(dirfd, path_addr, at_flags, fd_based);
         defer t.deinit();
         if (!t.exists) return .cont;
         var ev = c.base(.setxattr, t.path);
@@ -2432,17 +2668,17 @@ const Call = struct {
             ev.xattr_new_sha256 = new_hash;
         }
         c.only_new = c.h.created.onlyNew(c.h.targetKey(&t));
-        c.readXattrBefore(&ev, t.path, name_owned);
+        try c.readXattrBefore(&ev, t.path, name_owned);
         return c.touch(ev, &t);
     }
 
-    fn readXattrBefore(c: *Call, ev: *Event, path: []const u8, name: []const u8) void {
-        const pz = c.arena().dupeSentinel(u8, path, 0) catch return;
-        const nz = c.arena().dupeSentinel(u8, name, 0) catch return;
-        const buf = c.arena().alloc(u8, 65536) catch return;
+    fn readXattrBefore(c: *Call, ev: *Event, path: []const u8, name: []const u8) No!void {
+        const pz = c.arena().dupeSentinel(u8, path, 0) catch return c.no(.ours, sys.ENOMEM);
+        const nz = c.arena().dupeSentinel(u8, name, 0) catch return c.no(.ours, sys.ENOMEM);
+        const buf = c.arena().alloc(u8, 65536) catch return c.no(.ours, sys.ENOMEM);
         if (sys.lgetxattr(pz, nz, buf)) |n| {
             const enc = std.base64.standard.Encoder;
-            const out = c.arena().alloc(u8, enc.calcSize(n)) catch return;
+            const out = c.arena().alloc(u8, enc.calcSize(n)) catch return c.no(.ours, sys.ENOMEM);
             ev.xattr_before = enc.encode(out, buf[0..n]);
         } else |_| {
             ev.xattr_before_state = switch (sys.last_errno) {
@@ -2453,7 +2689,7 @@ const Call = struct {
         }
     }
 
-    fn setattr(c: *Call) Verdict {
+    fn setattr(c: *Call) No!Verdict {
         // file_setattr(dfd, filename, struct file_attr *, size, at_flags);
         // struct file_attr { u64 fa_xflags; u32 fa_extsize; u32 fa_nextents;
         // u32 fa_projid; u32 fa_cowextsize; } (24 bytes).
@@ -2464,19 +2700,19 @@ const Call = struct {
                 new = .{ .xflags = std.mem.readInt(u64, b[0..8], .little), .projid = std.mem.readInt(u32, b[16..20], .little) };
             } else |_| {}
         }
-        var t = c.metaTarget(c.i32Arg(0), c.a[1], c.u32Arg(4), false) orelse return if (c.valid()) .cont else .drop;
+        var t = try c.metaTarget(c.i32Arg(0), c.a[1], c.u32Arg(4), false);
         defer t.deinit();
         if (!t.exists) return .cont;
         var ev = c.base(.setattr, t.path);
         ev.fsx_new = new;
-        ev.fsx_before = currentFlags(&t).fsx;
+        ev.fsx_before = (try c.currentFlags(&t)).fsx;
         c.only_new = c.h.created.onlyNew(c.h.targetKey(&t));
         return c.touch(ev, &t);
     }
 
     /// ioctl(fd, FS_IOC_SETFLAGS, int *) or (fd, FS_IOC_FSSETXATTR, struct
     /// fsxattr *): the filter lets only these two requests through.
-    fn ioctl(c: *Call) Verdict {
+    fn ioctl(c: *Call) No!Verdict {
         const req = c.u32Arg(1);
         var ev_flags: ?u32 = null;
         var ev_fsx: ?event.Fsx = null;
@@ -2495,13 +2731,13 @@ const Call = struct {
         } else if (syscalls.netIoctl(req)) |r| {
             return c.netIoctl(r);
         } else return .cont;
-        var t = c.metaTarget(c.i32Arg(0), 0, 0, true) orelse return if (c.valid()) .cont else .drop;
+        var t = try c.metaTarget(c.i32Arg(0), 0, 0, true);
         defer t.deinit();
         if (!t.exists) return .cont;
         // Flags of devices, pipes and sockets are not state we track.
         if (!t.isKind(sys.S_IFREG) and !t.isKind(sys.S_IFDIR)) return .cont;
         var ev = c.base(.setattr, t.path);
-        const cur = currentFlags(&t);
+        const cur = try c.currentFlags(&t);
         if (req == syscalls.FS_IOC_SETFLAGS) {
             ev.flags_before = cur.flags;
             ev.flags_new = ev_flags;
@@ -2511,6 +2747,15 @@ const Call = struct {
         }
         c.only_new = c.h.created.onlyNew(c.h.targetKey(&t));
         return c.touch(ev, &t);
+    }
+
+    /// Inode flags of an existing regular file or directory right now.
+    fn currentFlags(c: *Call, t: *const Target) No!Flags {
+        if (!t.isKind(sys.S_IFREG) and !t.isKind(sys.S_IFDIR)) return .{};
+        var pb: [48]u8 = undefined;
+        const fd = sys.open(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{t.fd}), sys.O_RDONLY | sys.O_NONBLOCK | sys.O_NOCTTY | sys.O_CLOEXEC, 0) catch return c.no(.ours, sys.last_errno);
+        defer sys.close(fd);
+        return .{ .flags = meta.getFlags(fd), .fsx = meta.getFsx(fd) };
     }
 
     const TimesFmt = enum { utimbuf, timeval, timespec };
@@ -2524,8 +2769,8 @@ const Call = struct {
     /// filesystem, so rollback can list the step as not covered. Never
     /// denied (invariant 7). On an fd of another filesystem the number
     /// means another driver's ioctl: no event.
-    fn ioctlRecordOnly(c: *Call, r: *const syscalls.RecordOnly) Verdict {
-        var t = c.metaTarget(c.i32Arg(0), 0, 0, true) orelse return if (c.valid()) .cont else .drop;
+    fn ioctlRecordOnly(c: *Call, r: *const syscalls.RecordOnly) No!Verdict {
+        var t = try c.metaTarget(c.i32Arg(0), 0, 0, true);
         defer t.deinit();
         if (!t.exists) return .cont;
         const fs = for (r.fs) |f| {
@@ -2541,13 +2786,13 @@ const Call = struct {
         return .cont;
     }
 
-    fn utimes(c: *Call, dirfd: i32, path_addr: u64, times_addr: u64, at_flags: u32, fmt: TimesFmt) Verdict {
+    fn utimes(c: *Call, dirfd: i32, path_addr: u64, times_addr: u64, at_flags: u32, fmt: TimesFmt) No!Verdict {
         var at: event.SetTime = .now;
         var mt: event.SetTime = .now;
         if (times_addr != 0) {
             var b: [32]u8 = undefined;
             const n: usize = if (fmt == .utimbuf) 16 else 32;
-            tracee.readBytes(c.tid, times_addr, b[0..n]) catch return .cont; // EFAULT
+            try c.readArg(times_addr, b[0..n]);
             const vals = [4]i64{
                 std.mem.readInt(i64, b[0..8], .little),
                 std.mem.readInt(i64, b[8..16], .little),
@@ -2571,7 +2816,7 @@ const Call = struct {
         }
         if (at == .omit and mt == .omit) return .cont; // changes nothing
         const fd_based = fmt == .timespec and path_addr == 0;
-        var t = c.metaTarget(dirfd, path_addr, at_flags, fd_based) orelse return if (c.valid()) .cont else .drop;
+        var t = try c.metaTarget(dirfd, path_addr, at_flags, fd_based);
         defer t.deinit();
         if (!t.exists) return .cont;
         var ev = c.base(.utimes, t.path);
@@ -2589,14 +2834,6 @@ fn setTime(sec: i64, nsec: i64) event.SetTime {
 
 const Flags = struct { flags: ?u32 = null, fsx: ?event.Fsx = null };
 
-/// Inode flags of an existing regular file or directory right now.
-fn currentFlags(t: *const Target) Flags {
-    if (!t.isKind(sys.S_IFREG) and !t.isKind(sys.S_IFDIR)) return .{};
-    var pb: [48]u8 = undefined;
-    const fd = sys.open(sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{t.fd}), sys.O_RDONLY | sys.O_NONBLOCK | sys.O_NOCTTY | sys.O_CLOEXEC, 0) catch return .{};
-    defer sys.close(fd);
-    return .{ .flags = meta.getFlags(fd), .fsx = meta.getFsx(fd) };
-}
 
 /// Creation key of a process (procs.zig), from /proc/<tgid>/stat.
 pub fn readStartKey(tgid: i32) ?procs_mod.Key {
@@ -2605,6 +2842,11 @@ pub fn readStartKey(tgid: i32) ?procs_mod.Key {
     const s = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/stat", .{tgid}), &b) catch return null;
     const ticks = pathutil.statStartTime(s) orelse return null;
     return .{ .ticks = ticks, .pid = tgid };
+}
+
+/// Not permitted: the program may be allowed what the supervisor is not.
+fn barredBy(errno: u16) bool {
+    return errno == sys.EACCES or errno == sys.EPERM;
 }
 
 fn dirIsEmpty(opath_fd: sys.fd_t) bool {
@@ -2620,7 +2862,7 @@ fn dirIsEmpty(opath_fd: sys.fd_t) bool {
     return first == null;
 }
 
-fn writeValue(w: *@import("../events/json.zig").W, v: @import("../view/jsonread.zig").Value) !void {
+fn writeValue(w: *@import("../events/json.zig").W, v: @import("../view/jsonread.zig").Value, but: ?[]const u8) !void {
     switch (v) {
         .null => try w.null_(),
         .bool => |b| try w.boolean(b),
@@ -2628,17 +2870,19 @@ fn writeValue(w: *@import("../events/json.zig").W, v: @import("../view/jsonread.
         .string => |x| try w.str(x),
         .array => |xs| {
             try w.beginArray();
-            for (xs) |x| try writeValue(w, x);
+            for (xs) |x| try writeValue(w, x, null);
             try w.endArray();
         },
-        .object => |fs| {
+        .object, .lazy => {
+            if (v == .lazy and (but == null or !v.isObject())) return w.rawValue(v.lazy);
             try w.beginObject();
-            for (fs) |f| {
+            var it = @import("../view/jsonread.zig").Fields.of(v);
+            while (it.next()) |f| {
+                if (but) |x| if (std.mem.eql(u8, x, f.key)) continue;
                 try w.key(f.key);
-                try writeValue(w, f.value);
+                try writeValue(w, f.value, null);
             }
             try w.endObject();
         },
-        .lazy => |t| try w.rawValue(t),
     }
 }

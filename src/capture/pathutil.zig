@@ -44,6 +44,28 @@ pub fn rewriteProcSelf(buf: []u8, path: []const u8, tgid: i32, tid: i32) ?[]cons
     return null;
 }
 
+/// The same for the names in /dev that are links to /proc/self/fd: the
+/// program's fds, not the supervisor's. `follow`: a last link is followed
+/// (else /dev/stdout is the link itself).
+pub fn rewriteDevFd(buf: []u8, path: []const u8, tgid: i32, follow: bool) ?[]const u8 {
+    if (std.mem.startsWith(u8, path, "/dev/fd/"))
+        return std.fmt.bufPrint(buf, "/proc/{d}/fd/{s}", .{ tgid, path["/dev/fd/".len..] }) catch null;
+    if (!follow) return null;
+    for ([_][]const u8{ "/dev/stdin", "/dev/stdout", "/dev/stderr" }, 0..) |p, i| {
+        if (std.mem.eql(u8, path, p)) return std.fmt.bufPrint(buf, "/proc/{d}/fd/{d}", .{ tgid, i }) catch null;
+    }
+    return null;
+}
+
+test rewriteDevFd {
+    const t = std.testing;
+    var b: [64]u8 = undefined;
+    try t.expectEqualStrings("/proc/7/fd/3", rewriteDevFd(&b, "/dev/fd/3", 7, false).?);
+    try t.expectEqualStrings("/proc/7/fd/1", rewriteDevFd(&b, "/dev/stdout", 7, true).?);
+    try t.expect(rewriteDevFd(&b, "/dev/stdout", 7, false) == null);
+    try t.expect(rewriteDevFd(&b, "/dev/stdoutx", 7, true) == null);
+}
+
 /// Value of a "Key:\tvalue" line in /proc/<pid>/status.
 pub fn statusField(status: []const u8, k: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, status, '\n');

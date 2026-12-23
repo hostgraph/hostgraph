@@ -99,7 +99,8 @@ One JSON object per line, schema versioned (`"v":1`). Minimum fields:
   no session event made, in the risk zone or beneath a directory the
   session created: `change`, `for`, `found`, `attributed` to a daemon
   client's step or `reason`, `under`; 2b step 14),
-  `denied`, `uncaptured` (we saw it but could not
+  `denied` (refused: the state-dir guard, or we could not look at it),
+  `uncaptured` (we saw it but could not
   save the original, with a reason); session markers `checkpoint`, `step` (with the
   typed line), `step_end`; rollback data `identity` (a created object's
   identity, learned after the create), `held` (a file open for writing
@@ -263,6 +264,11 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    to letting the session run unsupervised.
 3. **Never silently lose an original.** If we cannot save it (too large,
    unreadable, special file, race), emit an `uncaptured` event with the reason.
+   "Could not look" is never "is not there": where the supervisor failed
+   (no descriptor, no memory, an I/O error, a limit of ours) the call fails
+   with EIO; where it is not permitted to look (a user's FUSE mount) the
+   call goes on as `uncaptured`. One function decides (`Call.answer`,
+   `docs/events.md` → When the supervisor cannot look).
    Record-only paths are not saved by design; their events say so
    (`record_only`).
 4. **Rollback must not depend on Hostgraph working.** Plain files, documented
@@ -594,6 +600,7 @@ test/
   e2e/procleft.py       # processes a scenario left running (+ .ignore): fails it by name
   e2e/fingerprint.sh    # host state fingerprint for leak detection (+ .ignore)
   e2e/bootheal.sh       # a host firewall test's safety net at the next boot (/etc/ufw back, before ufw)
+  e2e/fusefs.py         # a small FUSE filesystem run as a normal user, no libfuse (look-fuse)
   e2e/tryshell.sh       # helpers of the `confirm` scenarios with an old shell (try-confirm-idle, -late)
   e2e/hostunits.sh      # the host's ssh.service and ssh.socket compared around each scenario (run.sh);
                         #   host-ssh-allowed: scenarios that must touch them, with the reason
