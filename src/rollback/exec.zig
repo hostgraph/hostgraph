@@ -61,6 +61,73 @@ const VOp = union(enum) {
     swap: struct { a: []const u8, b: []const u8 },
 };
 
+const Where = union(enum) { absent, virt: u32, live: []const u8 };
+
+/// The steps done so far on paper, in order, with an index by path: a
+/// large plan has 100 000 of them, and every path is looked up against all.
+const Ops = struct {
+    items: []const VOp = &.{},
+    list: std.ArrayList(VOp) = .empty,
+    /// Path an op names -> its indexes, ascending.
+    by: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+    /// Directory -> the ops that put something beneath it, ascending.
+    into: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+
+    fn add(o: *Ops, a: std.mem.Allocator, op: VOp) !void {
+        const k: u32 = @intCast(o.list.items.len);
+        try o.list.append(a, op);
+        o.items = o.list.items;
+        const two: [2]?[]const u8 = switch (op) {
+            .put => |x| .{ x.path, null },
+            .gone => |g| .{ g, null },
+            .move => |x| .{ x.from, x.to },
+            .swap => |x| .{ x.a, x.b },
+        };
+        for (two) |q| if (q) |p| try put(&o.by, a, p, k);
+        var d: []const u8 = switch (op) {
+            .put => |x| x.path,
+            .move => |x| x.to,
+            else => return,
+        };
+        while (std.fs.path.dirname(d)) |up| : (d = up) try put(&o.into, a, up, k);
+    }
+
+    fn put(m: *std.StringHashMapUnmanaged(std.ArrayList(u32)), a: std.mem.Allocator, p: []const u8, k: u32) !void {
+        const g = try m.getOrPut(a, p);
+        if (!g.found_existing) g.value_ptr.* = .empty;
+        try g.value_ptr.append(a, k);
+    }
+
+    fn clear(o: *Ops) void {
+        o.list.clearRetainingCapacity();
+        o.items = &.{};
+        // The lists' memory is the run's: emptied, not lost.
+        for ([_]*std.StringHashMapUnmanaged(std.ArrayList(u32)){ &o.by, &o.into }) |m| {
+            var it = m.valueIterator();
+            while (it.next()) |l| l.clearRetainingCapacity();
+        }
+    }
+
+    /// The last op before `lim` that names `p` or a directory above it.
+    fn last(o: *const Ops, p: []const u8, lim: usize) ?usize {
+        var best: ?usize = null;
+        var d: ?[]const u8 = p;
+        while (d) |q| : (d = std.fs.path.dirname(q)) {
+            const l = o.by.get(q) orelse continue;
+            var lo: usize = 0;
+            var hi: usize = l.items.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (l.items[mid] < lim) lo = mid + 1 else hi = mid;
+            }
+            if (lo > 0) if (best == null or l.items[lo - 1] > best.?) {
+                best = l.items[lo - 1];
+            };
+        }
+        return best;
+    }
+};
+
 const Look = union(enum) {
     absent,
     /// A step before this one put object n here (in its original state).
@@ -68,7 +135,7 @@ const Look = union(enum) {
     live: struct { st: live.State, path: []const u8 },
 };
 
-pub const Error = live.Error || error{ BlobCorrupt, BlobMissing, TimesRefused, ExtInPlace, Action, Log };
+pub const Error = live.Error || error{ BlobCorrupt, BlobMissing, TimesRefused, ExtInPlace, Action, Log, Deadline };
 
 /// Test failpoints (`--test-crash-at POINT:N --test-crash-mode kill|sysrq`):
 /// the process dies at POINT of plan step N, as a crash or power loss
@@ -150,7 +217,7 @@ pub const Run = struct {
     /// Per object: the identity to expect instead of the recorded one (an
     /// object this rollback, or an earlier run of it, created).
     want: []?live.Want,
-    ops: std.ArrayList(VOp) = .empty,
+    ops: Ops = .{},
     status: []Status,
     /// Per step: something to report besides its status (`check` fills
     /// it, `applyNotes` copies it into `status`).
@@ -208,6 +275,10 @@ pub const Run = struct {
     /// them, never by time.
     verdict: []?endstate.Verdict = &.{},
     dir_times: []?endstate.Times = &.{},
+    /// Objects of this session that could not be looked at when it was
+    /// judged (id -> errno): nothing is known about them, so a conflict in
+    /// this run and no line in the file.
+    unread: std.StringHashMapUnmanaged(u16) = .empty,
     /// The conflict for a change after E ("changed after the session's
     /// end (TS: what set it)").
     end_conflict: []const u8 = "changed after the session's end",
@@ -245,6 +316,9 @@ pub const Run = struct {
     moved_now: std.AutoHashMapUnmanaged(u32, bool) = .empty,
     /// Start path -> the object the plan puts there (atStart).
     start_of: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The plan's steps by the paths they name and by object, in order.
+    at_path: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+    of_obj: std.AutoHashMapUnmanaged(u32, std.ArrayList(u32)) = .empty,
     /// `times` steps: whether the directory was unchanged since the session
     /// ended when this rollback started ("" yes, else why its times are
     /// kept; null: not decided yet). Decided once, before any action (a
@@ -261,6 +335,9 @@ pub const Run = struct {
     /// Test only (failpoint `recover --test-crash-at early-steps:N`): the early part's time
     /// runs out at plan step N (0: never).
     deadline_step: usize = 0,
+    /// Test only (`early-judged:N`): it runs out while judging, at the Nth
+    /// object or step looked at (0: never).
+    test_judge_left: usize = 0,
     /// Test only, the early part (failpoint `early-slow:MS`, adopted
     /// at boot): each plan step waits MS first, until the deadline at
     /// most; (failpoint `early-hang:N`): at plan step N it waits forever,
@@ -370,6 +447,15 @@ pub const Run = struct {
         @memset(dir_times, null);
         var start_of: std.StringHashMapUnmanaged(u32) = .empty;
         for (p.start, 0..) |sp, o| if (sp) |path| try start_of.put(a, path, @intCast(o));
+        var at_path: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
+        var of_obj: std.AutoHashMapUnmanaged(u32, std.ArrayList(u32)) = .empty;
+        for (p.steps, 0..) |s, k| {
+            try Ops.put(&at_path, a, s.path, @intCast(k));
+            if (s.from) |f| if (!std.mem.eql(u8, f, s.path)) try Ops.put(&at_path, a, f, @intCast(k));
+            const g = try of_obj.getOrPut(a, s.obj);
+            if (!g.found_existing) g.value_ptr.* = .empty;
+            try g.value_ptr.append(a, @intCast(k));
+        }
         // Package files from a kept .deb (D24): their original is the
         // recorded metadata with the member's content (one name: the
         // `before` of a dpkg-renamed file counts dpkg's backup link).
@@ -385,14 +471,15 @@ pub const Run = struct {
         @memset(ext_fail, null);
         return .{
             .ext_why = ext_why,
-            .ext_fail = ext_fail, .a = a, .m = m, .p = p, .host = host, .mode = mode, .txdir = txdir, .want = want, .status = st, .ia_end = ia_end, .ia_orig = ia_orig, .verdict = verdict, .dir_times = dir_times, .times_why = times_why, .ctime_window_ns = ctimeWindow(recordedResolution(m) orelse sys.coarseResolutionNs()), .start_of = start_of };
+            .ext_fail = ext_fail, .a = a, .m = m, .p = p, .host = host, .mode = mode, .txdir = txdir, .want = want, .status = st, .ia_end = ia_end, .ia_orig = ia_orig, .verdict = verdict, .dir_times = dir_times, .times_why = times_why, .ctime_window_ns = ctimeWindow(recordedResolution(m) orelse sys.coarseResolutionNs()), .start_of = start_of, .at_path = at_path, .of_obj = of_obj };
     }
 
     /// `orig` with content `sha` and one link (D24).
     fn withContent(a: std.mem.Allocator, orig: Value, sha: []const u8) !Value {
-        if (orig != .object) return orig;
+        if (!orig.isObject()) return orig;
         var fs: std.ArrayList(jsonread.Field) = .empty;
-        for (orig.object) |f| {
+        var it = jsonread.Fields.of(orig);
+        while (it.next()) |f| {
             if (std.mem.eql(u8, f.key, "sha256") or std.mem.eql(u8, f.key, "nlink")) continue;
             try fs.append(a, f);
         }
@@ -525,27 +612,24 @@ pub const Run = struct {
 
     // ---------------------------------------------------------- overlay
 
-    fn resolve(r: *Run, path: []const u8) !union(enum) { absent, virt: u32, live: []const u8 } {
+    /// Where `path` is on the host, the steps in `ops` done: the ops that
+    /// name it or a directory above it, the last first (Ops.last).
+    fn resolve(r: *Run, path: []const u8) !Where {
         var p = path;
         var i = r.ops.items.len;
-        while (i > 0) {
-            i -= 1;
+        while (r.ops.last(p, i)) |k| {
+            i = k;
             switch (r.ops.items[i]) {
                 .put => |x| {
                     if (std.mem.eql(u8, p, x.path)) return .{ .virt = x.obj };
-                    if (x.fresh and model.isBeneath(p, x.path)) return .absent;
+                    if (x.fresh) return .absent;
                 },
-                .gone => |g| if (atOrBeneath(p, g)) return .absent,
+                .gone => return .absent,
                 .move => |x| {
-                    if (atOrBeneath(p, x.to)) {
-                        p = try rebase(r.a, p, x.to, x.from);
-                    } else if (atOrBeneath(p, x.from)) return .absent;
+                    if (!atOrBeneath(p, x.to)) return .absent;
+                    p = try rebase(r.host.sa, p, x.to, x.from);
                 },
-                .swap => |x| {
-                    if (atOrBeneath(p, x.a)) {
-                        p = try rebase(r.a, p, x.a, x.b);
-                    } else if (atOrBeneath(p, x.b)) p = try rebase(r.a, p, x.b, x.a);
-                },
+                .swap => |x| p = if (atOrBeneath(p, x.a)) try rebase(r.host.sa, p, x.a, x.b) else try rebase(r.host.sa, p, x.b, x.a),
             }
         }
         return .{ .live = p };
@@ -606,7 +690,7 @@ pub const Run = struct {
                 // A directory's mtime: the earliest record (its entries may
                 // have changed before its own `before` was taken).
                 const dir = x.st.kind == .dir;
-                if (live.differsExcept(r.a, &x.st, orig, !dir, if (r.strict) 0 else r.ia_orig[o])) |d| break :blk d;
+                if (live.differsExcept(r.host.sa, &x.st, orig, !dir, if (r.strict) 0 else r.ia_orig[o])) |d| break :blk d;
                 if (dir) if (r.m.obj(o).origTimes()) |t| if (Value.str(t.get("mtime"))) |mt| {
                     if (!sameTime(x.st.mtime, mt)) break :blk "mtime";
                 };
@@ -637,8 +721,8 @@ pub const Run = struct {
         // the file says what the session left, not what was made of it since.
         if (ob.final_of == null) if (r.verdict[o]) |v| switch (v) {
             .state => |s| {
-                const f = endstate.asFinal(r.a, s) catch return "not judged: out of memory";
-                return live.differsExcept(r.a, &x.st, f, !dir, r.ia_end[o]);
+                const f = endstate.asFinal(r.host.sa, s) catch return "not judged: out of memory";
+                return live.differsExcept(r.host.sa, &x.st, f, !dir, r.ia_end[o]);
             },
             .changed => |c| {
                 var tb: [64]u8 = undefined;
@@ -647,11 +731,17 @@ pub const Run = struct {
             },
             .missing => return "not found where the session left it when its end was judged",
         };
-        if (ob.final) |f| return live.differsExcept(r.a, &x.st, f, !dir, r.ia_end[o]);
+        if (r.unreadWhy(ob)) |why| return why;
+        if (ob.final) |f| return live.differsExcept(r.host.sa, &x.st, f, !dir, r.ia_end[o]);
         if (r.m.has_final) return null;
         // Decided after the stop.
         if (r.running != null) return if (o < r.changed_since.len and r.changed_since[o]) provisional_why else null;
         return "not judged: its identity is not in the session's log";
+    }
+
+    fn unreadWhy(r: *const Run, ob: *const model.Obj) ?[]const u8 {
+        const e = r.unread.get(ob.id orelse return null) orelse return null;
+        return std.fmt.allocPrint(r.a, "not judged: it could not be read (errno {d}), so what the session left is not known", .{e}) catch "not judged: it could not be read";
     }
 
     fn whyText(r: *const Run, w: endstate.Why) []const u8 {
@@ -686,18 +776,26 @@ pub const Run = struct {
     /// do their times go back (unchanged since that event)? Before the
     /// first change, for all of them at once: from then on the rollback's
     /// own steps change them.
-    pub fn judgeTimes(r: *Run, out: *std.ArrayList(u8)) !void {
+    pub fn judgeTimes(r: *Run, a: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
         for (r.m.objs.items, 0..) |*ob, i| {
             const f = ob.final orelse continue;
             if (r.dir_times[i] != null or !std.mem.eql(u8, ob.kind, "dir")) continue;
             const p = ob.final_path orelse continue;
-            const st = r.host.lookup(p, false) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
-            } orelse continue;
+            const now: ?live.State = while (true) {
+                break r.host.lookup(p, false) catch |e| switch (e) {
+                    error.Unreadable => {
+                        if (r.host.again()) continue;
+                        if (ob.id) |k| try r.unread.put(r.a, k, r.host.errno);
+                        break null;
+                    },
+                    error.Symlink => null,
+                    else => return e,
+                };
+            };
+            const st = now orelse continue;
             if (!r.holds(.{ .live = .{ .st = st, .path = p } }, @intCast(i))) continue;
             const same = sameTime(st.mtime, Value.str(f.get("mtime"))) and sameTime(st.ctime, Value.str(f.get("ctime")));
-            try endstate.lineT(out, r.a, ob, .{ .kept = if (same) null else st.ctime });
+            try endstate.lineT(out, a, ob, .{ .kept = if (same) null else st.ctime });
         }
     }
 
@@ -715,7 +813,9 @@ pub const Run = struct {
                 };
                 continue;
             };
-            if (r.dir_times[s.obj]) |t| {
+            if (r.unreadWhy(ob)) |why| {
+                r.times_why[i] = try std.fmt.allocPrint(r.a, "{s}; its times are kept", .{why});
+            } else if (r.dir_times[s.obj]) |t| {
                 r.times_why[i] = if (t.kept) |c| try r.timesKept(c) else "";
             } else if (ob.final == null and r.m.has_final) {
                 r.times_why[i] = "its state at session end is not recorded; its times are kept";
@@ -759,11 +859,17 @@ pub const Run = struct {
         };
     }
 
+    /// The steps that name `path` (`path` or `from`), in plan order.
+    fn stepsAt(r: *const Run, path: []const u8) []const u32 {
+        return if (r.at_path.get(path)) |l| l.items else &.{};
+    }
+
     /// A later step puts an object at `path` and that object is already
     /// there (a previous run did it): the name is not foreign.
     fn laterPutHolds(r: *Run, i: usize, l: Look, path: []const u8) bool {
-        for (r.p.steps[i + 1 ..]) |s| {
-            if (!std.mem.eql(u8, s.path, path)) continue;
+        for (r.stepsAt(path)) |k| {
+            const s = r.p.steps[k];
+            if (k <= i or !std.mem.eql(u8, s.path, path)) continue;
             switch (s.kind) {
                 .recreate, .replace, .move => if (r.holds(l, s.obj) or r.vsOriginal(l, s.obj) == null) return true,
                 .exchange => if (s.other) |o| if (r.holds(l, o)) return true,
@@ -781,8 +887,9 @@ pub const Run = struct {
     /// checks). The look is full: an unlink's own look reads no content.
     fn earlierPutCopy(r: *Run, i: usize, l: Look, s: Step) Error!bool {
         if (l != .live) return false;
-        for (r.p.steps[0..i]) |e| {
-            if (e.obj != s.obj or !std.mem.eql(u8, e.path, s.path)) continue;
+        for (r.stepsAt(s.path)) |k| {
+            const e = r.p.steps[k];
+            if (k >= i or e.obj != s.obj or !std.mem.eql(u8, e.path, s.path)) continue;
             switch (e.kind) {
                 .restore, .recreate, .replace, .move => {
                     const lf = try r.look(s.path, true);
@@ -799,11 +906,12 @@ pub const Run = struct {
     /// The last step after i that moves or removes object o finds o where
     /// it puts it (or gone).
     fn laterDone(r: *Run, i: usize, o: u32) Error!bool {
-        var j = r.p.steps.len;
-        while (j > i + 1) {
-            j -= 1;
-            const s = r.p.steps[j];
-            if (s.obj != o) continue;
+        const l = r.of_obj.get(o) orelse return false;
+        var k = l.items.len;
+        while (k > 0) {
+            k -= 1;
+            if (l.items[k] <= i) break;
+            const s = r.p.steps[l.items[k]];
             switch (s.kind) {
                 .move, .exchange => return r.holds(try r.look(s.path, false), o),
                 .remove, .unlink => return !r.holds(try r.look(s.path, false), o),
@@ -846,9 +954,8 @@ pub const Run = struct {
         const l = try r.look(path, true);
         if (r.holds(l, o)) return true;
         if (l == .absent or r.vsOriginal(l, o) != null) return false;
-        for (r.p.steps) |s| {
-            const at_from = if (s.from) |f| std.mem.eql(u8, f, path) else false;
-            if (!at_from and !std.mem.eql(u8, s.path, path)) continue;
+        for (r.stepsAt(path)) |k| {
+            const s = r.p.steps[k];
             if (s.obj != o and r.holds(l, s.obj)) return false;
             if (s.displaces) |x| if (r.holds(l, x)) return false;
             if (s.other) |x| if (x != o and r.holds(l, x)) return false;
@@ -863,7 +970,7 @@ pub const Run = struct {
             .live => |x| x.path,
             else => return null,
         };
-        const z = try r.a.dupeSentinel(u8, lp, 0);
+        const z = try r.host.sa.dupeSentinel(u8, lp, 0);
         const fd = sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC | sys.O_NOATIME, 0) catch
             sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch return null;
         defer sys.close(fd);
@@ -871,25 +978,24 @@ pub const Run = struct {
         var it = sys.DirIter{ .buf = &buf, .fd = fd };
         while (it.next() catch null) |e| {
             if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
-            const child = try std.fs.path.join(r.a, &.{ path, e.name });
+            const child = try std.fs.path.join(r.host.sa, &.{ path, e.name });
             switch (try r.resolve(child)) {
                 .absent => {},
                 else => return try r.a.dupe(u8, e.name),
             }
         }
         // Objects earlier steps put beneath it.
-        for (r.ops.items) |op| {
-            const dst = switch (op) {
+        if (r.ops.into.get(path)) |ks| for (ks.items) |k| {
+            const dst = switch (r.ops.items[k]) {
                 .put => |x| x.path,
                 .move => |x| x.to,
-                else => continue,
+                else => unreachable,
             };
-            if (!model.isBeneath(dst, path)) continue;
             switch (try r.resolve(dst)) {
                 .absent => {},
                 else => return dst[path.len + 1 ..],
             }
-        }
+        };
         return null;
     }
 
@@ -973,7 +1079,7 @@ pub const Run = struct {
         if (l != .live) return null;
         const ob = r.m.obj(s.obj);
         const orig = ob.original orelse return null;
-        if (live.differsExcept(r.a, &l.live.st, orig, false, r.ia_orig[s.obj]) != null) return null;
+        if (live.differsExcept(r.host.sa, &l.live.st, orig, false, r.ia_orig[s.obj]) != null) return null;
         // Not as the session left the path: what it left there (restore:
         // the object, replace: the one it put there; recreate, move:
         // nothing, or another object).
@@ -984,7 +1090,7 @@ pub const Run = struct {
         };
         if (at_end) |x| {
             if (r.m.obj(x).final) |f| {
-                if (live.differsExcept(r.a, &l.live.st, f, true, r.ia_end[x]) == null) return null;
+                if (live.differsExcept(r.host.sa, &l.live.st, f, true, r.ia_end[x]) == null) return null;
             } else if (r.holds(l, x)) return null;
         }
         // A move: the object is no longer at its source (else it stays
@@ -1023,11 +1129,20 @@ pub const Run = struct {
     fn evaluateStep(r: *Run, i: usize) Error!Verdict {
         const s = r.p.steps[i];
         if (s.refused) |why| return conflict(why, false);
-        return r.evaluateInner(i, s) catch |e| switch (e) {
+        while (true) return r.evaluateInner(i, s) catch |e| switch (e) {
             error.Symlink => conflict("a directory on the path is now a symlink", false),
-            error.Unreadable => conflict(try std.fmt.allocPrint(r.a, "cannot examine (errno {d})", .{r.host.errno}), false),
+            error.Unreadable => if (r.host.again()) continue else conflict(try std.fmt.allocPrint(r.a, "cannot examine (errno {d})", .{r.host.errno}), false),
             else => return e,
         };
+    }
+
+    /// The early part's deadline, before any step runs.
+    pub fn outOfTime(r: *Run) bool {
+        if (r.test_judge_left != 0) {
+            r.test_judge_left -= 1;
+            if (r.test_judge_left == 0) return true;
+        }
+        return r.deadline_ns != 0 and stats_mod.monoNs() >= r.deadline_ns;
     }
 
     fn evaluateInner(r: *Run, i: usize, s: Step) Error!Verdict {
@@ -1247,7 +1362,7 @@ pub const Run = struct {
     }
 
     fn applyVirtual(r: *Run, s: Step) !void {
-        try r.ops.append(r.a, switch (s.kind) {
+        try r.ops.add(r.a, switch (s.kind) {
             .restore => .{ .put = .{ .path = s.path, .obj = s.obj, .fresh = false } },
             .recreate, .replace => .{ .put = .{ .path = s.path, .obj = s.obj, .fresh = true } },
             .move => .{ .move = .{ .from = s.from.?, .to = s.path } },
@@ -1326,13 +1441,25 @@ pub const Run = struct {
 
     /// Every step on its own (check: the package part as one unit).
     pub fn checkOnce(r: *Run) Error!usize {
-        r.ops.clearRetainingCapacity();
+        r.ops.clear();
+        var full: std.ArrayList([]const u8) = .empty;
+        for (r.p.steps) |s| switch (s.kind) {
+            .restore, .recreate, .replace => try full.append(r.a, s.path),
+            .move => if (s.displaces != null) try full.append(r.a, s.path),
+            .remove => if (std.mem.eql(u8, r.m.obj(s.obj).kind, "file")) try full.append(r.a, s.path),
+            else => {},
+        };
+        var pass: live.Pass = undefined;
+        try pass.begin(&r.host, full.items);
+        defer pass.end();
         r.moved_now.clearRetainingCapacity();
         try r.decideTimes();
         try r.decideNotes();
         var conflicts: usize = 0;
         r.provisional = 0;
         for (r.p.steps, 0..) |s, i| {
+            pass.next();
+            if (r.outOfTime()) return error.Deadline;
             switch (try r.evaluate(i)) {
                 .done => |why| r.status[i] = .{ .tag = .done, .why = why },
                 .ready => {
@@ -1360,7 +1487,7 @@ pub const Run = struct {
             // says so; the rollback judges again after the stop).
             if (r.runningObj(s)) r.status[i].provisional = true;
         }
-        r.ops.clearRetainingCapacity();
+        r.ops.clear();
         r.applyNotes();
         return conflicts;
     }
@@ -1375,6 +1502,7 @@ pub const Run = struct {
         @memset(r.notes, null);
         for (r.p.steps, 0..) |s, i| {
             if (!s.moved_only) continue;
+            if (r.outOfTime()) return error.Deadline;
             // ctime first: unchanged since the session ended means nothing
             // changed, without reading the file.
             const l0 = r.look(s.from.?, false) catch continue;
@@ -1432,10 +1560,12 @@ pub const Run = struct {
 
     /// Steps run in batches of up to this many independent steps.
     pub const BATCH_MAX = 256;
+    /// ...or until they hold this much.
+    const SCRATCH_MAX = 32 << 20;
 
     pub fn run(r: *Run, lg: *Log) Error!void {
         r.log = lg;
-        r.ops.clearRetainingCapacity();
+        r.ops.clear();
         if (r.pend.len != r.p.steps.len) {
             r.pend = try r.a.alloc(Pend, r.p.steps.len);
             @memset(r.pend, .{});
@@ -1443,7 +1573,13 @@ pub const Run = struct {
         var times_done = false;
         var b = Batch{};
         var i: usize = 0;
+        // What a batch allocates on its way is gone at the next one.
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        r.host.sa = scratch.allocator();
+        defer r.host.sa = r.a;
         while (i < r.p.steps.len) {
+            if (b.items.items.len == 0) _ = scratch.reset(.{ .retain_with_limit = 1 << 20 });
             r.tick(i);
             // The early part's own deadline: what is batched goes, then it
             // stops; the late part resumes (every step is conditional).
@@ -1477,7 +1613,7 @@ pub const Run = struct {
             const needs_times = s.kind == .flag and !times_done;
             // A step related to one of the batch's (docs/rollback.md ->
             // Batches) waits for the batch: judged after its actions.
-            if (b.items.items.len > 0 and (needs_times or b.items.items.len >= BATCH_MAX or try b.touches(r, s))) {
+            if (b.items.items.len > 0 and (needs_times or b.items.items.len >= BATCH_MAX or scratch.queryCapacity() > SCRATCH_MAX or try b.touches(r, s))) {
                 if (!try r.flush(lg, &b)) return;
                 continue;
             }
@@ -1779,7 +1915,7 @@ pub const Run = struct {
             for (paths) |pp| {
                 const p = pp orelse continue;
                 const d = std.fs.path.dirname(p) orelse continue;
-                const z = try r.a.dupeSentinel(u8, d, 0);
+                const z = try r.host.sa.dupeSentinel(u8, d, 0);
                 const fd = sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch continue;
                 defer sys.close(fd);
                 var stx: sys.Statx = undefined;
@@ -1868,10 +2004,10 @@ pub const Run = struct {
 
     fn openParent(r: *Run, path: []const u8) Error!Parent {
         const d = std.fs.path.dirname(path) orelse return r.fail("no parent directory", .{});
-        const z = try r.a.dupeSentinel(u8, d, 0);
+        const z = try r.host.sa.dupeSentinel(u8, d, 0);
         const how = sys.OpenHow{ .flags = sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, .mode = 0, .resolve = sys.RESOLVE_NO_SYMLINKS };
         const fd = sys.openat2(sys.AT_FDCWD, z, &how) catch return r.fail("open {s}: errno {d}", .{ d, sys.last_errno });
-        return .{ .fd = fd, .name = try r.a.dupeSentinel(u8, std.fs.path.basename(path), 0) };
+        return .{ .fd = fd, .name = try r.host.sa.dupeSentinel(u8, std.fs.path.basename(path), 0) };
     }
 
     fn fail(r: *Run, comptime fmt: []const u8, args: anytype) error{ Action, OutOfMemory } {
@@ -1882,7 +2018,7 @@ pub const Run = struct {
     fn tmpName(r: *Run, i: usize) ![:0]u8 {
         var rnd: [4]u8 = undefined;
         sys.getrandom(&rnd);
-        return std.fmt.allocPrintSentinel(r.a, ".hostgraph-rb-{d}-{x}", .{ i, rnd }, 0);
+        return std.fmt.allocPrintSentinel(r.host.sa, ".hostgraph-rb-{d}-{x}", .{ i, rnd }, 0);
     }
 
     fn act(r: *Run, i: usize, s: Step, v: Verdict) Error!void {
@@ -2029,9 +2165,9 @@ pub const Run = struct {
             // the names of one inode before the session are one again.
             if (kind == .file and s.kind != .restore) {
                 if (try r.linkSource(i, s)) |src| {
-                    pe.link_src = try r.a.dupeSentinel(u8, src, 0);
+                    pe.link_src = try r.host.sa.dupeSentinel(u8, src, 0);
                 } else if (try r.siblingSource(i, s)) |src| {
-                    pe.link_src = try r.a.dupeSentinel(u8, src.path, 0);
+                    pe.link_src = try r.host.sa.dupeSentinel(u8, src.path, 0);
                     pe.link_sib = true;
                     pe.sib_ino = src.ino;
                 }
@@ -2042,7 +2178,7 @@ pub const Run = struct {
             pe.tmp = try r.tmpName(i);
         }
         const tmp = pe.tmp.?;
-        const tmp_path = try std.fs.path.join(r.a, &.{ std.fs.path.dirname(s.path).?, tmp });
+        const tmp_path = try std.fs.path.join(r.host.sa, &.{ std.fs.path.dirname(s.path).?, tmp });
         if (r.logs()) {
             if (pe.link_src) |src| {
                 try lg.mutation(i, s, .link, tmp_path, .{ .target = src });
@@ -2124,18 +2260,26 @@ pub const Run = struct {
         if (@as(u32, @intCast(Value.int(orig.get("flags")) orelse 0)) & FL_IA != 0) return null;
         const key = ob.id orelse return null;
         const w = live.Want.fromKey(key, r.m.meta.get("filesystems") orelse .null) orelse return null;
+        // The listing of a large directory, for each such file: gone when
+        // the name is found.
+        const keep_in = r.host.sa;
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        r.host.sa = a;
+        defer r.host.sa = keep_in;
         var cands: std.ArrayList([]const u8) = .empty;
         // s's directory, and those of the object's other names in the plan
         // (all hold the same inode: which one does not matter).
         var dirs: std.ArrayList([]const u8) = .empty;
-        try dirs.append(r.a, std.fs.path.dirname(s.path) orelse "/");
+        try dirs.append(a, std.fs.path.dirname(s.path) orelse "/");
         for ((try r.linkIndex()).others(r.m, r.p, i)) |j| {
             const d = std.fs.path.dirname(r.p.steps[j].path) orelse "/";
             for (dirs.items) |x| {
                 if (std.mem.eql(u8, x, d)) break;
-            } else try dirs.append(r.a, d);
+            } else try dirs.append(a, d);
         }
-        for (dirs.items) |dir| if (r.a.dupeSentinel(u8, dir, 0)) |z| {
+        for (dirs.items) |dir| if (a.dupeSentinel(u8, dir, 0)) |z| {
             if (sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0)) |fd| {
                 defer sys.close(fd);
                 var buf: [4096]u8 align(8) = undefined;
@@ -2143,7 +2287,7 @@ pub const Run = struct {
                 while (di.next() catch null) |e| {
                     if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
                     if (e.kind != 0 and e.kind != 8) continue; // DT_UNKNOWN or DT_REG
-                    try cands.append(r.a, try std.fs.path.join(r.a, &.{ dir, e.name }));
+                    try cands.append(a, try std.fs.path.join(a, &.{ dir, e.name }));
                 }
             } else |_| {}
         } else |_| {};
@@ -2159,7 +2303,7 @@ pub const Run = struct {
             if (!r.host.holds(&st0, c, w)) continue;
             const st = r.host.lookup(c, true) catch continue orelse continue;
             if (r.vsOriginal(.{ .live = .{ .st = st, .path = c } }, s.obj) != null) continue;
-            return c;
+            return try keep_in.dupe(u8, c);
         }
         return null;
     }
@@ -2291,10 +2435,10 @@ pub const Run = struct {
     fn openBlob(r: *Run, sha: []const u8) Error!sys.fd_t {
         if (sha.len != 64) return error.BlobMissing;
         for (sha) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.BlobMissing;
-        const p = try std.fmt.allocPrintSentinel(r.a, "{s}/undo/{s}/{s}", .{ r.txdir, sha[0..2], sha }, 0);
+        const p = try std.fmt.allocPrintSentinel(r.host.sa, "{s}/undo/{s}/{s}", .{ r.txdir, sha[0..2], sha }, 0);
         return sys.open(p, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch {
             // A member staged from a kept .deb (D24).
-            const q = try std.fmt.allocPrintSentinel(r.a, "{s}/members/{s}", .{ r.txdir, sha }, 0);
+            const q = try std.fmt.allocPrintSentinel(r.host.sa, "{s}/members/{s}", .{ r.txdir, sha }, 0);
             return sys.open(q, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch error.BlobMissing;
         };
     }
@@ -2325,19 +2469,17 @@ pub const Run = struct {
                 return r.fail("create temp file: errno {d}", .{sys.last_errno});
             defer sys.close(fd);
             if (r.test_ext_err == .enospc and r.isExtObj(o)) return r.fail("write temp file: errno {d} (failpoint boot-ext-enospc)", .{28});
-            var hs = std.crypto.hash.sha2.Sha256.init(.{});
+            var hs = @import("../sha256.zig").Sha256.init();
             while (true) {
                 const n = sys.read(blob, r.host.buf) catch return error.BlobMissing;
                 if (n == 0) break;
                 hs.update(r.host.buf[0..n]);
                 sys.writeAll(fd, r.host.buf[0..n]) catch return r.fail("write temp file: errno {d}", .{sys.last_errno});
             }
-            var d: [32]u8 = undefined;
-            hs.final(&d);
-            if (!std.mem.eql(u8, &std.fmt.bytesToHex(d, .lower), sha)) return error.BlobCorrupt;
+            if (!std.mem.eql(u8, &hs.finalHex(), sha)) return error.BlobCorrupt;
             if (r.syncsEach()) sys.fsync(fd) catch return r.fail("fsync temp file: errno {d}", .{sys.last_errno});
         } else if (std.mem.eql(u8, kind, "symlink")) {
-            const target = try r.a.dupeSentinel(u8, Value.str(orig.get("link")) orelse return error.BlobMissing, 0);
+            const target = try r.host.sa.dupeSentinel(u8, Value.str(orig.get("link")) orelse return error.BlobMissing, 0);
             sys.symlinkat(target, dirfd, name) catch return r.fail("symlink: errno {d}", .{sys.last_errno});
         } else if (std.mem.eql(u8, kind, "fifo")) {
             sys.mknodat(dirfd, name, sys.S_IFIFO | 0o600, 0) catch return r.fail("mkfifo: errno {d}", .{sys.last_errno});
@@ -2361,7 +2503,7 @@ pub const Run = struct {
         if (!is_link) if (Value.int(orig.get("mode"))) |m| {
             sys.fchmodat(dirfd, name, @intCast(m)) catch return r.fail("chmod {s}: errno {d}", .{ name, sys.last_errno });
         };
-        if (orig.get("xattrs")) |xv| if (xv == .object) try r.setXattrs(dirfd, name, xv, orig.get("xattrs_unreadable"));
+        if (orig.get("xattrs")) |xv| if (xv.isObject()) try r.setXattrs(dirfd, name, xv, orig.get("xattrs_unreadable"));
         setTimes(dirfd, name, orig) catch return r.fail("set times of {s}: errno {d}", .{ name, sys.last_errno });
         if (flags) try r.setFlags(dirfd, name, o);
     }
@@ -2395,11 +2537,11 @@ pub const Run = struct {
     }
 
     fn setXattrs(r: *Run, dirfd: sys.fd_t, name: [:0]const u8, xv: Value, unreadable: ?Value) Error!void {
-        const p = try std.fmt.allocPrintSentinel(r.a, "/proc/self/fd/{d}/{s}", .{ dirfd, name }, 0);
+        const p = try std.fmt.allocPrintSentinel(r.host.sa, "/proc/self/fd/{d}/{s}", .{ dirfd, name }, 0);
         const skip = struct {
             fn f(u: ?Value, n: []const u8) bool {
                 const v = u orelse return false;
-                return v == .object and v.get(n) != null;
+                return v.isObject() and v.get(n) != null;
             }
         }.f;
         // Remove what the original did not have.
@@ -2408,15 +2550,16 @@ pub const Run = struct {
         var it = std.mem.splitScalar(u8, lb[0..n], 0);
         while (it.next()) |x| {
             if (x.len == 0 or skip(unreadable, x) or xv.get(x) != null) continue;
-            const xz = try r.a.dupeSentinel(u8, x, 0);
+            const xz = try r.host.sa.dupeSentinel(u8, x, 0);
             sys.lremovexattr(p, xz) catch return r.fail("remove xattr {s} of {s}: errno {d}", .{ x, name, sys.last_errno });
         }
         const dec = std.base64.standard.Decoder;
-        for (xv.object) |f| {
+        var fields = jsonread.Fields.of(xv);
+        while (fields.next()) |f| {
             const b64 = Value.str(f.value) orelse continue;
-            const val = try r.a.alloc(u8, dec.calcSizeForSlice(b64) catch continue);
+            const val = try r.host.sa.alloc(u8, dec.calcSizeForSlice(b64) catch continue);
             dec.decode(val, b64) catch continue;
-            const xz = try r.a.dupeSentinel(u8, f.key, 0);
+            const xz = try r.host.sa.dupeSentinel(u8, f.key, 0);
             sys.lsetxattr(p, xz, val) catch return r.fail("set xattr {s} of {s}: errno {d}", .{ f.key, name, sys.last_errno });
         }
     }
@@ -2560,7 +2703,7 @@ pub const Run = struct {
     /// original); every name a step removed is gone. Only steps that ran or
     /// were already done count; a skipped step's objects are not checked.
     pub fn verify(r: *Run, out: *std.ArrayList(Mismatch)) Error!usize {
-        r.ops.clearRetainingCapacity();
+        r.ops.clear();
         r.strict = true;
         defer r.strict = false;
         const n = r.m.objs.items.len;
@@ -2579,8 +2722,14 @@ pub const Run = struct {
                 }
             }
         }
+        var full: std.ArrayList([]const u8) = .empty;
+        for (r.p.start, ok, check_content) |p, good, c| if (p) |x| if (good and c) try full.append(r.a, x);
+        var pass: live.Pass = undefined;
+        try pass.begin(&r.host, full.items);
+        defer pass.end();
         var verified: usize = 0;
         for (0..n) |i| {
+            pass.next();
             const o: u32 = @intCast(i);
             const p = r.p.start[o] orelse continue;
             if (!ok[o]) continue;
@@ -2593,7 +2742,7 @@ pub const Run = struct {
             // or times.
             var same = false;
             if (o < r.same_content.len and r.same_content[o] and l == .live) if (r.m.obj(o).original) |orig| {
-                same = live.differsExcept(r.a, &l.live.st, orig, false, 0) == null;
+                same = live.differsExcept(r.host.sa, &l.live.st, orig, false, 0) == null;
             };
             if (!same and !r.holds(l, o)) {
                 if (!(check_content[o] and l != .absent and r.vsOriginal(l, o) == null)) {
@@ -3085,7 +3234,11 @@ pub const Log = struct {
                 return std.mem.order(u8, x, y) == .lt;
             }
         }.lt);
+        var pass: live.Pass = undefined;
+        pass.begin(l.host, keys) catch return error.Log;
+        defer pass.end();
         for (keys) |p| {
+            pass.next();
             // Kernel parameters: written after the units, see sysctlFinals.
             if (sysctlmod.relOf(p) != null) continue;
             var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .final, .path = p };
@@ -3107,13 +3260,13 @@ test "overlay: resolve through moves, removals and puts" {
     defer arena.deinit();
     const a = arena.allocator();
     var r: Run = undefined;
-    r.a = a;
-    r.ops = .empty;
-    try r.ops.append(a, .{ .move = .{ .from = "/e/m", .to = "/e/n" } });
-    try r.ops.append(a, .{ .move = .{ .from = "/e/n/f", .to = "/e/f" } });
-    try r.ops.append(a, .{ .gone = "/e/x" });
-    try r.ops.append(a, .{ .put = .{ .path = "/e/d", .obj = 7, .fresh = true } });
-    try r.ops.append(a, .{ .swap = .{ .a = "/e/p", .b = "/e/q" } });
+    r.host.sa = a;
+    r.ops = .{};
+    try r.ops.add(a, .{ .move = .{ .from = "/e/m", .to = "/e/n" } });
+    try r.ops.add(a, .{ .move = .{ .from = "/e/n/f", .to = "/e/f" } });
+    try r.ops.add(a, .{ .gone = "/e/x" });
+    try r.ops.add(a, .{ .put = .{ .path = "/e/d", .obj = 7, .fresh = true } });
+    try r.ops.add(a, .{ .swap = .{ .a = "/e/p", .b = "/e/q" } });
     try t.expectEqualStrings("/e/m/f", (try r.resolve("/e/f")).live);
     try t.expectEqualStrings("/e/m/g", (try r.resolve("/e/n/g")).live);
     try t.expect((try r.resolve("/e/n/f")) == .absent);
@@ -3123,4 +3276,83 @@ test "overlay: resolve through moves, removals and puts" {
     try t.expect((try r.resolve("/e/d/c")) == .absent);
     try t.expectEqualStrings("/e/q/z", (try r.resolve("/e/p/z")).live);
     try t.expectEqualStrings("/e/p", (try r.resolve("/e/q")).live);
+}
+
+/// Every op against the path, the last first: what `resolve` was before
+/// the index, kept as what its answers are compared with.
+fn resolveLinear(a: std.mem.Allocator, ops: []const VOp, path: []const u8) !Where {
+    var p = path;
+    var i = ops.len;
+    while (i > 0) {
+        i -= 1;
+        switch (ops[i]) {
+            .put => |x| {
+                if (std.mem.eql(u8, p, x.path)) return .{ .virt = x.obj };
+                if (x.fresh and model.isBeneath(p, x.path)) return .absent;
+            },
+            .gone => |g| if (atOrBeneath(p, g)) return .absent,
+            .move => |x| {
+                if (atOrBeneath(p, x.to)) {
+                    p = try rebase(a, p, x.to, x.from);
+                } else if (atOrBeneath(p, x.from)) return .absent;
+            },
+            .swap => |x| {
+                if (atOrBeneath(p, x.a)) {
+                    p = try rebase(a, p, x.a, x.b);
+                } else if (atOrBeneath(p, x.b)) p = try rebase(a, p, x.b, x.a);
+            },
+        }
+    }
+    return .{ .live = p };
+}
+
+test "overlay: the index answers as a look at every op, random sequences" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const names = [_][]const u8{ "/", "/a", "/a/b", "/a/b/c", "/a/bc", "/a/b/c/d", "/b", "/b/a", "/b/a/c", "/c", "/c/b", "/c/b/a/d", "/ab" };
+    var seed: u64 = 1;
+    var answers = [_]usize{ 0, 0, 0 };
+    while (seed <= 3000) : (seed += 1) {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        var rnd = std.Random.DefaultPrng.init(seed);
+        const x = rnd.random();
+        var r: Run = undefined;
+        r.host.sa = a;
+        r.ops = .{};
+        // Twice: `clear` leaves nothing of the first.
+        for (0..2) |_| {
+            r.ops.clear();
+            for (0..x.uintLessThan(usize, 14)) |k| {
+                const p = names[1 + x.uintLessThan(usize, names.len - 1)];
+                const q = names[1 + x.uintLessThan(usize, names.len - 1)];
+                const op: VOp = switch (x.uintLessThan(u8, 4)) {
+                    0 => .{ .put = .{ .path = p, .obj = @intCast(k), .fresh = x.boolean() } },
+                    1 => .{ .gone = p },
+                    2 => .{ .move = .{ .from = p, .to = q } },
+                    else => .{ .swap = .{ .a = p, .b = q } },
+                };
+                // Not a tree into itself: no rename does that.
+                if (op == .move or op == .swap) if (std.mem.eql(u8, p, q) or related(p, q)) continue;
+                try r.ops.add(a, op);
+                for (names) |n| {
+                    const want = try resolveLinear(a, r.ops.items, n);
+                    const got = try r.resolve(n);
+                    errdefer std.debug.print("seed {d}, {d} ops, {s}: {any} {any}\n", .{ seed, r.ops.items.len, n, want, got });
+                    try t.expectEqualDeep(want, got);
+                    answers[@backingInt(std.meta.activeTag(got))] += 1;
+                    // What is put beneath a directory.
+                    var beneath: usize = 0;
+                    for (r.ops.items) |o| switch (o) {
+                        .put => |y| beneath += @intFromBool(model.isBeneath(y.path, n)),
+                        .move => |y| beneath += @intFromBool(model.isBeneath(y.to, n)),
+                        else => {},
+                    };
+                    try t.expectEqual(beneath, if (r.ops.into.get(n)) |l| l.items.len else 0);
+                }
+            }
+        }
+    }
+    for (answers) |n| try t.expect(n > 10_000);
 }

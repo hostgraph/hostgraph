@@ -440,7 +440,7 @@ pub fn readExt(a: std.mem.Allocator, meta: Value) []const planmod.Ext {
     var out: std.ArrayList(planmod.Ext) = .empty;
     const pk = meta.get("packages") orelse return &.{};
     const arr = pk.get("debs") orelse return &.{};
-    if (arr != .array) return &.{};
+    if (!arr.isArray()) return &.{};
     for (arr.array) |d| {
         const deb = Value.str(d.get("deb")) orelse continue;
         // `debs/<file>`, nothing else: it is joined to the directory.
@@ -448,7 +448,7 @@ pub fn readExt(a: std.mem.Allocator, meta: Value) []const planmod.Ext {
         if (file.len == 0 or file[0] == '.' or std.mem.indexOfAny(u8, file, "/\n") != null) continue;
         const dsha = Value.str(d.get("sha256")) orelse continue;
         const ms = d.get("members") orelse continue;
-        if (ms != .array) continue;
+        if (!ms.isArray()) continue;
         for (ms.array) |mr| {
             if (Value.str(mr.get("error")) != null) continue;
             const sha = Value.str(mr.get("sha256")) orelse continue;

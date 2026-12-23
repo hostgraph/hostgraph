@@ -303,9 +303,8 @@ pub fn systemctlPath() ?[*:0]const u8 {
 pub fn take(a: std.mem.Allocator) !Snapshot {
     if (!booted()) return error.NotSystemd;
     const sc = systemctlPath() orelse return error.NoSystemctl;
-    const ob = try a.alloc(u8, 8 << 20);
     const argv = [_:null]?[*:0]const u8{ sc, "list-units", "--all", "--plain", "--no-legend", "--no-pager", "--full" };
-    const r = try sys.runCapture(&argv, &env, null, ob, 20_000);
+    const r = try sys.runCaptureMax(a, &argv, &env, null, 8 << 20, 20_000);
     if (r.status != 0 or r.timed_out) return error.SystemctlFailed;
     var units: std.ArrayList(Unit) = .empty;
     var it = std.mem.splitScalar(u8, r.out, '\n');

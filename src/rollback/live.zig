@@ -19,6 +19,8 @@ const meta = @import("../capture/meta.zig");
 const undo = @import("../capture/undo.zig");
 const fsmap = @import("../tx/fsmap.zig");
 const model = @import("model.zig");
+const hashpool = @import("hashpool.zig");
+const jsonread = @import("../view/jsonread.zig");
 const Value = model.Value;
 const Time = event.Time;
 
@@ -105,6 +107,11 @@ pub const Error = error{ OutOfMemory, Symlink, Unreadable };
 
 pub const Host = struct {
     a: std.mem.Allocator,
+    /// What a lookup returns lives here: `a`, or a pass's scratch memory,
+    /// emptied after each object.
+    sa: std.mem.Allocator,
+    /// During a pass over many files: they are hashed ahead.
+    pool: ?*hashpool.Pool = null,
     mountinfo: []const u8,
     descs: std.AutoHashMapUnmanaged(u64, fsmap.Desc) = .empty,
     buf: []u8,
@@ -113,17 +120,34 @@ pub const Host = struct {
     /// Paths hashed whatever their size: package files a rollback takes
     /// from a kept .deb (D24), compared with the member's sha256.
     hash_paths: std.StringHashMapUnmanaged(void) = .empty,
+    /// What the pass over the session's objects hashed, by (dev, ino): the
+    /// check of the plan right after it takes these for files unchanged
+    /// since, instead of reading everything a second time. Never a step:
+    /// it reads the file again before it acts.
+    seen: ?*hashpool.Seen = null,
     /// errno of the last Unreadable.
     errno: u16 = 0,
+    /// Unattended: how long this run may still wait for what cannot be
+    /// read to be readable again (`again`), all of it together.
+    retry_ms: u32 = 0,
+
+    /// After an Unreadable: whether to look once more (waits first).
+    pub fn again(h: *Host) bool {
+        if (h.retry_ms == 0) return false;
+        const n = @min(h.retry_ms, 500);
+        h.retry_ms -= n;
+        sys.sleepMs(@intCast(n));
+        return true;
+    }
 
     pub fn init(a: std.mem.Allocator, max_hash: u64) !Host {
         const mi = try a.alloc(u8, 1 << 20);
-        return .{ .a = a, .mountinfo = sys.readFile("/proc/self/mountinfo", mi) catch "", .buf = try a.alloc(u8, 1 << 20), .max_hash = max_hash };
+        return .{ .a = a, .sa = a, .mountinfo = sys.readFile("/proc/self/mountinfo", mi) catch "", .buf = try a.alloc(u8, 1 << 20), .max_hash = max_hash };
     }
 
     /// O_PATH fd of `path` (never following a symlink), or null if absent.
     pub fn openPath(h: *Host, path: []const u8) Error!?sys.fd_t {
-        const z = try h.a.dupeSentinel(u8, path, 0);
+        const z = try h.sa.dupeSentinel(u8, path, 0);
         const how = sys.OpenHow{ .flags = sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, .mode = 0, .resolve = sys.RESOLVE_NO_SYMLINKS };
         return sys.openat2(sys.AT_FDCWD, z, &how) catch {
             return switch (sys.last_errno) {
@@ -177,30 +201,36 @@ pub const Host = struct {
             .ctime = Time.of(&stx.ctime),
         };
         if (st.kind == .symlink) {
-            const lb = try h.a.alloc(u8, 4096);
-            st.link = sys.readlinkat(fd, "", lb) catch null;
+            var lb: [4096]u8 = undefined;
+            st.link = if (sys.readlinkat(fd, "", &lb)) |l| try h.sa.dupe(u8, l) else |_| null;
         }
         // statx reports immutable and append-only with the same bits as
         // the inode flags (STATX_ATTR_IMMUTABLE 0x10, STATX_ATTR_APPEND 0x20).
         if (stx.attributes_mask & 0x30 == 0x30) st.ia = @intCast(stx.attributes & 0x30);
         if (!full) return st;
         var b = event.Before{ .kind = st.kind, .mode = 0, .uid = 0, .gid = 0, .size = 0, .nlink = 0, .ino = 0 };
-        meta.fill(h.a, &b, fd, path, &stx);
+        meta.fill(h.sa, &b, fd, path, &stx);
         st.xattrs = b.xattrs;
         st.flags = b.flags;
         st.fsx = b.fsx;
-        if (hash and st.kind == .file and (st.size <= h.max_hash or h.hash_paths.contains(path))) st.sha256 = h.hashFd(fd);
+        if (hash and st.kind == .file and (st.size <= h.max_hash or h.hash_paths.contains(path))) st.sha256 = try h.hashAt(path, fd, .of(&stx));
         return st;
     }
 
-    /// sha256 of the regular file behind an O_PATH fd (null: unreadable).
-    pub fn hashFd(h: *Host, opath: sys.fd_t) ?[64]u8 {
-        var pb: [48]u8 = undefined;
-        const p = sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{opath});
-        const fd = sys.open(p, sys.O_RDONLY | sys.O_NOATIME | sys.O_NONBLOCK | sys.O_CLOEXEC, 0) catch
-            sys.open(p, sys.O_RDONLY | sys.O_NONBLOCK | sys.O_CLOEXEC, 0) catch return null;
-        defer sys.close(fd);
-        return hashOpen(fd, h.buf);
+    /// sha256 of the regular file open at `path` (`now`: what it is). A
+    /// file that cannot be read is an error, never "no hash".
+    pub fn hashAt(h: *Host, path: []const u8, opath: sys.fd_t, now: hashpool.Stamp) Error![64]u8 {
+        if (h.seen) |s| if (s.get(now)) |x| return x;
+        switch (if (h.pool) |p| p.sha(path, opath, now, h.buf) else hashpool.hash(opath, h.buf)) {
+            .ok => |x| {
+                if (h.seen) |s| if (s.fill) s.put(now, &x);
+                return x;
+            },
+            .failed => |e| {
+                h.errno = e;
+                return error.Unreadable;
+            },
+        }
     }
 
     /// How the live device `dev` (holding `path`) is described.
@@ -247,18 +277,18 @@ pub const Host = struct {
         };
         const k = event.kindFromMode(stx.mode);
         var b = event.Before{ .kind = k, .mode = stx.mode & 0o7777, .uid = stx.uid, .gid = stx.gid, .size = stx.size, .nlink = stx.nlink, .ino = stx.ino };
-        meta.fill(h.a, &b, fd, path, &stx);
+        meta.fill(h.sa, &b, fd, path, &stx);
         switch (k) {
             .file => switch (store.save(fd, stx.size)) {
                 .saved => |r| {
                     b.sha256 = r.sha256;
                     b.size = r.size;
                 },
-                .uncaptured => |r| uncaptured.* = try h.a.dupe(u8, r),
+                .uncaptured => |r| uncaptured.* = try h.sa.dupe(u8, r),
             },
             .symlink => {
-                const lb = try h.a.alloc(u8, 4096);
-                b.link = sys.readlinkat(fd, "", lb) catch null;
+                var lb: [4096]u8 = undefined;
+                b.link = if (sys.readlinkat(fd, "", &lb)) |l| try h.sa.dupe(u8, l) else |_| null;
             },
             .blk, .chr => uncaptured.* = "device node",
             else => {},
@@ -275,17 +305,17 @@ pub const Host = struct {
         const k = event.kindFromMode(stx.mode);
         var b = event.Before{ .kind = k, .mode = stx.mode & 0o7777, .uid = stx.uid, .gid = stx.gid, .size = stx.size, .nlink = stx.nlink, .ino = stx.ino };
         id.* = meta.idOfFd(fd, &stx);
-        meta.fill(h.a, &b, fd, path, &stx);
-        if (b.xattrs) |xs| b.xattrs_sha256 = event.xattrsHash(h.a, xs) catch null;
+        meta.fill(h.sa, &b, fd, path, &stx);
+        if (b.xattrs) |xs| b.xattrs_sha256 = event.xattrsHash(h.sa, xs) catch null;
         b.xattrs = null;
         b.xattrs_unreadable = &.{};
         switch (k) {
             .file => if (stx.size <= h.max_hash) {
-                b.sha256 = h.hashFd(fd);
+                b.sha256 = h.hashAt(path, fd, .of(&stx)) catch null;
             },
             .symlink => {
-                const lb = try h.a.alloc(u8, 4096);
-                b.link = sys.readlinkat(fd, "", lb) catch null;
+                var lb: [4096]u8 = undefined;
+                b.link = if (sys.readlinkat(fd, "", &lb)) |l| try h.sa.dupe(u8, l) else |_| null;
             },
             else => {},
         }
@@ -293,16 +323,36 @@ pub const Host = struct {
     }
 };
 
-pub fn hashOpen(fd: sys.fd_t, buf: []u8) ?[64]u8 {
-    var hs = std.crypto.hash.sha2.Sha256.init(.{});
-    while (true) {
-        const n = sys.read(fd, buf) catch return null;
-        if (n == 0) break;
-        hs.update(buf[0..n]);
+/// A look at many objects, one after the other: what each lookup allocates
+/// is gone at the next object (`next`), and the files are hashed ahead by
+/// several threads (`paths`: those a hash will be asked for, in order).
+pub const Pass = struct {
+    h: *Host,
+    scratch: std.heap.ArenaAllocator,
+
+    pub fn begin(p: *Pass, h: *Host, paths: []const []const u8) Error!void {
+        const gpa = std.heap.page_allocator;
+        p.* = .{ .h = h, .scratch = .init(gpa) };
+        const seen = if (h.seen) |x| (if (x.fill) null else x) else null;
+        h.pool = try hashpool.Pool.init(gpa, paths, h.max_hash, hashpool.WORKERS, seen);
+        h.sa = p.scratch.allocator();
     }
-    var d: [32]u8 = undefined;
-    hs.final(&d);
-    return std.fmt.bytesToHex(d, .lower);
+
+    pub fn next(p: *Pass) void {
+        _ = p.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+    }
+
+    pub fn end(p: *Pass) void {
+        p.h.pool.?.deinit();
+        p.h.pool = null;
+        p.h.sa = p.h.a;
+        p.scratch.deinit();
+    }
+};
+
+pub fn hashOpen(fd: sys.fd_t, buf: []u8) ?[64]u8 {
+    const x = hashpool.hashOpen(fd, buf);
+    return if (x == .ok) x.ok else null;
 }
 
 /// What differs between a live state and a recorded one (`before` or
@@ -332,7 +382,7 @@ pub fn differsExcept(a: std.mem.Allocator, st: *const State, rec: Value, mtime: 
     if (Value.str(rec.get("link"))) |l| {
         if (st.link == null or !std.mem.eql(u8, l, st.link.?)) return "link target";
     }
-    if (rec.get("xattrs")) |xv| if (xv == .object) {
+    if (rec.get("xattrs")) |xv| if (xv.isObject()) {
         const live = st.xattrs orelse return "xattrs (unreadable)";
         if (!xattrsEqual(a, xv, rec.get("xattrs_unreadable"), live)) return "xattrs";
     };
@@ -361,11 +411,12 @@ fn xattrsEqual(a: std.mem.Allocator, rec: Value, unreadable: ?Value, live: []con
     const skip = struct {
         fn f(u: ?Value, name: []const u8) bool {
             const v = u orelse return false;
-            return v == .object and v.get(name) != null;
+            return v.isObject() and v.get(name) != null;
         }
     }.f;
     var n_rec: usize = 0;
-    for (rec.object) |fld| {
+    var it = jsonread.Fields.of(rec);
+    while (it.next()) |fld| {
         if (skip(unreadable, fld.key)) continue;
         n_rec += 1;
         const b64 = Value.str(fld.value) orelse return false;

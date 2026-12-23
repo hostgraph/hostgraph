@@ -369,8 +369,7 @@ fn systemctlT(pp: *Prep, lg: ?*exec.Log, args: []const []const u8, log: bool, ti
     if (log) if (lg) |l| l.command(std.mem.span(sc), argv.items) catch return .{ .ok = false, .out = "cannot write the rollback's log" };
     const z = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch return .{ .ok = false, .out = "out of memory" };
     for (argv.items, 0..) |x, i| z[i] = (a.dupeSentinel(u8, x, 0) catch return .{ .ok = false, .out = "out of memory" }).ptr;
-    const ob = a.alloc(u8, 1 << 20) catch return .{ .ok = false, .out = "out of memory" };
-    const r = sys.runCapture(z, &env, null, ob, limit) catch return .{ .ok = false, .out = "systemctl could not be started" };
+    const r = sys.runCaptureMax(a, z, &env, null, 1 << 20, limit) catch return .{ .ok = false, .out = "systemctl could not be started" };
     const t = std.mem.trim(u8, r.out, "\n ");
     const last = if (std.mem.lastIndexOfScalar(u8, t, '\n')) |i| t[i + 1 ..] else t;
     const to_text = std.fmt.allocPrint(a, "not finished in {d} s", .{(limit + 999) / 1000}) catch "timed out";
@@ -867,8 +866,7 @@ fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void
     for (args.items) |x| argv.append(a, (a.dupeSentinel(u8, x, 0) catch return .{ .list = out.items, .err = "out of memory" }).ptr) catch return .{ .list = out.items, .err = "out of memory" };
     const z = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch return .{ .list = out.items, .err = "out of memory" };
     @memcpy(z, argv.items);
-    const ob = a.alloc(u8, 16 << 20) catch return .{ .list = out.items, .err = "out of memory" };
-    const r = sys.runCapture(z, &env, null, ob, 60_000) catch return .{ .list = out.items, .err = "systemctl show could not run" };
+    const r = sys.runCaptureMax(a, z, &env, null, 16 << 20, 60_000) catch return .{ .list = out.items, .err = "systemctl show could not run" };
     if (r.status != 0) return .{ .list = out.items, .err = std.fmt.allocPrint(a, "systemctl show failed (exit {d})", .{r.status}) catch "systemctl show failed" };
     const show_out = r.out;
     // Blocks separated by an empty line, in the order asked.
@@ -926,8 +924,7 @@ fn acceptYes(pp: *Prep, socks: []const []const u8) std.StringHashMapUnmanaged(vo
     for (socks) |x| argv.append(a, (a.dupeSentinel(u8, x, 0) catch return yes).ptr) catch return yes;
     const z = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch return yes;
     @memcpy(z, argv.items);
-    const ob = a.alloc(u8, 1 << 20) catch return yes;
-    const r = sys.runCapture(z, &env, null, ob, 60_000) catch return yes;
+    const r = sys.runCaptureMax(a, z, &env, null, 1 << 20, 60_000) catch return yes;
     if (r.status != 0) return yes;
     // Blocks separated by an empty line; properties in systemd's order.
     var id: ?[]const u8 = null;
@@ -1160,8 +1157,7 @@ fn packageFiles(a: std.mem.Allocator, blocks: []const std.StringHashMapUnmanaged
     for (frags.items) |f| argv.append(a, (a.dupeSentinel(u8, f, 0) catch return out).ptr) catch return out;
     const z = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch return out;
     @memcpy(z, argv.items);
-    const ob = a.alloc(u8, 4 << 20) catch return out;
-    const r = sys.runCapture(z, &env, null, ob, 60_000) catch return out;
+    const r = sys.runCaptureMax(a, z, &env, null, 4 << 20, 60_000) catch return out;
     // "pkg[:arch][, pkg2]: /path" (status 1 when one path has no package).
     var pkgs_of: std.StringHashMapUnmanaged([]const u8) = .empty;
     var li = std.mem.splitScalar(u8, r.out, '\n');

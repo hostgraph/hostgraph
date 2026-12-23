@@ -3,8 +3,8 @@
 ## Phase
 
 Phase 3: steps 1–6 are done and accepted. Step 7 (crash tests) is built
-and waits for its full run. **Stopped for two answers of the maintainer**
-(Questions 1 and 2) before the matrix.
+and waits for its full run; before it, point 3 of the maintainer's answers
+(Hostgraph's own files that cannot be read) is to be built. It is decided.
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -13,67 +13,61 @@ where it is. This clone has no remote: never add one or push.
 - Phases 1 and 2 and phase 3 steps 1–6 as documented (`docs/events.md`,
   `docs/rollback.md`, `docs/path-classes.md`, `docs/try.md`). Test
   hooks only in `-Dtest-hooks` builds (`src/testhooks.zig`).
+- **A large rollback starts fast and in little memory**: steps are found
+  by path, files are read by several threads and judged by one
+  (`src/rollback/hashpool.zig`), hashes of the judging pass are used again
+  for the check of the plan. Numbers: `docs/notes.md` -> The pass that
+  judges ... The early part's deadline counts while it judges.
 - **The session's end is one file per session**, `end_state` in its
   transaction directory (`src/rollback/endstate.zig`, `script.sh`): E,
   what the session left or that a change is not its own per object,
   directory times. Added to only; the first line of an object stands,
-  whoever writes it (supervisor, rollback, `rollback.sh`). L, the event
-  `left`: when the session's command ended, what it left running and what
-  that holds open for writing; a change after L to anything else is not
-  the session's (`docs/rollback.md` -> The session's end, the table).
-  `rb-left`, `rb-left-state`, `rb-end-record`, `rb-session-end`,
-  `leftover`.
+  whoever writes it. L, the event `left`: when the session's command
+  ended, what it left running (`docs/rollback.md` -> The session's end).
 - **A run that changed nothing leaves no marker** (`settle`
-  in `src/cmd/rollback.zig`, decided by the rollback's log); unattended,
-  a machine's error is retried (exit 5). `rb-marker-unchanged`.
+  in `src/cmd/rollback.zig`); unattended, a machine's error is retried
+  (exit 5). `rb-marker-unchanged`.
 - `confirm` judges the login last and refuses on a log not complete after
   5 s (`docs/try.md`; `try-confirm-idle`, `try-confirm-late`).
 - The runner fails a scenario by name when it leaves a process running
   (`procleft.py`) or touches the host's ssh units (`hostunits.sh`).
 - Step 7 harness: `test/crash/node.sh`, `rollback-crash.sh`
   (`CRASH_STEP7`, `CRASH_MAXCOPY`).
-- Every file a later run decides by is durable or counts as not written,
-  in the binary and `rollback.sh`; the mark of a change (`stepped`) comes
-  before the first one, else the run stops (`rb-sync-fail`,
-  `rb-bootsplit` 13b).
-- After a reboot the session's runtime state (network, kernel parameters,
-  `/run` configuration, active states) is reported, and is no exception
-  (`rb-reboot-state`).
+- Every file a later run decides by is durable or counts as not written
+  (`rb-sync-fail`, `rb-bootsplit` 13b).
+- After a reboot the session's runtime state is reported, and is no
+  exception (`rb-reboot-state`).
 - `rollback.sh` and the binary run whatever does not conflict, of any kind
-  (`rb-skip-only`). The generator `test/e2e/gen-end.py` (`rb-end-gen`):
-  random sequences around a session's end, after a fixed set of every
-  sequence that once broke a rule (`docs/notes.md`).
-- An object is the session's by proof: born between the reply to its
-  create and the call's return (`identity-proof`; `docs/events.md` ->
-  Object identity; numbers in `docs/notes.md`).
-- A rollback goes on from an incomplete one straight to its target: each
-  step of the earlier one is done or not, by the host
+  (`rb-skip-only`). The generator `test/e2e/gen-end.py` (`rb-end-gen`).
+- An object is the session's by proof (`identity-proof`; `docs/events.md`
+  -> Object identity).
+- A rollback goes on from an incomplete one straight to its target
   (`src/rollback/from.zig`, `from.jsonl`; `docs/rollback.md` -> Chains;
   `rb-incomplete`, `rb-incomplete-sh`).
-- Verified: the unit tests; the scenarios each change names in its commit,
-  each on one machine. Not the suite as a whole and not the matrix: its
-  last green run is at e5c688e.
+- Verified: the unit tests at every commit; the measurements in
+  `docs/notes.md`; the scenarios each change names in its commit. The
+  matrix' last green run is at e5c688e.
 
 ## Does not work
 
 Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
+- **Hostgraph's own files**: one that cannot be read counts as absent, and
+  a decision follows from it (`docs/notes.md` -> Hostgraph's own files
+  that cannot be read: the table, decided, not built). Worst: with an
+  unreadable `try.jsonl` nothing rolls the `try` back, and `confirm` says
+  "it will not be rolled back" also when it could not secure that.
+- A crashed session that changed the network, in its own boot: the binary
+  ends with exit 0 and `rollback.sh` with 4.
+- `rollback.sh` writes a line in `end_state` after a read that failed; the
+  binary does not.
 - **When the supervisor cannot look at a path (out of file descriptors),
-  the change goes through with no event and the original is lost.** Same
-  cause: a failed read of an object or of Hostgraph's own files counts as
-  "not there" (`docs/notes.md` -> Known gaps, first entry).
-- **A rollback of a large session is slow to start**: judging it took
-  32.7 s cold on hg-sandbox (limit 15 s), its first change came after
-  about 2 minutes; the early boot part has 75 s (`docs/notes.md` -> The
-  pass that judges ...).
+  the change goes through with no event and the original is lost.**
 - `rollback --dry-run` names no restart ("decided after the files");
   `--no-units` lists them without doing them (3b, step 16a).
 - An interrupted v0.1.0-alpha.1 rollback of a crashed session is refused
   (exit 2) and finished with alpha.1's binary (release notes).
-- A crashed session that changed the network, in its own boot: nothing of
-  it is put back, and both say so, but the binary ends with exit 0 and
-  `rollback.sh` with 4 (`docs/notes.md` -> Known gaps, Rollback).
 - Somebody else's edit, made while the session's command runs, to an
   object the session changed counts as the session's (`docs/rollback.md`
   -> Limits). `rollback.sh` saves nothing it overwrites, and a file over
@@ -94,42 +88,46 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-Nothing half-written. The review before the matrix: findings 1, 2, 3, 4, 6
-fixed; 5, 7, 8 wait for Question 2. Not run at this state: the full
-suite, the matrix, the generator (330 sequences per target were clean
-before these fixes), any scenario on hg-u24, `test/boot/end-record.sh`,
-step 7. hg-u24 keeps the upgrade session for measuring again
-(`/var/lib/hgt-up`, `/root/hg-up`; remove with `full-upgrade.sh 0`).
+The gaps of capture, `rollback.sh` and the exit code above are fixed in the next commits. Not run at this state: the matrix (its last green
+run is at e5c688e), the generator on the final tree,
+`test/boot/end-record.sh`, step 7; measurements: half the objects,
+`rollback.sh` on the large session. `rb-sync-fail` has not run on hg-deb13
+(no `strace` there; `provision.sh` is to install it).
+hg-sandbox, hg-u24 and hg-deb13 keep the large session for measuring
+(`/var/lib/hgt-up`, `/var/lib/hgt-img`, `/root/hgl`, on hg-u24
+`/root/hg-up`; remove with `rollback-large.sh remove`).
 `docs/releases/v0.2.0.md`: the skipped second step moves from Known
 problems to Fixes once the matrix is green.
 
 ## Next
 
-0. The maintainer's answers to Questions 1 and 2; build them (a failing
-   test first), measure the pass again; the generator again;
-   `/code-review high` on what is new since the last review; commit.
-1. `test/remote.sh all` from `/home/dev/hg-matrix` detached at the
+0. Build the table, tests that fail first: `decision` unreadable with each
+   kind of evidence; `try.jsonl` unreadable at a restart (two restarts, one
+   deadline), in a running watcher, and a `confirm` that succeeds then; an
+   unreadable `meta.json` of another transaction in an unattended run at
+   boot. The large rollback is measured again only if this touches the
+   judging or the check of the plan.
+1. The generator on the final tree, 300 finished sequences per target;
+   `/code-review high` on what is new since 944866e; commit.
+2. `test/remote.sh all` from `/home/dev/hg-matrix` detached at the
    commit (do not move that worktree while a run uses it); then the
    release note entry to Fixes.
-2. `test/boot/end-record.sh` (reboots a machine).
-3. Step 7 in full on the four targets (`test/crash/rollback-crash.sh
-   all`, defaults); the pass time per target into the notes.
-4. The transcript at step 7's final commit; HANDOFF and notes. Stop for
+3. `test/boot/end-record.sh` (reboots a machine).
+4. Step 7 in full on the four targets (`test/crash/rollback-crash.sh
+   all`, defaults).
+5. The transcript at step 7's final commit; HANDOFF and notes. Stop for
    the maintainer's review.
-5. Step 8 (the 3a Goal, risky; Q3's no-IPv6 boot is written there): needs
+6. Step 8 (the 3a Goal, risky; Q3's no-IPv6 boot is written there): needs
    its own go.
+
+Until the matrix, a new finding is fixed only if it overwrites somebody's
+data, loses an original without saying so, or stops the automatic
+rollback; anything else is refused honestly or listed in Known gaps.
 
 ## Questions
 
-1. The judging pass is over its 15 s limit. Recommended: find earlier steps
-   by path (prototype: same plan, half the time) and read several files at
-   once; every object is still hashed.
-2. "Could not look" counted as "is not there". Recommended: in capture, a
-   call whose path the supervisor failed to look at fails with EIO; one
-   reader for Hostgraph's own files, where only ENOENT means absent and
-   any other error stops the run (unattended: retried); no line in
-   `end_state` for an object that could not be read, a conflict in that
-   run only.
+None that blocks the work. Open:
+
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.

@@ -404,7 +404,7 @@ pub const Manifest = struct {
         const z = m.zoneOf(path) orelse return false;
         if (pathutil.isOwn(path, m.state_dir)) return false;
         if (pathclass.recordOnly(pathclass.classify(path))) return false;
-        if (m.summaries[z].raw) |r| if (r.get("not_covered")) |nc| if (nc == .array) for (nc.array) |x| {
+        if (m.summaries[z].raw) |r| if (r.get("not_covered")) |nc| if (nc.isArray()) for (nc.array) |x| {
             if (x == .string and (std.mem.eql(u8, path, x.string) or pathutil.isUnder(path, x.string))) return false;
         };
         return true;

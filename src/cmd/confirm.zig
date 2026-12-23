@@ -228,7 +228,7 @@ test recordOnly {
 fn lastChange(a: std.mem.Allocator, txdir: []const u8) Change {
     var best: Change = .{};
     const p = std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return best;
-    const body = view.readAll(a, p, 16 << 30) catch return best;
+    const body = view.mapLog(a, p) catch return best;
     // A process's parent at its last event.
     var ppids: std.AutoHashMapUnmanaged(i32, i32) = .empty;
     var it = std.mem.splitScalar(u8, body, '\n');
@@ -243,7 +243,7 @@ fn lastChange(a: std.mem.Allocator, txdir: []const u8) Change {
         var what: []const u8 = Value.str(v.get("path")) orelse "";
         if (std.mem.eql(u8, op, "exec")) {
             const av = v.get("argv") orelse continue;
-            if (av != .array) continue;
+            if (!av.isArray()) continue;
             var argv: std.ArrayList([]const u8) = .empty;
             for (av.array) |x| argv.append(a, Value.str(x) orelse "") catch break;
             if (!vmodel.isDaemonClient(argv.items)) continue;
@@ -401,7 +401,7 @@ const Running = struct { step: u64, line: []const u8 };
 
 fn runningStep(a: std.mem.Allocator, txdir: []const u8) ?Running {
     const p = std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return null;
-    const body = view.readAll(a, p, 16 << 30) catch return null;
+    const body = view.mapLog(a, p) catch return null;
     var cur: ?Running = null;
     var it = std.mem.splitScalar(u8, body, '\n');
     while (it.next()) |l| {

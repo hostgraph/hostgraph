@@ -4,6 +4,11 @@
 //! (Python's surrogateescape, see docs/events.md) become the raw byte again,
 //! so a non-UTF-8 path round-trips. Other lone surrogates become U+FFFD.
 //! Numbers are kept as their text; `int()` converts.
+//!
+//! `parseLazy` checks a document and keeps it as its text: objects and
+//! arrays are read from the text when asked (`Value.lazy`), so a log of
+//! half a million events costs no memory of its own. A document with an
+//! escape is parsed in full: a lazy value needs no memory to be read.
 
 const std = @import("std");
 
@@ -14,11 +19,48 @@ pub const Value = union(enum) {
     string: []const u8,
     array: []const Value,
     object: []const Field,
+    /// The text of an object or array without escapes, checked by
+    /// `parseLazy`: outlived by the document's text.
+    lazy: []const u8,
 
     pub fn get(v: Value, key: []const u8) ?Value {
-        if (v != .object) return null;
-        for (v.object) |f| if (std.mem.eql(u8, f.key, key)) return f.value;
-        return null;
+        switch (v) {
+            .object => |o| {
+                for (o) |f| if (std.mem.eql(u8, f.key, key)) return f.value;
+                return null;
+            },
+            .lazy => {
+                if (!v.isObject()) return null;
+                var it = Fields.of(v);
+                while (it.next()) |f| if (std.mem.eql(u8, f.key, key)) return f.value;
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    pub fn isObject(v: Value) bool {
+        return v == .object or (v == .lazy and v.lazy[0] == '{');
+    }
+
+    pub fn isArray(v: Value) bool {
+        return v == .array or (v == .lazy and v.lazy[0] == '[');
+    }
+
+    /// The first element of an array.
+    pub fn first(v: Value) ?Value {
+        var it = Fields.of(v);
+        return if (v.isArray()) (it.next() orelse return null).value else null;
+    }
+
+    /// The elements of an array (none for anything else).
+    pub fn items(v: Value, a: std.mem.Allocator) error{OutOfMemory}![]const Value {
+        if (v == .array) return v.array;
+        if (!v.isArray()) return &.{};
+        var out: std.ArrayList(Value) = .empty;
+        var it = Fields.of(v);
+        while (it.next()) |f| try out.append(a, f.value);
+        return out.items;
     }
 
     pub fn has(v: Value, key: []const u8) bool {
@@ -48,15 +90,100 @@ pub const Value = union(enum) {
 
     /// Array of strings (others skipped).
     pub fn strings(v: ?Value, gpa: std.mem.Allocator) ![]const []const u8 {
-        const x = v orelse return &.{};
-        if (x != .array) return &.{};
+        var it = Fields.of(v orelse return &.{});
+        if (!it.v.isArray()) return &.{};
         var out: std.ArrayList([]const u8) = .empty;
-        for (x.array) |e| if (e == .string) try out.append(gpa, e.string);
+        while (it.next()) |e| if (e.value == .string) try out.append(gpa, e.value.string);
         return out.toOwnedSlice(gpa);
     }
 };
 
 pub const Field = struct { key: []const u8, value: Value };
+
+/// The fields of an object, or the elements of an array (key ""), parsed
+/// or lazy; nothing for any other value.
+pub const Fields = struct {
+    v: Value,
+    i: usize,
+
+    pub fn of(v: Value) Fields {
+        return .{ .v = v, .i = if (v == .lazy) 1 else 0 };
+    }
+
+    pub fn next(it: *Fields) ?Field {
+        switch (it.v) {
+            .object => |o| {
+                if (it.i >= o.len) return null;
+                it.i += 1;
+                return o[it.i - 1];
+            },
+            .array => |x| {
+                if (it.i >= x.len) return null;
+                it.i += 1;
+                return .{ .key = "", .value = x[it.i - 1] };
+            },
+            .lazy => |s| {
+                // Checked by parseLazy: every step finds what it expects.
+                it.skip(s);
+                if (s[it.i] == ',') {
+                    it.i += 1;
+                    it.skip(s);
+                }
+                if (s[it.i] == '}' or s[it.i] == ']') return null;
+                var key: []const u8 = "";
+                if (s[0] == '{') {
+                    const e = std.mem.findScalarPos(u8, s, it.i + 1, '"').?;
+                    key = s[it.i + 1 .. e];
+                    it.i = e + 1;
+                    it.skip(s);
+                    it.i += 1; // the colon
+                    it.skip(s);
+                }
+                const from = it.i;
+                it.i = endOf(s, from);
+                const t = s[from..it.i];
+                return .{ .key = key, .value = switch (t[0]) {
+                    'n' => .null,
+                    't' => .{ .bool = true },
+                    'f' => .{ .bool = false },
+                    '"' => .{ .string = t[1 .. t.len - 1] },
+                    '{', '[' => .{ .lazy = t },
+                    else => .{ .number = t },
+                } };
+            },
+            else => return null,
+        }
+    }
+
+    fn skip(it: *Fields, s: []const u8) void {
+        while (s[it.i] == ' ' or s[it.i] == '\t' or s[it.i] == '\n' or s[it.i] == '\r') it.i += 1;
+    }
+
+    /// Where the value that begins at `from` ends.
+    fn endOf(s: []const u8, from: usize) usize {
+        switch (s[from]) {
+            '"' => return std.mem.findScalarPos(u8, s, from + 1, '"').? + 1,
+            '{', '[' => {
+                var depth: usize = 0;
+                var i = from;
+                while (true) : (i += 1) switch (s[i]) {
+                    '"' => i = std.mem.findScalarPos(u8, s, i + 1, '"').?,
+                    '{', '[' => depth += 1,
+                    '}', ']' => {
+                        depth -= 1;
+                        if (depth == 0) return i + 1;
+                    },
+                    else => {},
+                };
+            },
+            else => {
+                var i = from;
+                while (s[i] != ',' and s[i] != '}' and s[i] != ']' and s[i] != ' ' and s[i] != '\t' and s[i] != '\n' and s[i] != '\r') i += 1;
+                return i;
+            },
+        }
+    }
+};
 
 pub const Error = error{ Syntax, OutOfMemory, TooDeep };
 
@@ -70,10 +197,24 @@ pub fn parse(gpa: std.mem.Allocator, src: []const u8) Error!Value {
     return v;
 }
 
+/// As `parse`, an object or array kept as its text (`src` must outlive the
+/// value): the same syntax errors, the same answers.
+pub fn parseLazy(gpa: std.mem.Allocator, src: []const u8) Error!Value {
+    if (std.mem.findScalar(u8, src, '\\') != null) return parse(gpa, src);
+    const t = std.mem.trim(u8, src, " \t\r\n");
+    if (t.len == 0 or (t[0] != '{' and t[0] != '[')) return parse(gpa, src);
+    var p = Parser{ .gpa = gpa, .s = t, .check = true };
+    _ = try p.value(0);
+    if (p.i != t.len) return error.Syntax;
+    return .{ .lazy = t };
+}
+
 const Parser = struct {
     gpa: std.mem.Allocator,
     s: []const u8,
     i: usize = 0,
+    /// Only the syntax: nothing is kept.
+    check: bool = false,
 
     fn ws(p: *Parser) void {
         while (p.i < p.s.len and (p.s[p.i] == ' ' or p.s[p.i] == '\t' or p.s[p.i] == '\n' or p.s[p.i] == '\r')) p.i += 1;
@@ -111,7 +252,8 @@ const Parser = struct {
                 }
                 while (true) {
                     p.ws();
-                    try items.append(p.gpa, try p.value(depth + 1));
+                    const x = try p.value(depth + 1);
+                    if (!p.check) try items.append(p.gpa, x);
                     p.ws();
                     if (p.i >= p.s.len) return error.Syntax;
                     if (p.s[p.i] == ',') {
@@ -124,7 +266,7 @@ const Parser = struct {
                     }
                     return error.Syntax;
                 }
-                return .{ .array = try items.toOwnedSlice(p.gpa) };
+                return .{ .array = if (p.check) &.{} else try items.toOwnedSlice(p.gpa) };
             },
             '{' => {
                 p.i += 1;
@@ -142,7 +284,8 @@ const Parser = struct {
                     if (p.i >= p.s.len or p.s[p.i] != ':') return error.Syntax;
                     p.i += 1;
                     p.ws();
-                    try fields.append(p.gpa, .{ .key = k, .value = try p.value(depth + 1) });
+                    const x = try p.value(depth + 1);
+                    if (!p.check) try fields.append(p.gpa, .{ .key = k, .value = x });
                     p.ws();
                     if (p.i >= p.s.len) return error.Syntax;
                     if (p.s[p.i] == ',') {
@@ -155,7 +298,7 @@ const Parser = struct {
                     }
                     return error.Syntax;
                 }
-                return .{ .object = try fields.toOwnedSlice(p.gpa) };
+                return .{ .object = if (p.check) &.{} else try fields.toOwnedSlice(p.gpa) };
             },
             '-', '0'...'9' => {
                 const start = p.i;
@@ -274,4 +417,45 @@ test "round trip with the event writer" {
     try writer.writeString(&buf, a, raw);
     const v = try parse(a, buf.items);
     try std.testing.expectEqualStrings(raw, v.string);
+}
+
+test "lazy values answer as parsed ones" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const same = struct {
+        fn f(al: std.mem.Allocator, x: Value, y: Value) !void {
+            const t = std.testing;
+            try t.expectEqual(x.isObject(), y.isObject());
+            try t.expectEqual(x.isArray(), y.isArray());
+            if (!x.isObject() and !x.isArray()) return t.expectEqualDeep(x, y);
+            var i = Fields.of(x);
+            var j = Fields.of(y);
+            while (i.next()) |p| {
+                const q = j.next().?;
+                try t.expectEqualStrings(p.key, q.key);
+                try f(al, p.value, q.value);
+                if (x.isObject()) try f(al, x.get(p.key).?, y.get(p.key).?);
+            }
+            try t.expect(j.next() == null);
+            try t.expect(y.get("not there") == null);
+            try t.expectEqual((try x.items(al)).len, (try y.items(al)).len);
+        }
+    }.f;
+    for ([_][]const u8{
+        "{\"v\":1,\"seq\":-41,\"a\":\"x}],{\",\"b\":null,\"c\":{\"d\":[1,[2,{}],{\"e\":true}],\"f\":\"\"},\"g\":[],\"h\":false}",
+        " { \"a\" : [ 1 , 2 ] , \"b\" : { } } \n",
+        "[]",
+        "{}",
+        "[\"a\",\"b\"]",
+        "{\"p\":\"/a\\nb\",\"q\":[1]}",
+        "3",
+    }) |src| {
+        const x = try parse(a, src);
+        const y = try parseLazy(a, src);
+        try same(a, x, y);
+        try std.testing.expectEqual((try Value.strings(x, a)).len, (try Value.strings(y, a)).len);
+    }
+    for ([_][]const u8{ "{\"a\":1", "{\"a\":1} x", "{\"a\" 1}", "{\"a\":}", "[1,]", "{\"a\":\"b}", "{\"a\":1]", "", "{" }) |src|
+        try std.testing.expectError(error.Syntax, parseLazy(a, src));
 }

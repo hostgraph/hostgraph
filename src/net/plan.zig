@@ -684,7 +684,7 @@ fn routeArgs(a: std.mem.Allocator, out: *std.ArrayList([]const u8), text: []cons
     if (str(v, "pref")) |s| try out.appendSlice(a, &.{ "pref", s });
     if (str(v, "src")) |s| try out.appendSlice(a, &.{ "from", s });
     if (str(v, "realms")) |s| try out.appendSlice(a, &.{ "realms", s });
-    if (v.get("metrics")) |ms| if (ms == .array) for (ms.array) |m| if (m == .object) for (m.object) |f| {
+    if (v.get("metrics")) |ms| if (ms.isArray()) for (ms.array) |m| if (m.isObject()) for (m.object) |f| {
         const val: []const u8 = switch (f.value) {
             .number => |n| n,
             .string => |s| s,
@@ -697,7 +697,7 @@ fn routeArgs(a: std.mem.Allocator, out: *std.ArrayList([]const u8), text: []cons
 
 fn ruleArgs(a: std.mem.Allocator, out: *std.ArrayList([]const u8), text: []const u8) !void {
     const v = json.parse(a, text) catch return error.Syntax;
-    if (v != .object) return error.Syntax;
+    if (!v.isObject()) return error.Syntax;
     for (v.object) |f| {
         const val: []const u8 = switch (f.value) {
             .number => |n| n,

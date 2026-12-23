@@ -40,7 +40,10 @@ test {
     _ = @import("cmd/confirm.zig");
     _ = @import("rollback/model.zig");
     _ = @import("rollback/plan.zig");
+    _ = @import("bigarena.zig");
+    _ = @import("sha256.zig");
     _ = @import("rollback/live.zig");
+    _ = @import("rollback/hashpool.zig");
     _ = @import("rollback/exec.zig");
     _ = @import("rollback/sessend.zig");
     _ = @import("rollback/endstate.zig");

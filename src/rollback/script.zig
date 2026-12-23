@@ -23,11 +23,17 @@ const txpkg = @import("../pkg/txpkg.zig");
 const pkgrb = @import("../pkg/rb.zig");
 const endstate = @import("endstate.zig");
 const Value = model.Value;
+const jsonread = @import("../view/jsonread.zig");
 const Step = planmod.Step;
 
 const lib = @embedFile("script.sh");
 
+pub const Sink = struct { ctx: *anyopaque, write: *const fn (ctx: *anyopaque, text: []const u8) anyerror!void };
+
 pub const Options = struct {
+    /// Where the text goes, piece by piece (a large plan's is larger than
+    /// the plan); null: `render` returns it.
+    sink: ?Sink = null,
     /// Hostgraph's version (a comment).
     version: []const u8 = "",
     /// Crashed sessions: how far before the last event a ctime still
@@ -179,17 +185,20 @@ pub fn checkpointText(a: std.mem.Allocator, c: model.Checkpoint) ![]const u8 {
     return t.items;
 }
 
-/// The whole script.
+/// The whole script (with a sink: what is left of it, nothing).
 pub fn render(gpa: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, o: Options) ![]u8 {
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    var arena = @import("../bigarena.zig").BigArena.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    var g = Gen{ .a = a, .gpa = gpa, .out = &out, .m = m, .p = p, .o = o };
+    var g = Gen{ .a = a, .gpa = gpa, .out = &out, .m = m, .p = p, .o = o, .scratch = &scratch, .t = scratch.allocator() };
     try g.header();
     try g.data();
     try out.appendSlice(gpa, lib);
+    try g.spill();
     return out.toOwnedSlice(gpa);
 }
 
@@ -207,6 +216,27 @@ const Gen = struct {
     /// The names of files with several (linkIndex).
     link_index: ?planmod.LinkIndex = null,
     moves: ?planmod.Moves = null,
+    end_paths: ?[]const ?[]const u8 = null,
+    /// What one step or object needs (`next` empties it).
+    scratch: *std.heap.ArenaAllocator,
+    t: std.mem.Allocator,
+
+    /// Between two steps or objects: the text so far goes to the sink.
+    fn next(g: *Gen) !void {
+        _ = g.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        if (g.out.items.len >= 1 << 20) try g.spill();
+    }
+
+    fn spill(g: *Gen) !void {
+        const k = g.o.sink orelse return;
+        try k.write(k.ctx, g.out.items);
+        g.out.clearRetainingCapacity();
+    }
+
+    fn endPaths(g: *Gen) ![]const ?[]const u8 {
+        if (g.end_paths == null) g.end_paths = try model.endPaths(g.a, g.m);
+        return g.end_paths.?;
+    }
 
     fn linkIndex(g: *Gen) !*const planmod.LinkIndex {
         if (g.link_index == null) g.link_index = try planmod.LinkIndex.build(g.a, g.m, g.p);
@@ -252,7 +282,7 @@ const Gen = struct {
         if (Value.str(m.meta.get("command"))) |c| {
             try t.appendSlice(g.a, "\ncommand: ");
             try oneLine(&t, g.a, c, 200);
-        } else if (m.meta.get("command")) |c| if (c == .array) {
+        } else if (m.meta.get("command")) |c| if (c.isArray()) {
             try t.appendSlice(g.a, "\ncommand:");
             for (c.array) |x| {
                 try t.append(g.a, ' ');
@@ -315,7 +345,7 @@ const Gen = struct {
         try g.assign("PKGSTEPS", pkgs.items, "\n");
         try g.assign("ACCSTEPS", acc.items, "\n");
         var n: usize = 0;
-        if (g.m.meta.get("packages")) |pk| if (pk.get("debs")) |ds| if (ds == .array) for (ds.array) |d| {
+        if (g.m.meta.get("packages")) |pk| if (pk.get("debs")) |ds| if (ds.isArray()) for (ds.array) |d| {
             const name = Value.str(d.get("name")) orelse continue;
             const arch = Value.str(d.get("arch")) orelse continue;
             const ver = Value.str(d.get("version")) orelse continue;
@@ -340,7 +370,7 @@ const Gen = struct {
             var first: []const u8 = "";
             if (g.m.range.after == null) {
                 var ps: std.ArrayList([]const u8) = .empty;
-                if (d.get("paths")) |pv| if (pv == .array) for (pv.array) |x| if (Value.str(x)) |y| try ps.append(g.a, y);
+                if (d.get("paths")) |pv| if (pv.isArray()) for (pv.array) |x| if (Value.str(x)) |y| try ps.append(g.a, y);
                 if (ps.items.len == 0) try ps.append(g.a, path);
                 for (ps.items) |x| {
                     const cov = for (g.p.steps) |st| {
@@ -658,7 +688,10 @@ const Gen = struct {
             \\# plan's view of a path (pass 1).
             \\
         );
-        for (p.steps, 0..) |s, i| try g.step(i, s);
+        for (p.steps, 0..) |s, i| {
+            try g.next();
+            try g.step(i, s);
+        }
         try g.indexes();
 
         try g.w(
@@ -689,7 +722,7 @@ const Gen = struct {
         const label = m.stepLabel(s.step);
         if (label.len > 0) {
             var t: std.ArrayList(u8) = .empty;
-            try oneLine(&t, g.a, label, 100);
+            try oneLine(&t, g.t, label, 100);
             try g.print(" ({s})", .{t.items});
         }
         try g.w("\n");
@@ -713,16 +746,16 @@ const Gen = struct {
             var lg: std.ArrayList(u8) = .empty;
             for (l) |j| {
                 if (j == i) continue;
-                try ls.print(g.a, "{s}{d}", .{ if (ls.items.len > 0) " " else "", j });
-                if (j < i) try sb.print(g.a, "{s}{d}", .{ if (sb.items.len > 0) " " else "", j });
-                if (l[0] == i) try lg.print(g.a, "{s}{d}", .{ if (lg.items.len > 0) " " else "", j });
+                try ls.print(g.t, "{s}{d}", .{ if (ls.items.len > 0) " " else "", j });
+                if (j < i) try sb.print(g.t, "{s}{d}", .{ if (sb.items.len > 0) " " else "", j });
+                if (l[0] == i) try lg.print(g.t, "{s}{d}", .{ if (lg.items.len > 0) " " else "", j });
             }
             const first = l.len > 0 and l[0] == i;
             try g.print("JSB='{s}' JLS='{s}' JLF={d} JLG='{s}' ", .{ sb.items, ls.items, @intFromBool(first), lg.items });
         }
         if (parentAtEnd(m, s)) |d| try g.print("JPD={d}\n\t", .{d}) else try g.w("JPD=\n\t");
         try g.assign("JRF", s.refused orelse "", " ");
-        const end = if (s.kind == .times) model.endPath(m, s.obj) orelse "" else "";
+        const end = if (s.kind == .times) (try g.endPaths())[s.obj] orelse "" else "";
         try g.assign("JE", end, " ");
         try g.print("JNM={d} ", .{@intFromBool(s.moved_only)});
         // Where the name goes with the moves after this step (now_at).
@@ -733,13 +766,13 @@ const Gen = struct {
             var at = i;
             while (g.moves.?.next(cur, at)) |j| {
                 at = j;
-                cur = try planmod.Moves.after(g.a, g.p.steps[j], cur);
-                try later.append(g.a, cur);
+                cur = try planmod.Moves.after(g.t, g.p.steps[j], cur);
+                try later.append(g.t, cur);
             }
         }
         try g.print("JNA={d}\n\t", .{@intFromBool(later.items.len > 0)});
         var d: std.ArrayList(u8) = .empty;
-        try planmod.stepLine(&d, g.a, s);
+        try planmod.stepLine(&d, g.t, s);
         // One line in the output: control characters as '?'.
         for (d.items) |*c| if (c.* < 0x20 or c.* == 0x7f) {
             c.* = '?';
@@ -835,15 +868,17 @@ const Gen = struct {
             \\# per step (JRL JLP JLD JEP JFB), a_O per object (JST JSA JIB).
             \\
         );
-        var lists: std.ArrayList(u8) = .empty;
+        // What a step's lists need is gone at the next step.
+        x.a = g.t;
         for (steps, 0..) |s, n| {
+            try g.next();
             // JRL: every path the checks of step N look up.
             var set: std.AutoArrayHashMapUnmanaged(usize, void) = .empty;
             var seen: std.StringHashMapUnmanaged(usize) = .empty;
             try x.closure(s.path, n, &set, &seen);
             if (s.from) |f| try x.closure(f, n, &set, &seen);
             if (std.fs.path.dirname(s.path)) |d| try x.closure(d, n, &set, &seen);
-            if (s.kind == .exchange) try x.closure(try xchgTemp(a, s.path, n), n, &set, &seen);
+            if (s.kind == .exchange) try x.closure(try xchgTemp(g.t, s.path, n), n, &set, &seen);
             const later: ?usize = if (last_mv.get(s.obj)) |j| (if (j > n) j else null) else null;
             if (later) |j| try x.closure(steps[j].path, n, &set, &seen);
             for ([2]?u32{ s.obj, s.other }) |oo| if (oo) |o| {
@@ -855,50 +890,49 @@ const Gen = struct {
             try x.closureBeneath(s.path, n, &set, &seen, &seen_b);
             const rl = set.keys();
             std.mem.sort(usize, rl, {}, std.sort.desc(usize));
-            try lists.print(a, "i_{d}() {{ JRL='", .{n});
-            for (rl, 0..) |j, k| try lists.print(a, "{s}{d}", .{ if (k == 0) "" else " ", j });
-            try lists.appendSlice(a, "'");
+            try g.print("i_{d}() {{ JRL='", .{n});
+            for (rl, 0..) |j, k| try g.print("{s}{d}", .{ if (k == 0) "" else " ", j });
+            try g.w("'");
 
-            try lists.appendSlice(a, " JLP='");
+            try g.w(" JLP='");
             var first = true;
             for (x.at(s.path)) |j| if (j > n and std.mem.eql(u8, steps[j].path, s.path)) switch (steps[j].kind) {
                 .recreate, .replace, .move, .exchange => {
-                    try lists.print(a, "{s}{d}", .{ if (first) "" else " ", j });
+                    try g.print("{s}{d}", .{ if (first) "" else " ", j });
                     first = false;
                 },
                 else => {},
             };
-            try lists.appendSlice(a, "'");
-            if (later) |j| try lists.print(a, " JLD={d}", .{j}) else try lists.appendSlice(a, " JLD=");
+            try g.w("'");
+            if (later) |j| try g.print(" JLD={d}", .{j}) else try g.w(" JLD=");
 
-            try lists.appendSlice(a, " JEP='");
+            try g.w(" JEP='");
             first = true;
             if (s.kind == .remove or s.kind == .unlink) {
                 for (x.at(s.path)) |j| if (j < n and steps[j].obj == s.obj and std.mem.eql(u8, steps[j].path, s.path)) switch (steps[j].kind) {
                     .restore, .recreate, .replace, .move => {
-                        try lists.print(a, "{s}{d}", .{ if (first) "" else " ", j });
+                        try g.print("{s}{d}", .{ if (first) "" else " ", j });
                         first = false;
                     },
                     else => {},
                 };
             }
-            try lists.appendSlice(a, "'");
+            try g.w("'");
 
-            try lists.appendSlice(a, " JFB='");
+            try g.w(" JFB='");
             first = true;
             for (x.beneath(s.path)) |j| if (j < n) switch (steps[j].kind) {
                 .restore, .recreate, .replace, .move => {
-                    try lists.print(a, "{s}{d}", .{ if (first) "" else " ", j });
+                    try g.print("{s}{d}", .{ if (first) "" else " ", j });
                     first = false;
                 },
                 else => {},
             };
-            try lists.appendSlice(a, "'; }\n");
+            try g.w("'; }\n");
         }
-        try g.w(lists.items);
-
         // Per object: a_O.
         for (g.p.start, 0..) |sp, o| {
+            try g.next();
             const path = sp orelse {
                 try g.print("a_{d}() {{ JST= JSA= JIB=; }}\n", .{o});
                 continue;
@@ -937,7 +971,7 @@ const Gen = struct {
         var out: std.ArrayList(u32) = .empty;
         var d = sp;
         while (std.fs.path.dirname(d)) |up| : (d = up) {
-            if (g.starts_at.?.get(up)) |l| try out.appendSlice(g.a, l.items);
+            if (g.starts_at.?.get(up)) |l| try out.appendSlice(g.t, l.items);
         }
         return out.items;
     }
@@ -1005,6 +1039,7 @@ const Gen = struct {
         const paths = try model.endPaths(g.a, m);
         for (0..n) |i| {
             if (!used[i]) continue;
+            try g.next();
             try g.object(@intCast(i), ia_orig[i], ia_end[i], paths[i]);
         }
     }
@@ -1042,7 +1077,7 @@ const Gen = struct {
             };
             if (std.mem.startsWith(u8, stamp, "g")) {
                 gen = stamp[1..];
-            } else if (!std.mem.eql(u8, stamp, "-")) bt = try statTimeOf(g.a, stamp);
+            } else if (!std.mem.eql(u8, stamp, "-")) bt = try statTimeOf(g.t, stamp);
             // No mount point: the identity cannot be checked.
             if (mnt.len == 0) ino = "";
         }
@@ -1069,15 +1104,16 @@ const Gen = struct {
         for (all.objs.items, 0..) |*ob, i| {
             const key = ob.id orelse continue;
             const p = paths[i] orelse continue;
+            try g.next();
             try g.print("j_{d}() {{ ", .{n});
             n += 1;
             try g.assign("JKY", key, " ");
-            try g.assign("JKV", try varName(g.a, key), " ");
+            try g.assign("JKV", try varName(g.t, key), " ");
             try g.assign("JQ", p, " ");
-            try g.assign("JA", try model.beforeLastMove(g.a, all, p) orelse "", " ");
+            try g.assign("JA", try model.beforeLastMove(g.t, all, p) orelse "", " ");
             try g.identity(all, key);
             try g.print("JR={d} ", .{@intFromBool(ob.reach)});
-            try g.assign("JL", try statTimeNs(g.a, own[i] + g.o.window_ns), " ");
+            try g.assign("JL", try statTimeNs(g.t, own[i] + g.o.window_ns), " ");
             try g.print("JN={d}; }}\n", .{@intFromBool(pathclass.policy(all.class(ob.original_path)).restore == .never)});
         }
         try g.print("NJ={d}\n", .{n});
@@ -1113,23 +1149,23 @@ const Gen = struct {
             try g.xattrs(r);
             try g.flags("OFLR", "OFL", r);
             try g.num("OPROJ", if (r.get("fsx")) |fx| fx.get("projid") else null);
-            try g.assign("OAT", try epoch(g.a, Value.str(r.get("atime"))), " ");
-            try g.assign("OMT", try epoch(g.a, Value.str(r.get("mtime"))), " ");
-            try g.assign("OMTS", try statTimeOf(g.a, Value.str(r.get("mtime"))), "\n\t");
+            try g.assign("OAT", try epoch(g.t, Value.str(r.get("atime"))), " ");
+            try g.assign("OMT", try epoch(g.t, Value.str(r.get("mtime"))), " ");
+            try g.assign("OMTS", try statTimeOf(g.t, Value.str(r.get("mtime"))), "\n\t");
         } else {
             try g.assign("OK", ob.kind, " ");
             try g.w("OR=0 OMODE= OUID= OGID= OSHA= OSIZE= ONL= OPN=1 OLINK=\n\tOXAR=0 OXA= OXAN= OXAU= OFLR=0 OFL= OPROJ= OAT= OMT= OMTS=\n\t");
         }
         const t = ob.origTimes();
-        try g.assign("OTAT", try epoch(g.a, if (t) |x| Value.str(x.get("atime")) else null), " ");
-        try g.assign("OTMT", try epoch(g.a, if (t) |x| Value.str(x.get("mtime")) else null), " ");
-        try g.assign("OTMTS", try statTimeOf(g.a, if (t) |x| Value.str(x.get("mtime")) else null), " ");
-        try g.assign("OFLM", try maskWithout(g.a, ia_orig), "\n\t");
+        try g.assign("OTAT", try epoch(g.t, if (t) |x| Value.str(x.get("atime")) else null), " ");
+        try g.assign("OTMT", try epoch(g.t, if (t) |x| Value.str(x.get("mtime")) else null), " ");
+        try g.assign("OTMTS", try statTimeOf(g.t, if (t) |x| Value.str(x.get("mtime")) else null), " ");
+        try g.assign("OFLM", try maskWithout(g.t, ia_orig), "\n\t");
         try g.identity(m, ob.id);
         try g.assign("OKEY", ob.id orelse "", " ");
-        try g.assign("OKY", if (ob.id) |k| try varName(g.a, k) else "", " ");
+        try g.assign("OKY", if (ob.id) |k| try varName(g.t, k) else "", " ");
         try g.assign("OREF", endstate.ref(ob), " ");
-        try g.assign("ORV", try varName(g.a, endstate.ref(ob)), " ");
+        try g.assign("ORV", try varName(g.t, endstate.ref(ob)), " ");
         try g.assign("OEP", end_path orelse "", "\n\t");
         // State at session end.
         if (ob.final) |f| {
@@ -1144,12 +1180,12 @@ const Gen = struct {
             try g.assign("FXAH", Value.str(f.get("xattrs_sha256")) orelse "", " ");
             try g.flags("FFLR", "FFL", f);
             try g.num("FPROJ", if (f.get("fsx")) |fx| fx.get("projid") else null);
-            try g.assign("FMTS", try statTimeOf(g.a, Value.str(f.get("mtime"))), " ");
-            try g.assign("FCTS", try statTimeOf(g.a, Value.str(f.get("ctime"))), " ");
+            try g.assign("FMTS", try statTimeOf(g.t, Value.str(f.get("mtime"))), " ");
+            try g.assign("FCTS", try statTimeOf(g.t, Value.str(f.get("ctime"))), " ");
         } else {
             try g.w("FS=0 FOT=0 FK= FMODE= FUID= FGID= FSHA= FSIZE= FLINK=\n\tFXAH= FFLR=0 FFL= FPROJ= FMTS= FCTS= ");
         }
-        try g.assign("FFLM", try maskWithout(g.a, ia_end), "");
+        try g.assign("FFLM", try maskWithout(g.t, ia_end), "");
         try g.w("\n}\n");
     }
 
@@ -1163,16 +1199,17 @@ const Gen = struct {
             try g.w("OXAR=0 OXA= OXAN= OXAU=\n\t");
             return;
         };
-        if (xv != .object) {
+        if (!xv.isObject()) {
             try g.w("OXAR=0 OXA= OXAN= OXAU=\n\t");
             return;
         }
         const unreadable = r.get("xattrs_unreadable");
         const Pair = struct { k: []const u8, v: []const u8 };
         var pairs: std.ArrayList(Pair) = .empty;
-        for (xv.object) |f| {
-            if (unreadable) |u| if (u == .object and u.get(f.key) != null) continue;
-            try pairs.append(g.a, .{ .k = f.key, .v = Value.str(f.value) orelse "" });
+        var xs = jsonread.Fields.of(xv);
+        while (xs.next()) |f| {
+            if (unreadable) |u| if (u.isObject() and u.get(f.key) != null) continue;
+            try pairs.append(g.t, .{ .k = f.key, .v = Value.str(f.value) orelse "" });
         }
         std.mem.sort(Pair, pairs.items, {}, struct {
             fn lt(_: void, x: Pair, y: Pair) bool {
@@ -1183,16 +1220,19 @@ const Gen = struct {
         var names: std.ArrayList(u8) = .empty;
         for (pairs.items, 0..) |x, k| {
             if (k > 0) {
-                try lines.append(g.a, '\n');
-                try names.append(g.a, '\n');
+                try lines.append(g.t, '\n');
+                try names.append(g.t, '\n');
             }
-            try lines.print(g.a, "{s}={s}", .{ x.k, x.v });
-            try names.appendSlice(g.a, x.k);
+            try lines.print(g.t, "{s}={s}", .{ x.k, x.v });
+            try names.appendSlice(g.t, x.k);
         }
         var un: std.ArrayList(u8) = .empty;
-        if (unreadable) |u| if (u == .object) for (u.object) |f| {
-            if (un.items.len > 0) try un.append(g.a, '\n');
-            try un.appendSlice(g.a, f.key);
+        if (unreadable) |u| if (u.isObject()) {
+            var us = jsonread.Fields.of(u);
+            while (us.next()) |f| {
+                if (un.items.len > 0) try un.append(g.t, '\n');
+                try un.appendSlice(g.t, f.key);
+            }
         };
         try g.w("OXAR=1 ");
         try g.assign("OXA", lines.items, " ");
@@ -1203,7 +1243,7 @@ const Gen = struct {
     fn flags(g: *Gen, rec_name: []const u8, name: []const u8, r: Value) !void {
         if (Value.int(r.get("flags"))) |f| {
             try g.print("{s}=1 ", .{rec_name});
-            try g.assign(name, try letters(g.a, @intCast(f)), " ");
+            try g.assign(name, try letters(g.t, @intCast(f)), " ");
         } else try g.print("{s}=0 {s}= ", .{ rec_name, name });
     }
 };

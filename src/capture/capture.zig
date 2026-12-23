@@ -2639,5 +2639,6 @@ fn writeValue(w: *@import("../events/json.zig").W, v: @import("../view/jsonread.
             }
             try w.endObject();
         },
+        .lazy => |t| try w.rawValue(t),
     }
 }

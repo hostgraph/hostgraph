@@ -16,7 +16,8 @@ const model = @import("../rollback/model.zig");
 const planmod = @import("../rollback/plan.zig");
 const exec = @import("../rollback/exec.zig");
 const view = @import("../cmd/view.zig");
-const Value = @import("../view/jsonread.zig").Value;
+const jsonread = @import("../view/jsonread.zig");
+const Value = jsonread.Value;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const lock_frontend = "/var/lib/dpkg/lock-frontend";
@@ -83,14 +84,36 @@ pub fn lock() LockResult {
 
 // ---------------------------------------------------------- owned paths
 
+pub const Paths = std.StringHashMapUnmanaged(void);
+
+/// The paths of a plan's steps: what is asked of `ownedPaths`. A large
+/// upgrade's packages own many times as many.
+pub fn stepPaths(a: std.mem.Allocator, p: planmod.Plan) !Paths {
+    var out: Paths = .empty;
+    for (p.steps) |s| {
+        try out.put(a, s.path, {});
+        if (s.from) |f| try out.put(a, f, {});
+    }
+    return out;
+}
+
 /// A list file's lines, each also as capture names it (`maps`: aliased
 /// directories, diversions before the session and now).
-fn readList(a: std.mem.Allocator, path: []const u8, set: *std.StringHashMapUnmanaged(void), maps: []const member.Map, pkg: []const u8) void {
+/// `only`: of those, the ones among its keys (whose memory the set uses).
+fn readList(set_a: std.mem.Allocator, path: []const u8, set: *std.StringHashMapUnmanaged(void), maps: []const member.Map, pkg: []const u8, only: ?*const Paths) void {
+    var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer tmp.deinit();
+    const a = if (only != null) tmp.allocator() else set_a;
+    const put = struct {
+        fn f(sa: std.mem.Allocator, s: *std.StringHashMapUnmanaged(void), o: ?*const Paths, p: []const u8) !void {
+            try s.put(sa, if (o) |x| x.getKey(p) orelse return else p, {});
+        }
+    }.f;
     const text = view.readAll(a, path, 256 << 20) catch return;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| if (line.len > 0) {
-        set.put(a, line, {}) catch return;
-        for (maps) |mp| set.put(a, mp.liveOf(a, line, pkg) catch return, {}) catch return;
+        put(set_a, set, only, line) catch return;
+        for (maps) |mp| put(set_a, set, only, mp.liveOf(a, line, pkg) catch return) catch return;
     };
 }
 
@@ -117,40 +140,40 @@ fn listMaps(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8) []co
 /// The paths package NAME:ARCH owned before the session (its saved
 /// info/*.list) or owns now (the live one), as written and as capture
 /// names them.
-fn ownedOne(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, maps: []const member.Map, name: []const u8, arch: []const u8, set: *std.StringHashMapUnmanaged(void)) void {
+fn ownedOne(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, maps: []const member.Map, name: []const u8, arch: []const u8, set: *std.StringHashMapUnmanaged(void), only: *const Paths) void {
     if (!dpkg.validName(name) or !dpkg.validArch(arch)) return;
     for ([_][]const u8{
         std.fmt.allocPrint(a, "{s}{s}.list", .{ info_dir, name }) catch return,
         std.fmt.allocPrint(a, "{s}{s}:{s}.list", .{ info_dir, name, arch }) catch return,
     }) |lp| {
-        readList(a, lp, set, maps, name);
+        readList(a, lp, set, maps, name, only);
         for (m.objs.items) |*o| {
             if (o.origin != .pre or !std.mem.eql(u8, o.original_path, lp)) continue;
             const orig = o.original orelse continue;
             const sha = Value.str(orig.get("sha256")) orelse continue;
             if (sha.len < 3) continue;
-            readList(a, std.fmt.allocPrint(a, "{s}/undo/{s}/{s}", .{ txdir, sha[0..2], sha }) catch continue, set, maps, name);
+            readList(a, std.fmt.allocPrint(a, "{s}/undo/{s}/{s}", .{ txdir, sha[0..2], sha }) catch continue, set, maps, name, only);
         }
     }
 }
 
-/// Every path a changed package owned before the session or owns now:
-/// rollback treats them and the package database as one unit.
-pub fn ownedPaths(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, changes: []const dpkg.Change) std.StringHashMapUnmanaged(void) {
+/// Every path of `only` that a changed package owned before the session or
+/// owns now: rollback treats them and the package database as one unit.
+pub fn ownedPaths(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, changes: []const dpkg.Change, only: *const Paths) std.StringHashMapUnmanaged(void) {
     var set: std.StringHashMapUnmanaged(void) = .empty;
     const maps = listMaps(a, m, txdir);
-    for (changes) |c| ownedOne(a, m, txdir, maps, c.name, c.arch, &set);
+    for (changes) |c| ownedOne(a, m, txdir, maps, c.name, c.arch, &set, only);
     return set;
 }
 
 /// The same per package (rollback.sh's skipped files, by package).
 pub const Owned = struct { name: []const u8, arch: []const u8, set: std.StringHashMapUnmanaged(void) };
-pub fn ownedEach(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, changes: []const dpkg.Change) []const Owned {
+pub fn ownedEach(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, changes: []const dpkg.Change, only: *const Paths) []const Owned {
     var out: std.ArrayList(Owned) = .empty;
     const maps = listMaps(a, m, txdir);
     for (changes) |c| {
         var o = Owned{ .name = c.name, .arch = c.arch, .set = .empty };
-        ownedOne(a, m, txdir, maps, c.name, c.arch, &o.set);
+        ownedOne(a, m, txdir, maps, c.name, c.arch, &o.set, only);
         out.append(a, o) catch {};
     }
     return out.items;
@@ -161,8 +184,7 @@ pub fn ownedEach(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8,
 fn run(a: std.mem.Allocator, argv: []const ?[*:0]const u8, timeout_ms: u64) ?sys.RunResult {
     const z = a.allocSentinel(?[*:0]const u8, argv.len, null) catch return null;
     @memcpy(z, argv);
-    const ob = a.alloc(u8, 4 << 20) catch return null;
-    return sys.runCapture(z, &env, null, ob, timeout_ms) catch null;
+    return sys.runCaptureMax(a, z, &env, null, 4 << 20, timeout_ms) catch null;
 }
 
 pub const Check = struct {
@@ -281,7 +303,7 @@ pub fn notSaved(a: std.mem.Allocator, its: []const Item, p: planmod.Plan, to_che
 /// analysis (a .deb found in apt's archive cache now, or none).
 pub fn items(a: std.mem.Allocator, txdir: []const u8, meta: Value, need: []const txpkg.Need) []Item {
     var out: std.ArrayList(Item) = .empty;
-    if (meta.get("packages")) |pk| if (pk.get("debs")) |ds| if (ds == .array) {
+    if (meta.get("packages")) |pk| if (pk.get("debs")) |ds| if (ds.isArray()) {
         for (ds.array) |d| {
             const p = dpkg.Pkg{
                 .name = Value.str(d.get("name")) orelse continue,
@@ -292,7 +314,7 @@ pub fn items(a: std.mem.Allocator, txdir: []const u8, meta: Value, need: []const
             if (!dpkg.validName(p.name) or !dpkg.validVersion(p.version) or !dpkg.validArch(p.arch)) continue;
             var it = Item{ .pkg = p, .path = Value.str(d.get("path")) orelse "", .has_members = d.get("members") != null };
             var ps: std.ArrayList([]const u8) = .empty;
-            if (d.get("paths")) |pv| if (pv == .array) for (pv.array) |x| if (Value.str(x)) |y| ps.append(a, y) catch {};
+            if (d.get("paths")) |pv| if (pv.isArray()) for (pv.array) |x| if (Value.str(x)) |y| ps.append(a, y) catch {};
             if (ps.items.len == 0) ps.append(a, it.path) catch {};
             it.paths = ps.items;
             if (Value.str(d.get("deb"))) |rel| if (std.mem.startsWith(u8, rel, "debs/") and std.mem.indexOf(u8, rel, "/..") == null) {
@@ -364,8 +386,8 @@ pub fn skippedFiles(a: std.mem.Allocator, changes: []const dpkg.Change, skipped:
         const p = c.from orelse continue;
         if (!p.hasFiles() or !dpkg.validName(p.name) or !dpkg.validArch(p.arch) or !dpkg.validVersion(p.version)) continue;
         var set: std.StringHashMapUnmanaged(void) = .empty;
-        readList(a, std.fmt.allocPrint(a, "{s}{s}.list", .{ info_dir, p.name }) catch continue, &set, &maps, p.name);
-        readList(a, std.fmt.allocPrint(a, "{s}{s}:{s}.list", .{ info_dir, p.name, p.arch }) catch continue, &set, &maps, p.name);
+        readList(a, std.fmt.allocPrint(a, "{s}{s}.list", .{ info_dir, p.name }) catch continue, &set, &maps, p.name, null);
+        readList(a, std.fmt.allocPrint(a, "{s}{s}:{s}.list", .{ info_dir, p.name, p.arch }) catch continue, &set, &maps, p.name, null);
         var paths: std.ArrayList([]const u8) = .empty;
         for (skipped) |path| if (set.contains(path)) paths.append(a, path) catch {};
         if (paths.items.len > 0) out.append(a, .{ .pkg = p, .paths = paths.items }) catch {};
@@ -406,9 +428,10 @@ pub fn appDataWrites(a: std.mem.Allocator, m: *const model.Model) []const []cons
 /// (info dir) gives P; "postinst" (dpkg's tmp.ci, a new package) gives "".
 fn scriptPackage(chain: ?Value) ?[]const u8 {
     const c = chain orelse return null;
-    if (c != .array) return null;
-    for (c.array) |x| {
-        const s = Value.str(x) orelse continue;
+    if (!c.isArray()) return null;
+    var it = jsonread.Fields.of(c);
+    while (it.next()) |x| {
+        const s = Value.str(x.value) orelse continue;
         for ([_][]const u8{ "preinst", "postinst", "prerm", "postrm" }) |k| {
             if (std.mem.eql(u8, s, k)) return "";
             if (s.len > k.len + 1 and std.mem.endsWith(u8, s, k) and s[s.len - k.len - 1] == '.') return s[0 .. s.len - k.len - 1];

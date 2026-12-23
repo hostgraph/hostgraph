@@ -497,6 +497,9 @@ src/
                         #   resume, pending markers, `recover`, the boot unit; `--to` and chains
                         #   (incl. the state a rollback.sh-finished rollback left, rebuilt from its plan)
   probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
+  bigarena.zig          # an arena that gives large blocks back (a log's tables)
+  sha256.zig            # SHA-256 by the CPU's instructions if it has them (found at run time), else std's;
+                        #   sha256ni.zig: the blocks, an object of its own built with those features
   testhooks.zig         # test hooks (`--test-*`, `_crypttab`, `_risk-zone`): only with -Dtest-hooks,
                         #   refused (exit 2) in any other build
   risk/zone.zig         # risk zone: pre-copy (pax tar + manifest, forked at start), rescan,
@@ -534,6 +537,7 @@ src/
     from.zig            # a rollback after an earlier one: which of its steps are done (from the host),
                         #   the session's events that stay in effect (from.jsonl)
     live.zig            # live host state of a path (no symlinks followed), identity matching
+    hashpool.zig        # files read and hashed ahead by several threads; one thread judges, in order
     exec.zig            # evaluate steps (overlay for dry run), run them with a WAL (batches,
                         #   temps, link of an unchanged other name), verify; end state of a plan
     script.zig          # pure: plan -> rollback.sh (data per step and object)
@@ -615,6 +619,9 @@ test/
                         #   (traced; changes the host; test machines only; dpkg-trace.py classifies)
   bench/full-upgrade.sh # a real apt full-upgrade in a chroot copy of the machine: time per binary, how
                         #   soon created objects are identified (KEEP=1: the session stays for more)
+  bench/rollback-large.sh # the rollback of such a session (its supervisor killed), cold, from a loop
+                        #   image, a snapshot per run: pass, first change, whole time, memory
+                        #   (MEM=512M CPUS=1 SH=1)
   bench/risk-zone.sh    # risk-zone pre-copy cost: manifest, blobs, tar, rescan (step 14)
   goal/lockout.sh       # the 2b lockout Goal over SSH from the driver (cuts SSH: agreed time only;
                         #   REHEARSAL=1 cuts nothing)
@@ -781,7 +788,8 @@ they would test Docker rather than Hostgraph.
      `early-hang:N`, `boot-passphrase`, `boot-ext-eio`, `boot-ext-enospc`;
      `--test-crash-at` may repeat);
      `recover --test-crash-at early-steps:N` (the boot split's early
-     part runs out of time at plan step N) and `no-reboot` (everything
+     part runs out of time at plan step N), `early-judged:N` (at the Nth
+     object it looks at, before any step) and `no-reboot` (everything
      as for a reboot, its marks included, but no request);
      `try --test-no-watcher`, `try --test-confirm-ms MS` (a deadline
      under 30 s), `try --test-max-ms MS` (a `max` clock under 1 m), `try --test-watcher-slow` (the watcher's record after

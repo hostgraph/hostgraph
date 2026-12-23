@@ -4395,39 +4395,54 @@ made: 3 000 creates of four kinds between two `O_TMPFILE` probes, and
 5 000 with the create on another CPU: all in order; the probe does not
 change the directory's mtime.
 
-### The pass that judges a session without `final` events, cold (stopped)
+### The pass that judges a session without `final` events, cold
 
-A real `apt full-upgrade` in a session (`test/bench/full-upgrade.sh`,
-`KEEP=1`), made one whose supervisor was killed (no `final` events, no end
-snapshots), page cache dropped or the machine rebooted before:
+A real `apt full-upgrade` in a session, made one whose supervisor was
+killed (no `final` events, no end snapshots: every object is judged),
+rolled back complete under `MemoryMax=512M`, `MemorySwapMax=0`, nothing in
+the page cache (`test/bench/rollback-large.sh`, a new snapshot of the
+session per run). Limits: judging 15 s, start to first change 30 s.
 
-| Machine | Objects judged | Pass, cold | Same, warm |
-|---|---|---|---|
-| hg-deb13, 6.12 | 3 583 | 3.8 s | not measured |
-| hg-u24, 5.15 | 40 733 | 22.0, 18.9 s | 3.4 s |
-| hg-u24, 6.8 | 40 733 | 22.4 s | 3.5 s |
-| hg-sandbox, 7.0 | 63 141 | **32.7 s** | not measured |
+| Machine, kernel | Objects, steps | Judging | First change | Whole | Peak rss | Exit |
+|---|---|---|---|---|---|---|
+| hg-sandbox, 7.0 | 63 141, 105 078 | 8.4 s | 24.3 s | 469 s | 499 MB | 0 |
+| the same, one CPU | | 10.4 s | 26.7 s | 475 s | 498 MB | 0 |
+| hg-u24, 6.8 | 46 085, 73 313 | 7.0 s | 17.0 s | 331 s | 450 MB | 4 |
+| hg-u24, 5.15 | the same | 7.0 s | 18.0 s | 320 s | 446 MB | 0 |
+| hg-deb13, 6.12 | 3 734, 7 448 | 0.95 s | 2.6 s | 29 s | 107 MB | 0 |
 
-Above the limit of 15 s: stopped for the maintainer's answer. hg-deb13 and
-hg-sandbox after a reboot; hg-u24 with the cache dropped, a dry run of the
-prototype below (the pass itself is the same code).
+Before: judging 32.7 s, first change after about 2 minutes, 2.2 to 2.7 GB
+(hg-sandbox). No step skipped or failed in any run. Exit 4 on hg-u24, 6.8:
+the session's own boot, no end snapshot of the network, and one program of
+the upgrade (`landscape-sysinfo`) opened a netlink socket, which counts as
+network activity. Run on the tree before it was committed, with a binary
+that also prints its memory use; the code that judges and checks is that
+of the commit.
 
-*Where it goes.* Mostly waiting for the disk, one small file after
-another. Reading the same files cold and nothing else: hg-u24 (39 819
-files, 627 MB) 17.2 s, 4 at a time 8.4 s, 16 at a time 6.5 s; hg-sandbox
-(55 016 files, 1 962 MB) 13.4, 5.6, 4.3 s. SHA-256 without the CPU's SHA
-instructions does about 240 MB/s: some 2.6 s and 8 s of it.
+*What it was.* (1) `resolve()` went through every earlier step for each
+path: quadratic. Steps are found by path now; the old one is the oracle of
+a unit test (random put, gone, move, swap). (2) One small file after
+another: several threads read and hash, one judges in the old order
+(`src/rollback/hashpool.zig`). (3) The check of the plan read every file a
+second time; it takes the hash of the pass before it if device, inode,
+size, mtime and ctime are the same and the ctime is older than 2 s. A step
+still reads its file itself before it acts. (4) Memory: every rebased path
+stayed in the run's arena, the logs were held whole, once per reader; the
+log is mapped now, once. The kernel may drop its pages, so peak rss is near
+the limit where the limit is, and about 400 MB of it is needed.
 
-*The pass is not the largest part.* hg-sandbox's rollback made its first
-change about 2 minutes after its start and used 2.2 to 2.7 GB of memory;
-the early boot part has 75 s. A dry run on hg-u24, 5.15, cold: 55.6 s
-without `final` events, 50.7 s with them, so every large rollback has it,
-not only a crashed session's. 60 to 64 % of the CPU time (warm) is
-`Run.resolve` (`src/rollback/exec.zig`), which goes through every earlier
-step for each path looked at: quadratic in the steps (73 126 here). A
-prototype outside the tree that finds those steps by path: 32.2 s cold
-instead of 58.5, 13.0 s warm instead of 41.6, the same plan. The check of
-the plan is 5 s of that. Not built.
+*A real boot with it pending* (hg-u24, 6.8, 73 167 steps; the machine
+crashed by sysrq before the units), 3 min 53 s from the crash to the end:
+
+| Time | What |
+|---|---|
+| 23:25:13 | the crash |
+| 23:25:25 | early part starts; judged after 4 s, first change after 13 s |
+| 23:26:41 | early part out of time (75 s) at about step 29 500, leaves the rest |
+| 23:26:50 | `multi-user.target`; the late part goes on |
+| 23:28:31 | files back, reboot requested |
+| 23:28:41 | clean boot: early part skipped (it had timed out) |
+| 23:29:06 | done: 73 130 steps, 37 already done, 0 failed, 58 172 paths verified |
 
 ### The review before the step 7 matrix (changes since e5c688e, at cba3f7f)
 

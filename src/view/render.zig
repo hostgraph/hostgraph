@@ -309,7 +309,7 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
     var parts: std.ArrayList([]const u8) = .empty;
     var d = Detail{ .text = "" };
     const orig = m.original(c.path);
-    const before: ?Value = if (orig) |o| (if (o.before == .object) o.before else null) else null;
+    const before: ?Value = if (orig) |o| (if (o.before.isObject()) o.before else null) else null;
     const record_only = if (orig) |o| o.record_only else false;
     d.original_saved = before != null and !record_only and c.uncaptured == null and c.kind != .created and c.kind != .denied;
     const final_path = c.to orelse c.path;
@@ -775,7 +775,7 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
             continue;
         }
         if (m.original(c.path)) |or_| {
-            if (or_.before == .object and !or_.record_only) saved += 1;
+            if (or_.before.isObject() and !or_.record_only) saved += 1;
         }
     }
     var ch: std.ArrayList(u8) = .empty;
@@ -799,15 +799,15 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
         if (pc.len > 0) try o.line(&.{ "packages ", try fitMiddle(a, try safe(a, try txpkg.summary(a, pc, 3)), o.st.width - 9, o.st) });
     }
     // A rollback's package files put back from kept .debs (D24).
-    if (mt.raw.get("from_package")) |fp| if (fp == .array and fp.array.len > 0) {
+    if (mt.raw.get("from_package")) |fp| if (fp.isArray() and fp.array.len > 0) {
         const first = Value.str(fp.array[0].get("path")) orelse "?";
         const more = if (fp.array.len > 1) try std.fmt.allocPrint(a, ", +{d}", .{fp.array.len - 1}) else "";
         try o.line(&.{ "from .deb", " ", try fitMiddle(a, try std.fmt.allocPrint(a, "{s}{s}: restored from the package archive (the original's content was not recorded)", .{ try safe(a, first), more }), o.st.width - 10, o.st) });
     };
     // A rollback's files that had several names, not all one file now.
-    if (mt.raw.get("links")) |lk| if (lk == .array and lk.array.len > 0) {
+    if (mt.raw.get("links")) |lk| if (lk.isArray() and lk.array.len > 0) {
         const n0 = lk.array[0];
-        const first = if (n0.get("names")) |ns| (if (ns == .array and ns.array.len > 0) Value.str(ns.array[0]) orelse "?" else "?") else "?";
+        const first = if (n0.get("names")) |ns| (if (ns.isArray() and ns.array.len > 0) Value.str(ns.array[0]) orelse "?" else "?") else "?";
         const more = if (lk.array.len > 1) try std.fmt.allocPrint(a, ", +{d}", .{lk.array.len - 1}) else "";
         const nb = Value.int(n0.get("nlink_before")) orelse 0;
         const nn = Value.int(n0.get("nlink_now")) orelse 0;
@@ -1069,7 +1069,7 @@ fn routeName(a: std.mem.Allocator, rest: []const u8) ![]const u8 {
 /// A rule's JSON -> "priority 4242 lookup 4242" (+ its selectors).
 fn ruleName(a: std.mem.Allocator, js: []const u8) ![]const u8 {
     const v = J.parse(a, js) catch return js;
-    if (v != .object) return js;
+    if (!v.isObject()) return js;
     var b: std.ArrayList(u8) = .empty;
     for (v.object) |f| {
         const val: []const u8 = switch (f.value) {
@@ -1357,6 +1357,7 @@ fn writeValue(w: *jw.W, v: Value) !void {
             }
             try w.endObject();
         },
+        .lazy => |t| try w.rawValue(t),
     }
 }
 
@@ -1545,7 +1546,7 @@ pub fn rowCommand(a: std.mem.Allocator, m: *const Model) ![]const u8 {
     if (std.mem.eql(u8, m.meta.kind, "rollback")) {
         const t = Value.str(m.meta.raw.get("rolls_back")) orelse "?";
         const short = if (std.mem.findScalarLast(u8, t, '-')) |i| t[i + 1 ..] else t;
-        if (m.meta.raw.get("to_checkpoint")) |tc| if (tc == .object) if (Value.int(tc.get("n"))) |n|
+        if (m.meta.raw.get("to_checkpoint")) |tc| if (tc.isObject()) if (Value.int(tc.get("n"))) |n|
             return std.fmt.allocPrint(a, "rollback {s} --to {d}", .{ short, n });
         return std.fmt.allocPrint(a, "rollback {s}", .{short});
     }

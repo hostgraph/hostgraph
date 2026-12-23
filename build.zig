@@ -36,6 +36,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.root_module.addOptions("build_options", build_options);
+    exe.root_module.addObject(shaObject(b, target));
     const install_exe = b.addInstallArtifact(exe, .{});
     b.getInstallStep().dependOn(&install_exe.step);
     // `hgr`: short name for interactive use, a symlink to the same binary.
@@ -78,7 +79,29 @@ pub fn build(b: *std.Build) void {
         }),
     });
     unit.root_module.addOptions("build_options", build_options);
+    unit.root_module.addObject(shaObject(b, b.graph.host));
     const run_unit = b.addRunArtifact(unit);
     const test_step = b.step("test", "Run unit tests (no root, any host)");
     test_step.dependOn(&run_unit.step);
+}
+
+/// src/sha256ni.zig, for a CPU with the SHA instructions, whatever the
+/// binary is built for: it is called only where the CPU has them.
+fn shaObject(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    const x86 = std.Target.x86;
+    return b.addObject(.{
+        .name = "sha256ni",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/sha256ni.zig"),
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = .x86_64,
+                .cpu_model = .baseline,
+                .cpu_features_add = x86.featureSet(&.{ .ssse3, .sse4_1, .sha }),
+                .os_tag = target.result.os.tag,
+                .abi = target.result.abi,
+            }),
+            .optimize = .ReleaseFast,
+            .link_libc = false,
+        }),
+    });
 }

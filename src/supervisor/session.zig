@@ -1307,6 +1307,7 @@ fn writeValue(w: *json.W, v: @import("../view/jsonread.zig").Value) !void {
             }
             try w.endObject();
         },
+        .lazy => |t| try w.rawValue(t),
     }
 }
 

@@ -229,7 +229,7 @@ pub const Model = struct {
     /// `final` event recorded it.
     pub fn finalSha(m: *const Model, path: []const u8) ?[]const u8 {
         const st = m.finals.get(path) orelse return null;
-        if (st != .object) return null;
+        if (!st.isObject()) return null;
         return Value.str(st.get("sha256"));
     }
 
@@ -319,7 +319,7 @@ pub fn parseMeta(a: std.mem.Allocator, src: []const u8) !Meta {
 }
 
 fn toEv(a: std.mem.Allocator, v: Value) !Ev {
-    if (v != .object) return error.Syntax;
+    if (!v.isObject()) return error.Syntax;
     const op = std.meta.stringToEnum(Op, Value.str(v.get("op")) orelse return error.Syntax) orelse .unknown;
     var eff = op;
     if (op == .uncaptured or op == .denied) {
@@ -512,7 +512,7 @@ fn buildProcsAndSteps(m: *Model) !void {
             .identity, .final, .held, .left => continue,
             .netstate => {
                 var nsteps: std.ArrayList(u32) = .empty;
-                if (e.raw.get("steps")) |sv| if (sv == .array) for (sv.array) |x| {
+                if (e.raw.get("steps")) |sv| if (sv.isArray()) for (sv.array) |x| {
                     if (Value.int(x)) |n| try nsteps.append(a, @intCast(@max(0, n)));
                 };
                 try nets.append(a, .{

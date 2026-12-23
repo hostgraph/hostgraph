@@ -40,6 +40,7 @@ const planmod = @import("../rollback/plan.zig");
 const pathclass = @import("../pathclass.zig");
 const exec = @import("../rollback/exec.zig");
 const live = @import("../rollback/live.zig");
+const BigArena = @import("../bigarena.zig").BigArena;
 const script = @import("../rollback/script.zig");
 const unitsrb = @import("../units/rb.zig");
 const systemd = @import("../units/systemd.zig");
@@ -72,6 +73,9 @@ const EXIT_INCOMPLETE = 4;
 /// Unattended only: refused for now (another rollback holds the lock, the
 /// session's supervisor did not end); the watcher retries (step 5).
 const EXIT_RETRY = 5;
+/// Unattended: how long one run waits, in all, for files it cannot read
+/// before it takes them as unreadable.
+const RETRY_MS: u32 = 30_000;
 /// recover: no unfinished rollback of that transaction (internal).
 const EXIT_NOTHING_PENDING = 250;
 /// Internal (recover): a boot part finished the file plan in a boot that
@@ -105,6 +109,10 @@ const Opts = struct {
     boot: Boot = .none,
     /// The early part's own deadline (CLOCK_MONOTONIC ns; 0: none).
     deadline_ns: u64 = 0,
+    /// The early part: the rollback it runs (its attempt mark).
+    early_rid: ?[]const u8 = null,
+    /// Test only (`early-judged:N`).
+    test_early_judged: usize = 0,
     /// Hidden, test only (failpoint `recover --test-crash-at early-steps:N`): the early
     /// part's time runs out at plan step N.
     test_early_steps: usize = 0,
@@ -534,7 +542,7 @@ fn canonicalStateDir(a: std.mem.Allocator, rtx: anytype) ?[]const u8 {
 /// changed (phase 2 step 14).
 fn crashedRiskNotes(a: std.mem.Allocator, m: *model.Model, txdir: []const u8) void {
     const rz = m.meta.get("risk_zone") orelse return;
-    if (rz != .array) return;
+    if (!rz.isArray()) return;
     var zones: std.ArrayList([]const u8) = .empty;
     for (rz.array) |z| zones.append(a, Value.str(z.get("zone")) orelse return) catch return;
     if (zones.items.len == 0) return;
@@ -691,10 +699,17 @@ const EndJudge = struct {
     alpha_times: ?Value = null,
 
     objects: usize = 0,
+    /// Out of time: of how many.
+    of: usize = 0,
     ms: u64 = 0,
 
     fn run(j: *EndJudge) !void {
-        const a = j.a;
+        // Kept: what goes in `j.a`. The file's text, read and read again,
+        // and the lists of the pass are this function's.
+        var work = @import("../bigarena.zig").BigArena.init(j.gpa);
+        defer work.deinit();
+        const a = work.allocator();
+        var kp = endstate.Keeper{ .a = j.a };
         const r = j.r;
         const m = r.m;
         const t0 = tsNs(sys.clockMonotonic());
@@ -723,16 +738,17 @@ const EndJudge = struct {
                     break :blk f.e orelse e;
                 };
                 r.end_rec = e;
+                r.end_rec.?.boot = try j.a.dupe(u8, e.boot);
                 const thr = sessend.threshold(e, clk.rt, clk.bt, clk.boot);
                 if (e.case == .last_event) jd.last_ns = thr else {
                     jd.end_ns = thr;
                     var fb: [24]u8 = undefined;
                     var lb: [64]u8 = undefined;
                     const w = try a.dupe(u8, planmod.localTs(&lb, j.zone, json.formatTs(&fb, @divFloor(thr, 1_000_000_000), @mod(thr, 1_000_000_000))));
-                    m.end_note = try std.fmt.allocPrint(a, "{s} ({s})", .{ w, sessend.why(e.case) });
-                    r.end_conflict = try std.fmt.allocPrint(a, "changed after the session's end ({s}: {s})", .{ w, sessend.why(e.case) });
+                    m.end_note = try std.fmt.allocPrint(j.a, "{s} ({s})", .{ w, sessend.why(e.case) });
+                    r.end_conflict = try std.fmt.allocPrint(j.a, "changed after the session's end ({s}: {s})", .{ w, sessend.why(e.case) });
                 }
-                m.snap_note = snapNote(a, j.txdir, j.zone);
+                m.snap_note = snapNote(j.a, j.txdir, j.zone);
             }
             if (all.left == null) if (j.lo) |l| {
                 const x = leftovers.heldForWrite(a, l.procs);
@@ -740,34 +756,49 @@ const EndJudge = struct {
                 jd.held_all = !x.whole;
             };
             // Every object of the log at once, not only those of this plan.
+            var pass: live.Pass = undefined;
+            try pass.begin(&r.host, try jd.hashed(&f));
+            defer pass.end();
             for (all.objs.items, 0..) |*ob, i| {
                 if (f.verdict(ob) != null) continue;
-                const v = try jd.one(@intCast(i)) orelse continue;
-                try endstate.lineO(&lines, a, ob.id.?, v);
+                pass.next();
+                if (r.outOfTime()) {
+                    // What is judged stands; the late part goes on from it.
+                    j.of = all.objs.items.len;
+                    if (j.record and lines.items.len > 0) _ = try endstate.append(a, j.txdir, lines.items);
+                    return error.Deadline;
+                }
+                const v: ?endstate.Verdict = while (true) {
+                    break jd.one(@intCast(i)) catch |e| {
+                        if (e != error.Unreadable) return e;
+                        if (r.host.again()) continue;
+                        try r.unread.put(j.a, try j.a.dupe(u8, ob.id.?), r.host.errno);
+                        break null;
+                    };
+                };
+                const x = v orelse continue;
+                try endstate.lineO(&lines, a, ob.id.?, x);
                 j.objects += 1;
-            }
-        }
-        try f.add(a, lines.items);
-        for (m.objs.items, r.verdict) |*ob, *v| v.* = f.verdict(ob);
-        // Directories with a `final` event, the session's or an earlier
-        // rollback's: whether their times go back.
-        if (j.lo == null or j.stop_failed) {
-            for (m.objs.items, r.dir_times) |*ob, *t| t.* = try f.times(a, ob);
-            const from = lines.items.len;
-            if (j.alpha_times) |x| try alphaTimes(r, x, &lines);
-            try r.judgeTimes(&lines);
-            if (lines.items.len > from) {
-                try f.add(a, lines.items[from..]);
-                for (m.objs.items, r.dir_times) |*ob, *t| t.* = try f.times(a, ob);
             }
         }
         if (j.record and lines.items.len > 0) {
             f = try endstate.append(a, j.txdir, lines.items);
-            for (m.objs.items, r.verdict, r.dir_times) |*ob, *v, *t| {
-                v.* = f.verdict(ob);
-                t.* = try f.times(a, ob);
+        } else try f.add(a, lines.items);
+        lines.clearAndFree(a);
+        // Directories with a `final` event, the session's or an earlier
+        // rollback's: whether their times go back.
+        if (j.lo == null or j.stop_failed) {
+            for (m.objs.items, r.dir_times) |*ob, *t| t.* = try f.times(a, ob);
+            if (j.alpha_times) |x| try alphaTimes(r, a, x, &lines);
+            try r.judgeTimes(a, &lines);
+            if (lines.items.len > 0) {
+                if (j.record) {
+                    f = try endstate.append(a, j.txdir, lines.items);
+                } else try f.add(a, lines.items);
+                for (m.objs.items, r.dir_times) |*ob, *t| t.* = try f.times(a, ob);
             }
         }
+        for (m.objs.items, r.verdict) |*ob, *v| v.* = try kp.keep(f.verdict(ob));
         if (!ending) try j.undecided(all, &jd);
         j.ms = @intCast(@max(0, @divFloor(tsNs(sys.clockMonotonic()) - t0, 1_000_000)));
         r.judged = j.objects;
@@ -816,10 +847,11 @@ const EndJudge = struct {
         if (j.lo == null and (!m.has_final or all.left != null)) {
             var late: std.ArrayList([]const u8) = .empty;
             const own = try endstate.ownLast(a, m);
+            const paths = try model.endPaths(a, m);
             for (m.objs.items, r.verdict, cmp, 0..) |*ob, v, c, i| {
                 if (!c or ob.final_of != null) continue;
                 const is = if (v) |x| x == .state and x.state.late else if (ob.final) |f| lateFinal(f, own[i], r.ctime_window_ns) else false;
-                if (is) try late.append(a, model.endPath(m, @intCast(i)) orelse "?");
+                if (is) try late.append(a, paths[i] orelse "?");
             }
             if (late.items.len > 0) {
                 std.mem.sort([]const u8, late.items, {}, struct {
@@ -855,17 +887,17 @@ fn endOf(a: std.mem.Allocator, m: *const model.Model, clk: endstate.Clock, judge
 /// The directory times an alpha.1 rollback decided before its first change
 /// (its meta.json `dir_times`: the `times` steps to run), as lines: its
 /// own steps have changed those directories since.
-fn alphaTimes(r: *exec.Run, dt: Value, lines: *std.ArrayList(u8)) !void {
+fn alphaTimes(r: *exec.Run, a: std.mem.Allocator, dt: Value, lines: *std.ArrayList(u8)) !void {
     for (r.p.steps, 0..) |s, i| {
         if (s.kind != .times or r.dir_times[s.obj] != null or r.m.obj(s.obj).final == null) continue;
-        const goes = if (dt == .array) for (dt.array) |x| {
+        const goes = if (dt.isArray()) for (dt.array) |x| {
             if (Value.int(x)) |n| if (n == i) break true;
         } else false else false;
         const at: ?event.Time = if (goes) null else blk: {
             const st = r.host.lookup(r.m.obj(s.obj).final_path orelse s.path, false) catch null;
             break :blk if (st) |x| x.ctime else .{ .sec = 0, .nsec = 0 };
         };
-        try endstate.lineT(lines, r.a, r.m.obj(s.obj), .{ .kept = at });
+        try endstate.lineT(lines, a, r.m.obj(s.obj), .{ .kept = at });
     }
 }
 
@@ -1121,7 +1153,7 @@ fn readMeta(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?Value 
     const p = std.fmt.allocPrint(a, "{s}/tx/{s}/meta.json", .{ state_dir, id }) catch return null;
     const b = view.readAll(a, p, 64 << 20) catch return null;
     const v = @import("../view/jsonread.zig").parse(a, b) catch return null;
-    return if (v == .object) v else null;
+    return if (v.isObject()) v else null;
 }
 
 pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) u8 {
@@ -1233,7 +1265,7 @@ const Prior = struct {
 /// A rollback's meta.json `to_checkpoint`, null for a full rollback.
 fn checkpointIn(rm: Value) ?model.Checkpoint {
     const tc = rm.get("to_checkpoint") orelse return null;
-    if (tc != .object) return null;
+    if (!tc.isObject()) return null;
     const n = Value.int(tc.get("n")) orelse return null;
     const seq = Value.int(tc.get("seq")) orelse return null;
     if (n < 1 or seq < 0) return null;
@@ -1381,14 +1413,14 @@ const ChainSource = struct {
         if (pr.byScript()) return s.scriptLeft(a, pr, until, later, later_ids);
         const rs = control.shortId(pr.id);
         const evp = std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ s.state_dir, pr.id }) catch return .{ .refused = "out of memory" };
-        const evs = view.readAll(a, evp, 16 << 30) catch
+        const evs = view.mapLog(a, evp) catch
             return .{ .refused = std.fmt.allocPrint(a, "cannot read {s}: a rollback further back needs the state rollback {s} left", .{ evp, rs }) catch "cannot read an earlier rollback" };
         return .{ .ok = evs };
     }
 
     fn from(s: *const ChainSource, a: std.mem.Allocator, pr: Prior) ?[]const u8 {
         const p = std.fmt.allocPrint(a, "{s}/tx/{s}/" ++ from_mod.NAME, .{ s.state_dir, pr.id }) catch return null;
-        return view.readAll(a, p, 16 << 30) catch null;
+        return view.mapLog(a, p) catch null;
     }
 
     const Checked = struct { r: exec.Run, m: *model.Model };
@@ -1547,7 +1579,7 @@ fn settle(a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8, ran
 /// marked a boot in which it changed a file. A log that cannot be read:
 /// yes, it may have.
 fn changedSomething(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8) bool {
-    const wal = view.readAll(a, std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, rid }) catch return true, 16 << 30) catch return true;
+    const wal = view.mapLog(a, std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, rid }) catch return true) catch return true;
     if (endstate.holdsAction(a, wal)) return true;
     return pathExists(std.fmt.allocPrint(a, "{s}/tx/{s}/stepped", .{ state_dir, rid }) catch return true);
 }
@@ -1555,7 +1587,7 @@ fn changedSomething(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8
 fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8) u8 {
     var o = o_in;
     defer o.ran.?.unattended = o.unattended;
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    var arena = BigArena.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var cb: [512]u8 = undefined;
@@ -1657,9 +1689,11 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         }
     };
     if (!o.script and !o.dry_run) endSessionEnd(a, txdir);
+    // A page of the log that the disk does not give back: tried again.
+    if (o.unattended != null) view.map_exit = EXIT_RETRY;
     const meta_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return EXIT_ERROR, 64 << 20) catch
         return refuse("cannot read {s}/meta.json", .{txdir});
-    const ev_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return EXIT_ERROR, 16 << 30) catch
+    const ev_bytes = view.mapLog(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return EXIT_ERROR) catch
         return refuse("cannot read {s}/events.jsonl", .{txdir});
     // A rollback that rollback.sh finished (`completed`): the script keeps
     // no log, so its own changes are in no event a plan could reverse.
@@ -1776,9 +1810,13 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     r.zone = view.loadZone(a, envp);
     // Packages: what changed (from the saved status files), the paths of
     // the changed packages (one unit with the database), and the .debs.
-    const pk = pkgend.analyze(a, m, txdir) catch null;
+    var pk = pkgend.analyze(a, m, txdir) catch null;
+    // A rollback after another one: the database is back, but a package
+    // file that no rollback can put back is still not, and is said again.
+    if (pk == null and m.from != null and pkgrb.items(a, txdir, m.meta, &.{}).len > 0) pk = .{ .before = null, .changes = &.{}, .need = &.{} };
     if (pk) |x| if (x.changes) |ch| {
-        r.pkg_paths = pkgrb.ownedPaths(a, m, txdir, ch);
+        const at = pkgrb.stepPaths(a, p) catch return EXIT_ERROR;
+        r.pkg_paths = pkgrb.ownedPaths(a, m, txdir, ch, &at);
     };
     const pk_items: []pkgrb.Item = if (pk) |x| pkgrb.items(a, txdir, m.meta, x.need) else &.{};
     // Units: the session's start and end snapshots against the live state.
@@ -1825,7 +1863,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     // Network: the session's snapshots against the live state (the
     // interrupted run's own actions are not conflicts).
     const earlier_ev: []const u8 = if (unfinished) |u|
-        view.readAll(a, std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ o.state_dir, u.id }) catch "", 16 << 30) catch ""
+        view.mapLog(a, std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ o.state_dir, u.id }) catch "") catch ""
     else
         "";
     // Unattended: every network object the session changed is an access
@@ -1885,7 +1923,15 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         .zone = r.zone,
         .alpha_times = if (started) unfinished.?.meta.get("dir_times") else null,
     };
+    // The early part's deadline counts here too, and unattended a file
+    // that cannot be read is tried again before it is a conflict.
+    r.deadline_ns = o.deadline_ns;
+    r.test_judge_left = o.test_early_judged;
+    if (o.unattended != null) r.host.retry_ms = RETRY_MS;
+    var seen = @import("../rollback/hashpool.zig").Seen{};
+    r.host.seen = &seen;
     ej.run() catch |e| {
+        if (e == error.Deadline) return earlyOutOfTime(a, o, id, std.fmt.allocPrint(a, "while it judged what the session left ({d} of {d} objects done)", .{ ej.objects, ej.of }) catch "while it judged what the session left");
         const what: []const u8 = switch (e) {
             error.Malformed => "read (malformed)",
             error.Unreadable => "read",
@@ -1900,10 +1946,15 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     // Unattended, dpkg or apt running outside the session: the package
     // part is left (D17), not a refusal.
     if (o.unattended != null and (pk != null or touchesDpkgDb(p))) r.pkg_busy = dpkgBusy(a, id);
+    seen.fill = false;
     const file_conflicts = r.check() catch |e| {
+        if (e == error.Deadline) return earlyOutOfTime(a, o, id, "while it compared the plan with the host");
         sys.stderrPrint("hostgraph: checking the plan failed: {s}\n", .{@errorName(e)});
         return EXIT_ERROR;
     };
+    // Only for that check: every step looks at its file itself.
+    r.host.seen = null;
+    seen.deinit();
     if (file_conflicts > 0) nameLaterTransactions(a, &r, o.state_dir, ids, id);
     // A kernel parameter changed after the session is a conflict too
     // (forceable).
@@ -2065,8 +2116,10 @@ fn accountReports(a: std.mem.Allocator, p: planmod.Plan, r: *exec.Run) []const A
         if (r.status[i].tag != .forced or !pathclass.isAccount(s.path)) continue;
         const orig = r.originalContent(i, 16 << 20) orelse continue;
         const buf = a.alloc(u8, 16 << 20) catch continue;
+        defer a.free(buf);
         const pz = a.dupeSentinel(u8, s.path, 0) catch continue;
-        const now = sys.readFile(pz, buf) catch "";
+        // The names are parts of it.
+        const now = a.dupe(u8, sys.readFile(pz, buf) catch "") catch continue;
         const names = unattended.accountNames(a, orig, now) catch continue;
         outl.append(a, .{ .path = s.path, .names = names }) catch {};
     }
@@ -2560,7 +2613,7 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
 fn keepNeed(gpa: std.mem.Allocator, a: std.mem.Allocator, lg: *exec.Log, rdir: []const u8) []const txpkg.Need {
     lg.w.flush();
     const meta_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{rdir}) catch return &.{}, 64 << 20) catch return &.{};
-    const ev_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{rdir}) catch return &.{}, 16 << 30) catch return &.{};
+    const ev_bytes = view.mapLog(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{rdir}) catch return &.{}) catch return &.{};
     const rm = model.load(gpa, meta_bytes, ev_bytes) catch return &.{};
     defer rm.deinit();
     const x = (pkgend.analyze(a, rm, rdir) catch return &.{}) orelse return &.{};
@@ -2678,7 +2731,7 @@ fn loadEarlierRuns(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, sa
         const rm = readMeta(a, state_dir, rid) orelse continue;
         const fs = rm.get("filesystems") orelse continue;
         const evp = std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, rid }) catch continue;
-        const evs = view.readAll(a, evp, 4 << 30) catch continue;
+        const evs = view.mapLog(a, evp) catch continue;
         // Every object a rollback creates starts as a temp file next to its
         // path and is renamed into place. A temp's identity counts only if
         // the rename happened: logged, the temp gone, and not removed as a
@@ -2728,7 +2781,7 @@ fn loadSuccessors(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, ids
         if (std.mem.eql(u8, Value.str(rm.get("rolls_back")) orelse "", id)) continue;
         const fs = rm.get("filesystems") orelse continue;
         const evp = std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, rid }) catch continue;
-        const evs = view.readAll(a, evp, 4 << 30) catch continue;
+        const evs = view.mapLog(a, evp) catch continue;
         // The new object is the temp file renamed over the name; its
         // identity is the `identity` event of the temp (a rename logged
         // before the temp existed has no `id`).
@@ -2747,7 +2800,7 @@ fn loadSuccessors(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, ids
             if (Value.boolean(v.get("exchange"))) continue;
             const old_key = (model.idKey(a, v.get("to_id")) catch null) orelse continue;
             const new_id = blk: {
-                if (v.get("id")) |x| if (x == .object) break :blk x;
+                if (v.get("id")) |x| if (x.isObject()) break :blk x;
                 break :blk temp_ids.get(Value.str(v.get("path")) orelse "");
             };
             const new_key = (model.idKey(a, new_id) catch null) orelse continue;
@@ -2772,7 +2825,7 @@ fn nameLaterTransactions(a: std.mem.Allocator, r: *exec.Run, state_dir: []const 
             const xm = readMeta(a, state_dir, x) orelse continue;
             if (std.mem.eql(u8, Value.str(xm.get("kind")) orelse "", "rollback")) continue;
             const evp = std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, x }) catch continue;
-            const evs = view.readAll(a, evp, 4 << 30) catch continue;
+            const evs = view.mapLog(a, evp) catch continue;
             var hit = false;
             var it = std.mem.splitScalar(u8, evs, '\n');
             while (it.next()) |line| {
@@ -3622,7 +3675,7 @@ pub fn writeScript(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8
     const a = arena.allocator();
     const txdir = try std.fmt.allocPrint(a, "{s}/tx/{s}", .{ state_dir, id });
     const meta_bytes = try view.readAll(a, try std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}), 64 << 20);
-    const ev_bytes = try view.readAll(a, try std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}), 16 << 30);
+    const ev_bytes = try view.mapLog(a, try std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}));
     const dz = try a.dupeSentinel(u8, txdir, 0);
     const dirfd = try sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     defer sys.close(dirfd);
@@ -3652,7 +3705,7 @@ fn ownScriptPath(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8) !
 fn writePlanScript(gpa: std.mem.Allocator, a: std.mem.Allocator, dirfd: sys.fd_t, state_dir: []const u8, id: []const u8) !void {
     const txdir = try std.fmt.allocPrint(a, "{s}/tx/{s}", .{ state_dir, id });
     const meta_bytes = try view.readAll(a, try std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}), 64 << 20);
-    const ev_bytes = try view.readAll(a, try std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}), 16 << 30);
+    const ev_bytes = try view.mapLog(a, try std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}));
     const m = try model.load(gpa, meta_bytes, ev_bytes);
     defer m.deinit();
     const p = try planmod.plan(m, .{ .ext = debs.readExt(a, m.meta) });
@@ -3670,9 +3723,9 @@ fn writeOwnScript(gpa: std.mem.Allocator, a: std.mem.Allocator, dirfd: sys.fd_t,
 /// One script, written to `name`.tmp, synced, renamed (the directory is
 /// the caller's to sync).
 fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m: *const model.Model, p: planmod.Plan, blobs: []const u8, txdir: []const u8) !void {
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    var arena = BigArena.init(gpa);
     defer arena.deinit();
-    const ev = view.readAll(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "{s}/events.jsonl", .{txdir}), 16 << 30) catch "";
+    const ev = view.mapLog(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "{s}/events.jsonl", .{txdir})) catch "";
     const net = netrb.scriptData(arena.allocator(), m, txdir, ev);
     // The network actions' inputs, next to the script (net/NAME-N.txt).
     for (net.acts, 0..) |x, i| {
@@ -3699,34 +3752,38 @@ fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m:
     var pkp: ?std.StringHashMapUnmanaged(void) = null;
     var pko: []const pkgrb.Owned = &.{};
     if (pkgend.analyze(arena.allocator(), m, txdir) catch null) |pk| if (pk.changes) |ch| {
-        pkp = pkgrb.ownedPaths(arena.allocator(), m, txdir, ch);
-        pko = pkgrb.ownedEach(arena.allocator(), m, txdir, ch);
+        const at = try pkgrb.stepPaths(arena.allocator(), p);
+        pkp = pkgrb.ownedPaths(arena.allocator(), m, txdir, ch, &at);
+        pko = pkgrb.ownedEach(arena.allocator(), m, txdir, ch, &at);
     };
     // What the script judges the session's objects by.
     const whole: ?*model.Model = if (m.range.after == null and m.range.until == null and m.from == null) null else try model.load(gpa, try view.readAll(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "{s}/meta.json", .{txdir}), 64 << 20), ev);
     defer if (whole) |x| x.deinit();
-    const text = try script.render(gpa, m, p, .{
-        .whole = whole,
-        .pkg_paths = if (pkp) |*x| x else null,
-        .pkg_owned = pko,
-        .version = session.VERSION,
-        .window_ns = exec.ctimeWindow(exec.recordedResolution(m) orelse sys.coarseResolutionNs()),
-        .name = name,
-        .blobs = blobs,
-        .units = unitsrb.scriptUnits(arena.allocator(), m, p, txdir),
-        .sysctl = sysctlrb.scriptData(arena.allocator(), m, txdir),
-        .net = net,
-    });
-    defer gpa.free(text);
     var nb: [64]u8 = undefined;
     var tb: [96]u8 = undefined;
     const nz = sys.bufPrintZ(&nb, "{s}", .{name});
     // This process's temp: session end and a rollback may write at once.
     const tz_ = sys.bufPrintZ(&tb, "{s}.{d}.tmp", .{ name, sys.getpid() });
     {
-        const fd = try sys.openat(dirfd, tz_, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0o700);
+        var fd = try sys.openat(dirfd, tz_, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0o700);
         defer sys.close(fd);
-        try sys.writeAll(fd, text);
+        _ = try script.render(gpa, m, p, .{
+            .sink = .{ .ctx = &fd, .write = struct {
+                fn f(ctx: *anyopaque, text: []const u8) anyerror!void {
+                    try sys.writeAll(@as(*sys.fd_t, @ptrCast(@alignCast(ctx))).*, text);
+                }
+            }.f },
+            .whole = whole,
+            .pkg_paths = if (pkp) |*x| x else null,
+            .pkg_owned = pko,
+            .version = session.VERSION,
+            .window_ns = exec.ctimeWindow(exec.recordedResolution(m) orelse sys.coarseResolutionNs()),
+            .name = name,
+            .blobs = blobs,
+            .units = unitsrb.scriptUnits(arena.allocator(), m, p, txdir),
+            .sysctl = sysctlrb.scriptData(arena.allocator(), m, txdir),
+            .net = net,
+        });
         try sys.fsync(fd);
     }
     try sys.fchmodat(dirfd, tz_, 0o700);
@@ -3748,7 +3805,7 @@ fn resumeLog(a: std.mem.Allocator, r: *exec.Run, lg: *exec.Log, w: *writer_mod.W
     var it = std.mem.splitScalar(u8, log_bytes, '\n');
     while (it.next()) |line| {
         if (line.len == 0) continue;
-        const v = J.parse(a, line) catch continue;
+        const v = J.parseLazy(a, line) catch continue;
         if (Value.int(v.get("seq"))) |sq| w.next_seq = @as(u64, @intCast(sq)) + 1;
         const op = Value.str(v.get("op")) orelse continue;
         // Directory times the earlier run recorded (the first record wins),
@@ -3796,7 +3853,7 @@ fn resumeLog(a: std.mem.Allocator, r: *exec.Run, lg: *exec.Log, w: *writer_mod.W
 /// A `parent_before` of an earlier run's log into `lg.kept`.
 fn keepRecorded(a: std.mem.Allocator, lg: *exec.Log, dir: []const u8, pb: Value) !void {
     _ = a;
-    if (pb != .object) return;
+    if (!pb.isObject()) return;
     const idv = pb.get("id") orelse return;
     const dev = Value.str(idv.get("dev")) orelse return;
     const colon = std.mem.findScalar(u8, dev, ':') orelse return;
@@ -3847,6 +3904,19 @@ fn writeMarker(a: std.mem.Allocator, rid: []const u8, id: []const u8, state_dir:
 
 /// `<rollback txdir>/needs_person` (as rollback.sh's pending_exit writes
 /// it), durable; false if it could not be written.
+/// The early part's deadline passed before any step ran: nothing was
+/// changed, the late part does all of it. The attempt's outcome is the
+/// timeout, so the next boot does not try it early again.
+fn earlyOutOfTime(a: std.mem.Allocator, o: Opts, id: []const u8, where: []const u8) u8 {
+    if (o.early_rid) |rid| {
+        var bb: [64]u8 = undefined;
+        const prev = bootsplit.parseAttempt(readTxFile(a, o.state_dir, rid, "early") orelse "") orelse bootsplit.Attempt{ .boot = bootId(&bb) };
+        _ = writeAttempt(a, o.state_dir, rid, .{ .boot = prev.boot, .starts = prev.starts, .outcome = .timeout });
+    }
+    out(std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: the early part's time ran out {s}; nothing was changed; {s} runs it (not retried early at the next boot)\n", .{ control.shortId(id), where, LATE_UNIT }) catch "");
+    return EXIT_ERROR;
+}
+
 /// The end of the boot split's early part (R1): the file plan and the
 /// links ran (or its deadline passed). Its mark (`files_done`: this
 /// boot, CLOCK_MONOTONIC now) when the plan finished; the attempt's
@@ -4497,6 +4567,7 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     var boot = false;
     var late = false;
     var test_early_steps: usize = 0;
+    var test_early_judged: usize = 0;
     // Test only: everything as for a reboot (its marks), but no
     // request (scenarios that stand for another boot).
     var test_no_reboot = false;
@@ -4523,8 +4594,14 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
                     sys.stderrPrint("usage:\n{s}", .{usage_recover});
                     return EXIT_USAGE;
                 }
+            } else if (std.mem.startsWith(u8, v, "early-judged:")) {
+                test_early_judged = std.fmt.parseInt(usize, v["early-judged:".len..], 10) catch 0;
+                if (test_early_judged == 0) {
+                    sys.stderrPrint("usage:\n{s}", .{usage_recover});
+                    return EXIT_USAGE;
+                }
             } else {
-                sys.stderrPrint("hostgraph: recover --test-crash-at {s}: not a failpoint of recover (no-reboot, early-steps:N)\n", .{v});
+                sys.stderrPrint("hostgraph: recover --test-crash-at {s}: not a failpoint of recover (no-reboot, early-steps:N, early-judged:N)\n", .{v});
                 return EXIT_USAGE;
             }
         } else if (std.mem.eql(u8, s, "--install-unit")) {
@@ -4684,7 +4761,7 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             else => "",
         } }) catch "");
         var bo = BootOut{};
-        const o = Opts{ .state_dir = a.dupe(u8, state_dir.?) catch continue, .tx = a.dupe(u8, tx.?) catch continue, .mode = mode, .resume_only = true, .boot = bmode, .lock_fd = lockfd, .deadline_ns = if (bmode == .early) early_deadline else 0, .test_early_steps = test_early_steps, .boot_out = if (bmode != .none) &bo else null };
+        const o = Opts{ .state_dir = a.dupe(u8, state_dir.?) catch continue, .tx = a.dupe(u8, tx.?) catch continue, .mode = mode, .resume_only = true, .boot = bmode, .lock_fd = lockfd, .deadline_ns = if (bmode == .early) early_deadline else 0, .early_rid = if (bmode == .early) name else null, .test_early_steps = test_early_steps, .test_early_judged = if (bmode == .early) test_early_judged else 0, .boot_out = if (bmode != .none) &bo else null };
         var code = runOne(gpa, o, envp);
         term_mark.armed = false;
         tryRolledBack(a, o.state_dir, name, o.tx.?, code);

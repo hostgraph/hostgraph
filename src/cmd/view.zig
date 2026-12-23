@@ -103,6 +103,55 @@ pub fn readAll(gpa: std.mem.Allocator, path: []const u8, max: u64) ![]u8 {
     return buf[0..n];
 }
 
+/// A transaction's log as `readAll` gives it, mapped instead of copied:
+/// a log can be larger than the memory a rollback may use, and its pages
+/// are the kernel's to drop and read again. Read in full first, so a disk
+/// error is an error here; one met later (a dropped page read again) ends
+/// the process like a crash: with a message and `map_exit`, resumed as
+/// one. Append-only files only (a cut file's pages are gone); mapped for
+/// the life of the process.
+pub fn mapLog(a: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const z = try a.dupeSentinel(u8, path, 0);
+    defer a.free(z);
+    const fd = try sys.open(z, sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    defer sys.close(fd);
+    // The same log again (a rollback's own script is made from it): the
+    // mapping there is, not a second read of it all (append-only: the
+    // same size is the same text).
+    var stx: sys.Statx = undefined;
+    try sys.fstatx(fd, &stx);
+    const S = struct {
+        var maps: [8]struct { key: [3]u64, text: []const u8 } = undefined;
+        var n: usize = 0;
+    };
+    const key = [3]u64{ @as(u64, stx.dev_major) << 32 | stx.dev_minor, stx.ino, stx.size };
+    for (S.maps[0..S.n]) |*m| if (std.mem.eql(u64, &m.key, &key)) return m.text;
+    const buf = try a.alloc(u8, 1 << 20);
+    defer a.free(buf);
+    var size: u64 = 0;
+    while (true) {
+        const n = try sys.pread(fd, buf, size);
+        if (n == 0) break;
+        size += n;
+    }
+    if (size == 0) return "";
+    try sys.setHandler(sys.SIGBUS, busError);
+    const text = try sys.mapRead(fd, @intCast(size));
+    if (S.n < S.maps.len and size == stx.size) {
+        S.maps[S.n] = .{ .key = key, .text = text };
+        S.n += 1;
+    }
+    return text;
+}
+
+/// What the process ends with when a mapped log cannot be read any more.
+pub var map_exit: u8 = 1;
+
+fn busError(_: i32) callconv(.c) void {
+    _ = sys.writeAll(2, "hostgraph: reading a transaction's events.jsonl failed (a disk error); stopped here, run it again\n") catch {};
+    sys.exit(map_exit);
+}
+
 // ------------------------------------------------------------------ files
 
 const FileCtx = struct {
@@ -468,7 +517,7 @@ fn rollbackOf(m: *const model.Model) ?[]const u8 {
 /// rollback's own status and target ("rolled back to checkpoint 2").
 fn rollbackState(a: std.mem.Allocator, st: []const u8, raw: Value) []const u8 {
     var to: []const u8 = "";
-    if (raw.get("to_checkpoint")) |tc| if (tc == .object) if (Value.int(tc.get("n"))) |n| {
+    if (raw.get("to_checkpoint")) |tc| if (tc.isObject()) if (Value.int(tc.get("n"))) |n| {
         to = std.fmt.allocPrint(a, " to checkpoint {d}", .{n}) catch "";
     };
     if (std.mem.eql(u8, st, "finished")) return std.fmt.allocPrint(a, "rolled back{s}", .{to}) catch "rolled back";

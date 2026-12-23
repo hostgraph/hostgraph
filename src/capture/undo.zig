@@ -14,7 +14,7 @@ const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const stats_mod = @import("../tx/stats.zig");
 const Stats = stats_mod.Stats;
-const Sha256 = std.crypto.hash.sha2.Sha256;
+const Sha256 = @import("../sha256.zig").Sha256;
 
 pub const Result = union(enum) {
     saved: struct { sha256: [64]u8, size: u64 },
@@ -82,9 +82,11 @@ pub const Store = struct {
         }
         if (first > s.max_copy_size) return s.reason("file grew beyond --max-copy-size {d} while copying", .{s.max_copy_size});
         const whole = first < s.buf.len; // EOF seen
+        var h = Sha256.init();
+        h.update(s.buf[0..first]);
         if (whole) {
-            var digest: [32]u8 = undefined;
-            Sha256.hash(s.buf[0..first], &digest, .{});
+            var one = h;
+            const digest = one.final();
             if (s.known(digest)) {
                 s.stats.deduplicated_files += 1;
                 s.stats.captured_files += 1;
@@ -102,8 +104,6 @@ pub const Store = struct {
         var keep_tmp = false;
         defer if (!keep_tmp) sys.unlinkat(s.dirfd, tname, 0) catch {};
 
-        var h = Sha256.init(.{});
-        h.update(s.buf[0..first]);
         sys.writeAll(tmp, s.buf[0..first]) catch return s.reason("undo store: write failed: errno {d}", .{sys.last_errno});
         var total: u64 = first;
         while (!whole) {
@@ -122,8 +122,7 @@ pub const Store = struct {
         sys.close(tmp);
         tmp_open = false;
 
-        var digest: [32]u8 = undefined;
-        h.final(&digest);
+        const digest = h.final();
         const hex = std.fmt.bytesToHex(digest, .lower);
 
         var sub_buf: [3]u8 = .{ hex[0], hex[1], 0 };

@@ -6,13 +6,13 @@
 //! x86_64-specific on purpose (CLAUDE.md: x86_64 only for now).
 //!
 //! Errors: every wrapper returns `error.Sys` and stores the errno in
-//! `last_errno`. The supervisor is single-threaded, so a global is fine.
+//! `last_errno`, one per thread (a rollback's hash workers, hashpool.zig).
 
 const std = @import("std");
 const linux = std.os.linux;
 const SYS = linux.SYS;
 
-pub var last_errno: u16 = 0;
+pub threadlocal var last_errno: u16 = 0;
 pub const Error = error{Sys};
 
 pub inline fn check(rc: usize) Error!usize {
@@ -228,6 +228,25 @@ pub const SA_RESTORER: u64 = 0x04000000;
 pub fn setHandler(sig: u32, h: *const fn (i32) callconv(.c) void) Error!void {
     var act: KSigaction = .{ .handler = @intFromPtr(h), .flags = SA_RESTORER, .restorer = @intFromPtr(&linux.restore_rt), .mask = 0 };
     _ = try check(linux.syscall4(.rt_sigaction, sig, @intFromPtr(&act), 0, 8));
+}
+
+/// Sleep while `*at` is `val` (returns early on a signal or a wake).
+pub fn futexWait(at: *const u32, val: u32) void {
+    _ = linux.syscall4(.futex, @intFromPtr(at), 128, val, 0); // FUTEX_WAIT_PRIVATE
+}
+
+pub fn futexWake(at: *const u32) void {
+    _ = linux.syscall3(.futex, @intFromPtr(at), 129, std.math.maxInt(i32)); // FUTEX_WAKE_PRIVATE
+}
+
+pub const SIGBUS = 7;
+
+/// `size` bytes of `fd`, read-only and private, for the life of the process.
+pub fn mapRead(fd: fd_t, size: usize) Error![]const u8 {
+    const PROT_READ = 1;
+    const MAP_PRIVATE = 2;
+    const p = try check(linux.syscall6(.mmap, 0, size, PROT_READ, MAP_PRIVATE, @bitCast(@as(isize, fd)), 0));
+    return @as([*]const u8, @ptrFromInt(p))[0..size];
 }
 
 pub fn sigmask(sig: u32) u64 {
@@ -564,6 +583,16 @@ pub const RunResult = struct {
 /// methods are its children). Error if it cannot be started.
 pub fn runCapture(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, cwd: ?[*:0]const u8, out: []u8, timeout_ms: u64) Error!RunResult {
     return runCaptureOpt(argv, envp, cwd, out, timeout_ms, true);
+}
+
+/// runCapture with room for `max` bytes of output, given back at once: what
+/// is kept (in `a`) is as large as the output.
+pub fn runCaptureMax(a: std.mem.Allocator, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, cwd: ?[*:0]const u8, max: usize, timeout_ms: u64) (Error || std.mem.Allocator.Error)!RunResult {
+    const ob = try a.alloc(u8, max);
+    defer a.free(ob);
+    var r = try runCapture(argv, envp, cwd, ob, timeout_ms);
+    r.out = try a.dupe(u8, r.out);
+    return r;
 }
 
 /// runCapture with stderr to /dev/null unless `with_stderr`: output that

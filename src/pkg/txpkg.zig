@@ -62,7 +62,7 @@ pub const Blobs = struct {
 
 fn shaOf(v: ?Value) ?[]const u8 {
     const s = v orelse return null;
-    if (s != .object) return null;
+    if (!s.isObject()) return null;
     return Value.str(s.get("sha256"));
 }
 
@@ -94,36 +94,40 @@ pub fn analyze(a: std.mem.Allocator, m: *const model.Model, blobs: Blobs, lv: Li
 
     const mp = member.Map{ .aliases = lv.aliases, .diversions = try member.parseDiversions(a, diversionsBefore(m, blobs) orelse lv.diversions orelse "") };
     var need: std.ArrayList(Need) = .empty;
+    // Every name of an object whose original was not saved: its first
+    // name, and the others the log names it by (a hard link's; dpkg's
+    // `.dpkg-tmp` is in no list).
+    const Named = struct { why: []const u8, path: []const u8 };
+    var named: std.ArrayList(Named) = .empty;
+    for (m.objs.items) |*o| if (o.origin == .pre) if (o.uncaptured) |why| try named.append(a, .{ .why = why, .path = o.original_path });
+    if (named.items.len == 0) return r;
+    for (m.events) |*e| {
+        for ([_]?u32{ e.obj, e.to_obj }, [_]?[]const u8{ e.path, e.to }) |oo, pp| {
+            const o = m.obj(oo orelse continue);
+            if (o.origin != .pre) continue;
+            try named.append(a, .{ .why = o.uncaptured orelse continue, .path = pp orelse continue });
+        }
+    }
+    var one = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer one.deinit();
     for (changes) |c| {
+        _ = one.reset(.retain_capacity);
         const from = c.from orelse continue;
         if (!from.hasFiles()) continue;
         switch (c.kind) {
             .upgraded, .downgraded, .removed, .purged, .state => {},
             .installed => continue,
         }
-        const list = try ownedPaths(a, m, blobs, from, mp) orelse continue;
+        const list = try ownedPaths(one.allocator(), m, blobs, from, mp) orelse continue;
         var paths: std.ArrayList(NeedPath) = .empty;
         var first: ?NeedPath = null;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
-        // Every name of an object whose original was not saved that the
-        // package lists: its first name, and the others the log names it
-        // by (a hard link's; dpkg's `.dpkg-tmp` is in no list).
-        const Add = struct {
-            fn f(al: std.mem.Allocator, lst: *const std.StringHashMapUnmanaged([]const u8), fr: dpkg.Pkg, o: *const model.Obj, path: []const u8, sn: *std.StringHashMapUnmanaged(void), out: *std.ArrayList(NeedPath), fst: *?NeedPath) !void {
-                const why = o.uncaptured orelse return;
-                if (o.origin != .pre) return;
-                const line = lst.get(path) orelse return;
-                if ((try sn.getOrPut(al, path)).found_existing) return;
-                const np = NeedPath{ .path = path, .line = line, .why = why };
-                if (fst.* == null) fst.* = np;
-                if (fr.isConffile(line)) return;
-                try out.append(al, np);
-            }
-        };
-        for (m.objs.items) |*o| try Add.f(a, &list, from, o, o.original_path, &seen, &paths, &first);
-        for (m.events) |*e| {
-            if (e.obj) |o| if (e.path) |p| try Add.f(a, &list, from, m.obj(o), p, &seen, &paths, &first);
-            if (e.to_obj) |o| if (e.to) |p| try Add.f(a, &list, from, m.obj(o), p, &seen, &paths, &first);
+        for (named.items) |x| {
+            const line = list.get(x.path) orelse continue;
+            if ((try seen.getOrPut(one.allocator(), x.path)).found_existing) continue;
+            const np = NeedPath{ .path = x.path, .line = try a.dupe(u8, line), .why = x.why };
+            if (first == null) first = np;
+            if (!from.isConffile(line)) try paths.append(a, np);
         }
         const f = first orelse continue;
         try need.append(a, .{ .pkg = from, .path = f.path, .why = f.why, .paths = paths.items });
@@ -242,7 +246,7 @@ pub fn writeChanges(w: anytype, changes: []const dpkg.Change) !void {
 pub fn readChanges(a: std.mem.Allocator, pk: Value) error{OutOfMemory}![]const dpkg.Change {
     var out: std.ArrayList(dpkg.Change) = .empty;
     const arr = pk.get("changes") orelse return &.{};
-    if (arr != .array) return &.{};
+    if (!arr.isArray()) return &.{};
     for (arr.array) |c| {
         const kind = std.meta.stringToEnum(dpkg.Kind, Value.str(c.get("kind")) orelse continue) orelse continue;
         const name = Value.str(c.get("name")) orelse continue;

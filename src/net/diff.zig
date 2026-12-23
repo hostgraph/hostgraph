@@ -421,6 +421,8 @@ fn canon(a: std.mem.Allocator, out: *std.ArrayList(u8), v: json.Value) !void {
             }
             try out.append(a, '}');
         },
+        // Only a log's values are lazy, never a tool's output.
+        .lazy => unreachable,
     }
 }
 
@@ -445,7 +447,7 @@ fn parseArray(a: std.mem.Allocator, text: []const u8) ![]const json.Value {
     const t = std.mem.trim(u8, text, " \n");
     if (t.len == 0) return &.{};
     const v = json.parse(a, t) catch return &.{};
-    return if (v == .array) v.array else &.{};
+    return if (v.isArray()) v.array else &.{};
 }
 
 /// Link flags that are configuration (not carrier state).
@@ -457,7 +459,7 @@ fn parseLinks(a: std.mem.Allocator, o: *Objects, text: []const u8) !void {
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(a, try pick(a, l, &.{ "link_type", "mtu", "master", "link", "address", "txqlen", "ifalias" }));
         try out.appendSlice(a, " flags");
-        if (l.get("flags")) |fl| if (fl == .array) for (fl.array) |f| {
+        if (l.get("flags")) |fl| if (fl.isArray()) for (fl.array) |f| {
             const s = json.Value.str(f) orelse continue;
             for (link_flags) |k| if (std.mem.eql(u8, s, k)) {
                 try out.print(a, " {s}", .{s});
@@ -476,7 +478,7 @@ fn parseAddrs(a: std.mem.Allocator, o: *Objects, text: []const u8) !void {
     for (try parseArray(a, text)) |l| {
         const name = json.Value.str(l.get("ifname")) orelse continue;
         const infos = l.get("addr_info") orelse continue;
-        if (infos != .array) continue;
+        if (!infos.isArray()) continue;
         for (infos.array) |ai| {
             if (json.Value.boolean(ai.get("temporary"))) continue;
             const local = json.Value.str(ai.get("local")) orelse continue;
@@ -503,7 +505,7 @@ fn parseRoutes(a: std.mem.Allocator, o: *Objects, text: []const u8, kind: []cons
         // Configuration only: no expires, no carrier state (linkdown).
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(a, try pick(a, r, &.{ "type", "dst", "gateway", "via", "dev", "protocol", "scope", "prefsrc", "metric", "table", "pref", "metrics", "nexthops", "nhid", "encap", "tos", "dsfield", "realms", "src" }));
-        if (r.get("flags")) |fl| if (fl == .array) for (fl.array) |f| {
+        if (r.get("flags")) |fl| if (fl.isArray()) for (fl.array) |f| {
             const s = json.Value.str(f) orelse continue;
             if (std.mem.eql(u8, s, "onlink")) try out.appendSlice(a, " onlink");
         };

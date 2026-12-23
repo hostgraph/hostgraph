@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const J = @import("../view/jsonread.zig");
+const BigArena = @import("../bigarena.zig").BigArena;
 const pathclass = @import("../pathclass.zig");
 const pathutil = @import("../capture/pathutil.zig");
 pub const Value = J.Value;
@@ -82,11 +83,11 @@ pub const Ev = struct {
 
     pub fn before(e: *const Ev) ?Value {
         const b = e.raw.get("before") orelse return null;
-        return if (b == .object) b else null;
+        return if (b.isObject()) b else null;
     }
     pub fn toBefore(e: *const Ev) ?Value {
         const b = e.raw.get("to_before") orelse return null;
-        return if (b == .object) b else null;
+        return if (b.isObject()) b else null;
     }
     pub fn str(e: *const Ev, k: []const u8) ?[]const u8 {
         return Value.str(e.raw.get(k));
@@ -200,11 +201,11 @@ pub const Left = struct {
 
     fn of(a: std.mem.Allocator, e: *const Ev) !?Left {
         var pids: std.ArrayList(i64) = .empty;
-        if (e.raw.get("procs")) |ps| if (ps == .array) for (ps.array) |p| try pids.append(a, Value.int(p.get("pid")) orelse continue);
+        if (e.raw.get("procs")) |ps| if (ps.isArray()) for (try ps.items(a)) |p| try pids.append(a, Value.int(p.get("pid")) orelse continue);
         var snap_pids: std.ArrayList(i64) = .empty;
-        if (e.raw.get("snap_pids")) |ps| if (ps == .array) for (ps.array) |p| try snap_pids.append(a, Value.int(p) orelse continue);
+        if (e.raw.get("snap_pids")) |ps| if (ps.isArray()) for (try ps.items(a)) |p| try snap_pids.append(a, Value.int(p) orelse continue);
         var held: std.ArrayList([]const u8) = .empty;
-        if (e.raw.get("held")) |hs| if (hs == .array) for (hs.array) |h| try held.append(a, Value.str(h) orelse continue);
+        if (e.raw.get("held")) |hs| if (hs.isArray()) for (try hs.items(a)) |h| try held.append(a, Value.str(h) orelse continue);
         return .{
             .seq = e.seq,
             .rt_ns = Value.int(e.raw.get("rt_ns")) orelse return null,
@@ -332,17 +333,17 @@ pub const From = struct {
             if (line.len == 0) continue;
             const v = J.parse(a, line) catch return error.BadFrom;
             if (v.get("from")) |x| {
-                if (Value.int(v.get("v")) != 1 or x != .array) return error.BadFrom;
+                if (Value.int(v.get("v")) != 1 or !x.isArray()) return error.BadFrom;
                 const cps = try a.alloc(u64, x.array.len);
                 for (x.array, cps) |y, *c| c.* = @intCast(@max(0, Value.int(y) orelse return error.BadFrom));
                 f.cps = cps;
             } else if (Value.int(v.get("keep"))) |seq| {
                 try f.keep.put(a, @intCast(@max(0, seq)), v);
             } else if (v.get("moved")) |x| {
-                if (x != .array) return error.BadFrom;
+                if (!x.isArray()) return error.BadFrom;
                 const g = try a.alloc([2][]const u8, x.array.len);
                 for (x.array, g) |y, *z| {
-                    if (y != .array or y.array.len != 2) return error.BadFrom;
+                    if (!y.isArray() or y.array.len != 2) return error.BadFrom;
                     for (y.array, z) |q, *w| w.* = Value.str(q) orelse return error.BadFrom;
                 }
                 try moved.append(a, g);
@@ -388,7 +389,8 @@ pub fn onObject(op: Op) bool {
 /// `v` with the fields of `with` instead of its own, less those in `drop`.
 fn withFields(a: std.mem.Allocator, v: Value, with: []const J.Field, drop: []const []const u8) !Value {
     var out: std.ArrayList(J.Field) = .empty;
-    next: for (v.object) |f| {
+    var it = J.Fields.of(v);
+    next: while (it.next()) |f| {
         for (with) |w| if (std.mem.eql(u8, w.key, f.key)) continue :next;
         for (drop) |d| if (std.mem.eql(u8, d, f.key)) continue :next;
         try out.append(a, f);
@@ -522,7 +524,7 @@ test MoveIndex {
 }
 
 pub const Model = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: BigArena,
     meta: Value,
     events: []Ev = &.{},
     objs: std.ArrayList(Obj) = .empty,
@@ -533,6 +535,8 @@ pub const Model = struct {
     /// (`external`, `created`, not attributed): a directory that holds one
     /// is kept, and says so.
     outside_new: std.StringHashMapUnmanaged(void) = .empty,
+    /// Each path, identity, kind and reason once (`once`).
+    strings: std.StringHashMapUnmanaged(void) = .empty,
     /// The session's renames, in log order.
     moves: std.ArrayList(Move) = .empty,
     /// `moves` by destination (unmovedBefore without a scan).
@@ -634,9 +638,40 @@ pub const Model = struct {
     }
 
     pub fn deinit(m: *Model) void {
-        const gpa = m.arena.child_allocator;
+        const gpa = m.arena.arena.child_allocator;
         m.arena.deinit();
         gpa.destroy(m);
+    }
+
+    /// `s` in the model's own memory, one copy of each: what the steps read
+    /// again and again must not lie all over a log many times as large
+    /// (under a memory limit each look would read the disk).
+    fn once(m: *Model, s: []const u8) ![]const u8 {
+        const g = try m.strings.getOrPut(m.alloc(), s);
+        if (!g.found_existing) {
+            g.key_ptr.* = &.{}; // while the copy can fail
+            g.key_ptr.* = try m.alloc().dupe(u8, s);
+        }
+        return g.key_ptr.*;
+    }
+
+    /// The same for a state an object keeps (its original, its end).
+    fn own(m: *Model, v: ?Value) !?Value {
+        const x = v orelse return null;
+        return if (x == .lazy) .{ .lazy = try m.alloc().dupe(u8, x.lazy) } else x;
+    }
+
+    /// idKey, one copy of each.
+    fn key(m: *Model, id: ?Value) !?[]const u8 {
+        var b: [512]u8 = undefined;
+        var f = std.heap.FixedBufferAllocator.init(&b);
+        const k = idKey(f.allocator(), id) catch return idKey(m.alloc(), id);
+        return try m.once(k orelse return null);
+    }
+
+    fn devOf(m: *Model, id: ?Value) !?[]const u8 {
+        const v = id orelse return null;
+        return try m.once(Value.str(v.get("dev")) orelse return null);
     }
 
     pub fn obj(m: *const Model, i: u32) *Obj {
@@ -717,7 +752,8 @@ pub fn beforeLastMove(a: std.mem.Allocator, m: *const Model, path: []const u8) !
 
 pub const LoadError = error{ BadFrom, OutOfMemory, NoRollbackData, UnknownRollbackData, BadMeta };
 
-/// Load and replay. The model keeps its own copies of both inputs.
+/// Load and replay. The model reads the events where they are: they must
+/// outlive it (meta.json is copied).
 pub fn load(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const u8) LoadError!*Model {
     return loadRange(gpa, meta_in, events_in, .{});
 }
@@ -726,12 +762,12 @@ pub fn load(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const u8) 
 /// read, not copied: they must outlive the call only).
 pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const u8, range: Range) LoadError!*Model {
     const m = try gpa.create(Model);
-    m.* = .{ .arena = std.heap.ArenaAllocator.init(gpa), .meta = .null, .range = .{ .after = range.after, .until = range.until } };
+    m.* = .{ .arena = BigArena.init(gpa), .meta = .null, .range = .{ .after = range.after, .until = range.until } };
     errdefer m.deinit();
     const a = m.alloc();
     const meta_src = try a.dupe(u8, meta_in);
     m.meta = J.parse(a, meta_src) catch return error.BadMeta;
-    if (m.meta != .object) return error.BadMeta;
+    if (!m.meta.isObject()) return error.BadMeta;
     const rd = Value.int(m.meta.get("rollback_data")) orelse return error.NoRollbackData;
     if (rd < 1 or rd > ROLLBACK_DATA) return error.UnknownRollbackData;
     m.data_version = @intCast(rd);
@@ -739,8 +775,9 @@ pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const
 
     if (range.from) |t| m.from = try From.parse(a, try a.dupe(u8, t));
     var copies_in = m.from == null;
-    const src = try a.dupe(u8, events_in);
+    const src = events_in;
     var evs: std.ArrayList(Ev) = .empty;
+    try evs.ensureTotalCapacityPrecise(a, std.mem.count(u8, src, "\n") + (if (m.from) |f| 2 * f.copies.len else 0));
     var start: usize = 0;
     while (start < src.len) {
         const nl = std.mem.findScalar(u8, src[start..], '\n') orelse {
@@ -750,7 +787,7 @@ pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const
         const line = src[start .. start + nl];
         start += nl + 1;
         if (line.len == 0) continue;
-        const v = J.parse(a, line) catch {
+        const v = J.parseLazy(a, line) catch {
             m.bad_lines += 1;
             continue;
         };
@@ -769,6 +806,8 @@ pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const
             copies_in = true;
             try addCopies(a, &m.from.?, &evs);
         }
+        if (ev.path) |p| ev.path = try m.once(p);
+        if (ev.to) |p| ev.to = try m.once(p);
         try evs.append(a, ev);
     }
     if (!copies_in) try addCopies(a, &m.from.?, &evs);
@@ -814,7 +853,7 @@ fn checkpointOf(e: *const Ev) ?Checkpoint {
 }
 
 fn toEv(v: Value) ?Ev {
-    if (v != .object) return null;
+    if (!v.isObject()) return null;
     const op = std.meta.stringToEnum(Op, Value.str(v.get("op")) orelse return null) orelse .unknown;
     var eff = op;
     if (op == .uncaptured or op == .denied) {
@@ -841,7 +880,7 @@ fn toEv(v: Value) ?Ev {
 /// "dev ino stamp" of an `id` object (stamp: btime, "g<gen>", or "-").
 pub fn idKey(a: std.mem.Allocator, id: ?Value) !?[]const u8 {
     const v = id orelse return null;
-    if (v != .object) return null;
+    if (!v.isObject()) return null;
     const dev = Value.str(v.get("dev")) orelse return null;
     const ino = Value.int(v.get("ino")) orelse return null;
     if (Value.str(v.get("btime"))) |b| return try std.fmt.allocPrint(a, "{s} {d} {s}", .{ dev, ino, b });
@@ -909,8 +948,8 @@ const Replay = struct {
     /// the session replaced the object between two events), and then the
     /// event's own identity wins.
     fn objAt(r: *Replay, e: *const Ev, path: []const u8, before: ?Value, id_field: []const u8) !u32 {
-        const key = try idKey(r.a, e.raw.get(id_field));
-        const dev = if (e.raw.get(id_field)) |v| Value.str(v.get("dev")) else null;
+        const key = try r.m.key(e.raw.get(id_field));
+        const dev = try r.m.devOf(e.raw.get(id_field));
         if (r.m.names.get(path)) |i| {
             const o = r.m.obj(i);
             if (o.parent_only and (key == null or o.id == null or std.mem.eql(u8, o.id.?, key.?))) try r.adopt(i, e, path, before);
@@ -919,18 +958,18 @@ const Replay = struct {
                     if (!std.mem.eql(u8, have, k)) {
                         try r.note(.anomaly, e, path, "the object at this path changed between two events (outside the session?)");
                         if (r.by_id.get(k)) |j| return j;
-                        const j = try r.newObj(.{ .origin = .pre, .id = k, .dev = dev, .original = before, .original_path = try r.unmoved(path), .first_seq = e.seq, .first_step = e.step, .kind = kindOf(before, e.raw.get(id_field)) });
+                        const j = try r.newObj(.{ .origin = .pre, .id = k, .dev = dev, .original = try r.m.own(before), .original_path = try r.unmoved(path), .first_seq = e.seq, .first_step = e.step, .kind = try r.m.once(kindOf(before, e.raw.get(id_field))) });
                         try r.putName(path, j);
                         return j;
                     }
                 } else try r.setId(i, k, dev);
             }
-            r.fill(i, before);
+            try r.fill(i, before);
             return i;
         }
         if (key) |k| if (r.by_id.get(k)) |i| {
             if (r.m.obj(i).parent_only) try r.adopt(i, e, path, before);
-            r.fill(i, before);
+            try r.fill(i, before);
             try r.putName(path, i);
             return i;
         };
@@ -939,11 +978,11 @@ const Replay = struct {
             .origin = .pre,
             .id = key,
             .dev = dev,
-            .original = before,
+            .original = try r.m.own(before),
             .original_path = try r.unmoved(path),
             .first_seq = e.seq,
             .first_step = e.step,
-            .kind = kindOf(before, e.raw.get(id_field)),
+            .kind = try r.m.once(kindOf(before, e.raw.get(id_field))),
         });
         try r.putName(path, i);
         return i;
@@ -954,14 +993,14 @@ const Replay = struct {
     /// first `before` a later event records for it, if nothing changed it
     /// in between (dpkg: `link status status-old`, then a rename over
     /// `status` saves the original as `to_before`).
-    fn fill(r: *Replay, i: u32, before: ?Value) void {
+    fn fill(r: *Replay, i: u32, before: ?Value) !void {
         const o = r.m.obj(i);
         const b = before orelse return;
         if (o.origin != .pre or o.original != null or o.touched or o.uncaptured != null or o.parent_only) return;
         // Not a directory: changes to its entries change its times without
         // touching it, so a later `before` is not what it was.
         if (std.mem.eql(u8, o.kind, "dir") or std.mem.eql(u8, Value.str(b.get("kind")) orelse "", "dir")) return;
-        o.original = b;
+        o.original = try r.m.own(b);
     }
 
     /// A directory first seen as a parent is now touched itself: this
@@ -969,7 +1008,7 @@ const Replay = struct {
     fn adopt(r: *Replay, i: u32, e: *const Ev, path: []const u8, before: ?Value) !void {
         const o = r.m.obj(i);
         o.parent_only = false;
-        o.original = before;
+        o.original = try r.m.own(before);
         o.original_path = try r.unmoved(path);
         o.first_seq = e.seq;
         o.first_step = e.step;
@@ -978,10 +1017,10 @@ const Replay = struct {
     /// `parent_before` (or `to_parent_before`) of event `e`: the times of
     /// directory `dir` before the session changed its entries.
     fn parentTimes(r: *Replay, e: *const Ev, dir: []const u8, pb: Value) !void {
-        if (pb != .object) return;
+        if (!pb.isObject()) return;
         const idv = pb.get("id");
-        const key = try idKey(r.a, idv);
-        const dev = if (idv) |v| Value.str(v.get("dev")) else null;
+        const key = try r.m.key(idv);
+        const dev = try r.m.devOf(idv);
         var found: ?u32 = null;
         if (key) |k| found = r.by_id.get(k);
         if (found == null) if (r.m.names.get(dir)) |j| {
@@ -996,7 +1035,7 @@ const Replay = struct {
         if (key) |k| try r.setId(i, k, dev);
         const o = r.m.obj(i);
         if (o.origin != .pre or o.times != null) return;
-        o.times = pb;
+        o.times = try r.m.own(pb);
         o.times_seq = e.seq;
         o.times_step = e.step;
     }
@@ -1116,7 +1155,7 @@ const Replay = struct {
         // Identities at session start may lack the birth time the held
         // event's has: match the path too.
         if (e.op == .uncaptured and std.mem.startsWith(u8, e.str("reason") orelse "", "inherited writable fd")) {
-            if (try idKey(r.a, e.raw.get("id"))) |k| try r.inherited.put(r.a, k, {});
+            if (try m.key(e.raw.get("id"))) |k| try r.inherited.put(r.a, k, {});
             if (e.path) |p| try r.inherited.put(r.a, p, {});
         }
         const in = r.inRange(e);
@@ -1173,11 +1212,11 @@ const Replay = struct {
                     if (m.range.has(of) and (m.from == null or !m.from.?.after(of) or m.from.?.keep.contains(of))) try r.note(.anomaly, e, e.path, "identity event for an unknown create");
                     return;
                 };
-                if (try idKey(r.a, e.raw.get("id"))) |k| {
-                    const dev = if (e.raw.get("id")) |v| Value.str(v.get("dev")) else null;
+                if (try m.key(e.raw.get("id"))) |k| {
+                    const dev = try m.devOf(e.raw.get("id"));
                     try r.setId(i, k, dev);
                 } else {
-                    m.obj(i).identity_null = e.str("reason") orelse "identity unknown";
+                    m.obj(i).identity_null = try m.once(e.str("reason") orelse "identity unknown");
                 }
                 return;
             },
@@ -1185,7 +1224,7 @@ const Replay = struct {
                 m.has_final = true;
                 const p = e.path orelse return;
                 const st = e.raw.get("state") orelse Value.null;
-                const key = try idKey(r.a, e.raw.get("id"));
+                const key = try m.key(e.raw.get("id"));
                 // The object the replay has at p, or the one with this id.
                 var i: ?u32 = m.names.get(p);
                 if (key) |k| {
@@ -1193,7 +1232,7 @@ const Replay = struct {
                     // Not when the session said it could not prove which
                     // object its create made (`identity` with null): what is
                     // there at the end may be anybody's.
-                    if (i) |x| if (m.obj(x).id == null and m.obj(x).identity_null == null) try r.setId(x, k, if (e.raw.get("id")) |v| Value.str(v.get("dev")) else null);
+                    if (i) |x| if (m.obj(x).id == null and m.obj(x).identity_null == null) try r.setId(x, k, try m.devOf(e.raw.get("id")));
                 }
                 if (i) |x| {
                     const o = m.obj(x);
@@ -1205,7 +1244,7 @@ const Replay = struct {
                         } else if (r.final_id.contains(x)) return;
                     }
                     if (st != .null) {
-                        o.final = st;
+                        o.final = try m.own(st);
                         o.final_path = p;
                     }
                     if (key) |k| if (o.id) |id| {
@@ -1258,7 +1297,7 @@ const Replay = struct {
                     // Only a directory's times changed: a `times` step puts
                     // them back (from its earliest record), not a restore.
                     if (o.origin == .pre and o.times == null) if (e.before()) |b| {
-                        o.times = b;
+                        o.times = try m.own(b);
                         o.times_seq = e.seq;
                         o.times_step = e.step;
                     };
@@ -1464,14 +1503,14 @@ const Replay = struct {
         // Saved before (its original), only a later state was not.
         if (o.first_seq != e.seq) if (o.original) |b| if (Value.str(b.get("sha256")) != null) return;
         if (e.op == .uncaptured and o.origin == .pre and o.uncaptured == null)
-            o.uncaptured = e.str("reason") orelse "original not saved";
+            o.uncaptured = r.m.once(e.str("reason") orelse "original not saved") catch "original not saved";
     }
 
     fn created(r: *Replay, e: *Ev, path: []const u8) !void {
         const kind: []const u8 = switch (e.eff) {
             .mkdir => "dir",
             .symlink => "symlink",
-            else => if (e.str("node")) |n| n else "file",
+            else => if (e.str("node")) |n| try r.m.once(n) else "file",
         };
         const i = try r.newObj(.{ .origin = .created, .first_seq = e.seq, .first_step = e.step, .kind = kind, .original_path = path });
         e.obj = i;

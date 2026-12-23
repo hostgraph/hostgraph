@@ -110,6 +110,30 @@ fn timesKey(a: std.mem.Allocator, key: []const u8, r: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}|{s}", .{ key, r });
 }
 
+/// `v` without the file's text: a verdict per object is what a run keeps
+/// (a large session's file is read, added to and read again, and gone).
+pub const Keeper = struct {
+    a: std.mem.Allocator,
+    /// Most files have the same few hashes of xattrs, and kinds.
+    same: std.StringHashMapUnmanaged(void) = .empty,
+
+    pub fn keep(k: *Keeper, v: ?Verdict) !?Verdict {
+        var x = v orelse return null;
+        if (x != .state) return x;
+        x.state.kind = try k.once(x.state.kind);
+        if (x.state.xah) |h| x.state.xah = try k.once(h);
+        if (x.state.sha) |h| x.state.sha = try k.a.dupe(u8, h);
+        return x;
+    }
+
+    fn once(k: *Keeper, s: []const u8) ![]const u8 {
+        if (k.same.getKey(s)) |have| return have;
+        const c = try k.a.dupe(u8, s);
+        try k.same.put(k.a, c, {});
+        return c;
+    }
+};
+
 /// A judged object's state as a `final` event's, for live.differsExcept.
 pub fn asFinal(a: std.mem.Allocator, s: State) !Value {
     var fs: std.ArrayList(jsonread.Field) = .empty;
@@ -428,22 +452,43 @@ pub const Judge = struct {
         };
     }
 
+    /// The files `one` hashes, in the order of the objects.
+    pub fn hashed(j: *const Judge, skip: *const File) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        if (j.when == .before_stop or j.when == .no_left_yet) return &.{};
+        for (j.m.objs.items, j.paths) |*ob, p| {
+            if (p == null or ob.id == null or !std.mem.eql(u8, ob.kind, "file") or j.never(ob) or skip.verdict(ob) != null) continue;
+            try out.append(j.a, p.?);
+        }
+        return out.items;
+    }
+
+    fn never(j: *const Judge, ob: *const model.Obj) bool {
+        return @import("../pathclass.zig").policy(j.m.class(ob.original_path)).restore == .never;
+    }
+
     /// The object's verdict, or null: none yet (decided after the stop).
+    /// error.Unreadable: it could not be looked at (`host.errno`); that says
+    /// nothing about it.
     pub fn one(j: *const Judge, o: u32) !?Verdict {
         const ob = j.m.obj(o);
         const w = live.Want.fromKey(ob.id orelse return null, j.m.meta.get("filesystems") orelse .null) orelse return null;
         const p1 = j.paths[o];
         // Gone when the session ended: nothing to judge.
-        const p2 = try model.beforeLastMove(j.a, j.m, p1 orelse return null);
+        const p2 = try model.beforeLastMove(j.host.sa, j.m, p1 orelse return null);
+        var unread: ?u16 = null;
         for ([_]?[]const u8{ p1, p2 }) |at| {
             const p = at orelse continue;
-            const fd = try j.open(p) orelse continue;
+            const st, const fd = j.find(p, w) catch |e| {
+                if (e != error.Unreadable) return e;
+                // Found under its other name, it is known all the same.
+                unread = j.host.errno;
+                continue;
+            } orelse continue;
             defer sys.close(fd);
-            const st = try j.stateAt(fd, p, w) orelse continue;
             const ct = ns(st.ctime);
             if (j.notSessions(o, ct)) |why| return .{ .changed = .{ .why = why, .ctime = st.ctime } };
             if (j.when == .before_stop or j.when == .no_left_yet) return null;
-            const never = @import("../pathclass.zig").policy(j.m.class(ob.original_path)).restore == .never;
             return .{ .state = .{
                 .kind = @tagName(st.kind),
                 .mode = st.mode,
@@ -451,30 +496,29 @@ pub const Judge = struct {
                 .gid = st.gid,
                 .size = st.size,
                 .mtime = st.mtime,
-                .xah = if (st.xattrs) |xs| try j.a.dupe(u8, &(try event.xattrsHash(j.a, xs))) else null,
+                .xah = if (st.xattrs) |xs| try j.a.dupe(u8, &(try event.xattrsHash(j.host.sa, xs))) else null,
                 .flags = if (st.flags) |f| f & live.FLAGS_MODIFIABLE else null,
                 .projid = if (st.fsx) |fx| fx.projid else null,
-                .sha = if (st.kind == .file and !never and st.size <= j.host.max_hash) (if (j.host.hashFd(fd)) |h| try j.a.dupe(u8, &h) else null) else null,
+                .sha = if (st.kind == .file and !j.never(ob) and st.size <= j.host.max_hash) try j.a.dupe(u8, &(try j.host.hashAt(p, fd, .{ .dev = st.dev, .ino = st.ino, .size = st.size, .mtime = st.mtime, .ctime = st.ctime }))) else null,
                 .late = ct > j.own_ns[o] + j.window_ns,
             } };
+        }
+        if (unread) |e| {
+            j.host.errno = e;
+            return error.Unreadable;
         }
         return if (j.when == .ended or j.when == .stop_failed) .missing else null;
     }
 
-    fn open(j: *const Judge, p: []const u8) !?sys.fd_t {
-        return j.host.openPath(p) catch |e| switch (e) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => null,
-        };
-    }
-
-    /// The object's state, if it is what is open at `p`.
-    fn stateAt(j: *const Judge, fd: sys.fd_t, p: []const u8, w: live.Want) !?live.State {
-        const st = j.host.stateMeta(fd, p) catch |e| return switch (e) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => null,
-        };
-        return if (j.host.holds(&st, p, w)) st else null;
+    /// The object, if it is what is at `p`: its state, and open.
+    fn find(j: *const Judge, p: []const u8, w: live.Want) live.Error!?struct { live.State, sys.fd_t } {
+        // A symlink on the way: something else is there now.
+        const fd = (j.host.openPath(p) catch |e| return if (e == error.Symlink) null else e) orelse return null;
+        errdefer sys.close(fd);
+        const st = try j.host.stateMeta(fd, p);
+        if (j.host.holds(&st, p, w)) return .{ st, fd };
+        sys.close(fd);
+        return null;
     }
 
     /// Whether what runs now may still change the object.
@@ -487,9 +531,9 @@ pub const Judge = struct {
     pub fn changedSinceLast(j: *const Judge, o: u32) !bool {
         const w = live.Want.fromKey(j.m.obj(o).id orelse return false, j.m.meta.get("filesystems") orelse .null) orelse return false;
         const p = j.paths[o] orelse return false;
-        const fd = try j.open(p) orelse return false;
-        defer sys.close(fd);
-        const st = try j.stateAt(fd, p, w) orelse return false;
+        // Cannot be looked at: it may have.
+        const st, const fd = (j.find(p, w) catch |e| return if (e == error.Unreadable) true else e) orelse return false;
+        sys.close(fd);
         return ns(st.ctime) > j.last_ns + j.window_ns;
     }
 
@@ -547,7 +591,7 @@ pub fn supervisorLines(gpa: std.mem.Allocator, txdir: []const u8, max_hash: u64,
     const a = arena.allocator();
     const view = @import("../cmd/view.zig");
     const meta = try view.readAll(a, try std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}), 64 << 20);
-    const evs = try view.readAll(a, try std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}), 16 << 30);
+    const evs = try view.mapLog(a, try std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}));
     const m = try model.load(gpa, meta, evs);
     defer m.deinit();
     if (m.left == null) return;
@@ -557,7 +601,9 @@ pub fn supervisorLines(gpa: std.mem.Allocator, txdir: []const u8, max_hash: u64,
     var o: std.ArrayList(u8) = .empty;
     for (m.objs.items, 0..) |*ob, i| {
         if (f.verdict(ob) != null) continue;
-        if (try j.one(@intCast(i))) |v| try lineO(&o, a, ob.id.?, v);
+        // Not looked at: no line, a rollback judges it.
+        const v = j.one(@intCast(i)) catch |e| if (e == error.Unreadable) continue else return e;
+        if (v) |x| try lineO(&o, a, ob.id.?, x);
     }
     if (o.items.len > 0) _ = try append(a, txdir, o.items);
 }
@@ -572,7 +618,7 @@ pub fn holdsAction(a: std.mem.Allocator, wal: []const u8) bool {
         if (line.len == 0) continue;
         const v = jsonread.parse(a, line) catch continue;
         if (std.mem.eql(u8, Value.str(v.get("op")) orelse "", "exec")) if (v.get("argv")) |av| {
-            if (av == .array and av.array.len > 0 and std.mem.eql(u8, Value.str(av.array[0]) orelse "", "stop")) continue;
+            if (std.mem.eql(u8, Value.str(av.first()) orelse "", "stop")) continue;
         };
         return true;
     }

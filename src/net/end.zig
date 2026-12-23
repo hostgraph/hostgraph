@@ -154,7 +154,7 @@ pub fn write(gpa: std.mem.Allocator, txdir: []const u8, listener: attr.Listener,
     defer arena.deinit();
     const a = arena.allocator();
     const meta = @import("../cmd/view.zig").readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return .{}, 64 << 20) catch return .{};
-    const events = @import("../cmd/view.zig").readAll(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return .{}, 16 << 30) catch return .{};
+    const events = @import("../cmd/view.zig").mapLog(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return .{}) catch return .{};
     const m = model.load(gpa, meta, events) catch return .{};
     defer m.deinit();
     const x = switch (load(a, m, txdir, events, listener) catch return .{}) {

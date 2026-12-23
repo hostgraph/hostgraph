@@ -51,7 +51,7 @@ pub fn packagesJson(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u
 fn build(gpa: std.mem.Allocator, a: std.mem.Allocator, state_dir: []const u8, id: []const u8, ko: debs.KeepOpts) !?[]u8 {
     const txdir = try std.fmt.allocPrint(a, "{s}/tx/{s}", .{ state_dir, id });
     const meta_bytes = try view.readAll(a, try std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}), 64 << 20);
-    const ev_bytes = try view.readAll(a, try std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}), 16 << 30);
+    const ev_bytes = try view.mapLog(a, try std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}));
     const m = try model.load(gpa, meta_bytes, ev_bytes);
     defer m.deinit();
     const r = try analyze(a, m, txdir) orelse return null;

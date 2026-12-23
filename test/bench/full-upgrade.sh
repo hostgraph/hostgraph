@@ -11,6 +11,8 @@
 #   KEEP=1: the last session and its tree stay in /var/lib/hgt-up (a
 #   rollback's hash pass cold after a reboot is measured on it); without
 #   it, or with RUNS 0, everything is removed.
+#   HALF=N: the supervisor is killed at N events (a session that crashed
+#   in the middle of the upgrade).
 #
 # Test machines only, as root. Needs twice the system's size on /.
 set -euo pipefail
@@ -18,7 +20,7 @@ set -euo pipefail
 runs=${1:?runs}; shift
 D=/var/lib/hgt-up B=/var/lib/hgt-up/base W=/var/lib/hgt-up/work
 down() { local m; for m in "$B" "$W"; do umount "$m/dev/pts" "$m/dev" "$m/proc" 2> /dev/null || true; done; }
-drop() { down; ! grep -q " $D/" /proc/mounts || { echo "still mounted beneath $D" >&2; exit 1; }; rm -rf --one-file-system /var/lib/hgt-up; }
+drop() { down; ! grep -q " $D/" /proc/mounts || { echo "still mounted beneath $D" >&2; exit 1; }; if mountpoint -q /var/lib/hgt-up; then rm -rf --one-file-system /var/lib/hgt-up/*; else rm -rf --one-file-system /var/lib/hgt-up; fi; }
 up() { # TREE
     mount -t proc proc "$1/proc"
     mount -t tmpfs -o mode=755,size=1m dev "$1/dev"
@@ -30,7 +32,7 @@ trap down EXIT
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C
 if [ ! -e "$D/ready" ]; then
     drop; mkdir -p "$B" "$W"
-    rsync -aHAXS --one-file-system --exclude=/var/lib/hgt-up --exclude='/srv/*' --exclude='/home/*' --exclude='/var/tmp/*' --exclude='/root/*' --exclude='/var/lib/hostgraph*' --exclude='/var/cache/apt/archives/*.deb' --exclude='/swap*' / "$B/"
+    rsync -aHAXS --one-file-system --exclude=/var/lib/hgt-up --exclude=/var/lib/hgt-img --exclude='/srv/*' --exclude='/home/*' --exclude='/var/tmp/*' --exclude='/root/*' --exclude='/var/lib/hostgraph*' --exclude='/var/cache/apt/archives/*.deb' --exclude='/swap*' / "$B/"
     rsync -aHAX /boot/ "$B/boot/" --one-file-system
     rm -f "$B/etc/resolv.conf"; cp -L /etc/resolv.conf "$B/etc/resolv.conf"
     printf '#!/bin/sh\nexit 101\n' > "$B/usr/sbin/policy-rc.d"; chmod 755 "$B/usr/sbin/policy-rc.d"
@@ -47,7 +49,13 @@ for r in $(seq "$runs"); do for x in "$@"; do
     rsync -aHAXS --delete "$B/" "$W/"
     rm -rf /var/lib/hgt-up/state; up "$W"; sync; echo 3 > /proc/sys/vm/drop_caches
     t0=$(date +%s%N)
-    "${x#*=}" trace --state-dir "$D/state" -- chroot "$W" apt-get -y -qq --no-download -o Dpkg::Options::=--force-confold full-upgrade > "$D/run.log" 2>&1 || { tail -n 30 "$D/run.log"; exit 1; }
+    "${x#*=}" trace --state-dir "$D/state" -- chroot "$W" apt-get -y -qq --no-download -o Dpkg::Options::=--force-confold full-upgrade > "$D/run.log" 2>&1 &
+    sup=$!
+    if [ -n "${HALF:-}" ]; then
+        while kill -0 $sup 2> /dev/null && [ "$(cat "$D"/state/tx/*/events.jsonl 2> /dev/null | wc -l)" -lt "$HALF" ]; do sleep 1; done
+        kill -9 $sup; wait $sup || true; sleep 3; echo "killed at $(cat "$D"/state/tx/*/events.jsonl | wc -l) events"; down; continue
+    fi
+    wait $sup || { tail -n 30 "$D/run.log"; exit 1; }
     t1=$(date +%s%N); down
     python3 - "${x%%=*}" $(((t1 - t0) / 1000000)) "$D"/state/tx/*/meta.json <<'PY'
 import json, sys

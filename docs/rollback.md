@@ -803,7 +803,10 @@ reboots were requested in (at most two), durable before each request.
    link touched gets its times there), with its own deadline: 75 s after
    `recover` started (CLOCK_MONOTONIC). At the deadline the steps
    batched so far finish, then it stops; a rollback not started by then
-   is left to the late part.
+   is left to the late part. The deadline counts from the first object
+   looked at: while the session's objects are judged (the lines judged so
+   far are added to `end_state`, the late part goes on from them) and
+   while the plan is compared with the host. Nothing is changed then.
 2. Its mark `files_done` (this boot's id, CLOCK_MONOTONIC now), durable,
    when the plan ran to its end.
 3. When the plan finished, changed something (`stepped` is this boot),
@@ -1246,7 +1249,9 @@ full tmpfs, through the binary and `rollback.sh --pending`).
 (a crash point and these). `recover`'s failpoints: `recover
 --test-crash-at no-reboot` (everything as for a reboot, its marks
 included, but no request: scenarios that stand for another boot) and
-`early-steps:N` (the early part runs out of time at plan step N);
+`early-steps:N` (the early part runs out of time at plan step N) and
+`early-judged:N` (it runs out at the Nth object looked at, before any
+step: judged, or compared with the plan);
 `recover` accepts no other.
 `--test-crash-wait FILE` waits (up to 60 s) at the point until FILE
 exists (the crash test removes the binary first). Used by

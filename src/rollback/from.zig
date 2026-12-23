@@ -539,6 +539,8 @@ fn writeValue(w: *json.W, v: Value) !void {
             }
             try w.endObject();
         },
+        // Its own text: valid JSON as it is.
+        .lazy => |t| try w.rawValue(t),
     }
 }
 

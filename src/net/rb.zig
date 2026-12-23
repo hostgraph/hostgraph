@@ -80,7 +80,7 @@ pub fn earlierKeys(pp: *Prep, events: []const u8) void {
         const v = J.parse(pp.a, line) catch continue;
         if (!std.mem.eql(u8, J.Value.str(v.get("op")) orelse "", "exec")) continue;
         const objs = v.get("objects") orelse continue;
-        if (objs != .array) continue;
+        if (!objs.isArray()) continue;
         for (objs.array) |o| if (o == .string) pp.earlier.put(pp.a, o.string, {}) catch {};
     }
 }

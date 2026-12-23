@@ -19,6 +19,10 @@
 # 3. The early part's time runs out (failpoint `early-steps:N`): outcome
 #    timeout, no files_done; the late part puts back the rest and wants
 #    the reboot.
+#    3b. It runs out before any step (failpoint `early-judged:N`): while
+#    the plan is compared with the host, and, for a session without
+#    `final` events, while its objects are judged: nothing changed,
+#    outcome timeout, what was judged stands; the late part does all of it.
 # 4. A file the early part put back changes before the boot after the
 #    reboot: a conflict like any other (D17: left, reported); a skipped
 #    conflict is no change, so that boot is clean: exit 4, no second
@@ -205,6 +209,49 @@ next_boot "$RID"
 rc=0; REC --late > "$S/rec3d.out" 2>&1 || rc=$?
 [ $rc = 0 ] && [ ! -e "$M" ] || { cat "$S/rec3d.out"; die "3: after the reboot (exit $rc)"; }
 echo "3: the early part's time ran out ($left of 4 left): the late part put back the rest, then the one reboot"
+
+# 3b. ... before any step ran: comparing the plan, judging the objects.
+for k in final nofinal; do
+    for x in a b c d; do printf '%s1\n' $x > "$D/$x.conf"; done
+    session 3b$k "for x in a b c d; do echo \${x}2 > $D/\$x.conf; done"
+    where="while it compared the plan with the host"
+    if [ $k = nofinal ]; then
+        # As a killed supervisor leaves it, not judged yet.
+        sed -i '/"op":"final"/d' "$STATE/tx/$TX/events.jsonl"
+        rm -f "$STATE/tx/$TX/end_state"
+        where="while it judged what the session left (2 of "
+    fi
+    rc=0; REC --boot --test-crash-at early-judged:3 > "$S/rec3$k.out" 2>&1 || rc=$?
+    cat "$S/rec3$k.out"
+    [ $rc = 0 ] && grep -qF "the early part's time ran out $where" "$S/rec3$k.out" || die "3b $k: no timeout (exit $rc)"
+    grep -q "nothing was changed" "$S/rec3$k.out" || die "3b $k: does not say that nothing changed"
+    grep -qx 'outcome=timeout' "$STATE/tx/$RID/early" || die "3b $k: the outcome is not timeout"
+    [ -e "$M" ] && [ ! -e "$STATE/tx/$RID/files_done" ] || die "3b $k: marker or files_done"
+    for x in a b c d; do [ "$(cat "$D/$x.conf")" = ${x}2 ] || die "3b $k: $x.conf changed"; done
+    if [ $k = nofinal ]; then
+        n=$(grep -c '^O|' "$STATE/tx/$TX/end_state") || true
+        [ "$n" = 2 ] || { cat "$STATE/tx/$TX/end_state"; die "3b: $n objects recorded, want the 2 judged"; }
+    fi
+    rc=0; REC --boot > "$S/rec3$k.b.out" 2>&1 || rc=$?
+    grep -q "early part skipped (the early part timed out in this boot)" "$S/rec3$k.b.out" || { cat "$S/rec3$k.b.out"; die "3b $k: run early again"; }
+    rc=0; REC --late > "$S/rec3$k.c.out" 2>&1 || rc=$?
+    if [ $k = nofinal ]; then
+        # The boots here are pretended: the files changed in this one, which
+        # to a rollback "after the session's boot" is after its end. So the
+        # late part's judging is what is left to see: every object judged,
+        # none touched, and the rollback over.
+        [ $rc = 4 ] && [ ! -e "$M" ] || { cat "$S/rec3$k.c.out"; die "3b $k: the late part (exit $rc, want 4 and no marker)"; }
+        [ "$(grep '^O|' "$STATE/tx/$TX/end_state" | cut -d'|' -f2 | sort -u | wc -l)" = 5 ] || { cat "$STATE/tx/$TX/end_state"; die "3b: not every one of the 5 objects judged"; }
+        for x in a b c d; do [ "$(cat "$D/$x.conf")" = ${x}2 ] || die "3b $k: $x.conf changed though it is a conflict"; done
+        continue
+    fi
+    [ $rc = 0 ] && mark_is "$RID" rebooted || { cat "$S/rec3$k.c.out"; die "3b $k: the late part did not want the reboot (exit $rc)"; }
+    for x in a b c d; do [ "$(cat "$D/$x.conf")" = ${x}1 ] || die "3b $k: $x.conf not back"; done
+    next_boot "$RID"
+    rc=0; REC --late > "$S/rec3$k.d.out" 2>&1 || rc=$?
+    [ $rc = 0 ] && [ ! -e "$M" ] || { cat "$S/rec3$k.d.out"; die "3b $k: after the reboot (exit $rc)"; }
+done
+echo "3b: the time ran out before any step: nothing changed, what was judged kept, the late part did all of it"
 
 # 4. Changed before the boot after the reboot: a conflict, no second reboot.
 printf 'c1\n' > "$D/c.conf"

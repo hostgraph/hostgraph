@@ -255,6 +255,9 @@ const Builder = struct {
     /// its names (`where`: its original name when it has that one, else the
     /// one it got last) and how many it has (hard links the log names).
     cur: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Directory -> how many names of `cur` are beneath it (moveTree: most
+    /// renames move one name, and need no look at all the others).
+    kids: std.StringHashMapUnmanaged(i32) = .empty,
     where: []?[]const u8,
     nnames: []u32,
     recreated: []bool,
@@ -309,6 +312,7 @@ const Builder = struct {
         } else {
             g.value_ptr.* = o;
             b.nnames[o] += 1;
+            try b.countKid(p, 1);
         }
         // An object keeps its original name as `where` while it has it.
         if (b.where[o]) |w| if (!std.mem.eql(u8, w, p) and std.mem.eql(u8, w, b.m.obj(o).original_path) and b.cur.get(w) == o) return;
@@ -319,6 +323,16 @@ const Builder = struct {
         if (b.cur.fetchRemove(p)) |kv| {
             b.nnames[kv.value] -= 1;
             b.lost(kv.value, p);
+            b.countKid(p, -1) catch {};
+        }
+    }
+
+    fn countKid(b: *Builder, p: []const u8, d: i32) !void {
+        var x = p;
+        while (std.fs.path.dirname(x)) |up| : (x = up) {
+            const k = try b.kids.getOrPut(b.a, up);
+            if (!k.found_existing) k.value_ptr.* = 0;
+            k.value_ptr.* += d;
         }
     }
 
@@ -348,8 +362,10 @@ const Builder = struct {
     fn moveTree(b: *Builder, from: []const u8, to: []const u8) !void {
         const Mv = struct { old: []const u8, new: []const u8, obj: u32 };
         var moved: std.ArrayList(Mv) = .empty;
+        const alone = (b.kids.get(from) orelse 0) <= 0;
+        if (alone) if (b.cur.getEntry(from)) |kv| try moved.append(b.a, .{ .old = kv.key_ptr.*, .new = to, .obj = kv.value_ptr.* });
         var it = b.cur.iterator();
-        while (it.next()) |kv| {
+        while (if (alone) null else it.next()) |kv| {
             const p = kv.key_ptr.*;
             if (std.mem.eql(u8, p, from)) {
                 try moved.append(b.a, .{ .old = p, .new = to, .obj = kv.value_ptr.* });
@@ -1067,6 +1083,15 @@ fn pass(m: *Model, stay: []const bool, opts: Options) Error!Pass {
         content[s.obj] = true;
         s.moved_only = m.obj(s.obj).final != null;
     }
+    // A plan can take several passes: the tables of one are gone after it.
+    defer {
+        b.cur.deinit(al);
+        b.kids.deinit(al);
+        b.fresh.deinit(al);
+        names.deinit(al);
+        al.free(b.nnames);
+        al.free(content);
+    }
     // Start paths of the pre-session objects some step puts back.
     const start = try al.alloc(?[]const u8, n);
     @memset(start, null);
@@ -1217,7 +1242,7 @@ pub const LinkIndex = struct {
         while (it.next()) |e| {
             const ob = m.objs.items[e.key_ptr.*];
             var n: u64 = 1;
-            if (ob.original) |orig| if (orig == .object) {
+            if (ob.original) |orig| if (orig.isObject()) {
                 const nl: u64 = @intCast(@max(1, Value.int(orig.get("pre_nlink")) orelse Value.int(orig.get("nlink")) orelse 1));
                 n = if (nl > ob.added_links) nl - ob.added_links else 1;
             };
@@ -1252,7 +1277,7 @@ pub const LinkIndex = struct {
         const ob = m.objs.items[s.obj];
         if (!std.mem.eql(u8, ob.kind, "file")) return &.{};
         const orig = ob.original orelse return &.{};
-        if (orig != .object) return &.{};
+        if (!orig.isObject()) return &.{};
         if (@as(u32, @intCast(Value.int(orig.get("flags")) orelse 0)) & FL_IA != 0) return &.{};
         if (li.preNlink(s.obj) < 2) return &.{};
         const l = li.names.get(s.obj) orelse return &.{};
