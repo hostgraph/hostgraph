@@ -167,6 +167,21 @@ heal
 [ "$(cat "$D/c")" = "c session" ] || die "copy: taken away"
 [ $rc != 0 ] && [ $rc != 1 ] && grep -q "whether it is a copy of the session's is not known" "$S/copy.1" || die "copy: exit $rc, and not said that nobody can tell"
 echo "copy: not known what it is: kept, and said"
+# Somebody's file was there at the session's end already: known, kept.
+ended late
+"$HG_BIN" trace --state-dir "$STATE" -- sh -c "echo 'c session' > $D/c; sleep 3" > "$S/late.trace" 2>&1 &
+sup=$!
+tn=0; until [ -e "$D/c" ]; do tn=$((tn + 1)); [ $tn -lt 100 ] || die "late: no session"; sleep 0.1; done
+sleep 0.5; echo "somebody's" > "$D/c.new"; mv "$D/c.new" "$D/c"
+wait $sup || die "late: trace"
+TX=$(hg_newtx)
+broken "$D/c"
+rc=0; rb "$TX" > "$S/late.1" 2>&1 || rc=$?
+cat "$S/late.1"
+heal
+[ "$(cat "$D/c")" = "somebody's" ] || die "late: taken away"
+[ $rc = 0 ] || die "late: exit $rc for a file the session's end already knew as another"
+echo "late: known not to be the session's: kept, no conflict"
 
 ended move
 hg -- sh -c "mv $D/a $D/m; echo 'a new' > $D/a; echo 'b again' > $D/b"

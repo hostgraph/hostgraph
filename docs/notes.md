@@ -4423,11 +4423,14 @@ of the commit.
 
 *`rollback.sh` on the same session* (time and memory only; nothing was
 changed for it): it checks the whole plan step by step before its first
-change, 2.6 to 2.8 steps a second at 290 to 430 MB rss. hg-u24, 6.8, all
-of it: stopped by hand after 3 h 31 min at step 12 600 of 73 313, no file
-changed yet, rss 426 MB; about 6 more hours of checking were left at that
-rate. Without the binary a session of this size is not rolled back in a
-useful time.
+change. hg-sandbox, half of it (55 764 steps): first change after 4 h
+20 min (3.6 steps checked a second), then
+2.7 steps carried out a second; stopped by hand 10 minutes later at 1633
+steps done, about 6 more hours left at that rate; 288 MB rss, 1.26 GiB peak
+of its unit (page cache included). hg-u24, 6.8, all of it: stopped by hand
+after 3 h 31 min at step 12 600 of 73 313, no file changed yet, rss 426 MB,
+about 6 more hours of checking left. Without the binary a session of this
+size is not rolled back in a useful time.
 
 *What it was.* (1) `resolve()` went through every earlier step for each
 path: quadratic. Steps are found by path now; the old one is the oracle of
@@ -4627,7 +4630,9 @@ scenarios):
   is now evaluated again with only the content unknown
   (`exec.zig` `evaluateBlind`; `rb-unread` other, move). Where only the
   content could tell a copy of the session's file from somebody's, a
-  remove is a conflict that says so, never "done" (`rb-unread` copy).
+  remove is a conflict that says so, never "done" (`rb-unread` copy);
+  that is decided in the remove's own rule, after its guards (a check
+  added behind it missed them: `rb-unread` late).
 - **`/dev/stdout` is what the program's root says.** In a chroot without
   `/proc` it may be a regular file; taken for the program's descriptor, its
   original was lost (`look-limits`).

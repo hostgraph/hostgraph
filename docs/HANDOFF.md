@@ -93,6 +93,13 @@ Limits; `docs/try.md` -> Limits.
   `PerSourcePenalties`. A real outage during keystroke chaff is seen by
   unacked output (90 s), not keepalive.
 
+- `rollback.sh` is too slow for a very large session (a distribution
+  upgrade, 55 000 to 100 000 steps): hours of checking before its first
+  change (`docs/notes.md`). The binary takes minutes.
+- On a filesystem whose statx does not report the immutable and append-only
+  bits (not ext4, XFS, btrfs), a file whose content cannot be read is
+  refused by the steps that need them, also with `--force`.
+
 ## Half-done
 
 Nothing half-written. Not run at this state: the matrix (its last green
@@ -100,7 +107,6 @@ run is at e5c688e), the generator on the final tree,
 `test/boot/end-record.sh`, step 7. The measurements of the large session
 (`docs/notes.md`) are older than the last change of the plan check (a file
 whose content cannot be read) and of the thread pool: to be repeated.
-`rollback.sh` on it takes many hours (measured; nothing changed for it).
 hg-sandbox, hg-u24 and hg-deb13 keep the large session for measuring
 (`/var/lib/hgt-up`, `/var/lib/hgt-img`, `/root/hgl`, on hg-u24
 `/root/hg-up`; remove with `rollback-large.sh remove`).

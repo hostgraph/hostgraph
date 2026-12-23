@@ -848,7 +848,7 @@ pub const Run = struct {
     /// The i/a bits of a live object (statx, else its flags).
     fn iaOf(r: *Run, x: anytype) Error!u32 {
         if (x.st.iaBits()) |b| return b;
-        const st = try r.host.lookupMeta(x.path) orelse return 0;
+        const st = try r.host.lookup(x.path, true) orelse return 0;
         return (st.flags orelse 0) & FL_IA;
     }
 
@@ -887,22 +887,30 @@ pub const Run = struct {
     /// object step i removes. The plan run in one go removes it too.
     /// Learnt as this run's copy (`holds` then finds it, as the action
     /// checks). The look is full: an unlink's own look reads no content.
-    fn earlierPutCopy(r: *Run, i: usize, l: Look, s: Step) Error!bool {
-        if (l != .live) return false;
+    fn earlierPutCopy(r: *Run, i: usize, l: Look, s: Step) Error!Copy {
+        if (l != .live) return .no;
         for (r.stepsAt(s.path)) |k| {
             const e = r.p.steps[k];
             if (k >= i or e.obj != s.obj or !std.mem.eql(u8, e.path, s.path)) continue;
             switch (e.kind) {
                 .restore, .recreate, .replace, .move => {
                     const lf = try r.look(s.path, true);
-                    if (lf != .live or r.vsOriginal(lf, s.obj) != null) return false;
+                    if (lf != .live) return .no;
+                    if (r.vsOriginal(lf, s.obj)) |d| return if (isUnread(d)) .unknown else .no;
                     try r.addCopy(s.obj, live.Want.ofState(&lf.live.st));
-                    return true;
+                    return .yes;
                 },
                 else => {},
             }
         }
-        return false;
+        return .no;
+    }
+
+    /// unknown: equal in everything but a content that cannot be read.
+    const Copy = enum { yes, no, unknown };
+
+    fn isUnread(d: []const u8) bool {
+        return std.mem.eql(u8, d, live.UNREAD);
     }
 
     /// The last step after i that moves or removes object o finds o where
@@ -1156,18 +1164,8 @@ pub const Run = struct {
         return switch (v) {
             .ready => conflict(why, true),
             .conflict => |c| if (c.forceable) conflict(why, true) else v,
-            .done => if (try r.maybeCopy(i, s)) conflict(try std.fmt.allocPrint(r.a, "another file is there now and its content cannot be read (errno {d}): whether it is a copy of the session's is not known (kept)", .{e}), false) else v,
+            .done => v,
         };
-    }
-
-    /// Blind: a remove found another file at its path, in everything but
-    /// the content what the session left or the original was.
-    fn maybeCopy(r: *Run, i: usize, s: Step) Error!bool {
-        if (s.kind != .remove and s.kind != .unlink) return false;
-        const l = r.look(s.path, true) catch |x| return if (x == error.OutOfMemory) x else false;
-        if (l != .live or !l.live.st.unread or r.holds(l, s.obj) or r.laterPutHolds(i, l, s.path)) return false;
-        for ([_]?[]const u8{ r.vsFinal(l, s.obj), r.vsOriginal(l, s.obj) }) |d| if (d) |x| if (std.mem.eql(u8, x, live.UNREAD)) return true;
-        return false;
     }
 
     /// The early part's deadline, before any step runs.
@@ -1317,7 +1315,8 @@ pub const Run = struct {
                         return conflict(try std.fmt.allocPrint(r.a, "at {s} now: its directory was moved back without it (look at it, and remove it if it is not wanted)", .{q}), false);
                     return .{ .done = "" };
                 }
-                if (!r.holds(l, s.obj) and !(try r.earlierPutCopy(i, l, s))) {
+                const put: Copy = if (r.holds(l, s.obj)) .yes else try r.earlierPutCopy(i, l, s);
+                if (put != .yes) {
                     // The session's object is gone from this name: nothing
                     // to remove. What is there now is never removed without
                     // --force (but an interrupted run's copy of the object,
@@ -1328,8 +1327,13 @@ pub const Run = struct {
                     // (only replacements are followed, loadSuccessors).
                     // Never skipped without a word. Not what the session's
                     // end already found there instead of its object.
-                    if (l == .live and r.m.obj(s.obj).final != null and !r.m.obj(s.obj).final_other and r.vsFinal(l, s.obj) == null and try r.sameDirAsLeft(s.path))
-                        return conflict("another object, the same as the session left it (put back by another rollback?); --force removes it", true);
+                    var unknown = put == .unknown;
+                    if (l == .live and r.m.obj(s.obj).final != null and !r.m.obj(s.obj).final_other and try r.sameDirAsLeft(s.path)) {
+                        if (r.vsFinal(l, s.obj)) |d| {
+                            if (isUnread(d)) unknown = true;
+                        } else return conflict("another object, the same as the session left it (put back by another rollback?); --force removes it", true);
+                    }
+                    if (unknown) return conflict("another file is there now and its content cannot be read: whether it is a copy of the session's is not known (kept; look at it, and remove it if it is not wanted)", false);
                     if (r.earlier_runs) return .{ .done = "" };
                     return .{ .done = "the session's object is gone; another one is there now (kept)" };
                 }

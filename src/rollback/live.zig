@@ -188,13 +188,6 @@ pub const Host = struct {
         };
     }
 
-    /// `lookup` in full without the content.
-    pub fn lookupMeta(h: *Host, path: []const u8) Error!?State {
-        const fd = try h.openPath(path) orelse return null;
-        defer sys.close(fd);
-        return try h.stateMeta(fd, path);
-    }
-
     /// Metadata with xattrs and flags, without the content hash
     /// (endstate.zig hashes what it takes for the session's).
     pub fn stateMeta(h: *Host, fd: sys.fd_t, path: []const u8) Error!State {
@@ -415,21 +408,22 @@ pub fn differsExcept(a: std.mem.Allocator, st: *const State, rec: Value, mtime: 
     if (Value.str(rec.get("link"))) |l| {
         if (st.link == null or !std.mem.eql(u8, l, st.link.?)) return "link target";
     }
-    if (rec.get("xattrs")) |xv| if (xv.isObject()) {
+    // What could not be read of it either differs from nothing.
+    if (rec.get("xattrs")) |xv| if (xv.isObject() and !(st.unread and st.xattrs == null)) {
         const live = st.xattrs orelse return "xattrs (unreadable)";
         if (!xattrsEqual(a, xv, rec.get("xattrs_unreadable"), live)) return "xattrs";
     };
-    if (Value.str(rec.get("xattrs_sha256"))) |h| {
+    if (Value.str(rec.get("xattrs_sha256"))) |h| if (!(st.unread and st.xattrs == null)) {
         const live = st.xattrs orelse return "xattrs (unreadable)";
         const lh = event.xattrsHash(a, live) catch return "xattrs";
         if (!std.mem.eql(u8, h, &lh)) return "xattrs";
-    }
-    if (Value.int(rec.get("flags"))) |f| {
+    };
+    if (Value.int(rec.get("flags"))) |f| if (!(st.unread and st.flags == null)) {
         const live = st.flags orelse return "flags";
         const mask = FLAGS_MODIFIABLE & ~ignore_flags;
         if ((@as(u32, @intCast(f)) & mask) != (live & mask)) return "flags";
-    }
-    if (rec.get("fsx")) |fx| if (Value.int(fx.get("projid"))) |p| {
+    };
+    if (rec.get("fsx")) |fx| if (Value.int(fx.get("projid"))) |p| if (!(st.unread and st.fsx == null)) {
         if (st.fsx == null or st.fsx.?.projid != p) return "project id";
     };
     if (mtime) if (Value.str(rec.get("mtime"))) |m| {
@@ -507,4 +501,29 @@ test "Want.fromKey" {
     try std.testing.expectEqualStrings("253:1", w.rec.dev);
     try std.testing.expectEqual(@as(u64, 1001), w.rec.ino);
     try std.testing.expect(Want.fromKey("x", .null) == null);
+}
+
+test "differs: a content that cannot be read is said last, what is unknown with it is no difference" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const J = @import("../view/jsonread.zig");
+    const rec = try J.parse(a, "{\"kind\":\"file\",\"mode\":420,\"uid\":0,\"gid\":0,\"size\":5,\"sha256\":\"abababababababababababababababababababababababababababababababab\",\"xattrs\":{},\"flags\":0}");
+    const zero = std.mem.zeroes(Time);
+    var st = State{ .kind = .file, .dev = 1, .ino = 2, .btime = null, .gen = null, .mode = 420, .uid = 0, .gid = 0, .size = 5, .nlink = 1, .mtime = zero, .ctime = zero, .unread = true };
+    try t.expectEqualStrings(UNREAD, differs(a, &st, rec, false).?);
+    st.xattrs = &.{};
+    st.flags = 0;
+    try t.expectEqualStrings(UNREAD, differs(a, &st, rec, false).?);
+    st.flags = 0x10;
+    try t.expectEqualStrings("flags", differs(a, &st, rec, false).?);
+    st.flags = 0;
+    st.size = 6;
+    try t.expectEqualStrings("size", differs(a, &st, rec, false).?);
+    st.unread = false;
+    st.size = 5;
+    st.flags = null;
+    st.sha256 = @splat('a');
+    try t.expectEqualStrings("content", differs(a, &st, rec, false).?);
 }

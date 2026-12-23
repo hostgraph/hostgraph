@@ -359,6 +359,11 @@ retried).
 for good. It is a conflict in that run only, and the next run judges it.
 Unattended, the read is first tried again for up to 30 s, in the binary
 and in `rollback.sh` (`rb-unread`).
+Where only its content cannot be read (a bad block), everything else still
+says whose file it is: the session's is a conflict that `--force`
+overrides (unattended: an access file, D17), somebody else's is kept, and
+where only the content could tell a copy of the session's from
+somebody's, it is kept as a conflict that `--force` does not override.
 
 F: a session with `final` events, or whose supervisor is alive and will
 write them. K: without. The rows hold for the binary, `rollback.sh` by
