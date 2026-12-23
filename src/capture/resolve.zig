@@ -125,10 +125,10 @@ pub const Resolver = struct {
     /// to honour (openat2 callers), 0 otherwise.
     pub fn resolve(r: *Resolver, dirfd: i32, path_in: []const u8, follow: bool, resolve_flags: u64, out: []u8) Error!Target {
         if (path_in.len == 0) return r.no(.kernel, sys.ENOENT);
+        const scoped = resolve_flags & (RESOLVE_IN_ROOT | RESOLVE_BENEATH) != 0;
         var rw_buf: [PATH_MAX + 64]u8 = undefined;
         const path = pathutil.rewriteProcSelf(&rw_buf, path_in, r.tgid, r.tid) orelse
-            pathutil.rewriteDevFd(&rw_buf, path_in, r.tgid, follow) orelse path_in;
-        const scoped = resolve_flags & (RESOLVE_IN_ROOT | RESOLVE_BENEATH) != 0;
+            (if (scoped) null else r.devFd(&rw_buf, path_in, follow)) orelse path_in;
 
         var links: usize = 0;
         var cur_bufs: [2][PATH_MAX + 64]u8 = undefined;
@@ -204,6 +204,18 @@ pub const Resolver = struct {
             t.fstype = sys.fstatfsType(parent) catch 0;
             return t;
         }
+    }
+
+    /// /dev/stdout, /dev/fd/N, ...: the program's own fd, if the name is
+    /// that link in its root.
+    fn devFd(r: *Resolver, buf: []u8, path: []const u8, follow: bool) ?[]const u8 {
+        const name = pathutil.devFdName(path, follow) orelse return null;
+        const root = r.baseOf(sys.AT_FDCWD, "/", 0) catch return null;
+        defer sys.close(root);
+        var nb: [16]u8 = undefined;
+        var to: [64]u8 = undefined;
+        const l = sys.readlinkat(root, sys.bufPrintZ(&nb, "{s}", .{name}), &to) catch return null;
+        return pathutil.rewriteDevFd(buf, path, name, l, r.tgid);
     }
 
     /// Where a path starts, opened: the tracee's root, cwd or dirfd. Paths

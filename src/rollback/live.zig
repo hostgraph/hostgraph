@@ -127,6 +127,9 @@ pub const Host = struct {
     seen: ?*hashpool.Seen = null,
     /// errno of the last Unreadable.
     errno: u16 = 0,
+    /// The last Unreadable was the content of a file whose metadata could
+    /// be read: what is there is known, it can be replaced.
+    content: bool = false,
     /// Unattended: how long this run may still wait for what cannot be
     /// read to be readable again (`again`), all of it together.
     retry_ms: u32 = 0,
@@ -147,6 +150,7 @@ pub const Host = struct {
 
     /// O_PATH fd of `path` (never following a symlink), or null if absent.
     pub fn openPath(h: *Host, path: []const u8) Error!?sys.fd_t {
+        h.content = false;
         const z = try h.sa.dupeSentinel(u8, path, 0);
         const how = sys.OpenHow{ .flags = sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, .mode = 0, .resolve = sys.RESOLVE_NO_SYMLINKS };
         return sys.openat2(sys.AT_FDCWD, z, &how) catch {
@@ -167,6 +171,14 @@ pub const Host = struct {
         const fd = try h.openPath(path) orelse return null;
         defer sys.close(fd);
         return try h.stateOf(fd, path, full);
+    }
+
+    /// `lookup` in full of what will be replaced whatever its content is:
+    /// one that cannot be read leaves only its hash out.
+    pub fn lookupForced(h: *Host, path: []const u8) Error!?State {
+        const fd = try h.openPath(path) orelse return null;
+        defer sys.close(fd);
+        return h.stateOf(fd, path, true) catch |e| if (e == error.Unreadable and h.content) try h.stateMeta(fd, path) else return e;
     }
 
     /// Metadata with xattrs and flags, without the content hash
@@ -228,6 +240,7 @@ pub const Host = struct {
             },
             .failed => |e| {
                 h.errno = e;
+                h.content = true;
                 return error.Unreadable;
             },
         }

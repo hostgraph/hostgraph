@@ -165,8 +165,10 @@ pub const Pool = struct {
             const i = p.next.fetchAdd(1, .monotonic);
             if (i >= p.jobs.len) return;
             while (true) {
-                if (p.stop.load(.acquire)) return;
+                // `base` first: `deinit` sets `stop`, then bumps it, so a
+                // worker that misses `stop` does not sleep on the new value.
                 const b = p.base.load(.acquire);
+                if (p.stop.load(.acquire)) return;
                 if (i < b +| AHEAD) break;
                 sys.futexWait(&p.base.raw, b);
             }
@@ -278,5 +280,19 @@ test "any number of workers gives the same hashes, a changed file its own" {
                 try t.expectEqualStrings(&std.fmt.bytesToHex(d, .lower), &h.ok);
             } else if (n == 0) want[k] = h else try t.expectEqualStrings(&want[k].ok, &h.ok);
         }
+    }
+}
+
+test "deinit wakes the workers that are too far ahead" {
+    const gpa = std.heap.page_allocator;
+    var paths: [AHEAD + 64][]const u8 = undefined;
+    var names: [paths.len][8]u8 = undefined;
+    for (&paths, &names, 0..) |*x, *n, i| x.* = std.fmt.bufPrint(n, "/no{d}", .{i}) catch unreachable;
+    // Nobody asks for a file: they get as far as they may, and stop there.
+    for (0..1000) |_| {
+        const p = try Pool.init(gpa, &paths, 1 << 20, 4, null);
+        // The moment one gets there: `deinit` between its two loads.
+        while (p.threads.len > 0 and p.next.load(.monotonic) <= AHEAD) std.atomic.spinLoopHint();
+        p.deinit();
     }
 }

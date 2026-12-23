@@ -178,7 +178,8 @@ pub fn describe(a: std.mem.Allocator, mountinfo: []const u8, dev: u64, path: []c
 
 /// Whether two descriptions name the same filesystem (and btrfs
 /// subvolume): (uuid, subvol_id) on btrfs, uuid elsewhere, mount point and
-/// type when there is no uuid. A btrfs device without a subvolume id
+/// type when a uuid is not known. (An object is then still told by its
+/// inode number and birth time.) A btrfs device without a subvolume id
 /// matches nothing.
 pub fn sameFs(rec: Desc, cur: Desc) bool {
     if (!std.mem.eql(u8, rec.fstype, cur.fstype)) return false;
@@ -187,8 +188,10 @@ pub fn sameFs(rec: Desc, cur: Desc) bool {
         const c = cur.subvol_id orelse return false;
         if (r != c) return false;
     }
-    if (rec.uuid) |u| return cur.uuid != null and std.mem.eql(u8, u, cur.uuid.?);
-    if (cur.uuid != null) return false;
+    // Known on one side only says nothing: with two devices of one UUID (a
+    // snapshot, multipath, a loop device and what is stacked on it) udev's
+    // link leads to either, and moves.
+    if (rec.uuid) |u| if (cur.uuid) |c| return std.mem.eql(u8, u, c);
     const rm = rec.mount_point orelse return false;
     const cm = cur.mount_point orelse return false;
     return std.mem.eql(u8, rm, cm);
@@ -289,6 +292,10 @@ test sameFs {
     const t = std.testing;
     try t.expect(sameFs(.{ .fstype = "ext4", .uuid = "u1", .mount_point = "/" }, .{ .fstype = "ext4", .uuid = "u1", .mount_point = "/mnt" }));
     try t.expect(!sameFs(.{ .fstype = "ext4", .uuid = "u1" }, .{ .fstype = "ext4", .uuid = "u2" }));
+    try t.expect(!sameFs(.{ .fstype = "ext4", .uuid = "u1", .mount_point = "/" }, .{ .fstype = "ext4", .uuid = "u2", .mount_point = "/" }));
+    try t.expect(sameFs(.{ .fstype = "ext4", .uuid = "u1", .mount_point = "/" }, .{ .fstype = "ext4", .mount_point = "/" }));
+    try t.expect(sameFs(.{ .fstype = "ext4", .mount_point = "/" }, .{ .fstype = "ext4", .uuid = "u1", .mount_point = "/" }));
+    try t.expect(!sameFs(.{ .fstype = "ext4", .uuid = "u1", .mount_point = "/" }, .{ .fstype = "ext4", .mount_point = "/mnt" }));
     try t.expect(sameFs(.{ .fstype = "btrfs", .uuid = "b", .subvol_id = 257 }, .{ .fstype = "btrfs", .uuid = "b", .subvol_id = 257 }));
     try t.expect(!sameFs(.{ .fstype = "btrfs", .uuid = "b", .subvol_id = 257 }, .{ .fstype = "btrfs", .uuid = "b", .subvol_id = 5 }));
     try t.expect(!sameFs(.{ .fstype = "btrfs", .uuid = "b" }, .{ .fstype = "btrfs", .uuid = "b", .subvol_id = 5 }));

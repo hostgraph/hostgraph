@@ -1131,7 +1131,7 @@ pub const Run = struct {
         if (s.refused) |why| return conflict(why, false);
         while (true) return r.evaluateInner(i, s) catch |e| switch (e) {
             error.Symlink => conflict("a directory on the path is now a symlink", false),
-            error.Unreadable => if (r.host.again()) continue else conflict(try std.fmt.allocPrint(r.a, "cannot examine (errno {d})", .{r.host.errno}), false),
+            error.Unreadable => if (r.host.again()) continue else conflict(try std.fmt.allocPrint(r.a, "cannot examine{s} (errno {d})", .{ if (r.host.content) " its content" else "", r.host.errno }), r.host.content),
             else => return e,
         };
     }
@@ -2381,7 +2381,7 @@ pub const Run = struct {
     /// How a restore puts the original back, from the live object now.
     fn restoreHow(r: *Run, s: Step, v: Verdict, pe: *Pend) Error!void {
         const orig = r.m.obj(s.obj).original.?;
-        const cur = try r.host.lookup(s.path, true) orelse {
+        const cur = try (if (v == .conflict) r.host.lookupForced(s.path) else r.host.lookup(s.path, true)) orelse {
             // Forced over a missing file: put the original back.
             pe.* = .{ .how = .put, .over = false };
             return;

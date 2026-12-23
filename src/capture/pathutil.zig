@@ -44,26 +44,37 @@ pub fn rewriteProcSelf(buf: []u8, path: []const u8, tgid: i32, tid: i32) ?[]cons
     return null;
 }
 
-/// The same for the names in /dev that are links to /proc/self/fd: the
-/// program's fds, not the supervisor's. `follow`: a last link is followed
-/// (else /dev/stdout is the link itself).
-pub fn rewriteDevFd(buf: []u8, path: []const u8, tgid: i32, follow: bool) ?[]const u8 {
-    if (std.mem.startsWith(u8, path, "/dev/fd/"))
-        return std.fmt.bufPrint(buf, "/proc/{d}/fd/{s}", .{ tgid, path["/dev/fd/".len..] }) catch null;
+/// The part of `path` that is one of the names in /dev that usually are
+/// links to /proc/self/fd, without the leading slash; null for any other
+/// path. `follow`: a last link is followed (else /dev/stdout is the link
+/// itself). Whether it is that link in the program's root, its text says
+/// (`rewriteDevFd`): in a chroot it may be a file.
+pub fn devFdName(path: []const u8, follow: bool) ?[]const u8 {
+    if (std.mem.startsWith(u8, path, "/dev/fd/")) return path[1.."/dev/fd".len];
     if (!follow) return null;
-    for ([_][]const u8{ "/dev/stdin", "/dev/stdout", "/dev/stderr" }, 0..) |p, i| {
-        if (std.mem.eql(u8, path, p)) return std.fmt.bufPrint(buf, "/proc/{d}/fd/{d}", .{ tgid, i }) catch null;
-    }
+    for ([_][]const u8{ "/dev/stdin", "/dev/stdout", "/dev/stderr" }) |p| if (std.mem.eql(u8, path, p)) return path[1..];
     return null;
+}
+
+/// `path`, whose part `name` (devFdName) is a link to `to`: a link into
+/// /proc/self means the program's fds, not the supervisor's.
+pub fn rewriteDevFd(buf: []u8, path: []const u8, name: []const u8, to: []const u8, tgid: i32) ?[]const u8 {
+    const self = "/proc/self/fd";
+    if (!std.mem.startsWith(u8, to, self) or (to.len > self.len and to[self.len] != '/')) return null;
+    return std.fmt.bufPrint(buf, "/proc/{d}/fd{s}{s}", .{ tgid, to[self.len..], path[1 + name.len ..] }) catch null;
 }
 
 test rewriteDevFd {
     const t = std.testing;
     var b: [64]u8 = undefined;
-    try t.expectEqualStrings("/proc/7/fd/3", rewriteDevFd(&b, "/dev/fd/3", 7, false).?);
-    try t.expectEqualStrings("/proc/7/fd/1", rewriteDevFd(&b, "/dev/stdout", 7, true).?);
-    try t.expect(rewriteDevFd(&b, "/dev/stdout", 7, false) == null);
-    try t.expect(rewriteDevFd(&b, "/dev/stdoutx", 7, true) == null);
+    try t.expectEqualStrings("dev/fd", devFdName("/dev/fd/3", false).?);
+    try t.expectEqualStrings("dev/stdout", devFdName("/dev/stdout", true).?);
+    try t.expect(devFdName("/dev/stdout", false) == null);
+    try t.expect(devFdName("/dev/stdoutx", true) == null);
+    try t.expectEqualStrings("/proc/7/fd/3", rewriteDevFd(&b, "/dev/fd/3", "dev/fd", "/proc/self/fd", 7).?);
+    try t.expectEqualStrings("/proc/7/fd/1", rewriteDevFd(&b, "/dev/stdout", "dev/stdout", "/proc/self/fd/1", 7).?);
+    try t.expect(rewriteDevFd(&b, "/dev/stdout", "dev/stdout", "/tmp/out", 7) == null);
+    try t.expect(rewriteDevFd(&b, "/dev/fd/3", "dev/fd", "/proc/self/fdinfo", 7) == null);
 }
 
 /// Value of a "Key:\tvalue" line in /proc/<pid>/status.

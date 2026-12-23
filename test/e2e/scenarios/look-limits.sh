@@ -1,10 +1,12 @@
 # Our own limits are not the kernel's, and our fds not the program's: a
 # dangling chain of 20 symbolic links, a path of 4095 bytes, /dev/fd/N,
 # RESOLVE_IN_ROOT with a dangling absolute link, a descriptor whose name is
-# gone while the file has another one.
+# gone while the file has another one, and /dev/stdout in a chroot without
+# /proc, where it is a file like any other.
 source "$E2E/lib.sh"
 setup look-limits
-mkdir "$E/root" "$E/root/sub" "$E/other"
+mkdir "$E/root" "$E/root/sub" "$E/other" "$E/jail" "$E/jail/dev"
+echo "original jail" > "$E/jail/dev/stdout"
 for x in long devfd kept; do echo "original $x" > "$E/$x"; done
 ln "$E/kept" "$E/other/name"
 ln -s target "$E/l0"
@@ -36,14 +38,16 @@ fd = os.open(E + '/kept', os.O_RDONLY)
 os.unlink(E + '/kept')
 os.fchmod(fd, 0o600)
 os.close(fd)
+os.chroot(E + '/jail')
+put('/dev/stdout', os.O_TRUNC)
 PY
 hg -- python3 "$S/prog.py" "$E"
-[ "$(cat "$E/target" "$E/long" "$E/devfd" "$E/root/sub/new" "$E/root/sub/rel" | sort -u)" = new ] || die "the session's writes"
+[ "$(cat "$E/target" "$E/long" "$E/devfd" "$E/root/sub/new" "$E/root/sub/rel" "$E/jail/dev/stdout" | sort -u)" = new ] || die "the session's writes"
 pycheck <<'PY'
 E = env('E')
 for p in ('/target', '/root/sub/new', '/root/sub/rel'):
     assert [e for e in tx.events if e['op'] == 'create' and e['path'] == E + p], p
-for p in ('/long', '/devfd'):
+for p in ('/long', '/devfd', '/jail/dev/stdout'):
     tx.one(op='truncate', path=E + p)
 u = [e for e in tx.events if e['op'] == 'uncaptured' and e.get('for') == 'chmod']
 assert len(u) == 1 and u[0].get('path') is None and 'not known which' in u[0]['reason'], u

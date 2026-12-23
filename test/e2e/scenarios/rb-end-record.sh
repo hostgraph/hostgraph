@@ -70,7 +70,11 @@ session() {
         python3 -c 'import os,sys; os.getxattr(sys.argv[1], "user.x")' "$D/t/b" 2> /dev/null && break
         sleep 0.1
     done
-    sleep 1
+    # L: its last event (the second sleep) well after the change; killed
+    # before it, the change is at the log's end and rightly a conflict.
+    if [ "$2" = L ]; then
+        for i in $(seq 100); do grep -q '"argv":\["sleep","3"' "$STATE"/tx/*/events.jsonl && break; sleep 0.1; done
+    else sleep 1; fi
     kill -9 "$sup"
     wait "$sup" 2> /dev/null || true
     [ "$2" = L ] && sleep 4
