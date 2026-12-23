@@ -4650,6 +4650,22 @@ scenarios):
   sometimes killed before the session's last command was logged, so the
   change stood at the log's end and was rightly a conflict.
 
+### The matrix at 09fdb80 (the first green one since e5c688e)
+
+| Target | Kernel | Pass | Fail | Skip | Leak check | Time |
+|---|---|---|---|---|---|---|
+| hg-sandbox | 7.0.0-38 | 166 | 0 | 0 | clean | 94 min |
+| hg-u24 | 6.8.0-151 | 164 | 0 | 2 | clean | 88 min |
+| hg-u24@5.15 | 5.15.227 | 163 | 0 | 3 | clean | 89 min |
+| hg-deb13 | 6.12.118 | 164 | 0 | 2 | clean | 87 min |
+
+Skipped: `file-setattr` (file_setattr) and `xattrat` (setxattrat) where the
+kernel has no such call, `landlock` on 5.15 (ABI 1). The run before it, at
+690823b, had two red scenarios, both faults of the tests:
+`try-confirm-console` on hg-sandbox (openvt had not exited) and
+`net-events` with the leak check on 5.15 (`bpfilter_umh`); see "Found on
+the way" above.
+
 ## Known gaps
 
 **"Could not look" counts as "is not there"**: gone from capture (one
