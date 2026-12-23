@@ -30,6 +30,7 @@ const fsmap = @import("../tx/fsmap.zig");
 const model = @import("model.zig");
 const planmod = @import("plan.zig");
 const live = @import("live.zig");
+const hashpool = @import("hashpool.zig");
 const pathclass = @import("../pathclass.zig");
 const tz = @import("../view/tz.zig");
 const vmodel = @import("../view/model.zig");
@@ -135,7 +136,7 @@ const Look = union(enum) {
     live: struct { st: live.State, path: []const u8 },
 };
 
-pub const Error = live.Error || error{ BlobCorrupt, BlobMissing, TimesRefused, ExtInPlace, Action, Log, Deadline };
+pub const Error = live.Error || error{ BlobCorrupt, BlobMissing, BlobUnread, TimesRefused, ExtInPlace, Action, Log, Deadline };
 
 /// Test failpoints (`--test-crash-at POINT:N --test-crash-mode kill|sysrq`):
 /// the process dies at POINT of plan step N, as a crash or power loss
@@ -279,6 +280,16 @@ pub const Run = struct {
     /// judged (id -> errno): nothing is known about them, so a conflict in
     /// this run and no line in the file.
     unread: std.StringHashMapUnmanaged(u16) = .empty,
+    /// Unattended, the session's `end_state` cannot be read or is
+    /// malformed (the file and why): nothing is judged by it anew, and
+    /// directory times are kept (docs/rollback.md -> Hostgraph's own files
+    /// that cannot be read).
+    end_unread: ?[]const u8 = null,
+    /// ... and the `final` events do not tell what the session left: an
+    /// object that is not its original is a conflict.
+    end_unknown: bool = false,
+    /// errno of the last BlobUnread.
+    blob_errno: u16 = 0,
     /// Looks go on without a content that cannot be read (evaluateBlind).
     blind: bool = false,
     /// The conflict for a change after E ("changed after the session's
@@ -721,6 +732,8 @@ pub const Run = struct {
         const dir = x.st.kind == .dir;
         // The state an earlier rollback of the session left comes first:
         // the file says what the session left, not what was made of it since.
+        if (ob.final_of == null and r.end_unknown)
+            return std.fmt.allocPrint(r.a, "not judged: what the session left is not known ({s})", .{r.end_unread.?}) catch "not judged: what the session left is not known";
         if (ob.final_of == null) if (r.verdict[o]) |v| switch (v) {
             .state => |s| {
                 const f = endstate.asFinal(r.host.sa, s) catch return "not judged: out of memory";
@@ -735,6 +748,8 @@ pub const Run = struct {
         };
         if (r.unreadWhy(ob)) |why| return why;
         if (ob.final) |f| return live.differsExcept(r.host.sa, &x.st, f, !dir, r.ia_end[o]);
+        if (ob.final_unread) |why|
+            return std.fmt.allocPrint(r.a, "not judged: it could not be read when the session ended ({s}), so what the session left is not known", .{why}) catch "not judged: it could not be read when the session ended";
         if (r.m.has_final) return null;
         // Decided after the stop.
         if (r.running != null) return if (o < r.changed_since.len and r.changed_since[o]) provisional_why else null;
@@ -807,6 +822,10 @@ pub const Run = struct {
         for (r.p.steps, 0..) |s, i| {
             if (s.kind != .times or r.times_why[i] != null) continue;
             const ob = r.m.obj(s.obj);
+            if (r.end_unread) |why| {
+                r.times_why[i] = try std.fmt.allocPrint(r.a, "whether it changed after the session is not known ({s}); its times are kept", .{why});
+                continue;
+            }
             if (ob.final_of == null) if (r.verdict[s.obj]) |v| {
                 r.times_why[i] = switch (v) {
                     .state => "",
@@ -974,7 +993,8 @@ pub const Run = struct {
     }
 
     /// Entries of directory `path` (looked up as `l`) that no earlier step
-    /// removes or moves away: what keeps it from being removed.
+    /// removes or moves away: what keeps it from being removed. One that
+    /// cannot be listed is not an empty one (error.Unreadable).
     fn foreignEntry(r: *Run, path: []const u8, l: Look) Error!?[]const u8 {
         const lp = switch (l) {
             .live => |x| x.path,
@@ -982,11 +1002,11 @@ pub const Run = struct {
         };
         const z = try r.host.sa.dupeSentinel(u8, lp, 0);
         const fd = sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC | sys.O_NOATIME, 0) catch
-            sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch return null;
+            sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch return r.unlisted();
         defer sys.close(fd);
         var buf: [4096]u8 align(8) = undefined;
         var it = sys.DirIter{ .buf = &buf, .fd = fd };
-        while (it.next() catch null) |e| {
+        while (it.next() catch return r.unlisted()) |e| {
             if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
             const child = try std.fs.path.join(r.host.sa, &.{ path, e.name });
             switch (try r.resolve(child)) {
@@ -1007,6 +1027,12 @@ pub const Run = struct {
             }
         };
         return null;
+    }
+
+    fn unlisted(r: *Run) Error {
+        r.host.errno = sys.last_errno;
+        r.host.content = false;
+        return error.Unreadable;
     }
 
     /// Why a directory's entry keeps it: made outside the session and not
@@ -1371,6 +1397,8 @@ pub const Run = struct {
         const g = try r.moved_now.getOrPut(r.a, j);
         if (g.found_existing) return g.value_ptr.*;
         g.value_ptr.* = false;
+        // Not looked at is no answer: the next look asks again.
+        errdefer _ = r.moved_now.remove(j);
         const s = r.p.steps[j];
         const to = try r.nowAt(j, s.path);
         const l = r.onHost(to) catch |e| return notMoved(e);
@@ -1385,13 +1413,10 @@ pub const Run = struct {
         return done;
     }
 
-    /// A path that cannot be looked at (a directory on it is a symlink now):
-    /// the move is not done; its own step says why.
+    /// A directory on the path is a symlink now: the move is not done; its
+    /// own step says why. A path that cannot be looked at: not known.
     fn notMoved(e: Error) Error!bool {
-        return switch (e) {
-            error.Symlink, error.Unreadable => false,
-            else => e,
-        };
+        return if (e == error.Symlink) false else e;
     }
 
     fn onHost(r: *Run, p: []const u8) Error!Look {
@@ -1819,11 +1844,12 @@ pub const Run = struct {
         const s = r.p.steps[it.i];
         r.cleared_ia = false;
         r.act(it.i, s, it.v) catch |e| switch (e) {
-            error.BlobCorrupt, error.BlobMissing, error.TimesRefused, error.ExtInPlace => {
+            error.BlobCorrupt, error.BlobMissing, error.BlobUnread, error.TimesRefused, error.ExtInPlace => {
                 it.out = .skipped;
                 it.why = switch (e) {
                     error.BlobCorrupt => "saved original is corrupted (hash mismatch); nothing written",
                     error.BlobMissing => "saved original is missing",
+                    error.BlobUnread => try std.fmt.allocPrint(r.a, "saved original cannot be read (errno {d})", .{r.blob_errno}),
                     error.ExtInPlace => "not put back from the package archive: other names share the file now (a file from a .deb is never written in place)",
                     else => "the directory is immutable or append-only (not planned to be cleared); its times are kept",
                 };
@@ -1944,20 +1970,31 @@ pub const Run = struct {
 
     /// syncfs every filesystem the steps' directories are on. False (and
     /// `failure`) if one fails: their actions may not be durable, so none
-    /// of them gets its rb_done (a resume finds them done).
+    /// of them gets its rb_done (a resume finds them done). Nor if one of
+    /// the directories cannot be looked at: which filesystem it is on is
+    /// not known. Only one that is gone needs no sync.
     fn syncTargets(r: *Run, items: []const Batch.Item) Error!bool {
         var devs: std.AutoHashMapUnmanaged(u64, void) = .empty;
         for (items) |it| {
+            // No rb_done follows for these, whatever is synced.
+            if (it.out == .skipped or it.out == .failed) continue;
             const s = r.p.steps[it.i];
             const paths = [2]?[]const u8{ s.path, s.from };
             for (paths) |pp| {
                 const p = pp orelse continue;
                 const d = std.fs.path.dirname(p) orelse continue;
                 const z = try r.host.sa.dupeSentinel(u8, d, 0);
-                const fd = sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch continue;
+                const fd = sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch {
+                    if (sys.last_errno == sys.ENOENT) continue;
+                    r.failure = try std.fmt.allocPrint(r.a, "open {s} to sync it: errno {d}", .{ d, sys.last_errno });
+                    return false;
+                };
                 defer sys.close(fd);
                 var stx: sys.Statx = undefined;
-                sys.fstatx(fd, &stx) catch continue;
+                sys.fstatx(fd, &stx) catch {
+                    r.failure = try std.fmt.allocPrint(r.a, "stat {s} to sync it: errno {d}", .{ d, sys.last_errno });
+                    return false;
+                };
                 const dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor;
                 if ((try devs.getOrPut(r.a, dev)).found_existing) continue;
                 sys.syncfs(fd) catch {
@@ -2378,10 +2415,35 @@ pub const Run = struct {
 
     /// The undo blob `sha` exists and has that hash.
     fn checkBlob(r: *Run, sha: []const u8) Error!void {
+        sys.close(try r.checkedBlob(sha));
+    }
+
+    /// The undo blob `sha`, its hash checked, open at its start. One that
+    /// cannot be read is not missing; unattended it is tried again.
+    fn checkedBlob(r: *Run, sha: []const u8) Error!sys.fd_t {
+        while (true) return r.checkedOnce(sha) catch |e| {
+            if (e == error.BlobUnread and r.host.again()) continue;
+            return e;
+        };
+    }
+
+    fn checkedOnce(r: *Run, sha: []const u8) Error!sys.fd_t {
         const blob = try r.openBlob(sha);
-        defer sys.close(blob);
-        const got = live.hashOpen(blob, r.host.buf) orelse return error.BlobMissing;
-        if (!std.mem.eql(u8, &got, sha)) return error.BlobCorrupt;
+        errdefer sys.close(blob);
+        switch (hashpool.hashOpen(blob, r.host.buf)) {
+            .ok => |got| if (!std.mem.eql(u8, &got, sha)) return error.BlobCorrupt,
+            .failed => |e| {
+                r.blob_errno = e;
+                return error.BlobUnread;
+            },
+        }
+        _ = sys.lseek(blob, 0, 0) catch return r.blobUnread();
+        return blob;
+    }
+
+    fn blobUnread(r: *Run) Error {
+        r.blob_errno = sys.last_errno;
+        return error.BlobUnread;
     }
 
     fn restore(r: *Run, i: usize, s: Step, v: Verdict) Error!void {
@@ -2452,12 +2514,9 @@ pub const Run = struct {
         const lg = r.log.?;
         if (r.phase == .temp) return;
         const sha = Value.str(r.m.obj(s.obj).original.?.get("sha256")).?;
-        const blob = try r.openBlob(sha);
+        // Verified before truncating anything (and before logging it).
+        const blob = try r.checkedBlob(sha);
         defer sys.close(blob);
-        // Verify before truncating anything (and before logging it).
-        const got = live.hashOpen(blob, r.host.buf) orelse return error.BlobMissing;
-        if (!std.mem.eql(u8, &got, sha)) return error.BlobCorrupt;
-        _ = sys.lseek(blob, 0, 0) catch return error.BlobMissing;
         if (r.logs()) try lg.mutation(i, s, .write, s.path, .{ .capture = true });
         if (!r.acts()) return;
         r.failpoint(.after_wal, i);
@@ -2475,15 +2534,18 @@ pub const Run = struct {
         for (sha) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.BlobMissing;
         const p = try std.fmt.allocPrintSentinel(r.host.sa, "{s}/undo/{s}/{s}", .{ r.txdir, sha[0..2], sha }, 0);
         return sys.open(p, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch {
+            if (sys.last_errno != sys.ENOENT) return r.blobUnread();
             // A member staged from a kept .deb (D24).
             const q = try std.fmt.allocPrintSentinel(r.host.sa, "{s}/members/{s}", .{ r.txdir, sha }, 0);
-            return sys.open(q, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch error.BlobMissing;
+            return sys.open(q, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch
+                return if (sys.last_errno == sys.ENOENT) error.BlobMissing else r.blobUnread();
         };
     }
 
     fn copy(r: *Run, from: sys.fd_t, to: sys.fd_t, what: []const u8) Error!void {
         while (true) {
-            const n = sys.read(from, r.host.buf) catch return error.BlobMissing;
+            // The file is truncated already: a step that failed, not one skipped.
+            const n = sys.read(from, r.host.buf) catch return r.fail("read the saved original of {s}: errno {d}", .{ what, sys.last_errno });
             if (n == 0) break;
             sys.writeAll(to, r.host.buf[0..n]) catch return r.fail("write {s}: errno {d}", .{ what, sys.last_errno });
         }
@@ -2509,7 +2571,7 @@ pub const Run = struct {
             if (r.test_ext_err == .enospc and r.isExtObj(o)) return r.fail("write temp file: errno {d} (failpoint boot-ext-enospc)", .{28});
             var hs = @import("../sha256.zig").Sha256.init();
             while (true) {
-                const n = sys.read(blob, r.host.buf) catch return error.BlobMissing;
+                const n = sys.read(blob, r.host.buf) catch return r.blobUnread();
                 if (n == 0) break;
                 hs.update(r.host.buf[0..n]);
                 sys.writeAll(fd, r.host.buf[0..n]) catch return r.fail("write temp file: errno {d}", .{sys.last_errno});
@@ -2800,7 +2862,10 @@ pub const Run = struct {
             if (r.boot_changed and isRunConfig(s)) continue;
             if (!(st.tag == .ran or st.tag == .forced or (st.tag == .done and st.why.len == 0))) continue;
             const want = r.m.obj(s.obj).origTimes() orelse continue;
-            const st_now = (r.host.lookup(s.path, false) catch null) orelse {
+            const st_now = (r.host.lookup(s.path, false) catch {
+                try out.append(r.a, .{ .path = s.path, .why = "cannot examine" });
+                continue;
+            }) orelse {
                 try out.append(r.a, .{ .path = s.path, .why = "missing" });
                 continue;
             };
@@ -2814,7 +2879,11 @@ pub const Run = struct {
             if (s.kind != .remove and s.kind != .unlink) continue;
             if (r.boot_changed and isRunConfig(s)) continue;
             if (st.tag != .ran and st.tag != .done and st.tag != .forced) continue;
-            const l = r.look(s.path, false) catch continue;
+            const l = r.look(s.path, false) catch |e| {
+                // (A symlink on the way: the session's name is gone.)
+                if (e != error.Symlink) try out.append(r.a, .{ .path = s.path, .why = "cannot examine" });
+                continue;
+            };
             if (r.holds(l, s.obj)) {
                 try out.append(r.a, .{ .path = s.path, .why = "still there" });
             } else verified += 1;
@@ -3281,7 +3350,12 @@ pub const Log = struct {
             if (sysctlmod.relOf(p) != null) continue;
             var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .final, .path = p };
             var id: ?event.Id = null;
-            e.state = l.host.finalState(p, &id) catch null;
+            e.state = l.host.finalState(p, &id) catch |x| blk: {
+                // Not "nothing is there": said, as at a session's end.
+                // (A symlink on the way: nothing of this rollback is there.)
+                if (x != error.Symlink) e.reason = if (x == error.Unreadable) try std.fmt.allocPrint(l.a, "unreadable: errno {d}", .{l.host.errno}) else "unreadable";
+                break :blk null;
+            };
             e.id = id;
             if (id) |x| try l.noteDev(x, p);
             try l.emit(e, false);
@@ -3393,4 +3467,84 @@ test "overlay: the index answers as a look at every op, random sequences" {
         }
     }
     for (answers) |n| try t.expect(n > 10_000);
+}
+
+/// A path every look at fails with ENAMETOOLONG: an errno that is not
+/// "nothing is there".
+const unlookable: []const u8 = "/" ++ @as([300]u8, @splat('x'));
+
+fn testRun(a: std.mem.Allocator, steps: []Step) !Run {
+    var l = model.TestLog{ .a = a };
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/a\",\"to\":\"/e/b\",\"id\":{s},\"to_before\":null,\"before\":{s},\"after\":null", .{ try l.id(1, "dir"), try l.before(1, "dir", "") }));
+    const m = try model.load(a, model.test_meta, l.buf.items);
+    const start = try a.alloc(?[]const u8, m.objs.items.len);
+    @memset(start, null);
+    return Run.init(a, m, .{ .steps = steps, .left = &.{}, .start = start }, "/nonexistent", .stop, 1 << 20);
+}
+
+test "a directory that cannot be opened or listed is not an empty one" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var r = try testRun(arena.allocator(), &.{});
+    const at = struct {
+        fn f(p: []const u8) Look {
+            return .{ .live = .{ .st = undefined, .path = p } };
+        }
+    }.f;
+    try t.expectError(error.Unreadable, r.foreignEntry(unlookable, at(unlookable)));
+    try t.expectEqual(@as(u16, 36), r.host.errno);
+    try t.expect((try r.foreignEntry("/usr", at("/usr"))) != null);
+}
+
+test "syncTargets: only a directory that is gone needs no sync" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var steps = [_]Step{
+        .{ .kind = .remove, .obj = 0, .path = "/nonexistent-hgt/f", .of = 0, .step = 1 },
+        .{ .kind = .remove, .obj = 0, .path = "/" ++ @as([300]u8, @splat('x')) ++ "/f", .of = 0, .step = 1 },
+    };
+    var r = try testRun(arena.allocator(), &steps);
+    var b = [_]Run.Batch.Item{.{ .i = 0, .v = .ready, .out = .acted }};
+    try t.expect(try r.syncTargets(&b));
+    b[0].i = 1;
+    try t.expect(!try r.syncTargets(&b));
+    try t.expect(std.mem.endsWith(u8, r.failure.?, "errno 36"));
+    // No rb_done follows for it.
+    b[0].out = .skipped;
+    try t.expect(try r.syncTargets(&b));
+}
+
+test "nowAt: a move that cannot be looked at is not one that was not done" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var steps = [_]Step{
+        .{ .kind = .remove, .obj = 0, .path = "/e/b/f", .of = 0, .step = 1 },
+        .{ .kind = .move, .obj = 0, .path = unlookable, .from = "/e/b", .of = 0, .step = 1 },
+    };
+    var r = try testRun(arena.allocator(), &steps);
+    // Asked twice: the failed look is not remembered as an answer.
+    try t.expectError(error.Unreadable, r.nowAt(0, "/e/b/f"));
+    try t.expectError(error.Unreadable, r.nowAt(0, "/e/b/f"));
+}
+
+test "Log.finals: what cannot be looked at is not absent" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r = try testRun(a, &.{});
+    const fd: sys.fd_t = @intCast(std.os.linux.memfd_create("finals", 0));
+    defer sys.close(fd);
+    var stats = @import("../tx/stats.zig").Stats{};
+    var w = writer_mod.Writer{ .fd = fd, .gpa = a, .stats = &stats };
+    var lg = Log{ .a = a, .w = &w, .store = undefined, .host = &r.host, .pid = 1 };
+    try lg.touch(unlookable);
+    try lg.finals(&r);
+    var buf: [4096]u8 = undefined;
+    const ev = buf[0..try sys.pread(fd, &buf, 0)];
+    try t.expect(std.mem.indexOf(u8, ev, "\"reason\":\"unreadable: errno 36\"") != null);
+    try t.expect(std.mem.indexOf(u8, ev, "\"state\":null") != null);
 }

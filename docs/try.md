@@ -472,7 +472,9 @@ The retries have no limit, so the same reason is said once, then every
 5 min of the last word (`deferred`'s mtime) keeps its output back: it is
 dropped when the retry ends with the same reason, and comes out in full
 before the retry's first change or when it ends in any other way. Tested
-by `try-deferred` and `rb-marker-unchanged` leg 3.
+by `try-deferred` and `rb-marker-unchanged` leg 3 (an `end_state` that
+cannot be written; one that cannot be read defers nothing,
+`docs/rollback.md` -> The session's end).
 
 ## Limits
 

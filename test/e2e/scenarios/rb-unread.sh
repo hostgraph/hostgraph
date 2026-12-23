@@ -29,6 +29,12 @@
 #         right after: that is not "not found", which would stand
 #   stop  the same before rollback.sh stops what the session left running:
 #         judged after it, no conflict
+#   dir   a directory the session made that cannot be listed: a conflict,
+#         not an empty one whose removal fails and ends the run; what comes
+#         after it is still done. The binary; rollback.sh skips it
+#   final the paths could not be looked at when the session ended, and
+#         somebody changed one of them later: what the session left is not
+#         known, a conflict, never "unchanged"
 source "$E2E/lib.sh"
 setup rb-unread
 PENDING=/var/lib/hostgraph/pending
@@ -37,7 +43,9 @@ DM=hgt-unread LOOP=
 M=$S/mnt
 CLEANUP_HOOK='pkill -f "^sleep 7431$"; umount "$M" 2> /dev/null; dmsetup remove --retry $DM 2> /dev/null; [ -z "$LOOP" ] || losetup -d "$LOOP"; grep -l "^state_dir=$S/" $PENDING/* 2>/dev/null | xargs -r rm -f'
 truncate -s 64M "$S/img"
-mkfs.ext4 -q -F "$S/img"
+# 4 KiB blocks: with 1 KiB ones a directory's block shares its cached page
+# with blocks the kernel keeps, and is read from there, bad sectors or not.
+mkfs.ext4 -q -F -b 4096 "$S/img"
 LOOP=$(losetup -f --show "$S/img")
 SZ=$(blockdev --getsz "$LOOP")
 # The device's links in /dev/disk are how a filesystem is recognised.
@@ -56,8 +64,8 @@ broken() {
     dmsetup suspend $DM
     printf '%s\n' "0 $p linear $LOOP 0" "$p $l error" "$((p + l)) $((SZ - p - l)) linear $LOOP $((p + l))" | dmsetup load $DM
     dmsetup resume $DM; settle
-    echo 1 > /proc/sys/vm/drop_caches
-    ! cat "$1" > /dev/null 2>&1 || die "$1 can still be read"
+    echo 3 > /proc/sys/vm/drop_caches
+    if [ -d "$1" ]; then ! ls "$1" > /dev/null 2>&1; else ! cat "$1" > /dev/null 2>&1; fi || die "$1 can still be read"
 }
 
 # session NAME: a and b written, the supervisor killed, a broken.
@@ -263,3 +271,48 @@ ln -s loop "$S/loop"
 for f in st_errno unreadable; do sed -n "/^$f() {/,/^}/p" "$STATE/tx/$TX/rollback.sh"; done > "$S/fn"
 LC_ALL=C sh -c '. "$1"; unreadable "$2/loop/x" && ! unreadable "$2/none" && ! unreadable "$1"' sh "$S/fn" "$S" || die "stat: unreadable() takes an error for absent"
 echo "stat: a stat that failed is not an answer"
+
+for W in bin sh; do
+    ended dir$W
+    hg -- sh -c "echo 'b again' > $D/b; mkdir $D/new"
+    TX=$(hg_newtx)
+    if [ $W = sh ]; then run() { sh "$STATE/tx/$TX/rollback.sh" "$@"; }; else run() { rb "$TX" "$@"; }; fi
+    broken "$D/new"
+    if [ $W = bin ]; then
+        rc=0; run > "$S/dir$W.1" 2>&1 || rc=$?
+        cat "$S/dir$W.1"
+        [ $rc = 3 ] && grep -q "$D/new .*cannot examine (errno 5)" "$S/dir$W.1" || die "dir: $W: exit $rc, or the directory is not a conflict"
+    fi
+    rc=0; run --skip-conflicts > "$S/dir$W.2" 2>&1 || rc=$?
+    cat "$S/dir$W.2"
+    heal
+    [ $rc = 4 ] || die "dir: $W: exit $rc, want 4"
+    [ "$(cat "$D/b")" = "b session" ] || die "dir: $W: what comes after the directory was not done"
+    [ -d "$D/new" ] || die "dir: $W: removed"
+    rc=0; rb "$TX" > "$S/dir$W.3" 2>&1 || rc=$?
+    [ $rc = 0 ] && [ ! -e "$D/new" ] || { cat "$S/dir$W.3"; die "dir: $W: readable again: exit $rc"; }
+    echo "dir: $W: not listed is not empty"
+done
+
+D=$M/final; STATE=$S/state/final; export STATE
+mkdir -p "$D"; echo "a before" > "$D/a"; echo "b before" > "$D/b"
+"$HG_BIN" trace --state-dir "$STATE" -- sh -c "echo 'a session' > $D/a; echo 'b session' > $D/b; sleep 5" > "$S/final.trace" 2>&1 &
+sup=$!
+tn=0; until [ "$(cat "$D/b")" = "b session" ]; do tn=$((tn + 1)); [ $tn -lt 100 ] || die "final: no session"; sleep 0.1; done
+broken "$D"
+wait $sup || true
+heal
+TX=$(hg_newtx)
+grep '"op":"final"' "$STATE/tx/$TX/events.jsonl" | grep -q '"reason":"unreadable: errno 5"' || die "final: the session's end could look at everything"
+echo "somebody's" >> "$D/a"
+for W in bin sh; do
+    if [ $W = sh ]; then run() { sh "$STATE/tx/$TX/rollback.sh" "$@"; }; else run() { rb "$TX" "$@"; }; fi
+    rc=0; run > "$S/final.$W" 2>&1 || rc=$?
+    cat "$S/final.$W"
+    grep -q "somebody's" "$D/a" || die "final: $W: somebody's change was overwritten without a word"
+    [ $rc = 3 ] && grep -q "$D/a .*not judged: it could not be read when the session ended" "$S/final.$W" || die "final: $W: exit $rc, or not said why"
+done
+rc=0; rb "$TX" --force > "$S/final.2" 2>&1 || rc=$?
+[ $rc = 0 ] || { cat "$S/final.2"; die "final: --force: exit $rc"; }
+back final
+echo "final: not looked at, at the end, is not unchanged"

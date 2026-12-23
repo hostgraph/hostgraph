@@ -439,7 +439,9 @@ const Reducer = struct {
             const ob = x.m.obj(s.obj);
             const many = s.kind != .restore and ob.id != null and std.mem.eql(u8, ob.kind, "file") and (if (ob.original) |b| Value.int(b.get("nlink")) orelse 1 else 1) > 1;
             if (x.content_open[s.obj] and !many) continue;
-            const p = try r.nowAt(i, s.path);
+            // Not looked at: no line, as below: it is judged by what the
+            // session left, which it is not (a conflict).
+            const p = r.nowAt(i, s.path) catch |e| if (e == error.Unreadable) continue else return e;
             var id: ?event.Id = null;
             const st = r.host.finalState(p, &id) catch continue orelse continue;
             if (std.mem.eql(u8, x.m.obj(s.obj).kind, "dir")) continue; // above

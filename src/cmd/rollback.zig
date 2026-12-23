@@ -705,6 +705,13 @@ const EndJudge = struct {
     zone: *const tz.Zone,
     /// The directory times an unfinished alpha.1 rollback decided.
     alpha_times: ?Value = null,
+    /// An earlier run of this rollback acted without the file (why): this
+    /// one goes on the same way, or it would take that run's changes for
+    /// somebody's after the session.
+    without: ?[]const u8 = null,
+    /// Run unattended, or a person's run that goes on with (or stands
+    /// for) an unattended one: its policy, whoever started it.
+    unattended: bool = false,
 
     objects: usize = 0,
     /// Out of time: of how many.
@@ -721,7 +728,15 @@ const EndJudge = struct {
         const r = j.r;
         const m = r.m;
         const t0 = tsNs(sys.clockMonotonic());
-        var f = try endstate.read(a, j.txdir);
+        var f = while (true) {
+            break endstate.read(a, j.txdir) catch |e| {
+                if (!j.unattended or (e != error.Unreadable and e != error.Malformed)) return e;
+                const why = if (e == error.Malformed) "damaged" else own.errnoText(a);
+                if (if (own.unattended) own.again() else r.host.again()) continue;
+                return j.goWithout(try std.fmt.allocPrint(j.a, "{s}/" ++ endstate.NAME ++ " cannot be read: {s}", .{ j.txdir, why }));
+            };
+        };
+        if (j.without) |why| return j.goWithout(why);
         var bb: [64]u8 = undefined;
         const boot = try a.dupe(u8, bootId(&bb));
         const clk = endstate.Clock{ .rt = tsNs(sys.clockRealtime()), .bt = tsNs(sys.clockBoottime()), .boot = boot };
@@ -812,6 +827,30 @@ const EndJudge = struct {
         r.judged = j.objects;
         r.judged_ms = j.ms;
         m.endstate_note = try j.note(all);
+    }
+
+    /// Unattended and the file cannot be read: nothing is judged and
+    /// nothing written to it. A session with `final` events that left
+    /// nothing running: the file can hold only directory times (what the
+    /// supervisor adds needs L, what a rollback adds a missing `final`),
+    /// so the objects go by those events. Else what it left is not known.
+    fn goWithout(j: *EndJudge, why: []const u8) !void {
+        const r = j.r;
+        const m = r.m;
+        const mine = m.range.after == null and m.range.until == null and m.from == null;
+        const all = if (mine) m else try model.load(j.gpa, j.meta, j.events);
+        defer if (!mine) all.deinit();
+        r.end_unread = why;
+        r.end_unknown = !all.has_final or all.left != null;
+        // Before the stop: whatever is found is judged again after it.
+        if (j.lo != null and !j.stop_failed) {
+            const run_ = try j.a.alloc(bool, m.objs.items.len);
+            @memset(run_, true);
+            const since = try j.a.alloc(bool, m.objs.items.len);
+            @memset(since, false);
+            r.running = run_;
+            r.changed_since = since;
+        }
     }
 
     /// Before the stop: what may still change, and what did since the last
@@ -1207,8 +1246,8 @@ fn badOwn(a: std.mem.Allocator, state_dir: []const u8, id: []const u8, its_rollb
     if (its_rollback) {
         names.appendSlice(a, &.{ "events.jsonl", from_mod.NAME }) catch return oom;
     } else {
-        // Not `end_state`: the script needs it as much. Where it is read, a
-        // run stops before its first change, unattended to run again.
+        // Not `end_state`: the script needs it as much. EndJudge reads it:
+        // by hand the run stops, unattended it goes on without it.
         names.appendSlice(a, &.{@import("../try/watch.zig").END_SNAPSHOTS}) catch return oom;
         for ([_][]const u8{ "", "net/" }) |sub| {
             const dz = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, sub }, 0) catch return oom;
@@ -2026,7 +2065,10 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         } else sys.stderrPrint("hostgraph: rollback of {s} refused: {s}\n", .{ id, why });
         return EXIT_USAGE;
     }
-    var r = exec.Run.init(a, m, p, txdir, o.mode, maxHash(m)) catch return EXIT_ERROR;
+    var r = exec.Run.init(a, m, p, txdir, o.mode, maxHash(m)) catch |e| {
+        if (e == error.Unreadable) sys.stderrPrint("hostgraph: cannot read /proc/self/mountinfo (errno {d}); nothing was changed\n", .{sys.last_errno});
+        return EXIT_ERROR;
+    };
     r.zone = view.loadZone(a, envp);
     // Packages: what changed (from the saved status files), the paths of
     // the changed packages (one unit with the database), and the .debs.
@@ -2094,6 +2136,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     var np = netrb.prepare(a, m, txdir, ev_bytes, if (o.unattended != null) .force else o.mode, earlier_ev, o.boot != .none, running);
     // Kernel parameters: what the range wrote, and changes outside it.
     var sp = sysctlrb.prepare(a, m, txdir, running);
+    var without: ?[]const u8 = null;
     if (unfinished) |u| {
         // A resumed rollback keeps the conflict choice it started with,
         // unless this run names one.
@@ -2101,7 +2144,11 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
             o.mode = md;
         };
         r.mode = o.mode;
-        if (!m.has_final) {
+        // Only a run that acted has changed what this one would judge.
+        if (u.meta.get("end_state")) |x| if (Value.str(x.get("unread"))) |w| {
+            if (endstate.holdsAction(a, earlier_ev)) without = w;
+        };
+        if (!m.has_final and without == null) {
             const f = endstate.read(a, txdir) catch endstate.File{ .e = .{ .case = .last_event, .rt_ns = 1, .bt_ns = 0, .boot = "" } }; // said below
             if (f.e == null) {
                 if (noRecordWhy(a, o, id, u, earlier_ev)) |why| return refuse("{s}", .{why});
@@ -2143,15 +2190,15 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         .record = !o.dry_run,
         .zone = r.zone,
         .alpha_times = if (started) unfinished.?.meta.get("dir_times") else null,
+        .without = without,
+        .unattended = own.unattended or o.unattended != null,
     };
     // The early part's deadline counts here too, and unattended a file
     // that cannot be read is tried again before it is a conflict.
     r.deadline_ns = o.deadline_ns;
     r.test_judge_left = o.test_early_judged;
     // (At boot a rollback a person started has no reason of `unattended`.)
-    if (own.unattended or o.unattended != null) r.host.retry_ms = RETRY_MS;
-    // At boot nobody runs it again in 10 s, as the watcher does.
-    if (o.boot != .none) while (own.readThrough(a, std.fmt.allocPrint(a, "{s}/" ++ endstate.NAME, .{txdir}) catch return EXIT_ERROR) == .err and own.again()) {};
+    if (ej.unattended) r.host.retry_ms = RETRY_MS;
     var seen = @import("../rollback/hashpool.zig").Seen{};
     r.host.seen = &seen;
     ej.run() catch |e| {
@@ -2166,6 +2213,15 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         sys.stderrPrint("hostgraph: {s}/" ++ endstate.NAME ++ " cannot be {s} (errno {d}): what the session left, which every step is judged by; nothing was changed\n", .{ txdir, what, sys.last_errno });
         return EXIT_ERROR;
     };
+    if (r.end_unread) |why| {
+        if (o.boot == .early) {
+            out(std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: {s}; left to {s}\n", .{ control.shortId(id), why, LATE_UNIT }) catch "");
+            return EXIT_ERROR;
+        }
+        (if (o.json) &errOut else &out)(std.fmt.allocPrint(a, "  {s}: {s}; directory times are kept; nothing is written to it\n", .{
+            why, if (r.end_unknown) "what the session left is not known (an object that is not its original is a conflict)" else "judged by the session's final events",
+        }) catch "");
+    }
     if (ej.stop_failed) lo = null;
     // Unattended, dpkg or apt running outside the session: the package
     // part is left (D17), not a refusal.
@@ -3160,6 +3216,8 @@ const MetaW = struct {
     /// it took.
     judged: usize = 0,
     judged_ms: u64 = 0,
+    /// The file could not be read and this rollback went on without it.
+    end_unread: ?[]const u8 = null,
     /// Unattended (D17): `unattended: {reason, at, accounts}`; `at` stays
     /// the first run's.
     unattended: ?unattended.Reason = null,
@@ -3293,11 +3351,12 @@ const MetaW = struct {
             }
             try w.endObject();
         }
-        if (mw.judged > 0) {
+        if (mw.judged > 0 or mw.end_unread != null) {
             try w.key("end_state");
             try w.beginObject();
             try w.fieldInt("judged", mw.judged);
             try w.fieldInt("ms", mw.judged_ms);
+            if (mw.end_unread) |x| try w.fieldStr("unread", x);
             try w.endObject();
         }
         if (mw.end) |e| try w.fieldStr("end", json.formatTs(&tb, e.sec, e.nsec)) else try w.fieldNull("end");
@@ -3555,7 +3614,8 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         if (sys.readFile("/etc/passwd", pw)) |b| mw.user_name = userinfo.nameForUid(b, sys.geteuid()) else |_| {}
     } else |_| {}
     // Which E this rollback judged by (the session's `end_state`).
-    mw.session_end_case = if (m.has_final) .finals else if (r.end_rec) |e| e.case else .last_event;
+    mw.end_unread = r.end_unread;
+    mw.session_end_case = if (r.end_unknown) null else if (m.has_final) .finals else if (r.end_rec) |e| e.case else .last_event;
     mw.session_end = r.end_rec;
     mw.judged = r.judged;
     mw.judged_ms = r.judged_ms;
@@ -3743,7 +3803,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         .failed => sum.failed += 1,
         .todo => {},
     };
-    if (code == EXIT_OK and (sum.skipped > 0 or mism.items.len > 0 or !pkg_ok or !up.ok or !sp.ok or netrb.exceptions(np))) code = EXIT_INCOMPLETE;
+    if (code == EXIT_OK and (sum.skipped > 0 or mism.items.len > 0 or !pkg_ok or !up.ok or !sp.ok or netrb.exceptions(np) or r.end_unknown)) code = EXIT_INCOMPLETE;
     mw.summary = sum;
     mw.plan = p;
     mw.step_status = r.status;

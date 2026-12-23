@@ -145,9 +145,19 @@ pub const Host = struct {
         return true;
     }
 
-    pub fn init(a: std.mem.Allocator, max_hash: u64) !Host {
-        const mi = try a.alloc(u8, 1 << 20);
-        return .{ .a = a, .sa = a, .mountinfo = sys.readFile("/proc/self/mountinfo", mi) catch "", .buf = try a.alloc(u8, 1 << 20), .max_hash = max_hash };
+    /// error.Unreadable: without the mounts no recorded object is
+    /// recognised, all of them would be "another file".
+    pub fn init(a: std.mem.Allocator, max_hash: u64) Error!Host {
+        const buf = try a.alloc(u8, 1 << 20);
+        const fd = sys.open("/proc/self/mountinfo", sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return error.Unreadable;
+        defer sys.close(fd);
+        var mi: std.ArrayList(u8) = .empty;
+        while (true) {
+            const n = sys.read(fd, buf) catch return error.Unreadable;
+            if (n == 0) break;
+            try mi.appendSlice(a, buf[0..n]);
+        }
+        return .{ .a = a, .sa = a, .mountinfo = mi.items, .buf = buf, .max_hash = max_hash };
     }
 
     /// O_PATH fd of `path` (never following a symlink), or null if absent.
@@ -308,7 +318,9 @@ pub const Host = struct {
             },
             .symlink => {
                 var lb: [4096]u8 = undefined;
-                b.link = if (sys.readlinkat(fd, "", &lb)) |l| try h.sa.dupe(u8, l) else |_| null;
+                if (sys.readlinkat(fd, "", &lb)) |l| {
+                    b.link = try h.sa.dupe(u8, l);
+                } else |_| uncaptured.* = try std.fmt.allocPrint(h.sa, "unreadable: errno {d}", .{sys.last_errno});
             },
             .blk, .chr => uncaptured.* = "device node",
             else => {},
@@ -321,7 +333,10 @@ pub const Host = struct {
         const fd = try h.openPath(path) orelse return null;
         defer sys.close(fd);
         var stx: sys.Statx = undefined;
-        sys.fstatx(fd, &stx) catch return error.Unreadable;
+        sys.fstatx(fd, &stx) catch {
+            h.errno = sys.last_errno;
+            return error.Unreadable;
+        };
         const k = event.kindFromMode(stx.mode);
         var b = event.Before{ .kind = k, .mode = stx.mode & 0o7777, .uid = stx.uid, .gid = stx.gid, .size = stx.size, .nlink = stx.nlink, .ino = stx.ino };
         id.* = meta.idOfFd(fd, &stx);

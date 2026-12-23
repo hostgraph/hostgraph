@@ -394,6 +394,8 @@ pub fn append(a: std.mem.Allocator, txdir: []const u8, lines: []const u8) !File 
     defer sys.close(fd);
     try sys.flock(fd, sys.LOCK_EX);
     const have = try readFd(a, fd);
+    // Nothing is added to a file that says something not understood.
+    _ = try parse(a, have);
     var o: std.ArrayList(u8) = .empty;
     if (have.len == 0) try o.appendSlice(a, "v=1\n") else if (have[have.len - 1] != '\n') try o.append(a, '\n');
     try o.appendSlice(a, lines);

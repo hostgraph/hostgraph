@@ -936,7 +936,8 @@ resume; `docs/try.md` -> How late a deadline rollback can be).
 ignores them and judges the session by its end E (`docs/rollback.md` ->
 The session's end), recorded in its `end_state` (see The session's end
 state). The rollback's meta.json says which E it judged by:
-`session_end: {case, at, boot}` (`case` also `finals`).
+`session_end: {case, at, boot}` (`case` also `finals`; absent when
+`end_state.unread` says that neither tells what the session left).
 
 `hostgraph rollback TX` is itself a transaction (phase 2, D3) in the same
 state dir, with the same files (`debs/` and `members/` included, D24),
@@ -1036,8 +1037,9 @@ changed something again after both reboots); `boot` this run's boot,
 (`false` while the rollback has only stopped what its session left
 running: phase 3 step 3, below; else absent), `end_state` (the objects this
 run judged into the session's `end_state`: `judged`, how many, and `ms`,
-how long that took; kept by a resume; absent when every object had its
-line), and `clock` as in a session.
+how long that took; kept by a resume; `unread`: the file could not be
+read and this rollback went on without it, the file and why; absent when
+every object had its line), and `clock` as in a session.
 
 ### The session's end state
 

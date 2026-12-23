@@ -939,8 +939,28 @@ again for 30 s, then:
   goes on with `--pending`: the pending marker's, or the session's own
   under a new marker. The early boot part leaves that to the late one. No
   script (a crashed session): a person is needed, exit 2.
-- **The session's `end_state`**: the script needs it as much, so nothing is
-  handed over: deferred (exit 5), nothing changed, run again.
+- **The session's `end_state`** (a line that does not parse counts as
+  unreadable): the script needs it as much, so nothing is handed over. The
+  early boot part leaves it to the late one; else the binary goes on
+  without the file: a host locked out must not stay so for as long as it is
+  bad, and access objects and the network are forced whatever it says.
+  Nothing is judged anew and nothing is written to it. Directory times are
+  kept, and the report says why.
+  - The session has `final` events and left nothing running: the file can
+    hold only directory times then (what the supervisor adds to it needs L,
+    what a rollback adds a missing `final`). The objects go by the `final`
+    events.
+  - Else what the session left is not known: an object that is not its
+    original is a conflict in this run (access objects forced, the rest
+    skipped). Exit 4.
+
+  The rollback's `meta.json` says so (`end_state.unread`), and a resume of
+  one that has acted goes on the same way, also when the file can be read
+  again: judged then, that run's own changes would be somebody's after the
+  session. By hand: refused (exit 1), also a dry run; a person's run that goes
+  on with an unattended rollback, or stands for a `try`'s, is unattended
+  here too. `rollback.sh` stops
+  (Known gaps).
 - **Boot marks**: `early` or `files_done`: no early part, the late one does
   everything. `stepped`: this boot changed something. `rebooted`: as many
   reboots as there may be, so none more (`needs_person`, `limit`).
@@ -950,7 +970,7 @@ again for 30 s, then:
   in the default state dir. That, or the list of `pending/`, unreadable: an
   error of the unit (exit 1).
 
-Tested by `rb-own-files`; a `try`'s files: `docs/try.md`.
+Tested by `rb-own-files`, `rb-end-unread`; a `try`'s files: `docs/try.md`.
 
 ### A pending run that stops
 

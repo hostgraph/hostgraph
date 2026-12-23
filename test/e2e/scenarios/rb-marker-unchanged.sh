@@ -10,8 +10,10 @@
 #      cause gone, `rollback` goes on with the same rollback
 #   2  a session with `final` events, the marker cannot be written again:
 #      the same
-#   3  as 1, unattended: nobody runs it again: deferred (exit 5, why in
-#      `deferred`), the marker stays, the next run finishes it
+#   3  unattended, the end state can be read but not written (chattr +i;
+#      one that cannot be read does not stop it: rb-end-unread): nobody
+#      runs it again: deferred (exit 5, why in `deferred`), the marker
+#      stays, the next run finishes it
 #   4  a rollback killed after its first change, then as 2: something was
 #      changed: the marker stays, `recover` finishes it
 #   5  a rollback killed after the stop, the next run stops on a conflict:
@@ -19,7 +21,7 @@
 source "$E2E/lib.sh"
 setup rb-marker-unchanged
 PENDING=/var/lib/hostgraph/pending
-CLEANUP_HOOK='pkill -f "^python3 $S/left.py" 2>/dev/null; rmdir $PENDING/.*.tmp 2>/dev/null; grep -l "^state_dir=$S/" $PENDING/* 2>/dev/null | xargs -r rm -f'
+CLEANUP_HOOK='chattr -i "$S"/state/*/tx/*/end_state 2> /dev/null; pkill -f "^python3 $S/left.py" 2>/dev/null; rmdir $PENDING/.*.tmp 2>/dev/null; grep -l "^state_dir=$S/" $PENDING/* 2>/dev/null | xargs -r rm -f'
 bad() { echo "BAD: $*"; echo "$*" >> "$S/bad"; }
 # What the session leaves running: it takes 2 s to end on SIGTERM.
 cat > "$S/left.py" <<'EOF'
@@ -50,7 +52,7 @@ session() {
     [ "$2" = F ] || { sleep 1; kill -9 $SUP; wait $SUP 2> /dev/null || true; }
 }
 marker() { grep -lx "rolls_back=$TX" $PENDING/* 2> /dev/null | head -n 1 || true; }
-# run record|marker OPTS...: the rollback, its temp file blocked while it
+# run record|fixed|marker OPTS...: the rollback, its temp file blocked while it
 # stops the leftover; BLOCK is what stands there, RID the rollback.
 run() {
     local what=$1 i=0 pid; shift
@@ -61,21 +63,24 @@ run() {
     done
     RID=${M##*/}
     BLOCK=$STATE/tx/$TX/end_state
-    [ "$what" = record ] || BLOCK=$PENDING/.$RID.tmp
-    if [ -e "$BLOCK" ]; then
+    [ "$what" != marker ] || BLOCK=$PENDING/.$RID.tmp
+    if [ "$what" = fixed ]; then
+        i=0; until [ -s "$BLOCK" ]; do i=$((i + 1)); [ $i -lt 100 ] || die "$L: no end_state during the stop"; sleep 0.02; done
+        chattr +i "$BLOCK" || skip "no chattr +i on this filesystem"
+    elif [ -e "$BLOCK" ]; then
         # Written before the stop: only what the stop cannot change.
         sed "s/^/$L: before the stop: /" "$BLOCK"
         ! grep -v "^v=1$\||c|left|\||c|last|" "$BLOCK" || bad "$L: judged before the stop"
         mv "$BLOCK" "$D/had"
     fi
-    mkdir "$BLOCK"
+    [ "$what" = fixed ] || mkdir "$BLOCK"
     rc=0; wait $pid || rc=$?
     sed "s/^/$L: /" "$D/run.out"
     [ "$(cat "$D/t/a.conf" "$D/t/b.conf")" = "session
 session" ] || die "$L: something was changed"
 }
 finish() { # CMD...: with the cause gone, the same rollback finishes
-    rmdir "$BLOCK"
+    if [ -d "$BLOCK" ]; then rmdir "$BLOCK"; else chattr -i "$BLOCK"; fi
     [ ! -e "$D/had" ] || mv "$D/had" "$BLOCK"
     rc=0; "$@" > "$D/again.out" 2>&1 || rc=$?
     sed "s/^/$L: /" "$D/again.out"
@@ -100,7 +105,7 @@ for x in "1 K record" "2 F marker"; do
 done
 
 session 3 K
-run record --unattended expired
+run fixed --unattended expired
 [ $rc = 5 ] || bad "3: exit $rc, want 5 (deferred)"
 grep -q "end_state" "$STATE/tx/$TX/deferred" 2> /dev/null || bad "3: \`deferred\` does not say why"
 [ -n "$(marker)" ] || bad "3: the marker is gone: a machine error drops the rollback"

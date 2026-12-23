@@ -766,6 +766,10 @@ final_differs() {
 			E_KIND=$FK E_MODE=$FMODE E_UID=$FUID E_GID=$FGID E_SHA=$FSHA E_SIZE=$FSIZE E_LINK=$FLINK
 			E_XAR=0 E_XA= E_XAU= E_XAH=$FXAH E_FLR=$FFLR E_FL=$FFL E_PROJ=$FPROJ E_MTS=$FMTS
 		else
+			if [ -n "$FNR" ]; then
+				WHY="not judged: it could not be read when the session ended ($FNR), so what the session left is not known"
+				return 0
+			fi
 			[ "$HAS_FINAL" = 1 ] && return 1
 			# A dry run stops nothing: what a process of the session may
 			# still write counts as the session's, as after the stop.
@@ -2733,8 +2737,15 @@ act_remove() {
 	_ae_d=$DIR
 	keep_dir "$_ae_d"
 	clear_ia "$P"
-	if [ "$K" = remove ] && [ "$_ae_k" = dir ]; then rmdir -- "$P"; else rm -f -- "$P"; fi ||
-		{ ACT_ERR="remove $P: failed"; return 1; }
+	if [ "$K" = remove ] && [ "$_ae_k" = dir ]; then
+		rmdir -- "$P" && return 0
+		# One that cannot be listed looked empty (foreign_entry): left as
+		# it is, and the rest goes on.
+		ls -A -- "$P" > /dev/null 2>&1 || { ACT_ERR="cannot examine (the directory cannot be listed); kept"; return 2; }
+		ACT_ERR="remove $P: failed"
+		return 1
+	fi
+	rm -f -- "$P" || { ACT_ERR="remove $P: failed"; return 1; }
 }
 act_unlink() { act_remove "$@"; }
 

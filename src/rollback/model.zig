@@ -124,6 +124,9 @@ pub const Obj = struct {
     final: ?Value = null,
     final_path: ?[]const u8 = null,
     final_seen: bool = false,
+    /// Its path could not be looked at when the session ended (why): what
+    /// the session left is not known (`final` is null).
+    final_unread: ?[]const u8 = null,
     /// The `final` event found another object at the name (somebody
     /// replaced it, with no event of the session): theirs.
     final_other: bool = false,
@@ -1246,6 +1249,9 @@ const Replay = struct {
                     if (st != .null) {
                         o.final = try m.own(st);
                         o.final_path = p;
+                        o.final_unread = null;
+                    } else if (e.str("reason")) |why| {
+                        if (o.final == null) o.final_unread = try m.once(why);
                     }
                     if (key) |k| if (o.id) |id| {
                         o.final_other = !std.mem.eql(u8, k, id);
@@ -1418,6 +1424,7 @@ const Replay = struct {
             }
             const o = m.obj(i.?);
             o.final = st;
+            o.final_unread = null;
             o.final_other = false;
             o.final_path = p;
             o.final_seen = true;
@@ -1429,6 +1436,7 @@ const Replay = struct {
             if (covered.contains(i)) continue;
             const o = m.obj(i);
             o.final = null;
+            o.final_unread = null;
             o.final_path = null;
             o.final_seen = true;
             o.final_of = rid_in;

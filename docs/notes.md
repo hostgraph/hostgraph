@@ -4549,6 +4549,7 @@ waits for a disk or a lock, is resumable.
 ### Hostgraph's own files that cannot be read
 
 Built (`src/own.zig`, `src/pending.zig`; `try-unread-*`, `rb-own-files`,
+`rb-end-unread`,
 `rb-external` 4b). **Rule** (the maintainer's): only `ENOENT` means absent. Damaged content
 and a directory that cannot be listed are errors like a failed read. By
 hand: stop, name the file and the errno. Unattended: a file of *another*
@@ -4567,7 +4568,7 @@ backstop or `rollback --unattended`.
 | another transaction's `meta.json`, `events.jsonl` | rollback: earlier rollbacks, later transactions that changed the same objects, running sessions | whose change an object's state is; whether a session still runs | stop | goes on: the objects it might have touched are conflicts (access objects forced, the rest skipped), the file named. A running session is seen by its cgroup. If its pending marker names this session it is this session's own rollback: next row but one | yes |
 | the same, at a session's end | the risk zone's `external` events (`concurrentPaths`) | whether an outside change belongs to the other transaction | - | no rollback: the change is recorded and not attributed, so never restored; the reason in the event | yes |
 | this session's `meta.json`, `events.jsonl`, the snapshots (units, kernel parameters, network), `end_snapshots` | rollback, dry run, `--script` | the plan | stop | again for 30 s, then the script; none: `needs_person` | yes |
-| this session's `end_state` | rollback, rollback.sh | what is the session's | stop | not the script, which needs it as much and would end with `needs_person`: deferred (exit 5), run again every 10 s, the marker stays; at boot again for 30 s first | the older rule (errors unattended are retried) |
+| this session's `end_state` | rollback, rollback.sh | what is the session's | stop | damaged counts as unreadable. Again for 30 s (the early part leaves it to the late one), then the binary goes on without it: nothing judged anew, nothing written to it. `final` events and nothing left running: by those events, directory times kept, said. Else what the session left is not known: an object that is not its original is a conflict (access objects and the network forced, the rest skipped), the file named, exit 4 | decided |
 | its own rollback's `meta.json`, `events.jsonl`, `from.jsonl` | a resume, `recover` | what is done, the conflict choice, whether it finished | stop | as above. The script takes the marker's word that this rollback is pending when it cannot read the `meta.json` either | yes |
 | the list of `tx/` | finding this session's own rollbacks | whether there is one to go on from | stop | as above | yes |
 | `completed` | `list`, a resume | that a script finished the rollback | said | present is enough: finished, its exit code unknown, said | yes |
@@ -4650,6 +4651,45 @@ scenarios):
   sometimes killed before the session's last command was logged, so the
   change stood at the log's end and was rightly a conflict.
 
+### Looks the rollback swallowed
+
+One pass over every `catch null`, `catch continue`, `catch return` (and
+`catch ""`, `catch 0`, `orelse`) of `exec.zig`, `live.zig`, `endstate.zig`
+and `from.zig`. A look that fails was an answer in these, and it decided
+something; fixed together:
+
+| Where | A failed look was | What it led to | Now |
+|---|---|---|---|
+| `foreignEntry` | an empty directory | `rmdir` fails, a failed step ends the run, the rest stays undone (`rollback.sh`: the same) | a conflict on that directory, the rest runs; `rollback.sh` skips it (`rb-unread` dir) |
+| `syncTargets` | nothing to sync | `rb_done` for an action that may not be durable | the run stops as for a failed `syncfs`; only `ENOENT` is skipped (unit test) |
+| `notMoved` (`nowAt`) | the move was not done | a file an earlier run left out, now elsewhere, counted as removed: "already done" | a conflict; the failed look is not remembered (unit test) |
+| a session's `final` with a `reason` (`vsFinal`) | as the session left it | somebody's later change overwritten without a word | a conflict, "could not be read when the session ended"; `rollback.sh` too (`rb-unread` final) |
+| `Log.finals` | absent | the same for a rollback of this rollback | the `final` has the `reason` (unit test) |
+| `openBlob`, `checkBlob`, `writeOriginal` | "saved original is missing" | not tried again unattended, and the wrong word | "cannot be read (errno N)", tried again (`rb-blob`) |
+| `copy` (a file restored in place) | the same, after the file was truncated | half a file, reported as skipped | a failed step |
+| `Host.init`: `/proc/self/mountinfo` | no mounts | no recorded object recognised: all of them "another file" | refused before anything is changed (no test) |
+| `snapshot`: a link's target | a link without a target | an original lost without saying so | `uncaptured` (no test) |
+| `verify`: a removed name, a directory's times | verified; "missing" | "rolled back" for what was not checked | a mismatch, "cannot examine", exit 4 (no test) |
+
+These decide nothing, or decide for the safe side, and stay:
+
+| Where | Why it may stay |
+|---|---|
+| `sameContent` (two looks) | the conflict it could have lifted stays |
+| `evaluateStep`, `evaluateBlind`, `Batch.inode` | the step itself looks and is the conflict |
+| `linkSource`, `siblingSource` | a copy instead of a hard link, and the report says so (`linkNotes`) |
+| `linkNotes`, `noteGone`, `originalContent`, `decideNotes`, `tick` | text of the report only; `decideNotes`: a file moved back whose content cannot be read has no "changed after the session" note |
+| `keptTimes`, `dirTimes`, `Log.parentTimes` | a directory's times stay changed, and nothing says so (times only) |
+| `setXattrs` (`llistxattr`), `setFlags`, `getFsx` | `verify` compares them and reports the difference |
+| `clearIA`, `iaOf` | the action after it fails with its own errno |
+| `finalState`: the content's hash; `Judge.one`: xattrs, flags | recorded without them, so a later run compares size and mtime, or not the xattrs |
+| `stateOf`: a link's target, xattrs, flags | they then differ from every record: a conflict |
+| `desc` (`fsmap.describe`) | only out of memory; on btrfs a subvolume id that cannot be read makes the object "another file" (kept) |
+| `endState`, `from.zig` `finalLines` | no line: judged by what the session left, a conflict |
+| `Log.idOf` | "absent right after it was created": not proven, never removed |
+| `endstate.zig` `find`, `changedSinceLast`, `supervisorLines` | a symlink on the way is an answer; "it may have"; no line, a rollback judges it |
+| `holdsAction`, `from.zig` `J.parse` | logs checked for damage before; a torn last line was not durable |
+
 ### The runs that close step 7 (phase 3)
 
 The matrix at 09fdb80, the first green one since e5c688e:
@@ -4695,9 +4735,23 @@ Not run: `CRASH_TO=1`, `CRASH_MAXCOPY`.
 ## Known gaps
 
 **"Could not look" counts as "is not there"**: gone from capture (one
-rule, `docs/events.md` -> When the supervisor cannot look) and from the
+rule, `docs/events.md` -> When the supervisor cannot look), from the
 judging of objects (no line in `end_state` after a failed read, a conflict
-in that run); open:
+in that run) and from the rollback's steps (one pass over `exec.zig`,
+`live.zig`, `endstate.zig`, `from.zig`: "Looks the rollback swallowed"
+below); open:
+
+- A session with `final` events that left processes running (L): what
+  counts as the session's although changed after its last event is not
+  listed in the rollback's report ("counted as the session's, though
+  changed after ..."). `plan.zig` prints that note only for a session
+  without `final` events. `rollback.sh` prints it. Text only: what is
+  done is the same.
+- A directory's times that cannot be put back because the directory
+  cannot be looked at stay changed, and nothing says so.
+- `rollback.sh` with this session's `end_state` unreadable stops
+  (`needs_person` at boot). It takes two faults: that file and no usable
+  binary.
 
 - Links on the way: a symbolic link that leads to `/proc/self/...` (a log
   file linked to `/dev/stdout`) is resolved with the supervisor's own

@@ -637,6 +637,10 @@ test/
   bench/risk-zone.sh    # risk-zone pre-copy cost: manifest, blobs, tar, rescan (step 14)
   goal/lockout.sh       # the 2b lockout Goal over SSH from the driver (cuts SSH: agreed time only;
                         #   REHEARSAL=1 cuts nothing)
+  goal/try-lockout.sh   # the 3a Goal over SSH from the driver, one run per call (expire, confirm, reboot,
+                        #   silent; cuts SSH: agreed time, GO="ALIAS RUN"; REHEARSAL=1 cuts nothing)
+  goal/healnet.sh       # its safety net on the machine: persistent timers, a power cycle keeps them
+  goal/noipv6.sh        # the no-IPv6 boot (Q3): `show` prints the diff of grub.cfg, `run` needs its go
   goal/apache2.sh       # the 2b Goal on a test machine, as root: apt-get install apache2 in a
                         #   session, its rollback, fingerprint/process/port checks, duration
   bench/sync-reasons.py   # why a transaction's events were synced (used by apt-install.sh)

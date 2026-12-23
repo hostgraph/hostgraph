@@ -2,8 +2,9 @@
 
 ## Phase
 
-Phase 3: steps 1–6 are done and accepted. Step 7 (crash tests) has run in
-full on the four targets, green, and waits for the maintainer's review.
+Phase 3: steps 1–6 are done and accepted. Step 7's runs are accepted; it
+closes with the four points of the maintainer's review of it (Half-done).
+Step 8 is prepared, none of it has run.
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -20,7 +21,15 @@ where it is. This clone has no remote: never add one or push.
 - **An object that cannot be read when it is judged** gets no line in
   `end_state` and is a conflict in that run only; unattended, the read is
   tried again for up to 30 s first (binary and `rollback.sh`;
-  `rb-unread`).
+  `rb-unread`). The same in the rollback's steps, all looks of
+  `exec.zig`, `live.zig`, `endstate.zig` and `from.zig` gone through once
+  (`docs/notes.md` -> Looks the rollback swallowed): a directory that
+  cannot be listed is a conflict, not an empty one.
+- **An unattended rollback goes on without an unreadable `end_state`**
+  (`docs/rollback.md` -> The session's end; `rb-end-unread`): by the
+  `final` events where these say all, else every object that is not its
+  original is a conflict, access objects and the network forced, exit 4.
+  By hand refused.
 - **Hostgraph's own files that cannot be read**: only `ENOENT` is absent
   (`src/own.zig`, `src/pending.zig`). By hand refused by name; unattended
   tried again for 30 s, then per file as the table in `docs/notes.md`
@@ -40,17 +49,13 @@ where it is. This clone has no remote: never add one or push.
 - **A run that changed nothing leaves no marker** (`settle`
   in `src/cmd/rollback.zig`); unattended, a machine's error is retried
   (exit 5). `rb-marker-unchanged`.
-- `confirm` judges the login last and refuses on an incomplete log
-  (`docs/try.md`; `try-confirm-idle`, `try-confirm-late`).
-- Every file a later run decides by is durable or counts as not written
-  (`rb-sync-fail`, `rb-bootsplit` 13b).
 - After a reboot the session's runtime state is reported, and is no
   exception (`rb-reboot-state`). A crashed session that changed the
   network, in its own boot: binary and `rollback.sh` end with 4
   (`rb-net-iptables`).
-- `rollback.sh` and the binary run whatever does not conflict, of any kind
-  (`rb-skip-only`). The generator: `test/e2e/gen-end.py`.
-- An object is the session's by proof (`identity-proof`).
+- `rollback.sh` and the binary run whatever does not conflict
+  (`rb-skip-only`). An object is the session's by proof
+  (`identity-proof`). The generator: `test/e2e/gen-end.py`.
 - A rollback goes on from an incomplete one straight to its target
   (`src/rollback/from.zig`, `from.jsonl`; `docs/rollback.md` -> Chains;
   `rb-incomplete`, `rb-incomplete-sh`).
@@ -67,8 +72,6 @@ Limits; `docs/try.md` -> Limits.
 
 - `rollback --dry-run` names no restart ("decided after the files");
   `--no-units` lists them without doing them (3b, step 16a).
-- An interrupted v0.1.0-alpha.1 rollback of a crashed session is refused
-  (exit 2) and finished with alpha.1's binary (release notes).
 - Somebody else's edit, made while the session's command runs, to an
   object the session changed counts as the session's (`docs/rollback.md`
   -> Limits). `rollback.sh` saves nothing it overwrites, and a file over
@@ -86,6 +89,8 @@ Limits; `docs/try.md` -> Limits.
   (bounded). The banner probe counts toward OpenSSH's
   `PerSourcePenalties`. A real outage during keystroke chaff is seen by
   unacked output (90 s), not keepalive.
+- `rollback.sh` with its session's `end_state` unreadable stops (two
+  faults: that file and no usable binary).
 - `rollback.sh` is too slow for a very large session (a distribution
   upgrade, 55 000 to 100 000 steps): hours of checking before its first
   change (`docs/notes.md`). The binary takes minutes.
@@ -95,20 +100,22 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-Nothing. Not run at this state: the crash test's variants `CRASH_TO=1` (a
-crashed `--to 1`, then the full rollback) and `CRASH_MAXCOPY` (package
-files from their kept `.deb`), last run before step 7's rework of the
-rollback. The generator (330 sequences per target, no violation) and the
-large session's measurement ran before the last changes of messages and
-tests; the rollback's decisions are the same since. The large session is
-gone from the test machines; `test/bench/full-upgrade.sh` (`KEEP=1`) and
-`rollback-large.sh` make it again.
+Step 7's closing points: 1 to 3 are in the code, reviewed, with unit tests
+and the changed scenarios green (`rb-end-unread`, `rb-unread`, `rb-blob`,
+`rb-marker-unchanged`). Not run at this state: every `rb-*` and `try-*`
+scenario on the four targets; the crash test's variants `CRASH_TO=1` and
+`CRASH_MAXCOPY=1048576`; the full matrix (due at the end of 3a). Nothing of
+step 8 has run.
 
 ## Next
 
-1. The maintainer's review of step 7.
-2. Step 8 (the 3a Goal, risky; Q3's no-IPv6 boot is written there): needs
-   its own go.
+1. The maintainer's word on the closing points of step 7.
+2. Step 8 (the 3a Goal, risky), only with the maintainer's own go, one per
+   run and machine: `test/goal/try-lockout.sh`, its net
+   `test/goal/healnet.sh`; first on hg-deb13. What each run cuts and what
+   brings SSH back: `docs/phases/phase-3.md` -> step 8, The scripts. The
+   no-IPv6 boot (`test/goal/noipv6.sh hg-u24 show` prints the diff of
+   grub.cfg) has a go of its own.
 3. Step 9 (docs for 3a), then part 3b.
 
 A new finding is fixed only if it overwrites somebody's data, loses an
@@ -117,8 +124,7 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
-- Step 7: accepted? And should `CRASH_TO=1` and `CRASH_MAXCOPY` run once
-  before step 8, or with step 17's crash tests?
+- Step 8: when, and the go for the first run (expire, hg-deb13).
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
@@ -140,7 +146,8 @@ console); the host's sshd and network are never the subject (use the
 test sshd; the runner checks it); stop at the first surprise and report;
 a result names its commit, and a run during which the tree changed is not
 one; a second finding with the same cause stops for a design answer, not
-a second patch; a special case names the invariant it protects; a red
+a second patch, also when the finding itself is one that must be fixed; a
+special case names the invariant it protects; a red
 scenario is named in the report of its run, also when it is expected;
 what was not run is reported as not run; before every `test/remote.sh
 all`, `/code-review high` on the changes since the last green matrix

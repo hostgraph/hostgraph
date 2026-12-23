@@ -1460,7 +1460,10 @@ pub const Handler = struct {
         };
         defer sys.close(fd);
         var stx: sys.Statx = undefined;
-        sys.fstatx(fd, &stx) catch return;
+        sys.fstatx(fd, &stx) catch {
+            ev.reason = std.fmt.allocPrint(a, "unreadable: errno {d}", .{sys.last_errno}) catch "unreadable";
+            return;
+        };
         const fstype = sys.fstatfsType(fd) catch 0;
         const k = event.kindFromMode(stx.mode);
         // Record-only by the path at session end, by the same test as

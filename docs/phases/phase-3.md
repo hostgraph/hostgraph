@@ -1291,6 +1291,27 @@ two changes:
 First on hg-deb13 at an agreed time with the maintainer available to
 reboot from the panel, then the other three targets.
 
+**The scripts** (written, not run yet): `test/goal/try-lockout.sh ALIAS
+RUN`, one run per call, started only with `GO="ALIAS RUN"`;
+`test/goal/healnet.sh`, the net; `test/goal/noipv6.sh`. Times from the
+session's command, at DUR 3m:
+
+| Run | SSH is cut | For how long, if it works | The net fires, after it was armed |
+|---|---|---|---|
+| expire | new connections | 3 min, at most 60 s more | 9 min; with a reboot 14 min |
+| confirm | nothing (SSH stays allowed: a login that cannot get in cannot confirm) | - | 9 and 14 min |
+| reboot | new connections, then the reboot | until sshd of the first boot; the rollback's own reboots follow, at most two | 9 and 14 min |
+| silent | everything, the driver's connection included | 90 s until the unacknowledged output is a loss (at worst the idle limit, 5 min), 3 min, at most 60 s more | 14 and 19 min |
+
+What brings SSH back, in this order: the `try` itself; the net's first
+timer (the firewall's files and rules as before the run); its second one
+(the same, then a reboot, once). No SSH 10 min after the net's time (the
+script prints it): a reboot from the panel, once. That boot rolls an armed
+`try` back, and a net whose time has passed fires as soon as timers run.
+Still no SSH 10 min after that: recreate the machine from the provider's
+image and run `test/machines/provision.sh`. The machine's console is not
+needed for any of it.
+
 **The no-IPv6 boot (Q3, decided).** The `ssh` health check's path for a
 kernel without IPv6 (`docs/try.md` -> A host without IPv6) is verified
 by a unit test only. It gets one real boot on hg-u24, as part of this

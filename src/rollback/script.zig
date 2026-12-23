@@ -1183,6 +1183,8 @@ const Gen = struct {
             try g.assign("FMTS", try statTimeOf(g.t, Value.str(f.get("mtime"))), " ");
             try g.assign("FCTS", try statTimeOf(g.t, Value.str(f.get("ctime"))), " ");
         } else {
+            // FNR: its path could not be looked at then.
+            try g.assign("FNR", ob.final_unread orelse "", " ");
             try g.w("FS=0 FOT=0 FK= FMODE= FUID= FGID= FSHA= FSIZE= FLINK=\n\tFXAH= FFLR=0 FFL= FPROJ= FMTS= FCTS= ");
         }
         try g.assign("FFLM", try maskWithout(g.t, ia_end), "");
