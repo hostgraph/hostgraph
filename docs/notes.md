@@ -4844,6 +4844,26 @@ below); open:
 - `rollback.sh` with this session's `end_state` unreadable stops
   (`needs_person` at boot). It takes two faults: that file and no usable
   binary.
+- **Whether a rollback goes by `end_state` or without it is worked out anew
+  by every run of it** (from `end_state.unread` in its `meta.json`, any
+  action in its log, and who runs it), so a later run can choose otherwise
+  than the first. Both shown with the binary at dc28793, not fixed: they wait
+  for a design answer.
+  - A rollback that acted without the file, continued by a person who names a
+    mode (`--skip-conflicts`, `--force`) while the file is still bad: refused,
+    exit 1, "nothing was changed", though an earlier run did change something.
+    Without a mode it goes on (`rb-end-unread` byhand).
+  - A rollback whose first run judged by a good file and logged its first
+    action, whose second run found the file unreadable for 30 s and was
+    killed: the third run ignores the file, which is good again. What is not
+    yet back, and no access object, is skipped (exit 4); without the second
+    run the same rollback ends complete (exit 0).
+- `test/goal/healnet.sh`: its reboot stage waits neither for its heal stage
+  nor for the late part of a boot rollback. A machine that is down from
+  before AT until after AT + 5 min starts both stages at once: they use the
+  same `/etc/ufw.hg-heal`, and the reboot may cut the other one off, or the
+  rollback (which goes on at the next boot). Read in the script, not
+  reproduced; not to be used on another machine before it is fixed.
 
 - Links on the way: a symbolic link that leads to `/proc/self/...` (a log
   file linked to `/dev/stdout`) is resolved with the supervisor's own

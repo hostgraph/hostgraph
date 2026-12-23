@@ -45,13 +45,10 @@ where it is. This clone has no remote: never add one or push.
   ended, what it left running (`docs/rollback.md` -> The session's end).
 - **A run that changed nothing leaves no marker** (`settle`); unattended,
   a machine's error is retried (exit 5). `rb-marker-unchanged`.
-- After a reboot the session's runtime state is reported, and is no
-  exception (`rb-reboot-state`). A crashed session that changed the
-  network, in its own boot: binary and `rollback.sh` end with 4
-  (`rb-net-iptables`).
+- After a reboot the session's runtime state is reported, no exception
+  (`rb-reboot-state`).
 - `rollback.sh` and the binary run whatever does not conflict
-  (`rb-skip-only`). An object is the session's by proof
-  (`identity-proof`). The generator: `test/e2e/gen-end.py`.
+  (`rb-skip-only`). An object is the session's by proof (`identity-proof`).
 - A rollback goes on from an incomplete one straight to its target
   (`src/rollback/from.zig`, `from.jsonl`; `docs/rollback.md` -> Chains;
   `rb-incomplete`, `rb-incomplete-sh`).
@@ -97,19 +94,24 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-Before the rest of step 8: `/code-review high` on the changes since
-09fdb80, then the full matrix. Never run: step 8 on hg-sandbox and hg-u24
-(6.8, 5.15), the no-IPv6 boot, the net healing a real lockout.
+The review before the full matrix (changes since 09fdb80) has four
+findings, none fixed: two on a rollback that goes on without `end_state`,
+two in `test/goal/healnet.sh` (`docs/notes.md` -> Known gaps). Each pair has
+one cause and waits for a design answer; the matrix waits for it too. Never
+run: step 8 on hg-sandbox and hg-u24 (6.8, 5.15), the no-IPv6 boot, the net
+healing a real lockout.
 
 ## Next
 
-1. Step 8 on hg-sandbox and hg-u24 (both kernels), only with the
+1. The design answer, failing tests first, the fixes, the scenarios on all
+   four targets, then the full matrix.
+2. Step 8 on hg-sandbox and hg-u24 (both kernels), only with the
    maintainer's own go, one per run and machine, at a time they name:
    `test/goal/try-lockout.sh`, its net `test/goal/healnet.sh`. What each run
    cuts and what brings SSH back: `docs/phases/phase-3.md` -> step 8, The
    scripts. The no-IPv6 boot (`test/goal/noipv6.sh hg-u24 show` prints the
    diff of grub.cfg) has a go of its own.
-2. Step 9 (docs for 3a), then part 3b.
+3. Step 9 (docs for 3a), then part 3b.
 
 A new finding is fixed only if it overwrites somebody's data, loses an
 original without saying so, or stops the automatic rollback; anything else
@@ -117,10 +119,12 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
+- By what a rollback goes that found `end_state` unreadable in one of its
+  runs, and the fix of the safety net's second stage (Half-done).
 - Step 8 on hg-sandbox and hg-u24, and the no-IPv6 boot: when, and the go.
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
-- A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.
+- A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.
 
 ## Run
 
