@@ -4650,7 +4650,9 @@ scenarios):
   sometimes killed before the session's last command was logged, so the
   change stood at the log's end and was rightly a conflict.
 
-### The matrix at 09fdb80 (the first green one since e5c688e)
+### The runs that close step 7 (phase 3)
+
+The matrix at 09fdb80, the first green one since e5c688e:
 
 | Target | Kernel | Pass | Fail | Skip | Leak check | Time |
 |---|---|---|---|---|---|---|
@@ -4666,11 +4668,29 @@ kernel has no such call, `landlock` on 5.15 (ABI 1). The run before it, at
 `net-events` with the leak check on 5.15 (`bpfilter_umh`); see "Found on
 the way" above.
 
-`test/boot/end-record.sh` at the same commit, on hg-sandbox, hg-u24 (6.8)
-and hg-deb13: passed (the sessions' boot over; the binary, `rollback.sh
---pending` after a kill between the two steps, and the boot units after a
-crash there: one object judged, nothing skipped, the tree as before the
-session). Not run on 5.15.
+`test/boot/end-record.sh` at the same commit, on all four targets (on
+5.15 every boot of the run on that kernel, by the crash test's guard):
+passed. The sessions' boot over; the binary, `rollback.sh --pending` after
+a kill between the two steps, and the boot units after a crash there: one
+object judged, nothing skipped, the tree as before the session.
+
+Step 7 in full at bc6dc43 (documentation only since 09fdb80), 2026-12-23
+11:24-14:37 UTC (13:24-16:37 Helsinki), 13 failpoints, 20 random, 3
+without the binary, 17 try and boot modes:
+
+| Target | Crashes | Failed | By the binary at boot | By `rollback.sh` | Ended before or after the rollback |
+|---|---|---|---|---|---|
+| hg-sandbox | 57 | 0 | 49 | 4 | 4 |
+| hg-u24 (6.8) | 58 | 0 | 49 | 4 | 5 |
+| hg-u24@5.15 | 53 | 0 | 49 | 4 | 0 |
+| hg-deb13 | 55 | 0 | 49 | 4 | 2 |
+
+Every one ended with the reference's tree, packages, units and test
+network objects. Set aside, as before: the times of 15 directories without
+a `final` (Known gaps). At most one reboot was asked for. A random crash that missed the rollback is
+followed by another; the one `try-dec-confirmed` per target rolls nothing
+back at boot, as it must. The real output: `docs/phases/step-7-transcript.txt`.
+Not run: `CRASH_TO=1`, `CRASH_MAXCOPY`.
 
 ## Known gaps
 

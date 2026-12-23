@@ -2,8 +2,8 @@
 
 ## Phase
 
-Phase 3: steps 1–6 are done and accepted. Step 7 (crash tests) is built
-and waits for its full run (Next).
+Phase 3: steps 1–6 are done and accepted. Step 7 (crash tests) has run in
+full on the four targets, green, and waits for the maintainer's review.
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -24,11 +24,8 @@ where it is. This clone has no remote: never add one or push.
 - **Hostgraph's own files that cannot be read**: only `ENOENT` is absent
   (`src/own.zig`, `src/pending.zig`). By hand refused by name; unattended
   tried again for 30 s, then per file as the table in `docs/notes.md`
-  says: evidence for `decision`, a deadline in the armed marker for
-  `try.jsonl`, `rollback.sh` for the session's own files, another
-  transaction's named. `confirm` promises only what is secured.
-  `try-unread-decision`, `-records`, `-marker`, `rb-own-files`,
-  `rb-external` 4b.
+  says. `confirm` promises only what is secured. `try-unread-*`,
+  `rb-own-files`, `rb-external` 4b.
 - **A large rollback starts fast and in little memory**: steps are found
   by path, files are read by several threads and judged by one
   (`src/rollback/hashpool.zig`), hashes of the judging pass are used again
@@ -43,12 +40,8 @@ where it is. This clone has no remote: never add one or push.
 - **A run that changed nothing leaves no marker** (`settle`
   in `src/cmd/rollback.zig`); unattended, a machine's error is retried
   (exit 5). `rb-marker-unchanged`.
-- `confirm` judges the login last and refuses on a log not complete after
-  5 s (`docs/try.md`; `try-confirm-idle`, `try-confirm-late`).
-- The runner fails a scenario by name when it leaves a process running
-  (`procleft.py`) or touches the host's ssh units (`hostunits.sh`).
-- Step 7 harness: `test/crash/node.sh`, `rollback-crash.sh`
-  (`CRASH_STEP7`, `CRASH_MAXCOPY`).
+- `confirm` judges the login last and refuses on an incomplete log
+  (`docs/try.md`; `try-confirm-idle`, `try-confirm-late`).
 - Every file a later run decides by is durable or counts as not written
   (`rb-sync-fail`, `rb-bootsplit` 13b).
 - After a reboot the session's runtime state is reported, and is no
@@ -56,17 +49,16 @@ where it is. This clone has no remote: never add one or push.
   network, in its own boot: binary and `rollback.sh` end with 4
   (`rb-net-iptables`).
 - `rollback.sh` and the binary run whatever does not conflict, of any kind
-  (`rb-skip-only`). The generator `test/e2e/gen-end.py` (`rb-end-gen`).
-- An object is the session's by proof (`identity-proof`; `docs/events.md`
-  -> Object identity).
+  (`rb-skip-only`). The generator: `test/e2e/gen-end.py`.
+- An object is the session's by proof (`identity-proof`).
 - A rollback goes on from an incomplete one straight to its target
   (`src/rollback/from.zig`, `from.jsonl`; `docs/rollback.md` -> Chains;
   `rb-incomplete`, `rb-incomplete-sh`).
-- Verified: the unit tests at every commit; the measurements in
-  `docs/notes.md`; the scenarios each change names in its commit; the
-  whole matrix at 09fdb80, green on all four targets (the last green run;
-  skipped only what a kernel lacks: `file-setattr` and `xattrat` on 5.15,
-  6.8 and 6.12, `landlock` on 5.15).
+- Verified on all four targets with the same `src/` and `test/`
+  (`docs/phases/step-7-transcript.txt`, `docs/notes.md` -> The runs that
+  close step 7): the whole matrix, green (skipped only what a kernel
+  lacks); step 7 in full, 223 crashes, none failed; `end-record.sh` across
+  real reboots. The unit tests at every commit.
 
 ## Does not work
 
@@ -94,7 +86,6 @@ Limits; `docs/try.md` -> Limits.
   (bounded). The banner probe counts toward OpenSSH's
   `PerSourcePenalties`. A real outage during keystroke chaff is seen by
   unacked output (90 s), not keepalive.
-
 - `rollback.sh` is too slow for a very large session (a distribution
   upgrade, 55 000 to 100 000 steps): hours of checking before its first
   change (`docs/notes.md`). The binary takes minutes.
@@ -104,32 +95,30 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-Nothing half-written. Not run at this state: step 7 in full;
-`test/boot/end-record.sh` on 5.15 (it passed on 7.0, 6.8 and 6.12). The generator (330 sequences per target, no
-violation) and the large session's measurement (`docs/notes.md`) are of
-28b7f2c; since then only messages and tests changed.
-hg-sandbox, hg-u24 and hg-deb13 keep the large session for measuring
-(`/var/lib/hgt-up`, `/var/lib/hgt-img`, `/root/hgl`, on hg-u24
-`/root/hg-up`; remove with `rollback-large.sh remove`).
+Nothing. Not run at this state: the crash test's variants `CRASH_TO=1` (a
+crashed `--to 1`, then the full rollback) and `CRASH_MAXCOPY` (package
+files from their kept `.deb`), last run before step 7's rework of the
+rollback. The generator (330 sequences per target, no violation) and the
+large session's measurement ran before the last changes of messages and
+tests; the rollback's decisions are the same since. The large session is
+gone from the test machines; `test/bench/full-upgrade.sh` (`KEEP=1`) and
+`rollback-large.sh` make it again.
 
 ## Next
 
-1. Step 7 in full on the four targets (`test/crash/rollback-crash.sh
-   all`, defaults), from `/home/dev/hg-matrix` detached at the commit (do
-   not move that worktree while a run uses it).
-2. The transcript at step 7's final commit; HANDOFF and notes. Stop for
-   the maintainer's review.
-3. Step 8 (the 3a Goal, risky; Q3's no-IPv6 boot is written there): needs
+1. The maintainer's review of step 7.
+2. Step 8 (the 3a Goal, risky; Q3's no-IPv6 boot is written there): needs
    its own go.
+3. Step 9 (docs for 3a), then part 3b.
 
-Until the matrix, a new finding is fixed only if it overwrites somebody's
-data, loses an original without saying so, or stops the automatic
-rollback; anything else is refused honestly or listed in Known gaps.
+A new finding is fixed only if it overwrites somebody's data, loses an
+original without saying so, or stops the automatic rollback; anything else
+is refused honestly or listed in Known gaps.
 
 ## Questions
 
-None that blocks the work. Open:
-
+- Step 7: accepted? And should `CRASH_TO=1` and `CRASH_MAXCOPY` run once
+  before step 8, or with step 17's crash tests?
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for eBPF work in phase 5.

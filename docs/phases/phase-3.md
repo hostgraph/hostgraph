@@ -1233,6 +1233,9 @@ Same counts as phase 2 per target (each failpoint once, 20 random,
 gate of the commit that moves phase 2's resumed rollbacks to the boot
 split (step 5).
 
+Run in full on the four targets: 223 crashes, none failed
+(`step-7-transcript.txt`; `docs/notes.md` -> The runs that close step 7).
+
 ### 8. The 3a Goal on the matrix (risky)
 
 `test/goal/try-lockout.sh` from the driver, in the style of
