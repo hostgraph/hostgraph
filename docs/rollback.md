@@ -354,6 +354,12 @@ as a run would and writes nothing. It cannot be written or read: the run
 does not start (exit 1, `rollback.sh` 2 when it is malformed; unattended:
 retried).
 
+**An object that cannot be read** (an I/O error, no descriptor; only
+`ENOENT` and `ENOTDIR` mean "not there") gets no line, since a line stands
+for good. It is a conflict in that run only, and the next run judges it.
+Unattended, the read is first tried again for up to 30 s, in the binary
+and in `rollback.sh` (`rb-unread`).
+
 F: a session with `final` events, or whose supervisor is alive and will
 write them. K: without. The rows hold for the binary, `rollback.sh` by
 hand and `--pending`, for every target.

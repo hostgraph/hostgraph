@@ -18,6 +18,10 @@ where it is. This clone has no remote: never add one or push.
   goes on, goes on as `uncaptured`, or fails with EIO (`docs/events.md` ->
   When the supervisor cannot look; `look-fewfds`, `look-limits`,
   `look-fuse` with a real user's FUSE mount).
+- **An object that cannot be read when it is judged** gets no line in
+  `end_state` and is a conflict in that run only; unattended, the read is
+  tried again for up to 30 s first (binary and `rollback.sh`;
+  `rb-unread`).
 - **A large rollback starts fast and in little memory**: steps are found
   by path, files are read by several threads and judged by one
   (`src/rollback/hashpool.zig`), hashes of the judging pass are used again
@@ -65,8 +69,6 @@ Limits; `docs/try.md` -> Limits.
   "it will not be rolled back" also when it could not secure that.
 - A crashed session that changed the network, in its own boot: the binary
   ends with exit 0 and `rollback.sh` with 4.
-- `rollback.sh` writes a line in `end_state` after a read that failed; the
-  binary does not.
 - `rollback --dry-run` names no restart ("decided after the files");
   `--no-units` lists them without doing them (3b, step 16a).
 - An interrupted v0.1.0-alpha.1 rollback of a crashed session is refused
@@ -91,7 +93,7 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-The two gaps of `rollback.sh` and the exit code above are fixed in the next commits. Not run at this state: the matrix (its last green
+The exit code above is fixed in the next commit. Not run at this state: the matrix (its last green
 run is at e5c688e), the generator on the final tree,
 `test/boot/end-record.sh`, step 7; measurements: half the objects,
 `rollback.sh` on the large session. `rb-sync-fail` has not run on hg-deb13

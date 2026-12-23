@@ -4533,31 +4533,91 @@ session's end, row 9); the message names the version that can finish it.
 `events.jsonl` damaged or removed). A rollback that needs a person, or
 waits for a disk or a lock, is resumable.
 
+### Hostgraph's own files that cannot be read (decided, not built)
+
+**Rule** (the maintainer's): only `ENOENT` means absent. Damaged content
+and a directory that cannot be listed are errors like a failed read. By
+hand: stop, name the file and the errno. Unattended: a file of *another*
+transaction never stops the run; what it could have said is unknown, the
+object is a conflict under D17, the report names the file. A file of
+*this* session or of its own rollback: tried again for up to 30 s, then
+`rollback.sh --pending` ("the script" below), as when the binary is
+missing; without a script `needs_person`.
+
+At boot and not at boot are the same row unless it says otherwise: at boot
+"unattended" is the early and the late part, else the watcher, the
+backstop or `rollback --unattended`.
+
+| File | Who reads it | What is decided from it | By hand | Unattended | Follows |
+|---|---|---|---|---|---|
+| another transaction's `meta.json`, `events.jsonl` | rollback: earlier rollbacks, later transactions that changed the same objects, running sessions | whose change an object's state is; whether a session still runs | stop | goes on: the objects it might have touched are conflicts (access objects forced, the rest skipped), the file named. A running session is seen by its cgroup. If its pending marker names this session it is this session's own rollback: next row but one | yes |
+| the same, at a session's end | the risk zone's `external` events (`concurrentPaths`) | whether an outside change belongs to the other transaction | - | no rollback: the change is recorded and not attributed, so never restored; the reason in the event | yes |
+| this session's `meta.json`, `events.jsonl`, `end_state`, the snapshots (units, kernel parameters, network), `end_snapshots` | rollback, dry run, `--script` | the plan | stop | again for 30 s, then the script; none: `needs_person` | yes |
+| its own rollback's `meta.json`, `events.jsonl`, `from.jsonl` | a resume, `recover` | what is done, the conflict choice, whether it finished | stop | as above. The script takes the marker's word that this rollback is pending when it cannot read the `meta.json` either | yes |
+| the list of `tx/` | finding this session's own rollbacks | whether there is one to go on from | stop | as above | yes |
+| `completed` | `list`, a resume | that a script finished the rollback | said | present is enough: finished, its exit code unknown, said | yes |
+| at boot: `early`, `files_done` | both boot parts | whether the early part may run | - | left to the late part | yes |
+| at boot: `stepped` | the reboot rule | whether this boot changed something | - | taken as "it did" | yes |
+| at boot: `rebooted` | the reboot rule | how many reboots were made | - | no reboot (it could be a loop): files put back, then `needs_person` | yes |
+| the lists `pending/`, `armed/`; a marker in `pending/` | `recover`, `list`, the watcher | what waits | stop | again for 30 s. Then an error of the unit: nothing names a script to hand over to. A damaged marker's name is the rollback's txid: looked for in the default state dir | yes |
+| a marker in `armed/` | the watcher, the backstop, the boot, `confirm` | whether a `try` waits, and until when | stop | only `ENOENT` is "not armed". Its name is the txid and the `armed` record in `try.jsonl` has the times (default state dir); both unreadable: roll back | decided |
+| a `try`'s `decision` | the watcher, the backstop, the boot, `confirm`, a person's rollback | whether the `try` was confirmed | stop | below | decided |
+| a `try`'s `try.jsonl` | the watcher (at its start and while it runs), the backstop, `confirm` | the clock, the root's exit, the login | `confirm` works by the marker and the log | below | decided |
+| a `try`'s `checks` | the watcher, `confirm` | what must pass | `confirm` refuses, names the file and says when it is rolled back | the clock goes on as it was; no checks run, said once | decided |
+
+**`decision` unreadable** (it exists; `ENOENT`: nobody has decided). Tried
+again for the bounded time, then *all* the evidence is read again (a
+`confirm` that has just linked its decision needs a moment for its record
+and the marker), in this order:
+
+1. a pending marker of its rollback: roll back;
+2. `try.jsonl` says `confirmed`: keep; `expired`, `requested`,
+   `check_failed`: roll back;
+3. neither, and the armed marker is there: roll back;
+4. no evidence and no armed marker: nothing runs unattended.
+
+For that `confirm` may say "it will not be rolled back" only when its
+record or the removal of the marker is durable. Neither: it says that the
+decision is written but could not be secured and that the change may still
+be rolled back, and does not exit 0.
+
+**`try.jsonl` unreadable**: one full `--confirm` period from now, said on
+the terminals and in the journal, *once*: the deadline goes into the armed
+marker (temp file, sync, rename, directory synced), the first one stands,
+nothing cancels it; the watcher, the backstop and `confirm` read it there.
+It cannot be written: roll back now. The same in a running watcher, which
+learns of the root's exit only from `try.jsonl`. `confirm` judges the login
+by the last change in `events.jsonl`; if it cannot, there is no extra
+time: roll back at once, since a period nobody can use only prolongs the
+outage.
+
+One reader with three answers (there, absent, error), one new field in the
+marker, no other new state.
+
 ## Known gaps
 
-**"Could not look" counts as "is not there"** (one cause, found in three
-places by the review before the step 7 matrix; open, a design question to
-the maintainer, not patched one by one). Also in v0.1.0-alpha.1 (the
-first one checked with its binary).
+**"Could not look" counts as "is not there"**: gone from capture (one
+rule, `docs/events.md` -> When the supervisor cannot look) and from the
+judging of objects (no line in `end_state` after a failed read, a conflict
+in that run); open:
 
-- *Capture.* About 20 handlers in `src/capture/capture.zig` answer
-  `orelse return .cont` when the supervisor could not resolve a path:
-  right when the kernel will fail the call too (ENOENT), wrong when the
-  supervisor itself failed (EMFILE, ENFILE, ENOMEM, EIO). Reproducer: a
-  session waits; `prlimit --pid SUPERVISOR --nofile=N:4096` with N = its
-  highest fd + 1; the session opens an existing file with
-  `O_WRONLY|O_TRUNC` and writes. The write succeeds, no event of any kind
-  names the file, the rollback says "rolled back", exit 0, and the original
-  is lost (breaks invariant 3). With one or two more fds it is an
-  `uncaptured` event, as it should be. The same with `linkat(fd, "",
-  AT_EMPTY_PATH)`.
-- *The end record.* `Judge` in `src/rollback/endstate.zig` writes a line
-  that stands for good ("missing", or without a hash) after a read that
-  failed once.
-- *Hostgraph's own files.* `from.jsonl`, `meta.json` and `events.jsonl` of
-  other transactions, the boot marks (`early`, `files_done`, `stepped`,
-  `rebooted`), `try` records, end snapshots: unreadable is taken as absent,
-  and a decision follows from it.
+- Links on the way: a symbolic link that leads to `/proc/self/...` (a log
+  file linked to `/dev/stdout`) is resolved with the supervisor's own
+  `/proc/self`; the direct names (`/proc/self`, `/dev/fd/N`, `/dev/stdout`)
+  are not. Absolute links inside a chroot: see chroot below.
+- A checkpoint's client waits while the supervisor has no descriptor to
+  accept its connection.
+- `show` does not list an `uncaptured` event without a path (its JSON
+  counts it; the rollback's report has it).
+- *Hostgraph's own files*: unreadable is taken as absent, and a decision
+  follows from it. The table, with what each should do: "Hostgraph's own
+  files that cannot be read" above; not built.
+- **A `/usr` that is not the host's** (a chroot or image tree) has no
+  exemption from the lock names: linux-headers' directory
+  `.../rcutorture/configs/lock` in it is left as runtime state, and the
+  directories above it are conflicts that cannot be forced (exit 3 by
+  hand). Seen in the measuring runs, which upgrade a chroot copy; on the
+  host `/usr` is `system` (`docs/path-classes.md`).
 
 Known issue of v0.1.0-alpha.1 (fixed on `main`, ships in v0.2.0, no
 alpha.2): `hostgraph recover` can remove the pending marker of a

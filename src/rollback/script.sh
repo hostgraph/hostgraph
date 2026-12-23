@@ -218,7 +218,8 @@ sha_of() {
 	if [ -n "${PFP-}" ] && [ "$1" = "$PFP" ] && [ -n "${PFH-}" ]; then SHA=$PFH; return 0; fi
 	_sh=$(sha256sum < "$1" 2>/dev/null) || _sh=
 	SHA=${_sh%% *}
-	cput "$1" sha "$SHA"
+	# A failed read says nothing about the next one.
+	[ -z "$SHA" ] || cput "$1" sha "$SHA"
 }
 
 # lnk PATH: LNK, the target of symlink PATH (exact, newlines included).
@@ -759,6 +760,7 @@ final_differs() {
 		return 0
 		;;
 	m) WHY="not found where the session left it when its end was judged"; return 0 ;;
+	u\|*) WHY="not judged: it could not be read (${_fd_r#u|}), so what the session left is not known"; return 0 ;;
 	*)
 		if [ "$FS" = 1 ]; then
 			E_KIND=$FK E_MODE=$FMODE E_UID=$FUID E_GID=$FGID E_SHA=$FSHA E_SIZE=$FSIZE E_LINK=$FLINK
@@ -1409,6 +1411,7 @@ decide_times() {
 			case $_dt_v in
 			c\|*) S_CT=${_dt_v##*|}; _dt_why=$(changed_after "changed after the session; its times are kept") ;;
 			m) _dt_why="not found where the session left it; its times are kept" ;;
+			u\|*) _dt_why="not judged: it could not be read (${_dt_v#u|}); its times are kept" ;;
 			esac
 		elif [ -n "$_dt_t" ]; then
 			case $_dt_t in
@@ -1776,7 +1779,7 @@ judge() {
 	[ -n "$SE_OFF" ] || clocks
 	[ $JW = after ] || [ -n "$LEFT_THR" ] || jd_held
 	PF_ANN=jd_ann LSTAMP=
-	_jg= _jg_n=0 _jd_i=0
+	_jg= _jg_n=0 _jd_i=0 JU= JU_LEFT=30
 	while [ $_jd_i -lt "$NJ" ]; do
 		j_$_jd_i
 		eval "_jd_v=\${EV_$JKV-}"
@@ -1787,8 +1790,38 @@ judge() {
 		_jd_i=$((_jd_i + 1))
 	done
 	jd_group
+	# Unattended a failed read is tried again, for 30 s in all.
+	while [ -n "$JU" ] && [ "$UNATT" = 1 ] && [ $JU_LEFT -gt 0 ]; do
+		sleep 1
+		JU_LEFT=$((JU_LEFT - 1))
+		_ja=$JU JU=
+		for _jd_i in $_ja; do
+			_jg="$_jg $_jd_i" _jg_n=$((_jg_n + 1))
+			[ $_jg_n -lt 100 ] || jd_group
+		done
+		jd_group
+	done
+	# Still not read: a conflict in this run, no line (it would stand).
+	for _jo in $JU; do
+		j_$_jo
+		eval "EV_$JKV=\"u|\$JUE_$_jo\""
+	done
 	PF_ANN=ann PFP=
 	es_append
+}
+
+# jd_gone PATH: nothing is there (or not the object: stat works); false,
+# and JUW why, when it cannot be told.
+jd_gone() {
+	JUW=$(stat -c %i -- "$1" 2>&1 >/dev/null) && return 0
+	JUW=${JUW##*: }
+	case $JUW in "No such file or directory" | "Not a directory") return 0 ;; esac
+	return 1
+}
+# jd_unread WHY: object _jo could not be read; that says nothing of it.
+jd_unread() {
+	JU="$JU ${_jo#J}"
+	eval "JUE_${_jo#J}=\$1"
 }
 jd_ann() { j_${1#J}; eval "JST=\${JP_$1-\$JQ}"; }
 jd_t_sha() { [ "$JN" = 0 ] && [ -f "$JST" ] && [ ! -L "$JST" ] && eval "[ \$JZ_$1 -le $MAXHASH ]"; }
@@ -1814,16 +1847,25 @@ jd_group() {
 	_js=
 	for _jo in $_jg; do
 		j_$_jo
-		_jf=
+		_jf= _ju=
 		for LP in "$JQ" "$JA"; do
 			[ -n "$LP" ] || continue
 			PFP=
 			[ "$LP" = "$JQ" ] && pf_use J$_jo "$LP"
-			nosym "$LP" && st "$LP" && same_id || continue
+			nosym "$LP" || continue
+			if ! st "$LP"; then
+				jd_gone "$LP" || _ju=$JUW
+				continue
+			fi
+			same_id || continue
 			_jf=1
 			break
 		done
 		unset "PFS_J$_jo"
+		if [ -z "$_jf" ] && [ -n "$_ju" ]; then
+			jd_unread "$_ju"
+			continue
+		fi
 		if [ -z "$_jf" ]; then
 			[ $JW = before ] || jd_line m
 			continue
@@ -1852,9 +1894,16 @@ jd_group() {
 			_jf=$FL
 			proj "$LP" && _jp=$PROJ
 		fi
-		jd_t_sha $_jo && sha_of "$LP" && _jh=$SHA
+		if jd_t_sha $_jo; then
+			sha_of "$LP"
+			_jh=$SHA
+			[ -n "$SHA" ] || jd_unread "$({ sha256sum < "$LP"; } 2>&1 >/dev/null | sed -n '1s/.*: //p')"
+		fi
 		eval "_jb=\$JB_$_jo"
-		jd_line "$_jb|$_jx|$_jf|$_jp|$_jh"
+		case " $JU " in
+		*" ${_jo#J} "*) ;;
+		*) jd_line "$_jb|$_jx|$_jf|$_jp|$_jh" ;;
+		esac
 		pf_drop $_jo
 		unset "JP_$_jo" "JZ_$_jo" "JB_$_jo"
 	done
