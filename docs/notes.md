@@ -4725,17 +4725,17 @@ checks clean, and so do the crash test's two variants, 2026-12-23
 
 | Target | `CRASH_TO=1`: crashes | Missed | Failed | `CRASH_MAXCOPY=1048576`: crashes | Missed | Failed |
 |---|---|---|---|---|---|---|
-| hg-sandbox | 40 | 4 | 0 | 18 | 0 | 0 |
-| hg-u24 (6.8) | 42 | 6 | 0 | 18 | 0 | 0 |
-| hg-u24@5.15 | 42 | 6 | 0 | 19 | 1 | 0 |
-| hg-deb13 | 45 | 9 | 0 | 20 | 2 | 0 |
+| hg-sandbox | 40 | 4 | 0 | 21 | 0 | 0 |
+| hg-u24 (6.8) | 42 | 6 | 0 | 21 | 0 | 0 |
+| hg-u24@5.15 | 42 | 6 | 0 | 22 | 1 | 0 |
+| hg-deb13 | 45 | 9 | 0 | 23 | 2 | 0 |
 
 `CRASH_TO=1`: 13 failpoints, 20 random, 3 without the binary; the crashed
 rollback is a `--to 1`, and a full rollback followed each one
 (`from.zig`'s first crash test). `CRASH_MAXCOPY`: 13 failpoints, 5 random,
 3 without the binary; the package's file comes from its kept .deb.
 "Missed": before the rollback was durably started or after its end,
-followed by another. All 244 ended with the reference's tree, packages,
+followed by another. All 256 ended with the reference's tree, packages,
 units and network objects (set aside as before: 15 directories' times
 without a `final`), with at most one reboot asked for. Not run:
 `CRASH_STEP7`'s modes with `CRASH_MAXCOPY`.
