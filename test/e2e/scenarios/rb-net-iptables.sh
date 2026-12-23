@@ -130,16 +130,18 @@ for _ in $(seq 50); do [ "$(sed -n 's/populated //p' "$cg/cgroup.events")" = 0 ]
 rmdir "$cg"
 [ -e "$T6/net/after.txt" ] && die "6: a killed supervisor wrote net/after.txt"
 RC=0
-nsrb "$(basename "$T6")" > "$S/rb6.out" 2>&1 || RC=$?
+nsrb "$(basename "$T6")" --force > "$S/rb6.out" 2>&1 || RC=$?
 cat "$S/rb6.out"
 grep -q "no end snapshot of the network" "$S/rb6.out" || die "6: the binary does not say why the network is not put back"
 nsrun iptables -S INPUT | qgrep "dport 82" || die "6: the binary removed the crashed session's rule"
+[ $RC = 4 ] || die "6: the binary ends with $RC, want 4: the host is not as before the session"
 "$HG_BIN" rollback --state-dir "$STATE" "$(basename "$T6")" --script > /dev/null 2>&1 || die "6: --script failed"
 RC=0
 nsrun sh "$T6/rollback.sh" --force > "$S/sh6.out" 2>&1 || RC=$?
 cat "$S/sh6.out"
 grep -q "no end snapshot of the network" "$S/sh6.out" || die "6: rollback.sh does not say why the network is not put back"
 nsrun iptables -S INPUT | qgrep "dport 82" || die "6: rollback.sh removed the crashed session's rule"
+[ $RC = 4 ] || die "6: rollback.sh ends with $RC, want 4"
 nsrun iptables -D INPUT -p tcp --dport 82 -j ACCEPT
 
 # rollback.sh without nft: the tables iptables created cannot be deleted

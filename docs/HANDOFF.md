@@ -45,7 +45,9 @@ where it is. This clone has no remote: never add one or push.
 - Every file a later run decides by is durable or counts as not written
   (`rb-sync-fail`, `rb-bootsplit` 13b).
 - After a reboot the session's runtime state is reported, and is no
-  exception (`rb-reboot-state`).
+  exception (`rb-reboot-state`). A crashed session that changed the
+  network, in its own boot: binary and `rollback.sh` end with 4
+  (`rb-net-iptables`).
 - `rollback.sh` and the binary run whatever does not conflict, of any kind
   (`rb-skip-only`). The generator `test/e2e/gen-end.py` (`rb-end-gen`).
 - An object is the session's by proof (`identity-proof`; `docs/events.md`
@@ -67,8 +69,6 @@ Limits; `docs/try.md` -> Limits.
   that cannot be read: the table, decided, not built). Worst: with an
   unreadable `try.jsonl` nothing rolls the `try` back, and `confirm` says
   "it will not be rolled back" also when it could not secure that.
-- A crashed session that changed the network, in its own boot: the binary
-  ends with exit 0 and `rollback.sh` with 4.
 - `rollback --dry-run` names no restart ("decided after the files");
   `--no-units` lists them without doing them (3b, step 16a).
 - An interrupted v0.1.0-alpha.1 rollback of a crashed session is refused
@@ -93,7 +93,7 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-The exit code above is fixed in the next commit. Not run at this state: the matrix (its last green
+Nothing half-written. Not run at this state: the matrix (its last green
 run is at e5c688e), the generator on the final tree,
 `test/boot/end-record.sh`, step 7; measurements: half the objects,
 `rollback.sh` on the large session. `rb-sync-fail` has not run on hg-deb13

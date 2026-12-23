@@ -1771,7 +1771,9 @@ The plan lists the objects and says why; the exit code stays 0 (After a
 reboot). A crashed session has
 no end snapshot (`net/after.txt` is written through a temp name at the
 end only; a `try`'s watcher writes it when the supervisor died,
-`docs/try.md` -> The supervisor killed): its network changes are not known and not put back, reported
+`docs/try.md` -> The supervisor killed): its network changes are not known and not put back. In the session's own
+boot that ends with exit 4 (binary and `rollback.sh`): the host is not as
+before the session. It is reported
 when its log shows network activity (a commit, a legacy replace, a
 network tool, a `net` event; `net/before.txt` has the state before it).
 A session that touched no path has no `final` events but ended cleanly

@@ -4822,12 +4822,11 @@ Capture and correctness:
 
 Rollback (phase 2, step 3):
 
-- **No end snapshot of the network, in the session's boot** (the
-  supervisor died and no `try` watcher took it): nothing of the network is
-  put back, and both report it (the binary only in its plan until phase 3
-  step 7), but the exit codes differ: the binary 0, `rollback.sh` 4. The
-  same for a network object that a process left running changed when its
-  end state is not known (row 11, "left, and said": exit 0). Not decided.
+- **A network object left as it is ends with exit 0** when a process left
+  running changed it and its end state is not known (row 11, "left, and
+  said"), in the binary and `rollback.sh`. Without any end snapshot of the
+  network, in the session's own boot, both end with 4
+  (`rb-net-iptables`). Not decided whether the first should too.
 
 - **Directory mtimes** (rollback_data 2, phase-2.md step 4b). Adding or
   removing an entry changes the directory's mtime and ctime, and so does

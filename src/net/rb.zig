@@ -35,6 +35,9 @@ pub const Prep = struct {
     a: std.mem.Allocator,
     /// Why the network is not rolled back (reboot, no end snapshot).
     why_not: []const u8 = "",
+    /// `why_not` leaves the host other than before the session: an
+    /// exception (exit 4), as in rollback.sh.
+    not_put_back: bool = false,
     same_boot: bool = true,
     plan: planmod.Plan = .{},
     start: diff.Objects = .{},
@@ -117,6 +120,7 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
                 "judged after the stop: what the session left running may still change it"
             else
                 "the session has no end snapshot of the network (it did not end normally): its network changes are not known, nothing is put back (net/before.txt has the state before it)";
+            pp.not_put_back = pp.same_boot and !running;
             return pp;
         },
         .ends => |x| x,
@@ -150,10 +154,12 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     }
     const live = snapshot.take(a) catch {
         pp.why_not = "the live network state cannot be read";
+        pp.not_put_back = pp.same_boot;
         return pp;
     };
     const l = (snapshot.parse(a, live.text) catch null) orelse {
         pp.why_not = "the live network state cannot be read";
+        pp.not_put_back = pp.same_boot;
         return pp;
     };
     // Every part of the end is one of the start (netend.load): what the live
@@ -445,7 +451,7 @@ fn inActions(pp: *const Prep, it: planmod.Item) bool {
 /// differs is reported, and is no exception (as for kernel parameters and
 /// configuration in /run; docs/rollback.md -> After a reboot).
 pub fn exceptions(pp: *const Prep) bool {
-    if (!pp.ok) return true;
+    if (!pp.ok or pp.not_put_back) return true;
     if (!pp.same_boot) return false;
     for (pp.plan.items) |it| {
         if (it.verdict == .done) continue;
