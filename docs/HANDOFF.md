@@ -103,10 +103,9 @@ Limits; `docs/try.md` -> Limits.
 ## Half-done
 
 Nothing half-written. Not run at this state: the matrix (its last green
-run is at e5c688e), the generator on the final tree,
-`test/boot/end-record.sh`, step 7. The measurements of the large session
-(`docs/notes.md`) are older than the last change of the plan check (a file
-whose content cannot be read) and of the thread pool: to be repeated.
+run is at e5c688e), `test/boot/end-record.sh`, step 7. The generator (330
+sequences per target, no violation) and the large session's measurement
+(`docs/notes.md`) are of 28b7f2c; since then only messages changed.
 hg-sandbox, hg-u24 and hg-deb13 keep the large session for measuring
 (`/var/lib/hgt-up`, `/var/lib/hgt-img`, `/root/hgl`, on hg-u24
 `/root/hg-up`; remove with `rollback-large.sh remove`).
@@ -115,19 +114,15 @@ problems to Fixes once the matrix is green.
 
 ## Next
 
-1. The generator on the final tree, 300 finished sequences per target;
-   the large session measured again, cold, 512 MB, on each target. (The
-   review since 944866e is done; code changed after it is reviewed
-   before the matrix.)
-2. `test/remote.sh all` from `/home/dev/hg-matrix` detached at the
+1. `test/remote.sh all` from `/home/dev/hg-matrix` detached at the
    commit (do not move that worktree while a run uses it); then the
    release note entry to Fixes.
-3. `test/boot/end-record.sh` (reboots a machine).
-4. Step 7 in full on the four targets (`test/crash/rollback-crash.sh
+2. `test/boot/end-record.sh` (reboots a machine).
+3. Step 7 in full on the four targets (`test/crash/rollback-crash.sh
    all`, defaults).
-5. The transcript at step 7's final commit; HANDOFF and notes. Stop for
+4. The transcript at step 7's final commit; HANDOFF and notes. Stop for
    the maintainer's review.
-6. Step 8 (the 3a Goal, risky; Q3's no-IPv6 boot is written there): needs
+5. Step 8 (the 3a Goal, risky; Q3's no-IPv6 boot is written there): needs
    its own go.
 
 Until the matrix, a new finding is fixed only if it overwrites somebody's

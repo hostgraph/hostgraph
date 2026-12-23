@@ -4405,21 +4405,21 @@ session per run). Limits: judging 15 s, start to first change 30 s.
 
 | Machine, kernel | Objects, steps | Judging | First change | Whole | Peak rss | Exit |
 |---|---|---|---|---|---|---|
-| hg-sandbox, 7.0 | 63 141, 105 078 | 8.4 s | 24.3 s | 469 s | 499 MB | 0 |
-| the same, one CPU | | 10.4 s | 26.7 s | 475 s | 498 MB | 0 |
-| half of it | 24 335, 55 760 | 3.75 s | 9.4 s | 213 s | 297 MB | 0 |
-| hg-u24, 6.8 | 46 085, 73 313 | 7.0 s | 17.0 s | 331 s | 450 MB | 4 |
-| hg-u24, 5.15 | the same | 7.0 s | 18.0 s | 320 s | 446 MB | 0 |
-| hg-deb13, 6.12 | 3 734, 7 448 | 0.95 s | 2.6 s | 29 s | 107 MB | 0 |
+| hg-sandbox, 7.0 | 63 141, 105 078 | 8.9 s | 24.7 s | 463 s | 496 MB | 0 |
+| the same, one CPU (*) | | 10.4 s | 26.7 s | 475 s | 498 MB | 0 |
+| half of it (*) | 24 335, 55 760 | 3.75 s | 9.4 s | 213 s | 297 MB | 0 |
+| hg-u24, 6.8 | 46 085, 73 313 | 6.5 s | 16.1 s | 314 s | 448 MB | 0 |
+| hg-u24, 5.15 | the same | 6.6 s | 17.7 s | 306 s | 436 MB | 0 |
+| hg-deb13, 6.12 | 3 734, 7 448 | 1.0 s | 2.7 s | 29 s | 107 MB | 0 |
 
 Before: judging 32.7 s, first change after about 2 minutes, 2.2 to 2.7 GB
 (hg-sandbox). No step skipped or failed in any run. Half the objects take less
-than half the time: it grows linearly. Exit 4 on hg-u24, 6.8:
+than half the time: it grows linearly. Measured at 28b7f2c; the rows with
+(*) once, on an earlier tree of the same design (there hg-sandbox took
+8.4 s, 24.3 s, 469 s). One earlier run on hg-u24, 6.8, ended with exit 4:
 the session's own boot, no end snapshot of the network, and one program of
 the upgrade (`landscape-sysinfo`) opened a netlink socket, which counts as
-network activity. Run on the tree before it was committed, with a binary
-that also prints its memory use; the code that judges and checks is that
-of the commit.
+network activity; after a reboot the network is not compared.
 
 *`rollback.sh` on the same session* (time and memory only; nothing was
 changed for it): it checks the whole plan step by step before its first
