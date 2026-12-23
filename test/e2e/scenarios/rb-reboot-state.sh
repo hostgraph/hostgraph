@@ -13,15 +13,14 @@
 # that they are left is seen.
 source "$E2E/lib.sh"
 setup rb-reboot-state
-unshare --mount --time --fork --boottime -1 true 2> /dev/null || skip "no time namespaces (unshare --boottime)"
+python3 "$E2E/laterboot.py" 1 - true || skip "no time namespaces in this kernel"
 K=/proc/sys/vm/vfs_cache_pressure O=$(cat $K) RUN=/run/systemd/system/hgt-rrs.service
 CLEANUP_HOOK="echo $O > $K; rm -f $RUN"
 netns_setup
 echo 11111111-2222-3333-4444-555555555555 > "$S/boot_id"
 bad() { echo "BAD: $*"; echo "$*" >> "$S/bad"; }
 later() { # CMD...: in a boot that started a second ago
-    nsenter --net="/run/netns/$NETNS" unshare --mount --time --fork --boottime -$(($(cut -d. -f1 /proc/uptime) - 1)) sh -c \
-        'mount --bind "$0" /proc/sys/kernel/random/boot_id && exec "$@"' "$S/boot_id" "$@"
+    nsenter --net="/run/netns/$NETNS" python3 "$E2E/laterboot.py" $(($(cut -d. -f1 /proc/uptime) - 1)) "$S/boot_id" "$@"
 }
 run() { # WANT ARGS...
     local want=$1 rc=0; shift

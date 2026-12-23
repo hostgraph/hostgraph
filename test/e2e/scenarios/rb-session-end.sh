@@ -22,13 +22,12 @@
 # a second ago, another boot id mounted over the kernel's.
 source "$E2E/lib.sh"
 setup rb-session-end
-unshare --mount --time --fork --boottime -1 true 2> /dev/null || skip "no time namespaces (unshare --boottime)"
+python3 "$E2E/laterboot.py" 1 - true || skip "no time namespaces in this kernel"
 SX='import os,sys; os.setxattr(sys.argv[1], "user.x", b"1")'
 echo 11111111-2222-3333-4444-555555555555 > "$S/boot_id"
 later() { # CMD...: in a boot that started a second ago
     sleep 2.5
-    unshare --mount --time --fork --boottime -$(($(cut -d. -f1 /proc/uptime) - 1)) sh -c \
-        'mount --bind "$0" /proc/sys/kernel/random/boot_id && exec "$@"' "$S/boot_id" "$@"
+    python3 "$E2E/laterboot.py" $(($(cut -d. -f1 /proc/uptime) - 1)) "$S/boot_id" "$@"
 }
 session() { # NAME F|K
     D=$S/$1; rm -rf "$D"; mkdir -p "$D/t"
@@ -128,7 +127,7 @@ for q in A B C D; do for b in bin sh; do same $q$b; done; done
 # number", or a wrong end).
 W=young BY=sh; session young K; sleep 1.1
 until up=$(cut -d' ' -f1 /proc/uptime); case $up in *.8?) ;; *) false ;; esac; do sleep 0.02; done
-rc=0; unshare --mount --time --fork --boottime -${up%.*} sh -c 'mount --bind "$0" /proc/sys/kernel/random/boot_id && exec "$@"' "$S/boot_id" \
+rc=0; python3 "$E2E/laterboot.py" ${up%.*} "$S/boot_id" \
     sh "$STATE/tx/$TX/rollback.sh" > "$S/young.out" 2>&1 || rc=$?
 [ $rc = 0 ] && [ "$(cat "$D/t/a")" = "orig a" ] || { cat "$S/young.out"; bad "a boot under a second old: exit $rc"; }
 e=$(sed -n 's/^E|boot|\([0-9]*\)[0-9]\{9\}|.*/\1/p' "$STATE/tx/$TX/end_state"); now=$(date +%s)

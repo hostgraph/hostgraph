@@ -103,7 +103,8 @@ Limits; `docs/try.md` -> Limits.
 ## Half-done
 
 Nothing half-written. Not run at this state: the matrix (its last green
-run is at e5c688e), `test/boot/end-record.sh`, step 7. The generator (330
+run is at e5c688e; the one at 690823b had two red scenarios, both faults
+of the tests, fixed since), `test/boot/end-record.sh`, step 7. The generator (330
 sequences per target, no violation) and the large session's measurement
 (`docs/notes.md`) are of 28b7f2c; since then only messages changed.
 hg-sandbox, hg-u24 and hg-deb13 keep the large session for measuring

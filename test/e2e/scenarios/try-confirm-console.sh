@@ -12,9 +12,11 @@ command -v openvt > /dev/null || skip "no openvt"
 CLEANUP_HOOK='for m in /var/lib/hostgraph/armed/*; do grep -q "^state_dir=$STATE\$" "$m" 2> /dev/null && { systemctl stop "hostgraph-try-$(basename "$m" | tail -c 7).service"; rm -f "$m"; }; done; true'
 F=$E/f
 waitfor() { local secs=$1 what=$2 i=0; shift 2; until "$@"; do i=$((i + 1)); [ $i -lt $((secs * 10)) ] || die "$what"; sleep 0.1; done; }
+# CMD starts only when openvt has exited: until then the runner's SSH login
+# is above it, and `confirm` rightly says so.
 onvt() { # OUT CMD: CMD on tty63, its output in OUT, its exit code in OUT.rc
     rm -f "$1" "$1.rc"
-    openvt -c 63 -f -- sh -c "$2 > $1 2>&1; echo \$? > $1.rc" 2> "$S/openvt.err" || {
+    openvt -c 63 -f -- sh -c "while [ \"\$(cat /proc/\$PPID/comm 2> /dev/null)\" = openvt ]; do sleep 0.05; done; $2 > $1 2>&1; echo \$? > $1.rc" 2> "$S/openvt.err" || {
         grep -qi "console\|vt" "$S/openvt.err" && skip "openvt: $(cat "$S/openvt.err")"
         die "openvt: $(cat "$S/openvt.err")"
     }

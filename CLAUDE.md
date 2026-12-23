@@ -601,6 +601,7 @@ test/
   e2e/hgpty.py          # drive interactive sessions through a pty (begin-* scenarios)
   e2e/goal-2a.py        # the phase 2a Goal end to end with the default state dir (transcript)
   e2e/procleft.py       # processes a scenario left running (+ .ignore): fails it by name
+  e2e/laterboot.py      # run a command in a boot that began at uptime N (time namespace, another boot id)
   e2e/fingerprint.sh    # host state fingerprint for leak detection (+ .ignore)
   e2e/bootheal.sh       # a host firewall test's safety net at the next boot (/etc/ufw back, before ufw)
   e2e/fusefs.py         # a small FUSE filesystem run as a normal user, no libfuse (look-fuse)

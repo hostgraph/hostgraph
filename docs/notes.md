@@ -4636,6 +4636,16 @@ scenarios):
 - **`/dev/stdout` is what the program's root says.** In a chroot without
   `/proc` it may be a regular file; taken for the program's descriptor, its
   original was lost (`look-limits`).
+- **5.15 starts a program of its own at the first legacy iptables call of a
+  boot**: `bpfilter_umh`, a child of kthreadd in the root cgroup, there
+  until the reboot. Not a process a test left (`procleft.py`).
+- **`unshare --boottime` of util-linux 2.39 takes no negative offset**
+  ("Numerical result out of range"), so the later-boot scenarios were
+  skipped on Ubuntu 24.04 as if its kernels had no time namespaces. They
+  use `test/e2e/laterboot.py` (the system calls) now.
+- **`openvt` leaves its child under the caller's login for a moment**:
+  a `confirm` on that console before openvt has exited finds the SSH login
+  above it, and says so (`try-confirm-console`, once in the matrix).
 - **`rb-end-record` leg 2 was a race of the test**: its supervisor was
   sometimes killed before the session's last command was logged, so the
   change stood at the log's end and was rightly a conflict.

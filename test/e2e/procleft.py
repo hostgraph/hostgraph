@@ -11,7 +11,9 @@ A process belongs to a test when it is new and
   - in the runner's own cgroup (started by a scenario), or beneath
     /hostgraph (a session's), or
   - in a unit there was not before, but for those in procleft.ignore.
-Not counted: kernel threads, zombies, the runner and its ancestors, the
+Not counted: kernel threads and what the kernel itself starts (children of
+kthreadd: 5.15's bpfilter_umh, at the first legacy iptables call after a
+boot; a process a test leaves never becomes one), zombies, the runner and its ancestors, the
 host's own units (they were there), other logins (session-N.scope).
 """
 import os, re, sys, time
@@ -37,7 +39,7 @@ def procs():
         if not st:
             continue
         f = st[st.rindex(")") + 2:].split()
-        if f[0] in "ZX" or int(f[6]) & 0x200000:  # PF_KTHREAD
+        if f[0] in "ZX" or int(f[6]) & 0x200000 or f[1] == "2":  # PF_KTHREAD, child of kthreadd
             continue
         cg = next((l[3:] for l in read("/proc/%s/cgroup" % d).splitlines() if l.startswith("0::")), "")
         try:
