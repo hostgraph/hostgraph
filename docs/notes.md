@@ -4650,6 +4650,19 @@ scenarios):
 - **`rb-end-record` leg 2 was a race of the test**: its supervisor was
   sometimes killed before the session's last command was logged, so the
   change stood at the log's end and was rightly a conflict.
+- **On 5.15 `drop_caches` leaves a directory's block in memory** when a
+  CPU's own list of recently used blocks (buffer heads) still holds it.
+  With the block's sectors turned into a device-mapper error segment, the
+  directory can then still be listed: `rb-unread` stopped on hg-u24@5.15
+  ("can still be read", a fault of the test). Measured on a loop image of
+  4 KiB blocks (mkdir, sync, error segment, `echo 3 > drop_caches`, `ls`),
+  still readable: 8 of 25; dropped twice, 12 of 25; listed on every CPU
+  first (`taskset -c N ls`), 25 of 25, also dropped twice. With `blockdev
+  --flushbufs` before `drop_caches`, on the mounted device or on any other
+  one: 0 of 50 each. On 6.8.0-151, 6.12.118 and 7.0.0-38: 0 in every case.
+  The second way a directory's block stays cached, after the shared page of
+  1 KiB blocks; the flush on the mounted device drops the lists and the
+  cached blocks.
 
 ### Looks the rollback swallowed
 
@@ -4689,6 +4702,21 @@ These decide nothing, or decide for the safe side, and stay:
 | `Log.idOf` | "absent right after it was created": not proven, never removed |
 | `endstate.zig` `find`, `changedSinceLast`, `supervisorLines` | a symlink on the way is an answer; "it may have"; no line, a rollback judges it |
 | `holdsAction`, `from.zig` `J.parse` | logs checked for damage before; a torn last line was not durable |
+
+### The runs after the review of step 7 (phase 3)
+
+Every `rb-*` and `try-*` scenario (107) at e088457, 2026-12-23
+15:23-18:26 UTC (17:23-20:26 Helsinki):
+
+| Target | Kernel | Pass | Fail | Skip | Leak check | Time |
+|---|---|---|---|---|---|---|
+| hg-sandbox | 7.0.0-38 | 107 | 0 | 0 | clean | 96 min |
+| hg-u24 | 6.8.0-151 | 107 | 0 | 0 | clean | 91 min |
+| hg-u24@5.15 | 5.15.227 | 106 | 1 | 0 | clean | 90 min |
+| hg-deb13 | 6.12.118 | 107 | 0 | 0 | clean | 90 min |
+
+The red one is `rb-unread`, a fault of the test: its parts `dir` and
+`final` did not run there (see "Found on the way" above).
 
 ### The runs that close step 7 (phase 3)
 

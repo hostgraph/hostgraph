@@ -43,8 +43,7 @@ DM=hgt-unread LOOP=
 M=$S/mnt
 CLEANUP_HOOK='pkill -f "^sleep 7431$"; umount "$M" 2> /dev/null; dmsetup remove --retry $DM 2> /dev/null; [ -z "$LOOP" ] || losetup -d "$LOOP"; grep -l "^state_dir=$S/" $PENDING/* 2>/dev/null | xargs -r rm -f'
 truncate -s 64M "$S/img"
-# 4 KiB blocks: with 1 KiB ones a directory's block shares its cached page
-# with blocks the kernel keeps, and is read from there, bad sectors or not.
+# 4 KiB blocks: see broken().
 mkfs.ext4 -q -F -b 4096 "$S/img"
 LOOP=$(losetup -f --show "$S/img")
 SZ=$(blockdev --getsz "$LOOP")
@@ -55,7 +54,13 @@ heal() { dmsetup suspend $DM; dmsetup load $DM --table "0 $SZ linear $LOOP 0"; d
 dmsetup create $DM --table "0 $SZ linear $LOOP 0" || skip "device mapper not available"
 mkdir "$M"; settle; mount /dev/mapper/$DM "$M"
 
-# broken FILE: its blocks give EIO from now on.
+# broken FILE: its blocks give EIO from now on. A directory's block must be
+# in no cache for that; drop_caches alone is not enough, for two reasons:
+#   a block smaller than a page shares its cached page with blocks the
+#   kernel keeps: the filesystem has 4 KiB blocks;
+#   on 5.15 each CPU's list of recently used blocks holds it: flushbufs on
+#   the mounted device drops the lists and the cached blocks
+#   (docs/notes.md -> Found on the way).
 broken() {
     local p l
     sync
@@ -64,6 +69,7 @@ broken() {
     dmsetup suspend $DM
     printf '%s\n' "0 $p linear $LOOP 0" "$p $l error" "$((p + l)) $((SZ - p - l)) linear $LOOP $((p + l))" | dmsetup load $DM
     dmsetup resume $DM; settle
+    blockdev --flushbufs /dev/mapper/$DM
     echo 3 > /proc/sys/vm/drop_caches
     if [ -d "$1" ]; then ! ls "$1" > /dev/null 2>&1; else ! cat "$1" > /dev/null 2>&1; fi || die "$1 can still be read"
 }
