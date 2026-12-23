@@ -4666,6 +4666,12 @@ kernel has no such call, `landlock` on 5.15 (ABI 1). The run before it, at
 `net-events` with the leak check on 5.15 (`bpfilter_umh`); see "Found on
 the way" above.
 
+`test/boot/end-record.sh` at the same commit, on hg-sandbox, hg-u24 (6.8)
+and hg-deb13: passed (the sessions' boot over; the binary, `rollback.sh
+--pending` after a kill between the two steps, and the boot units after a
+crash there: one object judged, nothing skipped, the tree as before the
+session). Not run on 5.15.
+
 ## Known gaps
 
 **"Could not look" counts as "is not there"**: gone from capture (one

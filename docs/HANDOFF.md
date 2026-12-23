@@ -104,8 +104,8 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-Nothing half-written. Not run at this state: step 7 in full,
-`test/boot/end-record.sh`. The generator (330 sequences per target, no
+Nothing half-written. Not run at this state: step 7 in full;
+`test/boot/end-record.sh` on 5.15 (it passed on 7.0, 6.8 and 6.12). The generator (330 sequences per target, no
 violation) and the large session's measurement (`docs/notes.md`) are of
 28b7f2c; since then only messages and tests changed.
 hg-sandbox, hg-u24 and hg-deb13 keep the large session for measuring
@@ -114,13 +114,12 @@ hg-sandbox, hg-u24 and hg-deb13 keep the large session for measuring
 
 ## Next
 
-1. `test/boot/end-record.sh` (reboots a machine).
-2. Step 7 in full on the four targets (`test/crash/rollback-crash.sh
+1. Step 7 in full on the four targets (`test/crash/rollback-crash.sh
    all`, defaults), from `/home/dev/hg-matrix` detached at the commit (do
    not move that worktree while a run uses it).
-3. The transcript at step 7's final commit; HANDOFF and notes. Stop for
+2. The transcript at step 7's final commit; HANDOFF and notes. Stop for
    the maintainer's review.
-4. Step 8 (the 3a Goal, risky; Q3's no-IPv6 boot is written there): needs
+3. Step 8 (the 3a Goal, risky; Q3's no-IPv6 boot is written there): needs
    its own go.
 
 Until the matrix, a new finding is fixed only if it overwrites somebody's
