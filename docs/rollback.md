@@ -911,6 +911,38 @@ unit a start timeout, an early part that ran out of time is not run
 early again, one killed is retried once, and the late part holds
 nothing back.
 
+### Hostgraph's own files that cannot be read
+
+Only `ENOENT` means absent; a failed read, damaged content and a directory
+that cannot be listed are errors (`src/own.zig`). By hand they stop the
+rollback before it changes anything: exit 2, the file and the errno.
+Unattended (`--unattended`, the watcher, the boot parts) they are tried
+again for 30 s, then:
+
+- **Another transaction's file** never stops the run. What it would have
+  said is unknown: an object that is not as the session left it is a
+  conflict (access objects forced, the rest skipped), and the report names
+  the file (a dry run in the conflict too).
+- **A file of this session or of its own rollback** (`meta.json`,
+  `events.jsonl`, `end_snapshots`, the snapshots,
+  `from.jsonl`, the list of `tx/`; a line of the session's log that does
+  not parse): the plan cannot be made. `rollback.sh`, which holds the plan,
+  goes on with `--pending`: the pending marker's, or the session's own
+  under a new marker. The early boot part leaves that to the late one. No
+  script (a crashed session): a person is needed, exit 2.
+- **The session's `end_state`**: the script needs it as much, so nothing is
+  handed over: deferred (exit 5), nothing changed, run again.
+- **Boot marks**: `early` or `files_done`: no early part, the late one does
+  everything. `stepped`: this boot changed something. `rebooted`: as many
+  reboots as there may be, so none more (`needs_person`, `limit`).
+- **`completed`**: there is enough: a script finished the rollback; `list`
+  says `finished, unknown` (with exceptions or not cannot be read).
+- **A marker in `pending/`**: its name is the rollback's txid, looked for
+  in the default state dir. That, or the list of `pending/`, unreadable: an
+  error of the unit (exit 1).
+
+Tested by `rb-own-files`; a `try`'s files: `docs/try.md`.
+
 ### A pending run that stops
 
 **The rule.** A run at boot never repeats the same stop at every boot.

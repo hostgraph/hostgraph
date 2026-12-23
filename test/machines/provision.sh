@@ -73,15 +73,16 @@ remote_main() {
     # disabled.
     # curl, tmux, kbd (openvt): phase 3 scenarios (--check commands, a
     # confirm from a tmux pane, a confirm on a spare virtual console).
+    # strace: rb-sync-fail (a sync that fails, injected).
     local pkgs=() t
-    for t in rsync:rsync python3:python3 mkfs.btrfs:btrfs-progs setfattr:attr setfacl:acl mkfs.xfs:xfsprogs nft:nftables iptables:iptables ipset:ipset ufw:ufw curl:curl tmux:tmux openvt:kbd; do
+    for t in rsync:rsync python3:python3 mkfs.btrfs:btrfs-progs setfattr:attr setfacl:acl mkfs.xfs:xfsprogs nft:nftables iptables:iptables ipset:ipset ufw:ufw curl:curl tmux:tmux openvt:kbd strace:strace; do
         command -v "${t%%:*}" >/dev/null 2>&1 || pkgs+=("${t#*:}")
     done
     if [ ${#pkgs[@]} -gt 0 ]; then
         log "installing ${pkgs[*]}"
         apt_get install -y --no-install-recommends "${pkgs[@]}" >/dev/null
     else
-        log "rsync, python3, btrfs-progs, attr, acl, xfsprogs, nftables, iptables, ipset, ufw, curl, tmux, kbd: present"
+        log "rsync, python3, btrfs-progs, attr, acl, xfsprogs, nftables, iptables, ipset, ufw, curl, tmux, kbd, strace: present"
     fi
     if ufw status 2>/dev/null | grep -q "Status: active"; then
         warn "ufw is active: disabling it (the firewall scenarios start from no rules)"

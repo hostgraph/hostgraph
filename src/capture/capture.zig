@@ -269,7 +269,7 @@ pub const Handler = struct {
     clock_res_ns: u64 = 4_000_000,
     /// This transaction (concurrent transactions are the others).
     tx_id: []const u8 = "",
-    cp_cache: ?std.StringHashMapUnmanaged([]const u8) = null,
+    cp_cache: ?zone.Concurrent = null,
     cp_arena: ?std.heap.ArenaAllocator = null,
     cp_at: u64 = 0,
     /// Errnos of failed looks already said on stderr (a bit each).
@@ -793,7 +793,7 @@ pub const Handler = struct {
 
     /// Paths other transactions of the state dir logged while this one
     /// ran (zone.concurrentPaths), read again at most once a second.
-    fn concurrent(h: *Handler) *const std.StringHashMapUnmanaged([]const u8) {
+    fn concurrent(h: *Handler) *const zone.Concurrent {
         const now = PassStats.monoNs();
         if (h.cp_cache == null or now - h.cp_at > 1_000_000_000) {
             if (h.cp_arena) |*ar| ar.deinit();
@@ -901,7 +901,9 @@ pub const Handler = struct {
     /// another transaction running meanwhile logged.
     fn neverAttributed(h: *Handler, a: std.mem.Allocator, path: []const u8, link: bool) ?Attribution {
         if (link and systemd.isUnitLinkPath(path)) return .{ .attributed = false, .reason = "a unit link: the unit step rolls it back (unit snapshots)" };
-        if (h.concurrent().get(path)) |other| return .{ .attributed = false, .reason = std.fmt.allocPrint(a, "transaction {s}, running at the same time, logged this path", .{other}) catch "another transaction logged this path" };
+        const cc = h.concurrent();
+        if (cc.paths.get(path)) |other| return .{ .attributed = false, .reason = std.fmt.allocPrint(a, "transaction {s}, running at the same time, logged this path", .{other}) catch "another transaction logged this path" };
+        if (cc.unread) |f| return .{ .attributed = false, .reason = std.fmt.allocPrint(a, "{s} cannot be read: whether another transaction logged this path is not known", .{f}) catch "another transaction's log cannot be read" };
         return null;
     }
 

@@ -29,6 +29,7 @@ const sys = @import("../linux/sys.zig");
 const sockdiag = @import("../linux/sockdiag.zig");
 const systemd = @import("../units/systemd.zig");
 const record = @import("record.zig");
+const own = @import("../own.zig");
 const jsonread = @import("../view/jsonread.zig");
 
 pub const INTERVAL_MS: u64 = 10_000;
@@ -326,10 +327,14 @@ pub fn parse(a: std.mem.Allocator, body: []const u8) !Loaded {
     return .{ .config = c, .start_ports = ports };
 }
 
-pub fn load(a: std.mem.Allocator, txdir: []const u8) ?Loaded {
-    const p = std.fmt.allocPrint(a, "{s}/{s}", .{ txdir, FILE }) catch return null;
-    const body = readAll(a, p) orelse return null;
-    return parse(a, body) catch null;
+/// Absent: a `try` without checks.
+pub fn load(a: std.mem.Allocator, txdir: []const u8) own.Answer(Loaded) {
+    const p = std.fmt.allocPrint(a, "{s}/{s}", .{ txdir, FILE }) catch return .{ .err = "out of memory" };
+    return switch (own.read(a, p, 1 << 20)) {
+        .absent => .absent,
+        .err => |e| .{ .err = e },
+        .there => |b| if (std.mem.startsWith(u8, b, "v=1\n")) .{ .there = parse(a, b) catch return .{ .err = "out of memory" } } else .{ .err = "damaged" },
+    };
 }
 
 /// Written through a temp name, synced (the watcher reads it at start).

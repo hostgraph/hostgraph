@@ -22,6 +22,8 @@ const undo = @import("../capture/undo.zig");
 const control = @import("../supervisor/control.zig");
 const session = @import("../supervisor/session.zig");
 const view = @import("view.zig");
+const own = @import("../own.zig");
+const pending = @import("../pending.zig");
 const pkgend = @import("../pkg/end.zig");
 const pkgrb = @import("../pkg/rb.zig");
 const txpkg = @import("../pkg/txpkg.zig");
@@ -222,7 +224,7 @@ pub const Boot = enum {
     /// network or kernel-parameter step.
     late,
 };
-pub const PENDING_DIR = "/var/lib/hostgraph/pending";
+pub const PENDING_DIR = pending.DIR;
 
 fn out(s: []const u8) void {
     // Ignore errors: the terminal may be gone (lost SSH is the core case).
@@ -410,9 +412,7 @@ fn otherSessions(a: std.mem.Allocator, state_dir: []const u8, ids: []const []con
     var running: std.ArrayList(u8) = .empty;
     for (ids) |x| {
         if (std.mem.eql(u8, x, id)) continue;
-        const mm = readMeta(a, state_dir, x) orelse continue;
-        if (std.mem.eql(u8, Value.str(mm.get("kind")) orelse "", "rollback")) continue;
-        if (runningPid(mm)) |pid| running.print(a, "{s}{s} (pid {d})", .{ if (running.items.len > 0) ", " else "", control.shortId(x), pid }) catch {};
+        if (openSession(a, state_dir, x)) |pid| running.print(a, "{s}{s} (pid {d})", .{ if (running.items.len > 0) ", " else "", control.shortId(x), pid }) catch {};
     }
     return running.items;
 }
@@ -726,9 +726,9 @@ const EndJudge = struct {
         const boot = try a.dupe(u8, bootId(&bb));
         const clk = endstate.Clock{ .rt = tsNs(sys.clockRealtime()), .bt = tsNs(sys.clockBoottime()), .boot = boot };
         var lines: std.ArrayList(u8) = .empty;
-        const own = m.range.after == null and m.range.until == null and m.from == null;
-        const all = if (own) m else try model.load(j.gpa, j.meta, j.events);
-        defer if (!own) all.deinit();
+        const mine = m.range.after == null and m.range.until == null and m.from == null;
+        const all = if (mine) m else try model.load(j.gpa, j.meta, j.events);
+        defer if (!mine) all.deinit();
         const when: endstate.Judge.When = if (j.stop_failed) .stop_failed else if (j.lo) |l| (if (all.left == null and l.sup != 0) .no_left_yet else .before_stop) else .ended;
         const ending = when == .ended or when == .stop_failed;
         var jd = try endstate.Judge.init(a, all, &r.host, r.ctime_window_ns, clk, when);
@@ -854,11 +854,11 @@ const EndJudge = struct {
         // files were open to others for as long as those ran).
         if (j.lo == null and (!m.has_final or all.left != null)) {
             var late: std.ArrayList([]const u8) = .empty;
-            const own = try endstate.ownLast(a, m);
+            const lasts = try endstate.ownLast(a, m);
             const paths = try model.endPaths(a, m);
             for (m.objs.items, r.verdict, cmp, 0..) |*ob, v, c, i| {
                 if (!c or ob.final_of != null) continue;
-                const is = if (v) |x| x == .state and x.state.late else if (ob.final) |f| lateFinal(f, own[i], r.ctime_window_ns) else false;
+                const is = if (v) |x| x == .state and x.state.late else if (ob.final) |f| lateFinal(f, lasts[i], r.ctime_window_ns) else false;
                 if (is) try late.append(a, paths[i] orelse "?");
             }
             if (late.items.len > 0) {
@@ -997,16 +997,28 @@ pub fn runningPid(meta: Value) ?i64 {
 /// marker (`--unattended boot`): the loop over the pending markers runs it
 /// like any interrupted one. The armed marker goes once that marker is
 /// durable.
-fn armedOfEarlierBoots(gpa: std.mem.Allocator, a: std.mem.Allocator, this_boot: []const u8) void {
+/// False: something could not be read, and nothing covers for it.
+fn armedOfEarlierBoots(gpa: std.mem.Allocator, a: std.mem.Allocator, this_boot: []const u8) bool {
     const tryarm = @import("../try/arm.zig");
     const tryrec = @import("../try/record.zig");
     const arming = @import("../try/arming.zig");
-    const names = tryarm.list(a, tryarm.ARMED_DIR) catch return;
+    const names = while (true) break tryarm.list(a, tryarm.ARMED_DIR) catch {
+        if (own.again()) continue;
+        sys.stderrPrint("hostgraph: recover: cannot read {s} (errno {d}): whether a try waits is not known\n", .{ tryarm.ARMED_DIR, sys.last_errno });
+        return false;
+    };
+    var ok = true;
     for (names) |name| {
-        const mk = tryarm.read(a, tryarm.ARMED_DIR, name) catch {
-            sys.stderrPrint("hostgraph: recover: {s}/{s}: unreadable marker; left for a person\n", .{ tryarm.ARMED_DIR, name });
-            continue;
+        const mk = switch (tryarm.load(a, name)) {
+            .there => |x| x,
+            .absent => continue,
+            .err => |e| {
+                sys.stderrPrint("hostgraph: recover: {s}/{s} cannot be read ({s}), and no session of that name is in " ++ own.DEFAULT_STATE_DIR ++ "\n", .{ tryarm.ARMED_DIR, name, e });
+                ok = false;
+                continue;
+            },
         };
+        // A boot not known (neither the marker nor meta.json): rolled back.
         if (std.mem.eql(u8, mk.boot, this_boot)) continue; // this boot's: its watcher's
         const short = control.shortId(mk.tx);
         if (!dirExists(a, mk.state_dir, mk.tx)) {
@@ -1034,7 +1046,7 @@ fn armedOfEarlierBoots(gpa: std.mem.Allocator, a: std.mem.Allocator, this_boot: 
             out(std.fmt.allocPrint(a, "hostgraph: recover: try {s} was confirmed at {s} ({s}); nothing to roll back\n", .{ short, d.ts, d.by }) catch "");
             continue;
         }
-        const recs = tryrec.readAll(a, txdir) catch &.{};
+        const recs = tryrec.load(a, txdir).orNull() orelse &.{};
         if (tryrec.last(recs, .rolled_back) != null) {
             _ = tryarm.remove(a, tryarm.ARMED_DIR, mk.tx) catch {};
             continue;
@@ -1045,10 +1057,10 @@ fn armedOfEarlierBoots(gpa: std.mem.Allocator, a: std.mem.Allocator, this_boot: 
             f.w.fieldStr("why", "armed in an earlier boot, not confirmed") catch {};
             _ = tryrec.append(a, txdir, .expired, f, true) catch {};
         }
-        if (pendingOf(a, mk.tx)) |rid| {
+        if (pending.of(a, mk.tx).orNull()) |rid| {
             out(std.fmt.allocPrint(a, "hostgraph: recover: try {s}: rollback {s} is pending\n", .{ short, control.shortId(rid) }) catch "");
         } else {
-            const rid = beginPending(gpa, a, mk.state_dir, mk.tx, .boot) catch |e| {
+            const rid = beginPending(gpa, a, mk.state_dir, mk.tx, .boot, null) catch |e| {
                 sys.stderrPrint("hostgraph: recover: try {s}: cannot start its rollback ({s}, errno {d}); marker kept\n", .{ short, @errorName(e), sys.last_errno });
                 continue;
             };
@@ -1056,30 +1068,15 @@ fn armedOfEarlierBoots(gpa: std.mem.Allocator, a: std.mem.Allocator, this_boot: 
         }
         _ = tryarm.remove(a, tryarm.ARMED_DIR, mk.tx) catch {};
     }
-}
-
-/// The pending rollback of transaction `id`, if any.
-fn pendingOf(a: std.mem.Allocator, id: []const u8) ?[]const u8 {
-    const fd = sys.open(PENDING_DIR, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return null;
-    defer sys.close(fd);
-    var buf: [4096]u8 align(8) = undefined;
-    var it = sys.DirIter{ .buf = &buf, .fd = fd };
-    const want = std.fmt.allocPrint(a, "\nrolls_back={s}\n", .{id}) catch return null;
-    while (it.next() catch null) |e| {
-        if (e.name.len == 0 or e.name[0] == '.') continue;
-        const p = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ PENDING_DIR, e.name }, 0) catch continue;
-        var mb: [8192]u8 = undefined;
-        const body = sys.readFile(p, &mb) catch continue;
-        if (std.mem.find(u8, body, want) != null) return a.dupe(u8, e.name) catch null;
-    }
-    return null;
+    return ok;
 }
 
 /// A rollback of transaction `id` that has not acted (`planned: false`),
 /// unattended for `ur`, with its pending marker, durable; its own
 /// rollback.sh written first (the marker names it).
 /// Its first run (the loop over the pending markers) plans it.
-fn beginPending(gpa: std.mem.Allocator, a: std.mem.Allocator, state_dir: []const u8, id: []const u8, ur: unattended.Reason) ![]const u8 {
+/// `script`: the marker names this one instead (lost).
+fn beginPending(gpa: std.mem.Allocator, a: std.mem.Allocator, state_dir: []const u8, id: []const u8, ur: unattended.Reason, script_in: ?[]const u8) ![]const u8 {
     var rtx = txmod.Tx{};
     try rtx.create(state_dir);
     var uts: sys.Utsname = undefined;
@@ -1104,9 +1101,16 @@ fn beginPending(gpa: std.mem.Allocator, a: std.mem.Allocator, state_dir: []const
     };
     mw.unattended = ur;
     mw.write();
-    writePlanScript(gpa, a, rtx.dirfd, state_dir, id) catch |e|
-        sys.stderrPrint("hostgraph: recover: cannot write {s}/rollback.sh ({s}); without the binary this rollback cannot be resumed\n", .{ rtx.dir, @errorName(e) });
-    try writeMarker(a, rtx.id, id, mw.state_canon, .skip_conflicts, ownScriptPath(a, mw.state_canon, rtx.id) catch return error.OutOfMemory, null, ur);
+    var sh = script_in orelse try ownScriptPath(a, mw.state_canon, rtx.id);
+    if (script_in == null) while (true) break writePlanScript(gpa, a, rtx.dirfd, state_dir, id) catch |e| {
+        if (own.again()) continue;
+        // The session's log cannot be read: the script its end wrote.
+        const theirs = try std.fmt.allocPrint(a, "{s}/tx/{s}/rollback.sh", .{ mw.state_canon, id });
+        if (own.exists(theirs)) {
+            sh = theirs;
+        } else sys.stderrPrint("hostgraph: recover: cannot write {s}/rollback.sh ({s}); without the binary this rollback cannot be resumed\n", .{ rtx.dir, @errorName(e) });
+    };
+    try writeMarker(a, rtx.id, id, mw.state_canon, .skip_conflicts, sh, null, ur);
     return a.dupe(u8, rtx.id);
 }
 
@@ -1117,7 +1121,8 @@ fn tryRolledBack(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, i
     if (!isTry(a, txdir)) return;
     const rm = readMeta(a, state_dir, rid) orelse return;
     const st = Value.str(rm.get("status")) orelse "";
-    if (!std.mem.eql(u8, st, "finished") and !std.mem.eql(u8, st, "incomplete")) return;
+    var cb: [1024]u8 = undefined;
+    if (!std.mem.eql(u8, st, "finished") and !std.mem.eql(u8, st, "incomplete") and view.completedStatus(state_dir, rid, &cb) == null) return;
     const tryrec = @import("../try/record.zig");
     const f = tryrec.Fields.init(a);
     f.w.fieldInt("exit_code", code) catch {};
@@ -1151,17 +1156,183 @@ fn dirExists(a: std.mem.Allocator, state_dir: []const u8, id: ?[]const u8) bool 
 
 /// A `try`'s transaction (it has try.jsonl).
 fn isTry(a: std.mem.Allocator, txdir: []const u8) bool {
-    const p = std.fmt.allocPrintSentinel(a, "{s}/try.jsonl", .{txdir}, 0) catch return false;
-    var stx: sys.Statx = undefined;
-    sys.statx(sys.AT_FDCWD, p, 0, &stx) catch return false;
-    return true;
+    return own.exists(std.fmt.allocPrint(a, "{s}/try.jsonl", .{txdir}) catch return false);
 }
 
+/// A transaction's meta.json, with three answers (own.zig).
+fn metaOf(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) own.Answer(Value) {
+    const p = std.fmt.allocPrint(a, "{s}/tx/{s}/meta.json", .{ state_dir, id }) catch return .{ .err = "out of memory" };
+    return switch (own.read(a, p, 64 << 20)) {
+        .absent => .absent,
+        .err => |e| .{ .err = e },
+        .there => |b| blk: {
+            const v = @import("../view/jsonread.zig").parse(a, b) catch break :blk .{ .err = "damaged" };
+            break :blk if (v.isObject()) .{ .there = v } else .{ .err = "damaged" };
+        },
+    };
+}
+
+/// Where nothing is decided from its absence.
 fn readMeta(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?Value {
-    const p = std.fmt.allocPrint(a, "{s}/tx/{s}/meta.json", .{ state_dir, id }) catch return null;
-    const b = view.readAll(a, p, 64 << 20) catch return null;
-    const v = @import("../view/jsonread.zig").parse(a, b) catch return null;
-    return if (v.isObject()) v else null;
+    return metaOf(a, state_dir, id).orNull();
+}
+
+/// The pid of a session (not a rollback) that runs, 0 when its meta.json
+/// cannot be read and its cgroup has processes; null: none.
+fn openSession(a: std.mem.Allocator, state_dir: []const u8, x: []const u8) ?i64 {
+    return switch (metaOf(a, state_dir, x)) {
+        .there => |mm| if (std.mem.eql(u8, Value.str(mm.get("kind")) orelse "", "rollback")) null else runningPid(mm),
+        .absent => null,
+        .err => if (leftovers.populated(a, x) orelse false) 0 else null,
+    };
+}
+
+/// A file of the session that is rolled back, or of its own rollback,
+/// that cannot be read: no plan can be made without it.
+const Bad = struct { path: []const u8, why: []const u8 };
+
+/// The files a plan is made from that are there and cannot be read:
+/// meta.json; of a session its end_state, end_snapshots and snapshots; of
+/// its rollback the log and from.jsonl. (The session's log is read by the
+/// caller, once.)
+fn badOwn(a: std.mem.Allocator, state_dir: []const u8, id: []const u8, its_rollback: bool) ?Bad {
+    const dir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ state_dir, id }) catch return .{ .path = id, .why = "out of memory" };
+    var names: std.ArrayList([]const u8) = .empty;
+    const oom = Bad{ .path = dir, .why = "out of memory" };
+    switch (metaOf(a, state_dir, id)) {
+        .there => {},
+        .absent => return .{ .path = std.fmt.allocPrint(a, "{s}/meta.json", .{dir}) catch dir, .why = "it is gone" },
+        .err => |e| return .{ .path = std.fmt.allocPrint(a, "{s}/meta.json", .{dir}) catch dir, .why = e },
+    }
+    if (its_rollback) {
+        names.appendSlice(a, &.{ "events.jsonl", from_mod.NAME }) catch return oom;
+    } else {
+        // Not `end_state`: the script needs it as much. Where it is read, a
+        // run stops before its first change, unattended to run again.
+        names.appendSlice(a, &.{@import("../try/watch.zig").END_SNAPSHOTS}) catch return oom;
+        for ([_][]const u8{ "", "net/" }) |sub| {
+            const dz = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, sub }, 0) catch return oom;
+            const fd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch {
+                if (sys.last_errno == sys.ENOENT) continue;
+                return .{ .path = dz, .why = own.errnoText(a) };
+            };
+            defer sys.close(fd);
+            var buf: [4096]u8 align(8) = undefined;
+            var it = sys.DirIter{ .buf = &buf, .fd = fd };
+            while (it.next() catch return .{ .path = dz, .why = own.errnoText(a) }) |e| {
+                if (!std.mem.endsWith(u8, e.name, ".txt") or std.mem.startsWith(u8, e.name, "rollback")) continue;
+                names.append(a, std.fmt.allocPrint(a, "{s}{s}", .{ sub, e.name }) catch return oom) catch return oom;
+            }
+        }
+    }
+    for (names.items) |n| {
+        const pth = std.fmt.allocPrint(a, "{s}/{s}", .{ dir, n }) catch return oom;
+        switch (own.readThrough(a, pth)) {
+            .there, .absent => {},
+            .err => |e| return .{ .path = pth, .why = e },
+        }
+    }
+    return null;
+}
+
+/// Files of other transactions that cannot be read. They never stop an
+/// unattended rollback: an object whose state one of them would have
+/// explained differs from what the session left, which is a conflict
+/// (D17); the files are named. By hand they stop it.
+const Unread = struct {
+    list: std.ArrayList(Bad) = .empty,
+
+    fn add(u: *Unread, a: std.mem.Allocator, path: []const u8, why: []const u8) void {
+        for (u.list.items) |b| if (std.mem.eql(u8, b.path, path)) return;
+        u.list.append(a, .{ .path = path, .why = why }) catch {};
+        if (own.unattended) out(std.fmt.allocPrint(a, "  {s} cannot be read ({s}): another transaction's; what it would say about an object is not known (one that is not as the session left it is a conflict)\n", .{ path, why }) catch "");
+    }
+
+    fn refusal(u: *const Unread, state_dir: []const u8) ?u8 {
+        if (own.unattended or u.list.items.len == 0) return null;
+        const b = u.list.items[0];
+        return refuse("cannot read {s} ({s}): a later transaction's; whether it changed the same files is not known. Repair it, or move its directory out of {s}/tx; nothing was changed", .{ b.path, b.why, state_dir });
+    }
+};
+
+/// A file of this session, or of its own rollback, cannot be read
+/// (`b`; unattended: not within own.RETRY_MS). By hand it stops.
+/// Unattended the session's rollback.sh, which holds the plan and needs
+/// none of these files, goes on, as when the binary is missing; the early
+/// boot part leaves that to the late one. No script: a person is needed.
+fn lost(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8, id: []const u8, b: Bad) u8 {
+    if (!own.unattended or o.dry_run or o.script) return refuse("cannot read {s} ({s}); nothing was changed", .{ b.path, b.why });
+    const short = control.shortId(id);
+    if (o.boot == .early) {
+        out(std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: cannot read {s} ({s}); left to {s}\n", .{ short, b.path, b.why, LATE_UNIT }) catch "");
+        return EXIT_ERROR;
+    }
+    const mine: ?sys.fd_t = if (o.lock_fd != null) null else switch (tryLock(a, o.state_dir)) {
+        .held => |fd| fd,
+        .busy => return retryLater(a, o, envp, id, "another rollback is running on this host"),
+        .failed => |lockp| return refuse("cannot open {s}", .{lockp}),
+    };
+    defer if (mine) |fd| sys.close(fd);
+    const person = struct {
+        fn f(al: std.mem.Allocator, ev: [*:null]const ?[*:0]const u8, sh: []const u8, bad: Bad) u8 {
+            const l = std.fmt.allocPrint(al, "hostgraph: rollback of {s}: cannot read {s} ({s}), and it has no rollback.sh: a person is needed", .{ sh, bad.path, bad.why }) catch "hostgraph: a person is needed";
+            out(std.fmt.allocPrint(al, "{s}\n", .{l}) catch "");
+            announce(al, ev, l, true);
+            return EXIT_USAGE;
+        }
+    }.f;
+    const of_session = std.fmt.allocPrint(a, "{s}/tx/{s}/rollback.sh", .{ o.state_dir, id }) catch return EXIT_ERROR;
+    const rid = pending.of(a, id).orNull() orelse blk: {
+        // Its script is the session's, written at its end when all of it
+        // could be read; a rollback that stopped (its marker removed) goes on.
+        if (!own.exists(of_session)) return person(a, envp, short, b);
+        const ur = o.unattended orelse .boot;
+        if (unfinishedOf(a, o.state_dir, id)) |r| {
+            const sd = if (tryDir(a, o.state_dir, r)) |c| c else o.state_dir;
+            if (writeMarker(a, r, id, sd, .skip_conflicts, of_session, null, ur)) |_| break :blk r else |_| {}
+        }
+        break :blk beginPending(gpa, a, o.state_dir, id, ur, of_session) catch |e|
+            return refuse("cannot read {s} ({s}), and a rollback by rollback.sh cannot be started ({s}, errno {d}); nothing was changed", .{ b.path, b.why, @errorName(e), sys.last_errno });
+    };
+    const mk = pending.read(a, rid).orNull() orelse return person(a, envp, short, b);
+    if (mk.rollback_sh.len == 0 or !own.exists(mk.rollback_sh)) return person(a, envp, short, b);
+    o.ran.?.rid.set(rid);
+    const line = std.fmt.allocPrint(a, "hostgraph: rollback of {s}: cannot read {s} ({s}): {s} goes on with it", .{ short, b.path, b.why, mk.rollback_sh }) catch "hostgraph: rollback.sh goes on";
+    out(std.fmt.allocPrint(a, "{s}\n", .{line}) catch "");
+    announce(a, envp, line, false);
+    // The script takes the lock itself, and waits for it.
+    const lk = mine orelse o.lock_fd.?;
+    sys.flock(lk, sys.LOCK_UN) catch {};
+    defer sys.flock(lk, sys.LOCK_EX) catch {};
+    const sh = a.dupeSentinel(u8, mk.rollback_sh, 0) catch return EXIT_ERROR;
+    const mp = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ PENDING_DIR, rid }, 0) catch return EXIT_ERROR;
+    const argv = [_:null]?[*:0]const u8{ "/bin/sh", sh.ptr, "--pending", mp.ptr, if (o.boot == .late) "--at-boot" else null };
+    const env = [_:null]?[*:0]const u8{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"};
+    const code = sys.runWait(&argv, &env) catch 127;
+    return switch (code) {
+        EXIT_OK, EXIT_CONFLICTS, EXIT_INCOMPLETE => code,
+        // It asks for the reboot of the boot split, its mark written.
+        6 => {
+            if (o.boot_out) |bo| {
+                bo.wants = true;
+                bo.requested = true;
+            }
+            return EXIT_REBOOT;
+        },
+        else => EXIT_USAGE,
+    };
+}
+
+fn tryDir(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8) ?[]const u8 {
+    const rm = readMeta(a, state_dir, rid) orelse return null;
+    return Value.str(rm.get("state_dir"));
+}
+
+/// The newest rollback of `id` (all of it) that did not finish.
+fn unfinishedOf(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?[]const u8 {
+    const priors = priorRollbacks(a, state_dir, view.txids(a, state_dir) catch return null, id, true);
+    const u = newestUnfinished(priors) orelse return null;
+    return if (u.target == 0) u.id else null;
 }
 
 pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) u8 {
@@ -1378,17 +1549,17 @@ fn chainFor(a: std.mem.Allocator, src: anytype, priors_in: []const Prior, target
 /// What the newest of `priors` (to `target`) started from.
 fn startOf(a: std.mem.Allocator, src: anytype, priors: []const Prior, target: u64) ChainOr {
     const last = priors[priors.len - 1];
-    const own = src.from(a, last);
-    var c = Chain{ .from = own };
+    const his = src.from(a, last);
+    var c = Chain{ .from = his };
     var same: std.ArrayList([]const u8) = .empty;
     for (priors) |pr| if (pr.target == target) {
         const f = src.from(a, pr);
-        if ((f == null) != (own == null)) continue;
-        if (own) |x| if (!std.mem.eql(u8, x, f.?)) continue;
+        if ((f == null) != (his == null)) continue;
+        if (his) |x| if (!std.mem.eql(u8, x, f.?)) continue;
         same.append(a, pr.id) catch {};
     };
     c.same = same.items;
-    if (own != null) return .{ .ok = c };
+    if (his != null) return .{ .ok = c };
     // Older versions: the state each one left, from its log.
     var later: std.ArrayList([]const u8) = .empty;
     var later_ids: std.ArrayList([]const u8) = .empty;
@@ -1416,6 +1587,7 @@ const ChainSource = struct {
     txdir: []const u8,
     meta: []const u8,
     events: []const u8,
+    unread: *Unread,
 
     fn left(s: *const ChainSource, a: std.mem.Allocator, pr: Prior, until: ?u64, later: []const []const u8, later_ids: []const []const u8) Left {
         if (pr.byScript()) return s.scriptLeft(a, pr, until, later, later_ids);
@@ -1446,7 +1618,7 @@ const ChainSource = struct {
         const boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
         c.r.boot_changed = !std.mem.eql(u8, boot, bootId(&bb));
         loadEarlierRuns(a, &c.r, s.state_dir, if (began.same.len > 0) began.same else &.{pr.id});
-        loadSuccessors(a, &c.r, s.state_dir, s.ids, s.id);
+        loadSuccessors(a, &c.r, s.state_dir, s.ids, s.id, s.unread);
         var ej = EndJudge{ .a = a, .gpa = a, .txdir = s.txdir, .meta = s.meta, .events = s.events, .r = &c.r, .record = false, .zone = &tz.Zone.utc, .judged_before = true, .alpha_times = pr.meta.get("dir_times") };
         ej.run() catch |e| return .{ .refused = std.fmt.allocPrint(a, "the session's end state: {s}", .{@errorName(e)}) catch "the session's end state" };
         _ = c.r.checkOnce() catch |e| return .{ .refused = std.fmt.allocPrint(a, "checking its plan failed: {s}", .{@errorName(e)}) catch "checking its plan failed" };
@@ -1589,7 +1761,7 @@ fn settle(a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8, ran
 fn changedSomething(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8) bool {
     const wal = view.mapLog(a, std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, rid }) catch return true) catch return true;
     if (endstate.holdsAction(a, wal)) return true;
-    return pathExists(std.fmt.allocPrint(a, "{s}/tx/{s}/stepped", .{ state_dir, rid }) catch return true);
+    return own.exists(std.fmt.allocPrint(a, "{s}/tx/{s}/stepped", .{ state_dir, rid }) catch return true);
 }
 
 fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8) u8 {
@@ -1601,7 +1773,12 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     var cb: [512]u8 = undefined;
     if (control.sessionOf(0, &cb)) |t| return refuse("inside session {s}: rollback must run outside any session", .{control.shortId(t)});
 
-    const ids = view.txids(a, o.state_dir) catch return refuse("cannot read {s}/tx", .{o.state_dir});
+    if (o.unattended != null) own.unattended = true;
+    const ids = while (true) break view.txids(a, o.state_dir) catch {
+        if (own.again()) continue;
+        const why = own.errnoText(a);
+        return lost(gpa, a, o, envp, o.tx.?, .{ .path = std.fmt.allocPrint(a, "{s}/tx", .{o.state_dir}) catch return EXIT_ERROR, .why = why });
+    };
     const id = switch (view.resolve(a, ids, o.tx.?) catch return EXIT_ERROR) {
         .one => |x| x,
         .none => return refuse("no transaction {s} in {s}", .{ o.tx.?, o.state_dir }),
@@ -1628,15 +1805,18 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     // its watcher is starting and nothing has run; a person waits.
     if (o.unattended == null and armingLive(a, txdir))
         return refuse("{s} is a try still arming (its watcher is starting; its command has not run): try again in a few seconds; nothing was changed", .{control.shortId(id)});
-    if (o.unattended == null and !o.dry_run and !o.script and isTry(a, txdir)) if (decision.read(a, txdir)) |d| if (d.kind == .confirmed) {
+    if (o.unattended == null and !o.dry_run and !o.script and isTry(a, txdir)) {
         const tryarm = @import("../try/arm.zig");
-        if (tryarm.read(a, tryarm.ARMED_DIR, id)) |_|
-            return refuse("{s} was confirmed at {s} ({s}) first: it is kept; nothing was rolled back (once its confirmation has finished, 'hostgraph rollback {s}' rolls it back as any session)", .{ control.shortId(id), d.ts, d.by, control.shortId(id) })
-        else |_| {}
-    };
-    if (o.unattended == null and !o.dry_run and !o.script and isTry(a, txdir) and decision.read(a, txdir) == null) {
-        const tryarm = @import("../try/arm.zig");
-        if (tryarm.read(a, tryarm.ARMED_DIR, id)) |_| {
+        const armed = tryarm.load(a, id);
+        if (armed == .err) return refuse("cannot read {s}/{s} ({s}): whether {s} waits for confirmation is not known; nothing was changed", .{ tryarm.ARMED_DIR, id, armed.err, control.shortId(id) });
+        const had = decision.read(a, txdir);
+        if (armed == .there) switch (had) {
+            .err => |e| return refuse("{s} is a try that is decided, and {s}/" ++ decision.NAME ++ " cannot be read ({s}): its watcher goes by its record and its marker; nothing was changed", .{ control.shortId(id), txdir, e }),
+            .there => |d| if (d.kind == .confirmed)
+                return refuse("{s} was confirmed at {s} ({s}) first: it is kept; nothing was rolled back (once its confirmation has finished, 'hostgraph rollback {s}' rolls it back as any session)", .{ control.shortId(id), d.ts, d.by, control.shortId(id) }),
+            .absent => {},
+        };
+        if (armed == .there and had == .absent) {
             // The decision is irrevocable: every refusal known before it
             // comes first. It is the deadline's rollback: whole, with its
             // policy (D17).
@@ -1665,15 +1845,15 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
                 .lost => |d| if (d.kind == .confirmed)
                     return refuse("{s} was confirmed at {s} ({s}) first: it is kept; nothing was rolled back", .{ control.shortId(id), d.ts, d.by }),
             }
-        } else |_| {}
+        }
     }
     if (o.unattended) |ur| if (isTry(a, txdir)) {
         const by = std.fmt.allocPrint(a, "rollback --unattended {s}", .{@tagName(ur)}) catch "rollback --unattended";
         // A dry run only reads it.
         const out_: decision.Outcome = if (o.dry_run)
-            (if (decision.read(a, txdir)) |d| .{ .lost = d } else .{ .won = .{ .kind = .expired, .ts = "", .by = by } })
+            (if (decision.read(a, txdir).orNull()) |d| .{ .lost = d } else .{ .won = .{ .kind = .expired, .ts = "", .by = by } })
         else
-            decision.take(a, txdir, .expired, by) catch |e| return refuse("cannot write {s}/" ++ decision.NAME ++ " ({s}, errno {d}); nothing was rolled back", .{ txdir, @errorName(e), sys.last_errno });
+            decision.take(a, txdir, .expired, by) catch |e| return if (e == error.DecisionUnknown) refuse("{s}/" ++ decision.NAME ++ " cannot be read, and {s} is not armed any more: nothing runs unattended", .{ txdir, control.shortId(id) }) else refuse("cannot write {s}/" ++ decision.NAME ++ " ({s}, errno {d}); nothing was rolled back", .{ txdir, @errorName(e), sys.last_errno });
         switch (out_) {
             .won => {},
             .lost => |d| if (d.kind == .confirmed) {
@@ -1688,7 +1868,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
                 // Expired and already rolled back (the watcher and the
                 // backstop both ran it): nothing more.
                 const rec = @import("../try/record.zig");
-                const recs = rec.readAll(a, txdir) catch &.{};
+                const recs = rec.load(a, txdir).orNull() orelse &.{};
                 if (rec.last(recs, .rolled_back)) |r| {
                     out(std.fmt.allocPrint(a, "hostgraph: {s} was decided at {s} ({s}) and rolled back ({s}); nothing more to do\n", .{ id, d.ts, @tagName(d.kind), Value.str(r.get("ts")) orelse "?" }) catch "");
                     return EXIT_OK;
@@ -1698,11 +1878,16 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     };
     if (!o.script and !o.dry_run) endSessionEnd(a, txdir);
     // A page of the log that the disk does not give back: tried again.
-    if (o.unattended != null) view.map_exit = EXIT_RETRY;
+    if (own.unattended) view.map_exit = EXIT_RETRY;
+    // What the plan is made from (docs/notes.md -> Hostgraph's own files).
+    while (badOwn(a, o.state_dir, id, false)) |b| if (!own.again()) return lost(gpa, a, o, envp, id, b);
     const meta_bytes = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return EXIT_ERROR, 64 << 20) catch
         return refuse("cannot read {s}/meta.json", .{txdir});
-    const ev_bytes = view.mapLog(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return EXIT_ERROR) catch
-        return refuse("cannot read {s}/events.jsonl", .{txdir});
+    const evp = std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return EXIT_ERROR;
+    const ev_bytes = while (true) break view.mapLog(a, evp) catch {
+        if (own.again()) continue;
+        return lost(gpa, a, o, envp, id, .{ .path = evp, .why = own.errnoText(a) });
+    };
     // A rollback that rollback.sh finished (`completed`): the script keeps
     // no log, so its own changes are in no event a plan could reverse.
     {
@@ -1736,6 +1921,29 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     // Where to go back to: a checkpoint (`--to`), the one an unfinished
     // rollback was going to (`recover`), else the session's start.
     const cps = model.checkpoints(a, ev_bytes) catch return EXIT_ERROR;
+    // Later transactions: this session's own rollbacks must be readable,
+    // the others' files are named.
+    var unread = Unread{};
+    for (ids) |rid| {
+        if (std.mem.order(u8, rid, id) != .gt) continue;
+        const its = while (true) switch (metaOf(a, o.state_dir, rid)) {
+            .there => |rm| break std.mem.eql(u8, Value.str(rm.get("rolls_back")) orelse "", id),
+            .absent => break false,
+            .err => |e| {
+                const mp = std.fmt.allocPrint(a, "{s}/tx/{s}/meta.json", .{ o.state_dir, rid }) catch return EXIT_ERROR;
+                // Whose it is, by its pending marker.
+                const mk = pending.read(a, rid).orNull();
+                if (mk != null and std.mem.eql(u8, mk.?.rolls_back, id)) {
+                    if (own.again()) continue;
+                    return lost(gpa, a, o, envp, id, .{ .path = mp, .why = e });
+                }
+                unread.add(a, mp, e);
+                break false;
+            },
+        };
+        if (its) while (badOwn(a, o.state_dir, rid, true)) |b| if (!own.again()) return lost(gpa, a, o, envp, id, b);
+    }
+    if (unread.refusal(o.state_dir)) |code| return code;
     const priors = priorRollbacks(a, o.state_dir, ids, id, o.lock_fd != null);
     // A resumed unattended rollback stays unattended (D17), decided before
     // anything else: a session still running is ended only unattended. A
@@ -1777,7 +1985,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         const u = newestUnfinished(priors) orelse return EXIT_NOTHING_PENDING;
         cp = checkpointIn(u.meta);
     }
-    const src = ChainSource{ .state_dir = o.state_dir, .ids = ids, .id = id, .txdir = txdir, .meta = meta_bytes, .events = ev_bytes };
+    const src = ChainSource{ .state_dir = o.state_dir, .ids = ids, .id = id, .txdir = txdir, .meta = meta_bytes, .events = ev_bytes, .unread = &unread };
     const chain = switch (chainFor(a, &src, priors, if (cp) |c| c.seq else 0, id)) {
         .ok => |c| c,
         .refused => |why| return if (std.mem.indexOf(u8, why, "another rollback") != null) retryLater(a, o, envp, id, why) else refuse("{s}", .{why}),
@@ -1791,6 +1999,10 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         error.OutOfMemory => EXIT_ERROR,
     };
     defer m.deinit();
+    // A complete line that does not parse: what it said is lost. (A
+    // rollback's log may hold one: a crash cut it, the next run went on.)
+    if (m.bad_lines > 0 and !std.mem.eql(u8, Value.str(m.meta.get("kind")) orelse "", "rollback"))
+        return lost(gpa, a, o, envp, id, .{ .path = evp, .why = std.fmt.allocPrint(a, "damaged: {d} line{s}", .{ m.bad_lines, plural(m.bad_lines) }) catch "damaged" });
     // A session whose root has exited but whose cgroup still holds
     // processes (step 3): they are stopped first, then the plan is made
     // from the finished log (stopThenResume). Its root still running: refused.
@@ -1852,7 +2064,8 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         r.progress_label = std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: ", .{control.shortId(id)}) catch "";
     }
     loadEarlierRuns(a, &r, o.state_dir, chain.same);
-    loadSuccessors(a, &r, o.state_dir, ids, id);
+    loadSuccessors(a, &r, o.state_dir, ids, id, &unread);
+    if (unread.refusal(o.state_dir)) |code| return code;
     var unfinished: ?Unfinished = null;
     // It has planned and acted, or may have: else it only stopped the
     // session's processes, or was killed before its first change.
@@ -1935,7 +2148,10 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     // that cannot be read is tried again before it is a conflict.
     r.deadline_ns = o.deadline_ns;
     r.test_judge_left = o.test_early_judged;
-    if (o.unattended != null) r.host.retry_ms = RETRY_MS;
+    // (At boot a rollback a person started has no reason of `unattended`.)
+    if (own.unattended or o.unattended != null) r.host.retry_ms = RETRY_MS;
+    // At boot nobody runs it again in 10 s, as the watcher does.
+    if (o.boot != .none) while (own.readThrough(a, std.fmt.allocPrint(a, "{s}/" ++ endstate.NAME, .{txdir}) catch return EXIT_ERROR) == .err and own.again()) {};
     var seen = @import("../rollback/hashpool.zig").Seen{};
     r.host.seen = &seen;
     ej.run() catch |e| {
@@ -1963,7 +2179,8 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     // Only for that check: every step looks at its file itself.
     r.host.seen = null;
     seen.deinit();
-    if (file_conflicts > 0) nameLaterTransactions(a, &r, o.state_dir, ids, id);
+    if (file_conflicts > 0) nameLaterTransactions(a, &r, o.state_dir, ids, id, &unread);
+    if (unread.refusal(o.state_dir)) |code| return code;
     // A kernel parameter changed after the session is a conflict too
     // (forceable).
     // (forced, it is something to do).
@@ -2071,9 +2288,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         var others: std.ArrayList(u8) = .empty;
         for (ids) |x| {
             if (std.mem.eql(u8, x, id)) continue;
-            const mm = readMeta(a, o.state_dir, x) orelse continue;
-            if (std.mem.eql(u8, Value.str(mm.get("kind")) orelse "", "rollback")) continue;
-            if (runningPid(mm)) |pid| others.print(a, "\n  {s} (pid {d})", .{ x, pid }) catch {};
+            if (openSession(a, o.state_dir, x)) |pid| others.print(a, "\n  {s} (pid {d})", .{ x, pid }) catch {};
         }
         if (others.items.len > 0 and o.unattended == null) return refuse("sessions are running; end them before a rollback (nothing was stopped):{s}", .{others.items});
         if ((pk != null or touchesDpkgDb(p)) and o.unattended == null) switch (pkgrb.lock()) {
@@ -2777,7 +2992,7 @@ fn loadEarlierRuns(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, sa
 /// them (`rename` of a temp file over the name, `to_id` the object
 /// replaced, `id` the new one). An object of this transaction they replaced
 /// is now that new object.
-fn loadSuccessors(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, ids: []const []const u8, id: []const u8) void {
+fn loadSuccessors(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, ids: []const []const u8, id: []const u8, unread: *Unread) void {
     const J = @import("../view/jsonread.zig");
     var i = ids.len; // oldest first, so chains of replacements resolve
     while (i > 0) {
@@ -2789,7 +3004,10 @@ fn loadSuccessors(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, ids
         if (std.mem.eql(u8, Value.str(rm.get("rolls_back")) orelse "", id)) continue;
         const fs = rm.get("filesystems") orelse continue;
         const evp = std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, rid }) catch continue;
-        const evs = view.mapLog(a, evp) catch continue;
+        const evs = view.mapLog(a, evp) catch {
+            if (sys.last_errno != sys.ENOENT) unread.add(a, evp, own.errnoText(a));
+            continue;
+        };
         // The new object is the temp file renamed over the name; its
         // identity is the `identity` event of the temp (a rename logged
         // before the temp existed has no `id`).
@@ -2824,7 +3042,7 @@ fn loadSuccessors(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, ids
 /// For each conflict, the newest later Hostgraph transaction (not a
 /// rollback of this one) that changed its path: that one has to be rolled
 /// back first.
-fn nameLaterTransactions(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, ids: []const []const u8, id: []const u8) void {
+fn nameLaterTransactions(a: std.mem.Allocator, r: *exec.Run, state_dir: []const u8, ids: []const []const u8, id: []const u8, unread: *Unread) void {
     const J = @import("../view/jsonread.zig");
     for (r.p.steps, r.status) |s, *st| {
         if (st.tag != .conflict and st.tag != .forced) continue;
@@ -2833,7 +3051,10 @@ fn nameLaterTransactions(a: std.mem.Allocator, r: *exec.Run, state_dir: []const 
             const xm = readMeta(a, state_dir, x) orelse continue;
             if (std.mem.eql(u8, Value.str(xm.get("kind")) orelse "", "rollback")) continue;
             const evp = std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, x }) catch continue;
-            const evs = view.mapLog(a, evp) catch continue;
+            const evs = view.mapLog(a, evp) catch {
+                if (sys.last_errno != sys.ENOENT) unread.add(a, evp, own.errnoText(a));
+                continue;
+            };
             var hit = false;
             var it = std.mem.splitScalar(u8, evs, '\n');
             while (it.next()) |line| {
@@ -2854,7 +3075,8 @@ fn nameLaterTransactions(a: std.mem.Allocator, r: *exec.Run, state_dir: []const 
         if (later) |x| st.why = (if (rolledBack(a, state_dir, ids, x))
             std.fmt.allocPrint(a, "{s}; changed by later transaction {s}, rolled back since (its rollback put back a copy)", .{ st.why, control.shortId(x) })
         else
-            std.fmt.allocPrint(a, "{s}; changed by later transaction {s}: roll that back first", .{ st.why, control.shortId(x) })) catch st.why;
+            std.fmt.allocPrint(a, "{s}; changed by later transaction {s}: roll that back first", .{ st.why, control.shortId(x) })) catch st.why
+        else if (unread.list.items.len > 0) st.why = std.fmt.allocPrint(a, "{s}; {s} cannot be read: whether that later transaction changed it is not known", .{ st.why, unread.list.items[0].path }) catch st.why;
     }
 }
 
@@ -3173,14 +3395,17 @@ fn onFirstChange(lg: *exec.Log) bool {
     return true;
 }
 
-fn readMark(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, name: []const u8) ?bootsplit.BootMark {
-    return bootsplit.parseMark(readTxFile(a, state_dir, rid, name) orelse return null);
-}
-
-/// The `rebooted` mark: the boots R2''s reboots were requested in.
+/// The `rebooted` mark: the boots R2''s reboots were requested in. One
+/// that cannot be read: as many as there may be (no reboot more: it could
+/// be a loop).
 fn readRebooted(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8) ?bootsplit.Rebooted {
-    return bootsplit.parseRebooted(readTxFile(a, state_dir, rid, "rebooted") orelse return null);
+    return switch (txFile(a, state_dir, rid, "rebooted")) {
+        .there => |b| bootsplit.parseRebooted(b) orelse reboots_unknown,
+        .absent => null,
+        .err => reboots_unknown,
+    };
 }
+const reboots_unknown = bootsplit.Rebooted{ .boots = .{ "not known", "their record cannot be read" }, .n = bootsplit.MAX_REBOOTS };
 
 fn joinBoots(a: std.mem.Allocator, boots: []const []const u8) []const u8 {
     var o: std.ArrayList(u8) = .empty;
@@ -3190,8 +3415,13 @@ fn joinBoots(a: std.mem.Allocator, boots: []const []const u8) []const u8 {
 
 /// A file changed in this boot (any run of the rollback: `stepped`).
 fn steppedIn(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, boot: []const u8) bool {
-    const mk = readMark(a, state_dir, rid, "stepped") orelse return false;
-    return std.mem.eql(u8, mk.boot, boot);
+    // One that cannot be read: it did.
+    const b = switch (txFile(a, state_dir, rid, "stepped")) {
+        .there => |x| x,
+        .absent => return false,
+        .err => return true,
+    };
+    return std.mem.eql(u8, (bootsplit.parseMark(b) orelse return true).boot, boot);
 }
 
 fn cstr(b: []const u8) []const u8 {
@@ -3206,9 +3436,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     const ids = view.txids(a, o.state_dir) catch &.{};
     var running: std.ArrayList(u8) = .empty;
     for (ids) |x| {
-        const mm = readMeta(a, o.state_dir, x) orelse continue;
-        if (std.mem.eql(u8, Value.str(mm.get("kind")) orelse "", "rollback")) continue;
-        if (runningPid(mm)) |pid| running.print(a, "\n  {s} (pid {d})", .{ x, pid }) catch {};
+        if (openSession(a, o.state_dir, x)) |pid| running.print(a, "\n  {s} (pid {d})", .{ x, pid }) catch {};
     }
     if (running.items.len > 0 and o.unattended == null) return refuse("sessions are running; end them before a rollback:{s}", .{running.items});
     const others: []const u8 = if (o.unattended != null) otherSessions(a, o.state_dir, ids, id) else "";
@@ -4079,7 +4307,7 @@ pub fn passphraseWhy(a: std.mem.Allocator) ?[]const u8 {
     var ct: ?[]const u8 = null;
     if (view.readAll(a, "/etc/crypttab", 1 << 20)) |b| {
         ct = b;
-    } else |_| if (pathExists("/etc/crypttab")) return "/etc/crypttab cannot be read";
+    } else |_| if (own.exists("/etc/crypttab")) return "/etc/crypttab cannot be read";
     return bootsplit.needsPassphrase(ct, cmdline, &pathExists, buf);
 }
 
@@ -4181,13 +4409,12 @@ fn writeTxFile(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, nam
     return true;
 }
 
-fn readTxFile(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, name: []const u8) ?[]const u8 {
-    const pth = std.fmt.allocPrint(a, "{s}/tx/{s}/{s}", .{ state_dir, rid, name }) catch return null;
-    return view.readAll(a, pth, 1 << 16) catch null;
+fn txFile(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, name: []const u8) own.Answer([]const u8) {
+    return own.read(a, std.fmt.allocPrint(a, "{s}/tx/{s}/{s}", .{ state_dir, rid, name }) catch return .{ .err = "out of memory" }, 1 << 16);
 }
 
-fn readFilesDone(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8) ?bootsplit.FilesDone {
-    return bootsplit.parseFilesDone(readTxFile(a, state_dir, rid, "files_done") orelse return null);
+fn readTxFile(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, name: []const u8) ?[]const u8 {
+    return txFile(a, state_dir, rid, name).orNull();
 }
 
 fn nowTs(buf: *[24]u8) []const u8 {
@@ -4625,36 +4852,32 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     // The early part's own deadline (75 s of the unit's 90): a rollback
     // not started by then is left to the late part. From here: the armed
     // tries below count against it too.
+    own.unattended = boot or late;
     const t0 = stats_mod.monoNs();
     const early_deadline = t0 + 75 * std.time.ns_per_s;
     if (boot) sys.setHandler(sys.SIGTERM, &onTerm) catch {};
     // An armed `try` of an earlier boot (cut by a crash or a reboot): its
     // decision, then a pending rollback for the loop below (both boot
     // parts, invariant 5).
+    var worst: u8 = EXIT_OK;
     {
         var bb0: [64]u8 = undefined;
-        armedOfEarlierBoots(gpa, a, bootId(&bb0));
+        if (!armedOfEarlierBoots(gpa, a, bootId(&bb0))) worst = EXIT_ERROR;
     }
-    var names: std.ArrayList([]const u8) = .empty;
-    if (sys.open(PENDING_DIR, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0)) |fd| {
-        defer sys.close(fd);
-        var buf: [4096]u8 align(8) = undefined;
-        var it = sys.DirIter{ .buf = &buf, .fd = fd };
-        while (it.next() catch null) |e| {
-            if (e.name.len == 0 or e.name[0] == '.') continue;
-            names.append(a, a.dupe(u8, e.name) catch continue) catch {};
-        }
-    } else |_| {}
-    if (names.items.len == 0) {
+    // Nothing names a script to hand over to: an error of the unit.
+    const names = while (true) switch (pending.names(a)) {
+        .there => |x| break x,
+        .absent => break &.{},
+        .err => |e| {
+            if (own.again()) continue;
+            sys.stderrPrint("hostgraph: recover: cannot read {s} ({s}): whether a rollback was interrupted is not known\n", .{ PENDING_DIR, e });
+            return EXIT_ERROR;
+        },
+    };
+    if (names.len == 0) {
         out("hostgraph: recover: no interrupted rollback\n");
-        return EXIT_OK;
+        return worst;
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lt(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.lt);
-    var worst: u8 = EXIT_OK;
     var any_ran = false;
     var left_for_late = false;
     // The boot parts' answers (R2): the reboot is decided once, after
@@ -4664,29 +4887,22 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     var need_late_now = false;
     var bb: [64]u8 = undefined;
     const this_boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
-    for (names.items) |name| {
+    for (names) |name| {
         const path = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ PENDING_DIR, name }, 0) catch continue;
-        var mb: [8192]u8 = undefined;
-        const body = sys.readFile(path, &mb) catch {
-            sys.stderrPrint("hostgraph: recover: cannot read {s}\n", .{path});
-            worst = EXIT_ERROR;
-            continue;
+        const mkq: ?pending.Marker = while (true) switch (pending.read(a, name)) {
+            .there => |x| break x,
+            .absent => break null,
+            .err => |e| {
+                if (own.again()) continue;
+                sys.stderrPrint("hostgraph: recover: {s} cannot be read ({s}), and no rollback of that name is in " ++ own.DEFAULT_STATE_DIR ++ "\n", .{ path, e });
+                worst = EXIT_ERROR;
+                break null;
+            },
         };
-        const field = struct {
-            fn f(b: []const u8, k: []const u8) ?[]const u8 {
-                var it = std.mem.splitScalar(u8, b, '\n');
-                while (it.next()) |l| if (std.mem.startsWith(u8, l, k) and l.len > k.len and l[k.len] == '=') return l[k.len + 1 ..];
-                return null;
-            }
-        }.f;
-        const state_dir = field(body, "state_dir");
-        const tx = field(body, "rolls_back");
-        const mode = std.meta.stringToEnum(exec.Mode, field(body, "conflicts") orelse "stop") orelse .stop;
-        if (state_dir == null or tx == null) {
-            sys.stderrPrint("hostgraph: recover: {s} is damaged\n", .{path});
-            worst = EXIT_ERROR;
-            continue;
-        }
+        const mk = mkq orelse continue;
+        const state_dir: ?[]const u8 = mk.state_dir;
+        const tx: ?[]const u8 = mk.rolls_back;
+        const mode = std.meta.stringToEnum(exec.Mode, mk.conflicts) orelse .stop;
         // The marker is written after the rollback's transaction dir, so
         // a missing dir was deleted: nothing left to resume. A missing state
         // dir may be a filesystem not mounted (yet): keep the marker.
@@ -4741,11 +4957,15 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         if (boot) bmode = .early;
         if (late) bmode = .late;
         if (bmode == .early) {
-            const prev = bootsplit.parseAttempt(readTxFile(a, state_dir.?, name, "early") orelse "");
+            // A mark that cannot be read: the late part does all of it.
+            const early_mark = txFile(a, state_dir.?, name, "early");
+            const done_mark = txFile(a, state_dir.?, name, "files_done");
             const verdict = if (stats_mod.monoNs() >= early_deadline)
                 bootsplit.Decision{ .skip = "no time left in the early part" }
+            else if (early_mark == .err or done_mark == .err)
+                bootsplit.Decision{ .skip = "a mark of its earlier runs cannot be read" }
             else
-                bootsplit.decide(prev, readFilesDone(a, state_dir.?, name), this_boot);
+                bootsplit.decide(bootsplit.parseAttempt(early_mark.orNull() orelse ""), bootsplit.parseFilesDone(done_mark.orNull() orelse ""), this_boot);
             switch (verdict) {
                 .skip => |why| {
                     out(std.fmt.allocPrint(a, "hostgraph: recover: rollback {s} of {s}: early part skipped ({s}); {s} resumes it\n", .{ control.shortId(name), control.shortId(tx.?), why, LATE_UNIT }) catch "");
@@ -4816,7 +5036,12 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         if (why == null) for (wanting.items, 0..) |x, k| {
             if (x.requested) continue;
             var tb: [24]u8 = undefined;
-            prev[k] = readTxFile(a, x.state_dir, x.rid, "rebooted");
+            const mark = txFile(a, x.state_dir, x.rid, "rebooted");
+            if (mark == .err) {
+                why = std.fmt.allocPrint(a, "{s}/tx/{s}/rebooted cannot be read ({s})", .{ x.state_dir, x.rid, mark.err }) catch "the rebooted mark cannot be read";
+                break;
+            }
+            prev[k] = mark.orNull();
             const old = if (prev[k]) |b| bootsplit.parseRebooted(b) else null;
             const body = (bootsplit.formatRebooted(a, old, this_boot, "hostgraph", nowTs(&tb)) catch null) orelse {
                 why = std.fmt.allocPrint(a, "rollback {s} has used its {d} reboots", .{ control.shortId(x.rid), bootsplit.MAX_REBOOTS }) catch "a rollback has used its reboots";

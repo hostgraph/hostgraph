@@ -18,6 +18,10 @@
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const json = @import("../events/json.zig");
+const own = @import("../own.zig");
+const pending = @import("../pending.zig");
+const arm = @import("arm.zig");
+const record = @import("record.zig");
 
 pub const NAME = "decision";
 
@@ -108,13 +112,54 @@ pub fn deciderAlive(d: Decision) bool {
     return @import("watch.zig").sameProcess(@intCast(d.pid), d.start_ticks);
 }
 
+/// What an unattended process goes by.
+pub const Fate = union(enum) {
+    undecided,
+    decided: Decision,
+    /// It is there and cannot be read, nothing else says what it was, and
+    /// the `try` is not armed any more: nothing runs unattended.
+    unknown: []const u8,
+};
+
 /// The decision of the `try` in `txdir`, if one was made, made durable
 /// first (the directory synced): whoever acts on a decision it did not
-/// make acts only on a durable one.
-pub fn follow(a: std.mem.Allocator, txdir: []const u8) ?Decision {
-    const d = read(a, txdir) orelse return null;
-    syncDir(a, txdir);
-    return d;
+/// make acts only on a durable one. One that cannot be read is tried
+/// again (own.zig), then the evidence says what it was.
+pub fn follow(a: std.mem.Allocator, txdir: []const u8) Fate {
+    const why = while (true) switch (read(a, txdir)) {
+        .absent => return .undecided,
+        .there => |d| {
+            syncDir(a, txdir);
+            return .{ .decided = d };
+        },
+        .err => |e| if (!own.again()) break e,
+    };
+    // Read after the last try of the file: a `confirm` that has just
+    // decided needs a moment for its record and the marker.
+    const tx = std.fs.path.basename(txdir);
+    const Seen = struct { kind: Kind, what: []const u8 };
+    const s: Seen = if (pending.of(a, tx).orNull()) |rid|
+        .{ .kind = .expired, .what = std.fmt.allocPrint(a, "its rollback {s} is pending", .{rid}) catch "its rollback is pending" }
+    else if (recorded(record.load(a, txdir).orNull() orelse &.{})) |k|
+        .{ .kind = k, .what = std.fmt.allocPrint(a, record.NAME ++ " says {s}", .{@tagName(k)}) catch record.NAME }
+    else if (own.exists(std.fmt.allocPrint(a, arm.ARMED_DIR ++ "/{s}", .{tx}) catch ""))
+        .{ .kind = .expired, .what = "nothing says it was confirmed, and it is still armed" }
+    else
+        return .{ .unknown = why };
+    return .{ .decided = .{
+        .kind = s.kind,
+        .ts = "a time not known",
+        .by = std.fmt.allocPrint(a, "{s}/" ++ NAME ++ " cannot be read, {s}; {s}", .{ txdir, why, s.what }) catch NAME ++ " cannot be read",
+    } };
+}
+
+/// The decision the records of the `try` tell of.
+fn recorded(recs: []const @import("../view/jsonread.zig").Value) ?Kind {
+    if (record.last(recs, .confirmed) != null) return .confirmed;
+    if (record.last(recs, .requested) != null) return .requested;
+    if (record.last(recs, .check_failed) != null) return .check_failed;
+    if (record.last(recs, .expired) != null or record.last(recs, .rolled_back) != null) return .expired;
+    return null;
 }
 
 fn syncDir(a: std.mem.Allocator, txdir: []const u8) void {
@@ -126,20 +171,23 @@ fn syncDir(a: std.mem.Allocator, txdir: []const u8) void {
 
 /// The decision of the `try` in `txdir`, if one was made (for messages:
 /// nothing may act on it, see `follow`).
-pub fn read(a: std.mem.Allocator, txdir: []const u8) ?Decision {
-    const p = std.fmt.allocPrintSentinel(a, "{s}/" ++ NAME, .{txdir}, 0) catch return null;
-    var buf: [1024]u8 = undefined;
-    const body = sys.readFile(p, &buf) catch return null;
-    return parse(a.dupe(u8, body) catch return null);
+pub fn read(a: std.mem.Allocator, txdir: []const u8) own.Answer(Decision) {
+    const p = std.fmt.allocPrint(a, "{s}/" ++ NAME, .{txdir}) catch return .{ .err = "out of memory" };
+    return switch (own.read(a, p, 1 << 16)) {
+        .absent => .absent,
+        .err => |e| .{ .err = e },
+        .there => |b| .{ .there = parse(b) orelse return .{ .err = "damaged" } },
+    };
 }
 
 /// Decides `kind`, unless someone decided first. The decision is durable
-/// (file and directory synced) when this returns `won`.
+/// (file and directory synced) when this returns `won`. One that is there
+/// and cannot be read: by hand an error, unattended as `follow` says.
 pub fn take(a: std.mem.Allocator, txdir: []const u8, kind: Kind, by: []const u8) !Outcome {
     const dz = try a.dupeSentinel(u8, txdir, 0);
     const dfd = try sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     defer sys.close(dfd);
-    if (read(a, txdir)) |d| {
+    if (try first(a, txdir)) |d| {
         try sys.fsync(dfd);
         return .{ .lost = d };
     }
@@ -160,7 +208,7 @@ pub fn take(a: std.mem.Allocator, txdir: []const u8, kind: Kind, by: []const u8)
     defer sys.unlinkat(dfd, tmp, 0) catch {};
     sys.linkat(dfd, tmp, dfd, NAME, 0) catch {
         if (sys.last_errno == sys.EEXIST) {
-            const other = read(a, txdir) orelse return error.DecisionUnreadable;
+            const other = (try first(a, txdir)) orelse return error.DecisionUnreadable;
             try sys.fsync(dfd);
             return .{ .lost = other };
         }
@@ -168,6 +216,30 @@ pub fn take(a: std.mem.Allocator, txdir: []const u8, kind: Kind, by: []const u8)
     };
     try sys.fsync(dfd);
     return .{ .won = d };
+}
+
+fn first(a: std.mem.Allocator, txdir: []const u8) !?Decision {
+    if (!own.unattended) return switch (read(a, txdir)) {
+        .there => |d| d,
+        .absent => null,
+        .err => error.DecisionUnreadable,
+    };
+    return switch (follow(a, txdir)) {
+        .undecided => null,
+        .decided => |d| d,
+        .unknown => error.DecisionUnknown,
+    };
+}
+
+test recorded {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const armed = "{\"v\":1,\"seq\":0,\"type\":\"armed\"}\n";
+    try std.testing.expect(recorded(try record.parseAll(a, armed)) == null);
+    try std.testing.expectEqual(Kind.confirmed, recorded(try record.parseAll(a, armed ++ "{\"type\":\"confirmed\"}\n")).?);
+    try std.testing.expectEqual(Kind.requested, recorded(try record.parseAll(a, armed ++ "{\"type\":\"requested\"}\n{\"type\":\"rolled_back\"}\n")).?);
+    try std.testing.expectEqual(Kind.expired, recorded(try record.parseAll(a, armed ++ "{\"type\":\"rolled_back\"}\n")).?);
 }
 
 test "format and parse" {

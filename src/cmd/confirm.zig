@@ -19,6 +19,8 @@
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const arm = @import("../try/arm.zig");
+const own = @import("../own.zig");
+const pending = @import("../pending.zig");
 const record = @import("../try/record.zig");
 const watch = @import("../try/watch.zig");
 const login = @import("../try/login.zig");
@@ -118,8 +120,8 @@ fn sleepMs(ms: u64) void {
 
 /// The armed marker TX names (a full txid, its short id, or a unique
 /// prefix), or the only one.
-fn findMarker(a: std.mem.Allocator, arg: ?[]const u8) union(enum) { one: []const u8, none, many: []const []const u8, unknown } {
-    const all = arm.list(a, arm.ARMED_DIR) catch &.{};
+fn findMarker(a: std.mem.Allocator, arg: ?[]const u8) union(enum) { one: []const u8, none, many: []const []const u8, unknown, unreadable } {
+    const all = arm.list(a, arm.ARMED_DIR) catch return .unreadable;
     if (arg == null) {
         if (all.len == 0) return .none;
         if (all.len > 1) return .{ .many = all };
@@ -138,23 +140,6 @@ fn findMarker(a: std.mem.Allocator, arg: ?[]const u8) union(enum) { one: []const
     return .unknown;
 }
 
-/// A rollback of `tx` that has started: its pending marker's name.
-fn rollbackOf(a: std.mem.Allocator, tx: []const u8) ?[]const u8 {
-    const dir = "/var/lib/hostgraph/pending";
-    const fd = sys.open(dir, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return null;
-    defer sys.close(fd);
-    var buf: [4096]u8 align(8) = undefined;
-    var di = sys.DirIter{ .buf = &buf, .fd = fd };
-    const want = std.fmt.allocPrint(a, "rolls_back={s}\n", .{tx}) catch return null;
-    while (di.next() catch null) |e| {
-        if (e.name[0] == '.') continue;
-        const p = std.fmt.allocPrint(a, dir ++ "/{s}", .{e.name}) catch continue;
-        const body = view.readAll(a, p, 1 << 16) catch continue;
-        if (std.mem.find(u8, body, want) != null or std.mem.startsWith(u8, body, want[0 .. want.len - 1])) return a.dupe(u8, e.name) catch null;
-    }
-    return null;
-}
-
 /// The session's last recorded change (D15): the newest event that
 /// changes state. Any mutation, `net`, `sysctl`, `uncaptured`, an `exec`
 /// of a daemon client, an `external` event at its change's ctime (the
@@ -171,6 +156,8 @@ const Change = struct {
     /// Who made it, by the log: its pid, then its ancestors (login.ancestry);
     /// empty for an `external` event (its pid is the supervisor's).
     by: []const i32 = &.{},
+    /// Why it is not known.
+    unread: ?[]const u8 = null,
 };
 
 fn changes(op: []const u8) bool {
@@ -225,10 +212,11 @@ test recordOnly {
     try t.expectEqual(pathclass.Class.system, pathclass.classify("/etc/nologin"));
 }
 
+/// `unread`: the log cannot be read, so no login can be judged by it.
 fn lastChange(a: std.mem.Allocator, txdir: []const u8) Change {
     var best: Change = .{};
-    const p = std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return best;
-    const body = view.mapLog(a, p) catch return best;
+    const p = std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return .{ .unread = "out of memory" };
+    const body = view.mapLog(a, p) catch return .{ .unread = own.errnoText(a) };
     // A process's parent at its last event.
     var ppids: std.AutoHashMapUnmanaged(i32, i32) = .empty;
     var it = std.mem.splitScalar(u8, body, '\n');
@@ -304,7 +292,7 @@ fn judgeBy(a: std.mem.Allocator, chg: Change, p: login.Proc) Judged {
         .chg = chg,
         .chg_boot = chg_boot,
         .start_boot = start_boot,
-        .order = if (chg.wall_ns == 0) .newer else login.order(start_boot, chg_boot, WINDOW_NS),
+        .order = if (chg.unread != null) .older else if (chg.wall_ns == 0) .newer else login.order(start_boot, chg_boot, WINDOW_NS),
         .what = std.fmt.allocPrint(a, "step {d}, {s}{s}{s}", .{ chg.step, chg.op, if (chg.what.len > 0) " " else "", chg.what }) catch chg.op,
     };
 }
@@ -420,9 +408,12 @@ fn runningStep(a: std.mem.Allocator, txdir: []const u8) ?Running {
     return cur;
 }
 
-fn isShell(recs: []const Value) bool {
-    const ar = record.last(recs, .armed) orelse return false;
-    return Value.boolean(ar.get("shell"));
+/// `try` of a shell: its record; else (try.jsonl cannot be read)
+/// meta.json's `shell`.
+fn isShell(a: std.mem.Allocator, txdir: []const u8, recs: []const Value) bool {
+    if (record.last(recs, .armed)) |ar| return Value.boolean(ar.get("shell"));
+    const mv = metaOf(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return false) orelse return false;
+    return Value.str(mv.get("shell")) != null;
 }
 
 /// What keeps the session's root from being idle. The kernel says it: a
@@ -490,7 +481,7 @@ fn withSid(a: std.mem.Allocator, txid: []const u8, root: i32, sid: i32) []const 
 }
 
 fn busyNow(a: std.mem.Allocator, txid: []const u8, txdir: []const u8, recs: []const Value, root: i32) Busy {
-    var b: Busy = .{ .step = runningStep(a, txdir), .cmd = !isShell(recs) };
+    var b: Busy = .{ .step = runningStep(a, txdir), .cmd = !isShell(a, txdir, recs) };
     const r = statOf(a, root) orelse return b;
     b.procs = withSid(a, txid, root, r.sid);
     // A prompt's own helpers (PROMPT_COMMAND) come and go: what is still
@@ -559,7 +550,7 @@ const Peer = struct { addr: []const u8, local: bool, why: []const u8 = "" };
 
 fn peerOf(a: std.mem.Allocator, pid: u32) ?Peer {
     const inodes = keepalive.socketInodes(a, pid) catch return null;
-    const own = localAddrs(a);
+    const mine_addrs = localAddrs(a);
     for (inodes) |ino| {
         const s = (sockdiag.byInode(a, ino) catch null) orelse continue;
         if (s.state != sockdiag.TCP_ESTABLISHED) continue;
@@ -569,7 +560,7 @@ fn peerOf(a: std.mem.Allocator, pid: u32) ?Peer {
         var lb: [64]u8 = undefined;
         const mine = sockdiag.fmtAddr(&lb, s.family, s.srcAddr());
         if (std.mem.eql(u8, mine, addr)) return .{ .addr = addr, .local = true, .why = "the host's own address" };
-        for (own) |o| if (std.mem.eql(u8, o, addr)) return .{ .addr = addr, .local = true, .why = "the host's own address" };
+        for (mine_addrs) |o| if (std.mem.eql(u8, o, addr)) return .{ .addr = addr, .local = true, .why = "the host's own address" };
         return .{ .addr = addr, .local = false };
     }
     return null;
@@ -586,23 +577,27 @@ fn systemctl(a: std.mem.Allocator, args: []const []const u8) u8 {
 fn endRoot(a: std.mem.Allocator, txdir: []const u8, txid: []const u8, root: i32) bool {
     var b: [512]u8 = undefined;
     // Only a process of this session (pid reuse).
-    const of = control.sessionOf(root, &b) orelse return rootExited(a, txdir);
-    if (!std.mem.eql(u8, of, txid)) return rootExited(a, txdir);
+    const of = control.sessionOf(root, &b) orelse return rootExited(a, txid, txdir, root);
+    if (!std.mem.eql(u8, of, txid)) return rootExited(a, txid, txdir, root);
     sys.kill(root, sys.SIGHUP) catch {};
     var waited: u64 = 0;
     while (waited < END_KILL_MS + 5_000) : (waited += 100) {
-        if (rootExited(a, txdir)) return true;
+        if (rootExited(a, txid, txdir, root)) return true;
         if (waited == END_KILL_MS) {
             if (control.sessionOf(root, &b)) |o2| if (std.mem.eql(u8, o2, txid)) sys.kill(root, sys.SIGKILL) catch {};
         }
         sleepMs(100);
     }
-    return rootExited(a, txdir);
+    return rootExited(a, txid, txdir, root);
 }
 
-fn rootExited(a: std.mem.Allocator, txdir: []const u8) bool {
-    const recs = record.readAll(a, txdir) catch return false;
-    return record.last(recs, .root_exit) != null;
+/// The session's root has exited: its record; when try.jsonl cannot be
+/// read, no process of the session has its pid any more.
+fn rootExited(a: std.mem.Allocator, txid: []const u8, txdir: []const u8, root: i32) bool {
+    if (record.load(a, txdir).orNull()) |recs| return record.last(recs, .root_exit) != null;
+    if (root <= 0) return false;
+    var b: [4096]u8 = undefined;
+    return !std.mem.eql(u8, control.sessionOf(root, &b) orelse "", txid);
 }
 
 pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
@@ -621,6 +616,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         .one => |t| t,
         .none => return refuse("nothing is waiting for confirmation", .{}),
         .unknown => return notArmed(a, o),
+        .unreadable => return refuse("cannot read {s} (errno {d}): what waits for confirmation is not known", .{ arm.ARMED_DIR, sys.last_errno }),
         .many => |all| {
             var l: std.ArrayList(u8) = .empty;
             for (all) |t| l.print(a, " {s}", .{control.shortId(t)}) catch {};
@@ -628,14 +624,27 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         },
     };
     const short = control.shortId(txid);
-    const m = arm.read(a, arm.ARMED_DIR, txid) catch return refuse("cannot read the marker {s}/{s}", .{ arm.ARMED_DIR, txid });
+    const m = switch (arm.load(a, txid)) {
+        .there => |x| x,
+        .absent => return notArmed(a, .{ .tx = txid }),
+        .err => |e| return refuse("cannot read the marker {s}/{s} ({s}); nothing was confirmed", .{ arm.ARMED_DIR, txid, e }),
+    };
     const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, m.tx }) catch return EXIT_ERROR;
     if (armingLive(a, txdir)) return refuse("{s} is still arming (its watcher is starting; its command has not run): confirm once it runs", .{short});
-    var recs = record.readAll(a, txdir) catch &.{};
-    var st = watch.replay(recs);
+    const ld = watch.load(a, m, txdir);
+    var recs = ld.recs;
+    var st = ld.st;
+    if (m.from == .name) return refuse("neither the marker {s}/{s} nor {s}/" ++ record.NAME ++ " can be read: until when {s} waits is not known, so it is rolled back now; nothing was confirmed", .{ arm.ARMED_DIR, txid, txdir, short });
     if (tooLateMsg(a, txid, txdir)) |msg| return refuse("{s}", .{msg});
-    if (decision.read(a, txdir)) |d| if (d.kind == .confirmed) return refuse("{s} was already confirmed at {s} ({s})", .{ short, d.ts, d.by });
+    if (decidedMsg(a, short, txdir)) |msg| return refuse("{s}", .{msg});
     if (st.ended) |e| return refuse("{s} already ended ({s})", .{ short, e });
+    // Its record cannot be read: the deadline the watcher put into the
+    // marker for that; the login is judged by the session's log.
+    if (ld.bad) |e| {
+        if (st.clock.deadline() == null) return refuse("{s}/" ++ record.NAME ++ " cannot be read ({s}): its watcher sets a new deadline within a minute and says so; confirm again then", .{ txdir, e });
+        st.root_exited = rootExited(a, txid, txdir, rootPid(a, txdir));
+        sys.stderrPrint("hostgraph: {s}/" ++ record.NAME ++ " cannot be read ({s}): judged by the marker and the session's log\n", .{ txdir, e });
+    }
     if (st.clock.deadline() == null)
         return refuse("{s} is still running; end it, then confirm", .{short});
 
@@ -659,6 +668,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         chg = j.chg;
         if (j.order != .newer) {
             if (!o.from_any) {
+                if (chg.unread) |e| return refuse(unread_log, .{ txdir, e, deadlineText(a, st) });
                 // What runs in the old shell made it: it has its own
                 // refusal, and waiting does not make this login newer.
                 if (!st.root_exited) {
@@ -698,7 +708,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     // before its root is touched (--end): the login rules above, a
     // decision taken meanwhile here.
     if (tooLateMsg(a, txid, txdir)) |msg| return refuse("{s}", .{msg});
-    if (decision.read(a, txdir)) |d| if (d.kind == .confirmed) return refuse("{s} was already confirmed at {s} ({s})", .{ short, d.ts, d.by });
+    if (decidedMsg(a, short, txdir)) |msg| return refuse("{s}", .{msg});
     // The session's root still running (a `loss` or `max` clock).
     var ended_running = false;
     // This confirm ended the session's root (at its prompt, or --end): its pid.
@@ -706,22 +716,23 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     if (!st.root_exited) {
         const root = rootPid(a, txdir);
         if (root <= 0) return refuse("{s}/meta.json names no root process yet; nothing was confirmed", .{txdir});
-        const shell = isShell(recs);
+        const shell = isShell(a, txdir, recs);
         const sid: i32 = if (statOf(a, root)) |r| r.sid else 0;
         const bz = busyNow(a, m.tx, txdir, recs, root);
         if (bz.any()) {
             if (o.wait) {
                 sys.stderrPrint("hostgraph: waiting for {s} to end (the clock keeps running)\n", .{bz.name(a)});
-                while (!rootExited(a, txdir) and (!shell or busyNow(a, m.tx, txdir, recs, root).any())) {
-                    recs = record.readAll(a, txdir) catch recs;
+                while (!rootExited(a, txid, txdir, root) and (!shell or busyNow(a, m.tx, txdir, recs, root).any())) {
+                    recs = record.load(a, txdir).orNull() orelse recs;
                     if (tooLateMsg(a, txid, txdir)) |msg| return refuse("{s}", .{msg});
                     sleepMs(500);
                 }
                 // Again before the root is ended: what ran may have changed
                 // something after this login, and an idle shell need not
                 // end for that refusal.
-                if (proc) |p| if (!o.from_any and !rootExited(a, txdir)) {
+                if (proc) |p| if (!o.from_any and !rootExited(a, txid, txdir, root)) {
                     const j = judge(a, txdir, p);
+                    if (j.chg.unread) |e| return refuse(unread_log, .{ txdir, e, deadlineText(a, st) });
                     if (j.order != .newer)
                         return refuse("{s}", .{login.waitedRefusal(a, j.what, hms(&cb, j.chg.wall_ns)) orelse "this SSH connection is not newer than the last change any more"});
                 };
@@ -729,7 +740,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
                 ended_running = true;
             } else return refuse("{s} is still running in the old shell, pid {d}: --wait waits for it, --end ends it now", .{ bz.name(a), root });
         }
-        if (!rootExited(a, txdir)) {
+        if (!rootExited(a, txid, txdir, root)) {
             if (!endRoot(a, txdir, txid, root))
                 return refuse("the session's root (pid {d}) did not end; nothing was confirmed", .{root});
             ended_root = root;
@@ -742,7 +753,12 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
 
     // The health checks (D16): every one must pass, the banner probe
     // included; a failure confirms nothing and the clock keeps running.
-    if (checks.load(a, txdir)) |l| if (l.config.any()) {
+    const cl: ?checks.Loaded = switch (checks.load(a, txdir)) {
+        .there => |l| l,
+        .absent => null,
+        .err => |e| return refuse("the health checks of {s}, {s}/" ++ checks.FILE ++ ", cannot be read ({s}): what must pass is not known; nothing was confirmed. It is rolled back at {s}", .{ short, txdir, e, deadlineText(a, st) }),
+    };
+    if (cl) |l| if (l.config.any()) {
         // In the session's network namespace, as the watcher's.
         if (checks.enterNetns(a, m.netns)) |why|
             sys.stderrPrint("hostgraph: confirm: the checks run in this login's network namespace (the session's: {s})\n", .{why});
@@ -774,6 +790,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         .dead => |at| {
             // Its end will not be written. What is missing from the log was
             // there when it died, so a login made after that proves access.
+            if (at == null) if (ld.bad) |e| return refuse("nothing was confirmed: the supervisor of {s} died and its log is not complete; when is only in {s}/" ++ record.NAME ++ ", which cannot be read ({s}). It is rolled back at {s} unless confirmed (--from-any confirms it without that proof)", .{ short, txdir, e, deadlineText(a, st) });
             const t = at orelse return refuse("nothing was confirmed: the supervisor of {s} died and its log is not complete; its watcher has not recorded when. It is rolled back at {s} unless confirmed: confirm again from a new connection", .{ short, deadlineText(a, st) });
             if (judgeBy(a, .{ .wall_ns = t }, proc.?).order != .newer)
                 return refuse("nothing was confirmed: the supervisor of {s} died at {s} before it completed the log, and this SSH connection is not newer than that. It is rolled back at {s} unless confirmed: confirm from a new connection", .{ short, hms(&cb, t), deadlineText(a, st) });
@@ -784,6 +801,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         if (j.order != .newer) {
             if (!o.from_any) {
                 if (tooLateMsg(a, txid, txdir)) |msg| return refuse("{s}", .{msg});
+                if (j.chg.unread) |e| return refuse(unread_log, .{ txdir, e, deadlineText(a, st) });
                 const from = if (stillRunning(a, m.tx, rootPid(a, txdir), j.chg.by, j.chg_boot)) |lp|
                     std.fmt.allocPrint(a, "{s}, pid {d}", .{ lp.comm, lp.pid }) catch ""
                 else
@@ -797,11 +815,14 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
 
     // The decision: one exclusive, durable operation; nothing acts before it.
     switch (decision.take(a, txdir, .confirmed, "confirm") catch |e|
-        return refuse("cannot write {s}/" ++ decision.NAME ++ " ({s}, errno {d}); nothing was confirmed", .{ txdir, @errorName(e), sys.last_errno })) {
+        return if (e == error.DecisionUnreadable)
+            refuse("{s}", .{decidedMsg(a, short, txdir) orelse "the decision cannot be read; nothing was confirmed"})
+        else
+            refuse("cannot write {s}/" ++ decision.NAME ++ " ({s}, errno {d}); nothing was confirmed", .{ txdir, @errorName(e), sys.last_errno })) {
         .won => {},
         .lost => |d| {
             if (d.kind == .confirmed) return refuse("{s} was already confirmed at {s} ({s})", .{ short, d.ts, d.by });
-            recs = record.readAll(a, txdir) catch recs;
+            recs = record.load(a, txdir).orNull() orelse recs;
             return refuse("{s}", .{tooLateMsg(a, txid, txdir) orelse "too late"});
         },
     }
@@ -832,18 +853,24 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     } else f.w.fieldNull("change") catch {};
     f.w.fieldBool("ended_running", ended_running) catch {};
     f.w.fieldInt("uid", sys.geteuid()) catch {};
-    _ = record.append(a, txdir, .confirmed, f, true) catch |e|
-        sys.stderrPrint("hostgraph: confirmed, but cannot write {s}/" ++ record.NAME ++ " ({s}); the decision file holds it\n", .{ txdir, @errorName(e) });
-    _ = arm.remove(a, arm.ARMED_DIR, txid) catch {};
-    const left = arm.list(a, arm.ARMED_DIR) catch &.{};
-    if (left.len == 0) _ = systemctl(a, &.{ "stop", "--no-block", units.TIMER });
+    // "It will not be rolled back" holds even if the decision itself could
+    // not be read one day: its record, or the marker's removal, is durable.
+    var secured = false;
+    if (record.append(a, txdir, .confirmed, f, true)) |_| {
+        secured = true;
+    } else |e| sys.stderrPrint("hostgraph: cannot write {s}/" ++ record.NAME ++ " ({s}, errno {d}); the decision file holds it\n", .{ txdir, @errorName(e), sys.last_errno });
+    if (arm.remove(a, arm.ARMED_DIR, txid)) |_| {
+        secured = true;
+    } else |e| sys.stderrPrint("hostgraph: cannot remove the marker {s}/{s} ({s}, errno {d})\n", .{ arm.ARMED_DIR, txid, @errorName(e), sys.last_errno });
+    if (arm.list(a, arm.ARMED_DIR)) |left| {
+        if (left.len == 0) _ = systemctl(a, &.{ "stop", "--no-block", units.TIMER });
+    } else |_| {}
 
     // The watcher sees `confirmed`, puts keepalive back and ends.
     var waited: u64 = 0;
     while (waited < WATCHER_END_MS and systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) : (waited += 200) sleepMs(200);
     if (systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) _ = systemctl(a, &.{ "stop", m.unit });
-    recs = record.readAll(a, txdir) catch recs;
-    st = watch.replay(recs);
+    if (record.load(a, txdir).orNull()) |r| st = watch.replay(r);
     if (st.keepalive_old != null and !st.keepalive_restored) restoreKeepalive(a, txdir, st);
 
     var ob: std.ArrayList(u8) = .empty;
@@ -853,9 +880,26 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     if (proc != null) ob.appendSlice(a, ")") catch {};
     if (!std.mem.eql(u8, kind, "new")) ob.print(a, " with --from-any ({s})", .{kind}) catch {};
     if (ended_running) ob.appendSlice(a, "; the running command was ended") catch {};
+    if (!secured) {
+        sys.stderrPrint("{s}: the decision is written ({s}/" ++ decision.NAME ++ ") but could not be secured: neither its record nor the removal of its marker could be written. If the decision cannot be read later, the change may still be rolled back\n", .{ ob.items, txdir });
+        return EXIT_ERROR;
+    }
     ob.appendSlice(a, ": it will not be rolled back\n") catch {};
     sys.writeAll(1, ob.items) catch {};
     return EXIT_OK;
+}
+
+const unread_log = "the session's log {s}/events.jsonl cannot be read ({s}): no login can be judged by it; nothing was confirmed. It is rolled back at {s} unless confirmed (--from-any confirms it without that proof)";
+
+/// The decision says there is nothing left to confirm: already confirmed,
+/// or one that cannot be read. Null: none, or one that rolls back
+/// (tooLateMsg).
+fn decidedMsg(a: std.mem.Allocator, short: []const u8, txdir: []const u8) ?[]const u8 {
+    return switch (decision.read(a, txdir)) {
+        .absent => null,
+        .there => |d| if (d.kind == .confirmed) std.fmt.allocPrint(a, "{s} was already confirmed at {s} ({s})", .{ short, d.ts, d.by }) catch "already confirmed" else null,
+        .err => |e| std.fmt.allocPrint(a, "{s} is decided, and {s}/" ++ decision.NAME ++ " cannot be read ({s}): nothing was confirmed now. Its watcher goes by its record and its marker (hostgraph list)", .{ short, txdir, e }) catch "the decision cannot be read",
+    };
 }
 
 /// meta.json says `arming` (before its marker) and its supervisor runs.
@@ -870,7 +914,7 @@ fn armingLive(a: std.mem.Allocator, txdir: []const u8) bool {
 
 /// TX is not armed: what its decision says, when the state dir has it.
 fn notArmed(a: std.mem.Allocator, o: Opts) u8 {
-    const ids = view.txids(a, o.state_dir) catch &.{};
+    const ids = view.txids(a, o.state_dir) catch return refuse("cannot read {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
     var hit: ?[]const u8 = null;
     for (ids) |t| if (std.mem.eql(u8, t, o.tx.?) or std.mem.startsWith(u8, control.shortId(t), o.tx.?) or std.mem.startsWith(u8, t, o.tx.?)) {
         hit = t;
@@ -879,15 +923,14 @@ fn notArmed(a: std.mem.Allocator, o: Opts) u8 {
     const t = hit orelse return refuse("{s} is not waiting for confirmation (hostgraph list)", .{o.tx.?});
     const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, t }) catch return EXIT_ERROR;
     if (armingLive(a, txdir)) return refuse("{s} is still arming (its watcher is starting; its command has not run): confirm once it runs", .{control.shortId(t)});
-    const d = decision.read(a, txdir) orelse return refuse("{s} is not waiting for confirmation (hostgraph list)", .{control.shortId(t)});
-    if (d.kind == .confirmed) return refuse("{s} was already confirmed at {s} ({s})", .{ control.shortId(t), d.ts, d.by });
-    return refuse("{s}", .{tooLateMsg(a, t, txdir) orelse "too late"});
+    if (decidedMsg(a, control.shortId(t), txdir)) |msg| return refuse("{s}", .{msg});
+    return refuse("{s}", .{tooLateMsg(a, t, txdir) orelse std.fmt.allocPrint(a, "{s} is not waiting for confirmation (hostgraph list)", .{control.shortId(t)}) catch "not waiting"});
 }
 
 /// "too late" when the deadline won (the decision is `expired`): when,
 /// and the rollback's state from the record.
 fn tooLateMsg(a: std.mem.Allocator, txid: []const u8, txdir: []const u8) ?[]const u8 {
-    const d = decision.read(a, txdir) orelse return null;
+    const d = decision.read(a, txdir).orNull() orelse return null;
     if (!d.kind.rollsBack()) return null;
     const recs = record.readAll(a, txdir) catch &.{};
     // Who decided: the deadline, or a person's rollback (Q2).
@@ -907,7 +950,7 @@ fn tooLateMsg(a: std.mem.Allocator, txid: []const u8, txdir: []const u8) ?[]cons
             Value.str(r.get("ts")) orelse "?", if (rid.len > 0) ", rollback " else "", if (rid.len > 0) control.shortId(rid) else "", why,
         }) catch null;
     }
-    const rb = rollbackOf(a, txid);
+    const rb = pending.of(a, txid).orNull();
     return std.fmt.allocPrint(a, "too late: rolling back since {s}{s}{s}{s}{s}", .{
         d.ts, if (rb != null) ", rollback " else "", if (rb) |x| control.shortId(x) else "",
         if (d.kind == .requested) " (requested by " else "", if (d.kind == .requested) std.fmt.allocPrint(a, "{s})", .{d.by}) catch d.by else "",

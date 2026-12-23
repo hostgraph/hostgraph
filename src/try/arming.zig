@@ -212,7 +212,7 @@ pub fn armSession(a: std.mem.Allocator, o: Opts, txid: []const u8, txdir: []cons
         abort(a, txid, txdir, "no marker");
         return null;
     };
-    const m = arm.read(a, arm.ARMED_DIR, txid) catch {
+    const m = arm.readMarker(a, arm.ARMED_DIR, txid).orNull() orelse {
         abort(a, txid, txdir, "the marker cannot be read back");
         return null;
     };

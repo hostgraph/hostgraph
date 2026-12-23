@@ -503,6 +503,9 @@ src/
                         #   resume, pending markers, `recover`, the boot unit; `--to` and chains
                         #   (incl. the state a rollback.sh-finished rollback left, rebuilt from its plan)
   probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
+  own.zig               # Hostgraph's own files: one reader with three answers (there, absent, error);
+                        #   only ENOENT is absent; unattended, a failed read is tried again for 30 s
+  pending.zig           # the markers in /var/lib/hostgraph/pending: list, read (a damaged one by its name)
   bigarena.zig          # an arena that gives large blocks back (a log's tables)
   sha256.zig            # SHA-256 by the CPU's instructions if it has them (found at run time), else std's;
                         #   sha256ni.zig: the blocks, an object of its own built with those features
@@ -601,6 +604,7 @@ test/
   e2e/fingerprint.sh    # host state fingerprint for leak detection (+ .ignore)
   e2e/bootheal.sh       # a host firewall test's safety net at the next boot (/etc/ufw back, before ufw)
   e2e/fusefs.py         # a small FUSE filesystem run as a normal user, no libfuse (look-fuse)
+  e2e/tryunread.sh      # helpers of the try-unread-* scenarios (files that are there and cannot be read)
   e2e/tryshell.sh       # helpers of the `confirm` scenarios with an old shell (try-confirm-idle, -late)
   e2e/hostunits.sh      # the host's ssh.service and ssh.socket compared around each scenario (run.sh);
                         #   host-ssh-allowed: scenarios that must touch them, with the reason

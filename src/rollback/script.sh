@@ -1603,6 +1603,8 @@ hg_cmd() {
 # be told from a change after the session: refused.
 record_lost() {
 	[ "$HAS_FINAL" = 0 ] && [ -n "$RTX_DIR" ] && [ -z "$ES_E" ] || return 0
+	unreadable "$RTX_DIR/events.jsonl" &&
+		refuse "$RTX_DIR/events.jsonl cannot be read: whether this rollback changed something is not known, and it has no record of the session's end state ($ES_FILE); nothing was changed"
 	[ -f "$RTX_DIR/events.jsonl" ] || return 0
 	grep '}$' "$RTX_DIR/events.jsonl" | grep -Evq '"argv": ?\["stop"' || return 0
 	_rl_v=$(sed -n 's/.*"supervisor": *{[^}]*"version": *"\([^"]*\)".*/\1/p' "$RTX_DIR/meta.json")
@@ -1810,12 +1812,16 @@ judge() {
 	es_append
 }
 
-# jd_gone PATH: nothing is there (or not the object: stat works); false,
-# and JUW why, when it cannot be told.
+# st_errno PATH: STE, what stat says ("" when it works).
+st_errno() {
+	if STE=$(stat -c %i -- "$1" 2>&1 >/dev/null); then STE=; else STE=${STE##*: }; fi
+}
+# jd_gone PATH, after `st` found nothing: nothing is there; false, and JUW
+# why, when that cannot be told (it can be looked at now: look again).
 jd_gone() {
-	JUW=$(stat -c %i -- "$1" 2>&1 >/dev/null) && return 0
-	JUW=${JUW##*: }
-	case $JUW in "No such file or directory" | "Not a directory") return 0 ;; esac
+	st_errno "$1"
+	case $STE in "No such file or directory" | "Not a directory") return 0 ;; esac
+	JUW=${STE:-"a read failed, the next one did not"}
 	return 1
 }
 # jd_unread WHY: object _jo could not be read; that says nothing of it.
@@ -2040,6 +2046,14 @@ own_rtx() {
 
 # pending_rtx: RTX_DIR, the rollback transaction the --pending marker names
 # (a rollback of $TX), or false. Run by hand: own_rtx's.
+# unreadable FILE: it is there (only ENOENT means absent) and cannot be
+# read. For Hostgraph's own files.
+unreadable() {
+	st_errno "$1"
+	[ "$STE" != "No such file or directory" ] || return 1
+	! cat -- "$1" > /dev/null 2>&1
+}
+
 pending_rtx() {
 	[ -n "$PENDING" ] || { [ -n "$RTX_DIR" ]; return; }
 	_pr_r=$(sed -n 's/^rollback=//p' "$PENDING")
@@ -2048,7 +2062,10 @@ pending_rtx() {
 	case $_pr_r in
 	"" | */* | . | .. | "$TX") RTX_DIR= ;;
 	esac
-	[ -n "$RTX_DIR" ] && [ -f "$RTX_DIR/meta.json" ] &&
+	[ -n "$RTX_DIR" ] || return 1
+	# A meta.json that is there and cannot be read: the marker's word.
+	unreadable "$RTX_DIR/meta.json" && return 0
+	[ -f "$RTX_DIR/meta.json" ] &&
 		grep -Eq '"kind": ?"rollback"' "$RTX_DIR/meta.json" &&
 		grep -Eq "\"rolls_back\": ?\"$TX\"" "$RTX_DIR/meta.json"
 }
@@ -4713,13 +4730,16 @@ boot_end() {
 	[ "$BOOT_CHANGED" = 1 ] || return 0
 	_be_bs=$(sed -n 's/^boots=//p' "$RTX_DIR/rebooted" 2> /dev/null)
 	[ -n "$_be_bs" ] || _be_bs=$(mark_boot rebooted)
+	# A record that cannot be read: no reboot more (it could be a loop).
+	[ -z "$_be_bs" ] && unreadable "$RTX_DIR/rebooted" && _be_bs="not-known its-record-cannot-be-read"
 	_be_n=0 _be_last=
 	for _be_b in $_be_bs; do _be_n=$((_be_n + 1)) _be_last=$_be_b; done
 	if [ -n "$_be_last" ] && [ "$_be_last" = "$_m_boot" ]; then
 		say "boot: a reboot requested in this boot is under way: requested again"
 		exit 6
 	fi
-	[ "$(mark_boot stepped)" = "$_m_boot" ] || return 0
+	# One that cannot be read: it did.
+	[ "$(mark_boot stepped)" = "$_m_boot" ] || unreadable "$RTX_DIR/stepped" || return 0
 	if [ $_be_n -ge 2 ]; then
 		_be_why="the rollback changed something again in this boot, after its 2 reboots (requested in boots $_be_bs): something that survives the restore changes it; no further reboot"
 		needs_person_why limit

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
+const own = @import("../own.zig");
 const model = @import("../view/model.zig");
 const Value = @import("../view/jsonread.zig").Value;
 const render = @import("../view/render.zig");
@@ -109,7 +110,7 @@ pub fn readAll(gpa: std.mem.Allocator, path: []const u8, max: u64) ![]u8 {
 /// error is an error here; one met later (a dropped page read again) ends
 /// the process like a crash: with a message and `map_exit`, resumed as
 /// one. Append-only files only (a cut file's pages are gone); mapped for
-/// the life of the process.
+/// the life of the process. With `map_logs` off a copy after all.
 pub fn mapLog(a: std.mem.Allocator, path: []const u8) ![]const u8 {
     const z = try a.dupeSentinel(u8, path, 0);
     defer a.free(z);
@@ -135,6 +136,7 @@ pub fn mapLog(a: std.mem.Allocator, path: []const u8) ![]const u8 {
         size += n;
     }
     if (size == 0) return "";
+    if (!map_logs) return readAll(a, path, size);
     try sys.setHandler(sys.SIGBUS, busError);
     const text = try sys.mapRead(fd, @intCast(size));
     if (S.n < S.maps.len and size == stx.size) {
@@ -142,6 +144,26 @@ pub fn mapLog(a: std.mem.Allocator, path: []const u8) ![]const u8 {
         S.n += 1;
     }
     return text;
+}
+
+/// Off in the supervisor: a page the disk does not give back must not end
+/// it in the middle of a session's end.
+pub var map_logs = true;
+
+test "mapLog: a copy where a lost page must not end the process" {
+    const t = std.testing;
+    var pb: [64]u8 = undefined;
+    const p = sys.bufPrintZ(&pb, "/tmp/hg-maplog-{d}", .{sys.getpid()});
+    const fd = try sys.open(p, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o600);
+    defer sys.close(fd);
+    defer sys.unlinkat(sys.AT_FDCWD, p, 0) catch {};
+    try sys.writeAll(fd, "{\"seq\":1}\n");
+    map_logs = false;
+    defer map_logs = true;
+    const text = try mapLog(t.allocator, p);
+    defer t.allocator.free(text);
+    try sys.ftruncate(fd, 0); // a mapped page is gone now
+    try t.expectEqualStrings("{\"seq\":1}\n", text);
 }
 
 /// What the process ends with when a mapped log cannot be read any more.
@@ -257,25 +279,45 @@ fn supervisorAlive(m: *const model.Model) bool {
     return std.mem.startsWith(u8, b, "hostgraph");
 }
 
+/// Which file loadTx could not read, and why.
+var unread_buf: [4200]u8 = undefined;
+var unread: []const u8 = "";
+
+/// A file of a transaction; "" (or `{}`) when it is not there, an error
+/// (`unread`) when it is and cannot be read.
+fn txFile(gpa: std.mem.Allocator, path: []const u8, max: usize, none: []const u8) ![]const u8 {
+    if (!own.exists(path)) return gpa.dupe(u8, none);
+    return readAll(gpa, path, max) catch |e| {
+        unread = std.fmt.bufPrint(&unread_buf, "{s} (errno {d})", .{ path, sys.last_errno }) catch "a file of it";
+        return e;
+    };
+}
+
 fn loadTx(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) !*model.Model {
+    unread = "";
     const dir = try std.fmt.allocPrint(gpa, "{s}/tx/{s}", .{ state_dir, id });
     defer gpa.free(dir);
     const mp = try std.fmt.allocPrint(gpa, "{s}/meta.json", .{dir});
     defer gpa.free(mp);
     const ep = try std.fmt.allocPrint(gpa, "{s}/events.jsonl", .{dir});
     defer gpa.free(ep);
-    const meta = readAll(gpa, mp, 64 << 20) catch try gpa.dupe(u8, "{}");
+    const meta = try txFile(gpa, mp, 64 << 20, "{}");
     defer gpa.free(meta);
-    const evs = readAll(gpa, ep, 4 << 30) catch try gpa.dupe(u8, "");
+    const evs = try txFile(gpa, ep, 4 << 30, "");
     defer gpa.free(evs);
     const m = try model.load(gpa, meta, evs);
+    if (!m.meta.raw.isObject()) {
+        freeTx(gpa, m);
+        unread = std.fmt.bufPrint(&unread_buf, "{s} (damaged)", .{mp}) catch "meta.json (damaged)";
+        return error.Damaged;
+    }
     // The directory name is what `show` resolves; meta.json may disagree
     // (a copied or damaged transaction).
     m.meta.txid = try m.alloc().dupe(u8, id);
     if (std.mem.eql(u8, m.meta.kind, "rollback") and unfinishedStatus(m.meta.status)) {
         var cb: [1024]u8 = undefined;
         if (completedStatus(state_dir, id, &cb)) |st| {
-            m.meta.status = try m.alloc().dupe(u8, st);
+            m.meta.status = if (std.mem.eql(u8, st, "unknown")) "finished, unknown" else try m.alloc().dupe(u8, st);
             m.meta.finished_by = "rollback.sh";
             // The binary's exit code (or none) says nothing about the end.
             m.meta.exit_code = null;
@@ -311,15 +353,16 @@ fn unfinishedStatus(st: []const u8) bool {
 pub fn completedStatus(state_dir: []const u8, id: []const u8, buf: []u8) ?[]const u8 {
     var pb: [4096]u8 = undefined;
     const p = std.fmt.bufPrintSentinel(&pb, "{s}/tx/{s}/completed", .{ state_dir, id }, 0) catch return null;
-    const body = sys.readFile(p, buf) catch return null;
+    // There is enough: a script finished it, how is not known.
+    const body = sys.readFile(p, buf) catch return if (own.exists(p)) "unknown" else null;
     var it = std.mem.splitScalar(u8, body, '\n');
     while (it.next()) |l| if (std.mem.startsWith(u8, l, "status=")) {
         const v = l["status=".len..];
         if (std.mem.eql(u8, v, "finished")) return "finished";
         if (std.mem.eql(u8, v, "incomplete")) return "incomplete";
-        return null;
+        return "unknown";
     };
-    return null;
+    return "unknown";
 }
 
 /// A rollback transaction's `needs_person` record: a pending run (at boot,
@@ -485,20 +528,23 @@ const TryState = struct { word: []const u8, line: []const u8 };
 fn tryState(a: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?TryState {
     const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ state_dir, id }) catch return null;
     const tj = std.fmt.allocPrintSentinel(a, "{s}/try.jsonl", .{txdir}, 0) catch return null;
-    var stx: sys.Statx = undefined;
-    sys.statx(sys.AT_FDCWD, tj, 0, &stx) catch return null;
+    if (!own.exists(tj)) return null;
     const decision = @import("../try/decision.zig");
-    if (decision.read(a, txdir)) |d| return .{
-        .word = @tagName(d.kind),
-        .line = std.fmt.allocPrint(a, "try: {s} at {s} by {s}", .{ switch (d.kind) {
-            .confirmed => "confirmed",
-            .expired => "expired (the deadline passed)",
-            .requested => "rollback requested before the deadline",
-            .check_failed => "a health check failed: rolled back before the deadline",
-        }, d.ts, d.by }) catch "",
-    };
-    const mp = std.fmt.allocPrintSentinel(a, "/var/lib/hostgraph/armed/{s}", .{id}, 0) catch return null;
-    if (sys.statx(sys.AT_FDCWD, mp, 0, &stx)) |_| return .{ .word = "waiting", .line = "try: waiting for confirmation (hostgraph confirm)" } else |_| {}
+    switch (decision.read(a, txdir)) {
+        .absent => {},
+        .err => |e| return .{ .word = "decision unreadable", .line = std.fmt.allocPrint(a, "try: decided, but {s}/" ++ decision.NAME ++ " cannot be read ({s})", .{ txdir, e }) catch "" },
+        .there => |d| return .{
+            .word = @tagName(d.kind),
+            .line = std.fmt.allocPrint(a, "try: {s} at {s} by {s}", .{ switch (d.kind) {
+                .confirmed => "confirmed",
+                .expired => "expired (the deadline passed)",
+                .requested => "rollback requested before the deadline",
+                .check_failed => "a health check failed: rolled back before the deadline",
+            }, d.ts, d.by }) catch "",
+        },
+    }
+    const mp = std.fmt.allocPrint(a, "/var/lib/hostgraph/armed/{s}", .{id}) catch return null;
+    if (own.exists(mp)) return .{ .word = "waiting", .line = "try: waiting for confirmation (hostgraph confirm)" };
     // Not armed, no decision: aborted (nothing was run), else the marker
     // was removed by hand.
     var b: [1 << 16]u8 = undefined;
@@ -520,6 +566,7 @@ fn rollbackState(a: std.mem.Allocator, st: []const u8, raw: Value) []const u8 {
     if (raw.get("to_checkpoint")) |tc| if (tc.isObject()) if (Value.int(tc.get("n"))) |n| {
         to = std.fmt.allocPrint(a, " to checkpoint {d}", .{n}) catch "";
     };
+    if (std.mem.startsWith(u8, st, "finished, ")) return std.fmt.allocPrint(a, "rolled back{s}, unknown", .{to}) catch "rolled back";
     if (std.mem.eql(u8, st, "finished")) return std.fmt.allocPrint(a, "rolled back{s}", .{to}) catch "rolled back";
     if (std.mem.eql(u8, st, "incomplete")) return std.fmt.allocPrint(a, "rolled back{s}, with exceptions", .{to}) catch "rolled back, with exceptions";
     if (std.mem.eql(u8, st, "running")) return std.fmt.allocPrint(a, "rolling back{s}", .{to}) catch "rolling back";
@@ -542,7 +589,7 @@ pub fn show(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
             return 2;
         },
     };
-    const m = loadTx(gpa, o.state_dir, id) catch return fail(1, "cannot read transaction {s} (errno {d})", .{ id, sys.last_errno });
+    const m = loadTx(gpa, o.state_dir, id) catch return fail(1, "cannot read transaction {s}: {s}", .{ id, if (unread.len > 0) unread else "out of memory" });
     defer freeTx(gpa, m);
     var ctx = FileCtx{ .gpa = a, .txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, id }) catch return 1 };
     const files = render.Files{ .ctx = &ctx, .current = currentFile, .blob = undoBlob };

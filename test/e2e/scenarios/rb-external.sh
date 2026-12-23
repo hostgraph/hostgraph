@@ -171,6 +171,34 @@ rb "$OTHER" > "$S/rb.out" 2>&1 || rc=$?
 [ $rc = 0 ] || { cat "$S/rb.out"; die "rollback of the other: exit $rc"; }
 [ "$(cat "$E/conc.conf")" = orig ] || die "the other transaction's rollback did not put conc.conf back"
 
+# 4b. The same, and the other's log cannot be read when this session ends:
+#     what it logged is not known, so the change is recorded and not
+#     attributed; the reason names the file.
+prepare
+rm -f "$S/started"
+hg -- bash -c "touch '$S/started'; systemctl start $U-slow.service" > "$S/session.out" 2>&1 &
+SESS=$!
+while [ ! -e "$S/started" ]; do sleep 0.05; done
+sleep 1
+hg -- sh -c "echo other > '$E/conc.conf'" > "$S/other.out" 2>&1 || { cat "$S/other.out"; die "4b: the other session failed"; }
+OTHER=$(basename "$(txdir)")
+mv "$STATE/tx/$OTHER/events.jsonl" "$STATE/tx/$OTHER/events.jsonl.aside"
+ln -s events.jsonl "$STATE/tx/$OTHER/events.jsonl"
+wait $SESS || { cat "$S/session.out"; die "session 4b failed"; }
+mv -f "$STATE/tx/$OTHER/events.jsonl.aside" "$STATE/tx/$OTHER/events.jsonl"
+TX=$(ls -d "$STATE"/tx/* | LC_ALL=C sort | grep -v "$OTHER" | tail -n 1)
+python3 - "$TX/events.jsonl" "$OTHER" "$E/conc.conf" << 'EOF' || die "4b: attributed although the other's log could not be read"
+import json, sys
+log, other, path = sys.argv[1:]
+ext = [e for e in map(json.loads, open(log)) if e.get("found") and e.get("path") == path]
+assert ext, "no external event for %s" % path
+for e in ext:
+    assert not e.get("attributed"), e
+    assert other + "/events.jsonl cannot be read" in (e.get("reason") or ""), e
+EOF
+echo orig > "$E/conc.conf"
+echo "4b: another transaction's log unreadable at the end: recorded, not attributed"
+
 # 6. A crashed session (its supervisor killed): no rescan ran at the end.
 #    The rollback compares the zone with the pre-copy the session left
 #    (its tar kept) and reports what differs, restoring none of it. An

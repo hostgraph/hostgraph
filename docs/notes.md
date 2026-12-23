@@ -4407,17 +4407,27 @@ session per run). Limits: judging 15 s, start to first change 30 s.
 |---|---|---|---|---|---|---|
 | hg-sandbox, 7.0 | 63 141, 105 078 | 8.4 s | 24.3 s | 469 s | 499 MB | 0 |
 | the same, one CPU | | 10.4 s | 26.7 s | 475 s | 498 MB | 0 |
+| half of it | 24 335, 55 760 | 3.75 s | 9.4 s | 213 s | 297 MB | 0 |
 | hg-u24, 6.8 | 46 085, 73 313 | 7.0 s | 17.0 s | 331 s | 450 MB | 4 |
 | hg-u24, 5.15 | the same | 7.0 s | 18.0 s | 320 s | 446 MB | 0 |
 | hg-deb13, 6.12 | 3 734, 7 448 | 0.95 s | 2.6 s | 29 s | 107 MB | 0 |
 
 Before: judging 32.7 s, first change after about 2 minutes, 2.2 to 2.7 GB
-(hg-sandbox). No step skipped or failed in any run. Exit 4 on hg-u24, 6.8:
+(hg-sandbox). No step skipped or failed in any run. Half the objects take less
+than half the time: it grows linearly. Exit 4 on hg-u24, 6.8:
 the session's own boot, no end snapshot of the network, and one program of
 the upgrade (`landscape-sysinfo`) opened a netlink socket, which counts as
 network activity. Run on the tree before it was committed, with a binary
 that also prints its memory use; the code that judges and checks is that
 of the commit.
+
+*`rollback.sh` on the same session* (time and memory only; nothing was
+changed for it): it checks the whole plan step by step before its first
+change, 2.6 to 2.8 steps a second at 290 to 430 MB rss. hg-u24, 6.8, all
+of it: stopped by hand after 3 h 31 min at step 12 600 of 73 313, no file
+changed yet, rss 426 MB; about 6 more hours of checking were left at that
+rate. Without the binary a session of this size is not rolled back in a
+useful time.
 
 *What it was.* (1) `resolve()` went through every earlier step for each
 path: quadratic. Steps are found by path now; the old one is the oracle of
@@ -4533,9 +4543,10 @@ session's end, row 9); the message names the version that can finish it.
 `events.jsonl` damaged or removed). A rollback that needs a person, or
 waits for a disk or a lock, is resumable.
 
-### Hostgraph's own files that cannot be read (decided, not built)
+### Hostgraph's own files that cannot be read
 
-**Rule** (the maintainer's): only `ENOENT` means absent. Damaged content
+Built (`src/own.zig`, `src/pending.zig`; `try-unread-*`, `rb-own-files`,
+`rb-external` 4b). **Rule** (the maintainer's): only `ENOENT` means absent. Damaged content
 and a directory that cannot be listed are errors like a failed read. By
 hand: stop, name the file and the errno. Unattended: a file of *another*
 transaction never stops the run; what it could have said is unknown, the
@@ -4552,7 +4563,8 @@ backstop or `rollback --unattended`.
 |---|---|---|---|---|---|
 | another transaction's `meta.json`, `events.jsonl` | rollback: earlier rollbacks, later transactions that changed the same objects, running sessions | whose change an object's state is; whether a session still runs | stop | goes on: the objects it might have touched are conflicts (access objects forced, the rest skipped), the file named. A running session is seen by its cgroup. If its pending marker names this session it is this session's own rollback: next row but one | yes |
 | the same, at a session's end | the risk zone's `external` events (`concurrentPaths`) | whether an outside change belongs to the other transaction | - | no rollback: the change is recorded and not attributed, so never restored; the reason in the event | yes |
-| this session's `meta.json`, `events.jsonl`, `end_state`, the snapshots (units, kernel parameters, network), `end_snapshots` | rollback, dry run, `--script` | the plan | stop | again for 30 s, then the script; none: `needs_person` | yes |
+| this session's `meta.json`, `events.jsonl`, the snapshots (units, kernel parameters, network), `end_snapshots` | rollback, dry run, `--script` | the plan | stop | again for 30 s, then the script; none: `needs_person` | yes |
+| this session's `end_state` | rollback, rollback.sh | what is the session's | stop | not the script, which needs it as much and would end with `needs_person`: deferred (exit 5), run again every 10 s, the marker stays; at boot again for 30 s first | the older rule (errors unattended are retried) |
 | its own rollback's `meta.json`, `events.jsonl`, `from.jsonl` | a resume, `recover` | what is done, the conflict choice, whether it finished | stop | as above. The script takes the marker's word that this rollback is pending when it cannot read the `meta.json` either | yes |
 | the list of `tx/` | finding this session's own rollbacks | whether there is one to go on from | stop | as above | yes |
 | `completed` | `list`, a resume | that a script finished the rollback | said | present is enough: finished, its exit code unknown, said | yes |
@@ -4560,7 +4572,7 @@ backstop or `rollback --unattended`.
 | at boot: `stepped` | the reboot rule | whether this boot changed something | - | taken as "it did" | yes |
 | at boot: `rebooted` | the reboot rule | how many reboots were made | - | no reboot (it could be a loop): files put back, then `needs_person` | yes |
 | the lists `pending/`, `armed/`; a marker in `pending/` | `recover`, `list`, the watcher | what waits | stop | again for 30 s. Then an error of the unit: nothing names a script to hand over to. A damaged marker's name is the rollback's txid: looked for in the default state dir | yes |
-| a marker in `armed/` | the watcher, the backstop, the boot, `confirm` | whether a `try` waits, and until when | stop | only `ENOENT` is "not armed". Its name is the txid and the `armed` record in `try.jsonl` has the times (default state dir); both unreadable: roll back | decided |
+| a marker in `armed/` | the watcher, the backstop, the boot, `confirm` | whether a `try` waits, and until when | `confirm` goes by the `armed` record too; both unreadable: refused, it is being rolled back | only `ENOENT` is "not armed". Its name is the txid and the `armed` record in `try.jsonl` has the times (default state dir); both unreadable: roll back | decided |
 | a `try`'s `decision` | the watcher, the backstop, the boot, `confirm`, a person's rollback | whether the `try` was confirmed | stop | below | decided |
 | a `try`'s `try.jsonl` | the watcher (at its start and while it runs), the backstop, `confirm` | the clock, the root's exit, the login | `confirm` works by the marker and the log | below | decided |
 | a `try`'s `checks` | the watcher, `confirm` | what must pass | `confirm` refuses, names the file and says when it is rolled back | the clock goes on as it was; no checks run, said once | decided |
@@ -4594,6 +4606,27 @@ outage.
 One reader with three answers (there, absent, error), one new field in the
 marker, no other new state.
 
+Found on the way (the review since 944866e and the runs of the new
+scenarios):
+
+- **Two devices with one UUID.** `/dev/disk/by-uuid/X` leads to one of
+  them, and any udev `change` event may move it to the other (seen with a
+  loop device and a device-mapper target on it: `udevadm trigger -c change
+  /dev/loopN`). A mount's UUID was then known on one side only, recorded or
+  live, and every object counted as another file. Now the mount point
+  decides in that case, as in `rollback.sh` (`fsmap.sameFs`; `rb-unread`
+  uuid).
+- **A worker that checks a flag, then loads the futex word** can sleep
+  through the wake that came between the two: `hashpool.zig` loads the word
+  first. Not seen in 1000 runs of its test; with 1 ms between the loads the
+  old order hangs and the new one does not.
+- **`/dev/stdout` is what the program's root says.** In a chroot without
+  `/proc` it may be a regular file; taken for the program's descriptor, its
+  original was lost (`look-limits`).
+- **`rb-end-record` leg 2 was a race of the test**: its supervisor was
+  sometimes killed before the session's last command was logged, so the
+  change stood at the log's end and was rightly a conflict.
+
 ## Known gaps
 
 **"Could not look" counts as "is not there"**: gone from capture (one
@@ -4609,9 +4642,10 @@ in that run); open:
   accept its connection.
 - `show` does not list an `uncaptured` event without a path (its JSON
   counts it; the rollback's report has it).
-- *Hostgraph's own files*: unreadable is taken as absent, and a decision
-  follows from it. The table, with what each should do: "Hostgraph's own
-  files that cannot be read" above; not built.
+- With try.jsonl unreadable the watcher runs no health check (the root's
+  end is not known); `confirm` does. A complete line of try.jsonl that
+  does not parse is skipped (a write that was cut short, ended by the next
+  one, looks the same).
 - **A `/usr` that is not the host's** (a chroot or image tree) has no
   exemption from the lock names: linux-headers' directory
   `.../rcutorture/configs/lock` in it is left as runtime state, and the

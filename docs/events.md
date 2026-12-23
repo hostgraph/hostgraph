@@ -632,7 +632,9 @@ either of two rules:
 
 Never attributed: a removal (no time says when), a unit link (the unit
 snapshots roll enablement back: `reason` says so), a path another
-transaction of the state dir logged while it ran (`reason` names it), a
+transaction of the state dir logged while it ran (`reason` names it), any
+change while a file of a transaction that may have run meanwhile cannot be
+read (`reason` names the file: whose change it is is not known), a
 change with no copy of its original, a `created` entry without a birth
 time or born before the session started (a pre-session object moved in),
 and a new subtree over the caps.
@@ -837,7 +839,8 @@ and `/dev/disk/by-uuid`; `uuid` null when there is none), plus
 recorded `dev` is matched to a device by (`uuid`, `subvol_id`) on btrfs,
 where every subvolume has its own device number but all share the UUID;
 by `uuid` elsewhere; by `mount_point` when there is no UUID (tmpfs,
-overlay). On btrfs the device number of a file never matches the
+overlay) or only one side knows it (with two devices of one UUID, a
+snapshot or multipath, udev's link leads to either, and moves). On btrfs the device number of a file never matches the
 mountinfo line, so `mount_point` is the mount that contains the path, and
 `subvol_id` is looked up when the device is first seen in the session
 (so a subvolume deleted later keeps it). `subvol_id: null` means it could

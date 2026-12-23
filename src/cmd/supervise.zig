@@ -201,7 +201,7 @@ pub fn mainTry(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     const comm = std.mem.trimEnd(u8, sys.readFile("/proc/1/comm", &cb) catch "", "\n");
     if (!std.mem.eql(u8, comm, "systemd")) die("try needs systemd as PID 1 (PID 1 is {s}): its watcher is a systemd unit", .{comm});
     // One try at a time: expiries never chain into each other's conflicts.
-    const armed = arm.list(gpa, arm.ARMED_DIR) catch &.{};
+    const armed = arm.list(gpa, arm.ARMED_DIR) catch die("try: cannot read {s} (errno {d}): whether another try waits is not known", .{ arm.ARMED_DIR, sys.last_errno });
     if (armed.len > 0) die("try {s} is waiting for confirmation: confirm it (hostgraph confirm {s}) or let it roll back first", .{ control.shortId(armed[0]), control.shortId(armed[0]) });
     if (o.shell) {
         if (!idle_given) o.idle_ms = 30 * 60_000;

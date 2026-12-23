@@ -29,6 +29,7 @@
 
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
+const ownfile = @import("../own.zig");
 const event = @import("../events/event.zig");
 const json = @import("../events/json.zig");
 const jsonread = @import("../view/jsonread.zig");
@@ -1064,18 +1065,38 @@ pub fn nowTime() Time {
 
 /// Paths that other transactions of the state dir, running while this
 /// session ran, logged: a change there is theirs, never attributed here.
-pub fn concurrentPaths(a: std.mem.Allocator, state_dir: []const u8, own: []const u8, start: Time) std.StringHashMapUnmanaged([]const u8) {
-    var out: std.StringHashMapUnmanaged([]const u8) = .empty;
-    const txd = std.fmt.allocPrintSentinel(a, "{s}/tx", .{state_dir}, 0) catch return out;
-    const dfd = sys.open(txd, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return out;
+/// `unread`: a file of one that may have run meanwhile cannot be read: no
+/// change is attributed then (any could be its), only recorded.
+pub const Concurrent = struct {
+    paths: std.StringHashMapUnmanaged([]const u8) = .empty,
+    unread: ?[]const u8 = null,
+};
+
+pub fn concurrentPaths(a: std.mem.Allocator, state_dir: []const u8, own: []const u8, start: Time) Concurrent {
+    var res: Concurrent = .{};
+    const out = &res.paths;
+    const txd = std.fmt.allocPrintSentinel(a, "{s}/tx", .{state_dir}, 0) catch return .{ .unread = state_dir };
+    const dfd = sys.open(txd, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return .{ .unread = txd };
     defer sys.close(dfd);
     var db: [16384]u8 align(8) = undefined;
     var it = sys.DirIter{ .buf = &db, .fd = dfd };
-    while (it.next() catch null) |e| {
+    while (it.next() catch blk: {
+        res.unread = txd;
+        break :blk null;
+    }) |e| {
         if (e.name.len == 0 or e.name[0] == '.' or std.mem.eql(u8, e.name, own)) continue;
         const name = a.dupe(u8, e.name) catch continue;
-        const meta = readAt(a, dfd, std.fmt.allocPrintSentinel(a, "{s}/meta.json", .{name}, 0) catch continue, 4 << 20) orelse continue;
-        const mv = jsonread.parse(a, meta) catch continue;
+        const mp = std.fmt.allocPrint(a, "{s}/{s}/meta.json", .{ txd, name }) catch continue;
+        const mv = blk: {
+            switch (ownfile.read(a, mp, 64 << 20)) {
+                .absent => continue,
+                .there => |b| if (jsonread.parse(a, b)) |v| (if (v.isObject()) break :blk v) else |_| {},
+                .err => {},
+            }
+            // When it ran is not known: not meanwhile if its log is older.
+            if (!loggedBefore(dfd, a, name, start)) res.unread = mp;
+            continue;
+        };
         const status = Value.str(mv.get("status")) orelse "";
         const end = Value.str(mv.get("end"));
         if (std.mem.eql(u8, status, "running") or std.mem.eql(u8, status, "arming")) {
@@ -1083,20 +1104,21 @@ pub fn concurrentPaths(a: std.mem.Allocator, state_dir: []const u8, own: []const
             // log changed after our start).
             const pid = if (mv.get("supervisor")) |sv| Value.int(sv.get("pid")) else null;
             if (!(pid != null and hostgraphAlive(pid.?))) {
-                var st: sys.Statx = undefined;
-                const lp = std.fmt.allocPrintSentinel(a, "{s}/events.jsonl", .{name}, 0) catch continue;
-                sys.statx(dfd, lp, 0, &st) catch continue;
-                // File times come from the coarse clock: 10 ms of slack.
-                const mt = Time.of(&st.mtime);
-                const mt_ms = mt.sec * 1000 + @divTrunc(@as(i64, mt.nsec), 1_000_000);
-                const st_ms = start.sec * 1000 + @divTrunc(@as(i64, start.nsec), 1_000_000);
-                if (mt_ms + 10 < st_ms) continue;
+                if (loggedBefore(dfd, a, name, start)) continue;
             }
         } else {
             const e_ = end orelse continue;
             if (!endsAfter(e_, start)) continue;
         }
-        const log = readAt(a, dfd, std.fmt.allocPrintSentinel(a, "{s}/events.jsonl", .{name}, 0) catch continue, 512 << 20) orelse continue;
+        const lp = std.fmt.allocPrint(a, "{s}/{s}/events.jsonl", .{ txd, name }) catch continue;
+        const log = switch (ownfile.read(a, lp, 512 << 20)) {
+            .there => |b| b,
+            .absent => continue,
+            .err => {
+                res.unread = lp;
+                continue;
+            },
+        };
         var li = std.mem.splitScalar(u8, log, '\n');
         while (li.next()) |l| {
             if (l.len == 0) continue;
@@ -1105,7 +1127,19 @@ pub fn concurrentPaths(a: std.mem.Allocator, state_dir: []const u8, own: []const
             if (Value.str(v.get("to"))) |p| out.put(a, p, name) catch {};
         }
     }
-    return out;
+    return res;
+}
+
+/// Its log's last write (or there is none) came before `t`.
+fn loggedBefore(dfd: sys.fd_t, a: std.mem.Allocator, name: []const u8, t: Time) bool {
+    var st: sys.Statx = undefined;
+    const lp = std.fmt.allocPrintSentinel(a, "{s}/events.jsonl", .{name}, 0) catch return false;
+    sys.statx(dfd, lp, 0, &st) catch return sys.last_errno == sys.ENOENT;
+    // File times come from the coarse clock: 10 ms of slack.
+    const mt = Time.of(&st.mtime);
+    const mt_ms = mt.sec * 1000 + @divTrunc(@as(i64, mt.nsec), 1_000_000);
+    const st_ms = t.sec * 1000 + @divTrunc(@as(i64, t.nsec), 1_000_000);
+    return mt_ms + 10 < st_ms;
 }
 
 fn hostgraphAlive(pid: i64) bool {

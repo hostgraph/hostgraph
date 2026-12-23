@@ -17,6 +17,7 @@ const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const json = @import("../events/json.zig");
 const jsonread = @import("../view/jsonread.zig");
+const own = @import("../own.zig");
 
 pub const NAME = "try.jsonl";
 
@@ -152,6 +153,22 @@ pub fn parseAll(a: std.mem.Allocator, body: []const u8) ![]jsonread.Value {
         try out.append(a, v);
     }
     return out.items;
+}
+
+/// The records, with three answers (own.zig): a file without its `armed`
+/// record, the first one written, is damaged. A complete line that does
+/// not parse is a write cut short that a later one ended: skipped.
+pub fn load(a: std.mem.Allocator, txdir: []const u8) own.Answer([]jsonread.Value) {
+    const p = std.fmt.allocPrint(a, "{s}/" ++ NAME, .{txdir}) catch return .{ .err = "out of memory" };
+    return switch (own.read(a, p, 64 << 20)) {
+        .absent => .absent,
+        .err => |e| .{ .err = e },
+        .there => |b| blk: {
+            const recs = parseAll(a, b) catch break :blk .{ .err = "out of memory" };
+            if (last(recs, .armed) == null) break :blk .{ .err = "damaged: no `armed` record" };
+            break :blk .{ .there = recs };
+        },
+    };
 }
 
 /// The last record of type `t`, if any.

@@ -121,6 +121,50 @@ at a real boot by `test/boot/split.sh arm try` (a `try` cut by sysrq b
 after its last write: B1 decides `expired`, E is case 3, the file goes
 back, a reboot, B2 clean); the crash test's `try` case is step 7's.
 
+### Files of a `try` that cannot be read
+
+Only `ENOENT` means that a file is not there (`src/own.zig`; the whole
+table for Hostgraph's own files: `docs/notes.md`). An error or damaged
+content is tried again for 30 s by whoever runs unattended (the watcher,
+the backstop, the boot parts), then:
+
+- **`decision`**: someone decided, what is not known. All the evidence is
+  read again, in this order: a pending marker of its rollback (roll
+  back); a record in try.jsonl (`confirmed`: keep; `requested`,
+  `check_failed`, `expired`, `rolled_back`: roll back); the armed marker
+  (roll back). None of them: nothing runs unattended, said on the
+  terminals. By hand `confirm` and `rollback` refuse and name the file.
+- **`try.jsonl`**: no clock can be seen or remembered. The deadline goes
+  into the armed marker (`deadline_boot_ns`, CLOCK_BOOTTIME; written as
+  the marker is: temp file, sync, rename, directory synced): that of a
+  clock the running watcher already knows, else one full `--confirm`
+  period from now. Once: the first one stands, over every restart, and
+  nothing cancels it, also if the file can be read again. It is announced
+  on the terminals. The watcher, the backstop and `confirm` read it
+  there. Rolled back at once instead, when the marker cannot be written,
+  or when the session's log cannot be read either: `confirm` could not
+  judge a login, and a period nobody can use only prolongs the outage.
+- `confirm` in that state takes the deadline from the marker, judges the
+  login by the last change in events.jsonl, and the root's end by its
+  process. A session whose supervisor died with an incomplete log needs
+  `--from-any`: when it died is only in try.jsonl. No health check runs in
+  the watcher (the root's end is not known); `confirm` runs them.
+- **`checks`**: the clock and its deadline stand, the watcher runs no
+  checks and says so once (a `notice` record, `checks_unreadable`);
+  `confirm` refuses, names the file and says when it is rolled back, also
+  with `--from-any`.
+- **The armed marker**: its name is the txid, the `armed` record has the
+  times, meta.json the boot and the supervisor (looked for in the default
+  state dir, the marker alone names another one). Neither can be read:
+  rolled back at once.
+
+`confirm` says "it will not be rolled back" only when its `confirmed`
+record or the removal of the marker is durable, so that the evidence
+above says `confirmed` too. Neither: "the decision is written ... but
+could not be secured ... may still be rolled back", exit 1.
+Tested by `try-unread-decision`, `try-unread-records`,
+`try-unread-marker`.
+
 `confirm --end` (and a root at its prompt) ends the session's root
 before the decision: if the deadline wins meanwhile, the rollback would
 end it the same way (SIGHUP to the root first), so a lost `confirm` has

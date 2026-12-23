@@ -295,7 +295,10 @@ if __name__ == "__main__":
         for root, dirs, files in os.walk(a[1]):
             if "events.jsonl" not in files:
                 continue
-            for line in open(os.path.join(root, "events.jsonl"), "rb"):
+            log = os.path.join(root, "events.jsonl")
+            if os.path.islink(log):  # made unreadable by its scenario
+                continue
+            for line in open(log, "rb"):
                 try:
                     ev = json.loads(line.decode("utf-8", "surrogateescape"))
                 except ValueError:

@@ -26,6 +26,9 @@ pub const Clock = struct {
     dur_ns: u64,
     firm: ?Running = null,
     loss: ?Running = null,
+    /// The deadline in the armed marker (arm.setDeadline: try.jsonl could
+    /// not be read): it stands whatever else starts, nothing cancels it.
+    fixed: ?u64 = null,
 
     /// What a change produces, for the record: a `clock` record (a new
     /// clock or a change of its source), a `clock_cancelled` record, or
@@ -37,7 +40,7 @@ pub const Clock = struct {
     };
 
     pub fn running(c: *const Clock) bool {
-        return c.firm != null or c.loss != null;
+        return c.fixed != null or c.firm != null or c.loss != null;
     }
 
     /// The clock that sets the deadline (the earliest start).
@@ -50,6 +53,7 @@ pub const Clock = struct {
     }
 
     pub fn deadline(c: *const Clock) ?u64 {
+        if (c.fixed) |f| return f;
         const r = c.current() orelse return null;
         return r.start_ns + c.dur_ns;
     }
@@ -102,6 +106,17 @@ pub const Clock = struct {
         return .{ .cancelled = .{ .signal = l.signal, .evidence = evidence } };
     }
 };
+
+test "the marker's deadline stands" {
+    const t = std.testing;
+    var c: Clock = .{ .dur_ns = 100, .fixed = 500 };
+    try t.expect(c.running());
+    _ = c.onExit(10);
+    try t.expectEqual(@as(?u64, 500), c.deadline());
+    _ = c.onLoss("idle", 5);
+    _ = c.onLife("ack");
+    try t.expectEqual(@as(?u64, 500), c.deadline());
+}
 
 /// When to warn: 60 s before the deadline (at once if the clock started
 /// less than 60 s before it).

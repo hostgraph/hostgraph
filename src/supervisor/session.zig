@@ -552,6 +552,7 @@ fn ttyHungUp() bool {
 }
 
 pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
+    @import("../cmd/view.zig").map_logs = false;
     var inherited: [32]InheritedFd = undefined;
     const n_inherited = scanInheritedFds(&inherited);
 

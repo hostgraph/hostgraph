@@ -18,6 +18,7 @@ const units = @import("units.zig");
 const watch = @import("watch.zig");
 const tools = @import("../net/tools.zig");
 const rollback_cmd = @import("../cmd/rollback.zig");
+const own = @import("../own.zig");
 
 fn systemctl(a: std.mem.Allocator, args: []const []const u8) u8 {
     var ob: [1024]u8 = undefined;
@@ -49,7 +50,12 @@ pub fn main(gpa: std.mem.Allocator) u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const ids: []const []const u8 = arm.list(a, arm.ARMED_DIR) catch &.{};
+    own.unattended = true;
+    const ids: []const []const u8 = while (true) break arm.list(a, arm.ARMED_DIR) catch {
+        if (own.again()) continue;
+        sys.stderrPrint("hostgraph: backstop: cannot read {s} (errno {d}): whether a try waits is not known; the next run\n", .{ arm.ARMED_DIR, sys.last_errno });
+        return 1;
+    };
     if (ids.len == 0) {
         // Nothing armed: the timer goes (a stop a crash skipped).
         _ = systemctl(a, &.{ "stop", "--no-block", units.TIMER });
@@ -59,52 +65,85 @@ pub fn main(gpa: std.mem.Allocator) u8 {
     const boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
     var rc: u8 = 0;
     for (ids) |id| {
-        const m = arm.read(a, arm.ARMED_DIR, id) catch {
-            sys.stderrPrint("hostgraph: backstop: {s}/{s}: unreadable marker (errno {d}); left for a person\n", .{ arm.ARMED_DIR, id, sys.last_errno });
-            rc = 1;
-            continue;
+        var m = switch (arm.load(a, id)) {
+            .there => |x| x,
+            .absent => continue,
+            .err => |e| {
+                sys.stderrPrint("hostgraph: backstop: {s}/{s} cannot be read ({s}), and no session of that name is in " ++ own.DEFAULT_STATE_DIR ++ "\n", .{ arm.ARMED_DIR, id, e });
+                rc = 1;
+                continue;
+            },
         };
-        if (!std.mem.eql(u8, m.boot, boot)) {
+        // The unit's name is the short id's (a marker that cannot be read).
+        var ub: [64]u8 = undefined;
+        if (m.unit.len == 0) m.unit = a.dupe(u8, units.watcherUnit(&ub, watch.shortId(id))) catch continue;
+        // A boot not known (neither the marker nor meta.json): this one's.
+        if (m.boot.len > 0 and !std.mem.eql(u8, m.boot, boot)) {
             sys.stderrPrint("hostgraph: backstop: {s} was armed in another boot: the boot units roll it back (hostgraph recover)\n", .{watch.shortId(id)});
             continue;
         }
         if (systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) continue;
         const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, m.tx }) catch continue;
-        const st = watch.replay(record.readAll(a, txdir) catch &.{});
-        const decided = decision.follow(a, txdir);
+        const ld = watch.load(a, m, txdir);
+        const st = ld.st;
+        const decided: ?decision.Decision = switch (decision.follow(a, txdir)) {
+            .undecided => null,
+            .decided => |d| d,
+            // Not armed any more: nothing runs unattended.
+            .unknown => continue,
+        };
         if (decided) |d| if (d.kind == .confirmed) {
             _ = arming.followConfirmed(a, m.tx, txdir, d, "backstop");
             continue;
         };
-        if (st.ended) |e| {
+        // A decision to roll back that did not finish goes before a
+        // `confirmed` record (decision.follow's order).
+        if (st.ended) |e| if (decided == null or !std.mem.eql(u8, e, "confirmed")) {
             // Ended, the marker left behind: confirm or the rollback
             // removes it; a crash between may not have.
             if (!std.mem.eql(u8, e, "confirmed")) _ = arm.remove(a, arm.ARMED_DIR, id) catch {};
             continue;
-        }
+        };
         const before = watchers(a, txdir);
         var started = startWatcher(a, m, m.netns);
         // A namespace by /proc/PID (a supervisor that is gone) cannot be
         // joined: the watcher then runs in the host's, and keeps the clock.
         if (!started and std.mem.startsWith(u8, m.netns, "/proc/")) started = startWatcher(a, m, "");
+        // Another run of the backstop started it meanwhile.
+        if (!started) started = systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0;
         if (started) {
             var k: u32 = 0;
             while (k < 100) : (k += 1) {
-                if (watchers(a, txdir) > before) break;
+                if (watchers(a, txdir) > before or (own.failed() and k == 20)) break;
                 var pf = [0]sys.pollfd{};
                 _ = sys.poll(&pf, 100) catch {};
             }
-            if (watchers(a, txdir) > before) {
+            // A watcher that tries a file again (as this run did) has
+            // written no record yet, or cannot: its unit running says it.
+            const up = watchers(a, txdir) > before or (own.failed() or ld.bad != null) and systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0;
+            if (up) {
                 sys.stderrPrint("hostgraph: backstop: restarted the watcher of {s} ({s})\n", .{ watch.shortId(id), m.unit });
                 continue;
             }
         }
+        // It ended the wait itself (a rollback at once).
+        if (!own.exists(std.fmt.allocPrint(a, "{s}/{s}", .{ arm.ARMED_DIR, id }) catch "")) continue;
         // The watcher does not start. Past the deadline: the rollback here.
-        const expired = decided != null or st.expired or if (st.clock.deadline()) |d| watch.bootNs() >= d else false;
+        var deadline = st.clock.deadline();
+        if (ld.bad != null and st.clock.fixed == null) {
+            // No clock could be read: the same period the watcher would set.
+            const p = watch.setPeriod(a, m, txdir, null) orelse continue;
+            deadline = p.deadline_ns;
+            wall(a, std.fmt.allocPrint(a, "hostgraph: {s}: {s}/" ++ record.NAME ++ " cannot be read ({s}){s}{s}: it rolls back in {d} s unless confirmed", .{
+                watch.shortId(id), txdir, ld.bad.?, if (p.now_why.len > 0) ", " else "", p.now_why, (p.deadline_ns -| watch.bootNs()) / std.time.ns_per_s,
+            }) catch "hostgraph: backstop: a try's record cannot be read");
+        }
+        const expired = decided != null or st.expired or if (deadline) |d| watch.bootNs() >= d else false;
         if (expired) {
             // The decision first (decision.zig); a confirm that took it is followed.
             var reason: [*:0]const u8 = "expired";
-            switch (decision.take(a, txdir, .expired, "backstop") catch {
+            switch (decision.take(a, txdir, .expired, "backstop") catch |e| {
+                if (e == error.DecisionUnknown) continue;
                 sys.stderrPrint("hostgraph: backstop: cannot write {s}/" ++ decision.NAME ++ " (errno {d}); the next run\n", .{ txdir, sys.last_errno });
                 rc = 1;
                 continue;
@@ -156,7 +195,7 @@ pub fn main(gpa: std.mem.Allocator) u8 {
             rc = 1;
         }
     }
-    const left: []const []const u8 = arm.list(a, arm.ARMED_DIR) catch &.{};
+    const left: []const []const u8 = arm.list(a, arm.ARMED_DIR) catch return 1;
     if (left.len == 0) _ = systemctl(a, &.{ "stop", "--no-block", units.TIMER });
     return rc;
 }

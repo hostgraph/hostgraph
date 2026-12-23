@@ -36,6 +36,7 @@ const keepalive = @import("keepalive.zig");
 const units = @import("units.zig");
 const checks = @import("checks.zig");
 const tools = @import("../net/tools.zig");
+const own = @import("../own.zig");
 
 pub const RETRY_MS: u64 = 10_000;
 pub const DEFERRED_WALL_MS: u64 = 5 * 60_000;
@@ -136,6 +137,53 @@ pub fn replay(recs: []const Value) State {
     return st;
 }
 
+/// A `try`'s records replayed, with its marker's deadline. `bad`: why
+/// try.jsonl cannot be read (tried again unattended); the state then has
+/// only what the marker says.
+pub const Loaded = struct { st: State, recs: []const Value = &.{}, bad: ?[]const u8 = null };
+
+pub fn load(a: std.mem.Allocator, m: arm.Marker, txdir: []const u8) Loaded {
+    var bad: ?[]const u8 = null;
+    const recs: []const Value = while (true) switch (record.load(a, txdir)) {
+        .there => |r| break r,
+        // Written before the marker: gone is as bad as not read.
+        .absent => {
+            bad = "it is gone";
+            break &.{};
+        },
+        // The marker has the deadline for it already: the time for trying
+        // again was spent, and must not run past that deadline.
+        .err => |e| if (m.deadline_boot_ns != 0 or !own.again()) {
+            bad = e;
+            break &.{};
+        },
+    };
+    var st = replay(recs);
+    if (st.clock.dur_ns == 0) st.clock.dur_ns = m.confirm_ms * std.time.ns_per_ms;
+    if (m.deadline_boot_ns != 0) st.clock.fixed = m.deadline_boot_ns;
+    return .{ .st = st, .recs = recs, .bad = bad };
+}
+
+/// The deadline of a `try` whose try.jsonl cannot be read, so that no
+/// clock could ever start or be remembered: `known`, a firm clock's this
+/// process knows, else one full `--confirm` period from now; once, in the
+/// armed marker, where every watcher, the backstop and `confirm` read it.
+/// Now, when nobody could confirm (the session's log cannot be read
+/// either) or the marker cannot be written. Null: not armed any more.
+pub const Period = struct { deadline_ns: u64, now_why: []const u8 = "" };
+
+pub fn setPeriod(a: std.mem.Allocator, m: arm.Marker, txdir: []const u8, known: ?u64) ?Period {
+    const now = bootNs();
+    if (m.confirm_ms == 0) return .{ .deadline_ns = now, .now_why = "nor can its marker" };
+    if (own.readThrough(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch "") != .there)
+        return .{ .deadline_ns = now, .now_why = "nor can the session's log: no login could be judged by it, so nobody could confirm" };
+    const d = arm.setDeadline(a, arm.ARMED_DIR, m, known orelse now + m.confirm_ms * std.time.ns_per_ms) catch |e| {
+        if (e == error.NotArmed) return null;
+        return .{ .deadline_ns = now, .now_why = std.fmt.allocPrint(a, "and its deadline cannot be written to the marker (errno {d})", .{sys.last_errno}) catch "and its deadline cannot be written to the marker" };
+    };
+    return .{ .deadline_ns = d };
+}
+
 const W = struct {
     a: std.mem.Allocator,
     txid: []const u8,
@@ -160,6 +208,11 @@ const W = struct {
     /// The supervisor was gone when this watcher started (a restart):
     /// end snapshots taken now are late.
     sup_gone_at_start: bool = false,
+    /// Since when try.jsonl cannot be read (0: it can); whether the
+    /// deadline was set for it.
+    rec_bad_since: u64 = 0,
+    rec_lost: bool = false,
+    rec_why: []const u8 = "",
     ka_fd: sys.fd_t = -1,
 
     fn rec(w: *W, t: record.Type, f: ?*record.Fields) void {
@@ -191,12 +244,13 @@ const W = struct {
                 const f = record.Fields.init(w.a);
                 f.w.fieldStr("source", @tagName(r.source)) catch {};
                 f.w.fieldInt("start_boot_ns", r.start_ns) catch {};
-                f.w.fieldInt("deadline_boot_ns", r.start_ns + w.st.clock.dur_ns) catch {};
+                const dl = w.st.clock.fixed orelse r.start_ns + w.st.clock.dur_ns;
+                f.w.fieldInt("deadline_boot_ns", dl) catch {};
                 f.w.fieldInt("now_boot_ns", now) catch {};
                 if (r.signal.len > 0) f.w.fieldStr("signal", r.signal) catch {};
                 w.rec(.clock, f);
                 var db: [32]u8 = undefined;
-                const left = (r.start_ns + w.st.clock.dur_ns) -| now;
+                const left = dl -| now;
                 sys.stderrPrint("hostgraph: watcher: clock started ({s}{s}{s}): rollback in {s} unless confirmed\n", .{
                     @tagName(r.source), if (r.signal.len > 0) ": " else "", r.signal, arm.fmtDur(&db, left / std.time.ns_per_ms),
                 });
@@ -301,18 +355,19 @@ const W = struct {
         w.rec(.keepalive, f);
     }
 
-    /// New lines of `<txdir>/NAME` since `off.*` (complete lines only).
-    fn newLines(w: *W, name: []const u8, off: *u64) []const u8 {
-        const p = std.fmt.allocPrintSentinel(w.a, "{s}/{s}", .{ w.txdir, name }, 0) catch return "";
-        const fd = sys.open(p, sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return "";
+    /// New lines of `<txdir>/NAME` since `off.*` (complete lines only);
+    /// null: it cannot be read.
+    fn newLines(w: *W, name: []const u8, off: *u64) ?[]const u8 {
+        const p = std.fmt.allocPrintSentinel(w.a, "{s}/{s}", .{ w.txdir, name }, 0) catch return null;
+        const fd = sys.open(p, sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return null;
         defer sys.close(fd);
         var out: std.ArrayList(u8) = .empty;
         var buf: [65536]u8 = undefined;
         var at = off.*;
         while (true) {
-            const n = sys.pread(fd, &buf, at) catch break;
+            const n = sys.pread(fd, &buf, at) catch return null;
             if (n == 0) break;
-            out.appendSlice(w.a, buf[0..n]) catch break;
+            out.appendSlice(w.a, buf[0..n]) catch return null;
             at += n;
         }
         const end = std.mem.findScalarLast(u8, out.items, '\n') orelse return "";
@@ -321,7 +376,18 @@ const W = struct {
     }
 
     fn followRecords(w: *W, now: u64) void {
-        const body = w.newLines(record.NAME, &w.rec_off);
+        const body = w.newLines(record.NAME, &w.rec_off) orelse {
+            // The root's exit would be told only there: after the bounded
+            // time a deadline that does not need it (main's loop).
+            const e = own.errnoText(w.a);
+            if (!std.mem.eql(u8, e, w.rec_why)) w.rec_why = e;
+            if (w.rec_bad_since == 0) {
+                w.rec_bad_since = now;
+                sys.stderrPrint("hostgraph: watcher: cannot read {s}/" ++ record.NAME ++ " ({s}); trying again\n", .{ w.txdir, w.rec_why });
+            }
+            return;
+        };
+        w.rec_bad_since = 0;
         if (body.len == 0) return;
         const recs = record.parseAll(w.a, body) catch return;
         for (recs) |r| {
@@ -338,7 +404,7 @@ const W = struct {
     }
 
     fn followSteps(w: *W, now: u64) void {
-        const body = w.newLines("events.jsonl", &w.ev_off);
+        const body = w.newLines("events.jsonl", &w.ev_off) orelse return;
         if (body.len == 0) return;
         var it = std.mem.splitScalar(u8, body, '\n');
         while (it.next()) |l| {
@@ -413,6 +479,25 @@ const W = struct {
         _ = takeEndSnapshotsOf(w.a, w.txdir, "watcher", w.sup_gone_at_start, null);
     }
 
+    /// try.jsonl cannot be read: the deadline that stands without it
+    /// (setPeriod), said once. An exit code: this watcher ends with it.
+    fn recordsLost(w: *W) ?u8 {
+        w.rec_lost = true;
+        if (w.st.clock.fixed != null) return null;
+        const known: ?u64 = if (w.st.clock.firm != null) w.st.clock.deadline() else null;
+        const p = setPeriod(w.a, w.m, w.txdir, known) orelse return null; // the marker is gone: the loop finds why
+        if (p.now_why.len > 0) {
+            w.say("hostgraph: {s}: {s}/" ++ record.NAME ++ " cannot be read ({s}), {s}: rolling back now (unattended)", .{ shortId(w.txid), w.txdir, w.rec_why, p.now_why });
+            return w.expire();
+        }
+        w.st.clock.fixed = p.deadline_ns;
+        var db: [32]u8 = undefined;
+        w.say("hostgraph: {s}: {s}/" ++ record.NAME ++ " cannot be read ({s}): when its command ends would not be seen, so it rolls back in {s} unless confirmed (hostgraph confirm {s}, from a new SSH login)", .{
+            shortId(w.txid), w.txdir, w.rec_why, arm.fmtDur(&db, (p.deadline_ns -| bootNs()) / std.time.ns_per_ms), shortId(w.txid),
+        });
+        return null;
+    }
+
     fn warn(w: *W, d: u64, now: u64) void {
         w.st.warned_for = d;
         const f = record.Fields.init(w.a);
@@ -424,12 +509,25 @@ const W = struct {
         });
     }
 
+    /// The decision cannot be read, nothing says what it was, and the
+    /// `try` is not armed any more.
+    fn unknown(w: *W) u8 {
+        w.restoreKeepalive();
+        const why = switch (decision.read(w.a, w.txdir)) {
+            .err => |e| e,
+            else => "an error",
+        };
+        w.say("hostgraph: {s}: {s}/" ++ decision.NAME ++ " cannot be read ({s}), and it is not armed any more: nothing runs unattended (hostgraph rollback {s} rolls it back)", .{ shortId(w.txid), w.txdir, why, shortId(w.txid) });
+        return 0;
+    }
+
     /// The deadline passed: the unattended rollback, retried as the
     /// header says.
     fn expire(w: *W) u8 {
         // The decision (decision.zig): `expired` unless `confirm` decided
         // first; durable before the rollback starts.
         const out = decision.take(w.a, w.txdir, .expired, "watcher") catch |e| {
+            if (e == error.DecisionUnknown) return w.unknown();
             sys.stderrPrint("hostgraph: watcher: cannot write {s}/" ++ decision.NAME ++ " ({s}, errno {d}); retrying\n", .{ w.txdir, @errorName(e), sys.last_errno });
             return 1; // Restart=on-failure: a new watcher tries again
         };
@@ -499,6 +597,7 @@ const W = struct {
     /// deadline.
     fn checkFailed(w: *W, name: []const u8, output: []const u8) u8 {
         const out = decision.take(w.a, w.txdir, .check_failed, "watcher") catch |e| {
+            if (e == error.DecisionUnknown) return w.unknown();
             sys.stderrPrint("hostgraph: watcher: cannot write {s}/" ++ decision.NAME ++ " ({s}, errno {d}); retrying\n", .{ w.txdir, @errorName(e), sys.last_errno });
             return 1;
         };
@@ -529,14 +628,12 @@ const W = struct {
     fn requestedBy(w: *W, d: decision.Decision) u8 {
         w.restoreKeepalive();
         sys.stderrPrint("hostgraph: watcher: {s}: rollback requested at {s} ({s}); the watcher follows it\n", .{ w.txid, d.ts, d.by });
-        const mp = std.fmt.allocPrintSentinel(w.a, "{s}/{s}", .{ arm.ARMED_DIR, w.txid }, 0) catch return 0;
+        const mp = std.fmt.allocPrint(w.a, "{s}/{s}", .{ arm.ARMED_DIR, w.txid }) catch return 0;
         while (decision.deciderAlive(d)) {
-            var stx: sys.Statx = undefined;
-            sys.statx(sys.AT_FDCWD, mp, 0, &stx) catch return 0; // gone: the decider finished
+            if (!own.exists(mp)) return 0; // the decider finished
             sleepMs(100);
         }
-        var stx: sys.Statx = undefined;
-        sys.statx(sys.AT_FDCWD, mp, 0, &stx) catch return 0;
+        if (!own.exists(mp)) return 0;
         w.say("hostgraph: the rollback of {s} requested by {s} did not finish: the watcher finishes it", .{ shortId(w.txid), d.by });
         return w.rollbackLoop("requested");
     }
@@ -592,10 +689,9 @@ const W = struct {
         sys.stderrPrint("hostgraph: watcher: {s} was confirmed at {s} ({s}); nothing to roll back\n", .{ w.txid, d.ts, d.by });
         // The decider still runs: it finishes (the marker goes), or it
         // dies first and this follows it.
-        const mp = std.fmt.allocPrintSentinel(w.a, "{s}/{s}", .{ arm.ARMED_DIR, w.txid }, 0) catch return 0;
+        const mp = std.fmt.allocPrint(w.a, "{s}/{s}", .{ arm.ARMED_DIR, w.txid }) catch return 0;
         while (!arming.followConfirmed(w.a, w.txid, w.txdir, d, "watcher")) {
-            var stx: sys.Statx = undefined;
-            sys.statx(sys.AT_FDCWD, mp, 0, &stx) catch return 0; // gone: the decider did it
+            if (!own.exists(mp)) return 0; // the decider did it
             sleepMs(100);
         }
         return 0;
@@ -876,39 +972,71 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const m = arm.read(a, arm.ARMED_DIR, txid) catch {
-        sys.stderrPrint("hostgraph: watcher: {s} is not armed ({s}/{s}: errno {d}); nothing to watch\n", .{ txid, arm.ARMED_DIR, txid, sys.last_errno });
-        return 0;
+    own.unattended = true;
+    const m = switch (arm.load(a, txid)) {
+        .there => |x| x,
+        .absent => {
+            sys.stderrPrint("hostgraph: watcher: {s} is not armed; nothing to watch\n", .{txid});
+            return 0;
+        },
+        .err => |e| {
+            sys.stderrPrint("hostgraph: watcher: {s}/{s} cannot be read ({s}), and no session of that name is in " ++ own.DEFAULT_STATE_DIR ++ "\n", .{ arm.ARMED_DIR, txid, e });
+            return 1;
+        },
     };
     const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, m.tx }) catch return 1;
-    const recs = record.readAll(a, txdir) catch &.{};
-    var w: W = .{ .a = a, .txid = m.tx, .txdir = txdir, .state_dir = m.state_dir, .st = replay(recs), .m = m };
-    if (decision.follow(a, txdir)) |d| {
+    const ld = load(a, m, txdir);
+    const recs = ld.recs;
+    var w: W = .{ .a = a, .txid = m.tx, .txdir = txdir, .state_dir = m.state_dir, .st = ld.st, .m = m };
+    if (m.from != .marker) sys.stderrPrint("hostgraph: watcher: {s}/{s} cannot be read; {s}\n", .{ arm.ARMED_DIR, txid, if (m.from == .record) "its `armed` record says the same" else "nor can its record" });
+    switch (decision.follow(a, txdir)) {
+        .undecided => {},
+        .unknown => return w.unknown(),
         // Decided before this watcher started (a restart): follow it.
-        if (d.kind == .confirmed) return w.confirmedBy(d);
-        if (d.kind == .requested) return w.requestedBy(d);
-        w.rec(.watcher, watcherFields(a, w.st.watchers));
-        return w.expire();
+        .decided => |d| {
+            if (d.kind == .confirmed) return w.confirmedBy(d);
+            if (d.kind == .requested) return w.requestedBy(d);
+            w.rec(.watcher, watcherFields(a, w.st.watchers));
+            return w.expire();
+        },
     }
     if (w.st.ended) |e| {
         sys.stderrPrint("hostgraph: watcher: {s} already ended ({s})\n", .{ txid, e });
         if (std.mem.eql(u8, e, "rolled_back") or std.mem.eql(u8, e, "aborted")) w.disarm();
         return 0;
     }
-    if (w.st.clock.dur_ns == 0) w.st.clock.dur_ns = m.confirm_ms * std.time.ns_per_ms;
-    if (checks.load(a, txdir)) |l| {
-        w.checks = l.config;
-        w.start_ports = l.start_ports;
-        // A restarted watcher: the failure counts and the clock's first
-        // run from the records (the banner probe is not repeated).
-        for (recs) |r| {
-            if (!std.mem.eql(u8, Value.str(r.get("type")) orelse "", "check")) continue;
-            const ph = Value.str(r.get("phase")) orelse "";
-            if (!std.mem.eql(u8, ph, "start") and !std.mem.eql(u8, ph, "interval")) continue;
-            w.checks_started = true;
-            const one = [_]checks.Result{.{ .name = Value.str(r.get("name")) orelse "", .ok = Value.boolean(r.get("ok")) }};
-            _ = w.counters.update(a, &one, std.math.maxInt(u32)) catch {};
-        }
+    if (ld.bad) |e| {
+        w.rec_why = e;
+        if (w.recordsLost()) |code| return code;
+    }
+    switch (checks.load(a, txdir)) {
+        .absent => {},
+        .err => |e| {
+            // The deadline stands; said once per `try`.
+            const said = for (recs) |r| {
+                if (Value.boolean(r.get("checks_unreadable"))) break true;
+            } else false;
+            if (!said) {
+                const f = record.Fields.init(a);
+                f.w.fieldBool("checks_unreadable", true) catch {};
+                w.rec(.notice, f);
+                w.say("hostgraph: {s}: its health checks, {s}/" ++ checks.FILE ++ ", cannot be read ({s}): none are run, and it cannot be confirmed; its deadline stands", .{ shortId(w.txid), txdir, e });
+            }
+        },
+        .there => |l| {
+            w.checks = l.config;
+            w.start_ports = l.start_ports;
+            // A restarted watcher: the failure counts and the clock's first
+            // run from the records (the banner probe is not repeated).
+            for (recs) |r| {
+                if (!std.mem.eql(u8, Value.str(r.get("type")) orelse "", "check")) continue;
+                const ph = Value.str(r.get("phase")) orelse "";
+                if (!std.mem.eql(u8, ph, "start") and !std.mem.eql(u8, ph, "interval")) continue;
+                w.checks_started = true;
+                const one = [_]checks.Result{.{ .name = Value.str(r.get("name")) orelse "", .ok = Value.boolean(r.get("ok")) }};
+                _ = w.counters.update(a, &one, std.math.maxInt(u32)) catch {};
+            }
+        },
     }
     w.idle = .{ .limit_ms = w.st.idle_ms, .prompt_since = null };
     // Lines already read by the replay are not followed again.
@@ -957,12 +1085,20 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
     while (true) {
         const now = bootNs();
         w.followRecords(now);
-        if (decision.follow(a, txdir)) |d| switch (d.kind) {
-            .confirmed => return w.confirmedBy(d),
-            .requested => return w.requestedBy(d),
-            .expired => {},
-            .check_failed => return w.rollbackLoop("check-failed"),
-        };
+        own.fresh();
+        switch (decision.follow(a, txdir)) {
+            .undecided => {},
+            .unknown => return w.unknown(),
+            .decided => |d| switch (d.kind) {
+                .confirmed => return w.confirmedBy(d),
+                .requested => return w.requestedBy(d),
+                // Its rollback runs elsewhere, or did not finish.
+                .expired => if (!decision.deciderAlive(d)) return w.expire(),
+                .check_failed => return w.rollbackLoop("check-failed"),
+            },
+        }
+        if (w.rec_bad_since != 0 and !w.rec_lost and now - w.rec_bad_since >= own.RETRY_MS * std.time.ns_per_ms)
+            if (w.recordsLost()) |code| return code;
         if (w.st.ended) |e| {
             // Confirmed: the login socket's keepalive values go back.
             w.restoreKeepalive();

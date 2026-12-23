@@ -3,8 +3,7 @@
 ## Phase
 
 Phase 3: steps 1–6 are done and accepted. Step 7 (crash tests) is built
-and waits for its full run; before it, point 3 of the maintainer's answers
-(Hostgraph's own files that cannot be read) is to be built. It is decided.
+and waits for its full run (Next).
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -22,6 +21,14 @@ where it is. This clone has no remote: never add one or push.
   `end_state` and is a conflict in that run only; unattended, the read is
   tried again for up to 30 s first (binary and `rollback.sh`;
   `rb-unread`).
+- **Hostgraph's own files that cannot be read**: only `ENOENT` is absent
+  (`src/own.zig`, `src/pending.zig`). By hand refused by name; unattended
+  tried again for 30 s, then per file as the table in `docs/notes.md`
+  says: evidence for `decision`, a deadline in the armed marker for
+  `try.jsonl`, `rollback.sh` for the session's own files, another
+  transaction's named. `confirm` promises only what is secured.
+  `try-unread-decision`, `-records`, `-marker`, `rb-own-files`,
+  `rb-external` 4b.
 - **A large rollback starts fast and in little memory**: steps are found
   by path, files are read by several threads and judged by one
   (`src/rollback/hashpool.zig`), hashes of the judging pass are used again
@@ -64,11 +71,6 @@ where it is. This clone has no remote: never add one or push.
 Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
-- **Hostgraph's own files**: one that cannot be read counts as absent, and
-  a decision follows from it (`docs/notes.md` -> Hostgraph's own files
-  that cannot be read: the table, decided, not built). Worst: with an
-  unreadable `try.jsonl` nothing rolls the `try` back, and `confirm` says
-  "it will not be rolled back" also when it could not secure that.
 - `rollback --dry-run` names no restart ("decided after the files");
   `--no-units` lists them without doing them (3b, step 16a).
 - An interrupted v0.1.0-alpha.1 rollback of a crashed session is refused
@@ -95,9 +97,10 @@ Limits; `docs/try.md` -> Limits.
 
 Nothing half-written. Not run at this state: the matrix (its last green
 run is at e5c688e), the generator on the final tree,
-`test/boot/end-record.sh`, step 7; measurements: half the objects,
-`rollback.sh` on the large session. `rb-sync-fail` has not run on hg-deb13
-(no `strace` there; `provision.sh` is to install it).
+`test/boot/end-record.sh`, step 7. The measurements of the large session
+(`docs/notes.md`) are older than the last change of the plan check (a file
+whose content cannot be read) and of the thread pool: to be repeated.
+`rollback.sh` on it takes many hours (measured; nothing changed for it).
 hg-sandbox, hg-u24 and hg-deb13 keep the large session for measuring
 (`/var/lib/hgt-up`, `/var/lib/hgt-img`, `/root/hgl`, on hg-u24
 `/root/hg-up`; remove with `rollback-large.sh remove`).
@@ -106,14 +109,10 @@ problems to Fixes once the matrix is green.
 
 ## Next
 
-0. Build the table, tests that fail first: `decision` unreadable with each
-   kind of evidence; `try.jsonl` unreadable at a restart (two restarts, one
-   deadline), in a running watcher, and a `confirm` that succeeds then; an
-   unreadable `meta.json` of another transaction in an unattended run at
-   boot. The large rollback is measured again only if this touches the
-   judging or the check of the plan.
 1. The generator on the final tree, 300 finished sequences per target;
-   `/code-review high` on what is new since 944866e; commit.
+   the large session measured again, cold, 512 MB, on each target. (The
+   review since 944866e is done; code changed after it is reviewed
+   before the matrix.)
 2. `test/remote.sh all` from `/home/dev/hg-matrix` detached at the
    commit (do not move that worktree while a run uses it); then the
    release note entry to Fixes.
