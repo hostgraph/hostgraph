@@ -4893,6 +4893,40 @@ It compares the start and the end of a suite, so it does not name the
 scenario. A timer left with nothing armed stops itself at its next run, 30 s
 later (`src/try/backstop.zig`): it is seen only when left in the last 30 s.
 
+### A full shell history, and the stopped matrix at a4a011c (phase 3)
+
+The matrix at a4a011c (2026-12-24, 19:17-20:54 UTC; the `src/` of 6d86062,
+the leak check extended) went red on hg-deb13 and was stopped before
+hg-u24@5.15, because `src/` had to change:
+
+| Target | Pass | Fail | Skip | Leak check |
+|---|---|---|---|---|
+| hg-sandbox | 166 | 1 (`try-crash`) | 0 | clean |
+| hg-u24 6.8 | 165 | 0 | 2 (`file-setattr`, `xattrat`) | clean |
+| hg-deb13 | 162 | 3 (`try-confirm-idle`, `try-confirm-running`, `try-keepalive`) | 2 (the same) | clean |
+| hg-u24@5.15 | not run | | | |
+
+- **hg-deb13, the product**: `confirm` refused a login, the last change
+  being "rename /root/.bash_history-78658.tmp". readline writes a history at
+  its limit under a temp name (histfile.c, `history_tempname`: the name, `-`,
+  the pid's last five digits, `.tmp`) and renames it over the file; the path
+  table knew only the file, so the temp name was `system` and counted (D15).
+  root's history there had just reached 500 lines, bash's default limit;
+  Ubuntu's `.bashrc` sets 2000. A login from a second terminal, made before
+  the first shell's exit, was refused the same way. Both rollbacks left the
+  history as it was, also before the fix. The second finding of its kind
+  (above: "chown /root/.bash_history" at 3c05740). Now the history list has a
+  match of its own that takes that name too (`src/pathclass.zig`);
+  `try-confirm-history` fails on the binary of 6d86062 and passes now. With
+  the fix, on all four targets: it, every `try-confirm-*`, `try-keepalive`
+  and `try-crash` pass, hg-deb13 with root's 500 lines as they were.
+- **hg-sandbox, the test**: `try-crash` leg 3 killed the supervisor as soon
+  as `pgrep -f dbus.py` matched, which the `sh -c` line itself does. A
+  program of the session that had not started yet then fails ("sleep:
+  Function not implemented"), all of them exit, and the watcher finds an
+  empty cgroup. Shown with both programs started 0.5 s later: the old test
+  fails, the new one, which waits until they run, passes.
+
 ### What `try` costs over `trace` (phase 3, "Done when (3a)")
 
 2026-12-24, binary of 6d86062, state dir on ext4, medians. `CMD` is `true`
@@ -4963,14 +4997,20 @@ Not run: `CRASH_TO=1`, `CRASH_MAXCOPY`.
 
 ## Known gaps
 
-**The leak check does not cover `try`'s own leftovers** ("Done when (3a)"
-asks for it): `test/e2e/fingerprint.sh` lists neither
-`/var/lib/hostgraph/armed`, nor transient `hostgraph-try-*` units, nor
-whether `hostgraph-try.timer` runs. What a scenario leaves is caught only in
-part: a watcher that still runs fails its scenario by name
-(`procleft.py`), and a marker left behind makes the next `try` refuse. A
-marker after the last `try` scenario, a timer that still runs and a failed
-unit are not seen.
+**`healnet.sh disarm` can report success while the reboot stage works**: when
+the heal stage hangs with the lock, the reboot stage kills it after 150 s and
+goes on without taking the lock itself; a `disarm` that waits gets it and
+moves the saved state away. The stage then empties the live rules, loads
+none, leaves `/etc/ufw` as it is and reboots: one reboot after "disarmed",
+the host as its files say. Found by reading, not by a run.
+
+**`confirm` counts what a program writes under a temp name of its own**:
+the path table knows readline's temp names of the history files
+(`docs/path-classes.md` -> `shell-history`), not those of zsh, `less`, vim or
+an editor, nor a `HISTFILE` outside the list. A login made before the shell's
+exit is then refused, with the change named; one made after it confirms
+(`docs/try.md` -> What a shell writes at its exit). A rollback removes or
+puts back such a file like any other.
 
 **"Could not look" counts as "is not there"**: gone from capture (one
 rule, `docs/events.md` -> When the supervisor cannot look), from the

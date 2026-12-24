@@ -97,6 +97,9 @@ pub const Match = union(enum) {
     /// relative to a home directory (/root/<rel>, /home/<user>/<rel>):
     /// the path itself or anything below it
     home: []const u8,
+    /// a history file, relative to a home directory like `home`, or the
+    /// temp name readline (bash, python, psql, ...) writes it through
+    history: []const u8,
 };
 
 pub const Rule = struct { class: Class, match: Match };
@@ -193,7 +196,7 @@ pub const rules = blk: {
         ".python_history",   ".mysql_history",     ".psql_history",
         ".sqlite_history",   ".zsh_history",       ".node_repl_history",
         ".rediscli_history", ".wget-hsts",         ".local/share/fish/fish_history",
-    }) |h| r = r ++ [_]Rule{.{ .class = .shell_history, .match = .{ .home = h } }};
+    }) |h| r = r ++ [_]Rule{.{ .class = .shell_history, .match = .{ .history = h } }};
     break :blk r;
 };
 
@@ -213,6 +216,18 @@ fn homeRel(p: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Whether `p` is readline's temp name of the history file `file`
+/// (histfile.c, history_tempname): the name, `-`, exactly five digits (of
+/// the pid), `.tmp`, in the same directory. A history at its limit
+/// (HISTFILESIZE) is written there and renamed over the file.
+fn isHistoryTemp(p: []const u8, file: []const u8) bool {
+    if (p.len != file.len + "-00000.tmp".len or !std.mem.startsWith(u8, p, file)) return false;
+    const t = p[file.len..];
+    if (t[0] != '-' or !std.mem.eql(u8, t[6..], ".tmp")) return false;
+    for (t[1..6]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
 pub fn matches(m: Match, p: []const u8) bool {
     const base = if (std.mem.findScalarLast(u8, p, '/')) |i| p[i + 1 ..] else p;
     return switch (m) {
@@ -220,6 +235,7 @@ pub fn matches(m: Match, p: []const u8) bool {
         .basename => |b| std.mem.eql(u8, base, b),
         .suffix => |s| base.len > s.len and std.mem.endsWith(u8, base, s),
         .home => |rel| if (homeRel(p)) |r| under(r, rel) else false,
+        .history => |rel| if (homeRel(p)) |r| under(r, rel) or isHistoryTemp(r, rel) else false,
     };
 }
 
@@ -240,7 +256,7 @@ pub fn subtreeRecordOnly(dir: []const u8) bool {
     } else return false; // system
     if (!recordOnly(rules[at].class)) return false;
     switch (rules[at].match) {
-        .tree, .home => {},
+        .tree, .home, .history => {},
         .basename, .suffix => return false,
     }
     for (rules[0..at]) |r| {
@@ -327,6 +343,31 @@ test classify {
     try t.expect(subtreeRecordOnly("/run/user"));
 }
 
+test "readline's temp name of a history file" {
+    const t = std.testing;
+    for ([_][]const u8{
+        "/root/.bash_history-78658.tmp",
+        "/home/alice/.bash_history-78658.tmp",
+        "/home/alice/.python_history-00042.tmp",
+        "/root/.local/share/fish/fish_history-00042.tmp",
+    }) |x| try t.expectEqual(Class.shell_history, classify(x));
+    for ([_][]const u8{
+        "/root/.bash_history-7865.tmp", // four digits
+        "/root/.bash_history-786580.tmp", // six
+        "/root/.bash_history-7865a.tmp",
+        "/root/.bash_history-abcde.tmp",
+        "/root/.bash_history-78658.tmpx",
+        "/root/.bash_history-78658",
+        "/root/.bash_history78658.tmp",
+        "/root/x.bash_history-78658.tmp",
+        "/root/.bashrc-78658.tmp", // not a history file
+        "/root/d/.bash_history-78658.tmp", // not in the home directory itself
+        "/etc/.bash_history-78658.tmp", // no home directory
+        "/home/.bash_history-78658.tmp",
+    }) |x| try t.expectEqual(Class.system, classify(x));
+    try t.expect(!subtreeRecordOnly("/root/.bash_history-78658.tmp"));
+}
+
 test subtreeRecordOnly {
     const t = std.testing;
     try t.expect(subtreeRecordOnly("/var/log"));
@@ -353,7 +394,7 @@ test subtreeRecordOnly {
     try t.expect(!subtreeRecordOnly("/var/lib/dpkg"));
     for (rules) |r| switch (r.match) {
         // No restorable home rule exists (subtreeRecordOnly checks trees only).
-        .home => try t.expect(recordOnly(r.class)),
+        .home, .history => try t.expect(recordOnly(r.class)),
         else => {},
     };
 }

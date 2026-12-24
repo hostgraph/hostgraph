@@ -122,7 +122,7 @@ pub fn order(start_boot_ns: u64, change_boot_ns: u64, window_ns: u64) Order {
 pub fn orderRefusal(a: std.mem.Allocator, o: Order, what: []const u8, at: []const u8, start_boot_ns: u64, change_boot_ns: u64) ?[]const u8 {
     return switch (o) {
         .newer => null,
-        .older => std.fmt.allocPrint(a, "this SSH connection is older than the last change ({s}, {s}; multiplexed?): open a new one", .{ what, at }) catch null,
+        .older => std.fmt.allocPrint(a, "this SSH connection is older than the last change ({s}, {s}): confirm from a new one. A login made after the old shell or command has exited is accepted; a channel of an older connection (ControlMaster) is no new login", .{ what, at }) catch null,
         .close => blk: {
             const d = if (start_boot_ns > change_boot_ns) start_boot_ns - change_boot_ns else change_boot_ns - start_boot_ns;
             // Its real start lies up to a tick after `start`: the larger distance.
@@ -325,7 +325,7 @@ test "orderRefusal: the three texts" {
     const what = "step 1, chown /root/.bash_history";
     try std.testing.expect(orderRefusal(a, .newer, what, "07:01:27", t, 9_000 * ms) == null);
     try std.testing.expectEqualStrings(
-        "this SSH connection is older than the last change (step 1, chown /root/.bash_history, 07:01:27; multiplexed?): open a new one",
+        "this SSH connection is older than the last change (step 1, chown /root/.bash_history, 07:01:27): confirm from a new one. A login made after the old shell or command has exited is accepted; a channel of an older connection (ControlMaster) is no new login",
         orderRefusal(a, .older, what, "07:01:27", t, 11_000 * ms).?,
     );
     // Started 5 ms after the change (by its tick: 5 to 15 ms): within 15 ms.

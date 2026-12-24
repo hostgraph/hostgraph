@@ -1377,12 +1377,14 @@ nothing rolled back past the deadline, `list` says `(not armed)`, and
   checks) are in `docs/notes.md`.
 - Docs as in step 9.
 
-State (all with the `src/` of 6d86062; numbers in `docs/notes.md`):
+State (all with the `src/` of 6d86062, before the history fix; numbers in
+`docs/notes.md`):
 
 - The matrix: green on all four targets, every scenario of 3a ran. The leak
   check now covers the marker, the transient units and the timer, shown
   with one planted leak each (`docs/notes.md`). **Open: a matrix run with
-  it.**
+  it and with the history fix.** The one at a4a011c was red (`confirm`
+  refused a login because of bash's own history write) and stopped.
 - The Goal: done. On hg-deb13 at dc28793, before the last changes to `src/`;
   the other three targets at 6d86062.
 - Crash tests: done, 156 crashes, none failed.

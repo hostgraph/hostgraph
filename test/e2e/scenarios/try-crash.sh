@@ -27,12 +27,17 @@ CLEANUP_HOOK='tn_disarm'
 tn_up 21
 F=$E/f
 NFT() { nsenter --net=/run/netns/$TN_NS nft "$@"; }
+# Before the kill: the session's `sleep 600` runs. Killed while it (or a
+# leftover) still starts, its next filtered call fails without a
+# supervisor, it exits, and nothing of the session runs any more.
+sleeps() { local p; for p in $(cat "/sys/fs/cgroup/hostgraph/$TX/cgroup.procs"); do [ "$(cat /proc/$p/comm 2> /dev/null)" = sleep ] && return 0; done; return 1; }
 
 echo orig > "$F"
 tn_bg c "$TN_TRY --state-dir $STATE --test-confirm-ms 20000 -- sh -c 'nft add table inet hgtcrash && nft add chain inet hgtcrash c && echo new > $F; sleep 600'"
 tn_wait 20 "no change" grep -qx new "$F"
 TX=$(tn_newtx)
 NFT list table inet hgtcrash > /dev/null || die "no table in the namespace"
+tn_wait 10 "no sleep" sleeps
 SUP=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["supervisor"]["pid"])' "$STATE/tx/$TX/meta.json")
 [ "$SUP" -gt 1 ] && grep -q hostgraph /proc/$SUP/comm || die "supervisor pid $SUP"
 kill -9 "$SUP"
@@ -63,6 +68,7 @@ TX=$(tn_newtx)
 tn_wait 10 "2: no exit clock" grep -q '"type":"clock".*"source":"exit"' "$STATE/tx/$TX/try.jsonl"
 SUP=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["supervisor"]["pid"])' "$STATE/tx/$TX/meta.json")
 grep -q hostgraph /proc/$SUP/comm || die "2: the supervisor is gone before the kill"
+tn_wait 10 "2: no sleep" sleeps
 kill -9 "$SUP"
 tn_wait 20 "2: no end snapshots" test -s "$STATE/tx/$TX/end_snapshots"
 grep -q "hgtcrash" "$STATE/tx/$TX/net/after.txt" || die "2: net/after.txt lacks the table"
@@ -159,7 +165,8 @@ echo orig > "$F"
 tn_bg c3 "$TN_TRY --state-dir $STATE --test-confirm-ms 20000 -- sh -c 'systemctl is-active $U.service; echo new > $F; python3 $E/dbus.py $U.service $TRIG & sleep 600'"
 tn_wait 20 "3: no change" grep -qx new "$F"
 TX=$(tn_newtx)
-tn_wait 10 "3: no leftover" pgrep -f "$E/dbus.py" > /dev/null
+tn_wait 10 "3: no leftover" grep -q "dbus.py: waiting" "$TN_DIR/c3.out"
+tn_wait 10 "3: no sleep" sleeps
 SUP=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["supervisor"]["pid"])' "$STATE/tx/$TX/meta.json")
 grep -q hostgraph /proc/$SUP/comm || die "3: supervisor pid $SUP"
 kill -9 "$SUP"

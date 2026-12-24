@@ -162,7 +162,9 @@ connection that was open before a deny rule stays open under it.
   "run `ssh HOST hostgraph confirm TX` from your machine".
 
 It need not be made after the exit: log in from a second terminal once the
-change is made, leave the first shell, confirm from the second.
+change is made, leave the first shell, confirm from the second. What the
+shell writes to its history at its exit does not count (Limits, What a shell
+writes at its exit).
 
 `--from-any` accepts any of these all the same, says so, and records which
 (`old`, `close`, `local`, `console`, `none`). It gives up the proof.
@@ -412,7 +414,9 @@ started in a 10 ms tick, so its real start lies in [start, start +
 - **Newer**: it started more than 20 ms after the last change. Accepted.
 - **Older**: even its latest possible start lies more than 20 ms before
   the change. "this SSH connection is older than the last change (step
-  N, OP PATH, HH:MM:SS UTC; multiplexed?): open a new one".
+  N, OP PATH, HH:MM:SS UTC): confirm from a new one. A login made after
+  the old shell or command has exited is accepted; a channel of an older
+  connection (ControlMaster) is no new login".
 - **Too close** (the rest): "this connection started within N ms of the
   last change (step N, OP PATH, HH:MM:SS UTC): too close to tell which
   came first; open a new connection and confirm again".
@@ -421,7 +425,7 @@ started in a 10 ms tick, so its real start lies in [start, start +
 case in a scenario: the unit tests cover the three.
 
 When the last change comes from a process of the session that still runs
-(a daemon it left behind), "open a new one" would be false advice: while
+(a daemon it left behind), "confirm from a new one" would be false advice: while
 that process keeps changing files, a new connection is refused too. The
 refusal (older and too close alike) then states facts, and gives no
 advice about the process (it may be a daemon, or dpkg): "this SSH
@@ -671,6 +675,23 @@ cannot be written; one that cannot be read defers nothing,
 `docs/rollback.md` -> The session's end).
 
 ## Limits
+
+### What a shell writes at its exit
+
+bash saves its history when it exits, also when `confirm` ends it. That is no
+change of the session's for the last-change rule: the history files of
+`docs/path-classes.md` -> `shell-history` and the temp names readline writes
+them through are never put back, so they do not count. Not known, and
+counted as a change:
+
+- a history elsewhere (`HISTFILE` set to a path that is not in that list,
+  or outside a home directory);
+- temp names other programs write their own files through (an editor's, zsh's
+  or `less`'s), and whatever else a shell does at its exit (an `EXIT` trap,
+  `~/.bash_logout`).
+
+`confirm` then refuses a login made before the shell's exit, names the
+change, and nothing is lost: a login made after the exit confirms.
 
 ### Files the boot reads outside the access table
 

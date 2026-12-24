@@ -3,8 +3,8 @@
 ## Phase
 
 Phase 3, part 3a (`try`, `confirm`): built, tested and documented, steps 1–9.
-"Done when (3a)" has one open point: a matrix run with the extended leak
-check (Next).
+"Done when (3a)" has one open point: a green matrix with the extended leak
+check and the history fix (Next).
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -54,11 +54,15 @@ where it is. This clone has no remote: never add one or push.
 - A rollback goes on from an incomplete one straight to its target
   (`src/rollback/from.zig`, `from.jsonl`; `docs/rollback.md` -> Chains;
   `rb-incomplete`, `rb-incomplete-sh`).
-- Verified on all four targets with the present `src/` (`docs/notes.md`):
+- Verified on all four targets, before the history fix (`docs/notes.md`):
   the whole matrix, no red scenario; the crash test, short, with all of
   step 7's modes, 156 crashes, none failed. `CRASH_TO=1` and
   `CRASH_MAXCOPY=1048576` (256 crashes, none failed) are from before the
   last changes to `src/`. The unit tests at every commit.
+- A shell's own history write at its exit makes no login too old, also a
+  full history's, written through readline's temp name (`src/pathclass.zig`,
+  `try-confirm-history`; green on all four targets with every
+  `try-confirm-*`, `try-keepalive` and `try-crash`).
 - `try` costs 0.2 to 0.3 s more than `trace`, once, at the start
   (`docs/notes.md`; not measured on 5.15).
 - The docs of 3a: `docs/try.md` (its disarming by hand run as written),
@@ -107,9 +111,9 @@ Nothing. Never run: the net healing a real lockout; a power cycle instead of
 
 ## Next
 
-1. `test/remote.sh all` with the leak check that covers what a `try` leaves
-   (`test/e2e/fingerprint.sh`; each of its new lines shown to fail,
-   `docs/notes.md`). Green closes 3a. A leak: the test's is fixed and that
+1. `test/remote.sh all` with the history fix and the leak check that covers
+   what a `try` leaves (`test/e2e/fingerprint.sh`; each of its new lines
+   shown to fail, `docs/notes.md`). Green closes 3a. A leak: the test's is fixed and that
    scenario run on all four targets; the product's stops the work.
 2. Part 3b (`docs/phases/phase-3.md`): `blame` and the deferred work. Not
    to be started before the maintainer has decided its scope.
