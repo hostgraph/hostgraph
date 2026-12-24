@@ -21,6 +21,17 @@
 #   byhand     such a rollback, killed after its first change, continued by
 #              a person with the file still bad: it stays unattended (as
 #              any resume of one), so it goes on as well
+#   byhand_skip, byhand_force  the same, the person naming a mode: the
+#              choice is the rollback's, not the run's
+#   goodbad    judged by the file and killed after its first change; the
+#              file bad, killed again; the file good: by the file, whole
+#   filebad    judged by the file and killed after its first change, the
+#              file bad now: by hand with a mode refused (this run changed
+#              nothing); without one it is unattended and goes on
+#   started    the same, started by a person: refused with and without a
+#              mode, the next boot goes on
+#   stopped    the same, started without a mode: the next boot stops at the
+#              conflict (a person is needed); no later boot is promised then
 #   hand       refused, both ways, also the dry run; nothing changed
 # timeout: 900
 source "$E2E/lib.sh"
@@ -152,12 +163,81 @@ leg_byhand() {
     is a a1; is b b2; untouched; [ ! -e "$M" ] || { cat "$O"; die "the marker is left"; }
     said "$D/b .*what the session left is not known"
 }
+leg_byhand_skip() { byhand_mode --skip-conflicts b2; }
+leg_byhand_force() { byhand_mode --force b1; }
+byhand_mode() { # MODE B: b afterwards
+    files; crashed "echo b2 > $D/b; echo a2 > $D/a"
+    bad unread
+    run 137 rb "$TX" --unattended boot $SSHD "$D/a" --test-crash-at before-rb-done:0
+    is a a1; is b b2
+    M=$(grep -lx "rolls_back=$TX" $PENDING/* | head -n 1)
+    run 4 rb "$TX" $1
+    is a a1; is b $2; untouched; [ ! -e "$M" ] || { cat "$O"; die "the marker is left"; }
+}
+# firstchange ARGS: by the good file, killed when a is back and b is not.
+firstchange() {
+    files; crashed "echo b2 > $D/b; echo a2 > $D/a"
+    run 137 rb "$TX" "$@" --test-crash-at after-rename:0
+    is a a1; is b b2
+    M=$(grep -lx "rolls_back=$TX" $PENDING/* | head -n 1); RID=${M##*/}
+    grep -q '^O|' "$ES" || die "not judged by the file"
+}
+unread_recorded() { grep -q '"unread"' "$STATE/tx/$RID/meta.json"; }
+leg_goodbad() {
+    firstchange --unattended boot $SSHD "$D/a"
+    bad unread
+    run 137 rb "$TX" --unattended boot --test-crash-at before-units
+    said "end_state cannot be read"; is b b2
+    ! unread_recorded || die "a run that could not read the file wrote so into the rollback's record"
+    readable "$ES"
+    run 0 rb "$TX" --unattended boot
+    is a a1; is b b1; [ ! -e "$M" ] || die "the marker is left"
+}
+leg_filebad() {
+    local mode
+    firstchange --unattended boot $SSHD "$D/a"
+    bad unread
+    for mode in --skip-conflicts --force; do
+        run 1 rb "$TX" $mode
+        said "this run changed nothing"; said "hostgraph rollback .* without a mode"
+        is a a1; is b b2; untouched; [ -e "$M" ] || die "$mode: the marker is gone"
+        ! unread_recorded || die "$mode: written into the rollback's record"
+    done
+    run 4 rb "$TX"
+    is a a1; is b b2; untouched; [ ! -e "$M" ] || die "the marker is left"
+    said "$D/b .*what the session left is not known"
+}
+leg_started() {
+    local mode
+    firstchange --skip-conflicts
+    bad unread
+    for mode in "" --force; do
+        run 1 rb "$TX" $mode
+        said "this run changed nothing"; said "the next boot goes on"
+        is a a1; is b b2; untouched; [ -e "$M" ] || die "the marker is gone"
+    done
+    rc=0; "$HG_BIN" recover --late --test-crash-at no-reboot > "$O" 2>&1 || rc=$?
+    [ $rc = 0 ] || [ $rc = 4 ] || { cat "$O"; die "recover --late: exit $rc"; }
+    is a a1; is b b2; untouched; [ ! -e "$M" ] || { cat "$O"; die "the marker is left"; }
+}
+leg_stopped() {
+    firstchange
+    bad unread
+    rc=0; "$HG_BIN" recover --late --test-crash-at no-reboot > "$O" 2>&1 || rc=$?
+    [ -e "$STATE/tx/$RID/needs_person" ] && [ ! -e "$M" ] || { cat "$O"; die "recover --late: exit $rc, and not left to a person"; }
+    run 1 rb "$TX" --skip-conflicts
+    said "this run changed nothing"; ! grep -q "next boot" "$O" || { cat "$O"; die "promises a boot that does nothing"; }
+    is a a1; is b b2; untouched
+    readable "$ES"
+    run 0 rb "$TX"
+    is a a1; is b b1
+}
 leg_hand() {
     local how
     for how in unread malformed; do
         files; session "echo a2 > $D/a"
         bad $how
-        run 1 rb "$TX"; said "end_state cannot be read.*nothing was changed"; is a a2
+        run 1 rb "$TX"; said "end_state cannot be read.*this run changed nothing"; is a a2
         run 1 rb "$TX" --dry-run; is a a2
         untouched
     done
@@ -167,8 +247,8 @@ leg() {
     (trap - EXIT; set -e; L=$1 D=$E/$1 STATE=$S/$1 O=$S/out-$1; export STATE; mkdir -p "$D" "$STATE"; "leg_$1") > "$S/leg-$1.out" 2>&1
     echo $? > "$S/leg-$1.rc"
 }
-par="finals_cmd unknown_cmd left hand"
-seq="finals_late unknown_late early resumed byhand" # they use the host's pending/ as a whole
+par="finals_cmd unknown_cmd left hand byhand_skip byhand_force goodbad filebad"
+seq="finals_late unknown_late early resumed byhand started stopped" # they use the host's pending/ as a whole
 set +e
 for l in $par; do leg $l & done
 wait

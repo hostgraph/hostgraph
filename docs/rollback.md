@@ -954,13 +954,26 @@ again for 30 s, then:
     original is a conflict in this run (access objects forced, the rest
     skipped). Exit 4.
 
-  The rollback's `meta.json` says so (`end_state.unread`), and a resume of
-  one that has acted goes on the same way, also when the file can be read
-  again: judged then, that run's own changes would be somebody's after the
-  session. By hand: refused (exit 1), also a dry run; a person's run that goes
-  on with an unattended rollback, or stands for a `try`'s, is unattended
-  here too. `rollback.sh` stops
-  (Known gaps).
+  By the file or without it is chosen once and binds from the rollback's
+  first change on (an action in its log, or `stepped`); until then every run
+  chooses anew. The record is `end_state.unread` in the rollback's
+  `meta.json`, there or not; a later run takes it over and never writes what
+  it finds itself. Judged by the file after a run without it, that run's own
+  changes would be somebody's after the session.
+
+  | Run | The rollback acted by the file | It acted without it |
+  |---|---|---|
+  | none has acted yet | - | chooses: unattended without the file, if it stays bad for 30 s; by hand refused (exit 1), also a dry run |
+  | unattended (the watcher, the late boot part) | reads it; bad for 30 s: this run goes on without it, the next one reads it again | goes on without it, the file is not read |
+  | by hand, no mode, a rollback started unattended (also for a `try`) | as unattended | as unattended |
+  | by hand, no mode, started by a person | reads it; bad: refused | goes on without it |
+  | by hand with `--skip-conflicts` or `--force` | reads it; bad: refused | goes on without it: what is not its original is skipped, or overwritten |
+  | the early boot part | reads it; bad: leaves it to the late part | leaves it to the late part |
+  | `rollback.sh --pending` | reads it; bad: a person is needed, exit 2 | reads it all the same; bad, or no end recorded in it: a person is needed, exit 2 |
+
+  A refusal says that this run changed nothing, and what goes on without the
+  file: `hostgraph rollback TX` without a mode for a rollback started
+  unattended, else the next boot, if a marker waits for it.
 - **Boot marks**: `early` or `files_done`: no early part, the late one does
   everything. `stepped`: this boot changed something. `rebooted`: as many
   reboots as there may be, so none more (`needs_person`, `limit`).

@@ -1269,6 +1269,11 @@ two changes:
   plus the margin with `Persistent=true`, ordered after
   `hostgraph-recover.service` so that it never races the boot rollback.
   It is removed after the run.
+- Its two stages may start at once (a boot after both times). One lock:
+  they never work at the same time, and once the second has begun the first
+  does nothing. Both wait for the late boot part, 2 min at most; the second
+  goes on whatever the first one does. The gap between them is a parameter
+  of `arm` (300 s; the test of both at once uses 2 s).
 - A hang of `hostgraph-recover.service` itself. Every timer waits for
   `sysinit.target`, which waits for that unit. With step 5's start
   timeout in the product, the hang only delays the boot by that

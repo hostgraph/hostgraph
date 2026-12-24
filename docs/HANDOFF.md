@@ -28,7 +28,8 @@ where it is. This clone has no remote: never add one or push.
   (`docs/rollback.md` -> The session's end; `rb-end-unread`): by the
   `final` events where these say all, else every object that is not its
   original is a conflict, access objects and the network forced, exit 4.
-  By hand refused.
+  By hand refused. By the file or without it is chosen until the rollback's
+  first change, then kept by every later run.
 - **Hostgraph's own files that cannot be read**: only `ENOENT` is absent
   (`src/own.zig`, `src/pending.zig`). By hand refused by name; unattended
   tried again for 30 s, then per file as the table in `docs/notes.md`
@@ -94,17 +95,13 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-The review before the full matrix (changes since 09fdb80) has four
-findings, none fixed: two on a rollback that goes on without `end_state`,
-two in `test/goal/healnet.sh` (`docs/notes.md` -> Known gaps). Each pair has
-one cause and waits for a design answer; the matrix waits for it too. Never
-run: step 8 on hg-sandbox and hg-u24 (6.8, 5.15), the no-IPv6 boot, the net
-healing a real lockout.
+The full matrix has not run with the present `src/` (after the changes to
+how a rollback goes on without `end_state`). Never run: step 8 on hg-sandbox
+and hg-u24 (6.8, 5.15), the no-IPv6 boot, the net healing a real lockout.
 
 ## Next
 
-1. The design answer, failing tests first, the fixes, the scenarios on all
-   four targets, then the full matrix.
+1. `/code-review high` on the changes since 9b2bfb7, then the full matrix.
 2. Step 8 on hg-sandbox and hg-u24 (both kernels), only with the
    maintainer's own go, one per run and machine, at a time they name:
    `test/goal/try-lockout.sh`, its net `test/goal/healnet.sh`. What each run
@@ -119,8 +116,6 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
-- By what a rollback goes that found `end_state` unreadable in one of its
-  runs, and the fix of the safety net's second stage (Half-done).
 - Step 8 on hg-sandbox and hg-u24, and the no-IPv6 boot: when, and the go.
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).

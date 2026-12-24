@@ -1038,8 +1038,9 @@ changed something again after both reboots); `boot` this run's boot,
 running: phase 3 step 3, below; else absent), `end_state` (the objects this
 run judged into the session's `end_state`: `judged`, how many, and `ms`,
 how long that took; kept by a resume; `unread`: the file could not be
-read and this rollback went on without it, the file and why; absent when
-every object had its line), and `clock` as in a session.
+read and this rollback goes without it, the file and why; from the
+rollback's first change on it stays as it is, there or not, whatever a
+later run finds: `docs/rollback.md` -> Hostgraph's own files), and `clock` as in a session.
 
 ### The session's end state
 

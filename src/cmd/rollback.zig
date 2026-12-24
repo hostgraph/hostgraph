@@ -728,6 +728,7 @@ const EndJudge = struct {
         const r = j.r;
         const m = r.m;
         const t0 = tsNs(sys.clockMonotonic());
+        if (j.without) |why| return j.goWithout(why);
         var f = while (true) {
             break endstate.read(a, j.txdir) catch |e| {
                 if (!j.unattended or (e != error.Unreadable and e != error.Malformed)) return e;
@@ -736,7 +737,6 @@ const EndJudge = struct {
                 return j.goWithout(try std.fmt.allocPrint(j.a, "{s}/" ++ endstate.NAME ++ " cannot be read: {s}", .{ j.txdir, why }));
             };
         };
-        if (j.without) |why| return j.goWithout(why);
         var bb: [64]u8 = undefined;
         const boot = try a.dupe(u8, bootId(&bb));
         const clk = endstate.Clock{ .rt = tsNs(sys.clockRealtime()), .bt = tsNs(sys.clockBoottime()), .boot = boot };
@@ -2210,7 +2210,11 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
             else => "written",
         };
         o.ran.?.why.set(std.fmt.allocPrint(a, "{s}/" ++ endstate.NAME ++ " cannot be {s} (errno {d})", .{ txdir, what, sys.last_errno }) catch "");
-        sys.stderrPrint("hostgraph: {s}/" ++ endstate.NAME ++ " cannot be {s} (errno {d}): what the session left, which every step is judged by; nothing was changed\n", .{ txdir, what, sys.last_errno });
+        const errno = sys.last_errno;
+        const next = if (unfinished) |u| (if (u.meta.get("unattended") != null)
+            std.fmt.allocPrint(a, "; 'hostgraph rollback {s}' without a mode goes on without the file", .{control.shortId(id)}) catch ""
+        else if (changedSomething(a, o.state_dir, u.id) and pending.read(a, u.id) != .absent) "; the next boot goes on, without the file if it still cannot be read" else "") else "";
+        sys.stderrPrint("hostgraph: {s}/" ++ endstate.NAME ++ " cannot be {s} (errno {d}): what the session left, which every step is judged by; this run changed nothing{s}\n", .{ txdir, what, errno, next });
         return EXIT_ERROR;
     };
     if (r.end_unread) |why| {
@@ -2367,7 +2371,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         return stopThenResume(gpa, a, o, envp, m, p, id, txdir, l, unfinished);
     }
     announceStart(a, envp, &o, id);
-    return execute(gpa, a, o, envp, m, p, &r, id, unfinished, started, chain, pk, pk_items, &up, &sp, &np);
+    return execute(gpa, a, o, envp, m, p, &r, id, unfinished, without, started, chain, pk, pk_items, &up, &sp, &np);
 }
 
 /// Unattended: the first line, once, before anything is changed.
@@ -3501,7 +3505,7 @@ fn cstr(b: []const u8) []const u8 {
     return b[0 .. std.mem.findScalar(u8, b, 0) orelse b.len];
 }
 
-fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, unfinished: ?Unfinished, started: bool, chain: Chain, pk: ?txpkg.Result, pk_items: []pkgrb.Item, up: *unitsrb.Prep, sp: *sysctlrb.Prep, np: *netrb.Prep) u8 {
+fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8, m: *model.Model, p: planmod.Plan, r: *exec.Run, id: []const u8, unfinished: ?Unfinished, without: ?[]const u8, started: bool, chain: Chain, pk: ?txpkg.Result, pk_items: []pkgrb.Item, up: *unitsrb.Prep, sp: *sysctlrb.Prep, np: *netrb.Prep) u8 {
     const lockfd = o.lock_fd.?;
     // No session may change the host while it is rolled back (a user-run
     // rollback). Unattended, getting the operator back in comes first:
@@ -3614,7 +3618,9 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         if (sys.readFile("/etc/passwd", pw)) |b| mw.user_name = userinfo.nameForUid(b, sys.geteuid()) else |_| {}
     } else |_| {}
     // Which E this rollback judged by (the session's `end_state`).
-    mw.end_unread = r.end_unread;
+    // By the file or without it: chosen until the first change, then kept
+    // (`rollback.sh` leaves only `stepped`, and always goes by the file).
+    mw.end_unread = if (unfinished != null and changedSomething(a, o.state_dir, unfinished.?.id)) without else r.end_unread;
     mw.session_end_case = if (r.end_unknown) null else if (m.has_final) .finals else if (r.end_rec) |e| e.case else .last_event;
     mw.session_end = r.end_rec;
     mw.judged = r.judged;
