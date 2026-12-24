@@ -4790,6 +4790,24 @@ Not shown by any of it: the net healing a real lockout, a power cycle
 instead of `systemctl reboot`, the net firing while a boot rollback runs.
 Not run: hg-sandbox, hg-u24 (6.8 and 5.15), the no-IPv6 boot.
 
+### The matrix at 6d86062 (phase 3, after step 8 on hg-deb13)
+
+2026-12-24, 00:50-03:57 UTC, after `rb-end-unread`, `rb-own-files` and
+`rb-marker-unchanged` alone on all four targets (green):
+
+| Target | Kernel | Pass | Fail | Skip | Leak check | Time |
+|---|---|---|---|---|---|---|
+| hg-sandbox | 7.0.0-38 | 167 | 0 | 0 | clean | 98 min |
+| hg-u24 | 6.8.0-151 | 165 | 0 | 2 | clean | 93 min |
+| hg-u24@5.15 | 5.15.227 | 164 | 0 | 3 | clean | 94 min |
+| hg-deb13 | 6.12.118 | 165 | 0 | 2 | clean | 92 min |
+
+Skipped: `file-setattr` and `xattrat` (no such call in the kernel),
+`landlock` on 5.15 (ABI 1). At 11ef423 `rb-own-files` and
+`rb-marker-unchanged` were red (hg-sandbox, hg-u24 on both kernels): they
+looked for a message whose words had changed. The crash test was not run
+at 6d86062.
+
 ### The runs that close step 7 (phase 3)
 
 The matrix at 09fdb80, the first green one since e5c688e:
