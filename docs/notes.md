@@ -4771,6 +4771,14 @@ Before them, with SSH never cut:
 - `REHEARSAL=1`, the same four runs: OK, the net did not fire. `reboot`: SSH
   back in the second boot, 28 s after the command. `silent`: with no cut the
   loss is the idle limit.
+- The net's two stages at once, five reboots of hg-deb13 (script at
+  11ef423, gap 2 s, both times passing during the boot, ufw enabled with
+  22/tcp allowed, SSH never cut): both stages started in the same second
+  each time (the first stage won the lock four times, the second once: the
+  first then did nothing); exactly one extra reboot; `/etc/ufw`,
+  `/etc/default/ufw`, the rules and ufw's nine kernel parameters as before;
+  no timer left; SSH back for good 21 to 23 s after the reboot command.
+  Real output: `docs/phases/step-8-transcript.txt`, part 4 (the last).
 - The net alone (`test/goal/healnet.sh`), by hand: ufw enabled with 22/tcp
   allowed, the reboot 10 s before AT. AT passed 3 s after the new kernel's
   start; the timers started 1 s after AT and the first stage fired at once
@@ -4853,6 +4861,17 @@ below); open:
   the same rollback went without it; if that file is bad or has no end in
   it, a person is needed (exit 2). Measured: what somebody changed since is
   skipped, not overwritten.
+- `test/goal/healnet.sh`, found by reading, not reproduced; to be settled
+  before the next run that cuts SSH:
+  - The wait for the late boot part ends when `systemctl show` gives no
+    answer within 5 s, as if that part were done: on a busy boot the second
+    stage could reboot in the middle of it.
+  - systemd stamps a persistent timer when it fires. A reboot or a power
+    cycle while the stages wait (up to 120 s, the second up to 150 s more)
+    uses both up: the next boot has no net.
+  - `disarm` stops the timers, not a stage that already runs: one that waits
+    for the lock goes on without its saved files, empties the live rules and
+    reboots.
 
 - Links on the way: a symbolic link that leads to `/proc/self/...` (a log
   file linked to `/dev/stdout`) is resolved with the supervisor's own

@@ -2144,9 +2144,15 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
             o.mode = md;
         };
         r.mode = o.mode;
-        // Only a run that acted has changed what this one would judge.
+        // Only a run that acted has changed what this one would judge (its
+        // mark comes before its first action; `rollback.sh` always goes by
+        // the file).
         if (u.meta.get("end_state")) |x| if (Value.str(x.get("unread"))) |w| {
-            if (endstate.holdsAction(a, earlier_ev)) without = w;
+            if (endstate.holdsAction(a, earlier_ev) or switch (txFile(a, o.state_dir, u.id, "stepped")) {
+                .there => |b| !std.mem.eql(u8, (bootsplit.parseMark(b) orelse bootsplit.BootMark{ .boot = "" }).by, "rollback.sh"),
+                .absent => false,
+                .err => true,
+            }) without = w;
         };
         if (!m.has_final and without == null) {
             const f = endstate.read(a, txdir) catch endstate.File{ .e = .{ .case = .last_event, .rt_ns = 1, .bt_ns = 0, .boot = "" } }; // said below
@@ -2211,7 +2217,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         };
         o.ran.?.why.set(std.fmt.allocPrint(a, "{s}/" ++ endstate.NAME ++ " cannot be {s} (errno {d})", .{ txdir, what, sys.last_errno }) catch "");
         const errno = sys.last_errno;
-        const next = if (unfinished) |u| (if (u.meta.get("unattended") != null)
+        const next = if (e != error.Unreadable and e != error.Malformed) "" else if (unfinished) |u| (if (u.meta.get("unattended") != null)
             std.fmt.allocPrint(a, "; 'hostgraph rollback {s}' without a mode goes on without the file", .{control.shortId(id)}) catch ""
         else if (changedSomething(a, o.state_dir, u.id) and pending.read(a, u.id) != .absent) "; the next boot goes on, without the file if it still cannot be read" else "") else "";
         sys.stderrPrint("hostgraph: {s}/" ++ endstate.NAME ++ " cannot be {s} (errno {d}): what the session left, which every step is judged by; this run changed nothing{s}\n", .{ txdir, what, errno, next });
@@ -3619,7 +3625,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     } else |_| {}
     // Which E this rollback judged by (the session's `end_state`).
     // By the file or without it: chosen until the first change, then kept
-    // (`rollback.sh` leaves only `stepped`, and always goes by the file).
+    // (`without` is null where only `rollback.sh` acted).
     mw.end_unread = if (unfinished != null and changedSomething(a, o.state_dir, unfinished.?.id)) without else r.end_unread;
     mw.session_end_case = if (r.end_unknown) null else if (m.has_final) .finals else if (r.end_rec) |e| e.case else .last_event;
     mw.session_end = r.end_rec;

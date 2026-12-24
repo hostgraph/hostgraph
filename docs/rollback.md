@@ -955,8 +955,8 @@ again for 30 s, then:
     skipped). Exit 4.
 
   By the file or without it is chosen once and binds from the rollback's
-  first change on (an action in its log, or `stepped`); until then every run
-  chooses anew. The record is `end_state.unread` in the rollback's
+  first change on (an action in its log, or `stepped`, which is written
+  before the first action); until then every run chooses anew. The record is `end_state.unread` in the rollback's
   `meta.json`, there or not; a later run takes it over and never writes what
   it finds itself. Judged by the file after a run without it, that run's own
   changes would be somebody's after the session.

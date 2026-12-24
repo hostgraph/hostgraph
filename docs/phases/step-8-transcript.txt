@@ -942,3 +942,94 @@ rollback 20261223T230209.124Z-283d70 events 2
   first: 2026-12-23T23:02:09.132Z exec /sys/fs/cgroup/hostgraph/20261223T225733.676Z-ab717e  51 ms after the deadline
   first: 2026-12-23T23:02:09.339Z exec netlink  258 ms after the deadline
   last: 2026-12-23T23:02:09.339Z exec
+
+========================================================================
+4. The net's two stages at once: five reboots, SSH allowed (healnet.sh at 11ef423, gap 2 s)
+========================================================================
+9
+23:48:31  == 1
+safety net: hg-goal-net.timer at 23:52:37 UTC
+safety net: hg-goal-net-reboot.timer at 23:52:39 UTC
+SSH works; Status: active; -P INPUT DROP
+23:52:33.778367756 reboot
+23:52:45  boot 56c28daf-a13e-4845-bcfa-b97b02d503ea (SSH after 12 s)
+23:52:56  boot 01a0cb47-4a9b-4d5f-965b-b9e52c28b545 (SSH after 23 s)
+2026-12-23T23:52:44Z heal
+2026-12-23T23:52:44Z reboot
+2026-12-23T23:52:44Z heal done
+2026-12-23T23:52:44Z reboot done
+23:53:50  boots since the reboot command: 2 (want 2: ours and one more)
+23:53:51  files, rules, kernel parameters: as before
+23:53:51  timers of the net, their files: 0 0 
+23:53:52  disarmed, nothing left
+23:53:52  == 2
+safety net: hg-goal-net.timer at 23:57:58 UTC
+safety net: hg-goal-net-reboot.timer at 23:58:00 UTC
+SSH works; Status: active; -P INPUT DROP
+23:57:54.910206711 reboot
+23:58:06  boot d47ecbc2-0b56-45f4-a795-343c735de194 (SSH after 12 s)
+23:58:17  boot 8613c299-8657-4431-9505-59e6786b0ce7 (SSH after 23 s)
+2026-12-23T23:58:05Z reboot
+2026-12-23T23:58:05Z heal
+2026-12-23T23:58:05Z heal done
+2026-12-23T23:58:05Z reboot done
+23:59:11  boots since the reboot command: 2 (want 2: ours and one more)
+23:59:12  files, rules, kernel parameters: as before
+23:59:12  timers of the net, their files: 0 0 
+23:59:13  disarmed, nothing left
+23:59:13  == 3
+safety net: hg-goal-net.timer at 00:03:18 UTC
+safety net: hg-goal-net-reboot.timer at 00:03:20 UTC
+SSH works; Status: active; -P INPUT DROP
+00:03:14.653813590 reboot
+00:03:37  boot 3d6c2a45-6e44-439f-a66f-c34d77fc7e3e (SSH after 23 s)
+2026-12-24T00:03:24Z reboot
+2026-12-24T00:03:24Z heal
+2026-12-24T00:03:25Z heal done
+2026-12-24T00:03:25Z reboot done
+00:04:30  boots since the reboot command: 2 (want 2: ours and one more)
+00:04:30  files, rules, kernel parameters: as before
+00:04:31  timers of the net, their files: 0 0 
+00:04:31  disarmed, nothing left
+00:04:31  == 4
+safety net: hg-goal-net.timer at 00:08:37 UTC
+safety net: hg-goal-net-reboot.timer at 00:08:39 UTC
+SSH works; Status: active; -P INPUT DROP
+00:08:34.004813431 reboot
+00:08:44  boot ce96e344-c5ae-4c63-ab11-dca2ff5e2f6d (SSH after 10 s)
+00:08:55  boot 2d4be47f-0cbf-49d5-8d68-03e1cf145ec2 (SSH after 21 s)
+2026-12-24T00:08:43Z reboot
+2026-12-24T00:08:43Z heal
+2026-12-24T00:08:43Z reboot done
+2026-12-24T00:08:43Z heal: nothing done: the reboot stage has begun
+00:09:50  boots since the reboot command: 2 (want 2: ours and one more)
+00:09:50  files, rules, kernel parameters: as before
+00:09:51  timers of the net, their files: 0 0 
+00:09:51  disarmed, nothing left
+00:09:51  == 5
+safety net: hg-goal-net.timer at 00:13:57 UTC
+safety net: hg-goal-net-reboot.timer at 00:13:59 UTC
+SSH works; Status: active; -P INPUT DROP
+00:13:53.216296642 reboot
+00:14:03  boot a0e8f894-d39d-4510-9d99-4bb278dd8584 (SSH after 10 s)
+00:14:14  boot ae942e29-e3c5-47d2-ba9d-376bdebec249 (SSH after 21 s)
+2026-12-24T00:14:02Z heal
+2026-12-24T00:14:02Z reboot
+2026-12-24T00:14:02Z heal done
+2026-12-24T00:14:03Z reboot done
+00:15:09  boots since the reboot command: 2 (want 2: ours and one more)
+00:15:10  files, rules, kernel parameters: as before
+00:15:10  timers of the net, their files: 0 0 
+00:15:11  disarmed, nothing left
+ -10 9b00831da6e54c5db77b7f6a68699b28 Wed 2026-12-23 22:57:06 UTC Wed 2026-12-23 23:52:34 UTC
+  -9 56c28dafa13e4845bcfab97b02d503ea Wed 2026-12-23 23:52:40 UTC Wed 2026-12-23 23:52:44 UTC
+  -8 01a0cb474a9b4d5f965bb9e52c28b545 Wed 2026-12-23 23:52:50 UTC Wed 2026-12-23 23:57:55 UTC
+  -7 d47ecbc20b5645f4a795343c735de194 Wed 2026-12-23 23:58:01 UTC Wed 2026-12-23 23:58:05 UTC
+  -6 8613c29986574431950559e6786b0ce7 Wed 2026-12-23 23:58:12 UTC Thu 2026-12-24 00:03:15 UTC
+  -5 74177d2b97914ea28b69c9fee17755cd Thu 2026-12-24 00:03:20 UTC Thu 2026-12-24 00:03:26 UTC
+  -4 3d6c2a456e44439fa66fc34d77fc7e3e Thu 2026-12-24 00:03:31 UTC Thu 2026-12-24 00:08:34 UTC
+  -3 ce96e344c5ae4c63ab11dca2ff5e2f6d Thu 2026-12-24 00:08:39 UTC Thu 2026-12-24 00:08:44 UTC
+  -2 2d4be47f0cbf49d58d6803e1cf145ec2 Thu 2026-12-24 00:08:50 UTC Thu 2026-12-24 00:13:53 UTC
+  -1 a0e8f894d39d45109d994bb278dd8584 Thu 2026-12-24 00:13:58 UTC Thu 2026-12-24 00:14:03 UTC
+   0 ae942e29e3c547d2ba9d376bdebec249 Thu 2026-12-24 00:14:10 UTC Thu 2026-12-24 00:15:11 UTC
+00:15:11  five of five

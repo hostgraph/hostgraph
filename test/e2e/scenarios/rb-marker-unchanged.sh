@@ -6,10 +6,10 @@
 # there, or at its temp name), after the stop of what the session left running has
 # written the marker:
 #   1  a crashed session, its end state cannot be recorded: exit 1,
-#      "nothing was changed", no marker; `recover` finds nothing; the
+#      "this run changed nothing", no marker; `recover` finds nothing; the
 #      cause gone, `rollback` goes on with the same rollback
 #   2  a session with `final` events, the marker cannot be written again:
-#      the same
+#      the same ("nothing was changed")
 #   3  unattended, the end state can be read but not written (chattr +i;
 #      one that cannot be read does not stop it: rb-end-unread): nobody
 #      runs it again: deferred (exit 5, why in `deferred`), the marker
@@ -91,12 +91,13 @@ orig" ] || bad "$L: again: not rolled back"
     [ "$(ls "$STATE/tx" | wc -l)" = 2 ] || bad "$L: again: a second rollback transaction"
 }
 
-for x in "1 K record" "2 F marker"; do
-    set -- $x
+for x in "1 K record this run changed nothing" "2 F marker nothing was changed"; do
+    set -- $x; says=${x#* * * }
     session $1 $2
     run $3
     [ $rc = 1 ] || bad "$1: exit $rc, want 1"
-    grep -q "nothing was changed" "$D/run.out" || bad "$1: does not say that nothing was changed"
+    grep -q "$says" "$D/run.out" || bad "$1: does not say: $says"
+    ! grep -q "without the file" "$D/run.out" || bad "$1: end_state cannot be written, and it promises to go on without it"
     grep -q "nothing else was changed (rollback ${RID##*-} continues it)" "$D/run.out" || bad "$1: does not say that the processes were stopped"
     [ -z "$(marker)" ] || bad "$1: nothing was changed, but the marker is left: the next boot rolls back"
     "$HG_BIN" recover > "$D/recover.out" 2>&1 || true
@@ -107,6 +108,7 @@ done
 session 3 K
 run fixed --unattended expired
 [ $rc = 5 ] || bad "3: exit $rc, want 5 (deferred)"
+! grep -q "without the file" "$D/run.out" || bad "3: end_state cannot be written, and it promises to go on without it"
 grep -q "end_state" "$STATE/tx/$TX/deferred" 2> /dev/null || bad "3: \`deferred\` does not say why"
 [ -n "$(marker)" ] || bad "3: the marker is gone: a machine error drops the rollback"
 # Run again every 10 s: the same reason is said once, then every 5 minutes

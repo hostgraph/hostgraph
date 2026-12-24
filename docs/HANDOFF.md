@@ -60,7 +60,7 @@ where it is. This clone has no remote: never add one or push.
   unit tests at every commit.
 - **The 3a Goal over a real SSH connection, on hg-deb13**: expire, confirm,
   reboot, silent, each OK without its safety net; the net alone at a real
-  boot (`docs/notes.md` -> Step 8; `docs/phases/step-8-transcript.txt`).
+  boot, also with both its stages at once, five times (`docs/notes.md` -> Step 8; `docs/phases/step-8-transcript.txt`).
 
 ## Does not work
 
@@ -95,13 +95,14 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-The full matrix has not run with the present `src/` (after the changes to
-how a rollback goes on without `end_state`). Never run: step 8 on hg-sandbox
+The full matrix and the crash test have not run with the present `src/`
+(how a rollback goes on without `end_state` changed). Open: three faults of
+`test/goal/healnet.sh`, found by reading (Known gaps). Never run: step 8 on hg-sandbox
 and hg-u24 (6.8, 5.15), the no-IPv6 boot, the net healing a real lockout.
 
 ## Next
 
-1. `/code-review high` on the changes since 9b2bfb7, then the full matrix.
+1. The full matrix; then the net's open faults, before any run that cuts SSH.
 2. Step 8 on hg-sandbox and hg-u24 (both kernels), only with the
    maintainer's own go, one per run and machine, at a time they name:
    `test/goal/try-lockout.sh`, its net `test/goal/healnet.sh`. What each run

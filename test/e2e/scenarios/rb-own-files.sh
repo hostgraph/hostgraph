@@ -114,7 +114,7 @@ leg_snapshot() {
     run 2 rb "$TX"; said "cannot read .*sysctl-before.txt (errno 40)"; is a a2
     readable "$TD/sysctl-before.txt"
     unread "$TD/end_state"
-    run 1 rb "$TX"; said "end_state cannot be read (errno 40).*nothing was changed"; is a a2
+    run 1 rb "$TX"; said "end_state cannot be read (errno 40).*this run changed nothing"; is a a2
     echo "snapshot: refused by name"
 }
 leg_crashed() {
