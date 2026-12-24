@@ -1358,8 +1358,8 @@ Run on hg-u24, 2026-12-24: OK (`docs/notes.md` -> Step 8).
 
 Written, checked against the source and real output (step 8's for `try`). In
 `CLAUDE.md` only facts: the roadmap row (D15), the marker's directory, code
-layout, commands. Still to be approved: the clause in invariant 1 (at the
-end). "Disarming by hand" (`docs/try.md`) was run as written on hg-deb13:
+layout, commands, and invariant 1's clause on the armed marker (approved by
+the maintainer). "Disarming by hand" (`docs/try.md`) was run as written on hg-deb13:
 nothing rolled back past the deadline, `list` says `(not armed)`, and
 `rollback` undid it.
 
@@ -1379,16 +1379,15 @@ nothing rolled back past the deadline, `list` says `(not armed)`, and
 
 State (all with the `src/` of 6d86062; numbers in `docs/notes.md`):
 
-- The matrix: green on all four targets, every scenario of 3a ran. **Open:
-  the leak check does not cover the marker, the transient units and the
-  timer** (Known gaps): `test/e2e/fingerprint.sh` needs three more lines,
-  then a matrix run with them.
+- The matrix: green on all four targets, every scenario of 3a ran. The leak
+  check now covers the marker, the transient units and the timer, shown
+  with one planted leak each (`docs/notes.md`). **Open: a matrix run with
+  it.**
 - The Goal: done. On hg-deb13 at dc28793, before the last changes to `src/`;
   the other three targets at 6d86062.
 - Crash tests: done, 156 crashes, none failed.
 - Spikes and the cost of `try`: done; the cost was not measured on 5.15.
-- Docs: done, but `CLAUDE.md`'s clause in invariant 1 (needs the
-  maintainer's OK).
+- Docs: done, `CLAUDE.md`'s clause in invariant 1 included.
 
 ## Part 3b: blame and the deferred work
 
@@ -1860,8 +1859,8 @@ Outward-facing, maintainer only: push, tags, GitHub releases.
 ## `CLAUDE.md` changes this phase will need
 
 Made: the roadmap row, invariants 5 and 10, the transaction directory, code
-layout and commands of 3a, testing. Not made: invariant 1's clause (it needs
-the maintainer's OK), the direction section, the pitfalls, `blame` (3b).
+layout and commands of 3a, testing, invariant 1's clause on the armed marker
+(approved). Not made: the direction section, the pitfalls, `blame` (3b).
 
 - Roadmap row 3: `try --confirm` with confirmation from a new, non-local
   SSH login, which **replaces "health checks (incl. SSH from outside)"**

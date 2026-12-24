@@ -255,6 +255,9 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
      then leaves them unrecorded, and rollback of a crashed session
      reports the zone's differences instead (a created directory holding
      such an entry then conflicts).
+   - The armed marker of a `try` is durable before the session's first
+     change, and the command starts only after the watcher has answered;
+     otherwise nothing is run.
    - Rollback transactions follow the same rule (D3): a step's mutation of
      a name that existed when the rollback started is durable, with what
      it overwrites saved in the rollback's `undo/`, before the action;

@@ -3,7 +3,8 @@
 ## Phase
 
 Phase 3, part 3a (`try`, `confirm`): built, tested and documented, steps 1–9.
-"Done when (3a)" has one open point, the leak check (Next).
+"Done when (3a)" has one open point: a matrix run with the extended leak
+check (Next).
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -75,9 +76,6 @@ where it is. This clone has no remote: never add one or push.
 Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
-- The leak check sees no armed marker, transient `hostgraph-try-*` unit or
-  running `hostgraph-try.timer` a scenario leaves; a watcher that still
-  runs fails its scenario by name.
 - `rollback --dry-run` names no restart ("decided after the files");
   `--no-units` lists them without doing them (3b, step 16a).
 - Somebody else's edit, made while the session's command runs, to an
@@ -109,10 +107,12 @@ Nothing. Never run: the net healing a real lockout; a power cycle instead of
 
 ## Next
 
-1. With the maintainer's OK: the leak check covers
-   `/var/lib/hostgraph/armed`, the `hostgraph-try-*` units and the timer
-   (`test/e2e/fingerprint.sh`), then `test/remote.sh all`. That closes 3a.
-2. Part 3b (`docs/phases/phase-3.md`): `blame` and the deferred work.
+1. `test/remote.sh all` with the leak check that covers what a `try` leaves
+   (`test/e2e/fingerprint.sh`; each of its new lines shown to fail,
+   `docs/notes.md`). Green closes 3a. A leak: the test's is fixed and that
+   scenario run on all four targets; the product's stops the work.
+2. Part 3b (`docs/phases/phase-3.md`): `blame` and the deferred work. Not
+   to be started before the maintainer has decided its scope.
 
 A new finding is fixed only if it overwrites somebody's data, loses an
 original without saying so, or stops the automatic rollback; anything else
@@ -120,10 +120,7 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
-- The leak check's three lines (Next 1).
-- Invariant 1's clause in `CLAUDE.md`: "the armed marker is durable before
-  the session's first change, and the command starts only after the watcher
-  has answered" (D14). The code does it; the text is not in the invariant.
+- The scope of part 3b.
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.

@@ -5,8 +5,9 @@
 # Covers: /etc (type, mode, owner, symlink target, content hash), installed
 # packages, enabled/masked units, sysctl (minus volatile keys), network
 # state (firewall, links, addresses, routes, rules), leftover
-# Hostgraph cgroups, pending rollback markers, test safety nets armed
-# for the next boot, leftover test paths.
+# Hostgraph cgroups, pending rollback markers, what a `try` can leave (its
+# armed marker, its watcher's unit, the backstop running), test safety nets
+# armed for the next boot, leftover test paths.
 #
 # Lines matching a regex in fingerprint.ignore are dropped (each with a reason);
 # its "appear:" entries are applied by run.sh, which sees both fingerprints.
@@ -47,6 +48,12 @@ emit() {
     find /sys/fs/cgroup/hostgraph -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort
     echo "### pending rollbacks (markers left behind)"
     find /var/lib/hostgraph/pending -mindepth 1 2>/dev/null | LC_ALL=C sort
+    echo "### armed tries (markers left behind)"
+    find /var/lib/hostgraph/armed -mindepth 1 2>/dev/null | LC_ALL=C sort
+    echo "### watchers of a try: every loaded unit, load active sub"
+    systemctl list-units --all --plain --no-legend --no-pager 'hostgraph-try-*' 2>/dev/null | awk '{print $1, $2, $3, $4}' | LC_ALL=C sort
+    echo "### the backstop of a try"
+    for u in hostgraph-try.timer hostgraph-try.service; do echo "$u $(systemctl is-active "$u" 2>/dev/null)"; done
     echo "### the boot unit's own binary"
     sha256sum /var/lib/hostgraph/bin/hostgraph 2>/dev/null | cut -d' ' -f1
     echo "### test safety nets armed for the next boot (test/e2e/bootheal.sh)"

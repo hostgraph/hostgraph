@@ -4874,6 +4874,25 @@ had anything armed or pending, nor a failed unit. Not run at this commit:
 `CRASH_TO=1` and `CRASH_MAXCOPY` (last at dc28793, before the last changes
 to `src/`).
 
+### The leak check sees what a `try` leaves (phase 3, "Done when (3a)")
+
+`test/e2e/fingerprint.sh` lists what is in `/var/lib/hostgraph/armed`, every
+loaded `hostgraph-try-*` unit with its state, and whether
+`hostgraph-try.timer` and `.service` are active. Shown to fail, 2026-12-24 on
+hg-deb13, through `run.sh` with one throwaway scenario each (not in the
+repository), each removed before the next; the runner's exit was 1 each time,
+and 0 with nothing planted, before and after:
+
+| Planted | Line in the LEAK report |
+|---|---|
+| a marker | `+/var/lib/hostgraph/armed/20261224T000000.000Z-ffffff` |
+| a transient unit that failed | `+hostgraph-try-ffffff.service loaded failed failed` |
+| the timer, started | `-hostgraph-try.timer inactive`, `+hostgraph-try.timer active` |
+
+It compares the start and the end of a suite, so it does not name the
+scenario. A timer left with nothing armed stops itself at its next run, 30 s
+later (`src/try/backstop.zig`): it is seen only when left in the last 30 s.
+
 ### What `try` costs over `trace` (phase 3, "Done when (3a)")
 
 2026-12-24, binary of 6d86062, state dir on ext4, medians. `CMD` is `true`
