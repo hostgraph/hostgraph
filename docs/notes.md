@@ -4852,8 +4852,53 @@ instead of `systemctl reboot`, the net firing while a boot rollback runs.
 Skipped: `file-setattr` and `xattrat` (no such call in the kernel),
 `landlock` on 5.15 (ABI 1). At 11ef423 `rb-own-files` and
 `rb-marker-unchanged` were red (hg-sandbox, hg-u24 on both kernels): they
-looked for a message whose words had changed. The crash test was not run
-at 6d86062.
+looked for a message whose words had changed.
+
+### The crash test at 6d86062 (phase 3, "Done when (3a)")
+
+2026-12-24, 16:30-18:58 UTC, `test/crash/rollback-crash.sh all 5 3`: per
+target the 13 failpoints, 5 random crashes, 3 without the binary and
+step 7's 17 modes (12 of a `try`, one of them without the binary, and 5 of
+the boot parts). Every crash is `sysrq b`:
+
+| Target | Crashes | Failed | Tree identical | Finished by the binary / by `rollback.sh` | Random crash missed the rollback |
+|---|---|---|---|---|---|
+| hg-sandbox 7.0 | 38 | 0 | 38 | 34 / 4 | 0 |
+| hg-u24 6.8 | 38 | 0 | 38 | 34 / 4 | 0 |
+| hg-u24@5.15 | 40 | 0 | 40 | 36 / 4 | 2 |
+| hg-deb13 6.12 | 40 | 0 | 40 | 36 / 4 | 2 |
+
+156 crashes. A random crash that misses the rollback (it came before its
+marker or after its end) is followed by one more. After the run no machine
+had anything armed or pending, nor a failed unit. Not run at this commit:
+`CRASH_TO=1` and `CRASH_MAXCOPY` (last at dc28793, before the last changes
+to `src/`).
+
+### What `try` costs over `trace` (phase 3, "Done when (3a)")
+
+2026-12-24, binary of 6d86062, state dir on ext4, medians. `CMD` is `true`
+(15 runs; 4 with the default checks), then `cp -a /usr/share/zoneinfo`
+(about 510 files, 5 runs). Not measured on 5.15. The script was a throwaway,
+not in the repository.
+
+| | hg-sandbox 7.0 | hg-u24 6.8 | hg-deb13 6.12 |
+|---|---|---|---|
+| `trace -- true` | 251 ms | 269 ms | 227 ms |
+| `try --checks none` | 463 ms (+211) | 469 ms (+200) | 409 ms (+181) |
+| `try --checks units` | 512 ms (+261) | 524 ms (+255) | 424 ms (+197) |
+| `try`, default checks | 572 ms (+321) | 553 ms (+284) | 514 ms (+286) |
+| `trace -- cp` | 429 ms | 389 ms | 343 ms |
+| `try --checks units -- cp` | 670 ms (+241) | 671 ms (+282) | 613 ms (+270) |
+| of it: `armed` record to the watcher's | 102 ms | 95 ms | 110 ms |
+| `confirm`, default checks | 327 ms | 321 ms | 372 ms |
+
+- The cost is one at the start, 0.2 to 0.3 s, not one per event: a
+  workload of 510 files pays the same. About half is the wait for the
+  watcher (`systemd-run`, its first record).
+- Checks: `ssh` 32 to 55 ms per run, `units` 23 to 29 ms before the
+  session, under 1 ms after it.
+- The watcher while nothing happens: 56 to 66 ms of CPU in 29 s (0.2 % of
+  one CPU), 0.5 MB of memory, at most 2.1 MB.
 
 ### The runs that close step 7 (phase 3)
 

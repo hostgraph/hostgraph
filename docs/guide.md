@@ -448,6 +448,10 @@ of 3–5 runs). Rolling that install back took 2.6–3.0 s on Ubuntu, and 10.9 s
 apache2 pulls in 14 packages and the rollback waits on one filesystem
 barrier per removed directory (to be batched).
 
+`try` adds 0.2–0.3 s at the start, whatever the command does, and its
+watcher uses 0.2% of one CPU and about 0.5 MB while it waits **(next
+release)**.
+
 ## FAQ
 
 **I have btrfs/ZFS/LVM snapshots.** Keep them. A snapshot rolls back the

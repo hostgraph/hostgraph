@@ -2,8 +2,8 @@
 
 ## Phase
 
-Phase 3: steps 1–7 are done and accepted. Step 8 (the 3a Goal) is done on
-all four targets. Then: the short crash test, step 9, "Done when (3a)".
+Phase 3, part 3a (`try`, `confirm`): built, tested and documented, steps 1–9.
+"Done when (3a)" has one open point, the leak check (Next).
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -53,11 +53,18 @@ where it is. This clone has no remote: never add one or push.
 - A rollback goes on from an incomplete one straight to its target
   (`src/rollback/from.zig`, `from.jsonl`; `docs/rollback.md` -> Chains;
   `rb-incomplete`, `rb-incomplete-sh`).
-- Verified on all four targets (`docs/notes.md`): the whole matrix with the
-  present `src/`, no red scenario. The crash test (step 7 in full, 223
-  crashes; `CRASH_TO=1` and `CRASH_MAXCOPY=1048576`, 256) before the last
-  changes to `src/`, none failed. The unit tests at every commit.
-- **The 3a Goal over a real SSH connection, on all four targets**: expire,
+- Verified on all four targets with the present `src/` (`docs/notes.md`):
+  the whole matrix, no red scenario; the crash test, short, with all of
+  step 7's modes, 156 crashes, none failed. `CRASH_TO=1` and
+  `CRASH_MAXCOPY=1048576` (256 crashes, none failed) are from before the
+  last changes to `src/`. The unit tests at every commit.
+- `try` costs 0.2 to 0.3 s more than `trace`, once, at the start
+  (`docs/notes.md`; not measured on 5.15).
+- The docs of 3a: `docs/try.md` (its disarming by hand run as written),
+  `docs/events.md` -> The record of a `try`, README and guide with real
+  output; what v0.1.0-alpha.1 lacks is marked "(next release)" in the guide.
+- **The 3a Goal over a real SSH connection, on all four targets** (hg-deb13
+  before the last changes to `src/`): expire,
   confirm, reboot, silent, each OK without its safety net; the `ssh` check
   and a confirm on a kernel without IPv6; the net alone at a real boot, also
   with both its stages at once (`docs/notes.md` -> Step 8;
@@ -68,6 +75,9 @@ where it is. This clone has no remote: never add one or push.
 Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
+- The leak check sees no armed marker, transient `hostgraph-try-*` unit or
+  running `hostgraph-try.timer` a scenario leaves; a watcher that still
+  runs fails its scenario by name.
 - `rollback --dry-run` names no restart ("decided after the files");
   `--no-units` lists them without doing them (3b, step 16a).
 - Somebody else's edit, made while the session's command runs, to an
@@ -94,15 +104,15 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-The crash test has not run since the last changes to `src/` (how a rollback
-goes on without `end_state`). Never run: the net healing a real lockout.
+Nothing. Never run: the net healing a real lockout; a power cycle instead of
+`systemctl reboot`; the net firing while a boot rollback runs.
 
 ## Next
 
-1. The crash test, short (13 failpoints, 5 random, 3 without the binary),
-   "Done when (3a)": the cost of `try` over `trace`, the disarm by hand of
-   `docs/try.md` on a machine, the leak check's gap (Known gaps); then
-   part 3b. Step 9 (docs for 3a) is written.
+1. With the maintainer's OK: the leak check covers
+   `/var/lib/hostgraph/armed`, the `hostgraph-try-*` units and the timer
+   (`test/e2e/fingerprint.sh`), then `test/remote.sh all`. That closes 3a.
+2. Part 3b (`docs/phases/phase-3.md`): `blame` and the deferred work.
 
 A new finding is fixed only if it overwrites somebody's data, loses an
 original without saying so, or stops the automatic rollback; anything else
@@ -110,6 +120,10 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
+- The leak check's three lines (Next 1).
+- Invariant 1's clause in `CLAUDE.md`: "the armed marker is durable before
+  the session's first change, and the command starts only after the watcher
+  has answered" (D14). The code does it; the text is not in the invariant.
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.
