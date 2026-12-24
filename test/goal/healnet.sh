@@ -7,18 +7,21 @@
 #   hg-goal-net-reboot  at AT + GAP: the same, then a reboot, once
 # Persistent=true: an AT that passed while the machine was down or booting
 # fires as soon as timers run, both at once if both have passed. After
-# hostgraph-recover.service (bounded by its own start timeout), never in the
-# middle of the boot rollback: the late part has no timeout, so it is not in
-# After= but waited for up to 2 min, by both. One lock: the stages never
-# work at the same time, and once the reboot stage has begun, the first one
-# does nothing. Every wait ends: the reboot stage goes on whatever the first
-# one does (after 150 s it kills it).
+# hostgraph-recover.service (the early part of the boot rollback, bounded by
+# its own start timeout); the late part is not waited for: the last resort
+# does not depend on what it protects against, and a rollback cut short by
+# the reboot goes on at the next boot. One lock: the stages never work at
+# the same time, and once the reboot stage has begun, the first one does
+# nothing. The reboot stage goes on whatever the first one does (after 150 s
+# it kills it).
 # A net that fired leaves W/fired: the run counts as failed.
 #
 #   sh healnet.sh arm W AT [GAP]  # W: a new directory on disk; AT: epoch
 #                               # seconds; GAP: seconds between the stages (300)
 #   sh healnet.sh fired W       # exit 0 and the times if it fired
-#   sh healnet.sh disarm W      # units, stamps and W gone
+#   sh healnet.sh disarm W      # units, stamps and W gone, under the same lock
+#                               # (not got in 150 s: exit 1, all left as it is);
+#                               # a stage that waited for it then does nothing
 set -eu
 D=/etc/systemd/system
 N=hg-goal-net
@@ -42,14 +45,15 @@ arm)
 # that fails ends the shell: none here may, on a disk full or read-only.)
 (: >> $W/heal.log) 2> /dev/null && exec >> $W/heal.log 2>&1
 echo "\$(date -u +%FT%TZ) \$1" | tee -a $W/fired
-up() { cut -d. -f1 /proc/uptime; }
-end=\$((\$(up) + 120))
-while [ "\$(timeout 5 systemctl show --value -p ActiveState hostgraph-recover-late.service)" = activating ] && [ "\$(up)" -lt \$end ]; do sleep 1; done
+[ -e $W/lock ] || exit 0
 exec 9< $W/lock
 if [ "\$1" = heal ]; then
-    flock -w 150 9 && [ ! -e $W/rebooting ] || { echo "\$(date -u +%FT%TZ) heal: nothing done: the reboot stage has begun"; exit 0; }
+    flock -w 150 9 && [ ! -e $W/rebooting ] || { echo "\$(date -u +%FT%TZ) heal: nothing done: the reboot stage has begun, or a disarm"; exit 0; }
 else
     flock -w 150 9 || timeout 10 systemctl kill -s KILL $N.service
+fi
+[ -d $W/etc-ufw ] || { echo "\$(date -u +%FT%TZ) \$1: nothing done: no saved state (disarmed)"; exit 0; }
+if [ "\$1" = reboot ]; then
     # Once: the next boot has no net left that could reboot again.
     touch $W/rebooting
     rm -f $D/timers.target.wants/$N.timer $D/timers.target.wants/$N-reboot.timer $D/$N.timer $D/$N-reboot.timer
@@ -80,8 +84,8 @@ After=hostgraph-recover.service
 
 [Service]
 Type=oneshot
-# Longer than all waits and command timeouts of heal.sh together (555 s).
-TimeoutStartSec=900
+# Longer than the lock's wait and all command timeouts of heal.sh (430 s).
+TimeoutStartSec=600
 ExecStart=/bin/sh $W/heal.sh $what
 EOS
         cat > $D/$u.timer <<EOS
@@ -113,11 +117,16 @@ EOS
     ;;
 fired) [ -s "$W/fired" ] && cat "$W/fired" ;;
 disarm)
+    if [ -e "$W/lock" ]; then
+        exec 9< "$W/lock"
+        flock -w 150 9 || { echo "healnet: not disarmed, nothing changed: a stage of the net has been at work for 150 s" >&2; exit 1; }
+    fi
     systemctl disable --quiet --now $N.timer $N-reboot.timer 2> /dev/null || true
     for u in $N $N-reboot; do rm -f $D/$u.timer $D/$u.service /var/lib/systemd/timers/stamp-$u.timer; done
     systemctl daemon-reload
-    case $W in /var/tmp/hg-goal-try) rm -rf /var/tmp/hg-goal-try ;; esac
+    # By one rename: a stage that waits for the lock finds all of it or nothing.
+    case $W in /var/tmp/hg-goal-try) [ ! -e "$W" ] || { rm -rf /var/tmp/hg-goal-try.gone; mv /var/tmp/hg-goal-try /var/tmp/hg-goal-try.gone; rm -rf /var/tmp/hg-goal-try.gone; } ;; esac
     sync
     ;;
-*) echo "usage: healnet.sh arm W AT | fired W | disarm W" >&2; exit 2 ;;
+*) echo "usage: healnet.sh arm W AT [GAP] | fired W | disarm W" >&2; exit 2 ;;
 esac

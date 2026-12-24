@@ -59,7 +59,7 @@ where it is. This clone has no remote: never add one or push.
   changes to `src/`, none failed. The unit tests at every commit.
 - **The 3a Goal over a real SSH connection, on hg-deb13**: expire, confirm,
   reboot, silent, each OK without its safety net; the net alone at a real
-  boot, also with both its stages at once, five times (`docs/notes.md` -> Step 8; `docs/phases/step-8-transcript.txt`).
+  boot, also with both its stages at once (`docs/notes.md` -> Step 8; `docs/phases/step-8-transcript.txt`).
 
 ## Does not work
 
@@ -95,20 +95,19 @@ Limits; `docs/try.md` -> Limits.
 ## Half-done
 
 The crash test has not run since the last changes to `src/` (how a rollback
-goes on without `end_state`). Open: three faults of
-`test/goal/healnet.sh`, found by reading (Known gaps). Never run: step 8 on hg-sandbox
-and hg-u24 (6.8, 5.15), the no-IPv6 boot, the net healing a real lockout.
+goes on without `end_state`). Never run: step 8 on hg-sandbox and hg-u24
+(6.8, 5.15), the no-IPv6 boot, the net healing a real lockout.
 
 ## Next
 
-1. The net's open faults, before any run that cuts SSH.
-2. Step 8 on hg-sandbox and hg-u24 (both kernels), only with the
+1. Step 8 on hg-sandbox and hg-u24 (both kernels), only with the
    maintainer's own go, one per run and machine, at a time they name:
    `test/goal/try-lockout.sh`, its net `test/goal/healnet.sh`. What each run
    cuts and what brings SSH back: `docs/phases/phase-3.md` -> step 8, The
    scripts. The no-IPv6 boot (`test/goal/noipv6.sh hg-u24 show` prints the
    diff of grub.cfg) has a go of its own.
-3. Step 9 (docs for 3a), then part 3b.
+2. The crash test, short (13 failpoints, 5 random, 3 without the binary),
+   step 9 (docs for 3a), "Done when (3a)"; then part 3b.
 
 A new finding is fixed only if it overwrites somebody's data, loses an
 original without saying so, or stops the automatic rollback; anything else

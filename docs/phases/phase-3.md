@@ -1267,13 +1267,18 @@ two changes:
   unit and timer: a unit file in `/etc/systemd/system`, installed
   outside and before the session, `OnCalendar=` at the absolute deadline
   plus the margin with `Persistent=true`, ordered after
-  `hostgraph-recover.service` so that it never races the boot rollback.
+  `hostgraph-recover.service` so that it never races the early part of
+  the boot rollback.
   It is removed after the run.
 - Its two stages may start at once (a boot after both times). One lock:
   they never work at the same time, and once the second has begun the first
-  does nothing. Both wait for the late boot part, 2 min at most; the second
-  goes on whatever the first one does. The gap between them is a parameter
-  of `arm` (300 s; the test of both at once uses 2 s).
+  does nothing; the second goes on whatever the first one does. Neither
+  waits for the late boot part: the last resort must not depend on the
+  product it protects against, and a rollback its reboot cuts short goes on
+  at the next boot (step 7). `disarm` takes the same lock before it stops or
+  removes anything (not got in 150 s: refused, all left as it is); a stage
+  that then finds no saved state does nothing. The gap between the stages
+  is a parameter of `arm` (300 s; the test of both at once uses 2 s).
 - A hang of `hostgraph-recover.service` itself. Every timer waits for
   `sysinit.target`, which waits for that unit. With step 5's start
   timeout in the product, the hang only delays the boot by that

@@ -4771,6 +4771,14 @@ Before them, with SSH never cut:
 - `REHEARSAL=1`, the same four runs: OK, the net did not fire. `reboot`: SSH
   back in the second boot, 28 s after the command. `silent`: with no cut the
   loss is the idle limit.
+- The net without its wait for the late boot part, `disarm` under the lock
+  (2026-12-24, hg-deb13, SSH allowed): three reboots with both stages at
+  once: exactly one extra reboot each, `/etc/ufw`, `/etc/default/ufw`, the
+  rules and the nine kernel parameters as before, no timer left, SSH back
+  for good after 21 to 22 s. One disarm that had the lock (its `systemctl`
+  slowed down) while both stages waited for it: exit 0; both stages then
+  ended without doing anything: the same boot, ufw still active with its
+  rules, nothing left. Output: part 5 of the transcript.
 - The net's two stages at once, five reboots of hg-deb13 (script at
   11ef423, gap 2 s, both times passing during the boot, ufw enabled with
   22/tcp allowed, SSH never cut): both stages started in the same second
@@ -4879,17 +4887,8 @@ below); open:
   the same rollback went without it; if that file is bad or has no end in
   it, a person is needed (exit 2). Measured: what somebody changed since is
   skipped, not overwritten.
-- `test/goal/healnet.sh`, found by reading, not reproduced; to be settled
-  before the next run that cuts SSH:
-  - The wait for the late boot part ends when `systemctl show` gives no
-    answer within 5 s, as if that part were done: on a busy boot the second
-    stage could reboot in the middle of it.
-  - systemd stamps a persistent timer when it fires. A reboot or a power
-    cycle while the stages wait (up to 120 s, the second up to 150 s more)
-    uses both up: the next boot has no net.
-  - `disarm` stops the timers, not a stage that already runs: one that waits
-    for the lock goes on without its saved files, empties the live rules and
-    reboots.
+- `test/goal/healnet.sh`: systemd stamps a persistent timer when it fires, so
+  a power cycle in the seconds a stage works uses that stage up.
 
 - Links on the way: a symbolic link that leads to `/proc/self/...` (a log
   file linked to `/dev/stdout`) is resolved with the supervisor's own

@@ -1033,3 +1033,87 @@ SSH works; Status: active; -P INPUT DROP
   -1 a0e8f894d39d45109d994bb278dd8584 Thu 2026-12-24 00:13:58 UTC Thu 2026-12-24 00:14:03 UTC
    0 ae942e29e3c547d2ba9d376bdebec249 Thu 2026-12-24 00:14:10 UTC Thu 2026-12-24 00:15:11 UTC
 00:15:11  five of five
+
+========================================================================
+5. The net without its wait, disarm under the lock: three reboots, one disarm (SSH allowed)
+========================================================================
+9
+11:42:12  == 1
+safety net: hg-goal-net.timer at 11:46:18 UTC
+safety net: hg-goal-net-reboot.timer at 11:46:20 UTC
+SSH works; Status: active; -P INPUT DROP
+11:46:14.575614049 reboot
+11:46:35  boot 35e5d129-515c-4270-8a2b-b8982a227490 (SSH after 21 s)
+2026-12-24T11:46:24Z heal
+2026-12-24T11:46:24Z reboot
+2026-12-24T11:46:24Z reboot done
+2026-12-24T11:46:24Z heal: nothing done: the reboot stage has begun, or a disarm
+11:47:30  boots since the reboot command: 2 (want 2: ours and one more)
+11:47:31  files, rules, kernel parameters: as before
+11:47:31  timers of the net, their files: 0 0 
+11:47:32  disarmed, nothing left
+11:47:32  == 2
+safety net: hg-goal-net.timer at 11:51:37 UTC
+safety net: hg-goal-net-reboot.timer at 11:51:39 UTC
+SSH works; Status: active; -P INPUT DROP
+11:51:33.653143388 reboot
+11:51:55  boot 5dd3d229-35d9-4d11-bb3a-f9f698a86218 (SSH after 22 s)
+2026-12-24T11:51:43Z reboot
+2026-12-24T11:51:43Z heal
+2026-12-24T11:51:43Z reboot done
+2026-12-24T11:51:43Z heal: nothing done: the reboot stage has begun, or a disarm
+11:52:50  boots since the reboot command: 2 (want 2: ours and one more)
+11:52:51  files, rules, kernel parameters: as before
+11:52:51  timers of the net, their files: 0 0 
+11:52:52  disarmed, nothing left
+11:52:52  == 3
+safety net: hg-goal-net.timer at 11:56:57 UTC
+safety net: hg-goal-net-reboot.timer at 11:56:59 UTC
+SSH works; Status: active; -P INPUT DROP
+11:56:53.314494489 reboot
+11:57:14  boot ee866d80-d146-4893-a7ba-9bc5bf68bae1 (SSH after 21 s)
+2026-12-24T11:57:03Z reboot
+2026-12-24T11:57:03Z heal
+2026-12-24T11:57:03Z heal done
+2026-12-24T11:57:03Z reboot done
+11:58:09  boots since the reboot command: 2 (want 2: ours and one more)
+11:58:10  files, rules, kernel parameters: as before
+11:58:10  timers of the net, their files: 0 0 
+11:58:10  disarmed, nothing left
+  -6 ae942e29e3c547d2ba9d376bdebec249 Thu 2026-12-24 00:14:10 UTC Thu 2026-12-24 11:46:15 UTC
+  -5 449f932f889249f1aa2dbe3b48371ef7 Thu 2026-12-24 11:46:21 UTC Thu 2026-12-24 11:46:25 UTC
+  -4 35e5d129515c42708a2bb8982a227490 Thu 2026-12-24 11:46:32 UTC Thu 2026-12-24 11:51:34 UTC
+  -3 c9d8b486320e4666a0907e93af9160dc Thu 2026-12-24 11:51:39 UTC Thu 2026-12-24 11:51:44 UTC
+  -2 5dd3d22935d94d11bb3af9f698a86218 Thu 2026-12-24 11:51:49 UTC Thu 2026-12-24 11:56:53 UTC
+  -1 711e67fb83b341e0a6af615ceb392a26 Thu 2026-12-24 11:56:59 UTC Thu 2026-12-24 11:57:04 UTC
+   0 ee866d80d1464893a7ba9bc5bf68bae1 Thu 2026-12-24 11:57:10 UTC Thu 2026-12-24 11:58:11 UTC
+11:58:11  three of three
+
+11:58:11  == a disarm while both stages wait for the lock
+safety net: hg-goal-net.timer at 12:02:17 UTC
+safety net: hg-goal-net-reboot.timer at 12:02:19 UTC
+# Warning: table ip filter is managed by iptables-nft, do not touch!
+# Warning: table ip6 filter is managed by iptables-nft, do not touch!
+12:02:21
+activating
+
+activating
+waiting for the lock: 3
+2026-12-24T12:02:17Z heal
+2026-12-24T12:02:19Z reboot
+12:02:12 disarm starts
+disarm: exit 0, 12:02:23
+12:03:09  the same boot, 45 s later
+Starting hg-goal-net.service - Hostgraph 3a Goal: safety net (heal)...
+Starting hg-goal-net-reboot.service - Hostgraph 3a Goal: safety net (reboot)...
+hg-goal-net.service: Deactivated successfully.
+Started hg-goal-net.service.
+hg-goal-net-reboot.service: Deactivated successfully.
+Started hg-goal-net-reboot.service.
+end
+# Warning: table ip filter is managed by iptables-nft, do not touch!
+# Warning: table ip6 filter is managed by iptables-nft, do not touch!
+12:03:10  ufw active, its files, the rules, kernel parameters: as before the disarm
+2026-12-24T12:03:10Z heal
+2026-12-24T12:03:10Z heal done
+12:03:11  put back: as before the test
