@@ -4740,9 +4740,9 @@ units and network objects (set aside as before: 15 directories' times
 without a `final`), with at most one reboot asked for. Not run:
 `CRASH_STEP7`'s modes with `CRASH_MAXCOPY`.
 
-### Step 8: the 3a Goal on hg-deb13
+### Step 8: the 3a Goal on all four targets
 
-At dc28793, 2026-12-23 22:01-23:02 UTC (24 December, 00:01-01:02 Helsinki).
+**hg-deb13.** At dc28793, 2026-12-23 22:01-23:02 UTC (24 December, 00:01-01:02 Helsinki).
 Raw output: `docs/phases/step-8-transcript.txt`. All four runs of
 `test/goal/try-lockout.sh` ended OK, the net fired in none:
 
@@ -4794,9 +4794,48 @@ Before them, with SSH never cut:
   before. The second stage rebooted once, at AT + 5 min; no other boot in the
   10 min after it, no timer left; after `disarm` no unit, stamp or directory.
 
+**hg-sandbox, hg-u24 on 6.8 and on 5.15.** The binary of 6d86062 (sha256
+`c36e822dff0f782b...`), the scripts at 54c38be, 2026-12-24 15:45-16:29 UTC
+(17:45-18:29 Helsinki). All twelve runs of `test/goal/try-lockout.sh` ended
+OK, the net fired in none, the nine kernel parameters of
+`/etc/ufw/sysctl.conf` were as before after each. Raw output: part 6 of the
+transcript.
+
+| Target | Run | SSH was cut | The rollback's first change | What brought SSH back |
+|---|---|---|---|---|
+| hg-sandbox (7.0) | expire | 187 s | 0.21 s after the deadline | the `try`'s watcher |
+| | confirm | not | none by itself; by hand 86 s past the deadline | - |
+| | reboot | 42 s, the reboots included | the first boot, 7.3 s after its kernel started (2 min 42 s before the deadline) | the boot units, in the second boot |
+| | silent | 276 s | 0.06 s after the deadline (the session's processes), the firewall 0.38 s | the `try`'s watcher |
+| hg-u24 (6.8) | expire | 186 s | 0.22 s after the deadline | the `try`'s watcher |
+| | confirm | not | none by itself; by hand 86 s past the deadline | - |
+| | reboot | 39 s, the reboots included | the first boot, 5.7 s after its kernel started (2 min 44 s before the deadline) | the boot units, in the second boot |
+| | silent | 276 s | 0.06 s after the deadline, the firewall 0.36 s | the `try`'s watcher |
+| hg-u24@5.15 | expire | 187 s | 0.18 s after the deadline | the `try`'s watcher |
+| | confirm | not | none by itself; by hand 86 s past the deadline | - |
+| | reboot | 47 s, the reboots included | the first boot, 7.1 s after its kernel started (2 min 42 s before the deadline) | the boot units, in the second boot |
+| | silent | 274 s | 0.07 s after the deadline, the firewall 0.33 s | the `try`'s watcher |
+
+- `silent`: the loss was seen by unacknowledged output each time, 93.3 to
+  93.5 s after the last acknowledgement.
+- `reboot`: the rollback asked for one reboot, before sshd started; the
+  second boot changed nothing. The kernel's start is the journal's
+  wall clock less its monotonic time at `recover`'s first line.
+- On 5.15, `REHEARSAL=1` with `reboot` came first (OK, nothing cut): the
+  guard (`test/crash/node.sh guard`) kept every boot of it and of the real
+  run on 5.15.
+
+**The no-IPv6 boot** (Q3; hg-u24, 6.8.0-151, 2026-12-24 16:13 UTC, same
+binary): one GRUB entry with `ipv6.disable=1`, booted once, back after 16 s.
+No `/proc/net/if_inet6`; `ssh.service` and `ssh.socket` active,
+`ssh.socket` listens on `0.0.0.0:22` alone. A `try` with the `ssh` check:
+passed before the session, at the clock's start (banner included) and at
+`confirm`; every record says "no IPv6 in this kernel: IPv6 listeners not
+checked"; confirmed from a new login, then rolled back by hand. The entry
+removed, `grub.cfg` equal to the copy, the next boot has IPv6.
+
 Not shown by any of it: the net healing a real lockout, a power cycle
 instead of `systemctl reboot`, the net firing while a boot rollback runs.
-Not run: hg-sandbox, hg-u24 (6.8 and 5.15), the no-IPv6 boot.
 
 ### The matrix at 6d86062 (phase 3, after step 8 on hg-deb13)
 

@@ -1117,3 +1117,1461 @@ end
 2026-12-24T12:03:10Z heal
 2026-12-24T12:03:10Z heal done
 12:03:11  put back: as before the test
+
+========================================================================
+6. The other three targets and the no-IPv6 boot, 2026-12-24 (binary of 6d86062, scripts at 54c38be)
+========================================================================
+Each run: GO="TARGET RUN" test/goal/try-lockout.sh TARGET RUN; after it the
+nine kernel parameters of /etc/ufw/sysctl.conf compared with their values
+before it (no difference in any run), and the rollback's first changes from
+its event log. Not quoted: the comment of the provider's ufw rule.
+The nine, before the first run and after the last one, on both machines:
+net.ipv4.conf.all.accept_redirects = 1
+net.ipv4.conf.default.accept_redirects = 1
+net.ipv6.conf.all.accept_redirects = 1
+net.ipv6.conf.default.accept_redirects = 1
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+net.ipv4.icmp_echo_ignore_all = 0
+net.ipv4.conf.all.log_martians = 0
+net.ipv4.conf.default.log_martians = 0
+
+15:45:43  == hg-sandbox: expire
+kernel 7.0.0-38-generic; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 c36e822dff0f782b
+ufw allow 22/tcp comment '...'
+boot fededda9-b53d-4ab7-b759-16506886dfc5
+safety net: hg-goal-net.timer at 15:54:44 UTC
+safety net: hg-goal-net-reboot.timer at 15:59:44 UTC
+15:45:46  == first connection: hostgraph try --confirm 3m
+15:45:48  == in the session: ufw delete allow 22/tcp && ufw default deny incoming && ufw --force enable    # no rule for SSH
+15:45:54  == a new connection from the driver (must fail)
+15:45:59    [ok] refused: ssh: connect to host ADDRESS port 22: Connection timed out
+15:48:55    SSH works (187 s after the command)
+15:48:55  == SSH was cut for about 187 s
+15:48:55  == the machine now
+the firewall's files are as before
+Status: inactive
+nft ruleset as before
+the safety net did not fire
+kernel 7.0.0-38-generic
+kind=expired
+ts=2026-12-24T15:48:53.933Z
+by=watcher
+pid=429645
+start_ticks=6617149
+boot=fededda9-b53d-4ab7-b759-16506886dfc5
+{"v":1,"seq":0,"ts":"2026-12-24T15:45:47.016Z","type":"armed","confirm_ms":180000,"idle_ms":1800000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":66171406197571,"tty":"/dev/pts/0","unit":"hostgraph-try-5844fc.service","login":{"pid":429560,"start_ticks":6617027,"inode":1571107,"peer":"ADDRESS port 37286"}}
+{"v":1,"seq":3,"ts":"2026-12-24T15:45:47.126Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
+{"v":1,"seq":4,"ts":"2026-12-24T15:45:47.130Z","type":"watcher","pid":429645,"n":0}
+{"v":1,"seq":5,"ts":"2026-12-24T15:45:53.932Z","type":"root_exit","boot_ns":66178321697700,"status":0}
+{"v":1,"seq":6,"ts":"2026-12-24T15:45:53.936Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
+{"v":1,"seq":7,"ts":"2026-12-24T15:45:53.946Z","type":"clock","source":"exit","start_boot_ns":66178321697700,"deadline_boot_ns":66358321697700,"now_boot_ns":66178321773981}
+{"v":1,"seq":32,"ts":"2026-12-24T15:47:53.933Z","type":"warned","deadline_boot_ns":66358321697700}
+{"v":1,"seq":45,"ts":"2026-12-24T15:48:53.940Z","type":"expired"}
+{"v":1,"seq":46,"ts":"2026-12-24T15:48:54.820Z","type":"rolled_back","exit_code":0}
+ID      STARTED               USER  KIND     STATUS                STEPS CHANGES
+47ca93  2026-12-24 15:48 UTC  root  rollback finished                  7      12  rollback 5844fc
+5844fc  2026-12-24 15:45 UTC  root  try      rolled back (expired)     2      17
+7322f1  2026-12-18 21:36 UTC  root  rollback finished                  3       4  rollback 0b96c8
+0b96c8  2026-12-18 21:36 UTC  root  shell    rolled back               2       4
+04bb4b  2026-12-18 16:31 UTC  root  rollback finished                  7      12  rollback 4b68da
+session  20261224T154546.996Z-5844fc  try, finished (exit), status 0
+user     root
+host     hg-sandbox, Ubuntu 26.04.1 LTS, kernel 7.0.0-38-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-24 15:45:47 UTC, ran 7.0s
+changes  17 paths in 2 steps, 15 originals saved
+network  71 objects changed by the session
+lines    counted against the files now (edited later: changed after the session)
+
+network (rolled back with the session)
+  firewall ip filter: added table, chain INPUT, chain FORWARD (+33)  (step 1)
+  firewall ip6 filter: added table, chain INPUT, chain FORWARD (+32)  (step 1)
+system
+  M  /etc/default/ufw  same lines
+  M  /etc/ufw/after.rules  same lines
+  M  /etc/ufw/after6.rules  same lines
+  M  /etc/ufw/ufw.conf  same lines, edited later
+  M  /etc/ufw/user.rules  same lines, edited later
+  M  /etc/ufw/user6.rules  same lines, edited later
+  M  …/net/ipv4/conf/all/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/sys/net/ipv4/conf/all/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/ipv4/conf/default/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/net/ipv4/conf/default/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/sys/net/ipv4/icmp_echo_ignore_all  sysctl net.ipv4.ic…_ignore_all: 0 → 0
+  M  …/ipv4/icmp_echo_ignore_broadcasts  sysctl net.ipv4.ic…_broadcasts: 1 → 1
+  M  …/icmp_ignore_bogus_error_responses  sysctl net.ipv4.ic…r_responses: 1 → 1
+  M  …/net/ipv6/conf/all/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+  M  …/ipv6/conf/default/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+
+(hidden: 1 runtime, 1 shell-history; --all shows them)
++ new  M changed  - removed  R renamed  ! original not saved  x denied
+rolled back by 20261224T154854.028Z-47ca93 (hostgraph show 47ca93)
+try: expired (the deadline passed) at 2026-12-24T15:48:53.933Z by watcher
+15:48:56  == transcript of the first connection
+(login banner left out)
+root@hg-sandbox:~# PS1='G# ' HISTFILE=/dev/null; stty -echo; echo REA''DY
+READY
+G#
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try 5844fc: rolled back unless confirmed within 3m of the shell's exit or a lost connection (hostgraph confirm 5844fc, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (ADDRESS port 37286) and by unacked output
+hostgraph: try: idle limit 30m at the prompt
+hostgraph: session 20261224T154546.996Z-5844fc started (short id 5844fc).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
+[hgr 5844fc] root@hg-sandbox:~#
+Rules updated
+Rules updated (v6)
+Default incoming policy changed to 'deny'
+(be sure to update your rules accordingly)
+Firewall is active and enabled on system startup
+[hgr 5844fc] root@hg-sandbox:~#
+exit
+hostgraph: try 5844fc: confirm within 3m from a new SSH login (hostgraph confirm 5844fc), or it is rolled back
+hostgraph: session 5844fc ended: 2 steps with changes, 6 originals saved.
+hostgraph: see 'hostgraph show 5844fc --tree'.
+G#
+hostgraph: 5844fc is not confirmed: it rolls back in 59s (hostgraph confirm 5844fc, from a new SSH login)
+
+logout
+Connection to ADDRESS closed.
+15:48:57  == safety net disarmed
+15:48:57  3a Goal, hg-sandbox, expire: OK
+
+clock exit None 2026-12-24T15:45:53.946Z deadline 15:48:53.945924
+rollback 20261224T154854.028Z-47ca93 events 43
+  first: 2026-12-24T15:48:54.154Z exec netlink  208 ms after the deadline
+  first: 2026-12-24T15:48:54.162Z exec netlink  216 ms after the deadline
+  first: 2026-12-24T15:48:54.199Z sysctl /proc/sys/net/ipv4/conf/all/accept_redirects  253 ms after the deadline
+  last: 2026-12-24T15:48:54.732Z exec
+
+15:48:59  == hg-sandbox: confirm
+kernel 7.0.0-38-generic; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 c36e822dff0f782b
+ufw allow 22/tcp comment '...'
+boot fededda9-b53d-4ab7-b759-16506886dfc5
+safety net: hg-goal-net.timer at 15:58:00 UTC
+safety net: hg-goal-net-reboot.timer at 16:03:00 UTC
+15:49:03  == first connection: hostgraph try --confirm 3m
+15:49:05  == in the session: ufw allow 22/tcp && ufw default deny incoming && ufw --force enable
+15:49:11  == a new connection from the driver (must work)
+15:49:11    [ok] connected
+hostgraph: checks: ssh, units: passed.
+hostgraph: confirmed e47d5b (from ADDRESS, sshd-session pid 431428, newer than the last change: step 1, net at 15:49:05 UTC): it will not be rolled back
+15:49:12  == past the deadline: the state must stay
+ID      STARTED               USER  KIND     STATUS                STEPS CHANGES
+e47d5b  2026-12-24 15:49 UTC  root  try      finished (confirmed)      2      17
+47ca93  2026-12-24 15:48 UTC  root  rollback finished                  7      12  rollback 5844fc
+5844fc  2026-12-24 15:45 UTC  root  try      rolled back (expired)     2      17
+7322f1  2026-12-18 21:36 UTC  root  rollback finished                  3       4  rollback 0b96c8
+15:53:35    [ok] confirmed, not rolled back
+15:53:35    [ok] ufw is still active
+15:53:35  == the rollback by hand
+rolling back e47d5b (try, root, started 2026-12-24 15:49:03 UTC): 18 actions
+network: firewall ip filter: 36 objects as before the session
+network: firewall ip6 filter: 35 objects as before the session
+units: restarted ufw.service (/etc/default/ufw of its package ufw put back)
+sysctl: set net.ipv4.conf.all.accept_redirects back to 1 (set by the session)
+sysctl: set net.ipv4.conf.default.accept_redirects back to 1 (set by the session)
+sysctl: set net.ipv6.conf.all.accept_redirects back to 1 (set by the session)
+sysctl: set net.ipv6.conf.default.accept_redirects back to 1 (set by the session)
+rolled back e47d5b: 7 steps done, 0 already done, 0 skipped, 0 failed; 7 paths verified
+rollback transaction 20261224T155336.312Z-4d9295 (hostgraph show 4d9295)
+15:53:37  == the machine now
+the firewall's files are as before
+Status: inactive
+nft ruleset as before
+the safety net did not fire
+kernel 7.0.0-38-generic
+kind=confirmed
+ts=2026-12-24T15:49:11.817Z
+by=confirm
+pid=431471
+start_ticks=6637609
+boot=fededda9-b53d-4ab7-b759-16506886dfc5
+{"v":1,"seq":0,"ts":"2026-12-24T15:49:03.256Z","type":"armed","confirm_ms":180000,"idle_ms":1800000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":66367645828253,"tty":"/dev/pts/0","unit":"hostgraph-try-e47d5b.service","login":{"pid":431103,"start_ticks":6636653,"inode":1575856,"peer":"ADDRESS port 59998"}}
+{"v":1,"seq":3,"ts":"2026-12-24T15:49:03.368Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
+{"v":1,"seq":4,"ts":"2026-12-24T15:49:03.372Z","type":"watcher","pid":431188,"n":0}
+{"v":1,"seq":5,"ts":"2026-12-24T15:49:10.193Z","type":"root_exit","boot_ns":66374582768239,"status":0}
+{"v":1,"seq":6,"ts":"2026-12-24T15:49:10.197Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
+{"v":1,"seq":7,"ts":"2026-12-24T15:49:10.206Z","type":"clock","source":"exit","start_boot_ns":66374582768239,"deadline_boot_ns":66554582768239,"now_boot_ns":66374582850650}
+{"v":1,"seq":12,"ts":"2026-12-24T15:49:11.826Z","type":"confirmed","kind":"new","address":"ADDRESS","process":{"pid":431428,"comm":"sshd-session","start_boot_ns":66375860000000},"change":{"seq":409,"step":1,"op":"net","what":"","ts":"2026-12-24T15:49:05.879Z"},"ended_running":false,"uid":0}
+ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
+4d9295  2026-12-24 15:53 UTC  root  rollback finished                    7      12  rollback e47d5b
+e47d5b  2026-12-24 15:49 UTC  root  try      rolled back (confirmed)     2
+47ca93  2026-12-24 15:48 UTC  root  rollback finished                    7      12  rollback 5844fc
+5844fc  2026-12-24 15:45 UTC  root  try      rolled back (expired)       2
+7322f1  2026-12-18 21:36 UTC  root  rollback finished                    3       4  rollback 0b96c8
+session  20261224T154903.241Z-e47d5b  try, finished (exit), status 0
+user     root
+host     hg-sandbox, Ubuntu 26.04.1 LTS, kernel 7.0.0-38-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-24 15:49:03 UTC, ran 7.0s
+changes  17 paths in 2 steps, 15 originals saved
+network  71 objects changed by the session
+lines    counted against the files now (edited later: changed after the session)
+
+network (rolled back with the session)
+  firewall ip filter: added table, chain INPUT, chain FORWARD (+33)  (step 1)
+  firewall ip6 filter: added table, chain INPUT, chain FORWARD (+32)  (step 1)
+system
+  M  /etc/default/ufw  same lines
+  M  /etc/ufw/after.rules  same lines
+  M  /etc/ufw/after6.rules  same lines
+  M  /etc/ufw/ufw.conf  same lines, edited later
+  M  /etc/ufw/user.rules  same lines, edited later
+  M  /etc/ufw/user6.rules  same lines, edited later
+  M  …/net/ipv4/conf/all/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/sys/net/ipv4/conf/all/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/ipv4/conf/default/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/net/ipv4/conf/default/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/sys/net/ipv4/icmp_echo_ignore_all  sysctl net.ipv4.ic…_ignore_all: 0 → 0
+  M  …/ipv4/icmp_echo_ignore_broadcasts  sysctl net.ipv4.ic…_broadcasts: 1 → 1
+  M  …/icmp_ignore_bogus_error_responses  sysctl net.ipv4.ic…r_responses: 1 → 1
+  M  …/net/ipv6/conf/all/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+  M  …/ipv6/conf/default/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+
+(hidden: 1 runtime, 1 shell-history; --all shows them)
++ new  M changed  - removed  R renamed  ! original not saved  x denied
+rolled back by 20261224T155336.312Z-4d9295 (hostgraph show 4d9295)
+try: confirmed at 2026-12-24T15:49:11.817Z by confirm
+15:53:38  == transcript of the first connection
+(login banner left out)
+root@hg-sandbox:~# PS1='G# ' HISTFILE=/dev/null; stty -echo; echo REA''DY
+READY
+G#
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try e47d5b: rolled back unless confirmed within 3m of the shell's exit or a lost connection (hostgraph confirm e47d5b, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (ADDRESS port 59998) and by unacked output
+hostgraph: try: idle limit 30m at the prompt
+hostgraph: session 20261224T154903.241Z-e47d5b started (short id e47d5b).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
+[hgr e47d5b] root@hg-sandbox:~#
+Rules updated
+Rules updated (v6)
+Default incoming policy changed to 'deny'
+(be sure to update your rules accordingly)
+Firewall is active and enabled on system startup
+[hgr e47d5b] root@hg-sandbox:~#
+exit
+hostgraph: try e47d5b: confirm within 3m from a new SSH login (hostgraph confirm e47d5b), or it is rolled back
+hostgraph: session e47d5b ended: 2 steps with changes, 6 originals saved.
+hostgraph: see 'hostgraph show e47d5b --tree'.
+G#
+logout
+Connection to ADDRESS closed.
+15:53:39  == safety net disarmed
+15:53:39  3a Goal, hg-sandbox, confirm: OK
+
+clock exit None 2026-12-24T15:49:10.206Z deadline 15:52:10.205918
+rollback 20261224T155336.312Z-4d9295 events 43
+  first: 2026-12-24T15:53:36.437Z exec netlink  86231 ms after the deadline
+  first: 2026-12-24T15:53:36.445Z exec netlink  86239 ms after the deadline
+  first: 2026-12-24T15:53:36.495Z sysctl /proc/sys/net/ipv4/conf/all/accept_redirects  86289 ms after the deadline
+  last: 2026-12-24T15:53:37.062Z exec
+
+15:53:41  == hg-sandbox: reboot
+kernel 7.0.0-38-generic; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 c36e822dff0f782b
+ufw allow 22/tcp comment '...'
+boot fededda9-b53d-4ab7-b759-16506886dfc5
+safety net: hg-goal-net.timer at 16:02:42 UTC
+safety net: hg-goal-net-reboot.timer at 16:07:42 UTC
+15:53:45  == first connection: hostgraph try --confirm 3m
+15:53:47  == in the session: ufw delete allow 22/tcp && ufw default deny incoming && ufw --force enable    # no rule for SSH
+15:53:53  == a new connection from the driver (must fail)
+15:53:58    [ok] refused: ssh: connect to host ADDRESS port 22: Connection timed out
+15:53:58  == systemctl reboot over the first connection, inside the window
+15:54:29    SSH works (42 s after the command)
+15:54:29  == SSH was cut for about 42 s
+15:54:29  == the machine now
+the firewall's files are as before
+Status: inactive
+nft ruleset as before
+the safety net did not fire
+kernel 7.0.0-38-generic
+kind=expired
+ts=2026-12-24T15:54:10.353Z
+by=recover (boot)
+pid=667
+start_ticks=699
+boot=ca545aa0-d8e9-485b-81e3-3044ff758b5a
+{"v":1,"seq":0,"ts":"2026-12-24T15:53:45.199Z","type":"armed","confirm_ms":180000,"idle_ms":1800000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":66649588692394,"tty":"/dev/pts/0","unit":"hostgraph-try-ef104c.service","login":{"pid":432758,"start_ticks":6664847,"inode":1580844,"peer":"ADDRESS port 35008"}}
+{"v":1,"seq":3,"ts":"2026-12-24T15:53:45.307Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
+{"v":1,"seq":4,"ts":"2026-12-24T15:53:45.311Z","type":"watcher","pid":432843,"n":0}
+{"v":1,"seq":5,"ts":"2026-12-24T15:53:52.132Z","type":"root_exit","boot_ns":66656521769870,"status":0}
+{"v":1,"seq":6,"ts":"2026-12-24T15:53:52.136Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
+{"v":1,"seq":7,"ts":"2026-12-24T15:53:52.139Z","type":"clock","source":"exit","start_boot_ns":66656521769870,"deadline_boot_ns":66836521769870,"now_boot_ns":66656521833759}
+{"v":1,"seq":10,"ts":"2026-12-24T15:54:10.378Z","type":"expired","by":"recover (boot)","why":"armed in an earlier boot, not confirmed"}
+{"v":1,"seq":11,"ts":"2026-12-24T15:54:26.059Z","type":"rolled_back","exit_code":0,"by":"recover","rollback":"20261224T155410.382Z-3ddef5"}
+ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
+3ddef5  2026-12-24 15:54 UTC  root  rollback finished                    7       7  rollback ef104c
+ef104c  2026-12-24 15:53 UTC  root  try      rolled back (expired)       2
+4d9295  2026-12-24 15:53 UTC  root  rollback finished                    7      12  rollback e47d5b
+e47d5b  2026-12-24 15:49 UTC  root  try      rolled back (confirmed)     2
+47ca93  2026-12-24 15:48 UTC  root  rollback finished                    7      12  rollback 5844fc
+session  20261224T155345.185Z-ef104c  try, finished (exit), status 0
+user     root
+host     hg-sandbox, Ubuntu 26.04.1 LTS, kernel 7.0.0-38-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-24 15:53:45 UTC, ran 7.0s
+changes  17 paths in 2 steps, 15 originals saved
+network  71 objects changed by the session
+lines    counted against the files now (edited later: changed after the session)
+
+network (rolled back with the session)
+  firewall ip filter: added table, chain INPUT, chain FORWARD (+33)  (step 1)
+  firewall ip6 filter: added table, chain INPUT, chain FORWARD (+32)  (step 1)
+system
+  M  /etc/default/ufw  same lines
+  M  /etc/ufw/after.rules  same lines
+  M  /etc/ufw/after6.rules  same lines
+  M  /etc/ufw/ufw.conf  same lines, edited later
+  M  /etc/ufw/user.rules  same lines, edited later
+  M  /etc/ufw/user6.rules  same lines, edited later
+  M  …/net/ipv4/conf/all/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/sys/net/ipv4/conf/all/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/ipv4/conf/default/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/net/ipv4/conf/default/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/sys/net/ipv4/icmp_echo_ignore_all  sysctl net.ipv4.ic…_ignore_all: 0 → 0
+  M  …/ipv4/icmp_echo_ignore_broadcasts  sysctl net.ipv4.ic…_broadcasts: 1 → 1
+  M  …/icmp_ignore_bogus_error_responses  sysctl net.ipv4.ic…r_responses: 1 → 1
+  M  …/net/ipv6/conf/all/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+  M  …/ipv6/conf/default/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+
+(hidden: 1 runtime, 1 shell-history; --all shows them)
++ new  M changed  - removed  R renamed  ! original not saved  x denied
+rolled back by 20261224T155410.382Z-3ddef5 (hostgraph show 3ddef5)
+try: expired (the deadline passed) at 2026-12-24T15:54:10.353Z by recover (boot)
+15:54:29  (the first connection is gone)
+15:54:30  == transcript of the first connection
+(login banner left out)
+root@hg-sandbox:~# PS1='G# ' HISTFILE=/dev/null; stty -echo; echo REA''DY
+READY
+G#
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try ef104c: rolled back unless confirmed within 3m of the shell's exit or a lost connection (hostgraph confirm ef104c, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (ADDRESS port 35008) and by unacked output
+hostgraph: try: idle limit 30m at the prompt
+hostgraph: session 20261224T155345.185Z-ef104c started (short id ef104c).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
+[hgr ef104c] root@hg-sandbox:~#
+Rules updated
+Rules updated (v6)
+Default incoming policy changed to 'deny'
+(be sure to update your rules accordingly)
+Firewall is active and enabled on system startup
+[hgr ef104c] root@hg-sandbox:~#
+exit
+hostgraph: try ef104c: confirm within 3m from a new SSH login (hostgraph confirm ef104c), or it is rolled back
+hostgraph: session ef104c ended: 2 steps with changes, 6 originals saved.
+hostgraph: see 'hostgraph show ef104c --tree'.
+G#
+G# Connection to ADDRESS closed by remote host.
+Connection to ADDRESS closed.
+15:54:31  == safety net disarmed
+15:54:31  3a Goal, hg-sandbox, reboot: OK
+
+clock exit None 2026-12-24T15:53:52.139Z deadline 15:56:52.138936
+rollback 20261224T155410.382Z-3ddef5 events 29
+  first: 2026-12-24T15:54:10.579Z setattr /etc/default/ufw  -161560 ms after the deadline
+  first: 2026-12-24T15:54:10.579Z setattr /etc/ufw/after.rules  -161560 ms after the deadline
+  first: 2026-12-24T15:54:10.580Z setattr /etc/ufw/after6.rules  -161559 ms after the deadline
+  last: 2026-12-24T15:54:10.645Z utimes
+
+15:54:33  == hg-sandbox: silent
+kernel 7.0.0-38-generic; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 c36e822dff0f782b
+ufw allow 22/tcp comment '...'
+boot ed6a1b4a-8d56-4dcc-9ce9-158222c05aa3
+safety net: hg-goal-net.timer at 16:08:34 UTC
+safety net: hg-goal-net-reboot.timer at 16:13:34 UTC
+15:54:37  == first connection: hostgraph try --confirm 3m --idle 5m
+15:54:39  == in the session: iptables -P INPUT DROP    # no rule for established connections
+15:54:44  == a new connection from the driver (must fail)
+15:54:49    [ok] refused: ssh: connect to host ADDRESS port 22: Connection timed out
+15:59:15    SSH works (276 s after the command)
+15:59:15  == SSH was cut for about 276 s
+15:59:15  == the machine now
+the firewall's files are as before
+Status: inactive
+nft ruleset as before
+the safety net did not fire
+kernel 7.0.0-38-generic
+kind=expired
+ts=2026-12-24T15:59:13.396Z
+by=watcher
+pid=2458
+start_ticks=2192
+boot=ed6a1b4a-8d56-4dcc-9ce9-158222c05aa3
+{"v":1,"seq":5,"ts":"2026-12-24T15:56:13.391Z","type":"loss","signal":"unacked","detail":"unacked 2, last ack 93464 ms ago, probes 0"}
+{"v":1,"seq":0,"ts":"2026-12-24T15:54:38.009Z","type":"armed","confirm_ms":180000,"idle_ms":300000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":21829293639,"tty":"/dev/pts/0","unit":"hostgraph-try-af4dd7.service","login":{"pid":2370,"start_ticks":2069,"inode":15359,"peer":"ADDRESS port 36154"}}
+{"v":1,"seq":3,"ts":"2026-12-24T15:54:38.123Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
+{"v":1,"seq":4,"ts":"2026-12-24T15:54:38.127Z","type":"watcher","pid":2458,"n":0}
+{"v":1,"seq":5,"ts":"2026-12-24T15:56:13.391Z","type":"loss","signal":"unacked","detail":"unacked 2, last ack 93464 ms ago, probes 0"}
+{"v":1,"seq":6,"ts":"2026-12-24T15:56:13.398Z","type":"clock","source":"loss","start_boot_ns":117202052725,"deadline_boot_ns":297202052725,"now_boot_ns":117202052725,"signal":"unacked"}
+{"v":1,"seq":7,"ts":"2026-12-24T15:58:13.394Z","type":"warned","deadline_boot_ns":297202052725}
+{"v":1,"seq":8,"ts":"2026-12-24T15:59:13.402Z","type":"expired"}
+{"v":1,"seq":9,"ts":"2026-12-24T15:59:13.479Z","type":"root_exit","boot_ns":297299706489,"status":129}
+{"v":1,"seq":10,"ts":"2026-12-24T15:59:13.860Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
+{"v":1,"seq":11,"ts":"2026-12-24T15:59:13.863Z","type":"rolled_back","exit_code":0}
+ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
+d92895  2026-12-24 15:59 UTC  root  rollback finished                    0       0  rollback af4dd7
+af4dd7  2026-12-24 15:54 UTC  root  try      rolled back (expired)       2
+3ddef5  2026-12-24 15:54 UTC  root  rollback finished                    7       7  rollback ef104c
+ef104c  2026-12-24 15:53 UTC  root  try      rolled back (expired)       2
+4d9295  2026-12-24 15:53 UTC  root  rollback finished                    7      12  rollback e47d5b
+session  20261224T155437.997Z-af4dd7  try, finished (stopped), status 129
+user     root
+host     hg-sandbox, Ubuntu 26.04.1 LTS, kernel 7.0.0-38-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-24 15:54:38 UTC, ran 4m35s
+changes  1 path in 2 steps, 0 originals saved
+network  4 objects changed by the session
+lines    counted against the files now (edited later: changed after the session)
+
+network (rolled back with the session)
+  firewall ip filter: added table, chain INPUT, chain FORWARD (+1)  (step 1)
+
+(hidden: 1 shell-history; --all shows them)
++ new  M changed  - removed  R renamed  ! original not saved  x denied
+rolled back by 20261224T155913.449Z-d92895 (hostgraph show d92895)
+try: expired (the deadline passed) at 2026-12-24T15:59:13.396Z by watcher
+15:59:15  == transcript of the first connection
+(login banner left out)
+root@hg-sandbox:~# PS1='G# ' HISTFILE=/dev/null; stty -echo; echo REA''DY
+READY
+G#
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try af4dd7: rolled back unless confirmed within 3m of the shell's exit or a lost connection (hostgraph confirm af4dd7, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (ADDRESS port 36154) and by unacked output
+hostgraph: try: idle limit 5m at the prompt
+hostgraph: session 20261224T155437.997Z-af4dd7 started (short id af4dd7).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
+[hgr af4dd7] root@hg-sandbox:~#
+[hgr af4dd7] root@hg-sandbox:~# Timeout, server ADDRESS not responding.
+15:59:16  == safety net disarmed
+15:59:16  3a Goal, hg-sandbox, silent: OK
+
+clock loss unacked 2026-12-24T15:56:13.398Z deadline 15:59:13.398000
+rollback 20261224T155913.449Z-d92895 events 2
+  first: 2026-12-24T15:59:13.459Z exec /sys/fs/cgroup/hostgraph/20261224T155437.997Z-af4dd7  61 ms after the deadline
+  first: 2026-12-24T15:59:13.773Z exec netlink  375 ms after the deadline
+  last: 2026-12-24T15:59:13.773Z exec
+
+15:59:19  == hg-u24: expire
+kernel 6.8.0-151-generic; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 c36e822dff0f782b
+ufw allow 22/tcp comment '...'
+boot 1d56584c-afe3-4ff0-b180-b4be998b67d1
+safety net: hg-goal-net.timer at 16:08:20 UTC
+safety net: hg-goal-net-reboot.timer at 16:13:20 UTC
+15:59:22  == first connection: hostgraph try --confirm 3m
+15:59:24  == in the session: ufw delete allow 22/tcp && ufw default deny incoming && ufw --force enable    # no rule for SSH
+15:59:30  == a new connection from the driver (must fail)
+15:59:35    [ok] refused: ssh: connect to host ADDRESS port 22: Connection timed out
+16:02:30    SSH works (186 s after the command)
+16:02:36  == SSH was cut for about 186 s
+16:02:36  == the machine now
+the firewall's files are as before
+Status: inactive
+nft ruleset as before
+the safety net did not fire
+kernel 6.8.0-151-generic
+kind=expired
+ts=2026-12-24T16:02:29.790Z
+by=watcher
+pid=6919
+start_ticks=4334014
+boot=1d56584c-afe3-4ff0-b180-b4be998b67d1
+{"v":1,"seq":0,"ts":"2026-12-24T15:59:22.875Z","type":"armed","confirm_ms":180000,"idle_ms":1800000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":43340014945349,"tty":"/dev/pts/0","unit":"hostgraph-try-4750fb.service","login":{"pid":6856,"start_ticks":4333887,"inode":43851,"peer":"ADDRESS port 43922"}}
+{"v":1,"seq":3,"ts":"2026-12-24T15:59:23.017Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
+{"v":1,"seq":4,"ts":"2026-12-24T15:59:23.021Z","type":"watcher","pid":6919,"n":0}
+{"v":1,"seq":5,"ts":"2026-12-24T15:59:29.789Z","type":"root_exit","boot_ns":43346928446815,"status":0}
+{"v":1,"seq":6,"ts":"2026-12-24T15:59:29.793Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
+{"v":1,"seq":7,"ts":"2026-12-24T15:59:29.796Z","type":"clock","source":"exit","start_boot_ns":43346928446815,"deadline_boot_ns":43526928446815,"now_boot_ns":43346928526076}
+{"v":1,"seq":32,"ts":"2026-12-24T16:01:29.790Z","type":"warned","deadline_boot_ns":43526928446815}
+{"v":1,"seq":45,"ts":"2026-12-24T16:02:29.797Z","type":"expired"}
+{"v":1,"seq":46,"ts":"2026-12-24T16:02:31.193Z","type":"rolled_back","exit_code":0}
+ID      STARTED               USER  KIND     STATUS                STEPS CHANGES
+56b943  2026-12-24 16:02 UTC  root  rollback finished                  7      12  rollback 4750fb
+4750fb  2026-12-24 15:59 UTC  root  try      rolled back (expired)     2      17
+ad106a  2026-12-13 22:12 UTC  root  rollback finished                  7      12  rollback 547573
+547573  2026-12-13 22:12 UTC  root  shell    rolled back               2      17
+096701  2026-12-13 22:11 UTC  root  rollback finished                  7      12  rollback 5907b5
+session  20261224T155922.860Z-4750fb  try, finished (exit), status 0
+user     root
+host     hg-u24, Ubuntu 24.04.5 LTS, kernel 6.8.0-151-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-24 15:59:22 UTC, ran 7.0s
+changes  17 paths in 2 steps, 15 originals saved
+network  71 objects changed by the session
+lines    counted against the files now (edited later: changed after the session)
+
+network (rolled back with the session)
+  firewall ip filter: added table, chain INPUT, chain FORWARD (+33)  (step 1)
+  firewall ip6 filter: added table, chain INPUT, chain FORWARD (+32)  (step 1)
+system
+  M  /etc/default/ufw  same lines
+  M  /etc/ufw/after.rules  same lines
+  M  /etc/ufw/after6.rules  same lines
+  M  /etc/ufw/ufw.conf  same lines, edited later
+  M  /etc/ufw/user.rules  same lines, edited later
+  M  /etc/ufw/user6.rules  same lines, edited later
+  M  …/net/ipv4/conf/all/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/sys/net/ipv4/conf/all/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/ipv4/conf/default/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/net/ipv4/conf/default/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/sys/net/ipv4/icmp_echo_ignore_all  sysctl net.ipv4.ic…_ignore_all: 0 → 0
+  M  …/ipv4/icmp_echo_ignore_broadcasts  sysctl net.ipv4.ic…_broadcasts: 1 → 1
+  M  …/icmp_ignore_bogus_error_responses  sysctl net.ipv4.ic…r_responses: 1 → 1
+  M  …/net/ipv6/conf/all/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+  M  …/ipv6/conf/default/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+
+(hidden: 1 runtime, 1 shell-history; --all shows them)
++ new  M changed  - removed  R renamed  ! original not saved  x denied
+rolled back by 20261224T160229.896Z-56b943 (hostgraph show 56b943)
+try: expired (the deadline passed) at 2026-12-24T16:02:29.790Z by watcher
+16:02:37  == transcript of the first connection
+(login banner left out)
+root@hg-u24:~# PS1='G# ' HISTFILE=/dev/null; stty -echo; echo REA''DY
+READY
+G#
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try 4750fb: rolled back unless confirmed within 3m of the shell's exit or a lost connection (hostgraph confirm 4750fb, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (ADDRESS port 43922) and by unacked output
+hostgraph: try: idle limit 30m at the prompt
+hostgraph: session 20261224T155922.860Z-4750fb started (short id 4750fb).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
+[hgr 4750fb] root@hg-u24:~#
+Rules updated
+Rules updated (v6)
+Default incoming policy changed to 'deny'
+(be sure to update your rules accordingly)
+Firewall is active and enabled on system startup
+[hgr 4750fb] root@hg-u24:~#
+exit
+hostgraph: try 4750fb: confirm within 3m from a new SSH login (hostgraph confirm 4750fb), or it is rolled back
+hostgraph: session 4750fb ended: 2 steps with changes, 6 originals saved.
+hostgraph: see 'hostgraph show 4750fb --tree'.
+G#
+hostgraph: 4750fb is not confirmed: it rolls back in 59s (hostgraph confirm 4750fb, from a new SSH login)
+
+Broadcast message from root@hg-u24 (somewhere) (Thu Dec 24 16:
+
+hostgraph: 4750fb is not confirmed: it rolls back in 59s (hostgraph confirm 475
+0fb, from a new SSH login)
+
+
+Broadcast message from root@hg-u24 (somewhere) (Thu Dec 24 16:
+
+hostgraph: 4750fb was not confirmed in time: rolling back (unattended)
+
+
+logout
+Connection to ADDRESS closed.
+16:02:38  == safety net disarmed
+16:02:38  3a Goal, hg-u24, expire: OK
+
+clock exit None 2026-12-24T15:59:29.796Z deadline 16:02:29.795921
+rollback 20261224T160229.896Z-56b943 events 43
+  first: 2026-12-24T16:02:30.012Z exec netlink  216 ms after the deadline
+  first: 2026-12-24T16:02:30.024Z exec netlink  228 ms after the deadline
+  first: 2026-12-24T16:02:30.067Z sysctl /proc/sys/net/ipv4/conf/all/accept_redirects  271 ms after the deadline
+  last: 2026-12-24T16:02:31.119Z exec
+
+16:02:45  == hg-u24: confirm
+kernel 6.8.0-151-generic; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 c36e822dff0f782b
+ufw allow 22/tcp comment '...'
+boot 1d56584c-afe3-4ff0-b180-b4be998b67d1
+safety net: hg-goal-net.timer at 16:11:46 UTC
+safety net: hg-goal-net-reboot.timer at 16:16:46 UTC
+16:02:48  == first connection: hostgraph try --confirm 3m
+16:02:50  == in the session: ufw allow 22/tcp && ufw default deny incoming && ufw --force enable
+16:02:56  == a new connection from the driver (must work)
+16:02:56    [ok] connected
+hostgraph: checks: ssh, units: passed.
+hostgraph: confirmed 5982a7 (from ADDRESS, sshd pid 8541, newer than the last change: step 1, net at 16:02:51 UTC): it will not be rolled back
+16:02:57  == past the deadline: the state must stay
+ID      STARTED               USER  KIND     STATUS                STEPS CHANGES
+5982a7  2026-12-24 16:02 UTC  root  try      finished (confirmed)      2      17
+56b943  2026-12-24 16:02 UTC  root  rollback finished                  7      12  rollback 4750fb
+4750fb  2026-12-24 15:59 UTC  root  try      rolled back (expired)     2      17
+ad106a  2026-12-13 22:12 UTC  root  rollback finished                  7      12  rollback 547573
+16:07:21    [ok] confirmed, not rolled back
+16:07:21    [ok] ufw is still active
+16:07:21  == the rollback by hand
+rolling back 5982a7 (try, root, started 2026-12-24 16:02:48 UTC): 18 actions
+network: firewall ip filter: 36 objects as before the session
+network: firewall ip6 filter: 35 objects as before the session
+units: restarted ufw.service (/etc/default/ufw of its package ufw put back)
+sysctl: set net.ipv4.conf.all.accept_redirects back to 1 (set by the session)
+sysctl: set net.ipv4.conf.default.accept_redirects back to 1 (set by the session)
+sysctl: set net.ipv6.conf.all.accept_redirects back to 1 (set by the session)
+sysctl: set net.ipv6.conf.default.accept_redirects back to 1 (set by the session)
+rolled back 5982a7: 7 steps done, 0 already done, 0 skipped, 0 failed; 7 paths verified
+rollback transaction 20261224T160721.772Z-917ff1 (hostgraph show 917ff1)
+16:07:22  == the machine now
+the firewall's files are as before
+Status: inactive
+nft ruleset as before
+the safety net did not fire
+kernel 6.8.0-151-generic
+kind=confirmed
+ts=2026-12-24T16:02:57.196Z
+by=confirm
+pid=8577
+start_ticks=4355421
+boot=1d56584c-afe3-4ff0-b180-b4be998b67d1
+{"v":1,"seq":0,"ts":"2026-12-24T16:02:48.596Z","type":"armed","confirm_ms":180000,"idle_ms":1800000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":43545735568896,"tty":"/dev/pts/0","unit":"hostgraph-try-5982a7.service","login":{"pid":8251,"start_ticks":4354462,"inode":50981,"peer":"ADDRESS port 45178"}}
+{"v":1,"seq":3,"ts":"2026-12-24T16:02:48.692Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
+{"v":1,"seq":4,"ts":"2026-12-24T16:02:48.696Z","type":"watcher","pid":8310,"n":0}
+{"v":1,"seq":5,"ts":"2026-12-24T16:02:55.540Z","type":"root_exit","boot_ns":43552679986293,"status":0}
+{"v":1,"seq":6,"ts":"2026-12-24T16:02:55.546Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
+{"v":1,"seq":7,"ts":"2026-12-24T16:02:55.550Z","type":"clock","source":"exit","start_boot_ns":43552679986293,"deadline_boot_ns":43732679986293,"now_boot_ns":43552680134495}
+{"v":1,"seq":12,"ts":"2026-12-24T16:02:57.218Z","type":"confirmed","kind":"new","address":"ADDRESS","process":{"pid":8541,"comm":"sshd","start_boot_ns":43553960000000},"change":{"seq":410,"step":1,"op":"net","what":"","ts":"2026-12-24T16:02:51.342Z"},"ended_running":false,"uid":0}
+ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
+917ff1  2026-12-24 16:07 UTC  root  rollback finished                    7      12  rollback 5982a7
+5982a7  2026-12-24 16:02 UTC  root  try      rolled back (confirmed)     2
+56b943  2026-12-24 16:02 UTC  root  rollback finished                    7      12  rollback 4750fb
+4750fb  2026-12-24 15:59 UTC  root  try      rolled back (expired)       2
+ad106a  2026-12-13 22:12 UTC  root  rollback finished                    7      12  rollback 547573
+session  20261224T160248.579Z-5982a7  try, finished (exit), status 0
+user     root
+host     hg-u24, Ubuntu 24.04.5 LTS, kernel 6.8.0-151-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-24 16:02:48 UTC, ran 7.0s
+changes  17 paths in 2 steps, 15 originals saved
+network  71 objects changed by the session
+lines    counted against the files now (edited later: changed after the session)
+
+network (rolled back with the session)
+  firewall ip filter: added table, chain INPUT, chain FORWARD (+33)  (step 1)
+  firewall ip6 filter: added table, chain INPUT, chain FORWARD (+32)  (step 1)
+system
+  M  /etc/default/ufw  same lines
+  M  /etc/ufw/after.rules  same lines
+  M  /etc/ufw/after6.rules  same lines
+  M  /etc/ufw/ufw.conf  same lines, edited later
+  M  /etc/ufw/user.rules  same lines, edited later
+  M  /etc/ufw/user6.rules  same lines, edited later
+  M  …/net/ipv4/conf/all/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/sys/net/ipv4/conf/all/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/ipv4/conf/default/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/net/ipv4/conf/default/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/sys/net/ipv4/icmp_echo_ignore_all  sysctl net.ipv4.ic…_ignore_all: 0 → 0
+  M  …/ipv4/icmp_echo_ignore_broadcasts  sysctl net.ipv4.ic…_broadcasts: 1 → 1
+  M  …/icmp_ignore_bogus_error_responses  sysctl net.ipv4.ic…r_responses: 1 → 1
+  M  …/net/ipv6/conf/all/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+  M  …/ipv6/conf/default/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+
+(hidden: 1 runtime, 1 shell-history; --all shows them)
++ new  M changed  - removed  R renamed  ! original not saved  x denied
+rolled back by 20261224T160721.772Z-917ff1 (hostgraph show 917ff1)
+try: confirmed at 2026-12-24T16:02:57.196Z by confirm
+16:07:24  == transcript of the first connection
+(login banner left out)
+root@hg-u24:~# PS1='G# ' HISTFILE=/dev/null; stty -echo; echo REA''DY
+READY
+G#
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try 5982a7: rolled back unless confirmed within 3m of the shell's exit or a lost connection (hostgraph confirm 5982a7, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (ADDRESS port 45178) and by unacked output
+hostgraph: try: idle limit 30m at the prompt
+hostgraph: session 20261224T160248.579Z-5982a7 started (short id 5982a7).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
+[hgr 5982a7] root@hg-u24:~#
+Rules updated
+Rules updated (v6)
+Default incoming policy changed to 'deny'
+(be sure to update your rules accordingly)
+Firewall is active and enabled on system startup
+[hgr 5982a7] root@hg-u24:~#
+exit
+hostgraph: try 5982a7: confirm within 3m from a new SSH login (hostgraph confirm 5982a7), or it is rolled back
+hostgraph: session 5982a7 ended: 2 steps with changes, 6 originals saved.
+hostgraph: see 'hostgraph show 5982a7 --tree'.
+G#
+logout
+Connection to ADDRESS closed.
+16:07:24  == safety net disarmed
+16:07:24  3a Goal, hg-u24, confirm: OK
+
+clock exit None 2026-12-24T16:02:55.550Z deadline 16:05:55.549852
+rollback 20261224T160721.772Z-917ff1 events 43
+  first: 2026-12-24T16:07:21.888Z exec netlink  86338 ms after the deadline
+  first: 2026-12-24T16:07:21.898Z exec netlink  86348 ms after the deadline
+  first: 2026-12-24T16:07:21.930Z sysctl /proc/sys/net/ipv4/conf/all/accept_redirects  86380 ms after the deadline
+  last: 2026-12-24T16:07:22.382Z exec
+
+16:07:26  == hg-u24: reboot
+kernel 6.8.0-151-generic; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 c36e822dff0f782b
+ufw allow 22/tcp comment '...'
+boot 1d56584c-afe3-4ff0-b180-b4be998b67d1
+safety net: hg-goal-net.timer at 16:16:27 UTC
+safety net: hg-goal-net-reboot.timer at 16:21:27 UTC
+16:07:30  == first connection: hostgraph try --confirm 3m
+16:07:32  == in the session: ufw delete allow 22/tcp && ufw default deny incoming && ufw --force enable    # no rule for SSH
+16:07:38  == a new connection from the driver (must fail)
+16:07:43    [ok] refused: ssh: connect to host ADDRESS port 22: Connection timed out
+16:07:43  == systemctl reboot over the first connection, inside the window
+16:08:11    SSH works (39 s after the command)
+16:08:11  == SSH was cut for about 39 s
+16:08:11  == the machine now
+the firewall's files are as before
+Status: inactive
+nft ruleset as before
+the safety net did not fire
+kernel 6.8.0-151-generic
+kind=expired
+ts=2026-12-24T16:07:53.547Z
+by=recover (boot)
+pid=545
+start_ticks=545
+boot=2c513b78-c01e-4df7-bb1d-180b52835f26
+{"v":1,"seq":0,"ts":"2026-12-24T16:07:30.307Z","type":"armed","confirm_ms":180000,"idle_ms":1800000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":43827446728138,"tty":"/dev/pts/0","unit":"hostgraph-try-94b42f.service","login":{"pid":9655,"start_ticks":4382633,"inode":56362,"peer":"ADDRESS port 59458"}}
+{"v":1,"seq":3,"ts":"2026-12-24T16:07:30.390Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
+{"v":1,"seq":4,"ts":"2026-12-24T16:07:30.393Z","type":"watcher","pid":9714,"n":0}
+{"v":1,"seq":5,"ts":"2026-12-24T16:07:37.250Z","type":"root_exit","boot_ns":43834389695192,"status":0}
+{"v":1,"seq":6,"ts":"2026-12-24T16:07:37.255Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
+{"v":1,"seq":7,"ts":"2026-12-24T16:07:37.260Z","type":"clock","source":"exit","start_boot_ns":43834389695192,"deadline_boot_ns":44014389695192,"now_boot_ns":43834389768713}
+{"v":1,"seq":10,"ts":"2026-12-24T16:07:53.564Z","type":"expired","by":"recover (boot)","why":"armed in an earlier boot, not confirmed"}
+{"v":1,"seq":11,"ts":"2026-12-24T16:08:07.422Z","type":"rolled_back","exit_code":0,"by":"recover","rollback":"20261224T160753.568Z-71e2d7"}
+ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
+71e2d7  2026-12-24 16:07 UTC  root  rollback finished                    7       7  rollback 94b42f
+94b42f  2026-12-24 16:07 UTC  root  try      rolled back (expired)       2
+917ff1  2026-12-24 16:07 UTC  root  rollback finished                    7      12  rollback 5982a7
+5982a7  2026-12-24 16:02 UTC  root  try      rolled back (confirmed)     2
+56b943  2026-12-24 16:02 UTC  root  rollback finished                    7      12  rollback 4750fb
+session  20261224T160730.294Z-94b42f  try, finished (exit), status 0
+user     root
+host     hg-u24, Ubuntu 24.04.5 LTS, kernel 6.8.0-151-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-24 16:07:30 UTC, ran 7.0s
+changes  17 paths in 2 steps, 15 originals saved
+network  71 objects changed by the session
+lines    counted against the files now (edited later: changed after the session)
+
+network (rolled back with the session)
+  firewall ip filter: added table, chain INPUT, chain FORWARD (+33)  (step 1)
+  firewall ip6 filter: added table, chain INPUT, chain FORWARD (+32)  (step 1)
+system
+  M  /etc/default/ufw  same lines
+  M  /etc/ufw/after.rules  same lines
+  M  /etc/ufw/after6.rules  same lines
+  M  /etc/ufw/ufw.conf  same lines, edited later
+  M  /etc/ufw/user.rules  same lines, edited later
+  M  /etc/ufw/user6.rules  same lines, edited later
+  M  …/net/ipv4/conf/all/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/sys/net/ipv4/conf/all/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/ipv4/conf/default/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/net/ipv4/conf/default/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/sys/net/ipv4/icmp_echo_ignore_all  sysctl net.ipv4.ic…_ignore_all: 0 → 0
+  M  …/ipv4/icmp_echo_ignore_broadcasts  sysctl net.ipv4.ic…_broadcasts: 1 → 1
+  M  …/icmp_ignore_bogus_error_responses  sysctl net.ipv4.ic…r_responses: 1 → 1
+  M  …/net/ipv6/conf/all/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+  M  …/ipv6/conf/default/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+
+(hidden: 1 runtime, 1 shell-history; --all shows them)
++ new  M changed  - removed  R renamed  ! original not saved  x denied
+rolled back by 20261224T160753.568Z-71e2d7 (hostgraph show 71e2d7)
+try: expired (the deadline passed) at 2026-12-24T16:07:53.547Z by recover (boot)
+16:08:11  (the first connection is gone)
+16:08:12  == transcript of the first connection
+(login banner left out)
+root@hg-u24:~# PS1='G# ' HISTFILE=/dev/null; stty -echo; echo REA''DY
+READY
+G#
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try 94b42f: rolled back unless confirmed within 3m of the shell's exit or a lost connection (hostgraph confirm 94b42f, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (ADDRESS port 59458) and by unacked output
+hostgraph: try: idle limit 30m at the prompt
+hostgraph: session 20261224T160730.294Z-94b42f started (short id 94b42f).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
+[hgr 94b42f] root@hg-u24:~#
+Rules updated
+Rules updated (v6)
+Default incoming policy changed to 'deny'
+(be sure to update your rules accordingly)
+Firewall is active and enabled on system startup
+[hgr 94b42f] root@hg-u24:~#
+exit
+hostgraph: try 94b42f: confirm within 3m from a new SSH login (hostgraph confirm 94b42f), or it is rolled back
+hostgraph: session 94b42f ended: 2 steps with changes, 6 originals saved.
+hostgraph: see 'hostgraph show 94b42f --tree'.
+G#
+G# Connection to ADDRESS closed by remote host.
+Connection to ADDRESS closed.
+16:08:13  == safety net disarmed
+16:08:13  3a Goal, hg-u24, reboot: OK
+
+clock exit None 2026-12-24T16:07:37.260Z deadline 16:10:37.259926
+rollback 20261224T160753.568Z-71e2d7 events 29
+  first: 2026-12-24T16:07:53.753Z setattr /etc/default/ufw  -163507 ms after the deadline
+  first: 2026-12-24T16:07:53.753Z setattr /etc/ufw/after.rules  -163507 ms after the deadline
+  first: 2026-12-24T16:07:53.754Z setattr /etc/ufw/after6.rules  -163506 ms after the deadline
+  last: 2026-12-24T16:07:53.809Z utimes
+
+16:08:19  == hg-u24: silent
+kernel 6.8.0-151-generic; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 c36e822dff0f782b
+ufw allow 22/tcp comment '...'
+boot b259a8c7-0528-4d3a-9dc5-717be735eec2
+safety net: hg-goal-net.timer at 16:22:20 UTC
+safety net: hg-goal-net-reboot.timer at 16:27:20 UTC
+16:08:23  == first connection: hostgraph try --confirm 3m --idle 5m
+16:08:25  == in the session: iptables -P INPUT DROP    # no rule for established connections
+16:08:30  == a new connection from the driver (must fail)
+16:08:35    [ok] refused: ssh: connect to host ADDRESS port 22: Connection timed out
+16:13:01    SSH works (276 s after the command)
+16:13:01  == SSH was cut for about 276 s
+16:13:01  == the machine now
+the firewall's files are as before
+Status: inactive
+nft ruleset as before
+the safety net did not fire
+kernel 6.8.0-151-generic
+kind=expired
+ts=2026-12-24T16:12:58.905Z
+by=watcher
+pid=2018
+start_ticks=2578
+boot=b259a8c7-0528-4d3a-9dc5-717be735eec2
+{"v":1,"seq":5,"ts":"2026-12-24T16:09:58.901Z","type":"loss","signal":"unacked","detail":"unacked 1, last ack 93528 ms ago, probes 0"}
+{"v":1,"seq":0,"ts":"2026-12-24T16:08:23.460Z","type":"armed","confirm_ms":180000,"idle_ms":300000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":25674875820,"tty":"/dev/pts/0","unit":"hostgraph-try-e8f1d8.service","login":{"pid":1956,"start_ticks":2454,"inode":9751,"peer":"ADDRESS port 57356"}}
+{"v":1,"seq":3,"ts":"2026-12-24T16:08:23.591Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
+{"v":1,"seq":4,"ts":"2026-12-24T16:08:23.595Z","type":"watcher","pid":2018,"n":0}
+{"v":1,"seq":5,"ts":"2026-12-24T16:09:58.901Z","type":"loss","signal":"unacked","detail":"unacked 1, last ack 93528 ms ago, probes 0"}
+{"v":1,"seq":6,"ts":"2026-12-24T16:09:58.905Z","type":"clock","source":"loss","start_boot_ns":121104946865,"deadline_boot_ns":301104946865,"now_boot_ns":121104946865,"signal":"unacked"}
+{"v":1,"seq":7,"ts":"2026-12-24T16:11:58.905Z","type":"warned","deadline_boot_ns":301104946865}
+{"v":1,"seq":8,"ts":"2026-12-24T16:12:58.912Z","type":"expired"}
+{"v":1,"seq":9,"ts":"2026-12-24T16:12:58.987Z","type":"root_exit","boot_ns":301201476123,"status":129}
+{"v":1,"seq":10,"ts":"2026-12-24T16:12:59.343Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
+{"v":1,"seq":11,"ts":"2026-12-24T16:12:59.345Z","type":"rolled_back","exit_code":0}
+ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
+72cb23  2026-12-24 16:12 UTC  root  rollback finished                    0       0  rollback e8f1d8
+e8f1d8  2026-12-24 16:08 UTC  root  try      rolled back (expired)       2
+71e2d7  2026-12-24 16:07 UTC  root  rollback finished                    7       7  rollback 94b42f
+94b42f  2026-12-24 16:07 UTC  root  try      rolled back (expired)       2
+917ff1  2026-12-24 16:07 UTC  root  rollback finished                    7      12  rollback 5982a7
+session  20261224T160823.447Z-e8f1d8  try, finished (stopped), status 129
+user     root
+host     hg-u24, Ubuntu 24.04.5 LTS, kernel 6.8.0-151-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-24 16:08:23 UTC, ran 4m35s
+changes  1 path in 2 steps, 0 originals saved
+network  4 objects changed by the session
+lines    counted against the files now (edited later: changed after the session)
+
+network (rolled back with the session)
+  firewall ip filter: added table, chain INPUT, chain FORWARD (+1)  (step 1)
+
+(hidden: 1 shell-history; --all shows them)
++ new  M changed  - removed  R renamed  ! original not saved  x denied
+rolled back by 20261224T161258.956Z-72cb23 (hostgraph show 72cb23)
+try: expired (the deadline passed) at 2026-12-24T16:12:58.905Z by watcher
+16:13:01  == transcript of the first connection
+(login banner left out)
+root@hg-u24:~# PS1='G# ' HISTFILE=/dev/null; stty -echo; echo REA''DY
+READY
+G#
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try e8f1d8: rolled back unless confirmed within 3m of the shell's exit or a lost connection (hostgraph confirm e8f1d8, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (ADDRESS port 57356) and by unacked output
+hostgraph: try: idle limit 5m at the prompt
+hostgraph: session 20261224T160823.447Z-e8f1d8 started (short id e8f1d8).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
+[hgr e8f1d8] root@hg-u24:~#
+[hgr e8f1d8] root@hg-u24:~# Timeout, server ADDRESS not responding.
+16:13:02  == safety net disarmed
+16:13:02  3a Goal, hg-u24, silent: OK
+
+clock loss unacked 2026-12-24T16:09:58.905Z deadline 16:12:58.905000
+rollback 20261224T161258.956Z-72cb23 events 2
+  first: 2026-12-24T16:12:58.966Z exec /sys/fs/cgroup/hostgraph/20261224T160823.447Z-e8f1d8  61 ms after the deadline
+  first: 2026-12-24T16:12:59.261Z exec netlink  356 ms after the deadline
+  last: 2026-12-24T16:12:59.261Z exec
+
+GO="hg-u24 noipv6" test/goal/noipv6.sh hg-u24 run
+16:13:04  == hg-u24: grub.cfg, before and after
+--- /boot/grub/grub.cfg
++++ /boot/grub/grub.cfg with the entry
+@@ -283,3 +283,15 @@
+   source $prefix/custom.cfg
+ fi
+ ### END /etc/grub.d/41_custom ###
++menuentry 'Ubuntu without IPv6 (hostgraph test)' --class ubuntu --class gnu-linux --class gnu --class os $menuentry_id_option 'hgt-noipv6' {
++	recordfail
++	load_video
++	gfxmode $linux_gfx_mode
++	insmod gzio
++	if [ x$grub_platform = xxen ]; then insmod xzio; insmod lzopio; fi
++	insmod part_gpt
++	insmod ext2
++	search --no-floppy --fs-uuid --set=root b4f0deba-ce7d-45dc-9999-0427f2720320
++	linux	/vmlinuz-6.8.0-151-generic root=UUID=59134bd0-a76f-4ea0-8e4a-770b2e1eafc2 ro net.ifnames=0 biosdevname=0 fsck.mode=auto fsck.repair=yes console=tty1 console=ttyS0 nvidia-drm.modeset=0 ipv6.disable=1
++	initrd	/initrd.img-6.8.0-151-generic
++}
+16:13:05  == hg-u24: grub-editenv list (GRUB_DEFAULT=saved)
+next_entry=hgt-noipv6
+16:13:06  == booting it once
+16:13:22  back after 16 s
+ipv6.disable=1
+no IPv6
+active
+active
+Listen=0.0.0.0:22 (Stream)
+LISTEN 0      4096   0.0.0.0:22 0.0.0.0:*
+Dec 24 16:13:18 hg-u24 systemd[1]: Listening on ssh.socket - OpenBSD Secure Shell server socket.
+16:13:23  == a try with the ssh check, confirmed from a new login
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try 5cf385: rolled back unless confirmed within 3m of the command's end or a lost connection (hostgraph confirm 5cf385, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (ADDRESS port 40020) and by unacked output
+hostgraph: try: maximum duration 1h
+hostgraph: try 5cf385: confirm within 3m from a new SSH login (hostgraph confirm 5cf385), or it is rolled back
+hostgraph: checks: ssh, units: passed.
+hostgraph: confirmed 5cf385 (from ADDRESS, sshd pid 1285, newer than the last change: step 0, create at 16:13:24 UTC): it will not be rolled back
+{"v":1,"seq":1,"ts":"2026-12-24T16:13:23.879Z","type":"check","name":"ssh","phase":"before","ok":true,"exit":0,"ms":39,"ports":"22","output":"ports 22 (no IPv6 in this kernel: IPv6 listeners not checked)"}
+{"v":1,"seq":2,"ts":"2026-12-24T16:13:23.879Z","type":"check","name":"units","phase":"before","ok":true,"exit":0,"ms":32,"output":""}
+{"v":1,"seq":8,"ts":"2026-12-24T16:13:24.809Z","type":"check","name":"ssh","phase":"start","ok":true,"exit":0,"ms":66,"ports":"22","output":"ports 22; banner on port 22 (no IPv6 in this kernel: IPv6 listeners not checked)"}
+{"v":1,"seq":9,"ts":"2026-12-24T16:13:24.809Z","type":"check","name":"units","phase":"start","ok":true,"exit":0,"ms":0,"output":""}
+{"v":1,"seq":10,"ts":"2026-12-24T16:13:25.668Z","type":"check","name":"ssh","phase":"confirm","ok":true,"exit":0,"ms":52,"ports":"22","output":"ports 22; banner on port 22 (no IPv6 in this kernel: IPv6 listeners not checked)"}
+{"v":1,"seq":11,"ts":"2026-12-24T16:13:25.668Z","type":"check","name":"units","phase":"confirm","ok":true,"exit":0,"ms":0,"output":""}
+rolling back 5cf385 (try, root, started 2026-12-24 16:13:23 UTC): 3 actions
+rolled back 5cf385: 3 steps done, 0 already done, 0 skipped, 0 failed; 3 paths verified
+rollback transaction 20261224T161326.218Z-9859ae (hostgraph show 9859ae)
+16:13:27  == the entry removed, back to the default boot
+next_entry=
+16:13:44  back after 16 s
+IPv6 is back, grub.cfg as before
+16:13:44  no-IPv6 boot: OK
+
+test/matrix/boot-kernel.sh hg-u24 5.15
+boot-kernel: hg-u24: 6.8.0-151-generic -> 5.15.227-0515227-generic, rebooting
+boot-kernel: hg-u24: now 5.15.227-0515227-generic (22s)
+
+The rehearsal on 5.15: REHEARSAL=1 (the first run of the guard that keeps every boot on 5.15 in this script)
+
+16:14:07  == hg-u24@5.15: reboot (rehearsal: nothing is cut)
+kernel 5.15.227-0515227-generic; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 c36e822dff0f782b
+ufw allow 22/tcp comment '...'
+boot 60cc0ff6-3a02-4bab-bcb8-6ab8a607ea6f
+safety net: hg-goal-net.timer at 16:23:08 UTC
+safety net: hg-goal-net-reboot.timer at 16:28:08 UTC
+guard on entry=gnulinux-advanced-59134bd0-a76f-4ea0-8e4a-770b2e1eafc2>gnulinux-5.15.227-0515227-generic-advanced-59134bd0-a76f-4ea0-8e4a-770b2e1eafc2
+boot-kernel: hg-u24: the next boot: 5.15.227-0515227-generic
+16:14:12  == first connection: hostgraph try --confirm 3m
+16:14:15  == in the session: mkdir -p /etc/hostgraph-test && date > /etc/hostgraph-test/goal-try    # rehearsal
+16:14:21  == a new connection from the driver (must work)
+16:14:21    [ok] connected
+16:14:21  == systemctl reboot over the first connection, inside the window
+16:14:31    SSH does not work: ssh: connect to host ADDRESS port 22: Connection timed out
+ (16 s after the command)
+16:14:56    SSH works (41 s after the command)
+16:14:56  == the machine now
+the firewall's files are as before
+Status: inactive
+nft ruleset as before
+the safety net did not fire
+kernel 5.15.227-0515227-generic
+kind=expired
+ts=2026-12-24T16:14:32.806Z
+by=recover (boot)
+pid=655
+start_ticks=701
+boot=260fc7e0-44ed-4db2-b67e-32c9f4560da2
+{"v":1,"seq":0,"ts":"2026-12-24T16:14:12.715Z","type":"armed","confirm_ms":180000,"idle_ms":1800000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":18958884318,"tty":"/dev/pts/0","unit":"hostgraph-try-f74b37.service","login":{"pid":1898,"start_ticks":1781,"inode":26377,"peer":"ADDRESS port 36394"}}
+{"v":1,"seq":3,"ts":"2026-12-24T16:14:12.835Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
+{"v":1,"seq":4,"ts":"2026-12-24T16:14:12.838Z","type":"watcher","pid":1959,"n":0}
+{"v":1,"seq":5,"ts":"2026-12-24T16:14:19.625Z","type":"root_exit","boot_ns":25869109959,"status":0}
+{"v":1,"seq":6,"ts":"2026-12-24T16:14:19.629Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
+{"v":1,"seq":7,"ts":"2026-12-24T16:14:19.633Z","type":"clock","source":"exit","start_boot_ns":25869109959,"deadline_boot_ns":205869109959,"now_boot_ns":25869177119}
+{"v":1,"seq":10,"ts":"2026-12-24T16:14:32.812Z","type":"expired","by":"recover (boot)","why":"armed in an earlier boot, not confirmed"}
+{"v":1,"seq":11,"ts":"2026-12-24T16:14:52.623Z","type":"rolled_back","exit_code":0,"by":"recover","rollback":"20261224T161432.815Z-61f4ea"}
+ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
+61f4ea  2026-12-24 16:14 UTC  root  rollback finished                    3       3  rollback f74b37
+f74b37  2026-12-24 16:14 UTC  root  try      rolled back (expired)       2
+9859ae  2026-12-24 16:13 UTC  root  rollback finished                    3       3  rollback 5cf385
+5cf385  2026-12-24 16:13 UTC  root  try      rolled back (confirmed)     2
+72cb23  2026-12-24 16:12 UTC  root  rollback finished                    0       0  rollback e8f1d8
+session  20261224T161412.700Z-f74b37  try, finished (exit), status 0
+user     root
+host     hg-u24, Ubuntu 24.…TS, kernel 5.15.227-0515227-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-24 16:14:12 UTC, ran 7.0s
+changes  3 paths in 2 steps, 0 originals saved
+lines    counted against the files now (edited later: changed after the session)
+
+system
+  +  /etc/hostgraph-test  new dir
+  +  /etc/hostgraph-test/goal-try  new (missing now)
+
+(hidden: 1 shell-history; --all shows them)
++ new  M changed  - removed  R renamed  ! original not saved  x denied
+rolled back by 20261224T161432.815Z-61f4ea (hostgraph show 61f4ea)
+try: expired (the deadline passed) at 2026-12-24T16:14:32.806Z by recover (boot)
+16:14:57  (the first connection is gone)
+16:14:58  == transcript of the first connection
+(login banner left out)
+root@hg-u24:~# PS1='G# ' HISTFILE=/dev/null; stty -echo; echo REA''DY
+READY
+G#
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try f74b37: rolled back unless confirmed within 3m of the shell's exit or a lost connection (hostgraph confirm f74b37, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (ADDRESS port 36394) and by unacked output
+hostgraph: try: idle limit 30m at the prompt
+hostgraph: session 20261224T161412.700Z-f74b37 started (short id f74b37).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
+[hgr f74b37] root@hg-u24:~#
+[hgr f74b37] root@hg-u24:~#
+exit
+hostgraph: try f74b37: confirm within 3m from a new SSH login (hostgraph confirm f74b37), or it is rolled back
+hostgraph: session f74b37 ended: 2 steps with changes, 0 originals saved.
+hostgraph: see 'hostgraph show f74b37 --tree'.
+G#
+G# Read from remote host ADDRESS: Connection reset by peer
+Connection to ADDRESS closed.
+client_loop: send disconnect: Broken pipe
+boot-kernel: hg-u24: the next boot: 6.8.0-151-generic
+16:15:00  == safety net disarmed
+16:15:00  3a Goal, hg-u24@5.15, reboot (rehearsal): OK
+
+clock exit None 2026-12-24T16:14:19.633Z deadline 16:17:19.632933
+rollback 20261224T161432.815Z-61f4ea events 9
+  first: 2026-12-24T16:14:33.006Z unlink /etc/hostgraph-test/goal-try  -166627 ms after the deadline
+  first: 2026-12-24T16:14:33.021Z rb_done {'rb_step': 0, 'rb_of': 12}  -166612 ms after the deadline
+  first: 2026-12-24T16:14:33.021Z rmdir /etc/hostgraph-test  -166612 ms after the deadline
+  last: 2026-12-24T16:14:33.035Z rb_done
+
+16:15:06  == hg-u24@5.15: expire
+kernel 5.15.227-0515227-generic; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 c36e822dff0f782b
+ufw allow 22/tcp comment '...'
+boot cfede36c-42c9-49f9-ba79-988aaaddbc1c
+safety net: hg-goal-net.timer at 16:24:07 UTC
+safety net: hg-goal-net-reboot.timer at 16:29:07 UTC
+16:15:09  == first connection: hostgraph try --confirm 3m
+16:15:11  == in the session: ufw delete allow 22/tcp && ufw default deny incoming && ufw --force enable    # no rule for SSH
+16:15:17  == a new connection from the driver (must fail)
+16:15:23    [ok] refused: ssh: connect to host ADDRESS port 22: Connection timed out
+16:18:18    SSH works (187 s after the command)
+16:18:18  == SSH was cut for about 187 s
+16:18:18  == the machine now
+the firewall's files are as before
+Status: inactive
+nft ruleset as before
+the safety net did not fire
+kernel 5.15.227-0515227-generic
+kind=expired
+ts=2026-12-24T16:18:16.880Z
+by=watcher
+pid=2311
+start_ticks=2826
+boot=cfede36c-42c9-49f9-ba79-988aaaddbc1c
+{"v":1,"seq":0,"ts":"2026-12-24T16:15:09.943Z","type":"armed","confirm_ms":180000,"idle_ms":1800000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":28152648234,"tty":"/dev/pts/0","unit":"hostgraph-try-9d7c9f.service","login":{"pid":2249,"start_ticks":2703,"inode":28789,"peer":"ADDRESS port 40158"}}
+{"v":1,"seq":3,"ts":"2026-12-24T16:15:10.066Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
+{"v":1,"seq":4,"ts":"2026-12-24T16:15:10.070Z","type":"watcher","pid":2311,"n":0}
+{"v":1,"seq":5,"ts":"2026-12-24T16:15:16.879Z","type":"root_exit","boot_ns":35089423827,"status":0}
+{"v":1,"seq":6,"ts":"2026-12-24T16:15:16.884Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
+{"v":1,"seq":7,"ts":"2026-12-24T16:15:16.887Z","type":"clock","source":"exit","start_boot_ns":35089423827,"deadline_boot_ns":215089423827,"now_boot_ns":35089507676}
+{"v":1,"seq":32,"ts":"2026-12-24T16:17:16.881Z","type":"warned","deadline_boot_ns":215089423827}
+{"v":1,"seq":45,"ts":"2026-12-24T16:18:16.890Z","type":"expired"}
+{"v":1,"seq":46,"ts":"2026-12-24T16:18:18.030Z","type":"rolled_back","exit_code":0}
+ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
+4f092e  2026-12-24 16:18 UTC  root  rollback finished                    7      11  rollback 9d7c9f
+9d7c9f  2026-12-24 16:15 UTC  root  try      rolled back (expired)       2
+61f4ea  2026-12-24 16:14 UTC  root  rollback finished                    3       3  rollback f74b37
+f74b37  2026-12-24 16:14 UTC  root  try      rolled back (expired)       2
+9859ae  2026-12-24 16:13 UTC  root  rollback finished                    3       3  rollback 5cf385
+session  20261224T161509.928Z-9d7c9f  try, finished (exit), status 0
+user     root
+host     hg-u24, Ubuntu 24.…TS, kernel 5.15.227-0515227-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-24 16:15:09 UTC, ran 7.0s
+changes  17 paths in 2 steps, 15 originals saved
+network  71 objects changed by the session
+lines    counted against the files now (edited later: changed after the session)
+
+network (rolled back with the session)
+  firewall ip filter: added table, chain INPUT, chain FORWARD (+33)  (step 1)
+  firewall ip6 filter: added table, chain INPUT, chain FORWARD (+32)  (step 1)
+system
+  M  /etc/default/ufw  same lines
+  M  /etc/ufw/after.rules  same lines
+  M  /etc/ufw/after6.rules  same lines
+  M  /etc/ufw/ufw.conf  same lines, edited later
+  M  /etc/ufw/user.rules  same lines, edited later
+  M  /etc/ufw/user6.rules  same lines, edited later
+  M  …/net/ipv4/conf/all/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/sys/net/ipv4/conf/all/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/ipv4/conf/default/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/net/ipv4/conf/default/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/sys/net/ipv4/icmp_echo_ignore_all  sysctl net.ipv4.ic…_ignore_all: 0 → 0
+  M  …/ipv4/icmp_echo_ignore_broadcasts  sysctl net.ipv4.ic…_broadcasts: 1 → 1
+  M  …/icmp_ignore_bogus_error_responses  sysctl net.ipv4.ic…r_responses: 1 → 1
+  M  …/net/ipv6/conf/all/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+  M  …/ipv6/conf/default/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+
+(hidden: 1 runtime, 1 shell-history; --all shows them)
++ new  M changed  - removed  R renamed  ! original not saved  x denied
+rolled back by 20261224T161816.960Z-4f092e (hostgraph show 4f092e)
+try: expired (the deadline passed) at 2026-12-24T16:18:16.880Z by watcher
+16:18:19  == transcript of the first connection
+(login banner left out)
+root@hg-u24:~# PS1='G# ' HISTFILE=/dev/null; stty -echo; echo REA''DY
+READY
+G#
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try 9d7c9f: rolled back unless confirmed within 3m of the shell's exit or a lost connection (hostgraph confirm 9d7c9f, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (ADDRESS port 40158) and by unacked output
+hostgraph: try: idle limit 30m at the prompt
+hostgraph: session 20261224T161509.928Z-9d7c9f started (short id 9d7c9f).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
+[hgr 9d7c9f] root@hg-u24:~#
+Rules updated
+Rules updated (v6)
+Default incoming policy changed to 'deny'
+(be sure to update your rules accordingly)
+Firewall is active and enabled on system startup
+[hgr 9d7c9f] root@hg-u24:~#
+exit
+hostgraph: try 9d7c9f: confirm within 3m from a new SSH login (hostgraph confirm 9d7c9f), or it is rolled back
+hostgraph: session 9d7c9f ended: 2 steps with changes, 6 originals saved.
+hostgraph: see 'hostgraph show 9d7c9f --tree'.
+G#
+hostgraph: 9d7c9f is not confirmed: it rolls back in 59s (hostgraph confirm 9d7c9f, from a new SSH login)
+
+Broadcast message from root@hg-u24 (somewhere) (Thu Dec 24 16:
+
+hostgraph: 9d7c9f is not confirmed: it rolls back in 59s (hostgraph confirm 9d7
+c9f, from a new SSH login)
+
+
+Broadcast message from root@hg-u24 (somewhere) (Thu Dec 24 16:
+
+hostgraph: 9d7c9f was not confirmed in time: rolling back (unattended)
+
+
+logout
+Connection to ADDRESS closed.
+16:18:20  == safety net disarmed
+16:18:20  3a Goal, hg-u24@5.15, expire: OK
+
+clock exit None 2026-12-24T16:15:16.887Z deadline 16:18:16.886916
+rollback 20261224T161816.960Z-4f092e events 40
+  first: 2026-12-24T16:18:17.067Z exec netlink  180 ms after the deadline
+  first: 2026-12-24T16:18:17.086Z exec netlink  199 ms after the deadline
+  first: 2026-12-24T16:18:17.130Z sysctl /proc/sys/net/ipv4/conf/all/accept_redirects  243 ms after the deadline
+  last: 2026-12-24T16:18:17.980Z exec
+
+16:18:22  == hg-u24@5.15: confirm
+kernel 5.15.227-0515227-generic; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 c36e822dff0f782b
+ufw allow 22/tcp comment '...'
+boot cfede36c-42c9-49f9-ba79-988aaaddbc1c
+safety net: hg-goal-net.timer at 16:27:23 UTC
+safety net: hg-goal-net-reboot.timer at 16:32:23 UTC
+16:18:25  == first connection: hostgraph try --confirm 3m
+16:18:27  == in the session: ufw allow 22/tcp && ufw default deny incoming && ufw --force enable
+16:18:33  == a new connection from the driver (must work)
+16:18:33    [ok] connected
+hostgraph: checks: ssh, units: passed.
+hostgraph: confirmed 585254 (from ADDRESS, sshd pid 3874, newer than the last change: step 1, net at 16:18:28 UTC): it will not be rolled back
+16:18:34  == past the deadline: the state must stay
+ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
+585254  2026-12-24 16:18 UTC  root  try      finished (confirmed)        2
+4f092e  2026-12-24 16:18 UTC  root  rollback finished                    7      11  rollback 9d7c9f
+9d7c9f  2026-12-24 16:15 UTC  root  try      rolled back (expired)       2
+61f4ea  2026-12-24 16:14 UTC  root  rollback finished                    3       3  rollback f74b37
+16:22:58    [ok] confirmed, not rolled back
+16:22:58    [ok] ufw is still active
+16:22:58  == the rollback by hand
+rolling back 585254 (try, root, started 2026-12-24 16:18:25 UTC): 18 actions
+network: firewall ip filter: 36 objects as before the session
+network: firewall ip6 filter: 35 objects as before the session
+units: restarted ufw.service (/etc/default/ufw of its package ufw put back)
+sysctl: set net.ipv4.conf.all.accept_redirects back to 1 (set by the session)
+sysctl: set net.ipv4.conf.default.accept_redirects back to 1 (set by the session)
+sysctl: set net.ipv6.conf.all.accept_redirects back to 1 (set by the session)
+sysctl: set net.ipv6.conf.default.accept_redirects back to 1 (set by the session)
+rolled back 585254: 7 steps done, 0 already done, 0 skipped, 0 failed; 7 paths verified
+rollback transaction 20261224T162258.753Z-76c652 (hostgraph show 76c652)
+16:22:59  == the machine now
+the firewall's files are as before
+Status: inactive
+nft ruleset as before
+the safety net did not fire
+kernel 5.15.227-0515227-generic
+kind=confirmed
+ts=2026-12-24T16:18:34.260Z
+by=confirm
+pid=3909
+start_ticks=23238
+boot=cfede36c-42c9-49f9-ba79-988aaaddbc1c
+{"v":1,"seq":0,"ts":"2026-12-24T16:18:25.737Z","type":"armed","confirm_ms":180000,"idle_ms":1800000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":223947082007,"tty":"/dev/pts/0","unit":"hostgraph-try-585254.service","login":{"pid":3588,"start_ticks":22285,"inode":32965,"peer":"ADDRESS port 55298"}}
+{"v":1,"seq":3,"ts":"2026-12-24T16:18:25.800Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
+{"v":1,"seq":4,"ts":"2026-12-24T16:18:25.804Z","type":"watcher","pid":3646,"n":0}
+{"v":1,"seq":5,"ts":"2026-12-24T16:18:32.693Z","type":"root_exit","boot_ns":230903263640,"status":0}
+{"v":1,"seq":6,"ts":"2026-12-24T16:18:32.697Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
+{"v":1,"seq":7,"ts":"2026-12-24T16:18:32.707Z","type":"clock","source":"exit","start_boot_ns":230903263640,"deadline_boot_ns":410903263640,"now_boot_ns":230903340331}
+{"v":1,"seq":12,"ts":"2026-12-24T16:18:34.266Z","type":"confirmed","kind":"new","address":"ADDRESS","process":{"pid":3874,"comm":"sshd","start_boot_ns":232160000000},"change":{"seq":410,"step":1,"op":"net","what":"","ts":"2026-12-24T16:18:28.737Z"},"ended_running":false,"uid":0}
+ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
+76c652  2026-12-24 16:22 UTC  root  rollback finished                    7      12  rollback 585254
+585254  2026-12-24 16:18 UTC  root  try      rolled back (confirmed)     2
+4f092e  2026-12-24 16:18 UTC  root  rollback finished                    7      11  rollback 9d7c9f
+9d7c9f  2026-12-24 16:15 UTC  root  try      rolled back (expired)       2
+61f4ea  2026-12-24 16:14 UTC  root  rollback finished                    3       3  rollback f74b37
+session  20261224T161825.723Z-585254  try, finished (exit), status 0
+user     root
+host     hg-u24, Ubuntu 24.…TS, kernel 5.15.227-0515227-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-24 16:18:25 UTC, ran 7.0s
+changes  17 paths in 2 steps, 15 originals saved
+network  71 objects changed by the session
+lines    counted against the files now (edited later: changed after the session)
+
+network (rolled back with the session)
+  firewall ip filter: added table, chain INPUT, chain FORWARD (+33)  (step 1)
+  firewall ip6 filter: added table, chain INPUT, chain FORWARD (+32)  (step 1)
+system
+  M  /etc/default/ufw  same lines
+  M  /etc/ufw/after.rules  same lines
+  M  /etc/ufw/after6.rules  same lines
+  M  /etc/ufw/ufw.conf  same lines, edited later
+  M  /etc/ufw/user.rules  same lines, edited later
+  M  /etc/ufw/user6.rules  same lines, edited later
+  M  …/net/ipv4/conf/all/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/sys/net/ipv4/conf/all/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/ipv4/conf/default/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/net/ipv4/conf/default/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/sys/net/ipv4/icmp_echo_ignore_all  sysctl net.ipv4.ic…_ignore_all: 0 → 0
+  M  …/ipv4/icmp_echo_ignore_broadcasts  sysctl net.ipv4.ic…_broadcasts: 1 → 1
+  M  …/icmp_ignore_bogus_error_responses  sysctl net.ipv4.ic…r_responses: 1 → 1
+  M  …/net/ipv6/conf/all/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+  M  …/ipv6/conf/default/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+
+(hidden: 1 runtime, 1 shell-history; --all shows them)
++ new  M changed  - removed  R renamed  ! original not saved  x denied
+rolled back by 20261224T162258.753Z-76c652 (hostgraph show 76c652)
+try: confirmed at 2026-12-24T16:18:34.260Z by confirm
+16:23:01  == transcript of the first connection
+(login banner left out)
+root@hg-u24:~# PS1='G# ' HISTFILE=/dev/null; stty -echo; echo REA''DY
+READY
+G#
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try 585254: rolled back unless confirmed within 3m of the shell's exit or a lost connection (hostgraph confirm 585254, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (ADDRESS port 55298) and by unacked output
+hostgraph: try: idle limit 30m at the prompt
+hostgraph: session 20261224T161825.723Z-585254 started (short id 585254).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
+[hgr 585254] root@hg-u24:~#
+Rules updated
+Rules updated (v6)
+Default incoming policy changed to 'deny'
+(be sure to update your rules accordingly)
+Firewall is active and enabled on system startup
+[hgr 585254] root@hg-u24:~#
+exit
+hostgraph: try 585254: confirm within 3m from a new SSH login (hostgraph confirm 585254), or it is rolled back
+hostgraph: session 585254 ended: 2 steps with changes, 6 originals saved.
+hostgraph: see 'hostgraph show 585254 --tree'.
+G#
+logout
+Connection to ADDRESS closed.
+16:23:01  == safety net disarmed
+16:23:01  3a Goal, hg-u24@5.15, confirm: OK
+
+clock exit None 2026-12-24T16:18:32.707Z deadline 16:21:32.706923
+rollback 20261224T162258.753Z-76c652 events 43
+  first: 2026-12-24T16:22:58.893Z exec netlink  86186 ms after the deadline
+  first: 2026-12-24T16:22:58.910Z exec netlink  86203 ms after the deadline
+  first: 2026-12-24T16:22:58.954Z sysctl /proc/sys/net/ipv4/conf/all/accept_redirects  86247 ms after the deadline
+  last: 2026-12-24T16:22:59.403Z exec
+
+16:23:03  == hg-u24@5.15: reboot
+kernel 5.15.227-0515227-generic; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 c36e822dff0f782b
+ufw allow 22/tcp comment '...'
+boot cfede36c-42c9-49f9-ba79-988aaaddbc1c
+safety net: hg-goal-net.timer at 16:32:04 UTC
+safety net: hg-goal-net-reboot.timer at 16:37:04 UTC
+guard on entry=gnulinux-advanced-59134bd0-a76f-4ea0-8e4a-770b2e1eafc2>gnulinux-5.15.227-0515227-generic-advanced-59134bd0-a76f-4ea0-8e4a-770b2e1eafc2
+boot-kernel: hg-u24: the next boot: 5.15.227-0515227-generic
+16:23:08  == first connection: hostgraph try --confirm 3m
+16:23:10  == in the session: ufw delete allow 22/tcp && ufw default deny incoming && ufw --force enable    # no rule for SSH
+16:23:16  == a new connection from the driver (must fail)
+16:23:21    [ok] refused: ssh: connect to host ADDRESS port 22: Connection timed out
+16:23:21  == systemctl reboot over the first connection, inside the window
+16:23:57    SSH works (47 s after the command)
+16:23:57  == SSH was cut for about 47 s
+16:23:57  == the machine now
+the firewall's files are as before
+Status: inactive
+nft ruleset as before
+the safety net did not fire
+kernel 5.15.227-0515227-generic
+kind=expired
+ts=2026-12-24T16:23:33.652Z
+by=recover (boot)
+pid=655
+start_ticks=687
+boot=cf7bed59-4efc-4c50-8012-966d7d62306e
+{"v":1,"seq":0,"ts":"2026-12-24T16:23:08.993Z","type":"armed","confirm_ms":180000,"idle_ms":1800000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":507203296115,"tty":"/dev/pts/0","unit":"hostgraph-try-5c1587.service","login":{"pid":5258,"start_ticks":50607,"inode":37363,"peer":"ADDRESS port 55434"}}
+{"v":1,"seq":3,"ts":"2026-12-24T16:23:09.078Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
+{"v":1,"seq":4,"ts":"2026-12-24T16:23:09.082Z","type":"watcher","pid":5316,"n":0}
+{"v":1,"seq":5,"ts":"2026-12-24T16:23:15.922Z","type":"root_exit","boot_ns":514132193389,"status":0}
+{"v":1,"seq":6,"ts":"2026-12-24T16:23:15.927Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
+{"v":1,"seq":7,"ts":"2026-12-24T16:23:15.937Z","type":"clock","source":"exit","start_boot_ns":514132193389,"deadline_boot_ns":694132193389,"now_boot_ns":514132271800}
+{"v":1,"seq":10,"ts":"2026-12-24T16:23:33.658Z","type":"expired","by":"recover (boot)","why":"armed in an earlier boot, not confirmed"}
+{"v":1,"seq":11,"ts":"2026-12-24T16:23:52.186Z","type":"rolled_back","exit_code":0,"by":"recover","rollback":"20261224T162333.661Z-bdac6b"}
+ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
+bdac6b  2026-12-24 16:23 UTC  root  rollback finished                    7       7  rollback 5c1587
+5c1587  2026-12-24 16:23 UTC  root  try      rolled back (expired)       2
+76c652  2026-12-24 16:22 UTC  root  rollback finished                    7      12  rollback 585254
+585254  2026-12-24 16:18 UTC  root  try      rolled back (confirmed)     2
+4f092e  2026-12-24 16:18 UTC  root  rollback finished                    7      11  rollback 9d7c9f
+session  20261224T162308.975Z-5c1587  try, finished (exit), status 0
+user     root
+host     hg-u24, Ubuntu 24.…TS, kernel 5.15.227-0515227-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-24 16:23:08 UTC, ran 7.0s
+changes  17 paths in 2 steps, 15 originals saved
+network  71 objects changed by the session
+lines    counted against the files now (edited later: changed after the session)
+
+network (rolled back with the session)
+  firewall ip filter: added table, chain INPUT, chain FORWARD (+33)  (step 1)
+  firewall ip6 filter: added table, chain INPUT, chain FORWARD (+32)  (step 1)
+system
+  M  /etc/default/ufw  same lines
+  M  /etc/ufw/after.rules  same lines
+  M  /etc/ufw/after6.rules  same lines
+  M  /etc/ufw/ufw.conf  same lines, edited later
+  M  /etc/ufw/user.rules  same lines, edited later
+  M  /etc/ufw/user6.rules  same lines, edited later
+  M  …/net/ipv4/conf/all/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/sys/net/ipv4/conf/all/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/ipv4/conf/default/accept_redirects  sysctl net.ipv4.co…t_redirects: 1 → 0
+  M  …/net/ipv4/conf/default/log_martians  sysctl net.ipv4.co…og_martians: 0 → 0
+  M  …/sys/net/ipv4/icmp_echo_ignore_all  sysctl net.ipv4.ic…_ignore_all: 0 → 0
+  M  …/ipv4/icmp_echo_ignore_broadcasts  sysctl net.ipv4.ic…_broadcasts: 1 → 1
+  M  …/icmp_ignore_bogus_error_responses  sysctl net.ipv4.ic…r_responses: 1 → 1
+  M  …/net/ipv6/conf/all/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+  M  …/ipv6/conf/default/accept_redirects  sysctl net.ipv6.co…t_redirects: 1 → 0
+
+(hidden: 1 runtime, 1 shell-history; --all shows them)
++ new  M changed  - removed  R renamed  ! original not saved  x denied
+rolled back by 20261224T162333.661Z-bdac6b (hostgraph show bdac6b)
+try: expired (the deadline passed) at 2026-12-24T16:23:33.652Z by recover (boot)
+16:23:58  (the first connection is gone)
+16:23:59  == transcript of the first connection
+(login banner left out)
+root@hg-u24:~# PS1='G# ' HISTFILE=/dev/null; stty -echo; echo REA''DY
+READY
+G#
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try 5c1587: rolled back unless confirmed within 3m of the shell's exit or a lost connection (hostgraph confirm 5c1587, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (ADDRESS port 55434) and by unacked output
+hostgraph: try: idle limit 30m at the prompt
+hostgraph: session 20261224T162308.975Z-5c1587 started (short id 5c1587).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
+[hgr 5c1587] root@hg-u24:~#
+Rules updated
+Rules updated (v6)
+Default incoming policy changed to 'deny'
+(be sure to update your rules accordingly)
+Firewall is active and enabled on system startup
+[hgr 5c1587] root@hg-u24:~#
+exit
+hostgraph: try 5c1587: confirm within 3m from a new SSH login (hostgraph confirm 5c1587), or it is rolled back
+hostgraph: session 5c1587 ended: 2 steps with changes, 6 originals saved.
+hostgraph: see 'hostgraph show 5c1587 --tree'.
+G#
+G# Connection to ADDRESS closed by remote host.
+Connection to ADDRESS closed.
+boot-kernel: hg-u24: the next boot: 6.8.0-151-generic
+16:24:02  == safety net disarmed
+16:24:02  3a Goal, hg-u24@5.15, reboot: OK
+
+clock exit None 2026-12-24T16:23:15.937Z deadline 16:26:15.936922
+rollback 20261224T162333.661Z-bdac6b events 29
+  first: 2026-12-24T16:23:33.857Z setattr /etc/default/ufw  -162080 ms after the deadline
+  first: 2026-12-24T16:23:33.857Z setattr /etc/ufw/after.rules  -162080 ms after the deadline
+  first: 2026-12-24T16:23:33.857Z setattr /etc/ufw/after6.rules  -162080 ms after the deadline
+  last: 2026-12-24T16:23:33.884Z utimes
+
+16:24:07  == hg-u24@5.15: silent
+kernel 5.15.227-0515227-generic; hostgraph 0.1.0-alpha.1-dev (x86_64-linux, zig 0.17.1); sha256 c36e822dff0f782b
+ufw allow 22/tcp comment '...'
+boot 219f2b23-6350-431f-867b-bd10978430fa
+safety net: hg-goal-net.timer at 16:38:08 UTC
+safety net: hg-goal-net-reboot.timer at 16:43:08 UTC
+16:24:11  == first connection: hostgraph try --confirm 3m --idle 5m
+16:24:13  == in the session: iptables -P INPUT DROP    # no rule for established connections
+16:24:18  == a new connection from the driver (must fail)
+16:24:23    [ok] refused: ssh: connect to host ADDRESS port 22: Connection timed out
+16:28:47    SSH works (274 s after the command)
+16:28:47  == SSH was cut for about 274 s
+16:28:47  == the machine now
+the firewall's files are as before
+Status: inactive
+nft ruleset as before
+the safety net did not fire
+kernel 5.15.227-0515227-generic
+kind=expired
+ts=2026-12-24T16:28:46.014Z
+by=watcher
+pid=2336
+start_ticks=2910
+boot=219f2b23-6350-431f-867b-bd10978430fa
+{"v":1,"seq":5,"ts":"2026-12-24T16:25:46.010Z","type":"loss","signal":"unacked","detail":"unacked 1, last ack 93300 ms ago, probes 0"}
+{"v":1,"seq":0,"ts":"2026-12-24T16:24:10.767Z","type":"armed","confirm_ms":180000,"idle_ms":300000,"max_ms":0,"max_fallback_ms":14400000,"keepalive":true,"shell":true,"start_boot_ns":28988473228,"tty":"/dev/pts/0","unit":"hostgraph-try-db628f.service","login":{"pid":2275,"start_ticks":2787,"inode":25530,"peer":"ADDRESS port 48794"}}
+{"v":1,"seq":3,"ts":"2026-12-24T16:24:10.887Z","type":"keepalive","old":{"on":1,"idle":7200,"intvl":75,"cnt":9},"new":{"on":1,"idle":30,"intvl":10,"cnt":127}}
+{"v":1,"seq":4,"ts":"2026-12-24T16:24:10.891Z","type":"watcher","pid":2336,"n":0}
+{"v":1,"seq":5,"ts":"2026-12-24T16:25:46.010Z","type":"loss","signal":"unacked","detail":"unacked 1, last ack 93300 ms ago, probes 0"}
+{"v":1,"seq":6,"ts":"2026-12-24T16:25:46.015Z","type":"clock","source":"loss","start_boot_ns":124230666510,"deadline_boot_ns":304230666510,"now_boot_ns":124230666510,"signal":"unacked"}
+{"v":1,"seq":7,"ts":"2026-12-24T16:27:46.015Z","type":"warned","deadline_boot_ns":304230666510}
+{"v":1,"seq":8,"ts":"2026-12-24T16:28:46.021Z","type":"expired"}
+{"v":1,"seq":9,"ts":"2026-12-24T16:28:46.106Z","type":"root_exit","boot_ns":304328206397,"status":129}
+{"v":1,"seq":10,"ts":"2026-12-24T16:28:46.424Z","type":"keepalive","restored":true,"now":{"on":1,"idle":7200,"intvl":75,"cnt":9}}
+{"v":1,"seq":11,"ts":"2026-12-24T16:28:46.427Z","type":"rolled_back","exit_code":0}
+ID      STARTED               USER  KIND     STATUS                  STEPS CHANG
+860ec3  2026-12-24 16:28 UTC  root  rollback finished                    0       0  rollback db628f
+db628f  2026-12-24 16:24 UTC  root  try      rolled back (expired)       2
+bdac6b  2026-12-24 16:23 UTC  root  rollback finished                    7       7  rollback 5c1587
+5c1587  2026-12-24 16:23 UTC  root  try      rolled back (expired)       2
+76c652  2026-12-24 16:22 UTC  root  rollback finished                    7      12  rollback 585254
+session  20261224T162410.752Z-db628f  try, finished (stopped), status 129
+user     root
+host     hg-u24, Ubuntu 24.…TS, kernel 5.15.227-0515227-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-24 16:24:10 UTC, ran 4m35s
+changes  1 path in 2 steps, 0 originals saved
+network  4 objects changed by the session
+lines    counted against the files now (edited later: changed after the session)
+
+network (rolled back with the session)
+  firewall ip filter: added table, chain INPUT, chain FORWARD (+1)  (step 1)
+
+(hidden: 1 shell-history; --all shows them)
++ new  M changed  - removed  R renamed  ! original not saved  x denied
+rolled back by 20261224T162846.068Z-860ec3 (hostgraph show 860ec3)
+try: expired (the deadline passed) at 2026-12-24T16:28:46.014Z by watcher
+16:28:48  == transcript of the first connection
+(login banner left out)
+root@hg-u24:~# PS1='G# ' HISTFILE=/dev/null; stty -echo; echo REA''DY
+READY
+G#
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try db628f: rolled back unless confirmed within 3m of the shell's exit or a lost connection (hostgraph confirm db628f, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (ADDRESS port 48794) and by unacked output
+hostgraph: try: idle limit 5m at the prompt
+hostgraph: session 20261224T162410.752Z-db628f started (short id db628f).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
+[hgr db628f] root@hg-u24:~#
+[hgr db628f] root@hg-u24:~# Timeout, server ADDRESS not responding.
+16:28:48  == safety net disarmed
+16:28:48  3a Goal, hg-u24@5.15, silent: OK
+
+clock loss unacked 2026-12-24T16:25:46.015Z deadline 16:28:46.015000
+rollback 20261224T162846.068Z-860ec3 events 2
+  first: 2026-12-24T16:28:46.080Z exec /sys/fs/cgroup/hostgraph/20261224T162410.752Z-db628f  65 ms after the deadline
+  first: 2026-12-24T16:28:46.344Z exec netlink  329 ms after the deadline
+  last: 2026-12-24T16:28:46.344Z exec
+
+test/matrix/boot-kernel.sh hg-u24 default
+boot-kernel: hg-u24: 5.15.227-0515227-generic -> 6.8.0-151-generic, rebooting
+boot-kernel: hg-u24: now 6.8.0-151-generic (18s)

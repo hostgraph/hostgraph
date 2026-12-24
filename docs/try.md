@@ -373,8 +373,7 @@ network's changes are known, D18 for `try`). Scenarios:
   sshd's own are not; a bare port is taken by either family; on a
   kernel without IPv6, `ipv6.disable=1`, where sshd cannot bind `[::]`
   and goes on without it, the IPv6 listeners are not checked, and the
-  record says so: tested by a unit test only, as no test machine boots
-  without IPv6; Limits -> A host without IPv6). A port set other than
+  record says so: A host without IPv6, below). A port set other than
   the start's is a notice, not a failure: "ssh now listens on 2299 (was
   22): confirm from a new login on 2299". The banner probe (a TCP
   connect to the first listener, loopback of its family for a wildcard,
@@ -441,6 +440,14 @@ answers correctly (validators are phase 4). Tested by `try-check-pre`,
 `--check-failures 1`, confirm refused while a check fails) and
 `try-check-ssh` (a test sshd in a network namespace: a broken config,
 a port move; the banner probes counted in sshd's log).
+
+**A host without IPv6.** On a kernel booted with `ipv6.disable=1` the
+`ssh` check leaves out the IPv6 listeners; its records say "no IPv6 in this
+kernel: IPv6 listeners not checked". The stock Ubuntu `ssh.socket`
+(`ListenStream=[::]:22` beside `0.0.0.0:22`) then listens on IPv4 alone:
+systemd drops the other one. Seen at a real boot of hg-u24 (Ubuntu 24.04,
+6.8): the check passed before the session, at the clock's start and at
+`confirm` (`test/goal/noipv6.sh`; `docs/notes.md` -> Step 8).
 
 ## The backstop units
 
@@ -546,23 +553,6 @@ asks PID 1 to start runs outside the session and outside the guard. So
 does anything the session leaves for a later boot (a timer, cloud-init).
 The gap is a design question for the review before v0.2.0
 (`docs/notes.md`).
-
-### A host without IPv6
-
-The `ssh` check on a kernel booted with `ipv6.disable=1` (the IPv6
-listeners not checked, the record says so; Health checks) is tested by
-a unit test only, not at a real boot: unverified. No test machine boots
-without IPv6, and making one would mean a GRUB change or a change to
-the host's sshd. On such a host the stock Ubuntu `ssh.socket`
-(`ListenStream=[::]:22` beside `0.0.0.0:22`) starts on IPv4 alone:
-systemd drops an IPv6 `ListenStream=` when `/proc/net/if_inet6` is
-missing ("Binding to IPv6 address not available since kernel does not
-support IPv6.", `socket_address_parse_and_warn` and
-`config_parse_socket_listen` in systemd v255; read in the source, not
-seen at a boot). The `ssh` check then meets a socket without `[::]`
-listeners, and the IPv6 listeners of `sshd -T` are not checked. A boot
-without IPv6 on hg-u24 is planned with the 3a Goal
-(`docs/phases/phase-3.md` -> step 8, The no-IPv6 boot).
 
 ### How late a deadline rollback can be
 

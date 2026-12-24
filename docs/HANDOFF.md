@@ -3,7 +3,7 @@
 ## Phase
 
 Phase 3: steps 1–7 are done and accepted. Step 8 (the 3a Goal) is done on
-hg-deb13; the other targets wait for the maintainer's go.
+all four targets. Then: the short crash test, step 9, "Done when (3a)".
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -57,9 +57,11 @@ where it is. This clone has no remote: never add one or push.
   present `src/`, no red scenario. The crash test (step 7 in full, 223
   crashes; `CRASH_TO=1` and `CRASH_MAXCOPY=1048576`, 256) before the last
   changes to `src/`, none failed. The unit tests at every commit.
-- **The 3a Goal over a real SSH connection, on hg-deb13**: expire, confirm,
-  reboot, silent, each OK without its safety net; the net alone at a real
-  boot, also with both its stages at once (`docs/notes.md` -> Step 8; `docs/phases/step-8-transcript.txt`).
+- **The 3a Goal over a real SSH connection, on all four targets**: expire,
+  confirm, reboot, silent, each OK without its safety net; the `ssh` check
+  and a confirm on a kernel without IPv6; the net alone at a real boot, also
+  with both its stages at once (`docs/notes.md` -> Step 8;
+  `docs/phases/step-8-transcript.txt`).
 
 ## Does not work
 
@@ -74,8 +76,6 @@ Limits; `docs/try.md` -> Limits.
   `--max-copy-size` is not saved by the binary either.
 - An armed `try` at boot without a working binary is not rolled back
   (accepted for 3a, design review before v0.2.0).
-- The ssh check's no-IPv6 path is verified only by a unit test (Q3,
-  step 8).
 - Derived files over the copy limit are not rewritten after a package
   file is put back from its `.deb`; a file name the log never mentions
   is not linked again; a rollback finished by `rollback.sh` cannot be
@@ -95,18 +95,11 @@ Limits; `docs/try.md` -> Limits.
 ## Half-done
 
 The crash test has not run since the last changes to `src/` (how a rollback
-goes on without `end_state`). Never run: step 8 on hg-sandbox and hg-u24
-(6.8, 5.15), the no-IPv6 boot, the net healing a real lockout.
+goes on without `end_state`). Never run: the net healing a real lockout.
 
 ## Next
 
-1. Step 8 on hg-sandbox and hg-u24 (both kernels), only with the
-   maintainer's own go, one per run and machine, at a time they name:
-   `test/goal/try-lockout.sh`, its net `test/goal/healnet.sh`. What each run
-   cuts and what brings SSH back: `docs/phases/phase-3.md` -> step 8, The
-   scripts. The no-IPv6 boot (`test/goal/noipv6.sh hg-u24 show` prints the
-   diff of grub.cfg) has a go of its own.
-2. The crash test, short (13 failpoints, 5 random, 3 without the binary),
+1. The crash test, short (13 failpoints, 5 random, 3 without the binary),
    step 9 (docs for 3a), "Done when (3a)"; then part 3b.
 
 A new finding is fixed only if it overwrites somebody's data, loses an
@@ -115,7 +108,6 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
-- Step 8 on hg-sandbox and hg-u24, and the no-IPv6 boot: when, and the go.
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.
