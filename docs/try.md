@@ -1,9 +1,196 @@
 # `hostgraph try`
 
-Draft: the commands, the deadline, the watcher, the loss signals and
-confirmation are written with phase 3 step 9. This file holds, for now,
-the decision between `confirm` and the deadline, and what an unattended
-rollback cannot restore or how late it can be.
+`try` runs a shell or one command as `begin` and `trace` do, and rolls
+everything back unless somebody confirms in time from a new SSH login. A
+change that locks everybody out is undone without anybody. The design and
+its history: `docs/phases/phase-3.md` (steps 4 to 8); the formats:
+`docs/events.md` -> The record of a `try`.
+
+## Commands
+
+```
+hostgraph try --confirm DUR [trace options] [--idle DUR] [--max-duration DUR]
+              [--no-keepalive] [--check CMD]... [--checks ssh,units|none]
+              [--check-failures N] [-- CMD...]
+hostgraph confirm [TX] [--wait | --end] [--from-any] [--state-dir DIR]
+```
+
+Without CMD, `try` opens a supervised shell with the same prompt marker,
+`checkpoint` and `end` as `begin`. The trace options are those of `trace`
+(`--state-dir`, `--max-copy-size`, `--fsync`, `--fsync-interval`,
+`--risk-zone`, `--landlock`). DUR is `90s`, `5m`, `1h`, `1h30m`.
+
+| Option | Meaning | Default |
+|---|---|---|
+| `--confirm DUR` | how long the clock runs before the rollback; 30 s to 24 h | none: required |
+| `--idle DUR` | a shell at its prompt this long counts as a lost connection; at least 1 m | 30 m for a shell |
+| `--max-duration DUR` | the clock starts this long after the start, whatever runs; at least 1 m | 1 h with CMD; 4 h for a shell without the keepalive signal; else none |
+| `--no-keepalive` | leave the login socket's keepalive settings alone | set (Loss signals) |
+| `--check`, `--checks`, `--check-failures` | Health checks | `ssh` and `units` where they apply, 3 failures |
+
+`try` refuses (exit 2, nothing was run):
+- inside a session, and when PID 1 is not systemd (the watcher is a unit);
+- while another `try` of the host waits for its confirmation: one at a time,
+  so two deadlines never run into each other's changes;
+- when a check fails before the session;
+- a shell that is not bash, or has no terminal, without `--max-duration`:
+  nothing would show that it was left alone;
+- when its watcher does not answer within 10 s ("no watcher: nothing was
+  run").
+
+`confirm` without TX takes the only `try` that waits. It exits 0 when it
+confirmed, 2 when it refused (nothing changed, the clock keeps running, or it
+was too late), 1 on an error. `list` shows a `try` as `(waiting)` while it is
+armed, then its decision, `(confirmed)`, `(expired)`, `(requested)` or
+`(check_failed)`; `(aborted)` when its command never ran, `(not armed)` when
+its marker was removed by hand. `show` has a line `try: ...`.
+
+A confirmed `try` is a session like any other: `hostgraph rollback TX` undoes
+it later. `hostgraph rollback TX` of one that still waits rolls it back now.
+
+## The deadline
+
+One deadline per `try`: the start of its clock plus `--confirm`. Nothing is
+ended or rolled back before it, but by a health check (Health checks), a
+person's `rollback`, or `confirm`, which ends an idle old shell.
+
+| Clock | Starts when | Cancelled by |
+|---|---|---|
+| `exit` | the shell or CMD exits, a hangup included | nothing |
+| `crash` | the supervisor died without ending the session | nothing |
+| `loss` | a loss signal while the shell or CMD runs | life on the connection |
+| `max` | the maximum duration is reached | nothing |
+
+- The earliest start holds. A shell that exits while a `loss` clock runs
+  keeps that deadline, and the clock becomes an `exit` clock.
+- The clock starts at the exit of the shell or CMD, not when the session
+  ends. What it left running goes on, supervised, until it ends or the
+  rollback stops it; its changes are rolled back too.
+- Before the clock starts there is nothing to confirm: "TX is still running;
+  end it, then confirm".
+- Times are CLOCK_BOOTTIME: setting the wall clock moves no deadline.
+- 60 s before the deadline a line goes to the session's terminal and to every
+  other one (`wall`): "TX is not confirmed: it rolls back in 59s (...)".
+- The deadline does not outlive a reboot: a `try` that still waits is rolled
+  back at boot (The decision, At boot).
+- **An outage longer than `--confirm`** ends a running command, perhaps in
+  the middle of dpkg, and rolls it back. Choose DUR with that in mind.
+
+At the deadline the watcher runs `hostgraph rollback TX --unattended expired`
+(`docs/rollback.md` -> Unattended rollback): no conflict stops it, what
+decides about access (sshd, accounts, the firewall, the network; the table in
+`docs/path-classes.md` -> Access objects) goes back even if somebody changed
+it after the session. How late it can be: Limits.
+
+## The watcher and the backstop
+
+Three things see to it that the deadline is kept, each if the one before it
+fails:
+
+1. **The watcher**, `hostgraph-try-<short id>.service`, a transient systemd
+   service outside the session and outside the login, started before the
+   command. It keeps the clock, sees the loss signals, runs the checks and the
+   rollback. It runs `/var/lib/hostgraph/bin/hostgraph`, the copy a session
+   cannot change. systemd restarts it 1 s after a failure, without a limit;
+   the kernel's OOM killer takes it last (`OOMScoreAdjust=-900`). All it
+   decided is in `try.jsonl`: a new one goes on with the same deadline.
+2. **The backstop**, `hostgraph-try.timer`, every 30 s while a `try` is armed
+   (`hostgraph recover --armed`): starts a watcher that is gone, and rolls an
+   expired `try` back itself when that fails (The backstop units).
+3. **The boot units** (`docs/rollback.md` -> Recovery at boot): a `try` still
+   armed at a boot is rolled back there, before sshd starts.
+
+What says that a `try` waits is its marker, `/var/lib/hostgraph/armed/<txid>`,
+durable before the command starts and removed when it is confirmed or rolled
+back.
+
+## Loss signals
+
+A lost SSH connection often ends nothing: sshd noticed a silent peer after
+2 h at an idle prompt and after 16 min with output pending on Ubuntu, after
+8 min on Debian 13's image (`docs/phases/phase-3.md` -> D13: sshd and a
+silent peer). So the watcher looks itself, every 5 s, at the login's TCP
+socket, that of the per-connection sshd above the `try`. A signal starts a
+`loss` clock and ends nothing; life cancels it (`clock_cancelled`).
+
+| Signal | Loss | Life |
+|---|---|---|
+| `keepalive`: probes on the login socket | 3 unanswered probes, about 40 s after a cut | the count is 0 again |
+| `unacked`: output sent and not acknowledged | no ACK for 90 s | an ACK |
+| `idle`: a shell at its prompt (bash only) | no line typed for `--idle` | a typed line |
+
+For `keepalive` the watcher takes a copy of the socket (`pidfd_getfd`) and
+sets `SO_KEEPALIVE` with 30 s, 10 s and 127 probes. The old values are in
+the record and go back when the shell exits, at `confirm`, or at the end of
+the rollback. Refused (Yama's `ptrace_scope` 3), it says so, and so it does
+without an SSH login above it (tmux, screen, a console).
+
+From the cut to the start of the rollback, at the latest, when nothing comes
+back before (60 s more: Limits, How late):
+
+| Situation | Seen by | Time |
+|---|---|---|
+| the connection is closed (a reset, sshd gives up) | the shell's exit | DUR |
+| shell at its prompt, cut silently | `keepalive` | about 45 s + DUR |
+| a command that writes | `unacked` | until its next output + about 95 s + DUR |
+| a command that writes nothing (`vim`, a hanging `systemctl`) | `keepalive` | about 45 s + DUR |
+| `try -- CMD`, CMD exits | the exit | DUR |
+| a shell in tmux or screen, on a console | `idle` at the prompt; the maximum duration while a command runs | 30 m + DUR; 4 h after the start + DUR |
+| behind a proxy or bastion that ends the TCP connection itself | `idle`; with CMD the maximum duration | 30 m + DUR; 1 h after the start + DUR |
+
+In the last row a shell's running command has no signal and no maximum
+duration unless `--max-duration` is given: the proxy answers the probes.
+
+Measured with a real SSH connection cut by the firewall on all four targets:
+`unacked` fired 93.3 to 93.5 s after the last ACK (`docs/notes.md` ->
+Step 8).
+
+## Confirmation
+
+`hostgraph confirm TX` is accepted from **a new SSH login that came from
+outside, made after the last change**. That login is the proof that the host
+can still be reached. The host cannot test that itself: a connection to its
+own address goes over the loopback and never meets the firewall, and a
+connection that was open before a deny rule stays open under it.
+
+- **New**: the sshd process of the connection started after the session's
+  last change, and is not the one that ran the `try`. A channel multiplexed
+  over an older connection (`ControlMaster`) is refused.
+- **From outside**: the client's address, read from the socket, is not the
+  host's own: `ssh localhost` is refused.
+- **An SSH login at all**: a console is refused; in a tmux or screen pane,
+  "run `ssh HOST hostgraph confirm TX` from your machine".
+
+It need not be made after the exit: log in from a second terminal once the
+change is made, leave the first shell, confirm from the second.
+
+`--from-any` accepts any of these all the same, says so, and records which
+(`old`, `close`, `local`, `console`, `none`). It gives up the proof.
+
+With the old shell still open (a `loss` or `max` clock), `confirm` ends it if
+it is idle and refuses if a command runs there: `--wait` waits for the
+command, `--end` ends it now. Then the checks run, and the login is judged
+again, last. The rules in full: The decision, below.
+
+What a new login does not prove: a change that takes effect later without an
+event of the session (a timer or `at` job, a service that reads its
+configuration at its next start, the next boot).
+
+## Disarming by hand
+
+`confirm --from-any` is the way to keep a change without a new login. Only if
+that does not work: stop what would roll it back, then remove the marker, in
+this order (the backstop starts a stopped watcher again while the marker is
+there):
+
+    systemctl stop hostgraph-try.timer
+    systemctl stop hostgraph-try-SHORTID.service
+    rm /var/lib/hostgraph/armed/TXID
+    sync
+
+Nothing rolls it back then, now or at a boot. It stays a recorded session
+(`list` says `(not armed)`) and `hostgraph rollback TX` undoes it. The login
+socket keeps the watcher's keepalive values until it closes.
 
 ## Arming
 

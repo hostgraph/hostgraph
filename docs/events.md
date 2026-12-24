@@ -65,6 +65,15 @@ tx/<txid>/
   from.jsonl       rollback transactions that follow another rollback of the
                    session: what that one left in effect (`docs/rollback.md`
                    -> Chains); durable before the pending marker
+  try.jsonl        a `try` only: its record (The record of a `try`)
+  checks           a `try` only: its health checks and the ssh ports at the start,
+                   durable before the armed marker (The record of a `try`)
+  decision         a `try` only: how it was decided, made once (`docs/try.md` ->
+                   The decision)
+  deferred         a `try` only: why its rollback waits (`docs/try.md` -> The
+                   backstop units)
+  end_snapshots    sessions whose supervisor died: who took the end snapshots (The
+                   record of a `try`)
   completed        rollback transactions only: written by `rollback.sh --pending`
                    when it finished a rollback the binary did not (see Resuming)
   needs_person     rollback transactions only: a pending run (`rollback.sh
@@ -776,9 +785,10 @@ boot rolls back an empty session), and while its supervisor runs,
 `confirm` and a person's `rollback` refuse ("still arming"). A failure
 before the first meta.json leaves `tx/.<txid>` (nothing ran).
 Written as `status: "running"` at start, atomically rewritten at the end with
-`status: "finished"` (or `"error"`), `end`, `exit_code`, `stats`, and
+`status: "finished"` (or `"error"`; `"aborted"`: a `try` that could not be armed, nothing ran), `end`, `exit_code`, `stats`, and
 `leftover_pids` (processes that outlived the session root). `kind` is
-`trace` or `shell` (`hostgraph begin`); `command` is the argv that was
+`trace`, `shell` (`hostgraph begin`) or `try` (`shell` then says whether it
+was a shell); `command` is the argv that was
 started (for shells, e.g. `bash --rcfile <txdir>/shellrc -i`), `shell` the
 canonical path of the session shell (or null), `end_reason` one of `exit`
 (the shell or command exited), `end` (`hostgraph end`), `hangup` (the
@@ -909,6 +919,49 @@ original; otherwise the original was not the package's version and it
 is not restored (`docs/rollback.md` -> Packages). A transaction without
 `members` (kept before D24) gets none of this.
 
+## The record of a `try`
+
+`meta.json` says `kind: "try"` and nothing more about it: the events of a
+`try` go on after its session has ended. They are in `<txdir>/try.jsonl`: one
+JSON object per line with `v`, `seq`, `ts` as in `events.jsonl`, and `type`.
+Several processes write it (the supervisor, the watcher, `confirm`, the
+backstop, a rollback): each line under an exclusive `flock`, in one write,
+synced (but `check` and the notice of changed ports). A last line without a
+newline is ignored. `*_boot_ns` are CLOCK_BOOTTIME nanoseconds. It describes;
+what decides is `decision` (`docs/try.md` -> The decision).
+
+| `type` | Written by, when | Fields |
+|---|---|---|
+| `armed` | the supervisor, first | `confirm_ms`, `idle_ms`, `max_ms` (0: none), `max_fallback_ms` (a shell's, used without the keepalive signal), `keepalive` (wanted), `shell`, `start_boot_ns`, `tty`, `unit` (the watcher's), `login`: `pid`, `start_ticks`, `inode` (its socket), `peer`; null without an SSH login |
+| `watcher` | a watcher, once it watches | `pid`, `n` (how many before it) |
+| `keepalive` | the watcher, before it changes the login socket | `old`, `new`: `on`, `idle`, `intvl`, `cnt`; or `refused` (the call) and `errno` |
+| | whoever puts it back | `restored`, `now`, `by`; `note` when the socket is gone |
+| `root_exit` | the supervisor: the shell or CMD exited | `boot_ns`, `status` |
+| `loss` | the watcher: a loss signal | `signal` (`keepalive`, `unacked`, `idle`), `detail` |
+| `clock` | the watcher: a clock started, or its source changed | `source` (`exit`, `crash`, `loss`, `max`), `start_boot_ns`, `deadline_boot_ns`, `now_boot_ns`, `signal` (`loss`) |
+| `clock_cancelled` | the watcher: life on the connection | `signal`, `evidence` |
+| `check` | a health check ran | `name`, `phase` (`before`, `start`, `interval`, `confirm`), `ok`, `exit` (-1: killed or not run), `ms`, `ports` (`ssh`), `output` (4 KiB) |
+| `notice` | the watcher or `confirm` | `check`, `text` (the ssh ports changed); `supervisor_gone`; `checks_unreadable`; `exit_code`, `needs_person` (the rollback failed three times) |
+| `warned` | the watcher, 60 s before the deadline | `deadline_boot_ns` |
+| `confirmed` | `confirm` | `kind` (`new`; with `--from-any` also `old`, `close`, `local`, `console`, `none`), `address`, `process` (`pid`, `comm`, `start_boot_ns`), `change` (the last change it was judged against: `seq`, `step`, `op`, `what`, `ts`), `ended_running` (`--end`), `uid` |
+| | who follows a `confirm` that was killed | `by`, `decided_at`, `recovered` (who) |
+| `expired` | the watcher, the backstop, the boot | at boot `by`, `why` |
+| `requested` | a person's `rollback` before the deadline | `by`, `pid` |
+| `check_failed` | the watcher | `check`, `output`, `failures` |
+| `aborted` | the supervisor: arming failed, nothing ran | `why` |
+| `rolled_back` | who ran the rollback, at its end | `exit_code`; `by`, `rollback` (its txid) when it was not the watcher |
+
+`<txdir>/end_snapshots`, `key=value` lines: a supervisor that died took no end
+snapshots, so somebody else did. `taken_by` (`watcher` or `rollback`), `at`,
+`late` (1: by a watcher started after the supervisor had died; what others
+changed since then counts as the session's), `parts` (`units`, `sysctl`,
+`network`), `cgroup_empty`; taken again by a rollback, also `after` (`stop`,
+`kill`), `rollback`, `replaced`, `replaced_at`, `replaced_parts`
+(`docs/try.md` -> The supervisor killed).
+
+The unattended rollback is a transaction of its own: its `meta.json` has
+`unattended` (below), `rolls_back` names the `try`.
+
 ## Rollback transactions
 
 **What a session left running** (phase 3 step 3). A rollback of a
@@ -1018,7 +1071,7 @@ and was put back anyway, `--force` or unattended); `actions`: per action run, `b
 `ip6tables_legacy`, `ipset_before`, `ipset_after`, `ip`), `label`,
 `outcome` (`done`, `failed`), `detail`; `not_compared`: snapshot parts
 missing on one side), `unattended` (phase 3 step 4: `reason`
-`expired`, `check-failed` or `boot`; `at`, the first run's start;
+`expired`, `check-failed`, `boot` or `requested`; `at`, the first run's start;
 `accounts`, per forced account file its `path` and the `names` whose
 lines differed, never a hash, `unread` true when what was there could
 not be read: no names, no copy of it; absent for a user-run rollback),
@@ -1251,7 +1304,7 @@ request, and the marker stays), `boot` and `why` instead of
 rollback stays unfinished: `list` and `show` give its status as
 `needs_person`, and `hostgraph rollback TX` (or the script without
 `--pending`) continues it. A marker of a rollback started unattended
-has the line `unattended=REASON` (`expired`, `check-failed`, `boot`):
+has the line `unattended=REASON` (`expired`, `check-failed`, `boot`, `requested`):
 `rollback.sh --pending` then forces access objects and leaves the
 package part as the binary does (docs/rollback.md -> Unattended
 rollback). A resumed run (`hostgraph recover`, the boot unit, or

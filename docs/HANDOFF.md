@@ -100,7 +100,9 @@ goes on without `end_state`). Never run: the net healing a real lockout.
 ## Next
 
 1. The crash test, short (13 failpoints, 5 random, 3 without the binary),
-   step 9 (docs for 3a), "Done when (3a)"; then part 3b.
+   "Done when (3a)": the cost of `try` over `trace`, the disarm by hand of
+   `docs/try.md` on a machine, the leak check's gap (Known gaps); then
+   part 3b. Step 9 (docs for 3a) is written.
 
 A new finding is fixed only if it overwrites somebody's data, loses an
 original without saying so, or stops the automatic rollback; anything else

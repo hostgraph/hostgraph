@@ -3,17 +3,18 @@
 How `hostgraph rollback` and `rollback.sh` undo a transaction, what they
 refuse, and how an interrupted rollback is finished. Part of the rollback
 contract, like `docs/events.md` (the formats); the design and its history
-are in `docs/phases/phase-2.md`. Phase 2a: files, directories, links and
-their metadata. Phase 2b: packages (as files, with the package database;
-see Packages), systemd units (Units) and kernel parameters (Sysctl);
-network state follows.
+are in `docs/phases/phase-2.md` and `phase-3.md`. It covers files,
+directories, links and their metadata, packages (as files, with the package
+database; Packages), systemd units (Units), kernel parameters (Sysctl) and
+the network (Network), what a session left running, and the rollback nobody
+is there for (Unattended rollback, Recovery at boot).
 
 ## Commands
 
 ```
 hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts | --force] [--no-units] [--json]
 hostgraph rollback TX --script      # write TX's rollback.sh and rollback-to-N.sh again
-hostgraph recover [--boot] [--install-unit]
+hostgraph recover [--boot | --late] [--install-unit]
 sh <state dir>/tx/TX/rollback.sh [--to N|LABEL] [--dry-run] [--skip-conflicts | --force] [--no-units]
 ```
 
@@ -30,9 +31,11 @@ of a real run (by default only conflicts, skipped and failed steps).
 | 2 | usage, or refused (running session, running or unfinished rollback, a chain rule, damaged files) |
 | 3 | conflicts: nothing was changed |
 | 4 | finished with exceptions: steps skipped (`--skip-conflicts`), verification found a mismatch, packages are not as they were (a package file not put back: not saved and no usable member of a kept `.deb`, or not the package's version; `dpkg --audit` or `dpkg-query` not clean), or a unit action failed. Files restored from the package archive alone are not an exception |
+| 5 | unattended only: deferred, nothing changed; retried (Unattended rollback) |
 
-A rollback refuses to run inside a session, while a session of the same
-state dir runs (it would race the rollback), while another rollback of
+A rollback by a person refuses to run inside a session, while a session of
+the same state dir runs (it would race the rollback; of a `try` that waits,
+`docs/try.md` -> The decision), while another rollback of
 the state dir runs (`<state dir>/rollback.lock`), and on a
 transaction recorded without rollback data (before phase 2) or with a
 newer `rollback_data` than this binary reads, and on a rollback that
@@ -582,9 +585,10 @@ download hanging).
 ## Unattended rollback
 
 `hostgraph rollback TX --unattended REASON` (phase 3 step 4, D17).
-REASON is `expired`, `check-failed` or `boot`. It is what the watcher,
-the backstop and the boot unit run (phase 3 step 5); documented, not
-meant for people. It differs from a user-run rollback only here:
+REASON is `expired`, `check-failed`, `boot` or `requested`. It is what a
+`try`'s watcher, the backstop and the boot unit run (`docs/try.md`), and what
+a person's rollback of a `try` that still waits becomes (`requested`);
+documented, not meant for people. It differs from a user-run rollback only here:
 
 - **Conflicts never stop it.** It runs as `--skip-conflicts` (it does
   not combine with `--skip-conflicts` or `--force`): a conflicting step
@@ -612,9 +616,9 @@ meant for people. It differs from a user-run rollback only here:
   with `ssh.socket` active, `daemon-reload` (the port generator runs
   again), then `restart ssh.socket` when its `Listen` changed, else
   `reload ssh.service` when active; without socket activation, `reload
-  ssh.service` when active. Not at boot. A proposal until phase 3 step
-  5's scenario 1 checks it on a running sshd (no e2e scenario reloads
-  the host's sshd).
+  ssh.service` when active. Not at boot. Checked with a test sshd behind
+  its own socket unit (`test/boot/split.sh reload`): connections already
+  open survive it; no scenario reloads the host's sshd.
 - **Unit stops have a limit**: 30 s, then `systemctl kill
   --signal=SIGKILL` (reported as failed, the rollback goes on), so a
   hanging stop cannot hold the network back. The order is unchanged:
@@ -659,12 +663,12 @@ meant for people. It differs from a user-run rollback only here:
     its risk-zone rescan logs this rollback's changes in `/etc` as
     `external` ("transaction R, running at the same time, logged
     this"), reported, not restored.
-  - **Another rollback holding the state dir's lock**, or the stopped
-    session's supervisor not ending within 120 s: exit 5 ("unattended
-    rollback deferred: ...; it is retried", stderr and the journal), with
-    nothing changed and nothing announced; the watcher retries on the
-    backstop's run (phase 3 step 5: a journal line each time, `wall` at
-    the first refusal and then every few minutes).
+  - **Another rollback holding the state dir's lock**, a supervisor that
+    SIGKILL does not end within 5 s, an error of the machine before
+    anything changed: exit 5 ("unattended rollback deferred: ...; it is
+    retried", stderr and the journal), with nothing changed. The watcher
+    retries every 10 s, the backstop every 30 s (`docs/try.md` ->
+    Deferred: what is said, and how often).
 - **Without the binary**, `rollback.sh --pending` finishes it as the
   binary would: the marker says `unattended=REASON`, and the script
   forces the access objects (the steps the generator listed as

@@ -22,7 +22,7 @@ The current phase and project state live in `docs/HANDOFF.md`, not here.
 | 0 | Supervisor spike: fork, seccomp user notification, exec; capture writes and execs; copy originals before write. De-risks the core. |
 | 1 | Event model + session commands: `hostgraph trace -- <cmd>`, `hostgraph show --tree`. Shell sessions: `hostgraph begin` / `end` (a supervised `$SHELL` with a prompt marker), `hostgraph checkpoint <label>` from inside the session. Kernel matrix runner on separate VMs (see Testing). |
 | 2 | Rollback (see "Phase 2 direction"): risk-zone pre-copy, dpkg snapshot + .deb cache, systemd, sysctl and network state, rollback WAL, generated `rollback.sh`, boot-time recovery unit. |
-| 3 | `hostgraph try --confirm <dur>`, health checks (incl. SSH from outside), `hostgraph blame`. First public release. |
+| 3 | `hostgraph try --confirm <dur>`: rolled back unless confirmed from a new, non-local SSH login (that login is the check from outside, D15), health checks, unattended rollback; `hostgraph blame`. Release v0.2.0. |
 | 4 | `dry` mode: overlayfs + mount ns, service/sysctl/module stubs, config validators (`nginx -t`, `sshd -t`, ...), plan vs reality. |
 | 5 | Agents: `hostgraph session -- <agent>`, policies (seccomp deny, Landlock, BPF LSM where enabled), review screen, MCP server. |
 | 6 | Kernel and driver changes via one-shot boot (`grub-reboot`) with automatic fallback; GPU checks. |
@@ -203,6 +203,8 @@ reads events. Never add a feature that bypasses the event log.
                      #   were requested in (at most 2, R2'), durable before each request
 /var/lib/hostgraph/bin/hostgraph             # the boot unit's own copy of the binary (written durably by every
                                              # rollback and `recover --install-unit`; a newer copy is kept)
+/var/lib/hostgraph/armed/<txid>              # a `try` that waits for its confirmation, durable before its command starts;
+                                             # rolled back by its watcher, the backstop or the boot units (docs/try.md)
 /var/lib/hostgraph/pending/<rollback txid>   # marker of a running rollback, whatever --state-dir is;
                                              # resumed by `hostgraph recover` / hostgraph-recover.service
 <state dir>/rollback.lock                     # one rollback at a time per state dir
@@ -498,6 +500,7 @@ src/
                         #   version from its bytes, semver order (the boot unit's copy)
   cmd/supervise.zig     # `trace` and `begin`: options, nested-session refusal, shell choice
   cmd/client.zig        # `checkpoint`, `end`, `_step` (bash hooks): talk to the supervisor
+  cmd/confirm.zig       # `confirm`: the login's rules (D15), the old shell, the checks, the decision
   cmd/view.zig          # `list`, `show`: find transactions, read files, terminal width and locale
   cmd/rollback.zig      # `rollback`: refusals, lock, dry run, the rollback transaction, report;
                         #   resume, pending markers, `recover`, the boot unit; `--to` and chains
@@ -520,6 +523,20 @@ src/
   userinfo.zig          # login uid, /etc/passwd lookup (meta.json `user`)
   unit_tests.zig        # root of `zig build test`
   linux/sys.zig         # raw syscalls, constants and structs we need (no libc)
+  linux/sockdiag.zig    # TCP sockets over NETLINK_SOCK_DIAG: a login's peer and TCP_INFO, listeners
+  try/                  # `try` (docs/try.md)
+    arming.zig          # before the command: record, marker, backstop, watcher, in this order
+    arm.zig             # the armed marker; durations
+    watch.zig           # the watcher (`_watch TXID`): records replayed, clock, checks, the unattended rollback
+    clock.zig           # pure: exit, crash, loss and max clocks, one deadline
+    loss.zig            # pure: loss signals (keepalive probes, unacked output, idle prompt)
+    keepalive.zig       # the login socket's keepalive values, set and put back
+    checks.zig          # health checks: ssh, units, --check
+    decision.zig        # the one decision (confirmed, expired, requested, check_failed)
+    login.zig           # the confirming login: its per-connection sshd, start time, wording of refusals
+    record.zig          # try.jsonl
+    units.zig           # pure: the watcher's and the backstop's units
+    backstop.zig        # `recover --armed`
   supervisor/
     session.zig         # trace and begin: tx setup, cgroup, clone3, child setup, notification loop, finish
     control.zig         # control socket @hostgraph/<txid>: checkpoint, end, step hooks; peer must be in the session cgroup
@@ -882,6 +899,8 @@ hostgraph trace [--state-dir DIR] [--max-copy-size N] [--fsync group|all] [--fsy
 hostgraph begin [same options]   # supervised $SHELL with prompt marker [hgr <short id>]; `exit` ends it
 hostgraph checkpoint LABEL       # inside a session: numbered, synced checkpoint event
 hostgraph end                    # inside a shell session: end it (from any process in it)
+hostgraph try --confirm DUR [trace options] [--idle DUR] [--max-duration DUR] [--no-keepalive] [--check CMD]... [--checks ssh,units|none] [--check-failures N] [-- CMD...]   # rolled back unless confirmed (docs/try.md)
+hostgraph confirm [TX] [--wait|--end] [--from-any]   # from a new SSH login: keep what a `try` changed; exit 2: refused
 hostgraph list [--json]          # transactions, newest first (--state-dir DIR, default /var/lib/hostgraph)
 hostgraph show TX [--tree] [--all] [--json]   # TX: full txid, short id, or a unique prefix
 hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts|--force] [--no-units] [--json]   # exit 3: conflicts, nothing changed (leftover processes stopped only if the conflict showed after their stop); 4: with exceptions

@@ -4,6 +4,9 @@ Everything the [README](../README.md) leaves out: the exact scope of what
 works, the limits, installing from source, uninstalling, a tutorial, the
 commands, how it works, overhead and the FAQ.
 
+It describes the source in this repository. What the released
+v0.1.0-alpha.1 does not have yet is marked **(next release)**.
+
 ## The demo
 
 The README's video: someone installs nginx on a server, pastes a sysctl
@@ -48,7 +51,7 @@ you can recreate first.
 
 Tested on Ubuntu 24.04 (kernel 6.8, and 5.15 mainline as the floor),
 Ubuntu 26.04 (7.0) and Debian 13 (6.12): real VMs, no containers. The
-last full run of the end-to-end suite (85 scenarios; on the older kernels
+last full run of the end-to-end suite (167 scenarios; on the older kernels
 2 or 3 skip a syscall or Landlock ABI the kernel lacks) passed on all
 four, each with a leak check that fails the run if anything on the host
 differs afterwards.
@@ -78,7 +81,7 @@ Rollback (`hostgraph rollback TX`):
 
 ### Coming next and later
 
-- Phase 3: `hostgraph try --confirm 5m -- CMD` rolls everything back if you don't confirm in time, including when your SSH connection is gone. `hostgraph blame /etc/nginx/nginx.conf` says which session and command changed the file.
+- Phase 3: `hostgraph try --confirm 5m -- CMD` rolls everything back if you don't confirm in time, including when your SSH connection is gone. It is in the source ([below](#try-rolled-back-unless-you-confirm)) and comes with the next release. `hostgraph blame /etc/nginx/nginx.conf` says which session and command changed the file.
 - Preview (dry run) shows plan vs. reality, with config validators (`nginx -t`, `sshd -t`, ...).
 - The agents' MCP server offers `begin / exec / checkpoint / commit / rollback`.
 - Host-wide recording is `hostgraph record on`.
@@ -91,7 +94,7 @@ Honest limits, by design or not yet:
 - The outside world: HTTP requests, emails, writes to remote databases and APIs.
 - The contents of running databases. Their files are application data and are never restored.
 - Kernel modules, mounts and tc qdiscs, for now. A rollback lists them as not covered when the session ran `modprobe`, `insmod`, `rmmod`, `mount`, `umount` or `tc`.
-- Background processes the session started (`nohup foo &`) are not killed yet. While one runs, the session stays open (still supervised), so it cannot be rolled back until the process exits. systemd units are stopped.
+- Background processes the session started (`nohup foo &`) keep its session open (still supervised) until they exit. A rollback stops them first and undoes what they changed **(next release)**; v0.1.0-alpha.1 refuses until they have exited.
 - Containers started with `docker run`: dockerd creates them, outside the session, so they are not rolled back.
 - Network state and kernel parameters go back only in the boot the session ran in; after a reboot the restored files take effect when they are next loaded.
 - Only x86_64, only dpkg-based distributions (Debian, Ubuntu). Ubuntu 22.04 and Debian 12 are expected to work but are not in the test matrix.
@@ -123,13 +126,18 @@ sudo hostgraph probe
 One static binary, no dependencies. It shells out to `dpkg`, `apt-get`,
 `systemctl`, `nft`/`iptables`, `ipset` and `ip` where they exist.
 
-**The boot unit.** The first `hostgraph rollback` on a machine installs
-`hostgraph-recover.service` (`/etc/systemd/system`, enabled for
-`sysinit.target`; `sudo hostgraph recover --install-unit` does it ahead of
-time). At boot it finishes interrupted rollbacks, if there are any, by
-running the binary at the path that last ran a rollback; if that binary
-is gone, it runs each interrupted rollback's `rollback.sh` instead. Moved
-the binary? The next rollback points the unit at the new path.
+**The boot units.** The first `hostgraph rollback` (or `try`) on a machine
+installs `hostgraph-recover.service` and, **(next release)**,
+`hostgraph-recover-late.service` (`/etc/systemd/system`; `sudo hostgraph
+recover --install-unit` does it ahead of time). At boot they finish
+interrupted rollbacks, if there are any, and roll back a `try` nobody
+confirmed: the files before anything else starts, the rest late in the boot,
+with a reboot in between when files changed. They run their own copy of the
+binary, `/var/lib/hostgraph/bin/hostgraph`; if no binary runs, each
+interrupted rollback's `rollback.sh` instead. v0.1.0-alpha.1 has the first
+unit only; it does everything, with the binary at the path that last ran a
+rollback. `try` also installs `hostgraph-try.timer` and
+`hostgraph-try.service`, active only while a `try` waits.
 
 ### From source
 
@@ -151,8 +159,10 @@ sudo ln -sf hostgraph /usr/local/bin/hgr
 ### Uninstall
 
 ```sh
-sudo systemctl disable --now hostgraph-recover.service 2>/dev/null
-sudo rm -f /etc/systemd/system/hostgraph-recover.service
+sudo systemctl disable --now hostgraph-recover.service hostgraph-recover-late.service 2>/dev/null
+sudo systemctl stop hostgraph-try.timer 2>/dev/null
+sudo rm -f /etc/systemd/system/hostgraph-recover.service /etc/systemd/system/hostgraph-recover-late.service
+sudo rm -f /etc/systemd/system/hostgraph-try.timer /etc/systemd/system/hostgraph-try.service
 sudo systemctl daemon-reload
 sudo rm -f /usr/local/bin/hostgraph /usr/local/bin/hgr
 sudo rm -rf /var/lib/hostgraph      # all recorded sessions and saved originals
@@ -160,8 +170,8 @@ sudo rmdir /sys/fs/cgroup/hostgraph 2>/dev/null   # an empty control group; gone
 ```
 
 Before that, `hostgraph list` should show no interrupted rollback (finish
-it with `sudo hostgraph recover`): once these files are gone, nothing
-resumes it. Sessions recorded with `--state-dir DIR` live in `DIR`.
+it with `sudo hostgraph recover`) and no `try` that is `(waiting)`: once
+these files are gone, nothing resumes the one or rolls back the other. Sessions recorded with `--state-dir DIR` live in `DIR`.
 
 ## Tutorial: your first rollback
 
@@ -313,23 +323,87 @@ Supervising one command instead of a shell:
 hostgraph trace -- ./deploy.sh
 ```
 
+## `try`: rolled back unless you confirm
+
+**(next release)** For a change that may lock you out. `hostgraph try` is a
+session with a deadline: confirm from a new SSH login in time, or everything
+goes back by itself. This is a real run on Ubuntu 26.04, over SSH; the
+mistake is the missing rule for SSH:
+
+```console
+# hostgraph try --confirm 3m
+hostgraph: checks before the session: ssh, units: passed.
+hostgraph: try 5844fc: rolled back unless confirmed within 3m of the shell's exit or a lost connection (hostgraph confirm 5844fc, from a new SSH login)
+hostgraph: try: a lost connection is seen by keepalive probes on the login socket (... port 37286) and by unacked output
+hostgraph: try: idle limit 30m at the prompt
+hostgraph: session 20261224T154546.996Z-5844fc started (short id 5844fc).
+hostgraph: 'exit' or 'hostgraph end' finishes it.
+[hgr 5844fc] root@...:~# ufw delete allow 22/tcp && ufw default deny incoming && ufw --force enable
+...
+Firewall is active and enabled on system startup
+[hgr 5844fc] root@...:~# exit
+hostgraph: try 5844fc: confirm within 3m from a new SSH login (hostgraph confirm 5844fc), or it is rolled back
+```
+
+From now on every new connection timed out. Nobody did anything:
+
+```console
+hostgraph: 5844fc is not confirmed: it rolls back in 59s (hostgraph confirm 5844fc, from a new SSH login)
+```
+
+Three minutes after the exit the firewall went back, 0.2 s after the
+deadline, and the next login worked:
+
+```console
+# hostgraph list
+ID      STARTED               USER  KIND     STATUS                STEPS CHANGES
+47ca93  2026-12-24 15:48 UTC  root  rollback finished                  7      12  rollback 5844fc
+5844fc  2026-12-24 15:45 UTC  root  try      rolled back (expired)     2      17
+```
+
+The same with a rule for SSH, confirmed from a second terminal:
+
+```console
+$ ssh HOST hostgraph confirm e47d5b
+hostgraph: checks: ssh, units: passed.
+hostgraph: confirmed e47d5b (from ..., sshd-session pid 431428, newer than the last change: step 1, net at 15:49:05 UTC): it will not be rolled back
+```
+
+- **Why a new login.** The connection you already have stays open under a
+  deny rule, and the host cannot test its own firewall: a connection to
+  itself never crosses it. Only a login from outside, made after the last
+  change, shows that you can still get in.
+- **A lost connection starts the clock too.** A silent cut is noticed after
+  40 to 95 seconds (in tmux or screen only by the idle limit); if the
+  connection comes back in time, the clock stops and your command goes on.
+- **A reboot does not help it survive.** A `try` nobody confirmed is rolled
+  back at the next boot, before sshd starts.
+- **Checks.** `ssh` and `units` run by themselves; add your own with
+  `--check 'curl -fsS localhost/health'`. Three failures in a row after the
+  exit roll back before the deadline.
+- `hostgraph try --confirm 5m -- ./deploy.sh` does the same for one command.
+
+Everything else, limits included: [`try.md`](try.md).
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `hostgraph begin [OPTIONS]` / `hgr begin` | Supervised `$SHELL`; `exit` or `hostgraph end` ends it |
 | `hostgraph trace [OPTIONS] -- CMD...` | Supervise one command |
+| `hostgraph try --confirm DUR [OPTIONS] [--idle DUR] [--max-duration DUR] [--no-keepalive] [--check CMD]... [--checks ssh,units\|none] [--check-failures N] [-- CMD...]` | A session that is rolled back unless confirmed within DUR **(next release)** |
+| `hostgraph confirm [TX] [--wait \| --end] [--from-any]` | From a new SSH login: keep what a `try` changed **(next release)** |
 | `hostgraph checkpoint LABEL` | Inside a session: a numbered checkpoint to roll back to |
 | `hostgraph end` | Inside a shell session: end it (from any process in it) |
 | `hostgraph list [--json]` | Sessions and rollbacks, newest first |
 | `hostgraph show TX [--tree] [--all] [--json]` | What a session changed; `TX` is the full id, the short id or a unique prefix |
 | `hostgraph rollback TX [--to N\|LABEL] [--dry-run] [-v] [--skip-conflicts \| --force] [--no-units] [--json]` | Put the host back. Exit 3: conflicts, nothing changed; 4: done with exceptions |
 | `hostgraph rollback TX --script` | Write `TX`'s `rollback.sh` again (e.g. for a session that crashed) |
-| `hostgraph recover [--install-unit]` | Finish interrupted rollbacks (run at boot by `hostgraph-recover.service`); install that unit (and `try`'s backstop units) |
+| `hostgraph recover [--install-unit]` | Finish interrupted rollbacks (run at boot by the boot units); install these units (and `try`'s) |
 | `hostgraph probe [--json]` | What this kernel supports |
 | `hostgraph --version` | Version, target and Zig version |
 
-`OPTIONS` of `begin` and `trace`: `--state-dir DIR` (default
+`OPTIONS` of `begin`, `trace` and `try`: `--state-dir DIR` (default
 `/var/lib/hostgraph`; `list`, `show` and `rollback` take it too),
 `--max-copy-size N[K|M|G]` (default 256M; larger originals are recorded
 as not saved), `--fsync group|all`, `--fsync-interval MS`,
@@ -361,7 +435,7 @@ as not saved), `--fsync group|all`, `--fsync-interval MS`,
   database the session changed.
 
 Details: [`rollback.md`](rollback.md),
-[`path-classes.md`](path-classes.md). The design and its
+[`path-classes.md`](path-classes.md), [`try.md`](try.md). The design and its
 invariants are in [`CLAUDE.md`](../CLAUDE.md), which is also what the AI
 coding agents working on this repo read first.
 

@@ -1356,6 +1356,11 @@ Run on hg-u24, 2026-12-24: OK (`docs/notes.md` -> Step 8).
   ("including when your SSH connection is gone") stays true.
 - `CLAUDE.md` (listed at the end), HANDOFF.
 
+Written, checked against the source and real output (step 8's for `try`). In
+`CLAUDE.md` only facts: the roadmap row (D15), the marker's directory, code
+layout, commands. Still to be approved: the clause in invariant 1 (at the
+end).
+
 ### Done when (3a)
 
 - `test/remote.sh all` passes on all four targets with clean leak checks,
@@ -1837,7 +1842,11 @@ Approval before landing:
 
 Outward-facing, maintainer only: push, tags, GitHub releases.
 
-## `CLAUDE.md` changes this phase will need (not made yet)
+## `CLAUDE.md` changes this phase will need
+
+Made: the roadmap row, invariants 5 and 10, the transaction directory, code
+layout and commands of 3a, testing. Not made: invariant 1's clause (it needs
+the maintainer's OK), the direction section, the pitfalls, `blame` (3b).
 
 - Roadmap row 3: `try --confirm` with confirmation from a new, non-local
   SSH login, which **replaces "health checks (incl. SSH from outside)"**

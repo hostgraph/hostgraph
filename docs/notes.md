@@ -4899,6 +4899,15 @@ Not run: `CRASH_TO=1`, `CRASH_MAXCOPY`.
 
 ## Known gaps
 
+**The leak check does not cover `try`'s own leftovers** ("Done when (3a)"
+asks for it): `test/e2e/fingerprint.sh` lists neither
+`/var/lib/hostgraph/armed`, nor transient `hostgraph-try-*` units, nor
+whether `hostgraph-try.timer` runs. What a scenario leaves is caught only in
+part: a watcher that still runs fails its scenario by name
+(`procleft.py`), and a marker left behind makes the next `try` refuse. A
+marker after the last `try` scenario, a timer that still runs and a failed
+unit are not seen.
+
 **"Could not look" counts as "is not there"**: gone from capture (one
 rule, `docs/events.md` -> When the supervisor cannot look), from the
 judging of objects (no line in `end_state` after a failed read, a conflict

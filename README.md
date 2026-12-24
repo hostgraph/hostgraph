@@ -61,7 +61,11 @@ sudo hostgraph rollback 036a79   # put it all back
 ### Coming next
 
 - [ ] Automatic rollback unless you confirm in time, even after SSH is lost
-- [ ] Health checks after a change, including SSH from outside
+- [ ] Confirmation from a new SSH login: only a connection from outside
+      proves that the firewall still lets you in, the host cannot test that
+      itself
+- [ ] Health checks after a change: sshd, systemd units, your own commands
+- [ ] Rollback stops processes the session left running, not only units
 - [ ] Blame: which session and command changed a file
 
 ### Later
@@ -71,7 +75,6 @@ sudo hostgraph rollback 036a79   # put it all back
 - [ ] Kernel and driver changes via a one-shot boot with automatic fallback
 - [ ] Host-wide recording: cron, daemons and SSH sessions outside hostgraph
 - [ ] Kernel modules, mounts and tc qdiscs, recorded and rolled back
-- [ ] Rollback stops processes the session left running, not only units
 
 ## Limits
 
@@ -114,7 +117,7 @@ sudo hostgraph trace -- ./deploy.sh   # one command instead of a shell
 
 ## More
 
-Docs: [guide](docs/guide.md) · [event log format](docs/events.md) · [rollback](docs/rollback.md)
+Docs: [guide](docs/guide.md) · [try](docs/try.md) · [rollback](docs/rollback.md) · [event log format](docs/events.md)
 
 Security: see [SECURITY.md](SECURITY.md).
 
