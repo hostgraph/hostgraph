@@ -703,14 +703,19 @@ docs/
 - **`O_TMPFILE` + `linkat`**: capture at `linkat`.
 - **Hardlinks:** the undo copy must be a real copy, never a hardlink.
 - **Large files:** above `--max-copy-size` (default 256 MiB) emit `uncaptured`.
-- **Signals.** The supervisor must survive SIGHUP (lost SSH is our core use
-  case), SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU: it ignores them, set only
-  *after* `clone3`. A SIGHUP is the session's: sudo-rs keeps its own terminal
-  open and sends it to the supervisor alone, so it is also blocked, read via
-  signalfd and passed on to the session's root (not after the root's exit, and
-  not if it was ignored when hostgraph started: nohup). The child resets every signal disposition and the signal
-  mask to defaults before exec, so Ctrl-C reaches the session command. SIGCHLD
-  is blocked in the supervisor and read via signalfd.
+- **Signals.** The session's command starts with the signal dispositions and
+  the signal mask hostgraph was started with, as it would without hostgraph
+  (nohup's SIGHUP, a background job's SIGINT and SIGQUIT, a service's
+  SIGPIPE); what the supervisor needs for itself, it sets for itself only.
+  So it ignores SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU and SIGPIPE only
+  *after* `clone3`; SIGCHLD and SIGHUP it blocks before, reads them via
+  signalfd, and the child puts the old mask back. A SIGHUP is the session's
+  (sudo-rs keeps its own terminal open and sends it to the supervisor alone):
+  it is passed on to the root while that runs. Ignored at the start (nohup),
+  it stays ignored and is not blocked. Never set it to SIG_IGN, not for a
+  moment: that discards a pending one, and no clock starts. The one
+  exception: `main` sets SIGCHLD to its default, for the command too
+  (ignored, no child could be waited for).
 - **NO_NEW_PRIVS.** Root sessions (CAP_SYS_ADMIN) install the filter without
   NNP, so setuid binaries and LSM exec transitions behave as outside the
   session; `meta.json` records the choice. Non-root sessions (phase 5) must

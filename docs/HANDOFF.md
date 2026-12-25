@@ -4,7 +4,8 @@
 
 Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
 -> Part 3b): 9a, 12, 16a, 11, 10, 17, 18. 9a (a closed connection under sudo)
-is done and waits for the maintainer's review; step 12 is not started. Part 3a
+is done, the maintainer's one more change (the command's signals) included, and
+waits for review; step 12 is not started. Part 3a
 (`try`, `confirm`, health checks) is closed, with its proofs there.
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
@@ -25,12 +26,9 @@ where it is. This clone has no remote: never add one or push.
   `rb-unread`). The same in the rollback's steps
   (`docs/notes.md` -> Looks the rollback swallowed): a directory that
   cannot be listed is a conflict, not an empty one.
-- **An unattended rollback goes on without an unreadable `end_state`**
-  (`docs/rollback.md` -> The session's end; `rb-end-unread`): by the
-  `final` events where these say all, else every object that is not its
-  original is a conflict, access objects and the network forced, exit 4.
-  By hand refused. By the file or without it is chosen until the rollback's
-  first change, then kept by every later run.
+- **An unattended rollback goes on without an unreadable `end_state`**, by
+  hand it is refused (`docs/rollback.md` -> The session's end;
+  `rb-end-unread`).
 - **Hostgraph's own files that cannot be read**: only `ENOENT` is absent
   (`src/own.zig`, `src/pending.zig`). By hand refused by name; unattended
   tried again for 30 s, then per file as the table in `docs/notes.md`
@@ -51,16 +49,17 @@ where it is. This clone has no remote: never add one or push.
 - A rollback goes on from an incomplete one straight to its target
   (`src/rollback/from.zig`, `from.jsonl`; `docs/rollback.md` -> Chains;
   `rb-incomplete`, `rb-incomplete-sh`).
-- **A closed connection ends the session also through sudo**: the supervisor
-  passes a SIGHUP on to the session's root and finishes its record; ignored at
-  the start (nohup), it stays ignored (`try-sudo`: an ordinary user's login,
-  `try`, `confirm` and `begin` through sudo-rs and sudo 1.9; `sighup`;
-  `docs/notes.md` -> A closed connection under sudo).
+- **A closed connection ends the session also through sudo** (sudo-rs and sudo
+  1.9): the supervisor passes a SIGHUP on to the session's root and finishes
+  its record. The command has the signal dispositions and mask hostgraph was
+  started with (SIGCHLD: always the default), so nohup holds for it too
+  (`try-sudo`, `sighup`, `try-expire`; `docs/notes.md` -> A closed connection
+  under sudo).
 - **Verified on all four targets with the present `src/`**: `try-sudo`,
   the 22 others that source `trynet.sh`, `sighup`, `begin-hangup`,
   `begin-end`, `ctrl-c`, `rb-sighup`: none red or skipped, leak checks clean.
   The other scenarios and the crash test have not run with it (step 17).
-- Verified before that change in `src/supervisor/session.zig`
+- Verified before step 9a changed `src/supervisor/session.zig`
   (`docs/notes.md`): the whole matrix, leak checks clean, one scenario red by
   its own fault (`try-confirm-idle` on 5.15, fixed since). The leak check
   covers what a `try` leaves.
@@ -81,8 +80,8 @@ where it is. This clone has no remote: never add one or push.
 Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
-- `nohup hostgraph trace -- CMD` does not protect CMD from a hangup that
-  reaches it directly; `hostgraph trace -- nohup CMD` does (Known gaps).
+- `hostgraph end` does not end `nohup hostgraph begin` when the shell is dash;
+  `exit` does (Known gaps).
 - `rollback --dry-run` names no restart ("decided after the files");
   `--no-units` lists them without doing them (3b, step 16a).
 - Somebody else's edit, made while the session's command runs, to an
@@ -127,8 +126,6 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
-- Should CMD keep SIGHUP ignored under `nohup hostgraph trace -- CMD` (the
-  child resets every signal today)?
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.

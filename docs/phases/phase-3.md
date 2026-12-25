@@ -1417,11 +1417,14 @@ only to the supervisor, which ignores it. So the clock starts only at
 Reproduced with hostgraph itself on hg-sandbox; sudo 1.9 ends the shell.
 
 **Done.** The supervisor passes a SIGHUP on to the session's root and goes on
-itself; one that was ignored when hostgraph started (nohup) stays ignored. Not
-chosen: a closed socket as a loss signal, which would cover only `try` and
-start a clock for `nohup hostgraph try -- CMD`. Scenario `try-sudo`, an
-ordinary user's login through sudo; `sighup` has the supervisor alone and
-nohup. Numbers: `docs/notes.md` -> A closed connection under sudo.
+itself; one that was ignored when hostgraph started (nohup) stays ignored, for
+the session's command too: it starts with the signal dispositions and mask
+hostgraph was started with (the maintainer's rule; the child reset them
+before). Not chosen: a closed socket as a loss signal, which would cover only
+`try` and start a clock for `nohup hostgraph try -- CMD`. Scenario
+`try-sudo`, an ordinary user's login through sudo; `sighup` has the supervisor
+alone, nohup and the command's signals, `try-expire` nohup with `try`.
+Numbers: `docs/notes.md` -> A closed connection under sudo.
 
 ### 10. `hostgraph blame` (D21, approved)
 

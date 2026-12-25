@@ -23,6 +23,7 @@ const usage =
 ;
 
 pub fn main(init: std.process.Init.Minimal) u8 {
+    sys.setSignal(sys.SIGCHLD, sys.SIG_DFL) catch {}; // ignored, no child could be waited for
     const args = init.args.vector;
     const envp: [*:null]const ?[*:0]const u8 = init.environ.block.slice.ptr;
     @import("net/tools.zig").setPath(envp);

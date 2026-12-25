@@ -202,11 +202,9 @@ pub const SIGKILL = 9;
 pub const SIGPIPE = 13;
 pub const SIGTERM = 15;
 pub const SIGCHLD = 17;
-pub const SIGSTOP = 19;
 pub const SIGTSTP = 20;
 pub const SIGTTIN = 21;
 pub const SIGTTOU = 22;
-pub const NSIG = 65;
 
 pub const SIG_DFL: usize = 0;
 pub const SIG_IGN: usize = 1;

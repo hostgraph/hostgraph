@@ -5,12 +5,12 @@
 //!   1. Note writable inherited fds (before we open anything ourselves).
 //!   2. Probe the kernel; refuse to run without the required features.
 //!   3. Create the transaction dir and the session cgroup.
-//!   4. Block SIGCHLD, become child subreaper, clone3(CLONE_INTO_CGROUP).
-//!   5. Child: reset signal dispositions and mask, set NO_NEW_PRIVS only if we
+//!   4. Block SIGCHLD and SIGHUP, become child subreaper, clone3(CLONE_INTO_CGROUP).
+//!   5. Child: put the caller's signal mask back, set NO_NEW_PRIVS only if we
 //!      lack CAP_SYS_ADMIN, install the filter with NEW_LISTENER, send the
 //!      listener fd over SCM_RIGHTS, close it, execve. Between the filter and
 //!      execve the child makes no filtered syscall except execve itself.
-//!   6. Parent: ignore SIGHUP/INT/QUIT/TSTP/TTIN/TTOU/PIPE (after clone, so the
+//!   6. Parent: ignore SIGINT/QUIT/TSTP/TTIN/TTOU/PIPE (after clone, so the
 //!      child never inherits them), receive the listener, run the loop until
 //!      the root process has exited and the cgroup is empty. A SIGHUP is
 //!      passed on to the root, unless it was ignored at our start (nohup).
@@ -833,8 +833,12 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     var sp: [2]sys.fd_t = undefined;
     sys.socketpair(sys.AF_UNIX, sys.SOCK_SEQPACKET | sys.SOCK_CLOEXEC, 0, &sp) catch return EXIT_INTERNAL;
 
-    const chld = sys.sigmask(sys.SIGCHLD);
-    sys.sigprocmask(sys.SIG_BLOCK, &chld, null) catch return EXIT_INTERNAL;
+    // Read from the signalfd. A hangup belongs to the session (sudo-rs sends it
+    // to us alone); under nohup it stays ignored. The child gets `mask` back.
+    const hup = if (sys.isIgnored(sys.SIGHUP)) 0 else sys.sigmask(sys.SIGHUP);
+    const sigs = sys.sigmask(sys.SIGCHLD) | hup;
+    var mask: u64 = 0;
+    sys.sigprocmask(sys.SIG_BLOCK, &sigs, &mask) catch return EXIT_INTERNAL;
     sys.prctl(sys.PR_SET_CHILD_SUBREAPER, 1) catch return EXIT_INTERNAL;
 
     var cargs = sys.CloneArgs{ .flags = sys.CLONE_INTO_CGROUP, .exit_signal = sys.SIGCHLD, .cgroup = @intCast(cgfd) };
@@ -843,19 +847,14 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         _ = sys.unlinkat(sys.AT_FDCWD, cg_path, sys.AT_REMOVEDIR) catch {};
         return EXIT_INTERNAL;
     };
-    if (pid == 0) childMain(sp[1], sp[0], meta.nnp, if (ruleset) |r| r.fd else -1, exe, argv_arr.ptr, envp);
+    if (pid == 0) childMain(sp[1], sp[0], &mask, meta.nnp, if (ruleset) |r| r.fd else -1, exe, argv_arr.ptr, envp);
     if (ruleset) |r| sys.close(r.fd);
 
     // ---- parent
     sys.close(sp[1]);
-    // Survive a lost SSH session and terminal signals; set only after clone so
-    // the session does not inherit them.
-    const nohup = sys.isIgnored(sys.SIGHUP);
-    for ([_]u32{ sys.SIGHUP, sys.SIGINT, sys.SIGQUIT, sys.SIGTSTP, sys.SIGTTIN, sys.SIGTTOU, sys.SIGPIPE }) |s| sys.setSignal(s, sys.SIG_IGN) catch {};
-    // A hangup belongs to the session: sudo-rs sends it to us alone. Blocked,
-    // it reaches the signalfd although ignored; tools we start ignore it.
-    const sigs = chld | if (nohup) 0 else sys.sigmask(sys.SIGHUP);
-    sys.sigprocmask(sys.SIG_BLOCK, &sigs, null) catch return EXIT_INTERNAL;
+    // Survive terminal signals; set only after clone so the session does not
+    // inherit them.
+    for ([_]u32{ sys.SIGINT, sys.SIGQUIT, sys.SIGTSTP, sys.SIGTTIN, sys.SIGTTOU, sys.SIGPIPE }) |s| sys.setSignal(s, sys.SIG_IGN) catch {};
 
     meta.root_pid = pid;
     const listener = sys.recvFd(sp[0]) catch {
@@ -1265,15 +1264,9 @@ fn removeCgroup(path: [:0]const u8) void {
 /// Session child. Runs between clone3 and execve; must not allocate and, once
 /// the filter is installed, must not make any filtered syscall other than the
 /// final execve (the parent answers it once it has the listener fd).
-fn childMain(sock: sys.fd_t, parent_sock: sys.fd_t, nnp: bool, ruleset_fd: i32, exe: [:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) noreturn {
+fn childMain(sock: sys.fd_t, parent_sock: sys.fd_t, mask: *const u64, nnp: bool, ruleset_fd: i32, exe: [:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) noreturn {
     sys.close(parent_sock);
-    var sig: u32 = 1;
-    while (sig < sys.NSIG) : (sig += 1) {
-        if (sig == sys.SIGKILL or sig == sys.SIGSTOP) continue;
-        sys.setSignal(sig, sys.SIG_DFL) catch {};
-    }
-    const empty: u64 = 0;
-    sys.sigprocmask(sys.SIG_SETMASK, &empty, null) catch {};
+    sys.sigprocmask(sys.SIG_SETMASK, mask, null) catch {};
 
     if (nnp) sys.prctl(sys.PR_SET_NO_NEW_PRIVS, 1) catch {
         sys.stderrPrint("hostgraph: prctl(NO_NEW_PRIVS) failed (errno {d})\n", .{sys.last_errno});

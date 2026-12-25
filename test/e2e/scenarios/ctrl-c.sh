@@ -1,5 +1,6 @@
-# Ctrl-C on the terminal reaches the session command (the child resets signal
-# dispositions), while the supervisor ignores it and finishes normally.
+# Ctrl-C on the terminal reaches the session command (it has the signal
+# dispositions hostgraph was started with), while the supervisor, which ignores
+# SIGINT only after the clone, finishes normally.
 source "$E2E/lib.sh"
 setup ctrl-c
 python3 - <<'PY'

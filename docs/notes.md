@@ -5051,9 +5051,24 @@ command in it and `try -- CMD` ran on, no clock started, `begin` stayed open.
 Reproduced with the real binary on hg-sandbox (`try-sudo` legs a, b, c, f, g).
 The supervisor now passes the hangup on to the session's root.
 
-- **A signal both ignored and blocked is queued** and a signalfd delivers it
-  (5.15 to 7.0); one that is only ignored is dropped. So SIGHUP stays ignored,
-  which the tools the supervisor starts inherit, and is blocked as well.
+- **Setting a signal to SIG_IGN discards a pending one**, blocked or not. One
+  that arrives while it is ignored and blocked is queued, and a signalfd
+  delivers it (5.15 to 7.0); one only ignored is dropped. So the supervisor
+  blocks SIGHUP, together with SIGCHLD, before `clone3` and never ignores it:
+  none is lost from then on. Under nohup it stays ignored and is not blocked.
+- **The tools the supervisor starts inherit SIGHUP blocked**, and keep it so:
+  none is started with another mask, and `systemctl`, `nft`, `iptables-save`,
+  `ipset`, `ip`, `dpkg-query`, `dpkg-deb` and `apt-get` with their children
+  neither unblock it nor change what it does (strace; 7.0, 6.12, 6.8).
+- **The command's signals are the caller's** (the maintainer's rule): the child
+  no longer resets dispositions and mask. All that reset could undo was what
+  the caller had chosen, since the supervisor sets its own after `clone3`:
+  `nohup hostgraph trace -- CMD` lost its nohup. `sighup` compares `SigIgn`
+  and `SigBlk` of the command with and without hostgraph.
+- **With SIGCHLD ignored the kernel reaps our children** before we can wait for
+  them, and `trace` refused with a false "missing:
+  SECCOMP_USER_NOTIF_FLAG_CONTINUE". `main` sets it to its default, which the
+  command then has too.
 - **One SIGHUP more is nothing new for a command**: a plain hangup of a login
   shell on a terminal already sends its foreground command two (hg-u24, bash:
   one from the shell, one from the kernel when the shell exits).
@@ -5068,11 +5083,10 @@ The supervisor now passes the hangup on to the session's root.
 
 ## Known gaps
 
-**`nohup hostgraph trace -- CMD` does not protect CMD** (`try` too): the
-supervisor passes no hangup on, but the child resets every signal to its
-default before exec, SIGHUP too, so one that reaches CMD directly (a login
-shell hangs up its whole job) ends it. `hostgraph trace -- nohup CMD` does
-protect it.
+**`hostgraph end` does not end a dash session under nohup**: it hangs up the
+session's shell, and in `nohup hostgraph begin` a dash ignores that (bash does
+not). It says "ending session", the session stays open, `exit` ends it, with
+`end_reason` `end`. Seen on 7.0, 6.12 and 6.8.
 
 **`healnet.sh disarm` can report success while the reboot stage works**: when
 the heal stage hangs with the lock, the reboot stage kills it after 150 s and
