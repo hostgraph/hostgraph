@@ -193,7 +193,6 @@ const Meta = struct {
     /// not; null when not taken (yet).
     net_before: ?netsnap.Result = null,
     net_after: ?netsnap.Result = null,
-    net_listener: ?*const netlisten.Listener = null,
 
     fn write(m: *const Meta, gpa: std.mem.Allocator) void {
         _ = m.writeChecked(gpa);
@@ -324,20 +323,7 @@ const Meta = struct {
             try w.endObject();
             try w.key("net");
             try w.beginObject();
-            if (m.net_listener) |l| {
-                try w.key("nf_tables_listener");
-                try w.beginObject();
-                try w.fieldStr("state", switch (l.state) {
-                    .off => "off",
-                    .at_start => "from the start",
-                    .lazy => "from the first netfilter socket",
-                    .failed => "failed",
-                });
-                if (l.lost) try w.fieldBool("lost", true);
-                try w.fieldInt("commits", l.commits);
-                try w.fieldInt("session_commits", l.session_commits);
-                try w.endObject();
-            }
+            if (sys.netnsCookie()) |c| try w.fieldInt("netns_cookie", c);
             inline for (.{ "before", "after" }) |k| if (@field(m, "net_" ++ k)) |r| {
                 try w.key(k);
                 try w.beginObject();
@@ -769,7 +755,6 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     var netl = netlisten.Listener{ .gpa = gpa };
     defer netl.deinit();
     netl.start();
-    meta.net_listener = &netl;
     meta.net_before = snapshotNet(gpa, &tx, &stats, "before");
     const mono = @import("../tx/stats.zig").monoNs;
     if (risk_pid > 0) {
@@ -1030,10 +1015,11 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         meta.net_after = snapshotNet(gpa, &tx, &stats, "after");
         // What changed in the network and who changed it (`netstate`),
         // from the snapshots and the log: flushed first, it has the
-        // commit events.
+        // commit events (also what others committed during the snapshots).
+        netl.drain(&handler);
         if (meta.net_after.?.err == null) {
             writer.flush();
-            _ = netend.write(gpa, tx.dir, netl.reliability(), &handler);
+            _ = netend.write(gpa, tx.dir, &handler);
         }
     };
     // Changes outside the session in the risk zone and in directories it

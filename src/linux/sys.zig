@@ -906,6 +906,17 @@ pub fn peerCred(fd: fd_t) Error!Ucred {
     return c;
 }
 
+/// The network namespace this process is in (SO_NETNS_COOKIE, 5.14): never
+/// given twice in a boot, as inode numbers are. null: not known.
+pub fn netnsCookie() ?i64 {
+    const fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0) catch return null;
+    defer close(fd);
+    var c: i64 = 0;
+    var len: u32 = @sizeOf(i64);
+    const SO_NETNS_COOKIE = 71;
+    return if (errnoOf(linux.syscall5(.getsockopt, @bitCast(@as(isize, fd)), SOL_SOCKET, SO_NETNS_COOKIE, @intFromPtr(&c), @intFromPtr(&len))) == 0) c else null;
+}
+
 // ---------------------------------------------------------------- terminal
 const TCGETS: u32 = 0x5401;
 const TIOCGPGRP: u32 = 0x540F;

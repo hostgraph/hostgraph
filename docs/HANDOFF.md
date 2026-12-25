@@ -4,9 +4,9 @@
 
 Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
 -> Part 3b): 9a, 12, 16a, 11, 10, 17, 18. 9a (a closed connection under sudo,
-the command's signals) is closed. Step 12 is at its design: no code before the
-maintainer has answered it. Part 3a (`try`, `confirm`, health checks) is
-closed, with its proofs there.
+the command's signals) is closed. Step 12 (network rollback of a crashed
+session) is built and waits for the maintainer's review; 16a is not begun.
+Part 3a (`try`, `confirm`, health checks) is closed, with its proofs there.
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -30,12 +30,8 @@ where it is. This clone has no remote: never add one or push.
   hand it is refused (`docs/rollback.md` -> The session's end;
   `rb-end-unread`).
 - **Hostgraph's own files that cannot be read**: only `ENOENT` is absent
-  (`src/own.zig`, `src/pending.zig`). By hand refused by name; unattended
-  tried again for 30 s, then per file as the table in `docs/notes.md`
-  says. `confirm` promises only what is secured. `try-unread-*`,
-  `rb-own-files`, `rb-external` 4b.
-- **A large rollback starts fast and in little memory**
-  (`src/rollback/hashpool.zig`; `docs/notes.md` -> The pass that judges ...).
+  (`src/own.zig`). By hand refused by name; unattended tried again for 30 s,
+  then per file as the table in `docs/notes.md` says (`try-unread-*`).
 - **The session's end is one file per session**, `end_state` in its
   transaction directory (`src/rollback/endstate.zig`, `script.sh`): E,
   what the session left or that a change is not its own per object,
@@ -55,21 +51,23 @@ where it is. This clone has no remote: never add one or push.
   started with (SIGCHLD: always the default), so nohup holds for it too
   (`try-sudo`, `sighup`, `try-expire`; `docs/notes.md` -> A closed connection
   under sudo).
-- **Verified on all four targets with the present `src/`**: `try-sudo`,
-  the 22 others that source `trynet.sh`, `sighup`, `begin-hangup`,
-  `begin-end`, `ctrl-c`, `rb-sighup` and the 9 others that use the pty kit
-  (`ptyrun`): none red or skipped, leak checks clean. The other scenarios and
-  the crash test have not run with it (step 17).
+- **The network of a crashed session goes back**: the live state stands for
+  the end snapshot it lacks, the nf_tables generation says whether its log
+  has every commit, the namespace is known by its cookie; what is not known
+  is a conflict (`docs/rollback.md` -> Network; `rb-net-crashed`). One
+  function (`leaves` in `src/cmd/rollback.zig`) decides exit 4.
+- **Verified on all four targets with the present `src/`**: the 79 scenarios
+  that touch the network, a killed supervisor, `--unattended` or a `try`
+  (`docs/notes.md` -> The runs of step 12): none red or skipped, leak
+  checks clean. The others and the crash test have not run with it (step 17).
 - Verified before step 9a changed `src/supervisor/session.zig`
   (`docs/notes.md`): the whole matrix, leak checks clean, one scenario red by
   its own fault (`try-confirm-idle` on 5.15, fixed since). The leak check
   covers what a `try` leaves.
 - Verified before the shell-history change in `src/pathclass.zig`: the crash
-  test, short, with all of step 7's modes (156 crashes, none failed);
-  earlier still, `CRASH_TO=1` and `CRASH_MAXCOPY=1048576` (256, none failed).
-- The docs of 3a: `docs/try.md` (its disarming by hand run as written),
-  `docs/events.md` -> The record of a `try`, README and guide; what
-  v0.1.0-alpha.1 lacks is marked "(next release)" in the guide.
+  test, short (156 crashes, none failed); earlier still, with `CRASH_TO=1`
+  and `CRASH_MAXCOPY=1048576` (256, none failed).
+- What v0.1.0-alpha.1 lacks is marked "(next release)" in the guide.
 - **The 3a Goal over a real SSH connection, on all four targets** (before
   the shell-history change): expire, confirm, reboot, silent, each OK without
   its safety net; the `ssh` check and a confirm on a kernel without IPv6; the
@@ -115,8 +113,7 @@ sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. Step 12, network rollback of a crashed session: the maintainer's answer to
-   its design, then the code. D18 is under review there.
+1. The maintainer's review of step 12.
 2. Then 16a, 11, 10, 17, 18.
    Before each step the lines expected in `src/` are said, afterwards the
    lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after

@@ -39,21 +39,20 @@ const ENOBUFS = 105;
 
 const NFNL_SUBSYS_NFTABLES = 10;
 const NFT_MSG_NEWGEN = 15;
+const NFT_MSG_GETGEN = 16;
 const NFTA_GEN_ID = 1;
 const NFTA_GEN_PROC_PID = 2;
 const NFTA_GEN_PROC_NAME = 3;
 
-pub const State = enum { off, at_start, lazy, failed };
-
 pub const Listener = struct {
     gpa: std.mem.Allocator,
     fd: sys.fd_t = -1,
-    state: State = .off,
-    /// The socket's buffer overflowed (ENOBUFS): some commits were not
-    /// seen, attribution falls back to steps.
+    /// The socket's buffer overflowed (ENOBUFS): messages were lost, and a
+    /// commit may be cut (its generation there, some of its objects not).
+    /// None is logged until the queue was empty (`lost`) and one more has
+    /// gone by (`torn`): the log then lacks their generations (attr.zig).
     lost: bool = false,
-    commits: u64 = 0,
-    session_commits: u64 = 0,
+    torn: bool = false,
     /// Objects of the commit in progress ("chain F T C", ...).
     pending: std.StringArrayHashMapUnmanaged(void) = .empty,
 
@@ -68,49 +67,27 @@ pub const Listener = struct {
     pub fn start(l: *Listener) void {
         var st: sys.Statx = undefined;
         sys.statx(sys.AT_FDCWD, "/sys/module/nf_tables", 0, &st) catch return;
-        l.open(.at_start);
+        l.open();
     }
 
     /// A session process opens a NETLINK_NETFILTER socket: listen from now
-    /// on (once; a failure is not retried).
+    /// on. (Without it the log lacks the generations: attr.zig.)
     pub fn ensure(l: *Listener) void {
-        if (l.state == .off) l.open(.lazy);
+        if (l.fd < 0) l.open();
     }
 
-    fn open(l: *Listener, how: State) void {
-        const fd = sys.socket(16, 3 | sys.SOCK_NONBLOCK | sys.SOCK_CLOEXEC, NETLINK_NETFILTER) catch {
-            l.state = .failed;
-            return;
-        };
+    fn open(l: *Listener) void {
+        const fd = sys.socket(16, 3 | sys.SOCK_NONBLOCK | sys.SOCK_CLOEXEC, NETLINK_NETFILTER) catch return;
         var addr: [12]u8 = @splat(0); // sockaddr_nl: family, pad, pid 0, groups 0
         addr[0] = 16;
-        if (sys.errnoOf(linux.syscall3(.bind, @bitCast(@as(isize, fd)), @intFromPtr(&addr), addr.len)) != 0) {
-            sys.close(fd);
-            l.state = .failed;
-            return;
-        }
+        if (sys.errnoOf(linux.syscall3(.bind, @bitCast(@as(isize, fd)), @intFromPtr(&addr), addr.len)) != 0) return sys.close(fd);
         const grp: u32 = NFNLGRP_NFTABLES;
-        if (sys.errnoOf(linux.syscall5(.setsockopt, @bitCast(@as(isize, fd)), SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, @intFromPtr(&grp), 4)) != 0) {
-            sys.close(fd);
-            l.state = .failed;
-            return;
-        }
+        if (sys.errnoOf(linux.syscall5(.setsockopt, @bitCast(@as(isize, fd)), SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, @intFromPtr(&grp), 4)) != 0) return sys.close(fd);
         // A large ruleset load (docker, ufw) sends one message per rule.
         const size: u32 = 8 << 20;
         if (sys.errnoOf(linux.syscall5(.setsockopt, @bitCast(@as(isize, fd)), SOL_SOCKET, SO_RCVBUFFORCE, @intFromPtr(&size), 4)) != 0)
             _ = linux.syscall5(.setsockopt, @bitCast(@as(isize, fd)), SOL_SOCKET, SO_RCVBUF, @intFromPtr(&size), 4);
         l.fd = fd;
-        l.state = how;
-    }
-
-    /// How far its commit events can be trusted (src/net/attr.zig).
-    pub fn reliability(l: *const Listener) @import("attr.zig").Listener {
-        if (l.lost) return .unreliable;
-        return switch (l.state) {
-            .off => .off,
-            .failed => .unreliable,
-            .at_start, .lazy => .reliable,
-        };
     }
 
     fn clearPending(l: *Listener) void {
@@ -128,12 +105,13 @@ pub const Listener = struct {
             if (e == sys.EINTR) continue;
             if (e == ENOBUFS) {
                 l.lost = true;
-                // A commit whose NEWGEN was lost must not lend its tables
-                // to the next one.
-                l.clearPending();
+                l.torn = true;
                 continue;
             }
-            if (e != 0 or rc == 0) return;
+            if (e != 0 or rc == 0) {
+                l.lost = false;
+                return;
+            }
             l.parse(h, buf[0..rc]);
         }
     }
@@ -172,7 +150,10 @@ pub const Listener = struct {
 
     fn commit(l: *Listener, h: *capture.Handler, attrs: []const u8) void {
         defer l.clearPending();
-        l.commits += 1;
+        if (l.torn) {
+            l.torn = l.lost;
+            return;
+        }
         const gen: ?u32 = if (attr(attrs, NFTA_GEN_ID)) |v| (if (v.len >= 4) std.mem.readInt(u32, v[0..4], .big) else null) else null;
         const pid: i32 = if (attr(attrs, NFTA_GEN_PROC_PID)) |v| (if (v.len >= 4) @bitCast(std.mem.readInt(u32, v[0..4], .big)) else 0) else 0;
         const pname: []const u8 = if (attr(attrs, NFTA_GEN_PROC_NAME)) |v| std.mem.sliceTo(v, 0) else "";
@@ -195,7 +176,6 @@ pub const Listener = struct {
             .objects = l.pending.keys(),
         };
         if (who) |w| {
-            l.session_commits += 1;
             ev.pid = w.tgid;
             ev.step = h.procs.stepOf(w.tgid);
             ev.chain = h.procs.chain(w.tgid, &cb);
@@ -207,6 +187,24 @@ pub const Listener = struct {
         _ = h.emit(ev, false) catch {};
     }
 };
+
+/// The generation of this network namespace's nf_tables: one more with
+/// every commit, whoever makes it (not with a read, `nft -c` or a commit
+/// that fails). null: not known.
+pub fn generation() ?u32 {
+    const fd = sys.socket(16, 3 | sys.SOCK_NONBLOCK | sys.SOCK_CLOEXEC, NETLINK_NETFILTER) catch return null;
+    defer sys.close(fd);
+    // nlmsghdr (length, type, NLM_F_REQUEST, sequence, port), nfgenmsg.
+    const msg = [20]u8{ 20, 0, 0, 0, NFT_MSG_GETGEN, NFNL_SUBSYS_NFTABLES, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const to = [12]u8{ 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    if (sys.errnoOf(linux.syscall6(.sendto, @bitCast(@as(isize, fd)), @intFromPtr(&msg), msg.len, 0, @intFromPtr(&to), to.len)) != 0) return null;
+    // Answered before sendto returns.
+    var b: [4096]u8 = undefined;
+    const n = sys.read(fd, &b) catch return null;
+    if (n < 20 or b[4] != NFT_MSG_NEWGEN or b[5] != NFNL_SUBSYS_NFTABLES) return null;
+    const v = attr(b[20..n], NFTA_GEN_ID) orelse return null;
+    return if (v.len == 4) std.mem.readInt(u32, v[0..4], .big) else null;
+}
 
 const Who = struct { tgid: i32, from_proc: bool };
 

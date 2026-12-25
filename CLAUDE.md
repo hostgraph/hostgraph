@@ -412,7 +412,10 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
   firewall (nf_tables per table, iptables per table, legacy), ipset,
   links, addresses, routes, rules, then the `net.*` keys; per object
   only when the live state is the one the session left (else a
-  conflict); not after a reboot (`docs/rollback.md` -> Network).
+  conflict); not after a reboot, not in another network namespace. A
+  crashed session has no end snapshot: the live state stands for it, and
+  the nf_tables generation says whether the log has every commit
+  (`docs/rollback.md` -> Network).
 - **Kernel parameters last** (2b step 12): after the units, each key
   the session wrote goes back when its live value is the one the
   session left (else a conflict, as for files); keys changed outside the
@@ -598,10 +601,12 @@ src/
   net/
     tools.zig           # network tools from PATH, run with LC_ALL=C, several at once
     snapshot.zig        # net/<tag>.txt: take (parts by condition), save, parse
-    listener.zig        # nf_tables NEWGEN listener: commits attributed to processes (D11)
+    listener.zig        # nf_tables NEWGEN listener: commits attributed to processes (D11); the generation
     diff.zig            # pure: snapshot -> objects (key, canonical text), changes between two
-    attr.zig            # pure: who changed an object (commits, legacy replaces, tool steps)
-    end.zig             # session end: `netstate` events (diff + attribution)
+    attr.zig            # pure: who changed an object (commits, legacy replaces, tool steps); which
+                        #   generations the log lacks; commands that only read
+    end.zig             # session end: `netstate` events (diff + attribution); a session's start and end
+                        #   snapshots, or what stands for the end; is this its network namespace
     plan.zig            # pure: changed objects vs live -> verdicts, nft/iptables/ipset/ip actions
     rb.zig              # rollback: plan against a live snapshot, run (WAL), verify, report, JSON
     nfdel.zig           # delete an nf_tables table or chain over netlink (no nft needed)

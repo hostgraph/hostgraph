@@ -4307,7 +4307,7 @@ net_check() {
 	[ "$BOOT_CHANGED" = 0 ] || return 0
 	if [ "$1" = all ]; then
 		[ -z "$NET_WHY" ] || say "  network: $NET_WHY"
-		net_unknown "  "
+		net_unknown "  " || :
 	fi
 	[ "$NNG" -gt 0 ] || return 0
 	NTMP=$(mktemp) || refuse "cannot create a temporary file"
@@ -4352,7 +4352,7 @@ net_run() {
 		return 0
 	fi
 	[ -n "$NET_WHY" ] && { say "network: $NET_WHY"; NET_BAD=1; }
-	net_unknown ""
+	net_unknown "" || NET_BAD=1
 	[ "$NNG" -gt 0 ] || return 0
 	NTMP=$(mktemp) || refuse "cannot create a temporary file"
 	_nr_n=0

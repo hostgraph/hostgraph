@@ -498,8 +498,9 @@ snapshots at E** (`docs/rollback.md` -> The session's end).
 
 - **The watcher** sees the pidfd become readable with no `root_exit`
   record. It takes the snapshots the supervisor could not:
-  `systemd-after.txt`, `sysctl-after.txt` and `net/after.txt` (in the
-  session's network namespace: the watcher joins it), each only where
+  `systemd-after.txt`, `sysctl-after.txt` and `net/after.txt` (only in
+  the session's network namespace, by its cookie, `docs/rollback.md` ->
+  Network; a `try` in a named namespace has its watcher there), each only where
   its start snapshot exists and its end one is missing, through a temp
   name. Then it writes `<txdir>/end_snapshots` (`taken_by=watcher`,
   `at`, `late`, `parts`, `cgroup_empty`) and starts the `crash` clock. A

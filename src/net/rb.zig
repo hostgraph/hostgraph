@@ -17,7 +17,6 @@ const nfdel = @import("nfdel.zig");
 const model = @import("../rollback/model.zig");
 const netend = @import("end.zig");
 const exec = @import("../rollback/exec.zig");
-const view = @import("../cmd/view.zig");
 const json = @import("../events/json.zig");
 const J = @import("../view/jsonread.zig");
 const Value = J.Value;
@@ -48,6 +47,8 @@ pub const Prep = struct {
     /// (`running`: judged after the stop).
     unknown: []const []const u8 = &.{},
     running: bool = false,
+    /// How many nf_tables commits the session's log lacks (attr.zig).
+    missing: ?u32 = 0,
     /// Objects an earlier run of this rollback acted on (resume): its own
     /// half-done work is not a conflict.
     earlier: std.StringHashMapUnmanaged(void) = .empty,
@@ -70,11 +71,6 @@ pub const Prep = struct {
     }
 };
 
-fn readTx(a: std.mem.Allocator, txdir: []const u8, name: []const u8) ?[]const u8 {
-    const p = std.fmt.allocPrint(a, "{s}/net/{s}", .{ txdir, name }) catch return null;
-    return view.readAll(a, p, snapshot.max_out * 2) catch null;
-}
-
 /// The keys of objects an earlier run (its log `events`) acted on.
 pub fn earlierKeys(pp: *Prep, events: []const u8) void {
     var it = std.mem.splitScalar(u8, events, '\n');
@@ -88,15 +84,20 @@ pub fn earlierKeys(pp: *Prep, events: []const u8) void {
     }
 }
 
+fn takeLive(a: std.mem.Allocator) ?snapshot.Snap {
+    const t = snapshot.take(a) catch return null;
+    return snapshot.parse(a, t.text) catch null;
+}
+
 const rebooted = "the host rebooted since the session: the boot set the network up again from the files it found; nothing is put back";
 
 /// The network plan of `m` (transaction dir `txdir`, its log `events`),
 /// judged against the live state. `earlier_events`: the log of the
-/// interrupted run this one resumes.
+/// interrupted run this one resumes, in `earlier_dir`.
 /// `at_boot`: a boot part (R1, R3): no live snapshot (no program runs),
 /// nothing compared or put back. `running`: what the session left running
 /// runs, and will be stopped.
-pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, events: []const u8, mode: exec.Mode, earlier_events: []const u8, at_boot: bool, running: bool) Prep {
+pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, events: []const u8, mode: exec.Mode, earlier_events: []const u8, earlier_dir: ?[]const u8, at_boot: bool, running: bool) Prep {
     var pp = Prep{ .a = a };
     var bb: [64]u8 = undefined;
     const sess_boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
@@ -106,11 +107,26 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     // A rollback's own network actions: not rolled back yet (its net/
     // snapshots and logged actions are there for a human).
     if (std.mem.eql(u8, Value.str(m.meta.get("kind")) orelse "", "rollback")) {
-        if (readTx(a, txdir, "before.txt") != null)
+        if (netend.readTx(a, txdir, "before.txt") != null)
             pp.why_not = "network changes of a rollback are not rolled back (its net/before.txt has the state before it)";
         return pp;
     }
-    const x = switch (netend.load(a, m, txdir, events, attr.listenerOf(m.meta)) catch return pp) {
+    // No end snapshot (its supervisor died, or could not save one): the
+    // live state stands for it, in the session's boot and network
+    // namespace; for a run that goes on, the state its first run found.
+    const here = if (pp.same_boot) netend.sameNetns(m.meta) else null;
+    var loaded = netend.load(a, m, txdir, events, null) catch return pp;
+    var now: ?snapshot.Snap = null;
+    if (switch (loaded) {
+        .none => false,
+        .no_end => true,
+        .ends => |x| x.open,
+    } and !at_boot and !running and here == true) {
+        now = takeLive(a);
+        const first: ?snapshot.Snap = if (earlier_dir) |d| (if (netend.readTx(a, d, "before.txt")) |t| snapshot.parse(a, t) catch null else null) else null;
+        loaded = netend.load(a, m, txdir, events, first orelse now) catch return pp;
+    }
+    const x = switch (loaded) {
         .none => return pp,
         .no_end => {
             // Said only when the session may have changed the network.
@@ -118,8 +134,12 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
                 rebooted
             else if (running)
                 "judged after the stop: what the session left running may still change it"
+            else if (here == true)
+                "the live network state cannot be read"
+            else if (here == false)
+                other_netns
             else
-                "the session has no end snapshot of the network (it did not end normally): its network changes are not known, nothing is put back (net/before.txt has the state before it)";
+                "the session has no end snapshot of the network, and its record does not say in which network namespace it ran: nothing is put back (net/before.txt has the state before it)";
             pp.not_put_back = pp.same_boot and !running;
             return pp;
         },
@@ -127,24 +147,15 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     };
     var dropped = x.dropped;
     const log = x.log;
-    const changes1 = diff.diff(a, &x.so, &x.eo) catch return pp;
-    var mine: usize = 0;
-    for (changes1) |ch| {
-        const at = attr.attribute(a, &log, ch.source, ch.key) catch continue;
-        if (at.by != .external) mine += 1;
-    }
-    // Back to a checkpoint, an object may differ although the session's end
-    // does not.
+    // Nothing of the session's, at its end or at a checkpoint that a rollback
+    // went back to: no live snapshot needed.
     const cps = netend.atCheckpoints(a, m, txdir) catch return pp;
-    for (cps) |*c| {
-        const at_c = inParts(a, c, &x.s) catch return pp;
-        for (diff.diff(a, &x.so, &at_c) catch return pp) |ch| {
-            const at = attr.attribute(a, &log, ch.source, ch.key) catch continue;
-            if (at.by != .external) mine += 1;
-        }
+    var mine = x.unknown.len > 0;
+    for (0..cps.len + 1) |i| {
+        const at_i = if (i < cps.len) inParts(a, &cps[i], &x.s) catch return pp else x.eo;
+        for (planmod.items(a, diff.diff(a, &x.so, &at_i) catch return pp, &log, &x.so, &at_i) catch return pp) |_| mine = true;
     }
-    // Nothing of the session's: no live snapshot needed.
-    if (mine == 0 and x.unknown.len == 0) return pp;
+    if (!mine) return pp;
     if (!pp.same_boot) {
         // Compared anyway, for the report; never acted on. The boot set
         // the network up from the files it found (the session's, if it
@@ -152,50 +163,43 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
         pp.why_not = rebooted;
         if (at_boot) return pp;
     }
-    const live = snapshot.take(a) catch {
-        pp.why_not = "the live network state cannot be read";
-        pp.not_put_back = pp.same_boot;
-        return pp;
-    };
-    const l = (snapshot.parse(a, live.text) catch null) orelse {
-        pp.why_not = "the live network state cannot be read";
+    const l = now orelse (if (here == false) null else takeLive(a)) orelse {
+        pp.why_not = if (here == false) other_netns else "the live network state cannot be read";
         pp.not_put_back = pp.same_boot;
         return pp;
     };
     // Every part of the end is one of the start (netend.load): what the live
     // state lacks goes from all three.
     const c2 = snapshot.common(a, &x.s, &l, &dropped) catch return pp;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
     var uniq: std.ArrayList([]const u8) = .empty;
-    for (dropped.items) |d| if (!seen.contains(d)) {
-        seen.put(a, d, {}) catch {};
-        uniq.append(a, d) catch {};
-    };
+    for (dropped.items) |d| if (!attr.among(d, uniq.items)) uniq.append(a, d) catch {};
     pp.dropped = uniq.items;
     pp.start = diff.objects(a, &c2.s) catch return pp;
     const lo = diff.objects(a, &c2.e) catch return pp;
     const eo = putBack(a, inParts(a, &x.eo, &c2.s) catch return pp, cps, &c2.s, &lo) catch return pp;
     // What a process left running changed, with no snapshot at its end.
     var known: std.ArrayList([]const u8) = .empty;
-    for (x.unknown) |k| {
-        const p = if (pp.start.get(k)) |o| o.text else "";
-        const q = if (lo.get(k)) |o| o.text else "";
-        if (!std.mem.eql(u8, p, q)) known.append(a, k) catch {};
-    }
+    for (x.unknown) |k| if (!planmod.eqOpt(textOf(&pp.start, k), textOf(&lo, k))) known.append(a, k) catch {};
     pp.unknown = known.items;
     pp.running = running;
     const changes = diff.diff(a, &pp.start, &eo) catch return pp;
-    const ats = a.alloc(attr.Attribution, changes.len) catch return pp;
-    for (changes, 0..) |ch, i| ats[i] = attr.attribute(a, &log, ch.source, ch.key) catch .{ .by = .external };
-    const all = planmod.items(a, changes, ats, &lo, &eo) catch return pp;
     var kept: std.ArrayList(planmod.Item) = .empty;
-    for (all) |it| {
-        const skip = for (x.unknown) |k| {
-            if (std.mem.eql(u8, k, it.change.key)) break true;
-        } else false;
-        if (!skip) kept.append(a, it) catch return pp;
-    }
+    for (planmod.items(a, changes, &log, &lo, &eo) catch return pp) |it| if (!attr.among(it.change.key, x.unknown)) kept.append(a, it) catch return pp;
     const its = kept.items;
+    pp.missing = log.missing;
+    // The live state stands for the end: only the generation says that
+    // nobody changed nf_tables since (nothing says it of the rest), and an
+    // object still as at L, or as a rollback to a checkpoint put it back,
+    // is known.
+    if (x.open and now != null) for (its) |*it| {
+        const nf = it.change.source == .nft or it.change.source == .iptables_nft;
+        if (it.verdict != .todo or nf and log.missing == 0) continue;
+        it.not_known = if (x.known) |*k| !planmod.eqOpt(textOf(k, it.change.key), it.live) else true;
+        for (cps) |*c| if (planmod.eqOpt(textOf(c, it.change.key), it.live)) {
+            it.not_known = false;
+        };
+        if (it.not_known) it.verdict = .conflict;
+    };
     earlierKeys(&pp, earlier_events);
     for (its) |*it| if (it.verdict == .conflict and pp.earlier.contains(it.change.key)) {
         it.verdict = .todo;
@@ -211,6 +215,12 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
         .force => .force,
     }) catch .{ .items = its };
     return pp;
+}
+
+const other_netns = "this is not the network namespace the session ran in: nothing is compared or put back (run the rollback there)";
+
+fn textOf(o: *const diff.Objects, key: []const u8) ?[]const u8 {
+    return if (o.get(key)) |x| x.text else null;
 }
 
 /// Run the plan's actions. `dirfd`: the rollback transaction's directory.
@@ -312,15 +322,11 @@ fn fail(pp: *Prep, x: planmod.Action, why: []const u8) void {
 
 fn verify(pp: *Prep) void {
     const a = pp.a;
-    const live = snapshot.take(a) catch return;
-    const l = (snapshot.parse(a, live.text) catch null) orelse return;
+    const l = takeLive(a) orelse return;
     const lo = diff.objects(a, &l) catch return;
     for (pp.plan.actions) |x| for (x.items) |k| {
         const it = pp.plan.items[k];
-        const now: ?[]const u8 = if (lo.get(it.change.key)) |o| o.text else null;
-        const want = it.change.before;
-        const same = if (now == null or want == null) now == null and want == null else std.mem.eql(u8, now.?, want.?);
-        if (!same) {
+        if (!planmod.eqOpt(textOf(&lo, it.change.key), it.change.before)) {
             pp.mismatches.append(a, it.change.key) catch {};
             pp.ok = false;
         }
@@ -348,11 +354,24 @@ pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
         } else switch (it.verdict) {
             .done => {},
             .todo => txt.print(a, "  network: {s} {s}\n", .{ what, labelA(a, it) }) catch {},
-            .conflict => txt.print(a, "  network: {s}: a conflict: changed after the session\n", .{labelA(a, it)}) catch {},
+            .conflict => txt.print(a, "  network: {s}: a conflict: {s}\n", .{ labelA(a, it), it.conflictWhy() }) catch {},
         }
     }
+    missingText(pp, txt, "  ");
     unknownText(pp, txt, "  ");
     for (pp.dropped) |d| txt.print(a, "  network: {s} not compared\n", .{d}) catch {};
+}
+
+/// The commits the log lacks, and the objects that no commit in it
+/// explains.
+fn missingText(pp: *const Prep, txt: *std.ArrayList(u8), indent: []const u8) void {
+    var said = false;
+    for (pp.plan.items) |it| {
+        if (it.attribution.by != .process and !it.attribution.unexplained) continue;
+        if (!said) if (pp.missing) |n| if (n > 0) txt.print(pp.a, "{s}network: the log lacks {d} nf_tables commit{s}: the session's last one, or somebody's since\n", .{ indent, n, if (n == 1) "" else "s" }) catch {};
+        said = true;
+        if (it.attribution.unexplained) txt.print(pp.a, "{s}network: {s}: no commit in the log explains it\n", .{ indent, labelA(pp.a, it) }) catch {};
+    }
 }
 
 fn unknownText(pp: *const Prep, txt: *std.ArrayList(u8), indent: []const u8) void {
@@ -427,23 +446,25 @@ pub fn resultText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
         .failed => txt.print(a, "network: {s}: failed: {s}\n", .{ r.action.label, r.detail }) catch {},
     };
     for (pp.plan.items) |it| {
-        if (it.verdict == .done) continue;
-        if (it.cannot) |why| {
+        if (leftWhy(pp, it)) |why| {
             txt.print(a, "network: {s}: not put back: {s}\n", .{ labelA(a, it), why }) catch {};
-        } else if (it.blocked) |why| {
-            txt.print(a, "network: {s}: not put back: {s}\n", .{ labelA(a, it), why }) catch {};
-        } else if (it.verdict == .conflict and !inActions(pp, it)) {
-            txt.print(a, "network: {s}: not put back: it changed after the session\n", .{labelA(a, it)}) catch {};
-        } else if (it.verdict == .conflict and pp.ran) txt.print(a, "network: {s}: forced: it changed after the session\n", .{labelA(a, it)}) catch {};
+        } else if (it.verdict == .conflict and pp.ran) txt.print(a, "network: {s}: forced: {s}\n", .{ labelA(a, it), it.conflictWhy() }) catch {};
     }
-    for (pp.plan.items) |it| if (mismatch(pp, it.change.key)) {
+    for (pp.plan.items) |it| if (attr.among(it.change.key, pp.mismatches.items)) {
         txt.print(a, "network: {s}: not as before the session after the rollback\n", .{labelA(a, it)}) catch {};
     };
+    missingText(pp, txt, "");
 }
 
 fn inActions(pp: *const Prep, it: planmod.Item) bool {
     for (pp.plan.actions) |x| for (x.items) |k| if (std.mem.eql(u8, pp.plan.items[k].change.key, it.change.key)) return true;
     return false;
+}
+
+/// Why an object is left as it is, or null.
+fn leftWhy(pp: *const Prep, it: planmod.Item) ?[]const u8 {
+    if (it.verdict == .done) return null;
+    return it.cannot orelse it.blocked orelse if (it.verdict == .conflict and !inActions(pp, it)) it.conflictWhy() else null;
 }
 
 /// Exceptions after the run (items not put back, failures). After a
@@ -453,11 +474,8 @@ fn inActions(pp: *const Prep, it: planmod.Item) bool {
 pub fn exceptions(pp: *const Prep) bool {
     if (!pp.ok or pp.not_put_back) return true;
     if (!pp.same_boot) return false;
-    for (pp.plan.items) |it| {
-        if (it.verdict == .done) continue;
-        if (it.cannot != null or it.blocked != null) return true;
-        if (it.verdict == .conflict and !inActions(pp, it)) return true;
-    }
+    if (pp.unknown.len > 0 and !pp.running) return true;
+    for (pp.plan.items) |it| if (leftWhy(pp, it) != null) return true;
     return false;
 }
 
@@ -473,9 +491,10 @@ pub fn writeJson(pp: *const Prep, w: *json.W) !void {
         try w.fieldStr("object", it.change.key);
         try w.fieldStr("source", @tagName(it.change.source));
         try w.fieldStr("change", @tagName(it.change.what));
-        const state: []const u8 = if (it.verdict == .done) "already" else if (it.cannot != null) "cannot" else if (it.blocked != null) "left" else if (it.verdict == .conflict and !inActions(pp, it)) "conflict" else if (pp.ran) (if (mismatch(pp, it.change.key)) "failed" else "done") else "todo";
+        const state: []const u8 = if (it.verdict == .done) "already" else if (it.cannot != null) "cannot" else if (it.blocked != null) "left" else if (it.verdict == .conflict and !inActions(pp, it)) "conflict" else if (pp.ran) (if (attr.among(it.change.key, pp.mismatches.items)) "failed" else "done") else "todo";
         try w.fieldStr("outcome", state);
         if (it.verdict == .conflict and it.cannot == null and it.blocked == null and inActions(pp, it)) try w.fieldBool("forced", true);
+        if (it.attribution.unexplained) try w.fieldBool("unexplained", true);
         if (it.cannot orelse it.blocked) |why| try w.fieldStr("detail", why);
         try w.endObject();
     }
@@ -506,11 +525,6 @@ pub fn writeJson(pp: *const Prep, w: *json.W) !void {
     try w.endObject();
 }
 
-fn mismatch(pp: *const Prep, key: []const u8) bool {
-    for (pp.mismatches.items) |k| if (std.mem.eql(u8, k, key)) return true;
-    return false;
-}
-
 // ------------------------------------------------------------ rollback.sh
 
 const script = @import("../rollback/script.zig");
@@ -527,7 +541,7 @@ pub fn scriptData(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8
 
 fn scriptDataE(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, events: []const u8) !script.Net {
     if (std.mem.eql(u8, Value.str(m.meta.get("kind")) orelse "", "rollback")) return .{};
-    const ends = switch (try netend.load(a, m, txdir, events, attr.listenerOf(m.meta))) {
+    const ends = switch (try netend.load(a, m, txdir, events, null)) {
         .none => return .{},
         .no_end => return .{ .why_not = "the session has no end snapshot of the network (it did not end normally): its network changes are not known, nothing is put back" },
         .ends => |x| x,
@@ -535,15 +549,8 @@ fn scriptDataE(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     const so = ends.so;
     const eo = ends.eo;
     const changes = try diff.diff(a, &so, &eo);
-    const ats = try a.alloc(attr.Attribution, changes.len);
-    for (changes, 0..) |ch, i| ats[i] = attr.attribute(a, &ends.log, ch.source, ch.key) catch .{ .by = .external };
     var known: std.ArrayList(planmod.Item) = .empty;
-    for (try planmod.items(a, changes, ats, &eo, &eo)) |it| {
-        const skip = for (ends.unknown) |k| {
-            if (std.mem.eql(u8, k, it.change.key)) break true;
-        } else false;
-        if (!skip) try known.append(a, it);
-    }
+    for (try planmod.items(a, changes, &ends.log, &eo, &eo)) |it| if (!attr.among(it.change.key, ends.unknown)) try known.append(a, it);
     const its = known.items;
     if (its.len == 0) return .{ .unknown = ends.unknown };
     const p = try planmod.plan(a, its, &so, .stop);

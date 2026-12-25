@@ -26,11 +26,11 @@ of a real run (by default only conflicts, skipped and failed steps).
 
 | Exit | Meaning |
 |---|---|
-| 0 | done and verified, or nothing to do |
+| 0 | done and verified, or nothing to do and nothing of the session's left |
 | 1 | error: the rollback stopped and stays pending; the same command (or `hostgraph recover`) resumes it; or the session's end state could not be written (The session's end): nothing changed |
 | 2 | usage, or refused (running session, running or unfinished rollback, a chain rule, damaged files) |
 | 3 | conflicts: nothing was changed |
-| 4 | finished with exceptions: steps skipped (`--skip-conflicts`), verification found a mismatch, packages are not as they were (a package file not put back: not saved and no usable member of a kept `.deb`, or not the package's version; `dpkg --audit` or `dpkg-query` not clean), or a unit action failed. Files restored from the package archive alone are not an exception |
+| 4 | finished with exceptions: steps skipped (`--skip-conflicts`), verification found a mismatch, packages are not as they were (a package file not put back: not saved and no usable member of a kept `.deb`, or not the package's version; `dpkg --audit` or `dpkg-query` not clean), a unit action failed, or something of the session's stays that this run does not put back (its network in another namespace, a kernel parameter), also when there was nothing else to do. A run that only had conflicts to skip ends with 3. A dry run ends with 0 or 3. Files restored from the package archive alone are not an exception |
 | 5 | unattended only: deferred, nothing changed; retried (Unattended rollback) |
 
 A rollback by a person refuses to run inside a session, while a session of
@@ -407,7 +407,7 @@ way. After a reboot nothing of the three is put back.
 | # | Kind | Changed since by nothing left running | Written after L by a process left running |
 |---|---|---|---|
 | 10 | kernel parameters | not as at L: a conflict. A key the session did not write is as at L too, unless a process left running started or reloaded a service since | the end value; before the stop: judged after it; no end value (the supervisor dead, the process ended by itself): a conflict, what the session left is unknown |
-| 11 | network | the same, per object (a table the session created: everything in it) | the same, by the nf_tables commits and the tools it ran; no end snapshot: left, and said |
+| 11 | network | the same, per object (a table the session created: everything in it) | the same, by the nf_tables commits and the tools it ran; no end snapshot: the live state stands for it (Network -> No end snapshot); `rollback.sh`: left, said, exit 4 |
 | 12 | units | as at L is the session's; another state now is left as it is, reported | those it named to `systemctl`, and those a start or stop was still under way for at L: as at the end |
 
 Without L (the supervisor died first) or without its snapshot they are
@@ -1846,14 +1846,62 @@ rollback does not put network changes back (reported).
 done: the boot set the network up again from the files it found
 (`/etc/nftables.conf`, `/etc/iptables/rules.v*`, `/etc/ufw`, netplan).
 The plan lists the objects and says why; the exit code stays 0 (After a
-reboot). A crashed session has
-no end snapshot (`net/after.txt` is written through a temp name at the
-end only; a `try`'s watcher writes it when the supervisor died,
-`docs/try.md` -> The supervisor killed): its network changes are not known and not put back. In the session's own
-boot that ends with exit 4 (binary and `rollback.sh`): the host is not as
-before the session. It is reported
-when its log shows network activity (a commit, a legacy replace, a
-network tool, a `net` event; `net/before.txt` has the state before it).
+reboot).
+
+**In another network namespace** than the session's nothing is compared or
+put back, `net.*` kernel parameters neither; it is said, exit 4. The
+namespace is known by its cookie (`meta.json` `net.netns_cookie`), which is
+never used again, unlike its inode number. A record without it
+(v0.1.0-alpha.1): a finished session is rolled back in the namespace the
+rollback runs in, a crashed one's network is not put back (exit 4).
+
+### Who made an nf_tables change: the generation
+
+nf_tables counts its commits per network namespace: the generation goes up
+by one with every commit, whoever makes it, and with nothing else (not a
+read, `nft -c`, a commit that fails; `docs/notes.md` -> The nf_tables
+generation). Every snapshot has it, read before its tools run, and the log
+has it for the session's commits and for foreign ones. **The log is
+complete** when every generation after the start snapshot's up to the
+end's is in it.
+
+- Complete: an object is the session's when a commit of its processes
+  touched it, else `external`.
+- Not complete (the supervisor died before it logged a commit, or its
+  listener failed or lost messages; also a record without generations): an
+  object that no logged commit explains counts as the session's if one of
+  its processes opened a netfilter socket. One that only foreign commits
+  explain stays external. The report says how many commits are missing and
+  names what none explains: "the session's last one, or somebody's since".
+
+A command that only reads (`ip ... show`, `list`, `get`; `nft list`,
+`nft -c`; `iptables -L`, `-S`, `iptables-save`; `ipset list`, `save`,
+`test`: the forms named in `src/net/attr.zig` `reading`) is no cause of a
+change. Any other form counts as one.
+
+### No end snapshot
+
+`net/after.txt` is written at the session's end only (a `try`'s watcher
+writes it when the supervisor died, `docs/try.md` -> The supervisor
+killed). For a session that has none, the live state stands for it, in the
+session's boot and network namespace:
+
+| Object | Its state now |
+|---|---|
+| nf_tables, the log complete up to now | as the session left it: put back |
+| nf_tables, commits missing | what the session left is not known: a conflict |
+| legacy iptables, ipset, links, addresses, routes, rules (they have no clock) | the same: a conflict |
+| any, as in the snapshot at L, or as a rollback to a checkpoint put it back | known: put back |
+| any, after the rollback stopped what the session left running | it takes the end snapshot itself: put back |
+
+As everywhere: by hand a conflict stops the run (exit 3), `--skip-conflicts`
+leaves it, `--force` puts it back, and an unattended rollback forces it. A
+table goes or comes back whole only if the session created or deleted it.
+Scenario `rb-net-crashed`.
+
+`rollback.sh` does not do this: it says that the network was not put back
+and ends with 4.
+
 A session that touched no path has no `final` events but ended cleanly
 (`meta.json` `end`).
 
@@ -1998,6 +2046,14 @@ what it leaves as it is and what it does not cover.
   recorded, not rolled back. Kernel parameters set through a netlink or
   ioctl interface rather than `/proc/sys` (e.g. `ip link set mtu`) are
   network state (step 13).
+- A crashed session whose log lacks an nf_tables commit: a forced or an
+  unattended rollback also takes back what others changed in nf_tables
+  between the crash and the end snapshot (or, without one, the rollback):
+  in an object the session changed, and in one that no logged commit
+  explains. What was overwritten is in the rollback's `net/before.txt`.
+- What is attributed by step (links, addresses, routes, rules, ipset) has
+  no process: a change by somebody else in the session's time counts as the
+  session's when a command of the session changed objects of that kind.
 - `syncfs` barriers make a rollback slow on a host with heavy unrelated
   writes (Batches).
 - A rollback begun by a binary before the directory rule above (one that

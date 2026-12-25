@@ -508,7 +508,7 @@ const Gen = struct {
             if (n.unknown.len > 8) try l.print(g.a, " and {d} more", .{n.unknown.len - 8});
             try g.w("\tsay \"$1\"");
             try g.q(try std.fmt.allocPrint(g.a, "network: {s}: left: what the session left running may have changed this, and the state at the session's end is not known", .{l.items}));
-            try g.w("\n");
+            try g.w("\n\treturn 1\n");
         }
         try g.w("}\n");
         for (n.groups, 0..) |x, i| {

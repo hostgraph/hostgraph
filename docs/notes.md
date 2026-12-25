@@ -1498,14 +1498,7 @@ The rest of what is not covered is in Known gaps below and in
   blocked by conflicts elsewhere. Getting the operator back in comes
   before completeness.
 - **A crashed session puts nothing back on the network** (after step 13).
-  When the supervisor dies without a reboot there is no end snapshot
-  (`net/after.txt`), so neither the binary nor `rollback.sh` can tell
-  the session's firewall and route changes from later ones, and both
-  leave the network as it is (reported when the log shows network
-  activity). An unattended rollback after lost SSH needs a way to
-  restore access there: e.g. a snapshot taken when the rollback starts
-  stands in for the end one when access is the goal, or a firewall
-  reset to `net/before.txt` with conflicts reported, not blocked.
+  Done in phase 3 step 12 (`docs/rollback.md` -> Network -> No end snapshot).
 - **Take the session's snapshots in parallel** (backlog after step 13).
   `trace -- true` costs 141–165 ms, mostly the six snapshots (units,
   sysctl and network, at start and at end, one after another); running
@@ -5080,6 +5073,79 @@ The supervisor now passes the hangup on to the session's root.
   clock starts by keepalive after 49.5 to 49.7 s, so the login's socket is
   found through both sudos (before the fix, sudo-rs: 49.7 s). Before the fix
   on hg-sandbox: no clock 5 s after the close, `begin` still open after 15 s.
+
+### The nf_tables generation, and commits a killed supervisor did not log (phase 3b, step 12)
+
+**How many commits are lost** (hg-sandbox, a private namespace, before the
+change): `kill -9` of the supervisor right after `nft -f` returned. Idle, it
+had logged 50 of 50 commits. Busy saving originals, it had logged 0 of 50.
+The netfilter socket was in the log 100 of 100 times: that event is written
+before its syscall continues, a commit's only when the supervisor reads its
+message.
+
+**A socket without a commit is no sign**: `iptables-nft-restore` commits once
+per table from one process, so its first commit in the log hides the missing
+second one (`rb-net-crashed` leg 9).
+
+**The generation is** (`NFT_MSG_GETGEN`; the same on 7.0, 6.8,
+5.15 and 6.12):
+
+| What | Generation |
+|---|---|
+| a new network namespace | 1 |
+| `nft -f` with a table and a chain, one file | +1 |
+| `nft add chain` for one that exists | +1 |
+| `iptables-nft -A` | +1 |
+| `nft list ruleset`, `iptables-nft -L`, `iptables-nft-save` | 0 |
+| `nft -c -f`; an `nft -f` that fails; an empty one | 0 |
+| `nft add table` for one that exists; `flush chain` of an empty chain; `iptables-nft-restore` of empty tables | 0 |
+
+Asking for it loads `nf_tables`, so with the module not loaded nobody asks:
+it is 1, as in a new namespace. Unloading the module starts again at 1; an
+end below its start counts as not known.
+
+**The case a gap does not show by itself**: when the listener's buffer
+overflows (`ENOBUFS`), a commit can be cut. Its `NEWGEN` arrives, some of its
+objects do not: the generation would be in the log, the object not. So after
+an overflow no commit is logged until the buffer was empty and one more commit
+has gone by. The log then lacks those generations: a gap.
+
+**Namespaces**: `SO_NETNS_COOKIE` (5.14) works on all targets as root.
+
+**A netfilter socket needs the supervisor.** `iptables-nft-restore` opens
+another one when it loads a match (`tcp`), and hangs in `socket()` when the
+supervisor is stopped; a test that stops it lets the match load before.
+
+**A finished session of v0.1.0-alpha.1** (no generation, no cookie), rolled
+back in its namespace on hg-deb13 by this version and by the one before: the
+same report, exit 0, the network as before the session, a foreign chain added
+afterwards left.
+
+### The runs of step 12 (phase 3b)
+
+79 scenarios, chosen for the network (`net` in the name, `trynet.sh`), a
+killed supervisor, `--unattended` and exit 4, with the `src/` and `test/` of
+step 12's commit, on the four targets:
+
+| Target | Passed | Red | Skipped | Leak check |
+|---|---|---|---|---|
+| hg-sandbox (7.0) | 79 | 0 | 0 | clean |
+| hg-u24 (6.8) | 79 | 0 | 0 | clean |
+| hg-u24 (5.15) | 79 | 0 | 0 | clean |
+| hg-deb13 (6.12) | 79 | 0 | 0 | clean |
+
+Not run: the other scenarios, the crash test, the boot tests.
+
+Red in the first pass, on an earlier state of the change:
+
+- `rb-end-gen` (hg-deb13, seed 30145), a fault of the change: with nothing
+  left running that touched the network after L, a link known at L became a
+  conflict. Fixed in `src/net/end.zig`; the seed is among the fixed ones.
+- `rb-left-state` (hg-sandbox) asserted the rule before step 12; adapted.
+
+`rb-net-crashed` against the version before step 12 (hg-deb13): every leg red
+except 12, a foreign commit while the end snapshot is taken. That one is red
+with step 12 but without the listener's last drain: it guards the drain.
 
 ## Known gaps
 

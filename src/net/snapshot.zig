@@ -109,11 +109,21 @@ pub const Result = struct {
     status: [parts.len][]const u8,
     /// null: written and synced; else why the snapshot as a whole failed.
     err: ?[]const u8 = null,
+
+    fn failed(r: Result, why: []const u8) Result {
+        return .{ .status = r.status, .err = why };
+    }
 };
+
+/// The section whose status is the nf_tables generation, read before the
+/// tools ran (listener.zig `generation`): no older rule set is in it.
+const GEN = "nf_tables.generation";
 
 /// Take the live state: the snapshot text and per part its status
 /// (allocated with `a`).
 pub fn take(a: std.mem.Allocator) !struct { text: []u8, status: [parts.len][]const u8 } {
+    // (A namespace starts at 1; to ask would load the module.)
+    const generation: ?u32 = if (absent(.nf_tables) != null) 1 else @import("listener.zig").generation();
     var status: [parts.len][]const u8 = undefined;
     var bodies: [parts.len][]const u8 = undefined;
     // The parts whose kernel side is there run, all at once.
@@ -148,6 +158,7 @@ pub fn take(a: std.mem.Allocator) !struct { text: []u8, status: [parts.len][]con
     }
     var out: std.ArrayList(u8) = .empty;
     try out.print(a, "{s}\n", .{header});
+    if (generation) |g| try out.print(a, "part\t" ++ GEN ++ "\t0\t{d}\n", .{g});
     for (parts, 0..) |p, i| {
         const body = bodies[i];
         const lines = std.mem.count(u8, body, "\n") + @intFromBool(body.len > 0 and body[body.len - 1] != '\n');
@@ -172,53 +183,23 @@ pub fn save(gpa: std.mem.Allocator, dirfd: sys.fd_t, tag: []const u8) Result {
     const a = arena.allocator();
     var r = Result{ .status = undefined };
     for (&r.status) |*s| s.* = "not taken";
-    const t = take(a) catch {
-        r.err = "out of memory";
-        return r;
-    };
+    const t = take(a) catch return r.failed("out of memory");
     for (t.status, 0..) |s, i| r.status[i] = gpa.dupe(u8, s) catch "?";
-    sys.mkdirat(dirfd, "net", 0o700) catch if (sys.last_errno != sys.EEXIST) {
-        r.err = "cannot create net/";
-        return r;
-    };
-    const netfd = sys.openat(dirfd, "net", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch {
-        r.err = "cannot open net/";
-        return r;
-    };
+    sys.mkdirat(dirfd, "net", 0o700) catch if (sys.last_errno != sys.EEXIST) return r.failed("cannot create net/");
+    const netfd = sys.openat(dirfd, "net", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return r.failed("cannot open net/");
     defer sys.close(netfd);
-    const name = std.fmt.allocPrintSentinel(a, "{s}.txt", .{tag}, 0) catch {
-        r.err = "out of memory";
-        return r;
-    };
+    const name = std.fmt.allocPrintSentinel(a, "{s}.txt", .{tag}, 0) catch return r.failed("out of memory");
     // Through a temp name: a crash never leaves half a snapshot under its
     // name (after.txt is the end state rollback trusts).
-    const tmp = std.fmt.allocPrintSentinel(a, "{s}.txt.tmp", .{tag}, 0) catch {
-        r.err = "out of memory";
-        return r;
-    };
+    const tmp = std.fmt.allocPrintSentinel(a, "{s}.txt.tmp", .{tag}, 0) catch return r.failed("out of memory");
     {
-        const f = sys.openat(netfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch {
-            r.err = "cannot write the snapshot";
-            return r;
-        };
+        const f = sys.openat(netfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return r.failed("cannot write the snapshot");
         defer sys.close(f);
-        sys.writeAll(f, t.text) catch {
-            r.err = "cannot write the snapshot";
-            return r;
-        };
-        sys.fsync(f) catch {
-            r.err = "cannot sync the snapshot";
-            return r;
-        };
+        sys.writeAll(f, t.text) catch return r.failed("cannot write the snapshot");
+        sys.fsync(f) catch return r.failed("cannot sync the snapshot");
     }
-    sys.renameat(netfd, tmp, netfd, name) catch {
-        r.err = "cannot write the snapshot";
-        return r;
-    };
-    for ([_]sys.fd_t{ netfd, dirfd }) |d| sys.fsync(d) catch {
-        r.err = "cannot sync the snapshot";
-        return r;
-    };
+    sys.renameat(netfd, tmp, netfd, name) catch return r.failed("cannot write the snapshot");
+    for ([_]sys.fd_t{ netfd, dirfd }) |d| sys.fsync(d) catch return r.failed("cannot sync the snapshot");
     return r;
 }
 
@@ -236,6 +217,11 @@ pub const Snap = struct {
 
     pub fn status(s: *const Snap, file: []const u8) []const u8 {
         return if (s.sections.get(file)) |x| x.status else "not in the snapshot";
+    }
+
+    /// null: not recorded (v0.1.0-alpha.1), or not known.
+    pub fn gen(s: *const Snap) ?u32 {
+        return std.fmt.parseInt(u32, s.status(GEN), 10) catch null;
     }
 };
 
@@ -277,6 +263,9 @@ test "snapshot parse" {
     try t.expect(s.get("ipset.txt") == null);
     try t.expectEqualStrings("ip_set not loaded (no sets)", s.status("ipset.txt"));
     try t.expectEqualStrings("[]\n", s.get("link.json").?);
+    // Without a generation (v0.1.0-alpha.1), and with one.
+    try t.expect(s.gen() == null);
+    try t.expectEqual(@as(?u32, 7), (try parse(arena.allocator(), header ++ "\npart\tnf_tables.generation\t0\t7\n")).?.gen());
     // Cut short: not a snapshot.
     try t.expect((try parse(arena.allocator(), header ++ "\npart\tnft.txt\t3\tsaved\na\n")) == null);
     try t.expect((try parse(arena.allocator(), "other\n")) == null);

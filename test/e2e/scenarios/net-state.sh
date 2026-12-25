@@ -109,9 +109,17 @@ seqs = [e['seq'] for e in tx.events if e['op'] == 'netstate']
 first_final = min(e['seq'] for e in tx.events if e['op'] == 'final')
 assert max(seqs) < first_final, (seqs, first_final)
 n = tx.meta['net']
-assert n['nf_tables_listener']['state'] == 'from the start', n
-assert n['nf_tables_listener']['session_commits'] >= 3, n
-assert n['nf_tables_listener']['commits'] >= n['nf_tables_listener']['session_commits'] + 1, n
+assert isinstance(n['netns_cookie'], int), n
+# The log has every nf_tables generation from the start snapshot to the end.
+def gen(tag):
+    for l in open(f'{tx.dir}/net/{tag}.txt'):
+        if l.startswith('part\tnf_tables.generation\t0\t'):
+            return int(l.split('\t')[3])
+commits = [e for e in tx.events if e['op'] == 'net' and e.get('via') == 'nf_tables']
+gens = [e['gen'] for e in commits]
+assert set(range(gen('before') + 1, gen('after') + 1)) <= set(gens), (gen('before'), gen('after'), gens)
+assert len([e for e in commits if 'outside_pid' not in e]) >= 3, commits
+assert [e for e in commits if 'outside_pid' in e], commits
 assert n['before']['nft.txt'] == 'saved' and n['after']['nft.txt'] == 'saved', n
 tree = open(env('S') + '/tree.txt').read()
 assert 'firewall inet hgt: changed chain mine' in tree, tree

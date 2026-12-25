@@ -42,6 +42,13 @@ pub const Item = struct {
     /// Why it is left this time though it could be put back (a conflict
     /// in its table, its link not put back): set by `plan`.
     blocked: ?[]const u8 = null,
+    /// A conflict because what the session left is not known (no end
+    /// snapshot), not because it changed since.
+    not_known: bool = false,
+
+    pub fn conflictWhy(it: *const Item) []const u8 {
+        return if (it.not_known) "what the session left is not known" else "it changed after the session";
+    }
 };
 
 pub const Backend = enum {
@@ -106,15 +113,16 @@ pub const Plan = struct {
     }
 };
 
-fn eqOpt(a: ?[]const u8, b: ?[]const u8) bool {
+pub fn eqOpt(a: ?[]const u8, b: ?[]const u8) bool {
     if (a == null or b == null) return a == null and b == null;
     return std.mem.eql(u8, a.?, b.?);
 }
 
 /// Items: the session's changes against the live objects.
-pub fn items(a: std.mem.Allocator, changes: []const diff.Change, ats: []const attr.Attribution, live: *const diff.Objects, e: *const diff.Objects) ![]Item {
+pub fn items(a: std.mem.Allocator, changes: []const diff.Change, log: *const attr.Log, live: *const diff.Objects, e: *const diff.Objects) ![]Item {
     var out: std.ArrayList(Item) = .empty;
-    for (changes, ats) |c, at| {
+    for (changes) |c| {
+        const at = try attr.attribute(a, log, c.source, c.key);
         if (at.by == .external) continue;
         const l: ?[]const u8 = if (live.get(c.key)) |o| o.text else null;
         var v: Verdict = if (eqOpt(l, c.before)) .done else if (eqOpt(l, c.after)) .todo else .conflict;
@@ -874,6 +882,16 @@ fn testSnap(a: std.mem.Allocator, parts: []const [2][]const u8) !diff.Objects {
     return diff.objects(a, &s);
 }
 
+/// Everything is the session's: step 1 ran every kind of tool, and no
+/// commit is in its log.
+fn testLog(a: std.mem.Allocator) !attr.Log {
+    var log = attr.Log{ .missing = 1 };
+    try log.nf_socket_steps.append(a, 1);
+    for (&log.candidates) |*c| try c.append(a, 1);
+    try log.legacy.append(a, .{ .table = "ip filter", .step = 1 });
+    return log;
+}
+
 test "nft and iptables actions" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -919,10 +937,9 @@ test "nft and iptables actions" {
     const s = try testSnap(a, &.{ .{ "nft.txt", s_nft }, .{ "iptables-nft.txt", s_ipt } });
     const e = try testSnap(a, &.{ .{ "nft.txt", e_nft }, .{ "iptables-nft.txt", e_ipt } });
     const changes = try diff.diff(a, &s, &e);
-    const ats = try a.alloc(attr.Attribution, changes.len);
-    for (ats) |*x| x.* = .{ .by = .process, .steps = &.{1} };
+    const log = try testLog(a);
     // Live: as the session left it.
-    const its = try items(a, changes, ats, &e, &e);
+    const its = try items(a, changes, &log, &e, &e);
     for (its) |it| try t.expectEqual(Verdict.todo, it.verdict);
     const p = try plan(a, its, &s, .stop);
     try t.expectEqual(@as(usize, 4), p.actions.len);
@@ -946,7 +963,7 @@ test "nft and iptables actions" {
 
     // Live differs from both: a conflict; nothing for it unless --force.
     var live_ipt = try testSnap(a, &.{ .{ "nft.txt", e_nft }, .{ "iptables-nft.txt", "*filter\n:INPUT ACCEPT [0:0]\n:FORWARD DROP [0:0]\n:HGT - [0:0]\n-A INPUT -i lo -j ACCEPT\n-A INPUT -j HGT\n-A INPUT -j DOCKER\n-A HGT -j DROP\nCOMMIT\n*nat\n:PREROUTING ACCEPT [0:0]\nCOMMIT\n" } });
-    const its2 = try items(a, changes, ats, &live_ipt, &e);
+    const its2 = try items(a, changes, &log, &live_ipt, &e);
     var n: usize = 0;
     for (its2) |it| if (it.verdict == .conflict) {
         n += 1;
@@ -960,7 +977,7 @@ test "nft and iptables actions" {
     const p3 = try plan(a, its2, &s, .force);
     try t.expect(std.mem.indexOf(u8, p3.actions[2].input, "-F INPUT") != null);
     // Already put back: done.
-    const its3 = try items(a, changes, ats, &s, &e);
+    const its3 = try items(a, changes, &log, &s, &e);
     for (its3) |it| try t.expectEqual(Verdict.done, it.verdict);
     try t.expectEqual(@as(usize, 0), (try plan(a, its3, &s, .stop)).actions.len);
 }
@@ -985,9 +1002,8 @@ test "ip and ipset actions" {
         .{ "rule4.json", "[{\"priority\":4242,\"src\":\"all\",\"table\":\"4242\"}]\n" },
     });
     const changes = try diff.diff(a, &s, &e);
-    const ats = try a.alloc(attr.Attribution, changes.len);
-    for (ats) |*x| x.* = .{ .by = .steps, .steps = &.{ 1, 2 } };
-    const its = try items(a, changes, ats, &e, &e);
+    const log = try testLog(a);
+    const its = try items(a, changes, &log, &e, &e);
     const p = try plan(a, its, &s, .stop);
     var lines: std.ArrayList(u8) = .empty;
     for (p.actions) |x| {
@@ -1028,9 +1044,8 @@ test "a link not put back keeps its addresses and routes" {
         .{ "route4.json", "[{\"dst\":\"default\",\"gateway\":\"10.1.0.1\",\"dev\":\"wan0\",\"flags\":[]}]\n" },
     });
     const changes = try diff.diff(a, &s, &e);
-    const ats = try a.alloc(attr.Attribution, changes.len);
-    for (ats) |*x| x.* = .{ .by = .step, .steps = &.{1} };
-    const its = try items(a, changes, ats, &e, &e);
+    const log = try testLog(a);
+    const its = try items(a, changes, &log, &e, &e);
     const p = try plan(a, its, &s, .stop);
     try t.expectEqual(@as(usize, 0), p.actions.len);
     var n_cannot: usize = 0;
@@ -1067,9 +1082,8 @@ test "a removed table comes back whole" {
     const s = try testSnap(a, &.{.{ "nft.txt", s_nft }});
     const e = try testSnap(a, &.{.{ "nft.txt", "" }});
     const changes = try diff.diff(a, &s, &e);
-    const ats = try a.alloc(attr.Attribution, changes.len);
-    for (ats) |*x| x.* = .{ .by = .process, .steps = &.{1} };
-    const its = try items(a, changes, ats, &e, &e);
+    const log = try testLog(a);
+    const its = try items(a, changes, &log, &e, &e);
     const p = try plan(a, its, &s, .stop);
     try t.expectEqual(@as(usize, 1), p.actions.len);
     try t.expectEqualStrings(

@@ -119,6 +119,7 @@ once) and the condition under which it is taken:
 
 | Part | Tool | Taken when |
 |---|---|---|
+| `nf_tables.generation` | none (`NFT_MSG_GETGEN`) | always, first; no lines, the STATUS is the generation (1 while nf_tables is not loaded, as in every new namespace; the line is missing when it cannot be read, and in v0.1.0-alpha.1). Read before the tools run: no rule set in the snapshot is older |
 | `nft.txt` | `nft -s list ruleset` | nf_tables is loaded (`/sys/module/nf_tables`): without it there is no rule, and listing would load it |
 | `iptables-nft.txt`, `ip6tables-nft.txt` | `iptables-nft-save`, `ip6tables-nft-save` | the same (the tables iptables-nft manages: their `nft` listing is lossy, `xt` matches `nft -f` cannot load) |
 | `iptables-legacy.txt`, `ip6tables-legacy.txt` | `ip[6]tables-legacy-save` | legacy tables are in use (`/proc/net/ip[6]_tables_names` not empty) |
@@ -536,7 +537,15 @@ nf_tables is loaded, else at the session's first `NETLINK_NETFILTER`
 socket (before that socket's syscall continues; joining the group loads
 the module). Commits in another network namespace (`unshare -n`, `ip
 netns exec`) are not seen, and are not in the snapshots either. A
-commit that touches no object (an empty batch) is not recorded.
+commit that touches no object is not recorded.
+
+`gen` counts by one with every commit in the namespace, so the log says
+itself whether it has them all: the snapshots have the generation too
+(Network state), and a number between two snapshots that no event has is
+a commit nobody logged (`docs/rollback.md` -> The generation). After an
+overflow of the subscription's buffer no commit is logged until the
+buffer was empty and one more commit has gone by: that one may be cut,
+its `NEWGEN` there and some of its objects not.
 
 An event is written before the syscall runs, so a syscall that then fails
 (e.g. `ENOENT`, `EACCES`) still has an event.
@@ -866,14 +875,14 @@ or why that snapshot is missing (`systemctl` failed or timed out after
 20 s, the write failed). `stats` counts `systemd_snapshots` and
 `systemd_snapshot_ns`.
 
-`net`: `{"nf_tables_listener", "before", "after"}`. `before` and
+`net`: `{"netns_cookie", "before", "after"}`. `netns_cookie`: the network
+namespace the session's supervisor ran in (`SO_NETNS_COOKIE`, 5.14+; a
+number never used again in this boot; missing in v0.1.0-alpha.1): a
+rollback puts the network back only there. `before` and
 `after` map each part (`nft.txt`, ...) to its status (as in the
 snapshot), with `error` when the snapshot as a whole could not be
-written (then no `after` is taken). `nf_tables_listener`: `state` (`off`
-when nf_tables was never used, `from the start`, `from the first
-netfilter socket`, `failed`), `lost: true` when its socket overflowed
-(some commits were not seen; attribution falls back to steps),
-`commits`, `session_commits`. `stats` counts `net_snapshots` and
+written (then no `after` is taken). (v0.1.0-alpha.1 also wrote
+`nf_tables_listener`; nothing reads it.) `stats` counts `net_snapshots` and
 `net_snapshot_ns`.
 
 `sysctl`: `{"before", "after"}`, the kernel parameter snapshots, each

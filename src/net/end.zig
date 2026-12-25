@@ -12,6 +12,7 @@ const snapshot = @import("snapshot.zig");
 const diff = @import("diff.zig");
 const attr = @import("attr.zig");
 const model = @import("../rollback/model.zig");
+const Value = @import("../view/jsonread.zig").Value;
 
 pub const Summary = struct {
     changes: usize = 0,
@@ -37,6 +38,10 @@ pub const Ends = struct {
     /// Keys what the session left running may have changed after L, with
     /// no snapshot at its end.
     unknown: []const []const u8 = &.{},
+    /// No end snapshot. With one that stands in for it, the end is that,
+    /// except what is as at L (`known`).
+    open: bool = false,
+    known: ?diff.Objects = null,
 
     /// The snapshot that holds object `key` (a table: everything in it) as
     /// the end has it. A table that no snapshot holds so: the one at L,
@@ -82,12 +87,23 @@ const Late = struct {
     }
 };
 
-pub fn load(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, events: []const u8, listener: attr.Listener) !Loaded {
+/// Is this process in the network namespace the session ran in? null: the
+/// record does not say (v0.1.0-alpha.1).
+pub fn sameNetns(meta: ?Value) ?bool {
+    const n = (meta orelse return null).get("net") orelse return null;
+    const c = Value.int(n.get("netns_cookie")) orelse return null;
+    return c == sys.netnsCookie();
+}
+
+/// `stand_in`: the live state, for a session without an end snapshot
+/// (`no_end`, `Ends.open`).
+pub fn load(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, events: []const u8, stand_in: ?snapshot.Snap) !Loaded {
     const s_name = if (m.range.after) |x| cpName(a, m, x) orelse return .none else "before.txt";
     const s = try snapshot.parse(a, readTx(a, txdir, s_name) orelse return .none) orelse return .none;
-    const log = try attr.fromEvents(a, events, listener);
+    const log = try attr.fromEvents(a, events);
     const e_name: ?[]const u8 = if (m.range.until) |u| cpName(a, m, u) else "after.txt";
-    const after: ?snapshot.Snap = if (e_name) |n| (if (readTx(a, txdir, n)) |t| try snapshot.parse(a, t) else null) else null;
+    const saved: ?snapshot.Snap = if (e_name) |n| (if (readTx(a, txdir, n)) |t| try snapshot.parse(a, t) else null) else null;
+    const after = saved orelse stand_in;
     const at_l: ?snapshot.Snap = switch (m.base()) {
         .end => null,
         .start => s,
@@ -96,15 +112,25 @@ pub fn load(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, even
     const e = at_l orelse after orelse return if (activity(&log)) .no_end else .none;
     var dropped: std.ArrayList([]const u8) = .empty;
     const c = try snapshot.common(a, &s, &e, &dropped);
-    var r = Ends{ .s = c.s, .e = c.e, .so = try diff.objects(a, &c.s), .eo = try diff.objects(a, &c.e), .log = log, .dropped = dropped };
+    var r = Ends{ .s = c.s, .e = c.e, .so = try diff.objects(a, &c.s), .eo = try diff.objects(a, &c.e), .log = log, .dropped = dropped, .open = saved == null };
+    r.log.missing = log.missingIn(s.gen(), e.gen());
     if (at_l == null) return .{ .ends = r };
-    const tail = try attr.fromEvents(a, try m.leftLines(a, events), listener);
-    if (!activity(&tail)) return .{ .ends = r };
+    var tail = try attr.fromEvents(a, try m.leftLines(a, events));
+    tail.missing = tail.missingIn(e.gen(), if (after) |x| x.gen() else null);
+    // A commit after L by a socket opened before it.
+    if (after != null and tail.missing != 0) tail.nf_socket_steps = log.nf_socket_steps;
+    if (!activity(&tail)) {
+        // L is the end, once `after` says that no commit is missing.
+        r.open = after == null;
+        return .{ .ends = r };
+    }
     var unknown: std.ArrayList([]const u8) = .empty;
     if (after) |x| {
         const c2 = try snapshot.common(a, &c.e, &x, &r.dropped);
         const c3 = try snapshot.common(a, &c.s, &c2.e, &dropped);
         const lo = try diff.objects(a, &c2.s);
+        r.log.missing = log.missingIn(s.gen(), x.gen());
+        r.known = lo;
         r.s = c3.s;
         r.so = try diff.objects(a, &c3.s);
         r.e = c2.s;
@@ -128,7 +154,7 @@ pub fn atCheckpoints(a: std.mem.Allocator, m: *const model.Model, txdir: []const
     return out.items;
 }
 
-fn readTx(a: std.mem.Allocator, txdir: []const u8, name: []const u8) ?[]const u8 {
+pub fn readTx(a: std.mem.Allocator, txdir: []const u8, name: []const u8) ?[]const u8 {
     const p = std.fmt.allocPrint(a, "{s}/net/{s}", .{ txdir, name }) catch return null;
     return @import("../cmd/view.zig").readAll(a, p, snapshot.max_out * 2) catch null;
 }
@@ -149,7 +175,7 @@ pub fn activity(log: *const attr.Log) bool {
 
 /// Write the `netstate` events of the session in transaction directory
 /// `txdir` (its log flushed first, so the commit events are in it).
-pub fn write(gpa: std.mem.Allocator, txdir: []const u8, listener: attr.Listener, h: *capture.Handler) Summary {
+pub fn write(gpa: std.mem.Allocator, txdir: []const u8, h: *capture.Handler) Summary {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -157,7 +183,7 @@ pub fn write(gpa: std.mem.Allocator, txdir: []const u8, listener: attr.Listener,
     const events = @import("../cmd/view.zig").mapLog(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return .{}) catch return .{};
     const m = model.load(gpa, meta, events) catch return .{};
     defer m.deinit();
-    const x = switch (load(a, m, txdir, events, listener) catch return .{}) {
+    const x = switch (load(a, m, txdir, events, null) catch return .{}) {
         .ends => |x| x,
         else => return .{},
     };

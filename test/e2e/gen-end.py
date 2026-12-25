@@ -479,8 +479,8 @@ done < %s/ctl
             return False  # not found where the session left it
         if o.kind == "new" and (q.no_id or q.to1_sh and o.cp is not None) or q.to1_sh and len(o.names) > 1:
             return False  # rollback.sh --to 1 leaves no record of its copy
-        if o.kind == "mtu" and not q.final and not q.stopped and (q.no_l or o.reached):
-            return False  # no end snapshot of the network (row 11: left, and said)
+        if o.kind == "mtu" and q.by == "sh" and not q.final and not q.stopped and (q.no_l or o.reached):
+            return False  # rollback.sh: no end snapshot of the network (row 11: left, and said)
         return not (o.kind in ("ttl", "mtu") and q.later)
 
     def never_conflict(q, o):
@@ -505,6 +505,7 @@ done < %s/ctl
 
     def run(q, args, by, crash=None, later=False):
         tx = "%s/tx/%s" % (q.state, q.tx)
+        q.by = by
         argv = ["nsenter", "--net=/run/netns/" + q.ns]
         if by == "bin":
             argv += [q.a.bin, "rollback", "--state-dir", q.state, q.tx, "--json"] + args

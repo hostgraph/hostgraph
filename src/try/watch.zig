@@ -874,15 +874,12 @@ pub const AtE = struct {
     rollback: []const u8,
     /// `kill` or `stop` (EndSnaps.after).
     after: []const u8,
-    /// This process is in the session's network namespace: false leaves
-    /// the network part as it is (said on stderr).
-    net_ok: bool = true,
 };
 
 /// The end snapshots of a session whose supervisor died (one rule:
 /// whoever establishes E takes them at E; docs/try.md -> The supervisor
-/// killed). Units, sysctl, network (in the caller's network namespace),
-/// each only where its start snapshot exists, through a temp name; then
+/// killed). Units, sysctl, network (only in the session's network
+/// namespace), each only where its start snapshot exists, through a temp name; then
 /// `end_snapshots` (`taken_by`, `at`, `late`, `parts`, `cgroup_empty`).
 /// - The watcher (`at_e` null): the parts missing, with whether the
 ///   session's cgroup was empty (`late`: changes by others since the
@@ -926,7 +923,8 @@ pub fn takeEndSnapshotsOf(a: std.mem.Allocator, txdir: []const u8, taken_by: []c
             addPart(a, &parts, "sysctl");
     }
     if (present(dirfd, "net/before.txt") and (!present(dirfd, "net/after.txt") or hasPart(again, "network"))) {
-        if (at_e != null and !at_e.?.net_ok) {
+        const meta = @import("../cmd/view.zig").readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return false, 64 << 20) catch "";
+        if (@import("../net/end.zig").sameNetns(jsonread.parse(a, meta) catch null) != true) {
             sys.stderrPrint("hostgraph: {s}: not in the session's network namespace: its network end snapshot is not taken here\n", .{taken_by});
         } else {
             const r = @import("../net/snapshot.zig").save(a, dirfd, "after");

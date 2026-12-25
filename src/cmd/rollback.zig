@@ -995,15 +995,11 @@ fn snapNote(a: std.mem.Allocator, txdir: []const u8, zone: anytype) ?[]const u8 
     }) catch null;
 }
 
-/// `pid` is in this process's network namespace (0, or unreadable: yes).
-fn sameNetns(pid: i32) bool {
-    if (pid <= 0) return true;
-    var pb: [64]u8 = undefined;
-    var a: sys.Statx = undefined;
-    var b: sys.Statx = undefined;
-    sys.statx(sys.AT_FDCWD, "/proc/self/ns/net", 0, &a) catch return true;
-    sys.statx(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/{d}/ns/net", .{pid}), 0, &b) catch return true;
-    return a.ino == b.ino and a.dev_major == b.dev_major and a.dev_minor == b.dev_minor;
+/// Is something of the session's left as it is (exit 4)? The one answer,
+/// for a run that acted and for one that had nothing to do.
+fn leaves(r: *const exec.Run, up: *const unitsrb.Prep, sp: *const sysctlrb.Prep, np: *const netrb.Prep) bool {
+    for (r.status) |s| if (s.tag == .skipped or s.tag == .conflict) return true;
+    return !up.ok or !sp.ok or netrb.exceptions(np) or r.end_unknown;
 }
 
 fn markRollbackStarted(txdir: []const u8) void {
@@ -2133,9 +2129,6 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     // object (D17), forced.
     const stop_failed = lo != null and (o.stop_tried or started);
     const running = lo != null and !stop_failed;
-    var np = netrb.prepare(a, m, txdir, ev_bytes, if (o.unattended != null) .force else o.mode, earlier_ev, o.boot != .none, running);
-    // Kernel parameters: what the range wrote, and changes outside it.
-    var sp = sysctlrb.prepare(a, m, txdir, running);
     var without: ?[]const u8 = null;
     if (unfinished) |u| {
         // A resumed rollback keeps the conflict choice it started with,
@@ -2162,6 +2155,9 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
             }
         }
     }
+    var np = netrb.prepare(a, m, txdir, ev_bytes, if (o.unattended != null) .force else o.mode, earlier_ev, if (unfinished) |u| std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, u.id }) catch null else null, o.boot != .none, running);
+    // Kernel parameters: what the range wrote, and changes outside it.
+    var sp = sysctlrb.prepare(a, m, txdir, running);
 
     // The state dir's lock before anything is judged and recorded (a run
     // deferred for another rollback announces nothing), until the marker
@@ -2294,7 +2290,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     const pkg_stop = if (r.pkg_conflict) |j| o.unattended == null and !r.status[j].provisional else false;
     const stop_now = (o.mode == .stop and conflicts > prov) or pkg_stop;
     if (o.dry_run or nothing or stop_now) {
-        const code: u8 = if (conflicts > prov) EXIT_CONFLICTS else EXIT_OK;
+        const code: u8 = if (conflicts > prov) EXIT_CONFLICTS else if (!o.dry_run and leaves(&r, &up, &sp, &np)) EXIT_INCOMPLETE else EXIT_OK;
         if (o.json) {
             emitJson(a, m, p, r.status, id, null, conflicts, null, &.{}, null, unitsJson(a, &up), sysctlJson(a, &sp), netJson(a, &np), code);
             return code;
@@ -2339,7 +2335,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
                 txt.append(a, '\n') catch {};
             }
         } else if (todo == 0 and !sysctl_todo and !o.dry_run) {
-            txt.print(a, "nothing to do: {s}\n", .{if (done == p.steps.len) "every step is already done" else "no step can run"}) catch {};
+            txt.print(a, "nothing to do: {s}\n", .{if (code == EXIT_INCOMPLETE) "what is named above is left as it is" else if (done == p.steps.len) "every step is already done" else "no step can run"}) catch {};
         } else {
             txt.print(a, "dry run: {d} to do, {d} already done, {d} conflict{s}{s}; nothing changed\n", .{ todo + (sp.todo() - sp_conf) + np.todo() + (if (net_forced) np.conflicts() else 0), done + sp.plan.actions.len - sp.todo(), conflicts, plural(conflicts), can }) catch {};
             if (r.provisional > 0) txt.print(a, "  {d} of the conflicts may be the doing of a process the session left running: judged again after the stop\n", .{r.provisional}) catch {};
@@ -2609,9 +2605,6 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
     stopText(&txt, a, l, false);
     say(txt.items);
     o.ran.?.stopped = l.sup != 0;
-    // The session's network namespace, before its processes go: the end
-    // snapshots taken at E (below) need it for their network part.
-    const net_ok = sameNetns(if (l.root != 0) l.root else if (l.procs.len > 0) @intCast(l.procs[0].pid) else 0);
     // The root first, as a hangup would end it (its shell hangs up its jobs).
     if (l.root != 0) _ = leftovers.hangupRoot(id, l.root, 5_000);
     const res = leftovers.stop(a, id, 10_000);
@@ -2640,7 +2633,7 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
         // Its supervisor gone: this stop established E, so it takes the
         // end snapshots at E (a watcher's, taken while these processes
         // ran, again), before anything acts.
-        if (l.sup == 0) _ = @import("../try/watch.zig").takeEndSnapshotsOf(a, txdir, "rollback", false, .{ .rollback = rtx.id, .after = "stop", .net_ok = net_ok });
+        if (l.sup == 0) _ = @import("../try/watch.zig").takeEndSnapshotsOf(a, txdir, "rollback", false, .{ .rollback = rtx.id, .after = "stop" });
     } else say("  the cgroup did not empty: the session's end is not this stop (its last event, or the end of its boot); what the processes still there may change is left as it is\n");
     // Unattended (a deadline, a failed check, the boot): bounded. The
     // supervisor gets SESSION_END_MS to finish the record (`finished`:
@@ -2669,9 +2662,8 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
             mw.write();
             // Its end snapshots, which it could not take, by the rollback
             // that killed it (the watcher is in this rollback): after the
-            // stop (the cgroup empty) and the kill, at E; in this
-            // process's network namespace (the watcher's: the session's).
-            if (res.empty) _ = @import("../try/watch.zig").takeEndSnapshotsOf(a, txdir, "rollback", false, .{ .rollback = rtx.id, .after = "kill", .net_ok = net_ok });
+            // stop (the cgroup empty) and the kill, at E.
+            if (res.empty) _ = @import("../try/watch.zig").takeEndSnapshotsOf(a, txdir, "rollback", false, .{ .rollback = rtx.id, .after = "kill" });
         }
     } else |_| {};
     if (o.unattended == null and l.sup != 0 and !leftovers.waitExit(l.sup, 120_000)) {
@@ -3815,7 +3807,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         .failed => sum.failed += 1,
         .todo => {},
     };
-    if (code == EXIT_OK and (sum.skipped > 0 or mism.items.len > 0 or !pkg_ok or !up.ok or !sp.ok or netrb.exceptions(np) or r.end_unknown)) code = EXIT_INCOMPLETE;
+    if (code == EXIT_OK and (mism.items.len > 0 or !pkg_ok or leaves(r, up, sp, np))) code = EXIT_INCOMPLETE;
     mw.summary = sum;
     mw.plan = p;
     mw.step_status = r.status;

@@ -180,6 +180,14 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, r
     const now_boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
     pp.same_boot = sess_boot.len > 0 and std.mem.eql(u8, sess_boot, now_boot);
     pp.plan = planOf(&pp, m, txdir, true, running);
+    // net.* are the network namespace's, and left as it is (src/net/rb.zig).
+    if (pp.same_boot and @import("../net/end.zig").sameNetns(m.meta) == false) {
+        var here: std.ArrayList(planmod.Action) = .empty;
+        for (pp.plan.actions) |x| if (!isNet(x.key)) here.append(a, x) catch {};
+        pp.ok = here.items.len == pp.plan.actions.len;
+        if (!pp.ok) pp.plan.why_not = "net.*: this is not the network namespace the session ran in: left as they are";
+        pp.plan.actions = here.items;
+    }
     if (!pp.same_boot and pp.any()) {
         pp.rebooted = pp.plan.actions;
         pp.plan = .{ .why_not = not_applied };

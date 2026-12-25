@@ -15,7 +15,7 @@
 # In t, w and k the admin also sets a parameter the session never touched
 # (it started a unit, so changes from outside could be a daemon's): left.
 # After these: a session killed before L (nol), and a link only the
-# leftover changed, with no snapshot at the end (nete).
+# leftover changed, with no snapshot at the end (nete: a conflict).
 # All but t also by rollback.sh. The link is in a private network
 # namespace; the parameters are harmless ones, put back on exit.
 # timeout: 400
@@ -138,18 +138,25 @@ sed "s/^/$W: /" "$S/$W/o"
 [ "$(cat $K1)" = 100 ] || bad "$W: the parameter did not go back: $(cat $K1)"
 # Only the leftover changes the link, after L; the supervisor is killed,
 # the leftover ends by itself: nobody knows the link's state at the end.
-# It is left, and both say so (row 11; rollback.sh said nothing).
+# The binary: a conflict, the live state stands for the end (row 11);
+# rollback.sh leaves it and says so.
 W=nete BY=bin; reset; D=$S/$W; mkdir -p "$D"; STATE=$S/state/$W; export STATE
 nsenter --net="/run/netns/$NETNS" "$HG_BIN" trace --state-dir "$STATE" -- sh -c "echo a > $D/f; { until [ -e $D/go ]; do sleep 0.1; done; ip link set hgls0 mtu 1450; sleep 891; } > /dev/null 2>&1 & sleep 0.3" > "$D/trace.out" 2>&1 &
 SUP=$!
 for i in $(seq 150); do grep -q '"leftover_pids"' "$STATE"/tx/*/meta.json 2> /dev/null && break; sleep 0.1; done
 TX=$(hg_newtx); sleep 0.5; touch "$D/go"; sleep 1; kill -9 $SUP; ended; sleep 0.3
 nsrb "$TX" --script > /dev/null
-for BY in bin sh; do
-    run 0 --dry-run
-    grep -q "network: .*link hgls0.*: left: what the session left running" "$D/o" || bad "$W $BY: the link is not named"
+mtu() { [ "$(nsrun ip -o link show dev hgls0 | sed 's/.* mtu \([0-9]*\) .*/\1/')" = "$1" ] || bad "$W $BY: the MTU is not $1"; }
+mtu 1450
+BY=sh; run 0 --dry-run; run 4
+grep -q "network: .*link hgls0.*: left: what the session left running" "$D/o" || bad "$W $BY: the link is not named"
+mtu 1450
+BY=bin
+for o in --dry-run ""; do
+    run 3 $o
+    grep -q "network: link: hgls0: a conflict: what the session left is not known" "$D/o" || bad "$W $BY $o: the link is not named"
 done
-BY=bin; run 0
-grep -q "network: .*link hgls0.*: left: what the session left running" "$D/o" || bad "$W: the link is not named after the rollback"
+mtu 1450
+run 0 --force; mtu 1500
 [ ! -e "$S/bad" ] || die "$(wc -l < "$S/bad") wrong: $(tr '\n' ';' < "$S/bad")"
 echo "a parameter, a link, units: after the session's command ended, only what the leftover changed is the session's"

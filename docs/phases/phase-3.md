@@ -1482,23 +1482,34 @@ change, a record-only path, a sysctl key.
 
 `show-list` and the README's outputs change with it.
 
-### 12. Network rollback of a crashed session (deferred item 2; D18, approved)
+### 12. Network rollback of a crashed session (deferred item 2; D18, approved with changes)
 
-For `try`, step 5's watcher takes the end snapshot. For a plain session
-whose supervisor died (no `net/after.txt`):
+A session whose supervisor died has no `net/after.txt` (a `try`'s watcher
+takes one). As built (`docs/rollback.md` -> Network: The generation, No end
+snapshot):
 
-- The firewall tables the session's log names (`net` events with
-  `nf_tables` `tables`, legacy replaces with their table) are put back
-  to `net/before.txt` whole. A user-run rollback does it only under
-  `--force`; an unattended one always does. Each is reported as "the
-  end state is not known: put back to the start; what others changed in
-  it since is lost (saved in undo)".
-- Routes, addresses and links stay reported, not put back (the log has
-  no object identity for them).
-- Same in `rollback.sh`.
+- The live state stands for the missing end snapshot, in the session's boot
+  and network namespace only.
+- The nf_tables generation says whether the log has every commit. Complete:
+  nf_tables objects are as the session left them and go back without
+  `--force`. Not complete: conflicts, and an object that no logged commit
+  explains counts as the session's if it opened a netfilter socket.
+- What has no clock (legacy iptables, ipset, links, addresses, routes,
+  rules) is a conflict there: by hand `--force`, unattended forced.
+- Single objects; a table goes or comes back whole only if the session
+  created or deleted it.
+- The namespace is recorded by its cookie, and one check covers every
+  rollback, the `net.*` kernel parameters included.
+- A command that only reads is no cause of a change.
+- One function decides the exit code at both ends of a run (`leaves`).
+- `rollback.sh` does none of it: it says that the network was not put back
+  and ends with 4 (also where a process left running changed it after L,
+  which ended with 0).
+- `nf_tables_listener` in `meta.json` is gone: a listener that was off,
+  failed or lost messages shows as a gap in the generations.
 
-Scenario `rb-net-crashed` (a namespace; `kill -9` of the supervisor after
-an nft commit and a route change).
+Scenario `rb-net-crashed` (14 legs, in network namespaces); `rb-end-gen`'s
+rule P5 now holds for a link's MTU after a crash too.
 
 ### 13. The session's snapshots in parallel (deferred item 3)
 
@@ -1611,11 +1622,13 @@ decisions by number.
 - **D12. Command surface.** `try --confirm DUR [-- CMD]`, a shell when
   there is no CMD; `confirm [TX]` to accept. No `--confirm` on `begin`
   or `trace`. Phase 5's MCP `commit` maps to `confirm`.
-- **D18. Network of a crashed plain session.** The firewall tables the
-  log names go back to the start whole. A user-run rollback does it
-  only under `--force`; an unattended one always. Routes, addresses
-  and links stay reported. For `try`, the watcher takes the real end
-  snapshot.
+- **D18. Network of a crashed plain session.** The live state stands for
+  the missing end snapshot, and the nf_tables generation says whether the
+  log has every commit (step 12). Changed by the maintainer at step 12:
+  single objects go back instead of whole tables, and routes, addresses,
+  links and rules go back too. What the session left is not known: a
+  conflict, by hand `--force`, unattended forced. For `try`, the watcher
+  takes the real end snapshot.
 - **D19. `try`'s record** is `try.jsonl`, a separate event log, plus a
   `meta.json` summary; `events.jsonl` stays closed at the session end.
 - **D20. Leftover processes** are stopped by rollback by default, and
