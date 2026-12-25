@@ -21,10 +21,10 @@ The phase has two parts, each with its own "Done when":
   a lost connection, unattended rollback, health checks, leftover
   processes, the boot unit's own binary. It is the promise in the
   README's "Coming next".
-- **3b, blame and the deferred work**: `blame`, the `show` changes
-  the demo asked for, network rollback of crashed sessions, parallel
-  snapshots, fewer `syncfs` barriers, `final` beneath renamed
-  directories, conflict wording, crash tests part 3, release v0.2.0.
+- **3b, blame and the deferred work**: a closed connection under sudo,
+  network rollback of crashed sessions, restarts in the dry run, the
+  `show` changes the demo asked for, `blame`, crash tests part 3,
+  release v0.2.0 (the scope: Part 3b).
 
 3b starts after 3a is done and reviewed.
 
@@ -1402,15 +1402,26 @@ path class of readline's temp names, and the text of one refusal).
 
 ## Part 3b: blame and the deferred work
 
+**Scope, decided by the maintainer at the start of 3b.** In this order: 9a,
+12, 16a, 11, 10, 17, 18. Out: 13 and 14 (speed only, after v0.2.0), 15 (stays
+in Known gaps), 16 (goes to the cleanup after 3b). Steps 10 and 11 do what
+D21 and D22 say and no more. The code should shrink after 3b: before each
+step the lines expected in `src/` are said, afterwards the lines it took.
+
 ### 9a. A closed connection under sudo-rs (first item, the maintainer's decision)
 
 Ubuntu 26.04 (sudo-rs): after `sudo hostgraph try`, a closed SSH connection
 does not end the shell. sudo-rs keeps its own terminal open and sends SIGHUP
 only to the supervisor, which ignores it. So the clock starts only at
 --idle, or never while a command runs, and `begin` and `trace` stay open.
-Seen with sudo-rs 0.2.13 and a stand-in for the supervisor, not yet with
-hostgraph itself; sudo 1.9.15p5 ends the shell. No scenario runs try or
-confirm through sudo. Until it is fixed: `sudo -i` first, or --max-duration.
+Reproduced with hostgraph itself on hg-sandbox; sudo 1.9 ends the shell.
+
+**Done.** The supervisor passes a SIGHUP on to the session's root and goes on
+itself; one that was ignored when hostgraph started (nohup) stays ignored. Not
+chosen: a closed socket as a loss signal, which would cover only `try` and
+start a clock for `nohup hostgraph try -- CMD`. Scenario `try-sudo`, an
+ordinary user's login through sudo; `sighup` has the supervisor alone and
+nohup. Numbers: `docs/notes.md` -> A closed connection under sudo.
 
 ### 10. `hostgraph blame` (D21, approved)
 
@@ -1488,6 +1499,8 @@ an nft commit and a route change).
 
 ### 13. The session's snapshots in parallel (deferred item 3)
 
+**Not in 3b: after v0.2.0.**
+
 `trace -- true` costs 141–165 ms, mostly six snapshots in sequence.
 Take each end's units, sysctl and network snapshots concurrently. That
 means threads or forked workers: measure both, and keep the supervisor's
@@ -1495,6 +1508,8 @@ notification loop free while they run. Record before and after on the
 four targets.
 
 ### 14. One barrier per removed tree (deferred item 4)
+
+**Not in 3b: after v0.2.0.**
 
 Order the removal of a tree the session created and that goes entirely:
 its files, then its directories bottom-up, one level per batch. That
@@ -1505,6 +1520,8 @@ again (step 17).
 
 ### 15. `final` beneath a later-renamed directory (deferred item 7)
 
+**Not in 3b: stays in Known gaps.**
+
 At session end, find the end path of a directory whose ancestor was
 renamed after its last touch by replaying the ancestors' later renames,
 and record its `final` there. That changes capture and the crash
@@ -1512,6 +1529,8 @@ workload's expected counts (`no_final`, `no_final_to` in
 `test/crash/workload.py`). Crash tests again (step 17).
 
 ### 16. Conflict wording (deferred item 6)
+
+**Not in 3b: goes to the cleanup after it.**
 
 "CONFLICT, cannot be forced: depends on the conflict at …" becomes
 "follows the conflict at …" when `--force` would run it after its root
@@ -1527,13 +1546,14 @@ without doing them; the dry run needs it without changing a file.
 
 ### 17. Crash tests part 3b, matrix
 
-After steps 14 and 15, the full crash test and `CRASH_TO=1` on all four
-targets, plus step 7's `try` cases. `test/remote.sh all`.
+`test/remote.sh all`, and the short crash test on all four targets with step
+7's `try` cases. `CRASH_TO=1` and `CRASH_MAXCOPY` run once, after the cleanup,
+which changes the rollback again.
 
 ### 18. Docs and release v0.2.0
 
 Docs as in step 9 for 3b (`docs/blame.md` or a section of the guide,
-`docs/events.md` for `final` beneath renamed directories), the README's
+`docs/events.md`), the README's
 status lists, HANDOFF, the release notes (`docs/releases/v0.2.0.md`,
 collected during the phase). Then v0.2.0 (D23): tag, `scripts/release.sh`,
 the GitHub release, all by the maintainer or with their OK.
@@ -1551,12 +1571,9 @@ and `test/remote.sh` takes a given binary instead of building one.
 
 - `test/remote.sh all` passes on all four targets with clean leak checks,
   including every scenario of 3a and 3b.
-- Crash tests part 3b pass on all four targets (same counts as phase 2,
-  plus the `try` cases).
+- The short crash test passes on all four targets, with the `try` cases.
 - `blame` meets its target on the 500-transaction state dir, or the
   measurements and a proposal are in `docs/notes.md`.
-- The apache2 rollback on hg-deb13 and `trace -- true` are measured
-  before and after steps 13 and 14.
 - The demo's nginx session's `show` fits 24 rows; the README's outputs
   are real.
 - Docs as in step 18; HANDOFF rewritten.
@@ -1865,8 +1882,7 @@ Approval before landing:
 
 - D14's write-ahead clause (invariant 1) and the watcher's recovery
   path (invariant 5); D17's change to D4.
-- The event schema: `try.jsonl`, `taken_by`, `unattended`, `final`
-  beneath renamed directories.
+- The event schema: `try.jsonl`, `taken_by`, `unattended`.
 - The rule for `/var/lib/hostgraph/**` (invariant 10, spike 1d):
   approved at the step 1 review; `CLAUDE.md` changes with step 2.
 - `CLAUDE.md`'s edits listed below.
@@ -1898,8 +1914,7 @@ layout and commands of 3a, testing, invariant 1's clause on the armed marker
   D20.
 - Transaction directory: `try.jsonl`; `/var/lib/hostgraph/armed/`,
   `/var/lib/hostgraph/bin/`.
-- Event model: `final` beneath renamed directories (step 15),
-  `taken_by` on snapshots.
+- Event model: `taken_by` on snapshots.
 - Code layout and Commands: `try`, `confirm`, `blame`, `recover --armed`,
   `test/spike/`, the new Goal script.
 - Pitfalls, from the spikes:

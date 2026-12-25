@@ -5033,15 +5033,46 @@ followed by another; the one `try-dec-confirmed` per target rolls nothing
 back at boot, as it must. The real output: `docs/phases/step-7-transcript.txt`.
 Not run: `CRASH_TO=1`, `CRASH_MAXCOPY`.
 
+### A closed connection under sudo (phase 3b, step 9a)
+
+What the four targets have as `sudo` (hg-u24 the same on both kernels):
+
+| Target | sudo |
+|---|---|
+| hg-sandbox | sudo-rs 0.2.13 (0.2.13-0ubuntu1.2); sudo 1.9.17p2 is installed too, not the default |
+| hg-u24, hg-u24@5.15 | sudo 1.9.15p5 (1.9.15p5-3ubuntu5.24.04.4) |
+| hg-deb13 | sudo 1.9.16p2 (1.9.16p2-3+deb13u5) |
+
+All three run the command on a terminal of their own (`hostgraph` <- sudo <-
+sudo <- the login's sshd). When the SSH connection closes, sudo 1.9 closes
+that terminal, so the shell's read fails. sudo-rs keeps it open and sends
+SIGHUP to its command alone, the supervisor, which ignored it: the shell, a
+command in it and `try -- CMD` ran on, no clock started, `begin` stayed open.
+Reproduced with the real binary on hg-sandbox (`try-sudo` legs a, b, c, f, g).
+The supervisor now passes the hangup on to the session's root.
+
+- **A signal both ignored and blocked is queued** and a signalfd delivers it
+  (5.15 to 7.0); one that is only ignored is dropped. So SIGHUP stays ignored,
+  which the tools the supervisor starts inherit, and is blocked as well.
+- **One SIGHUP more is nothing new for a command**: a plain hangup of a login
+  shell on a terminal already sends its foreground command two (hg-u24, bash:
+  one from the shell, one from the kernel when the shell exits).
+- `ssh -t HOST hostgraph trace -- CMD` without sudo: the supervisor leads the
+  terminal's session, and the kernel sends the hangup to the leader only. CMD
+  now gets it too, as `ssh -t HOST CMD` would.
+- Measured by `try-sudo` with the fix, on the four targets: the exit clock
+  starts 13 to 25 ms after the close (a, b, c); after a silent cut the loss
+  clock starts by keepalive after 49.5 to 49.7 s, so the login's socket is
+  found through both sudos (before the fix, sudo-rs: 49.7 s). Before the fix
+  on hg-sandbox: no clock 5 s after the close, `begin` still open after 15 s.
+
 ## Known gaps
 
-**Ubuntu 26.04 (sudo-rs)**: after `sudo hostgraph try`, a closed SSH
-connection does not end the shell. sudo-rs keeps its own terminal open and
-sends SIGHUP only to the supervisor, which ignores it. So the clock starts
-only at --idle, or never while a command runs, and `begin` and `trace` stay
-open. Seen with sudo-rs 0.2.13 and a stand-in for the supervisor, not yet
-with hostgraph itself; sudo 1.9.15p5 ends the shell. No scenario runs try or
-confirm through sudo. Until it is fixed: `sudo -i` first, or --max-duration.
+**`nohup hostgraph trace -- CMD` does not protect CMD** (`try` too): the
+supervisor passes no hangup on, but the child resets every signal to its
+default before exec, SIGHUP too, so one that reaches CMD directly (a login
+shell hangs up its whole job) ends it. `hostgraph trace -- nohup CMD` does
+protect it.
 
 **`healnet.sh disarm` can report success while the reboot stage works**: when
 the heal stage hangs with the lock, the reboot stage kills it after 150 s and

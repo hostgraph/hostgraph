@@ -792,7 +792,8 @@ was a shell); `command` is the argv that was
 started (for shells, e.g. `bash --rcfile <txdir>/shellrc -i`), `shell` the
 canonical path of the session shell (or null), `end_reason` one of `exit`
 (the shell or command exited), `end` (`hostgraph end`), `hangup` (the
-terminal went away), `signal N` (the root was killed by signal N),
+terminal went away, or the supervisor got a SIGHUP while the root ran and
+passed it on), `signal N` (the root was killed by signal N),
 `leftovers_stopped` (the root had exited and a rollback stopped the
 processes it left running; the rollback wrote `stopped`, its txid and
 then `leftovers` or `session`, into the transaction directory before its

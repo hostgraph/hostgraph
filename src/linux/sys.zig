@@ -223,6 +223,12 @@ pub fn setSignal(sig: u32, disposition: usize) Error!void {
     _ = try check(linux.syscall4(.rt_sigaction, sig, @intFromPtr(&act), 0, 8));
 }
 
+pub fn isIgnored(sig: u32) bool {
+    var act = std.mem.zeroes(KSigaction);
+    _ = check(linux.syscall4(.rt_sigaction, sig, 0, @intFromPtr(&act), 8)) catch return false;
+    return act.handler == SIG_IGN;
+}
+
 pub const SA_RESTORER: u64 = 0x04000000;
 
 /// A handler that never returns (it ends the process): the restorer the

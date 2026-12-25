@@ -7,7 +7,8 @@
 #                    inside), a test sshd inside on port 2298 (its own
 #                    config, host key and client key in $S/tn), lo up
 #   tn_ssh ARGS...   ssh from the host namespace to root@10.251.N.2
-#                    (BatchMode, no ControlMaster unless ARGS say so)
+#                    (BatchMode, no ControlMaster unless ARGS say so);
+#                    TN_USER: another account than root (try-sudo)
 #   tn_bg NAME ARGS...  the same in the background: $S/tn/NAME.out, pid in
 #                    $S/tn/NAME.pid; a fifo keeps its stdin open (tn_in NAME)
 #   tn_bg_tty NAME CMD  tn_bg with a remote terminal (ssh -tt): a shell
@@ -100,7 +101,7 @@ tn_later() {
 
 tn_ssh() {
     tn_later "$@"
-    "${TN_SSH[@]}" -o ControlMaster=no -o ControlPath=none root@$TN_IP "$@"
+    "${TN_SSH[@]}" -o ControlMaster=no -o ControlPath=none "${TN_USER:-root}@$TN_IP" "$@"
 }
 
 # tn_ssh with options that go before the host (ControlMaster, -tt) and the
@@ -110,7 +111,7 @@ tn_ssh_opts() { # OPTS... -- CMD...
     while [ $# -gt 0 ] && [ "$1" != -- ]; do opts+=("$1"); shift; done
     shift
     tn_later "$@"
-    "${TN_SSH[@]}" "${opts[@]}" root@$TN_IP "$@"
+    "${TN_SSH[@]}" "${opts[@]}" "${TN_USER:-root}@$TN_IP" "$@"
 }
 
 # Before a client that starts a `try`: the previous try of $STATE
@@ -141,7 +142,7 @@ tn_bg() { # NAME ARGS...: a client in the background, its stdin a fifo
     rm -f "$TN_DIR/$name.in"; mkfifo "$TN_DIR/$name.in"
     "${TN_BOUND[@]}" sleep 1000000 <> "$TN_DIR/$name.in" &
     echo $! > "$TN_DIR/$name.keeper"
-    "${TN_BOUND[@]}" "${TN_SSH[@]}" -o ControlMaster=no -o ControlPath=none root@$TN_IP "$@" < "$TN_DIR/$name.in" > "$TN_DIR/$name.out" 2>&1 &
+    "${TN_BOUND[@]}" "${TN_SSH[@]}" -o ControlMaster=no -o ControlPath=none "${TN_USER:-root}@$TN_IP" "$@" < "$TN_DIR/$name.in" > "$TN_DIR/$name.out" 2>&1 &
     echo $! > "$TN_DIR/$name.pid"
 }
 
@@ -151,7 +152,7 @@ tn_bg_tty() { # NAME CMD: as tn_bg, with a remote terminal
     rm -f "$TN_DIR/$name.in"; mkfifo "$TN_DIR/$name.in"
     "${TN_BOUND[@]}" sleep 1000000 <> "$TN_DIR/$name.in" &
     echo $! > "$TN_DIR/$name.keeper"
-    "${TN_BOUND[@]}" "${TN_SSH[@]}" -tt -o ControlMaster=no -o ControlPath=none root@$TN_IP "$@" < "$TN_DIR/$name.in" > "$TN_DIR/$name.out" 2>&1 &
+    "${TN_BOUND[@]}" "${TN_SSH[@]}" -tt -o ControlMaster=no -o ControlPath=none "${TN_USER:-root}@$TN_IP" "$@" < "$TN_DIR/$name.in" > "$TN_DIR/$name.out" 2>&1 &
     echo $! > "$TN_DIR/$name.pid"
 }
 

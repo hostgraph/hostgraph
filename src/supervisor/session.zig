@@ -12,7 +12,8 @@
 //!      execve the child makes no filtered syscall except execve itself.
 //!   6. Parent: ignore SIGHUP/INT/QUIT/TSTP/TTIN/TTOU/PIPE (after clone, so the
 //!      child never inherits them), receive the listener, run the loop until
-//!      the root process has exited and the cgroup is empty.
+//!      the root process has exited and the cgroup is empty. A SIGHUP is
+//!      passed on to the root, unless it was ignored at our start (nohup).
 //!
 //! The loop also serves the control socket (control.zig): checkpoints, `end`,
 //! and the bash step hooks of `begin` sessions (shellrc.zig).
@@ -849,7 +850,12 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     sys.close(sp[1]);
     // Survive a lost SSH session and terminal signals; set only after clone so
     // the session does not inherit them.
+    const nohup = sys.isIgnored(sys.SIGHUP);
     for ([_]u32{ sys.SIGHUP, sys.SIGINT, sys.SIGQUIT, sys.SIGTSTP, sys.SIGTTIN, sys.SIGTTOU, sys.SIGPIPE }) |s| sys.setSignal(s, sys.SIG_IGN) catch {};
+    // A hangup belongs to the session: sudo-rs sends it to us alone. Blocked,
+    // it reaches the signalfd although ignored; tools we start ignore it.
+    const sigs = chld | if (nohup) 0 else sys.sigmask(sys.SIGHUP);
+    sys.sigprocmask(sys.SIG_BLOCK, &sigs, null) catch return EXIT_INTERNAL;
 
     meta.root_pid = pid;
     const listener = sys.recvFd(sp[0]) catch {
@@ -866,7 +872,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     };
     sys.close(sp[0]);
 
-    const sigfd = sys.signalfd(&chld, sys.SFD_NONBLOCK | sys.SFD_CLOEXEC) catch return EXIT_INTERNAL;
+    const sigfd = sys.signalfd(&sigs, sys.SFD_NONBLOCK | sys.SFD_CLOEXEC) catch return EXIT_INTERNAL;
 
     var procs = Procs{ .gpa = gpa, .root = pid, .supervisor = self_pid, .startup = bash_hooks };
     var handler = capture.Handler{
@@ -948,7 +954,12 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         handler.look(.timer);
         if (fds[1].revents & sys.POLLIN != 0) {
             var si: [128]u8 = undefined;
-            while (sys.read(sigfd, &si)) |_| {} else |_| {}
+            // Not reaped yet (below), so `pid` is still the root.
+            while (sys.read(sigfd, &si)) |_| {
+                if (si[0] != sys.SIGHUP or root_done) continue;
+                hung_up = true;
+                sys.kill(pid, sys.SIGHUP) catch {};
+            } else |_| {}
         }
         // nf_tables commits before reaping: a committer that has just
         // exited is still a known session process.
@@ -964,7 +975,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
                 handler.look(.now);
                 root_status = sys.shellStatus(&info);
                 if (info.code == sys.CLD_KILLED or info.code == sys.CLD_DUMPED) root_signal = @bitCast(info.status);
-                hung_up = stdin_tty and ttyHungUp();
+                hung_up = hung_up or (stdin_tty and ttyHungUp());
                 if (opts.try_) |to| {
                     // The watcher starts the `exit` clock from this record.
                     arming.rootExit(gpa, tx.dir, root_status);

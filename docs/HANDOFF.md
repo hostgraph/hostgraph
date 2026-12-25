@@ -2,9 +2,10 @@
 
 ## Phase
 
-Phase 3. Part 3a (`try`, `confirm`, health checks) is closed: every point of
-"Done when (3a)" has its proof in `docs/phases/phase-3.md`. Part 3b has not
-been started and waits for the maintainer's decision on its scope.
+Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
+-> Part 3b): 9a, 12, 16a, 11, 10, 17, 18. 9a (a closed connection under sudo)
+is done and waits for the maintainer's review; step 12 is not started. Part 3a
+(`try`, `confirm`, health checks) is closed, with its proofs there.
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -21,8 +22,7 @@ where it is. This clone has no remote: never add one or push.
 - **An object that cannot be read when it is judged** gets no line in
   `end_state` and is a conflict in that run only; unattended, the read is
   tried again for up to 30 s first (binary and `rollback.sh`;
-  `rb-unread`). The same in the rollback's steps, all looks of
-  `exec.zig`, `live.zig`, `endstate.zig` and `from.zig` gone through once
+  `rb-unread`). The same in the rollback's steps
   (`docs/notes.md` -> Looks the rollback swallowed): a directory that
   cannot be listed is a conflict, not an empty one.
 - **An unattended rollback goes on without an unreadable `end_state`**
@@ -44,29 +44,32 @@ where it is. This clone has no remote: never add one or push.
   directory times. Added to only; the first line of an object stands,
   whoever writes it. L, the event `left`: when the session's command
   ended, what it left running (`docs/rollback.md` -> The session's end).
-- **A run that changed nothing leaves no marker** (`settle`); unattended,
-  a machine's error is retried (exit 5). `rb-marker-unchanged`.
-- After a reboot the session's runtime state is reported, no exception
-  (`rb-reboot-state`).
-- `rollback.sh` and the binary run whatever does not conflict
-  (`rb-skip-only`). An object is the session's by proof (`identity-proof`).
+- A run that changed nothing leaves no marker (`rb-marker-unchanged`); what
+  does not conflict runs (`rb-skip-only`); an object is the session's by
+  proof (`identity-proof`); after a reboot the session's runtime state is
+  reported, no exception (`rb-reboot-state`).
 - A rollback goes on from an incomplete one straight to its target
   (`src/rollback/from.zig`, `from.jsonl`; `docs/rollback.md` -> Chains;
   `rb-incomplete`, `rb-incomplete-sh`).
-- **Verified on all four targets with the present `src/`** (`docs/notes.md`):
-  the whole matrix, leak checks clean, one scenario red by its own fault
-  (`try-confirm-idle` on 5.15); with the test fixed, every scenario that uses
-  `test/e2e/trynet.sh`, green. The leak check covers what a `try` leaves.
+- **A closed connection ends the session also through sudo**: the supervisor
+  passes a SIGHUP on to the session's root and finishes its record; ignored at
+  the start (nohup), it stays ignored (`try-sudo`: an ordinary user's login,
+  `try`, `confirm` and `begin` through sudo-rs and sudo 1.9; `sighup`;
+  `docs/notes.md` -> A closed connection under sudo).
+- **Verified on all four targets with the present `src/`**: `try-sudo`,
+  the 22 others that source `trynet.sh`, `sighup`, `begin-hangup`,
+  `begin-end`, `ctrl-c`, `rb-sighup`: none red or skipped, leak checks clean.
+  The other scenarios and the crash test have not run with it (step 17).
+- Verified before that change in `src/supervisor/session.zig`
+  (`docs/notes.md`): the whole matrix, leak checks clean, one scenario red by
+  its own fault (`try-confirm-idle` on 5.15, fixed since). The leak check
+  covers what a `try` leaves.
 - Verified before the shell-history change in `src/pathclass.zig`: the crash
   test, short, with all of step 7's modes (156 crashes, none failed);
   earlier still, `CRASH_TO=1` and `CRASH_MAXCOPY=1048576` (256, none failed).
-- A shell's history write at its exit makes no login too old, also a full
-  history's under readline's temp name (`try-confirm-history`).
-- `try` costs 0.2 to 0.3 s more than `trace`, once, at the start
-  (`docs/notes.md`; not measured on 5.15).
 - The docs of 3a: `docs/try.md` (its disarming by hand run as written),
-  `docs/events.md` -> The record of a `try`, README and guide with real
-  output; what v0.1.0-alpha.1 lacks is marked "(next release)" in the guide.
+  `docs/events.md` -> The record of a `try`, README and guide; what
+  v0.1.0-alpha.1 lacks is marked "(next release)" in the guide.
 - **The 3a Goal over a real SSH connection, on all four targets** (before
   the shell-history change): expire, confirm, reboot, silent, each OK without
   its safety net; the `ssh` check and a confirm on a kernel without IPv6; the
@@ -78,11 +81,8 @@ where it is. This clone has no remote: never add one or push.
 Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
-- **Ubuntu 26.04 (sudo-rs): after `sudo hostgraph try`, a closed SSH
-  connection does not end the shell**, so the clock starts late or never;
-  `begin` and `trace` stay open. No scenario goes through sudo. Until then
-  `sudo -i` first, or `--max-duration` (first entry of Known gaps, first
-  item of 3b).
+- `nohup hostgraph trace -- CMD` does not protect CMD from a hangup that
+  reaches it directly; `hostgraph trace -- nohup CMD` does (Known gaps).
 - `rollback --dry-run` names no restart ("decided after the files");
   `--no-units` lists them without doing them (3b, step 16a).
 - Somebody else's edit, made while the session's command runs, to an
@@ -110,14 +110,16 @@ Limits; `docs/try.md` -> Limits.
 ## Half-done
 
 Nothing. Never run: the net healing a real lockout; a power cycle instead of
-`systemctl reboot`; the net firing while a boot rollback runs; `try` or
-`confirm` through sudo.
+`systemctl reboot`; the net firing while a boot rollback runs; `try` through
+sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. The maintainer decides the scope of part 3b (`docs/phases/phase-3.md`).
-   Nothing of it is started before that. Its first item is decided: a closed
-   connection under sudo-rs.
+1. The maintainer's review of 9a. Nothing further is started before it.
+2. Step 12, network rollback of a crashed session; then 16a, 11, 10, 17, 18.
+   Before each step the lines expected in `src/` are said, afterwards the
+   lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after
+   it, which also gets the runs with `CRASH_TO=1` and `CRASH_MAXCOPY`.
 
 A new finding is fixed only if it overwrites somebody's data, loses an
 original without saying so, or stops the automatic rollback; anything else
@@ -125,7 +127,8 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
-- The scope of part 3b (its first item is set).
+- Should CMD keep SIGHUP ignored under `nohup hostgraph trace -- CMD` (the
+  child resets every signal today)?
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.

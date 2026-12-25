@@ -705,7 +705,10 @@ docs/
 - **Large files:** above `--max-copy-size` (default 256 MiB) emit `uncaptured`.
 - **Signals.** The supervisor must survive SIGHUP (lost SSH is our core use
   case), SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU: it ignores them, set only
-  *after* `clone3`. The child resets every signal disposition and the signal
+  *after* `clone3`. A SIGHUP is the session's: sudo-rs keeps its own terminal
+  open and sends it to the supervisor alone, so it is also blocked, read via
+  signalfd and passed on to the session's root (not after the root's exit, and
+  not if it was ignored when hostgraph started: nohup). The child resets every signal disposition and the signal
   mask to defaults before exec, so Ctrl-C reaches the session command. SIGCHLD
   is blocked in the supervisor and read via signalfd.
 - **NO_NEW_PRIVS.** Root sessions (CAP_SYS_ADMIN) install the filter without
