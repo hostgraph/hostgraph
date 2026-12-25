@@ -1507,8 +1507,12 @@ snapshot):
   which ended with 0).
 - `nf_tables_listener` in `meta.json` is gone: a listener that was off,
   failed or lost messages shows as a gap in the generations.
+- No commit made before the session opened its first netfilter socket is the
+  session's (that event has the generation). A finished record without
+  generations: what no commit explains is external.
+- nf_tables and ip_set built into the kernel are not "not loaded".
 
-Scenario `rb-net-crashed` (14 legs, in network namespaces); `rb-end-gen`'s
+Scenario `rb-net-crashed` (16 legs, in network namespaces); `rb-end-gen`'s
 rule P5 now holds for a link's MTU after a crash too.
 
 ### 13. The session's snapshots in parallel (deferred item 3)

@@ -5121,6 +5121,20 @@ back in its namespace on hg-deb13 by this version and by the one before: the
 same report, exit 0, the network as before the session, a foreign chain added
 afterwards left.
 
+**nf_tables not loaded at the start** (a fresh server without a firewall):
+nobody listens until the session's first netfilter socket, so what others
+committed before it is in no log. With 18b8387 a rollback took such a table
+for the session's and removed it (legs 15). Now that socket's event has the
+generation, and the tables there at that moment are logged as others': that
+second part is for a session with a commit missing as well (15m), where the
+count alone says only that something is.
+
+**nf_tables built into the kernel**: `/sys/module/nf_tables` does not exist
+then, and every snapshot said "not loaded (no rules)". `modules.builtin` of
+the running kernel names it (`kernel/net/netfilter/nf_tables.ko`). None of
+the test machines has it built in; legs 16 make one with a tmpfs over
+`/sys/module` and a bind-mounted `modules.builtin`.
+
 ### The runs of step 12 (phase 3b)
 
 79 scenarios, chosen for the network (`net` in the name, `trynet.sh`), a

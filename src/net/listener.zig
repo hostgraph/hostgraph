@@ -27,6 +27,7 @@ const linux = std.os.linux;
 const sys = @import("../linux/sys.zig");
 const capture = @import("../capture/capture.zig");
 const event = @import("../events/event.zig");
+const pathutil = @import("../capture/pathutil.zig");
 
 const NETLINK_NETFILTER = 12;
 const SOL_NETLINK = 270;
@@ -38,6 +39,7 @@ const SO_RCVBUFFORCE = 33;
 const ENOBUFS = 105;
 
 const NFNL_SUBSYS_NFTABLES = 10;
+const NFT_MSG_GETTABLE = 1;
 const NFT_MSG_NEWGEN = 15;
 const NFT_MSG_GETGEN = 16;
 const NFTA_GEN_ID = 1;
@@ -65,15 +67,16 @@ pub const Listener = struct {
 
     /// At session start: listen if nf_tables is loaded.
     pub fn start(l: *Listener) void {
-        var st: sys.Statx = undefined;
-        sys.statx(sys.AT_FDCWD, "/sys/module/nf_tables", 0, &st) catch return;
-        l.open();
+        if (@import("snapshot.zig").absent(.nf_tables) == null) l.open();
     }
 
     /// A session process opens a NETLINK_NETFILTER socket: listen from now
-    /// on. (Without it the log lacks the generations: attr.zig.)
-    pub fn ensure(l: *Listener) void {
-        if (l.fd < 0) l.open();
+    /// on. (Without it the log lacks the generations: attr.zig.) The tables
+    /// there are by now are others': logged as one commit from outside.
+    pub fn ensure(l: *Listener, h: *capture.Handler) void {
+        if (l.fd >= 0) return;
+        l.open();
+        for ([_][2]u8{ .{ NFT_MSG_GETTABLE, 3 }, .{ NFT_MSG_GETGEN, 0 } }) |m| if (ask(l.fd, m[0], m[1])) l.drain(h);
     }
 
     fn open(l: *Listener) void {
@@ -194,16 +197,20 @@ pub const Listener = struct {
 pub fn generation() ?u32 {
     const fd = sys.socket(16, 3 | sys.SOCK_NONBLOCK | sys.SOCK_CLOEXEC, NETLINK_NETFILTER) catch return null;
     defer sys.close(fd);
-    // nlmsghdr (length, type, NLM_F_REQUEST, sequence, port), nfgenmsg.
-    const msg = [20]u8{ 20, 0, 0, 0, NFT_MSG_GETGEN, NFNL_SUBSYS_NFTABLES, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    const to = [12]u8{ 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    if (sys.errnoOf(linux.syscall6(.sendto, @bitCast(@as(isize, fd)), @intFromPtr(&msg), msg.len, 0, @intFromPtr(&to), to.len)) != 0) return null;
-    // Answered before sendto returns.
+    if (!ask(fd, NFT_MSG_GETGEN, 0)) return null;
     var b: [4096]u8 = undefined;
     const n = sys.read(fd, &b) catch return null;
     if (n < 20 or b[4] != NFT_MSG_NEWGEN or b[5] != NFNL_SUBSYS_NFTABLES) return null;
     const v = attr(b[20..n], NFTA_GEN_ID) orelse return null;
     return if (v.len == 4) std.mem.readInt(u32, v[0..4], .big) else null;
+}
+
+/// Send one request (`flags` 3: a dump). It is answered before this returns.
+fn ask(fd: sys.fd_t, msg_type: u8, flags: u8) bool {
+    // nlmsghdr (length, type, NLM_F_REQUEST and flags, sequence, port), nfgenmsg.
+    const msg = [20]u8{ 20, 0, 0, 0, msg_type, NFNL_SUBSYS_NFTABLES, 1, flags, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const to = [12]u8{ 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    return sys.errnoOf(linux.syscall6(.sendto, @bitCast(@as(isize, fd)), @intFromPtr(&msg), msg.len, 0, @intFromPtr(&to), to.len)) == 0;
 }
 
 const Who = struct { tgid: i32, from_proc: bool };
@@ -215,20 +222,11 @@ fn sessionPid(h: *capture.Handler, pid: i32) ?Who {
     var pb: [64]u8 = undefined;
     var b: [2048]u8 = undefined;
     const st = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/status", .{pid}), &b) catch return null;
-    const tgid = statusTgid(st) orelse return null;
+    const tgid = std.fmt.parseInt(i32, pathutil.statusField(st, "Tgid") orelse return null, 10) catch return null;
     if (h.procs.get(tgid) != null) return .{ .tgid = tgid, .from_proc = false };
     // Fallback: still alive, in the session's cgroup.
     const cg = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/cgroup", .{tgid}), &b) catch return null;
     if (inCgroup(cg, h.cgroup)) return .{ .tgid = tgid, .from_proc = true };
-    return null;
-}
-
-fn statusTgid(st: []const u8) ?i32 {
-    var it = std.mem.splitScalar(u8, st, '\n');
-    while (it.next()) |l| {
-        if (!std.mem.startsWith(u8, l, "Tgid:")) continue;
-        return std.fmt.parseInt(i32, std.mem.trim(u8, l[5..], " \t"), 10) catch null;
-    }
     return null;
 }
 
@@ -287,7 +285,6 @@ test "attributes and helpers" {
     try t.expectEqual(@as(u32, 1234), std.mem.readInt(u32, attr(&a, 2).?[0..4], .big));
     try t.expectEqualStrings("nft", std.mem.sliceTo(attr(&a, 3).?, 0));
     try t.expect(attr(&a, 4) == null);
-    try t.expectEqual(@as(?i32, 812), statusTgid("Name:\tx\nTgid:\t812\nPid:\t813\n"));
     try t.expect(inCgroup("0::/hostgraph/abc\n", "/sys/fs/cgroup/hostgraph/abc"));
     try t.expect(inCgroup("0::/hostgraph/abc/sub\n", "/sys/fs/cgroup/hostgraph/abc"));
     try t.expect(!inCgroup("0::/hostgraph/abcd\n", "/sys/fs/cgroup/hostgraph/abc"));

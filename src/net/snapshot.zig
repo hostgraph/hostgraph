@@ -49,10 +49,17 @@ pub const parts = [_]Part{
 /// The largest part kept (a docker host's ruleset is a few MiB).
 pub const max_out = 256 << 20;
 
-fn exists(p: [*:0]const u8) bool {
+/// Is module `name` loaded, or built into this kernel (/sys/module may then
+/// lack it; a kernel without the list of those: as if it were)?
+fn module(comptime name: []const u8) bool {
     var st: sys.Statx = undefined;
-    sys.statx(sys.AT_FDCWD, p, 0, &st) catch return false;
-    return true;
+    if (sys.statx(sys.AT_FDCWD, "/sys/module/" ++ name, 0, &st)) |_| return true else |_| {}
+    var u: sys.Utsname = undefined;
+    sys.uname(&u);
+    var b: [256 << 10]u8 = undefined;
+    const p = sys.bufPrintZ(b[0..128], "/lib/modules/{s}/modules.builtin", .{std.mem.sliceTo(&u.release, 0)});
+    const t = sys.readFile(p, b[128..]) catch return true;
+    return std.mem.indexOf(u8, t, "/" ++ name ++ ".ko") != null;
 }
 
 fn nonEmpty(p: [*:0]const u8) bool {
@@ -64,10 +71,10 @@ fn nonEmpty(p: [*:0]const u8) bool {
 /// Why the kernel side of `c` is not there (nothing to snapshot), or null.
 pub fn absent(c: Cond) ?[]const u8 {
     return switch (c) {
-        .nf_tables => if (exists("/sys/module/nf_tables")) null else absent_text[0],
+        .nf_tables => if (module("nf_tables")) null else absent_text[0],
         .legacy4 => if (nonEmpty("/proc/net/ip_tables_names")) null else absent_text[1],
         .legacy6 => if (nonEmpty("/proc/net/ip6_tables_names")) null else absent_text[2],
-        .ip_set => if (exists("/sys/module/ip_set")) null else absent_text[3],
+        .ip_set => if (module("ip_set")) null else absent_text[3],
         .always => null,
     };
 }

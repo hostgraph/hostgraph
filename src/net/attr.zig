@@ -126,13 +126,19 @@ pub const Log = struct {
     /// Steps with a netlink-netfilter socket: what no commit explains
     /// while some are missing, and ipset, fall back to them.
     nf_socket_steps: std.ArrayList(u32) = .empty,
+    /// The generation at the session's first such socket: no commit up to it
+    /// is the session's. `all`: none is that the log does not have.
+    first: u32 = 0,
+    pub const all = std.math.maxInt(u32);
 
-    /// The commits after generation `s` up to `e` that are not in the log.
+    /// The commits after generation `s` up to `e` that are not in the log
+    /// and may be the session's.
     pub fn missingIn(log: *const Log, s: ?u32, e: ?u32) ?u32 {
-        const from = s orelse return null;
+        if (log.first == all) return 0;
+        const from = @max(s orelse return null, log.first);
         const to = e orelse return null;
-        if (to < from) return null; // nf_tables was unloaded in between
-        var n = to - from;
+        if (to < s.?) return null; // nf_tables was unloaded in between
+        var n = to -| from;
         for (log.commits.items) |c| if (c.gen) |g| if (g > from and g <= to) {
             n -|= 1;
         };
@@ -193,6 +199,7 @@ pub fn fromEvents(a: std.mem.Allocator, events: []const u8) !Log {
                 .outside_name = json.Value.str(v.get("outside_name")) orelse "",
             });
         } else if (std.mem.eql(u8, via, "netlink-netfilter")) {
+            if (log.first == 0) log.first = @intCast(json.Value.int(v.get("gen")) orelse 0);
             if (!readers.contains(pid)) try Log.addStep(a, &log.nf_socket_steps, step);
         } else if (std.mem.endsWith(u8, via, "tables-legacy")) {
             for (try json.Value.strings(v.get("tables"), a)) |t| try log.legacy.append(a, .{ .table = t, .step = step });
@@ -287,6 +294,15 @@ test "attribution" {
     try t.expectEqual(@as(?u32, 2), log.missingIn(2, 7));
     try t.expectEqual(@as(?u32, null), log.missingIn(null, 6));
     try t.expectEqual(@as(?u32, null), log.missingIn(6, 3));
+    // The session's first socket was opened at 5; then at 8, after them all.
+    log.first = 5;
+    try t.expectEqual(@as(?u32, 1), log.missingIn(2, 7));
+    log.first = 8;
+    try t.expectEqual(@as(?u32, 0), log.missingIn(2, 7));
+    try t.expectEqual(@as(?u32, null), log.missingIn(6, 3));
+    log.first = Log.all;
+    try t.expectEqual(@as(?u32, 0), log.missingIn(null, 6));
+    log.first = 0;
     var r = try attribute(a, &log, .iptables_nft, "chain ip filter INPUT");
     try t.expectEqual(By.process, r.by);
     try t.expectEqualSlices(u32, &.{1}, r.steps);
@@ -377,7 +393,7 @@ test onlyReads {
     const ev =
         \\{"seq":0,"step":1,"pid":5,"op":"exec","path":"/usr/sbin/ip","argv":["ip","addr","show"]}
         \\{"seq":1,"step":2,"pid":6,"op":"exec","path":"/usr/sbin/nft","argv":["nft","list","ruleset"]}
-        \\{"seq":2,"step":2,"pid":6,"op":"net","via":"netlink-netfilter"}
+        \\{"seq":2,"step":2,"pid":6,"op":"net","via":"netlink-netfilter","gen":9}
         \\
     ;
     var log = try fromEvents(arena.allocator(), ev);
@@ -388,4 +404,5 @@ test onlyReads {
         \\
     );
     try t.expectEqualSlices(u32, &.{3}, log.nf_socket_steps.items);
+    try t.expectEqual(@as(u32, 9), log.first);
 }

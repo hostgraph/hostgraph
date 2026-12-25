@@ -58,6 +58,10 @@ sc_forcing() {
 # (PKG_LEFT says why), access objects excepted.
 pkg_left() { [ -n "$PKG_LEFT" ] && in_list "$1" "$PKGSTEPS" && ! in_list "$1" "$ACCSTEPS"; }
 has() { command -v "$1" >/dev/null 2>&1; }
+# kmod X: module X is loaded or built in, as src/net/snapshot.zig `module`.
+kmod() {
+	[ -d "/sys/module/$1" ] || grep -qs "/$1\.ko" "/lib/modules/$(uname -r)/modules.builtin" || [ $? != 1 ]
+}
 dirof() { DIR=${1%/*}; [ -n "$DIR" ] || DIR=/; }
 
 usage() {
@@ -4178,7 +4182,7 @@ net_probe() {
 	NP=
 	case $NK in
 	nft | nftb)
-		[ -d /sys/module/nf_tables ] && has nft || return 0
+		kmod nf_tables && has nft || return 0
 		nft -s list table "$NA1" "$NA2" > "$NTMP" 2> /dev/null || return 0
 		if [ $NK = nft ]; then NP=$(cat "$NTMP"); else NP=$(net_cut nftb < "$NTMP"); fi
 		;;
@@ -4191,7 +4195,7 @@ net_probe() {
 		esac
 		has $_np_t || return 0
 		case $NK in
-		ipt*) [ -d /sys/module/nf_tables ] || return 0 ;;
+		ipt*) kmod nf_tables || return 0 ;;
 		leg4*) grep -qx "$NA1" /proc/net/ip_tables_names 2> /dev/null || return 0 ;;
 		leg6*) grep -qx "$NA1" /proc/net/ip6_tables_names 2> /dev/null || return 0 ;;
 		esac
@@ -4214,7 +4218,7 @@ net_probe() {
 		esac
 		;;
 	ipset | ipsete)
-		has ipset && [ -d /sys/module/ip_set ] || return 0
+		has ipset && kmod ip_set || return 0
 		ipset save "$NA1" 2> /dev/null | sed -e 's/ timeout [0-9]*//g' -e 's/ initval [0-9a-fx]*//g' \
 			-e 's/ packets [0-9]*//g' -e 's/ bytes [0-9]*//g' | LC_ALL=C sort > "$NTMP" || return 0
 		if [ $NK = ipset ]; then

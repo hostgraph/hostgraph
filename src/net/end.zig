@@ -100,9 +100,11 @@ pub fn sameNetns(meta: ?Value) ?bool {
 pub fn load(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, events: []const u8, stand_in: ?snapshot.Snap) !Loaded {
     const s_name = if (m.range.after) |x| cpName(a, m, x) orelse return .none else "before.txt";
     const s = try snapshot.parse(a, readTx(a, txdir, s_name) orelse return .none) orelse return .none;
-    const log = try attr.fromEvents(a, events);
+    var log = try attr.fromEvents(a, events);
     const e_name: ?[]const u8 = if (m.range.until) |u| cpName(a, m, u) else "after.txt";
     const saved: ?snapshot.Snap = if (e_name) |n| (if (readTx(a, txdir, n)) |t| try snapshot.parse(a, t) else null) else null;
+    // A finished session of v0.1.0-alpha.1: as that version judged it.
+    if (saved != null and s.gen() == null) log.first = attr.Log.all;
     const after = saved orelse stand_in;
     const at_l: ?snapshot.Snap = switch (m.base()) {
         .end => null,
@@ -116,6 +118,7 @@ pub fn load(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, even
     r.log.missing = log.missingIn(s.gen(), e.gen());
     if (at_l == null) return .{ .ends = r };
     var tail = try attr.fromEvents(a, try m.leftLines(a, events));
+    tail.first = log.first;
     tail.missing = tail.missingIn(e.gen(), if (after) |x| x.gen() else null);
     // A commit after L by a socket opened before it.
     if (after != null and tail.missing != 0) tail.nf_socket_steps = log.nf_socket_steps;

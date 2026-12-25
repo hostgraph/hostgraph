@@ -722,7 +722,7 @@ pub const Handler = struct {
         switch (ev.op) {
             .exec, .denied, .checkpoint, .step, .step_end, .identity, .held, .final, .left => {},
             // Only a commit is a change; a socket is not.
-            .net => if (ev.gen != null and ev.outside_pid == null) h.changed_steps.put(h.gpa, ev.step, {}) catch {},
+            .net => if (ev.objects != null and ev.outside_pid == null) h.changed_steps.put(h.gpa, ev.step, {}) catch {},
             .netstate => if (ev.steps) |ss| for (ss) |s| {
                 h.changed_steps.put(h.gpa, s, {}) catch {};
             },
@@ -2193,13 +2193,14 @@ const Call = struct {
     fn netlinkSocket(c: *Call) Verdict {
         const proto = c.u32Arg(2);
         const bit: u8 = if (proto == @backingInt(syscalls.NetlinkProto.netfilter)) 2 else 1;
-        if (proto == @backingInt(syscalls.NetlinkProto.netfilter)) if (c.h.net_hook) |hk| hk.ensure();
+        if (proto == @backingInt(syscalls.NetlinkProto.netfilter)) if (c.h.net_hook) |hk| hk.ensure(c.h);
         if (c.h.procs.get(c.tgid)) |p| {
             if (p.netlink & bit != 0) return .cont;
             p.netlink |= bit;
         }
         var ev = c.base(.net, null);
         ev.via = if (bit == 2) "netlink-netfilter" else "netlink-route";
+        if (bit == 2) ev.gen = @import("../net/listener.zig").generation();
         _ = c.emit(ev, false);
         return .cont;
     }

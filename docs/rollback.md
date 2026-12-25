@@ -1861,18 +1861,30 @@ nf_tables counts its commits per network namespace: the generation goes up
 by one with every commit, whoever makes it, and with nothing else (not a
 read, `nft -c`, a commit that fails; `docs/notes.md` -> The nf_tables
 generation). Every snapshot has it, read before its tools run, and the log
-has it for the session's commits and for foreign ones. **The log is
-complete** when every generation after the start snapshot's up to the
-end's is in it.
+has it for the session's commits and for foreign ones. **No commit made
+before the session opened its first netfilter socket is the session's**: the
+supervisor is asked before that `socket()` continues, and its event has the
+generation of that moment (`gen`). So **the log is complete** when every
+generation after the later of the two, the start snapshot's and that one's,
+up to the end's is in it. (nf_tables not loaded at the start: nobody listens
+until that socket. What others made by then is logged there as one commit
+from outside, by the tables it finds.)
 
 - Complete: an object is the session's when a commit of its processes
   touched it, else `external`.
 - Not complete (the supervisor died before it logged a commit, or its
-  listener failed or lost messages; also a record without generations): an
+  listener failed or lost messages): an
   object that no logged commit explains counts as the session's if one of
   its processes opened a netfilter socket. One that only foreign commits
   explain stays external. The report says how many commits are missing and
   names what none explains: "the session's last one, or somebody's since".
+- A finished session's record without generations (v0.1.0-alpha.1): what no
+  commit explains is external, as that version had it.
+
+"Not loaded (no rules)" is said only of a module that can be loaded and is
+not: `/sys/module/nf_tables` (`ip_set`) is missing and the running kernel's
+`modules.builtin` does not name it. A kernel without that file: the part is
+taken. `rollback.sh` asks the same.
 
 A command that only reads (`ip ... show`, `list`, `get`; `nft list`,
 `nft -c`; `iptables -L`, `-S`, `iptables-save`; `ipset list`, `save`,
@@ -1934,7 +1946,9 @@ script, and both say why. It keeps no log: a rerun finds what is done.
 **Limits.** ipset sends no change notifications: an entry another
 process adds while the session runs is attributed by step to the
 session's ipset steps and removed with them (one added after the session
-stays). ARP entries, ebtables and arptables are not snapshotted (their
+stays). After an overflow of the nf_tables listener's buffer the log lacks
+commits, so a rollback of a finished session can also take what others
+changed in nf_tables during it. ARP entries, ebtables and arptables are not snapshotted (their
 changes are `uncaptured` events). Only the rollback's network namespace
 is restored.
 
