@@ -1377,21 +1377,40 @@ nothing rolled back past the deadline, `list` says `(not armed)`, and
   checks) are in `docs/notes.md`.
 - Docs as in step 9.
 
-State (all with the `src/` of 6d86062, before the history fix; numbers in
-`docs/notes.md`):
+**3a is closed.** The proofs (numbers in `docs/notes.md`):
 
-- The matrix: green on all four targets, every scenario of 3a ran. The leak
-  check now covers the marker, the transient units and the timer, shown
-  with one planted leak each (`docs/notes.md`). **Open: a matrix run with
-  it and with the history fix.** The one at a4a011c was red (`confirm`
-  refused a login because of bash's own history write) and stopped.
-- The Goal: done. On hg-deb13 at dc28793, before the last changes to `src/`;
-  the other three targets at 6d86062.
-- Crash tests: done, 156 crashes, none failed.
-- Spikes and the cost of `try`: done; the cost was not measured on 5.15.
-- Docs: done, `CLAUDE.md`'s clause in invariant 1 included.
+- The matrix, by two runs with the same `src/`. At 64181a8, all 168
+  scenarios on all four targets, leak checks clean, one red:
+  `try-confirm-idle` on hg-u24@5.15, whose own login came too close to a
+  change ("too close to tell which came first", D15). At eedc09e, with that
+  fixed in the test (`tn_later`, `test/e2e/trynet.sh`), all 22 scenarios that
+  use `trynet.sh`, that one included, green on all four targets, leak checks
+  clean. Skipped where the kernel lacks the call or the ABI: `file-setattr`
+  and `xattrat` (all but hg-sandbox), `landlock` (5.15).
+- The leak check covers the marker, the transient units and the timer, each
+  shown with one planted leak ("The leak check sees what a `try` leaves").
+- The Goal: all four targets, no safety net fired, the times per run in
+  "Step 8". hg-sandbox and hg-u24 (both kernels) at 6d86062, hg-deb13 at
+  dc28793.
+- Crash tests: 156 crashes at 6d86062, none failed.
+- Spikes and the cost of `try` over `trace`: in the notes; the cost was not
+  measured on 5.15.
+- Docs: step 9, `CLAUDE.md`'s clause in invariant 1 included.
+
+The Goal and the crash tests were not run again after the history fix (the
+path class of readline's temp names, and the text of one refusal).
 
 ## Part 3b: blame and the deferred work
+
+### 9a. A closed connection under sudo-rs (first item, the maintainer's decision)
+
+Ubuntu 26.04 (sudo-rs): after `sudo hostgraph try`, a closed SSH connection
+does not end the shell. sudo-rs keeps its own terminal open and sends SIGHUP
+only to the supervisor, which ignores it. So the clock starts only at
+--idle, or never while a command runs, and `begin` and `trace` stay open.
+Seen with sudo-rs 0.2.13 and a stand-in for the supervisor, not yet with
+hostgraph itself; sudo 1.9.15p5 ends the shell. No scenario runs try or
+confirm through sudo. Until it is fixed: `sudo -i` first, or --max-duration.
 
 ### 10. `hostgraph blame` (D21, approved)
 

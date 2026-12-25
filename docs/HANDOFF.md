@@ -2,15 +2,15 @@
 
 ## Phase
 
-Phase 3, part 3a (`try`, `confirm`): built, tested and documented, steps 1–9.
-"Done when (3a)" has one open point: a green matrix with the extended leak
-check and the history fix (Next).
+Phase 3. Part 3a (`try`, `confirm`, health checks) is closed: every point of
+"Done when (3a)" has its proof in `docs/phases/phase-3.md`. Part 3b has not
+been started and waits for the maintainer's decision on its scope.
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
 ## Works
 
-- Phases 1 and 2 and phase 3 steps 1–6 as documented (`docs/events.md`,
+- Phases 1 and 2 and part 3a (steps 1–9) as documented (`docs/events.md`,
   `docs/rollback.md`, `docs/path-classes.md`, `docs/try.md`). Test
   hooks only in `-Dtest-hooks` builds (`src/testhooks.zig`).
 - **"Could not look" is not "is not there"** in capture: every look that
@@ -37,8 +37,7 @@ where it is. This clone has no remote: never add one or push.
   says. `confirm` promises only what is secured. `try-unread-*`,
   `rb-own-files`, `rb-external` 4b.
 - **A large rollback starts fast and in little memory**
-  (`src/rollback/hashpool.zig`; numbers: `docs/notes.md` -> The pass that
-  judges ...). The early part's deadline counts while it judges.
+  (`src/rollback/hashpool.zig`; `docs/notes.md` -> The pass that judges ...).
 - **The session's end is one file per session**, `end_state` in its
   transaction directory (`src/rollback/endstate.zig`, `script.sh`): E,
   what the session left or that a change is not its own per object,
@@ -54,32 +53,36 @@ where it is. This clone has no remote: never add one or push.
 - A rollback goes on from an incomplete one straight to its target
   (`src/rollback/from.zig`, `from.jsonl`; `docs/rollback.md` -> Chains;
   `rb-incomplete`, `rb-incomplete-sh`).
-- Verified on all four targets, before the history fix (`docs/notes.md`):
-  the whole matrix, no red scenario; the crash test, short, with all of
-  step 7's modes, 156 crashes, none failed. `CRASH_TO=1` and
-  `CRASH_MAXCOPY=1048576` (256 crashes, none failed) are from before the
-  last changes to `src/`. The unit tests at every commit.
-- A shell's own history write at its exit makes no login too old, also a
-  full history's, written through readline's temp name (`src/pathclass.zig`,
-  `try-confirm-history`; green on all four targets with every
-  `try-confirm-*`, `try-keepalive` and `try-crash`).
+- **Verified on all four targets with the present `src/`** (`docs/notes.md`):
+  the whole matrix, leak checks clean, one scenario red by its own fault
+  (`try-confirm-idle` on 5.15); with the test fixed, every scenario that uses
+  `test/e2e/trynet.sh`, green. The leak check covers what a `try` leaves.
+- Verified before the shell-history change in `src/pathclass.zig`: the crash
+  test, short, with all of step 7's modes (156 crashes, none failed);
+  earlier still, `CRASH_TO=1` and `CRASH_MAXCOPY=1048576` (256, none failed).
+- A shell's history write at its exit makes no login too old, also a full
+  history's under readline's temp name (`try-confirm-history`).
 - `try` costs 0.2 to 0.3 s more than `trace`, once, at the start
   (`docs/notes.md`; not measured on 5.15).
 - The docs of 3a: `docs/try.md` (its disarming by hand run as written),
   `docs/events.md` -> The record of a `try`, README and guide with real
   output; what v0.1.0-alpha.1 lacks is marked "(next release)" in the guide.
-- **The 3a Goal over a real SSH connection, on all four targets** (hg-deb13
-  before the last changes to `src/`): expire,
-  confirm, reboot, silent, each OK without its safety net; the `ssh` check
-  and a confirm on a kernel without IPv6; the net alone at a real boot, also
-  with both its stages at once (`docs/notes.md` -> Step 8;
-  `docs/phases/step-8-transcript.txt`).
+- **The 3a Goal over a real SSH connection, on all four targets** (before
+  the shell-history change): expire, confirm, reboot, silent, each OK without
+  its safety net; the `ssh` check and a confirm on a kernel without IPv6; the
+  net alone at a real boot, also with both stages at once (`docs/notes.md` ->
+  Step 8; `docs/phases/step-8-transcript.txt`).
 
 ## Does not work
 
 Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
+- **Ubuntu 26.04 (sudo-rs): after `sudo hostgraph try`, a closed SSH
+  connection does not end the shell**, so the clock starts late or never;
+  `begin` and `trace` stay open. No scenario goes through sudo. Until then
+  `sudo -i` first, or `--max-duration` (first entry of Known gaps, first
+  item of 3b).
 - `rollback --dry-run` names no restart ("decided after the files");
   `--no-units` lists them without doing them (3b, step 16a).
 - Somebody else's edit, made while the session's command runs, to an
@@ -107,16 +110,14 @@ Limits; `docs/try.md` -> Limits.
 ## Half-done
 
 Nothing. Never run: the net healing a real lockout; a power cycle instead of
-`systemctl reboot`; the net firing while a boot rollback runs.
+`systemctl reboot`; the net firing while a boot rollback runs; `try` or
+`confirm` through sudo.
 
 ## Next
 
-1. `test/remote.sh all` with the history fix and the leak check that covers
-   what a `try` leaves (`test/e2e/fingerprint.sh`; each of its new lines
-   shown to fail, `docs/notes.md`). Green closes 3a. A leak: the test's is fixed and that
-   scenario run on all four targets; the product's stops the work.
-2. Part 3b (`docs/phases/phase-3.md`): `blame` and the deferred work. Not
-   to be started before the maintainer has decided its scope.
+1. The maintainer decides the scope of part 3b (`docs/phases/phase-3.md`).
+   Nothing of it is started before that. Its first item is decided: a closed
+   connection under sudo-rs.
 
 A new finding is fixed only if it overwrites somebody's data, loses an
 original without saying so, or stops the automatic rollback; anything else
@@ -124,7 +125,7 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
-- The scope of part 3b.
+- The scope of part 3b (its first item is set).
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.

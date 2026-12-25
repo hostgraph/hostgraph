@@ -4956,6 +4956,15 @@ The second finding with this cause: `try-confirm` leg 1 met it at bbba7ba
 than the change. The rule itself (newer, too close, older) is covered by the
 unit tests of `src/try/login.zig`.
 
+At eedc09e (the wait; `src/` as at 64181a8), 2026-12-25:
+
+- Legs f and g as written, 20 times each on hg-u24@5.15: 40 logins accepted,
+  232 ms or more after the last change (median 330, at most 706).
+- Every scenario that sources `trynet.sh`, 01:05-02:28 UTC: hg-sandbox 22,
+  hg-u24 22, hg-u24@5.15 22, hg-deb13 22 pass; none failed, none skipped,
+  leak checks clean; 41 min per target. With the matrix at 64181a8 this
+  closes 3a; no second full matrix was run.
+
 ### What `try` costs over `trace` (phase 3, "Done when (3a)")
 
 2026-12-24, binary of 6d86062, state dir on ext4, medians. `CMD` is `true`
@@ -5025,6 +5034,14 @@ back at boot, as it must. The real output: `docs/phases/step-7-transcript.txt`.
 Not run: `CRASH_TO=1`, `CRASH_MAXCOPY`.
 
 ## Known gaps
+
+**Ubuntu 26.04 (sudo-rs)**: after `sudo hostgraph try`, a closed SSH
+connection does not end the shell. sudo-rs keeps its own terminal open and
+sends SIGHUP only to the supervisor, which ignores it. So the clock starts
+only at --idle, or never while a command runs, and `begin` and `trace` stay
+open. Seen with sudo-rs 0.2.13 and a stand-in for the supervisor, not yet
+with hostgraph itself; sudo 1.9.15p5 ends the shell. No scenario runs try or
+confirm through sudo. Until it is fixed: `sudo -i` first, or --max-duration.
 
 **`healnet.sh disarm` can report success while the reboot stage works**: when
 the heal stage hangs with the lock, the reboot stage kills it after 150 s and

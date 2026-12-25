@@ -130,7 +130,7 @@ back before (60 s more: Limits, How late):
 
 | Situation | Seen by | Time |
 |---|---|---|
-| the connection is closed (a reset, sshd gives up) | the shell's exit | DUR |
+| the connection is closed (a reset, sshd gives up) | the shell's exit; not after `sudo hostgraph try` on Ubuntu 26.04 (sudo-rs): `docs/notes.md` -> Known gaps, its first entry | DUR |
 | shell at its prompt, cut silently | `keepalive` | about 45 s + DUR |
 | a command that writes | `unacked` | until its next output + about 95 s + DUR |
 | a command that writes nothing (`vim`, a hanging `systemctl`) | `keepalive` | about 45 s + DUR |
