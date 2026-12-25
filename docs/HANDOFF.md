@@ -3,10 +3,10 @@
 ## Phase
 
 Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
--> Part 3b): 9a, 12, 16a, 11, 10, 17, 18. 9a (a closed connection under sudo)
-is done, the maintainer's one more change (the command's signals) included, and
-waits for review; step 12 is not started. Part 3a
-(`try`, `confirm`, health checks) is closed, with its proofs there.
+-> Part 3b): 9a, 12, 16a, 11, 10, 17, 18. 9a (a closed connection under sudo,
+the command's signals) is closed. Step 12 is at its design: no code before the
+maintainer has answered it. Part 3a (`try`, `confirm`, health checks) is
+closed, with its proofs there.
 v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
 where it is. This clone has no remote: never add one or push.
 
@@ -57,8 +57,9 @@ where it is. This clone has no remote: never add one or push.
   under sudo).
 - **Verified on all four targets with the present `src/`**: `try-sudo`,
   the 22 others that source `trynet.sh`, `sighup`, `begin-hangup`,
-  `begin-end`, `ctrl-c`, `rb-sighup`: none red or skipped, leak checks clean.
-  The other scenarios and the crash test have not run with it (step 17).
+  `begin-end`, `ctrl-c`, `rb-sighup` and the 9 others that use the pty kit
+  (`ptyrun`): none red or skipped, leak checks clean. The other scenarios and
+  the crash test have not run with it (step 17).
 - Verified before step 9a changed `src/supervisor/session.zig`
   (`docs/notes.md`): the whole matrix, leak checks clean, one scenario red by
   its own fault (`try-confirm-idle` on 5.15, fixed since). The leak check
@@ -114,8 +115,9 @@ sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. The maintainer's review of 9a. Nothing further is started before it.
-2. Step 12, network rollback of a crashed session; then 16a, 11, 10, 17, 18.
+1. Step 12, network rollback of a crashed session: the maintainer's answer to
+   its design, then the code. D18 is under review there.
+2. Then 16a, 11, 10, 17, 18.
    Before each step the lines expected in `src/` are said, afterwards the
    lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after
    it, which also gets the runs with `CRASH_TO=1` and `CRASH_MAXCOPY`.

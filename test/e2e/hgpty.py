@@ -29,6 +29,10 @@ class Pty:
         pid, fd = pty.fork()
         if pid == 0:  # child: hostgraph becomes the session leader of the pty
             try:
+                # Python ignores both; a login shell's child does not, and the
+                # session has the signals hostgraph is started with.
+                for sig in (signal.SIGPIPE, signal.SIGXFSZ):
+                    signal.signal(sig, signal.SIG_DFL)
                 if cwd:
                     os.chdir(cwd)
                 os.execvpe(argv[0], argv, env if env is not None else os.environ)
