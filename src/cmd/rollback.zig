@@ -746,6 +746,7 @@ const EndJudge = struct {
         defer if (!mine) all.deinit();
         const when: endstate.Judge.When = if (j.stop_failed) .stop_failed else if (j.lo) |l| (if (all.left == null and l.sup != 0) .no_left_yet else .before_stop) else .ended;
         const ending = when == .ended or when == .stop_failed;
+        var left: std.ArrayList([]const u8) = .empty;
         var jd = try endstate.Judge.init(a, all, &r.host, r.ctime_window_ns, clk, when);
         if (!all.has_final) {
             if (ending) {
@@ -755,7 +756,7 @@ const EndJudge = struct {
                     // Durable before anything is judged by it, and what
                     // stands (another run may have been first).
                     if (j.record) {
-                        f = try endstate.append(a, j.txdir, lines.items);
+                        f = try endstate.append(a, j.txdir, lines.items, &.{});
                         lines.clearRetainingCapacity();
                     }
                     break :blk f.e orelse e;
@@ -788,7 +789,7 @@ const EndJudge = struct {
                 if (r.outOfTime()) {
                     // What is judged stands; the late part goes on from it.
                     j.of = all.objs.items.len;
-                    if (j.record and lines.items.len > 0) _ = try endstate.append(a, j.txdir, lines.items);
+                    if (j.record and lines.items.len > 0) _ = try endstate.append(a, j.txdir, lines.items, left.items);
                     return error.Deadline;
                 }
                 const v: ?endstate.Verdict = while (true) {
@@ -801,11 +802,12 @@ const EndJudge = struct {
                 };
                 const x = v orelse continue;
                 try endstate.lineO(&lines, a, ob.id.?, x);
+                if (x == .state) try left.append(a, jd.paths[i].?);
                 j.objects += 1;
             }
         }
         if (j.record and lines.items.len > 0) {
-            f = try endstate.append(a, j.txdir, lines.items);
+            f = try endstate.append(a, j.txdir, lines.items, left.items);
         } else try f.add(a, lines.items);
         lines.clearAndFree(a);
         // Directories with a `final` event, the session's or an earlier
@@ -816,7 +818,7 @@ const EndJudge = struct {
             try r.judgeTimes(a, &lines);
             if (lines.items.len > 0) {
                 if (j.record) {
-                    f = try endstate.append(a, j.txdir, lines.items);
+                    f = try endstate.append(a, j.txdir, lines.items, &.{});
                 } else try f.add(a, lines.items);
                 for (m.objs.items, r.dir_times) |*ob, *t| t.* = try f.times(a, ob);
             }
@@ -2625,7 +2627,7 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
         sys.sleepMs(@intCast(@divFloor(exec.ctimeWindow(sys.coarseResolutionNs()), 1_000_000) + 1));
         var el: std.ArrayList(u8) = .empty;
         if (endstate.lineE(&el, a, endNow(a, .stopped))) |_| {
-            if (endstate.append(a, txdir, el.items)) |f| {
+            if (endstate.append(a, txdir, el.items, &.{})) |f| {
                 mw.session_end = f.e;
             } else |err| sys.stderrPrint("hostgraph: cannot write {s}/" ++ endstate.NAME ++ " ({s}, errno {d})\n", .{ txdir, @errorName(err), sys.last_errno });
         } else |_| {}
@@ -3741,7 +3743,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     r.applyNotes();
     if (r.failure != null) code = EXIT_ERROR;
     if (early) return earlyEnd(a, o, &mw, p, r, up, id, rtx.id, code, r.extLeft());
-    lg.finals(r) catch {};
+    code = if (lg.finals(r)) |_| code else |_| EXIT_ERROR;
 
     var mism: std.ArrayList(exec.Run.Mismatch) = .empty;
     const verified = if (code == EXIT_OK) (r.verify(&mism) catch 0) else 0;

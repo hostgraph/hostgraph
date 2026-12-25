@@ -774,7 +774,12 @@ steps, see below). The waits, in order:
    the root, 5 s; SIGTERM to the cgroup, `cgroup.kill` after 10 s, then
    5 s for it to empty. 20 s.
 2. **The supervisor's record**: 30 s (`SESSION_END_MS`) for meta.json to
-   leave `running` (the `final` events durable, `finished` written).
+   leave `running` (the `final` events and what they describe durable,
+   `finished` written). The sync is part of it: much data on a slow disk can
+   take longer than the 30 s. Then as below: killed and rolled back as a
+   crashed session; or, while the kernel is still writing and the supervisor
+   cannot die, deferred (Outside the bound) until it can (`rb-reset`, leg s:
+   exit 5, then 0).
    - Not done by then: the supervisor is **killed** (SIGKILL through its
      pidfd, 5 s to be gone) and the session is rolled back without an
      end state: `final` events it wrote before it was killed are ignored
@@ -791,8 +796,9 @@ steps, see below). The waits, in order:
      package work gets 8 s, below), then the rollback goes on either way.
    So 30 + max(5, 10) = 40 s.
 
-20 s + 40 s = 60 s. What the 30 s covers, measured: the `final` pass of
-an apache2 install 320-360 ms (it hashes the 72-76 MB it touched), the
+20 s + 40 s = 60 s. What the 30 s covers, measured: the sync of a
+package install and of 500 MB of new files (`docs/notes.md` -> A reset right
+after a session), the `final` pass of an apache2 install 320-360 ms (it hashes the 72-76 MB it touched), the
 snapshots after (units 17-24 ms, sysctl, network), the risk-zone rescan
 (5-9 ms for `/etc`), meta.json. A session end that takes longer than
 30 s for its record is a session that touched far more than a package
@@ -813,8 +819,8 @@ checks (ctimes instead of the end state), not a partial one.
   another transaction run by a person in that minute is the case; one
   `try` at a time means no other deadline.
 - **A supervisor that SIGKILL does not end within 5 s** (uninterruptible
-  sleep: a hung disk): the rollback defers the same way, nothing
-  changed; a disk that does not answer would stop the rollback as well.
+  sleep: a hung disk, a long sync): the rollback defers the same way,
+  nothing changed, and goes on once the supervisor is gone; a disk that does not answer would stop the rollback as well.
 - **The rollback's own work**: grows with the plan (1.2-1.6 s for the
   test package's upgrade, `pkg-fetch-cancel`). Its own end then keeps
   the `.debs` of the versions it took away, **after** its summary, the

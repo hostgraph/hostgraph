@@ -3,12 +3,11 @@
 ## Phase
 
 Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
--> Part 3b): 9a, 12, 16a, 11, 10, 17, 18. 9a (a closed connection under sudo,
-the command's signals) is closed. Step 12 (network rollback of a crashed
-session) is built and waits for the maintainer's review; 16a is not begun.
+-> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. 9a and 12 are accepted, with
+two faults of 12 fixed since. Those fixes and 12a (a reset right after a
+session) are built and wait for the maintainer's review; 16a is not begun.
 Part 3a (`try`, `confirm`, health checks) is closed, with its proofs there.
-v0.1.0-alpha.1 is published on GitHub by the maintainer; its tag stays
-where it is. This clone has no remote: never add one or push.
+v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: never add one or push.
 
 ## Works
 
@@ -22,13 +21,10 @@ where it is. This clone has no remote: never add one or push.
   `look-fuse` with a real user's FUSE mount).
 - **An object that cannot be read when it is judged** gets no line in
   `end_state` and is a conflict in that run only; unattended, the read is
-  tried again for up to 30 s first (binary and `rollback.sh`;
-  `rb-unread`). The same in the rollback's steps
-  (`docs/notes.md` -> Looks the rollback swallowed): a directory that
-  cannot be listed is a conflict, not an empty one.
+  tried again for up to 30 s first (`rb-unread`). The same in the
+  rollback's steps (`docs/notes.md` -> Looks the rollback swallowed).
 - **An unattended rollback goes on without an unreadable `end_state`**, by
-  hand it is refused (`docs/rollback.md` -> The session's end;
-  `rb-end-unread`).
+  hand it is refused (`rb-end-unread`).
 - **Hostgraph's own files that cannot be read**: only `ENOENT` is absent
   (`src/own.zig`). By hand refused by name; unattended tried again for 30 s,
   then per file as the table in `docs/notes.md` says (`try-unread-*`).
@@ -38,10 +34,8 @@ where it is. This clone has no remote: never add one or push.
   directory times. Added to only; the first line of an object stands,
   whoever writes it. L, the event `left`: when the session's command
   ended, what it left running (`docs/rollback.md` -> The session's end).
-- A run that changed nothing leaves no marker (`rb-marker-unchanged`); what
-  does not conflict runs (`rb-skip-only`); an object is the session's by
-  proof (`identity-proof`); after a reboot the session's runtime state is
-  reported, no exception (`rb-reboot-state`).
+- A run that changed nothing leaves no marker; what does not conflict runs;
+  an object is the session's by proof (`identity-proof`).
 - A rollback goes on from an incomplete one straight to its target
   (`src/rollback/from.zig`, `from.jsonl`; `docs/rollback.md` -> Chains;
   `rb-incomplete`, `rb-incomplete-sh`).
@@ -55,19 +49,23 @@ where it is. This clone has no remote: never add one or push.
   the end snapshot it lacks, the nf_tables generation says whether its log
   has every commit, the namespace is known by its cookie; what is not known
   is a conflict (`docs/rollback.md` -> Network; `rb-net-crashed`). One
-  function (`leaves` in `src/cmd/rollback.zig`) decides exit 4.
-- **Verified on all four targets with the present `src/`**: the 79 scenarios
-  that touch the network, a killed supervisor, `--unattended` or a `try`
-  (`docs/notes.md` -> The runs of step 12): none red or skipped, leak
-  checks clean. The others and the crash test have not run with it (step 17).
+  function (`leaves` in `src/cmd/rollback.zig`) decides exit 4. Nothing
+  committed before the session's first netfilter socket is the session's.
+- **A reset right after a session rolls back**: a record of what was left
+  (`finished`, `end_state`, a rollback's `final` events) is on disk only
+  after what it describes, one `syncfs` per filesystem changed (`onDisk` in
+  `src/tx/fsmap.zig`; `docs/rollback.md` -> On disk first; `rb-reset`; with
+  real resets `test/crash/reset-session.sh`).
+- **Verified on all four targets with the present `src/`**: the 94 scenarios
+  that touch the network, a killed supervisor, `--unattended`, a `try` or
+  the session's end, leak checks clean (`docs/notes.md` -> The runs of step
+  12a); the short crash test on hg-deb13 (7 crashes, none failed). The other
+  scenarios and the full crash test have not run with it (step 17).
 - Verified before step 9a changed `src/supervisor/session.zig`
   (`docs/notes.md`): the whole matrix, leak checks clean, one scenario red by
-  its own fault (`try-confirm-idle` on 5.15, fixed since). The leak check
-  covers what a `try` leaves.
+  its own fault (`try-confirm-idle` on 5.15, fixed since).
 - Verified before the shell-history change in `src/pathclass.zig`: the crash
-  test, short (156 crashes, none failed); earlier still, with `CRASH_TO=1`
-  and `CRASH_MAXCOPY=1048576` (256, none failed).
-- What v0.1.0-alpha.1 lacks is marked "(next release)" in the guide.
+  test (156 crashes), earlier with `CRASH_TO=1` and `CRASH_MAXCOPY` (256).
 - **The 3a Goal over a real SSH connection, on all four targets** (before
   the shell-history change): expire, confirm, reboot, silent, each OK without
   its safety net; the `ssh` check and a confirm on a kernel without IPv6; the
@@ -79,8 +77,7 @@ where it is. This clone has no remote: never add one or push.
 Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
-- `hostgraph end` does not end `nohup hostgraph begin` when the shell is dash;
-  `exit` does (Known gaps).
+- `hostgraph end` does not end `nohup hostgraph begin` with dash; `exit` does.
 - `rollback --dry-run` names no restart ("decided after the files");
   `--no-units` lists them without doing them (3b, step 16a).
 - Somebody else's edit, made while the session's command runs, to an
@@ -93,10 +90,7 @@ Limits; `docs/try.md` -> Limits.
   file is put back from its `.deb`; a file name the log never mentions
   is not linked again; a rollback finished by `rollback.sh` cannot be
   rolled back; kernel modules, mounts, tc qdiscs are not rolled back.
-- A supervisor that survives SIGKILL defers the deadline's rollback; no
-  scenario covers it. A health-check run blocks the watcher's loop
-  (bounded). The banner probe counts toward OpenSSH's
-  `PerSourcePenalties`. A real outage during keystroke chaff is seen by
+- A health-check run blocks the watcher's loop (bounded). A real outage during keystroke chaff is seen by
   unacked output (90 s), not keepalive.
 - `rollback.sh` stops if its session's `end_state` cannot be read, and is
   too slow for a distribution upgrade (55 000 to 100 000 steps: hours
@@ -113,7 +107,7 @@ sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. The maintainer's review of step 12.
+1. The maintainer's review of step 12's two fixes and of step 12a.
 2. Then 16a, 11, 10, 17, 18.
    Before each step the lines expected in `src/` are said, afterwards the
    lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after

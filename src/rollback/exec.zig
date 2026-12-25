@@ -678,6 +678,12 @@ pub const Run = struct {
         };
     }
 
+    /// A `times` step's directory; null: not the session's (a new /tmp).
+    fn timesDir(r: *Run, s: Step) Error!?Look {
+        const l = try r.look(s.path, false);
+        return if (r.holds(l, s.obj)) l else null;
+    }
+
     fn stamped(w: live.Want) bool {
         return switch (w) {
             .cur => |c| c.btime != null or c.gen != null,
@@ -1291,8 +1297,7 @@ pub const Run = struct {
             },
             .keep => return .{ .done = "" },
             .times => {
-                const l = try r.look(s.path, false);
-                if (!r.holds(l, s.obj)) return .{ .done = "not the directory the session changed; its times are kept" };
+                const l = try r.timesDir(s) orelse return .{ .done = "not the directory the session changed; its times are kept" };
                 const x = switch (l) {
                     .live => |x| x,
                     else => return .ready,
@@ -1968,41 +1973,20 @@ pub const Run = struct {
         lg.w.release() catch {};
     }
 
-    /// syncfs every filesystem the steps' directories are on. False (and
-    /// `failure`) if one fails: their actions may not be durable, so none
-    /// of them gets its rb_done (a resume finds them done). Nor if one of
-    /// the directories cannot be looked at: which filesystem it is on is
-    /// not known. Only one that is gone needs no sync.
+    /// syncfs every filesystem the steps' paths are on. False (and
+    /// `failure`): their actions may not be durable, so none of them gets
+    /// its rb_done (a resume finds them done).
     fn syncTargets(r: *Run, items: []const Batch.Item) Error!bool {
-        var devs: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var paths: std.ArrayList([]const u8) = .empty;
         for (items) |it| {
             // No rb_done follows for these, whatever is synced.
             if (it.out == .skipped or it.out == .failed) continue;
-            const s = r.p.steps[it.i];
-            const paths = [2]?[]const u8{ s.path, s.from };
-            for (paths) |pp| {
-                const p = pp orelse continue;
-                const d = std.fs.path.dirname(p) orelse continue;
-                const z = try r.host.sa.dupeSentinel(u8, d, 0);
-                const fd = sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch {
-                    if (sys.last_errno == sys.ENOENT) continue;
-                    r.failure = try std.fmt.allocPrint(r.a, "open {s} to sync it: errno {d}", .{ d, sys.last_errno });
-                    return false;
-                };
-                defer sys.close(fd);
-                var stx: sys.Statx = undefined;
-                sys.fstatx(fd, &stx) catch {
-                    r.failure = try std.fmt.allocPrint(r.a, "stat {s} to sync it: errno {d}", .{ d, sys.last_errno });
-                    return false;
-                };
-                const dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor;
-                if ((try devs.getOrPut(r.a, dev)).found_existing) continue;
-                sys.syncfs(fd) catch {
-                    r.failure = try std.fmt.allocPrint(r.a, "syncfs of {s}: errno {d}", .{ d, sys.last_errno });
-                    return false;
-                };
-            }
+            try paths.appendSlice(r.host.sa, &.{ r.p.steps[it.i].path, r.p.steps[it.i].from orelse "" });
         }
+        fsmap.onDisk(r.host.sa, paths.items) catch {
+            r.failure = try std.fmt.allocPrint(r.a, "syncfs for {s}: errno {d}", .{ fsmap.not_on_disk, sys.last_errno });
+            return false;
+        };
         return true;
     }
 
@@ -2862,14 +2846,11 @@ pub const Run = struct {
             if (r.boot_changed and isRunConfig(s)) continue;
             if (!(st.tag == .ran or st.tag == .forced or (st.tag == .done and st.why.len == 0))) continue;
             const want = r.m.obj(s.obj).origTimes() orelse continue;
-            const st_now = (r.host.lookup(s.path, false) catch {
+            const l = (r.timesDir(s) catch {
                 try out.append(r.a, .{ .path = s.path, .why = "cannot examine" });
                 continue;
-            }) orelse {
-                try out.append(r.a, .{ .path = s.path, .why = "missing" });
-                continue;
-            };
-            if (!sameTime(st_now.mtime, Value.str(want.get("mtime")))) {
+            }) orelse continue;
+            if (!sameTime(l.live.st.mtime, Value.str(want.get("mtime")))) {
                 try out.append(r.a, .{ .path = s.path, .why = "mtime differs from the original" });
             } else verified += 1;
         }
@@ -3344,6 +3325,7 @@ pub const Log = struct {
         var pass: live.Pass = undefined;
         pass.begin(l.host, keys) catch return error.Log;
         defer pass.end();
+        var left: std.ArrayList([]const u8) = .empty;
         for (keys) |p| {
             pass.next();
             // Kernel parameters: written after the units, see sysctlFinals.
@@ -3359,7 +3341,9 @@ pub const Log = struct {
             e.id = id;
             if (id) |x| try l.noteDev(x, p);
             try l.emit(e, false);
+            if (e.reason == null) try left.append(l.a, p);
         }
+        fsmap.onDisk(l.a, left.items) catch return error.Log;
         l.w.flush();
     }
 };

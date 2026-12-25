@@ -1785,7 +1785,7 @@ session_end() {
 # Read in groups of 100 paths, one program each (prefetch).
 judge() {
 	[ "$HAS_FINAL" = 0 ] && [ $HAVE_NS = 1 ] && [ "$NJ" -gt 0 ] || return 0
-	JW=$1 JHELD= JHELD_ALL=
+	JW=$1 JHELD= JHELD_ALL= JSYNC=
 	[ -n "$SE_OFF" ] || clocks
 	[ $JW = after ] || [ -n "$LEFT_THR" ] || jd_held
 	PF_ANN=jd_ann LSTAMP=
@@ -1890,6 +1890,8 @@ jd_group() {
 		if [ -n "$JWHY" ]; then
 			jd_line "c|$JWHY|$S_CT"
 		elif [ $JW = after ]; then
+			# On disk before it is recorded (src/tx/fsmap.zig onDisk).
+			case $JSYNC in *"|$S_MNT|"*) ;; *) sync -f -- "$S_MNT" 2>/dev/null || { jd_unread "$S_MNT: sync failed"; continue; }; JSYNC="$JSYNC|$S_MNT|" ;; esac
 			_js="$_js J$_jo"
 			_jt=s
 			[ "$S_CT" \> "$JL" ] && _jt=l

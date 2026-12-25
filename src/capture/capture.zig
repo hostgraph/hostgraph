@@ -1411,24 +1411,27 @@ pub const Handler = struct {
     /// At session end (the cgroup is empty): resolve the identities still
     /// pending, then append one `final` event per path the session touched,
     /// with the state found there now (phase 2, D1). Group-committed; the
-    /// caller flushes before meta.json says `finished`.
-    pub fn writeFinal(h: *Handler) void {
+    /// caller flushes before meta.json says `finished`. An error: not on disk.
+    pub fn writeFinal(h: *Handler) !void {
         const t0 = PassStats.monoNs();
         defer h.stats.final_ns += PassStats.monoNs() - t0;
         h.look(.end);
         var list: std.ArrayList([]const u8) = .empty;
         defer list.deinit(h.gpa);
         var it = h.all_paths.keyIterator();
-        while (it.next()) |k| list.append(h.gpa, k.*) catch return;
+        while (it.next()) |k| try list.append(h.gpa, k.*);
         std.mem.sort([]const u8, list.items, {}, struct {
             fn lt(_: void, x: []const u8, y: []const u8) bool {
                 return std.mem.order(u8, x, y) == .lt;
             }
         }.lt);
-        for (list.items) |p| h.finalOne(p);
+        for (list.items) |*p| h.finalOne(p);
+        try fsmap.onDisk(h.arena.allocator(), list.items);
     }
 
-    fn finalOne(h: *Handler, path: []const u8) void {
+    /// What could not be looked at says so, and is not synced (`at` = "").
+    fn finalOne(h: *Handler, at: *[]const u8) void {
+        const path = at.*;
         _ = h.arena.reset(.retain_capacity);
         const a = h.arena.allocator();
         var ev = Event{
@@ -1444,6 +1447,7 @@ pub const Handler = struct {
         defer {
             _ = h.emit(ev, false) catch {};
             h.stats.final_events += 1;
+            if (ev.reason != null) at.* = "";
         }
         // A key under /proc/sys: its value now.
         if (sysctl.relOf(path)) |rel| {

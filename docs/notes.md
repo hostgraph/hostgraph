@@ -5161,6 +5161,86 @@ Red in the first pass, on an earlier state of the change:
 except 12, a foreign commit while the end snapshot is taken. That one is red
 with step 12 but without the listener's last drain: it guards the drain.
 
+### A reset right after a session (phase 3b, step 12a)
+
+**What the disk has.** ext4 allocates a file's blocks at writeback (up to
+30 s after the write); its name, size 0 and times are in the journal at the
+next commit, which any fsync on the filesystem causes, so also our log's. A
+reset within that time leaves the name with size 0. The log, synced, had the
+full content's hash.
+
+**The real reset** (hg-sandbox, 7.0; `apt-get install nginx` in a session,
+`echo b > /proc/sysrq-trigger` when hostgraph returns, rollback after the
+boot; `test/crash/reset-session.sh`):
+
+| Version | Rollback | Exit | Left |
+|---|---|---|---|
+| before step 12a | by hand | 3 (104 conflicts, 1 can be forced) | nginx, whole |
+| step 12a, 3 runs | by hand | 0, 0, 0 | nothing |
+| step 12a, 3 runs | `try`, by the boot units before its deadline | 0, 0, 0 | nothing |
+
+**The same without a reset** (`rb-reset`, all targets): the image of a mounted
+ext4 (`commit=300`), copied, is what a boot after a reset finds; mounting the
+copy replays its journal. A session cut by the reset itself rolled back
+before the change too.
+
+**What the sync costs** (hg-sandbox, `strace -T`, 3 runs each):
+
+| Session | Whole session | `syncfs` at its end |
+|---|---|---|
+| `apt-get install nginx` | 7.2-9.7 s | 0.09-0.10 s |
+| 500 MB of new files | 4.9-5.0 s | 0.53-0.73 s |
+
+**A sync that cannot finish**: a filesystem frozen beneath the session's keeps
+the supervisor in `syncfs`, uninterruptible: SIGKILL ends it only afterwards.
+The unattended rollback then defers with exit 5. A frozen filesystem also
+blocks every other `sync` on the machine, so that leg of `rb-reset` runs last.
+
+**`syncfs` needs a file opened for reading**: not `O_PATH`, and a file in
+`/sys` that can only be written refuses. Pseudo filesystems have nothing to
+sync and are left out. An error of an earlier writeback that nobody has seen
+yet is reported by the next `syncfs`, also on a descriptor opened after it.
+
+**The crash test hid it**: `test/crash/node.sh` ran `sync` after the session.
+It now fsyncs its own files one by one.
+
+### The runs of step 12a (phase 3b)
+
+`src/` as committed with step 12a (its tree did not change during the runs).
+The 94 scenarios: every one with "net" in its name, every one that kills a
+supervisor or runs `--unattended`, every `try`, those that check `finished` or
+the session's end, and `rb-reset`.
+
+| Target | Passed | Failed, skipped | Leak check |
+|---|---|---|---|
+| hg-sandbox 7.0 | 94 | none | clean |
+| hg-u24 6.8 | 94 | none | clean |
+| hg-u24 5.15 | 94 | none | clean |
+| hg-deb13 6.12 | 94 | none | clean |
+
+`rb-reset` with the version before (the fixes of step 12 in it), per leg, on
+all four targets:
+
+| Leg | Before | After |
+|---|---|---|
+| copy after the session's end: by hand, `--unattended boot`, `rollback.sh` | exit 3, 4, 3 | 0, 0, 0 |
+| copy while the session runs: the same three | 0, 0, 0 | 0, 0, 0 |
+| `end_state` written by a rollback (exit 3), then the copy, `--force` | red | 0 |
+| the same, `end_state` by `rollback.sh` | red; green on hg-sandbox | 0 |
+| the sync fails: the end is not recorded | red (`finished`) | judged as crashed |
+| the disk is frozen during an unattended rollback | red (`finished` before the files) | exit 5, then 0 |
+| cut at `after-end-times`, a new tmpfs on `/tmp` | exit 4 (mtime) | 0 |
+
+On hg-sandbox that one leg was green before: uutils' `sync FILE` is `sync()`,
+so writing `end_state` durably wrote everything out.
+
+The short crash test on hg-deb13, without the `sync` that `node.sh` had
+(`after-rename`, `after-end-times`, `pkg-after-rename`, one random, one
+without the binary, `try-window`, `try-dec-expired`): 7 crashes, none failed.
+
+Not run with it: the other scenarios, the full crash test, the boot tests,
+real resets on a machine other than hg-sandbox.
+
 ## Known gaps
 
 **`hostgraph end` does not end a dash session under nohup**: it hangs up the

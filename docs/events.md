@@ -164,7 +164,10 @@ written again.
   object has no `record_only` and is synced as above). One `fdatasync` at most
   `--fsync-interval` ms (default 50) after the oldest pending event, and at
   session end. The `final` events are written once the session's processes
-  are gone and synced before `meta.json` says `finished`.
+  are gone and synced before `meta.json` says `finished`; so is the content
+  they describe (one `syncfs` per filesystem the session changed). If that
+  fails, `finished` is not written: the session counts as crashed
+  (`docs/rollback.md` -> On disk first).
 
 "Created in the session" follows the object, not the path. The supervisor
 learns the identity of each object the session creates (dev, ino and birth
@@ -796,7 +799,8 @@ boot rolls back an empty session), and while its supervisor runs,
 `confirm` and a person's `rollback` refuse ("still arming"). A failure
 before the first meta.json leaves `tx/.<txid>` (nothing ran).
 Written as `status: "running"` at start, atomically rewritten at the end with
-`status: "finished"` (or `"error"`; `"aborted"`: a `try` that could not be armed, nothing ran), `end`, `exit_code`, `stats`, and
+`status: "finished"` (the `final` events and the content they describe are
+on disk; or `"error"`; `"aborted"`: a `try` that could not be armed, nothing ran), `end`, `exit_code`, `stats`, and
 `leftover_pids` (processes that outlived the session root). `kind` is
 `trace`, `shell` (`hostgraph begin`) or `try` (`shell` then says whether it
 was a shell); `command` is the argv that was

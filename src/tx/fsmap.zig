@@ -20,6 +20,32 @@ pub const Mount = struct {
     source: []const u8,
 };
 
+/// The path `onDisk` failed for; `sys.last_errno` says why.
+pub var not_on_disk: []const u8 = "";
+
+/// What a record says was left at `paths` is on disk before the record counts
+/// (docs/rollback.md -> On disk first): one syncfs per filesystem. `a`: an arena.
+pub fn onDisk(a: std.mem.Allocator, paths: []const []const u8) !void {
+    var done: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    for (paths) |path| {
+        not_on_disk = path;
+        var p = path;
+        while (true) : (p = std.fs.path.dirname(p) orelse break) {
+            const z = try a.dupeSentinel(u8, p, 0);
+            var st: sys.Statx = undefined;
+            sys.statx(sys.AT_FDCWD, z, sys.AT_SYMLINK_NOFOLLOW, &st) catch |e|
+                if (sys.last_errno == sys.ENOENT or sys.last_errno == sys.ENOTDIR) continue else return e;
+            if (st.mode & 0o170000 != 0o040000 and st.mode & 0o170000 != 0o100000) continue; // a link, a fifo: where it is
+            if ((try done.getOrPut(a, (@as(u64, st.dev_major) << 32) | st.dev_minor)).found_existing) break;
+            // Nothing to write there, and an open may do something.
+            if (@import("../capture/resolve.zig").isPseudoFs(try sys.statfsType(z))) break;
+            const fd = try sys.open(z, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0);
+            defer sys.close(fd);
+            break try sys.syncfs(fd);
+        }
+    }
+}
+
 /// One line of /proc/self/mountinfo. Octal escapes (\040 for a space) are
 /// left as they are: these strings are for humans and for matching by
 /// mount point, which uses the same escaping on both sides.

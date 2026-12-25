@@ -329,6 +329,40 @@ make it reachable: without an open file, any new write is a new event.
   left or not.
 - **Reachable: the session ended for it at E**, or at its `final` event.
 
+### On disk first
+
+ext4 and others write a file's content up to 30 s after its name and size:
+a record that is synced can say what a file holds while the disk does not
+have it yet. After a reset the file is empty, the record names the full
+content, and the session's own file looks like somebody's later change
+(found with nginx: 104 conflicts, `docs/notes.md` -> A reset right after a
+session). So: **a record that says what was left is on disk only after what
+it describes.** `onDisk` (`src/tx/fsmap.zig`) does it, one `syncfs` per
+filesystem of the objects the record names; what could not be looked at says
+so in the record and is not synced. The records it holds for:
+
+| Record | Written by | Synced before |
+|---|---|---|
+| `final` events and `finished` in meta.json | the supervisor | `finished` (the events may be there earlier: without `finished` they are ignored) |
+| `end_state`, an object's `state` | a rollback, `rollback.sh` (`sync -f`) | the line (the supervisor writes only `not the session's`, no content) |
+| a rollback's own `final` events | the rollback | its `finished` |
+| `rb_done` | the rollback | the event (Batches) |
+
+`rollback.sh`'s own values come from the first two. `from.jsonl` holds no
+content: names, and the states of directories an earlier rollback left, from
+its `final` events or, after one `rollback.sh` finished, from the host, where
+the script synced each of its actions. An original in `undo/` is
+synced file by file (invariant 1).
+
+A session that changed nothing syncs nothing. If the sync fails, the
+session's end is not recorded: the session says so with the path and the
+errno, keeps its exit status, its meta.json stays `running`, and a rollback
+judges it as a crashed one. A rollback whose own end cannot be synced stays
+pending (exit 1). An `end_state` that cannot be: nothing is changed (exit 1;
+`rollback.sh`: the object is not judged, a conflict in that run).
+`rb-reset` covers all of it with a copy of a mounted disk image;
+`test/crash/reset-session.sh` with a real reset.
+
 ### One file per session
 
 What is known about a session's end is in `<session txdir>/end_state`

@@ -386,8 +386,10 @@ fn readFd(a: std.mem.Allocator, fd: sys.fd_t) ![]const u8 {
 
 /// Appends `lines` (lineE, lineO, lineT) and returns the file as it is
 /// then, what others added before included: what stands. Durable, file and
-/// directory, when this returns.
-pub fn append(a: std.mem.Allocator, txdir: []const u8, lines: []const u8) !File {
+/// directory, when this returns; before it, what is at `left`, the paths
+/// `lines` tell the state of.
+pub fn append(a: std.mem.Allocator, txdir: []const u8, lines: []const u8, left: []const []const u8) !File {
+    try @import("../tx/fsmap.zig").onDisk(a, left);
     const dfd = try sys.open(try a.dupeSentinel(u8, txdir, 0), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     defer sys.close(dfd);
     const fd = try sys.openat(dfd, NAME, sys.O_RDWR | sys.O_CREAT | sys.O_APPEND | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0o600);
@@ -607,7 +609,7 @@ pub fn supervisorLines(gpa: std.mem.Allocator, txdir: []const u8, max_hash: u64,
         const v = j.one(@intCast(i)) catch |e| if (e == error.Unreadable) continue else return e;
         if (v) |x| try lineO(&o, a, ob.id.?, x);
     }
-    if (o.items.len > 0) _ = try append(a, txdir, o.items);
+    if (o.items.len > 0) _ = try append(a, txdir, o.items, &.{});
 }
 
 /// Whether a rollback's log holds an action: any event but the stop of

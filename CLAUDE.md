@@ -255,6 +255,10 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
      then leaves them unrecorded, and rollback of a crashed session
      reports the zone's differences instead (a created directory holding
      such an entry then conflicts).
+   - `finished` says that the `final` events AND the content they describe
+     are on disk; so for every record of what a session or a rollback left
+     (`onDisk` in `src/tx/fsmap.zig`, `docs/rollback.md` -> On disk first).
+     If that fails, the end is not recorded: judged as a crashed session's.
    - The armed marker of a `try` is durable before the session's first
      change, and the command starts only after the watcher has answered;
      otherwise nothing is run.
@@ -562,7 +566,8 @@ src/
   view/                 # pure, unit-tested: jsonread (exact bytes back), model (replay,
                         #   steps, net changes), diff (Myers line counts), render (text, JSON),
                         #   tz (TZif and POSIX TZ, local time without libc)
-  tx/                   # transaction dir, meta.json, stats, fsmap (dev -> mount point, UUID)
+  tx/                   # transaction dir, meta.json, stats, fsmap (dev -> mount point, UUID;
+                        #   `onDisk`: what a record describes is synced before the record counts)
   rollback/
     model.zig           # pure: replay a transaction's events into objects and their histories
     plan.zig            # pure: objects -> ordered conditional steps; render
@@ -642,6 +647,8 @@ test/
                         #   (phase 3 step 7: a `try` crashed while armed, at a decision, in its rollback; boot parts);
                         #   logs in test/crash/logs/<run>/ (one per run, logs/latest)
   crash/node.sh         # its steps on the machine (reference, arm, check, cleanup)
+  crash/reset-session.sh # a real reset (sysrq b) right after a package install in a session, then its
+                        #   rollback by hand, or a `try`'s by the boot units; manual, from the driver
   crash/reboot-units.sh # units across a real reboot (sysrq b, boot unit), manual, on the machine
   boot/split.sh         # the boot split across real reboots (test sshd socket, firewall unit), manual
   boot/bootheal.sh      # test/e2e/bootheal.sh at a real boot (ufw, allow 22/tcp kept), manual

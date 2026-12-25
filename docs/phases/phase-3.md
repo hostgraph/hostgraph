@@ -1515,6 +1515,25 @@ snapshot):
 Scenario `rb-net-crashed` (16 legs, in network namespaces); `rb-end-gen`'s
 rule P5 now holds for a link's MTU after a crash too.
 
+### 12a. A reset right after a session, and late in a rollback
+
+Found by the maintainer with a microVM; it blocked v0.2.0. As built
+(`docs/rollback.md` -> On disk first; `docs/notes.md` -> A reset right after a
+session):
+
+- `finished` says that the `final` events and the content they describe are on
+  disk; the same for `end_state` and a rollback's own `final` events. One
+  function, `onDisk` in `src/tx/fsmap.zig`, also for a rollback's batches.
+- A sync that fails: the end is not recorded, the session says why, and it is
+  judged as a crashed one.
+- A sync longer than an unattended rollback's 30 s: the supervisor is killed;
+  while it cannot die the rollback defers (exit 5) and goes on afterwards.
+- The final verification of directory times asks the same question as the
+  step (`timesDir`): a new `/tmp` after a boot is not the session's.
+- The crash test no longer syncs what the session wrote.
+
+Scenario `rb-reset`; `test/crash/reset-session.sh` (real resets).
+
 ### 13. The session's snapshots in parallel (deferred item 3)
 
 **Not in 3b: after v0.2.0.**

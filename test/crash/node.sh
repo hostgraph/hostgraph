@@ -365,8 +365,10 @@ for x in sorted(os.listdir(d) if os.path.isdir(d) else [], reverse=True):
 PY
 }
 
-# The workload's tree and its session; TX in $W/tx. Everything synced, so
-# a crash afterwards loses nothing of it. SESS: trace, or a `try` (with
+# The workload's tree and its session; TX in $W/tx. The tree is synced before
+# the session, and this test's own files after it (own_sync); what the session
+# wrote is not: that it is on disk when its end is recorded is hostgraph's
+# work (docs/rollback.md -> On disk first). SESS: trace, or a `try` (with
 # TRY_ARGS): try (in the foreground, to its session's end), try-open (in
 # the background, the session left open after the root's exit), try-bg
 # (in the background, 2 s later; nothing waited for).
@@ -458,7 +460,15 @@ prepare() {
             die "dry run failed"
         fp > "$W/session.fp" ;;
     esac
-    sync
+    own_sync
+}
+
+# fsync the test's own files, one by one (uutils' `sync FILE` syncs everything).
+own_sync() {
+    find "$W" "$REF" \( -path "$T1" -o -path "$STATE" \) -prune -o \( -type f -o -type d \) -print0 |
+        python3 -c 'import os, sys
+for f in sys.stdin.buffer.read().split(b"\0")[:-1]:
+    d = os.open(f, os.O_RDONLY); os.fsync(d); os.close(d)'
 }
 
 cmd_reference() {

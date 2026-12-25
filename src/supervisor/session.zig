@@ -1035,8 +1035,13 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     // its own: said in `end_state` before the `final` events hold it as if
     // it were, and once more after them, for a change in between.
     if (leftover_reported) judgeLeft(gpa, tx.dir, opts.max_copy_size);
-    handler.writeFinal();
+    const ended = handler.writeFinal();
     writer.flush();
+    ended catch |e| {
+        sys.stderrPrint("hostgraph: the session's end is not recorded: what it left at {s} is not on disk ({s}, errno {d}); a rollback judges it as a crashed one\n", .{ fsmap.not_on_disk, @errorName(e), sys.last_errno });
+        removeCgroup(cg_path);
+        return root_status;
+    };
     if (leftover_reported) judgeLeft(gpa, tx.dir, opts.max_copy_size);
     if (opts.test_hang_end == .@"after-finals") hangForever("after its final events, before finished");
     meta.devs = &handler.devs;
