@@ -50,9 +50,7 @@ tn_wait 40 "2: no interval runs" sh -c "[ \$(grep -c '\"type\":\"check\".*\"name
 [ ! -e "$STATE/tx/$TX/decision" ] || die "2: decided: $(cat "$STATE/tx/$TX/decision")"
 n=$(( $(probes) - p0 ))
 [ $n = 1 ] || die "2: $n banner probes between the end and the confirmation, wanted 1 (the clock's start)"
-SSH2=("${TN_SSH[@]}")
-SSH2[4]=2299
-"${SSH2[@]}" -o ControlMaster=no -o ControlPath=none root@$TN_IP "$HG_BIN confirm --state-dir $STATE $TX" > "$S/2c.out" 2>&1 || { cat "$S/2c.out"; die "2: confirm on 2299"; }
+(TN_SSH[4]=2299; tn_ssh "$HG_BIN confirm --state-dir $STATE $TX") > "$S/2c.out" 2>&1 || { cat "$S/2c.out"; die "2: confirm on 2299"; }
 grep -q "^hostgraph: checks: ssh, units: passed\.$" "$S/2c.out" || { cat "$S/2c.out"; die "2: confirm's checks"; }
 grep -q "^kind=confirmed$" "$STATE/tx/$TX/decision" || die "2: not confirmed"
 grep -q "^Port 2299$" "$CFG" || die "2: the change is gone"

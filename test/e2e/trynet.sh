@@ -25,6 +25,9 @@
 #                    --test-sshd-config): the sshd is a transient unit,
 #                    hgt-sshd-<N>.service, in the namespace
 #
+# Every login that runs `confirm`, through any of tn_ssh, tn_ssh_opts, tn_bg
+# and tn_bg_tty, waits 0.2 s first (tn_later).
+#
 # The namespace is in /run/netns, so `try` arms its watcher with
 # NetworkNamespacePath=/run/netns/hgt<N> (docs/try.md).
 TN_PORT=2298
@@ -85,7 +88,18 @@ EOF
     tn_ssh true || die "no login to the test sshd"
 }
 
+# Before a login that runs `confirm`: 0.2 s, so that it is certainly
+# later than whatever the scenario has just seen change. D15 refuses a
+# login that started within 20 ms after the last change (10 ms ticks) as
+# "too close to tell which came first" (src/try/login.zig, `order`).
+# Every way in calls it: tn_ssh, tn_ssh_opts, tn_bg, tn_bg_tty. By the
+# subcommand, not the word: --confirm is in every `try` line.
+tn_later() {
+    case "$*" in *"$HG_BIN confirm "*) sleep 0.2 ;; esac
+}
+
 tn_ssh() {
+    tn_later "$@"
     "${TN_SSH[@]}" -o ControlMaster=no -o ControlPath=none root@$TN_IP "$@"
 }
 
@@ -95,6 +109,7 @@ tn_ssh_opts() { # OPTS... -- CMD...
     local opts=()
     while [ $# -gt 0 ] && [ "$1" != -- ]; do opts+=("$1"); shift; done
     shift
+    tn_later "$@"
     "${TN_SSH[@]}" "${opts[@]}" root@$TN_IP "$@"
 }
 
@@ -122,7 +137,7 @@ tn_armed_here() {
 TN_BOUND=(setpriv --pdeathsig KILL)
 tn_bg() { # NAME ARGS...: a client in the background, its stdin a fifo
     local name=$1; shift
-    tn_settle "$@"
+    tn_settle "$@"; tn_later "$@"
     rm -f "$TN_DIR/$name.in"; mkfifo "$TN_DIR/$name.in"
     "${TN_BOUND[@]}" sleep 1000000 <> "$TN_DIR/$name.in" &
     echo $! > "$TN_DIR/$name.keeper"
@@ -132,7 +147,7 @@ tn_bg() { # NAME ARGS...: a client in the background, its stdin a fifo
 
 tn_bg_tty() { # NAME CMD: as tn_bg, with a remote terminal
     local name=$1; shift
-    tn_settle "$@"
+    tn_settle "$@"; tn_later "$@"
     rm -f "$TN_DIR/$name.in"; mkfifo "$TN_DIR/$name.in"
     "${TN_BOUND[@]}" sleep 1000000 <> "$TN_DIR/$name.in" &
     echo $! > "$TN_DIR/$name.keeper"

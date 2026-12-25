@@ -4927,6 +4927,35 @@ hg-u24@5.15, because `src/` had to change:
   empty cgroup. Shown with both programs started 0.5 s later: the old test
   fails, the new one, which waits until they run, passes.
 
+### The matrix at 64181a8, and a test login too close to a change (phase 3)
+
+2026-12-24 21:15 to 2026-12-25 00:22 UTC, 168 scenarios, the extended leak
+check and the history fix:
+
+| Target | Kernel | Pass | Fail | Skip | Leak check | Time |
+|---|---|---|---|---|---|---|
+| hg-sandbox | 7.0.0-38 | 168 | 0 | 0 | clean | 98m41s |
+| hg-u24 | 6.8.0-151 | 166 | 0 | 2 (`file-setattr`, `xattrat`) | clean | 93m07s |
+| hg-u24@5.15 | 5.15.227 | 164 | 1 (`try-confirm-idle`) | 3 (the same, `landlock`) | clean | 94m19s |
+| hg-deb13 | 6.12.118 | 166 | 0 | 2 (the same) | clean | 92m29s |
+
+The red one, leg g, is the test's: "this connection started within 27 ms of
+the last change (step 2, truncate /etc/hostgraph-test/try-confirm-idle/g,
+23:34:00 UTC): too close to tell which came first; open a new connection and
+confirm again". `confirm --wait` looks every 500 ms whether the old shell is
+idle; when the command writes just before such a look, the refusal comes at
+once and the scenario's next login starts within D15's 20 ms. Legs f and g
+share that step. Repeated 20 times on each of three machines (a copy of leg
+f, sh), the time from the change to the login's start was at least 22 ms on
+hg-deb13, 51 on hg-sandbox, 178 on hg-u24 6.8.
+
+The second finding with this cause: `try-confirm` leg 1 met it at bbba7ba
+(26 ms) and got a wait of its own (820c831). Now every login that runs
+`confirm` waits 0.2 s first, in one place (`tn_later` in
+`test/e2e/trynet.sh`): what these scenarios need is a login certainly later
+than the change. The rule itself (newer, too close, older) is covered by the
+unit tests of `src/try/login.zig`.
+
 ### What `try` costs over `trace` (phase 3, "Done when (3a)")
 
 2026-12-24, binary of 6d86062, state dir on ext4, medians. `CMD` is `true`
