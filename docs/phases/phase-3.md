@@ -191,7 +191,35 @@ session but noticed by its risk zone are named too ("changed outside
 f00d12 during step 2, attributed to `systemctl enable`").
 
 `hostgraph show last` is the newest session; `show` starts with a
-summary that fits a 24-row terminal (D22).
+summary that fits a 24-row terminal, the prompt included (D22). Real output
+(hg-sandbox; the tutorial's session, `docs/guide.md`):
+
+```
+# hostgraph show last
+session  20261226T180248.813Z-2912ee  shell, finished (exit), status 1
+user     root
+host     ..., Ubuntu 26.04.1 LTS, kernel 7.0.0-38-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-26 18:02:48 UTC, ran 7.6s
+changes  167 paths in 5 steps, 44 originals saved, 1 checkpoint
+packages 2 installed (nginx 1.28.3-2ubuntu1.16, nginx-common 1.28.3-2ubuntu1.16)
+units    nginx.service failed enabled
+         1 other changed, not by the session (--all)
+sysctl   kernel.core_pattern "|/usr/share/ap…s -c%c -d%d -P%P -u%u -..." → core,
+         net.core.somaxconn 4096 → 65535
+         32 keys written with their current value (--all)
+  M  /var/lib/update-notifier/updates-available  +2 -1 lines
+  +  /etc/default/nginx  new, 10 lines
+  +  /etc/init.d/nginx  new, 196 lines
+  +  /etc/logrotate.d/nginx  new, 18 lines
+  +  /etc/nginx  new
+  +  /etc/nginx/conf.d  new
+  +  /etc/nginx/fastcgi.conf  new, 27 lines
+files    63 new, 2 changed: 34 in /etc, 22 in /usr, 9 in /var
+others   dpkg-db 25 in /var, log 5 in /var, runtime 6 (3 in /var; 3 in /run),
+         cache 32 in /var
+hostgraph show 2912ee --files: every path, --tree: by command, --all: all
+```
 
 ## Part 3a: try and confirm
 
@@ -1481,6 +1509,14 @@ change, a record-only path, a sysctl key.
   resolved to.
 
 `show-list` and the README's outputs change with it.
+
+As built (`docs/events.md` -> Derived views): the 10 paths are fewer, never
+under 3, when the other rows need the screen (7 and 9 for the nginx session
+on Ubuntu and Debian); what a rollback cannot put back comes first, then
+paths that existed before, then new ones. The end line lacked the kernel
+parameters, as supposed. `last` is resolved in one place (`resolve` in
+`src/cmd/view.zig`); a newest transaction that cannot be read is an error,
+never an older session. The scenarios are `show-summary` and `show-nginx`.
 
 ### 12. Network rollback of a crashed session (deferred item 2; D18, approved with changes)
 

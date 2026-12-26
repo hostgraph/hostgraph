@@ -38,7 +38,7 @@ sudo hgr begin                   # a supervised root shell: [hgr 036a79] before 
 apt-get install -y nginx         # work as usual inside it
 sed -i ... /etc/nginx/nginx.conf
 exit
-sudo hostgraph show 036a79       # what changed, by command
+sudo hostgraph show 036a79       # what changed (--tree: by command)
 sudo hostgraph rollback 036a79   # put it all back
 ```
 
@@ -113,10 +113,40 @@ Building from source and uninstalling: [docs/guide.md](docs/guide.md#install).
 ```sh
 sudo hgr begin                        # supervised shell; work as usual, then exit
 sudo hostgraph list                   # sessions, newest first
+sudo hostgraph show last              # the newest session on one screen (next release)
 sudo hostgraph show ID --tree         # changes by command
 sudo hostgraph rollback ID --dry-run  # the plan; nothing changes
 sudo hostgraph rollback ID            # put it back
 sudo hostgraph trace -- ./deploy.sh   # one command instead of a shell
+```
+
+`show last` after installing nginx, tuning a kernel parameter and breaking
+`nginx.conf` with a typo (next release):
+
+```console
+session  20261226T180248.813Z-2912ee  shell, finished (exit), status 1
+user     root
+host     ..., Ubuntu 26.04.1 LTS, kernel 7.0.0-38-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-26 18:02:48 UTC, ran 7.6s
+changes  167 paths in 5 steps, 44 originals saved, 1 checkpoint
+packages 2 installed (nginx 1.28.3-2ubuntu1.16, nginx-common 1.28.3-2ubuntu1.16)
+units    nginx.service failed enabled
+         1 other changed, not by the session (--all)
+sysctl   kernel.core_pattern "|/usr/share/ap…s -c%c -d%d -P%P -u%u -..." → core,
+         net.core.somaxconn 4096 → 65535
+         32 keys written with their current value (--all)
+  M  /var/lib/update-notifier/updates-available  +2 -1 lines
+  +  /etc/default/nginx  new, 10 lines
+  +  /etc/init.d/nginx  new, 196 lines
+  +  /etc/logrotate.d/nginx  new, 18 lines
+  +  /etc/nginx  new
+  +  /etc/nginx/conf.d  new
+  +  /etc/nginx/fastcgi.conf  new, 27 lines
+files    63 new, 2 changed: 34 in /etc, 22 in /usr, 9 in /var
+others   dpkg-db 25 in /var, log 5 in /var, runtime 6 (3 in /var; 3 in /run),
+         cache 32 in /var
+hostgraph show 2912ee --files: every path, --tree: by command, --all: all
 ```
 
 ## More

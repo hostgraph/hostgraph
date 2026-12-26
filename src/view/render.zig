@@ -25,6 +25,8 @@ pub const Style = struct {
     /// --all: everything (steps without changes, hidden classes, files
     /// unchanged now, collapsed groups expanded).
     all: bool = false,
+    /// `show`: the header and what is counted, not every path (--files, --all).
+    summary: bool = false,
     /// Time zone for local times (start of a session).
     zone: *const tz.Zone = &tz.Zone.utc,
 
@@ -311,7 +313,7 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
     const orig = m.original(c.path);
     const before: ?Value = if (orig) |o| (if (o.before.isObject()) o.before else null) else null;
     const record_only = if (orig) |o| o.record_only else false;
-    d.original_saved = before != null and !record_only and c.uncaptured == null and c.kind != .created and c.kind != .denied;
+    d.original_saved = model.originalSaved(m, c);
     const final_path = c.to orelse c.path;
     const gone_later = if (fate) |f| f.kind != .changed_again else false;
     var sb: [32]u8 = undefined;
@@ -321,8 +323,10 @@ pub fn detail(m: *const Model, a: std.mem.Allocator, c: Change, files: Files, st
         // is in its `final` event; none in a step's scope that is not the
         // last to set it, or for a crashed session).
         const was = if (c.sysctl_before) |v| try sysctlShow(a, v) else "?";
-        if (c.sysctl_before != null and c.uncaptured == null) d.original_saved = true;
         const now: ?[]const u8 = if (fate != null) null else c.sysctl_end;
+        if (c.sysctl_before) |v| if (now) |n| {
+            d.unchanged = std.mem.eql(u8, v, n);
+        };
         if (now) |v|
             try parts.append(a, try std.fmt.allocPrint(a, "sysctl {s}: {s} {s} {s}", .{ try safe(a, k), was, st.arrow(), try sysctlShow(a, v) }))
         else
@@ -444,6 +448,8 @@ const Hidden = struct {
     paths: std.StringArrayHashMapUnmanaged(u8) = .empty,
     steps: usize = 0,
     const UNCHANGED: u8 = 255;
+    /// A kernel parameter written with the value it had.
+    const SAME_VALUE: u8 = 254;
 
     fn add(h: *Hidden, a: std.mem.Allocator, path: []const u8, why: u8) !void {
         const g = try h.paths.getOrPut(a, path);
@@ -463,20 +469,8 @@ const Hidden = struct {
             if (n > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} {s}", .{ n, c.name() }));
         }
         if (counts[UNCHANGED] > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} unchanged now", .{counts[UNCHANGED]}));
-        if (parts.items.len == 0) return;
-        var line: std.ArrayList(u8) = .empty;
-        try line.appendSlice(a, "(hidden: ");
-        for (parts.items, 0..) |p, i| {
-            const sep = if (i + 1 == parts.items.len) "; --all shows them)" else ",";
-            if (cols(line.items) + 1 + cols(p) + cols(sep) > o.st.width and line.items.len > 1) {
-                try o.line(&.{line.items});
-                line = .empty;
-                try line.append(a, ' ');
-            } else if (i > 0) try line.append(a, ' ');
-            try line.appendSlice(a, p);
-            try line.appendSlice(a, sep);
-        }
-        try o.line(&.{line.items});
+        if (counts[SAME_VALUE] > 0) try parts.append(a, try std.fmt.allocPrint(a, same_value, .{ counts[SAME_VALUE], plural(counts[SAME_VALUE]), if (counts[SAME_VALUE] == 1) "its" else "their" }));
+        if (parts.items.len > 0) try o.wrap("(hidden: ", " ", parts.items, "; --all shows them)");
     }
 };
 
@@ -491,14 +485,16 @@ fn prepare(m: *const Model, a: std.mem.Allocator, cs: []const Change, files: Fil
         // (denials are beneath the state dir or Hostgraph's own directory).
         const class: pathclass.Class = if (c.kind == .denied) .system else pathclass.classify(final_path);
         const fate: ?model.Fate = if (step) |s| (if (c.kind == .removed or c.kind == .denied) null else model.fateAfter(m, final_path, c.last_seq, s)) else null;
-        const d = try detail(m, a, c, files, st, fate);
+        var d = try detail(m, a, c, files, st, fate);
+        // A step's keys are listed: another step may have set one first.
+        if (step != null and c.sysctl_key != null) d.unchanged = false;
         if (!st.all) {
             if (pathclass.policy(class).show == .hidden) {
                 try hidden.add(a, final_path, @intFromEnum(class));
                 continue;
             }
             if (d.unchanged) {
-                try hidden.add(a, final_path, Hidden.UNCHANGED);
+                try hidden.add(a, final_path, if (c.sysctl_key != null) Hidden.SAME_VALUE else Hidden.UNCHANGED);
                 continue;
             }
         }
@@ -506,6 +502,10 @@ fn prepare(m: *const Model, a: std.mem.Allocator, cs: []const Change, files: Fil
     }
     return out.items;
 }
+
+/// The width of a row's label.
+const col9 = "         ";
+const same_value = "{d} key{s} written with {s} current value";
 
 const Group = struct {
     n: usize,
@@ -649,6 +649,34 @@ const Out = struct {
         try o.buf.append(o.a, '\n');
     }
 
+    /// `head`, then `parts` with commas and `end` after the last, wrapped to
+    /// the width; further lines begin with `indent`.
+    fn wrap(o: *Out, head: []const u8, indent: []const u8, parts: []const []const u8, end: []const u8) !void {
+        var l: std.ArrayList(u8) = .empty;
+        try l.appendSlice(o.a, head);
+        for (parts, 0..) |p, i| {
+            const sep = if (i + 1 == parts.len) end else ",";
+            if (i > 0 and cols(l.items) + 1 + cols(p) + cols(sep) > o.st.width) {
+                try o.line(&.{l.items});
+                l = .empty;
+                try l.appendSlice(o.a, indent);
+            } else if (i > 0) try l.append(o.a, ' ');
+            const at = if (i == 0) cols(l.items) else cols(indent);
+            try l.appendSlice(o.a, try fitMiddle(o.a, p, o.st.width -| (at + cols(sep)), o.st));
+            try l.appendSlice(o.a, sep);
+        }
+        try o.line(&.{l.items});
+    }
+
+    /// A row of the summary: at most `max` parts (--all: every one), the rest
+    /// counted, with the option that lists them.
+    fn row(o: *Out, label: []const u8, parts: []const []const u8, max: usize, option: []const u8) !void {
+        if (parts.len == 0) return;
+        if (o.st.all or parts.len <= max) return o.wrap(label, col9, parts, "");
+        const more = try std.fmt.allocPrint(o.a, "+{d} more ({s})", .{ parts.len - max, option });
+        try o.wrap(label, col9, try std.mem.concat(o.a, []const u8, &.{ parts[0..max], &.{more} }), "");
+    }
+
     fn pad(o: *Out, left: []const u8, right: []const u8) !void {
         const lc = cols(left);
         const rc = cols(right);
@@ -765,25 +793,15 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
         } else if (std.mem.eql(u8, stat, "running")) try t.appendSlice(a, ", still running");
         try o.line(&.{ "started  ", t.items });
     }
-    var saved: usize = 0;
+    const saved = model.originalsSaved(m, all_changes);
     var uncaptured: usize = 0;
-    for (all_changes) |c| {
-        if (c.uncaptured != null) uncaptured += 1;
-        if (c.kind == .created or c.kind == .denied or c.uncaptured != null) continue;
-        if (c.sysctl_before != null) {
-            saved += 1;
-            continue;
-        }
-        if (m.original(c.path)) |or_| {
-            if (or_.before.isObject() and !or_.record_only) saved += 1;
-        }
-    }
+    for (all_changes) |c| uncaptured += @intFromBool(c.uncaptured != null);
     var ch: std.ArrayList(u8) = .empty;
     if (m.isRollback()) {
         const n = m.actions();
         try ch.print(a, "{d} path{s} by {d} action{s}, {d} state{s} saved first", .{ all_changes.len, plural(all_changes.len), n, plural(n), saved, plural(saved) });
     } else try ch.print(a, "{d} path{s} in {d} step{s}, {d} original{s} saved", .{ all_changes.len, plural(all_changes.len), steps_with_changes, plural(steps_with_changes), saved, plural(saved) });
-    if (uncaptured > 0) try ch.print(a, ", {d} not saved", .{uncaptured});
+    if (uncaptured > 0) try ch.print(a, ", {d} not saved{s}", .{ uncaptured, if (o.st.summary) " (--files)" else "" });
     if (m.checkpoints.len > 0) try ch.print(a, ", {d} checkpoint{s}", .{ m.checkpoints.len, plural(m.checkpoints.len) });
     try o.line(&.{ "changes  ", ch.items });
     if (m.net.len > 0) {
@@ -792,11 +810,19 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
             if (!c.external()) mine += 1;
         }
         const ext = m.net.len - mine;
-        try o.line(&.{ "network  ", try std.fmt.allocPrint(a, "{d} object{s} changed by the session{s}", .{ mine, plural(mine), if (ext > 0) try std.fmt.allocPrint(a, ", {d} outside it", .{ext}) else "" }) });
+        try o.line(&.{ "network  ", try std.fmt.allocPrint(a, "{d} object{s} changed by the session{s}", .{ mine, plural(mine), if (ext > 0) try std.fmt.allocPrint(a, ", {d} outside it{s}", .{ ext, if (o.st.summary) " (--files)" else "" }) else "" }) });
     }
     if (mt.raw.get("packages")) |pk| {
         const pc = try txpkg.readChanges(a, pk);
-        if (pc.len > 0) try o.line(&.{ "packages ", try fitMiddle(a, try safe(a, try txpkg.summary(a, pc, 3)), o.st.width - 9, o.st) });
+        const max = if (o.st.all) pc.len else 3;
+        if (pc.len > 0 and !o.st.summary and !o.st.all) {
+            try o.line(&.{ "packages ", try fitMiddle(a, try safe(a, try txpkg.summary(a, pc, max)), o.st.width - 9, o.st) });
+        } else if (pc.len > 0) {
+            var it = std.mem.splitSequence(u8, try safe(a, try txpkg.summary(a, pc, max)), ", ");
+            var parts: std.ArrayList([]const u8) = .empty;
+            while (it.next()) |x| try parts.append(a, x);
+            try o.wrap("packages ", col9, parts.items, if (o.st.summary and pc.len > max) " (--all)" else "");
+        }
     }
     // A rollback's package files put back from kept .debs (D24).
     if (mt.raw.get("from_package")) |fp| if (fp.isArray() and fp.array.len > 0) {
@@ -813,7 +839,7 @@ fn headerLines(o: *Out, m: *const Model, stat: []const u8, all_changes: []const 
         const nn = Value.int(n0.get("nlink_now")) orelse 0;
         try o.line(&.{ "links    ", try fitMiddle(a, try std.fmt.allocPrint(a, "{s}{s}: {d} names before the session, {d} now (content and metadata back)", .{ try safe(a, first), more, nb, nn }), o.st.width - 9, o.st) });
     };
-    if (m.finals.count() > 0) {
+    if (o.st.summary) {} else if (m.finals.count() > 0) {
         try o.line(&.{"lines    counted against the files now (edited later: changed after the session)"});
     } else try o.line(&.{"lines    counted against the files as they are now"});
     if (m.partial_tail) try o.line(&.{"log      last line incomplete (still being written, or the supervisor died)"});
@@ -858,20 +884,115 @@ comptime {
     }
 }
 
-/// `hostgraph show TX`: header, then the net change of each path over the
-/// session, grouped by class and sorted by path; the same noise rules as
-/// --tree (hidden classes and files unchanged now only with --all,
-/// collapsed classes as one line).
-pub fn show(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Files, st: Style) ![]u8 {
+/// What the summary says that is not in the log's changes (cmd/view.zig).
+pub const More = struct {
+    units: []const []const u8 = &.{},
+    /// Units that changed during the session, not by it.
+    other_units: []const []const u8 = &.{},
+    not_covered: []const []const u8 = &.{},
+    /// Lines the caller prints after it.
+    after: usize = 0,
+};
+
+/// The summary leaves a line of a 24-row terminal for the prompt (D22).
+const summary_rows = 23;
+
+/// The summary's rows after the header. THE INVARIANT: what a decision needs
+/// and is not listed here is counted here, with the option that lists it.
+fn summaryRows(o: *Out, m: *const Model, all: []const Change, more: More) !void {
+    const a = o.a;
+    try o.row("units    ", more.units, 6, "--all");
+    if (o.st.all) try o.row("         ", more.other_units, 0, "") else if (more.other_units.len > 0)
+        try o.line(&.{ if (more.units.len > 0) "         " else "units    ", try std.fmt.allocPrint(a, "{d} other{s} changed, not by the session (--all)", .{ more.other_units.len, plural(more.other_units.len) }) });
+    var keys: std.ArrayList([]const u8) = .empty;
+    var same: usize = 0;
+    for (all) |c| if (c.sysctl_key) |k| {
+        const was = if (c.sysctl_before) |v| try sysctlShow(a, v) else "?";
+        if (c.sysctl_before != null and c.sysctl_end != null and std.mem.eql(u8, c.sysctl_before.?, c.sysctl_end.?)) {
+            same += 1;
+        } else try keys.append(a, try std.fmt.allocPrint(a, "{s} {s} {s} {s}", .{ try safe(a, k), was, o.st.arrow(), if (c.sysctl_end) |v| try sysctlShow(a, v) else "?" }));
+    };
+    try o.row("sysctl   ", keys.items, 6, "--files");
+    if (same > 0) try o.line(&.{ if (keys.items.len > 0) "         " else "sysctl   ", try std.fmt.allocPrint(a, same_value ++ " (--all)", .{ same, plural(same), if (same == 1) "its" else "their" }) });
+    // Network objects: the header has their counts.
+    var mine: std.ArrayList(model.NetChange) = .empty;
+    for (m.net) |c| if (!c.external()) try mine.append(a, c);
+    const net = try netLines(a, mine.items, o.st);
+    const nmax = if (o.st.all) net.len else @min(net.len, 3);
+    for (net[0..nmax]) |l| try o.line(&.{ "         ", try fitMiddle(a, l, o.st.width -| 9, o.st) });
+    if (net.len > nmax) try o.line(&.{ "         ", try std.fmt.allocPrint(a, "+{d} more (--files)", .{net.len - nmax}) });
+    try o.row("not covered by a rollback: ", more.not_covered, 3, "--all");
+    if (m.outside.len > 0) try o.line(&.{ "outside  ", try std.fmt.allocPrint(a, "{d} path{s} changed outside the session, a rollback leaves {s} (--files)", .{ m.outside.len, plural(m.outside.len), if (m.outside.len == 1) "it" else "them" }) });
+}
+
+/// The paths of the summary: at most 10, fewer if the rows do not suffice,
+/// never under 3: those a rollback cannot put back first, then the system
+/// paths that existed before, then new ones; and the count of every class by
+/// top directory.
+fn summaryPaths(out: *Out, m: *const Model, all: []const Change, shown: []const Shown, after: usize) !void {
+    const a = out.a;
+    var counts = Out{ .a = a, .st = out.st };
+    const o = &counts;
+    var first: std.ArrayList(Shown) = .empty;
+    for (shown) |s| if (s.c.sysctl_key == null and (s.class == .system or s.c.uncaptured != null)) try first.append(a, s);
+    std.mem.sort(Shown, first.items, {}, struct {
+        fn rank(s: Shown) u8 {
+            return if (s.c.uncaptured != null) 0 else if (s.c.kind != .created) 1 else 2;
+        }
+        fn lt(_: void, x: Shown, y: Shown) bool {
+            return if (rank(x) != rank(y)) rank(x) < rank(y) else std.mem.order(u8, x.c.path, y.c.path) == .lt;
+        }
+    }.lt);
+    var others: std.ArrayList([]const u8) = .empty;
+    for (class_order) |class| {
+        var dirs: std.StringArrayHashMapUnmanaged(usize) = .empty;
+        var n: usize = 0;
+        var new: usize = 0;
+        for (all) |c| {
+            const p = c.to orelse c.path;
+            if (c.sysctl_key != null or pathclass.classify(p) != class) continue;
+            n += 1;
+            new += @intFromBool(c.kind == .created);
+            const dir = if (class == .app_data) pathclass.appDataDir(p) else topDir(p) orelse "/";
+            (try dirs.getOrPutValue(a, dir, 0)).value_ptr.* += 1;
+        }
+        if (n == 0) continue;
+        var by: std.ArrayList([]const u8) = .empty;
+        for (dirs.keys(), dirs.values()) |d, k| try by.append(a, try std.fmt.allocPrint(a, "{d} in {s}", .{ k, try safe(a, d) }));
+        switch (class) {
+            .system => try o.wrap(try std.fmt.allocPrint(a, "files    {d} new, {d} changed: ", .{ new, n - new }), col9, by.items, ""),
+            .app_data => try o.wrap("app data ", col9, by.items, ", never restored"),
+            else => try others.append(a, if (by.items.len == 1) try std.fmt.allocPrint(a, "{s} {s}", .{ class.name(), by.items[0] }) else try std.fmt.allocPrint(a, "{s} {d} ({s})", .{ class.name(), n, try std.mem.join(a, "; ", by.items) })),
+        }
+    }
+    if (others.items.len > 0) try o.wrap("others   ", col9, others.items, "");
+    const id = m.meta.txid;
+    try o.line(&.{ "hostgraph show ", try safe(a, if (std.mem.findScalarLast(u8, id, '-')) |i| id[i + 1 ..] else id), " --files: every path, --tree: by command, --all: all" });
+    const used = std.mem.count(u8, out.buf.items, "\n") + std.mem.count(u8, o.buf.items, "\n") + after;
+    const max = std.math.clamp(summary_rows -| used, 3, 10);
+    for (first.items[0..@min(max, first.items.len)]) |s| try changeLine(out, try std.mem.concat(a, u8, &.{ "  ", symbol(s.c), "  " }), s, classTag(s.class));
+    try out.buf.appendSlice(a, o.buf.items);
+}
+
+/// `hostgraph show TX`: the header and a summary; with --files (--all) the
+/// net change of each path over the session, grouped by class and sorted by
+/// path; the same noise rules as --tree (hidden classes and files unchanged
+/// now only with --all, collapsed classes as one line).
+pub fn show(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Files, st: Style, more: More) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var o = Out{ .a = a, .st = st };
     const all = try model.changes(m, a, try model.allEvents(m, a));
     try headerLines(&o, m, stat, all, try stepCounts(m, a));
-    try o.line(&.{""});
+    if (st.summary or st.all) try summaryRows(&o, m, all, more);
     var hidden = Hidden{};
     const shown = try prepare(m, a, all, files, st, null, &hidden);
+    if (st.summary and all.len > 0) {
+        try summaryPaths(&o, m, all, shown, more.after);
+        return gpa.dupe(u8, o.buf.items);
+    }
+    try o.line(&.{""});
     if (shown.len == 0 and m.net.len == 0) try o.line(&.{if (all.len == 0) "no changes" else "no changes shown"});
     try sessionNetBlock(&o, m);
     var several = false;
@@ -1425,6 +1546,7 @@ pub fn showJson(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files
     try w.fieldStr("lines_against", "current files");
     try w.fieldBool("log_partial_tail", m.partial_tail);
     try w.fieldInt("log_bad_lines", m.bad_lines);
+    try w.fieldInt("originals_saved", model.originalsSaved(m, try model.changes(m, a, try model.allEvents(m, a))));
     try w.key("checkpoints");
     try w.beginArray();
     for (m.checkpoints) |cp| {
@@ -1756,7 +1878,7 @@ test "show: final events mark files edited after the session" {
     const m = try model.load(std.testing.allocator, model.testing_meta, log);
     defer freeModel(m);
     try std.testing.expectEqual(@as(usize, 2), m.finals.count());
-    const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet, .all = true });
+    const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet, .all = true }, .{});
     defer std.testing.allocator.free(out);
     try expectWidth(out, 80);
     try std.testing.expect(std.mem.find(u8, out, "(edited later: changed after the session)") != null);
@@ -1771,6 +1893,41 @@ test "show: final events mark files edited after the session" {
     try std.testing.expect(std.mem.find(u8, js, "\"changed_since_session\":true,\"lines_against\":\"current file\"") != null);
 }
 
+test "show: the summary counts what it does not list, one count of originals" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "{\"v\":1,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":101,\"ppid\":100,\"chain\":[\"bash\"],\"after\":null,";
+    var log: std.ArrayList(u8) = .empty;
+    for (0..30) |i| try log.print(a, "{s}\"seq\":{d},\"op\":\"write\",\"path\":\"/etc/x/{d}\",\"before\":{{\"kind\":\"file\",\"sha256\":\"00\"}}}}\n", .{ head, i, i });
+    try log.print(a, "{s}\"seq\":30,\"op\":\"uncaptured\",\"for\":\"write\",\"path\":\"/srv/big\",\"reason\":\"too large\",\"before\":{{\"kind\":\"file\"}}}}\n", .{head});
+    try log.print(a, "{s}\"seq\":31,\"op\":\"create\",\"path\":\"/var/lib/mysql/db/t\",\"before\":null}}\n", .{head});
+    try log.print(a, "{s}\"seq\":32,\"op\":\"sysctl\",\"path\":\"/proc/sys/vm/swappiness\",\"key\":\"vm.swappiness\",\"value_before\":\"60\",\"before\":null}}\n", .{head});
+    const m = try model.load(std.testing.allocator, model.testing_meta, log.items);
+    defer freeModel(m);
+    const cs = try model.changes(m, a, try model.allEvents(m, a));
+    try std.testing.expectEqual(@as(usize, 31), model.originalsSaved(m, cs));
+    const notes = [_][]const u8{ "step 1 ran mount", "step 1 ran tc", "step 2 ran tc", "step 3 ran tc" };
+    for ([_]usize{ 0, 2, 5 }) |after| {
+        const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet, .summary = true }, .{ .units = &.{"nginx.service started enabled"}, .other_units = &.{"cron.service"}, .not_covered = &notes, .after = after });
+        defer std.testing.allocator.free(out);
+        try expectWidth(out, 80);
+        try std.testing.expect(std.mem.count(u8, out, "\n") + after <= summary_rows);
+        for ([_][]const u8{
+            "31 originals saved, 1 not saved (--files)\n",
+            "units    nginx.service started enabled\n         1 other changed, not by the session (--all)\n",
+            "sysctl   vm.swappiness 60 ",
+            "not covered by a rollback: step 1 ran mount, step 1 ran tc, step 2 ran tc,\n         +1 more (--all)\n",
+            "\n  !  /srv/big ",
+            "\nfiles    0 new, 31 changed: 30 in /etc, 1 in /srv\n",
+            "\napp data 1 in /var/lib/mysql, never restored\n",
+        }) |want| std.testing.expect(std.mem.find(u8, out, want) != null) catch |e| {
+            std.debug.print("no '{s}' in:\n{s}", .{ want, out });
+            return e;
+        };
+    }
+}
+
 test "show: a record-only file (content not copied)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1782,7 +1939,7 @@ test "show: a record-only file (content not copied)" {
     });
     const m = try model.load(std.testing.allocator, model.testing_meta, log);
     defer freeModel(m);
-    const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet, .all = true });
+    const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet, .all = true }, .{});
     defer std.testing.allocator.free(out);
     try std.testing.expect(std.mem.find(u8, out, "/var/log/pkg.log  changed, 2B → 7B (content not copied)") != null);
     try std.testing.expect(std.mem.find(u8, out, ", edited later") == null);
@@ -1808,7 +1965,7 @@ test "show: golden output" {
     const a = arena.allocator();
     const m = try testModel(a);
     defer freeModel(m);
-    const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet });
+    const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet }, .{});
     defer std.testing.allocator.free(out);
     try expectWidth(out, 80);
     try std.testing.expectEqualStrings(
@@ -1875,7 +2032,7 @@ test "rollback transactions: actions, moves back, labels, the command never cut"
     const m = try model.load(std.testing.allocator, meta, log);
     defer freeModel(m);
     try std.testing.expectEqual(@as(usize, 3), m.actions());
-    const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{});
+    const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{}, .{});
     defer std.testing.allocator.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "changes  2 paths by 3 actions, 1 state saved first\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "  R  /etc/demo/d2 → d  moved back\n") != null);
@@ -1964,9 +2121,9 @@ test "unchanged files, hidden classes, quoted argv, inline process" {
     const ta = try tree(a, m, "finished", files, .{ .all = true });
     try std.testing.expect(std.mem.find(u8, ta, "/etc/x  unchanged now") != null);
     try std.testing.expect(std.mem.find(u8, ta, "/run/p.pid  new, 1 line [runtime]") != null);
-    const s = try show(a, m, "finished", files, .{});
+    const s = try show(a, m, "finished", files, .{}, .{});
     try std.testing.expect(std.mem.find(u8, s, "/etc/x") == null);
-    const sa = try show(a, m, "finished", files, .{ .all = true });
+    const sa = try show(a, m, "finished", files, .{ .all = true }, .{});
     try std.testing.expect(std.mem.find(u8, sa, "  M  /etc/x  unchanged now") != null);
     try std.testing.expect(std.mem.find(u8, sa, "runtime (never restored)\n  +  /run/p.pid") != null);
 }
@@ -2001,7 +2158,7 @@ test "network changes: per step, several steps, outside the session" {
     try t.expect(std.mem.indexOf(u8, out, "network changes outside the session (rollback leaves them):\n  firewall ip filter: changed chain DOCKER\n  firewall ip filter: also changed outside the session by dockerd\n") != null);
     // Both candidate steps show the route.
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, out, "route: added blackhole"));
-    const sh = try show(t.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet });
+    const sh = try show(t.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet }, .{});
     defer t.allocator.free(sh);
     try t.expect(std.mem.indexOf(u8, sh, "network (rolled back with the session)\n") != null);
     try t.expect(std.mem.indexOf(u8, sh, "  route: added blackhole 198.51.100.0/24  (steps 2, 3)\n") != null);

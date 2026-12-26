@@ -108,7 +108,7 @@ PY
 hgns -- sh -c 'echo "hostgraph test: maintenance" > /run/nologin' > "$S/s1.out" 2>&1 || { cat "$S/s1.out"; die "1: session"; }
 TX=$(hg_newtx)
 klass "$TX" /run/nologin || die "1: /run/nologin's events are record-only"
-"$HG_BIN" show "$TX" --state-dir "$STATE" > "$S/show1.out" 2>&1
+"$HG_BIN" show "$TX" --files --state-dir "$STATE" > "$S/show1.out" 2>&1
 awk '/^run-config/ { f = 1; next } /^[^ ]/ { f = 0 } f' "$S/show1.out" | grep -q " /run/nologin " || { cat "$S/show1.out"; die "1: show does not list /run/nologin as run-config"; }
 ! nobody_through || die "1: nobody's login gets through with /run/nologin"
 grep -Eqi "PAM account|nologin" "$D/sshd.log" || { tail -n 20 "$D/sshd.log"; die "1: sshd's log does not say why"; }

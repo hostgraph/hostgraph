@@ -33,7 +33,7 @@ sudo hgr begin                   # a supervised root shell: [hgr 036a79] before 
 apt-get install -y nginx         # work as usual inside it
 sed -i ... /etc/nginx/nginx.conf
 exit
-sudo hostgraph show 036a79       # what changed, by command
+sudo hostgraph show 036a79       # what changed (--tree: by command)
 sudo hostgraph rollback 036a79   # put it all back
 ```
 
@@ -61,7 +61,7 @@ differs afterwards.
 Recording:
 
 - `hostgraph begin` / `hgr begin` starts a supervised shell; each typed command line is a step. `hostgraph trace -- CMD` supervises a single command (a script, a configuration run, ...). `hostgraph checkpoint LABEL` works inside a session.
-- `hostgraph list` and `hostgraph show TX [--tree] [--json]` show every change with the command and the process chain behind it.
+- `hostgraph list` and `hostgraph show TX [--files] [--tree] [--json]` show every change with the command and the process chain behind it.
 - Originals are saved durably before they change (write-ahead). If the supervisor dies, the session's supervised syscalls fail instead of running unrecorded.
 
 Rollback (`hostgraph rollback TX`):
@@ -203,16 +203,50 @@ exit
 ```
 
 ```console
-hostgraph: session 036a79 ended: 5 steps with changes, 11 originals saved.
+hostgraph: session 036a79 ended: 5 steps with changes, 44 originals saved.
 hostgraph: see 'hostgraph show 036a79 --tree'.
 ```
+
+(v0.1.0-alpha.1 says 11: it leaves out the kernel parameters `sysctl
+--system` wrote.)
 
 **3. See what happened.**
 
 ```sh
 hostgraph list
-hostgraph show 036a79            # what changed: packages, files, sysctl keys, network
+hostgraph show last              # the newest session on one screen (or its id)
+hostgraph show 036a79 --files    # every path
 hostgraph show 036a79 --tree     # by step (the command line you typed) -> processes -> changes
+```
+
+`hostgraph show last`, from a newer run of the same session **(next release;
+v0.1.0-alpha.1 prints the list of `--files`)**. What it does not list it
+counts, with the option that lists it:
+
+```console
+session  20261226T180248.813Z-2912ee  shell, finished (exit), status 1
+user     root
+host     ..., Ubuntu 26.04.1 LTS, kernel 7.0.0-38-generic
+command  bash --rcfile …/shellrc -i
+started  2026-12-26 18:02:48 UTC, ran 7.6s
+changes  167 paths in 5 steps, 44 originals saved, 1 checkpoint
+packages 2 installed (nginx 1.28.3-2ubuntu1.16, nginx-common 1.28.3-2ubuntu1.16)
+units    nginx.service failed enabled
+         1 other changed, not by the session (--all)
+sysctl   kernel.core_pattern "|/usr/share/ap…s -c%c -d%d -P%P -u%u -..." → core,
+         net.core.somaxconn 4096 → 65535
+         32 keys written with their current value (--all)
+  M  /var/lib/update-notifier/updates-available  +2 -1 lines
+  +  /etc/default/nginx  new, 10 lines
+  +  /etc/init.d/nginx  new, 196 lines
+  +  /etc/logrotate.d/nginx  new, 18 lines
+  +  /etc/nginx  new
+  +  /etc/nginx/conf.d  new
+  +  /etc/nginx/fastcgi.conf  new, 27 lines
+files    63 new, 2 changed: 34 in /etc, 22 in /usr, 9 in /var
+others   dpkg-db 25 in /var, log 5 in /var, runtime 6 (3 in /var; 3 in /run),
+         cache 32 in /var
+hostgraph show 2912ee --files: every path, --tree: by command, --all: all
 ```
 
 The end of `show --tree`:
@@ -401,7 +435,7 @@ Everything else, limits included: [`try.md`](try.md).
 | `hostgraph checkpoint LABEL` | Inside a session: a numbered checkpoint to roll back to |
 | `hostgraph end` | Inside a shell session: end it (from any process in it) |
 | `hostgraph list [--json]` | Sessions and rollbacks, newest first |
-| `hostgraph show TX [--tree] [--all] [--json]` | What a session changed; `TX` is the full id, the short id or a unique prefix |
+| `hostgraph show TX [--files] [--tree] [--all] [--json]` | What a session changed: a summary, with `--files` every path, with `--tree` by command. `TX` is the full id, the short id, a unique prefix, or, as for `rollback` and `confirm`, `last`: the newest session, never a rollback **(the summary, `--files` and `last`: next release)** |
 | `hostgraph rollback TX [--to N\|LABEL] [--dry-run] [-v] [--skip-conflicts \| --force] [--no-units] [--json]` | Put the host back. Exit 3: conflicts, nothing changed; 4: done with exceptions |
 | `hostgraph rollback TX --script` | Write `TX`'s `rollback.sh` again (e.g. for a session that crashed) |
 | `hostgraph recover [--install-unit]` | Finish interrupted rollbacks (run at boot by the boot units); install these units (and `try`'s) |

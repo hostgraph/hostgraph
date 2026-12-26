@@ -81,7 +81,7 @@ for n in ('sysctl-before.txt', 'sysctl-after.txt'):
     assert '\nvm/swappiness\t' in t, n
     assert '\nkernel/random/uuid\t' not in t, n
 PY
-    "$HG_BIN" show --state-dir "$STATE" "$(basename "$T")" > "$S/show.out"
+    "$HG_BIN" show --files --state-dir "$STATE" "$(basename "$T")" > "$S/show.out"
     grep -qF "sysctl vm.swappiness: $O1 → $V1" "$S/show.out" || { cat "$S/show.out"; die "1: show"; }
     rollback $how
     [ $RC = 0 ] || { cat "$S/rb.out"; die "1 $how: exit $RC"; }

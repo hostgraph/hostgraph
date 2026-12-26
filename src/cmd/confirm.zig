@@ -604,7 +604,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const o = parse(args) orelse {
+    var o = parse(args) orelse {
         sys.stderrPrint("usage:\n{s}", .{usage});
         return EXIT_REFUSED;
     };
@@ -612,6 +612,14 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         var b: [512]u8 = undefined;
         if (control.sessionOf(0, &b)) |tx| return refuse("inside session {s}: confirm from a new SSH login, outside any session", .{control.shortId(tx)});
     }
+    if (o.tx) |t| if (std.mem.eql(u8, t, "last")) {
+        const ids = view.txids(a, o.state_dir) catch return refuse("cannot read {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
+        o.tx = switch (view.resolve(a, o.state_dir, ids, t) catch return EXIT_ERROR) {
+            .one => |x| x,
+            .none, .unreadable => |why| return refuse("{s}", .{why}),
+            .many => unreachable,
+        };
+    };
     const txid = switch (findMarker(a, o.tx)) {
         .one => |t| t,
         .none => return refuse("nothing is waiting for confirmation", .{}),

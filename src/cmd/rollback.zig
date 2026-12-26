@@ -57,7 +57,7 @@ const Value = model.Value;
 
 pub const usage_rollback =
     \\  hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts | --force] [--no-units] [--json]
-    \\                                 undo a transaction (TX: id, short id, prefix),
+    \\                                 undo a transaction (TX: id, prefix, 'last'),
     \\                                 or only back to checkpoint N;
     \\                                 -v and --dry-run print every step;
     \\                                 --no-units: no unit is stopped, started,
@@ -1816,9 +1816,9 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         const why = own.errnoText(a);
         return lost(gpa, a, o, envp, o.tx.?, .{ .path = std.fmt.allocPrint(a, "{s}/tx", .{o.state_dir}) catch return EXIT_ERROR, .why = why });
     };
-    const id = switch (view.resolve(a, ids, o.tx.?) catch return EXIT_ERROR) {
+    const id = switch (view.resolve(a, o.state_dir, ids, o.tx.?) catch return EXIT_ERROR) {
         .one => |x| x,
-        .none => return refuse("no transaction {s} in {s}", .{ o.tx.?, o.state_dir }),
+        .none, .unreadable => |why| return refuse("{s}", .{why}),
         .many => |xs| return refuse("{s} is ambiguous ({d} transactions match)", .{ o.tx.?, xs.len }),
     };
     o.ran.?.id.set(id);

@@ -51,7 +51,7 @@ nshg -- sh -c "
 wait $helper
 [ -e "$S/done" ] || die "the outside change did not happen"
 nsrun "$HG_BIN" show --state-dir "$STATE" "$(basename "$(txdir)")" --tree > "$S/tree.txt"
-nsrun "$HG_BIN" show --state-dir "$STATE" "$(basename "$(txdir)")" > "$S/show.txt"
+nsrun "$HG_BIN" show --files --state-dir "$STATE" "$(basename "$(txdir)")" > "$S/show.txt"
 cat "$S/tree.txt"
 
 pycheck <<'PY'

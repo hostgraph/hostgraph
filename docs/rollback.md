@@ -18,7 +18,8 @@ hostgraph recover [--boot | --late] [--install-unit]
 sh <state dir>/tx/TX/rollback.sh [--to N|LABEL] [--dry-run] [--skip-conflicts | --force] [--no-units]
 ```
 
-TX is a full txid, the short id `hostgraph list` shows, or a unique
+TX is `last` (the newest session, never a rollback), a full txid, the
+short id `hostgraph list` shows, or a unique
 prefix. `--dry-run` prints the plan with what the check against the host
 found, changes nothing and creates no transaction; `-v` prints every step
 of a real run (by default only conflicts, skipped and failed steps).

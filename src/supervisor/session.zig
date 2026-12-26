@@ -28,6 +28,7 @@
 pub const ROLLBACK_DATA = 2;
 
 const std = @import("std");
+const view = @import("../cmd/view.zig");
 const sys = @import("../linux/sys.zig");
 const filter = @import("filter.zig");
 const Procs = @import("procs.zig").Procs;
@@ -1108,12 +1109,12 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         const reason = meta.end_reason.?;
         const plain = std.mem.eql(u8, reason, "exit");
         const nsteps = handler.changed_steps.count();
-        const norig = stats.captured_files;
-        sys.stderrPrint("hostgraph: session {s} ended{s}{s}{s}: {d} step{s} with changes, {d} original{s} saved.\n" ++
+        var nb: [64]u8 = undefined;
+        const orig = if (view.originalsSaved(gpa, opts.state_dir, tx.id)) |n| sys.bufPrintZ(&nb, ", {d} original{s} saved", .{ n, if (n == 1) "" else "s" }) else "";
+        sys.stderrPrint("hostgraph: session {s} ended{s}{s}{s}: {d} step{s} with changes{s}.\n" ++
             "hostgraph: see 'hostgraph show {s} --tree'.\n", .{
             short_id, if (plain) "" else " (",      if (plain) "" else reason, if (plain) "" else ")",
-            nsteps,   if (nsteps == 1) "" else "s", norig,                     if (norig == 1) "" else "s",
-            short_id,
+            nsteps,   if (nsteps == 1) "" else "s", orig,                      short_id,
         });
     }
     sys.close(evfd);

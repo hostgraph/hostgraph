@@ -943,7 +943,7 @@ hostgraph end                    # inside a shell session: end it (from any proc
 hostgraph try --confirm DUR [trace options] [--idle DUR] [--max-duration DUR] [--no-keepalive] [--check CMD]... [--checks ssh,units|none] [--check-failures N] [-- CMD...]   # rolled back unless confirmed (docs/try.md)
 hostgraph confirm [TX] [--wait|--end] [--from-any]   # from a new SSH login: keep what a `try` changed; exit 2: refused
 hostgraph list [--json]          # transactions, newest first (--state-dir DIR, default /var/lib/hostgraph)
-hostgraph show TX [--tree] [--all] [--json]   # TX: full txid, short id, or a unique prefix
+hostgraph show TX [--files] [--tree] [--all] [--json]   # a summary; --files: every path; TX: full txid, short id, a unique prefix, or `last` (the newest session)
 hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts|--force] [--no-units] [--json]   # exit 3: conflicts, nothing changed (leftover processes stopped only if the conflict showed after their stop); 4: with exceptions
 hostgraph rollback TX --script   # (re)write TX's rollback.sh and rollback-to-N.sh, e.g. for a crashed session
 hostgraph rollback TX --unattended expired|check-failed|boot [--dry-run] [--json]   # what the watcher and boot unit run (D17): access objects forced, not for people; exit 5: deferred (another rollback running), retried

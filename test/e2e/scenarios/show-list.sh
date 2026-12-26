@@ -87,7 +87,7 @@ assert "user" in hg("show", tr1).decode().splitlines()[1]
 
 # Every view of every transaction fits and escapes, in UTF-8 and in ASCII.
 for t in ids:
-    for args in (["show", t], ["show", t, "--tree"], ["show", t, "--tree", "--all"]):
+    for args in (["show", t], ["show", t, "--files"], ["show", t, "--all"], ["show", t, "--tree"], ["show", t, "--tree", "--all"]):
         check_text(hg(*args), args)
         a = hg(*args, lang="C"); check_text(a, args)
         assert all(c < 0x80 for c in a), (args, a)
@@ -103,7 +103,7 @@ assert lock["class"] == "runtime" and lock["hidden_by_default"], lock
 assert same["class"] == "system" and same["unchanged_now"] and same["hidden_by_default"], same
 assert paths[f"{E}/hosts"]["class"] == "system" and not paths[f"{E}/hosts"]["hidden_by_default"]
 # Hidden in flat show and the tree, counted in the footer; --all shows them.
-for args in (["show", tr1], ["show", tr1, "--tree"]):
+for args in (["show", tr1, "--files"], ["show", tr1, "--tree"]):
     txt = hg(*args).decode()
     assert f"{E}/app.lock" not in txt and f"{E}/same" not in txt, (args, txt)
     assert "1 runtime" in txt and "1 unchanged now" in txt, (args, txt)
@@ -130,7 +130,7 @@ seds = [e for e in ev if e["op"] == "exec" and e["argv"][0] == "sed"]
 assert seds and all(e["ppid"] == root for e in seds), seds
 
 # Trace 2: hostile names are escaped in text and exact in JSON.
-txt = hg("show", tr2).decode()
+txt = hg("show", tr2, "--files").decode()
 assert "\\x1b[31mred" in txt and "bad\\xff" in txt, txt
 j = json.loads(hg("show", tr2, "--json"))
 names = {os.fsencode(p["path"]) for p in j["paths"]}

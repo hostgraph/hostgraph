@@ -806,6 +806,23 @@ pub fn fateAfter(m: *const Model, path: []const u8, seq: u64, step: u32) ?Fate {
 }
 
 /// Indexes of every event (whole-session scope).
+/// Whether the original of a changed path or kernel parameter is saved: the
+/// one rule (docs/events.md -> Originals saved).
+pub fn originalSaved(m: *const Model, c: Change) bool {
+    if (c.uncaptured != null or c.kind == .created or c.kind == .denied) return false;
+    if (c.sysctl_key != null) return c.sysctl_before != null;
+    const o = m.original(c.path) orelse return false;
+    return o.before.isObject() and !o.record_only;
+}
+
+/// How many of a session's net changes have their original saved: the count
+/// of the session's end line, `show` and `show --json`.
+pub fn originalsSaved(m: *const Model, cs: []const Change) usize {
+    var n: usize = 0;
+    for (cs) |c| n += @intFromBool(originalSaved(m, c));
+    return n;
+}
+
 pub fn allEvents(m: *const Model, a: std.mem.Allocator) ![]u32 {
     const out = try a.alloc(u32, m.events.len);
     for (out, 0..) |*x, i| x.* = @intCast(i);

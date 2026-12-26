@@ -147,7 +147,7 @@ Step 8).
 
 ## Confirmation
 
-`hostgraph confirm TX` is accepted from **a new SSH login that came from
+`hostgraph confirm TX` (`last`: the newest session) is accepted from **a new SSH login that came from
 outside, made after the last change**. That login is the proof that the host
 can still be reached. The host cannot test that itself: a connection to its
 own address goes over the loopback and never meets the firewall, and a

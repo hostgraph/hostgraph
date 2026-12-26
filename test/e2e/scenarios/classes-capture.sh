@@ -100,7 +100,7 @@ PY
 # show: the record-only paths are listed as before (hidden classes in
 # the footer, shown with --all), with sizes instead of line counts, never
 # "edited later", and not counted as saved originals.
-"$HG_BIN" show --state-dir "$STATE" "$TX" > "$S/show" || die "show"
+"$HG_BIN" show --files --state-dir "$STATE" "$TX" > "$S/show" || die "show"
 cat "$S/show"
 grep -q "^changes  15 paths in 6 steps, 4 originals saved, 1 not saved" "$S/show" || die "show: header"
 grep -q "1 runtime, 1 shell-history, 7 cache" "$S/show" || die "show: footer"

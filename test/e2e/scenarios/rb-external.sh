@@ -91,7 +91,7 @@ has_ext "^modified 0 external $E/outside.conf | no daemon client" "outside write
 [ -d "$(txdir)/risk" ] && [ -s "$(txdir)/risk/0.manifest.jsonl" ] || die "no risk-zone manifest"
 [ ! -e "$(txdir)/risk/0.tar" ] || die "the pre-copy's tar is still there after the session ended"
 python3 -c "import json,sys; m=json.load(open(sys.argv[1])); z=m['risk_zone'][0]; assert z['zone']=='/etc' and z['files']>0, z" "$(txdir)/meta.json" || die "meta.json risk_zone"
-"$HG_BIN" show --state-dir "$STATE" "$TX" > "$S/show.out" 2>&1 || { cat "$S/show.out"; die "show failed"; }
+"$HG_BIN" show --files --state-dir "$STATE" "$TX" > "$S/show.out" 2>&1 || { cat "$S/show.out"; die "show failed"; }
 grep -qF "changed outside the session (rollback leaves them)" "$S/show.out" || { cat "$S/show.out"; die "show: no outside block"; }
 grep -qF "$E/outside.conf" "$S/show.out" || { cat "$S/show.out"; die "show: outside.conf not listed"; }
 rc=0

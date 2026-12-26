@@ -1380,6 +1380,7 @@ use the same escaping as the log (`\udc80`–`\udcff` for non-UTF-8 bytes).
 | `meta` | `meta.json` as is |
 | `checkpoints` | `n`, `label`, `seq`, `ts`, `step` |
 | `steps` | per step: `step`, `label` (the typed line, `(line not in history)`, or the argv of the step's top process), `typed`, `line` (typed steps), `first_seq`, `duration_ms`, `ended`, `processes` (`pid`, `ppid`, `name`, `argv`, `daemon_client`; Hostgraph's own processes left out), `changes` (net within the step) |
+| `originals_saved` | how many of `paths` have `original_saved` (below, Originals saved) |
 | `paths` | net changes over the whole session |
 | `network` | the `netstate` events: `object`, `source`, `change`, `by`, `steps`, `outside` |
 
@@ -1419,6 +1420,30 @@ name, else login uid, else `SUDO_USER`, else the effective user),
 `summary.steps`, else the highest `rb_step` + 1 so far; the text table's
 STEPS column shows it), `paths_changed`, `command` (a rollback:
 `rollback <short id>[ --to N]`), `start`, `end`, newest first.
+
+**Originals saved.** One count, one function (`originalsSaved` in
+`src/view/model.zig`), wherever it is shown: a shell session's end line, the
+`changes` row of `show`, `originals_saved` here. It counts the session's net
+changes (`paths`) whose original a rollback has: of a file, directory or link
+the state before the session, with its content unless the path is record-only;
+of a kernel parameter its value before. Not counted: what the session created
+(there is none), what was not saved (`uncaptured`), a record-only path, a
+denied call, a path that is in the end as if never touched (a temp file). The
+end line leaves the count out if the log is over 64 MiB or cannot be read.
+
+**The summary** (`show TX` without an option) counts what it does not list.
+Nothing a decision needs is only in another view: units, packages, kernel
+parameters, network objects, what a rollback does not cover (`not covered by
+a rollback`, as its dry run says), changes outside the session, originals not
+saved, application data and the counts per class and top directory each have
+their row, and what is cut has its count and the option that lists it. The
+units are those a rollback of the session would act on (`systemd.plan`, from
+the two snapshots); a crashed or running session has no end snapshot, and the
+row says so. The paths come last: what a rollback cannot put back, then
+`system` paths that existed before, then new ones, 10 of them, fewer (never
+under 3) when the rest needs the rows of a 24-row terminal. A kernel
+parameter written with the value it had is counted, here and with `--files`;
+`--all` and `--tree` list it.
 
 In a rollback transaction's log a move back is a `rename` without a
 `before` (no state is saved for a move): a `rename`'s source with no

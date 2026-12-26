@@ -92,6 +92,9 @@ except for those same objects, which get the full state with the hash.
 
 ## In `show`
 
+- Without an option `show` counts the paths per class and top directory
+  (`docs/events.md` -> Derived views); the lines below are those of
+  `--files` and `--tree`.
 - Hidden classes, and files whose current content equals the original
   ("unchanged now"), are left out unless `--all`; a footer counts what was
   left out per class.

@@ -52,7 +52,7 @@ for name, op in (('a', 'write'), ('made', 'write'), ('b', 'unlink'), ('c', 'chmo
 assert [e for e in tx.events if e['op'] == 'exec' and e.get('path') == M + '/./run' or e['op'] == 'exec' and e.get('path') is None and e.get('argv_truncated')], 'the exec on the mount'
 assert not [e for e in tx.events if e['op'] == 'denied']
 PY
-"$HG_BIN" show --state-dir "$STATE" "$(basename "$(txdir)")" > "$S/show" || die "show"
+"$HG_BIN" show --files --state-dir "$STATE" "$(basename "$(txdir)")" > "$S/show" || die "show"
 grep -q "mnt/a" "$S/show" || { cat "$S/show"; die "show does not name the file"; }
 rc=0; rb "$(basename "$(txdir)")" > "$S/rb.out" 2>&1 || rc=$?
 cat "$S/rb.out"

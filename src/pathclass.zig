@@ -81,6 +81,12 @@ pub fn policy(c: Class) Policy {
     };
 }
 
+/// The directory of `app_data_dirs` that `p` is in (or `p`).
+pub fn appDataDir(p: []const u8) []const u8 {
+    for (app_data_dirs) |d| if (std.mem.startsWith(u8, p, d) and (p.len == d.len or p[d.len] == '/')) return d;
+    return p;
+}
+
 /// Record-only classes (phase 2 step 9): never restored, so capture records
 /// their events (metadata, identity) without copying content.
 pub fn recordOnly(c: Class) bool {

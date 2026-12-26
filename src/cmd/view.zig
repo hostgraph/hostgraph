@@ -11,11 +11,13 @@ const Value = @import("../view/jsonread.zig").Value;
 const render = @import("../view/render.zig");
 const diff = @import("../view/diff.zig");
 const tz = @import("../view/tz.zig");
+const systemd = @import("../units/systemd.zig");
+const rbmodel = @import("../rollback/model.zig");
 
 pub const usage_view =
     \\  hostgraph list [--state-dir DIR] [--json]
-    \\  hostgraph show TX [--state-dir DIR] [--tree] [--all] [--json]
-    \\                                 TX: full txid, short id, or a unique prefix
+    \\  hostgraph show TX [--state-dir DIR] [--files] [--tree] [--all] [--json]
+    \\                                 TX: full txid, short id, a unique prefix, or 'last'
     \\
 ;
 
@@ -247,10 +249,23 @@ fn shortOf(id: []const u8) []const u8 {
     return if (std.mem.findScalarLast(u8, id, '-')) |i| id[i + 1 ..] else id;
 }
 
-pub const Resolved = union(enum) { one: []const u8, none, many: []const []const u8 };
+/// `none`, `unreadable`: what to tell.
+pub const Resolved = union(enum) { one: []const u8, none: []const u8, many: []const []const u8, unreadable: []const u8 };
 
-/// Full txid, short id, or a unique prefix of either.
-pub fn resolve(gpa: std.mem.Allocator, ids: []const []const u8, arg: []const u8) !Resolved {
+/// The transaction a person names (`ids`: `txids`, newest first): a full
+/// txid, a short id, a unique prefix of either, or `last`: the newest
+/// session, never a rollback. One that cannot be read may be it: no older
+/// one is taken for it.
+pub fn resolve(gpa: std.mem.Allocator, state_dir: []const u8, ids: []const []const u8, arg: []const u8) !Resolved {
+    if (std.mem.eql(u8, arg, "last")) {
+        for (ids) |id| {
+            const p = try std.fmt.allocPrint(gpa, "{s}/tx/{s}/meta.json", .{ state_dir, id });
+            const mt = model.parseMeta(gpa, readAll(gpa, p, 64 << 20) catch "") catch return error.OutOfMemory;
+            if (!mt.raw.isObject()) return .{ .unreadable = try std.fmt.allocPrint(gpa, "which session is the last one is not known: {s} cannot be read; name it by its id (hostgraph list)", .{p}) };
+            if (!std.mem.eql(u8, mt.kind, "rollback")) return .{ .one = id };
+        }
+        return .{ .none = try std.fmt.allocPrint(gpa, "no session in {s}/tx", .{state_dir}) };
+    }
     for (ids) |id| if (std.mem.eql(u8, id, arg)) return .{ .one = id };
     var hits: std.ArrayList([]const u8) = .empty;
     for (ids) |id| if (std.mem.eql(u8, shortOf(id), arg)) try hits.append(gpa, id);
@@ -260,7 +275,7 @@ pub fn resolve(gpa: std.mem.Allocator, ids: []const []const u8, arg: []const u8)
         }
     }
     return switch (hits.items.len) {
-        0 => .none,
+        0 => .{ .none = try std.fmt.allocPrint(gpa, "no transaction matches '{s}' in {s}/tx", .{ arg, state_dir }) },
         1 => .{ .one = hits.items[0] },
         else => .{ .many = hits.items },
     };
@@ -449,6 +464,7 @@ const Opts = struct {
     json: bool = false,
     tree: bool = false,
     all: bool = false,
+    files: bool = false,
     tx: ?[]const u8 = null,
 };
 
@@ -463,6 +479,8 @@ fn parse(args: []const [*:0]const u8, allow_tx: bool) ?Opts {
             o.tree = true;
         } else if (std.mem.eql(u8, a, "--all") and allow_tx) {
             o.all = true;
+        } else if (std.mem.eql(u8, a, "--files") and allow_tx) {
+            o.files = true;
         } else if (std.mem.eql(u8, a, "--state-dir")) {
             i += 1;
             if (i >= args.len) return null;
@@ -573,6 +591,75 @@ fn rollbackState(a: std.mem.Allocator, st: []const u8, raw: Value) []const u8 {
     return std.fmt.allocPrint(a, "rollback{s} interrupted", .{to}) catch "rollback interrupted";
 }
 
+/// What the session did to units, judged as its rollback judges it
+/// (systemd.plan), and what is not covered by one (rollback/model.zig).
+fn moreOf(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8) !render.More {
+    var out = render.More{};
+    const read = struct {
+        fn f(al: std.mem.Allocator, dir: []const u8, name: []const u8) ![]const u8 {
+            return readAll(al, try std.fmt.allocPrint(al, "{s}/{s}", .{ dir, name }), 1 << 32) catch "";
+        }
+    }.f;
+    // `not known` is a row too: a missing one would say "nothing".
+    if (!m.isRollback()) if (rbmodel.load(a, try read(a, txdir, "meta.json"), try read(a, txdir, "events.jsonl"))) |rm| {
+        var notes: std.ArrayList([]const u8) = .empty;
+        for (rm.notes.items) |n| if (n.kind == .not_covered) {
+            const at = if (n.path) |p| try std.fmt.allocPrint(a, " ({s})", .{p}) else "";
+            const text = if (std.mem.startsWith(u8, n.text, "ran ")) n.text[0 .. std.mem.findScalar(u8, n.text, ':') orelse n.text.len] else n.text;
+            try notes.append(a, try render.safe(a, try std.fmt.allocPrint(a, "step {d} {s}{s}", .{ n.step, text, at })));
+        };
+        out.not_covered = notes.items;
+    } else |e| {
+        out.not_covered = try a.dupe([]const u8, &.{try std.fmt.allocPrint(a, "not known ({s})", .{@errorName(e)})});
+    };
+    var snaps: [2]systemd.Snapshot = undefined;
+    for (&snaps, [_][]const u8{ "before", "after" }, [_][]const u8{ "start", "end" }) |*s, tag, when|
+        s.* = systemd.parse(a, try read(a, txdir, try std.fmt.allocPrint(a, "systemd-{s}.txt", .{tag}))) catch {
+            out.units = try a.dupe([]const u8, &.{try std.fmt.allocPrint(a, "not known: no snapshot of the session's {s}", .{when})});
+            return out;
+        };
+    const before, const after = snaps;
+    var named: std.StringHashMapUnmanaged(void) = .empty;
+    var files: std.StringHashMapUnmanaged(void) = .empty;
+    const none: std.StringHashMapUnmanaged(void) = .empty;
+    for (m.events) |*e| {
+        if (e.op == .exec) try systemd.namedUnits(a, try Value.strings(e.raw.get("argv"), a), &named);
+        for ([_]?[]const u8{ e.path, e.to }) |x| if (x) |p| if (systemd.unitOfPath(p)) |u| try files.put(a, u, {});
+    }
+    const p = try systemd.plan(a, .{ .before = before, .end = after, .named = &named, .files = &files, .removed = &none, .covered = &none, .reload = false, .same_boot = true }, after);
+    var units: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+    for ([_][]const systemd.Action{ p.stop, p.start, p.disable, p.enablement }) |xs| for (xs) |x| {
+        const word = if (after.failed(x.unit) and (x.kind == .stop or x.kind == .start)) "failed" else switch (x.kind) {
+            .stop => "started",
+            .start => "stopped",
+            .disable => "enabled",
+            .enable => if (std.mem.startsWith(u8, x.reason, "its")) "links changed" else "disabled",
+            .mask => "unmasked",
+            .unmask => "masked",
+            else => continue,
+        };
+        const g = try units.getOrPut(a, x.unit);
+        g.value_ptr.* = try std.fmt.allocPrint(a, "{s} {s}", .{ if (g.found_existing) g.value_ptr.* else x.unit, word });
+    };
+    out.units = units.values();
+    const others = try a.alloc([]const u8, p.left.len);
+    for (p.left, others) |l, *s| s.* = try std.fmt.allocPrint(a, "{s} {s}, not by it", .{ l.unit, l.what });
+    out.other_units = others;
+    return out;
+}
+
+/// The originals a finished session saved, for its end line; null: its log
+/// is too large to read once more now, or cannot be read.
+pub fn originalsSaved(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) ?usize {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const evs = readAll(a, std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ state_dir, id }) catch return null, 64 << 20) catch return null;
+    const m = model.load(gpa, "{}", evs) catch return null;
+    defer freeTx(gpa, m);
+    return model.originalsSaved(m, model.changes(m, a, model.allEvents(m, a) catch return null) catch return null);
+}
+
 pub fn show(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) u8 {
     const o = parse(args, true) orelse return fail(2, "usage:\n" ++ usage_view, .{});
     const arg = o.tx orelse return fail(2, "usage:\n" ++ usage_view, .{});
@@ -580,9 +667,9 @@ pub fn show(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
     defer arena.deinit();
     const a = arena.allocator();
     const ids = txids(a, o.state_dir) catch return fail(1, "cannot read {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
-    const id = switch (resolve(a, ids, arg) catch return 1) {
+    const id = switch (resolve(a, o.state_dir, ids, arg) catch return 1) {
         .one => |x| x,
-        .none => return fail(1, "no transaction matches '{s}' in {s}/tx", .{ arg, o.state_dir }),
+        .none, .unreadable => |why| return fail(1, "{s}", .{why}),
         .many => |xs| {
             sys.stderrPrint("hostgraph: '{s}' matches {d} transactions:\n", .{ arg, xs.len });
             for (xs) |x| sys.stderrPrint("  {s}\n", .{x});
@@ -594,13 +681,9 @@ pub fn show(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
     var ctx = FileCtx{ .gpa = a, .txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, id }) catch return 1 };
     const files = render.Files{ .ctx = &ctx, .current = currentFile, .blob = undoBlob };
     const st = render.status(m, supervisorAlive(m));
-    const out = (if (o.json)
-        render.showJson(a, m, st, files)
-    else if (o.tree)
-        render.tree(a, m, st, files, style(a, envp, o.all))
-    else
-        render.show(a, m, st, files, style(a, envp, o.all))) catch return fail(1, "out of memory", .{});
-    sys.writeAll(1, out) catch {};
+    var sty = style(a, envp, o.all);
+    sty.summary = !o.files and !o.tree and !o.all;
+    var after: std.ArrayList(u8) = .empty;
     if (!o.json) {
         // Rollbacks of this transaction, newest first.
         for (ids) |x| {
@@ -609,11 +692,21 @@ pub fn show(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
             defer freeTx(gpa, rm);
             const target = rollbackOf(rm) orelse continue;
             if (!std.mem.eql(u8, target, id)) continue;
-            const line = std.fmt.allocPrint(a, "{s} by {s} (hostgraph show {s})\n", .{ rollbackState(a, render.status(rm, supervisorAlive(rm)), rm.meta.raw), x, shortOf(x) }) catch break;
-            sys.writeAll(1, line) catch {};
+            after.print(a, "{s} by {s} (hostgraph show {s})\n", .{ rollbackState(a, render.status(rm, supervisorAlive(rm)), rm.meta.raw), x, shortOf(x) }) catch break;
         }
-        if (tryState(a, o.state_dir, id)) |ts| sys.writeAll(1, std.fmt.allocPrint(a, "{s}\n", .{ts.line}) catch "") catch {};
+        if (tryState(a, o.state_dir, id)) |ts| after.print(a, "{s}\n", .{ts.line}) catch {};
     }
+    var more = render.More{};
+    if (sty.summary or o.all and !o.tree and !o.json) more = moreOf(a, m, ctx.txdir) catch return fail(1, "out of memory", .{});
+    more.after = std.mem.count(u8, after.items, "\n");
+    const out = (if (o.json)
+        render.showJson(a, m, st, files)
+    else if (o.tree)
+        render.tree(a, m, st, files, sty)
+    else
+        render.show(a, m, st, files, sty, more)) catch return fail(1, "out of memory", .{});
+    sys.writeAll(1, out) catch {};
+    sys.writeAll(1, after.items) catch {};
     return 0;
 }
 
@@ -622,11 +715,14 @@ test resolve {
     defer arena.deinit();
     const a = arena.allocator();
     const ids = [_][]const u8{ "20261209T101512.031Z-a1b2c3", "20261209T094401.778Z-0f9e1d", "20261208T093012.002Z-a1ff01" };
-    try std.testing.expectEqualStrings(ids[1], (try resolve(a, &ids, "0f9e1d")).one);
-    try std.testing.expectEqualStrings(ids[1], (try resolve(a, &ids, ids[1])).one);
-    try std.testing.expectEqualStrings(ids[2], (try resolve(a, &ids, "20261208")).one);
-    try std.testing.expectEqualStrings(ids[0], (try resolve(a, &ids, "a1b")).one);
-    const many = try resolve(a, &ids, "a1");
+    try std.testing.expectEqualStrings(ids[1], (try resolve(a, "/x", &ids, "0f9e1d")).one);
+    try std.testing.expectEqualStrings(ids[1], (try resolve(a, "/x", &ids, ids[1])).one);
+    try std.testing.expectEqualStrings(ids[2], (try resolve(a, "/x", &ids, "20261208")).one);
+    try std.testing.expectEqualStrings(ids[0], (try resolve(a, "/x", &ids, "a1b")).one);
+    const many = try resolve(a, "/x", &ids, "a1");
     try std.testing.expectEqual(@as(usize, 2), many.many.len);
-    try std.testing.expect(try resolve(a, &ids, "zz") == .none);
+    try std.testing.expect(try resolve(a, "/x", &ids, "zz") == .none);
+    // `last`: none there; the newest cannot be read: no older one instead.
+    try std.testing.expect(try resolve(a, "/x", &.{}, "last") == .none);
+    try std.testing.expect(try resolve(a, "/nonexistent", &ids, "last") == .unreadable);
 }
