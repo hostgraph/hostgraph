@@ -6,7 +6,9 @@
 # it, the package and everything else as before (fingerprint.sh). The rollback
 # stops the server, so the data is compared after that stop: by name with what a
 # stop and a start without a rollback leave, and by the rows in the table's own file
-# (written out at that stop).
+# (written out at that stop). The rollback's file steps start only when the
+# server is down (docs/rollback.md -> Units, item 1; for PostgreSQL also by
+# time, pgwatch.py), and no unit is failed after it that was not before.
 # Then the script removes the data it made. Changes the host (test machines
 # only).
 #
@@ -43,6 +45,8 @@ rm -rf "$W"; mkdir -p "$W"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq > "$W/update.out" 2>&1 || { tail -n 5 "$W/update.out"; die "apt-get update failed"; }
 apt-get install -y -q --download-only $PKG > "$W/download.out" 2>&1 || { tail -n 5 "$W/download.out"; die "the download failed"; }
+failed_units() { systemctl list-units --all --failed --plain --no-legend --full | awk '{print $1}' | LC_ALL=C sort; }
+failed_units > "$W/failed-before"
 "$E2E/fingerprint.sh" > "$W/before.fp"
 dpkg-query -W -f '${Package}\n' | LC_ALL=C sort > "$W/pkgs"
 profiles > "$W/profiles"
@@ -72,8 +76,17 @@ files > "$W/data-started"
 LC_ALL=C comm -12 "$W/data-stopped" "$W/data-started" > "$W/data-before"
 echo "(its own stop removes: $(LC_ALL=C comm -23 "$W/data-running" "$W/data-stopped" | sed 's/ .*//; s/.*\///' | tr '\n' ' '); its start: $(LC_ALL=C comm -23 "$W/data-stopped" "$W/data-started" | sed 's/ .*//; s/.*\/main\///' | tr '\n' ' '))"
 echo "# $PKG $(dpkg-query -W -f '${Version}' $PKG) in $(echo $DIR): $(wc -l < "$W/data-before") paths; hostgraph rollback ${TX##*-}"
-rc=0
+rc=0 watch=
+if [ $PKG = postgresql ]; then
+    PGLOG=$(ls /var/log/postgresql/*.log)
+    python3 "$HERE/pgwatch.py" watch "$W/watch" postgres &
+    watch=$!
+    sleep 0.3
+fi
 "$HG" rollback "${TX##*-}" > "$W/rollback.out" 2>&1 || rc=$?
+[ -z "$watch" ] || { kill $watch; wait $watch; }
+failed_units > "$W/failed-after"
+echo "failed units before the session: $(paste -sd ' ' "$W/failed-before" | grep . || echo none); after the rollback: $(paste -sd ' ' "$W/failed-after" | grep . || echo none)"
 grep -E '^units: stopped|app-data, never restored|^packages: |CONFLICT|SKIPPED|^stopped before|^rolled back' "$W/rollback.out" | cut -c1-220 | head -n 12
 files > "$W/data-after" 2> /dev/null
 LC_ALL=C comm -23 "$W/data-before" "$W/data-after" > "$W/missing"
@@ -81,11 +94,14 @@ echo "after it: $(wc -l < "$W/data-after") paths, $(wc -l < "$W/missing") of tho
 head -n 5 "$W/missing"
 rows=$(grep -aoE "$ROW-[0-9]{4}#" "$TABLE" 2> /dev/null | sort -u | wc -l)
 echo "rows found in the table's file $TABLE: $rows of 1000"
+[ -z "$watch" ] || python3 "$HERE/pgwatch.py" order "$W/watch" "$TXD/$(ls "$TXD" | LC_ALL=C sort | tail -n 1)" "$PGLOG" || BAD="files went while the server ran, or it was not stopped by its own command"
+cmp -s "$W/failed-before" "$W/failed-after" || BAD="${BAD:-}${BAD:+; }a failed unit is left"
 [ $rc = 0 ] || die "rollback: exit $rc"
 [ ! -s "$W/missing" ] || die "files of the database are missing"
 [ "$rows" = 1000 ] || die "rows are missing"
 timeout 60 systemctl is-system-running --wait > /dev/null 2>&1 || true
 dpkg-query -W -f '${db:Status-Status}' $PKG 2> /dev/null | grep -q . && die "$PKG is still known to dpkg"
+[ -z "${BAD:-}" ] || die "$BAD"
 cleanup
 "$E2E/fingerprint.sh" > "$W/after.fp"
 diff -u "$W/before.fp" "$W/after.fp" > "$W/fp.diff" || { head -n 30 "$W/fp.diff"; die "the machine is not as before"; }

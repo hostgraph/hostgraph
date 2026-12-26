@@ -6,7 +6,7 @@
 #   test/e2e/run.sh NAME...      selected scenarios (file names without .sh)
 #
 # Exit 0 only if every scenario passed or was skipped (exit 77, feature not in
-# this kernel), left no process, and the host fingerprint is unchanged.
+# this kernel), left no process and no failed unit, and the host fingerprint is unchanged.
 set -u
 E2E=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$E2E/../.." && pwd)
@@ -72,6 +72,11 @@ case $hu_before in *unreadable*) echo "run.sh: cannot read the host's ssh units:
 PROCS=$LOGS/procs-before.txt
 python3 "$E2E/procleft.py" take "$PROCS" && cp "$PROCS" "$PROCS.start" || { echo "run.sh: cannot list the processes" >&2; exit 2; }
 
+# The failed units before the first scenario: a new one after a scenario
+# fails it by name. One that makes a failed unit on purpose resets it itself.
+units_failed() { systemctl list-units --all --failed --plain --no-legend --full 2> /dev/null | awk '{print $1}' | LC_ALL=C sort; }
+uf_before=$(units_failed)
+
 pass=0; fail=0; skip=0; failed=()
 for s in "${scenarios[@]}"; do
     f="$E2E/scenarios/$s.sh"
@@ -99,6 +104,14 @@ for s in "${scenarios[@]}"; do
           echo "$pl"; } >> "$LOGS/$s.log"
         rc="processes left, own exit $rc"
     fi
+    uf_after=$(units_failed)
+    uf_new=$(LC_ALL=C comm -13 <(echo "$uf_before") <(echo "$uf_after"))
+    if [ -n "$uf_new" ]; then
+        { echo "FAIL: units failed since this scenario began (systemctl list-units --failed); its own exit code: $rc"
+          echo "$uf_new"; } >> "$LOGS/$s.log"
+        rc="failed units left, own exit $rc"
+    fi
+    uf_before=$uf_after
     case $rc in
         # A scenario's `REPORT: ` lines (counts, tables) follow its result,
         # so they reach the driver's log too.

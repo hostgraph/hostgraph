@@ -5370,6 +5370,35 @@ hg-sandbox has rsync 3.5.2 since these tests (3.4.1 before): an `apt-get
 install` in the test upgraded it, and the archive no longer has the old one.
 The scripts install with `--no-upgrade`.
 
+### The files of a service that still ran (phase 3b)
+
+Found by the demo: postgresql installed in a session, its rollback exit 0,
+systemd keeps `postgresql@18-main.service` as `not-found failed`. Two causes,
+both in the stop before the file steps: an instance was not known as a unit
+whose file goes with its template, and "not active" (`systemctl is-active`
+says it also for deactivating and activating) was taken for stopped. The rule
+now: `docs/rollback.md` -> Units, item 1.
+
+PostgreSQL installed in a session with a table of 1000 rows, its rollback by
+hand (`test/goal/databases.sh`; the processes looked for every 3 ms, the
+first file step from the rollback's log):
+
+| | the last process | first file step, before | first file step, now |
+|---|---|---|---|
+| 18, hg-sandbox | "fast shutdown request", "is shut down" | 164 ms before it | 13 ms after it |
+| 16, hg-u24 | the same | 153 ms before it | 13 ms after it |
+| 17, hg-deb13 | the same | 142 ms before it | 46 ms after it |
+
+Failed units before the session and after the rollback: none on all three,
+also with the build before: there the server's own stop command won the race
+for its configuration, in the demo it lost it. MariaDB 11.8 (hg-sandbox,
+hg-deb13), with the fix: none before, none after, exit 0, 1000 rows; its unit
+is no instance.
+
+`test/e2e/run.sh` compares `systemctl list-units --failed` around each
+scenario, as it does the processes: a new failed unit fails it by name.
+`rb-unattended-hang`'s instance case left one with the build before.
+
 ### Open design question: state directories without a list (after v0.2.0)
 
 The `app-data` list knows only the programs somebody put in it. A rule
@@ -5412,6 +5441,14 @@ four targets. With both changes 61 scenarios (packages, units, boot split,
 checks) on all four, 61 passed on each, leak checks clean.
 
 ## Known gaps
+
+**A unit whose start is only queued counts as down** (`docs/rollback.md` ->
+Units, item 1). Two new services, B with `After=` A, started with
+`--no-block`; A is still starting: `is-active` says "inactive" for B, its
+start job waits for A. The rollback stops A, B starts, and its files go while
+it runs; it stays `not-found active`, exit 0, by the binary and by
+`rollback.sh` (seen on hg-deb13, 6.12). Knowing it takes a look at the unit's
+job (`systemctl show -p Job`), not only at its state.
 
 **A crashed session's directory that holds a daemon's files stays** (decided:
 until after v0.2.0). `apt-get install nginx` in a session makes

@@ -74,6 +74,12 @@ pub const Unit = struct {
         return std.mem.eql(u8, u.active, "failed");
     }
 
+    /// Nothing of it runs and it is not on its way there or down
+    /// (activating, deactivating).
+    pub fn isDown(u: Unit) bool {
+        return u.isFailed() or std.mem.eql(u8, u.active, "inactive");
+    }
+
     pub fn isActive(u: Unit) bool {
         return std.mem.eql(u8, u.active, "active") or std.mem.eql(u8, u.active, "reloading") or
             std.mem.eql(u8, u.active, "activating") or std.mem.eql(u8, u.active, "refreshing");
@@ -93,6 +99,10 @@ pub const Snapshot = struct {
 
     pub fn active(s: Snapshot, name: []const u8) bool {
         return if (s.unit(name)) |u| u.isActive() else false;
+    }
+
+    pub fn down(s: Snapshot, name: []const u8) bool {
+        return if (s.unit(name)) |u| u.isDown() else true;
     }
 
     pub fn failed(s: Snapshot, name: []const u8) bool {
@@ -463,6 +473,22 @@ pub const Plan = struct {
     }
 };
 
+/// Whether the rollback removes the file `u` runs from: its own, or for an
+/// instance `P@I.service` its template's. Not for a connection of `P.socket`
+/// (Accept=yes takes the template from the socket's name): the rollback may
+/// run over it. From the snapshots, so that a resumed run says the same. A
+/// template itself is no unit that runs.
+fn goes(in: Inputs, end: Snapshot, now: Snapshot, u: []const u8) bool {
+    const at = (std.mem.findScalar(u8, u, '@') orelse return in.removed.contains(u)) + 1;
+    const dot = std.mem.findScalarLast(u8, u, '.') orelse return false;
+    if (dot <= at) return false;
+    if (in.removed.contains(u)) return true;
+    var b: [512]u8 = undefined;
+    if (!in.removed.contains(std.fmt.bufPrint(&b, "{s}{s}", .{ u[0..at], u[dot..] }) catch return false)) return false;
+    const sock = std.fmt.bufPrint(&b, "{s}.socket", .{u[0 .. at - 1]}) catch return false;
+    return in.before.unit(sock) == null and end.unit(sock) == null and now.unit(sock) == null;
+}
+
 fn attributed(in: Inputs, u: []const u8) bool {
     return in.named.contains(u) or in.files.contains(u);
 }
@@ -515,14 +541,15 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
         const b = in.before.active(u);
         const e = end.active(u);
         const n = now.active(u);
-        // Inactive before, failed at the end: the session started it (it
-        // did not stay up); something may start it again.
-        const ef = !b and !e and (if (end.unit(u)) |x| std.mem.eql(u8, x.active, "failed") else false);
-        if (b == e and !ef and !in.removed.contains(u)) continue;
+        const gone = goes(in, end, now, u);
+        // Inactive before, failed or stopping at the end: the session
+        // started it (it did not stay up); something may start it again.
+        const ef = !b and !e and (end.failed(u) or !end.down(u));
+        if (b == e and !ef and !gone) continue;
         // Its unit file goes (the session created it): stopped in any
         // boot. After a reboot the boot may have started it from the
         // session's links, and with its file gone nothing else would.
-        if (in.removed.contains(u) and !in.same_boot) {
+        if (gone and !in.same_boot) {
             try stop.append(a, .{ .kind = .stop, .unit = u, .reason = "its unit file goes", .any_boot = true });
             continue;
         }
@@ -537,8 +564,8 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
             try left.append(a, .{ .unit = u, .what = if (n) "started after an earlier rollback of the session" else "stopped after an earlier rollback of the session", .why = "left as it is" });
             continue;
         };
-        if (in.removed.contains(u)) {
-            if (n or e) try stop.append(a, .{ .kind = .stop, .unit = u, .reason = "its unit file goes", .any_boot = true });
+        if (gone) {
+            if (e or !now.down(u)) try stop.append(a, .{ .kind = .stop, .unit = u, .reason = "its unit file goes", .any_boot = true });
             continue;
         }
         if (!attributed(in, u)) {
@@ -609,7 +636,7 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
     while (nit.next()) |k| try names.put(a, k.*, {});
     var rf: std.ArrayList(Action) = .empty;
     for (names.keys()) |u| {
-        const gone = in.removed.contains(u);
+        const gone = goes(in, end, now, u);
         if (!actedType(u) or in.before.failed(u) or !(gone or in.named.contains(u))) continue;
         try rf.append(a, .{
             .kind = .reset_failed,
@@ -832,6 +859,34 @@ test "plan: stop what the session started, start what it stopped, D6" {
     try T.expectEqualStrings("a.service", p3.stop[0].unit);
     try T.expectEqual(@as(usize, 1), p3.start.len); // b
     try T.expectEqual(@as(usize, 0), p3.left.len);
+}
+
+test "plan: an instance goes with its template, a socket's connection does not, and only what is down is left" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const u = struct {
+        fn mk(n: []const u8, act: []const u8) Unit {
+            return .{ .name = n, .load = "loaded", .active = act, .sub = "x" };
+        }
+    };
+    const none = try set(a, &.{});
+    const removed = try set(a, &.{ "x@.service", "c@.service", "one.service", "off.service" });
+    const now = Snapshot{ .units = &.{ u.mk("x@1.service", "active"), u.mk("x@2.service", "deactivating"), u.mk("x@3.service", "failed"), u.mk("y@1.service", "active"), u.mk("c@7.service", "active"), u.mk("one.service", "activating"), u.mk("off.service", "inactive") } };
+    const sock = Snapshot{ .units = &.{u.mk("c.socket", "active")} };
+    // The socket is gone already (a resumed run): the end had it.
+    for ([_]bool{ true, false }) |same| {
+        const p = try plan(a, .{ .before = .{}, .end = sock, .named = &none, .files = &none, .removed = &removed, .covered = &none, .reload = true, .same_boot = same }, now);
+        var got: std.StringHashMapUnmanaged(void) = .empty;
+        for (p.stop) |s| {
+            try T.expect(s.any_boot);
+            try got.put(a, s.unit, {});
+        }
+        for ([_][]const u8{ "x@1.service", "x@2.service", "one.service" }) |n| try T.expect(got.contains(n));
+        for ([_][]const u8{ "y@1.service", "c@7.service", "x@.service", "c@.service" }) |n| try T.expect(!got.contains(n));
+        // After a reboot each stop is planned and checked live.
+        try T.expectEqual(@as(usize, if (same) 3 else 5), got.count());
+    }
 }
 
 test "plan: reset the failed state of what the session named or whose file goes" {

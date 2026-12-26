@@ -412,7 +412,9 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
   the rest of the enablement, `reset-failed`, starts, restarts of services a restored file affects; only
   units the session named or whose files change are started or stopped; active states only within the session's boot,
   except that a unit whose file the rollback removes is stopped in any
-  boot (the boot may have started it from the session's links). A failed
+  boot (the boot may have started it from the session's links), an
+  instance with its template, but not a socket's connection; the files go
+  only when it is down. A failed
   unit is no matter of its boot: one the session named or whose files go
   back is reset, and started if it was active before
   (`docs/rollback.md` -> Units). At boot (phase 3 step 5) no unit is
@@ -684,6 +686,7 @@ test/
   goal/noipv6.sh        # the no-IPv6 boot (Q3): `show` prints the diff of grub.cfg, `run` needs its go
   goal/apache2.sh       # the 2b Goal on a test machine, as root: apt-get install apache2 in a
                         #   session, its rollback, fingerprint/process/port checks, duration
+  goal/pgwatch.py       # when PostgreSQL's last process was gone, against a rollback's first file step
   goal/databases.sh     # a real database server (postgresql, mariadb-server) installed in a session keeps
                         #   its data when the session is rolled back; on a test machine, as root
   bench/sync-reasons.py   # why a transaction's events were synced (used by apt-install.sh)
@@ -834,6 +837,9 @@ they would test Docker rather than Hostgraph.
      (hashes of `/etc`, `dpkg-query -W`, enabled units, `sysctl -a` minus
      volatile keys) and compares after. Any difference fails the run, even if
      every scenario passed.
+   - **A unit that failed during a scenario** and is still failed after it
+     fails that scenario by name; one that makes a failed unit on purpose
+     resets it itself.
    - **The host's sshd is never the subject**, and the runner checks it:
      the host's `ssh.service` and `ssh.socket` (InvocationID, last state
      change) are compared around every scenario; a difference fails that

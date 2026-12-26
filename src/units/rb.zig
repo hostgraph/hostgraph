@@ -6,11 +6,9 @@
 //!   (network state: step 13; the file steps)
 //!   4. `daemon-reload` when the rollback changed unit files or systemd's
 //!      configuration;
-//!   5. `reset-failed` of units the session left failed (named by it, or
-//!      its unit file goes), not failed in the state rolled back to, still
-//!      failed now (same boot only); then the enablement back (`systemctl
-//!      enable|disable|mask|unmask`) for what PID 1 did for the session's
-//!      systemctl;
+//!   5. the enablement back (`systemctl enable|mask|unmask`) for what PID 1
+//!      did for the session's systemctl; then `reset-failed` of failed units
+//!      it named or whose unit file goes;
 //!   6. start units that were active before the session;
 //!   7. restart active services the rollback affected (unit file or
 //!      drop-in, a file of their package, a path in ExecStart*,
@@ -411,7 +409,7 @@ fn stopUnit(pp: *Prep, lg: ?*exec.Log, unit: []const u8) Ran {
     const secs = pp.o.stop_limit_ms / 1000;
     return .{
         .ok = false,
-        .out = std.fmt.allocPrint(pp.a, "not stopped within {d} s: killed (SIGKILL){s}", .{ secs, if (w.ok and !isActive(pp, unit)) ", now inactive" else ", still not stopped" }) catch "not stopped in time: killed",
+        .out = std.fmt.allocPrint(pp.a, "not stopped within {d} s: killed (SIGKILL){s}", .{ secs, if (w.ok and isDown(pp, unit)) ", now inactive" else ", still not stopped" }) catch "not stopped in time: killed",
     };
 }
 
@@ -422,6 +420,14 @@ fn isFailed(pp: *Prep, unit: []const u8) bool {
 fn isActive(pp: *Prep, unit: []const u8) bool {
     const r = systemctl(pp, null, &.{ "is-active", "--quiet", unit }, false);
     return r.ok;
+}
+
+/// Nothing of the unit runs, and it is not on its way there or down: what
+/// the file steps wait for. "Not active" also says no to a unit that is
+/// activating (a long start, a restart loop) or deactivating.
+fn isDown(pp: *Prep, unit: []const u8) bool {
+    const s = systemctl(pp, null, &.{ "is-active", unit }, false).out;
+    return std.mem.eql(u8, s, "inactive") or std.mem.eql(u8, s, "failed") or std.mem.eql(u8, s, "unknown");
 }
 
 fn liveLinks(pp: *Prep, unit: []const u8) []const systemd.Link {
@@ -452,7 +458,7 @@ pub fn pending(pp: *Prep) bool {
     if (pp.plan.disable.len > 0 or pp.plan.enablement.len > 0) return true;
     // At boot no call to PID 1 (R1, R3): only the links count.
     if (pp.o.at_boot) return false;
-    for (pp.plan.stop) |x| if ((pp.same_boot or x.any_boot) and isActive(pp, x.unit)) return true;
+    for (pp.plan.stop) |x| if ((pp.same_boot or x.any_boot) and !isDown(pp, x.unit)) return true;
     if (pp.same_boot) {
         for (pp.plan.start) |x| if (!isActive(pp, x.unit)) return true;
     }
@@ -464,7 +470,7 @@ pub fn pending(pp: *Prep) bool {
 pub fn stopPhase(pp: *Prep, lg: ?*exec.Log) void {
     if (pp.why_not.len > 0) return;
     defer for (pp.plan.disable) |x| enablement(pp, lg, x);
-    for (pp.plan.stop) |x| act(pp, lg, "stop", x.unit, x.reason, isActive(pp, x.unit));
+    for (pp.plan.stop) |x| act(pp, lg, "stop", x.unit, x.reason, !isDown(pp, x.unit));
 }
 
 fn inRun(p: []const u8) bool {
@@ -646,7 +652,7 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
     // A unit stopped before the files that runs again (something
     // started it while the files went back).
     if (!pp.o.no_units) for (pp.plan.stop) |x|
-        if (isActive(pp, x.unit)) act(pp, lg, "stop", x.unit, "active again after the files", true);
+        if (!isDown(pp, x.unit)) act(pp, lg, "stop", x.unit, "active again after the files", true);
     for (pp.plan.enablement) |x| enablement(pp, lg, x);
     for (pp.plan.reset_failed) |x| if (isFailed(pp, x.unit)) {
         act(pp, lg, "reset-failed", x.unit, x.reason, true);
@@ -692,10 +698,9 @@ fn enablement(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {
     // Another boot: the unit follows the enablement put back.
     const on = x.kind == .enable or (x.kind == .unmask and x.want.len > 0);
     const off = x.kind == .disable or x.kind == .mask;
-    const active = isActive(pp, x.unit);
-    if (off and active) {
+    if (off and !isDown(pp, x.unit)) {
         act(pp, lg, "stop", x.unit, "its enablement went back", true);
-    } else if (on and !active) {
+    } else if (on and !isActive(pp, x.unit)) {
         act(pp, lg, "start", x.unit, "its enablement went back", true);
     }
 }

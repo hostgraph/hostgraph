@@ -4489,6 +4489,9 @@ units_list() {
 }
 
 WAS_UP="active before it failed"
+# unit_down: nothing of UN runs, and it is not on its way there or down
+# (activating, deactivating), as the binary's isDown.
+unit_down() { case $(systemctl is-active -- "$UN" 2>/dev/null < /dev/null) in inactive | failed | unknown) ;; *) return 1 ;; esac; }
 unit_failed() { systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null; }
 
 # failed_left INDENT: the units failed now without an action here (U_ACTS)
@@ -4527,7 +4530,7 @@ units_todo() {
 		restart) ;;
 		stop)
 			[ "$BOOT_CHANGED" = 1 ] && [ "$UA" = 0 ] && continue
-			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null && return 0
+			unit_down || return 0
 			;;
 		start)
 			[ "$BOOT_CHANGED" = 1 ] && continue
@@ -4564,7 +4567,7 @@ units_run() {
 			_ur_n=$((_ur_n + 1))
 			[ "$UV" = stop ] || continue
 			[ "$BOOT_CHANGED" = 1 ] && [ "$UA" = 0 ] && continue
-			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || continue
+			unit_down && continue
 			UR="active again after the files"
 			unit_do stop
 		done
@@ -4589,7 +4592,7 @@ units_run() {
 			# After a reboot only a unit whose file goes (UA): the boot may
 			# have started it from the session's links.
 			[ "$BOOT_CHANGED" = 1 ] && [ "$UA" = 0 ] && continue
-			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || continue
+			unit_down && continue
 			unit_do stop
 			;;
 		start)
@@ -4616,7 +4619,7 @@ units_run() {
 			_ur_r=$UR
 			UR="its enablement went back"
 			case $UV in
-			disable | mask) systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null && unit_do stop ;;
+			disable | mask) unit_down || unit_do stop ;;
 			enable) systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || { unit_do start && U_STARTED="$U_STARTED $UN "; } ;;
 			esac
 			UR=$_ur_r

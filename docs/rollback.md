@@ -1594,12 +1594,25 @@ units when it stops on a conflict) and after the pending marker:
 
 1. stop units the session started (inactive before it; active at its
    end, or failed: started, did not stay up), and units whose unit file
-   the rollback removes ("its unit file goes"), while they are active;
+   the rollback removes ("its unit file goes"), an instance
+   (`postgresql@18-main.service`) with its template
+   (`postgresql@.service`) too, whoever started it. **The file steps start
+   only when each of them is down**: inactive or failed, not on its way
+   there. "Not active" is not enough: `systemctl is-active` also says no
+   for a unit that is stopping because another one took it along
+   (`PartOf=`), in a long `ExecStart=`, or in a restart loop. Such a one is
+   stopped as well; `systemctl stop` waits for a stop already under way. A
+   server stopped before its files go ends by its own stop command, not
+   failed. One exception: `P@...` is left as it is when `P.socket` is among
+   the units before the session, at its end or now. It is a connection of
+   that socket (`Accept=yes`), possibly the one the rollback runs over.
+   Decided by name from the snapshots, so that a resumed run decides the
+   same once the socket is gone. Scenario `rb-units-down`;
 2. disable what the session enabled (before the files: on systemd 255 a
    disable fails once the unit file is gone, `docs/notes.md`). Its links do
    not keep the directory they are in (Conflicts);
 3. the file steps, then the package checks;
-4. stop again units of 1. that are active again (something started
+4. stop again units of 1. that are not down now (something started
    them while the files went back: "active again after the files");
 5. `daemon-reload` when unit files or links changed;
 6. the rest of the enablement: enable, unmask, mask, `--runtime`
@@ -1694,7 +1707,8 @@ what differs:
 - A service the session masked with `systemctl` while it ran: systemd has
   none of its settings until the mask is gone, so the dry run misses it.
 - A stop can take other units along (`PartOf=`, `BindsTo=`). One of those that
-  a restored file affects is named, but no longer runs when the run asks.
+  a restored file affects is named, but no longer runs when the run asks. Not
+  an instance whose template goes: item 1 stops it, it is no restart.
 - Unattended, the ssh reload (Unattended rollback) may restart the ssh socket
   instead; that depends on the units as systemd reads them then.
 - Conflicts without `--skip-conflicts` or `--force`: the run changes nothing
@@ -1787,6 +1801,9 @@ instances are known only when the script runs).
 
 Limits:
 
+- A unit whose file goes and whose start is only queued behind another one's
+  (`After=`, `--no-block`) counts as down: it can start when that one is
+  stopped, while its files go (`docs/notes.md` -> Known gaps).
 - In a chain (a rollback after an earlier one, `--to` then full) a unit
   that is now as at the earlier rollback's checkpoint counts as put back
   there, whoever did it.

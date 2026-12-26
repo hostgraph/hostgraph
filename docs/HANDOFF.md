@@ -4,10 +4,10 @@
 
 Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
 -> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. 9a, 12, 12a, 16a and 16b are accepted.
-Three things that blocked v0.2.0 are fixed: a service the session broke (A)
-and a links directory `systemctl enable` made (B), both accepted, and a
-database the session moved to another disk (C), which waits for the
-maintainer's review. 11 is not begun.
+Four things that blocked v0.2.0 are fixed: a service the session broke (A)
+and a links directory `systemctl enable` made (B), both accepted; a database
+the session moved to another disk (C) and files that went while their service
+still ran (D) wait for the maintainer's review. 11 is not begun.
 Part 3a (`try`, `confirm`, health checks) is closed, with its proofs there.
 v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: never add one or push.
 
@@ -55,6 +55,11 @@ v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: 
   only through a rename the rollback undoes, so a created directory that stays
   has the class of its place (`docs/path-classes.md`; `rb-app-data`; with
   PostgreSQL and MariaDB `test/goal/databases.sh`).
+- **Files go only when their service is down**: an instance is stopped with
+  its template (not a socket's connection), and "down" is inactive or failed,
+  not "not active" (`goes` in `src/units/systemd.zig`, `isDown` in
+  `src/units/rb.zig`; `rb-units-down`; with PostgreSQL
+  `test/goal/databases.sh`).
 - **A rollback does not remove what may be the last copy of application
   data**: a file or directory named like what the session deleted is a
   conflict, a directory only as part of such a copy (`lastCopies` in
@@ -69,8 +74,8 @@ v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: 
   94 scenarios (`docs/notes.md` -> The runs of step 12a) and the short crash
   test on hg-deb13; with step 12's last fix 44 (network, killed supervisors),
   with step 16a 36 (every dry run, `--no-units`, restarts), with 16b 52
-  (packages, renamed directories), with A and B 61 (packages, units, boot
-  split, checks). The others and the full crash test have not
+  (packages, renamed directories), with A to D 65 (packages, units, boot
+  split, checks, unattended). The others and the full crash test have not
   run with the present `src/` (step 17).
 - Before step 9a: the whole matrix; before the shell-history change the crash
   test (156 crashes; with `CRASH_TO=1` and `CRASH_MAXCOPY` 256).
@@ -84,6 +89,8 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
 - `hostgraph end` does not end `nohup hostgraph begin` with dash; `exit` does.
+- A new unit whose start is only queued behind another's counts as down
+  (`docs/notes.md` -> Known gaps).
 - After a crash, a directory the session made that a daemon outside it put
   files into (`/var/lib/nginx`) stays, exit 3 or 4 (until after v0.2.0).
 - The state of a program that is not in the `app-data` list is ordinary files
@@ -114,7 +121,7 @@ sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. The maintainer's review of C.
+1. The maintainer's review of C and D.
 2. Then 11, 10, 17, 18.
    Before each step the lines expected in `src/` are said, afterwards the
    lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after
