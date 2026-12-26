@@ -69,9 +69,9 @@ PY
     [ $rc = 0 ] || { cat "$S/rb.out"; die "$how: rollback exit $rc"; }
     [ -e /var/mail/hostgraph-testpkg ] || die "$how: app-data written by the postinst was rolled back"
     rm -f /var/mail/hostgraph-testpkg
+    grep -qxF '  /var/mail  (app-data, never restored: 1 path made, changed or deleted in the session)' "$S/rb.out" || { cat "$S/rb.out"; die "$how: no app-data line"; }
     if [ $how = binary ]; then
         grep -q '^packages: dpkg-query -W: as before the session$' "$S/rb.out" || { cat "$S/rb.out"; die "no dpkg-query check"; }
-        grep -q '^packages: package hostgraph-testpkg wrote 1 path under /var/mail (app-data), not restored$' "$S/rb.out" || { cat "$S/rb.out"; die "no app-data line"; }
         grep -q '^packages: processes still using files the rollback replaced or removed (restart them):$' "$S/rb.out" || { cat "$S/rb.out"; die "no processes line"; }
         grep -q "^  pid $holder (sleep): /usr/share/hostgraph-testpkg/one.txt\$" "$S/rb.out" || { cat "$S/rb.out"; die "the holder is not named"; }
         pycheck <<PY

@@ -74,7 +74,7 @@ echo "(its own stop removes: $(LC_ALL=C comm -23 "$W/data-running" "$W/data-stop
 echo "# $PKG $(dpkg-query -W -f '${Version}' $PKG) in $(echo $DIR): $(wc -l < "$W/data-before") paths; hostgraph rollback ${TX##*-}"
 rc=0
 "$HG" rollback "${TX##*-}" > "$W/rollback.out" 2>&1 || rc=$?
-grep -E '^units: stopped|paths under|^packages: |CONFLICT|SKIPPED|^stopped before|^rolled back' "$W/rollback.out" | cut -c1-220 | head -n 12
+grep -E '^units: stopped|app-data, never restored|^packages: |CONFLICT|SKIPPED|^stopped before|^rolled back' "$W/rollback.out" | cut -c1-220 | head -n 12
 files > "$W/data-after" 2> /dev/null
 LC_ALL=C comm -23 "$W/data-before" "$W/data-after" > "$W/missing"
 echo "after it: $(wc -l < "$W/data-after") paths, $(wc -l < "$W/missing") of those before missing or with another owner or mode"

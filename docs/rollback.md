@@ -217,7 +217,39 @@ By default (D4) **nothing is changed** when any step conflicts (exit 3);
 
 Forceable: content or metadata changed after the session, a file
 removed or replaced after it, a destination created after it, another
-object equal to what the session left (put back by another rollback?).
+object equal to what the session left (put back by another rollback?),
+what may be the last copy of application data (next).
+
+**The last copy of application data** (invariant 6: a rollback does not
+remove what may be one). `mv /var/lib/postgresql /mnt/new/` onto another
+filesystem is a copy and a delete, `rsync -a` and `rm -rf` the same. The
+deleted originals are application data: recorded, never copied, never
+restored; the copy is "new in the session". So the removal of a file the
+session created is a conflict when a file from before the session, of class
+`app-data`, with the same base name has no name at the session's end: "the
+session deleted application data of this name, which has no copy: this may
+be the only one". By hand: exit 3, nothing changes. `--skip-conflicts` and
+unattended: everything else goes back, the copy stays whole, exit 4; it can
+then be moved back by hand. `--force` removes it. By name, not by size or
+time: a database that ran in the new place has changed its files. By file,
+not by tree: of a `mv` killed half way only what it had deleted already is
+kept, and unrelated new files go.
+
+A directory is part of such a copy, not one by itself: PostgreSQL does not
+start without its empty `pg_notify`. So a directory the session created with
+the name of a deleted application data directory is the same conflict if one
+of the directories above it (not `/`) has such a file somewhere beneath it.
+Without that it goes: after `pg_dropcluster` and `pg_createcluster`,
+`/etc/postgresql/16/main` has the name of the deleted
+`/var/lib/postgresql/16/main` and is no copy of it. One function decides
+(`lastCopies` in `src/rollback/plan.zig`), per step, for the binary and for
+`rollback.sh` (`LASTSTEPS`).
+
+No conflict: `cp -a` without a delete (the originals are there), a move
+within one filesystem (a rename: the data stays whole at its new name).
+Scenario `rb-app-move`; with the real PostgreSQL
+`test/goal/moved-database.sh`.
+
 A conflict on the package database (`dpkg-db` class: `/var/lib/dpkg`,
 debconf, apt's `extended_states`; packages changed after the session)
 stops the whole rollback in every mode, `--skip-conflicts` and `--force`
@@ -1513,9 +1545,7 @@ session", or "its unit file goes" for an install).
   names it per package with the repair, as for a file without a `.deb` ("packages: P V: 1 file skipped, not put back (PATH);
   to repair: apt-get install --reinstall P=V"; exit 4). `rollback.sh`
   finds the package by its `info/*.list` and prints the same line.
-- **Reports**: what maintainer scripts wrote to application data (by
-  their exec chain: "package P wrote N paths under /var/lib/X (app-data),
-  not restored"), and processes that still map or hold open a file the
+- **Reports**: processes that still map or hold open a file the
   rollback removed or replaced, matched by device and inode (the kernel
   names a deleted file by its last name, often dpkg's `.dpkg-new`):
   "pid 812 (apache2): /usr/sbin/apache2". Restart them.
@@ -2181,6 +2211,15 @@ what it leaves as it is and what it does not cover.
   it since. fail2ban is such a case: its sqlite file changes while the
   rollback stops the service, so the file and its directory stay, everything
   else is back, exit 4.
+- **A dump or an archive the session made is a file like any other** and is
+  removed: `pg_dumpall > /root/all.sql`, `tar cf /root/db.tar
+  /var/lib/postgresql`, also when the session then deleted the database.
+  Only a copy under the original file names is recognized as one
+  (Conflicts, the last copy).
+- **An unrelated new empty directory can stay beside such a copy**: one with
+  the name of a deleted application data directory that shares a directory
+  above it with the copy (`/srv/app/data` beside `/srv/pg/data`). It is a
+  conflict like the copy; `--force` removes both.
 - **Application data stays without its package and its user**: after the
   rollback of a session that installed a database, its files belong to
   numeric owners.

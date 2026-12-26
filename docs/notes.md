@@ -5334,13 +5334,41 @@ Read from the packages (postinst, unit, default configuration) of Ubuntu
 | sphinxsearch | `/var/lib/sphinxsearch` |
 | tarantool (24.04, Debian 13) | `/var/lib/tarantool` |
 | virtuoso-opensource-7 | `/var/lib/virtuoso-opensource-7` |
+| graphite-carbon | `/var/lib/graphite/whisper` |
+| zookeeper | `/var/lib/zookeeper` |
+| slapd | `/var/lib/ldap` |
+| 389-ds-base | `/var/lib/dirsrv` |
+| apacheds | `/var/lib/apacheds` |
 
-Looked at and not in the list, not database servers in this sense:
-graphite-carbon (`/var/lib/graphite/whisper`), ctdb (`/var/lib/ctdb`),
-zookeeper (`/var/lib/zookeeper`), the directory servers slapd
-(`/var/lib/ldap`), 389-ds-base (`/var/lib/dirsrv`) and apacheds
-(`/var/lib/apacheds`); tango-db and puppetdb keep theirs in MySQL and
-PostgreSQL.
+Looked at and not in the list: ctdb (`/var/lib/ctdb`); tango-db and puppetdb
+keep theirs in MySQL and PostgreSQL.
+
+### A database moved to another disk in a session (phase 3b)
+
+`mv` or `rsync -a` and `rm -rf` of application data to another filesystem: a
+rollback removed the copy as new in the session, and the deleted originals
+are never restored. The rule: `docs/rollback.md` -> Conflicts, the last copy.
+
+| | before | now |
+|---|---|---|
+| moved, by hand | exit 0, both gone | exit 3, nothing changed |
+| moved, `--skip-conflicts` or unattended | exit 0, both gone | exit 4, the copy whole, configuration back |
+| moved, `--force` | exit 0, both gone | the same |
+| `rm -rf` of the data | exit 0, no word | exit 0, a line names the directory |
+
+The real PostgreSQL (`test/goal/moved-database.sh`: 18 on hg-sandbox, 17 on
+hg-deb13): `rollback --skip-conflicts`, the data moved back by hand, the
+server starts with its 1000 rows. A rule for files only is not enough: the
+rollback removed the empty directories, and the server did not start ("could
+not open directory "pg_notify""). A rule for directories by name alone is too
+wide: `pg_dropcluster` and `pg_createcluster` in a session gave false
+conflicts on `/etc/postgresql/16/main`. With the rule as it is that rollback
+ends with exit 0 and `diff -r` of `/etc/postgresql` is empty, by the binary
+and by `rollback.sh`.
+
+hg-sandbox has rsync 3.5.2 since these tests (3.4.1 before): an `apt-get
+install` in the test upgraded it, and the archive no longer has the old one.
+The scripts install with `--no-upgrade`.
 
 ### Open design question: state directories without a list (after v0.2.0)
 

@@ -44,6 +44,7 @@
 const std = @import("std");
 const model = @import("model.zig");
 const pathclass = @import("../pathclass.zig");
+const json = @import("../events/json.zig");
 const tz = @import("../view/tz.zig");
 const vmodel = @import("../view/model.zig");
 const Value = model.Value;
@@ -1401,6 +1402,49 @@ pub fn statusTag(out: *std.ArrayList(u8), gpa: std.mem.Allocator, x: Status) !vo
 
 pub const provisional_text = "provisional: a process the session left running changed it or holds it open for writing; judged again after it is stopped";
 
+/// Per step: whether it removes what may be the last copy of application
+/// data (invariant 6): a file with the name of a file of it the session
+/// deleted; a directory with the name of a deleted one only as part of such
+/// a copy, with one of those files beneath a directory above it (not `/`).
+pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![]const bool {
+    const out = try a.alloc(bool, steps.len);
+    @memset(out, false);
+    var deleted = [2]std.StringHashMapUnmanaged(void){ .empty, .empty }; // files, directories
+    for (m.objs.items, try model.endPaths(a, m)) |o, end| if (end == null and o.origin == .pre and pathclass.classify(o.original_path) == .app_data)
+        try deleted[@intFromBool(std.mem.eql(u8, o.kind, "dir"))].put(a, std.fs.path.basename(o.original_path), {});
+    var around: std.StringHashMapUnmanaged(void) = .empty;
+    for (deleted, 0..) |names, dirs| for (steps, out) |s, *x| {
+        if (s.kind != .remove or @intFromBool(std.mem.eql(u8, m.obj(s.obj).kind, "dir")) != dirs or !names.contains(std.fs.path.basename(s.path))) continue;
+        var up = parentPath(s.path);
+        while (up) |d| : (up = parentPath(d)) {
+            if (d.len == 1) break;
+            if (dirs == 0) try around.put(a, d, {}) else x.* = x.* or around.contains(d);
+        }
+        if (dirs == 0) x.* = true;
+    };
+    return out;
+}
+
+/// How many paths in the app-data directory `dir` are left as they are.
+fn leftBeneath(p: Plan, dir: []const u8) usize {
+    var n: usize = 0;
+    for (p.left) |l| n += @intFromBool(l.why == .class and (model.isBeneath(l.path, dir) or std.mem.eql(u8, l.path, dir)));
+    return n;
+}
+
+/// `app_data`: [{dir, paths}].
+pub fn writeAppData(w: *json.W, p: Plan) !void {
+    try w.key("app_data");
+    try w.beginArray();
+    for (pathclass.app_data_dirs) |d| if (leftBeneath(p, d) > 0) {
+        try w.beginObject();
+        try w.fieldStr("dir", d);
+        try w.fieldInt("paths", leftBeneath(p, d));
+        try w.endObject();
+    };
+    try w.endArray();
+}
+
 /// What is left as it is, not covered, log anomalies, crashed session.
 /// `brief`: only left paths a user may expect back.
 pub fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p: Plan, brief: bool, zone: *const tz.Zone) !void {
@@ -1423,6 +1467,11 @@ pub fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p:
             }
         }
     }
+    for (pathclass.app_data_dirs) |d| if (leftBeneath(p, d) > 0) {
+        if (header) try out.appendSlice(gpa, "left as they are:\n");
+        header = false;
+        try out.print(gpa, "  {s}  (app-data, never restored: {d} path{s} made, changed or deleted in the session)\n", .{ d, leftBeneath(p, d), if (leftBeneath(p, d) == 1) "" else "s" });
+    };
     var covered = true;
     for (m.notes.items) |n| if (n.kind == .not_covered) {
         if (covered) try out.appendSlice(gpa, "not covered:\n");
@@ -1849,6 +1898,32 @@ test "plan: a database the session installed stays whole (dpkg's .dpkg-new), wit
         try t.expectEqualStrings("/e/f", p.steps[0].path);
         try t.expectEqual(@as(usize, 3), p.left.len);
     };
+}
+
+test "lastCopies: a copy's files, and directories only as part of one" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var l = TestLog{ .a = arena.allocator() };
+    const d = "/var/lib/postgresql";
+    // rm -rf /var/lib/postgresql/16/main, with an empty pg_notify in it; a copy
+    // at /mnt/new, and /etc/postgresql/16/main made anew.
+    const gone = [_][3][]const u8{ .{ d ++ "/16/main/PG_VERSION", "file", "unlink" }, .{ d ++ "/16/main/pg_notify", "dir", "rmdir" }, .{ d ++ "/16/main", "dir", "rmdir" } };
+    for (gone, 1..) |g, i| try l.ev(1, try std.fmt.allocPrint(l.a, "\"op\":\"{s}\",\"path\":\"{s}\",\"id\":{s},\"before\":{s},\"after\":null", .{ g[2], g[0], try l.id(@intCast(i), g[1]), try l.before(@intCast(i), g[1], "aa") }));
+    const made = [_][]const u8{ "/mnt/new", "/mnt/new/main", "/mnt/new/main/pg_notify", "/mnt/new/other", "/etc/postgresql", "/etc/postgresql/16", "/etc/postgresql/16/main" };
+    for (made, 10..) |p, i| try mkdirEv(&l, 1, p, @intCast(i));
+    try createEv(&l, 1, "/mnt/new/main/PG_VERSION", 20);
+    try createEv(&l, 1, "/etc/postgresql/16/main/postgresql.conf", 21);
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    var kept: usize = 0;
+    for (p.steps, try lastCopies(m.alloc(), m, p.steps)) |s, x| {
+        const want = std.mem.eql(u8, s.path, "/mnt/new/main") or std.mem.eql(u8, s.path, "/mnt/new/main/pg_notify") or std.mem.eql(u8, s.path, "/mnt/new/main/PG_VERSION");
+        try t.expectEqual(want, x);
+        kept += @intFromBool(x);
+    }
+    try t.expectEqual(@as(usize, 3), kept);
 }
 
 test "plan: a new directory in a cache tree that held a pre-session one is moved back" {

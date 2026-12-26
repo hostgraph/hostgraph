@@ -90,7 +90,7 @@ for kind in quiet ended killed; do # (quiet: nobody else writes there)
         diff "$S/before" "$S/after" > "$S/dd" || bad "$n: the package is not gone: $(tr '\n' ' ' < "$S/dd")"
         for d in $PG $MA; do grep -q "$d" "$S/rb.out" || bad "$n: the report does not name $d"; done
     done
-    grep -h 'wrote .* paths under' "$S/rb.out" || true
+    grep -h 'app-data, never restored: ' "$S/rb.out" || true
 done
 
 for how in binary sh; do

@@ -4,10 +4,10 @@
 
 Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
 -> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. 9a, 12, 12a, 16a and 16b are accepted.
-Two of three things that blocked v0.2.0 are fixed and wait for the
-maintainer's review: a service the session broke (A), a links directory
-`systemctl enable` made (B). The third, a database the session moved to
-another disk (C), waits for a decision (Half-done). 11 is not begun.
+Three things that blocked v0.2.0 are fixed: a service the session broke (A)
+and a links directory `systemctl enable` made (B), both accepted, and a
+database the session moved to another disk (C), which waits for the
+maintainer's review. 11 is not begun.
 Part 3a (`try`, `confirm`, health checks) is closed, with its proofs there.
 v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: never add one or push.
 
@@ -55,6 +55,12 @@ v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: 
   only through a rename the rollback undoes, so a created directory that stays
   has the class of its place (`docs/path-classes.md`; `rb-app-data`; with
   PostgreSQL and MariaDB `test/goal/databases.sh`).
+- **A rollback does not remove what may be the last copy of application
+  data**: a file or directory named like what the session deleted is a
+  conflict, a directory only as part of such a copy (`lastCopies` in
+  `src/rollback/plan.zig`; `docs/rollback.md` -> Conflicts; `rb-app-move`;
+  with PostgreSQL `test/goal/moved-database.sh`). The report counts what
+  application data was left.
 - **A reset right after a session rolls back**: a record of what was left
   (`finished`, `end_state`, a rollback's `final` events) is on disk only
   after what it describes (`onDisk` in `src/tx/fsmap.zig`; `rb-reset`; with
@@ -102,26 +108,14 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-**C, application data the session deleted or moved to another disk**: not
-committed, in the working tree (`src/`, `rb-app-move`,
-`test/goal/moved-database.sh`, docs). HEAD deletes such a copy, exit 0. The
-rule built is for files: a file named like application data the session
-deleted stays (a conflict, `--force` removes it). With the real PostgreSQL its
-empty directories go all the same and the server does not start with the data
-moved back. The same rule for directories, tried in a copy, brings it back
-whole; it is not in the working tree. Without that decision nothing of C is
-to be committed.
-
-Never run: the net healing a real lockout; a power cycle instead of
+Nothing. Never run: the net healing a real lockout; a power cycle instead of
 `systemctl reboot`; the net firing while a boot rollback runs; `try` through
 sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. The maintainer's review of A and B, and the decision on C.
-2. C: the rule for directories too if so decided, its list on all four
-   targets, the commit.
-3. Then 11, 10, 17, 18.
+1. The maintainer's review of C.
+2. Then 11, 10, 17, 18.
    Before each step the lines expected in `src/` are said, afterwards the
    lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after
    it, which also gets the runs with `CRASH_TO=1` and `CRASH_MAXCOPY`.
@@ -132,9 +126,6 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
-- C: does "may be the last copy" hold for directories too (invariant 6: "a
-  file or directory the session created")? The price: an unrelated new empty
-  directory with the name of a deleted one (`data`, `main`) stays too.
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.

@@ -318,7 +318,10 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 6. **Application data is not ours.** `/var/lib/postgresql`, `/var/lib/mysql`,
    etc. are excluded by default; changes there are recorded, never restored.
    This holds also for a directory the session itself created (a database it
-   installed).
+   installed). A rollback does not remove what may be the last copy: a file or
+   directory the session created under the name of application data it
+   deleted stays, a directory only with such files around it, unless
+   `--force`.
 7. **The supervisor records; only the kernel enforces.** seccomp CONTINUE is
    bookkeeping, and so is any deny the supervisor decides from arguments it
    read in tracee memory: the tracee can change them between our check and
@@ -654,6 +657,8 @@ test/
                         #   rollback by hand, or a `try`'s by the boot units; manual, from the driver
   crash/reboot-units.sh # units across a real reboot (sysrq b, boot unit; `hand`: a rollback by hand
                         #   after it), manual, on the machine
+  goal/moved-database.sh  # a PostgreSQL moved to another disk in a session keeps its rows when the
+                        #   session is rolled back; on a test machine, as root
   boot/split.sh         # the boot split across real reboots (test sshd socket, firewall unit), manual
   boot/bootheal.sh      # test/e2e/bootheal.sh at a real boot (ufw, allow 22/tcp kept), manual
   crash/workload.py     # the crash test's tree and session workload

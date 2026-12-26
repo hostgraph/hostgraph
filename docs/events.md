@@ -1059,13 +1059,14 @@ object per package with files the rollback skipped (conflicts), with
 (`clean` or its output), `dpkg_verify_problems` (lines on paths the
 rollback did not put back), `dpkg_verify_as_before` (a count: lines on
 paths put back as they were, which differed from the package before the
-session already), `app_data` (what maintainer scripts wrote to
-application data, not restored), `processes` (processes that still
+session already), `processes` (processes that still
 map or hold a file the rollback removed or replaced) and, only for an
 unattended rollback that went on past a package database conflict,
 `db_conflict` (its path; no dpkg checks) and
 `access_forced` (the package's access files put back anyway: the
-package database and they now disagree)), `units` (always:
+package database and they now disagree)), `app_data` (one object per application data directory with paths the session
+made, changed or deleted, left as they are: `dir`, `paths`, a count; also in
+`--json`, a dry run's included), `units` (always:
 `not_handled`, only when units were not rolled back, says why, e.g. "PID
 1 is not systemd" or a missing snapshot;
 `same_boot`, `actions`: one object per action with `action` (`stop`,

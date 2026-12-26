@@ -333,7 +333,11 @@ const Gen = struct {
         // run forces the latter and leaves the former when it must (D17).
         var pkgs: std.ArrayList(u8) = .empty;
         var acc: std.ArrayList(u8) = .empty;
+        // What may be the last copy of application data (plan.lastCopies).
+        var last: std.ArrayList(u8) = .empty;
+        const copies = try planmod.lastCopies(g.a, g.m, g.p.steps);
         for (g.p.steps, 0..) |s, i| {
+            if (copies[i]) try last.print(g.a, " {d}", .{i});
             const on_db = pathclass.classify(s.path) == .dpkg_db or (if (s.from) |f| pathclass.classify(f) == .dpkg_db else false);
             const owned = if (g.o.pkg_paths) |pp| pp.contains(s.path) or (if (s.from) |f| pp.contains(f) else false) else false;
             if (on_db or owned) {
@@ -346,7 +350,7 @@ const Gen = struct {
             }
         }
         try g.assign("PKGSTEPS", pkgs.items, "\n");
-        try g.assign("APP_DATA", try std.mem.join(g.a, "\n", @import("../pkg/rb.zig").appDataWrites(g.a, g.m)), "\n");
+        try g.assign("LASTSTEPS", last.items, "\n");
         try g.assign("ACCSTEPS", acc.items, "\n");
         var n: usize = 0;
         if (g.m.meta.get("packages")) |pk| if (pk.get("debs")) |ds| if (ds.isArray()) for (ds.array) |d| {

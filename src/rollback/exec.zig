@@ -250,6 +250,8 @@ pub const Run = struct {
     /// Per step: why it cannot run (a package step while the package
     /// database has a conflict); empty when nothing is blocked.
     blocked: []?[]const u8 = &.{},
+    /// planmod.lastCopies.
+    last_copy: []const bool,
     /// Unattended, dpkg or apt running outside the session (why): the
     /// package steps and the files they cover are skipped, access files
     /// excepted, as for a package database conflict (D17).
@@ -486,6 +488,7 @@ pub const Run = struct {
         const ext_fail = try a.alloc(?[]const u8, p.steps.len);
         @memset(ext_fail, null);
         return .{
+            .last_copy = try planmod.lastCopies(a, m, p.steps),
             .ext_why = ext_why,
             .ext_fail = ext_fail, .a = a, .m = m, .p = p, .host = host, .mode = mode, .txdir = txdir, .want = want, .status = st, .ia_end = ia_end, .ia_orig = ia_orig, .verdict = verdict, .dir_times = dir_times, .times_why = times_why, .ctime_window_ns = ctimeWindow(recordedResolution(m) orelse sys.coarseResolutionNs()), .start_of = start_of, .at_path = at_path, .of_obj = of_obj };
     }
@@ -1373,6 +1376,7 @@ pub const Run = struct {
                     return .{ .done = "the session's object is gone; another one is there now (kept)" };
                 }
                 if (s.kind == .unlink) return .ready;
+                if (r.last_copy[i] and r.mode != .force) return conflict("the session deleted application data of this name, which has no copy: this may be the only one", true);
                 if (std.mem.eql(u8, r.m.obj(s.obj).kind, "dir")) {
                     if (try r.foreignEntry(s.path, l)) |name| {
                         const child = try std.fs.path.join(r.a, &.{ s.path, name });

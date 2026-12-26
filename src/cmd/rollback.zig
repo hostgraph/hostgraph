@@ -2832,8 +2832,6 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
     for (ck.verify_problems) |l| txt.print(a, "packages: dpkg --verify: {s}\n", .{l}) catch {};
     if (ck.verify_problems.len > 0) ok = false;
     if (ck.verify_as_before > 0) txt.print(a, "packages: dpkg --verify: {d} difference{s} on paths put back as they were {s}\n", .{ ck.verify_as_before, plural(ck.verify_as_before), base(a, m) }) catch {};
-    const app = pkgrb.appDataWrites(a, m);
-    for (app) |l| txt.print(a, "packages: {s}\n", .{l}) catch {};
     const procs = pkgrb.processesUsing(a, r.gone.items, 20);
     if (procs.len > 0) {
         txt.appendSlice(a, "packages: processes still using files the rollback replaced or removed (restart them):\n") catch {};
@@ -2883,10 +2881,6 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
         for (ck.verify_problems) |l| w.str(l) catch break :blk;
         w.endArray() catch break :blk;
         w.fieldInt("dpkg_verify_as_before", ck.verify_as_before) catch break :blk;
-        w.key("app_data") catch break :blk;
-        w.beginArray() catch break :blk;
-        for (app) |l| w.str(l) catch break :blk;
-        w.endArray() catch break :blk;
         w.key("processes") catch break :blk;
         w.beginArray() catch break :blk;
         for (procs) |l| w.str(l) catch break :blk;
@@ -3419,6 +3413,7 @@ const MetaW = struct {
             inline for (comptime std.meta.fieldNames(Summary)) |f| try w.fieldInt(f, @field(s, f));
             try w.endObject();
         }
+        if (mw.plan) |p| try planmod.writeAppData(&w, p);
         if (mw.plan) |p| if (mw.step_status.len == p.steps.len) {
             // Restored from the package archive: the original's content
             // was not recorded (D24).
@@ -5337,6 +5332,7 @@ fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const plan
         try w.endObject();
     }
     try w.endArray();
+    try planmod.writeAppData(w, p);
     try w.key("not_covered");
     try w.beginArray();
     for (m.notes.items) |n| if (n.kind == .not_covered) {

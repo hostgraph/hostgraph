@@ -6,7 +6,6 @@
 //! repair command), and what the report names: maintainer scripts
 //! that wrote to app-data, processes still using replaced files.
 const std = @import("std");
-const pathclass = @import("../pathclass.zig");
 const sys = @import("../linux/sys.zig");
 const dpkg = @import("dpkg.zig");
 const txpkg = @import("txpkg.zig");
@@ -397,58 +396,6 @@ pub fn skippedFiles(a: std.mem.Allocator, changes: []const dpkg.Change, skipped:
 
 // -------------------------------------------------------------- reports
 
-/// Maintainer scripts the session ran that wrote to app-data (never
-/// restored): "package P wrote N paths under DIR (app-data), not restored".
-pub fn appDataWrites(a: std.mem.Allocator, m: *const model.Model) []const []const u8 {
-    const Key = struct { pkg: []const u8, dir: []const u8 };
-    var counts: std.ArrayList(struct { k: Key, n: usize }) = .empty;
-    for (m.events) |*e| {
-        if (!std.mem.eql(u8, e.str("record_only") orelse "", "app-data")) continue;
-        const path = e.path orelse continue;
-        const pkg = scriptPackage(e.raw.get("chain")) orelse continue;
-        const dir = topDir(path);
-        for (counts.items) |*c| {
-            if (std.mem.eql(u8, c.k.pkg, pkg) and std.mem.eql(u8, c.k.dir, dir)) {
-                c.n += 1;
-                break;
-            }
-        } else counts.append(a, .{ .k = .{ .pkg = pkg, .dir = dir }, .n = 1 }) catch {};
-    }
-    var out: std.ArrayList([]const u8) = .empty;
-    for (counts.items) |c| out.append(a, std.fmt.allocPrint(a, "{s} wrote {d} path{s} under {s} (app-data), not restored", .{
-        if (c.k.pkg.len > 0) std.fmt.allocPrint(a, "package {s}", .{c.k.pkg}) catch "a maintainer script" else "a maintainer script",
-        c.n,
-        if (c.n == 1) "" else "s",
-        c.k.dir,
-    }) catch continue) catch {};
-    return out.items;
-}
-
-/// The package of a maintainer script in a process chain: "P.postinst"
-/// (info dir) gives P; "postinst" (dpkg's tmp.ci, a new package) gives "".
-fn scriptPackage(chain: ?Value) ?[]const u8 {
-    const c = chain orelse return null;
-    if (!c.isArray()) return null;
-    var it = jsonread.Fields.of(c);
-    while (it.next()) |x| {
-        const s = Value.str(x.value) orelse continue;
-        for ([_][]const u8{ "preinst", "postinst", "prerm", "postrm" }) |k| {
-            if (std.mem.eql(u8, s, k)) return "";
-            if (s.len > k.len + 1 and std.mem.endsWith(u8, s, k) and s[s.len - k.len - 1] == '.') return s[0 .. s.len - k.len - 1];
-        }
-    }
-    return null;
-}
-
-/// The first three components: /var/lib/postgresql/16/main -> /var/lib/postgresql.
-/// The app-data directory (pathclass.app_data_dirs) a path is in.
-fn topDir(p: []const u8) []const u8 {
-    for (pathclass.app_data_dirs) |d| {
-        if (std.mem.startsWith(u8, p, d) and (p.len == d.len or p[d.len] == '/')) return d;
-    }
-    return p;
-}
-
 /// Processes that map or hold open a file rollback replaced or removed
 /// (its old inode, " (deleted)" in /proc): "pid N (comm): PATH". At most
 /// `max` lines, then a count.
@@ -543,18 +490,4 @@ test "maps line of a deleted file" {
     try t.expectEqualStrings("/usr/sbin/apache2", mapsHit("5d1e0000-5d1f0000 r-xp 00000000 fd:01 1234                       /usr/sbin/apache2.dpkg-new (deleted)", &g).?);
     try t.expect(mapsHit("5d1e0000-5d1f0000 r-xp 00000000 fd:01 1235 /usr/sbin/x (deleted)", &g) == null);
     try t.expect(mapsHit("5d1e0000-5d1f0000 r-xp 00000000 fd:01 1234 /usr/sbin/apache2", &g) == null);
-}
-
-test "maintainer script package and top dir" {
-    const t = std.testing;
-    var items_: [3]Value = .{ .{ .string = "apt-get" }, .{ .string = "dpkg" }, .{ .string = "postgresql-16.postinst" } };
-    try t.expectEqualStrings("postgresql-16", scriptPackage(.{ .array = &items_ }).?);
-    var tmp: [2]Value = .{ .{ .string = "dpkg" }, .{ .string = "postinst" } };
-    try t.expectEqualStrings("", scriptPackage(.{ .array = &tmp }).?);
-    var none: [1]Value = .{.{ .string = "bash" }};
-    try t.expect(scriptPackage(.{ .array = &none }) == null);
-    try t.expectEqualStrings("/var/lib/postgresql", topDir("/var/lib/postgresql/16/main/PG_VERSION"));
-    try t.expectEqualStrings("/var/mail", topDir("/var/mail/root"));
-    try t.expectEqualStrings("/var/lib/libvirt/images", topDir("/var/lib/libvirt/images/a.qcow2"));
-    try t.expectEqualStrings("/var/lib/x", topDir("/var/lib/x"));
 }

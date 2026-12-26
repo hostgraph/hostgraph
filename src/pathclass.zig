@@ -116,6 +116,8 @@ pub const app_data_dirs = [_][]const u8{
     "/var/lib/mariadb",    "/var/lib/mysql-files", "/var/lib/mysql-keyring", "/var/lib/valkey",
     "/var/lib/redict",     "/var/lib/firebird",   "/var/lib/groonga",    "/var/lib/siridb",
     "/var/lib/sphinxsearch", "/var/lib/tarantool", "/var/lib/victoria-metrics", "/var/lib/virtuoso-opensource-7",
+    // Directory and coordination servers, metrics.
+    "/var/lib/ldap",       "/var/lib/dirsrv",     "/var/lib/apacheds",   "/var/lib/zookeeper", "/var/lib/graphite",
 };
 
 /// Package state that lives outside /var/lib/dpkg (D5): restored with the
