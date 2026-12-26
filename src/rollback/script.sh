@@ -4304,6 +4304,7 @@ net_eval() {
 	if [ "$NP" = "$NS" ]; then NVR=done; return; fi
 	if [ "$NP" = "$NE" ]; then NVR=run; return; fi
 	NVR=conflict NWY="changed after the session"
+	[ "$NE" != "?" ] || NWY="what the session left is not known"
 }
 
 # net_check: pass 1 for the network (not after a reboot). Adds to

@@ -5125,9 +5125,17 @@ afterwards left.
 nobody listens until the session's first netfilter socket, so what others
 committed before it is in no log. With 18b8387 a rollback took such a table
 for the session's and removed it (legs 15). Now that socket's event has the
-generation, and the tables there at that moment are logged as others': that
-second part is for a session with a commit missing as well (15m), where the
-count alone says only that something is.
+generation. (7e14a40 also logged the tables there at that moment as others'.
+That widened the hole of the next paragraph, and is gone.)
+
+**An incomplete log proves nothing about who changed the firewall.** Until
+step 12's last fix, an object that only foreign commits explained was
+`external` also when the log lacked a commit. Another process makes `table ip
+filter` with an INPUT chain (logged); the session adds `tcp dport 22 drop`
+to it, and the supervisor dies before it logs that. An unattended rollback
+left the drop and ended with 0; by hand the chain was not named. Now such an
+object is `unexplained` (`docs/rollback.md` -> The generation; legs 17 and 18
+of `rb-net-crashed`, red before on hg-deb13, hg-sandbox and hg-u24 6.8).
 
 **nf_tables built into the kernel**: `/sys/module/nf_tables` does not exist
 then, and every snapshot said "not loaded (no rules)". `modules.builtin` of
@@ -5241,7 +5249,27 @@ without the binary, `try-window`, `try-dec-expired`): 7 crashes, none failed.
 Not run with it: the other scenarios, the full crash test, the boot tests,
 real resets on a machine other than hg-sandbox.
 
+### The runs of step 12's last fix (phase 3b)
+
+An incomplete log proves nothing about who changed the firewall
+(`rb-net-crashed`, 18 legs). Red with step 12a's build on hg-deb13,
+hg-sandbox and hg-u24 6.8: legs 5, 15m, 17, 17u, 17n, 17nu, 18, 18s; green
+with the fix. Then 44 scenarios (every one with "net" in its name, every one
+that kills a supervisor, and the unattended ones that touch the network) on
+all four targets, 44 passed on each, leak checks clean.
+
 ## Known gaps
+
+**A crashed session's directory that holds a daemon's files stays** (decided:
+until after v0.2.0). `apt-get install nginx` in a session makes
+`/var/lib/nginx`, nginx, started through PID 1, puts its directories there,
+and the machine or the supervisor dies before the session's end. The walk at
+the session's end would have named them as `external` events; without it no
+event does, so the directory is not removed. By hand exit 3, "cannot be
+forced"; with `--skip-conflicts`, `--force` or unattended exit 4: everything
+else is back, the directory stays with the daemon's files, possibly under its
+first name (`/var/lib/nginx.dpkg-new`). `rollback.sh`
+does the same, with the same exit codes (tried on hg-deb13).
 
 **`hostgraph end` does not end a dash session under nohup**: it hangs up the
 session's shell, and in `nohup hostgraph begin` a dash ignores that (bash does

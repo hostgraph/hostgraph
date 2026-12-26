@@ -2197,7 +2197,7 @@ const Call = struct {
     fn netlinkSocket(c: *Call) Verdict {
         const proto = c.u32Arg(2);
         const bit: u8 = if (proto == @backingInt(syscalls.NetlinkProto.netfilter)) 2 else 1;
-        if (proto == @backingInt(syscalls.NetlinkProto.netfilter)) if (c.h.net_hook) |hk| hk.ensure(c.h);
+        if (proto == @backingInt(syscalls.NetlinkProto.netfilter)) if (c.h.net_hook) |hk| hk.ensure();
         if (c.h.procs.get(c.tgid)) |p| {
             if (p.netlink & bit != 0) return .cont;
             p.netlink |= bit;

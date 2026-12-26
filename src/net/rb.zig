@@ -362,15 +362,17 @@ pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
     for (pp.dropped) |d| txt.print(a, "  network: {s} not compared\n", .{d}) catch {};
 }
 
-/// The commits the log lacks, and the objects that no commit in it
-/// explains.
+/// The commits the log lacks, and the objects that no commit of the
+/// session in it explains.
 fn missingText(pp: *const Prep, txt: *std.ArrayList(u8), indent: []const u8) void {
     var said = false;
     for (pp.plan.items) |it| {
         if (it.attribution.by != .process and !it.attribution.unexplained) continue;
         if (!said) if (pp.missing) |n| if (n > 0) txt.print(pp.a, "{s}network: the log lacks {d} nf_tables commit{s}: the session's last one, or somebody's since\n", .{ indent, n, if (n == 1) "" else "s" }) catch {};
         said = true;
-        if (it.attribution.unexplained) txt.print(pp.a, "{s}network: {s}: no commit in the log explains it\n", .{ indent, labelA(pp.a, it) }) catch {};
+        if (!it.attribution.unexplained) continue;
+        const who = render.safe(pp.a, std.mem.join(pp.a, ", ", it.attribution.outside) catch "") catch "";
+        txt.print(pp.a, "{s}network: {s}: {s}{s}\n", .{ indent, labelA(pp.a, it), who, if (who.len > 0) " changed it too; the last change may be the session's" else "no commit in the log explains it" }) catch {};
     }
 }
 
@@ -553,7 +555,7 @@ fn scriptDataE(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     for (try planmod.items(a, changes, &ends.log, &eo, &eo)) |it| if (!attr.among(it.change.key, ends.unknown)) try known.append(a, it);
     const its = known.items;
     if (its.len == 0) return .{ .unknown = ends.unknown };
-    const p = try planmod.plan(a, its, &so, .stop);
+    const p = try planmod.plan(a, its, &so, .force);
 
     var gs = Groups{ .a = a, .s = &ends.s, .x = &ends, .so = &so, .eo = &eo, .its = p.items };
     // Link groups first: addresses and routes name theirs.
@@ -561,6 +563,8 @@ fn scriptDataE(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
         _ = try gs.item(i);
     };
     for (p.items, 0..) |it, i| {
+        // A conflict here is one because the log lacks a commit: never `e`.
+        if (it.verdict == .conflict) gs.list.items[try gs.item(i)].e = "?";
         const why = it.cannot orelse it.blocked orelse continue;
         const g = try gs.item(i);
         if (gs.list.items[g].cannot.len == 0) gs.list.items[g].cannot = why;

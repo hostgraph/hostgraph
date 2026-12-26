@@ -1492,8 +1492,9 @@ snapshot):
   and network namespace only.
 - The nf_tables generation says whether the log has every commit. Complete:
   nf_tables objects are as the session left them and go back without
-  `--force`. Not complete: conflicts, and an object that no logged commit
-  explains counts as the session's if it opened a netfilter socket.
+  `--force`. Not complete: conflicts, and every object that no commit of the
+  session explains may be the session's if it opened a netfilter socket, also
+  one that others changed (by hand a conflict, unattended put back).
 - What has no clock (legacy iptables, ipset, links, addresses, routes,
   rules) is a conflict there: by hand `--force`, unattended forced.
 - Single objects; a table goes or comes back whole only if the session
@@ -1512,7 +1513,7 @@ snapshot):
   generations: what no commit explains is external.
 - nf_tables and ip_set built into the kernel are not "not loaded".
 
-Scenario `rb-net-crashed` (16 legs, in network namespaces); `rb-end-gen`'s
+Scenario `rb-net-crashed` (18 legs, in network namespaces); `rb-end-gen`'s
 rule P5 now holds for a link's MTU after a crash too.
 
 ### 12a. A reset right after a session, and late in a rollback

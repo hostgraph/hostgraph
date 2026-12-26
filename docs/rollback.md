@@ -1901,17 +1901,28 @@ supervisor is asked before that `socket()` continues, and its event has the
 generation of that moment (`gen`). So **the log is complete** when every
 generation after the later of the two, the start snapshot's and that one's,
 up to the end's is in it. (nf_tables not loaded at the start: nobody listens
-until that socket. What others made by then is logged there as one commit
-from outside, by the tables it finds.)
+until that socket, and by this rule nobody has to.)
 
 - Complete: an object is the session's when a commit of its processes
   touched it, else `external`.
 - Not complete (the supervisor died before it logged a commit, or its
-  listener failed or lost messages): an
-  object that no logged commit explains counts as the session's if one of
-  its processes opened a netfilter socket. One that only foreign commits
-  explain stays external. The report says how many commits are missing and
-  names what none explains: "the session's last one, or somebody's since".
+  listener failed or lost messages): **an incomplete log proves nothing
+  about who changed the firewall**. The last change of any object may be the
+  session's. So every object that differs from the start and that no commit
+  of the session explains is `unexplained`, also when foreign commits touched
+  it, if one of the session's processes opened a netfilter socket. By hand it
+  is a conflict and is named; unattended it goes back to the start, the state
+  in which the person had access. The report says how many commits are missing
+  and per such object "no commit in the log explains it", or "NAME changed it
+  too; the last change may be the session's".
+- The price: in this rare case an unattended rollback also takes back a table
+  that docker or fail2ban made during the session. It is named, and it is in
+  the rollback's `net/before.txt`.
+- With an end snapshot (an overflow of the listener's buffer, a `try` whose
+  watcher took it) what the session left is known, not whose it is: by hand an
+  object that a foreign commit touched is a conflict, never put back without
+  `--force`; one that no commit in the log explains is put back. `rollback.sh`
+  does the same ("what the session left is not known").
 - A finished session's record without generations (v0.1.0-alpha.1): what no
   commit explains is external, as that version had it.
 
@@ -1981,8 +1992,10 @@ script, and both say why. It keeps no log: a rerun finds what is done.
 process adds while the session runs is attributed by step to the
 session's ipset steps and removed with them (one added after the session
 stays). After an overflow of the nf_tables listener's buffer the log lacks
-commits, so a rollback of a finished session can also take what others
-changed in nf_tables during it. ARP entries, ebtables and arptables are not snapshotted (their
+commits: a rollback of a finished session, by hand too, then also takes what
+others changed in nf_tables during it if none of their commits to that object
+was logged (one among the missing, or one made before the session's first
+netfilter socket with nf_tables not loaded at the start). ARP entries, ebtables and arptables are not snapshotted (their
 changes are `uncaptured` events). Only the rollback's network namespace
 is restored.
 
@@ -2096,9 +2109,19 @@ what it leaves as it is and what it does not cover.
   network state (step 13).
 - A crashed session whose log lacks an nf_tables commit: a forced or an
   unattended rollback also takes back what others changed in nf_tables
-  between the crash and the end snapshot (or, without one, the rollback):
-  in an object the session changed, and in one that no logged commit
-  explains. What was overwritten is in the rollback's `net/before.txt`.
+  from the session's start to the end snapshot (or, without one, the
+  rollback): in an object the session changed, and in one that no commit of
+  the session explains, a table docker or fail2ban made included. What was
+  overwritten is in the rollback's `net/before.txt`.
+- **A crashed session's directory that holds a daemon's files stays.** The
+  session makes a directory, a daemon outside the session puts files into it
+  (`/var/lib/nginx` after `apt-get install nginx`), and the machine or the
+  supervisor dies before the session's end, whose walk would have named them:
+  no event says who made them, so the directory is not removed. By hand exit
+  3, "cannot be forced"; with `--skip-conflicts`, `--force` or unattended exit
+  4: everything else is back, the directory stays with the daemon's files,
+  possibly under its first name (`/var/lib/nginx.dpkg-new`). `rollback.sh` does
+  the same, with the same exit codes.
 - What is attributed by step (links, addresses, routes, rules, ipset) has
   no process: a change by somebody else in the session's time counts as the
   session's when a command of the session changed objects of that kind.

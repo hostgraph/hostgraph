@@ -43,7 +43,7 @@ pub const Item = struct {
     /// in its table, its link not put back): set by `plan`.
     blocked: ?[]const u8 = null,
     /// A conflict because what the session left is not known (no end
-    /// snapshot), not because it changed since.
+    /// snapshot, a commit not logged), not because it changed since.
     not_known: bool = false,
 
     pub fn conflictWhy(it: *const Item) []const u8 {
@@ -130,7 +130,9 @@ pub fn items(a: std.mem.Allocator, changes: []const diff.Change, log: *const att
         // it now (not in E) would go with it.
         if (v == .todo and c.what == .added and std.mem.startsWith(u8, c.key, "table ") and !sameTable(live, e, c.key)) v = .conflict;
         if (v == .todo and c.what == .added and std.mem.startsWith(u8, c.key, "legacy table ") and !sameTable(live, e, c.key)) v = .conflict;
-        try out.append(a, .{ .change = c, .attribution = at, .live = l, .verdict = v, .cannot = try cannot(a, c) });
+        // The log lacks a commit, and somebody else changed it too.
+        const nk = v == .todo and at.unexplained and at.outside.len > 0;
+        try out.append(a, .{ .change = c, .attribution = at, .live = l, .verdict = if (nk) .conflict else v, .not_known = nk, .cannot = try cannot(a, c) });
     }
     return out.items;
 }

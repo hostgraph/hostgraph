@@ -538,9 +538,9 @@ from a syscall: every commit in its network namespace ends with an
 before it name the tables. The subscription starts with the session when
 nf_tables is loaded, else at the session's first `NETLINK_NETFILTER`
 socket (before that socket's syscall continues; joining the group loads
-the module). In that second case the tables that are there already are
-logged first, as one commit from outside (`outside_name` `hostgraph`: the
-supervisor asked for them). Commits in another network namespace (`unshare -n`, `ip
+the module). In that second case what others committed before is in no log
+and cannot be the session's: that socket's `gen` says up to where. Commits in
+another network namespace (`unshare -n`, `ip
 netns exec`) are not seen, and are not in the snapshots either. A
 commit that touches no object is not recorded.
 
@@ -737,12 +737,17 @@ Attribution (`src/net/attr.zig`, from this log and `meta.json` only, so
 - nf_tables objects (`nft`, `iptables_nft`): the commits (`net` via
   `nf_tables`) whose `objects` cover the key (the same key, a parent such
   as `set F T S` for its elements, or `table F T` for anything in it). A
-  session commit makes it `process` with those steps; only outside
-  commits make it `external` with `outside`. When the listener failed or
-  lost messages: by step (below), with the steps that ran a firewall tool
-  (`iptables*`, `ip6tables*`, `nft`, `ufw`, `firewall-cmd`, `ebtables`,
-  `arptables`) or opened a netfilter socket. Listener `off`: nobody in
-  the session opened a netfilter socket, so `external`.
+  session commit makes it `process` with those steps, whoever else touched
+  it (`outside`). Without one it depends on whether the log is complete: it
+  has every generation after the later of the start snapshot's and the first
+  netfilter socket's (`gen`), up to the end's. Complete: `external`, with
+  the committers in `outside`. Not complete (the supervisor died before it
+  logged a commit; the listener failed or lost messages): the last change
+  may be the session's, so by step (below), with the steps that opened a
+  netfilter socket, `unexplained`, also when outside commits touched it (then
+  with `outside`). No process of the session opened one: `external`. A
+  finished session's record without generations (v0.1.0-alpha.1) counts as
+  complete.
 - `legacy`: the replaces of that table (`net` with `tables`): `process`.
 - `ipset`: the steps that ran `ipset`, else those that opened a
   netfilter socket.

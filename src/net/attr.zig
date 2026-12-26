@@ -4,12 +4,12 @@
 //!
 //! - nf_tables objects (nft, iptables-nft): exact from the listener's
 //!   commit events (`net` via `nf_tables`). Session commits that touched
-//!   the object name the steps (`by: "process"`); only commits from
-//!   outside make it `external`. No commit: `external` when the log has
-//!   every nf_tables generation from the start to the end (`missingIn`);
-//!   else (the supervisor died before it logged one, a listener that
-//!   failed or lost messages) the steps with a netfilter socket,
-//!   `unexplained`.
+//!   the object name the steps (`by: "process"`). Without one it is
+//!   `external` when the log has every nf_tables generation from the start
+//!   to the end (`missingIn`); else (the supervisor died before it logged
+//!   one, a listener that failed or lost messages) the last change may be
+//!   the session's, whoever else changed it: the steps with a netfilter
+//!   socket, `unexplained`.
 //! - legacy iptables: the replace events name their table (`by:
 //!   "process"`).
 //! - everything else (ipset, links, addresses, routes, rules): the steps
@@ -217,8 +217,8 @@ pub const Attribution = struct {
     steps: []const u32 = &.{},
     /// Names of processes outside the session that also changed it.
     outside: []const []const u8 = &.{},
-    /// No commit in the log explains it, and some are missing: the
-    /// session's last one, or somebody's since.
+    /// No commit of the session in the log explains it, and some are
+    /// missing: the last change is the session's, or somebody else's.
     unexplained: bool = false,
 };
 
@@ -251,8 +251,8 @@ pub fn attribute(a: std.mem.Allocator, log: *const Log, source: diff.Source, key
                 if (c.step) |s| try Log.addStep(a, &steps, s) else if (!among(c.outside_name, outside.items)) try outside.append(a, c.outside_name);
             }
             if (steps.items.len > 0) return .{ .by = .process, .steps = steps.items, .outside = outside.items };
-            if (outside.items.len > 0 or log.missing == 0) return .{ .by = .external, .outside = outside.items };
-            var r = bySteps(log.nf_socket_steps.items);
+            var r = if (log.missing == 0) bySteps(&.{}) else bySteps(log.nf_socket_steps.items);
+            r.outside = outside.items;
             r.unexplained = r.by != .external;
             return r;
         },
@@ -332,15 +332,17 @@ test "attribution" {
     // Complete, no commit explains it: not the session's.
     try t.expectEqual(By.external, (try attribute(a, &log, .iptables_nft, "chain ip nat POSTROUTING")).by);
     // Commits missing (one, or how many is not known): the steps with a
-    // netfilter socket; what the log explains stays as it was.
+    // netfilter socket, also when others changed it; what a commit of the
+    // session explains stays as it was.
     for ([_]?u32{ 1, null }) |n| {
         log.missing = n;
         r = try attribute(a, &log, .iptables_nft, "chain ip nat POSTROUTING");
         try t.expectEqual(By.step, r.by);
         try t.expectEqualSlices(u32, &.{1}, r.steps);
-        try t.expect(r.unexplained);
+        try t.expect(r.unexplained and r.outside.len == 0);
         r = try attribute(a, &log, .iptables_nft, "chain ip filter DOCKER");
-        try t.expectEqual(By.external, r.by);
+        try t.expect(r.by == .step and r.unexplained);
+        try t.expectEqualStrings("dockerd", r.outside[0]);
         r = try attribute(a, &log, .iptables_nft, "chain ip filter INPUT");
         try t.expect(r.by == .process and !r.unexplained);
     }

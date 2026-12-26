@@ -39,7 +39,6 @@ const SO_RCVBUFFORCE = 33;
 const ENOBUFS = 105;
 
 const NFNL_SUBSYS_NFTABLES = 10;
-const NFT_MSG_GETTABLE = 1;
 const NFT_MSG_NEWGEN = 15;
 const NFT_MSG_GETGEN = 16;
 const NFTA_GEN_ID = 1;
@@ -71,12 +70,9 @@ pub const Listener = struct {
     }
 
     /// A session process opens a NETLINK_NETFILTER socket: listen from now
-    /// on. (Without it the log lacks the generations: attr.zig.) The tables
-    /// there are by now are others': logged as one commit from outside.
-    pub fn ensure(l: *Listener, h: *capture.Handler) void {
-        if (l.fd >= 0) return;
-        l.open();
-        for ([_][2]u8{ .{ NFT_MSG_GETTABLE, 3 }, .{ NFT_MSG_GETGEN, 0 } }) |m| if (ask(l.fd, m[0], m[1])) l.drain(h);
+    /// on. (Without it the log lacks the generations: attr.zig.)
+    pub fn ensure(l: *Listener) void {
+        if (l.fd < 0) l.open();
     }
 
     fn open(l: *Listener) void {
@@ -197,20 +193,16 @@ pub const Listener = struct {
 pub fn generation() ?u32 {
     const fd = sys.socket(16, 3 | sys.SOCK_NONBLOCK | sys.SOCK_CLOEXEC, NETLINK_NETFILTER) catch return null;
     defer sys.close(fd);
-    if (!ask(fd, NFT_MSG_GETGEN, 0)) return null;
+    // nlmsghdr (length, type, NLM_F_REQUEST, sequence, port), nfgenmsg.
+    const msg = [20]u8{ 20, 0, 0, 0, NFT_MSG_GETGEN, NFNL_SUBSYS_NFTABLES, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const to = [12]u8{ 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    if (sys.errnoOf(linux.syscall6(.sendto, @bitCast(@as(isize, fd)), @intFromPtr(&msg), msg.len, 0, @intFromPtr(&to), to.len)) != 0) return null;
+    // Answered before sendto returns.
     var b: [4096]u8 = undefined;
     const n = sys.read(fd, &b) catch return null;
     if (n < 20 or b[4] != NFT_MSG_NEWGEN or b[5] != NFNL_SUBSYS_NFTABLES) return null;
     const v = attr(b[20..n], NFTA_GEN_ID) orelse return null;
     return if (v.len == 4) std.mem.readInt(u32, v[0..4], .big) else null;
-}
-
-/// Send one request (`flags` 3: a dump). It is answered before this returns.
-fn ask(fd: sys.fd_t, msg_type: u8, flags: u8) bool {
-    // nlmsghdr (length, type, NLM_F_REQUEST and flags, sequence, port), nfgenmsg.
-    const msg = [20]u8{ 20, 0, 0, 0, msg_type, NFNL_SUBSYS_NFTABLES, 1, flags, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    const to = [12]u8{ 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    return sys.errnoOf(linux.syscall6(.sendto, @bitCast(@as(isize, fd)), @intFromPtr(&msg), msg.len, 0, @intFromPtr(&to), to.len)) == 0;
 }
 
 const Who = struct { tgid: i32, from_proc: bool };
