@@ -5265,6 +5265,91 @@ after it restarts. Red with the build before it, on hg-deb13 and hg-sandbox:
 or `--no-units`, or that restarts a unit) on all four targets, 36 passed on
 each, leak checks clean.
 
+### A database installed in a session, and its rollback (phase 3b)
+
+Found by the demo's package tests on Ubuntu 26.04. `apt-get install
+postgresql` in a session, then its rollback: exit 3, "directory holds
+postmaster.opts"; with `--skip-conflicts`, `--force` or unattended the
+cluster's files were deleted, and without a change after the session a plain
+rollback deleted all of it, exit 0. No copy existed (application data is
+record-only), so the rollback of the rollback did not help.
+
+Cause: dpkg makes a directory it ships as `D.dpkg-new` and renames it. The
+plan judges a created file by its name before the session's renames (a file
+made in `/etc/app` after `mv /etc/app /var/cache/app` is an `/etc` file), so
+`/var/lib/postgresql/18/main/PG_VERSION` became
+`/var/lib/postgresql.dpkg-new/18/main/PG_VERSION`, class `system`. The rule
+now: a name is mapped back only through a rename that the rollback undoes; a
+created directory that stays (`stay` in `src/rollback/plan.zig`) maps nothing.
+"Was the directory created" alone is not the question: `mkdir /etc/new; mv
+/etc/app /etc/new/app; mv /etc/new /var/cache/new` moves back, with what was
+made in it since. Capture has the same rule (`moveRestorable` only for an
+object that is not new). Test: `rb-app-data`; with the real packages:
+`test/goal/databases.sh`.
+
+Runs. `rb-app-data`, red with the build before the fix on all four targets:
+nobody writes after the session, 7 of 7 database files deleted, exit 0;
+others write, by hand exit 3 and nothing goes back, with `--skip-conflicts`
+or unattended 5 of 11 files gone, with `--force` 7 (after a killed supervisor
+8 and 9); `rollback.sh` the same. With the fix exit 0, all files as they
+were, the package gone. Then 52 scenarios (packages, renamed directories,
+classes) on all four targets, 52 passed on each, leak checks clean.
+
+Real packages, a table of 1000 rows made after the session, rollback by hand:
+
+| | without the fix | with it |
+|---|---|---|
+| postgresql 18, hg-sandbox | exit 3, 9 conflicts | exit 0, no file missing, 1000 rows |
+| mariadb-server 11.8, hg-sandbox | exit 3, 2 conflicts | the same |
+| postgresql 17, hg-deb13 | not run | the same |
+| mariadb-server 11.8, hg-deb13 | not run | the same |
+
+A server removes files itself: MariaDB at a clean stop (`ibtmp1`, `tc.log`,
+`ddl_recovery.log`), PostgreSQL at a start (`pg_internal.init`,
+`pgstat.stat`). The script finds them by a stop and a start before the
+rollback.
+
+### Where database packages keep their data
+
+Read from the packages (postinst, unit, default configuration) of Ubuntu
+26.04 and 24.04 and Debian 13:
+
+| Package | Data directory |
+|---|---|
+| postgresql-16, -17, -18 (postgresql-common) | `/var/lib/postgresql` |
+| mysql-server 8.0 (24.04), 8.4 (26.04) | `/var/lib/mysql`, also `/var/lib/mysql-files`, `/var/lib/mysql-keyring` |
+| mariadb-server 10.11 (24.04), 11.8 (Debian 13) | `/var/lib/mysql` |
+| mariadb-server 11.8 (26.04) | `/var/lib/mariadb` |
+| redis-server | `/var/lib/redis` |
+| valkey-server (26.04, Debian 13) | `/var/lib/valkey` |
+| redict-server (26.04) | `/var/lib/redict` |
+| clickhouse-server (24.04) | `/var/lib/clickhouse` |
+| etcd-server | `/var/lib/etcd/default` |
+| influxdb | `/var/lib/influxdb` |
+| prometheus | `/var/lib/prometheus/metrics2` |
+| victoria-metrics | `/var/lib/victoria-metrics` |
+| firebird3.0-server, firebird4.0-server | `/var/lib/firebird` |
+| groonga-server-* | `/var/lib/groonga` |
+| siridb-server | `/var/lib/siridb` |
+| sphinxsearch | `/var/lib/sphinxsearch` |
+| tarantool (24.04, Debian 13) | `/var/lib/tarantool` |
+| virtuoso-opensource-7 | `/var/lib/virtuoso-opensource-7` |
+
+Looked at and not in the list, not database servers in this sense:
+graphite-carbon (`/var/lib/graphite/whisper`), ctdb (`/var/lib/ctdb`),
+zookeeper (`/var/lib/zookeeper`), the directory servers slapd
+(`/var/lib/ldap`), 389-ds-base (`/var/lib/dirsrv`) and apacheds
+(`/var/lib/apacheds`); tango-db and puppetdb keep theirs in MySQL and
+PostgreSQL.
+
+### Open design question: state directories without a list (after v0.2.0)
+
+The `app-data` list knows only the programs somebody put in it. A rule
+without one: a state directory under `/var/lib` that the session created and
+that somebody else has written to since is kept whole. fail2ban's
+(`/var/lib/fail2ban`, exit 4 today) would then stay by rule, and so would a
+database nobody has listed.
+
 ## Known gaps
 
 **A crashed session's directory that holds a daemon's files stays** (decided:
@@ -5277,6 +5362,13 @@ forced"; with `--skip-conflicts`, `--force` or unattended exit 4: everything
 else is back, the directory stays with the daemon's files, possibly under its
 first name (`/var/lib/nginx.dpkg-new`). `rollback.sh`
 does the same, with the same exit codes (tried on hg-deb13).
+
+**An AppArmor profile a package loaded stays in the kernel** after the
+rollback removed its file; so it does after `apt-get purge`. It confines the
+next program at that path until a reboot. Seen with mariadb-server 11.8 on
+hg-sandbox: installed again in the same boot, its `mariadb-install-db` was
+refused by the old profile and the server did not start. `apparmor_parser -R`
+or writing the name to `/sys/kernel/security/apparmor/.remove` unloads it.
 
 **`hostgraph end` does not end a dash session under nohup**: it hangs up the
 session's shell, and in `nohup hostgraph begin` a dash ignores that (bash does

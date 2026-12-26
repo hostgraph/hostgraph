@@ -47,6 +47,10 @@ sudo hostgraph rollback 036a79   # put it all back
 **Alpha**, tested on Ubuntu 24.04, 26.04 and Debian 13 (kernels 5.15 to
 7.0). Try it on a machine you can recreate first.
 
+**Do not use v0.1.0-alpha.1 to roll back a session that installed
+PostgreSQL**: the rollback can delete the database, also data added since.
+Fixed in the source and in the next release.
+
 ### Works today
 
 - [x] Recording: a supervised shell or one command, with checkpoints

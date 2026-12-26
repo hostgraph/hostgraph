@@ -343,6 +343,7 @@ const Gen = struct {
             }
         }
         try g.assign("PKGSTEPS", pkgs.items, "\n");
+        try g.assign("APP_DATA", try std.mem.join(g.a, "\n", @import("../pkg/rb.zig").appDataWrites(g.a, g.m)), "\n");
         try g.assign("ACCSTEPS", acc.items, "\n");
         var n: usize = 0;
         if (g.m.meta.get("packages")) |pk| if (pk.get("debs")) |ds| if (ds.isArray()) for (ds.array) |d| {

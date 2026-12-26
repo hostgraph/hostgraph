@@ -419,16 +419,18 @@ before whatever may hold a restorable object:
   reach (e.g. `/var/cache` holds debconf, which is `dpkg-db`);
 - both ends of a rename between a record-only and a restorable path (the
   object's capture follows its restorable end);
-- a path beneath (or at) a record-only path that an object was moved to
-  from a restorable path in this session (`mv /etc/app /var/cache/app`,
-  then an edit of `/var/cache/app/conf` copies the original of what is an
-  `/etc` file).
+- a path beneath (or at) a record-only path that an object from before the
+  session was moved to from a restorable path (`mv /etc/app
+  /var/cache/app`, then an edit of `/var/cache/app/conf` copies the original
+  of what is an `/etc` file). Not one the session created: dpkg's
+  `/var/lib/postgresql.dpkg-new`, renamed to `/var/lib/postgresql`, is
+  application data like all that is made in it.
 
 `final` events of record-only paths, judged by the path at session end,
 carry `record_only` and a `state` with the stat fields, times and `id`
 only: no content hash, no xattrs or flags; `show` never calls the file
 "edited later". Excepted by the same rules as capture: an object capture
-would copy at that path (moved there from a restorable path, a file with
+would copy at that path (a pre-session object moved there from a restorable path, a file with
 other names, a directory whose subtree may hold restorable paths) gets a
 full `final` with its hash and no `record_only`, so rollback compares its
 content exactly. Rollback restores only such objects, so it never judges

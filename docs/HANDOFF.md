@@ -4,8 +4,9 @@
 
 Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
 -> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. 9a, 12 and 12a are accepted.
-A last fix of 12 (a log that lacks a commit) and 16a (the dry run names the
-restarts) are built and wait for the maintainer's review; 11 is not begun.
+A last fix of 12 (a log that lacks a commit), 16a (the dry run names the
+restarts) and 16b (a database installed in a session keeps its data) wait
+for the maintainer's review; 11 is not begun.
 Part 3a (`try`, `confirm`, health checks) is closed, with its proofs there.
 v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: never add one or push.
 
@@ -17,14 +18,11 @@ v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: 
 - **"Could not look" is not "is not there"** in capture: every look that
   fails returns its errno, one function (`Call.answer`) decides: the call
   goes on, goes on as `uncaptured`, or fails with EIO (`docs/events.md` ->
-  When the supervisor cannot look; `look-fewfds`, `look-limits`,
-  `look-fuse` with a real user's FUSE mount).
-- **An object that cannot be read when it is judged** gets no line in
-  `end_state` and is a conflict in that run only; unattended, the read is
-  tried again for up to 30 s first (`rb-unread`). The same in the
-  rollback's steps (`docs/notes.md` -> Looks the rollback swallowed).
-- **An unattended rollback goes on without an unreadable `end_state`**, by
-  hand it is refused (`rb-end-unread`).
+  When the supervisor cannot look; `look-*`).
+- **An object that cannot be read when it is judged** is a conflict in that
+  run only; unattended, the read is tried again for up to 30 s first
+  (`rb-unread`). An unattended rollback goes on without an unreadable
+  `end_state`, by hand it is refused (`rb-end-unread`).
 - **Hostgraph's own files that cannot be read**: only `ENOENT` is absent
   (`src/own.zig`). By hand refused by name; unattended tried again for 30 s,
   then per file as the table in `docs/notes.md` says (`try-unread-*`).
@@ -55,6 +53,10 @@ v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: 
 - **The dry run names the restarts**, by the run's own function
   (`restartCandidates` in `src/units/rb.zig`); what it cannot know is in
   `docs/rollback.md` -> Units (`same_restarts` in `test/e2e/lib.sh`).
+- **A database the session installed keeps its data**: a name is mapped back
+  only through a rename the rollback undoes, so a created directory that stays
+  has the class of its place (`docs/path-classes.md`; `rb-app-data`; with
+  PostgreSQL and MariaDB `test/goal/databases.sh`).
 - **A reset right after a session rolls back**: a record of what was left
   (`finished`, `end_state`, a rollback's `final` events) is on disk only
   after what it describes, one `syncfs` per filesystem changed (`onDisk` in
@@ -63,15 +65,14 @@ v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: 
 - **Verified on all four targets**, leak checks clean: with step 12a's `src/`
   94 scenarios (`docs/notes.md` -> The runs of step 12a) and the short crash
   test on hg-deb13; with step 12's last fix 44 (network, killed supervisors),
-  with step 16a 36 (every dry run, `--no-units`, restarts). The others and the
-  full crash test have not run with the present `src/` (step 17).
+  with step 16a 36 (every dry run, `--no-units`, restarts), with 16b 52
+  (packages, renamed directories). The others and the full crash test have not
+  run with the present `src/` (step 17).
 - Before step 9a: the whole matrix; before the shell-history change the crash
   test (156 crashes; with `CRASH_TO=1` and `CRASH_MAXCOPY` 256).
 - **The 3a Goal over a real SSH connection, on all four targets** (before
   the shell-history change): expire, confirm, reboot, silent, each OK without
-  its safety net; the `ssh` check and a confirm on a kernel without IPv6; the
-  net alone at a real boot, also with both stages at once (`docs/notes.md` ->
-  Step 8; `docs/phases/step-8-transcript.txt`).
+  its safety net; also without IPv6 (`docs/notes.md` -> Step 8).
 
 ## Does not work
 
@@ -81,6 +82,9 @@ Limits; `docs/try.md` -> Limits.
 - `hostgraph end` does not end `nohup hostgraph begin` with dash; `exit` does.
 - After a crash, a directory the session made that a daemon outside it put
   files into (`/var/lib/nginx`) stays, exit 3 or 4 (until after v0.2.0).
+- The state of a program that is not in the `app-data` list is ordinary files
+  (fail2ban's sqlite file: exit 4). An AppArmor profile a package loaded stays
+  in the kernel.
 - Somebody else's edit, made while the session's command runs, to an
   object the session changed counts as the session's (`docs/rollback.md`
   -> Limits). `rollback.sh` saves nothing it overwrites, and a file over
@@ -91,8 +95,6 @@ Limits; `docs/try.md` -> Limits.
   file is put back from its `.deb`; a file name the log never mentions
   is not linked again; a rollback finished by `rollback.sh` cannot be
   rolled back; kernel modules, mounts, tc qdiscs are not rolled back.
-- A health-check run blocks the watcher's loop (bounded). A real outage during keystroke chaff is seen by
-  unacked output (90 s), not keepalive.
 - `rollback.sh` stops if its session's `end_state` cannot be read, and is
   too slow for a distribution upgrade (55 000 to 100 000 steps: hours
   before its first change; the binary takes minutes).
@@ -108,7 +110,7 @@ sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. The maintainer's review of step 12's last fix and of step 16a.
+1. The maintainer's review of step 12's last fix, 16a and 16b.
 2. Then 11, 10, 17, 18.
    Before each step the lines expected in `src/` are said, afterwards the
    lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after

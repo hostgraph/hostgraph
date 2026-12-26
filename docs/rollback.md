@@ -116,7 +116,9 @@ The order:
    needs such a name free, or moves a pre-session object out of it (`mkdir
    n; mv f n/; mv n m`: f moves back from `n/f`), and when in doubt (its
    identity was never learned, the session has no `final` events, or it
-   took part in an exchange). The plan is built again for each directory
+   took part in an exchange). At a name that is never restored (a
+   database's `/var/lib/postgresql`) the first two are no reason: it
+   stays, and nothing in it is touched (invariant 6). The plan is built again for each directory
    found to need it. With `--to N`, a directory created before checkpoint
    N is an original of the range: renamed after N, it is moved back. "Remove X at P, then put O back at P" (nothing in between
    touching P) becomes one atomic `replace`, so P is never missing. So
@@ -2150,6 +2152,16 @@ what it leaves as it is and what it does not cover.
   4: everything else is back, the directory stays with the daemon's files,
   possibly under its first name (`/var/lib/nginx.dpkg-new`). `rollback.sh` does
   the same, with the same exit codes.
+- **The state of a program that is not in the `app-data` list is treated as
+  ordinary files** (`docs/path-classes.md`), also when others have written to
+  it since. fail2ban is such a case: its sqlite file changes while the
+  rollback stops the service, so the file and its directory stay, everything
+  else is back, exit 4.
+- **Application data stays without its package and its user**: after the
+  rollback of a session that installed a database, its files belong to
+  numeric owners.
+- A `rollback.sh` written by v0.1.0-alpha.1 deletes a database the session
+  installed; `hostgraph rollback TX --script` writes it again.
 - What is attributed by step (links, addresses, routes, rules, ipset) has
   no process: a change by somebody else in the session's time counts as the
   session's when a command of the session changed objects of that kind.

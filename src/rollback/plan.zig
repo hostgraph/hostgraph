@@ -473,11 +473,12 @@ const Builder = struct {
     /// A name the session created at `p` by event `seq`: removable if `p`
     /// is, or if the name it has before the session's earlier renames is
     /// (`mv /etc/app /var/cache/app; echo > /var/cache/app/new`: rollback
-    /// moves app back to /etc, so new is an /etc file).
+    /// moves app back to /etc, so new is an /etc file). A directory that
+    /// stays (dpkg's /var/lib/postgresql.dpkg-new, renamed) has none.
     fn mayRemoveCreated(b: *Builder, p: []const u8, seq: u64) !bool {
         if (b.mayRemove(p)) return true;
         if (b.m.underStateDir(p)) return false;
-        return b.mayRemove(try b.m.move_index.unmoved(b.a, b.m.moves.items, p, seq));
+        return b.mayRemove(try b.m.move_index.unmoved(b.a, b.m.moves.items, p, seq, b.stay));
     }
 
     fn add(b: *Builder, s_in: Step) !void {
@@ -983,10 +984,16 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
 /// session's end (docs/rollback.md -> The plan): not when in doubt
 /// (identity never learned, no `final` events, part of an exchange), nor
 /// one renamed over another object (that object is put back at the name).
+/// At a name that is never restored it stays in any case (invariant 6).
 fn eligible(m: *Model) ![]bool {
     const n = m.objs.items.len;
     const out = try m.alloc().alloc(bool, n);
     for (m.objs.items, 0..) |ob, i| out[i] = ob.origin == .created and std.mem.eql(u8, ob.kind, "dir") and ob.id != null and m.has_final;
+    var it = m.names.iterator();
+    while (it.next()) |x| if (pathclass.policy(pathclass.classify(x.key_ptr.*)).restore == .never) {
+        const ob = m.obj(x.value_ptr.*);
+        if (ob.origin == .created and std.mem.eql(u8, ob.kind, "dir")) out[x.value_ptr.*] = true;
+    };
     for (m.events) |e| {
         if (e.eff != .rename) continue;
         if (Value.boolean(e.raw.get("exchange"))) {
@@ -1814,6 +1821,56 @@ test "plan: a directory the session created stays at its final name (dpkg's .dpk
         \\  /var/log/x  (log, never restored)
         \\
     , txt);
+}
+
+test "plan: a database the session installed stays whole (dpkg's .dpkg-new), without final events too" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_]bool{ true, false }) |ended| for ([_]bool{ true, false }) |identified| {
+        var l = TestLog{ .a = arena.allocator() };
+        const d = "/var/lib/postgresql";
+        if (identified) {
+            try mkdirEv(&l, 1, d ++ ".dpkg-new", 1);
+            try renameNew(&l, 1, d ++ ".dpkg-new", d, 1, "dir");
+        } else {
+            try l.ev(1, "\"op\":\"mkdir\",\"path\":\"" ++ d ++ ".dpkg-new\",\"before\":null,\"after\":null");
+            try l.ev(1, "\"op\":\"identity\",\"path\":\"" ++ d ++ ".dpkg-new\",\"id\":null,\"of\":0,\"reason\":\"gone\",\"before\":null,\"after\":null");
+            try l.ev(1, "\"op\":\"rename\",\"path\":\"" ++ d ++ ".dpkg-new\",\"to\":\"" ++ d ++ "\",\"prior\":0,\"to_before\":null,\"before\":null,\"after\":null");
+        }
+        try mkdirEv(&l, 1, d ++ "/18", 2);
+        try createEv(&l, 1, d ++ "/18/PG_VERSION", 3);
+        try createEv(&l, 1, "/e/f", 4);
+        if (ended) try finalEvs(&l, &.{ .{ d, "1", "dir" }, .{ d ++ "/18", "2", "dir" }, .{ d ++ "/18/PG_VERSION", "3", "file" }, .{ "/e/f", "4", "file" }, .{ d ++ ".dpkg-new", "", "" } });
+        const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+        defer m.deinit();
+        const p = try plan(m, .{});
+        try t.expectEqual(@as(usize, 1), p.steps.len);
+        try t.expectEqualStrings("/e/f", p.steps[0].path);
+        try t.expectEqual(@as(usize, 3), p.left.len);
+    };
+}
+
+test "plan: a new directory in a cache tree that held a pre-session one is moved back" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    // mkdir /e/new; mv /e/app /e/new/app; mv /e/new /var/cache/new; echo > /var/cache/new/other
+    for ([_]bool{ true, false }) |ended| {
+        var l = TestLog{ .a = arena.allocator() };
+        try mkdirEv(&l, 1, "/e/new", 1);
+        try renamePre(&l, 1, "/e/app", "/e/new/app", 2, "dir");
+        try renameNew(&l, 1, "/e/new", "/var/cache/new", 1, "dir");
+        try createEv(&l, 1, "/var/cache/new/other", 3);
+        if (ended) try finalEvs(&l, &.{ .{ "/var/cache/new", "1", "dir" }, .{ "/var/cache/new/app", "2", "dir" }, .{ "/var/cache/new/other", "3", "file" }, .{ "/e/new", "", "" }, .{ "/e/app", "", "" } });
+        const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+        defer m.deinit();
+        const p = try plan(m, .{});
+        try t.expectEqual(@as(usize, 0), p.left.len);
+        const want = [_][]const u8{ "/var/cache/new/other", "/e/new", "/e/app", "/e/new" };
+        try t.expectEqual(want.len, p.steps.len);
+        for (want, p.steps) |x, s| try t.expectEqualStrings(x, s.path);
+    }
 }
 
 test "plan: a new directory that held a pre-session object, or took its name, is moved back" {

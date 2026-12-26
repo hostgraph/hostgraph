@@ -77,7 +77,7 @@ Rollback (`hostgraph rollback TX`):
 - A rollback is itself a transaction, so it can be rolled back: its files, packages and units, not its network changes.
 - A rollback interrupted by power loss finishes at boot (`hostgraph-recover.service`, or `hostgraph recover`); tested by crashing the test machines in the middle of rollbacks.
 - Every finished session's directory has a plain POSIX `rollback.sh` that works even if hostgraph itself is gone.
-- Logs, shell history, caches and application data (`/var/lib/postgresql`, `/var/lib/mysql`, ...) are never rolled back.
+- Logs, shell history, caches and application data (`/var/lib/postgresql`, `/var/lib/mysql`, ...) are never rolled back. That includes a database the session itself installed: its data stays, without its package and its user, so its files show numeric owners.
 
 ### Coming next and later
 

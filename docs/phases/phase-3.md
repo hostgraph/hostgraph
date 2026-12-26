@@ -1595,6 +1595,16 @@ restarts"):
 `same_restarts` in `test/e2e/lib.sh` compares a dry run with the run right
 after it (`rb-units`, `rb-accept-instance`, `rb-pkg-upgrade`).
 
+### 16b. A database installed in a session keeps its data
+
+Found by the demo's package tests, before v0.2.0: the rollback of a session
+that installed PostgreSQL deleted the cluster (invariant 6). A name is mapped
+back only through a rename the rollback undoes; a directory the session
+created has the class of the place where it stays, also in a crashed session.
+The database servers of the three supported releases are in the `app-data`
+list. `docs/notes.md` -> A database installed in a session; `rb-app-data`,
+`test/goal/databases.sh`.
+
 ### 17. Crash tests part 3b, matrix
 
 `test/remote.sh all`, and the short crash test on all four targets with step

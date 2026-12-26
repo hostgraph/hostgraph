@@ -421,7 +421,7 @@ fn keptEvent(a: std.mem.Allocator, v: Value, line: Value) !Value {
     return withFields(a, v, with.items, if (std.mem.eql(u8, part, "mover")) &.{ "to_before", "to_id" } else &.{});
 }
 
-pub const Move = struct { from: []const u8, to: []const u8, exchange: bool, seq: u64 };
+pub const Move = struct { from: []const u8, to: []const u8, exchange: bool, seq: u64, obj: u32 = 0 };
 
 /// The name `path` had before the renames in `moves` with a seq below
 /// `seq` (all of them for maxInt): what a pre-session object first seen
@@ -482,8 +482,9 @@ pub const MoveIndex = struct {
         return best;
     }
 
-    /// unmovedBefore through the index (the same result).
-    pub fn unmoved(x: *const MoveIndex, a: std.mem.Allocator, moves: []const Move, path: []const u8, seq: u64) ![]const u8 {
+    /// unmovedBefore through the index (the same result), without renames
+    /// the rollback does not undo: of objects that `stay` (empty: none).
+    pub fn unmoved(x: *const MoveIndex, a: std.mem.Allocator, moves: []const Move, path: []const u8, seq: u64, stay: []const bool) ![]const u8 {
         // Renames with a seq below `seq` (moves are in seq order).
         var lo: usize = 0;
         var hi: usize = moves.len;
@@ -495,12 +496,13 @@ pub const MoveIndex = struct {
         var p = path;
         while (x.latest(p, lim)) |j| {
             const mv = moves[j];
+            lim = j;
+            if (stay.len > 0 and stay[mv.obj]) continue;
             if (std.mem.eql(u8, p, mv.to) or isBeneath(p, mv.to)) {
                 p = try std.mem.concat(a, u8, &.{ mv.from, p[mv.to.len..] });
             } else if (mv.exchange and (std.mem.eql(u8, p, mv.from) or isBeneath(p, mv.from))) {
                 p = try std.mem.concat(a, u8, &.{ mv.to, p[mv.from.len..] });
             }
-            lim = j;
         }
         return p;
     }
@@ -523,7 +525,9 @@ test MoveIndex {
         .{ "/x/f", 6 },                               .{ "/x/f", 5 },              .{ "/q/a", 8 },
         .{ "/p/a", 8 },                               .{ "/other", 10 },           .{ "/var/cache/app", std.math.maxInt(u64) },
     };
-    for (cases) |c| try std.testing.expectEqualStrings(try unmovedBefore(a, &moves, c[0], c[1]), try x.unmoved(a, &moves, c[0], c[1]));
+    for (cases) |c| try std.testing.expectEqualStrings(try unmovedBefore(a, &moves, c[0], c[1]), try x.unmoved(a, &moves, c[0], c[1], &.{}));
+    // Object 1 stays at /srv/c: what is beneath has no earlier name.
+    try std.testing.expectEqualStrings("/srv/c/app/conf", try x.unmoved(a, &.{ moves[0], moves[1], moves[2], .{ .from = "/var/cache", .to = "/srv/c", .exchange = false, .seq = 9, .obj = 1 } }, "/srv/c/app/conf", 10, &.{ false, true }));
 }
 
 pub const Model = struct {
@@ -923,7 +927,7 @@ const Replay = struct {
     /// pre-session object first seen at `path` was there (path classes and
     /// the original name judge it by that).
     fn unmoved(r: *Replay, path: []const u8) ![]const u8 {
-        return r.m.move_index.unmoved(r.a, r.m.moves.items, path, std.math.maxInt(u64));
+        return r.m.move_index.unmoved(r.a, r.m.moves.items, path, std.math.maxInt(u64), &.{});
     }
 
     fn newObj(r: *Replay, o: Obj) !u32 {
@@ -1358,7 +1362,7 @@ const Replay = struct {
                     replaced = try r.objAt(e, to, e.toBefore(), "to_id");
                 }
                 e.to_obj = replaced;
-                try m.moves.append(r.a, .{ .from = path, .to = to, .exchange = exchange, .seq = e.seq });
+                try m.moves.append(r.a, .{ .from = path, .to = to, .exchange = exchange, .seq = e.seq, .obj = i });
                 try m.move_index.add(r.a, m.moves.items, m.moves.items.len - 1);
                 if (exchange) {
                     // Swap the two trees through a temporary name.

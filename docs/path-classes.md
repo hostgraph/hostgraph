@@ -23,7 +23,7 @@ still records what happened, whatever the class.
 | `runtime` | `/run/**`, `/var/run/**`, `/var/lock/**`, `/dev/shm/**`; lock files outside those trees, the cache and log trees and `/usr` (`lock`, `Lock`, `lock-frontend`, `*.lock`, `*.lck`) | hidden | never restored; record-only |
 | `shell-history` | in a home directory (`/root/`, `/home/<user>/`): `.bash_history`, `.lesshst`, `.viminfo`, `.python_history`, `.mysql_history`, `.psql_history`, `.sqlite_history`, `.zsh_history`, `.node_repl_history`, `.rediscli_history`, `.wget-hsts`, `.local/share/fish/fish_history`; and readline's temp name of each (bash, python, psql: how a history at its limit is written): the file's name, `-`, exactly five digits, `.tmp`, in the same directory (`.bash_history-78658.tmp`) | hidden | never restored; record-only |
 | `cache` | `/var/cache/**` (but debconf), `/var/lib/apt/lists/**`, `~/.cache/**`, any `pkgcache.bin` or `srcpkgcache.bin` | hidden | never restored; record-only |
-| `app-data` | invariant 6: `/var/lib/{postgresql,mysql,mongodb,redis,docker,containerd,elasticsearch,opensearch,influxdb,rabbitmq,etcd,clickhouse,cassandra,couchdb,prometheus,grafana}/**`, `/var/lib/libvirt/images/**`, `/var/mail/**` | one line per path, marked `[app-data: never restored]` | never restored; record-only (invariant 6: recorded, not captured) |
+| `app-data` | invariant 6: `/var/lib/{postgresql,mysql,mongodb,redis,docker,containerd,elasticsearch,opensearch,influxdb,rabbitmq,etcd,clickhouse,cassandra,couchdb,prometheus,grafana,mariadb,mysql-files,mysql-keyring,valkey,redict,firebird,groonga,siridb,sphinxsearch,tarantool,victoria-metrics,virtuoso-opensource-7}/**`, `/var/lib/libvirt/images/**`, `/var/mail/**` | one line per path, marked `[app-data: never restored]` | never restored; record-only (invariant 6: recorded, not captured) |
 | `hostgraph` | `/var/lib/hostgraph/**`, Hostgraph's own fixed directory (pending markers, the boot unit's binary `bin/hostgraph`, the default state dir), whatever `--state-dir` is (spike 1d, invariant 10) | one line per path, marked `[hostgraph: never restored]` | never restored; record-only. Capture also refuses mutations there (the guard, Capture), so only what slips past it (a rename of `/var/lib`) is recorded |
 
 Rules are tried in this order and the first match wins:
@@ -51,6 +51,19 @@ inside a never-restored tree.
 
 Paths are matched as the canonical absolute paths in the event log. A
 renamed path takes the class of its final name.
+
+Rollback judges a name by what it was before the session's renames, but
+only through renames it undoes: `mv /etc/app /var/cache/app` is moved
+back, so a file made in it since is an `/etc` file. A directory the
+session created and that stays where the session left it (dpkg makes
+`/var/lib/postgresql` as `postgresql.dpkg-new` and renames it) has no
+earlier name: what is in it has the class of the place where it is.
+
+The `app-data` list is a list. The state of a program that is not in it
+is treated as ordinary files, also when others have written to it since
+(`docs/rollback.md` -> Limits). Where the database servers of the
+supported releases keep their data: `docs/notes.md` -> Where database
+packages keep their data.
 
 ## Why "never restored"
 

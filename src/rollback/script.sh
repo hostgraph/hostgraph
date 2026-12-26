@@ -3871,6 +3871,7 @@ dpkg_busy() {
 # with the command that repairs them; then dpkg --audit. PK_BAD: something is not as
 # before the session.
 pkg_after() {
+	[ -z "$APP_DATA" ] || printf '%s\n' "$APP_DATA" | sed 's/^/packages: /'
 	command -v dpkg > /dev/null 2>&1 || return 0
 	_pk_n=0
 	while [ $_pk_n -lt "$NPK" ]; do

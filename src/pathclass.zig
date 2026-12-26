@@ -112,6 +112,10 @@ pub const app_data_dirs = [_][]const u8{
     "/var/lib/rabbitmq",   "/var/lib/etcd",       "/var/lib/clickhouse",
     "/var/lib/cassandra",  "/var/lib/couchdb",    "/var/lib/prometheus",
     "/var/lib/grafana",    "/var/lib/libvirt/images", "/var/mail",
+    // docs/notes.md -> Where database packages keep their data
+    "/var/lib/mariadb",    "/var/lib/mysql-files", "/var/lib/mysql-keyring", "/var/lib/valkey",
+    "/var/lib/redict",     "/var/lib/firebird",   "/var/lib/groonga",    "/var/lib/siridb",
+    "/var/lib/sphinxsearch", "/var/lib/tarantool", "/var/lib/victoria-metrics", "/var/lib/virtuoso-opensource-7",
 };
 
 /// Package state that lives outside /var/lib/dpkg (D5): restored with the
@@ -293,6 +297,9 @@ test classify {
     try t.expectEqual(Class.app_data, classify("/var/lib/postgresql/16/main/base/1"));
     try t.expectEqual(Class.app_data, classify("/var/lib/mysql/ibdata1.lock")); // app data first
     try t.expectEqual(Class.system, classify("/var/lib/postgresql-common/x"));
+    try t.expectEqual(Class.app_data, classify("/var/lib/mariadb/tc.log"));
+    try t.expectEqual(Class.app_data, classify("/var/lib/valkey/dump.rdb"));
+    try t.expectEqual(Class.system, classify("/var/lib/mysql-upgrade/x"));
     // D5: package state outside /var/lib/dpkg.
     try t.expectEqual(Class.dpkg_db, classify("/var/cache/debconf/config.dat"));
     try t.expectEqual(Class.dpkg_db, classify("/var/cache/debconf"));

@@ -317,6 +317,8 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    them to: it does not start.
 6. **Application data is not ours.** `/var/lib/postgresql`, `/var/lib/mysql`,
    etc. are excluded by default; changes there are recorded, never restored.
+   This holds also for a directory the session itself created (a database it
+   installed).
 7. **The supervisor records; only the kernel enforces.** seccomp CONTINUE is
    bookkeeping, and so is any deny the supervisor decides from arguments it
    read in tracee memory: the tracee can change them between our check and
@@ -675,6 +677,8 @@ test/
   goal/noipv6.sh        # the no-IPv6 boot (Q3): `show` prints the diff of grub.cfg, `run` needs its go
   goal/apache2.sh       # the 2b Goal on a test machine, as root: apt-get install apache2 in a
                         #   session, its rollback, fingerprint/process/port checks, duration
+  goal/databases.sh     # a real database server (postgresql, mariadb-server) installed in a session keeps
+                        #   its data when the session is rolled back; on a test machine, as root
   bench/sync-reasons.py   # why a transaction's events were synced (used by apt-install.sh)
   matrix/targets        # the full matrix: alias or alias@kernel per line
   matrix/boot-kernel.sh # one-shot boot into a kernel (grub-reboot), verified
@@ -911,6 +915,7 @@ test/matrix/boot-kernel.sh hg-u24 5.15|default [--arm-only]   # switch a machine
 [CRASH_TO=1] [CRASH_FAILPOINTS="..."] [CRASH_STEP7="..."] [CRASH_MAXCOPY=N] test/crash/rollback-crash.sh all [RANDOM [NOBIN [FAILPOINTS]]]   # rollback crash test: sysrq b, boot recovery (crashes the machines); CRASH_TO=1: rollback --to 1, then full; CRASH_STEP7: phase 3 step 7's try and boot-part modes (default all; "" none)
 python3 /root/hostgraph/test/e2e/goal-2a.py /root/hostgraph   # on a test machine: the 2a Goal, real output (uses /var/lib/hostgraph, /etc/hostgraph-test/demo)
 bash /root/hostgraph/test/goal/apache2.sh   # on a test machine: the 2b Goal (apache2 install + rollback; default state dir)
+bash /root/hostgraph/test/goal/databases.sh postgresql|mariadb-server   # on a test machine: a database installed in a session survives its rollback
 test/machines/provision.sh ALIAS ROLE        # bring a recreated machine to a known state
 sudo test/e2e/run.sh [name...]   # the same, when already on a test machine
 test/bench/apt-install.sh [PKG] [RUNS]  # overhead benchmark, on a test machine only

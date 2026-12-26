@@ -2498,11 +2498,11 @@ const Call = struct {
         if (dst_snap) |s| s.commit(c.h, seq);
         c.h.mark(src.path, seq);
         c.h.mark(dst.path, seq);
-        // A restorable object now at a record-only path (or the other way
-        // round, for an exchange): later first touches there copy it.
+        // A restorable pre-session object now at a record-only path (for an
+        // exchange also the other way round): later first touches copy it.
         if (!ro) {
-            if (src_ro == null and pathclass.recordOnly(pathclass.classify(dst.path))) c.h.moveRestorable(src.path, dst.path, src.isKind(sys.S_IFDIR));
-            if (exchange and dst_ro == null and pathclass.recordOnly(pathclass.classify(src.path))) c.h.moveRestorable(dst.path, src.path, dst.isKind(sys.S_IFDIR));
+            if (!src_new and src_ro == null and pathclass.recordOnly(pathclass.classify(dst.path))) c.h.moveRestorable(src.path, dst.path, src.isKind(sys.S_IFDIR));
+            if (exchange and !dst_new and dst_ro == null and pathclass.recordOnly(pathclass.classify(src.path))) c.h.moveRestorable(dst.path, src.path, dst.isKind(sys.S_IFDIR));
         }
         // Pre-session objects moving under session-created directories.
         if (!src_new) c.h.markAncestors(dst.path);
