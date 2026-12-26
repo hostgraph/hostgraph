@@ -895,6 +895,20 @@ later_put_holds() {
 	return 1
 }
 
+# link_goes PATH: before the first change: a disable that comes before the
+# file steps takes the link PATH away, so it does not keep its directory.
+link_goes() {
+	[ "$OVERLAY$NO_UNITS$AT_BOOT" = 100 ] && units_on || return 1
+	TRUST=0 _lg_n=0
+	while [ $_lg_n -lt "$NUA" ]; do
+		ua_$_lg_n
+		_lg_n=$((_lg_n + 1))
+		[ "$UV" = disable ] && links_are "$UH" && links_gone "$UW" || continue
+		case "$NL$UH" in *"$NL$1 "*) return 0 ;; esac
+	done
+	return 1
+}
+
 # foreign_entry PATH N: FE, an entry of directory PATH (live LP) that no
 # earlier step removes or moves away.
 foreign_entry() {
@@ -908,7 +922,7 @@ foreign_entry() {
 		.hostgraph-rb-*) continue ;; # a leftover of an interrupted rollback, removed first
 		esac
 		res "$1/$_fe_n" "$2"
-		if [ "$R" != absent ]; then
+		if [ "$R" != absent ] && ! link_goes "$1/$_fe_n"; then
 			set -f
 			FE=$_fe_n
 			return 0

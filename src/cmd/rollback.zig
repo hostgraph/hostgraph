@@ -2094,6 +2094,8 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         .prev_dir = prev_dir,
     });
     r.boot_changed = !up.same_boot;
+    // (At boot the links go after the file steps: docs/rollback.md -> Limits.)
+    if (!o.no_units and o.boot == .none) for (up.plan.disable) |x| for (x.had) |l| r.leaving.put(a, l.path, {}) catch return EXIT_ERROR;
     r.crash = o.test_crash;
     if (o.boot != .none) if (o.test_ext_err) |x| {
         r.test_ext_err = if (std.mem.eql(u8, x, "eio")) .eio else if (std.mem.eql(u8, x, "enospc")) .enospc else .none;

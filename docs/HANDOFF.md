@@ -3,10 +3,11 @@
 ## Phase
 
 Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
--> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. 9a, 12 and 12a are accepted.
-A last fix of 12 (a log that lacks a commit), 16a (the dry run names the
-restarts) and 16b (a database installed in a session keeps its data) wait
-for the maintainer's review; 11 is not begun.
+-> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. 9a, 12, 12a, 16a and 16b are accepted.
+Two of three things that blocked v0.2.0 are fixed and wait for the
+maintainer's review: a service the session broke (A), a links directory
+`systemctl enable` made (B). The third, a database the session moved to
+another disk (C), waits for a decision (Half-done). 11 is not begun.
 Part 3a (`try`, `confirm`, health checks) is closed, with its proofs there.
 v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: never add one or push.
 
@@ -17,8 +18,7 @@ v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: 
   hooks only in `-Dtest-hooks` builds (`src/testhooks.zig`).
 - **"Could not look" is not "is not there"** in capture: every look that
   fails returns its errno, one function (`Call.answer`) decides: the call
-  goes on, goes on as `uncaptured`, or fails with EIO (`docs/events.md` ->
-  When the supervisor cannot look; `look-*`).
+  goes on, goes on as `uncaptured`, or fails with EIO (`look-*`).
 - **An object that cannot be read when it is judged** is a conflict in that
   run only; unattended, the read is tried again for up to 30 s first
   (`rb-unread`). An unattended rollback goes on without an unreadable
@@ -29,44 +29,42 @@ v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: 
 - **The session's end is one file per session**, `end_state` in its
   transaction directory (`src/rollback/endstate.zig`, `script.sh`): E,
   what the session left or that a change is not its own per object,
-  directory times. Added to only; the first line of an object stands,
-  whoever writes it. L, the event `left`: when the session's command
-  ended, what it left running (`docs/rollback.md` -> The session's end).
-- A run that changed nothing leaves no marker; what does not conflict runs;
-  an object is the session's by proof (`identity-proof`).
+  directory times; L, the event `left`, what its command left running
+  (`docs/rollback.md` -> The session's end).
 - A rollback goes on from an incomplete one straight to its target
   (`src/rollback/from.zig`, `from.jsonl`; `docs/rollback.md` -> Chains;
   `rb-incomplete`, `rb-incomplete-sh`).
 - **A closed connection ends the session also through sudo** (sudo-rs and sudo
   1.9): the supervisor passes a SIGHUP on to the session's root and finishes
-  its record. The command has the signal dispositions and mask hostgraph was
-  started with (SIGCHLD: always the default), so nohup holds for it too
-  (`try-sudo`, `sighup`, `try-expire`; `docs/notes.md` -> A closed connection
-  under sudo).
+  its record. The command has hostgraph's own signal dispositions and mask, so
+  nohup holds for it too (`try-sudo`, `sighup`, `try-expire`).
 - **The network of a crashed session goes back**: the live state stands for
   the end snapshot it lacks, the nf_tables generation says whether its log
   has every commit, the namespace is known by its cookie; what is not known
   is a conflict (`docs/rollback.md` -> Network; `rb-net-crashed`). One
-  function (`leaves` in `src/cmd/rollback.zig`) decides exit 4. Nothing
-  committed before the session's first netfilter socket is the session's. A
-  log that lacks a commit says of no object that it is somebody else's.
+  function (`leaves` in `src/cmd/rollback.zig`) decides exit 4.
 - **The dry run names the restarts**, by the run's own function
   (`restartCandidates` in `src/units/rb.zig`); what it cannot know is in
   `docs/rollback.md` -> Units (`same_restarts` in `test/e2e/lib.sh`).
+- **A service the session broke is up again after the rollback**, whenever it
+  failed and in any boot; a failed one nothing is known to affect is named
+  (`docs/rollback.md` -> Units, items 7 and 9; `rb-units-failed`; across a
+  real reboot `test/crash/reboot-units.sh`, mode `hand`). The links a planned
+  disable removes do not keep their directory (`rb-units-wants`).
 - **A database the session installed keeps its data**: a name is mapped back
   only through a rename the rollback undoes, so a created directory that stays
   has the class of its place (`docs/path-classes.md`; `rb-app-data`; with
   PostgreSQL and MariaDB `test/goal/databases.sh`).
 - **A reset right after a session rolls back**: a record of what was left
   (`finished`, `end_state`, a rollback's `final` events) is on disk only
-  after what it describes, one `syncfs` per filesystem changed (`onDisk` in
-  `src/tx/fsmap.zig`; `docs/rollback.md` -> On disk first; `rb-reset`; with
+  after what it describes (`onDisk` in `src/tx/fsmap.zig`; `rb-reset`; with
   real resets `test/crash/reset-session.sh`).
 - **Verified on all four targets**, leak checks clean: with step 12a's `src/`
   94 scenarios (`docs/notes.md` -> The runs of step 12a) and the short crash
   test on hg-deb13; with step 12's last fix 44 (network, killed supervisors),
   with step 16a 36 (every dry run, `--no-units`, restarts), with 16b 52
-  (packages, renamed directories). The others and the full crash test have not
+  (packages, renamed directories), with A and B 61 (packages, units, boot
+  split, checks). The others and the full crash test have not
   run with the present `src/` (step 17).
 - Before step 9a: the whole matrix; before the shell-history change the crash
   test (156 crashes; with `CRASH_TO=1` and `CRASH_MAXCOPY` 256).
@@ -104,14 +102,26 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-Nothing. Never run: the net healing a real lockout; a power cycle instead of
+**C, application data the session deleted or moved to another disk**: not
+committed, in the working tree (`src/`, `rb-app-move`,
+`test/goal/moved-database.sh`, docs). HEAD deletes such a copy, exit 0. The
+rule built is for files: a file named like application data the session
+deleted stays (a conflict, `--force` removes it). With the real PostgreSQL its
+empty directories go all the same and the server does not start with the data
+moved back. The same rule for directories, tried in a copy, brings it back
+whole; it is not in the working tree. Without that decision nothing of C is
+to be committed.
+
+Never run: the net healing a real lockout; a power cycle instead of
 `systemctl reboot`; the net firing while a boot rollback runs; `try` through
 sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. The maintainer's review of step 12's last fix, 16a and 16b.
-2. Then 11, 10, 17, 18.
+1. The maintainer's review of A and B, and the decision on C.
+2. C: the rule for directories too if so decided, its list on all four
+   targets, the commit.
+3. Then 11, 10, 17, 18.
    Before each step the lines expected in `src/` are said, afterwards the
    lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after
    it, which also gets the runs with `CRASH_TO=1` and `CRASH_MAXCOPY`.
@@ -122,6 +132,9 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
+- C: does "may be the last copy" hold for directories too (invariant 6: "a
+  file or directory the session created")? The price: an unrelated new empty
+  directory with the name of a deleted one (`data`, `main`) stays too.
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.
@@ -142,12 +155,10 @@ Standing rules: every risky run recoverable by a panel power cycle (no
 console); the host's sshd and network are never the subject (use the
 test sshd; the runner checks it); stop at the first surprise and report;
 a result names its commit, and a run during which the tree changed is not
-one; a second finding with the same cause stops for a design answer, not
-a second patch, also when it must be fixed; a special case names the
-invariant it protects; a red scenario is named in its run's report, also
-when it is expected; what was not run is reported as not run; before every `test/remote.sh
-all`, `/code-review high` on the changes since the last green matrix
-commit, each finding fixed or answered, then the commit, then the matrix,
-the findings and their outcome in that run's report; times for the
-maintainer in Europe/Helsinki. Details: `docs/phases/phase-3.md` -> Risky
+one; a second finding with the same cause stops for a design answer; a
+special case names the invariant it protects; red scenarios are named in the
+report, also expected ones, and what was not run; before every
+`test/remote.sh all`, `/code-review high` on the changes since the last green
+matrix commit, each finding fixed or answered; times for the maintainer in
+Europe/Helsinki. Details: `docs/phases/phase-3.md` -> Risky
 work.

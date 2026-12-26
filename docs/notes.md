@@ -5350,9 +5350,9 @@ that somebody else has written to since is kept whole. fail2ban's
 (`/var/lib/fail2ban`, exit 4 today) would then stay by rule, and so would a
 database nobody has listed.
 
-### A service the session broke (phase 3b)
+### A service the session broke, and a links directory it made (phase 3b)
 
-One cause, four cases: a failed unit was judged by when it failed
+Cause of the first, four cases: a failed unit was judged by when it failed
 (in the session's boot, failed at the session's end), not by what it ran
 with, and the restarts looked only at active services. The rule now is in
 `docs/rollback.md` -> Units, items 7 and 9.
@@ -5365,14 +5365,23 @@ with, and the restarts looked only at active services. The rule now is in
 | a unit installed in the session, failed; a reboot | `not-found failed`, host `degraded` | reset, host `running` |
 | failed, neither named nor affected | no word | left, named |
 | stopped by hand; failed before the session | left | left |
+| `systemctl enable` that makes `default.target.wants` | exit 3, cannot be forced | exit 0, directory gone |
 
 `rollback.sh` the same. The enablement goes before the failed units now: a
 unit the session masked cannot be started before it is unmasked.
+
+At boot the links go after the file steps. Not counting them there made the
+early part's `rmdir` fail (errno 39) and stopped it with nothing put back, so
+there the directory waits for the second boot (`docs/rollback.md` -> Limits).
 
 A real reboot (`test/crash/reboot-units.sh`, mode `hand`: `sysrq b`, then the
 rollback by hand), with the binary and with `rollback.sh`, on hg-sandbox and
 hg-deb13: the service that failed at boot is up, the removed unit is reset, no
 failed unit.
+
+Runs. `rb-units-failed` and `rb-units-wants` red with the build before, on all
+four targets. With both changes 61 scenarios (packages, units, boot split,
+checks) on all four, 61 passed on each, leak checks clean.
 
 ## Known gaps
 

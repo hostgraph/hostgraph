@@ -244,6 +244,9 @@ pub const Run = struct {
     links: ?*const fn (ctx: ?*anyopaque, lg: *Log) void = null,
     links_ctx: ?*anyopaque = null,
     links_done: bool = false,
+    /// Links the planned disables take away before the file steps: no
+    /// entry that keeps its directory (cleared when the steps run).
+    leaving: std.StringHashMapUnmanaged(void) = .empty,
     /// Per step: why it cannot run (a package step while the package
     /// database has a conflict); empty when nothing is blocked.
     blocked: []?[]const u8 = &.{},
@@ -1015,6 +1018,7 @@ pub const Run = struct {
         while (it.next() catch return r.unlisted()) |e| {
             if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
             const child = try std.fs.path.join(r.host.sa, &.{ path, e.name });
+            if (r.leaving.contains(child)) continue;
             switch (try r.resolve(child)) {
                 .absent => {},
                 else => return try r.a.dupe(u8, e.name),
@@ -1634,6 +1638,7 @@ pub const Run = struct {
     pub fn run(r: *Run, lg: *Log) Error!void {
         r.log = lg;
         r.ops.clear();
+        r.leaving.clearRetainingCapacity();
         if (r.pend.len != r.p.steps.len) {
             r.pend = try r.a.alloc(Pend, r.p.steps.len);
             @memset(r.pend, .{});

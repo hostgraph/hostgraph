@@ -242,7 +242,12 @@ caps, no daemon client explains it; the report's "changed outside the
 session" says why), or "which the session's record does not name" (made
 after the session's last rescan, application data, anything no event
 names). Rollback never removes such an entry: what it removes is what
-the event log names.
+the event log names. What this rollback itself takes away does not keep its
+directory: `systemctl enable` makes `default.target.wants` when it is the
+first link in it, and the disable before the file steps removes that link.
+So the links of the planned disables do not count, unless `--no-units`
+leaves them (then it is this conflict) or somebody else's link is there
+too. Scenario `rb-units-wants`.
 
 A resumed rollback keeps the conflict choice it started with unless the
 new run names one. Conflicts name the time of the change (ctime) and, if
@@ -1561,7 +1566,8 @@ units when it stops on a conflict) and after the pending marker:
    end, or failed: started, did not stay up), and units whose unit file
    the rollback removes ("its unit file goes"), while they are active;
 2. disable what the session enabled (before the files: on systemd 255 a
-   disable fails once the unit file is gone, `docs/notes.md`);
+   disable fails once the unit file is gone, `docs/notes.md`). Its links do
+   not keep the directory they are in (Conflicts);
 3. the file steps, then the package checks;
 4. stop again units of 1. that are active again (something started
    them while the files went back: "active again after the files");
@@ -2190,6 +2196,10 @@ what it leaves as it is and what it does not cover.
   resumed by a later binary: the later plan removes the directory at its
   final name, finds it absent there and counts the step as done; the
   directory stays at its create-time name (e.g. `x.dpkg-new`).
+- At boot, a directory of unit links that `systemctl enable` made in the
+  session (`default.target.wants`) goes one boot later than the rest: the
+  links go after the file steps there, so the directory's removal waits for
+  the next boot's pass: two reboots instead of one.
 - At boot (The boot split): prompts at boot that the rollback cannot
   see (ZFS native encryption, a firmware or bootloader password, an
   initramfs that holds its own copy of `crypttab`) are not detected by
