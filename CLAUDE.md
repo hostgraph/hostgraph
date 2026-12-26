@@ -406,11 +406,12 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
   from its first event". Directory renames make path-based restore wrong.
 - **Units roll back around the file steps** (2b step 11, D6): stops and
   disables before, then files and packages, then daemon-reload,
-  `reset-failed` of the failed states the session left, the rest of the
-  enablement, starts, restarts of services a restored file affects; only
+  the rest of the enablement, `reset-failed`, starts, restarts of services a restored file affects; only
   units the session named or whose files change are started or stopped; active states only within the session's boot,
   except that a unit whose file the rollback removes is stopped in any
-  boot (the boot may have started it from the session's links)
+  boot (the boot may have started it from the session's links). A failed
+  unit is no matter of its boot: one the session named or whose files go
+  back is reset, and started if it was active before
   (`docs/rollback.md` -> Units). At boot (phase 3 step 5) no unit is
   called: the enablement goes back as link files and a full reboot
   applies it (`docs/rollback.md` -> The boot split).
@@ -651,7 +652,8 @@ test/
   crash/node.sh         # its steps on the machine (reference, arm, check, cleanup)
   crash/reset-session.sh # a real reset (sysrq b) right after a package install in a session, then its
                         #   rollback by hand, or a `try`'s by the boot units; manual, from the driver
-  crash/reboot-units.sh # units across a real reboot (sysrq b, boot unit), manual, on the machine
+  crash/reboot-units.sh # units across a real reboot (sysrq b, boot unit; `hand`: a rollback by hand
+                        #   after it), manual, on the machine
   boot/split.sh         # the boot split across real reboots (test sshd socket, firewall unit), manual
   boot/bootheal.sh      # test/e2e/bootheal.sh at a real boot (ufw, allow 22/tcp kept), manual
   crash/workload.py     # the crash test's tree and session workload

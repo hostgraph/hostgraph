@@ -600,7 +600,10 @@ When they run:
    (D17, as at the deadline). Each failure before that is said on the
    session's terminal, in the journal and on wall: "check failed: CMD
    (exit 7), 1 of 3"; the last: "..., 3 of 3: rolling back TX
-   (unattended)". A run that passes resets its count.
+   (unattended)". A run that passes resets its count. A service that failed
+   with the session's configuration runs again after that rollback, also
+   when it failed after the session's end (`docs/rollback.md` -> Units,
+   items 7 and 9; `rb-units-failed` leg 4).
 3. **At `confirm`**, after the root ended, before the decision: every
    check must pass, the banner probe included; one that fails refuses
    ("a check fails (...): nothing was confirmed; the clock keeps

@@ -398,6 +398,8 @@ pub const Action = struct {
     /// stop: also after a reboot (the unit's file goes: the unit did not
     /// exist before the session, so it cannot have been active then).
     any_boot: bool = false,
+    /// reset_failed: then started (active in the state rolled back to).
+    start: bool = false,
     /// enable/disable/mask/unmask: the unit's links the snapshot before
     /// the session had and the session left (both minus links the file
     /// steps put back): the action runs only while the live links are the
@@ -446,10 +448,9 @@ pub const Plan = struct {
     reload: bool = false,
     /// After the file steps and the reload, in order.
     enablement: []const Action = &.{},
-    /// After the reload, before the enablement and starts: candidates for
-    /// `reset-failed`, units the session left failed (or whose unit file
-    /// goes), not failed in the state rolled back to; each is reset only
-    /// if failed when its turn comes (and shown only if failed now).
+    /// After the enablement (a masked unit cannot start): units the session
+    /// named or whose unit file goes, not failed in the state rolled back
+    /// to; each is reset only if failed when its turn comes, in any boot.
     reset_failed: []const Action = &.{},
     start: []const Action = &.{},
     /// Candidates for a restart are decided live (`affected`).
@@ -532,7 +533,7 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
         // Stops are planned whatever the live state: each is checked when
         // it runs, and again after the files (something may start it).
         // An earlier rollback had it as wanted: changed after that one.
-        if (in.prev) |pv| if (pv.active(u) == b and n != b) {
+        if (in.prev) |pv| if (pv.active(u) == b and n != b and !now.failed(u)) {
             try left.append(a, .{ .unit = u, .what = if (n) "started after an earlier rollback of the session" else "stopped after an earlier rollback of the session", .why = "left as it is" });
             continue;
         };
@@ -601,22 +602,23 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
             en.items[en.items.len - 1].had = got;
         }
     }
-    // Failed states the session left: a unit failed at the session's end
-    // (in a chain or a crashed session: now) that the session named, or
-    // whose unit file goes (systemd keeps it as `not-found failed`), and
-    // that was not failed in the state rolled back to. Only in the
-    // session's boot. A unit that failed after the session is not reset:
-    // that failure is not the session's.
+    // Failed units: judged by what they ran with, not by when they failed.
+    // A file that goes leaves its unit `not-found failed`; those only a
+    // restored file affects are found live (rb.zig, restartCandidates).
+    var nit = in.named.keyIterator();
+    while (nit.next()) |k| try names.put(a, k.*, {});
     var rf: std.ArrayList(Action) = .empty;
-    if (in.same_boot) for (names.keys()) |u| {
-        if (!actedType(u) or in.before.failed(u)) continue;
+    for (names.keys()) |u| {
         const gone = in.removed.contains(u);
-        if (!gone and !(in.named.contains(u) and end.failed(u))) continue;
-        // A unit whose file goes, not failed at the session's end, is
-        // reset only if it fails by the rollback's own stop (a stop
-        // killed at the unattended limit): say so.
-        try rf.append(a, .{ .kind = .reset_failed, .unit = u, .reason = if (end.failed(u)) "failed during the session" else "its unit file goes" });
-    };
+        if (!actedType(u) or in.before.failed(u) or !(gone or in.named.contains(u))) continue;
+        try rf.append(a, .{
+            .kind = .reset_failed,
+            .unit = u,
+            .reason = if (end.failed(u)) "failed during the session" else if (gone) "its unit file goes" else "named by the session, failed after it",
+            // (Down at the end, in this boot: `start` has it.)
+            .start = !gone and in.before.active(u) and (end.active(u) or !in.same_boot),
+        });
+    }
     p.reset_failed = rf.items;
     p.stop = stop.items;
     p.start = start.items;
@@ -832,7 +834,7 @@ test "plan: stop what the session started, start what it stopped, D6" {
     try T.expectEqual(@as(usize, 0), p3.left.len);
 }
 
-test "plan: reset the failed state the session left" {
+test "plan: reset the failed state of what the session named or whose file goes" {
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -842,12 +844,13 @@ test "plan: reset the failed state the session left" {
         }
     };
     // a: named, failed at the end; b: named, failed before too; c: failed
-    // at the end, not named; d: named, fine at the end (failed later);
-    // new: its unit file goes; old: failed before, its file goes.
-    const before = Snapshot{ .units = &.{ u.mk("a.service", "inactive"), u.mk("b.service", "failed"), u.mk("c.service", "inactive"), u.mk("d.service", "inactive"), u.mk("old.service", "failed") } };
-    const end = Snapshot{ .units = &.{ u.mk("a.service", "failed"), u.mk("b.service", "failed"), u.mk("c.service", "failed"), u.mk("d.service", "active"), u.mk("new.service", "active") } };
-    const now = Snapshot{ .units = &.{ u.mk("a.service", "failed"), u.mk("b.service", "failed"), u.mk("c.service", "failed"), u.mk("d.service", "failed"), u.mk("new.service", "failed") } };
-    const named = try set(a, &.{ "a.service", "b.service", "d.service" });
+    // at the end, not named; d: named, fine at the end (failed later), and
+    // up: the same, active before; new: its unit file goes; old: failed
+    // before, its file goes; gone: active before, failed at the end.
+    const before = Snapshot{ .units = &.{ u.mk("a.service", "inactive"), u.mk("b.service", "failed"), u.mk("c.service", "inactive"), u.mk("d.service", "inactive"), u.mk("up.service", "active"), u.mk("gone.service", "active"), u.mk("old.service", "failed") } };
+    const end = Snapshot{ .units = &.{ u.mk("a.service", "failed"), u.mk("b.service", "failed"), u.mk("c.service", "failed"), u.mk("d.service", "active"), u.mk("up.service", "active"), u.mk("gone.service", "failed"), u.mk("new.service", "active") } };
+    const now = Snapshot{ .units = &.{ u.mk("a.service", "failed"), u.mk("b.service", "failed"), u.mk("c.service", "failed"), u.mk("d.service", "failed"), u.mk("up.service", "failed"), u.mk("gone.service", "failed"), u.mk("new.service", "failed") } };
+    const named = try set(a, &.{ "a.service", "b.service", "d.service", "up.service", "gone.service", "unloaded.timer" });
     const files = try set(a, &.{});
     const removed = try set(a, &.{ "new.service", "old.service" });
     const covered = try set(a, &.{});
@@ -856,22 +859,27 @@ test "plan: reset the failed state the session left" {
     var got: std.ArrayList(u8) = .empty;
     for (p.reset_failed) |x| {
         try T.expect(x.kind == .reset_failed);
-        try got.print(a, "{s} ", .{x.unit});
+        try got.print(a, "{s}{s} ", .{ x.unit, if (x.start) "+start" else "" });
     }
-    try T.expectEqualStrings("a.service new.service ", got.items);
+    // (gone's start is in `start`: down at the end, in this boot.)
+    const all = "a.service d.service up.service+start gone.service new.service unloaded.timer ";
+    try T.expectEqualStrings(all, got.items);
     try T.expectEqualStrings("failed during the session", p.reset_failed[0].reason);
-    // A chain or a crashed session (no end snapshot): judged by now, so d
-    // counts too.
-    var in2 = in;
-    in2.end = null;
-    const p2 = try plan(a, in2, now);
-    got.clearRetainingCapacity();
-    for (p2.reset_failed) |x| try got.print(a, "{s} ", .{x.unit});
-    try T.expectEqualStrings("a.service d.service new.service ", got.items);
-    // Another boot: none.
+    try T.expectEqualStrings("named by the session, failed after it", p.reset_failed[2].reason);
+    try T.expectEqual(@as(usize, 1), p.start.len);
+    try T.expectEqualStrings("gone.service", p.start[0].unit);
+    // Another boot: the same, and no other start.
     var in3 = in;
     in3.same_boot = false;
-    try T.expectEqual(@as(usize, 0), (try plan(a, in3, now)).reset_failed.len);
+    const p3 = try plan(a, in3, now);
+    got.clearRetainingCapacity();
+    for (p3.reset_failed) |x| try got.print(a, "{s}{s} ", .{ x.unit, if (x.start) "+start" else "" });
+    try T.expectEqualStrings("a.service d.service up.service+start gone.service+start new.service unloaded.timer ", got.items);
+    try T.expectEqual(@as(usize, 0), p3.start.len);
+    // Failed after an earlier rollback put it back: not somebody's stop.
+    var in4 = in;
+    in4.prev = before;
+    try T.expectEqual(@as(usize, 1), (try plan(a, in4, now)).start.len);
 }
 
 test "plan: enablement from links" {

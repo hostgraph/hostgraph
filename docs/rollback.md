@@ -1566,27 +1566,35 @@ units when it stops on a conflict) and after the pending marker:
 4. stop again units of 1. that are active again (something started
    them while the files went back: "active again after the files");
 5. `daemon-reload` when unit files or links changed;
-6. `systemctl reset-failed U` for a unit that is failed now, was not
-   failed in the state rolled back to (`systemd-before.txt`, or
-   `systemd-cp-N.txt` for `--to N`), and either the session named it and
-   it was failed at the session's end (`systemd-after.txt`; in a chain,
-   judged by its state now), or the rollback removes its unit file
-   (systemd keeps such a unit as `not-found failed`, and the host
-   `degraded`, until a reset). Only in the session's boot. "units: reset
-   the failed state of U (failed during the session)". A unit the session
-   named that was fine at its end and failed later is left: that failure
-   is not the session's. Before the starts, so a start of item 8 is not
-   held back by systemd's start rate limit; a start that fails is still
-   reported;
-7. the rest of the enablement: enable, unmask, mask, `--runtime`
+6. the rest of the enablement: enable, unmask, mask, `--runtime`
    variants; each only while the live links are as the session left
    them (as before the session already: nothing to do; otherwise "not
    done: its links changed after the session");
+7. failed units: `systemctl reset-failed U` for a unit that is failed
+   now, was not failed in the state rolled back to (`systemd-before.txt`,
+   or `systemd-cp-N.txt` for `--to N`), and that the session named or whose
+   unit file the rollback removes (systemd keeps such a unit as
+   `not-found failed`, and the host `degraded`, until a reset). If it was
+   active in the state rolled back to, it is started ("active before it
+   failed"). In any boot, and whenever it failed: a failed unit is judged
+   by what it ran with, not by when it failed. An application reads its
+   configuration first and dies seconds later, often after the session's
+   end, or at the next boot. "units: reset the failed state of U (WHY)":
+   "failed during the session", "named by the session, failed after it" or
+   "its unit file goes". Units that only a restored file affects: item 9.
+   After item 6, since a masked unit cannot start; before item 8, so a
+   start there is not held back by systemd's start rate limit; a start that
+   fails is reported. A unit that is inactive, not failed, is not started
+   here: somebody stopped it. Scenario `rb-units-failed`;
 8. start units the session stopped ("active before the session"), if
    inactive;
 9. restart active services a restored file affects, and active sockets
    whose own unit file or drop-in went back (a socket reads its
-   `Listen*` only when it starts): its unit file or a
+   `Listen*` only when it starts). A failed one ran with the session's
+   files just the same: if it was not failed in the state rolled back to it
+   is reset, and restarted if it was active then (without a unit snapshot
+   that is not known: only active ones). What affects a service: its unit
+   file or a
    drop-in ("its unit file or a drop-in changed"), its `ExecStart*`,
    `ExecReload`, `EnvironmentFiles`, `WorkingDirectory`,
    `RootDirectory`, a file below its `ConfigurationDirectory`,
@@ -1610,6 +1618,11 @@ units when it stops on a conflict) and after the pending marker:
    Accept=yes; new connections use the restored file; why)". The socket
    itself follows the rule above (restarted when its own unit file or a
    drop-in goes back). Scenario `rb-accept-instance`.
+
+A unit that is failed, was active in the state rolled back to, and that
+neither 7 nor 9 reaches is left and named, in the run and the dry run:
+"units: U: failed, was active before the session; nothing the rollback put
+back is known to affect it, left as it is" (exit 0).
 
 Each action is checked against the live state just before it, so a rerun
 (or a resume) does what is left and nothing twice. A unit an earlier,
@@ -1673,7 +1686,8 @@ ssh unit, so the restart for `/etc/default/ssh` is not followed by it.
 runs (files changed under PID 1).
 
 **Another boot.** Active states are compared only in the session's boot
-(`meta.json` `host.boot_id`). After a reboot no unit is started or
+(`meta.json` `host.boot_id`); a failed unit is no matter of its boot
+(items 7 and 9). After a reboot no other unit is started or
 stopped for its state then: only the enablement goes back, and a unit
 whose enablement went back follows it (stopped when disabled or masked,
 started when enabled: "its enablement went back"). A unit whose unit
@@ -1710,7 +1724,8 @@ session's files.
 **`rollback.sh`** does the same with data decided when it is written (at
 session end, against the session's end state): the actions in order, the
 links each enablement expects (checked with `readlink`), the restart
-candidates with the plan steps behind each, the session's boot id and
+candidates (each with whether it was active in the state rolled back to:
+then a failed one is reset and restarted), the session's boot id and
 the `run-config` steps. It restarts only after it ran a file step itself
 (any but a directory's times), then every candidate that is active, also one
 whose own file it left as a conflict or found done: the data does not say
@@ -1721,14 +1736,14 @@ systemd, else it says "units: not handled".
 Its restart candidates are narrower than the binary's (item 9), so that
 writing it at every session end needs no `systemctl show` (about 4 ms
 per active service, `docs/notes.md` -> Units): services active at the
-session's end whose own unit file or drop-in it puts back, and services
+session's end, or failed then and active before it, whose own unit file or drop-in it puts back, and services
 whose unit file a package ships when it puts back a file of that
 package: a package the session changed, the owner of a restored
 conffile (dpkg's status, `Conffiles:`), or the package ucf manages a
 restored file for (`/var/lib/ucf/registry`). A service whose `ExecStart*`,
 `EnvironmentFiles`, `WorkingDirectory` or one of item 9's `*Directory`
 settings names a restored path, and that neither rule reaches, is
-restarted by the binary only.
+restarted by the binary only; failed, `rollback.sh` names it as left.
 After a reboot it skips restarts that only configuration in `/run`
 caused. Template units are not restarted by name, so neither is a
 per-connection instance (it is not named in the report either: the
@@ -1741,6 +1756,9 @@ Limits:
   there, whoever did it.
 - A reset failed state is not brought back by a rollback of the
   rollback: the unit stays not failed.
+- A service that failed because another service did (it connects to one the
+  session broke), and that the session neither named nor affects by a
+  file, is named and left: nothing in the record ties it to the session.
 - Units named only through `Also=` of an enabled unit, or started as a
   dependency of a named unit, count as not named.
 - Template instances (`foo@bar.service`) are handled by name like other

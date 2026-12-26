@@ -261,8 +261,11 @@ pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
     groupLine(txt, a, pre, "stop", pp.plan.stop);
     for (pp.plan.disable) |x| txt.print(a, "{s}disable{s} {s} ({s})\n", .{ pre, if (x.runtime) " --runtime" else "", x.unit, x.reason }) catch {};
     if (pp.plan.reload) txt.print(a, "  units: daemon-reload after the files (unit files change)\n", .{}) catch {};
-    for (pp.plan.reset_failed) |x| if (isFailed(@constCast(pp), x.unit)) txt.print(a, "{s}reset-failed {s} ({s})\n", .{ pre, x.unit, x.reason }) catch {};
     for (pp.plan.enablement) |x| txt.print(a, "{s}{s}{s} {s} ({s})\n", .{ pre, verbWord(x.kind), if (x.runtime) " --runtime" else "", x.unit, x.reason }) catch {};
+    for (pp.plan.reset_failed) |x| if (isFailed(@constCast(pp), x.unit)) {
+        txt.print(a, "{s}reset-failed {s} ({s})\n", .{ pre, x.unit, x.reason }) catch {};
+        if (x.start) txt.print(a, "{s}start {s} ({s})\n", .{ pre, x.unit, was_up }) catch {};
+    };
     groupLine(txt, a, pre, "start", pp.plan.start);
     restartText(pp, txt, pre);
     for (pp.plan.left) |l| txt.print(a, "  units: {s}: {s}, {s}\n", .{ l.unit, l.what, l.why }) catch {};
@@ -275,9 +278,13 @@ fn restartText(pp: *const Prep, txt: *std.ArrayList(u8), pre: []const u8) void {
     if (w.err) |e| txt.print(pp.a, "  units: which services the restored files affect is not known, so not which are restarted: {s}\n", .{e}) catch {};
     for (w.list) |c| if (c.per_connection) |s|
         txt.print(pp.a, "  units: {s}: " ++ per_connection_text, .{ c.unit, s, c.why }) catch {}
-    else
-        txt.print(pp.a, "{s}restart {s} ({s})\n", .{ pre, c.unit, c.why }) catch {};
+    else {
+        if (c.failed) txt.print(pp.a, "{s}reset-failed {s} ({s})\n", .{ pre, c.unit, c.why }) catch {};
+        if (c.up) txt.print(pp.a, "{s}restart {s} ({s})\n", .{ pre, c.unit, c.why }) catch {};
+    };
 }
+
+const was_up = "active before it failed";
 
 const per_connection_text = "not restarted (per-connection, spawned by {s} with Accept=yes; new connections use the restored file; {s})\n";
 
@@ -457,18 +464,7 @@ pub fn pending(pp: *Prep) bool {
 pub fn stopPhase(pp: *Prep, lg: ?*exec.Log) void {
     if (pp.why_not.len > 0) return;
     defer for (pp.plan.disable) |x| enablement(pp, lg, x);
-    for (pp.plan.stop) |x| {
-        if (pp.o.no_units) {
-            pp.add(.{ .verb = "stop", .unit = x.unit, .reason = x.reason, .outcome = .listed });
-            continue;
-        }
-        if (!isActive(pp, x.unit)) {
-            pp.add(.{ .verb = "stop", .unit = x.unit, .reason = x.reason, .outcome = .not_needed });
-            continue;
-        }
-        const r = stopUnit(pp, lg, x.unit);
-        pp.add(.{ .verb = "stop", .unit = x.unit, .reason = x.reason, .outcome = outcomeOf(pp, r), .detail = r.out });
-    }
+    for (pp.plan.stop) |x| act(pp, lg, "stop", x.unit, x.reason, isActive(pp, x.unit));
 }
 
 fn inRun(p: []const u8) bool {
@@ -649,45 +645,26 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
     }
     // A unit stopped before the files that runs again (something
     // started it while the files went back).
-    if (!pp.o.no_units) for (pp.plan.stop) |x| {
-        if (!isActive(pp, x.unit)) continue;
-        const r = stopUnit(pp, lg, x.unit);
-        pp.add(.{ .verb = "stop", .unit = x.unit, .reason = "active again after the files", .outcome = outcomeOf(pp, r), .detail = r.out });
-    };
-    for (pp.plan.reset_failed) |x| resetFailed(pp, lg, x);
+    if (!pp.o.no_units) for (pp.plan.stop) |x|
+        if (isActive(pp, x.unit)) act(pp, lg, "stop", x.unit, "active again after the files", true);
     for (pp.plan.enablement) |x| enablement(pp, lg, x);
+    for (pp.plan.reset_failed) |x| if (isFailed(pp, x.unit)) {
+        act(pp, lg, "reset-failed", x.unit, x.reason, true);
+        if (x.start) act(pp, lg, "start", x.unit, was_up, true);
+    };
     // Before the starts: what they start (or pull in) reads the files that
     // are back.
     const cands = candidates(pp, p, st, acted);
-    for (pp.plan.start) |x| {
-        if (pp.o.no_units) {
-            pp.add(.{ .verb = "start", .unit = x.unit, .reason = x.reason, .outcome = .listed });
-            continue;
-        }
-        if (isActive(pp, x.unit)) {
-            pp.add(.{ .verb = "start", .unit = x.unit, .reason = x.reason, .outcome = .not_needed });
-            continue;
-        }
-        const r = systemctl(pp, lg, &.{ "start", x.unit }, true);
-        pp.started.put(pp.a, x.unit, {}) catch {};
-        pp.add(.{ .verb = "start", .unit = x.unit, .reason = x.reason, .outcome = outcomeOf(pp, r), .detail = r.out });
-    }
+    for (pp.plan.start) |x| act(pp, lg, "start", x.unit, x.reason, !isActive(pp, x.unit));
     restarts(pp, lg, cands);
 }
 
-/// `systemctl reset-failed U` if U is still failed (the plan has only
-/// the session's failures: systemd.plan).
-fn resetFailed(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {
-    if (!isFailed(pp, x.unit)) {
-        pp.add(.{ .verb = "reset-failed", .unit = x.unit, .reason = x.reason, .outcome = .not_needed });
-        return;
-    }
-    if (pp.o.no_units) {
-        pp.add(.{ .verb = "reset-failed", .unit = x.unit, .reason = x.reason, .outcome = .listed });
-        return;
-    }
-    const r = systemctl(pp, lg, &.{ "reset-failed", x.unit }, true);
-    pp.add(.{ .verb = "reset-failed", .unit = x.unit, .reason = x.reason, .outcome = outcomeOf(pp, r), .detail = r.out });
+/// `systemctl VERB UNIT` if `needed`, reported (with --no-units: listed).
+fn act(pp: *Prep, lg: ?*exec.Log, verb: []const u8, unit: []const u8, reason: []const u8, needed: bool) void {
+    if (pp.o.no_units or !needed) return pp.add(.{ .verb = verb, .unit = unit, .reason = reason, .outcome = if (needed or pp.o.no_units) .listed else .not_needed });
+    const r = if (std.mem.eql(u8, verb, "stop")) stopUnit(pp, lg, unit) else systemctl(pp, lg, &.{ verb, unit }, true);
+    if (std.mem.eql(u8, verb, "start")) pp.started.put(pp.a, unit, {}) catch {};
+    pp.add(.{ .verb = verb, .unit = unit, .reason = reason, .outcome = outcomeOf(pp, r), .detail = r.out });
 }
 
 fn enablement(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {
@@ -717,12 +694,9 @@ fn enablement(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {
     const off = x.kind == .disable or x.kind == .mask;
     const active = isActive(pp, x.unit);
     if (off and active) {
-        const s = stopUnit(pp, lg, x.unit);
-        pp.add(.{ .verb = "stop", .unit = x.unit, .reason = "its enablement went back", .outcome = outcomeOf(pp, s), .detail = s.out });
+        act(pp, lg, "stop", x.unit, "its enablement went back", true);
     } else if (on and !active) {
-        const s = systemctl(pp, lg, &.{ "start", x.unit }, true);
-        pp.started.put(pp.a, x.unit, {}) catch {};
-        pp.add(.{ .verb = "start", .unit = x.unit, .reason = "its enablement went back", .outcome = outcomeOf(pp, s), .detail = s.out });
+        act(pp, lg, "start", x.unit, "its enablement went back", true);
     }
 }
 
@@ -798,7 +772,20 @@ fn candidates(pp: *Prep, p: planmod.Plan, st: []const planmod.Status, acted: []c
         if (s.from) |f| restored.put(pp.a, f, if (s.kind == .exchange) at else .gone) catch {};
         restored.put(pp.a, s.path, at) catch {};
     }
-    return restartCandidates(pp, &restored);
+    const now = systemd.take(pp.a) catch return .{ .list = &.{}, .err = if (restored.count() > 0) "systemctl list-units failed" else null };
+    const c = restartCandidates(pp, &restored, now);
+    if (c.err != null) return c;
+    // The report: failed, was active, and nothing here is known to help.
+    const what = std.fmt.allocPrint(pp.a, "failed, was active {s}; nothing the rollback put back is known to affect it", .{if (pp.at_checkpoint) "at the checkpoint" else "before the session"}) catch return c;
+    for (now.units) |u| if (u.isFailed() and systemd.actedType(u.name) and (pp.base orelse break).active(u.name) and !has(pp.plan.reset_failed, u.name) and !has(c.list, u.name)) {
+        pp.plan.left = std.mem.concat(pp.a, systemd.Left, &.{ pp.plan.left, &.{.{ .unit = u.name, .what = what, .why = "left as it is" }} }) catch return c;
+    };
+    return c;
+}
+
+fn has(xs: anytype, unit: []const u8) bool {
+    for (xs) |x| if (std.mem.eql(u8, x.unit, unit)) return true;
+    return false;
 }
 
 /// A dry run: which units the run, started now, would restart.
@@ -810,7 +797,7 @@ pub fn preview(pp: *Prep, p: planmod.Plan, st: []const planmod.Status, acted: []
 /// Does this rollback stop `unit` (after a reboot: with its enablement)?
 /// (A run that acts has: asked where nothing was stopped.)
 fn stops(pp: *const Prep, unit: []const u8) bool {
-    for (pp.plan.stop) |x| if (std.mem.eql(u8, x.unit, unit)) return true;
+    if (has(pp.plan.stop, unit)) return true;
     if (!pp.same_boot) for ([_][]const systemd.Action{ pp.plan.disable, pp.plan.enablement }) |xs| for (xs) |x|
         if ((x.kind == .disable or x.kind == .mask) and std.mem.eql(u8, x.unit, unit)) return true;
     return false;
@@ -831,12 +818,9 @@ fn restarts(pp: *Prep, lg: ?*exec.Log, cands: Candidates) void {
             pp.add(.{ .verb = "restart", .unit = c.unit, .reason = c.why, .outcome = .per_connection, .detail = sock });
             continue;
         }
-        if (pp.o.no_units) {
-            pp.add(.{ .verb = "restart", .unit = c.unit, .reason = c.why, .outcome = .listed });
-            continue;
-        }
-        const rr = systemctl(pp, lg, &.{ "restart", c.unit }, true);
-        pp.add(.{ .verb = "restart", .unit = c.unit, .reason = c.why, .outcome = outcomeOf(pp, rr), .detail = rr.out });
+        // (systemd refuses a unit that hit its start limit.)
+        if (c.failed) act(pp, lg, "reset-failed", c.unit, c.why, true);
+        if (c.up) act(pp, lg, "restart", c.unit, c.why, true);
     }
 }
 
@@ -847,28 +831,32 @@ const Candidate = struct {
     /// it. Never restarted for a file it read (the restart would cut its
     /// connection); the next connection reads the restored file.
     per_connection: ?[]const u8 = null,
+    /// Reset first; restarted only if `up` (in the state rolled back to).
+    failed: bool = false,
+    up: bool = true,
 };
 /// `err`: the services could not be read (`list` is then the sockets only).
 const Candidates = struct { list: []const Candidate, err: ?[]const u8 = null };
 
-/// Active services (not stopped or started by this rollback) that the
-/// restored paths affect, with why; and active sockets whose own unit file or
+/// Active services (not stopped or started by this rollback), and failed
+/// ones that were not in the state rolled back to, that the restored paths
+/// affect, with why; and such sockets whose own unit file or
 /// drop-in went back (a socket reads its `Listen*` only when it starts:
 /// `ssh.socket` with the session's port would keep it).
-fn restartCandidates(pp: *Prep, restored: *const Restored) Candidates {
+fn restartCandidates(pp: *Prep, restored: *const Restored, now: systemd.Snapshot) Candidates {
     const a = pp.a;
     var out: std.ArrayList(Candidate) = .empty;
     if (restored.count() == 0) return .{ .list = out.items };
-    const now = systemd.take(a) catch return .{ .list = out.items, .err = "systemctl list-units failed" };
     // Units whose own files (unit file, drop-ins) were put back.
     const own = ownUnits(a, restored);
     var services: std.ArrayList([]const u8) = .empty;
     for (now.units) |u| {
         // (A dry run: systemd reads the unit's file again once it is back.)
-        if (!u.isActive() or !(std.mem.eql(u8, u.load, "loaded") or pp.dry and own.contains(u.name))) continue;
+        const failed = u.isFailed() and !(pp.base orelse now).failed(u.name) and !has(pp.plan.reset_failed, u.name);
+        if (!(u.isActive() or failed) or !(std.mem.eql(u8, u.load, "loaded") or pp.dry and own.contains(u.name))) continue;
         if (pp.started.contains(u.name) or (pp.dry or pp.o.no_units) and stops(pp, u.name)) continue;
         if (std.mem.endsWith(u8, u.name, ".socket")) {
-            if (own.contains(u.name)) out.append(a, .{ .unit = u.name, .why = "its unit file or a drop-in changed" }) catch {};
+            if (own.contains(u.name)) out.append(a, .{ .unit = u.name, .why = own_why, .failed = failed, .up = !failed or pp.base.?.active(u.name) }) catch {};
             continue;
         }
         if (!std.mem.endsWith(u8, u.name, ".service")) continue;
@@ -889,9 +877,10 @@ fn restartCandidates(pp: *Prep, restored: *const Restored) Candidates {
     var socks: std.ArrayList([]const u8) = .empty;
     for (blocks) |*b| {
         const id = b.get("Id") orelse continue;
-        const why = (if (own.contains(id)) "its unit file or a drop-in changed" else null) orelse
+        const why = (if (own.contains(id)) own_why else null) orelse
             affected(a, b, restored, &pkg_files) orelse continue;
-        var c: Candidate = .{ .unit = id, .why = why };
+        const failed = now.failed(id);
+        var c: Candidate = .{ .unit = id, .why = why, .failed = failed, .up = !failed or pp.base.?.active(id) };
         // An instance a socket spawned: per connection if that socket
         // has Accept=yes (asked below, one call for all).
         if (std.mem.findScalar(u8, id, '@') != null) if (b.get("TriggeredBy")) |tb| {
@@ -954,17 +943,17 @@ pub fn scriptUnits(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan,
     if (pp.why_not.len == 0) {
         for (pp.plan.stop) |x| acts.append(a, .{ .verb = "stop", .unit = x.unit, .reason = x.reason, .pre = true, .any_boot = x.any_boot }) catch {};
         for (pp.plan.disable) |x| acts.append(a, linkAct(a, x, true)) catch {};
-        for (pp.plan.reset_failed) |x| acts.append(a, .{ .verb = "reset-failed", .unit = x.unit, .reason = x.reason, .pre = false }) catch {};
         for (pp.plan.enablement) |x| acts.append(a, linkAct(a, x, false)) catch {};
+        for (pp.plan.reset_failed) |x| acts.append(a, .{ .verb = "reset-failed", .unit = x.unit, .reason = x.reason, .pre = false, .was_up = x.start }) catch {};
         for (pp.plan.start) |x| acts.append(a, .{ .verb = "start", .unit = x.unit, .reason = x.reason, .pre = false }) catch {};
         // Restarts only for configuration in /run (`runtime`): none after
         // a reboot, which discarded it (rollback.sh skips them then).
-        for (scriptRestarts(&pp, m, p)) |c| acts.append(a, .{ .verb = "restart", .unit = c.unit, .reason = c.why, .pre = false, .runtime = c.rc_only }) catch {};
+        for (scriptRestarts(&pp, m, p)) |c| acts.append(a, .{ .verb = "restart", .unit = c.unit, .reason = c.why, .pre = false, .runtime = c.rc_only, .was_up = c.was_up }) catch {};
         for (pp.plan.left) |l| left.append(a, std.fmt.allocPrint(a, "units: {s}: {s}, {s}", .{ l.unit, l.what, l.why }) catch continue) catch {};
     } else if (pp.sc != null) {
         // No unit snapshot: the restarts need none (rollback.sh checks
         // that each unit is active), as in afterPhase.
-        for (scriptRestarts(&pp, m, p)) |c| acts.append(a, .{ .verb = "restart", .unit = c.unit, .reason = c.why, .pre = false, .runtime = c.rc_only }) catch {};
+        for (scriptRestarts(&pp, m, p)) |c| acts.append(a, .{ .verb = "restart", .unit = c.unit, .reason = c.why, .pre = false, .runtime = c.rc_only, .was_up = c.was_up }) catch {};
     }
     return .{ .boot_id = boot, .reload = pp.plan.reload, .acts = acts.items, .left = left.items };
 }
@@ -975,6 +964,7 @@ const ScriptRestart = struct {
     unit: []const u8,
     why: []const u8,
     rc_only: bool,
+    was_up: bool,
 };
 
 /// rollback.sh's restart list, without `systemctl show` (it would cost
@@ -994,10 +984,11 @@ fn scriptRestarts(pp: *Prep, m: *const model.Model, p: planmod.Plan) []const Scr
             const own = std.mem.eql(u8, why, own_why);
             const sock = std.mem.endsWith(u8, u, ".socket") and !std.mem.endsWith(u8, u, "@.socket");
             if (!(sock and own) and (!std.mem.endsWith(u8, u, ".service") or std.mem.endsWith(u8, u, "@.service"))) return;
-            if (pq.now) |n| if (!n.active(u)) return;
+            const up = if (pq.base) |b| b.active(u) else false;
+            if (pq.now) |n| if (!n.active(u) and !(up and n.failed(u))) return;
             const k = ix.get(u) orelse blk: {
                 ix.put(al, u, o.items.len) catch return;
-                o.append(al, .{ .unit = u, .why = why, .rc_only = rc }) catch return;
+                o.append(al, .{ .unit = u, .why = why, .rc_only = rc, .was_up = up }) catch return;
                 break :blk o.items.len - 1;
             };
             if (!rc) o.items[k].rc_only = false;

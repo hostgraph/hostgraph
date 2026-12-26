@@ -3358,7 +3358,7 @@ main() {
 	tools
 	# The session's boot: active states and /run compare only within it.
 	RTX_DIR=
-	BOOT_CHANGED=0 SYNC_BAD= U_BAD= U_STARTED= SC_BAD= NET_BAD= UNATT=0 PKG_LEFT=
+	BOOT_CHANGED=0 SYNC_BAD= U_BAD= U_STARTED= U_ACTS= SC_BAD= NET_BAD= UNATT=0 PKG_LEFT=
 	_m_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || _m_boot=
 	{ [ -n "$S_BOOT" ] && [ "$_m_boot" = "$S_BOOT" ]; } || BOOT_CHANGED=1
 	# The session's saved originals: next to the script (or where BLOBS
@@ -3982,6 +3982,7 @@ unit_do() {
 unit_act() {
 	ua_$1
 	[ $DRY$NO_UNITS = 00 ] || case $UV$BOOT_CHANGED$UA in stop0* | stop11 | disable1* | mask1*) U_STARTED="$U_STARTED $UN " ;; esac
+	case $UV in reset-failed | restart) U_ACTS="$U_ACTS $UN " ;; esac
 }
 
 # units_list PHASE: the actions of PHASE (pre, post), as the dry run shows them.
@@ -4460,21 +4461,41 @@ units_list() {
 		unit_act $_ul_n
 		_ul_n=$((_ul_n + 1))
 		[ "$UP" = "$1" ] || continue
-		# Only a unit still failed (the session's failures, docs/rollback.md -> Units).
-		[ "$UV" = reset-failed ] && { [ "$BOOT_CHANGED" = 1 ] || ! systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null; } && continue
+		[ "$UV" != reset-failed ] || unit_failed || continue
 		[ "$UV" != restart ] || restart_due || continue
+		[ "$UV" = restart ] && unit_failed && say "$_ul_p reset-failed $UN ($UR)"
 		say "$_ul_p $UV $UN ($UR)"
+		[ "$UV" != reset-failed ] || U_STARTED="$U_STARTED $UN "
+		[ "$UV$UA" != reset-failed1 ] || say "$_ul_p start $UN ($WAS_UP)"
 	done
+	[ "$1" = pre ] || failed_left "  "
 }
 
-# restart_due: UN is active, this run ran (dry run: would run) a file step
+WAS_UP="active before it failed"
+unit_failed() { systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null; }
+
+# failed_left INDENT: the units failed now without an action here (U_ACTS)
+# that were active in the snapshot of the state rolled back to.
+failed_left() {
+	units_on || return 0
+	_fl_t="before the session" _fl_s=before
+	[ -z "$TO_N" ] || _fl_t="at the checkpoint" _fl_s=cp-$TO_N
+	systemctl list-units --all --plain --no-legend --full --state=failed 2>/dev/null < /dev/null | while read -r _fl_u _; do
+		case "$_fl_u $U_ACTS" in *" $_fl_u "*) continue ;; *.service\ * | *.socket\ * | *.timer\ * | *.path\ *) ;; *) continue ;; esac
+		grep -F -- "unit $_fl_u " "$_m_here/$BLOBS/systemd-$_fl_s.txt" 2>/dev/null | grep -Eq '^([^ ]+ ){3}(active|activating|reloading|refreshing) ' &&
+			say "$1units: $_fl_u: failed, was active $_fl_t; nothing the rollback put back is known to affect it, left as it is"
+	done
+	return 0
+}
+
+# restart_due: UN is active, or failed and was active before (UA); this run ran (dry run: would run) a file step
 # other than a directory's times and did not start UN, and it is not only
 # for configuration in /run, which a reboot discarded.
 restart_due() {
 	[ "${RANF:-0}" = 1 ] || return 1
 	[ "$UT" = 1 ] && [ "$BOOT_CHANGED" = 1 ] && return 1
 	case " $U_STARTED " in *" $UN "*) return 1 ;; esac
-	systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null
+	systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || { [ "$UA" = 1 ] && unit_failed; }
 }
 
 # units_todo: an action on a unit is to do (a stop of one not active is
@@ -4495,10 +4516,7 @@ units_todo() {
 			[ "$BOOT_CHANGED" = 1 ] && continue
 			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || return 0
 			;;
-		reset-failed)
-			[ "$BOOT_CHANGED" = 1 ] && continue
-			systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null && return 0
-			;;
+		reset-failed) unit_failed && return 0 ;;
 		*) return 0 ;;
 		esac
 	done
@@ -4507,7 +4525,7 @@ units_todo() {
 
 # units_run PHASE
 units_run() {
-	[ "$NUA" -gt 0 ] || [ "$U_RELOAD" = 1 ] || [ -n "$U_LEFT" ] || return 0
+	[ "$NUA" -gt 0 ] || [ "$U_RELOAD" = 1 ] || [ -n "$U_LEFT" ] || { [ "$1" = pre ] || failed_left ""; return 0; }
 	if ! units_on; then
 		[ "$1" = pre ] && [ "$NUA" -gt 0 ] && say "units: not handled: PID 1 is not systemd, or no systemctl"
 		return 0
@@ -4539,18 +4557,17 @@ units_run() {
 		unit_act $_ur_n
 		_ur_n=$((_ur_n + 1))
 		[ "$UP" = "$1" ] || continue
-		if [ "$UV" = reset-failed ]; then
-			# The session's failed state, in its boot, if still failed.
-			[ "$BOOT_CHANGED" = 1 ] && continue
-			systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null || continue
-		fi
+		[ "$UV" != reset-failed ] || unit_failed || continue
 		[ "$UV" != restart ] || restart_due || continue
 		if [ "$NO_UNITS" = 1 ]; then
 			say "units: not done (--no-units): $UV $UN ($UR)"
 			continue
 		fi
 		case $UV in
-		reset-failed) unit_do reset-failed ;;
+		reset-failed)
+			unit_do reset-failed
+			[ "$UA" = 0 ] || { UR=$WAS_UP; unit_do start; }
+			;;
 		stop)
 			# After a reboot only a unit whose file goes (UA): the boot may
 			# have started it from the session's links.
@@ -4563,7 +4580,11 @@ units_run() {
 			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null && continue
 			unit_do start && U_STARTED="$U_STARTED $UN "
 			;;
-		restart) unit_do restart ;;
+		restart)
+			# (systemd refuses a unit that hit its start limit.)
+			unit_failed && unit_do reset-failed
+			unit_do restart
+			;;
 		*)
 			# Enablement: the links the session left are there (and those
 			# before it are not): put them back.
@@ -4587,6 +4608,7 @@ units_run() {
 	done
 	if [ "$1" = post ]; then
 		[ -n "$U_LEFT" ] && printf '%s' "$U_LEFT"
+		failed_left ""
 		[ "$BOOT_CHANGED" = 1 ] && [ "$NUA" -gt 0 ] && say "units: the host rebooted since the session: active states were not compared"
 	fi
 	return 0

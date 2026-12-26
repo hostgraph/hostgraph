@@ -16,9 +16,15 @@
 # no value after a reboot. Firewall loaders that run at boot (ufw,
 # nftables, ...) start after the recovery (Before=network-pre.target and
 # those units).
+#   hand:  no rollback before the crash. The session put a bad file beside
+#          the configuration of a service that runs (e; reloaded, it lives
+#          on) and installed a service that cannot run (n). The boot after
+#          the crash starts both, they fail, and `check` rolls the session
+#          back by hand (the binary; nobin: rollback.sh): e runs again, n
+#          is gone, no failed unit of the test is left.
 # Manual (it crashes the machine), from the driver after
 # `test/remote.sh ALIAS <any scenario>` copied the binary and test/:
-#   ssh ALIAS bash /root/hostgraph/test/crash/reboot-units.sh arm bin|nobin [late|early]
+#   ssh ALIAS bash /root/hostgraph/test/crash/reboot-units.sh arm bin|nobin [late|early|hand]
 #   until ssh ALIAS bash /root/hostgraph/test/crash/reboot-units.sh ready; do sleep 15; done
 #   ssh ALIAS bash /root/hostgraph/test/crash/reboot-units.sh check
 #   ssh ALIAS bash /root/hostgraph/test/crash/reboot-units.sh cleanup
@@ -36,7 +42,7 @@ K=/proc/sys/vm/vfs_cache_pressure
 die() { echo "FAIL: $*"; exit 1; }
 
 cleanup() {
-    for x in a b c d; do
+    for x in a b c d e n; do
         systemctl stop $U-$x.service > /dev/null 2>&1 || true
         systemctl unmask $U-$x.service > /dev/null 2>&1 || true
         systemctl disable $U-$x.service > /dev/null 2>&1 || true
@@ -66,8 +72,26 @@ arm)
         printf '[Unit]\nDescription=Hostgraph reboot test %s\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' $x > $UD/$U-$x.service
     done
     systemctl daemon-reload
-    systemctl enable $U-b.service 2> /dev/null
     mkdir -p "$E" "$W"
+    if [ "$when" = hand ]; then
+        app() { printf '[Unit]\nDescription=Hostgraph reboot test %s\n[Service]\nExecStart=/bin/sh -c "sleep 1; [ ! -e %s ] && exec sleep infinity; exit 1"\nExecReload=/bin/true\n[Install]\nWantedBy=multi-user.target\n' "$1" "$2"; }
+        app e "$E/bad" > $UD/$U-e.service
+        app n / > "$W/n.service"
+        systemctl daemon-reload
+        systemctl enable --now $U-e.service 2> /dev/null
+        sleep 2 # it has read its configuration
+        "$HG" trace --state-dir "$ST" -- bash -c "
+            touch $E/bad && systemctl reload $U-e.service &&
+            cp $W/n.service $UD/$U-n.service && systemctl daemon-reload &&
+            systemctl enable --now $U-n.service 2> /dev/null" > "$W/session.out" 2>&1 || { cat "$W/session.out"; die "session"; }
+        ls "$ST/tx" | sort | tail -n 1 > "$W/tx"
+        cat /proc/sys/kernel/random/boot_id > "$W/arm_boot"
+        systemctl is-active --quiet $U-e.service || die "e does not live on"
+        sync
+        setsid sh -c 'sleep 1; echo b > /proc/sysrq-trigger' < /dev/null > /dev/null 2>&1 &
+        exit 0
+    fi
+    systemctl enable $U-b.service 2> /dev/null
     for i in $(seq 40); do echo "original $i" > "$E/f$i"; done
     sync
     "$HG" trace --state-dir "$ST" -- bash -c "
@@ -122,6 +146,27 @@ check)
     # basic.target and nothing waits for it: the boot settles first.
     timeout 300 systemctl is-system-running --wait > /dev/null 2>&1 || true
     bad=0
+    if [ "$when" = hand ]; then
+        cur=$(cat /proc/sys/kernel/random/boot_id)
+        [ "$cur" != "$(cat "$W/arm_boot")" ] || die "no reboot"
+        sleep 2
+        failed() { systemctl list-units --all --plain --no-legend --state=failed | grep -o "^$U-[a-z]*" | paste -sd ' '; }
+        echo "after the boot: failed: $(failed); $(systemctl is-system-running)"
+        [ "$(failed)" = "$U-e $U-n" ] || { echo "wanted e and n failed"; bad=1; }
+        tx=$(cat "$W/tx") rc=0
+        if [ "$mode" = nobin ]; then sh "$ST/tx/$tx/rollback.sh" > "$W/rb.out" 2>&1 || rc=$?
+        else "$HG" rollback --state-dir "$ST" "$tx" > "$W/rb.out" 2>&1 || rc=$?; fi
+        sed 's/^/  /' "$W/rb.out"
+        [ $rc = 0 ] || { echo "rollback: exit $rc"; bad=1; }
+        sleep 3
+        echo "after the rollback: failed: $(failed); e $(systemctl is-active $U-e.service); $(systemctl is-system-running)"
+        [ -z "$(failed)" ] || bad=1
+        systemctl is-active --quiet $U-e.service || bad=1
+        [ ! -e "$E/bad" ] && [ ! -e $UD/$U-n.service ] || { echo "a file of the session is left"; bad=1; }
+        ! systemctl list-units --all --plain --no-legend | grep -F "$U-n.service" || bad=1
+        [ $bad = 0 ] && echo "PASS $mode $when" || echo "FAIL $mode $when"
+        exit $bad
+    fi
     rid=$(ls "$ST/tx" | sort | tail -n 1)
     cur=$(cat /proc/sys/kernel/random/boot_id)
     # The `rebooted` mark's boots (v=1: `boot`); only the boot that put

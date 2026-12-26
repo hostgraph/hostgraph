@@ -5350,6 +5350,30 @@ that somebody else has written to since is kept whole. fail2ban's
 (`/var/lib/fail2ban`, exit 4 today) would then stay by rule, and so would a
 database nobody has listed.
 
+### A service the session broke (phase 3b)
+
+One cause, four cases: a failed unit was judged by when it failed
+(in the session's boot, failed at the session's end), not by what it ran
+with, and the restarts looked only at active services. The rule now is in
+`docs/rollback.md` -> Units, items 7 and 9.
+
+| Case | before | now |
+|---|---|---|
+| the service dies ~2 s after the session's restart, after its end; by hand | exit 0, configuration back, service failed, no word | up again |
+| the same under `try --checks units --check-failures 1` | `rolled_back`, exit 0, service failed | up again |
+| a bad file beside the configuration and a reload; failed at the next boot | exit 0, service failed | up again |
+| a unit installed in the session, failed; a reboot | `not-found failed`, host `degraded` | reset, host `running` |
+| failed, neither named nor affected | no word | left, named |
+| stopped by hand; failed before the session | left | left |
+
+`rollback.sh` the same. The enablement goes before the failed units now: a
+unit the session masked cannot be started before it is unmasked.
+
+A real reboot (`test/crash/reboot-units.sh`, mode `hand`: `sysrq b`, then the
+rollback by hand), with the binary and with `rollback.sh`, on hg-sandbox and
+hg-deb13: the service that failed at boot is up, the removed unit is reset, no
+failed unit.
+
 ## Known gaps
 
 **A crashed session's directory that holds a daemon's files stays** (decided:
@@ -5702,7 +5726,7 @@ Rollback (phase 2, step 3):
   record, so `systemctl is-system-running` said `degraded`; neither the
   fingerprint nor dpkg sees it. The rollback now runs `systemctl
   reset-failed` after the daemon-reload for the failed states the
-  session left (`docs/rollback.md` -> Units, item 6; `rb-daemon-dir`
+  session left (`docs/rollback.md` -> Units, item 7; `rb-daemon-dir`
   cases 7 and 9).
 - **Fixed: kept directories stayed under dpkg's temporary name.** A
   directory dpkg made (`/var/log/nginx.dpkg-new`, renamed to

@@ -147,6 +147,9 @@ pub const UnitAct = struct {
     pre: bool,
     /// stop: also after a reboot (its unit file goes).
     any_boot: bool = false,
+    /// reset-failed: then started; restart: also when failed (it was active
+    /// in the state rolled back to).
+    was_up: bool = false,
     had_only: []const []const u8 = &.{},
     want_only: []const []const u8 = &.{},
 };
@@ -451,7 +454,7 @@ const Gen = struct {
         var n: usize = 0;
         for (u.acts) |x| {
             if (!unitName(x.unit)) continue;
-            try g.print("ua_{d}() {{ UV={s} UT={d} UA={d} UP={s} UN=", .{ n, x.verb, @intFromBool(x.runtime), @intFromBool(x.any_boot), if (x.pre) "pre" else "post" });
+            try g.print("ua_{d}() {{ UV={s} UT={d} UA={d} UP={s} UN=", .{ n, x.verb, @intFromBool(x.runtime), @intFromBool(x.any_boot or x.was_up), if (x.pre) "pre" else "post" });
             try g.q(x.unit);
             try g.w(" UR=");
             try g.q(x.reason);

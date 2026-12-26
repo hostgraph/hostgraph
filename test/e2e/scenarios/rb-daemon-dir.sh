@@ -261,7 +261,8 @@ done
 # 9. The package installed before the session (its unit file stays):
 #   a. not failed before, the session starts it and it fails: reset;
 #   b. failed before the session already: left failed;
-#   c. fine at the session's end, failed after it: not the session's, left.
+#   c. fine at the session's end, failed after it: the session started it
+#      (it named it), so reset; inactive before, so not started.
 denv
 dpkg -i $DEB > /dev/null 2>&1 || die "9: install failed"
 for i in $(seq 100); do [ -e $READY ] && break; sleep 0.1; done
@@ -299,9 +300,9 @@ for how in binary sh; do
     systemctl restart $U 2> /dev/null && die "9c: the unit did not fail"
     rbrun $how $TX
     [ $RC = 0 ] || { cat "$S/rb.out"; die "9c $how: rollback exit $RC"; }
-    ! grep -q "reset" "$S/rb.out" || { cat "$S/rb.out"; die "9c $how: reset a failure from after the session"; }
-    systemctl is-failed --quiet $U || die "9c $how: the failure from after the session is gone"
-    systemctl reset-failed $U
+    expect "units: reset the failed state of $U (named by the session, failed after it)" "9c $how"
+    not_failed "9c $how"
+    ! systemctl is-active --quiet $U || die "9c $how: started, though inactive before the session"
 done
 denv
 dpkg --purge hostgraph-testpkgd > /dev/null 2>&1 || die "9: purge failed"
