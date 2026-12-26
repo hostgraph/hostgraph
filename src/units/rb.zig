@@ -210,6 +210,7 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         .reload = reload,
         .same_boot = pp.same_boot,
         .checkpoint = cp != null,
+        .script = o.against_end,
         .prev = if (o.prev_dir) |d| readSnap(a, d, "systemd-after.txt") else null,
     }, now) catch {
         pp.why_not = "out of memory";
@@ -256,7 +257,9 @@ pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
             txt.appendSlice(a, "  units: at boot no unit is stopped, started or reloaded: the boot after the files are back applies them\n") catch {};
         return;
     }
-    groupLine(txt, a, pre, "stop", pp.plan.stop);
+    var stop: std.ArrayList(systemd.Action) = .empty;
+    for (pp.plan.stop) |x| if (!isDown(@constCast(pp), x.unit)) stop.append(a, x) catch {};
+    groupLine(txt, a, pre, "stop", stop.items);
     for (pp.plan.disable) |x| txt.print(a, "{s}disable{s} {s} ({s})\n", .{ pre, if (x.runtime) " --runtime" else "", x.unit, x.reason }) catch {};
     if (pp.plan.reload) txt.print(a, "  units: daemon-reload after the files (unit files change)\n", .{}) catch {};
     for (pp.plan.enablement) |x| txt.print(a, "{s}{s}{s} {s} ({s})\n", .{ pre, verbWord(x.kind), if (x.runtime) " --runtime" else "", x.unit, x.reason }) catch {};
@@ -422,12 +425,12 @@ fn isActive(pp: *Prep, unit: []const u8) bool {
     return r.ok;
 }
 
-/// Nothing of the unit runs, and it is not on its way there or down: what
-/// the file steps wait for. "Not active" also says no to a unit that is
-/// activating (a long start, a restart loop) or deactivating.
+/// Nothing of the unit runs, it is not on its way there or down, and it has
+/// no job (a start that waits for another unit; its number is on the last
+/// line): what the file steps wait for.
 fn isDown(pp: *Prep, unit: []const u8) bool {
-    const s = systemctl(pp, null, &.{ "is-active", unit }, false).out;
-    return std.mem.eql(u8, s, "inactive") or std.mem.eql(u8, s, "failed") or std.mem.eql(u8, s, "unknown");
+    const s = systemctl(pp, null, &.{ "show", "--value", "-p", "ActiveState", "-p", "Job", unit }, false).out;
+    return std.mem.eql(u8, s, "inactive") or std.mem.eql(u8, s, "failed");
 }
 
 fn liveLinks(pp: *Prep, unit: []const u8) []const systemd.Link {
@@ -471,6 +474,9 @@ pub fn stopPhase(pp: *Prep, lg: ?*exec.Log) void {
     if (pp.why_not.len > 0) return;
     defer for (pp.plan.disable) |x| enablement(pp, lg, x);
     for (pp.plan.stop) |x| act(pp, lg, "stop", x.unit, x.reason, !isDown(pp, x.unit));
+    // Another unit's stop may start it (OnSuccess=, Upholds=). (One that failed hangs again.)
+    if (pp.ok and !pp.o.no_units) for (pp.plan.stop) |x|
+        if (!isDown(pp, x.unit)) act(pp, lg, "stop", x.unit, "started again by another unit", true);
 }
 
 fn inRun(p: []const u8) bool {
@@ -667,7 +673,7 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
 
 /// `systemctl VERB UNIT` if `needed`, reported (with --no-units: listed).
 fn act(pp: *Prep, lg: ?*exec.Log, verb: []const u8, unit: []const u8, reason: []const u8, needed: bool) void {
-    if (pp.o.no_units or !needed) return pp.add(.{ .verb = verb, .unit = unit, .reason = reason, .outcome = if (needed or pp.o.no_units) .listed else .not_needed });
+    if (pp.o.no_units or !needed) return pp.add(.{ .verb = verb, .unit = unit, .reason = reason, .outcome = if (needed or (pp.o.no_units and !std.mem.eql(u8, verb, "stop"))) .listed else .not_needed });
     const r = if (std.mem.eql(u8, verb, "stop")) stopUnit(pp, lg, unit) else systemctl(pp, lg, &.{ verb, unit }, true);
     if (std.mem.eql(u8, verb, "start")) pp.started.put(pp.a, unit, {}) catch {};
     pp.add(.{ .verb = verb, .unit = unit, .reason = reason, .outcome = outcomeOf(pp, r), .detail = r.out });

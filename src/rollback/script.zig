@@ -168,7 +168,7 @@ pub const Units = struct {
 /// A unit name safe unquoted in the script (systemd escapes the rest).
 fn unitName(s: []const u8) bool {
     if (s.len == 0 or s[0] == '-') return false;
-    for (s) |c| if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '-' or c == '_' or c == '@' or c == ':' or c == '\\')) return false;
+    for (s) |c| if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '-' or c == '_' or c == '@' or c == ':' or c == '\\' or c == '*')) return false;
     return true;
 }
 

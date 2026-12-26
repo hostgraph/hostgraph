@@ -13,6 +13,16 @@
 #    --no-block, and one in a restart loop.
 # 4. A socket with Accept=yes and its template, both made in the session,
 #    with an open connection: the connection answers after the rollback.
+# 5. A start that is only queued: B has After= A, A is still starting, both
+#    started with --no-block; both new, A from before, both from before.
+# 6. A service the session installed and did not start, and an instance of
+#    its template; somebody starts them after the session.
+# 7. A service with its socket (Accept=no) and clients that connect all the
+#    time: the socket is stopped first, so nothing starts the service again.
+# 8. A unit file an earlier rollback left (a conflict), the unit started by
+#    hand after it: the rollback that removes the file stops it.
+# 9. A new unit that starts another new one when it stops (OnSuccess=), or
+#    whenever it is down (Upholds=), and is stopped after it.
 # timeout: 600
 source "$E2E/lib.sh"
 setup rb-units-down
@@ -22,14 +32,14 @@ UD=/etc/systemd/system
 PORT=2254
 d_gone() {
     [ -n "${CONN:-}" ] && kill "$CONN" 2> /dev/null
-    CONN=
+    CONN= KEEP=
     systemctl kill -s KILL "$U*" > /dev/null 2>&1 || true
     systemctl stop "$U*" > /dev/null 2>&1 || true
-    rm -f "${UD:?}/${U:?}@.service" "${UD:?}/${U:?}.service" "${UD:?}/${U:?}-one.service" "${UD:?}/${U:?}-loop.service" "${UD:?}/${U:?}.socket"
+    rm -f "${UD:?}/${U:?}@.service" "${UD:?}/${U:?}.service" "${UD:?}/${U:?}-one.service" "${UD:?}/${U:?}-loop.service" "${UD:?}/${U:?}.socket" "${UD:?}/${U:?}-a.service" "${UD:?}/${U:?}-b.service"
     systemctl daemon-reload || true
     systemctl reset-failed "$U*" > /dev/null 2>&1 || true
     pkill -KILL -f "$E/prog" 2> /dev/null || true
-    rm -f "${S:?}"/lost.* "${S:?}/stopped"
+    rm -f "${S:?}"/lost.* "${S:?}/stopped" "${S:?}/starts"
     rm -rf "${E:?}"
     return 0
 }
@@ -67,12 +77,12 @@ PY
     sed -i 's/^S_BOOT=.*/S_BOOT=00000000-0000-0000-0000-000000000000/' "$T/rollback.sh"
 }
 is() { [ "$(systemctl show -p ActiveState --value "$2")" = "$3" ] || die "$1: $2 is $(systemctl show -p ActiveState --value "$2"), wanted $3"; }
-roll() { # CASE HOW
+roll() { # CASE HOW [OPTION]
     local rc=0
-    if [ $2 = b ]; then rb "$TX" > "$S/rb.out" 2>&1 || rc=$?; else sh "$T/rollback.sh" > "$S/rb.out" 2>&1 || rc=$?; fi
+    if [ $2 = b ]; then rb "$TX" ${3:-} > "$S/rb.out" 2>&1 || rc=$?; else sh "$T/rollback.sh" ${3:-} > "$S/rb.out" 2>&1 || rc=$?; fi
     [ $rc = 0 ] || bad "$1: exit $rc: $(tail -n 3 "$S/rb.out")"
     [ ! -e "$E" ] || bad "$1: left: $(find "$E" | paste -sd ' ')"
-    ls $UD/$U* 2> /dev/null && bad "$1: a unit file is left"
+    [ "$(cd $UD && ls -d $U* 2> /dev/null | paste -sd ' ')" = "$KEEP" ] || bad "$1: unit files: $(ls $UD/$U*)"
     grep '^units: ' "$S/rb.out" | sed 's/^/    /'
 }
 down() { # CASE
@@ -150,5 +160,93 @@ PY
     sleep 0.3
     down $c
     echo "$c: done"
+
+    for v in "both new" "A from before" "both from before"; do
+        c="5$how, $v"
+        d_gone
+        printf '[Service]\nType=oneshot\nTimeoutStartSec=infinity\nExecStart=/bin/sleep infinity\n' > "$S/new/$U-a.service"
+        printf '[Unit]\nAfter=%s-a.service\n[Service]\nExecStart=%s\n' $U "$E/prog b" > "$S/new/$U-b.service"
+        [ "$v" = "both from before" ] && sed -i 's|^ExecStart=.*|ExecStart=/bin/sleep infinity|' "$S/new/$U-b.service"
+        case $v in
+        "both new") new="$U-a.service $U-b.service" ;;
+        "A from before") new=$U-b.service KEEP=$U-a.service ;;
+        *) new='' KEEP="$U-a.service $U-b.service" ;;
+        esac
+        for f in $KEEP; do cp "$S/new/$f" $UD/; done
+        systemctl daemon-reload
+        start $new -- "systemctl start --no-block $U-a $U-b"
+        is "$c" $U-a.service activating
+        is "$c" $U-b.service inactive
+        [ -n "$(systemctl show -p Job --value $U-b.service)" ] || die "$c: B's start is not queued"
+        roll "$c" $how
+        sleep 0.5
+        down "$c"
+        [ -z "$(systemctl show -p Job --value $U-b.service)" ] || bad "$c: B's start is still queued"
+        echo "$c: done"
+    done
+
+    c="6$how"
+    d_gone
+    printf '[Service]\nExecStart=%s/prog one\n' "$E" > "$S/new/$U-one.service"
+    template "" ""
+    start $U-one.service $U@.service -- true
+    if [ $how = b ]; then rb "$TX" --dry-run; else sh "$T/rollback.sh" --dry-run; fi > "$S/dry.out" 2>&1 || bad "$c: dry run: exit $?"
+    ! grep 'units: stop ' "$S/dry.out" || bad "$c: the dry run stops a unit that is down"
+    systemctl start $U-one.service $U@2.service
+    if [ $how = b ]; then rb "$TX" --dry-run; else sh "$T/rollback.sh" --dry-run; fi > "$S/dry.out" 2>&1 || bad "$c: dry run: exit $?"
+    # (rollback.sh does not know the instance: every one of the template.)
+    x2="$U@2.service"
+    [ $how = b ] || x2="$U@*.service"
+    for x in $U-one.service "$x2"; do grep 'units: stop ' "$S/dry.out" | grep -qF -- "$x" || bad "$c: the dry run does not stop $x"; done
+    roll $c $how
+    down $c
+    echo "$c: done"
+
+    c="7$how"
+    d_gone
+    printf '[Socket]\nListenStream=127.0.0.1:%s\n[Install]\nWantedBy=sockets.target\n' $PORT > "$S/new/$U.socket"
+    printf '[Unit]\nStartLimitIntervalSec=0\n[Service]\nExecStartPre=/bin/sh -c "echo x >> %s/starts"\nExecStart=%s/prog sock\n' "$S" "$E" > "$S/new/$U.service"
+    start $U.socket $U.service -- "systemctl start $U.socket"
+    python3 - $PORT <<'PY2' &
+import socket, sys, time
+while True:
+    try: socket.create_connection(("127.0.0.1", int(sys.argv[1])), 0.2).close()
+    except OSError: pass
+    time.sleep(0.002)
+PY2
+    CONN=$!
+    for _ in $(seq 50); do systemctl is-active --quiet $U.service && break; sleep 0.1; done
+    is $c $U.service active
+    roll $c $how
+    down $c
+    [ "$(wc -l < "$S/starts")" = 1 ] || bad "$c: the service was started $(wc -l < "$S/starts") times"
+    ! ss -Hltn "sport = :$PORT" | grep . || bad "$c: the socket still listens"
+    echo "$c: done"
+
+    c="8$how"
+    d_gone
+    printf '[Service]\nExecStart=/bin/sleep infinity\n' > "$S/new/$U-one.service"
+    start $U-one.service -- "systemctl start $U-one"
+    echo '# by hand' >> $UD/$U-one.service
+    systemctl daemon-reload
+    rc=0
+    if [ $how = b ]; then rb "$TX" --skip-conflicts; else sh "$T/rollback.sh" --skip-conflicts; fi > "$S/rb.out" 2>&1 || rc=$?
+    [ $rc = 4 ] || { cat "$S/rb.out"; die "$c: --skip-conflicts: exit $rc"; }
+    systemctl start $U-one.service
+    roll $c $how --force
+    down $c
+    echo "$c: done"
+
+    for v in OnSuccess Upholds; do
+        c="9$how, $v"
+        d_gone
+        printf '[Unit]\n%s=%s-a.service\n[Service]\nExecStart=/bin/sleep infinity\n' $v $U > "$S/new/$U-b.service"
+        printf '[Service]\nExecStart=%s/prog a\n' "$E" > "$S/new/$U-a.service"
+        start $U-a.service $U-b.service -- "systemctl start $U-a $U-b"
+        roll "$c" $how
+        sleep 0.2
+        down "$c"
+        echo "$c: done"
+    done
 done
 no_bad

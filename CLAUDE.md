@@ -414,7 +414,7 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
   except that a unit whose file the rollback removes is stopped in any
   boot (the boot may have started it from the session's links), an
   instance with its template, but not a socket's connection; the files go
-  only when it is down. A failed
+  only when it is down (inactive or failed, no start queued). A failed
   unit is no matter of its boot: one the session named or whose files go
   back is reset, and started if it was active before
   (`docs/rollback.md` -> Units). At boot (phase 3 step 5) no unit is

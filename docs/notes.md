@@ -5399,6 +5399,24 @@ is no instance.
 scenario, as it does the processes: a new failed unit fails it by name.
 `rb-unattended-hang`'s instance case left one with the build before.
 
+**A start that comes later** (reproduced on systemd 255, 257 and 259; `systemctl
+show --value -p ActiveState -p Job U` prints the state, and the job's number on
+a last line of its own if there is one; 249's `systemctl` prints the same
+against a 255). `is-active` says "inactive" for each of these, and the service
+ran on without its program and unit file, exit 0:
+
+- its start is queued behind another unit's (`After=`, both `--no-block`): it
+  starts when the rollback stops that one;
+- nobody had started it when `rollback.sh` was written, somebody did later;
+- its socket still listens (`Accept=no`) and clients connect: the stops went by
+  name, `x.service` before `x.socket`;
+- another new unit starts it: `OnSuccess=` when that one is stopped,
+  `Upholds=` at once;
+- an earlier rollback (`--skip-conflicts`) had left its unit file, somebody
+  started it, and the next one (`--force`) took the file away.
+
+`rb-units-down`, cases 5 to 9.
+
 ### Open design question: state directories without a list (after v0.2.0)
 
 The `app-data` list knows only the programs somebody put in it. A rule
@@ -5442,13 +5460,13 @@ checks) on all four, 61 passed on each, leak checks clean.
 
 ## Known gaps
 
-**A unit whose start is only queued counts as down** (`docs/rollback.md` ->
-Units, item 1). Two new services, B with `After=` A, started with
-`--no-block`; A is still starting: `is-active` says "inactive" for B, its
-start job waits for A. The rollback stops A, B starts, and its files go while
-it runs; it stays `not-found active`, exit 0, by the binary and by
-`rollback.sh` (seen on hg-deb13, 6.12). Knowing it takes a look at the unit's
-job (`systemctl show -p Job`), not only at its state.
+**A full unit file written over a running service** (`systemctl edit --full
+x`: `/etc/systemd/system/x.service` over the package's in
+`/usr/lib/systemd/system`). The rollback removes the file, takes that for "its
+unit file goes", stops `x` and does not start it again: active before the
+session, inactive after the rollback, exit 0, by the binary and `rollback.sh`
+(seen on hg-deb13, systemd 257; older than step 11 of phase 3). It should be a
+restart: the unit has a file from before.
 
 **A crashed session's directory that holds a daemon's files stays** (decided:
 until after v0.2.0). `apt-get install nginx` in a session makes

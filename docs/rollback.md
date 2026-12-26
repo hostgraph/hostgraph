@@ -1571,7 +1571,8 @@ starting a unit is no file change at all. So a session records the
 state of the units instead (`docs/events.md` -> Transaction directory):
 `systemd-before.txt` at its start, `systemd-after.txt` at its end and
 `systemd-cp-N.txt` at each checkpoint, each the output of `systemctl
-list-units --all` and the unit links in `/etc/systemd/system`
+list-units --all` (a unit that is down with its start queued, by
+`list-jobs`, is written as `activating`) and the unit links in `/etc/systemd/system`
 and `/run/systemd/system` (top level and `*.wants`, `*.requires`,
 `*.upholds`), read as symlinks. Enablement is these links, not
 `systemctl list-unit-files` (0.3-0.6 s: PID 1 scans every unit
@@ -1596,12 +1597,22 @@ units when it stops on a conflict) and after the pending marker:
    end, or failed: started, did not stay up), and units whose unit file
    the rollback removes ("its unit file goes"), an instance
    (`postgresql@18-main.service`) with its template
-   (`postgresql@.service`) too, whoever started it. **The file steps start
-   only when each of them is down**: inactive or failed, not on its way
-   there. "Not active" is not enough: `systemctl is-active` also says no
-   for a unit that is stopping because another one took it along
-   (`PartOf=`), in a long `ExecStart=`, or in a restart loop. Such a one is
-   stopped as well; `systemctl stop` waits for a stop already under way. A
+   (`postgresql@.service`) too, whoever started it and whenever, also after
+   an earlier rollback that left its file. Each unit whose file goes is
+   planned, whatever its state, and the live state is asked at its turn;
+   `rollback.sh`, written at the session's end, asks for every instance of
+   the template (`x@*.service`). **The file steps start only when each of
+   them is down**: inactive or failed, and without a job. "Not active" is
+   not enough: `systemctl is-active` also says no for a unit that is
+   stopping because another one took it along (`PartOf=`), in a long
+   `ExecStart=`, in a restart loop, or whose start waits for another unit's
+   (`After=`, started with `--no-block`): it would start when that one is
+   stopped. Such a one is stopped as well (its start is cancelled);
+   `systemctl stop` waits for a stop already under way. What starts others
+   is stopped first: sockets, timers and paths before services, else the
+   next connection starts the service again. What runs again after that
+   ("started again by another unit": `OnSuccess=`, `Upholds=`) is stopped
+   once more, before the files, unless a stop failed. A
    server stopped before its files go ends by its own stop command, not
    failed. One exception: `P@...` is left as it is when `P.socket` is among
    the units before the session, at its end or now. It is a connection of
@@ -1677,7 +1688,7 @@ Each action is checked against the live state just before it, so a rerun
 (or a resume) does what is left and nothing twice. A unit an earlier,
 finished rollback of the same range had put back, and that differs now
 (started or enabled by hand after it), was changed after that rollback:
-the binary leaves it and says so ("units: U: started after an earlier
+the binary leaves it, unless its file goes now, and says so ("units: U: started after an earlier
 rollback of the session, left as it is"), judged from that rollback's
 `systemd-after.txt`. `rollback.sh` keeps no unit snapshot: a rerun of it
 acts on such a unit again. The rollback logs each
@@ -1732,7 +1743,8 @@ rollback) runs only when this run did not restart, reload or start an
 ssh unit, so the restart for `/etc/default/ssh` is not followed by it.
 
 **`--no-units`** does none of 1, 2, 4, 6, 7, 8, 9: the report lists each
-("units: not done (--no-units): stop U (reason)"). `daemon-reload` still
+("units: not done (--no-units): stop U (reason)"), a stop only of a unit
+that is not down. `daemon-reload` still
 runs (files changed under PID 1).
 
 **Another boot.** Active states are compared only in the session's boot
@@ -1801,9 +1813,12 @@ instances are known only when the script runs).
 
 Limits:
 
-- A unit whose file goes and whose start is only queued behind another one's
-  (`After=`, `--no-block`) counts as down: it can start when that one is
-  stopped, while its files go (`docs/notes.md` -> Known gaps).
+- Somebody else (a person, a D-Bus call) can start a unit in the
+  milliseconds between its stop and its files. Item 4 stops it after them.
+- A unit file the session wrote over one from before
+  (`systemctl edit --full x`, `/etc/systemd/system/x.service` over the
+  package's) is a unit whose file goes: `x` is stopped and not started
+  again, though it was active before (`docs/notes.md` -> Known gaps).
 - In a chain (a rollback after an earlier one, `--to` then full) a unit
   that is now as at the earlier rollback's checkpoint counts as put back
   there, whoever did it.

@@ -308,17 +308,38 @@ pub fn systemctlPath() ?[*:0]const u8 {
     return null;
 }
 
+/// Whether `jobs` (`list-jobs`: "ID UNIT TYPE STATE") has a start of `u`.
+fn startQueued(jobs: []const u8, u: []const u8) bool {
+    var it = std.mem.splitScalar(u8, jobs, '\n');
+    while (it.next()) |line| {
+        var f = std.mem.tokenizeScalar(u8, line, ' ');
+        _ = f.next();
+        if (!std.mem.eql(u8, f.next() orelse continue, u)) continue;
+        const job = f.next() orelse continue;
+        return std.mem.eql(u8, job, "start") or std.mem.eql(u8, job, "restart");
+    }
+    return false;
+}
+
 /// The live state. Error when PID 1 is not systemd or systemctl fails
-/// (the caller records that and goes on).
+/// (the caller records that and goes on). A unit that is down with its start
+/// queued is on its way up (jobs first: one that starts in between is active).
 pub fn take(a: std.mem.Allocator) !Snapshot {
     if (!booted()) return error.NotSystemd;
     const sc = systemctlPath() orelse return error.NoSystemctl;
-    const argv = [_:null]?[*:0]const u8{ sc, "list-units", "--all", "--plain", "--no-legend", "--no-pager", "--full" };
-    const r = try sys.runCaptureMax(a, &argv, &env, null, 8 << 20, 20_000);
-    if (r.status != 0 or r.timed_out) return error.SystemctlFailed;
+    var out: [2][]const u8 = undefined;
+    for ([_][*:0]const u8{ "list-jobs", "list-units" }, &out) |what, *o| {
+        const argv = [_:null]?[*:0]const u8{ sc, what, "--all", "--plain", "--no-legend", "--no-pager", "--full" };
+        const r = try sys.runCaptureMax(a, &argv, &env, null, 8 << 20, 20_000);
+        if (r.status != 0 or r.timed_out) return error.SystemctlFailed;
+        o.* = r.out;
+    }
     var units: std.ArrayList(Unit) = .empty;
-    var it = std.mem.splitScalar(u8, r.out, '\n');
-    while (it.next()) |line| if (unitLine(line)) |u| try units.append(a, u);
+    var it = std.mem.splitScalar(u8, out[1], '\n');
+    while (it.next()) |line| if (unitLine(line)) |u| {
+        try units.append(a, u);
+        if (u.isDown() and startQueued(out[0], u.name)) units.items[units.items.len - 1].active = "activating";
+    };
     var links: std.ArrayList(Link) = .empty;
     for (link_dirs) |d| try scanLinks(a, d, true, &links);
     return .{ .units = units.items, .links = links.items };
@@ -446,10 +467,12 @@ pub const Inputs = struct {
     /// (its `systemd-after.txt`): a unit it put back that differs now was
     /// changed after it, and is left as it is.
     prev: ?Snapshot = null,
+    /// For rollback.sh: also an instance started after it was written (`P@*.service`).
+    script: bool = false,
 };
 
 pub const Plan = struct {
-    /// Before the file steps.
+    /// Before the file steps; what starts others first.
     stop: []const Action = &.{},
     /// Also before the file steps: `systemctl disable` needs the unit file
     /// on systemd 255, and the file steps may remove it (a unit the
@@ -476,17 +499,20 @@ pub const Plan = struct {
 /// Whether the rollback removes the file `u` runs from: its own, or for an
 /// instance `P@I.service` its template's. Not for a connection of `P.socket`
 /// (Accept=yes takes the template from the socket's name): the rollback may
-/// run over it. From the snapshots, so that a resumed run says the same. A
-/// template itself is no unit that runs.
+/// run over it. From the snapshots, so that a resumed run says the same.
 fn goes(in: Inputs, end: Snapshot, now: Snapshot, u: []const u8) bool {
     const at = (std.mem.findScalar(u8, u, '@') orelse return in.removed.contains(u)) + 1;
     const dot = std.mem.findScalarLast(u8, u, '.') orelse return false;
-    if (dot <= at) return false;
-    if (in.removed.contains(u)) return true;
+    if (dot > at and in.removed.contains(u)) return true;
     var b: [512]u8 = undefined;
     if (!in.removed.contains(std.fmt.bufPrint(&b, "{s}{s}", .{ u[0..at], u[dot..] }) catch return false)) return false;
     const sock = std.fmt.bufPrint(&b, "{s}.socket", .{u[0 .. at - 1]}) catch return false;
-    return in.before.unit(sock) == null and end.unit(sock) == null and now.unit(sock) == null;
+    return !in.removed.contains(sock) and in.before.unit(sock) == null and end.unit(sock) == null and now.unit(sock) == null;
+}
+
+/// Sockets, timers and paths are stopped before the services they start.
+fn stopsFirst(_: void, x: Action, y: Action) bool {
+    return !std.mem.endsWith(u8, x.unit, ".service") and std.mem.endsWith(u8, y.unit, ".service");
 }
 
 fn attributed(in: Inputs, u: []const u8) bool {
@@ -546,11 +572,12 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
         // started it (it did not stay up); something may start it again.
         const ef = !b and !e and (end.failed(u) or !end.down(u));
         if (b == e and !ef and !gone) continue;
-        // Its unit file goes (the session created it): stopped in any
-        // boot. After a reboot the boot may have started it from the
-        // session's links, and with its file gone nothing else would.
-        if (gone and !in.same_boot) {
-            try stop.append(a, .{ .kind = .stop, .unit = u, .reason = "its unit file goes", .any_boot = true });
+        // Its unit file goes: stopped in any boot (it may have started it from
+        // the session's links); its state is asked at its turn. No template runs.
+        if (gone) {
+            const tpl = std.mem.indexOf(u8, u, "@.");
+            const name = if (tpl) |i| try std.fmt.allocPrint(a, "{s}@*{s}", .{ u[0..i], u[i + 1 ..] }) else u;
+            if (tpl == null or in.script) try stop.append(a, .{ .kind = .stop, .unit = name, .reason = "its unit file goes", .any_boot = true });
             continue;
         }
         if (!in.same_boot) {
@@ -564,10 +591,6 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
             try left.append(a, .{ .unit = u, .what = if (n) "started after an earlier rollback of the session" else "stopped after an earlier rollback of the session", .why = "left as it is" });
             continue;
         };
-        if (gone) {
-            if (e or !now.down(u)) try stop.append(a, .{ .kind = .stop, .unit = u, .reason = "its unit file goes", .any_boot = true });
-            continue;
-        }
         if (!attributed(in, u)) {
             if (ef) continue;
             try left.append(a, .{ .unit = u, .what = if (e) "started during the session" else "stopped during the session", .why = "not by the session (no daemon client of it named it)" });
@@ -637,7 +660,7 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
     var rf: std.ArrayList(Action) = .empty;
     for (names.keys()) |u| {
         const gone = goes(in, end, now, u);
-        if (!actedType(u) or in.before.failed(u) or !(gone or in.named.contains(u))) continue;
+        if (!actedType(u) or std.mem.indexOf(u8, u, "@.") != null or in.before.failed(u) or !(gone or in.named.contains(u))) continue;
         try rf.append(a, .{
             .kind = .reset_failed,
             .unit = u,
@@ -647,6 +670,7 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
         });
     }
     p.reset_failed = rf.items;
+    std.mem.sort(Action, stop.items, {}, stopsFirst);
     p.stop = stop.items;
     p.start = start.items;
     var dis: std.ArrayList(Action) = .empty;
@@ -766,6 +790,12 @@ test "unit lines" {
     try T.expect(unitLine("") == null);
 }
 
+test startQueued {
+    const jobs = " 12 a.service start waiting\n123 b.service stop waiting\n124 c.service restart waiting\nNo jobs running.\n";
+    for ([_][]const u8{ "a.service", "b.service", "c.service", "d.service", "jobs" }, [_]bool{ true, false, true, false, false }) |u, w|
+        try T.expectEqual(w, startQueued(jobs, u));
+}
+
 test "link units" {
     const w = linkUnit(.{ .path = "/etc/systemd/system/multi-user.target.wants/x.service", .target = "/usr/lib/systemd/system/x.service" });
     try T.expectEqualStrings("x.service", w.unit);
@@ -871,7 +901,7 @@ test "plan: an instance goes with its template, a socket's connection does not, 
         }
     };
     const none = try set(a, &.{});
-    const removed = try set(a, &.{ "x@.service", "c@.service", "one.service", "off.service" });
+    const removed = try set(a, &.{ "x@.service", "c@.service", "one.service", "off.service", "off.socket" });
     const now = Snapshot{ .units = &.{ u.mk("x@1.service", "active"), u.mk("x@2.service", "deactivating"), u.mk("x@3.service", "failed"), u.mk("y@1.service", "active"), u.mk("c@7.service", "active"), u.mk("one.service", "activating"), u.mk("off.service", "inactive") } };
     const sock = Snapshot{ .units = &.{u.mk("c.socket", "active")} };
     // The socket is gone already (a resumed run): the end had it.
@@ -884,8 +914,18 @@ test "plan: an instance goes with its template, a socket's connection does not, 
         }
         for ([_][]const u8{ "x@1.service", "x@2.service", "one.service" }) |n| try T.expect(got.contains(n));
         for ([_][]const u8{ "y@1.service", "c@7.service", "x@.service", "c@.service" }) |n| try T.expect(!got.contains(n));
-        // After a reboot each stop is planned and checked live.
-        try T.expectEqual(@as(usize, if (same) 3 else 5), got.count());
+        // Each stop is planned and checked live, in the same boot too; what
+        // starts others comes first.
+        try T.expectEqual(@as(usize, 6), got.count());
+        try T.expectEqualStrings("off.socket", p.stop[0].unit);
+        // rollback.sh: instances started after it was written, too.
+        const q = try plan(a, .{ .before = .{}, .end = sock, .named = &none, .files = &none, .removed = &removed, .covered = &none, .reload = true, .same_boot = same, .script = true }, now);
+        try T.expectEqual(@as(usize, 7), q.stop.len);
+        var all: usize = 0;
+        for (q.stop) |s| if (std.mem.eql(u8, s.unit, "x@*.service")) {
+            all += 1;
+        };
+        try T.expectEqual(@as(usize, 1), all);
     }
 }
 

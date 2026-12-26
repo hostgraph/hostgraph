@@ -91,7 +91,8 @@ tx/<txid>/
 
 The `systemd-*.txt` files are text, one item per line (`src/units/systemd.zig`):
 the header `hostgraph systemd snapshot 1`, then `unit NAME LOAD ACTIVE SUB`
-for every unit `systemctl list-units --all` shows (with `LC_ALL=C`), and
+for every unit `systemctl list-units --all` shows (with `LC_ALL=C`; ACTIVE is
+`activating` for one that is down while `list-jobs` has a start of it), and
 `link PATH<TAB>TARGET` for every symlink in `/etc/systemd/system` and
 `/run/systemd/system`, top level and in `*.wants`, `*.requires`,
 `*.upholds`. Rollback reads them (`docs/rollback.md` -> Units); a missing

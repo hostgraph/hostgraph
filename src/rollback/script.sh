@@ -4478,6 +4478,7 @@ units_list() {
 		unit_act $_ul_n
 		_ul_n=$((_ul_n + 1))
 		[ "$UP" = "$1" ] || continue
+		[ "$UV" != stop ] || ! unit_down || continue
 		[ "$UV" != reset-failed ] || unit_failed || continue
 		[ "$UV" != restart ] || restart_due || continue
 		[ "$UV" = restart ] && unit_failed && say "$_ul_p reset-failed $UN ($UR)"
@@ -4489,9 +4490,9 @@ units_list() {
 }
 
 WAS_UP="active before it failed"
-# unit_down: nothing of UN runs, and it is not on its way there or down
-# (activating, deactivating), as the binary's isDown.
-unit_down() { case $(systemctl is-active -- "$UN" 2>/dev/null < /dev/null) in inactive | failed | unknown) ;; *) return 1 ;; esac; }
+# unit_down: nothing of UN (a unit, or every instance: P@*.service) runs, is on
+# its way there or down, or has a job (a line of its own), as the binary's isDown.
+unit_down() { _un_s=$(systemctl show --value -p ActiveState -p Job -- "$UN" 2>/dev/null < /dev/null) && ! printf '%s\n' "$_un_s" | grep -qvxE '(inactive|failed)?'; }
 unit_failed() { systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null; }
 
 # failed_left INDENT: the units failed now without an action here (U_ACTS)
@@ -4543,6 +4544,20 @@ units_todo() {
 	return 1
 }
 
+# units_again WHY: stop what was to be down before the files and is not.
+units_again() {
+	_ur_n=0
+	while [ $_ur_n -lt "$NUA" ] && [ "$NO_UNITS" = 0 ]; do
+		ua_$_ur_n
+		_ur_n=$((_ur_n + 1))
+		[ "$UV" = stop ] || continue
+		[ "$BOOT_CHANGED" = 1 ] && [ "$UA" = 0 ] && continue
+		unit_down && continue
+		UR=$1
+		unit_do stop
+	done
+}
+
 # units_run PHASE
 units_run() {
 	[ "$NUA" -gt 0 ] || [ "$U_RELOAD" = 1 ] || [ -n "$U_LEFT" ] || { [ "$1" = pre ] || failed_left ""; return 0; }
@@ -4558,25 +4573,13 @@ units_run() {
 			U_BAD=1
 		fi
 	fi
-	# A unit stopped before the files that runs again (something started
-	# it while the files went back).
-	if [ "$1" = post ] && [ "$NO_UNITS" = 0 ]; then
-		_ur_n=0
-		while [ $_ur_n -lt "$NUA" ]; do
-			ua_$_ur_n
-			_ur_n=$((_ur_n + 1))
-			[ "$UV" = stop ] || continue
-			[ "$BOOT_CHANGED" = 1 ] && [ "$UA" = 0 ] && continue
-			unit_down && continue
-			UR="active again after the files"
-			unit_do stop
-		done
-	fi
+	[ "$1" = pre ] || units_again "active again after the files"
 	_ur_n=0
 	while [ $_ur_n -lt "$NUA" ]; do
 		unit_act $_ur_n
 		_ur_n=$((_ur_n + 1))
 		[ "$UP" = "$1" ] || continue
+		[ "$UV" != stop ] || ! unit_down || continue
 		[ "$UV" != reset-failed ] || unit_failed || continue
 		[ "$UV" != restart ] || restart_due || continue
 		if [ "$NO_UNITS" = 1 ]; then
@@ -4592,7 +4595,6 @@ units_run() {
 			# After a reboot only a unit whose file goes (UA): the boot may
 			# have started it from the session's links.
 			[ "$BOOT_CHANGED" = 1 ] && [ "$UA" = 0 ] && continue
-			unit_down && continue
 			unit_do stop
 			;;
 		start)
@@ -4626,6 +4628,7 @@ units_run() {
 			;;
 		esac
 	done
+	[ "$1" = post ] || units_again "started again by another unit"
 	if [ "$1" = post ]; then
 		[ -n "$U_LEFT" ] && printf '%s' "$U_LEFT"
 		failed_left ""
