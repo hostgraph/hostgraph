@@ -4,13 +4,15 @@
 # session added goes and its unit is restarted; a file it wrote in
 # /run/systemd/system goes (run-config, same boot). A unit started during
 # the session but not named by it (pulled in by a target) is reported and
-# left. --no-units lists the unit actions and does none.
+# left. --no-units lists the unit actions and does none. The dry run names
+# the restarts (same_restarts in lib.sh: those the run right after it does).
 source "$E2E/lib.sh"
 setup rb-units
 [ -d /run/systemd/system ] || skip "PID 1 is not systemd"
 U=hgt-rbu
 UD=/usr/local/lib/systemd/system
 UNITS="a b c d e f g h"
+DRYNO="  units (not done: --no-units):"
 # Remove on exit only what the scenario made.
 made_ud= made_parent=
 [ -d $UD ] || made_ud=1
@@ -78,6 +80,11 @@ expect() {
     grep -qxF -- "$1" "$S/rb.out" || { cat "$S/rb.out"; die "$2: no line: $1"; }
 }
 
+# The dry run named these restarts and no other ("restart U (reason)").
+only() { # LINES WHAT
+    [ "$(cat "$S/dry.restarts")" = "$1" ] || bad "$2: the dry run's restarts: $(cat "$S/dry.restarts"), want: $1"
+}
+
 # 1. The binary.
 prepare
 H_PID=$(pidof_unit $U-h.service)
@@ -85,12 +92,12 @@ session
 TX=$(basename "$(txdir)")
 for f in systemd-before.txt systemd-after.txt; do [ -s "$(txdir)/$f" ] || die "no $f"; done
 grep -q "^link /etc/systemd/system/multi-user.target.wants/$U-a.service	" "$(txdir)/systemd-after.txt" || die "systemd-after.txt has no link of a"
-rb "$TX" --dry-run > "$S/dry.out" 2>&1 || { cat "$S/dry.out"; die "dry run failed"; }
+same_restarts binary rb "$TX"
+[ $RC = 0 ] || { cat "$S/rb.out"; die "rollback: exit $RC"; }
+# d (started by the session, its drop-in goes too) is a stop, no restart.
+only "restart $U-h.service (its unit file or a drop-in changed)" binary
 grep -qxF "  units: stop $U-d.service (started by the session)" "$S/dry.out" || { cat "$S/dry.out"; die "dry run: no stop line"; }
 grep -qxF "  units: disable $U-a.service (enabled by the session)" "$S/dry.out" || { cat "$S/dry.out"; die "dry run: no disable line"; }
-rc=0
-rb "$TX" > "$S/rb.out" 2>&1 || rc=$?
-[ $rc = 0 ] || { cat "$S/rb.out"; die "rollback: exit $rc"; }
 expect "units: stopped $U-d.service (started by the session)" binary
 expect "units: disabled $U-a.service (enabled by the session)" binary
 expect "units: disabled $U-g.service (enabled by the session)" binary
@@ -122,9 +129,9 @@ systemctl stop $U-d.service
 prepare
 session
 TX=$(basename "$(txdir)")
-rc=0
-rb "$TX" --no-units > "$S/rb.out" 2>&1 || rc=$?
-[ $rc = 0 ] || { cat "$S/rb.out"; die "--no-units: exit $rc"; }
+same_restarts --no-units rb "$TX" --no-units
+[ $RC = 0 ] || { cat "$S/rb.out"; die "--no-units: exit $RC"; }
+only "listed $U-h.service (its unit file or a drop-in changed)" --no-units
 expect "units: not done (--no-units): stop $U-d.service (started by the session)" --no-units
 expect "units: not done (--no-units): enable $U-b.service (disabled by the session)" --no-units
 systemctl is-active --quiet $U-d.service || die "--no-units stopped d"
@@ -136,11 +143,10 @@ prepare
 H_PID=$(pidof_unit $U-h.service)
 session
 sh -n "$(txdir)/rollback.sh" || die "rollback.sh: syntax"
-sh "$(txdir)/rollback.sh" --dry-run > "$S/dry.out" 2>&1 || { cat "$S/dry.out"; die "rollback.sh --dry-run failed"; }
+same_restarts rollback.sh sh "$(txdir)/rollback.sh"
+[ $RC = 0 ] || { cat "$S/rb.out"; die "rollback.sh: exit $RC"; }
+only "restart $U-h.service (its unit file or a drop-in changed)" rollback.sh
 grep -qxF "  units: stop $U-d.service (started by the session)" "$S/dry.out" || { cat "$S/dry.out"; die "rollback.sh dry run: no stop line"; }
-rc=0
-sh "$(txdir)/rollback.sh" > "$S/rb.out" 2>&1 || rc=$?
-[ $rc = 0 ] || { cat "$S/rb.out"; die "rollback.sh: exit $rc"; }
 expect "units: stopped $U-d.service (started by the session)" rollback.sh
 expect "units: disabled $U-a.service (enabled by the session)" rollback.sh
 expect "units: disabled $U-g.service (enabled by the session)" rollback.sh
@@ -154,9 +160,14 @@ grep -v "^f " "$S/before" | diff - "$S/after" || die "rollback.sh: units not as 
 [ "$(pidof_unit $U-h.service)" != "$H_PID" ] || die "rollback.sh: h was not restarted"
 [ ! -e /run/systemd/system/$U-d.service.d ] || die "rollback.sh: the run-config drop-in is still there"
 # A second run finds everything done.
-rc=0
-sh "$(txdir)/rollback.sh" > "$S/rb2.out" 2>&1 || rc=$?
-[ $rc = 0 ] || { cat "$S/rb2.out"; die "rollback.sh again: exit $rc"; }
+same_restarts "rollback.sh again" sh "$(txdir)/rollback.sh"
+cp "$S/rb.out" "$S/rb2.out"
+[ $RC = 0 ] || { cat "$S/rb2.out"; die "rollback.sh again: exit $RC"; }
+only "" "rollback.sh again"
+prepare
+session
+same_restarts "rollback.sh --no-units" sh "$(txdir)/rollback.sh" --no-units
+only "listed $U-h.service (its unit file or a drop-in changed)" "rollback.sh --no-units"
 grep -q '^units: \(stopped\|started\|enabled\|disabled\|restarted\)' "$S/rb2.out" && { cat "$S/rb2.out"; die "rollback.sh again acted on units"; }
 true
 
@@ -226,14 +237,14 @@ p = sys.argv[1]; m = json.load(open(p))
 m['host']['boot_id'] = '00000000-0000-0000-0000-000000000000'
 json.dump(m, open(p, 'w'))
 PY
-        rb "$(basename "$T")" --dry-run > "$S/dry.out" 2>&1 || { cat "$S/dry.out"; die "reboot: dry run failed"; }
+        same_restarts "reboot binary" rb "$(basename "$T")"
         grep -qF "units: the host rebooted since the session" "$S/dry.out" || { cat "$S/dry.out"; die "reboot: no reboot line in the dry run"; }
-        rc=0; rb "$(basename "$T")" > "$S/rb.out" 2>&1 || rc=$?
     else
         sed 's/^S_BOOT=.*/S_BOOT=00000000-0000-0000-0000-000000000000/' "$T/rollback.sh" > "$T/rollback-reboot.sh"
-        rc=0; sh "$T/rollback-reboot.sh" > "$S/rb.out" 2>&1 || rc=$?
+        same_restarts "reboot sh" sh "$T/rollback-reboot.sh"
     fi
-    [ $rc = 0 ] || { cat "$S/rb.out"; die "reboot $how: exit $rc"; }
+    [ $RC = 0 ] || { cat "$S/rb.out"; die "reboot $how: exit $RC"; }
+    only "restart $U-h.service (its unit file or a drop-in changed)" "reboot $how"
     expect "units: disabled $U-a.service (enabled by the session)" "reboot $how"
     expect "units: enabled $U-b.service (disabled by the session)" "reboot $how"
     expect "units: started $U-b.service (its enablement went back)" "reboot $how"
@@ -256,7 +267,7 @@ hg -- bash -c "systemctl start $U-d.service && $HG_BIN checkpoint one && systemc
 T=$(txdir)
 [ -f "$T/systemd-cp-1.txt" ] || die "--to: no checkpoint snapshot"
 sh "$T/rollback.sh" --to 1 --no-units --dry-run > "$S/dry.out" 2>&1 || { cat "$S/dry.out"; die "--to: rollback.sh dry run failed"; }
-grep -qxF "  units: disable $U-a.service (enabled by the session)" "$S/dry.out" || { cat "$S/dry.out"; die "--to: rollback-to-1.sh dry run has no disable"; }
+grep -qxF "$DRYNO disable $U-a.service (enabled by the session)" "$S/dry.out" || { grep units "$S/dry.out"; bad "--to: rollback-to-1.sh dry run does not list the disable as not done"; }
 grep -q "stop $U-d" "$S/dry.out" && { cat "$S/dry.out"; die "--to: d is stopped at checkpoint 1"; }
 rc=0; rb "$(basename "$T")" --to 1 > "$S/rb.out" 2>&1 || rc=$?
 [ $rc = 0 ] || { cat "$S/rb.out"; die "--to 1: exit $rc"; }
@@ -289,4 +300,87 @@ for how in binary sh; do
     systemctl daemon-reload
     systemctl reset-failed $U-e.service > /dev/null 2>&1 || true
 done
-true
+
+# 8. What decides a restart in the dry run, against the run right after it
+# (e and h read an environment file each).
+envs() {
+    prepare
+    mkdir -p "$E"
+    for x in e h; do
+        echo A=0 > "$E/$x.env"
+        sed -i "s|^ExecStart=|EnvironmentFile=$E/$x.env\n&|" $UD/$U-$x.service
+    done
+    systemctl daemon-reload
+    systemctl restart $U-e.service $U-h.service
+}
+run() { # SCRIPT: a session
+    hg -- bash -c "$1" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "8: session [$1] failed"; }
+    TX=$(basename "$(txdir)")
+}
+H="restart $U-h.service ($E/h.env put back (EnvironmentFiles))"
+BE="echo A=1 > $E/e.env"
+BH="echo A=1 > $E/h.env"
+
+# 8a. e's file is a conflict: left, so e is not restarted, nor named.
+envs
+run "$BE; $BH"
+echo A=2 > "$E/e.env"
+same_restarts "8a: a conflict" rb "$TX" --skip-conflicts
+[ $RC = 4 ] || { cat "$S/rb.out"; die "8a: exit $RC, want 4"; }
+only "$H" "8a: a conflict"
+grep -qx A=2 "$E/e.env" || die "8a: the conflict was overwritten"
+
+# 8b. No unit snapshot: the restarts are done, and named, all the same.
+envs
+run "$BH"
+rm -f "$(txdir)"/systemd-before.txt "$(txdir)"/systemd-after.txt
+same_restarts "8b: no unit snapshot" rb "$TX"
+[ $RC = 0 ] || { cat "$S/rb.out"; die "8b: exit $RC"; }
+only "$H" "8b: no unit snapshot"
+grep -q "^  units: not rolled back: no unit snapshot" "$S/dry.out" || { cat "$S/dry.out"; die "8b: the dry run does not say that units are not rolled back"; }
+
+# 8c. A unit the rollback starts, and one that start pulls in, read the
+# files that are back: started, not restarted.
+envs
+sed -i "s|^\[Service\]|Wants=$U-h.service\nAfter=$U-h.service\n&|" $UD/$U-e.service
+systemctl daemon-reload
+run "$BE; $BH; systemctl stop $U-e.service $U-h.service"
+same_restarts "8c: started" rb "$TX"
+[ $RC = 0 ] || { cat "$S/rb.out"; die "8c: exit $RC"; }
+only "" "8c: started"
+expect "units: started $U-e.service (active before the session)" 8c
+systemctl is-active --quiet $U-h.service || die "8c: h does not run"
+
+# 8d. The session removed e's unit file (e still runs, systemd has no file
+# for it until it is back) and a file h reads.
+envs
+run "rm $UD/$U-e.service $E/h.env && systemctl daemon-reload"
+same_restarts "8d: files removed" rb "$TX"
+[ $RC = 0 ] || { cat "$S/rb.out"; die "8d: exit $RC"; }
+only "restart $U-e.service (its unit file or a drop-in changed)
+$H" "8d: files removed"
+
+# 8e. systemd does not answer: the dry run says that the restarts are not
+# known, and why (a systemctl that fails, in a mount namespace of its own).
+envs
+run "$BH"
+SC=$(readlink -f "$(command -v systemctl)")
+cp "$SC" "$S/systemctl.real"
+for v in list-units show; do
+    printf '#!/bin/sh\ncase " $* " in *" %s "*) exit 9 ;; esac\nexec %s "$@"\n' $v "$S/systemctl.real" > "$S/systemctl.$v"
+    chmod 755 "$S/systemctl.$v"
+    rc=0
+    unshare -m sh -c 'mount --bind "$1" "$2" && shift 2 && exec "$@"' sh "$S/systemctl.$v" "$SC" "$HG_BIN" rollback --state-dir "$STATE" "$TX" --dry-run > "$S/dry.out" 2>&1 || rc=$?
+    [ $rc = 0 ] || { cat "$S/dry.out"; die "8e: $v fails: dry run: exit $rc"; }
+    grep -q "^  units: which services the restored files affect is not known, so not which are restarted: systemctl $v failed" "$S/dry.out" || { grep units: "$S/dry.out"; bad "8e: $v fails: the dry run does not say it"; }
+done
+
+# 8f. A rollback killed right after it put the file back: a dry run of
+# its continuation names them.
+rc=0
+rb "$TX" --test-crash-at after-rename:0 > "$S/rb.out" 2>&1 || rc=$?
+[ $rc = 137 ] || { cat "$S/rb.out"; die "8f: rollback: exit $rc, want the kill (137)"; }
+same_restarts "8f: continued" rb "$TX"
+[ $RC = 0 ] || { cat "$S/rb.out"; die "8f: exit $RC"; }
+only "$H" "8f: continued"
+no_bad

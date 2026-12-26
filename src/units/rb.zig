@@ -109,6 +109,10 @@ pub const Prep = struct {
     /// The snapshot the plan was judged against (the session's end for
     /// rollback.sh, else live).
     now: ?systemd.Snapshot = null,
+    m: *const model.Model,
+    /// A dry run: what the run, started now, would restart (`preview`).
+    would: ?Candidates = null,
+    dry: bool = false,
     fn add(pp: *Prep, r: Result) void {
         pp.results.append(pp.a, r) catch {};
         if (r.outcome == .failed or r.outcome == .skipped) pp.ok = false;
@@ -127,7 +131,7 @@ fn currentBoot(buf: []u8) []const u8 {
 
 /// The unit plan of rollback plan `p` of `m` (transaction dir `txdir`).
 pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txdir: []const u8, o: Opts) Prep {
-    var pp = Prep{ .a = a, .o = o };
+    var pp = Prep{ .a = a, .o = o, .m = m };
     var removed: std.StringHashMapUnmanaged(void) = .empty;
     var reload = false;
     for (p.steps) |s| {
@@ -235,14 +239,15 @@ fn verbWord(k: systemd.Kind) []const u8 {
 }
 
 /// Lines for the header and the dry run: what the unit plan will do.
-pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8), dry: bool) void {
+pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
     const a = pp.a;
+    const pre = if (pp.o.no_units) "  units (not done: --no-units): " else "  units: ";
     if (pp.why_not.len > 0) {
         if (pp.sc != null) txt.print(a, "  units: not rolled back: {s}{s}\n", .{ pp.why_not, if (pp.o.at_boot) "" else "; services the restored files affect are restarted all the same" }) catch {};
         if (pp.plan.reload) txt.appendSlice(a, "  units: daemon-reload after the files (unit files change)\n") catch {};
+        restartText(pp, txt, pre);
         return;
     }
-    const pre = if (pp.o.no_units) "  units (not done: --no-units): " else "  units: ";
     if (pp.o.at_boot) {
         // R1, R3: at boot only the enablement links, as files; no call to
         // PID 1. A runtime link in /run is the reboot's to discard.
@@ -259,10 +264,22 @@ pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8), dry: bool) void {
     for (pp.plan.reset_failed) |x| if (isFailed(@constCast(pp), x.unit)) txt.print(a, "{s}reset-failed {s} ({s})\n", .{ pre, x.unit, x.reason }) catch {};
     for (pp.plan.enablement) |x| txt.print(a, "{s}{s}{s} {s} ({s})\n", .{ pre, verbWord(x.kind), if (x.runtime) " --runtime" else "", x.unit, x.reason }) catch {};
     groupLine(txt, a, pre, "start", pp.plan.start);
-    if (dry and !pp.o.no_units and !pp.o.at_boot) txt.appendSlice(a, "  units: restart active services the restored files affect (decided after the files)\n") catch {};
+    restartText(pp, txt, pre);
     for (pp.plan.left) |l| txt.print(a, "  units: {s}: {s}, {s}\n", .{ l.unit, l.what, l.why }) catch {};
     if (pp.plan.after_reboot) txt.appendSlice(a, "  units: the host rebooted since the session: active states are not compared; units follow the enablement put back\n") catch {};
 }
+
+/// The restarts of a dry run.
+fn restartText(pp: *const Prep, txt: *std.ArrayList(u8), pre: []const u8) void {
+    const w = pp.would orelse return;
+    if (w.err) |e| txt.print(pp.a, "  units: which services the restored files affect is not known, so not which are restarted: {s}\n", .{e}) catch {};
+    for (w.list) |c| if (c.per_connection) |s|
+        txt.print(pp.a, "  units: {s}: " ++ per_connection_text, .{ c.unit, s, c.why }) catch {}
+    else
+        txt.print(pp.a, "{s}restart {s} ({s})\n", .{ pre, c.unit, c.why }) catch {};
+}
+
+const per_connection_text = "not restarted (per-connection, spawned by {s} with Accept=yes; new connections use the restored file; {s})\n";
 
 /// "  units: stop a.service, b.service (started by the session)", one
 /// line per reason.
@@ -292,7 +309,7 @@ pub fn resultText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
         .skipped => txt.print(a, "units: {s} {s} not done: {s}\n", .{ r.verb, r.unit, r.detail }) catch {},
         .listed => txt.print(a, "units: not done (--no-units): {s} {s} ({s})\n", .{ r.verb, r.unit, r.reason }) catch {},
         .unfinished => txt.print(a, "units: {s} {s}: {s}; systemd goes on with it ({s})\n", .{ r.verb, r.unit, r.detail, r.reason }) catch {},
-        .per_connection => txt.print(a, "units: {s}: not restarted (per-connection, spawned by {s} with Accept=yes; new connections use the restored file; {s})\n", .{ r.unit, r.detail, r.reason }) catch {},
+        .per_connection => txt.print(a, "units: {s}: " ++ per_connection_text, .{ r.unit, r.detail, r.reason }) catch {},
         .not_needed => {},
     };
     for (pp.plan.left) |l| txt.print(a, "units: {s}: {s}, {s}\n", .{ l.unit, l.what, l.why }) catch {};
@@ -572,25 +589,6 @@ fn reloadOnce(pp: *Prep, lg: ?*exec.Log, why: []const u8) void {
     pp.add(.{ .verb = "daemon-reload", .unit = "", .reason = why, .outcome = outcomeOf(pp, r), .detail = r.out });
 }
 
-/// A unit file named `unit` (or its template) in a unit directory, not
-/// masked.
-fn unitFileThere(a: std.mem.Allocator, unit: []const u8) bool {
-    var names: [2][]const u8 = .{ unit, unit };
-    if (std.mem.findScalar(u8, unit, '@')) |at| if (std.mem.lastIndexOfScalar(u8, unit, '.')) |dot| if (dot > at + 1) {
-        names[1] = std.fmt.allocPrint(a, "{s}{s}", .{ unit[0 .. at + 1], unit[dot..] }) catch unit;
-    };
-    for (systemd.unit_dirs) |d| for (names) |n| {
-        const pz = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ d, n }, 0) catch continue;
-        var tb: [4096]u8 = undefined;
-        if (sys.readlinkat(sys.AT_FDCWD, pz, &tb)) |t| {
-            if (std.mem.eql(u8, t, "/dev/null")) continue;
-        } else |_| {}
-        var st: sys.Statx = undefined;
-        if (sys.statx(sys.AT_FDCWD, pz, 0, &st)) |_| return true else |_| {}
-    };
-    return false;
-}
-
 /// Steps 4-7, after the file steps. `p`, `st`:
 /// the file plan and its outcome (which paths went back).
 /// Unattended (D17): after a forced sshd or PAM file, sshd reads its
@@ -646,7 +644,7 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
     // sshd restarted for /etc/default/ssh put back). Without systemctl
     // (sc null), none.
     if (pp.why_not.len > 0) {
-        if (pp.sc != null) restarts(pp, lg, p, st, acted);
+        if (pp.sc != null) restarts(pp, lg, candidates(pp, p, st, acted));
         return;
     }
     // A unit stopped before the files that runs again (something
@@ -658,6 +656,9 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
     };
     for (pp.plan.reset_failed) |x| resetFailed(pp, lg, x);
     for (pp.plan.enablement) |x| enablement(pp, lg, x);
+    // Before the starts: what they start (or pull in) reads the files that
+    // are back.
+    const cands = candidates(pp, p, st, acted);
     for (pp.plan.start) |x| {
         if (pp.o.no_units) {
             pp.add(.{ .verb = "start", .unit = x.unit, .reason = x.reason, .outcome = .listed });
@@ -671,7 +672,7 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
         pp.started.put(pp.a, x.unit, {}) catch {};
         pp.add(.{ .verb = "start", .unit = x.unit, .reason = x.reason, .outcome = outcomeOf(pp, r), .detail = r.out });
     }
-    restarts(pp, lg, p, st, acted);
+    restarts(pp, lg, cands);
 }
 
 /// `systemctl reset-failed U` if U is still failed (the plan has only
@@ -735,6 +736,7 @@ const dir_props = [_]struct { prop: []const u8, root: []const u8 }{
     .{ .prop = "LogsDirectory", .root = "/var/log" },
     .{ .prop = "ConfigurationDirectory", .root = "/etc" },
 };
+const Props = std.StringHashMapUnmanaged([]const u8);
 const path_props = [_][]const u8{ "ExecStart", "ExecStartPre", "ExecStartPost", "ExecReload", "EnvironmentFiles", "WorkingDirectory", "RootDirectory" };
 
 fn under(p: []const u8, dir: []const u8) bool {
@@ -758,12 +760,12 @@ fn pathsIn(a: std.mem.Allocator, v: []const u8) []const []const u8 {
 }
 
 /// Why an active service is affected by the restored paths, or null.
-fn affected(a: std.mem.Allocator, props: *const std.StringHashMapUnmanaged([]const u8), restored: *const std.StringHashMapUnmanaged(void), pkg_files: *const std.StringHashMapUnmanaged([]const u8)) ?[]const u8 {
+fn affected(a: std.mem.Allocator, props: *const Props, restored: *const Restored, pkg_files: *const std.StringHashMapUnmanaged([]const u8)) ?[]const u8 {
     if (props.get("FragmentPath")) |f| {
-        if (restored.contains(f)) return std.fmt.allocPrint(a, "{s} put back", .{f}) catch "its unit file was put back";
+        if ((restored.get(f) orelse .gone) != .gone) return std.fmt.allocPrint(a, "{s} put back", .{f}) catch "its unit file was put back";
         if (pkg_files.get(f)) |why| return why;
     }
-    if (props.get("DropInPaths")) |d| for (pathsIn(a, d)) |x| if (restored.contains(x)) return std.fmt.allocPrint(a, "{s} put back", .{x}) catch "a drop-in was put back";
+    if (props.get("DropInPaths")) |d| for (pathsIn(a, d)) |x| if ((restored.get(x) orelse .gone) != .gone) return std.fmt.allocPrint(a, "{s} put back", .{x}) catch "a drop-in was put back";
     for (path_props) |pn| if (props.get(pn)) |v| for (pathsIn(a, v)) |x| {
         var it = restored.keyIterator();
         while (it.next()) |r| if (std.mem.eql(u8, r.*, x) or under(r.*, x)) return std.fmt.allocPrint(a, "{s} put back ({s})", .{ r.*, pn }) catch "a path it uses was put back";
@@ -779,18 +781,45 @@ fn affected(a: std.mem.Allocator, props: *const std.StringHashMapUnmanaged([]con
     return null;
 }
 
-/// Restarts of active services a restored path affects (and sockets
-/// whose own file went back): paths put back by this run, or by an
-/// interrupted earlier one (its restarts may not have happened).
-fn restarts(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmod.Status, acted: []const bool) void {
-    const a = pp.a;
-    var restored: std.StringHashMapUnmanaged(void) = .empty;
+/// What is at a path once its steps are done.
+const At = enum { file, dir, gone };
+const Restored = std.StringHashMapUnmanaged(At);
+
+/// What the restored paths affect: paths put back by this run (in a dry
+/// run: to do), or by an interrupted earlier one (its restarts may not
+/// have happened).
+fn candidates(pp: *Prep, p: planmod.Plan, st: []const planmod.Status, acted: []const bool) Candidates {
+    var restored: Restored = .empty;
     for (p.steps, 0..) |s, i| {
         if (s.kind == .times) continue;
         const by_earlier = acted.len > i and acted[i];
-        if (st[i].tag == .ran or st[i].tag == .forced or (by_earlier and st[i].tag == .done)) putPaths(a, &restored, null, s);
+        if (!(st[i].tag == .ran or pp.dry and st[i].tag == .todo or st[i].tag == .forced or (by_earlier and st[i].tag == .done))) continue;
+        const at: At = if (s.kind == .remove or s.kind == .unlink) .gone else if (std.mem.eql(u8, pp.m.obj(s.obj).kind, "dir")) .dir else .file;
+        if (s.from) |f| restored.put(pp.a, f, if (s.kind == .exchange) at else .gone) catch {};
+        restored.put(pp.a, s.path, at) catch {};
     }
-    const cands = restartCandidates(pp, &restored);
+    return restartCandidates(pp, &restored);
+}
+
+/// A dry run: which units the run, started now, would restart.
+pub fn preview(pp: *Prep, p: planmod.Plan, st: []const planmod.Status, acted: []const bool) void {
+    pp.dry = true;
+    if (pp.sc != null and !pp.o.at_boot) pp.would = candidates(pp, p, st, acted);
+}
+
+/// Does this rollback stop `unit` (after a reboot: with its enablement)?
+/// (A run that acts has: asked where nothing was stopped.)
+fn stops(pp: *const Prep, unit: []const u8) bool {
+    for (pp.plan.stop) |x| if (std.mem.eql(u8, x.unit, unit)) return true;
+    if (!pp.same_boot) for ([_][]const systemd.Action{ pp.plan.disable, pp.plan.enablement }) |xs| for (xs) |x|
+        if ((x.kind == .disable or x.kind == .mask) and std.mem.eql(u8, x.unit, unit)) return true;
+    return false;
+}
+
+/// Restarts of active services a restored path affects (and sockets
+/// whose own file went back).
+fn restarts(pp: *Prep, lg: ?*exec.Log, cands: Candidates) void {
+    const a = pp.a;
     if (cands.err) |e| {
         // Not decided is not "none affected": a failed action (exit 4).
         pp.add(.{ .verb = "restart", .unit = "(the services the restored files affect)", .reason = "", .outcome = .failed, .detail = e });
@@ -822,19 +851,11 @@ const Candidate = struct {
 /// `err`: the services could not be read (`list` is then the sockets only).
 const Candidates = struct { list: []const Candidate, err: ?[]const u8 = null };
 
-/// A step's paths (its path and where it moves from) into `all`.
-fn putPaths(a: std.mem.Allocator, all: *std.StringHashMapUnmanaged(void), _: ?*std.StringHashMapUnmanaged(void), s: planmod.Step) void {
-    for ([_]?[]const u8{ s.path, s.from }) |maybe| {
-        const path = maybe orelse continue;
-        all.put(a, path, {}) catch {};
-    }
-}
-
-/// Active services (not started by this rollback) that the restored
-/// paths affect, with why; and active sockets whose own unit file or
+/// Active services (not stopped or started by this rollback) that the
+/// restored paths affect, with why; and active sockets whose own unit file or
 /// drop-in went back (a socket reads its `Listen*` only when it starts:
 /// `ssh.socket` with the session's port would keep it).
-fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void)) Candidates {
+fn restartCandidates(pp: *Prep, restored: *const Restored) Candidates {
     const a = pp.a;
     var out: std.ArrayList(Candidate) = .empty;
     if (restored.count() == 0) return .{ .list = out.items };
@@ -843,8 +864,9 @@ fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void
     const own = ownUnits(a, restored);
     var services: std.ArrayList([]const u8) = .empty;
     for (now.units) |u| {
-        if (!u.isActive() or !std.mem.eql(u8, u.load, "loaded")) continue;
-        if (pp.started.contains(u.name)) continue;
+        // (A dry run: systemd reads the unit's file again once it is back.)
+        if (!u.isActive() or !(std.mem.eql(u8, u.load, "loaded") or pp.dry and own.contains(u.name))) continue;
+        if (pp.started.contains(u.name) or (pp.dry or pp.o.no_units) and stops(pp, u.name)) continue;
         if (std.mem.endsWith(u8, u.name, ".socket")) {
             if (own.contains(u.name)) out.append(a, .{ .unit = u.name, .why = "its unit file or a drop-in changed" }) catch {};
             continue;
@@ -854,39 +876,18 @@ fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void
     }
     if (services.items.len == 0) return .{ .list = out.items };
     // Properties of the active services, one systemctl call.
-    var args: std.ArrayList([]const u8) = .empty;
-    args.appendSlice(a, &.{ "show", "-p", "Id", "-p", "FragmentPath", "-p", "DropInPaths", "-p", "TriggeredBy" }) catch return .{ .list = out.items, .err = "out of memory" };
-    for (path_props) |pn| args.appendSlice(a, &.{ "-p", pn }) catch return .{ .list = out.items, .err = "out of memory" };
-    for (dir_props) |dp| args.appendSlice(a, &.{ "-p", dp.prop }) catch return .{ .list = out.items, .err = "out of memory" };
-    args.append(a, "--") catch return .{ .list = out.items, .err = "out of memory" };
-    args.appendSlice(a, services.items) catch return .{ .list = out.items, .err = "out of memory" };
-    const sc = pp.sc orelse return .{ .list = out.items };
-    var argv: std.ArrayList(?[*:0]const u8) = .empty;
-    argv.append(a, sc) catch return .{ .list = out.items, .err = "out of memory" };
-    for (args.items) |x| argv.append(a, (a.dupeSentinel(u8, x, 0) catch return .{ .list = out.items, .err = "out of memory" }).ptr) catch return .{ .list = out.items, .err = "out of memory" };
-    const z = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch return .{ .list = out.items, .err = "out of memory" };
-    @memcpy(z, argv.items);
-    const r = sys.runCaptureMax(a, z, &env, null, 16 << 20, 60_000) catch return .{ .list = out.items, .err = "systemctl show could not run" };
-    if (r.status != 0) return .{ .list = out.items, .err = std.fmt.allocPrint(a, "systemctl show failed (exit {d})", .{r.status}) catch "systemctl show failed" };
-    const show_out = r.out;
-    // Blocks separated by an empty line, in the order asked.
-    var blocks: std.ArrayList(std.StringHashMapUnmanaged([]const u8)) = .empty;
-    var cur: std.StringHashMapUnmanaged([]const u8) = .empty;
-    var li = std.mem.splitScalar(u8, show_out, '\n');
-    while (li.next()) |line| {
-        if (line.len == 0) {
-            if (cur.count() > 0) blocks.append(a, cur) catch {};
-            cur = .empty;
-            continue;
-        }
-        const eq = std.mem.findScalar(u8, line, '=') orelse continue;
-        cur.put(a, line[0..eq], line[eq + 1 ..]) catch {};
-    }
-    if (cur.count() > 0) blocks.append(a, cur) catch {};
-    const pkg_files = packageFiles(a, blocks.items, restored);
+    const names = comptime blk: {
+        var n: [:0]const u8 = "Id,FragmentPath,DropInPaths,TriggeredBy";
+        for (path_props) |x| n = n ++ "," ++ x;
+        for (dir_props) |x| n = n ++ "," ++ x.prop;
+        break :blk n;
+    };
+    var why_not: []const u8 = "";
+    const blocks = show(pp, names, services.items, &why_not) orelse return .{ .list = out.items, .err = why_not };
+    const pkg_files = packageFiles(a, blocks, restored);
     const first = out.items.len;
     var socks: std.ArrayList([]const u8) = .empty;
-    for (blocks.items) |*b| {
+    for (blocks) |*b| {
         const id = b.get("Id") orelse continue;
         const why = (if (own.contains(id)) "its unit file or a drop-in changed" else null) orelse
             affected(a, b, restored, &pkg_files) orelse continue;
@@ -903,46 +904,44 @@ fn restartCandidates(pp: *Prep, restored: *const std.StringHashMapUnmanaged(void
         };
         out.append(a, c) catch {};
     }
-    if (socks.items.len > 0) {
-        const accept = acceptYes(pp, socks.items);
-        for (out.items[first..]) |*c| if (c.per_connection) |t| {
-            if (!accept.contains(t)) c.per_connection = null;
-        };
-    }
+    // (When it cannot be asked, their instances are restarted as any service.)
+    var accept: std.StringHashMapUnmanaged(void) = .empty;
+    if (socks.items.len > 0) for (show(pp, "Id,Accept", socks.items, &why_not) orelse &.{}) |*b|
+        if (std.mem.eql(u8, b.get("Accept") orelse "", "yes")) accept.put(a, b.get("Id") orelse continue, {}) catch {};
+    for (out.items[first..]) |*c| if (c.per_connection) |t| {
+        if (!accept.contains(t)) c.per_connection = null;
+    };
     return .{ .list = out.items };
 }
 
-/// The sockets among `socks` with Accept=yes (`systemctl show`); none
-/// when it cannot be asked (then their instances are restarted as any
-/// service: the rule as before).
-fn acceptYes(pp: *Prep, socks: []const []const u8) std.StringHashMapUnmanaged(void) {
+/// `systemctl show` of `units`: per unit the properties `names`. null: not
+/// known (`why`).
+fn show(pp: *Prep, names: [*:0]const u8, units: []const []const u8, why: *[]const u8) ?[]const Props {
     const a = pp.a;
-    var yes: std.StringHashMapUnmanaged(void) = .empty;
-    const sc = pp.sc orelse return yes;
+    why.* = "systemctl show could not run";
     var argv: std.ArrayList(?[*:0]const u8) = .empty;
-    argv.appendSlice(a, &.{ sc, "show", "-p", "Id", "-p", "Accept", "--" }) catch return yes;
-    for (socks) |x| argv.append(a, (a.dupeSentinel(u8, x, 0) catch return yes).ptr) catch return yes;
-    const z = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch return yes;
+    argv.appendSlice(a, &.{ pp.sc orelse return null, "show", "-p", names, "--" }) catch return null;
+    for (units) |x| argv.append(a, (a.dupeSentinel(u8, x, 0) catch return null).ptr) catch return null;
+    const z = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch return null;
     @memcpy(z, argv.items);
-    const r = sys.runCaptureMax(a, z, &env, null, 1 << 20, 60_000) catch return yes;
-    if (r.status != 0) return yes;
-    // Blocks separated by an empty line; properties in systemd's order.
-    var id: ?[]const u8 = null;
-    var acc = false;
-    var li = std.mem.splitScalar(u8, r.out, '\n');
-    while (true) {
-        const line = li.next();
-        if (line == null or line.?.len == 0) {
-            if (acc) if (id) |x| yes.put(a, x, {}) catch {};
-            id = null;
-            acc = false;
-            if (line == null) break;
-            continue;
-        }
-        if (std.mem.startsWith(u8, line.?, "Id=")) id = line.?[3..];
-        if (std.mem.eql(u8, line.?, "Accept=yes")) acc = true;
+    const r = sys.runCaptureMax(a, z, &env, null, 16 << 20, 60_000) catch return null;
+    if (r.status != 0) {
+        why.* = std.fmt.allocPrint(a, "systemctl show failed (exit {d})", .{r.status}) catch "systemctl show failed";
+        return null;
     }
-    return yes;
+    // Blocks separated by an empty line, in the order asked.
+    var blocks: std.ArrayList(Props) = .empty;
+    var it = std.mem.splitSequence(u8, r.out, "\n\n");
+    while (it.next()) |b| {
+        var cur: Props = .empty;
+        var li = std.mem.splitScalar(u8, b, '\n');
+        while (li.next()) |line| {
+            const eq = std.mem.findScalar(u8, line, '=') orelse continue;
+            cur.put(a, line[0..eq], line[eq + 1 ..]) catch {};
+        }
+        blocks.append(a, cur) catch return null;
+    }
+    return blocks.items;
 }
 
 /// rollback.sh's unit actions, decided when it is written (at session
@@ -1145,7 +1144,7 @@ fn linkLines(a: std.mem.Allocator, xs: []const systemd.Link, ys: []const systemd
 
 /// Fragment path -> why, for active services whose package (the one that
 /// ships their unit file) had a file put back.
-fn packageFiles(a: std.mem.Allocator, blocks: []const std.StringHashMapUnmanaged([]const u8), restored: *const std.StringHashMapUnmanaged(void)) std.StringHashMapUnmanaged([]const u8) {
+fn packageFiles(a: std.mem.Allocator, blocks: []const Props, restored: *const Restored) std.StringHashMapUnmanaged([]const u8) {
     var out: std.StringHashMapUnmanaged([]const u8) = .empty;
     var frags: std.ArrayList([]const u8) = .empty;
     for (blocks) |*b| if (b.get("FragmentPath")) |f| {
@@ -1186,21 +1185,15 @@ fn packageFiles(a: std.mem.Allocator, blocks: []const std.StringHashMapUnmanaged
 /// A restored path the package's file list names (its info/*.list), or
 /// one ucf manages for it (its registry: configuration files such as
 /// sshd_config that are no conffile).
-fn packageHit(a: std.mem.Allocator, pkg: []const u8, restored: *const std.StringHashMapUnmanaged(void)) ?[]const u8 {
+fn packageHit(a: std.mem.Allocator, pkg: []const u8, restored: *const Restored) ?[]const u8 {
     const base = if (std.mem.findScalar(u8, pkg, ':')) |c| pkg[0..c] else pkg;
     for (ucfRegistry(a)) |e| if (std.mem.eql(u8, e[0], base) and restored.contains(e[1])) return e[1];
     for (pkg) |c| if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '+' or c == '-' or c == ':')) return null;
     const lp = std.fmt.allocPrint(a, "/var/lib/dpkg/info/{s}.list", .{pkg}) catch return null;
     const text = view.readAll(a, lp, 256 << 20) catch return null;
     var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |line| if (line.len > 0 and restored.contains(line)) {
-        // Directories are in every package's list: a file only.
-        var st: sys.Statx = undefined;
-        const z = a.dupeSentinel(u8, line, 0) catch continue;
-        sys.statx(sys.AT_FDCWD, z, sys.AT_SYMLINK_NOFOLLOW, &st) catch continue;
-        if ((st.mode & sys.S_IFMT) == sys.S_IFDIR) continue;
-        return line;
-    };
+    // Directories are in every package's list: a file only.
+    while (it.next()) |line| if (restored.get(line) == .file) return line;
     return null;
 }
 
@@ -1232,16 +1225,32 @@ test "affected: a runtime directory put back affects no unit" {
     try props.put(a, "EnvironmentFiles", "/etc/default/ssh (ignore_errors=yes)");
     try props.put(a, "RuntimeDirectory", "sshd");
     try props.put(a, "StateDirectory", "hgt-state");
-    var run: std.StringHashMapUnmanaged(void) = .empty;
-    try run.put(a, "/run/sshd", {});
-    try run.put(a, "/run/sshd/x", {});
+    var run: Restored = .empty;
+    try run.put(a, "/run/sshd", .dir);
+    try run.put(a, "/run/sshd/x", .file);
     try T.expect(affected(a, &props, &run, &none) == null);
     // What systemd does not make again: a file under StateDirectory=.
-    var state: std.StringHashMapUnmanaged(void) = .empty;
-    try state.put(a, "/var/lib/hgt-state/db", {});
+    var state: Restored = .empty;
+    try state.put(a, "/var/lib/hgt-state/db", .file);
     try T.expectEqualStrings("/var/lib/hgt-state/db put back (StateDirectory)", affected(a, &props, &state, &none).?);
     // Nor is the property asked for or judged at all.
     for (dir_props) |dp| try T.expect(!std.mem.eql(u8, dp.prop, "RuntimeDirectory"));
+}
+
+test "affected: a drop-in that goes, one that is put back" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const none: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var props: Props = .empty;
+    try props.put(a, "Id", "a@1.service");
+    try props.put(a, "DropInPaths", "/etc/systemd/system/a@.service.d/x.conf /etc/systemd/system/a@.service.d/y.conf");
+    var r: Restored = .empty;
+    // Its drop-in goes: systemd names it only until it reads the files again.
+    try r.put(a, "/etc/systemd/system/a@.service.d/x.conf", .gone);
+    try T.expect(affected(a, &props, &r, &none) == null);
+    try r.put(a, "/etc/systemd/system/a@.service.d/y.conf", .file);
+    try T.expectEqualStrings("/etc/systemd/system/a@.service.d/y.conf put back", affected(a, &props, &r, &none).?);
 }
 
 test "top unit files" {
@@ -1251,7 +1260,7 @@ test "top unit files" {
 }
 
 /// Units whose own files (unit file, drop-ins) are among `paths`.
-fn ownUnits(a: std.mem.Allocator, paths: *const std.StringHashMapUnmanaged(void)) std.StringHashMapUnmanaged(void) {
+fn ownUnits(a: std.mem.Allocator, paths: *const Restored) std.StringHashMapUnmanaged(void) {
     var own: std.StringHashMapUnmanaged(void) = .empty;
     var ri = paths.keyIterator();
     while (ri.next()) |k| if (systemd.unitOfPath(k.*)) |u| own.put(a, u, {}) catch {};

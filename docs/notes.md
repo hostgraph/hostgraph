@@ -3962,13 +3962,10 @@ starts through a script so its ExecStart names no /run path.
 
 Decided and fixed as proposed (`docs/rollback.md` -> Units, item 9).
 
-- **A dry run does not decide restarts**: it prints "restart active
-  services the restored files affect (decided after the files)" and
-  names none, so "the dry run lists no action on a host unit" was true
-  of the build that restarted ssh.service as well. `--no-units` runs the
-  same decision and lists each restart without doing it: leg 3 now
-  rolls a first session back with it before the real rollback of a
-  second one.
+- **A dry run did not decide restarts** (until step 16a): it named none,
+  so "the dry run lists no action on a host unit" was true of the build
+  that restarted ssh.service as well. Now it names them by the run's own
+  rule, and leg 3 relies on it.
 - **The runner checks the rule** (`test/e2e/hostunits.sh`). Proven once
   on hg-sandbox (2026-12-21 22:42 UTC, from a copy of the test tree,
   `HG_HOST_UNITS=hgt-guard.service`, a `sleep` with `ExecReload=true`):
@@ -5257,6 +5254,16 @@ hg-sandbox and hg-u24 6.8: legs 5, 15m, 17, 17u, 17n, 17nu, 18, 18s; green
 with the fix. Then 44 scenarios (every one with "net" in its name, every one
 that kills a supervisor, and the unattended ones that touch the network) on
 all four targets, 44 passed on each, leak checks clean.
+
+### The runs of step 16a (phase 3b)
+
+`same_restarts` compares the units a dry run names with those the run right
+after it restarts. Red with the build before it, on hg-deb13 and hg-sandbox:
+`rb-units` (its binary, `--no-units`, `rollback.sh`, reboot and `--to` legs,
+8a to 8f), `rb-accept-instance`, `rb-pkg-upgrade` (the "running" legs) and
+`rb-run-login`; green with it. Then 36 scenarios (every one with a dry run
+or `--no-units`, or that restarts a unit) on all four targets, 36 passed on
+each, leak checks clean.
 
 ## Known gaps
 

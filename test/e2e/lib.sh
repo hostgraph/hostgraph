@@ -267,6 +267,41 @@ exec(compile(code, "<scenario>", "exec"))
 rb() { "$HG_BIN" rollback --state-dir "$STATE" "$@"; }
 treefp() { python3 "$E2E/hgcheck.py" treefp "$@"; }
 
+# same_restarts WHAT CMD...: CMD --dry-run restarts nothing and names, each
+# with its reason, exactly the units that CMD, run right after it, restarts
+# (--no-units: lists), and those it leaves as per-connection instances. A
+# unit counts as restarted when CMD says so and its InvocationID is new.
+# Output: $S/dry.out, $S/rb.out; CMD's exit code: RC. A difference is a BAD
+# line (every leg reports); `no_bad` at the scenario's end fails it.
+bad() { echo "BAD   $*"; BADS=1; }
+no_bad() { [ -z "${BADS:-}" ] || die "see the BAD lines"; }
+same_restarts() {
+    local what=$1 rc=0 u
+    shift
+    unit_ids > "$S/ids.0"
+    "$@" --dry-run > "$S/dry.out" 2>&1 || rc=$?
+    [ $rc = 0 ] || [ $rc = 3 ] || { cat "$S/dry.out"; die "$what: dry run: exit $rc"; }
+    unit_ids > "$S/ids.1"
+    diff "$S/ids.0" "$S/ids.1" || bad "$what: the dry run restarted, started or stopped a unit"
+    RC=0
+    "$@" > "$S/rb.out" 2>&1 || RC=$?
+    unit_ids > "$S/ids.2"
+    sed -n -e 's/^  units: restart \([^ ]* (.*\)/restart \1/p' -e 's/^  units (not done: --no-units): restart /listed /p' \
+        -e 's/^  units: \([^ ]*: not restarted (per-connection\)/\1/p' "$S/dry.out" | LC_ALL=C sort > "$S/dry.restarts"
+    sed -n -e 's/^units: restarted /restart /p' -e 's/^units: not done (--no-units): restart /listed /p' \
+        -e 's/^units: \([^ ]*: not restarted (per-connection\)/\1/p' "$S/rb.out" | LC_ALL=C sort > "$S/rb.restarts"
+    diff "$S/dry.restarts" "$S/rb.restarts" > "$S/restarts.diff" || { bad "$what: the dry run (<) and the run (>) do not name the same restarts"; cat "$S/restarts.diff"; }
+    while read -r what_ u _; do
+        [ "$what_" = restart ] || continue
+        [ "$(grep -F "$u " "$S/ids.1")" != "$(grep -F "$u " "$S/ids.2")" ] || bad "$what: $u was not restarted"
+    done < "$S/rb.restarts"
+}
+# The test units (hgt-*, hostgraph-test*) and their InvocationIDs.
+unit_ids() {
+    systemctl show -p Id -p InvocationID 'hgt-*' 'hostgraph-test*' 2> /dev/null | paste -sd ' ' | sed 's/  /\n/g' |
+        sed 's/^\(InvocationID=[^ ]*\) \(Id=.*\)$/\2 \1/; s/^Id=//' | LC_ALL=C sort
+}
+
 linked() {
     local dir=$1 n first=
     shift

@@ -238,6 +238,11 @@ hostgraph rollback 036a79 --to "nginx installed" --dry-run
 hostgraph rollback 036a79 --to "nginx installed"   # nginx stays, the tuning and the typo go
 ```
 
+The plan also names every service the rollback will stop, start or restart
+because of a file it puts back, with the reason ("units: restart ssh.service
+(/etc/default/ssh put back (EnvironmentFiles))"). `--no-units` leaves them
+alone and lists them.
+
 ```console
 rolling back 036a79 (shell, root, started 2026-12-15 23:25:49 UTC) to checkpoint 1 "nginx installed": 37 actions
   units: reset-failed nginx.service (failed during the session)

@@ -3,9 +3,9 @@
 ## Phase
 
 Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
--> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. 9a and 12 are accepted, with
-two faults of 12 fixed since. Those fixes and 12a (a reset right after a
-session) are built and wait for the maintainer's review; 16a is not begun.
+-> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. 9a, 12 and 12a are accepted.
+A last fix of 12 (a log that lacks a commit) and 16a (the dry run names the
+restarts) are built and wait for the maintainer's review; 11 is not begun.
 Part 3a (`try`, `confirm`, health checks) is closed, with its proofs there.
 v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: never add one or push.
 
@@ -50,22 +50,23 @@ v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: 
   has every commit, the namespace is known by its cookie; what is not known
   is a conflict (`docs/rollback.md` -> Network; `rb-net-crashed`). One
   function (`leaves` in `src/cmd/rollback.zig`) decides exit 4. Nothing
-  committed before the session's first netfilter socket is the session's.
+  committed before the session's first netfilter socket is the session's. A
+  log that lacks a commit says of no object that it is somebody else's.
+- **The dry run names the restarts**, by the run's own function
+  (`restartCandidates` in `src/units/rb.zig`); what it cannot know is in
+  `docs/rollback.md` -> Units (`same_restarts` in `test/e2e/lib.sh`).
 - **A reset right after a session rolls back**: a record of what was left
   (`finished`, `end_state`, a rollback's `final` events) is on disk only
   after what it describes, one `syncfs` per filesystem changed (`onDisk` in
   `src/tx/fsmap.zig`; `docs/rollback.md` -> On disk first; `rb-reset`; with
   real resets `test/crash/reset-session.sh`).
-- **Verified on all four targets with the present `src/`**: the 94 scenarios
-  that touch the network, a killed supervisor, `--unattended`, a `try` or
-  the session's end, leak checks clean (`docs/notes.md` -> The runs of step
-  12a); the short crash test on hg-deb13 (7 crashes, none failed). The other
-  scenarios and the full crash test have not run with it (step 17).
-- Verified before step 9a changed `src/supervisor/session.zig`
-  (`docs/notes.md`): the whole matrix, leak checks clean, one scenario red by
-  its own fault (`try-confirm-idle` on 5.15, fixed since).
-- Verified before the shell-history change in `src/pathclass.zig`: the crash
-  test (156 crashes), earlier with `CRASH_TO=1` and `CRASH_MAXCOPY` (256).
+- **Verified on all four targets**, leak checks clean: with step 12a's `src/`
+  94 scenarios (`docs/notes.md` -> The runs of step 12a) and the short crash
+  test on hg-deb13; with step 12's last fix 44 (network, killed supervisors),
+  with step 16a 36 (every dry run, `--no-units`, restarts). The others and the
+  full crash test have not run with the present `src/` (step 17).
+- Before step 9a: the whole matrix; before the shell-history change the crash
+  test (156 crashes; with `CRASH_TO=1` and `CRASH_MAXCOPY` 256).
 - **The 3a Goal over a real SSH connection, on all four targets** (before
   the shell-history change): expire, confirm, reboot, silent, each OK without
   its safety net; the `ssh` check and a confirm on a kernel without IPv6; the
@@ -78,8 +79,8 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
 - `hostgraph end` does not end `nohup hostgraph begin` with dash; `exit` does.
-- `rollback --dry-run` names no restart ("decided after the files");
-  `--no-units` lists them without doing them (3b, step 16a).
+- After a crash, a directory the session made that a daemon outside it put
+  files into (`/var/lib/nginx`) stays, exit 3 or 4 (until after v0.2.0).
 - Somebody else's edit, made while the session's command runs, to an
   object the session changed counts as the session's (`docs/rollback.md`
   -> Limits). `rollback.sh` saves nothing it overwrites, and a file over
@@ -107,8 +108,8 @@ sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. The maintainer's review of step 12's two fixes and of step 12a.
-2. Then 16a, 11, 10, 17, 18.
+1. The maintainer's review of step 12's last fix and of step 16a.
+2. Then 11, 10, 17, 18.
    Before each step the lines expected in `src/` are said, afterwards the
    lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after
    it, which also gets the runs with `CRASH_TO=1` and `CRASH_MAXCOPY`.

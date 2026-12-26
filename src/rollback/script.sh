@@ -3526,6 +3526,7 @@ main() {
 			[ "$_m_f" = 1 ] || _m_u=1
 			if [ $DRY = 1 ]; then
 				line $_m_n "$_m_v" "$_m_y" $_m_u
+				case $JK$_m_v in times*) ;; *ready | *forced) RANF=1 ;; esac
 			else
 				case $_m_v in conflict | forced) line $_m_n "$_m_v" "$_m_y" $_m_u ;; esac
 			fi
@@ -3973,6 +3974,13 @@ unit_do() {
 	say "units: $_ud_v $UN failed: ${_ud_o##*"$NL"}"
 	U_BAD=1
 	return 1
+}
+
+# unit_act N: action N. Where nothing is stopped (dry run, --no-units), one
+# this run would stop (after a reboot with its enablement) is no restart.
+unit_act() {
+	ua_$1
+	[ $DRY$NO_UNITS = 00 ] || case $UV$BOOT_CHANGED$UA in stop0* | stop11 | disable1* | mask1*) U_STARTED="$U_STARTED $UN " ;; esac
 }
 
 # units_list PHASE: the actions of PHASE (pre, post), as the dry run shows them.
@@ -4445,15 +4453,27 @@ net_run() {
 }
 
 units_list() {
-	_ul_n=0
+	_ul_n=0 _ul_p="  units:"
+	[ "$NO_UNITS" = 0 ] || _ul_p="  units (not done: --no-units):"
 	while [ $_ul_n -lt "$NUA" ]; do
-		ua_$_ul_n
+		unit_act $_ul_n
 		_ul_n=$((_ul_n + 1))
 		[ "$UP" = "$1" ] || continue
 		# Only a unit still failed (the session's failures, docs/rollback.md -> Units).
 		[ "$UV" = reset-failed ] && { [ "$BOOT_CHANGED" = 1 ] || ! systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null; } && continue
-		say "  units: $UV $UN ($UR)"
+		[ "$UV" != restart ] || restart_due || continue
+		say "$_ul_p $UV $UN ($UR)"
 	done
+}
+
+# restart_due: UN is active, this run ran (dry run: would run) a file step
+# other than a directory's times and did not start UN, and it is not only
+# for configuration in /run, which a reboot discarded.
+restart_due() {
+	[ "${RANF:-0}" = 1 ] || return 1
+	[ "$UT" = 1 ] && [ "$BOOT_CHANGED" = 1 ] && return 1
+	case " $U_STARTED " in *" $UN "*) return 1 ;; esac
+	systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null
 }
 
 # units_todo: an action on a unit is to do (a stop of one not active is
@@ -4515,7 +4535,7 @@ units_run() {
 	fi
 	_ur_n=0
 	while [ $_ur_n -lt "$NUA" ]; do
-		ua_$_ur_n
+		unit_act $_ur_n
 		_ur_n=$((_ur_n + 1))
 		[ "$UP" = "$1" ] || continue
 		if [ "$UV" = reset-failed ]; then
@@ -4523,6 +4543,7 @@ units_run() {
 			[ "$BOOT_CHANGED" = 1 ] && continue
 			systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null || continue
 		fi
+		[ "$UV" != restart ] || restart_due || continue
 		if [ "$NO_UNITS" = 1 ]; then
 			say "units: not done (--no-units): $UV $UN ($UR)"
 			continue
@@ -4541,16 +4562,7 @@ units_run() {
 			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null && continue
 			unit_do start && U_STARTED="$U_STARTED $UN "
 			;;
-		restart)
-			# Only after file steps of this run (a rerun restarts nothing;
-			# a directory's times are no reason, as in the binary).
-			[ "${RANF:-0}" = 1 ] || continue
-			# Only for configuration in /run, which a reboot discarded.
-			[ "$UT" = 1 ] && [ "$BOOT_CHANGED" = 1 ] && continue
-			case " $U_STARTED " in *" $UN "*) continue ;; esac
-			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || continue
-			unit_do restart
-			;;
+		restart) unit_do restart ;;
 		*)
 			# Enablement: the links the session left are there (and those
 			# before it are not): put them back.
@@ -4566,7 +4578,7 @@ units_run() {
 			UR="its enablement went back"
 			case $UV in
 			disable | mask) systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null && unit_do stop ;;
-			enable) systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || unit_do start ;;
+			enable) systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || { unit_do start && U_STARTED="$U_STARTED $UN "; } ;;
 			esac
 			UR=$_ur_r
 			;;

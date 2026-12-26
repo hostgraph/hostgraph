@@ -74,6 +74,28 @@ PY
     grep -qx 'setting = 1' /etc/hostgraph-testpkg/testpkg.conf || die "$how: conffile not back"
 done
 
+# The service runs through an upgrade that changes its package's files, and
+# through the removal of one of them: the dry run names its restart (the
+# package's file list is then the session's, a removed file is not there).
+systemctl start hostgraph-testpkg.service
+for how in binary sh; do
+    for s in "dpkg -i --force-confold $PKGS/hostgraph-testpkg_2.0_all.deb" "rm /usr/share/hostgraph-testpkg/one.txt"; do
+        [ "$how $s" != "sh rm /usr/share/hostgraph-testpkg/one.txt" ] || continue   # not a candidate of rollback.sh
+        # (No start limit: each round restarts it more than once.)
+        systemctl reset-failed hostgraph-testpkg.service 2> /dev/null || true
+        hg -- bash -c "$s" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "running: [$s] failed"; }
+        systemctl is-active --quiet hostgraph-testpkg.service || die "running: the service does not run after [$s]"
+        systemctl reset-failed hostgraph-testpkg.service 2> /dev/null || true
+        TX=$(basename "$(txdir)")
+        if [ $how = binary ]; then same_restarts "running, $s" rb "$TX"; else same_restarts "running, sh, $s" sh "$(txdir)/rollback.sh"; fi
+        [ $RC = 0 ] || { cat "$S/rb.out"; die "running $how: [$s]: exit $RC"; }
+        [ "$(cut -d' ' -f1,2 "$S/dry.restarts")" = "restart hostgraph-testpkg.service" ] || bad "running $how: [$s]: the dry run does not name the restart"
+        cat "$S/dry.restarts"
+    done
+done
+no_bad
+systemctl stop hostgraph-testpkg.service
+
 # At boot (another boot, faked: the session's boot id in meta.json): the
 # rollback is killed before its first step; `recover --boot`, the early
 # part, puts the other files back but not big.bin (the late part's, D24)

@@ -1577,10 +1577,23 @@ for it and `docs/rollback.md` change with it.
 
 ### 16a. The dry run names the restarts (recorded at step 7's review)
 
-`rollback --dry-run` does not name the services the rollback would
+`rollback --dry-run` did not name the services the rollback would
 restart ("decided after the files"). A preview that leaves out a restart
-is incomplete. `--no-units` runs the same decision and lists them
-without doing them; the dry run needs it without changing a file.
+is incomplete. As built (`docs/rollback.md` -> Units, "The dry run names the
+restarts"):
+
+- The dry run names, with the reason, the units that the run, started now
+  with the same options, would restart; the same function decides both.
+  Nothing but reading `systemctl` calls.
+- What a path is once the steps are done (a file, a directory, gone) comes
+  from the plan, not from the disk, so it is the same before and after.
+- The run decides the restarts before its starts: what a start pulls in
+  reads the files that are back, and is not restarted again.
+- `rollback.sh --dry-run` follows its own, narrower rule in the same way.
+- What can still differ is listed there.
+
+`same_restarts` in `test/e2e/lib.sh` compares a dry run with the run right
+after it (`rb-units`, `rb-accept-instance`, `rb-pkg-upgrade`).
 
 ### 17. Crash tests part 3b, matrix
 

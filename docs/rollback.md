@@ -1622,7 +1622,32 @@ and takes its own `systemd-before.txt` and `systemd-after.txt`: a
 rollback of the rollback sees what it did (D3). Report lines: "units:
 stopped U (reason)", "units: V U failed: ..." (exit 4); `--json`: `units`
 (`docs/events.md` -> Rollback transactions); `--dry-run` lists the
-actions, restarts as "decided after the files".
+actions, the restarts included (next).
+
+**The dry run names the restarts**: "units: restart U (why)" for each unit
+that the run, started now with the same options, would restart, and the "not
+restarted" line of a per-connection instance. The same function decides both
+(`restartCandidates`), from the paths of the steps that are to do: a conflict,
+or a step already done, names nothing. A unit the rollback stops or starts is
+no restart. With `--no-units` they are listed as not done, without a unit
+snapshot they are named all the same. When `systemctl list-units` or `show`
+fails: "which services the restored files affect is not known, so not which
+are restarted: WHY". `--json` has none of a dry run's unit actions, restarts
+included. The run asks systemd after the files are back, the dry run before;
+what differs:
+
+- An instance of a template, or a unit with a drop-in for its prefix or type
+  (`x@1.service`; `x-.service.d/`, `service.d/`), whose drop-in **the session
+  removed**: systemd does not name that file until it is back, so the dry run
+  misses the restart.
+- A service the session masked with `systemctl` while it ran: systemd has
+  none of its settings until the mask is gone, so the dry run misses it.
+- A stop can take other units along (`PartOf=`, `BindsTo=`). One of those that
+  a restored file affects is named, but no longer runs when the run asks.
+- Unattended, the ssh reload (Unattended rollback) may restart the ssh socket
+  instead; that depends on the units as systemd reads them then.
+- Conflicts without `--skip-conflicts` or `--force`: the run changes nothing
+  (exit 3). The dry run shows what is to do besides them, as for files.
 
 **Without a unit snapshot** (the session's `systemd-before.txt` is
 missing: taking it failed at the session's start, or the session
@@ -1684,8 +1709,11 @@ session's files.
 session end, against the session's end state): the actions in order, the
 links each enablement expects (checked with `readlink`), the restart
 candidates with the plan steps behind each, the session's boot id and
-the `run-config` steps. It restarts only after it ran file steps itself;
-with `--pending` (the late unit) only a unit one of whose steps it ran. It needs `systemctl` and PID 1 to be
+the `run-config` steps. It restarts only after it ran a file step itself
+(any but a directory's times), then every candidate that is active, also one
+whose own file it left as a conflict or found done: the data does not say
+which step is behind which candidate. Its `--dry-run` names those same units,
+and with nothing to do none. It needs `systemctl` and PID 1 to be
 systemd, else it says "units: not handled".
 
 Its restart candidates are narrower than the binary's (item 9), so that

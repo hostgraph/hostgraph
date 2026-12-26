@@ -10,6 +10,7 @@
 # stays open across the rollback; after it, that connection still runs
 # commands, and a new connection has no banner (the restored options).
 # The binary's report names the instance: not restarted, per-connection.
+# The dry run before it names it in the same words (same_restarts).
 # 1. attended, binary; 2. unattended, binary; 3. rollback.sh (it never
 # restarts an instance: its restarts are by unit file and package).
 source "$E2E/lib.sh"
@@ -87,15 +88,15 @@ for how in attended unattended sh; do
     echo 1 >&7
     for _ in $(seq 50); do grep -qx 'alive 1' "$S/held.out" && break; sleep 0.1; done
     grep -qx 'alive 1' "$S/held.out" || die "$how: the held connection does not answer"
-    INST=$(instances)
+    # The banner's connection is over: only the held one's instance is left.
+    for _ in $(seq 100); do INST=$(instances); [ "$(echo "$INST" | wc -l)" = 1 ] && break; sleep 0.1; done
     [ -n "$INST" ] || die "$how: no instance of $TPL"
-    rc=0
     case $how in
-    attended) rb "$TX" > "$S/rb.out" 2>&1 || rc=$? ;;
-    unattended) rb "$TX" --unattended expired > "$S/rb.out" 2>&1 || rc=$? ;;
-    sh) sh "$STATE/tx/$TX/rollback.sh" > "$S/rb.out" 2>&1 || rc=$? ;;
+    attended) same_restarts $how rb "$TX" ;;
+    unattended) same_restarts $how rb "$TX" --unattended expired ;;
+    sh) same_restarts $how sh "$STATE/tx/$TX/rollback.sh" ;;
     esac
-    [ $rc = 0 ] || { cat "$S/rb.out"; die "$how: rollback exit $rc"; }
+    [ $RC = 0 ] || { cat "$S/rb.out"; die "$how: rollback exit $RC"; }
     grep -qx 'SSHD_OPTS=""' "$ENVF" || die "$how: $ENVF not back"
     if [ $how != sh ]; then
         for u in $INST; do
@@ -112,3 +113,4 @@ for how in attended unattended sh; do
     wait "$HOLD_PID" || true
     HOLD_PID=
 done
+no_bad

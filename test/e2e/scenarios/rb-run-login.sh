@@ -17,10 +17,8 @@
 #    rollback, a new connection works. No unit is touched for it
 #    (RuntimeDirectory= is no reason for a restart, docs/rollback.md ->
 #    Units, item 9): a private /run does not hide the host's units from a
-#    rollback, so before the real one a dry run must plan no unit action,
-#    and, as a dry run does not decide restarts, a --no-units rollback of
-#    a first session, which does decide them and does none, must list
-#    none. The test sshd starts through a script: its unit's properties
+#    rollback, so before the real one a dry run, which decides restarts
+#    as the real run does and does none, must name no unit. The test sshd starts through a script: its unit's properties
 #    name no /run path.
 source "$E2E/lib.sh"
 setup rb-run-login
@@ -146,23 +144,17 @@ remove_sshd_dir() { # OUT: a session removes the namespace's /run/sshd; sets TX
 back_sshd_dir() { # OUT
     [ "$(in_ns stat -c '%a %u %g' /run/sshd)" = "$want" ] || { cat "$S/$1.out"; die "3: /run/sshd: $(in_ns stat -c '%a %u %g' /run/sshd 2>&1), want $want"; }
 }
-no_unit_action() { # OUT: no line about a unit, but the dry run's general one
-    ! grep -E '^ *units' "$S/$1.out" | grep -vxF "  units: restart active services the restored files affect (decided after the files)" > "$S/$1.units" || { cat "$S/$1.out"; die "3: $1: an action on a unit: $(cat "$S/$1.units")"; }
+no_unit_action() { # OUT: no line about a unit
+    ! grep -E '^ *units' "$S/$1.out" > "$S/$1.units" || { cat "$S/$1.out"; die "3: $1: an action on a unit: $(cat "$S/$1.units")"; }
 }
 remove_sshd_dir s3
 grep -Eqi "privilege separation directory|chroot.*/run/sshd" "$D/sshd.log" || { tail -n 20 "$D/sshd.log"; die "3: sshd's log does not say why"; }
 rbns "$TX" --dry-run > "$S/rb3dry.out" 2>&1 || { cat "$S/rb3dry.out"; die "3: dry run"; }
-grep -q "^  units: restart active services" "$S/rb3dry.out" || { cat "$S/rb3dry.out"; die "3: the dry run has no unit plan"; }
+grep -q "/run/sshd" "$S/rb3dry.out" || { cat "$S/rb3dry.out"; die "3: the dry run does not put /run/sshd back"; }
 no_unit_action rb3dry
-rbns "$TX" --no-units > "$S/rb3list.out" 2>&1 || { cat "$S/rb3list.out"; die "3: rollback --no-units"; }
-no_unit_action rb3list
-back_sshd_dir rb3list
-remove_sshd_dir s3b
-rbns "$TX" --dry-run > "$S/rb3dry2.out" 2>&1 || { cat "$S/rb3dry2.out"; die "3: dry run"; }
-no_unit_action rb3dry2
 rbns "$TX" > "$S/rb3.out" 2>&1 || { cat "$S/rb3.out"; die "3: rollback"; }
 no_unit_action rb3
 back_sshd_dir rb3
 [ "$(systemctl show -p MainPID --value $UNIT)" = "$PID" ] || die "3: the test sshd was restarted"
 "${SSH[@]}" root@$IP true || die "3: a new connection fails after the rollback"
-echo "3: /run/sshd removed by the session: a new connection fails, works after the rollback; no unit action planned, listed or done"
+echo "3: /run/sshd removed by the session: a new connection fails, works after the rollback; no unit action planned or done"

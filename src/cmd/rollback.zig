@@ -2302,7 +2302,8 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         if (lo) |l| stopText(&txt, a, l, true);
         txt.appendSlice(a, chain.note) catch {};
         packagesHeader(&txt, a, m, p, pk, pk_items);
-        unitsrb.planText(&up, &txt, o.dry_run);
+        if (o.dry_run) unitsrb.preview(&up, p, r.status, actedSteps(a, p.steps.len, earlier_ev));
+        unitsrb.planText(&up, &txt);
         sysctlrb.planText(&sp, &txt);
         netrb.planText(&np, &txt);
         if (o.dry_run or o.verbose) {
@@ -3559,7 +3560,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         header(&hl, a, m, p, id, r.zone, false, sp.plan.actions.len + np.plan.actions.len) catch {};
         hl.appendSlice(a, chain.note) catch {};
         packagesHeader(&hl, a, m, p, pk, pk_items);
-        unitsrb.planText(up, &hl, false);
+        unitsrb.planText(up, &hl);
         if (others.len > 0) hl.print(a, "  other sessions are open ({s}): what they changed shows up as conflicts (skipped; access objects forced)\n", .{others}) catch {};
         if (r.pkg_busy) |b| hl.print(a, "  packages: {s}: the package steps and the files they cover are left (access files excepted)\n", .{b}) catch {};
         if (unfinished != null and !o.mode_given and o.mode != .stop) hl.print(a, "  (as it started: --{s})\n", .{if (o.mode == .force) "force" else "skip-conflicts"}) catch {};
@@ -4144,9 +4145,7 @@ fn resumeLog(a: std.mem.Allocator, r: *exec.Run, lg: *exec.Log, w: *writer_mod.W
         const i: usize = @intCast(st);
         if (std.mem.eql(u8, op, "rb_done")) {
             done_logged[i] = true;
-        } else if (std.mem.eql(u8, op, "rb_skipped") or std.mem.eql(u8, op, "identity") or std.mem.eql(u8, op, "final")) {
-            // not an action
-        } else {
+        } else if (!noAction(op)) {
             acted[i] = true;
             const path = Value.str(v.get("path")) orelse continue;
             // Its paths get `final` events at the end of this run too (a
@@ -4164,6 +4163,25 @@ fn resumeLog(a: std.mem.Allocator, r: *exec.Run, lg: *exec.Log, w: *writer_mod.W
     // A temp file still there was never renamed into place: its step
     // starts over with a new one.
     for (temps.items) |t| try r.removeLeftover(t.step, t.path, t.dir);
+}
+
+/// The steps the interrupted run with the log `log_bytes` acted on, as
+/// `resumeLog` finds them (for a dry run).
+fn actedSteps(a: std.mem.Allocator, n: usize, log_bytes: []const u8) []const bool {
+    const acted = a.alloc(bool, n) catch return &.{};
+    @memset(acted, false);
+    var it = std.mem.splitScalar(u8, log_bytes, '\n');
+    while (it.next()) |line| {
+        const v = @import("../view/jsonread.zig").parseLazy(a, line) catch continue;
+        const i = Value.int(v.get("rb_step")) orelse continue;
+        if (i >= 0 and i < n and !noAction(Value.str(v.get("op")) orelse "rb_done")) acted[@intCast(i)] = true;
+    }
+    return acted;
+}
+
+fn noAction(op: []const u8) bool {
+    for ([_][]const u8{ "rb_done", "rb_skipped", "identity", "final" }) |x| if (std.mem.eql(u8, op, x)) return true;
+    return false;
 }
 
 /// A `parent_before` of an earlier run's log into `lg.kept`.
