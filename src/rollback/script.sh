@@ -950,6 +950,7 @@ foreign_entry() {
 
 chk_restore() {
 	look "$P" "$1" || return 0
+	if [ "$L" = absent ] && [ $MODE != force ] && in_list "$1" "$LASTSTEPS" && blocked_by "$1" "$P" && s_$BLK && [ "$JO" = "$O" ]; then depends_on "$BLK"; return 0; fi
 	if [ "$L" = absent ]; then conflict_ "missing (removed after the session)" 1; return 0; fi
 	if ! holds "$O"; then
 		if ! orig_differs "$O"; then

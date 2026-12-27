@@ -1406,36 +1406,47 @@ pub const provisional_text = "provisional: a process the session left running ch
 /// data (invariant 6), or puts other content over it: a file with the name
 /// of a file of it the session deleted; a directory (removed) with the name
 /// of a deleted one only as part of such a copy, with one of those files
-/// beneath a directory above it (not `/`). Not where the path itself says
-/// what the file is (`pathclass.isKnown`).
+/// beneath a directory above it (not `/`). The name: the step's, or the one
+/// the session left the file under; not where that path itself says what the
+/// file is (`pathclass.isKnown`). Every step of such a file is one, its move
+/// back too: else the copy would lose its name.
 pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![]const bool {
     const out = try a.alloc(bool, steps.len);
     @memset(out, false);
     var deleted = [2]std.StringHashMapUnmanaged(void){ .empty, .empty }; // files, directories
-    for (m.objs.items, try model.endPaths(a, m)) |o, end| if (end == null and o.origin == .pre and pathclass.classify(o.original_path) == .app_data)
+    const ends = try model.endPaths(a, m);
+    for (m.objs.items, ends) |o, end| if (end == null and o.origin == .pre and pathclass.classify(o.original_path) == .app_data)
         try deleted[@intFromBool(std.mem.eql(u8, o.kind, "dir"))].put(a, std.fs.path.basename(o.original_path), {});
     var around: std.StringHashMapUnmanaged(void) = .empty;
+    var held: std.AutoHashMapUnmanaged(u32, void) = .empty;
     for (deleted, 0..) |names, dirs| for (steps, out) |s, *x| {
-        const there = m.obj(s.displaces orelse s.obj);
+        const at = s.displaces orelse s.obj;
+        const there = m.obj(at);
         switch (s.kind) {
             .remove => {},
-            .restore, .replace, .move => if (dirs == 1 or (s.kind == .move and s.displaces == null) or sameSha(m.obj(s.obj).original, there.final)) continue,
+            .restore, .replace, .move => if (dirs == 1 or (s.kind == .move and s.displaces == null) or sameContent(m.obj(s.obj).original, there.final)) continue,
             else => continue,
         }
-        if (@intFromBool(std.mem.eql(u8, there.kind, "dir")) != dirs or !names.contains(std.fs.path.basename(s.path)) or pathclass.isKnown(s.path)) continue;
-        var up = parentPath(s.path);
-        while (up) |d| : (up = parentPath(d)) {
-            if (d.len == 1) break;
-            if (dirs == 0) try around.put(a, d, {}) else x.* = x.* or around.contains(d);
+        if (@intFromBool(std.mem.eql(u8, there.kind, "dir")) != dirs) continue;
+        for ([_]?[]const u8{ s.path, ends[at] }) |name| {
+            const p = name orelse continue;
+            if (!names.contains(std.fs.path.basename(p)) or pathclass.isKnown(p)) continue;
+            var up = parentPath(p);
+            while (up) |d| : (up = parentPath(d)) if (d.len > 1) {
+                if (dirs == 0) try around.put(a, d, {}) else x.* = x.* or around.contains(d);
+            };
+            if (dirs == 0) try held.put(a, at, {});
         }
-        if (dirs == 0) x.* = true;
     };
+    for (steps, out) |s, *x| x.* = x.* or held.contains(s.displaces orelse s.obj) or held.contains(s.obj) or held.contains(s.other orelse s.obj);
     return out;
 }
 
-fn sameSha(x: ?Value, y: ?Value) bool {
-    const h = Value.str((x orelse return false).get("sha256")) orelse return false;
-    return std.mem.eql(u8, h, Value.str((y orelse return false).get("sha256")) orelse return false);
+/// A file's bytes, or where a link points.
+fn sameContent(x: ?Value, y: ?Value) bool {
+    for ([_][]const u8{ "sha256", "link" }) |k| if (Value.str((x orelse return false).get(k))) |v|
+        return std.mem.eql(u8, v, Value.str((y orelse return false).get(k)) orelse return false);
+    return false;
 }
 
 /// How many paths in the app-data directory `dir` are left as they are.
@@ -1937,6 +1948,47 @@ test "lastCopies: a copy's files, and directories only as part of one" {
         kept += @intFromBool(x);
     }
     try t.expectEqual(@as(usize, 3), kept);
+}
+
+test "lastCopies: a copy written into an old file that then got the name" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var l = TestLog{ .a = arena.allocator() };
+    // cp /var/lib/postgresql/t1 /mnt/t1.tmp; mv /mnt/t1.tmp /mnt/t1; the same with
+    // a name nothing deleted had (/mnt/u); rm /var/lib/postgresql/t1.
+    for ([_][2][]const u8{ .{ "/mnt/t1.tmp", "/mnt/t1" }, .{ "/mnt/u.tmp", "/mnt/u" } }, 1..) |x, i| {
+        const n: u32 = @intCast(i);
+        try l.ev(1, try std.fmt.allocPrint(l.a, "\"op\":\"write\",\"path\":\"{s}\",\"id\":{s},\"before\":{s},\"after\":null", .{ x[0], try l.id(n, "file"), try l.before(n, "file", "aa") }));
+        try renameNew(&l, 1, x[0], x[1], n, "file");
+    }
+    try l.ev(1, try std.fmt.allocPrint(l.a, "\"op\":\"unlink\",\"path\":\"/var/lib/postgresql/t1\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(3, "file"), try l.before(3, "file", "bb") }));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    var kinds: [2]usize = .{ 0, 0 };
+    for (p.steps, try lastCopies(m.alloc(), m, p.steps)) |s, x| {
+        if (s.kind != .move and s.kind != .restore) continue;
+        try t.expectEqual(std.mem.eql(u8, s.path, "/mnt/t1.tmp"), x);
+        kinds[@intFromBool(s.kind == .move)] += @intFromBool(x);
+    }
+    try t.expectEqual([2]usize{ 1, 1 }, kinds);
+}
+
+test sameContent {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const v = struct {
+        fn f(a: std.mem.Allocator, x: []const u8) !Value {
+            return @import("../view/jsonread.zig").parse(a, x);
+        }
+    }.f;
+    const a = arena.allocator();
+    try t.expect(sameContent(try v(a, "{\"link\":\"x\",\"uid\":0}"), try v(a, "{\"link\":\"x\",\"uid\":1}")));
+    try t.expect(!sameContent(try v(a, "{\"link\":\"x\"}"), try v(a, "{\"link\":\"y\"}")));
+    try t.expect(!sameContent(try v(a, "{\"link\":\"x\"}"), try v(a, "{\"sha256\":\"aa\"}")));
+    try t.expect(!sameContent(null, null));
 }
 
 test "plan: a new directory in a cache tree that held a pre-session one is moved back" {

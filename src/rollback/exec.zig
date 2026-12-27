@@ -1223,6 +1223,8 @@ pub const Run = struct {
         switch (s.kind) {
             .restore => {
                 const l = try r.look(s.path, true);
+                // (Held as a last copy, its move back too: where the session left it.)
+                if (l == .absent and r.last_copy[i] and r.mode != .force) if (r.blockedBy(i, s.path)) |j| if (r.p.steps[j].obj == s.obj) return r.dependsOn(j);
                 if (l == .absent) return conflict("missing (removed after the session)", true);
                 if (!r.holds(l, s.obj)) {
                     if (r.vsOriginal(l, s.obj) == null) return .{ .done = "" };

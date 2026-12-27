@@ -26,7 +26,13 @@
 #    changed; --skip-conflicts and unattended: exit 4, the current content
 #    stays; --force: the older content is back. Also with the older copy moved
 #    to .bak first. No conflict where the content is the same: a mode changed,
-#    the same bytes written again.
+#    the same bytes written again, a link's owner.
+# 6. The copy written into an old temp file and renamed to its name: it stays,
+#    whole, under that name; the old file's step says that it waits for the
+#    rename. A link with another target.
+# 7. Any other file that the session wrote to and renamed, and that a person
+#    then deleted: --force puts it back, and so does an unattended rollback if
+#    it decides who can log in.
 # timeout: 900
 source "$E2E/lib.sh"
 setup rb-app-move
@@ -197,6 +203,69 @@ for how in b s; do
     roll "$c" 0 $how
     [ "$(stat -c %a:%u "$OLD/t1" "$OLD/t2" | paste -sd ' ')" = "640:0 640:0" ] || bad "$c: $(stat -c %a:%u "$OLD/t1" "$OLD/t2" | paste -sd ' ')"
     conf_back "$c"
+    c="5$how a link's owner"
+    older some
+    ln -s releases/1 "$OLD/current"
+    all > "$S/before"
+    session "chown -h 4242 $OLD/current; rm -rf $D; echo data= > $E/conf"
+    roll "$c" 0 $how
+    [ "$(stat -c '%u %N' "$OLD/current")" = "0 '$OLD/current' -> 'releases/1'" ] || bad "$c: $(stat -c '%u %N' "$OLD/current")"
+    conf_back "$c"
+
+    # 6.
+    for k in "no t1" "an old t1"; do
+        c="6$how an old temp file, renamed, $k"
+        temp() {
+            older some
+            echo unfinished > "$OLD/t1.tmp"
+            [ "$k" != "no t1" ] || rm "$OLD/t1"
+            all > "$S/before"
+            session "cp $D/data/t1 $OLD/t1.tmp; mv $OLD/t1.tmp $OLD/t1; rm -rf $D; echo data=$M/cassandra > $E/conf"
+        }
+        temp
+        roll "$c, dry run" 3 $how --dry-run
+        roll "$c, by hand" 3 $how
+        same "$c, by hand" left
+        has "$c, by hand" "$WHY"
+        has "$c, by hand" "depends on the conflict at $OLD/t1.tmp"
+        ! grep -q "removed after the session" "$S/rb.out" || bad "$c: named as removed after the session"
+        for w in "${ways[@]}"; do
+            [ "$w" = --skip-conflicts ] || temp
+            roll "$c $w" 4 $how $w
+            [ "$(sha256sum < "$OLD/t1")" = "$(seq 100 | sha256sum)" ] && [ ! -e "$OLD/t1.tmp" ] || bad "$c $w: the current content is not at its name: $(wc -l "$OLD"/t1* | paste -sd ' ')"
+            conf_back "$c $w"
+        done
+        temp
+        roll "$c --force" 0 $how --force
+        [ "$(cat "$OLD/t1.tmp")" = unfinished ] && [ "$([ ! -e "$OLD/t1" ] || wc -l < "$OLD/t1")" = "$([ "$k" = "no t1" ] || echo 50)" ] || bad "$c --force: not as before"
+    done
+    c="6$how a link with another target"
+    older some
+    ln -s releases/1 "$OLD/current"
+    session "ln -sfn releases/2 $OLD/current; rm -rf $D; echo data= > $E/conf"
+    roll "$c" 3 $how
+    has "$c" "$WHY"
+    roll "$c --skip-conflicts" 4 $how --skip-conflicts
+    [ "$(readlink "$OLD/current")" = releases/2 ] || bad "$c: $(readlink "$OLD/current")"
+    conf_back "$c"
+
+    # 7.
+    renamed() {
+        prepare
+        session "echo x >> $E/conf; mv $E/conf $E/conf.new"
+        rm "$E/conf.new"
+    }
+    c="7$how edited, renamed, then deleted by a person"
+    renamed
+    roll "$c, by hand" 3 $how
+    has "$c, by hand" "missing (removed after the session)"
+    roll "$c --force" 4 $how --force
+    conf_back "$c --force"
+    [ $how = s ] || {
+        renamed
+        roll "$c, an access file, unattended" 4 b --unattended expired --test-ssh-units hgt-none.socket,hgt-none.service --test-sshd-config "$E/conf"
+        conf_back "$c, an access file, unattended"
+    }
     echo "$how: done"
 done
 # The JSON has the same directories and counts.

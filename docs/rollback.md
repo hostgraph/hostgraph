@@ -242,7 +242,14 @@ in place, and the older one is the original a rollback would put back. So a
 step that puts a file back (restored, put in place of the session's file, or
 moved over it: `mv x.db x.bak; cp new x.db`) is the same conflict when it would
 change the content: the sha256 of the original against the one at the session's
-end; one that is not known counts as different. A mode or a time alone is none.
+end, for a link its target; one that is not known counts as different. A mode,
+an owner or a time alone is none.
+
+The name is the step's, or the one the session left the file under: a copy
+written into an old `t1.tmp` that was then renamed to `t1` is `t1`. All steps of
+such a file are held, its move back too, else the current `t1` would end as
+`t1.tmp`. The step that would restore `t1.tmp`'s content then says "depends on
+the conflict at .../t1.tmp".
 
 A name is the only evidence that a file is a copy, and an image layer below
 `/var/lib/docker` holds a whole system, so it has every name: `hosts`, dpkg's
