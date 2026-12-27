@@ -1595,14 +1595,14 @@ goes back, whoever made it.
 units when it stops on a conflict) and after the pending marker:
 
 1. stop units the session started (inactive before it; active at its
-   end, or failed: started, did not stay up), and units whose unit file
-   the rollback removes ("its unit file goes"), an instance
-   (`postgresql@18-main.service`) with its template
-   (`postgresql@.service`) too, whoever started it and whenever, also after
-   an earlier rollback that left its file. Each unit whose file goes is
+   end, or failed: started, did not stay up), and units that have no unit
+   file left once the plan is done ("its unit file goes", question 1
+   below), whoever started them and whenever, also after an earlier
+   rollback that left the file. Each such unit is
    planned, whatever its state, and the live state is asked at its turn;
    `rollback.sh`, written at the session's end, asks for every instance of
-   the template (`x@*.service`). **The file steps start only when each of
+   a template that goes (`x@*.service`; not where an instance has a file of
+   its own from before). **The file steps start only when each of
    them is down**: inactive or failed, and without a job. "Not active" is
    not enough: `systemctl is-active` also says no for a unit that is
    stopping because another one took it along (`PartOf=`), in a long
@@ -1615,11 +1615,8 @@ units when it stops on a conflict) and after the pending marker:
    ("started again by another unit": `OnSuccess=`, `Upholds=`) is stopped
    once more, before the files, unless a stop failed. A
    server stopped before its files go ends by its own stop command, not
-   failed. One exception: `P@...` is left as it is when `P.socket` is among
-   the units before the session, at its end or now. It is a connection of
-   that socket (`Accept=yes`), possibly the one the rollback runs over.
-   Decided by name from the snapshots, so that a resumed run decides the
-   same once the socket is gone. Scenario `rb-units-down`;
+   failed. A connection (question 3 below) is left as it is. Scenarios
+   `rb-units-down`, `rb-units-file`;
 2. disable what the session enabled (before the files: on systemd 255 a
    disable fails once the unit file is gone, `docs/notes.md`). Its links do
    not keep the directory they are in (Conflicts);
@@ -1634,7 +1631,7 @@ units when it stops on a conflict) and after the pending marker:
 7. failed units: `systemctl reset-failed U` for a unit that is failed
    now, was not failed in the state rolled back to (`systemd-before.txt`,
    or `systemd-cp-N.txt` for `--to N`), and that the session named or whose
-   unit file the rollback removes (systemd keeps such a unit as
+   unit file goes (systemd keeps such a unit as
    `not-found failed`, and the host `degraded`, until a reset). If it was
    active in the state rolled back to, it is started ("active before it
    failed"). In any boot, and whenever it failed: a failed unit is judged
@@ -1670,8 +1667,8 @@ units when it stops on a conflict) and after the pending marker:
    counts when a step of this run (or of an interrupted earlier one)
    put it back: after a reboot, configuration in `/run` was not put
    back and restarts nothing.
-   A per-connection instance (a service instance whose `TriggeredBy`
-   socket has `Accept=yes`, such as `ssh@….service` under an
+   An instance is restarted for its template's files as for its own
+   (question 2 below). A connection (question 3; `ssh@….service` under an
    `Accept=yes` `ssh.socket`) is never restarted because a file it read
    was put back: the restart would cut its connection, and the next
    connection reads the restored file. The report names each one:
@@ -1679,6 +1676,31 @@ units when it stops on a conflict) and after the pending marker:
    Accept=yes; new connections use the restored file; why)". The socket
    itself follows the rule above (restarted when its own unit file or a
    drop-in goes back). Scenario `rb-accept-instance`.
+
+**Three questions** about a unit and its files are each asked in one
+function, by the binary and when `rollback.sh` is written:
+
+1. *Has it a unit file once the plan is done?* (`hasFile` in
+   `src/units/rb.zig`.) For each path in a unit directory that a step touches
+   (its destination and its source): what the steps leave there. For every
+   other unit directory: what is on disk. A regular file or a link to one
+   counts, a mask (`/dev/null`) does not. For an instance its own name, then
+   its template's. Only a unit without any goes. One that keeps a file (the
+   session wrote a full unit file over the package's, `systemctl edit
+   --full x`) is as after a drop-in: the usual rules, then a restart. A link
+   the session made to another unit's file (an alias) is a second name of
+   that unit and nothing of it goes.
+2. *Which files are its own?* (`owns` in `src/units/systemd.zig`.) Its unit
+   files and drop-ins and its template's. For the restarts (item 9).
+3. *Is it a connection?* (`connectionOf`; asked by `askSockets`.)
+   `P@I.service` is one of `P.socket` when that is among the units before
+   the session, at its end or now, unless it is loaded and says `Accept=no`
+   (`systemd-journald@NS.service` has a socket of that name and is no
+   connection). The name says it because systemd does not: it forgets the
+   `TriggeredBy=` of a running instance at every `daemon-reload`. The
+   rollback may run over such a connection: it is neither stopped for its
+   file nor restarted. If systemd cannot be asked, or the socket is gone (a
+   resumed run), the name decides.
 
 A unit that is failed, was active in the state rolled back to, and that
 neither 7 nor 9 reaches is left and named, in the run and the dry run:
@@ -1718,6 +1740,9 @@ what differs:
   misses the restart.
 - A service the session masked with `systemctl` while it ran: systemd has
   none of its settings until the mask is gone, so the dry run misses it.
+- A unit that was masked before the session, that the session unmasked by
+  writing its file and that runs: masked again, it is not restarted; the dry
+  run names it.
 - A stop can take other units along (`PartOf=`, `BindsTo=`). One of those that
   a restored file affects is named, but no longer runs when the run asks. Not
   an instance whose template goes: item 1 stops it, it is no restart.
@@ -1753,8 +1778,8 @@ runs (files changed under PID 1).
 (items 7 and 9). After a reboot no other unit is started or
 stopped for its state then: only the enablement goes back, and a unit
 whose enablement went back follows it (stopped when disabled or masked,
-started when enabled: "its enablement went back"). A unit whose unit
-file the rollback removes (the session created it, so it was not active
+started when enabled: "its enablement went back"). A unit that has no unit
+file left after the rollback (the session created it, so it was not active
 before) is stopped in any boot ("its unit file goes"): the boot may have
 started it from the session's links, and a running unit outlives its
 file. At boot that stop is queued even while the unit is inactive (a
@@ -1808,18 +1833,23 @@ restored file for (`/var/lib/ucf/registry`). A service whose `ExecStart*`,
 settings names a restored path, and that neither rule reaches, is
 restarted by the binary only; failed, `rollback.sh` names it as left.
 After a reboot it skips restarts that only configuration in `/run`
-caused. Template units are not restarted by name, so neither is a
-per-connection instance (it is not named in the report either: the
-instances are known only when the script runs).
+caused. For a template's files it restarts the instances that were active at
+the session's end, not one started later. A connection it leaves alone, as
+the binary does, but does not name it.
 
 Limits:
 
 - Somebody else (a person, a D-Bus call) can start a unit in the
   milliseconds between its stop and its files. Item 4 stops it after them.
-- A unit file the session wrote over one from before
-  (`systemctl edit --full x`, `/etc/systemd/system/x.service` over the
-  package's) is a unit whose file goes: `x` is stopped and not started
-  again, though it was active before (`docs/notes.md` -> Known gaps).
+- A service that has only an init script (`/etc/init.d/x`), to which the
+  session gave a unit file: systemd makes that service's unit only while
+  there is no file, so nothing on disk says that it has one from before. It
+  is stopped and not started again (`docs/notes.md` -> Known gaps).
+- A socket whose service runs without requiring it cannot be restarted
+  (systemd refuses): exit 4, the socket is named (`docs/notes.md` -> Known
+  gaps).
+- An instance started during the session that the session did not name is
+  reported, not stopped, also when its template's file goes back.
 - In a chain (a rollback after an earlier one, `--to` then full) a unit
   that is now as at the earlier rollback's checkpoint counts as put back
   there, whoever did it.
@@ -1830,9 +1860,8 @@ Limits:
   file, is named and left: nothing in the record ties it to the session.
 - Units named only through `Also=` of an enabled unit, or started as a
   dependency of a named unit, count as not named.
-- Template instances (`foo@bar.service`) are handled by name like other
-  units; a session that changed only the template's drop-in restarts
-  only the instances that are active.
+- A drop-in for a prefix or a type (`x-.service.d/`, `service.d/`) that the
+  session made restarts nothing when it goes: no unit is named by it.
 - A `systemctl daemon-reexec`, `isolate` or a change of the default
   target is not rolled back. User units (`systemctl --user`,
   `--global`, `/etc/systemd/user`) are not covered.

@@ -5417,6 +5417,39 @@ ran on without its program and unit file, exit 0:
 
 `rb-units-down`, cases 5 to 9.
 
+### Which file a unit runs from (phase 3b)
+
+A step that removes a unit file was taken for the end of its unit, and only
+such a step. Each of these ended with exit 0 and no word, on all four targets:
+
+| Case | before | now |
+|---|---|---|
+| a full unit file in `/etc` over the package's: service, socket, an instance's own over its template's, a template over the template; in another boot too | stopped, not started again (a socket: neither port listens) | restarted from the file it had |
+| the session made an alias (`ln -s`) of a running service | that service stopped, not started again | runs on |
+| a template of the session, an instance with its own file from before; `rollback.sh` | both stopped | that instance runs on |
+| a unit file the session moved into place, started later | the file goes back under it, `not-found active` | stopped first |
+| an instance named like a socket with `Accept=no` | taken for a connection: its file goes under it | stopped first |
+| a drop-in for a template, or its unit file written in place | the instance keeps the session's settings (the file: `rollback.sh` only) | restarted |
+| an open connection (`Accept=yes`) after a `daemon-reload`, in the session or the rollback's own | restarted: cut | left alone, named |
+
+**systemd forgets which socket an instance came from.** `systemctl show -p
+TriggeredBy` of a running `P@I.service` names `P.socket` until the first
+`daemon-reload` and nothing after it (systemd 255, 257, 259: start a socket
+with `Accept=yes`, connect, `systemctl daemon-reload`, show the instance). So
+the name decides, with the socket's own `Accept=` where it is loaded.
+
+`systemctl show` of all sockets costs 110 ms on hg-sandbox (35 sockets): only
+the sockets of instances are asked.
+
+The runs: `rb-units-file`, `try-units-file` and `rb-accept-instance` red with
+the build before on all four targets, green with it; then 48 scenarios (units,
+unattended, boot split, checks, every one that installs, upgrades or removes a
+package) on all four, 48 passed on each, leak checks clean. On hg-deb13:
+`test/goal/databases.sh postgresql`, ok; a real reboot
+(`test/crash/reboot-units.sh`, mode `hand`), with the binary and with
+`rollback.sh`: the boot starts the service from the session's file, the
+rollback puts it back on its own.
+
 ### Open design question: state directories without a list (after v0.2.0)
 
 The `app-data` list knows only the programs somebody put in it. A rule
@@ -5460,13 +5493,25 @@ checks) on all four, 61 passed on each, leak checks clean.
 
 ## Known gaps
 
-**A full unit file written over a running service** (`systemctl edit --full
-x`: `/etc/systemd/system/x.service` over the package's in
-`/usr/lib/systemd/system`). The rollback removes the file, takes that for "its
-unit file goes", stops `x` and does not start it again: active before the
-session, inactive after the rollback, exit 0, by the binary and `rollback.sh`
-(seen on hg-deb13, systemd 257; older than step 11 of phase 3). It should be a
-restart: the unit has a file from before.
+**A unit file for a service that has only an init script.** The service runs
+from `/etc/init.d/x` (systemd-sysv-generator makes
+`/run/systemd/generator.late/x.service`), the session writes
+`/etc/systemd/system/x.service` and restarts it. The rollback finds no other
+unit file (the generator makes none while there is one), stops `x` with "its
+unit file goes" and does not start it again: active before, inactive after,
+exit 0 (seen on hg-sandbox, systemd 259). To count `/etc/init.d/x` as a unit
+file would be worse: a package that was removed, not purged, leaves its
+script, and the files of the package installed again in the session would go
+while its service runs.
+
+**A socket whose service runs and does not require it is not restarted.**
+systemd starts no socket while its service is active ("Socket service x.service
+already active, refusing"). When the session changed the port of `x.socket`
+(a drop-in or a full unit file) and `x.service` has no `Requires=x.socket`,
+the rollback's restart fails: exit 4, "units: restart x.socket failed", the
+socket is down and the service still holds the session's port (tried on
+hg-deb13; the same before this change with a drop-in). Ubuntu's `ssh.service`
+requires `ssh.socket`: both are restarted, open logins live on.
 
 **A crashed session's directory that holds a daemon's files stays** (decided:
 until after v0.2.0). `apt-get install nginx` in a session makes

@@ -97,6 +97,8 @@ pub const Prep = struct {
     files: std.StringHashMapUnmanaged(void) = .empty,
     results: std.ArrayList(Result) = .empty,
     started: std.StringHashMapUnmanaged(void) = .empty,
+    /// `P.socket` -> whether `P@I.service` is a connection (askSockets).
+    sockets: std.StringHashMapUnmanaged(bool) = .empty,
     /// Restarted by this run.
     restarted: std.StringHashMapUnmanaged(void) = .empty,
     ok: bool = true,
@@ -130,7 +132,8 @@ fn currentBoot(buf: []u8) []const u8 {
 /// The unit plan of rollback plan `p` of `m` (transaction dir `txdir`).
 pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txdir: []const u8, o: Opts) Prep {
     var pp = Prep{ .a = a, .o = o, .m = m };
-    var removed: std.StringHashMapUnmanaged(void) = .empty;
+    var touched: std.StringHashMapUnmanaged(void) = .empty;
+    var left: std.StringHashMapUnmanaged(?u32) = .empty;
     var reload = false;
     for (p.steps) |s| {
         for ([_]?[]const u8{ s.path, s.from }) |maybe| {
@@ -138,8 +141,11 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
             if (systemd.needsReload(path)) reload = true;
             if (systemd.unitOfPath(path)) |u| pp.files.put(a, u, {}) catch {};
             pp.covered.put(a, path, {}) catch {};
+            if (topUnitFile(path)) |u| touched.put(a, u, {}) catch {};
         }
-        if (s.kind == .remove) if (topUnitFile(s.path)) |u| removed.put(a, u, {}) catch {};
+        if (s.refused != null or s.kind == .times or s.kind == .unflag or s.kind == .flag) continue;
+        if (s.from) |f| left.put(a, f, s.other) catch {};
+        left.put(a, s.path, if (s.kind == .remove or s.kind == .unlink) null else s.obj) catch {};
     }
     pp.plan.reload = reload;
     var bb: [64]u8 = undefined;
@@ -200,6 +206,19 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
     };
     const now = if (o.against_end) end orelse live else live;
     if (o.against_end) pp.now = now;
+    // (An alias is only a name of another unit: that one's file counts.)
+    for (now.links) |l| _ = if (topUnitFile(l.path)) |u| !std.mem.eql(u8, topUnitFile(l.target) orelse u, u) and touched.remove(u) else false;
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var it = touched.keyIterator();
+    while (it.next()) |u| names.put(a, u.*, {}) catch {};
+    const snaps = [_]systemd.Snapshot{ before, end orelse now, now };
+    for (snaps) |s| for (s.units) |u| names.put(a, u.name, {}) catch {};
+    askSockets(&pp, names.keys(), &snaps);
+    var removed: std.StringHashMapUnmanaged(void) = .empty;
+    for (names.keys()) |u| if (systemd.owns(&touched, u) and systemd.connectionOf(&pp.sockets, u) == null and !hasFile(&pp, &left, u)) removed.put(a, u, {}) catch {};
+    // (No `P@*` in rollback.sh where an instance keeps a file of its own.)
+    var tb: [512]u8 = undefined;
+    for (names.keys()) |u| _ = !removed.contains(u) and removed.remove(systemd.templateOf(&tb, u) orelse "");
     pp.plan = systemd.plan(a, .{
         .before = before,
         .end = end,
@@ -217,6 +236,42 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         return pp;
     };
     return pp;
+}
+
+/// Has `u` a unit file once the plan is done: its own or its template's, a
+/// regular file or a link to one (a mask is none)? `left`: what the steps
+/// leave at the paths they touch; elsewhere, what is on disk.
+fn hasFile(pp: *Prep, left: *const std.StringHashMapUnmanaged(?u32), u: []const u8) bool {
+    var b: [512]u8 = undefined;
+    for ([_][]const u8{ u, systemd.templateOf(&b, u) orelse u }) |n| for (systemd.unit_dirs) |d| {
+        var p = std.fmt.allocPrintSentinel(pp.a, "{s}/{s}", .{ d, n }, 0) catch continue;
+        if (left.get(p)) |i| {
+            const o = pp.m.obj(i orelse continue);
+            if (std.mem.eql(u8, o.kind, "file")) return true;
+            const to = Value.str((o.original orelse continue).get("link")) orelse continue;
+            p = pp.a.dupeSentinel(u8, std.fs.path.resolveAlloc(pp.a, &.{ d, to }) catch continue, 0) catch continue;
+        } else if (std.mem.startsWith(u8, d, "/lib/")) continue; // (is /usr/lib)
+        var st: sys.Statx = undefined;
+        sys.statx(sys.AT_FDCWD, p, 0, &st) catch continue;
+        if ((st.mode & sys.S_IFMT) == sys.S_IFREG) return true;
+    };
+    return false;
+}
+
+/// Which `P.socket` of the instances in `names` takes connections: each in
+/// `snaps`, unless it is loaded and says Accept=no. Asked once.
+fn askSockets(pp: *Prep, names: []const []const u8, snaps: []const systemd.Snapshot) void {
+    var ask: std.ArrayList([]const u8) = .empty;
+    var b: [512]u8 = undefined;
+    for (names) |u| if (systemd.socketOf(&b, u)) |k| for (snaps) |s| if (s.unit(k)) |x| if (!pp.sockets.contains(k)) {
+        ask.append(pp.a, x.name) catch {};
+        pp.sockets.put(pp.a, x.name, true) catch {};
+    };
+    if (ask.items.len == 0 or pp.o.at_boot) return;
+    var why: []const u8 = "";
+    for (show(pp, "Id,LoadState,Accept", ask.items, &why) orelse return) |*x|
+        if (std.mem.eql(u8, x.get("LoadState") orelse "", "loaded") and std.mem.eql(u8, x.get("Accept") orelse "", "no"))
+            pp.sockets.put(pp.a, x.get("Id") orelse continue, false) catch {};
 }
 
 /// A unit file directly in a unit directory (not a link in `*.wants`).
@@ -326,8 +381,8 @@ pub fn resultText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
 
 fn pastTense(v: []const u8) []const u8 {
     const m = [_][2][]const u8{
-        .{ "stop", "stopped" },     .{ "start", "started" },   .{ "restart", "restarted" }, .{ "enable", "enabled" },
-        .{ "disable", "disabled" }, .{ "mask", "masked" },     .{ "unmask", "unmasked" },   .{ "daemon-reload", "daemon-reload done" },
+        .{ "stop", "stopped" },                           .{ "start", "started" },   .{ "restart", "restarted" }, .{ "enable", "enabled" },
+        .{ "disable", "disabled" },                       .{ "mask", "masked" },     .{ "unmask", "unmasked" },   .{ "daemon-reload", "daemon-reload done" },
         .{ "reset-failed", "reset the failed state of" }, .{ "reload", "reloaded" },
     };
     for (m) |x| if (std.mem.eql(u8, x[0], v)) return x[1];
@@ -864,10 +919,10 @@ fn restartCandidates(pp: *Prep, restored: *const Restored, now: systemd.Snapshot
     for (now.units) |u| {
         // (A dry run: systemd reads the unit's file again once it is back.)
         const failed = u.isFailed() and !(pp.base orelse now).failed(u.name) and !has(pp.plan.reset_failed, u.name);
-        if (!(u.isActive() or failed) or !(std.mem.eql(u8, u.load, "loaded") or pp.dry and own.contains(u.name))) continue;
+        if (!(u.isActive() or failed) or !(std.mem.eql(u8, u.load, "loaded") or pp.dry and systemd.owns(&own, u.name))) continue;
         if (pp.started.contains(u.name) or (pp.dry or pp.o.no_units) and stops(pp, u.name)) continue;
         if (std.mem.endsWith(u8, u.name, ".socket")) {
-            if (own.contains(u.name)) out.append(a, .{ .unit = u.name, .why = own_why, .failed = failed, .up = !failed or pp.base.?.active(u.name) }) catch {};
+            if (systemd.owns(&own, u.name)) out.append(a, .{ .unit = u.name, .why = own_why, .failed = failed, .up = !failed or pp.base.?.active(u.name) }) catch {};
             continue;
         }
         if (!std.mem.endsWith(u8, u.name, ".service")) continue;
@@ -876,7 +931,7 @@ fn restartCandidates(pp: *Prep, restored: *const Restored, now: systemd.Snapshot
     if (services.items.len == 0) return .{ .list = out.items };
     // Properties of the active services, one systemctl call.
     const names = comptime blk: {
-        var n: [:0]const u8 = "Id,FragmentPath,DropInPaths,TriggeredBy";
+        var n: [:0]const u8 = "Id,FragmentPath,DropInPaths";
         for (path_props) |x| n = n ++ "," ++ x;
         for (dir_props) |x| n = n ++ "," ++ x.prop;
         break :blk n;
@@ -884,33 +939,14 @@ fn restartCandidates(pp: *Prep, restored: *const Restored, now: systemd.Snapshot
     var why_not: []const u8 = "";
     const blocks = show(pp, names, services.items, &why_not) orelse return .{ .list = out.items, .err = why_not };
     const pkg_files = packageFiles(a, blocks, restored);
-    const first = out.items.len;
-    var socks: std.ArrayList([]const u8) = .empty;
+    askSockets(pp, services.items, &.{now});
     for (blocks) |*b| {
         const id = b.get("Id") orelse continue;
-        const why = (if (own.contains(id)) own_why else null) orelse
+        const why = (if (systemd.owns(&own, id)) own_why else null) orelse
             affected(a, b, restored, &pkg_files) orelse continue;
         const failed = now.failed(id);
-        var c: Candidate = .{ .unit = id, .why = why, .failed = failed, .up = !failed or pp.base.?.active(id) };
-        // An instance a socket spawned: per connection if that socket
-        // has Accept=yes (asked below, one call for all).
-        if (std.mem.findScalar(u8, id, '@') != null) if (b.get("TriggeredBy")) |tb| {
-            var ti = std.mem.tokenizeScalar(u8, tb, ' ');
-            while (ti.next()) |t| if (std.mem.endsWith(u8, t, ".socket")) {
-                c.per_connection = t;
-                socks.append(a, t) catch {};
-                break;
-            };
-        };
-        out.append(a, c) catch {};
+        out.append(a, .{ .unit = id, .why = why, .failed = failed, .up = !failed or pp.base.?.active(id), .per_connection = systemd.connectionOf(&pp.sockets, id) }) catch {};
     }
-    // (When it cannot be asked, their instances are restarted as any service.)
-    var accept: std.StringHashMapUnmanaged(void) = .empty;
-    if (socks.items.len > 0) for (show(pp, "Id,Accept", socks.items, &why_not) orelse &.{}) |*b|
-        if (std.mem.eql(u8, b.get("Accept") orelse "", "yes")) accept.put(a, b.get("Id") orelse continue, {}) catch {};
-    for (out.items[first..]) |*c| if (c.per_connection) |t| {
-        if (!accept.contains(t)) c.per_connection = null;
-    };
     return .{ .list = out.items };
 }
 
@@ -995,6 +1031,7 @@ fn scriptRestarts(pp: *Prep, m: *const model.Model, p: planmod.Plan) []const Scr
             const own = std.mem.eql(u8, why, own_why);
             const sock = std.mem.endsWith(u8, u, ".socket") and !std.mem.endsWith(u8, u, "@.socket");
             if (!(sock and own) and (!std.mem.endsWith(u8, u, ".service") or std.mem.endsWith(u8, u, "@.service"))) return;
+            if (systemd.connectionOf(&pq.sockets, u) != null) return;
             const up = if (pq.base) |b| b.active(u) else false;
             if (pq.now) |n| if (!n.active(u) and !(up and n.failed(u))) return;
             const k = ix.get(u) orelse blk: {
@@ -1013,7 +1050,11 @@ fn scriptRestarts(pp: *Prep, m: *const model.Model, p: planmod.Plan) []const Scr
             const path = maybe orelse continue;
             const rc = pathclass.classify(path) == .run_config;
             if (!rc) restored.put(a, path, {}) catch {};
-            if (systemd.unitOfPath(path)) |u| add(a, &out, &index, pp, u, own_why, rc);
+            const u = systemd.unitOfPath(path) orelse continue;
+            add(a, &out, &index, pp, u, own_why, rc);
+            var one: std.StringHashMapUnmanaged(void) = .empty;
+            one.put(a, u, {}) catch {};
+            if (pp.now) |n| for (n.units) |x| if (systemd.owns(&one, x.name)) add(a, &out, &index, pp, x.name, own_why, rc);
         }
     }
     if (restored.count() == 0) return out.items;
@@ -1253,6 +1294,24 @@ test "affected: a drop-in that goes, one that is put back" {
     try T.expect(affected(a, &props, &r, &none) == null);
     try r.put(a, "/etc/systemd/system/a@.service.d/y.conf", .file);
     try T.expectEqualStrings("/etc/systemd/system/a@.service.d/y.conf put back", affected(a, &props, &r, &none).?);
+}
+
+test "hasFile: what the steps leave, else what is on disk; a mask is none" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: model.Model = undefined; // (its objects only)
+    m.objs = .empty;
+    try m.objs.append(a, .{ .origin = .pre });
+    var pp = Prep{ .a = a, .o = .{}, .m = &m };
+    var left: std.StringHashMapUnmanaged(?u32) = .empty;
+    try T.expect(!hasFile(&pp, &left, "hgt-none.service"));
+    try left.put(a, "/etc/systemd/system/hgt-none.service", null);
+    try T.expect(!hasFile(&pp, &left, "hgt-none.service"));
+    try left.put(a, "/usr/lib/systemd/system/hgt-none.service", 0);
+    try T.expect(hasFile(&pp, &left, "hgt-none.service"));
+    try left.put(a, "/usr/lib/systemd/system/hgt-t@.service", 0);
+    try T.expect(hasFile(&pp, &left, "hgt-t@1.service") and !hasFile(&pp, &left, "hgt-t.service"));
 }
 
 test "top unit files" {

@@ -411,8 +411,8 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
   disables before, then files and packages, then daemon-reload,
   the rest of the enablement, `reset-failed`, starts, restarts of services a restored file affects; only
   units the session named or whose files change are started or stopped; active states only within the session's boot,
-  except that a unit whose file the rollback removes is stopped in any
-  boot (the boot may have started it from the session's links), an
+  except that a unit that has no unit file left after the rollback is
+  stopped in any boot (the boot may have started it from the session's links), an
   instance with its template, but not a socket's connection; the files go
   only when it is down (inactive or failed, no start queued). A failed
   unit is no matter of its boot: one the session named or whose files go

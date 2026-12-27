@@ -21,7 +21,10 @@
 #          on) and installed a service that cannot run (n). The boot after
 #          the crash starts both, they fail, and `check` rolls the session
 #          back by hand (the binary; nobin: rollback.sh): e runs again, n
-#          is gone, no failed unit of the test is left.
+#          is gone, no failed unit of the test is left. It also wrote a full
+#          unit file over the one of f, a service that runs (`systemctl edit
+#          --full`): the boot starts f from the session's file, and after the
+#          rollback it runs from its own again.
 # Manual (it crashes the machine), from the driver after
 # `test/remote.sh ALIAS <any scenario>` copied the binary and test/:
 #   ssh ALIAS bash /root/hostgraph/test/crash/reboot-units.sh arm bin|nobin [late|early|hand]
@@ -42,12 +45,12 @@ K=/proc/sys/vm/vfs_cache_pressure
 die() { echo "FAIL: $*"; exit 1; }
 
 cleanup() {
-    for x in a b c d e n; do
+    for x in a b c d e n f; do
         systemctl stop $U-$x.service > /dev/null 2>&1 || true
         systemctl unmask $U-$x.service > /dev/null 2>&1 || true
         systemctl disable $U-$x.service > /dev/null 2>&1 || true
     done
-    rm -f $UD/$U-*.service
+    rm -f $UD/$U-*.service /etc/systemd/system/$U-f.service
     rm -f $CONF
     [ -f /var/tmp/hg-rbr-sysctl ] && cat /var/tmp/hg-rbr-sysctl > $K
     rm -rf /run/systemd/system/$U-* "$E" "$W" "$NOBIN" /var/tmp/hg-rbr-mode /var/tmp/hg-rbr-sysctl
@@ -77,12 +80,16 @@ arm)
         app() { printf '[Unit]\nDescription=Hostgraph reboot test %s\n[Service]\nExecStart=/bin/sh -c "sleep 1; [ ! -e %s ] && exec sleep infinity; exit 1"\nExecReload=/bin/true\n[Install]\nWantedBy=multi-user.target\n' "$1" "$2"; }
         app e "$E/bad" > $UD/$U-e.service
         app n / > "$W/n.service"
+        for v in old new; do printf '[Service]\nEnvironment=V=%s\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' $v > "$W/f.$v"; done
+        cp "$W/f.old" $UD/$U-f.service
         systemctl daemon-reload
-        systemctl enable --now $U-e.service 2> /dev/null
+        systemctl enable --now $U-e.service $U-f.service 2> /dev/null
         sleep 2 # it has read its configuration
         "$HG" trace --state-dir "$ST" -- bash -c "
             touch $E/bad && systemctl reload $U-e.service &&
             cp $W/n.service $UD/$U-n.service && systemctl daemon-reload &&
+            cp $W/f.new /etc/systemd/system/$U-f.service && systemctl daemon-reload &&
+            systemctl restart $U-f.service &&
             systemctl enable --now $U-n.service 2> /dev/null" > "$W/session.out" 2>&1 || { cat "$W/session.out"; die "session"; }
         ls "$ST/tx" | sort | tail -n 1 > "$W/tx"
         cat /proc/sys/kernel/random/boot_id > "$W/arm_boot"
@@ -153,6 +160,8 @@ check)
         failed() { systemctl list-units --all --plain --no-legend --state=failed | grep -o "^$U-[a-z]*" | paste -sd ' '; }
         echo "after the boot: failed: $(failed); $(systemctl is-system-running)"
         [ "$(failed)" = "$U-e $U-n" ] || { echo "wanted e and n failed"; bad=1; }
+        fv() { tr '\0' '\n' < "/proc/$(systemctl show -p MainPID --value $U-f.service)/environ" 2> /dev/null | sed -n 's/^V=//p'; }
+        [ "$(fv)" = new ] || { echo "f does not run from the session's file: '$(fv)'"; bad=1; }
         tx=$(cat "$W/tx") rc=0
         if [ "$mode" = nobin ]; then sh "$ST/tx/$tx/rollback.sh" > "$W/rb.out" 2>&1 || rc=$?
         else "$HG" rollback --state-dir "$ST" "$tx" > "$W/rb.out" 2>&1 || rc=$?; fi
@@ -162,7 +171,9 @@ check)
         echo "after the rollback: failed: $(failed); e $(systemctl is-active $U-e.service); $(systemctl is-system-running)"
         [ -z "$(failed)" ] || bad=1
         systemctl is-active --quiet $U-e.service || bad=1
-        [ ! -e "$E/bad" ] && [ ! -e $UD/$U-n.service ] || { echo "a file of the session is left"; bad=1; }
+        echo "f: $(systemctl is-active $U-f.service), V=$(fv)"
+        [ "$(fv)" = old ] || bad=1
+        [ ! -e "$E/bad" ] && [ ! -e $UD/$U-n.service ] && [ ! -e /etc/systemd/system/$U-f.service ] || { echo "a file of the session is left"; bad=1; }
         ! systemctl list-units --all --plain --no-legend | grep -F "$U-n.service" || bad=1
         [ $bad = 0 ] && echo "PASS $mode $when" || echo "FAIL $mode $when"
         exit $bad

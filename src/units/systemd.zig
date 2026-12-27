@@ -449,8 +449,8 @@ pub const Inputs = struct {
     end: ?Snapshot,
     /// Units the session's daemon clients named (`systemctl start x`).
     named: *const std.StringHashMapUnmanaged(void),
-    /// Units whose unit file or drop-in the rollback changes, and those
-    /// whose unit file it removes (new in the session).
+    /// Units whose unit file or drop-in the rollback changes, and those it
+    /// leaves without a unit file (rb.zig, hasFile).
     files: *const std.StringHashMapUnmanaged(void),
     removed: *const std.StringHashMapUnmanaged(void),
     /// Link paths the file steps put back (the session made them itself).
@@ -496,18 +496,30 @@ pub const Plan = struct {
     }
 };
 
-/// Whether the rollback removes the file `u` runs from: its own, or for an
-/// instance `P@I.service` its template's. Not for a connection of `P.socket`
-/// (Accept=yes takes the template from the socket's name): the rollback may
-/// run over it. From the snapshots, so that a resumed run says the same.
-fn goes(in: Inputs, end: Snapshot, now: Snapshot, u: []const u8) bool {
-    const at = (std.mem.findScalar(u8, u, '@') orelse return in.removed.contains(u)) + 1;
-    const dot = std.mem.findScalarLast(u8, u, '.') orelse return false;
-    if (dot > at and in.removed.contains(u)) return true;
+/// The template of an instance (`P@.TYPE` of `P@I.TYPE`), null for others.
+pub fn templateOf(b: []u8, u: []const u8) ?[]const u8 {
+    const at = (std.mem.findScalar(u8, u, '@') orelse return null) + 1;
+    const dot = std.mem.findScalarLast(u8, u, '.') orelse return null;
+    return if (dot > at) std.fmt.bufPrint(b, "{s}{s}", .{ u[0..at], u[dot..] }) catch null else null;
+}
+
+/// Which files are a unit's: its own and its template's (`files`: unitOfPath).
+pub fn owns(files: *const std.StringHashMapUnmanaged(void), u: []const u8) bool {
     var b: [512]u8 = undefined;
-    if (!in.removed.contains(std.fmt.bufPrint(&b, "{s}{s}", .{ u[0..at], u[dot..] }) catch return false)) return false;
-    const sock = std.fmt.bufPrint(&b, "{s}.socket", .{u[0 .. at - 1]}) catch return false;
-    return !in.removed.contains(sock) and in.before.unit(sock) == null and end.unit(sock) == null and now.unit(sock) == null;
+    return files.contains(u) or files.contains(templateOf(&b, u) orelse return false);
+}
+
+/// Is `P@I.service` a connection: `P.socket`, unless `sockets` says that it
+/// takes none (rb.zig, askSockets). The rollback may run over it.
+pub fn connectionOf(sockets: *const std.StringHashMapUnmanaged(bool), u: []const u8) ?[]const u8 {
+    var b: [512]u8 = undefined;
+    const e = sockets.getEntry(socketOf(&b, u) orelse return null) orelse return null;
+    return if (e.value_ptr.*) e.key_ptr.* else null;
+}
+
+pub fn socketOf(b: []u8, u: []const u8) ?[]const u8 {
+    if (!std.mem.endsWith(u8, u, ".service")) return null;
+    return std.fmt.bufPrint(b, "{s}.socket", .{u[0 .. std.mem.findScalar(u8, u, '@') orelse return null]}) catch null;
 }
 
 /// Sockets, timers and paths are stopped before the services they start.
@@ -567,7 +579,7 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
         const b = in.before.active(u);
         const e = end.active(u);
         const n = now.active(u);
-        const gone = goes(in, end, now, u);
+        const gone = in.removed.contains(u);
         // Inactive before, failed or stopping at the end: the session
         // started it (it did not stay up); something may start it again.
         const ef = !b and !e and (end.failed(u) or !end.down(u));
@@ -659,7 +671,7 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
     while (nit.next()) |k| try names.put(a, k.*, {});
     var rf: std.ArrayList(Action) = .empty;
     for (names.keys()) |u| {
-        const gone = goes(in, end, now, u);
+        const gone = in.removed.contains(u);
         if (!actedType(u) or std.mem.indexOf(u8, u, "@.") != null or in.before.failed(u) or !(gone or in.named.contains(u))) continue;
         try rf.append(a, .{
             .kind = .reset_failed,
@@ -891,7 +903,25 @@ test "plan: stop what the session started, start what it stopped, D6" {
     try T.expectEqual(@as(usize, 0), p3.left.len);
 }
 
-test "plan: an instance goes with its template, a socket's connection does not, and only what is down is left" {
+test "templates, whose files, connections" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b: [512]u8 = undefined;
+    try T.expectEqualStrings("x@.service", templateOf(&b, "x@1.service").?);
+    try T.expectEqualStrings("x@.socket", templateOf(&b, "x@a@b.c.socket").?);
+    for ([_][]const u8{ "x.service", "x@.service", "x@" }) |u| try T.expect(templateOf(&b, u) == null);
+    const files = try set(a, &.{ "x@.service", "y.service" });
+    for ([_][]const u8{ "x@.service", "x@1.service", "y.service" }) |u| try T.expect(owns(&files, u));
+    for ([_][]const u8{ "x@1.socket", "x.service", "y@1.service" }) |u| try T.expect(!owns(&files, u));
+    var socks: std.StringHashMapUnmanaged(bool) = .empty;
+    try socks.put(a, "c.socket", true);
+    try socks.put(a, "systemd-journald.socket", false);
+    for ([_][]const u8{ "c@7-1:2.service", "c@.service" }) |u| try T.expectEqualStrings("c.socket", connectionOf(&socks, u).?);
+    for ([_][]const u8{ "c.service", "c@1.timer", "d@1.service", "systemd-journald@ns.service" }) |u| try T.expect(connectionOf(&socks, u) == null);
+}
+
+test "plan: an instance whose template goes, and only what is down is left" {
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -901,10 +931,10 @@ test "plan: an instance goes with its template, a socket's connection does not, 
         }
     };
     const none = try set(a, &.{});
-    const removed = try set(a, &.{ "x@.service", "c@.service", "one.service", "off.service", "off.socket" });
+    // (c@7 is a connection: not among them.)
+    const removed = try set(a, &.{ "x@.service", "x@1.service", "x@2.service", "x@3.service", "one.service", "off.service", "off.socket" });
     const now = Snapshot{ .units = &.{ u.mk("x@1.service", "active"), u.mk("x@2.service", "deactivating"), u.mk("x@3.service", "failed"), u.mk("y@1.service", "active"), u.mk("c@7.service", "active"), u.mk("one.service", "activating"), u.mk("off.service", "inactive") } };
     const sock = Snapshot{ .units = &.{u.mk("c.socket", "active")} };
-    // The socket is gone already (a resumed run): the end had it.
     for ([_]bool{ true, false }) |same| {
         const p = try plan(a, .{ .before = .{}, .end = sock, .named = &none, .files = &none, .removed = &removed, .covered = &none, .reload = true, .same_boot = same }, now);
         var got: std.StringHashMapUnmanaged(void) = .empty;

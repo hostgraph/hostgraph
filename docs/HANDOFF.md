@@ -3,11 +3,9 @@
 ## Phase
 
 Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
--> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. 9a, 12, 12a, 16a and 16b are
-accepted, and so are four fixes of what blocked v0.2.0 (A to D: broken
-services, links directories, moved databases, files under a running service).
-A service that starts again before its files go (E) and step 11 (`show` for
-people) wait for the maintainer's review. 10 is not begun.
+-> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. 9a, 12, 12a, 16a, 16b, 11 and
+the fixes A to E of what blocked v0.2.0 are accepted. The unit files (F) wait
+for the maintainer's review. 10 is not begun.
 Part 3a (`try`, `confirm`, health checks) is closed, with its proofs there.
 v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: never add one or push.
 
@@ -49,28 +47,26 @@ v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: 
   `rb-app-data`; with PostgreSQL and MariaDB `test/goal/databases.sh`).
 - **Files go only when their service is down**: an instance is stopped with
   its template (not a socket's connection), what starts others first, and
-  "down" is inactive or failed without a start queued (`goes` in
-  `src/units/systemd.zig`, `isDown` in `src/units/rb.zig`; `rb-units-down`;
-  with PostgreSQL `test/goal/databases.sh`).
+  "down" is inactive or failed without a start queued (`isDown` in
+  `src/units/rb.zig`; `rb-units-down`; with PostgreSQL
+  `test/goal/databases.sh`).
+- **A unit with a file from before runs again from it**: whether a unit has a
+  file left, which files are its own, and whether an instance is a connection
+  are each asked in one function (`docs/rollback.md` -> Units, "Three
+  questions"; `rb-units-file`, `rb-accept-instance`, `try-units-file`; a real
+  reboot: `test/crash/reboot-units.sh`, mode `hand`).
 - **A rollback does not remove what may be the last copy of application
-  data**: a file or directory named like what the session deleted is a
-  conflict, a directory only as part of such a copy (`lastCopies` in
-  `src/rollback/plan.zig`; `docs/rollback.md` -> Conflicts; `rb-app-move`;
-  with PostgreSQL `test/goal/moved-database.sh`). The report counts what
-  application data was left.
+  data**: a conflict (`lastCopies` in `src/rollback/plan.zig`;
+  `docs/rollback.md` -> Conflicts; `rb-app-move`; with PostgreSQL
+  `test/goal/moved-database.sh`). The report counts what was left.
 - **A reset right after a session rolls back**: a record is on disk only after
   what it describes (`onDisk` in `src/tx/fsmap.zig`; `rb-reset`; with real
   resets `test/crash/reset-session.sh`).
-- **Verified on all four targets**, leak checks clean: with step 12a's `src/`
-  94 scenarios (`docs/notes.md` -> The runs of step 12a) and the short crash
-  test on hg-deb13; with step 12's last fix 44 (network, killed supervisors),
-  with step 16a 36 (every dry run, `--no-units`, restarts), with 16b 52
-  (packages, renamed directories), with E 65 (packages, units, boot
-  split, checks, unattended), with step 11 51 (`show`, `begin`, `confirm`,
-  every reader of `show`). The others and the full crash test have not
-  run with the present `src/` (step 17).
-- Before step 9a: the whole matrix; before the shell-history change the crash
-  test (156 crashes; with `CRASH_TO=1` and `CRASH_MAXCOPY` 256).
+- **Verified on all four targets**, leak checks clean, each step with the
+  scenarios it touches: 12a 94 and the short crash test on hg-deb13, 12's last
+  fix 44, 16a 36, 16b 52, E 65, 11 51, F (unit files) 48. The others and the
+  full crash test have not run with the present `src/` (step 17); the whole
+  matrix ran before step 9a.
 - **The 3a Goal over a real SSH connection, on all four targets** (before
   the shell-history change): expire, confirm, reboot, silent, each OK without
   its safety net; also without IPv6 (`docs/notes.md` -> Step 8).
@@ -81,9 +77,9 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
 - `hostgraph end` does not end `nohup hostgraph begin` with dash; `exit` does.
-- A full unit file the session wrote over a running service's
-  (`systemctl edit --full`): the rollback stops the service and does not start
-  it again (`docs/notes.md` -> Known gaps).
+- A service with only an init script to which the session gave a unit file is
+  stopped and not started again; a socket whose service runs without requiring
+  it is not restarted, exit 4 (`docs/notes.md` -> Known gaps).
 - After a crash, a directory the session made that a daemon outside it put
   files into (`/var/lib/nginx`) stays, exit 3 or 4 (until after v0.2.0).
 - The state of a program that is not in the `app-data` list is ordinary files
@@ -114,9 +110,8 @@ sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. The maintainer's review of E and 11, and a decision on `systemctl edit
-   --full` (Does not work).
-2. Then 10, 17, 18.
+1. The maintainer's review of the unit files (F).
+2. Then the list in `show` (G), 10, 17, 18.
    Before each step the lines expected in `src/` are said, afterwards the
    lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after
    it, which also gets the runs with `CRASH_TO=1` and `CRASH_MAXCOPY`.
