@@ -215,7 +215,11 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
     for (snaps) |s| for (s.units) |u| names.put(a, u.name, {}) catch {};
     askSockets(&pp, names.keys(), &snaps);
     var removed: std.StringHashMapUnmanaged(void) = .empty;
-    for (names.keys()) |u| if (systemd.owns(&touched, u) and systemd.connectionOf(&pp.sockets, u) == null and !hasFile(&pp, &left, u)) removed.put(a, u, {}) catch {};
+    for (names.keys()) |u| if (systemd.owns(&touched, u) and systemd.connectionOf(&pp.sockets, u) == null and !hasFile(&pp, &left, u)) {
+        // (Loaded in the state rolled back to: a generator made its file, from
+        // /etc/init.d/x say, and makes it again once the session's is gone.)
+        if (if (before.unit(u)) |x| !std.mem.eql(u8, x.load, "loaded") else true) removed.put(a, u, {}) catch {};
+    };
     // (No `P@*` in rollback.sh where an instance keeps a file of its own.)
     var tb: [512]u8 = undefined;
     for (names.keys()) |u| _ = !removed.contains(u) and removed.remove(systemd.templateOf(&tb, u) orelse "");

@@ -18,7 +18,11 @@
 #    before under a template of the session (it runs on, the other goes); a
 #    mask, which is no file; an
 #    instance named like a socket with Accept=no (no connection: it goes).
-# timeout: 600
+# 6. A unit without a file on disk before, which a generator made: from an init
+#    script (systemd-sysv-generator) and by a generator of its own; both make
+#    none while the session's file is there. Up before: restarted, also in
+#    another boot; down before: down after.
+# timeout: 900
 source "$E2E/lib.sh"
 setup rb-units-file
 [ "$(cat /proc/1/comm)" = systemd ] || skip "PID 1 is not systemd"
@@ -27,10 +31,13 @@ UD=/etc/systemd/system
 LD=/usr/lib/systemd/system
 P0=2261
 P1=2262
+had_gen=$([ -d /etc/systemd/system-generators ] && echo y || echo n)
 f_gone() {
     systemctl stop "$U*.socket" > /dev/null 2>&1 || true
     systemctl kill -s KILL "$U*" > /dev/null 2>&1 || true
     systemctl stop "$U*" > /dev/null 2>&1 || true
+    rm -f /etc/init.d/$U /etc/systemd/system-generators/$U /run/$U.pid
+    [ $had_gen = y ] || rmdir /etc/systemd/system-generators 2> /dev/null || true
     for d in $UD $LD; do rm -rf "${d:?}/${U:?}".* "${d:?}/${U:?}"@* "${d:?}/${U:?}"-*; done
     systemctl daemon-reload || true
     systemctl reset-failed "$U*" > /dev/null 2>&1 || true
@@ -51,8 +58,21 @@ chmod +x "$S/answer"
 sock() { printf '[Unit]\nDescription=Hostgraph e2e socket\nBefore=%s.service\n[Socket]\nListenStream=127.0.0.1:%s\n' $U "$1"; }
 listens() { ss -Hltn "sport = :$1" | qgrep .; }
 ask() { python3 -c 'import socket,sys; print(socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5).makefile().readline().strip())' "$1" 2>&1 | tail -n 1; }
-pid() { systemctl show -p MainPID --value "$1"; }
-v() { tr '\0' '\n' < "/proc/$(pid "$1")/environ" 2> /dev/null | sed -n 's/^V=//p'; }
+pid() { # (an init script's unit has no main process)
+    local p
+    p=$(systemctl show -p MainPID --value "$1")
+    [ "$p" != 0 ] || p=$(head -n 1 "/sys/fs/cgroup/system.slice/$1/cgroup.procs" 2> /dev/null)
+    echo "${p:-0}"
+}
+v() { # (a simple service is "started" before its program runs: asked again)
+    local x i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        x=$(tr '\0' '\n' < "/proc/$(pid "$1")/environ" 2> /dev/null | sed -n 's/^V=//p')
+        [ -z "$x" ] || break
+        sleep 0.1
+    done
+    echo "$x"
+}
 session() { # SCRIPT
     hg -- bash -c "set -e; $1" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "$c: session failed"; }
     T=$(txdir)
@@ -85,6 +105,32 @@ files() { # the unit files left are those from before
     [ "$(ls -d $UD/$U* $LD/$U* 2> /dev/null | paste -sd ' ')" = "$1" ] || bad "$c: unit files: $(ls -d $UD/$U* $LD/$U* 2> /dev/null | paste -sd ' '), wanted $1"
 }
 svc new > "$S/new/s"
+# What makes the unit when there is no file for it: V=old.
+initscript() {
+    cat > /etc/init.d/$U <<'EOF'
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          hgt-uf
+# Required-Start:
+# Required-Stop:
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Hostgraph e2e init script
+### END INIT INFO
+case $1 in
+start) V=old setsid sleep infinity > /dev/null 2>&1 < /dev/null & echo $! > /run/hgt-uf.pid ;;
+stop) kill "$(cat /run/hgt-uf.pid)"; rm -f /run/hgt-uf.pid ;;
+esac
+EOF
+    chmod +x /etc/init.d/$U
+}
+generator() {
+    mkdir -p /etc/systemd/system-generators
+    svc old > "$S/new/g"
+    printf '#!/bin/sh\n[ -e %s ] || cp %s "$1/"\n' $UD/$U.service "$S/new/$U.service" > /etc/systemd/system-generators/$U
+    mv "$S/new/g" "$S/new/$U.service"
+    chmod +x /etc/systemd/system-generators/$U
+}
 
 for how in b s; do
     for boot in same another; do
@@ -243,6 +289,35 @@ for how in b s; do
     gone $U@1.service
     gone $U@2.service
     files "$LD/$U.service $LD/$U.socket"
+    echo "$c: done"
+
+    for k in initscript generator; do
+        for boot in same another; do
+            c="6$how, $k, $boot boot"
+            f_gone
+            $k
+            systemctl daemon-reload
+            systemctl start $U.service
+            [ "$(v $U.service)" = old ] || die "$c: the unit from before does not run"
+            session "cp $S/new/s $UD/$U.service; systemctl daemon-reload; systemctl restart $U.service"
+            runs $U.service new
+            [ $boot = same ] || another_boot
+            roll
+            runs $U.service old
+            files ""
+            echo "$c: done"
+        done
+    done
+    c="6$how, initscript, down before"
+    f_gone
+    initscript
+    systemctl daemon-reload
+    [ "$(systemctl show -p LoadState -p ActiveState --value $U.service | paste -sd ' ')" = "loaded inactive" ] || die "$c: before"
+    session "cp $S/new/s $UD/$U.service; systemctl daemon-reload; systemctl start $U.service"
+    runs $U.service new
+    roll
+    gone $U.service
+    files ""
     echo "$c: done"
 done
 no_bad

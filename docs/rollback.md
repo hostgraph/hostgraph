@@ -1685,7 +1685,11 @@ function, by the binary and when `rollback.sh` is written:
    (its destination and its source): what the steps leave there. For every
    other unit directory: what is on disk. A regular file or a link to one
    counts, a mask (`/dev/null`) does not. For an instance its own name, then
-   its template's. Only a unit without any goes. One that keeps a file (the
+   its template's. A unit that systemd had loaded in the state rolled back to
+   (the snapshot's `loaded`) had a file then, whatever is on disk now: a
+   generator made it, from an init script (`/etc/init.d/x`) for example, makes
+   none while the session's is there, and makes it again after the
+   daemon-reload. Only a unit without any goes. One that keeps a file (the
    session wrote a full unit file over the package's, `systemctl edit
    --full x`) is as after a drop-in: the usual rules, then a restart. A link
    the session made to another unit's file (an alias) is a second name of
@@ -1841,10 +1845,6 @@ Limits:
 
 - Somebody else (a person, a D-Bus call) can start a unit in the
   milliseconds between its stop and its files. Item 4 stops it after them.
-- A service that has only an init script (`/etc/init.d/x`), to which the
-  session gave a unit file: systemd makes that service's unit only while
-  there is no file, so nothing on disk says that it has one from before. It
-  is stopped and not started again (`docs/notes.md` -> Known gaps).
 - A socket whose service runs without requiring it cannot be restarted
   (systemd refuses): exit 4, the socket is named (`docs/notes.md` -> Known
   gaps).

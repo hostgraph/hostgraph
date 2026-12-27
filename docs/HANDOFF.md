@@ -48,7 +48,8 @@ remote: never add one or push.
 - **Files go only when their service is down** (inactive or failed, no start
   queued): `isDown` in `src/units/rb.zig`; `rb-units-down`; with PostgreSQL
   `test/goal/databases.sh`.
-- **A unit with a file from before runs again from it**: whether a unit has a
+- **A unit with a file from before runs again from it**, one a generator made
+  from an init script too: whether a unit has a
   file left, which files are its own, and whether an instance is a connection
   are each asked in one function (`docs/rollback.md` -> Units, "Three
   questions"; `rb-units-file`, `rb-accept-instance`, `try-units-file`; a real
@@ -75,9 +76,8 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
 - `hostgraph end` does not end `nohup hostgraph begin` with dash; `exit` does.
-- A service with only an init script to which the session gave a unit file is
-  stopped and not started again; a socket whose service runs without requiring
-  it is not restarted, exit 4 (`docs/notes.md` -> Known gaps).
+- A socket whose service runs without requiring it is not restarted, exit 4
+  (`docs/notes.md` -> Known gaps).
 - After a crash, a directory the session made that a daemon outside it put
   files into (`/var/lib/nginx`) stays, exit 3 or 4 (until after v0.2.0).
 - The state of a program that is not in the `app-data` list is ordinary files

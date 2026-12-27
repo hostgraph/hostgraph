@@ -5430,6 +5430,7 @@ such a step. Each of these ended with exit 0 and no word, on all four targets:
 | a unit file the session moved into place, started later | the file goes back under it, `not-found active` | stopped first |
 | an instance named like a socket with `Accept=no` | taken for a connection: its file goes under it | stopped first |
 | a drop-in for a template, or its unit file written in place | the instance keeps the session's settings (the file: `rollback.sh` only) | restarted |
+| a unit with no file on disk before, which a generator made (an init script's, or by a generator in `/etc/systemd/system-generators`); in another boot too | stopped, not started again | restarted from the file the generator makes again |
 | an open connection (`Accept=yes`) after a `daemon-reload`, in the session or the rollback's own | restarted: cut | left alone, named |
 
 **systemd forgets which socket an instance came from.** `systemctl show -p
@@ -5449,6 +5450,15 @@ package) on all four, 48 passed on each, leak checks clean. On hg-deb13:
 (`test/crash/reboot-units.sh`, mode `hand`), with the binary and with
 `rollback.sh`: the boot starts the service from the session's file, the
 rollback puts it back on its own.
+
+**A generated unit file is not on disk while the session's is.**
+systemd-sysv-generator writes `/run/systemd/generator.late/x.service` for
+`/etc/init.d/x` only if no unit directory has an `x.service`. The init script
+proves nothing: a package that was removed, not purged, leaves it. What systemd
+had loaded before the session does (`LoadState` in `systemd-before.txt`).
+`rb-units-file` red without that on all four targets, green with it, with
+`rb-units`, `rb-units-down`, `rb-units-failed`, `rb-accept-instance`,
+`try-units-file`, `rb-unattended` and `rb-reboot-state`, leak checks clean.
 
 ### Open design question: state directories without a list (after v0.2.0)
 
@@ -5492,17 +5502,6 @@ four targets. With both changes 61 scenarios (packages, units, boot split,
 checks) on all four, 61 passed on each, leak checks clean.
 
 ## Known gaps
-
-**A unit file for a service that has only an init script.** The service runs
-from `/etc/init.d/x` (systemd-sysv-generator makes
-`/run/systemd/generator.late/x.service`), the session writes
-`/etc/systemd/system/x.service` and restarts it. The rollback finds no other
-unit file (the generator makes none while there is one), stops `x` with "its
-unit file goes" and does not start it again: active before, inactive after,
-exit 0 (seen on hg-sandbox, systemd 259). To count `/etc/init.d/x` as a unit
-file would be worse: a package that was removed, not purged, leaves its
-script, and the files of the package installed again in the session would go
-while its service runs.
 
 **A socket whose service runs and does not require it is not restarted.**
 systemd starts no socket while its service is active ("Socket service x.service
