@@ -1004,7 +1004,7 @@ const Gen = struct {
     fn recDirs(g: *Gen) ![]const u8 {
         var idx: std.ArrayList(usize) = .empty;
         for (g.p.steps, 0..) |s, i| {
-            if ((s.kind == .recreate or s.kind == .replace) and std.mem.eql(u8, g.m.obj(s.obj).kind, "dir")) try idx.append(g.a, i);
+            if ((s.kind == .recreate or s.kind == .replace or s.kind == .restore) and std.mem.eql(u8, g.m.obj(s.obj).kind, "dir")) try idx.append(g.a, i);
         }
         std.mem.sort(usize, idx.items, g.p, struct {
             fn deeper(p: planmod.Plan, x: usize, y: usize) bool {

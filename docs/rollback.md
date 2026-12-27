@@ -296,8 +296,9 @@ it keeps them and says why. Decided once, before the first action, and
 kept by every later run (a line of the session's `end_state`, per
 `final` event it is compared with). Directories the rollback itself
 changes on the way (a restore through a temp file) get, at the end, the
-times they had before the rollback's first change to them. Recreated
-directories get their original times. Transactions recorded with
+times they had before the rollback's first change to them. Directories
+recreated, or restored themselves (`cp -a`, `tar -x`, `rsync -a` onto one
+change its mode and time), get their original times. Transactions recorded with
 `rollback_data` 1 have no directory times: those directories keep the
 time of the rollback.
 

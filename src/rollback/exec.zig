@@ -2003,15 +2003,15 @@ pub const Run = struct {
     /// whose entries this rollback changed but no `times` step restored
     /// get the times they had when the rollback first changed them
     /// (`Log.kept`, from its `parent_before` records: a restore through a
-    /// temp file changes its directory too); then recreated directories
-    /// get their original times. Idempotent (a resumed run repeats it).
+    /// temp file changes its directory too); then directories recreated, or
+    /// restored themselves, get their original times. Idempotent (a resumed run repeats it).
     fn endTimes(r: *Run, lg: *Log) Error!void {
         var dirs: std.ArrayList(u32) = .empty;
         var skip: std.StringHashMapUnmanaged(void) = .empty;
         for (r.p.steps, r.status) |s, st| {
             const good = st.tag == .ran or st.tag == .forced or st.tag == .done;
             if (!good) continue;
-            if ((s.kind == .recreate or s.kind == .replace) and std.mem.eql(u8, r.m.obj(s.obj).kind, "dir")) {
+            if ((s.kind == .recreate or s.kind == .replace or s.kind == .restore and st.tag != .done) and std.mem.eql(u8, r.m.obj(s.obj).kind, "dir")) {
                 try dirs.append(r.a, s.obj);
                 try skip.put(r.a, s.path, {});
             }

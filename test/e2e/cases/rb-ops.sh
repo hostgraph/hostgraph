@@ -57,3 +57,10 @@ case_ "rm $D/g; ln $D/f $D/g; printf n > $D/f.new; mv $D/f.new $D/f; rm $D/g; ln
 case_ "ln -s /nonexistent/hg-dangling $D/dang; ln -s /run $D/torun"
 case_ "ln -sfn /run $D/lnk"
 case_ "ln -s f $D/s3; rm $D/f"
+# `cp -a`, `tar -x` and `rsync -a` onto an existing directory: a file in it,
+# its own mode and its own time (a rsync that writes a temp name, renamed).
+O="mkdir $S/o; printf new > $S/o/f; printf n > $S/o/n; chmod 750 $S/o; touch -d 2001-02-03 $S/o"
+case_ "$O; cp -a $S/o/. $D/; rm -r $S/o"
+case_ "$O; rm $S/o/n; cp -a $S/o/. $D/; rm -r $S/o"
+case_ "$O; tar -C $S/o -c . | tar -C $D -x; rm -r $S/o"
+case_ "$O; cp $S/o/f $D/.f.x; mv $D/.f.x $D/f; chmod 750 $D; touch -r $S/o $D; rm -r $S/o"

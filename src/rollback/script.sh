@@ -2811,8 +2811,8 @@ act() {
 
 # end_times: directories whose entries this run changed and that no times
 # step restored get the times they had before its first change to them;
-# then recreated directories get their original times (and flags other
-# than immutable/append-only), deepest first.
+# then directories recreated, or restored themselves, get their original
+# times (and flags other than immutable/append-only), deepest first.
 end_times() {
 	flush
 	[ "$ENDED" = 1 ] && return 0
@@ -2832,7 +2832,7 @@ end_times() {
 		eval "_et_v=\$V_$_et_n"
 		s_$_et_n
 		_et_p=$JP _et_o=$JO
-		case $_et_v in ran | forced | done) ;; *) continue ;; esac
+		case $JK$_et_v in *ran | *forced | rec*done | rep*done) ;; *) continue ;; esac
 		ob "$_et_o"
 		[ -n "$OTMT" ] || continue
 		settimes "$_et_p" "$OTAT" "$OTMT" 2>/dev/null
@@ -2841,7 +2841,7 @@ end_times() {
 	return 0
 }
 
-# skip_times PATH: a recreated directory or one a times step restored
+# skip_times PATH: a directory of RECDIRS or one a times step restored
 # (SKT: their paths, one per line, built once by skip_times_init).
 skip_times() {
 	case $SKT in *"
@@ -2857,7 +2857,7 @@ skip_times_init() {
 		eval "_st_v=\$V_$_st_n"
 		s_$_st_n
 		_st_p=$JP
-		case $_st_v in ran | forced | done) SKT="$SKT$_st_p
+		case $JK$_st_v in *ran | *forced | rec*done | rep*done) SKT="$SKT$_st_p
 " ;; esac
 	done
 	for _st_n in $TIMES_STEPS; do
