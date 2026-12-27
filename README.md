@@ -115,6 +115,7 @@ sudo hgr begin                        # supervised shell; work as usual, then ex
 sudo hostgraph list                   # sessions, newest first
 sudo hostgraph show last              # the newest session on one screen (next release)
 sudo hostgraph show ID --tree         # changes by command
+sudo hostgraph blame /etc/hosts       # who changed this file (next release)
 sudo hostgraph rollback ID --dry-run  # the plan; nothing changes
 sudo hostgraph rollback ID            # put it back
 sudo hostgraph trace -- ./deploy.sh   # one command instead of a shell
@@ -147,6 +148,20 @@ files    63 new, 2 changed: 34 in /etc, 22 in /usr, 9 in /var
 others   dpkg-db 25 in /var, log 5 in /var, runtime 5 (3 in /var; 2 in /run),
          cache 32 in /var
 hostgraph show 2c2323 --files: every path, --tree: by command, --all: all
+```
+
+`blame` after an edit in a second session that was rolled back (next release):
+
+```console
+# hostgraph blame /etc/nginx/nginx.conf
+/etc/nginx/nginx.conf
+2026-12-27 06:25 UTC  ca576c  root  changed
+    rollback b06dff
+2026-12-27 06:25 UTC  b06dff  root  changed by sed
+    step 1: sed -i 's/worker_connections 768/worker_connections 65535/' /etc/nginx/nginx.conf
+2026-12-27 06:25 UTC  46cd6a  root  created by dpkg
+    step 1: apt-get install -y nginx
+now: as left by ca576c
 ```
 
 ## More

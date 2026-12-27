@@ -3,10 +3,10 @@
 ## Phase
 
 Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
--> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. 9a, 12, 12a, 16a, 16b, 11 and
-the fixes A to E of what blocked v0.2.0 are accepted. The unit files (F) and
-the order of the paths in `show` (G) wait for the maintainer's review. 10
-(`blame`) has an estimate, over its limit of 350 lines, and no code.
+-> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. All before 10 and the fixes A
+to G of what blocked v0.2.0 are accepted. H (a unit loaded before the session
+had a file then) and 10 (`blame`) are built and wait for the maintainer's
+review. 17 (review, matrix, short crash test) is next.
 Part 3a (`try`, `confirm`, health checks) is closed, with its proofs there.
 v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no
 remote: never add one or push.
@@ -22,6 +22,9 @@ remote: never add one or push.
   One count of originals (`originalsSaved` in `src/view/model.zig`). `last` is
   the newest session wherever a TX is named (`resolve` in `src/cmd/view.zig`)
   (`docs/events.md` -> Derived views; `show-summary`, `show-nginx`).
+- **`hostgraph blame PATH`**: `show`'s net change per step for one path, over
+  every transaction (`docs/events.md` -> Derived views; `blame`). "No recorded
+  change" only when every transaction was read. 1.3 s for 178 MB of logs.
 - **"Could not look" is not "is not there"** in capture: one function
   (`Call.answer`) decides: the call goes on, goes on as `uncaptured`, or fails
   with EIO (`look-*`).
@@ -48,12 +51,10 @@ remote: never add one or push.
 - **Files go only when their service is down** (inactive or failed, no start
   queued): `isDown` in `src/units/rb.zig`; `rb-units-down`; with PostgreSQL
   `test/goal/databases.sh`.
-- **A unit with a file from before runs again from it**, one a generator made
-  from an init script too: whether a unit has a
-  file left, which files are its own, and whether an instance is a connection
-  are each asked in one function (`docs/rollback.md` -> Units, "Three
-  questions"; `rb-units-file`, `rb-accept-instance`, `try-units-file`; a real
-  reboot: `test/crash/reboot-units.sh`, mode `hand`).
+- **A unit with a file from before runs again from it**, also one a generator
+  made from an init script (`docs/rollback.md` -> Units, "Three questions";
+  `rb-units-file`, `rb-accept-instance`, `try-units-file`; a real reboot:
+  `test/crash/reboot-units.sh`, mode `hand`).
 - **A rollback does not remove what may be the last copy of application
   data**: a conflict (`lastCopies` in `src/rollback/plan.zig`;
   `docs/rollback.md` -> Conflicts; `rb-app-move`; with PostgreSQL
@@ -108,8 +109,8 @@ sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. The maintainer's review of F and G, and the size of step 10 (Questions).
-2. Then 10, 17, 18.
+1. 17, then the maintainer's review of H and 10.
+2. Then 18.
    Before each step the lines expected in `src/` are said, afterwards the
    lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after
    it, which also gets the runs with `CRASH_TO=1` and `CRASH_MAXCOPY`.
@@ -120,7 +121,6 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
-- Step 10: `blame` as described is about +485 lines in `src/` (limit +350).
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.

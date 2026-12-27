@@ -81,7 +81,7 @@ Rollback (`hostgraph rollback TX`):
 
 ### Coming next and later
 
-- Phase 3: `hostgraph try --confirm 5m -- CMD` rolls everything back if you don't confirm in time, including when your SSH connection is gone. It is in the source ([below](#try-rolled-back-unless-you-confirm)) and comes with the next release. `hostgraph blame /etc/nginx/nginx.conf` says which session and command changed the file.
+- Phase 3: `hostgraph try --confirm 5m -- CMD` rolls everything back if you don't confirm in time, including when your SSH connection is gone. `hostgraph blame /etc/nginx/nginx.conf` says which session and command changed the file. Both are in the source ([`try`](#try-rolled-back-unless-you-confirm), [`blame`](#blame-who-changed-this-file)) and come with the next release.
 - Preview (dry run) shows plan vs. reality, with config validators (`nginx -t`, `sshd -t`, ...).
 - The agents' MCP server offers `begin / exec / checkpoint / commit / rollback`.
 - Host-wide recording is `hostgraph record on`.
@@ -424,6 +424,39 @@ hostgraph: confirmed e47d5b (from ..., sshd-session pid 431428, newer than the l
 
 Everything else, limits included: [`try.md`](try.md).
 
+## `blame`: who changed this file
+
+**(next release)** `hostgraph blame PATH` lists every recorded change of one
+path, over all sessions and rollbacks, newest first. nginx installed in one
+session, its configuration edited in a second, the second rolled back:
+
+```console
+# hostgraph blame /etc/nginx/nginx.conf
+/etc/nginx/nginx.conf
+2026-12-27 06:25 UTC  ca576c  root  changed
+    rollback b06dff
+2026-12-27 06:25 UTC  b06dff  root  changed by sed
+    step 1: sed -i 's/worker_connections 768/worker_connections 65535/' /etc/nginx/nginx.conf
+2026-12-27 06:25 UTC  46cd6a  root  created by dpkg
+    step 1: apt-get install -y nginx
+now: as left by ca576c
+```
+
+(From hg-sandbox; older rows, of other sessions there, are left out.)
+
+The last line says whether the file is still as the newest of these left it.
+"not as left by" gives no reason: somebody changed it without hostgraph, with
+`rollback.sh`, or through another name of the same file (a hard link).
+
+- The name follows renames back, also of a directory above the file.
+- A kernel parameter is a path too: `hostgraph blame
+  /proc/sys/net/core/somaxconn` shows the values.
+- A change outside a session has a row when a session noticed it.
+- "no recorded change in 40 transactions" is said only when all 40 were read.
+  One that cannot be read is named, and the exit code is 1.
+
+What it cannot see: [`events.md`](events.md) → Derived views.
+
 ## Commands
 
 | Command | What it does |
@@ -436,6 +469,7 @@ Everything else, limits included: [`try.md`](try.md).
 | `hostgraph end` | Inside a shell session: end it (from any process in it) |
 | `hostgraph list [--json]` | Sessions and rollbacks, newest first |
 | `hostgraph show TX [--files] [--tree] [--all] [--json]` | What a session changed: a summary, with `--files` every path, with `--tree` by command. `TX` is the full id, the short id, a unique prefix, or, as for `rollback` and `confirm`, `last`: the newest session, never a rollback **(the summary, `--files` and `last`: next release)** |
+| `hostgraph blame PATH` | Who changed a file, a directory or a kernel parameter, over all sessions and rollbacks. Exit 1: not every transaction could be read **(next release)** |
 | `hostgraph rollback TX [--to N\|LABEL] [--dry-run] [-v] [--skip-conflicts \| --force] [--no-units] [--json]` | Put the host back. Exit 3: conflicts, nothing changed; 4: done with exceptions |
 | `hostgraph rollback TX --script` | Write `TX`'s `rollback.sh` again (e.g. for a session that crashed) |
 | `hostgraph recover [--install-unit]` | Finish interrupted rollbacks (run at boot by the boot units); install these units (and `try`'s) |
@@ -443,7 +477,7 @@ Everything else, limits included: [`try.md`](try.md).
 | `hostgraph --version` | Version, target and Zig version |
 
 `OPTIONS` of `begin`, `trace` and `try`: `--state-dir DIR` (default
-`/var/lib/hostgraph`; `list`, `show` and `rollback` take it too),
+`/var/lib/hostgraph`; `list`, `show`, `blame` and `rollback` take it too),
 `--max-copy-size N[K|M|G]` (default 256M; larger originals are recorded
 as not saved), `--fsync group|all`, `--fsync-interval MS`,
 `--risk-zone DIR|none` (default `/etc`), `--landlock` (experimental).

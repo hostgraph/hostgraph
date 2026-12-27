@@ -975,15 +975,18 @@ fn summaryPaths(out: *Out, m: *const Model, all: []const Change, shown: []const 
     try out.buf.appendSlice(a, o.buf.items);
 }
 
-/// Whether event `seq` was made by dpkg or what it ran (a maintainer script).
-fn underDpkg(m: *const Model, seq: u64) bool {
+fn eventAt(m: *const Model, seq: u64) ?*const model.Ev {
     const i = std.sort.lowerBound(model.Ev, m.events, seq, struct {
         fn order(x: u64, e: model.Ev) std.math.Order {
             return std.math.order(x, e.seq);
         }
     }.order);
-    if (i == m.events.len or m.events[i].seq != seq) return false;
-    for (m.events[i].chain) |n| if (std.mem.eql(u8, n, "dpkg")) return true;
+    return if (i < m.events.len and m.events[i].seq == seq) &m.events[i] else null;
+}
+
+/// Whether event `seq` was made by dpkg or what it ran (a maintainer script).
+fn underDpkg(m: *const Model, seq: u64) bool {
+    for ((eventAt(m, seq) orelse return false).chain) |n| if (std.mem.eql(u8, n, "dpkg")) return true;
     return false;
 }
 
@@ -1654,6 +1657,64 @@ pub fn showJson(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files
     return gpa.dupe(u8, buf.items);
 }
 
+// ---------------------------------------------------------------- blame
+
+/// `hostgraph blame PATH`: the net change per step that `show --tree` has, of
+/// one path, in every transaction (`add`, newest first).
+pub const Blame = struct {
+    a: std.mem.Allocator,
+    st: Style,
+    /// PATH, before each rename of it or of a directory above it: older.
+    name: []const u8,
+    rows: std.ArrayList(Line) = .empty,
+
+    pub const Line = struct { ms: i64, tx: []const u8, text: []const u8 };
+
+    fn row(b: *Blame, m: *const Model, e: *const model.Ev, what: []const u8, how: []const u8) !void {
+        const id = m.meta.txid[if (std.mem.findScalarLast(u8, m.meta.txid, '-')) |i| i + 1 else 0..];
+        try b.rows.append(b.a, .{ .ms = e.ms, .tx = try b.a.dupe(u8, m.meta.txid), .text = try std.fmt.allocPrint(b.a, "{s}  {s}  {s}\n    {s}\n", .{ try localTime(b.a, e.ts, b.st, false), try safe(b.a, id), what, how }) });
+    }
+
+    pub fn add(b: *Blame, m: *Model) !void {
+        const a = m.alloc();
+        // The value a step left is the one the next found, at last the end's.
+        var value = m.sysctl_finals.get(b.name);
+        // Steps interleave: their changes by event. (A rollback is one change.)
+        const Made = struct { seq: u64, c: Change, s: *const model.Step };
+        var made: std.ArrayList(Made) = .empty;
+        for (m.steps[0..if (m.isRollback()) @min(m.steps.len, 1) else m.steps.len]) |*s|
+            for (try model.changes(m, a, if (m.isRollback()) try model.allEvents(m, a) else s.events.items)) |c|
+                try made.append(a, .{ .seq = if (c.to orelse c.over == null) c.last_seq else c.rename_seq, .c = c, .s = s });
+        std.mem.sort(Made, made.items, {}, struct {
+            fn later(_: void, x: Made, y: Made) bool {
+                return x.seq > y.seq;
+            }
+        }.later);
+        for (made.items) |x| {
+            const c, const n = .{ x.c, b.name };
+            const to = c.to orelse c.over orelse "";
+            const above = to.len > 0 and (within(n, to) or within(n, c.path));
+            if (c.kind == .denied or !above and !std.mem.eql(u8, n, c.path) and !std.mem.eql(u8, n, c.to orelse "")) continue;
+            if (above and within(n, to) or std.mem.eql(u8, n, c.to orelse "")) b.name = try std.mem.concat(b.a, u8, &.{ c.path, n[to.len..] });
+            const e = eventAt(m, c.last_seq) orelse continue;
+            var what: std.ArrayList(u8) = .empty;
+            try what.print(a, "{s}  ", .{try listUser(a, m.meta.raw)});
+            if (c.sysctl_key != null) {
+                try what.print(a, "{s} {s} {s}", .{ try sysctlShow(a, c.sysctl_before orelse "?"), b.st.arrow(), try sysctlShow(a, value orelse "?") });
+                value = c.sysctl_before;
+            } else if (above or c.kind == .renamed) {
+                try what.print(a, "{s}renamed from {s} to {s}", .{ if (above) "its directory " else "", try safe(a, c.path), try safe(a, to) });
+            } else try what.appendSlice(a, @tagName(c.kind));
+            // (`by`: the client of the daemon that made an `external` change.)
+            if (!m.isRollback()) try what.print(a, " by {s}", .{try safe(a, if (e.chain.len > 0) e.chain[e.chain.len - 1] else Value.str(e.raw.get("by")) orelse "?")});
+            if (c.uncaptured) |r| try what.print(a, " (original not saved: {s})", .{try safe(a, r)});
+            try b.row(m, e, what.items, if (m.isRollback()) try safe(a, try rowCommand(a, m)) else try std.fmt.allocPrint(a, "step {d}: {s}", .{ x.s.n, try stepLabel(a, m, x.s) }));
+        }
+        for (m.outside) |x| if (std.mem.eql(u8, x.path, b.name))
+            try b.row(m, eventAt(m, x.seq) orelse continue, try std.fmt.allocPrint(a, "{s} outside the session", .{x.change}), try safe(a, x.reason));
+    }
+};
+
 // ----------------------------------------------------------------- list
 
 pub const Row = struct {
@@ -2053,6 +2114,35 @@ test "list" {
         \\a1b2c3  2026-12-09 11:15 CET  alice  shell finished      5      12  bash (shell)
         \\
     , l);
+}
+
+test "blame: a step's net change per row, the name before a rename" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = try testModel(a);
+    defer freeModel(m);
+    const t = std.testing;
+    var b = Blame{ .a = a, .st = .{ .utf8 = false }, .name = "/etc/demo/b.conf" };
+    try b.add(m);
+    var out: std.ArrayList(u8) = .empty;
+    for (b.rows.items) |r| try out.appendSlice(a, r.text);
+    try t.expectEqualStrings(
+        \\2026-12-09 10:15 UTC  a1b2c3  alice  renamed from /etc/demo/a.conf to /etc/demo/b.conf by mv
+        \\    step 3: mv /etc/demo/a.conf /etc/demo/b.conf
+        \\2026-12-09 10:15 UTC  a1b2c3  alice  changed by sed
+        \\    step 2: sed -i s/x/y/ /etc/demo/a.conf
+        \\2026-12-09 10:15 UTC  a1b2c3  alice  changed by bash
+        \\    step 1: echo x > /etc/demo/a.conf
+        \\
+    , out.items);
+    try t.expectEqualStrings("/etc/demo/a.conf", b.name);
+    // A temp name that is gone again, and what the guard refused: no change.
+    for ([_][]const u8{ "/etc/demo/sedAbc", "/var/lib/hostgraph/tx/x/events.jsonl", "/etc" }) |n| {
+        var c = Blame{ .a = a, .st = .{}, .name = n };
+        try c.add(m);
+        try t.expectEqual(@as(usize, 0), c.rows.items.len);
+    }
 }
 
 test "rollback transactions: actions, moves back, labels, the command never cut" {

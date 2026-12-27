@@ -160,6 +160,9 @@ pub const Change = struct {
     path: []const u8,
     /// renamed: the final name.
     to: ?[]const u8 = null,
+    /// removed: by a rename over this name, which existed and is there.
+    over: ?[]const u8 = null,
+    rename_seq: u64 = 0, // `to`, `over`: the event
     kind: Kind,
     first_seq: u64,
     /// Last event on the path (renamed: on the final name) in the scope.
@@ -417,6 +420,8 @@ fn replay(m: *Model) !void {
         if (e.op != .denied) switch (e.eff) {
             .create, .mkdir, .link, .symlink, .write, .truncate, .chmod, .chown, .setxattr, .setattr, .utimes, .sysctl => e.post = true,
             .unlink, .rmdir => e.post = false,
+            // (Made or removed outside the session: what its next event finds.)
+            .external => e.post = if (e.op == .external) !std.mem.eql(u8, Value.str(e.raw.get("change")) orelse "", "removed") else e.pre,
             .rename => {
                 if (Value.boolean(e.raw.get("exchange"))) {
                     e.post = e.to_pre;
@@ -607,6 +612,8 @@ const Agg = struct {
     created_by: ?Op = null,
     created_raw: ?Value = null,
     rename_to: ?[]const u8 = null,
+    rename_seq: u64 = 0,
+    over: ?[]const u8 = null,
     mode_to: ?i64 = null,
     uid_to: ?i64 = null,
     gid_to: ?i64 = null,
@@ -628,6 +635,7 @@ pub fn changes(m: *const Model, a: std.mem.Allocator, idxs: []const u32) ![]Chan
             .exec, .checkpoint, .step, .step_end, .unknown, .identity, .held, .final => continue,
             else => {},
         }
+        if (e.op == .external and e.eff == .external) continue; // not the session's
         const p = e.path orelse continue;
         const ag = try touch(&aggs, a, p, e.seq, e.pre, e.post, e.pid);
         if (e.op == .denied) {
@@ -682,6 +690,7 @@ pub fn changes(m: *const Model, a: std.mem.Allocator, idxs: []const u32) ![]Chan
                 const t = e.to orelse continue;
                 const exchange = Value.boolean(e.raw.get("exchange"));
                 if (!exchange) ag.rename_to = t;
+                ag.rename_seq = e.seq;
                 const tg = try touch(&aggs, a, t, e.seq, e.to_pre, e.to_post, e.pid);
                 tg.any_real = true;
                 tg.mutated = true;
@@ -731,7 +740,7 @@ pub fn changes(m: *const Model, a: std.mem.Allocator, idxs: []const u32) ![]Chan
                 g.xattr = g.xattr or tg.xattr;
                 if (tg.uncaptured) |u| g.uncaptured = u;
                 tg.hidden = true;
-            }
+            } else if (tg.kind == .changed) g.over = t;
             break;
         }
     }
@@ -741,6 +750,8 @@ pub fn changes(m: *const Model, a: std.mem.Allocator, idxs: []const u32) ![]Chan
         try out.append(a, .{
             .path = g.path,
             .to = if (k == .renamed) g.rename_to else null,
+            .over = g.over,
+            .rename_seq = g.rename_seq,
             .kind = k,
             .first_seq = g.first_seq,
             .last_seq = g.last_seq,
@@ -955,6 +966,25 @@ test "replay and net changes" {
     // Original of a path touched first with `prior` elsewhere.
     try t.expect(m.original("/etc/demo/a.conf").?.before == .object);
     try t.expect(m.original("/etc/demo/b.conf").?.before == .null);
+}
+
+test "made and removed outside the session: what its next event finds" {
+    const t = std.testing;
+    const log =
+        \\{"v":1,"seq":0,"ts":"","step":0,"pid":1,"chain":[],"op":"external","path":"/a","for":"create","change":"created","attributed":false,"before":null}
+        \\{"v":1,"seq":1,"ts":"","step":1,"pid":2,"chain":["sh"],"op":"write","path":"/a","prior":0}
+        \\{"v":1,"seq":2,"ts":"","step":0,"pid":1,"chain":[],"op":"external","path":"/b","for":"unlink","change":"removed","attributed":false,"before":{"kind":"file"}}
+        \\{"v":1,"seq":3,"ts":"","step":1,"pid":2,"chain":["sh"],"op":"create","path":"/b","prior":2}
+        \\{"v":1,"seq":4,"ts":"","step":0,"pid":1,"chain":[],"op":"external","path":"/c","for":"create","change":"created","attributed":false,"before":null}
+        \\
+    ;
+    const m = try load(t.allocator, testing_meta, log);
+    defer t.allocator.destroy(m);
+    defer m.deinit();
+    const cs = try changes(m, m.alloc(), try allEvents(m, m.alloc()));
+    try t.expectEqual(@as(usize, 2), cs.len);
+    try t.expectEqual(Kind.changed, cs[0].kind);
+    try t.expectEqual(Kind.created, cs[1].kind);
 }
 
 test isDaemonClient {

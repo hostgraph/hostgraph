@@ -1,4 +1,4 @@
-//! `hostgraph list` and `hostgraph show`: read meta.json and events.jsonl of
+//! `hostgraph list`, `show` and `blame`: read meta.json and events.jsonl of
 //! transactions (and, for line counts, undo blobs and the current files).
 //! They read nothing else of the supervisor and work on a running or
 //! crashed transaction (the log is a prefix).
@@ -13,11 +13,14 @@ const diff = @import("../view/diff.zig");
 const tz = @import("../view/tz.zig");
 const systemd = @import("../units/systemd.zig");
 const rbmodel = @import("../rollback/model.zig");
+const live = @import("../rollback/live.zig");
+const sysctl = @import("../sysctl/sysctl.zig");
 
 pub const usage_view =
     \\  hostgraph list [--state-dir DIR] [--json]
     \\  hostgraph show TX [--state-dir DIR] [--files] [--tree] [--all] [--json]
     \\                                 TX: full txid, short id, a unique prefix, or 'last'
+    \\  hostgraph blame PATH [--state-dir DIR]   who changed PATH, newest first
     \\
 ;
 
@@ -708,6 +711,78 @@ pub fn show(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
     sys.writeAll(1, out) catch {};
     sys.writeAll(1, after.items) catch {};
     return 0;
+}
+
+/// A path as the log has it: its directory resolved as far as it exists, its
+/// last name (`last`) not followed.
+fn loggedPath(a: std.mem.Allocator, p: []const u8, last: bool) ![]const u8 {
+    const name = std.fs.path.basename(p);
+    const dots = name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..");
+    if (!last or dots) if (sys.open(try a.dupeSentinel(u8, p, 0), sys.O_PATH | sys.O_DIRECTORY | sys.O_CLOEXEC, 0)) |fd| {
+        defer sys.close(fd);
+        return a.dupe(u8, try sys.readlinkat(sys.AT_FDCWD, try std.fmt.allocPrintSentinel(a, "/proc/self/fd/{d}", .{fd}, 0), try a.alloc(u8, 4096)));
+    } else |e| if (std.fs.path.dirname(p) == null and dots) return e;
+    return std.fs.path.resolveAlloc(a, &.{ try loggedPath(a, std.fs.path.dirname(p) orelse ".", false), name });
+}
+
+/// Is `path` as the transaction left it? An error: not known.
+fn asLeft(a: std.mem.Allocator, m: *const model.Model, path: []const u8) !bool {
+    const f = for (m.events) |*e| {
+        if (e.op == .final and std.mem.eql(u8, e.path orelse "", path) and e.raw.get("reason") == null) break e.raw;
+    } else return error.NoEndState;
+    if (sysctl.relOf(path)) |rel| if (Value.str(f.get("value"))) |v| return sysctl.same(v, sysctl.readRel(a, rel) orelse return error.Unreadable);
+    const rec = f.get("state") orelse .null;
+    const hashed = rec.get("sha256") != null;
+    var h = try live.Host.init(a, if (hashed) std.math.maxInt(u64) else 0);
+    const st = h.lookup(path, true) catch |e| return if (e == error.Symlink) false else e;
+    return if (st) |*x| rec.isObject() and live.differs(a, x, rec, x.kind == .file and !hashed) == null else !rec.isObject();
+}
+
+/// THE INVARIANT: "no recorded change" only when every transaction was read.
+pub fn blame(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) u8 {
+    const o = parse(args, true) orelse Opts{};
+    const arg = o.tx orelse "";
+    if (arg.len == 0 or o.json or o.tree or o.all or o.files) return fail(2, "usage:\n" ++ usage_view, .{});
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = loggedPath(a, arg, true) catch return fail(1, "cannot resolve {s} (errno {d})", .{ arg, sys.last_errno });
+    const ids = txids(a, o.state_dir) catch return fail(1, "cannot read {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
+    var b = render.Blame{ .a = a, .name = path, .st = style(a, envp, false) };
+    var bad: usize = 0;
+    for (ids) |id| {
+        const m = loadTx(gpa, o.state_dir, id) catch {
+            sys.stderrPrint("hostgraph: cannot read transaction {s}: {s}\n", .{ id, if (unread.len > 0) unread else "out of memory" });
+            bad += 1;
+            continue;
+        };
+        defer freeTx(gpa, m);
+        // (An incomplete last line is damage only in a log that has ended.)
+        const damaged = m.bad_lines > 0 or m.partial_tail and std.mem.eql(u8, m.meta.status, "finished");
+        const log = std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ o.state_dir, id }) catch return 1;
+        const why = if (damaged) "damaged lines in events.jsonl" else if (m.meta.raw.get("txid") == null or !own.exists(log)) "a file of it is missing" else "";
+        if (why.len > 0) sys.stderrPrint("hostgraph: transaction {s}: {s}\n", .{ id, why });
+        bad += @intFromBool(why.len > 0);
+        b.add(m) catch return fail(1, "out of memory", .{});
+    }
+    // Sessions overlap: by the time of the change.
+    std.mem.sort(render.Blame.Line, b.rows.items, {}, struct {
+        fn newer(_: void, x: render.Blame.Line, y: render.Blame.Line) bool {
+            return x.ms > y.ms;
+        }
+    }.newer);
+    var out: std.ArrayList(u8) = .empty;
+    out.print(a, "{s}\n", .{render.safe(a, path) catch return 1}) catch return 1;
+    for (b.rows.items) |r| out.appendSlice(a, r.text) catch return 1;
+    if (b.rows.items.len > 0) {
+        const m = loadTx(gpa, o.state_dir, b.rows.items[0].tx) catch return fail(1, "cannot read {s}", .{unread});
+        defer freeTx(gpa, m);
+        const how = if (asLeft(a, m, path)) |same| if (same) "as left by" else "not as left by" else |e| if (e == error.NoEndState) "not compared, no end state in" else "not compared, it cannot be read; last changed by";
+        out.print(a, "now: {s} {s}\n", .{ how, shortOf(m.meta.txid) }) catch return 1;
+    } else if (bad == 0) out.print(a, "no recorded change in {d} transaction{s}\n", .{ ids.len, if (ids.len == 1) "" else "s" }) catch return 1;
+    if (bad > 0) out.print(a, "not everything was read: {d} of {d} transactions (above) could not be, or not whole\n", .{ bad, ids.len }) catch return 1;
+    sys.writeAll(1, out.items) catch {};
+    return @intFromBool(bad > 0);
 }
 
 test resolve {

@@ -174,21 +174,26 @@ locked-out machine from the provider's panel.
 
 ### 3b
 
+Real output (hg-sandbox; nginx installed in one session, edited in a second,
+that one rolled back; older rows left out):
+
 ```
 # hostgraph blame /etc/nginx/nginx.conf
-/etc/nginx/nginx.conf  now: sha256 9c1e…, 1481 bytes, changed 2027-01-11 12:02:17 CET
-2027-01-11 12:02:17  f00d12  step 3  sed -i 's/worker_connections 768/4096/' nginx.conf   (sed, by bash)  modified
-2027-01-11 11:15:02  a1b2c3  step 1  apt-get install -y nginx   (dpkg, by apt-get)  created (as nginx.conf.dpkg-new, renamed)
-                     a1b2c3  confirmed 11:17:12
-now: as f00d12 left it
+/etc/nginx/nginx.conf
+2026-12-27 06:25 UTC  ca576c  root  changed
+    rollback b06dff
+2026-12-27 06:25 UTC  b06dff  root  changed by sed
+    step 1: sed -i 's/worker_connections 768/worker_connections 65535/' /etc/nginx/nginx.conf
+2026-12-27 06:25 UTC  46cd6a  root  created by dpkg
+    step 1: apt-get install -y nginx
+now: as left by ca576c
 ```
 
-The newest first: the transaction, step, typed line or command, the
-process that did it, what it did and under which name. Then whether the
-live file is as the last transaction left it, and if not, that it was
-changed since, by no recorded session (ctime). Changes made outside the
-session but noticed by its risk zone are named too ("changed outside
-f00d12 during step 2, attributed to `systemctl enable`").
+Newest first, one row per step that changed the path: when, the transaction,
+the person, what happened and by which process; then the typed line or the
+command, or for a rollback what it rolled back. The last line compares the file
+now with what the newest of them left. Changes outside a session that its risk
+zone noticed have a row with the reason.
 
 `hostgraph show last` is the newest session; `show` starts with a
 summary that fits a 24-row terminal, the prompt included (D22). Real output
@@ -1454,36 +1459,38 @@ before). Not chosen: a closed socket as a loss signal, which would cover only
 alone, nohup and the command's signals, `try-expire` nohup with `try`.
 Numbers: `docs/notes.md` -> A closed connection under sudo.
 
-### 10. `hostgraph blame` (D21, approved)
+### 10. `hostgraph blame` (D21, approved; made smaller by the maintainer)
 
 ```
-hostgraph blame PATH [--all] [--json] [--state-dir DIR]
-hostgraph blame --sysctl KEY
+hostgraph blame PATH [--state-dir DIR]
 ```
 
-- It reads every transaction's `events.jsonl`, `meta.json` and (for
-  `try`) `try.jsonl`. No index and no database. A byte prefilter skips
-  lines that cannot name the path, then the matching transactions are
-  replayed with the rollback model (`src/rollback/model.zig`).
-- It follows the object, not the path: a rename into or out of PATH
-  names the earlier name ("as nginx.conf.dpkg-new"). A rollback that put
-  back an original is listed as one ("put back by rollback 7a8b9c of
-  a1b2c3").
-- Every kind of event on the path: changes, `external` (with its
-  attribution or reason), record-only, `uncaptured` (with the reason).
-- The last line compares the live path with the newest `final`:
-  unchanged since that transaction, or changed after it by no recorded
-  session (its ctime).
-- `--sysctl KEY` does the same for a kernel parameter: the transactions
-  whose `sysctl` events wrote it and whose snapshots saw it change.
-- Pure code in `src/view/blame.zig` with unit tests; `--json` as `show`.
+It is `show`, asked about one file: the net change per step that `show --tree`
+computes (`changes` in `src/view/model.zig`), over all transactions. As built
+(`docs/events.md` -> Derived views, `blame`):
 
-Measure the scan on a state dir with 500 transactions (the e2e suite
-twice plus apt runs). Target: under 1 s warm. An index (a derived cache,
-deletable) only if that fails, and only after asking.
+- Every transaction is read, newest first, and freed; no filter before it.
+- The name follows a rename back to the older name, also one of a directory
+  above it. A rollback is one change.
+- A kernel parameter is a path: `blame /proc/sys/net/core/somaxconn`.
+- The last line says "as left by", "not as left by" or "not compared", and no
+  reason: it knows none (a write through a hard link is recorded under the
+  other name).
+- **The invariant**: "no recorded change" is said only when every transaction
+  was read, with their number. What cannot be read is named, exit 1.
 
-Scenario `blame`: create, edit, rename, a rollback, a chain, an outside
-change, a record-only path, a sysctl key.
+Cut, because the simplest form answers the question (the first design was
+estimated at 485 lines in `src/`, this one is 150):
+
+| Cut | Why |
+|---|---|
+| a replay with the rollback model | `show`'s net changes are enough |
+| the byte prefilter and its test hook, an index | as fast as `list` without: `docs/notes.md` -> The scan of `blame` |
+| `--sysctl KEY` | the path does it |
+| `--json`, `--all` | nobody needs them yet |
+| `try.jsonl` | `list` says confirmed or expired |
+
+Scenario `blame`.
 
 ### 11. `show` for people (the demo's list; D22, approved)
 
@@ -1503,8 +1510,8 @@ change, a record-only path, a sysctl key.
   every key) are counted, not listed ("17 keys written with their
   current value"); `--all` lists them. Rollback is unchanged (it
   already writes only keys whose value differs).
-- **`last`**: wherever a TX is accepted (`show`, `rollback`, `confirm`,
-  `blame`'s filters), `last` is the newest session (never a rollback
+- **`last`**: wherever a TX is accepted (`show`, `rollback`, `confirm`),
+  `last` is the newest session (never a rollback
   transaction). The rollback's header already names the full id it
   resolved to.
 
@@ -1669,8 +1676,9 @@ and `test/remote.sh` takes a given binary instead of building one.
 - `test/remote.sh all` passes on all four targets with clean leak checks,
   including every scenario of 3a and 3b.
 - The short crash test passes on all four targets, with the `try` cases.
-- `blame` meets its target on the 500-transaction state dir, or the
-  measurements and a proposal are in `docs/notes.md`.
+- `blame` answers from every transaction, or says what it could not read; its
+  time on a state dir with hundreds of transactions is in `docs/notes.md`
+  (over 1 s warm: reported, nothing changed).
 - The demo's nginx session's `show` fits 24 rows; the README's outputs
   are real.
 - Docs as in step 18; HANDOFF rewritten.
@@ -1690,8 +1698,8 @@ src/linux/sockdiag.zig   NETLINK_SOCK_DIAG: listening sockets, a socket's peer a
 src/rollback/unattended.zig  D17 policy over a plan (pure, unit-tested)
 src/rollback/leftover.zig    stop the session's leftover processes (signal, cgroup.kill)
 src/pathclass.zig        + the access table, + /var/lib/hostgraph (spike 1d)
-src/view/blame.zig       pure: transactions -> a path's history
-src/cmd/blame.zig        blame: read transactions, prefilter, render
+src/view/render.zig      + `Blame`: a path's rows from one transaction after the other
+src/cmd/view.zig         + `blame`: PATH as the log has it, every transaction read, the file now
 test/spike/              step 1's spikes (sshd-silent, boot-rollback, run-netns, own-paths)
 ```
 
@@ -1716,9 +1724,11 @@ decisions by number.
   `meta.json` summary; `events.jsonl` stays closed at the session end.
 - **D20. Leftover processes** are stopped by rollback by default, and
   listed in the plan and the dry run: SIGTERM, 10 s, `cgroup.kill`.
-- **D21. `blame`**: paths and sysctl keys, following objects through
-  renames and rollbacks, a full scan with a byte prefilter, no index
-  unless measured and asked.
+- **D21. `blame`**: `show`'s net change per step for one path, over every
+  transaction, following renames; a kernel parameter by its path. A full scan,
+  no prefilter, no index. Changed by the maintainer at step 10: the first
+  version also had `--sysctl`, `--json`, `--all`, a prefilter and a replay with
+  the rollback model.
 - **D22. `show`**: the summary is the default, `--files` gives the full
   list, no-op sysctl writes are counted. `last` means the newest
   session.

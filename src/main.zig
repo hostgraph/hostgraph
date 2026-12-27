@@ -77,6 +77,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (std.mem.eql(u8, cmd, "_crypttab")) return @import("cmd/rollback.zig").crypttabMain(gpa, rest);
     if (std.mem.eql(u8, cmd, "list")) return view.list(gpa, rest, envp);
     if (std.mem.eql(u8, cmd, "show")) return view.show(gpa, rest, envp);
+    if (std.mem.eql(u8, cmd, "blame")) return view.blame(gpa, rest, envp);
     if (std.mem.eql(u8, cmd, "rollback")) return rollback.main(gpa, rest, envp);
     if (std.mem.eql(u8, cmd, "recover")) {
         // `recover --armed`: try's backstop (hostgraph-try.service).

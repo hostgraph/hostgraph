@@ -5460,6 +5460,34 @@ had loaded before the session does (`LoadState` in `systemd-before.txt`).
 `rb-units`, `rb-units-down`, `rb-units-failed`, `rb-accept-instance`,
 `try-units-file`, `rb-unattended` and `rb-reboot-state`, leak checks clean.
 
+### The scan of `blame` (phase 3b)
+
+hg-sandbox, a release build, warm, six runs each (within 3 %):
+
+| State dir | `blame PATH` | `list` |
+|---|---|---|
+| its own: 60 transactions, 178 MB of logs | 1.3 s | 1.4 s |
+| 480 transactions, 266 MB (copies of the smaller ones added) | 1.9 s | 2.0 s |
+| the same, page cache dropped | 3.8 s | not measured |
+
+So 5 to 7 ms per MB of logs, hardly by their number, and the path makes no
+difference. Peak memory 111 MB: one transaction at a time. The maintainer
+measured 0.75 s for 477 transactions with 137 MB. On these larger logs it is
+over the 1 s asked for; nothing was changed. Parsing every line is the cost, as in `list`.
+
+What its first runs showed:
+
+- Steps interleave: `sh -c 'mv a b; echo x >> b/f'` is step 0 (the shell's
+  write) around step 1 (`mv`). The changes have to be followed back by event,
+  not step by step, or the write after the rename is lost.
+- `show` called a file "created" by the session when somebody outside it had
+  made it just before the session wrote it (two sessions at once). Fixed: an
+  `external` event says what the next event finds.
+- The log has a kernel parameter's value before the session's first write and
+  at its end, not between two writes.
+- A file whose directory was renamed after its last change has no `final` event
+  (Known gaps): "not compared".
+
 ### Open design question: state directories without a list (after v0.2.0)
 
 The `app-data` list knows only the programs somebody put in it. A rule

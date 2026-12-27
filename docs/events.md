@@ -1363,7 +1363,7 @@ rollbacks of other transactions (`rename` events with `to_id`, and the
 temp's `identity`, or the rename's `id` in older logs) to follow an
 object that a rollback replaced with a restored copy.
 
-## Derived views (`hostgraph show --json`, `hostgraph list --json`)
+## Derived views (`hostgraph show --json`, `hostgraph list --json`, `blame`)
 
 Computed from `meta.json`, `events.jsonl`, the undo blobs and the current
 files; not part of the log and not a stable contract yet (phase 1). Strings
@@ -1451,3 +1451,34 @@ In a rollback transaction's log a move back is a `rename` without a
 `before` (no state is saved for a move): a `rename`'s source with no
 earlier event and no `prior` counts as existing, so the move is one
 `renamed` change (`show`: "moved back").
+
+**`blame PATH`** is text only. Every transaction is read, newest first; per step
+(a rollback: once, whatever steps it undid) the net change as above whose path
+or new name is PATH is a row: the time and the process (`chain`; for an
+attributed `external` event its `by`) of its `last_seq`, the person as in
+`list`, and the step's label. A rename of PATH, or of a directory above it, is a
+row too, and what is older is looked for under the older name. The row of a
+kernel parameter has the value before it and after it: known are the one before
+the session's first write (`value_before`) and the one at its end (`final`);
+`?` is one between two writes of the same session. An `external` event that is not attributed is
+"outside the session", with its reason; its time is when it was found. A denied
+call is no change. Rows are sorted by the time of the change: sessions overlap.
+PATH is taken as the log has paths: its directory resolved as far as it
+exists, its last name not followed.
+
+The last line compares the path now with its `final` event in the transaction of
+the newest row, by the function that judges conflicts (`differs` in
+`src/rollback/live.zig`): type, mode, owner, content (without a hash: size and
+mtime), xattrs, flags. Without that event (the session runs or crashed, or
+another name was recorded, as for a file in a renamed directory) it is not
+compared. Limits:
+
+- A write through another name of the file (a hard link) is recorded under
+  that name: no row, "not as left by".
+- `rollback.sh` writes no events: what it put back has no row, "not as left by".
+- A file opened for writing and not changed counts as changed, as in `show`.
+- Of two sessions that ran at once, one renames PATH: what the other did to the
+  other name after or before that may be missing. The rename has its row; ask
+  for that name.
+- Two directories exchanged with each other (`RENAME_EXCHANGE`) are not
+  followed.

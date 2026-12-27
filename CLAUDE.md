@@ -519,7 +519,7 @@ src/
   cmd/supervise.zig     # `trace` and `begin`: options, nested-session refusal, shell choice
   cmd/client.zig        # `checkpoint`, `end`, `_step` (bash hooks): talk to the supervisor
   cmd/confirm.zig       # `confirm`: the login's rules (D15), the old shell, the checks, the decision
-  cmd/view.zig          # `list`, `show`: find transactions, read files, terminal width and locale
+  cmd/view.zig          # `list`, `show`, `blame`: find transactions, read files, terminal width and locale
   cmd/rollback.zig      # `rollback`: refusals, lock, dry run, the rollback transaction, report;
                         #   resume, pending markers, `recover`, the boot unit; `--to` and chains
                         #   (incl. the state a rollback.sh-finished rollback left, rebuilt from its plan)
@@ -944,6 +944,7 @@ hostgraph try --confirm DUR [trace options] [--idle DUR] [--max-duration DUR] [-
 hostgraph confirm [TX] [--wait|--end] [--from-any]   # from a new SSH login: keep what a `try` changed; exit 2: refused
 hostgraph list [--json]          # transactions, newest first (--state-dir DIR, default /var/lib/hostgraph)
 hostgraph show TX [--files] [--tree] [--all] [--json]   # a summary; --files: every path; TX: full txid, short id, a unique prefix, or `last` (the newest session)
+hostgraph blame PATH             # who changed PATH: `show`'s net change per step over all transactions; exit 1: not all could be read
 hostgraph rollback TX [--to N|LABEL] [--dry-run] [-v] [--skip-conflicts|--force] [--no-units] [--json]   # exit 3: conflicts, nothing changed (leftover processes stopped only if the conflict showed after their stop); 4: with exceptions
 hostgraph rollback TX --script   # (re)write TX's rollback.sh and rollback-to-N.sh, e.g. for a crashed session
 hostgraph rollback TX --unattended expired|check-failed|boot [--dry-run] [--json]   # what the watcher and boot unit run (D17): access objects forced, not for people; exit 5: deferred (another rollback running), retried
