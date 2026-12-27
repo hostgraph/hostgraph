@@ -1439,9 +1439,11 @@ saved, application data and the counts per class and top directory each have
 their row, and what is cut has its count and the option that lists it. The
 units are those a rollback of the session would act on (`systemd.plan`, from
 the two snapshots); a crashed or running session has no end snapshot, and the
-row says so. The paths come last: what a rollback cannot put back, then
-`system` paths that existed before, then new ones, 10 of them, fewer (never
-under 3) when the rest needs the rows of a 24-row terminal. A kernel
+row says so. The paths come last, those first that no other row explains: what
+a rollback cannot put back, then `system` paths whose last event was not made
+under dpkg (its `chain`), then those dpkg left (the row `packages`), each with
+the paths that existed before first; 10 of them, fewer (never under 3) when
+the rest needs the rows of a 24-row terminal. A kernel
 parameter written with the value it had is counted, here and with `--files`;
 `--all` and `--tree` list it.
 

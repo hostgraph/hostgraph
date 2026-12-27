@@ -1,10 +1,11 @@
 # `show` for people (docs/events.md -> Derived views): a real session that
 # installs nginx, sets kernel parameters, and breaks nginx with a typo. Its
 # summary fits a 24-row, 80-column terminal, the prompt after it included;
-# it has the header and the last line; what it does not list is counted, and
-# the counts are those of the log. One count of originals in the session's
-# end line, `show`, `show --files` and --json, with files and kernel
-# parameters in one session. The same after its rollback, by `last`.
+# it has the header and the last line; its list names what the person changed
+# (nginx.conf, the sysctl.d file) before what dpkg left; what it does not list
+# is counted, and the counts are those of the log. One count of originals in
+# the session's end line, `show`, `show --files` and --json, with files and
+# kernel parameters in one session. The same after its rollback, by `last`.
 # Installs nginx on the machine and takes it away with `rollback last`.
 source "$E2E/lib.sh"
 setup show-nginx
@@ -98,6 +99,17 @@ assert sum(int(x) for x in re.findall(r"(\d+) in /", m.group(3))) == len(sysp), 
 for c in {p["class"] for p in j["paths"]} - {"system", "app-data"}:
     k = sum(p["class"] == c for p in j["paths"])
     assert re.search(rf"(?m)^others .*\b{c} {k}\b", flat), (c, k)
+# The list has what a person typed, before what the row "packages" explains.
+listed = [l.split()[1] for l in lines if re.match(r"  \S  /", l)]
+print("listed:", listed)
+typed = ["/etc/nginx/nginx.conf", "/etc/sysctl.d/99-hgt-nginx.conf"]
+assert set(typed) <= set(listed), listed
+last_ev = {}
+for e in ev:
+    if e["op"] not in ("exec", "identity", "final", "held"):
+        last_ev[e.get("path")] = last_ev[e.get("to")] = e
+dpkg = ["dpkg" in last_ev[p]["chain"] for p in listed]
+assert dpkg == sorted(dpkg), list(zip(listed, dpkg))
 full = show(TX, "--files")
 assert "/etc/nginx/nginx.conf" in full and "/proc/sys/net/core/somaxconn" in full, full
 PY

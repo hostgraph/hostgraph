@@ -4,10 +4,12 @@
 
 Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
 -> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. 9a, 12, 12a, 16a, 16b, 11 and
-the fixes A to E of what blocked v0.2.0 are accepted. The unit files (F) wait
-for the maintainer's review. 10 is not begun.
+the fixes A to E of what blocked v0.2.0 are accepted. The unit files (F) and
+the order of the paths in `show` (G) wait for the maintainer's review. 10
+(`blame`) has an estimate, over its limit of 350 lines, and no code.
 Part 3a (`try`, `confirm`, health checks) is closed, with its proofs there.
-v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: never add one or push.
+v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no
+remote: never add one or push.
 
 ## Works
 
@@ -16,6 +18,7 @@ v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: 
   hooks only in `-Dtest-hooks` builds (`src/testhooks.zig`).
 - **`show` is a summary** on one 24-row screen that counts what it does not
   list, each with the option that lists it; `--files` is the list of before.
+  Its paths: what the person changed before what dpkg left (`summaryPaths`).
   One count of originals (`originalsSaved` in `src/view/model.zig`). `last` is
   the newest session wherever a TX is named (`resolve` in `src/cmd/view.zig`)
   (`docs/events.md` -> Derived views; `show-summary`, `show-nginx`).
@@ -26,11 +29,9 @@ v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: 
   of trying (`rb-unread`, `rb-end-unread`); of Hostgraph's own files only
   `ENOENT` is absent (`src/own.zig`; table in `docs/notes.md`; `try-unread-*`).
 - **The session's end is one file per session**, `end_state`
-  (`src/rollback/endstate.zig`, `script.sh`; `docs/rollback.md` -> The
-  session's end).
+  (`src/rollback/endstate.zig`; `docs/rollback.md` -> The session's end).
 - A rollback goes on from an incomplete one straight to its target
-  (`src/rollback/from.zig`, `from.jsonl`; `docs/rollback.md` -> Chains;
-  `rb-incomplete`, `rb-incomplete-sh`).
+  (`docs/rollback.md` -> Chains; `rb-incomplete`, `rb-incomplete-sh`).
 - **A closed connection ends the session also through sudo** (sudo-rs and sudo
   1.9): the supervisor passes a SIGHUP on to the session's root and finishes
   its record. The command has hostgraph's own signal dispositions and mask, so
@@ -38,18 +39,15 @@ v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: 
 - **The network of a crashed session goes back**; what is not known is a
   conflict (`docs/rollback.md` -> Network; `rb-net-crashed`). One function
   (`leaves` in `src/cmd/rollback.zig`) decides exit 4.
-- **The dry run names the restarts** (`restartCandidates` in
-  `src/units/rb.zig`; `same_restarts` in `test/e2e/lib.sh`).
+- **The dry run names the restarts** (`restartCandidates`; `same_restarts`).
 - **A service the session broke is up again after the rollback**, in any boot
   (`docs/rollback.md` -> Units, items 7 and 9; `rb-units-failed`,
   `rb-units-wants`; a real reboot: `test/crash/reboot-units.sh`, mode `hand`).
 - **A database the session installed keeps its data** (`docs/path-classes.md`;
   `rb-app-data`; with PostgreSQL and MariaDB `test/goal/databases.sh`).
-- **Files go only when their service is down**: an instance is stopped with
-  its template (not a socket's connection), what starts others first, and
-  "down" is inactive or failed without a start queued (`isDown` in
-  `src/units/rb.zig`; `rb-units-down`; with PostgreSQL
-  `test/goal/databases.sh`).
+- **Files go only when their service is down** (inactive or failed, no start
+  queued): `isDown` in `src/units/rb.zig`; `rb-units-down`; with PostgreSQL
+  `test/goal/databases.sh`.
 - **A unit with a file from before runs again from it**: whether a unit has a
   file left, which files are its own, and whether an instance is a connection
   are each asked in one function (`docs/rollback.md` -> Units, "Three
@@ -64,7 +62,7 @@ v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: 
   resets `test/crash/reset-session.sh`).
 - **Verified on all four targets**, leak checks clean, each step with the
   scenarios it touches: 12a 94 and the short crash test on hg-deb13, 12's last
-  fix 44, 16a 36, 16b 52, E 65, 11 51, F (unit files) 48. The others and the
+  fix 44, 16a 36, 16b 52, E 65, 11 51, F (unit files) 48, G `show-*`. The others and the
   full crash test have not run with the present `src/` (step 17); the whole
   matrix ran before step 9a.
 - **The 3a Goal over a real SSH connection, on all four targets** (before
@@ -110,8 +108,8 @@ sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. The maintainer's review of the unit files (F).
-2. Then the list in `show` (G), 10, 17, 18.
+1. The maintainer's review of F and G, and the size of step 10 (Questions).
+2. Then 10, 17, 18.
    Before each step the lines expected in `src/` are said, afterwards the
    lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after
    it, which also gets the runs with `CRASH_TO=1` and `CRASH_MAXCOPY`.
@@ -122,6 +120,7 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
+- Step 10: `blame` as described is about +485 lines in `src/` (limit +350).
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.

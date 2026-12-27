@@ -196,29 +196,29 @@ summary that fits a 24-row terminal, the prompt included (D22). Real output
 
 ```
 # hostgraph show last
-session  20261226T180248.813Z-2912ee  shell, finished (exit), status 1
+session  20261227T035346.641Z-2c2323  shell, finished (exit), status 1
 user     root
 host     ..., Ubuntu 26.04.1 LTS, kernel 7.0.0-38-generic
 command  bash --rcfile …/shellrc -i
-started  2026-12-26 18:02:48 UTC, ran 7.6s
-changes  167 paths in 5 steps, 44 originals saved, 1 checkpoint
+started  2026-12-27 03:53:46 UTC, ran 5.9s
+changes  166 paths in 5 steps, 44 originals saved, 1 checkpoint
 packages 2 installed (nginx 1.28.3-2ubuntu1.16, nginx-common 1.28.3-2ubuntu1.16)
 units    nginx.service failed enabled
-         1 other changed, not by the session (--all)
 sysctl   kernel.core_pattern "|/usr/share/ap…s -c%c -d%d -P%P -u%u -..." → core,
          net.core.somaxconn 4096 → 65535
          32 keys written with their current value (--all)
   M  /var/lib/update-notifier/updates-available  +2 -1 lines
-  +  /etc/default/nginx  new, 10 lines
-  +  /etc/init.d/nginx  new, 196 lines
-  +  /etc/logrotate.d/nginx  new, 18 lines
-  +  /etc/nginx  new
-  +  /etc/nginx/conf.d  new
-  +  /etc/nginx/fastcgi.conf  new, 27 lines
+  +  /etc/nginx/nginx.conf  new, 84 lines
+  +  /etc/sysctl.d/99-tuning.conf  new, 1 line
+  +  /var/lib/nginx/body  new dir
+  +  /var/lib/nginx/fastcgi  new dir
+  +  /var/lib/nginx/proxy  new dir
+  +  /var/lib/nginx/scgi  new dir
+  +  /var/lib/nginx/uwsgi  new dir
 files    63 new, 2 changed: 34 in /etc, 22 in /usr, 9 in /var
-others   dpkg-db 25 in /var, log 5 in /var, runtime 6 (3 in /var; 3 in /run),
+others   dpkg-db 25 in /var, log 5 in /var, runtime 5 (3 in /var; 2 in /run),
          cache 32 in /var
-hostgraph show 2912ee --files: every path, --tree: by command, --all: all
+hostgraph show 2c2323 --files: every path, --tree: by command, --all: all
 ```
 
 ## Part 3a: try and confirm
@@ -1489,8 +1489,8 @@ change, a record-only path, a sysctl key.
 
 - **Summary first.** `show TX` prints the header, packages, units,
   sysctl, network and outside changes. The file changes follow as
-  counts per class and top directory, with the 10 changed `system`
-  paths first. For everything: `show TX --files` (today's list) and
+  counts per class and top directory, with at most 10 `system` paths:
+  those no package explains first. For everything: `show TX --files` (today's list) and
   `--tree` (as today). The nginx session of the demo must fit 24 rows
   at 80 columns.
 - **One count of originals.** The session's end line and `show`

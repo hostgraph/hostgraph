@@ -926,21 +926,22 @@ fn summaryRows(o: *Out, m: *const Model, all: []const Change, more: More) !void 
 }
 
 /// The paths of the summary: at most 10, fewer if the rows do not suffice,
-/// never under 3: those a rollback cannot put back first, then the system
-/// paths that existed before, then new ones; and the count of every class by
-/// top directory.
+/// never under 3: those a rollback cannot put back first, then what no other
+/// row explains, then what dpkg left (the row "packages"), each with the paths
+/// that existed before first; and the count of every class by top directory.
 fn summaryPaths(out: *Out, m: *const Model, all: []const Change, shown: []const Shown, after: usize) !void {
     const a = out.a;
     var counts = Out{ .a = a, .st = out.st };
     const o = &counts;
-    var first: std.ArrayList(Shown) = .empty;
-    for (shown) |s| if (s.c.sysctl_key == null and (s.class == .system or s.c.uncaptured != null)) try first.append(a, s);
-    std.mem.sort(Shown, first.items, {}, struct {
-        fn rank(s: Shown) u8 {
-            return if (s.c.uncaptured != null) 0 else if (s.c.kind != .created) 1 else 2;
-        }
-        fn lt(_: void, x: Shown, y: Shown) bool {
-            return if (rank(x) != rank(y)) rank(x) < rank(y) else std.mem.order(u8, x.c.path, y.c.path) == .lt;
+    const Listed = struct { rank: u8, s: Shown };
+    var first: std.ArrayList(Listed) = .empty;
+    for (shown) |s| if (s.c.sysctl_key == null and (s.class == .system or s.c.uncaptured != null)) {
+        const new = @intFromBool(s.c.kind == .created);
+        try first.append(a, .{ .s = s, .rank = if (s.c.uncaptured != null) 0 else if (underDpkg(m, s.c.last_seq)) 3 + @as(u8, new) else 1 + @as(u8, new) });
+    };
+    std.mem.sort(Listed, first.items, {}, struct {
+        fn lt(_: void, x: Listed, y: Listed) bool {
+            return if (x.rank != y.rank) x.rank < y.rank else std.mem.order(u8, x.s.c.path, y.s.c.path) == .lt;
         }
     }.lt);
     var others: std.ArrayList([]const u8) = .empty;
@@ -970,8 +971,20 @@ fn summaryPaths(out: *Out, m: *const Model, all: []const Change, shown: []const 
     try o.line(&.{ "hostgraph show ", try safe(a, if (std.mem.findScalarLast(u8, id, '-')) |i| id[i + 1 ..] else id), " --files: every path, --tree: by command, --all: all" });
     const used = std.mem.count(u8, out.buf.items, "\n") + std.mem.count(u8, o.buf.items, "\n") + after;
     const max = std.math.clamp(summary_rows -| used, 3, 10);
-    for (first.items[0..@min(max, first.items.len)]) |s| try changeLine(out, try std.mem.concat(a, u8, &.{ "  ", symbol(s.c), "  " }), s, classTag(s.class));
+    for (first.items[0..@min(max, first.items.len)]) |l| try changeLine(out, try std.mem.concat(a, u8, &.{ "  ", symbol(l.s.c), "  " }), l.s, classTag(l.s.class));
     try out.buf.appendSlice(a, o.buf.items);
+}
+
+/// Whether event `seq` was made by dpkg or what it ran (a maintainer script).
+fn underDpkg(m: *const Model, seq: u64) bool {
+    const i = std.sort.lowerBound(model.Ev, m.events, seq, struct {
+        fn order(x: u64, e: model.Ev) std.math.Order {
+            return std.math.order(x, e.seq);
+        }
+    }.order);
+    if (i == m.events.len or m.events[i].seq != seq) return false;
+    for (m.events[i].chain) |n| if (std.mem.eql(u8, n, "dpkg")) return true;
+    return false;
 }
 
 /// `hostgraph show TX`: the header and a summary; with --files (--all) the
@@ -1924,6 +1937,33 @@ test "show: the summary counts what it does not list, one count of originals" {
         }) |want| std.testing.expect(std.mem.find(u8, out, want) != null) catch |e| {
             std.debug.print("no '{s}' in:\n{s}", .{ want, out });
             return e;
+        };
+    }
+}
+
+test "show: the summary lists what no other row explains before dpkg's files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var log: std.ArrayList(u8) = .empty;
+    const evs = [_]struct { chain: []const u8, path: []const u8, new: bool }{
+        .{ .chain = "\"bash\",\"apt-get\",\"dpkg\"", .path = "/etc/a-pkg-old", .new = false },
+        .{ .chain = "\"bash\",\"apt-get\",\"dpkg\"", .path = "/etc/a-pkg-new", .new = true },
+        .{ .chain = "\"bash\",\"apt-get\",\"dpkg\"", .path = "/etc/n.conf", .new = true },
+        .{ .chain = "\"bash\",\"sed\"", .path = "/etc/n.conf", .new = false },
+        .{ .chain = "\"bash\",\"tee\"", .path = "/etc/y-new", .new = true },
+        .{ .chain = "\"bash\",\"tee\"", .path = "/etc/z-old", .new = false },
+    };
+    for (evs, 0..) |e, i| try log.print(a, "{{\"v\":1,\"ts\":\"2026-12-09T10:15:13.000Z\",\"step\":1,\"pid\":101,\"ppid\":100,\"chain\":[{s}],\"after\":null,\"seq\":{d},\"op\":\"{s}\",\"path\":\"{s}\",\"before\":{s}}}\n", .{ e.chain, i, if (e.new) "create" else "write", e.path, if (e.new) "null" else "{\"kind\":\"file\",\"sha256\":\"00\"}" });
+    const m = try model.load(std.testing.allocator, model.testing_meta, log.items);
+    defer freeModel(m);
+    const out = try show(std.testing.allocator, m, "finished", TestFiles.files(), .{ .zone = &cet, .summary = true }, .{});
+    defer std.testing.allocator.free(out);
+    var at: usize = 0;
+    for ([_][]const u8{ "/etc/z-old", "/etc/n.conf", "/etc/y-new", "/etc/a-pkg-old", "/etc/a-pkg-new" }) |w| {
+        at = std.mem.findPos(u8, out, at, w) orelse {
+            std.debug.print("'{s}' is missing or too early in:\n{s}", .{ w, out });
+            return error.TestUnexpectedResult;
         };
     }
 }
