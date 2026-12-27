@@ -5548,6 +5548,20 @@ On systemd 257 `systemctl disable --now ALIAS` disables and then fails ("Unit
 ... not loaded"). A check inside a session's script names units too: `systemctl
 is-active B` in it names B, and a test of "B was not named" then tests nothing.
 
+**The second review**, `/code-review high` on 8c16e99..d8e4e92 (J, K and M):
+six findings, all reproduced, by the binary and by `rollback.sh` (the last one
+by the binary only), d8e4e92 on hg-sandbox and 8c16e99 on hg-deb13. Nothing is
+fixed: they are second findings with the causes of J and K.
+
+| | At 8c16e99 | At d8e4e92 |
+|---|---|---|
+| 1. `cp db/t1 new/t1.tmp; mv new/t1.tmp new/t1; rm -rf db`, `t1.tmp` there before | **old content**, exit 0 | the same |
+| 2. D stopped, B with `Alias=D` enabled (dbus-broker for dbus) | D up | **D down**, "did not name it", exit 0 |
+| 3. a rollback killed after it started A; B (needs A) is down; run again | B down, exit 0 | the same |
+| 4. a job that needs A and ended by itself, then A stopped | not run again | **run a second time**, exit 0 |
+| 5. `chown -h` of a link that has the name of a deleted one | back, exit 0 | conflict, exit 3 |
+| 6. `--to 1` starts B, a person stops B, then the full rollback | B stays down | **B is started** |
+
 ### Open design question: state directories without a list (after v0.2.0)
 
 The `app-data` list knows only the programs somebody put in it. A rule

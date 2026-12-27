@@ -4,9 +4,9 @@
 
 Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
 -> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. All before 10 and the fixes A
-to G of what blocked v0.2.0 are accepted. H (a unit loaded before the session
-had a file then) and 10 (`blame`) are built and wait for the maintainer's
-review. 17 stopped at its review: two causes need a decision (Questions).
+to H of what blocked v0.2.0 are accepted, and `blame`. In 17 the two causes of
+its first review are fixed (J, a unit's names; K, an older copy) and a
+directory's time (M). It stopped at the review of these three: Questions.
 Part 3a (`try`, `confirm`, health checks) is closed, with its proofs there.
 v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no
 remote: never add one or push.
@@ -38,28 +38,30 @@ remote: never add one or push.
 - **The network of a crashed session goes back**; what is not known is a
   conflict (`docs/rollback.md` -> Network; `rb-net-crashed`). One function
   (`leaves` in `src/cmd/rollback.zig`) decides exit 4.
-- **The dry run names the restarts** (`restartCandidates`; `same_restarts`).
 - **A service the session broke is up again after the rollback**, in any boot
   (`docs/rollback.md` -> Units, items 7 and 9; `rb-units-failed`; a real
   reboot: `test/crash/reboot-units.sh`, mode `hand`).
 - **A database the session installed keeps its data** (`docs/path-classes.md`;
   `rb-app-data`; with PostgreSQL and MariaDB `test/goal/databases.sh`).
 - **Files go only when their service is down** (inactive or failed, no start
-  queued): `isDown` in `src/units/rb.zig`; `rb-units-down`; with PostgreSQL
-  `test/goal/databases.sh`.
+  queued): `isDown` in `src/units/rb.zig`; `rb-units-down`.
 - **A unit with a file from before runs again from it**, also one a generator
   made from an init script (`docs/rollback.md` -> Units, "Three questions";
   `rb-units-file`, `rb-accept-instance`, `try-units-file`).
-- **A rollback does not remove what may be the last copy of application
-  data**: a conflict (`lastCopies` in `src/rollback/plan.zig`;
-  `docs/rollback.md` -> Conflicts; `rb-app-move`; with PostgreSQL
+- **Units by every name the session used** (alias, pattern, path: `meant` in
+  `src/units/systemd.zig`), and what went down with one that the rollback
+  started (`takenAlong`; `rb-units-names`, `try-units-names`).
+- **A rollback does not remove what may be the last copy of application data,
+  nor put older content over it**: a conflict, unless the path itself says what
+  the file is (`lastCopies` in `src/rollback/plan.zig`, `pathclass.isKnown`;
+  `docs/rollback.md` -> Conflicts; `rb-app-move`, `rb-app-names`; PostgreSQL
   `test/goal/moved-database.sh`). The report counts what was left.
 - **A reset right after a session rolls back**: a record is on disk only after
   what it describes (`onDisk` in `src/tx/fsmap.zig`; `rb-reset`; with real
   resets `test/crash/reset-session.sh`).
 - **Verified on all four targets**, leak checks clean, each step with the
   scenarios it touches: 12a 94 and the short crash test on hg-deb13, 12's last
-  fix 44, 16a 36, 16b 52, E 65, 11 51, F (unit files) 48, G and 10 `show-*`, H 8.
+  fix 44, 16a 36, 16b 52, E 65, 11 51, F 48, G and 10 `show-*`, H 8, J 79, K 5, M 4.
   The others and the full crash test have not run with the present `src/`; the
   whole matrix ran before step 9a.
 - **The 3a Goal over a real SSH connection, on all four targets** (before
@@ -72,10 +74,8 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
 - `hostgraph end` does not end `nohup hostgraph begin` with dash; `exit` does.
-- **A unit named by an alias** (`systemctl stop sshd`) is not rolled back, and
-  a new alias can stop the service it names, exit 0.
-- **Application data moved over an older copy** goes back to the old content.
-  Both: `docs/notes.md` -> The review of part 3b.
+- **The six findings of the second review** (table: `docs/notes.md` -> The
+  review of part 3b), five of them with exit 0.
 - A socket whose service runs without requiring it is not restarted, exit 4
   (`docs/notes.md` -> Known gaps).
 - After a crash, a directory the session made that a daemon outside it put
@@ -100,15 +100,15 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-Step 17: the review is done, nothing of it is fixed. Not run: the matrix, the
-short crash test, the goal scripts (`src/` changes with the fixes).
+Step 17: nothing of the second review is fixed. Not run: the matrix, the short
+crash test, the goal scripts (`src/` changes with the fixes).
 Never run: the net healing a real lockout; a power cycle instead of
 `systemctl reboot`; the net firing while a boot rollback runs; `try` through
 sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. The two decisions, their fixes, then the rest of 17.
+1. The decision on the six findings, their fixes, then the rest of 17.
 2. Then 18.
    Before each step the lines expected in `src/` are said, afterwards the
    lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after
@@ -120,8 +120,8 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
-- How a unit's names become one unit, and what else than a removal counts for
-  the last copy (`docs/notes.md` -> The review of part 3b).
+- The six findings of the second review: which are fixed, by which rule
+  (`docs/notes.md` -> The review of part 3b).
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.
