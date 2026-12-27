@@ -6,7 +6,7 @@ Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
 -> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. All before 10 and the fixes A
 to G of what blocked v0.2.0 are accepted. H (a unit loaded before the session
 had a file then) and 10 (`blame`) are built and wait for the maintainer's
-review. 17 (review, matrix, short crash test) is next.
+review. 17 stopped at its review: two causes need a decision (Questions).
 Part 3a (`try`, `confirm`, health checks) is closed, with its proofs there.
 v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no
 remote: never add one or push.
@@ -16,12 +16,8 @@ remote: never add one or push.
 - Phases 1 and 2 and part 3a (steps 1–9) as documented (`docs/events.md`,
   `docs/rollback.md`, `docs/path-classes.md`, `docs/try.md`). Test
   hooks only in `-Dtest-hooks` builds (`src/testhooks.zig`).
-- **`show` is a summary** on one 24-row screen that counts what it does not
-  list, each with the option that lists it; `--files` is the list of before.
-  Its paths: what the person changed before what dpkg left (`summaryPaths`).
-  One count of originals (`originalsSaved` in `src/view/model.zig`). `last` is
-  the newest session wherever a TX is named (`resolve` in `src/cmd/view.zig`)
-  (`docs/events.md` -> Derived views; `show-summary`, `show-nginx`).
+- **`show` is a summary** on one 24-row screen; `--files` lists every path.
+  `last` is the newest session (`docs/events.md` -> Derived views; `show-*`).
 - **`hostgraph blame PATH`**: `show`'s net change per step for one path, over
   every transaction (`docs/events.md` -> Derived views; `blame`). "No recorded
   change" only when every transaction was read. 1.3 s for 178 MB of logs.
@@ -44,8 +40,8 @@ remote: never add one or push.
   (`leaves` in `src/cmd/rollback.zig`) decides exit 4.
 - **The dry run names the restarts** (`restartCandidates`; `same_restarts`).
 - **A service the session broke is up again after the rollback**, in any boot
-  (`docs/rollback.md` -> Units, items 7 and 9; `rb-units-failed`,
-  `rb-units-wants`; a real reboot: `test/crash/reboot-units.sh`, mode `hand`).
+  (`docs/rollback.md` -> Units, items 7 and 9; `rb-units-failed`; a real
+  reboot: `test/crash/reboot-units.sh`, mode `hand`).
 - **A database the session installed keeps its data** (`docs/path-classes.md`;
   `rb-app-data`; with PostgreSQL and MariaDB `test/goal/databases.sh`).
 - **Files go only when their service is down** (inactive or failed, no start
@@ -53,8 +49,7 @@ remote: never add one or push.
   `test/goal/databases.sh`.
 - **A unit with a file from before runs again from it**, also one a generator
   made from an init script (`docs/rollback.md` -> Units, "Three questions";
-  `rb-units-file`, `rb-accept-instance`, `try-units-file`; a real reboot:
-  `test/crash/reboot-units.sh`, mode `hand`).
+  `rb-units-file`, `rb-accept-instance`, `try-units-file`).
 - **A rollback does not remove what may be the last copy of application
   data**: a conflict (`lastCopies` in `src/rollback/plan.zig`;
   `docs/rollback.md` -> Conflicts; `rb-app-move`; with PostgreSQL
@@ -64,9 +59,9 @@ remote: never add one or push.
   resets `test/crash/reset-session.sh`).
 - **Verified on all four targets**, leak checks clean, each step with the
   scenarios it touches: 12a 94 and the short crash test on hg-deb13, 12's last
-  fix 44, 16a 36, 16b 52, E 65, 11 51, F (unit files) 48, G `show-*`. The others and the
-  full crash test have not run with the present `src/` (step 17); the whole
-  matrix ran before step 9a.
+  fix 44, 16a 36, 16b 52, E 65, 11 51, F (unit files) 48, G and 10 `show-*`, H 8.
+  The others and the full crash test have not run with the present `src/`; the
+  whole matrix ran before step 9a.
 - **The 3a Goal over a real SSH connection, on all four targets** (before
   the shell-history change): expire, confirm, reboot, silent, each OK without
   its safety net; also without IPv6 (`docs/notes.md` -> Step 8).
@@ -77,6 +72,10 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
 - `hostgraph end` does not end `nohup hostgraph begin` with dash; `exit` does.
+- **A unit named by an alias** (`systemctl stop sshd`) is not rolled back, and
+  a new alias can stop the service it names, exit 0.
+- **Application data moved over an older copy** goes back to the old content.
+  Both: `docs/notes.md` -> The review of part 3b.
 - A socket whose service runs without requiring it is not restarted, exit 4
   (`docs/notes.md` -> Known gaps).
 - After a crash, a directory the session made that a daemon outside it put
@@ -90,10 +89,8 @@ Limits; `docs/try.md` -> Limits.
   `--max-copy-size` is not saved by the binary either.
 - An armed `try` at boot without a working binary is not rolled back
   (accepted for 3a, design review before v0.2.0).
-- Derived files over the copy limit are not rewritten after a package
-  file is put back from its `.deb`; a file name the log never mentions
-  is not linked again; a rollback finished by `rollback.sh` cannot be
-  rolled back; kernel modules, mounts, tc qdiscs are not rolled back.
+- A rollback finished by `rollback.sh` cannot be rolled back; kernel
+  modules, mounts, tc qdiscs are not rolled back.
 - `rollback.sh` stops if its session's `end_state` cannot be read, and is
   too slow for a distribution upgrade (55 000 to 100 000 steps: hours
   before its first change; the binary takes minutes).
@@ -103,13 +100,15 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-Nothing. Never run: the net healing a real lockout; a power cycle instead of
+Step 17: the review is done, nothing of it is fixed. Not run: the matrix, the
+short crash test, the goal scripts (`src/` changes with the fixes).
+Never run: the net healing a real lockout; a power cycle instead of
 `systemctl reboot`; the net firing while a boot rollback runs; `try` through
 sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. 17, then the maintainer's review of H and 10.
+1. The two decisions, their fixes, then the rest of 17.
 2. Then 18.
    Before each step the lines expected in `src/` are said, afterwards the
    lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after
@@ -121,6 +120,8 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
+- How a unit's names become one unit, and what else than a removal counts for
+  the last copy (`docs/notes.md` -> The review of part 3b).
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.
@@ -141,8 +142,7 @@ Standing rules: every risky run recoverable by a panel power cycle (no
 console); the host's sshd and network are never the subject (use the
 test sshd; the runner checks it); stop at the first surprise and report;
 a result names its commit, and a run during which the tree changed is not
-one; a second finding with the same cause stops for a design answer; a
-special case names the invariant it protects; red scenarios are named in the
+one; a second finding with the same cause stops for a design answer; red scenarios are named in the
 report, also expected ones, and what was not run; before every
 `test/remote.sh all`, `/code-review high` on the changes since the last green
 matrix commit, each finding fixed or answered; times for the maintainer in

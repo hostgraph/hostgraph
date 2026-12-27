@@ -5488,6 +5488,47 @@ What its first runs showed:
 - A file whose directory was renamed after its last change has no `final` event
   (Known gaps): "not compared".
 
+### The review of part 3b (phase 3b, step 17)
+
+`/code-review high` on 64181a8..e008ae9: seven findings, each tried on
+machines before anything else. A test service, never the host's own; "by
+alias" is `systemctl VERB x-alias` where `x-alias.service` links to
+`x.service`, as `sshd` does to `ssh` on Debian and Ubuntu.
+
+One cause, a second name of a unit taken for a unit of its own. On hg-sandbox,
+hg-u24 6.8 and hg-deb13, the binary and `rollback.sh` alike, exit 0 every time:
+
+| In the session | After the rollback | At 64181a8 (hg-deb13) |
+|---|---|---|
+| configuration broken, restart by alias, failed after the end | down; "reset the failed state of" the alias | failed (so by its own name too, fixed since) |
+| stop by alias | down; "stopped during the session, not by the session" | the same |
+| start by alias | still up; "started ..., not by the session" | the same |
+| disable by alias | still disabled; "enablement changed ..., not by the session" | the same |
+| a new alias with a relative link, or one in `/usr/lib/systemd/system` | the running service is stopped, not started again; "stopped" the alias | runs on |
+| a new alias with an absolute link | runs on | runs on |
+
+The same by the unit's own name: right in all four. The new-alias row is new in
+part 3b (the stop for a file that goes no longer asks the snapshots); its
+absolute form was fixed with the unit files (F), so this is the second finding
+with that cause.
+
+Application data moved over an older copy of it on the other disk
+(`/var/lib/cassandra` as in `rb-app-move`; hg-sandbox, hg-deb13):
+
+| | Files with an older copy | A file without | Exit |
+|---|---|---|---|
+| by hand | current | current | 3, nothing changed |
+| `--skip-conflicts`, unattended | **the old content** | current | 4 |
+| every file had an older copy, any way | **the old content** | - | 0 |
+
+By rename (rsync) or written in place, the binary and `rollback.sh` alike
+(`rollback.sh` has no unattended mode). The originals are gone, so the current
+content is only in the rollback's own `undo/`; `rollback.sh` saves nothing.
+At 64181a8 every form lost it with exit 0. The rule of "the last copy" looks at
+steps that remove a file, not at those that put an older one in its place.
+
+The other four are in Known gaps.
+
 ### Open design question: state directories without a list (after v0.2.0)
 
 The `app-data` list knows only the programs somebody put in it. A rule
@@ -5530,6 +5571,28 @@ four targets. With both changes 61 scenarios (packages, units, boot split,
 checks) on all four, 61 passed on each, leak checks clean.
 
 ## Known gaps
+
+From the review of part 3b (what was run: "The review of part 3b" above):
+
+- **A unit's second name (an alias) is taken for a unit of its own**: not
+  fixed, waits for a decision about the design.
+- **Moved application data copied over an older copy** is overwritten by the
+  rollback: not fixed, waits for the same.
+- A rollback that cannot sync what it left (EIO) stops before its unit steps
+  and the kernel parameters: exit 1, the marker stays, services it is to start
+  are down until the next run, which finishes (seen with one injected error at
+  each `syncfs`). As after any other failed sync.
+- `rollback.sh` restarts a failed service right after it started it, when the
+  session named it and changed its unit file; the dry run names only the start.
+- A service that hit its start limit in the session, which changed its
+  drop-in and never named it: the start is refused, then it is reset and
+  restarted. It runs; exit 4 for the refused start. The binary and
+  `rollback.sh`.
+- An nf_tables commit the log lacks can count as somebody else's when the
+  first `net` event of a netfilter socket has no `gen` (`Log.first` in
+  `src/net/attr.zig` then takes a later one). Shown with a hand-made log only:
+  with no descriptor free the session's own `nft` fails (EIO) and commits
+  nothing.
 
 **A socket whose service runs and does not require it is not restarted.**
 systemd starts no socket while its service is active ("Socket service x.service
