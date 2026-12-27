@@ -5613,6 +5613,19 @@ From the review of part 3b (what was run: "The review of part 3b" above):
   link is left that says which unit it was.
 - A service that the session ended with a signal (`pkill nginx`): left and
   named.
+- A job of another type than oneshot that ran before the session, needs A and
+  ended by itself: started again with A.
+- The session stops A, starts it again and changes no file of it: what went
+  down with A stays down and is named.
+- A, broken by the session, fails after its end and takes B along, and the
+  rollback is killed between the start of A and that of B: the next run leaves
+  B down.
+- B needs A and was up at the session's end. A person stops and starts A after
+  it, which takes B down, and the rollback restarts A for its configuration: B
+  stays down, not named. Nothing tells this from a B that the person stopped.
+- The rollback's own stop takes B along (`PartOf=X`) and it is killed before it
+  starts B again: the next run takes B for one that somebody stopped, and it
+  stays down, not named. An uninterrupted run starts it.
 - A file whose path does not say what it is and that has the name of a deleted
   file of application data (`rm -rf /var/lib/docker` with an image in it, and
   `.bashrc`, `.profile`, `/var/lib/pam/*` or `/var/lib/shells.state` changed)

@@ -3374,7 +3374,7 @@ main() {
 	tools
 	# The session's boot: active states and /run compare only within it.
 	RTX_DIR=
-	BOOT_CHANGED=0 SYNC_BAD= U_BAD= U_STARTED= U_STOPS= U_ACTS= SC_BAD= NET_BAD= UNATT=0 PKG_LEFT=
+	BOOT_CHANGED=0 SYNC_BAD= U_BAD= U_STARTED= U_AGAIN= U_BEGAN= U_STOPS= U_ACTS= SC_BAD= NET_BAD= UNATT=0 PKG_LEFT=
 	_m_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || _m_boot=
 	{ [ -n "$S_BOOT" ] && [ "$_m_boot" = "$S_BOOT" ]; } || BOOT_CHANGED=1
 	# The session's saved originals: next to the script (or where BLOBS
@@ -4478,6 +4478,8 @@ units_list() {
 		[ "$UP" = "$1" ] || continue
 		[ "$UV" != stop ] || ! unit_down || continue
 		[ "$UV" != reset-failed ] || unit_failed || continue
+		# (Not where another unit has its name now, until the files are back.)
+		[ "$UV$BOOT_CHANGED" != start0 ] || ! unit_up || [ "$(systemctl show --value -p Id -- "$UN" 2>/dev/null < /dev/null)" != "$UN" ] || { U_AGAIN="$U_AGAIN $UN "; continue; }
 		[ "$UV" != restart ] || restart_due || continue
 		[ "$UV" = restart ] && unit_failed && say "$_ul_p reset-failed $UN ($UR)"
 		say "$_ul_p $UV $UN ($UR)"
@@ -4487,12 +4489,20 @@ units_list() {
 	[ "$1" = pre ] || { units_along; failed_left "  "; }
 }
 
+# units_on_now: the units that are not down, on one line. units_were NAME: those
+# up in the snapshot NAME (not `activating`: a job that has not ended).
+units_on_now() { printf ' %s' "$(systemctl list-units --all --plain --no-legend --full 2>/dev/null < /dev/null | sed -nE '/^[^ ]+ +[^ ]+ +(inactive|failed) /!s/^([^ ]+) .*/\1 /p' | tr -d '\n')"; }
+units_were() { sed -nE 's/^unit ([^ ]+\.(service|socket|timer|path)) [^ ]+ (active|reloading|refreshing) .*/\1/p' "$_m_here/$BLOBS/systemd-$1.txt" 2>/dev/null; }
+
 # units_along: what went down with a unit this run started or restarted
-# (U_STARTED; a dry run: would), as the binary's takenAlong.
+# (U_STARTED; a dry run: would), or that the session stopped and is up again
+# (U_AGAIN), as the binary's takenAlong. U_BEGAN: what ran before this run.
 units_along() {
+	U_STARTED=$U_STARTED$U_AGAIN
 	[ -n "$U_STARTED" ] || return 0
-	_uo_b=$(sed -nE 's/^unit ([^ ]+\.(service|socket|timer|path)) [^ ]+ (active|activating|reloading|refreshing) .*/\1/p' "$_m_here/$BLOBS/systemd-${TO_N:+cp-}${TO_N:-before}.txt" 2>/dev/null)
-	_uo_on=" $(systemctl list-units --all --plain --no-legend --full 2>/dev/null < /dev/null | sed -nE '/^[^ ]+ +[^ ]+ +(inactive|failed) /!s/^([^ ]+) .*/\1 /p' | tr -d '\n')"
+	_uo_b=$(units_were "${TO_N:+cp-}${TO_N:-before}")
+	_uo_e=" $(units_were after | tr '\n' ' ')"
+	_uo_on=$(units_on_now)
 	set --
 	for _uo_u in $_uo_b; do
 		case "$_uo_on$U_STARTED" in *" $_uo_u "*) continue ;; esac
@@ -4509,6 +4519,8 @@ units_along() {
 		while IFS= read -r _uo_l; do # (Id= is the first of each unit)
 			case $_uo_l in Id=*) UN=${_uo_l#*=} ;; *) for _uo_u in ${_uo_l#*=}; do
 				case $U_STARTED in *" $UN "*) break ;; *" $_uo_u "*) ;; *) continue ;; esac
+				# (Up at the session's end, down before this run, the other up: somebody stopped it.)
+				case $_uo_e in *" $UN "*) case ${U_BEGAN:-$_uo_on} in *" $UN "*) ;; *" $_uo_u "*) continue ;; esac ;; esac
 				UR="went down with $_uo_u"
 				if [ $DRY = 1 ]; then say "$_ul_p start $UN ($UR)"; elif [ "$NO_UNITS" = 1 ]; then say "units: not done (--no-units): start $UN ($UR)"; else unit_do start; fi
 				U_STARTED="$U_STARTED $UN " U_ACTS="$U_ACTS $UN "
@@ -4523,6 +4535,7 @@ WAS_UP="active before it failed"
 # unit_down: nothing of UN (a unit, or every instance: P@*.service) runs, is on
 # its way there or down, or has a job (a line of its own), as the binary's isDown.
 unit_down() { _un_s=$(systemctl show --value -p ActiveState -p Job -- "$UN" 2>/dev/null < /dev/null) && ! printf '%s\n' "$_un_s" | grep -qvxE '(inactive|failed)?'; }
+unit_up() { systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null; }
 unit_failed() { systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null; }
 
 # failed_left INDENT: the units failed now without an action here (U_ACTS)
@@ -4546,14 +4559,14 @@ restart_due() {
 	[ "${RANF:-0}" = 1 ] || return 1
 	[ "$UT" = 1 ] && [ "$BOOT_CHANGED" = 1 ] && return 1
 	case " $U_STARTED $U_STOPS " in *" $UN "*) return 1 ;; esac
-	systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || { [ "$UA" = 1 ] && unit_failed; }
+	unit_up || { [ "$UA" = 1 ] && unit_failed; }
 }
 
 # units_todo: an action on a unit is to do (a stop of one not active is
 # not; enablement counts, its links are compared when it runs).
 units_todo() {
 	[ "$NUA" -gt 0 ] && [ "$NO_UNITS" = 0 ] && [ $AT_BOOT = 0 ] && units_on || return 1
-	_ut_n=0
+	_ut_n=0 _ut_up=
 	while [ $_ut_n -lt "$NUA" ]; do
 		ua_$_ut_n
 		_ut_n=$((_ut_n + 1))
@@ -4565,13 +4578,14 @@ units_todo() {
 			;;
 		start)
 			[ "$BOOT_CHANGED" = 1 ] && continue
-			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || return 0
+			unit_up || return 0
+			_ut_up="$_ut_up $UN "
 			;;
 		reset-failed) unit_failed && return 0 ;;
 		*) return 0 ;;
 		esac
 	done
-	return 1
+	[ -n "$(DRY=1 U_AGAIN=$_ut_up _ul_p=; units_along)" ]
 }
 
 # units_again WHY: stop what was to be down before the files and is not.
@@ -4603,7 +4617,7 @@ units_run() {
 			U_BAD=1
 		fi
 	fi
-	[ "$1" = pre ] || units_again "active again after the files"
+	if [ "$1" = pre ]; then U_BEGAN=$(units_on_now); else units_again "active again after the files"; fi
 	_ur_n=0
 	while [ $_ur_n -lt "$NUA" ]; do
 		unit_act $_ur_n
@@ -4611,6 +4625,7 @@ units_run() {
 		[ "$UP" = "$1" ] || continue
 		[ "$UV" != stop ] || ! unit_down || continue
 		[ "$UV" != reset-failed ] || unit_failed || continue
+		[ "$UV$BOOT_CHANGED" != start0 ] || ! unit_up || { U_AGAIN="$U_AGAIN $UN "; continue; }
 		[ "$UV" != restart ] || restart_due || continue
 		if [ "$NO_UNITS" = 1 ]; then
 			say "units: not done (--no-units): $UV $UN ($UR)"
@@ -4630,7 +4645,6 @@ units_run() {
 			;;
 		start)
 			[ "$BOOT_CHANGED" = 1 ] && continue
-			systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null && continue
 			unit_do start && U_STARTED="$U_STARTED $UN "
 			;;
 		restart)
@@ -4653,7 +4667,7 @@ units_run() {
 			UR="its enablement went back"
 			case $UV in
 			disable | mask) unit_down || unit_do stop ;;
-			enable) systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || { unit_do start && U_STARTED="$U_STARTED $UN "; } ;;
+			enable) unit_up || { unit_do start && U_STARTED="$U_STARTED $UN "; } ;;
 			esac
 			UR=$_ur_r
 			;;

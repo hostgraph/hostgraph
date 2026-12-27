@@ -1741,17 +1741,33 @@ when it runs:
    `y@.service` links to `x@.service`). The links are those on the disk now
    (the first unit directory that has the name), in the snapshots, and those
    that the plan puts back. The unit takes the alias's place in the set.
+   The other way too: a name that such a link gives to one of these units is a
+   unit of its own if a snapshot has one of that name (not `not-found`).
+   `dbus-broker` has `Alias=dbus.service`: enabled in the session, it takes
+   `dbus.service`'s name while that runs, whether the session typed `dbus` or
+   not. An alias that never was a unit is in no snapshot.
    A unit file that a step touches and that is an alias is no unit: nothing
    goes with it, the service it names runs on. `show` and the capture of what
    a service makes in a directory of the session ask the same function.
    Scenarios `rb-units-names`, `try-units-names`.
 5. *What went down with a unit that this rollback started?* (`takenAlong` in
-   `src/units/rb.zig`, `units_along` in `script.sh`.) A unit that was active
-   in the state rolled back to, is down now, and has one of those started or
-   restarted in `Requires=`, `Requisite=`, `BindsTo=`, `PartOf=` or
-   `StopPropagatedFrom=`; repeated until nothing is added. Whether it went
-   down in the session, after its end or at a boot does not matter. One
-   `systemctl show` of the units that are down; none if nothing was started.
+   `src/units/rb.zig`, `units_along` in `script.sh`.) Two sides, A and the
+   unit B that has A in `Requires=`, `Requisite=`, `BindsTo=`, `PartOf=` or
+   `StopPropagatedFrom=`; repeated until nothing is added:
+   - A counts when this run started or restarted it, and when the session
+     stopped it and it is up again, whoever started it: a person, or a
+     rollback that was killed before it came to B. That alone is something to
+     do.
+   - B counts when it was up in the state rolled back to and is down now;
+     whether it went down in the session, after its end or at a boot does not
+     matter. Up is `active`, not `activating`: a job that was running then has
+     ended by itself and does not run again; a oneshot with
+     `RemainAfterExit=yes` is `active` and comes back. And not when somebody
+     stopped it: it was still up at the last known state (what the newest
+     finished rollback left, else the session's end), and down when this run
+     began, while A was up then. So it did not go down with A.
+
+   One `systemctl show` of the units that are down; none if no A counts.
    Not a connection (question 3). A unit that is down and depends on none of
    them is left and named.
 
@@ -1761,13 +1777,15 @@ none of 7, 9 and 10 reaches is left and named, in the run and the dry run:
 back is known to affect it, left as it is" (exit 0).
 
 Each action is checked against the live state just before it, so a rerun
-(or a resume) does what is left and nothing twice. A unit an earlier,
-finished rollback of the same range had put back, and that differs now
-(started or enabled by hand after it), was changed after that rollback:
+(or a resume) does what is left and nothing twice. A unit that the newest
+finished rollback of the session, whatever its target, had put back, and that
+differs now (started, stopped or enabled by hand after it), was changed after
+that rollback:
 the binary leaves it, unless its file goes now, and says so ("units: U: started after an earlier
 rollback of the session, left as it is"), judged from that rollback's
-`systemd-after.txt`. `rollback.sh` keeps no unit snapshot: a rerun of it
-acts on such a unit again. The rollback logs each
+`systemd-after.txt`. `rollback.sh` keeps no unit snapshot and knows no earlier
+rollback, one to a checkpoint included: a rerun of it acts on such a unit
+again. The rollback logs each
 `systemctl` it runs as an `exec` event (synced, step 0) before running it,
 and takes its own `systemd-before.txt` and `systemd-after.txt`: a
 rollback of the rollback sees what it did (D3). Report lines: "units:
@@ -1798,7 +1816,8 @@ systemd after the files are back, the dry run before; what differs:
   run names it.
 - A stop can take other units along (`PartOf=`, `BindsTo=`). One of those that
   a restored file affects is named, but no longer runs when the run asks. Not
-  an instance whose template goes: item 1 stops it, it is no restart.
+  an instance whose template goes: item 1 stops it, it is no restart. One that
+  then starts again with a unit it needs (question 5) is not named.
 - Unattended, the ssh reload (Unattended rollback) may restart the ssh socket
   instead; that depends on the units as systemd reads them then.
 - Conflicts without `--skip-conflicts` or `--force`: the run changes nothing
@@ -1907,6 +1926,14 @@ Limits:
 - A service that failed because another service did (it connects to one the
   session broke), and that the session neither named nor affects by a
   file, is named and left: nothing in the record ties it to the session.
+- What went down with a unit (question 5): a job of another type than
+  `oneshot` that ran before the session and ended by itself is started again
+  with the unit it needs. A unit that the session stopped and started again,
+  with no file of it changed, counts for nothing: what went down with it stays
+  down and is named. "Somebody stopped it" is judged by the last snapshot and
+  the start of this run: a B that went down with A in between, while A came back
+  alone, or that an interrupted run of the rollback took down, stays down
+  (`docs/notes.md` -> Known gaps).
 - Units named only through `Also=` of an enabled unit, or started as a
   dependency of a named unit, count as not named.
 - A drop-in for a prefix or a type (`x-.service.d/`, `service.d/`) that the

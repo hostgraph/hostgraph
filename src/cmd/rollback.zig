@@ -2080,12 +2080,10 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     };
     const pk_items: []pkgrb.Item = if (pk) |x| pkgrb.items(a, txdir, m.meta, x.need) else &.{};
     // Units: the session's start and end snapshots against the live state.
-    // The units an earlier finished rollback to the same point left.
+    // The units the newest finished rollback left, whatever its target.
     var prev_dir: ?[]const u8 = null;
     for (priors) |pr| switch (pr.state) {
-        .finished, .incomplete => if (pr.target == (if (cp) |c| c.seq else 0)) {
-            prev_dir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, pr.id }) catch null;
-        },
+        .finished, .incomplete => prev_dir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, pr.id }) catch null,
         else => {},
     };
     var up = unitsrb.prepare(a, m, p, txdir, .{

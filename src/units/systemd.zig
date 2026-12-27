@@ -102,6 +102,11 @@ pub const Snapshot = struct {
         return if (s.unit(name)) |u| u.isActive() else false;
     }
 
+    /// Running, not only on its way there (a job that has not ended).
+    pub fn up(s: Snapshot, name: []const u8) bool {
+        return s.active(name) and !std.mem.eql(u8, s.unit(name).?.active, "activating");
+    }
+
     pub fn down(s: Snapshot, name: []const u8) bool {
         return if (s.unit(name)) |u| u.isDown() else true;
     }
@@ -444,6 +449,7 @@ pub const Action = struct {
 /// session), reported.
 pub const Left = struct { unit: []const u8, what: []const u8, why: []const u8 };
 pub const not_named = "the session did not name it";
+pub const up_again = "active again now: left as it is";
 
 pub const Inputs = struct {
     before: Snapshot,
@@ -465,8 +471,8 @@ pub const Inputs = struct {
     same_boot: bool,
     /// The base is a checkpoint (`--to`), not the state before the session.
     checkpoint: bool = false,
-    /// The state an earlier, finished rollback of the same range left
-    /// (its `systemd-after.txt`): a unit it put back that differs now was
+    /// The state the newest finished rollback of the session left, whatever
+    /// its target (its `systemd-after.txt`): a unit it put back that differs now was
     /// changed after it, and is left as it is.
     prev: ?Snapshot = null,
     /// For rollback.sh: also an instance started after it was written (`P@*.service`).
@@ -614,7 +620,7 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
             try stop.append(a, .{ .kind = .stop, .unit = u, .reason = "started by the session" });
         } else if (b and !e) {
             if (n) {
-                try left.append(a, .{ .unit = u, .what = "stopped by the session", .why = "active again now: left as it is" });
+                try left.append(a, .{ .unit = u, .what = "stopped by the session", .why = up_again });
             } else try start.append(a, .{ .kind = .start, .unit = u, .reason = if (in.checkpoint) "active at the checkpoint" else "active before the session" });
         }
     }
@@ -816,12 +822,16 @@ pub fn isAlias(a: std.mem.Allocator, w: []const u8, link: ?Link) bool {
 /// The units that typed names mean, asked only here: a pattern is every unit
 /// of `snaps` that it matches; an alias is its unit, in its own place, by the
 /// link on disk now and by those of `snaps` (what a plan puts back among them).
+/// The other way, a name that a link gives to one of these units is a unit of
+/// its own if `snaps` have one of that name (dbus.service, dbus-broker enabled).
 pub fn meant(a: std.mem.Allocator, words: *const Names, snaps: []const Snapshot) !Names {
     var out: Names = .empty;
     var it = words.keyIterator();
     while (it.next()) |w| if (isPattern(w.*)) {
         for (snaps) |s| for (s.units) |u| if (matches(w.*, u.name)) try out.put(a, u.name, {});
     } else try unitsOf(a, w.*, snaps, &out, 0);
+    for (snaps) |s| for (s.links) |l| if (aliasOf(a, l, basename(l.path))) |u| if (out.contains(u)) for (snaps) |x|
+        if (x.unit(basename(l.path))) |d| if (!std.mem.eql(u8, d.load, "not-found")) try out.put(a, d.name, {});
     return out;
 }
 
@@ -982,6 +992,38 @@ test "meant: an alias is its unit, in its place; a pattern the units it matches"
     var w: Names = .empty;
     try w.put(a, "hgt-p*", {});
     try T.expectEqual(@as(usize, 2), (try meant(a, &w, &.{ s, s })).count());
+}
+
+test "meant: a name that a link gives to a unit is a unit of its own if it was one" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = "/etc/systemd/system/";
+    // hgt-b enabled with Alias=hgt-d, hgt-n and hgt-z: hgt-d ran before, hgt-n
+    // was only referred to, hgt-z never was one.
+    const before = Snapshot{ .units = &.{ .{ .name = "hgt-d.service", .load = "loaded", .active = "active", .sub = "x" }, .{ .name = "hgt-n.service", .load = "not-found", .active = "inactive", .sub = "x" } } };
+    const after = Snapshot{
+        .units = &.{.{ .name = "hgt-b.service", .load = "loaded", .active = "active", .sub = "x" }},
+        .links = &.{
+            .{ .path = e ++ "hgt-d.service", .target = "/usr/lib/systemd/system/hgt-b.service" },
+            .{ .path = e ++ "hgt-n.service", .target = "/usr/lib/systemd/system/hgt-b.service" },
+            .{ .path = e ++ "hgt-z.service", .target = "/usr/lib/systemd/system/hgt-b.service" },
+        },
+    };
+    for ([_][]const u8{ "hgt-b.service", "hgt-d.service", "hgt-z.service" }) |x| {
+        var w: Names = .empty;
+        try w.put(a, x, {});
+        const m = try meant(a, &w, &.{ before, after });
+        try T.expect(m.count() == 2 and m.contains("hgt-b.service") and m.contains("hgt-d.service"));
+    }
+    var w: Names = .empty;
+    try w.put(a, "hgt-other.service", {});
+    try T.expectEqual(@as(usize, 1), (try meant(a, &w, &.{ before, after })).count());
+}
+
+test "up: a job that has not ended is not" {
+    const s = Snapshot{ .units = &.{ .{ .name = "a", .load = "loaded", .active = "active", .sub = "exited" }, .{ .name = "b", .load = "loaded", .active = "activating", .sub = "start" } } };
+    try T.expect(s.up("a") and !s.up("b") and s.active("b") and !s.up("c"));
 }
 
 test "started units" {

@@ -40,9 +40,9 @@ pub const Opts = struct {
     /// For rollback.sh: plan against the session's end, not the live state
     /// (the script checks the live state itself).
     against_end: bool = false,
-    /// The newest earlier finished rollback of the same range (its
-    /// transaction directory): units it put back and that changed since
-    /// are left as they are.
+    /// The newest finished rollback of the session, whatever its target
+    /// (its transaction directory): units it put back and that changed
+    /// since are left as they are.
     prev_dir: ?[]const u8 = null,
     /// A boot part (`recover --boot`, `recover --late`, R1-R3): the plan
     /// from the links on disk (no call to PID 1); the enablement goes
@@ -107,8 +107,11 @@ pub const Prep = struct {
     base: ?systemd.Snapshot = null,
     at_checkpoint: bool = false,
     /// The snapshot the plan was judged against (the session's end for
-    /// rollback.sh, else live).
+    /// rollback.sh, else live, as this run found it).
     now: ?systemd.Snapshot = null,
+    /// The last known state before that: what the newest finished rollback
+    /// left, else the session's end (null: it crashed).
+    last: ?systemd.Snapshot = null,
     m: *const model.Model,
     /// A dry run: what the run, started now, would restart (`preview`).
     would: ?Candidates = null,
@@ -215,7 +218,9 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         end = systemd.putBack(a, e, cps.items, now_live) catch e;
     };
     const now = if (o.against_end) end orelse live else live;
-    if (o.against_end) pp.now = now;
+    const prev = if (o.prev_dir) |d| readSnap(a, d, "systemd-after.txt") else null;
+    pp.now = now;
+    pp.last = prev orelse end;
     var names: std.StringArrayHashMapUnmanaged(void) = .empty;
     var it = touched.keyIterator();
     while (it.next()) |u| names.put(a, u.*, {}) catch {};
@@ -242,7 +247,7 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         .same_boot = pp.same_boot,
         .checkpoint = cp != null,
         .script = o.against_end,
-        .prev = if (o.prev_dir) |d| readSnap(a, d, "systemd-after.txt") else null,
+        .prev = prev,
     }, now) catch {
         pp.why_not = "out of memory";
         return pp;
@@ -524,7 +529,7 @@ fn sameLinks(x: []const systemd.Link, y: []const systemd.Link) bool {
 /// Whether a unit action is left to do now (a rerun with every file step
 /// done goes on for these): a stop of an active unit, a start of an
 /// inactive one, an enablement the live links still need, a failed state
-/// to reset.
+/// to reset, what went down with a unit that is up again.
 pub fn pending(pp: *Prep) bool {
     if (pp.why_not.len > 0 or pp.o.no_units) return false;
     if (pp.plan.disable.len > 0 or pp.plan.enablement.len > 0) return true;
@@ -535,7 +540,7 @@ pub fn pending(pp: *Prep) bool {
         for (pp.plan.start) |x| if (!isActive(pp, x.unit)) return true;
     }
     for (pp.plan.reset_failed) |x| if (isFailed(pp, x.unit)) return true;
-    return false;
+    return takenAlong(pp).len > 0;
 }
 
 /// Step 1, before the file steps (with the disables: see Plan.disable).
@@ -742,9 +747,10 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
 }
 
 /// What went down with a unit that this run started or restarted (a dry run:
-/// would), in any boot: active in the state rolled back to, down now, and with
-/// one of those in a property that takes it along; until nothing is added.
-/// None of them is left as not named by the session.
+/// would), or that the session stopped and is up again, in any boot: up in the
+/// state rolled back to, down now, and with one of those in a property that
+/// takes it along; until nothing is added. Not what somebody stopped: up in
+/// `last`, down in `now`, the other up there. None is left as not named.
 fn takenAlong(pp: *Prep) []const systemd.Action {
     const a = pp.a;
     var up: systemd.Names = .empty;
@@ -754,13 +760,15 @@ fn takenAlong(pp: *Prep) []const systemd.Action {
         for (pp.plan.reset_failed) |x| if (x.start and isFailed(pp, x.unit)) up.put(a, x.unit, {}) catch {};
         if (pp.would) |w| for (w.list) |c| if (c.up and c.per_connection == null) up.put(a, c.unit, {}) catch {};
     }
+    for (pp.plan.left) |l| if (std.mem.eql(u8, l.why, systemd.up_again)) up.put(a, l.unit, {}) catch {};
     const base = pp.base orelse return &.{};
+    const began = pp.now orelse return &.{};
     if (up.count() == 0) return &.{};
     var out: std.ArrayList(systemd.Action) = .empty;
     var why: []const u8 = "systemctl list-units failed";
     const all: ?[]const Props = if (systemd.take(a) catch null) |now| blk: {
         var down: std.ArrayList([]const u8) = .empty;
-        for (base.units) |u| if (u.isActive() and systemd.actedType(u.name) and now.down(u.name) and !up.contains(u.name) and systemd.connectionOf(&pp.sockets, u.name) == null) down.append(a, u.name) catch {};
+        for (base.units) |u| if (base.up(u.name) and systemd.actedType(u.name) and now.down(u.name) and !up.contains(u.name) and systemd.connectionOf(&pp.sockets, u.name) == null) down.append(a, u.name) catch {};
         break :blk if (down.items.len == 0) &.{} else show(pp, "Id," ++ along_props, down.items, &why);
     } else null;
     if (all == null) pp.add(.{ .verb = "start", .unit = "(what went down with the units started)", .reason = "", .outcome = .failed, .detail = why });
@@ -768,10 +776,11 @@ fn takenAlong(pp: *Prep) []const systemd.Action {
     while (n != up.count()) {
         n = up.count();
         for (all orelse &.{}) |*x| if (x.get("Id")) |id| if (!up.contains(id)) {
+            const stopped = (pp.last orelse systemd.Snapshot{}).up(id) and !began.active(id);
             var it = std.mem.tokenizeScalar(u8, along_props, ',');
             const with = find: while (it.next()) |k| {
                 var deps = std.mem.tokenizeScalar(u8, x.get(k) orelse "", ' ');
-                while (deps.next()) |d| if (up.contains(d)) break :find d;
+                while (deps.next()) |d| if (up.contains(d) and !(stopped and began.active(d))) break :find d;
             } else continue;
             up.put(a, id, {}) catch return out.items;
             out.append(a, .{ .kind = .start, .unit = id, .reason = std.fmt.allocPrint(a, "went down with {s}", .{with}) catch "went down with it" }) catch {};
