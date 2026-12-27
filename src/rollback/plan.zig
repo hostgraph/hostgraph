@@ -1403,9 +1403,11 @@ pub fn statusTag(out: *std.ArrayList(u8), gpa: std.mem.Allocator, x: Status) !vo
 pub const provisional_text = "provisional: a process the session left running changed it or holds it open for writing; judged again after it is stopped";
 
 /// Per step: whether it removes what may be the last copy of application
-/// data (invariant 6): a file with the name of a file of it the session
-/// deleted; a directory with the name of a deleted one only as part of such
-/// a copy, with one of those files beneath a directory above it (not `/`).
+/// data (invariant 6), or puts other content over it: a file with the name
+/// of a file of it the session deleted; a directory (removed) with the name
+/// of a deleted one only as part of such a copy, with one of those files
+/// beneath a directory above it (not `/`). Not where the path itself says
+/// what the file is (`pathclass.isKnown`).
 pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![]const bool {
     const out = try a.alloc(bool, steps.len);
     @memset(out, false);
@@ -1414,7 +1416,13 @@ pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![
         try deleted[@intFromBool(std.mem.eql(u8, o.kind, "dir"))].put(a, std.fs.path.basename(o.original_path), {});
     var around: std.StringHashMapUnmanaged(void) = .empty;
     for (deleted, 0..) |names, dirs| for (steps, out) |s, *x| {
-        if (s.kind != .remove or @intFromBool(std.mem.eql(u8, m.obj(s.obj).kind, "dir")) != dirs or !names.contains(std.fs.path.basename(s.path))) continue;
+        const there = m.obj(s.displaces orelse s.obj);
+        switch (s.kind) {
+            .remove => {},
+            .restore, .replace, .move => if (dirs == 1 or (s.kind == .move and s.displaces == null) or sameSha(m.obj(s.obj).original, there.final)) continue,
+            else => continue,
+        }
+        if (@intFromBool(std.mem.eql(u8, there.kind, "dir")) != dirs or !names.contains(std.fs.path.basename(s.path)) or pathclass.isKnown(s.path)) continue;
         var up = parentPath(s.path);
         while (up) |d| : (up = parentPath(d)) {
             if (d.len == 1) break;
@@ -1423,6 +1431,11 @@ pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![
         if (dirs == 0) x.* = true;
     };
     return out;
+}
+
+fn sameSha(x: ?Value, y: ?Value) bool {
+    const h = Value.str((x orelse return false).get("sha256")) orelse return false;
+    return std.mem.eql(u8, h, Value.str((y orelse return false).get("sha256")) orelse return false);
 }
 
 /// How many paths in the app-data directory `dir` are left as they are.

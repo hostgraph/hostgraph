@@ -1178,11 +1178,14 @@ pub const Run = struct {
     fn evaluateStep(r: *Run, i: usize) Error!Verdict {
         const s = r.p.steps[i];
         if (s.refused) |why| return conflict(why, false);
-        while (true) return r.evaluateInner(i, s) catch |e| switch (e) {
-            error.Symlink => conflict("a directory on the path is now a symlink", false),
-            error.Unreadable => if (r.host.again()) continue else if (r.host.content) return r.evaluateBlind(i, s) else conflict(try std.fmt.allocPrint(r.a, "cannot examine (errno {d})", .{r.host.errno}), false),
-            else => return e,
-        };
+        while (true) {
+            const v = r.evaluateInner(i, s) catch |e| switch (e) {
+                error.Symlink => conflict("a directory on the path is now a symlink", false),
+                error.Unreadable => if (r.host.again()) continue else if (r.host.content) return r.evaluateBlind(i, s) else conflict(try std.fmt.allocPrint(r.a, "cannot examine (errno {d})", .{r.host.errno}), false),
+                else => return e,
+            };
+            return if (v == .ready and r.last_copy[i] and r.mode != .force) conflict("the session deleted application data of this name, which has no copy: this may be the only one", true) else v;
+        }
     }
 
     /// A file on the way whose metadata can be read and whose content
@@ -1376,7 +1379,6 @@ pub const Run = struct {
                     return .{ .done = "the session's object is gone; another one is there now (kept)" };
                 }
                 if (s.kind == .unlink) return .ready;
-                if (r.last_copy[i] and r.mode != .force) return conflict("the session deleted application data of this name, which has no copy: this may be the only one", true);
                 if (std.mem.eql(u8, r.m.obj(s.obj).kind, "dir")) {
                     if (try r.foreignEntry(s.path, l)) |name| {
                         const child = try std.fs.path.join(r.a, &.{ s.path, name });

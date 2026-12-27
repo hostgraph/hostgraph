@@ -2,10 +2,11 @@
 # A PostgreSQL that a session moves to another disk is not deleted by the
 # session's rollback (invariant 6, docs/rollback.md -> Conflicts, the last
 # copy), on a test machine as root, with the distribution's package and the
-# default state dir. Installed before the session, a table with 1,000 rows.
-# The session stops it, `rsync -a` to another filesystem (a loop mount), `rm
-# -rf` of the old directory, data_directory changed, started, and a second
-# table and new WAL files made there. Then `rollback
+# default state dir. Installed before the session, a table with 1,000 rows; a
+# first copy on the other filesystem, and after it a second table (w), so that
+# the first copy is older. The session stops it, `rsync -a` to another filesystem (a loop mount), `rm
+# -rf` of the old directory, data_directory changed, started, and more
+# tables and new WAL files made there. Then `rollback
 # --skip-conflicts`: exit 4, the configuration back, the data still on the
 # other disk; moved back by hand and started: 1,000 rows. Then a cluster
 # dropped and created again in a session (`pg_dropcluster`,
@@ -59,6 +60,11 @@ sql() { (cd / && su postgres -c "psql -Atqc \"$1\""); }
 sql "create table t (a text); insert into t select 'row ' || g from generate_series(1, 1000) g" || die "no table made"
 [ "$(sql 'select count(*) from t')" = 1000 ] || die "no 1000 rows before the session"
 V=$(ls /etc/postgresql)
+systemctl stop "postgresql@$V-main.service"
+rsync -a /var/lib/postgresql /mnt/hgt-disk/ || die "no first copy"
+systemctl start "postgresql@$V-main.service"
+sql "create table w as select * from t" || die "no table made after the first copy"
+sql checkpoint
 CONF=/etc/postgresql/$V/main/postgresql.conf
 UNIT=postgresql@$V-main.service
 echo "# postgresql $(dpkg-query -W -f '${Version}' postgresql), $UNIT, $(find /var/lib/postgresql -type f | wc -l) files"
@@ -95,6 +101,7 @@ mv /mnt/hgt-disk/postgresql /var/lib/ || die "the data cannot be moved back"
 systemctl reset-failed $UNIT > /dev/null 2>&1
 systemctl start $UNIT || { journalctl -u $UNIT -n 12 -o cat --no-pager; die "it does not start with the data moved back"; }
 rows=$(sql 'select count(*) from t')
+[ "$(sql 'select count(*) from w')" = 1000 ] || die "the table made after the first copy is not whole"
 [ "$(sql 'select count(*) from u, v where u.a = v.a')" = 1000 ] || die "a table made in the session is not whole"
 echo "moved back and started: $rows rows in $(sql 'show data_directory')"
 [ "$rows" = 1000 ] || die "rows are missing"

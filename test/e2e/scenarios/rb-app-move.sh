@@ -20,6 +20,14 @@
 #    dry run too. New directories elsewhere with the names of deleted ones
 #    (/etc/postgresql/16/main and /var/lib/postgresql/16/main) are no copy
 #    of anything: they go, also with new files in them.
+# 5. The other disk has an older copy of every file, or of some (`rsync`
+#    yesterday, again today, then `rm`), written over by rename or in place:
+#    the same conflict, whatever the older copy: by hand exit 3 and nothing
+#    changed; --skip-conflicts and unattended: exit 4, the current content
+#    stays; --force: the older content is back. Also with the older copy moved
+#    to .bak first. No conflict where the content is the same: a mode changed,
+#    the same bytes written again.
+# timeout: 900
 source "$E2E/lib.sh"
 setup rb-app-move
 D=/var/lib/cassandra M=$S/disk R=/var/lib/hgt-moved
@@ -137,6 +145,58 @@ for how in b s; do
     session "rm -rf $D && mkdir -p $E/app/data $E/app/hints/deep/empty $E/notify && echo x > $E/app/data/new.conf"
     roll "$c" 0 $how
     [ "$(find "$E" | wc -l)" = 2 ] || bad "$c: left: $(find "$E" | paste -sd ' ')"
+    # 5.
+    OLD=$M/cassandra/data
+    older() { # all|some: as prepare, with an older copy on the other disk
+        prepare
+        mkdir -p "$OLD"
+        echo 17 > "$OLD/VERSION"
+        seq 50 > "$OLD/t1"
+        seq 60 > "$OLD/t2"
+        [ $1 = some ] || { rm $D/data/big $D/commitlog/c1; rm -r $D/hints $D/notify $D/commitlog $D/current; }
+        chmod 640 "$OLD"/*
+        all > "$S/before"
+    }
+    current() { # CASE: the content the application had when it was deleted
+        [ "$(cat "$OLD/VERSION" "$OLD/t1" "$OLD/t2" | sha256sum)" = "$({ echo 18; seq 100; seq 200; } | sha256sum)" ] || bad "$1: the current content is gone: $(head -qn 1 "$OLD/VERSION"; wc -l "$OLD/t1" "$OLD/t2" | paste -sd ' ')"
+    }
+    for k in "all rename" "some rename" "all inplace" "some inplace" "all bak"; do
+        case $k in
+        *rename) cp="cp -a \$f $OLD/.x; mv $OLD/.x $OLD/\${f##*/}" ;;
+        *inplace) cp="cat \$f > $OLD/\${f##*/}" ;;
+        *bak) cp="mv $OLD/\${f##*/} $OLD/\${f##*/}.bak; cp -a \$f $OLD/" ;;
+        esac
+        c="5$how older copy, $k"
+        move="for f in $D/data/*; do $cp; done; rm -rf $D; echo data=$M/cassandra > $E/conf"
+        older ${k% *}
+        session "$move"
+        current "$c, session"
+        roll "$c, dry run" 3 $how --dry-run
+        roll "$c, by hand" 3 $how
+        same "$c, by hand" left
+        has "$c, by hand" "$WHY"
+        for w in "${ways[@]}"; do
+            [ "$w" = --skip-conflicts ] || { older ${k% *}; session "$move"; }
+            roll "$c $w" 4 $how $w
+            current "$c $w"
+            conf_back "$c $w"
+            has "$c $w" "$WHY"
+        done
+        older ${k% *}
+        session "$move"
+        roll "$c --force" 0 $how --force
+        [ "$(cat "$OLD/VERSION")" = 17 ] && [ "$(wc -l < "$OLD/t1")" = 50 ] && [ ! -e "$OLD/t1.bak" ] || bad "$c --force: the older content is not back"
+        conf_back "$c --force"
+    done
+    c="5$how the same content"
+    older all
+    seq 100 > "$OLD/t1"
+    seq 200 > "$OLD/t2"
+    all > "$S/before"
+    session "chmod 600 $OLD/t1; cp -a $D/data/t2 $OLD/.x; mv $OLD/.x $OLD/t2; rm -rf $D; echo data= > $E/conf"
+    roll "$c" 0 $how
+    [ "$(stat -c %a:%u "$OLD/t1" "$OLD/t2" | paste -sd ' ')" = "640:0 640:0" ] || bad "$c: $(stat -c %a:%u "$OLD/t1" "$OLD/t2" | paste -sd ' ')"
+    conf_back "$c"
     echo "$how: done"
 done
 # The JSON has the same directories and counts.

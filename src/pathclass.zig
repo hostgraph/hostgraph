@@ -537,6 +537,35 @@ pub fn isAccess(p: []const u8) bool {
     return accessUnitPath(p);
 }
 
+/// Whether the path itself says what the file is: then it is no copy of
+/// application data, whatever its name (invariant 6, `plan.lastCopies`; an
+/// image layer holds a whole system, so it has every name).
+pub fn isKnown(p: []const u8) bool {
+    if (classify(p) != .system or isAccess(p)) return true;
+    for ([_][]const u8{ "/etc", "/boot", "/usr", "/var/spool/cron" }) |d| if (under(p, d)) return !under(p, "/usr/local");
+    return false;
+}
+
+test isKnown {
+    const t = std.testing;
+    for ([_][]const u8{
+        "/etc/hosts",            "/boot/x",                          "/usr/lib/x",                 "/var/spool/cron/crontabs/root",
+        "/var/lib/dpkg/status",  "/var/cache/debconf/config.dat",    "/run/nologin",               "/run/systemd/system/x.service",
+        "/var/lib/ucf/hashfile", "/home/alice/.ssh/authorized_keys", "/root/.ssh/authorized_keys",
+    }) |p| t.expect(isKnown(p)) catch |e| {
+        std.debug.print("not known: {s}\n", .{p});
+        return e;
+    };
+    for ([_][]const u8{
+        "/usr/local/data/x", "/usr/local",    "/srv/x",         "/mnt/etc/x",        "/mnt/x/var/lib/dpkg/status",
+        "/var/lib/x/hosts",  "/etcetera/x",   "/root/.profile", "/var/lib/pam/auth", "/var/lib/shells.state",
+        "/var/spool/x",      "/home/a/hosts",
+    }) |p| t.expect(!isKnown(p)) catch |e| {
+        std.debug.print("known: {s}\n", .{p});
+        return e;
+    };
+}
+
 /// Hidden test options (`rollback --test-ssh-units SOCKET,SERVICE`,
 /// `--test-sshd-config PATH`, recorded in the rollback's meta.json and
 /// adopted on resume): a test sshd stands for the host's in the access

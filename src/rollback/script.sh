@@ -1203,10 +1203,6 @@ chk_remove() {
 		return 0
 	fi
 	[ "$K" = unlink ] && { ready_; return 0; }
-	if [ $MODE != force ] && in_list "$1" "$LASTSTEPS"; then
-		conflict_ "the session deleted application data of this name, which has no copy: this may be the only one" 1
-		return 0
-	fi
 	ob "$O"
 	if [ "$OK" = dir ]; then
 		if foreign_entry "$P" "$1"; then
@@ -1311,6 +1307,8 @@ check() {
 		esac
 	fi
 	chk_$K "$1"
+	[ "$V$MODE" = readyforce ] || [ "$V" != ready ] || ! in_list "$1" "$LASTSTEPS" ||
+		conflict_ "the session deleted application data of this name, which has no copy: this may be the only one" 1
 	# Already as the rollback wants it: the original's content and
 	# metadata, times aside, at a path the session left otherwise.
 	[ "$V" = conflict ] || return 0

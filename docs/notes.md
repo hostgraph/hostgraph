@@ -5527,7 +5527,8 @@ content is only in the rollback's own `undo/`; `rollback.sh` saves nothing.
 At 64181a8 every form lost it with exit 0. The rule of "the last copy" looks at
 steps that remove a file, not at those that put an older one in its place.
 
-The other four are in Known gaps. The first cause, the names, is fixed:
+The other four are in Known gaps. Both causes are fixed, the copy as in
+`docs/rollback.md` -> Conflicts, the names:
 
 **Names, after the fix** (`rb-units-names`, `try-units-names`; red at 8c16e99,
 the binary and `rollback.sh`, exit 0 each time):
@@ -5598,8 +5599,11 @@ From the review of part 3b (what was run: "The review of part 3b" above):
   link is left that says which unit it was.
 - A service that the session ended with a signal (`pkill nginx`): left and
   named.
-- **Moved application data copied over an older copy** is overwritten by the
-  rollback: not fixed, waits for the same.
+- A file whose path does not say what it is and that has the name of a deleted
+  file of application data (`rm -rf /var/lib/docker` with an image in it, and
+  `.bashrc`, `.profile`, `/var/lib/pam/*` or `/var/lib/shells.state` changed)
+  is taken for its last copy: named, exit 3 by hand, 4 unattended with the rest
+  back; `--force` restores it.
 - A rollback that cannot sync what it left (EIO) stops before its unit steps
   and the kernel parameters: exit 1, the marker stays, services it is to start
   are down until the next run, which finishes (seen with one injected error at

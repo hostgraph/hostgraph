@@ -222,7 +222,7 @@ object equal to what the session left (put back by another rollback?),
 what may be the last copy of application data (next).
 
 **The last copy of application data** (invariant 6: a rollback does not
-remove what may be one). `mv /var/lib/postgresql /mnt/new/` onto another
+remove what may be one, nor put older content over it). `mv /var/lib/postgresql /mnt/new/` onto another
 filesystem is a copy and a delete, `rsync -a` and `rm -rf` the same. The
 deleted originals are application data: recorded, never copied, never
 restored; the copy is "new in the session". So the removal of a file the
@@ -235,6 +235,25 @@ then be moved back by hand. `--force` removes it. By name, not by size or
 time: a database that ran in the new place has changed its files. By file,
 not by tree: of a `mv` killed half way only what it had deleted already is
 kept, and unrelated new files go.
+
+The other disk may have an older copy of the file already (`rsync` yesterday,
+again today, then `rm`): the current content is written over it, by rename or
+in place, and the older one is the original a rollback would put back. So a
+step that puts a file back (restored, put in place of the session's file, or
+moved over it: `mv x.db x.bak; cp new x.db`) is the same conflict when it would
+change the content: the sha256 of the original against the one at the session's
+end; one that is not known counts as different. A mode or a time alone is none.
+
+A name is the only evidence that a file is a copy, and an image layer below
+`/var/lib/docker` holds a whole system, so it has every name: `hosts`, dpkg's
+`status`, `authorized_keys`, `root`. So one question comes first, for a removal
+and for older content alike: does the path itself say what the file is? Then it
+is no copy, whatever its name, and goes back (`isKnown` in `src/pathclass.zig`):
+every class other than `system` (the package database, run-config), the access
+objects, and `/etc`, `/boot`, `/usr` (without `/usr/local`) and
+`/var/spool/cron`. Other files with such a name (`.profile`,
+`/var/lib/shells.state`) stay a conflict: a false one costs one `--force`, a
+false removal costs a database. Scenario `rb-app-names`.
 
 A directory is part of such a copy, not one by itself: PostgreSQL does not
 start without its empty `pg_notify`. So a directory the session created with
