@@ -1548,6 +1548,7 @@ test "the generated data and script.sh share no variable by accident" {
         "NM", // load: the step's flag (JNM); na_N's is read right after na_N
         "SY", // sysctl_run: the reason of the key just loaded, replaced
         "UR", // units_run: replaced for one action, put back after it
+        "UN", // units_along: after the last action, a unit that none names
     };
     const Names = std.StringHashMapUnmanaged(void);
     const gpa = std.testing.allocator;

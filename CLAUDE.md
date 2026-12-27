@@ -410,7 +410,9 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 - **Units roll back around the file steps** (2b step 11, D6): stops and
   disables before, then files and packages, then daemon-reload,
   the rest of the enablement, `reset-failed`, starts, restarts of services a restored file affects; only
-  units the session named or whose files change are started or stopped; active states only within the session's boot,
+  units the session named (also by an alias, a pattern or a path) or whose
+  files change are started or stopped, and what went down with one that the
+  rollback started is started too; active states only within the session's boot,
   except that a unit that has no unit file left after the rollback is
   stopped in any boot (the boot may have started it from the session's links), an
   instance with its template, but not a socket's connection; the files go

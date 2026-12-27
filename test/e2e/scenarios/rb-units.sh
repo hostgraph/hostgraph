@@ -105,7 +105,7 @@ expect "units: enabled $U-b.service (disabled by the session)" binary
 expect "units: unmasked $U-c.service (masked by the session)" binary
 expect "units: started $U-e.service (active before the session)" binary
 expect "units: restarted $U-h.service (its unit file or a drop-in changed)" binary
-expect "units: $U-f.service: started during the session, not by the session (no daemon client of it named it)" binary
+expect "units: $U-f.service: started during the session, the session did not name it" binary
 systemctl is-active --quiet $U-f.service || die "f was stopped (not the session's to stop)"
 state f > "$S/after"
 grep -v "^f " "$S/before" | diff - "$S/after" || die "binary: units not as before"
@@ -154,7 +154,7 @@ expect "units: enabled $U-b.service (disabled by the session)" rollback.sh
 expect "units: unmasked $U-c.service (masked by the session)" rollback.sh
 expect "units: started $U-e.service (active before the session)" rollback.sh
 expect "units: restarted $U-h.service (its unit file or a drop-in changed)" rollback.sh
-expect "units: $U-f.service: started during the session, not by the session (no daemon client of it named it)" rollback.sh
+expect "units: $U-f.service: started during the session, the session did not name it" rollback.sh
 state f > "$S/after"
 grep -v "^f " "$S/before" | diff - "$S/after" || die "rollback.sh: units not as before"
 [ "$(pidof_unit $U-h.service)" != "$H_PID" ] || die "rollback.sh: h was not restarted"

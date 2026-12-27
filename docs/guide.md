@@ -302,12 +302,12 @@ rolling back 036a79 (shell, root, started 2026-12-15 23:25:49 UTC): 131 actions
   packages: 2 installed (nginx 1.28.3-2ubuntu1.14, nginx-common 1.28.3-2ubuntu1.14): back as before the session
   units: stop nginx.service (its unit file goes)
   units: daemon-reload after the files (unit files change)
-  units: fwupd.service: stopped during the session, not by the session (no daemon client of it named it)
-  units: packagekit.service: started during the session, not by the session (no daemon client of it named it)
 packages: dpkg-query -W: as before the session
 units: stopped nginx.service (its unit file goes)
 units: daemon-reload done (unit files changed)
 ...
+units: fwupd.service: stopped during the session, the session did not name it
+units: packagekit.service: started during the session, the session did not name it
 rolled back 036a79: 129 steps done, 2 already done, 0 skipped, 0 failed; 128 paths verified
 rollback transaction 20261215T232558.897Z-e198ad (hostgraph show e198ad)
 ```

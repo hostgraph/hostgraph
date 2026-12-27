@@ -24,7 +24,10 @@
 #          is gone, no failed unit of the test is left. It also wrote a full
 #          unit file over the one of f, a service that runs (`systemctl edit
 #          --full`): the boot starts f from the session's file, and after the
-#          rollback it runs from its own again.
+#          rollback it runs from its own again. And it broke the
+#          configuration of h and restarted it by an alias (ha): h fails at
+#          the boot too and takes i along (BindsTo=h), which the session never
+#          named: both run again.
 # Manual (it crashes the machine), from the driver after
 # `test/remote.sh ALIAS <any scenario>` copied the binary and test/:
 #   ssh ALIAS bash /root/hostgraph/test/crash/reboot-units.sh arm bin|nobin [late|early|hand]
@@ -45,7 +48,7 @@ K=/proc/sys/vm/vfs_cache_pressure
 die() { echo "FAIL: $*"; exit 1; }
 
 cleanup() {
-    for x in a b c d e n f; do
+    for x in a b c d e n f h i; do
         systemctl stop $U-$x.service > /dev/null 2>&1 || true
         systemctl unmask $U-$x.service > /dev/null 2>&1 || true
         systemctl disable $U-$x.service > /dev/null 2>&1 || true
@@ -82,11 +85,15 @@ arm)
         app n / > "$W/n.service"
         for v in old new; do printf '[Service]\nEnvironment=V=%s\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' $v > "$W/f.$v"; done
         cp "$W/f.old" $UD/$U-f.service
+        app h "$E/hbad" > $UD/$U-h.service
+        ln -s $U-h.service $UD/$U-ha.service
+        printf '[Unit]\nBindsTo=%s-h.service\nAfter=%s-h.service\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' $U $U > $UD/$U-i.service
         systemctl daemon-reload
-        systemctl enable --now $U-e.service $U-f.service 2> /dev/null
+        systemctl enable --now $U-e.service $U-f.service $U-h.service $U-i.service 2> /dev/null
         sleep 2 # it has read its configuration
         "$HG" trace --state-dir "$ST" -- bash -c "
             touch $E/bad && systemctl reload $U-e.service &&
+            touch $E/hbad && systemctl restart $U-ha.service &&
             cp $W/n.service $UD/$U-n.service && systemctl daemon-reload &&
             cp $W/f.new /etc/systemd/system/$U-f.service && systemctl daemon-reload &&
             systemctl restart $U-f.service &&
@@ -159,7 +166,8 @@ check)
         sleep 2
         failed() { systemctl list-units --all --plain --no-legend --state=failed | grep -o "^$U-[a-z]*" | paste -sd ' '; }
         echo "after the boot: failed: $(failed); $(systemctl is-system-running)"
-        [ "$(failed)" = "$U-e $U-n" ] || { echo "wanted e and n failed"; bad=1; }
+        [ "$(failed)" = "$U-e $U-h $U-n" ] || { echo "wanted e, h and n failed"; bad=1; }
+        ! systemctl is-active --quiet $U-i.service || { echo "i runs without h"; bad=1; }
         fv() { tr '\0' '\n' < "/proc/$(systemctl show -p MainPID --value $U-f.service)/environ" 2> /dev/null | sed -n 's/^V=//p'; }
         [ "$(fv)" = new ] || { echo "f does not run from the session's file: '$(fv)'"; bad=1; }
         tx=$(cat "$W/tx") rc=0
@@ -171,6 +179,8 @@ check)
         echo "after the rollback: failed: $(failed); e $(systemctl is-active $U-e.service); $(systemctl is-system-running)"
         [ -z "$(failed)" ] || bad=1
         systemctl is-active --quiet $U-e.service || bad=1
+        echo "h (named by its alias) $(systemctl is-active $U-h.service); i (went down with it) $(systemctl is-active $U-i.service)"
+        systemctl is-active --quiet $U-h.service && systemctl is-active --quiet $U-i.service || bad=1
         echo "f: $(systemctl is-active $U-f.service), V=$(fv)"
         [ "$(fv)" = old ] || bad=1
         [ ! -e "$E/bad" ] && [ ! -e $UD/$U-n.service ] && [ ! -e /etc/systemd/system/$U-f.service ] || { echo "a file of the session is left"; bad=1; }

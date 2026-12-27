@@ -622,13 +622,14 @@ fn moreOf(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8) !rende
             return out;
         };
     const before, const after = snaps;
-    var named: std.StringHashMapUnmanaged(void) = .empty;
+    var typed: systemd.Names = .empty;
     var files: std.StringHashMapUnmanaged(void) = .empty;
     const none: std.StringHashMapUnmanaged(void) = .empty;
     for (m.events) |*e| {
-        if (e.op == .exec) try systemd.namedUnits(a, try Value.strings(e.raw.get("argv"), a), &named);
+        if (e.op == .exec) try systemd.namedUnits(a, try Value.strings(e.raw.get("argv"), a), &typed);
         for ([_]?[]const u8{ e.path, e.to }) |x| if (x) |p| if (systemd.unitOfPath(p)) |u| try files.put(a, u, {});
     }
+    const named = try systemd.meant(a, &typed, &snaps);
     const p = try systemd.plan(a, .{ .before = before, .end = after, .named = &named, .files = &files, .removed = &none, .covered = &none, .reload = false, .same_boot = true }, after);
     var units: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
     for ([_][]const systemd.Action{ p.stop, p.start, p.disable, p.enablement }) |xs| for (xs) |x| {
@@ -646,7 +647,7 @@ fn moreOf(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8) !rende
     };
     out.units = units.values();
     const others = try a.alloc([]const u8, p.left.len);
-    for (p.left, others) |l, *s| s.* = try std.fmt.allocPrint(a, "{s} {s}, not by it", .{ l.unit, l.what });
+    for (p.left, others) |l, *s| s.* = try std.fmt.allocPrint(a, "{s} {s}, {s}", .{ l.unit, l.what, l.why });
     out.other_units = others;
     return out;
 }

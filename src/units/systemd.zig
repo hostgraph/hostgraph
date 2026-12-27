@@ -21,6 +21,7 @@
 //! unit, or the session changed the unit's files; any other is reported.
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
+const isDaemonClient = @import("../view/model.zig").isDaemonClient;
 
 pub const header = "hostgraph systemd snapshot 1";
 
@@ -30,8 +31,8 @@ pub const link_dirs = [_][]const u8{ "/etc/systemd/system", "/run/systemd/system
 /// Directories with unit files and drop-ins (`daemon-reload` when the
 /// rollback changes something there).
 pub const unit_dirs = [_][]const u8{
-    "/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
-    "/usr/local/lib/systemd/system",
+    "/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system", "/usr/lib/systemd/system",
+    "/lib/systemd/system",
     // `systemctl set-property` drop-ins (PID 1 writes them).
     "/etc/systemd/system.control", "/run/systemd/system.control",
 };
@@ -442,6 +443,7 @@ pub const Action = struct {
 /// A unit change the rollback does not act on (D6, or changed after the
 /// session), reported.
 pub const Left = struct { unit: []const u8, what: []const u8, why: []const u8 };
+pub const not_named = "the session did not name it";
 
 pub const Inputs = struct {
     before: Snapshot,
@@ -605,7 +607,7 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
         };
         if (!attributed(in, u)) {
             if (ef) continue;
-            try left.append(a, .{ .unit = u, .what = if (e) "started during the session" else "stopped during the session", .why = "not by the session (no daemon client of it named it)" });
+            try left.append(a, .{ .unit = u, .what = if (e) "started during the session" else "stopped during the session", .why = not_named });
             continue;
         }
         if (!b and (e or ef)) {
@@ -628,7 +630,7 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
         const got = try linksOf(a, end, u, in.covered);
         if (sameLinks(had, got)) continue;
         if (!attributed(in, u)) {
-            try left.append(a, .{ .unit = u, .what = "enablement changed during the session", .why = "not by the session (no daemon client of it named it)" });
+            try left.append(a, .{ .unit = u, .what = "enablement changed during the session", .why = not_named });
             continue;
         }
         const live = try linksOf(a, now, u, in.covered);
@@ -723,8 +725,10 @@ pub fn needsReload(p: []const u8) bool {
 }
 
 /// Units a daemon client's argv names: `systemctl [opts] VERB UNIT...`
-/// (also through deb-systemd-invoke and service(8), which run systemctl).
-/// A name without a type is a service.
+/// (also through deb-systemd-invoke and service(8), which run systemctl),
+/// as typed (`meant` says which units these are). A name without a type is
+/// a service; a path is its file's name (a mount point's: no unit here); a
+/// pattern gets no type, and counts only with a verb that acts.
 pub fn namedUnits(a: std.mem.Allocator, argv: []const []const u8, out: *std.StringHashMapUnmanaged(void)) !void {
     if (argv.len < 2) return;
     if (!std.mem.eql(u8, basename(argv[0]), "systemctl")) return;
@@ -735,15 +739,100 @@ pub fn namedUnits(a: std.mem.Allocator, argv: []const []const u8, out: *std.Stri
             verb_seen = true;
             continue;
         }
-        if (std.mem.findScalar(u8, x, '.') != null and !std.mem.endsWith(u8, x, ".")) {
-            // "x.service", or a name with dots but no type ("foo.bar")
-            var typed = false;
-            for ([_][]const u8{ ".service", ".socket", ".timer", ".path", ".target", ".mount", ".automount", ".swap", ".slice", ".scope", ".device" }) |t| {
-                if (std.mem.endsWith(u8, x, t)) typed = true;
-            }
-            try out.put(a, if (typed) x else try std.fmt.allocPrint(a, "{s}.service", .{x}), {});
-        } else try out.put(a, try std.fmt.allocPrint(a, "{s}.service", .{x}), {});
+        const n = basename(x);
+        var typed = isPattern(n);
+        if (typed and !isDaemonClient(argv)) continue;
+        for ([_][]const u8{ ".service", ".socket", ".timer", ".path", ".target", ".mount", ".automount", ".swap", ".slice", ".scope", ".device" }) |t| {
+            if (std.mem.endsWith(u8, n, t)) typed = true;
+        }
+        if (typed or n.len == x.len) try out.put(a, if (typed) n else try std.fmt.allocPrint(a, "{s}.service", .{n}), {});
     }
+}
+
+pub const Names = std.StringHashMapUnmanaged(void);
+
+fn isPattern(w: []const u8) bool {
+    return std.mem.findAny(u8, w, "*?[") != null;
+}
+
+/// fnmatch(3) as systemctl uses it.
+fn matches(p: []const u8, s: []const u8) bool {
+    if (p.len == 0) return s.len == 0;
+    if (p[0] == '*') return matches(p[1..], s) or s.len > 0 and matches(p, s[1..]);
+    if (s.len == 0) return false;
+    if (p[0] == '[') if (std.mem.findScalarPos(u8, p, 2, ']')) |end| {
+        const not = p[1] == '!' or p[1] == '^';
+        var i: usize = 1 + @as(usize, @intFromBool(not));
+        var hit = false;
+        while (i < end) : (i += 1) {
+            const lo = p[i];
+            if (i + 2 < end and p[i + 1] == '-') i += 2;
+            hit = hit or lo <= s[0] and s[0] <= p[i];
+        }
+        return hit != not and matches(p[end + 1 ..], s[1..]);
+    };
+    return (p[0] == '?' or p[0] == s[0]) and matches(p[1..], s[1..]);
+}
+
+fn inUnitDir(p: []const u8) bool {
+    for (unit_dirs) |d| if (std.mem.eql(u8, dirname(p), d)) return true;
+    return false;
+}
+
+/// The unit that link `l` makes `w` a second name of, if it does: it lies
+/// directly in a unit directory, and so does its target, under another
+/// name. A template's link holds for each instance.
+fn aliasOf(a: std.mem.Allocator, l: Link, w: []const u8) ?[]const u8 {
+    var b: [512]u8 = undefined;
+    const tpl = templateOf(&b, w);
+    if (!std.mem.eql(u8, basename(l.path), w) and !std.mem.eql(u8, basename(l.path), tpl orelse w)) return null;
+    const to = std.fs.path.resolveAlloc(a, &.{ dirname(l.path), l.target }) catch return null;
+    if (!inUnitDir(l.path) or !inUnitDir(to)) return null;
+    var u = basename(to);
+    if (tpl != null) if (std.mem.indexOf(u8, u, "@.")) |i| {
+        u = std.mem.concat(a, u8, &.{ u[0..i], w[std.mem.findScalar(u8, w, '@').?..] }) catch return null;
+    };
+    return if (std.mem.eql(u8, u, w)) null else u;
+}
+
+/// What the first unit directory that has `w` (or else its template) says.
+fn onDisk(a: std.mem.Allocator, w: []const u8) union(enum) { absent, own, alias: []const u8 } {
+    var b: [512]u8 = undefined;
+    var lb: [4096]u8 = undefined;
+    for ([_][]const u8{ w, templateOf(&b, w) orelse w }) |n| for (unit_dirs) |d| {
+        const p = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ d, n }, 0) catch return .own;
+        const t = sys.readlinkat(sys.AT_FDCWD, p, &lb) catch if (sys.last_errno == sys.ENOENT) continue else return .own;
+        return if (aliasOf(a, .{ .path = p, .target = t }, w)) |u| .{ .alias = u } else .own;
+    };
+    return .absent;
+}
+
+/// Is `w` only a second name? `link`: what was there, if the disk has nothing.
+pub fn isAlias(a: std.mem.Allocator, w: []const u8, link: ?Link) bool {
+    const d = onDisk(a, w);
+    return d == .alias or d == .absent and link != null and aliasOf(a, link.?, w) != null;
+}
+
+/// The units that typed names mean, asked only here: a pattern is every unit
+/// of `snaps` that it matches; an alias is its unit, in its own place, by the
+/// link on disk now and by those of `snaps` (what a plan puts back among them).
+pub fn meant(a: std.mem.Allocator, words: *const Names, snaps: []const Snapshot) !Names {
+    var out: Names = .empty;
+    var it = words.keyIterator();
+    while (it.next()) |w| if (isPattern(w.*)) {
+        for (snaps) |s| for (s.units) |u| if (matches(w.*, u.name)) try out.put(a, u.name, {});
+    } else try unitsOf(a, w.*, snaps, &out, 0);
+    return out;
+}
+
+fn unitsOf(a: std.mem.Allocator, w: []const u8, snaps: []const Snapshot, out: *Names, depth: u8) !void {
+    var of: Names = .empty;
+    const d = onDisk(a, w);
+    if (d == .alias) try of.put(a, d.alias, {});
+    for (snaps) |s| for (s.links) |l| if (aliasOf(a, l, w)) |u| try of.put(a, u, {});
+    if (of.count() == 0 or depth == 8) return out.put(a, w, {});
+    var it = of.keyIterator();
+    while (it.next()) |u| try unitsOf(a, u.*, snaps, out, depth + 1);
 }
 
 /// Units a daemon client starts or restarts: `systemctl start`, the
@@ -843,6 +932,56 @@ test "named units" {
     try namedUnits(a, &.{ "systemctl", "--system", "daemon-reload" }, &m);
     try T.expect(m.contains("nginx.service") and m.contains("x.socket"));
     try T.expectEqual(@as(usize, 2), m.count());
+}
+
+test "named units: a path, a pattern" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Names = .empty;
+    try namedUnits(a, &.{ "systemctl", "enable", "--now", "/root/x.service", "./y.timer" }, &m);
+    try namedUnits(a, &.{ "systemctl", "stop", "/srv/data", "php*", "foo.bar" }, &m);
+    try namedUnits(a, &.{ "systemctl", "list-units", "ssh*" }, &m); // only reads
+    for ([_][]const u8{ "x.service", "y.timer", "php*", "foo.bar.service" }) |w| try T.expect(m.contains(w));
+    try T.expectEqual(@as(usize, 4), m.count());
+}
+
+test matches {
+    for ([_][2][]const u8{ .{ "php*", "php8.3-fpm.service" }, .{ "*", "x" }, .{ "a?.s*e", "a1.service" }, .{ "[a-c]x", "bx" }, .{ "[!a]x", "bx" }, .{ "[]a]x", "]x" } }) |x| try T.expect(matches(x[0], x[1]));
+    for ([_][2][]const u8{ .{ "php*", "xphp" }, .{ "a?", "a" }, .{ "[!a-c]x", "bx" }, .{ "[ab", "a" }, .{ "", "a" } }) |x| try T.expect(!matches(x[0], x[1]));
+}
+
+test "meant: an alias is its unit, in its place; a pattern the units it matches" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = "/etc/systemd/system/";
+    const s = Snapshot{
+        .units = &.{ .{ .name = "hgt-p1.service", .load = "loaded", .active = "active", .sub = "x" }, .{ .name = "hgt-p2.socket", .load = "loaded", .active = "active", .sub = "x" } },
+        .links = &.{
+            .{ .path = e ++ "hgt-a.service", .target = "/usr/lib/systemd/system/hgt-u.service" },
+            .{ .path = e ++ "hgt-aa.service", .target = "hgt-a.service" }, // relative, of an alias
+            .{ .path = "/usr/lib/systemd/system/hgt-y@.service", .target = "hgt-x@.service" },
+            .{ .path = e ++ "hgt-l.service", .target = "/root/hgt-l.service" }, // a linked unit file
+            .{ .path = e ++ "hgt-m.service", .target = "/dev/null" },
+            .{ .path = e ++ "x.wants/hgt-w.service", .target = "../hgt-u.service" },
+            .{ .path = e ++ "hgt-c.service", .target = "hgt-d.service" }, // two names, at two times
+            .{ .path = e ++ "hgt-d.service", .target = "hgt-c.service" },
+        },
+    };
+    for ([_][2][]const u8{
+        .{ "hgt-a.service", "hgt-u.service" },     .{ "hgt-aa.service", "hgt-u.service" }, .{ "hgt-y@1.service", "hgt-x@1.service" },
+        .{ "hgt-l.service", "hgt-l.service" },     .{ "hgt-m.service", "hgt-m.service" },  .{ "hgt-w.service", "hgt-w.service" },
+        .{ "hgt-x@1.service", "hgt-x@1.service" }, .{ "hgt-c.service", "hgt-c.service" },
+    }) |x| {
+        var w: Names = .empty;
+        try w.put(a, x[0], {});
+        const m = try meant(a, &w, &.{s});
+        try T.expect(m.count() == 1 and m.contains(x[1]));
+    }
+    var w: Names = .empty;
+    try w.put(a, "hgt-p*", {});
+    try T.expectEqual(@as(usize, 2), (try meant(a, &w, &.{ s, s })).count());
 }
 
 test "started units" {

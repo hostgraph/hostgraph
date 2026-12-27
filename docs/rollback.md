@@ -1583,13 +1583,14 @@ directory). A snapshot costs 25-29 ms on the matrix machines
 **Which units (D6).** Only `.service`, `.socket`, `.timer` and `.path`
 units are started or stopped. A unit whose active state changed is
 acted on when the session named it: an argument of a `systemctl` the
-session ran (after the verb; a name without a type is a `.service`), or
-a unit whose file or drop-in the rollback changes. Others (pulled in by
+session ran (after the verb; a name without a type is a `.service`; also an
+alias, a pattern or a path, question 4 below), or
+a unit whose file or drop-in the rollback changes, and what went down with
+a unit that the rollback started (question 5). Others (pulled in by
 a target the session started, started by socket activation, by a timer
 or by another host process) are reported, not touched: "units: U:
-started during the session, not by the session (no daemon client of it
-named it)". Enablement follows the links: any link the session changed
-goes back, whoever made it.
+started during the session, the session did not name it". Enablement follows
+the links: any link the session changed goes back, whoever made it.
 
 **Order.** In one rollback, after the conflict check (nothing is done to
 units when it stops on a conflict) and after the pending marker:
@@ -1675,10 +1676,13 @@ units when it stops on a conflict) and after the pending marker:
    "units: U: not restarted (per-connection, spawned by S with
    Accept=yes; new connections use the restored file; why)". The socket
    itself follows the rule above (restarted when its own unit file or a
-   drop-in goes back). Scenario `rb-accept-instance`.
+   drop-in goes back). Scenario `rb-accept-instance`;
+10. start what went down with a unit that 7, 8 or 9 started or restarted
+   (question 5 below): "went down with A". In any boot.
 
-**Three questions** about a unit and its files are each asked in one
-function, by the binary and when `rollback.sh` is written:
+**Five questions** about units are each asked in one function, 1 to 4 by the
+binary and when `rollback.sh` is written, 5 by the binary and by the script
+when it runs:
 
 1. *Has it a unit file once the plan is done?* (`hasFile` in
    `src/units/rb.zig`.) For each path in a unit directory that a step touches
@@ -1705,9 +1709,34 @@ function, by the binary and when `rollback.sh` is written:
    rollback may run over such a connection: it is neither stopped for its
    file nor restarted. If systemd cannot be asked, or the socket is gone (a
    resumed run), the name decides.
+4. *Which units do the words mean?* (`meant` in `src/units/systemd.zig`.)
+   The word in an argv is not always the unit. A path is its file's name
+   (`enable --now /root/x.service`). A pattern (`stop 'php*'`) is every unit
+   of the snapshots that it matches, sockets too, as `systemctl` does; with a
+   verb that only reads it names nothing. An alias is its unit
+   (`stop sshd` on Debian and Ubuntu is `ssh.service`): a link makes one when
+   it lies directly in a unit directory and its target, resolved against that
+   directory, lies directly in one under another name; an alias of an alias is
+   followed; an instance goes through its template's link (`y@1`, where
+   `y@.service` links to `x@.service`). The links are those on the disk now
+   (the first unit directory that has the name), in the snapshots, and those
+   that the plan puts back. The unit takes the alias's place in the set.
+   A unit file that a step touches and that is an alias is no unit: nothing
+   goes with it, the service it names runs on. `show` and the capture of what
+   a service makes in a directory of the session ask the same function.
+   Scenarios `rb-units-names`, `try-units-names`.
+5. *What went down with a unit that this rollback started?* (`takenAlong` in
+   `src/units/rb.zig`, `units_along` in `script.sh`.) A unit that was active
+   in the state rolled back to, is down now, and has one of those started or
+   restarted in `Requires=`, `Requisite=`, `BindsTo=`, `PartOf=` or
+   `StopPropagatedFrom=`; repeated until nothing is added. Whether it went
+   down in the session, after its end or at a boot does not matter. One
+   `systemctl show` of the units that are down; none if nothing was started.
+   Not a connection (question 3). A unit that is down and depends on none of
+   them is left and named.
 
 A unit that is failed, was active in the state rolled back to, and that
-neither 7 nor 9 reaches is left and named, in the run and the dry run:
+none of 7, 9 and 10 reaches is left and named, in the run and the dry run:
 "units: U: failed, was active before the session; nothing the rollback put
 back is known to affect it, left as it is" (exit 0).
 
@@ -1735,8 +1764,8 @@ no restart. With `--no-units` they are listed as not done, without a unit
 snapshot they are named all the same. When `systemctl list-units` or `show`
 fails: "which services the restored files affect is not known, so not which
 are restarted: WHY". `--json` has none of a dry run's unit actions, restarts
-included. The run asks systemd after the files are back, the dry run before;
-what differs:
+included. What starts with a unit (item 10) is named the same way. The run asks
+systemd after the files are back, the dry run before; what differs:
 
 - An instance of a template, or a unit with a drop-in for its prefix or type
   (`x@1.service`; `x-.service.d/`, `service.d/`), whose drop-in **the session

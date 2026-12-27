@@ -3376,7 +3376,7 @@ main() {
 	tools
 	# The session's boot: active states and /run compare only within it.
 	RTX_DIR=
-	BOOT_CHANGED=0 SYNC_BAD= U_BAD= U_STARTED= U_ACTS= SC_BAD= NET_BAD= UNATT=0 PKG_LEFT=
+	BOOT_CHANGED=0 SYNC_BAD= U_BAD= U_STARTED= U_STOPS= U_ACTS= SC_BAD= NET_BAD= UNATT=0 PKG_LEFT=
 	_m_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || _m_boot=
 	{ [ -n "$S_BOOT" ] && [ "$_m_boot" = "$S_BOOT" ]; } || BOOT_CHANGED=1
 	# The session's saved originals: next to the script (or where BLOBS
@@ -3998,7 +3998,7 @@ unit_do() {
 # this run would stop (after a reboot with its enablement) is no restart.
 unit_act() {
 	ua_$1
-	[ $DRY$NO_UNITS = 00 ] || case $UV$BOOT_CHANGED$UA in stop0* | stop11 | disable1* | mask1*) U_STARTED="$U_STARTED $UN " ;; esac
+	[ $DRY$NO_UNITS = 00 ] || case $UV$BOOT_CHANGED$UA in stop0* | stop11 | disable1* | mask1*) U_STOPS="$U_STOPS $UN " ;; esac
 	case $UV in reset-failed | restart) U_ACTS="$U_ACTS $UN " ;; esac
 }
 
@@ -4483,10 +4483,42 @@ units_list() {
 		[ "$UV" != restart ] || restart_due || continue
 		[ "$UV" = restart ] && unit_failed && say "$_ul_p reset-failed $UN ($UR)"
 		say "$_ul_p $UV $UN ($UR)"
-		[ "$UV" != reset-failed ] || U_STARTED="$U_STARTED $UN "
+		case $UV$UA in reset-failed1 | start* | restart*) U_STARTED="$U_STARTED $UN " ;; esac
 		[ "$UV$UA" != reset-failed1 ] || say "$_ul_p start $UN ($WAS_UP)"
 	done
-	[ "$1" = pre ] || failed_left "  "
+	[ "$1" = pre ] || { units_along; failed_left "  "; }
+}
+
+# units_along: what went down with a unit this run started or restarted
+# (U_STARTED; a dry run: would), as the binary's takenAlong.
+units_along() {
+	[ -n "$U_STARTED" ] || return 0
+	_uo_b=$(sed -nE 's/^unit ([^ ]+\.(service|socket|timer|path)) [^ ]+ (active|activating|reloading|refreshing) .*/\1/p' "$_m_here/$BLOBS/systemd-${TO_N:+cp-}${TO_N:-before}.txt" 2>/dev/null)
+	_uo_on=" $(systemctl list-units --all --plain --no-legend --full 2>/dev/null < /dev/null | sed -nE '/^[^ ]+ +[^ ]+ +(inactive|failed) /!s/^([^ ]+) .*/\1 /p' | tr -d '\n')"
+	set --
+	for _uo_u in $_uo_b; do
+		case "$_uo_on$U_STARTED" in *" $_uo_u "*) continue ;; esac
+		# (A connection: its socket is there and does not say Accept=no.)
+		case "$_uo_u $NL$_uo_b$NL" in *@*.service\ *"$NL${_uo_u%%@*}.socket$NL"*) [ "$(systemctl show --value -p Accept -- "${_uo_u%%@*}.socket" 2>/dev/null < /dev/null)" = no ] || continue ;; esac
+		set -- "$@" "$_uo_u"
+	done
+	[ $# -gt 0 ] || return 0
+	[ "$_uo_on" != " " ] && _uo_p=$(systemctl show -p Id -p Requires -p Requisite -p BindsTo -p PartOf -p StopPropagatedFrom -- "$@" 2>/dev/null < /dev/null) ||
+		{ say "units: start (what went down with the units started) failed: systemctl could not be asked"; U_BAD=1; return 0; }
+	_uo_n=
+	while [ "$_uo_n" != "$U_STARTED" ]; do
+		_uo_n=$U_STARTED
+		while IFS= read -r _uo_l; do # (Id= is the first of each unit)
+			case $_uo_l in Id=*) UN=${_uo_l#*=} ;; *) for _uo_u in ${_uo_l#*=}; do
+				case $U_STARTED in *" $UN "*) break ;; *" $_uo_u "*) ;; *) continue ;; esac
+				UR="went down with $_uo_u"
+				if [ $DRY = 1 ]; then say "$_ul_p start $UN ($UR)"; elif [ "$NO_UNITS" = 1 ]; then say "units: not done (--no-units): start $UN ($UR)"; else unit_do start; fi
+				U_STARTED="$U_STARTED $UN " U_ACTS="$U_ACTS $UN "
+			done ;; esac
+		done <<EOF
+$_uo_p
+EOF
+	done
 }
 
 WAS_UP="active before it failed"
@@ -4515,7 +4547,7 @@ failed_left() {
 restart_due() {
 	[ "${RANF:-0}" = 1 ] || return 1
 	[ "$UT" = 1 ] && [ "$BOOT_CHANGED" = 1 ] && return 1
-	case " $U_STARTED " in *" $UN "*) return 1 ;; esac
+	case " $U_STARTED $U_STOPS " in *" $UN "*) return 1 ;; esac
 	systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null || { [ "$UA" = 1 ] && unit_failed; }
 }
 
@@ -4584,12 +4616,13 @@ units_run() {
 		[ "$UV" != restart ] || restart_due || continue
 		if [ "$NO_UNITS" = 1 ]; then
 			say "units: not done (--no-units): $UV $UN ($UR)"
+			case $UV$UA in reset-failed1 | start* | restart*) U_STARTED="$U_STARTED $UN " ;; esac
 			continue
 		fi
 		case $UV in
 		reset-failed)
 			unit_do reset-failed
-			[ "$UA" = 0 ] || { UR=$WAS_UP; unit_do start; }
+			[ "$UA" = 0 ] || { UR=$WAS_UP; unit_do start && U_STARTED="$U_STARTED $UN "; }
 			;;
 		stop)
 			# After a reboot only a unit whose file goes (UA): the boot may
@@ -4605,7 +4638,7 @@ units_run() {
 		restart)
 			# (systemd refuses a unit that hit its start limit.)
 			unit_failed && unit_do reset-failed
-			unit_do restart
+			unit_do restart && U_STARTED="$U_STARTED $UN "
 			;;
 		*)
 			# Enablement: the links the session left are there (and those
@@ -4630,7 +4663,11 @@ units_run() {
 	done
 	[ "$1" = post ] || units_again "started again by another unit"
 	if [ "$1" = post ]; then
-		[ -n "$U_LEFT" ] && printf '%s' "$U_LEFT"
+		units_along
+		printf '%s' "$U_LEFT" | while IFS= read -r _ur_l; do
+			_ur_u=${_ur_l#units: }
+			case "$_ur_l$U_STARTED" in *": stopped during the session, "*" ${_ur_u%%: *} "*) ;; *) say "$_ur_l" ;; esac
+		done
 		failed_left ""
 		[ "$BOOT_CHANGED" = 1 ] && [ "$NUA" -gt 0 ] && say "units: the host rebooted since the session: active states were not compared"
 	fi

@@ -112,6 +112,8 @@ pub const Prep = struct {
     m: *const model.Model,
     /// A dry run: what the run, started now, would restart (`preview`).
     would: ?Candidates = null,
+    /// ... and start with them (`takenAlong`).
+    along: []const systemd.Action = &.{},
     dry: bool = false,
     fn add(pp: *Prep, r: Result) void {
         pp.results.append(pp.a, r) catch {};
@@ -134,14 +136,20 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
     var pp = Prep{ .a = a, .o = o, .m = m };
     var touched: std.StringHashMapUnmanaged(void) = .empty;
     var left: std.StringHashMapUnmanaged(?u32) = .empty;
+    var links: std.ArrayList(systemd.Link) = .empty; // put back, or left by the session where they go
     var reload = false;
     for (p.steps) |s| {
+        const rec = if (s.kind == .remove or s.kind == .unlink) m.obj(s.obj).final else m.obj(s.obj).original;
+        const target = if (rec) |r| Value.str(r.get("link")) else null;
         for ([_]?[]const u8{ s.path, s.from }) |maybe| {
             const path = maybe orelse continue;
             if (systemd.needsReload(path)) reload = true;
             if (systemd.unitOfPath(path)) |u| pp.files.put(a, u, {}) catch {};
             pp.covered.put(a, path, {}) catch {};
-            if (topUnitFile(path)) |u| touched.put(a, u, {}) catch {};
+            const link: ?systemd.Link = if (target) |t| .{ .path = path, .target = t } else null;
+            if (link) |l| links.append(a, l) catch {};
+            // (An alias is only a name of another unit: nothing goes with it.)
+            if (topUnitFile(path)) |u| if (!systemd.isAlias(a, u, link)) touched.put(a, u, {}) catch {};
         }
         if (s.refused != null or s.kind == .times or s.kind == .unflag or s.kind == .flag) continue;
         if (s.from) |f| left.put(a, f, s.other) catch {};
@@ -177,10 +185,6 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         .start => before,
         .left => readSnap(a, txdir, "systemd-left.txt"),
     };
-    var late: std.StringHashMapUnmanaged(void) = .empty;
-    for (m.systemctl_left.items) |argv| systemd.namedUnits(a, argv, &late) catch {};
-    var named: std.StringHashMapUnmanaged(void) = .empty;
-    for (m.systemctl.items) |argv| systemd.namedUnits(a, argv, &named) catch {};
     // rollback.sh is written against the session's end (the script checks
     // the live state itself): no live snapshot then.
     // The early part at boot: no call to PID 1 for the plan (it must not
@@ -194,6 +198,12 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         pp.why_not = "systemctl list-units failed";
         return pp;
     };
+    const known = [_]systemd.Snapshot{ before, at_l orelse before, after orelse live, live, .{ .links = links.items } };
+    var typed = [2]systemd.Names{ .empty, .empty };
+    for (m.systemctl_left.items) |argv| systemd.namedUnits(a, argv, &typed[0]) catch {};
+    for (m.systemctl.items) |argv| systemd.namedUnits(a, argv, &typed[1]) catch {};
+    const late = systemd.meant(a, &typed[0], &known) catch typed[0];
+    const named = systemd.meant(a, &typed[1], &known) catch typed[1];
     var end: ?systemd.Snapshot = if (at_l) |l| systemd.leftOf(a, l, after orelse live, &late) catch after else after;
     if (m.from) |f| if (end) |e| {
         // What earlier rollbacks to checkpoints put back is as it was then.
@@ -206,8 +216,6 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
     };
     const now = if (o.against_end) end orelse live else live;
     if (o.against_end) pp.now = now;
-    // (An alias is only a name of another unit: that one's file counts.)
-    for (now.links) |l| _ = if (topUnitFile(l.path)) |u| !std.mem.eql(u8, topUnitFile(l.target) orelse u, u) and touched.remove(u) else false;
     var names: std.StringArrayHashMapUnmanaged(void) = .empty;
     var it = touched.keyIterator();
     while (it.next()) |u| names.put(a, u.*, {}) catch {};
@@ -296,8 +304,9 @@ fn verbWord(k: systemd.Kind) []const u8 {
     return @tagName(k);
 }
 
-/// Lines for the header and the dry run: what the unit plan will do.
-pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
+/// Lines for the header and the dry run: what the unit plan will do. (What is
+/// left, a run (`runs`) knows after its starts: resultText.)
+pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8), runs: bool) void {
     const a = pp.a;
     const pre = if (pp.o.no_units) "  units (not done: --no-units): " else "  units: ";
     if (pp.why_not.len > 0) {
@@ -328,7 +337,8 @@ pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
     };
     groupLine(txt, a, pre, "start", pp.plan.start);
     restartText(pp, txt, pre);
-    for (pp.plan.left) |l| txt.print(a, "  units: {s}: {s}, {s}\n", .{ l.unit, l.what, l.why }) catch {};
+    groupLine(txt, a, pre, "start", pp.along);
+    if (!runs) for (pp.plan.left) |l| txt.print(a, "  units: {s}: {s}, {s}\n", .{ l.unit, l.what, l.why }) catch {};
     if (pp.plan.after_reboot) txt.appendSlice(a, "  units: the host rebooted since the session: active states are not compared; units follow the enablement put back\n") catch {};
 }
 
@@ -728,7 +738,51 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
     const cands = candidates(pp, p, st, acted);
     for (pp.plan.start) |x| act(pp, lg, "start", x.unit, x.reason, !isActive(pp, x.unit));
     restarts(pp, lg, cands);
+    for (takenAlong(pp)) |x| act(pp, lg, "start", x.unit, x.reason, true);
 }
+
+/// What went down with a unit that this run started or restarted (a dry run:
+/// would), in any boot: active in the state rolled back to, down now, and with
+/// one of those in a property that takes it along; until nothing is added.
+/// None of them is left as not named by the session.
+fn takenAlong(pp: *Prep) []const systemd.Action {
+    const a = pp.a;
+    var up: systemd.Names = .empty;
+    for (pp.results.items) |r| if ((r.outcome == .done or r.outcome == .listed) and (std.mem.eql(u8, r.verb, "start") or std.mem.eql(u8, r.verb, "restart"))) up.put(a, r.unit, {}) catch {};
+    if (pp.dry) {
+        for (pp.plan.start) |x| up.put(a, x.unit, {}) catch {};
+        for (pp.plan.reset_failed) |x| if (x.start and isFailed(pp, x.unit)) up.put(a, x.unit, {}) catch {};
+        if (pp.would) |w| for (w.list) |c| if (c.up and c.per_connection == null) up.put(a, c.unit, {}) catch {};
+    }
+    const base = pp.base orelse return &.{};
+    if (up.count() == 0) return &.{};
+    var out: std.ArrayList(systemd.Action) = .empty;
+    var why: []const u8 = "systemctl list-units failed";
+    const all: ?[]const Props = if (systemd.take(a) catch null) |now| blk: {
+        var down: std.ArrayList([]const u8) = .empty;
+        for (base.units) |u| if (u.isActive() and systemd.actedType(u.name) and now.down(u.name) and !up.contains(u.name) and systemd.connectionOf(&pp.sockets, u.name) == null) down.append(a, u.name) catch {};
+        break :blk if (down.items.len == 0) &.{} else show(pp, "Id," ++ along_props, down.items, &why);
+    } else null;
+    if (all == null) pp.add(.{ .verb = "start", .unit = "(what went down with the units started)", .reason = "", .outcome = .failed, .detail = why });
+    var n: usize = 0;
+    while (n != up.count()) {
+        n = up.count();
+        for (all orelse &.{}) |*x| if (x.get("Id")) |id| if (!up.contains(id)) {
+            var it = std.mem.tokenizeScalar(u8, along_props, ',');
+            const with = find: while (it.next()) |k| {
+                var deps = std.mem.tokenizeScalar(u8, x.get(k) orelse "", ' ');
+                while (deps.next()) |d| if (up.contains(d)) break :find d;
+            } else continue;
+            up.put(a, id, {}) catch return out.items;
+            out.append(a, .{ .kind = .start, .unit = id, .reason = std.fmt.allocPrint(a, "went down with {s}", .{with}) catch "went down with it" }) catch {};
+        };
+    }
+    var left: std.ArrayList(systemd.Left) = .empty;
+    for (pp.plan.left) |l| if (!has(out.items, l.unit) or std.mem.startsWith(u8, l.what, "enablement")) left.append(a, l) catch {};
+    pp.plan.left = left.items;
+    return out.items;
+}
+const along_props = "Requires,Requisite,BindsTo,PartOf,StopPropagatedFrom";
 
 /// `systemctl VERB UNIT` if `needed`, reported (with --no-units: listed).
 fn act(pp: *Prep, lg: ?*exec.Log, verb: []const u8, unit: []const u8, reason: []const u8, needed: bool) void {
@@ -861,7 +915,9 @@ fn has(xs: anytype, unit: []const u8) bool {
 /// A dry run: which units the run, started now, would restart.
 pub fn preview(pp: *Prep, p: planmod.Plan, st: []const planmod.Status, acted: []const bool) void {
     pp.dry = true;
-    if (pp.sc != null and !pp.o.at_boot) pp.would = candidates(pp, p, st, acted);
+    if (pp.sc == null or pp.o.at_boot) return;
+    pp.would = candidates(pp, p, st, acted);
+    pp.along = takenAlong(pp);
 }
 
 /// Does this rollback stop `unit` (after a reboot: with its enablement)?

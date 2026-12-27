@@ -2305,7 +2305,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         txt.appendSlice(a, chain.note) catch {};
         packagesHeader(&txt, a, m, p, pk, pk_items);
         if (o.dry_run) unitsrb.preview(&up, p, r.status, actedSteps(a, p.steps.len, earlier_ev));
-        unitsrb.planText(&up, &txt);
+        unitsrb.planText(&up, &txt, false);
         sysctlrb.planText(&sp, &txt);
         netrb.planText(&np, &txt);
         if (o.dry_run or o.verbose) {
@@ -3557,7 +3557,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         header(&hl, a, m, p, id, r.zone, false, sp.plan.actions.len + np.plan.actions.len) catch {};
         hl.appendSlice(a, chain.note) catch {};
         packagesHeader(&hl, a, m, p, pk, pk_items);
-        unitsrb.planText(up, &hl);
+        unitsrb.planText(up, &hl, true);
         if (others.len > 0) hl.print(a, "  other sessions are open ({s}): what they changed shows up as conflicts (skipped; access objects forced)\n", .{others}) catch {};
         if (r.pkg_busy) |b| hl.print(a, "  packages: {s}: the package steps and the files they cover are left (access files excepted)\n", .{b}) catch {};
         if (unfinished != null and !o.mode_given and o.mode != .stop) hl.print(a, "  (as it started: --{s})\n", .{if (o.mode == .force) "force" else "skip-conflicts"}) catch {};

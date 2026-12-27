@@ -5527,7 +5527,25 @@ content is only in the rollback's own `undo/`; `rollback.sh` saves nothing.
 At 64181a8 every form lost it with exit 0. The rule of "the last copy" looks at
 steps that remove a file, not at those that put an older one in its place.
 
-The other four are in Known gaps.
+The other four are in Known gaps. The first cause, the names, is fixed:
+
+**Names, after the fix** (`rb-units-names`, `try-units-names`; red at 8c16e99,
+the binary and `rollback.sh`, exit 0 each time):
+
+| In the session | At 8c16e99 | Now |
+|---|---|---|
+| restart (broken configuration), stop, start, `disable --now` by an alias, by an alias of it, of a template | not as before | as before |
+| a new alias, relative or in `/usr/lib` | the service stopped | runs on, the same process |
+| `stop 'x*'`, `x-[ab].service`, `x-?.service` | down | up |
+| `enable --now /path/x.service` | stays up and enabled | down, no link |
+| `stop A`; B needs A (five kinds of dependency), C needs B | B and C down | up, also in another boot |
+| A broken, fails after the end and takes B along | A up, B and C down | up |
+| `try -- systemctl stop ALIAS` of the test sshd, not confirmed | no login | login |
+| a package's service started by an alias fills a directory of the session | exit 3 | exit 0 |
+
+On systemd 257 `systemctl disable --now ALIAS` disables and then fails ("Unit
+... not loaded"). A check inside a session's script names units too: `systemctl
+is-active B` in it names B, and a test of "B was not named" then tests nothing.
 
 ### Open design question: state directories without a list (after v0.2.0)
 
@@ -5574,16 +5592,18 @@ checks) on all four, 61 passed on each, leak checks clean.
 
 From the review of part 3b (what was run: "The review of part 3b" above):
 
-- **A unit's second name (an alias) is taken for a unit of its own**: not
-  fixed, waits for a decision about the design.
+- `systemctl isolate TARGET`: what it stops is not named by the session and
+  stays down.
+- An alias that the session made, used and removed again names nothing: no
+  link is left that says which unit it was.
+- A service that the session ended with a signal (`pkill nginx`): left and
+  named.
 - **Moved application data copied over an older copy** is overwritten by the
   rollback: not fixed, waits for the same.
 - A rollback that cannot sync what it left (EIO) stops before its unit steps
   and the kernel parameters: exit 1, the marker stays, services it is to start
   are down until the next run, which finishes (seen with one injected error at
   each `syncfs`). As after any other failed sync.
-- `rollback.sh` restarts a failed service right after it started it, when the
-  session named it and changed its unit file; the dry run names only the start.
 - A service that hit its start limit in the session, which changed its
   drop-in and never named it: the start is refused, then it is reset and
   restarted. It runs; exit 4 for the refused start. The binary and

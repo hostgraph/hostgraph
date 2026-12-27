@@ -942,8 +942,13 @@ pub const Handler = struct {
             const win = &w.list.items[i];
             if (win.units.len == 0) continue;
             if (btn < @as(i128, win.start.sec) * 1_000_000_000 + win.start.nsec - pad) continue;
-            for (win.units) |u| {
-                if (!h.unitUp(u)) continue;
+            const us = h.unitsNow() orelse return null;
+            var typed: systemd.Names = .empty;
+            for (win.units) |u| typed.put(a, u, {}) catch return null;
+            var units = (systemd.meant(a, &typed, &.{us}) catch return null).keyIterator();
+            while (units.next()) |k| {
+                const u = k.*;
+                if (!us.active(u) and !us.failed(u)) continue;
                 if (!h.packagedDir(u, win.step, under)) continue;
                 return .{ .attributed = true, .step = win.step, .by = std.fmt.allocPrint(a, "{s} (started by {s})", .{ u, win.label }) catch win.label };
             }
@@ -951,19 +956,17 @@ pub const Handler = struct {
         return null;
     }
 
-    /// `unit` is active or failed in the unit snapshot of this rescan.
-    fn unitUp(h: *Handler, unit: []const u8) bool {
-        const sc = h.scan orelse return false;
+    /// The unit snapshot of this rescan.
+    fn unitsNow(h: *Handler) ?systemd.Snapshot {
+        const sc = h.scan orelse return null;
         if (!sc.units_loaded) {
             sc.units_loaded = true;
-            const name = h.units_snapshot orelse return false;
-            if (h.tx_dirfd < 0) return false;
-            const text = readAll(sc.arena.allocator(), h.tx_dirfd, name, 64 << 20) orelse return false;
+            const name = h.units_snapshot orelse return null;
+            if (h.tx_dirfd < 0) return null;
+            const text = readAll(sc.arena.allocator(), h.tx_dirfd, name, 64 << 20) orelse return null;
             sc.units = systemd.parse(sc.arena.allocator(), text) catch null;
         }
-        const us = sc.units orelse return false;
-        const u = us.unit(unit) orelse return false;
-        return u.isActive() or std.mem.eql(u8, u.active, "failed");
+        return sc.units;
     }
 
     /// `dir` is in the file list of the package that ships `unit`'s file,

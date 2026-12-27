@@ -887,7 +887,7 @@ comptime {
 /// What the summary says that is not in the log's changes (cmd/view.zig).
 pub const More = struct {
     units: []const []const u8 = &.{},
-    /// Units that changed during the session, not by it.
+    /// Units that changed during the session, which did not name them.
     other_units: []const []const u8 = &.{},
     not_covered: []const []const u8 = &.{},
     /// Lines the caller prints after it.
@@ -903,7 +903,7 @@ fn summaryRows(o: *Out, m: *const Model, all: []const Change, more: More) !void 
     const a = o.a;
     try o.row("units    ", more.units, 6, "--all");
     if (o.st.all) try o.row("         ", more.other_units, 0, "") else if (more.other_units.len > 0)
-        try o.line(&.{ if (more.units.len > 0) "         " else "units    ", try std.fmt.allocPrint(a, "{d} other{s} changed, not by the session (--all)", .{ more.other_units.len, plural(more.other_units.len) }) });
+        try o.line(&.{ if (more.units.len > 0) "         " else "units    ", try std.fmt.allocPrint(a, "{d} other{s} changed, the session did not name {s} (--all)", .{ more.other_units.len, plural(more.other_units.len), if (more.other_units.len == 1) "it" else "them" }) });
     var keys: std.ArrayList([]const u8) = .empty;
     var same: usize = 0;
     for (all) |c| if (c.sysctl_key) |k| {
@@ -1989,7 +1989,7 @@ test "show: the summary counts what it does not list, one count of originals" {
         try std.testing.expect(std.mem.count(u8, out, "\n") + after <= summary_rows);
         for ([_][]const u8{
             "31 originals saved, 1 not saved (--files)\n",
-            "units    nginx.service started enabled\n         1 other changed, not by the session (--all)\n",
+            "units    nginx.service started enabled\n         1 other changed, the session did not name it (--all)\n",
             "sysctl   vm.swappiness 60 ",
             "not covered by a rollback: step 1 ran mount, step 1 ran tc, step 2 ran tc,\n         +1 more (--all)\n",
             "\n  !  /srv/big ",
