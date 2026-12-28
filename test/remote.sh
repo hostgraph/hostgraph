@@ -3,6 +3,11 @@
 #
 #   test/remote.sh <target>[,<target>...] [scenario...]
 #   test/remote.sh all [scenario...]       every target in test/matrix/targets
+#   test/remote.sh --binary FILE <the same>   with this hostgraph, not one built here
+#
+# --binary: for a release, the binary in its tarball. One without test hooks
+# refuses the scenarios that need them, by name (test/e2e/needhooks.sh); they
+# count as `refused`, never as passed. Only hg-testhelper is built then.
 #
 # A target is an ssh alias, optionally with a kernel: hg-u24@5.15,
 # hg-u24@default. With a kernel the machine is first booted into it
@@ -21,7 +26,14 @@
 # copy of anything. Compatible with macOS's bash 3.2.
 set -euo pipefail
 
-usage() { echo "usage: test/remote.sh <target>[,<target>...]|all [scenario...]" >&2; exit 2; }
+usage() { echo "usage: test/remote.sh [--binary FILE] <target>[,<target>...]|all [scenario...]" >&2; exit 2; }
+binary=
+if [ "${1:-}" = --binary ]; then
+    [ $# -ge 2 ] || usage
+    [ -f "$2" ] && [ -x "$2" ] || { echo "remote.sh: $2: no executable file" >&2; exit 2; }
+    binary=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+    shift 2
+fi
 [ $# -ge 1 ] || usage
 spec=$1
 shift
@@ -53,13 +65,25 @@ fmt_dur() { printf '%dm%02ds' $(($1 / 60)) $(($1 % 60)); }
 
 sync_host() {
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" 'mkdir -p /root/hostgraph/zig-out/bin /root/hostgraph/test' &&
-        rsync -a --delete zig-out/bin/ "$1:/root/hostgraph/zig-out/bin/" &&
+        rsync -a --delete "$bin/" "$1:/root/hostgraph/zig-out/bin/" &&
         rsync -a --delete --exclude '__pycache__' --exclude '/matrix/logs/' --exclude '/crash/logs/' test/ "$1:/root/hostgraph/test/"
 }
 # HG_TARGET: the alias, for scenarios gated per machine (test/e2e/net-allowed).
 run_suite() { ssh -o BatchMode=yes "$1" "cd /root/hostgraph && HG_TARGET=$1 test/e2e/run.sh$args"; }
 
-zig build -Drelease -Dtest-hooks
+bin=zig-out/bin
+if [ -n "$binary" ]; then
+    zig build testhelper -Drelease
+    bin=zig-out/given
+    rm -rf zig-out/given
+    mkdir -p zig-out/given
+    cp "$binary" zig-out/given/hostgraph
+    ln -s hostgraph zig-out/given/hgr
+    cp zig-out/bin/hg-testhelper zig-out/given/
+    echo "binary: $binary"
+else
+    zig build -Drelease -Dtest-hooks
+fi
 
 # --- one target: live output (the dev loop)
 if [ ${#targets[@]} -eq 1 ]; then
@@ -121,7 +145,7 @@ run_host() {
         dur=$(($(date +%s) - start))
         echo "status=$status dur=$dur" > "$LOGS/$t.result"
         if [ -n "$(summary_field "$t" pass)" ]; then
-            line="$(summary_field "$t" pass) pass, $(summary_field "$t" fail) fail, $(summary_field "$t" skip) skip, leak $(summary_field "$t" leak)"
+            line="$(summary_field "$t" pass) pass, $(summary_field "$t" fail) fail, $(summary_field "$t" skip) skip, $(summary_field "$t" refused) refused, leak $(summary_field "$t" leak)"
         elif [ $status = ran ]; then
             line="no summary"
         else
@@ -145,7 +169,7 @@ for p in "${pids[@]}"; do wait "$p" || true; done
 ok=1
 bad=()
 echo
-printf '%-16s %-27s %4s %4s %4s  %-11s %6s\n' target kernel pass fail skip leak time
+printf '%-16s %-27s %4s %4s %4s %7s  %-11s %6s\n' target kernel pass fail skip refused leak time
 for t in "${targets[@]}"; do
     status=$(sed -n 's/^status=\([^ ]*\).*/\1/p' "$LOGS/$t.result" 2>/dev/null)
     dur=$(sed -n 's/.* dur=//p' "$LOGS/$t.result" 2>/dev/null)
@@ -153,11 +177,14 @@ for t in "${targets[@]}"; do
     if [ -n "$pass" ]; then
         fail=$(summary_field "$t" fail)
         leak=$(summary_field "$t" leak)
-        printf '%-16s %-27s %4s %4s %4s  %-11s %6s\n' "$t" "$(summary_field "$t" kernel)" "$pass" "$fail" "$(summary_field "$t" skip)" "$leak" "$(fmt_dur "${dur:-0}")"
+        refused=$(summary_field "$t" refused)
+        printf '%-16s %-27s %4s %4s %4s %7s  %-11s %6s\n' "$t" "$(summary_field "$t" kernel)" "$pass" "$fail" "$(summary_field "$t" skip)" "$refused" "$leak" "$(fmt_dur "${dur:-0}")"
         if [ "$fail" != 0 ] || [ "$leak" != clean ]; then ok=0; bad+=("$t"); fi
+        # Refused, and asked for by name.
+        if [ "$refused" != 0 ] && [ -n "$args" ]; then ok=0; fi
     else
         [ "$status" != ran ] || status="no summary"
-        printf '%-16s %-27s %4s %4s %4s  %-11s %6s\n' "$t" - - - - "${status:-not run}" "$(fmt_dur "${dur:-0}")"
+        printf '%-16s %-27s %4s %4s %4s %7s  %-11s %6s\n' "$t" - - - - - "${status:-not run}" "$(fmt_dur "${dur:-0}")"
         ok=0
         bad+=("$t")
     fi

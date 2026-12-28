@@ -7,6 +7,9 @@
 #
 # Exit 0 only if every scenario passed or was skipped (exit 77, feature not in
 # this kernel), left no process and no failed unit, and the host fingerprint is unchanged.
+# A binary without test hooks (a release's): the scenarios that need them
+# (needhooks.sh) are refused by name, not run and not counted as passed; exit 1
+# if one of them was asked for by name.
 set -u
 E2E=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$E2E/../.." && pwd)
@@ -42,6 +45,7 @@ if [ "$(stat -f -c %T "$HG_E2E_DIR")" = tmpfs ]; then
 fi
 rmdir "$HG_E2E_DIR"
 
+named=$#
 if [ $# -gt 0 ]; then
     scenarios=("$@")
 else
@@ -49,6 +53,11 @@ else
     for f in "$E2E"/scenarios/*.sh; do scenarios+=("$(basename "$f" .sh)"); done
 fi
 
+# What a binary without hooks cannot run.
+need=
+case $("$HG_BIN" _crypttab 2>&1) in *"built without them"*) need=$("$E2E/needhooks.sh" "${scenarios[@]}") || { echo "run.sh: needhooks.sh failed" >&2; exit 2; } ;; esac
+
+echo "binary: $("$HG_BIN" --version)  sha256 $(sha256sum < "$HG_BIN" | cut -c1-64)"
 echo "host: $(hostname)  kernel: $(uname -r)  $(. /etc/os-release && echo "$PRETTY_NAME")"
 "$HG_BIN" probe | sed 's/^/  probe: /'
 
@@ -77,10 +86,15 @@ python3 "$E2E/procleft.py" take "$PROCS" && cp "$PROCS" "$PROCS.start" || { echo
 units_failed() { systemctl list-units --all --failed --plain --no-legend --full 2> /dev/null | awk '{print $1}' | LC_ALL=C sort; }
 uf_before=$(units_failed)
 
-pass=0; fail=0; skip=0; failed=()
+pass=0; fail=0; skip=0; refused=0; failed=()
 for s in "${scenarios[@]}"; do
     f="$E2E/scenarios/$s.sh"
     if [ ! -f "$f" ]; then echo "FAIL  $s (no such scenario)"; fail=$((fail+1)); failed+=("$s"); continue; fi
+    if grep -qxF -- "$s" <<< "$need"; then
+        echo "REFUSED  $s: needs the test hooks, and this binary was built without them"
+        refused=$((refused+1))
+        continue
+    fi
     start=$(date +%s.%N)
     # A scenario may need more than 300 s: a `# timeout: SECONDS` line.
     tmo=$(sed -n 's/^# timeout: \([0-9][0-9]*\)$/\1/p' "$f" | head -n 1)
@@ -145,7 +159,7 @@ if ! python3 "$E2E/procleft.py" left "$PROCS.start" > "$LOGS/procs-left.txt" 2>&
     sed 's/^/    | /' "$LOGS/procs-left.txt" | head -n 40
 fi
 
-echo "summary: $pass passed, $fail failed, $skip skipped, leak check $([ $leak = 0 ] && echo clean || echo FAILED)  (logs: $LOGS)"
+echo "summary: $pass passed, $fail failed, $skip skipped, $refused refused (test hooks), leak check $([ $leak = 0 ] && echo clean || echo FAILED)  (logs: $LOGS)"
 # Machine-readable, for the matrix summary (test/remote.sh with several targets).
-echo "HGSUMMARY host=$(hostname) kernel=$(uname -r) pass=$pass fail=$fail skip=$skip leak=$([ $leak = 0 ] && echo clean || echo failed)"
-[ $fail = 0 ] && [ $leak = 0 ]
+echo "HGSUMMARY host=$(hostname) kernel=$(uname -r) pass=$pass fail=$fail skip=$skip refused=$refused leak=$([ $leak = 0 ] && echo clean || echo failed)"
+[ $fail = 0 ] && [ $leak = 0 ] && { [ $refused = 0 ] || [ $named = 0 ]; }

@@ -69,7 +69,10 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    b.installArtifact(helper);
+    const install_helper = b.addInstallArtifact(helper, .{});
+    b.getInstallStep().dependOn(&install_helper.step);
+    // For `test/remote.sh --binary`, which brings its own hostgraph.
+    b.step("testhelper", "Build hg-testhelper alone").dependOn(&install_helper.step);
 
     const unit = b.addTest(.{
         .root_module = b.createModule(.{
