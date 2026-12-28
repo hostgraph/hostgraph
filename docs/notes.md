@@ -5625,6 +5625,64 @@ The goal scripts after it, once each, every result `ok` and no package left:
 `moved-database.sh` on hg-deb13, `apache2.sh` on all four targets (its rollback
 2.3 to 2.6 s, on hg-deb13 7.3 s).
 
+### Application data as an object (phase 3b, step 18)
+
+The rule asked for the path; a rename or a link gives the data another one. All
+of it by the binary and by `rollback.sh` (`rb-app-object`; `/var/lib/cassandra`
+and `couchdb`, and a new place on the same filesystem). Red at 5b1e887 on
+hg-sandbox, hg-u24 6.8 and hg-deb13, exit 0 where nothing else is said:
+
+| In the session | At 5b1e887 | Now: by hand / unattended |
+|---|---|---|
+| `mv db/t1 /x/t1` over an older file, also of another name, also made in the session; with and without `rm -rf db` | the older file back, the data gone | 3 / 4, whole |
+| `ln -f db/t1 /x/t1` over an older file, `rm` | the same | 3 / 4, whole |
+| `ln -f` alone, `cp -al` alone | as before the session | the same, 0 / 0 |
+| `cp -al db /x/copy; rm -rf db` | the last links removed | 3 / 4, whole, its empty directories too |
+| `ln db/t1 /x/n; rm db/t1` | the last link removed | 0 / 0, left |
+| `mv db/data /x/new`, files and directories made, renamed and changed in it before or after | the new ones removed | 0 / 0, whole |
+| `mv -T db /x/empty` | exit 1 in the middle, also unattended and with `--force` | 3 / 4, cannot be forced |
+| the same with a directory of a cache | the same | the same |
+| a file edited in `/etc` and moved out over an older file with a data file's name, `--to 1` | the older file back | 3 / 4, whole |
+| `mv db/data /x/new`, a checkpoint, changes, `--to 1` | older content put back, new files removed | 0, whole |
+| a file made in the database, copied out, deleted | the copy removed | 3 / 4, whole |
+| a copy that got its name by `ln` (`cp db/t2 x; ln x t2; rm x db/t2`) | removed | 3 / 4, whole |
+| a crashed session with several of these | not whole | 4, whole |
+| `ln db/t2 a; mv a /x/o; mv db/t2 /x/t1` over two older files: `--skip-conflicts`, then again | gone in the first | 4, then 3: the last name stays |
+
+The last row needs the host's link count. The plan alone lost the data in the
+second rollback, exit 0: what the first one put back at `/x/t1` drops the `mv`
+from the events (Chains), so the log still has `db/t2`, and `/x/o` did not look
+like the last name. The host alone is not enough either: the dry run said exit
+0, and the run stopped at the second name with exit 4.
+
+`mv` to another filesystem first tries a rename, which fails; the event is
+logged before the system call answers. It moved nothing, so it maps nothing:
+else the copy that `mv` then makes counts as the data itself (`rb-app-move` 1 on
+hg-u24, where coreutils tries the rename; not with uutils).
+
+**Every kind of step against what may lie at its path.** What it takes away,
+and what stops it. "Named": the line of the report about the application's
+directory.
+
+| Step | Application data itself | What may be its last copy | A file of configuration | Anything else |
+|---|---|---|---|---|
+| `restore` | never planned (not its content, mode or owner); named | the session's content; conflict when it differs | the session's content | the same |
+| `recreate` | nothing: its name is free, else a conflict | the same | the same | the same |
+| `replace`, `move` over it | the object at the name; conflict if that is its last one, a directory never by force | the copy; conflict when the content differs | the session's file. **Gap**: of data moved there the last one goes | the session's file |
+| `move` (its source) | not moved back; named | conflict, held with its content | moved back | the same |
+| `exchange` | nothing: both swapped back whole, or a conflict that cannot be forced | the same, then as `replace` and `remove` | the same | the same |
+| `remove` | never planned; named | conflict | the session's file. **Gap**: a file made in a database that was moved into `/etc` | the session's file |
+| `unlink` | the name; its last one stays, named | conflict if the content is the session's | the name | the name |
+| `times` | a directory's times, no content | the same | the same | the same |
+| `unflag`, `flag` | never planned; an older immutable file under it: only when that is put back | with its `restore` or `replace` | as before the session | the same |
+| from the package archive | the object at the name; conflict if that is its last one | conflict | the session's file | the same |
+
+Run with application data: every row but `times`, in `rb-app-object`,
+`rb-app-move` and `rb-app-names`; the archive row as unit tests ("a package file
+from a kept .deb never goes over application data"). `times` was read, not run:
+it sets times and nothing else. The two last columns are what `rb-ops`,
+`rb-script`, `rb-pkg-*` and `file-setattr` test.
+
 ### Open design question: state directories without a list (after v0.2.0)
 
 The `app-data` list knows only the programs somebody put in it. A rule
@@ -5701,6 +5759,18 @@ From the review of part 3b (what was run: "The review of part 3b" above):
   in place with that data and then moved out of `/etc`: what it was before the
   session says that it is configuration, so its old content goes back. If the
   session deleted the data, that was its last copy.
+- Application data moved or copied over a file of `/etc` (or `/usr`, `/boot`), and
+  a new file in a database that was moved into `/etc`: the path says that it is
+  configuration, so the older file goes back, the new one goes, and if the
+  session deleted the data, that was its last copy, exit 0. The report says only
+  "/var/lib/X (app-data, never restored: N paths made, changed or deleted in the
+  session)". To get it back: `hostgraph rollback` of the rollback's own
+  transaction (its last line names it) puts the data and the file back, tried
+  for all three. `rollback.sh` keeps no copy.
+- A new file that the session made beside a copy of application data (not in
+  data it moved) goes with the rollback, the copy stays. So a database that a
+  process of the session started on the copy may not be whole after an
+  unattended rollback; by hand the conflict comes first (exit 3).
 - A unit that was still on its way up at the state rolled back to (a slow
   `Type=notify`, a restart loop) is taken for a job that ended by itself: what
   took it down does not bring it back. It is named.

@@ -101,6 +101,10 @@ pub const Step = struct {
     obj: u32,
     /// replace / move: the session object at `path` that goes away.
     displaces: ?u32 = null,
+    /// The step takes a name of application data (`displaces`; unlink: `obj`), its
+    /// last by the log. The host's link count is asked, too: only the plan knows the
+    /// names its own steps take (the dry run), only the host those an earlier rollback took.
+    data: enum { no, name, last } = .no,
     /// exchange: the object at `from` now.
     other: ?u32 = null,
     /// The event it inverts (restore: the object's first touch) and that
@@ -425,9 +429,10 @@ const Builder = struct {
             try b.leave(p, step, .state_dir, "");
             return false;
         }
-        const c = pathclass.classify(p);
+        const q = try appData(b.a, b.m, o, p);
+        const c = pathclass.classify(q orelse p);
         if (pathclass.policy(c).restore == .never) {
-            try b.leave(p, step, .class, c.name());
+            try b.leave(q orelse p, step, .class, c.name());
             return false;
         }
         return true;
@@ -488,6 +493,11 @@ const Builder = struct {
             .restore, .recreate, .replace => s.held = b.m.obj(s.obj).held,
             else => {},
         }
+        if (s.displaces) |x| {
+            s.data = if (try appData(b.a, b.m, x, s.path) == null) .no else if (b.nnames[x] > 1) .name else .last;
+            // Not even --force: a directory has entries.
+            if (std.mem.eql(u8, b.m.obj(x).kind, "dir")) s.refused = if (s.data != .no) data_why else "a directory that the session moved here is at this path";
+        }
         try b.steps.append(b.a, s);
     }
 
@@ -504,10 +514,12 @@ const Builder = struct {
                 // `.dpkg-tmp` backup): not one of its names before the
                 // session, no step from the package archive for it.
                 b.dropExt(o, path);
+                const q = try appData(b.a, m, o, path);
+                if (q != null and b.cur.get(path) == o and b.nnames[o] == 1) return b.leave(q.?, e.step, .class, "app-data");
                 if (!try b.mayRemoveCreated(path, e.seq)) return b.leave(path, e.step, .class, pathclass.classify(path).name());
                 if (b.cur.get(path) != null) {
                     try b.needName(path, &.{});
-                    try b.add(.{ .kind = .unlink, .path = path, .obj = o, .of = e.seq, .step = e.step });
+                    try b.add(.{ .kind = .unlink, .path = path, .obj = o, .data = if (q != null) .name else .no, .of = e.seq, .step = e.step });
                     b.clear(path);
                 }
             },
@@ -519,7 +531,7 @@ const Builder = struct {
                 }
                 // Only a step that puts the original back needs the name.
                 try b.needName(path, &.{});
-                if (b.displaceable(path, o)) |x| {
+                if (try b.displaceable(path, o)) |x| {
                     try b.add(.{ .kind = .replace, .path = path, .obj = o, .displaces = x, .of = e.seq, .step = e.step });
                     b.clear(path);
                 } else try b.add(.{ .kind = .recreate, .path = path, .obj = o, .of = e.seq, .step = e.step });
@@ -552,7 +564,7 @@ const Builder = struct {
                     return;
                 }
                 const back = if (ob.origin == .created)
-                    std.mem.eql(u8, ob.kind, "dir")
+                    std.mem.eql(u8, ob.kind, "dir") and try appData(b.a, m, o, b.where[o] orelse to) == null
                 else
                     try b.mayRestore(o, e.step);
                 if (back) {
@@ -562,7 +574,7 @@ const Builder = struct {
                     try b.needName(src, &.{src});
                     try b.needName(to, &.{to});
                     try b.needName(path, &.{ src, to });
-                    const x = b.displaceable(path, o);
+                    const x = try b.displaceable(path, o);
                     try b.add(.{ .kind = .move, .path = path, .from = src, .obj = o, .displaces = x, .of = e.seq, .step = e.step });
                     if (x != null) b.clear(path);
                     try b.moveTree(src, path);
@@ -583,7 +595,7 @@ const Builder = struct {
                 if (!back and b.cur.get(to) == o) {
                     try b.add(.{ .kind = .replace, .path = to, .obj = r, .displaces = o, .of = e.seq, .step = e.step });
                     b.clear(to);
-                } else if (b.displaceable(to, r)) |x| {
+                } else if (try b.displaceable(to, r)) |x| {
                     try b.add(.{ .kind = .replace, .path = to, .obj = r, .displaces = x, .of = e.seq, .step = e.step });
                     b.clear(to);
                 } else {
@@ -603,11 +615,11 @@ const Builder = struct {
     /// removes anyway (debconf's `x-new -> x` after `x -> x-old`: the new
     /// `x` would otherwise be removed only at its create, after the step
     /// that needs its name). Null when `p` is free or holds anything else.
-    fn displaceable(b: *Builder, p: []const u8, o: u32) ?u32 {
+    fn displaceable(b: *Builder, p: []const u8, o: u32) !?u32 {
         const x = b.cur.get(p) orelse return null;
         if (x == o) return null;
         const xo = b.m.obj(x);
-        if (xo.origin != .created or std.mem.eql(u8, xo.kind, "dir") or xo.id == null) return null;
+        if (xo.id == null or (xo.origin != .created or std.mem.eql(u8, xo.kind, "dir")) and try appData(b.a, b.m, x, p) == null) return null;
         if (!b.mayRemove(p)) return null;
         return x;
     }
@@ -621,6 +633,7 @@ const Builder = struct {
             if (b.m.underStateDir(p)) return b.leave(p, e.step, .state_dir, "");
             return b.leave(p, e.step, .class, pathclass.classify(p).name());
         }
+        if (try appData(b.a, b.m, o, p)) |q| return b.leave(q, e.step, .class, "app-data");
         const ob = b.m.obj(o);
         if (ob.id == null) return b.leave(p, e.step, .unidentified, ob.identity_null orelse "no identity event");
         try b.add(.{ .kind = .remove, .path = p, .obj = o, .of = e.seq, .step = e.step });
@@ -796,6 +809,7 @@ const Builder = struct {
                 if (b.kept_at.get(p)) |x| {
                     st.kind = .replace;
                     st.displaces = x;
+                    if (try appData(b.a, b.m, x, p) != null) st.data = .last;
                 } else if (b.cur.get(p)) |x| {
                     if (x != o or b.nnames[o] != 1 or names.len != 1) {
                         try b.leaveObj(p, ob.first_step, .uncaptured, try std.fmt.allocPrint(b.a, "{s}; not put back from the package archive: {s}", .{ r, if (x != o) "another object is at its path" else "it has other names" }), o);
@@ -1402,6 +1416,19 @@ pub fn statusTag(out: *std.ArrayList(u8), gpa: std.mem.Allocator, x: Status) !vo
 
 pub const provisional_text = "provisional: a process the session left running changed it or holds it open for writing; judged again after it is stopped";
 
+pub const data_why = "application data that the session moved here is at this path";
+
+/// If object `o`, now at `path`, is application data (invariant 6), the name it
+/// has or had in the application's directory: where the path does not say what it
+/// is, the place it comes from does (what the session made: where it made it).
+fn appData(a: std.mem.Allocator, m: *const Model, o: u32, path: []const u8) !?[]const u8 {
+    if (pathclass.isKnown(path)) return if (pathclass.classify(path) == .app_data) path else null;
+    const ob = m.obj(o);
+    const made = try m.move_index.unmoved(a, m.moves.items, ob.original_path, if (ob.origin == .pre) 0 else ob.first_seq, &.{});
+    const from = try m.early_index.unmoved(a, m.early.items, made, std.math.maxInt(u64), &.{});
+    return if (pathclass.classify(from) == .app_data) from else null;
+}
+
 /// Per step: whether it removes what may be the last copy of application
 /// data (invariant 6), or puts other content over it: a file with the name
 /// of a file of it the session deleted; a directory (removed) with the name
@@ -1415,19 +1442,27 @@ pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![
     @memset(out, false);
     var deleted = [2]std.StringHashMapUnmanaged(void){ .empty, .empty }; // files, directories
     const ends = try model.endPaths(a, m);
-    for (m.objs.items, ends) |o, end| if (end == null and o.origin == .pre and pathclass.classify(o.original_path) == .app_data)
+    for (m.objs.items, ends, 0..) |o, end, i| if (end == null and try appData(a, m, @intCast(i), o.original_path) != null)
         try deleted[@intFromBool(std.mem.eql(u8, o.kind, "dir"))].put(a, std.fs.path.basename(o.original_path), {});
     var around: std.StringHashMapUnmanaged(void) = .empty;
     var held: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    // Beside application data the plan leaves, too.
+    var it = m.names.iterator();
+    while (it.next()) |kv| if (deleted[1].count() > 0 and !pathclass.isKnown(kv.key_ptr.*) and try appData(a, m, kv.value_ptr.*, kv.key_ptr.*) != null) {
+        var up = parentPath(kv.key_ptr.*);
+        while (up) |d| : (up = parentPath(d)) if (d.len > 1) try around.put(a, d, {});
+    };
     for (deleted, 0..) |names, dirs| for (steps, out) |s, *x| {
         const at = s.displaces orelse s.obj;
         const there = m.obj(at);
         switch (s.kind) {
             .remove => {},
+            // A name added to a file whose content is not the session's says nothing.
+            .unlink => if (there.origin == .pre and !there.touched) continue,
             .restore, .replace, .move => if (dirs == 1 or (s.kind == .move and s.displaces == null) or sameContent(m.obj(s.obj).original, there.final)) continue,
             else => continue,
         }
-        if (@intFromBool(std.mem.eql(u8, there.kind, "dir")) != dirs or there.origin == .pre and pathclass.isKnown(there.original_path)) continue;
+        if (@intFromBool(std.mem.eql(u8, there.kind, "dir")) != dirs or m.range.after == null and there.origin == .pre and pathclass.isKnown(there.original_path)) continue;
         for ([_]?[]const u8{ s.path, ends[at] }) |name| {
             const p = name orelse continue;
             if (!names.contains(std.fs.path.basename(p)) or pathclass.isKnown(p)) continue;
@@ -1922,6 +1957,35 @@ test "plan: a database the session installed stays whole (dpkg's .dpkg-new), wit
         try t.expectEqualStrings("/e/f", p.steps[0].path);
         try t.expectEqual(@as(usize, 3), p.left.len);
     };
+}
+
+test "appData: by the object, where its path does not say what it is" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var l = TestLog{ .a = arena.allocator() };
+    const d = "/var/lib/postgresql";
+    const mv = struct {
+        fn f(x: *TestLog, from: []const u8, to: []const u8, n: u32, kind: []const u8) !void {
+            try x.ev(1, try std.fmt.allocPrint(x.a, "\"op\":\"rename\",\"path\":\"{s}\",\"to\":\"{s}\",\"id\":{s},\"to_before\":null,\"before\":{s},\"after\":null", .{ from, to, try x.id(n, kind), try x.before(n, kind, "aa") }));
+        }
+    }.f;
+    try mv(&l, d ++ "/16", "/srv/new", 1, "dir");
+    try l.ev(1, "\"op\":\"checkpoint\",\"n\":1,\"label\":\"c\",\"before\":null,\"after\":null");
+    const cp = l.seq - 1;
+    try createEv(&l, 1, "/srv/new/t9", 2); // in the moved directory
+    try mv(&l, d ++ "/t2", "/etc/x/t2", 3, "file"); // the path says what it is
+    try mv(&l, "/etc/x/t3", "/srv/t3", 4, "file");
+    try mv(&l, d ++ "/t4", "/mnt/t4", 5, "file"); // failed (another filesystem), then a copy
+    try createEv(&l, 1, "/mnt/t4", 6);
+    for ([_]?u64{ null, cp }) |after| {
+        const m = try model.loadRange(t.allocator, model.test_meta, l.buf.items, .{ .after = after });
+        defer m.deinit();
+        for ([_][]const u8{ "/srv/new/t9", "/etc/x/t2", "/srv/t3", "/mnt/t4" }, [_]?[]const u8{ d ++ "/16/t9", null, null, null }) |p, want| {
+            const got = try appData(m.alloc(), m, m.names.get(p).?, p);
+            if (want) |w| try t.expectEqualStrings(w, got orelse return error.TestExpectedEqual) else try t.expectEqual(null, got);
+        }
+    }
 }
 
 test "lastCopies: a copy's files, and directories only as part of one" {
@@ -2457,6 +2521,38 @@ fn planTextExt(t: anytype, log: []const u8, ext: []const Ext) ![]const u8 {
 
 fn testExt(path: []const u8, size: u64, mtime: []const u8) Ext {
     return .{ .path = path, .pkg = "p", .version = "1.0", .deb = "debs/p_1.0_all.deb", .deb_sha256 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", .member = path, .data = path, .sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .size = size, .mtime = mtime };
+}
+
+test "plan: a package file from a kept .deb never goes over application data" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bef = "{\"kind\":\"file\",\"mode\":420,\"uid\":0,\"gid\":0,\"size\":9,\"nlink\":1,\"ino\":1001,\"mtime\":\"5.000000000\"}";
+    // /opt/p/big (not saved) goes under: the data itself; a copy named as a
+    // file of it that the session deleted; a file of the session's.
+    for ([_][]const u8{ "/var/lib/postgresql/t1", "/srv/c", "/srv/c" }, [_][]const u8{ "", "big", "t1" }) |from, deleted| {
+        var l = TestLog{ .a = a };
+        if (deleted.len > 0) {
+            try createEv(&l, 1, from, 2);
+            try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"/var/lib/postgresql/{s}\",\"id\":{s},\"before\":{s},\"after\":null", .{ deleted, try l.id(3, "file"), try l.before(3, "file", "bb") }));
+        }
+        const useq = l.seq;
+        try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"uncaptured\",\"for\":\"rename\",\"path\":\"/opt/p/big\",\"reason\":\"size\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), bef }));
+        const own = if (deleted.len > 0) "null" else try l.before(2, "file", "aa");
+        try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"{s}\",\"to\":\"/opt/p/big\",\"id\":{s},\"to_prior\":{d},\"to_id\":{s},\"before\":{s},\"after\":null", .{ from, try l.id(2, "file"), useq, try l.id(1, "file"), own }));
+        const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+        defer m.deinit();
+        const p = try plan(m, .{ .ext = &.{testExt("/opt/p/big", 9, "5.000000000")} });
+        var seen = false;
+        for (p.steps, try lastCopies(m.alloc(), m, p.steps)) |s, copy| if (s.ext != null) {
+            seen = true;
+            try t.expectEqual(.replace, s.kind);
+            try t.expectEqual(deleted.len == 0, s.data == .last);
+            try t.expectEqual(std.mem.eql(u8, deleted, "big"), copy);
+        };
+        try t.expect(seen);
+    }
 }
 
 test "plan: package files from a kept .deb (D24): dpkg's replace, a purge, not the package's version, hard links" {

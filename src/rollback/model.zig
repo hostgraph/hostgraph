@@ -548,6 +548,9 @@ pub const Model = struct {
     moves: std.ArrayList(Move) = .empty,
     /// `moves` by destination (unmovedBefore without a scan).
     move_index: MoveIndex = .{},
+    /// `--to`: the renames and links (name it has -> name added) before the checkpoint.
+    early: std.ArrayList(Move) = .empty,
+    early_index: MoveIndex = .{},
     /// Lines that could not be parsed; a final line without newline.
     bad_lines: usize = 0,
     partial_tail: bool = false,
@@ -1167,6 +1170,11 @@ const Replay = struct {
         }
         const in = r.inRange(e);
         if (e.eff == .sysctl or (e.op == .final and e.raw.get("key") != null)) return r.sysctlEvent(e, in);
+        if (m.range.after) |x| if (e.seq <= x) if (e.path) |p| if (if (e.eff == .link) e.str("target") else e.to) |q| {
+            const from, const to = if (e.eff == .link) .{ q, p } else .{ p, q };
+            try m.early.append(r.a, .{ .from = from, .to = to, .exchange = Value.boolean(e.raw.get("exchange")), .seq = e.seq });
+            try m.early_index.add(r.a, m.early.items, m.early.items.len - 1);
+        };
         // Events outside the range: labels only (and `final`, `identity`
         // below, which belong to objects of any range).
         if (!in and e.op != .final and e.op != .identity and e.op != .step and e.op != .exec) return;
@@ -1533,6 +1541,11 @@ const Replay = struct {
             .mkdir => "dir",
             .symlink => "symlink",
             else => if (e.str("node")) |n| try r.m.once(n) else "file",
+        };
+        // Taken by a rename, for the log: that one failed (`mv` to another
+        // filesystem tries it first). It moved nothing, so it maps nothing.
+        if (r.m.names.get(path)) |o| if (r.m.move_index.at.getPtr(path)) |l| if (l.items.len > 0 and r.m.moves.items[l.items[l.items.len - 1]].obj == o) {
+            _ = l.pop();
         };
         const i = try r.newObj(.{ .origin = .created, .first_seq = e.seq, .first_step = e.step, .kind = kind, .original_path = path });
         e.obj = i;

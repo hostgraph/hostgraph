@@ -219,15 +219,55 @@ By default (D4) **nothing is changed** when any step conflicts (exit 3);
 Forceable: content or metadata changed after the session, a file
 removed or replaced after it, a destination created after it, another
 object equal to what the session left (put back by another rollback?),
-what may be the last copy of application data (next).
+application data that the session moved to the step's path, and what may be
+its last copy (both next).
+
+**Application data the session moved** (invariant 6) stays application data. It
+is a matter of the object, not of the path. One function answers for an object
+and the path it has now (`appData` in `src/rollback/plan.zig`):
+
+- The path says what is there (`isKnown` in `src/pathclass.zig`: every class
+  other than `system`, the access objects, `/etc`, `/boot`, `/usr` without
+  `/usr/local`, `/var/spool/cron`): the object is application data only if that
+  class is `app-data`.
+- Else the place it comes from says it: the path it had before the session, or,
+  for what the session made, the path where it made it, followed back through
+  the session's earlier renames. So a file made in `/srv/new` after
+  `mv /var/lib/postgresql /srv/new` is one of the database's.
+- With `--to N` "before the session" is not "at checkpoint N": a database that
+  was moved before the checkpoint is still application data after it. The
+  renames and links before the checkpoint are followed back, too.
+- A rename that failed moved nothing, so it maps nothing (`mv` to another
+  filesystem tries one first; what it then makes there is a copy, next).
+
+What a rollback does with such an object at its new place:
+
+- It is not removed and not moved back, a directory with all that is in it. The
+  report counts it under the application's directory ("app-data, never
+  restored").
+- A link the session added to it goes, unless it is its last name: then it
+  stays (exit 0).
+- A step that would put something else in its place (an older file that `mv` or
+  `ln -f` replaced) is a conflict if that is its last name: "application data
+  that the session moved here is at this path". By hand exit 3, nothing
+  changes; `--skip-conflicts` and unattended leave it, exit 4; `--force` puts
+  the older file back, and the data is then only in the rollback's own `undo/`
+  (`rollback.sh` has none). For a directory (`mv -T db /srv/empty`) it cannot
+  be forced.
+
+Whether a name is the last one is asked twice, in the binary and in
+`rollback.sh`. The plan counts the names in the log and those its own steps
+take, so a dry run says what the run will do. The host's link count is asked at
+the step: after an earlier rollback the log may still know a name that is gone
+(Chains). Scenario `rb-app-object`.
 
 **The last copy of application data** (invariant 6: a rollback does not
 remove what may be one, nor put older content over it). `mv /var/lib/postgresql /mnt/new/` onto another
 filesystem is a copy and a delete, `rsync -a` and `rm -rf` the same. The
 deleted originals are application data: recorded, never copied, never
 restored; the copy is "new in the session". So the removal of a file the
-session created is a conflict when a file from before the session, of class
-`app-data`, with the same base name has no name at the session's end: "the
+session created is a conflict when application data with the same base name,
+from before the session or made in it, has no name at the session's end: "the
 session deleted application data of this name, which has no copy: this may
 be the only one". By hand: exit 3, nothing changes. `--skip-conflicts` and
 unattended: everything else goes back, the copy stays whole, exit 4; it can
@@ -269,7 +309,9 @@ moved to `/root`, is configuration, and goes back. A file the session made in
 A directory is part of such a copy, not one by itself: PostgreSQL does not
 start without its empty `pg_notify`. So a directory the session created with
 the name of a deleted application data directory is the same conflict if one
-of the directories above it (not `/`) has such a file somewhere beneath it.
+of the directories above it (not `/`) has such a file somewhere beneath it, or
+application data that the rollback leaves (`cp -al` and `rm -rf`: the files are
+links of the originals, the directories are new).
 Without that it goes: after `pg_dropcluster` and `pg_createcluster`,
 `/etc/postgresql/16/main` has the name of the deleted
 `/var/lib/postgresql/16/main` and is no copy of it. One function decides
@@ -277,7 +319,9 @@ Without that it goes: after `pg_dropcluster` and `pg_createcluster`,
 `rollback.sh` (`LASTSTEPS`).
 
 No conflict: `cp -a` without a delete (the originals are there), a move
-within one filesystem (a rename: the data stays whole at its new name).
+within one filesystem to a free name (a rename: the data stays whole there).
+A link the session added to a file counts as a copy only if the file's content
+is the session's.
 Scenario `rb-app-move`; with the real PostgreSQL
 `test/goal/moved-database.sh`.
 
@@ -295,8 +339,8 @@ Not forceable: an object moved away (not found where the session left
 it), an exchange whose names no longer hold the swapped objects, a
 directory to remove that holds entries from outside the session, a
 directory on the path replaced by a symlink, a path that cannot be
-examined, a refused step, a state a checkpoint did not save, and every
-step that depends on a conflict.
+examined, a refused step, a state a checkpoint did not save, a directory that
+the session moved over an empty one, and every step that depends on a conflict.
 
 A directory to remove that holds an entry says which kind it is: "made
 outside the session and not attributed to it" (an `external` event names
@@ -1228,6 +1272,10 @@ been the binary or `rollback.sh --pending`, which records nothing.
 - A directory whose times R did not put back keeps its times, and the
   report says so.
 - A name of a hard-linked file that R made anew is a file of its own.
+- Application data that R did not move back, and whose new name R gave back to
+  the older file there, still has its old name in the events that are left. So
+  a step that takes a name of it asks the host how many it has (Conflicts,
+  application data the session moved).
 - What a checkpoint did not save, `--to` leaves out; a full rollback has
   the session's original and restores it.
 - Units, kernel parameters and network objects: one that is now as at R's

@@ -317,14 +317,16 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    them to: it does not start.
 6. **Application data is not ours.** `/var/lib/postgresql`, `/var/lib/mysql`,
    etc. are excluded by default; changes there are recorded, never restored.
-   This holds also for a directory the session itself created (a database it
-   installed). A rollback does not remove what may be the last copy, nor put
-   older content over it: a file the session created or overwrote under the
-   name of application data it deleted stays, and so does a directory it
-   created under such a name, but only with such files around it, unless
-   `--force`. Not where the path a file has now, or had before the session,
-   says what the file is (configuration, programs, the package database,
-   access files): there it restores.
+   It is a matter of the object, not of the path: what was in such a directory
+   before the session, and what the session made in one, stays application data
+   when the session moves it or gives it another name elsewhere. A rollback
+   does not remove it nor its last name, and puts nothing else in its place,
+   unless `--force`. The same holds for what may be the last copy: a file the
+   session created or overwrote under the name of application data it deleted,
+   and a directory it created under such a name, but only with such files
+   around it. Not where the path a file has now says what it is, nor, for a
+   copy, the path it had before the session (configuration, programs, the
+   package database, access files): there it restores.
 7. **The supervisor records; only the kernel enforces.** seccomp CONTINUE is
    bookkeeping, and so is any deny the supervisor decides from arguments it
    read in tracee memory: the tracee can change them between our check and

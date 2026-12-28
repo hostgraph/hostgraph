@@ -1184,7 +1184,8 @@ pub const Run = struct {
                 error.Unreadable => if (r.host.again()) continue else if (r.host.content) return r.evaluateBlind(i, s) else conflict(try std.fmt.allocPrint(r.a, "cannot examine (errno {d})", .{r.host.errno}), false),
                 else => return e,
             };
-            return if (v == .ready and r.last_copy[i] and r.mode != .force) conflict("the session deleted application data of this name, which has no copy: this may be the only one", true) else v;
+            const data = v == .ready and (s.data == .last or s.data == .name and if (r.look(s.path, false)) |l| l == .live and l.live.st.nlink == 1 else |_| true);
+            return if (v == .ready and (data or r.last_copy[i]) and r.mode != .force) conflict(if (data) planmod.data_why else "the session deleted application data of this name, which has no copy: this may be the only one", true) else v;
         }
     }
 

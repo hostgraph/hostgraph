@@ -333,11 +333,12 @@ const Gen = struct {
         // run forces the latter and leaves the former when it must (D17).
         var pkgs: std.ArrayList(u8) = .empty;
         var acc: std.ArrayList(u8) = .empty;
-        // What may be the last copy of application data (plan.lastCopies).
+        // What may be the last copy of application data (plan.lastCopies); "Nn": takes a name of application data, "Nl": its last.
         var last: std.ArrayList(u8) = .empty;
         const copies = try planmod.lastCopies(g.a, g.m, g.p.steps);
         for (g.p.steps, 0..) |s, i| {
             if (copies[i]) try last.print(g.a, " {d}", .{i});
+            if (s.data != .no) try last.print(g.a, " {d}{s}", .{ i, if (s.data == .last) "l" else "n" });
             const on_db = pathclass.classify(s.path) == .dpkg_db or (if (s.from) |f| pathclass.classify(f) == .dpkg_db else false);
             const owned = if (g.o.pkg_paths) |pp| pp.contains(s.path) or (if (s.from) |f| pp.contains(f) else false) else false;
             if (on_db or owned) {
