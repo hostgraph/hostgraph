@@ -2254,12 +2254,15 @@ the session, it is a forceable conflict.
 Everything else is reported and left: the report's "changed outside the
 session, left as it is" lists each path with why (no daemon client of
 the session ran then and no unit it started explains it; a removal; a
-unit link, which the unit step rolls back from the unit snapshots; a
 path another transaction logged meanwhile, which is that transaction's
 to roll back; no copy of the original, over the pre-copy's caps; no
 birth time, or born before the session: moved in; a new subtree over
 the caps), and "in DIR, a directory the session made" when it lies
-beneath one. A directory the session created that holds such an entry
+beneath one. Every change has one part of the report that says what becomes
+of it. For a link that the unit snapshots see (`systemctl enable`, `disable`,
+`mask`, by the session or by somebody else) that is the unit part, also with
+`--no-units`, without snapshots and after a crash: it is not in this list, nor
+in `show`'s. A regular unit file is. A directory the session created that holds such an entry
 is kept (Conflicts). Transactions recorded before these walks existed
 have no events for such entries: their directory conflicts. `show` lists the same under
 "changed outside the session", `--json` as `outside`.

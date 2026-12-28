@@ -657,7 +657,9 @@ either of two rules:
   the zone is judged by (a) alone.
 
 Never attributed: a removal (no time says when), a unit link (the unit
-snapshots roll enablement back: `reason` says so), a path another
+snapshots roll enablement back: `reason` says so; the unit part of a report
+names it, not the list of changes outside the session; `blame` of the link
+finds the event), a path another
 transaction of the state dir logged while it ran (`reason` names it), any
 change while a file of a transaction that may have run meanwhile cannot be
 read (`reason` names the file: whose change it is is not known), a

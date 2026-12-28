@@ -576,6 +576,8 @@ fn crashedRiskNotes(a: std.mem.Allocator, m: *model.Model, txdir: []const u8) vo
         .text = std.fmt.allocPrint(m.alloc(), "not looked at (errno {d}; {d} such in the risk zone): what changed there is not known", .{ unread.errno, unread.n }) catch return,
     }) catch return;
     for (diffs) |d| {
+        // As `systemd.isUnitLink`: a link before and now is the unit part's.
+        if (systemd.isUnitLinkPath(d.path) and (if (d.stx) |x| event.kindFromMode(x.mode) == .symlink else true) and (if (d.entry) |x| x.kind == .symlink else true)) continue;
         const what = if (d.change == .replaced) "replaced" else @tagName(d.change);
         m.notes.append(m.alloc(), .{
             .kind = .outside,

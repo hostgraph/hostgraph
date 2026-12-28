@@ -22,6 +22,7 @@
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const isDaemonClient = @import("../view/model.zig").isDaemonClient;
+const Value = @import("../view/jsonread.zig").Value;
 
 pub const header = "hostgraph systemd snapshot 1";
 
@@ -51,6 +52,22 @@ pub fn isUnitLinkPath(p: []const u8) bool {
         return std.mem.endsWith(u8, first, ".wants") or std.mem.endsWith(u8, first, ".requires") or std.mem.endsWith(u8, first, ".upholds");
     }
     return false;
+}
+
+/// Whether an `external` event is about a unit link: the unit part of a
+/// report says what becomes of it, no list of changes outside the session.
+/// `id`: the event's.
+pub fn isUnitLink(path: ?[]const u8, id: ?Value) bool {
+    return isUnitLinkPath(path orelse return false) and std.mem.eql(u8, Value.str((id orelse return false).get("kind")) orelse "", "symlink");
+}
+
+test isUnitLink {
+    const link = Value{ .object = &.{.{ .key = "kind", .value = .{ .string = "symlink" } }} };
+    const file = Value{ .object = &.{.{ .key = "kind", .value = .{ .string = "file" } }} };
+    try std.testing.expect(isUnitLink("/etc/systemd/system/x.service", link));
+    try std.testing.expect(!isUnitLink("/etc/systemd/system/x.service", file));
+    try std.testing.expect(!isUnitLink("/etc/x", link));
+    try std.testing.expect(!isUnitLink("/etc/systemd/system/x.service", null) and !isUnitLink(null, link));
 }
 
 test isUnitLinkPath {

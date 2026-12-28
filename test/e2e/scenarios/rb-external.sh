@@ -8,6 +8,9 @@
 # while no daemon client runs is reported and left; one made by another
 # transaction while a daemon client runs is that transaction's, never
 # attributed. A checkpoint: `--to 1` keeps what changed before it.
+# A unit link is the unit part's to report, whoever made or removed it: it is
+# in no list of changes outside the session, of `rollback` and `show`, text and
+# JSON; a regular unit file is, and `blame` of the link answers (7).
 # The pre-copy's tar extracts with `tar --xattrs`.
 source "$E2E/lib.sh"
 setup rb-external
@@ -22,13 +25,14 @@ made_ud= made_parent= made_ctl=
 [ -d ${UD%/*} ] || made_parent=1
 [ -d $CTL ] || made_ctl=1
 ext_cleanup() {
-    for x in a slow; do
+    for x in a slow b c m d; do
+        rm -f /run/systemd/system/$U-$x.service
         systemctl stop $U-$x.service > /dev/null 2>&1 || true
         systemctl disable $U-$x.service > /dev/null 2>&1 || true
         systemctl revert $U-$x.service > /dev/null 2>&1 || true
     done
     rm -rf $CTL/$U-* /run/systemd/system.control/$U-*
-    rm -f $UD/$U-*.service
+    rm -f $UD/$U-*.service /etc/systemd/system/$U-*.service
     [ -z "$made_ctl" ] || rmdir $CTL 2> /dev/null || true
     [ -z "$made_ud" ] || rmdir $UD 2> /dev/null || true
     [ -z "$made_parent" ] || rmdir ${UD%/*} 2> /dev/null || true
@@ -208,7 +212,7 @@ prepare
 systemctl set-property $U-a.service CPUWeight=50
 SUM=$(sha $DROP)
 rm -f "$S/ready" "$E/outside2.conf"
-hg -- bash -c "systemctl set-property $U-a.service CPUWeight=90 && '$HG_BIN' checkpoint c && echo sess > '$E/sess.conf' && touch '$S/ready' && exec sleep 120" > "$S/session.out" 2>&1 &
+hg -- bash -c "systemctl set-property $U-a.service CPUWeight=90 && '$HG_BIN' checkpoint c && systemctl enable $U-a.service && echo sess > '$E/sess.conf' && touch '$S/ready' && exec sleep 120" > "$S/session.out" 2>&1 &
 BG=$!
 while [ ! -e "$S/ready" ]; do sleep 0.05; done
 echo outside2 > "$E/outside2.conf"
@@ -229,11 +233,66 @@ cat "$S/rb.out"
 [ $rc = 0 ] || die "rollback 6 (crashed): exit $rc"
 expect "changed outside the session, left as it is:" "rollback 6"
 expect "$E/outside2.conf" "rollback 6"
+expect "units: disabled $U-a.service (enabled by the session)" "rollback 6"
+! grep -qF "multi-user.target.wants/$U-a.service" "$S/rb.out" || bad "6: the session's unit link is listed as changed outside it"
 [ "$(cat "$E/outside2.conf")" = outside2 ] || die "crashed: the outside write was rolled back"
 [ ! -e "$E/sess.conf" ] || die "crashed: the session's own file is still there"
 [ "$(sha $DROP)" = "$SUM" ] || die "crashed: the drop-in the checkpoint logged is not as before"
 [ -e "$STATE/tx/$TX/risk/0.tar" ] || die "crashed: the rollback removed the pre-copy's tar"
 rm -f "$E/outside2.conf"
+
+# 7. The session enables a and disables b; somebody else enables c, masks m
+#    and changes the regular unit file d.
+prepare
+for x in b c m; do sed "s/risk zone/$x/" $UD/$U-a.service > $UD/$U-$x.service; done
+sed "s/risk zone/d/" $UD/$U-a.service > /etc/systemd/system/$U-d.service
+systemctl daemon-reload
+systemctl enable $U-b.service 2> /dev/null
+rm -f "$S/ready" "$S/written"
+( while [ ! -e "$S/ready" ]; do sleep 0.05; done
+  systemctl enable $U-c.service; systemctl mask $U-m.service; echo "# other" >> /etc/systemd/system/$U-d.service; touch "$S/written" ) > /dev/null 2>&1 &
+WRITER=$!
+hg -- bash -c "systemctl enable $U-a.service; systemctl disable $U-b.service; sleep 0.2; touch '$S/ready'; while [ ! -e '$S/written' ]; do sleep 0.05; done" > "$S/session.out" 2>&1 ||
+    { cat "$S/session.out"; die "session 7 failed"; }
+wait $WRITER
+TX=$(basename "$(txdir)")
+W=/etc/systemd/system/multi-user.target.wants
+LINKS="$W/$U-a.service $W/$U-b.service $W/$U-c.service /etc/systemd/system/$U-m.service"
+for l in $LINKS; do has_ext " 0 external $l |" "7"; done
+# in_lists WHAT < JSON: `outside` has the unit file d, and no link.
+in_lists() {
+    python3 -c "
+import json, sys
+p = [x['path'] for x in json.load(sys.stdin)['outside']]
+links = '$LINKS'.split()
+bad = [x for x in p if x in links]
+sys.exit(('links listed: %s' % bad) if bad else 0 if '/etc/systemd/system/$U-d.service' in p else 'the unit file d is not listed: %s' % p)" || bad "7 $1"
+}
+no_links() { # WHAT FILE: the block of outside changes names d and no link
+    sed -n '/^changed outside the session/,/^[^ ]*$/p' "$2" > "$S/block"
+    for l in $LINKS; do ! grep -qF "$l" "$S/block" || bad "7 $1: $l is listed"; done
+    grep -qF "/etc/systemd/system/$U-d.service" "$S/block" || { bad "7 $1: the unit file d is not listed"; cat "$2"; }
+}
+units_named() { # WHAT: the unit part names each of the four
+    for x in a b c m; do grep -qE "^ *units: .*$U-$x\\.service" "$S/rb.out" || { bad "7 $1: the units do not name $x"; grep units: "$S/rb.out"; }; done
+}
+"$HG_BIN" show --files --state-dir "$STATE" "$TX" > "$S/show.out" 2>&1; no_links "show --files" "$S/show.out"
+"$HG_BIN" show --json --state-dir "$STATE" "$TX" | in_lists "show --json"
+"$HG_BIN" show --state-dir "$STATE" "$TX" > "$S/show.out" 2>&1
+grep -q '^outside  1 path changed outside the session' "$S/show.out" || { bad "7 show: not 1 path"; cat "$S/show.out"; }
+for l in $LINKS; do
+    "$HG_BIN" blame --state-dir "$STATE" "$l" > "$S/blame.out" 2>&1
+    grep -qE '(created|removed) outside the session' "$S/blame.out" || { bad "7 blame $l"; cat "$S/blame.out"; }
+done
+rb "$TX" --dry-run --json 2> /dev/null | in_lists "--dry-run --json"
+for w in "--dry-run --no-units" --dry-run ""; do
+    rb "$TX" $w > "$S/rb.out" 2>&1 || bad "7 rollback $w: exit $?"
+    no_links "rollback $w" "$S/rb.out"
+    case $w in *--no-units*) expect "not done: --no-units" "7" ;; *) units_named "rollback $w" ;; esac
+done
+[ "$(systemctl is-enabled $U-a.service $U-b.service $U-c.service $U-m.service 2> /dev/null | paste -sd ' ')" = "disabled enabled enabled masked" ] || bad "7: $(systemctl is-enabled $U-a.service $U-b.service $U-c.service $U-m.service 2>&1 | paste -sd ' ')"
+grep -q "# other" /etc/systemd/system/$U-d.service || bad "7: the unit file d was rolled back"
+no_bad
 
 # 5. The pre-copy's tar extracts with tar --xattrs (a crashed session
 #    keeps it): xattrs, nanosecond times, a long path.

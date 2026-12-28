@@ -1271,6 +1271,7 @@ const Replay = struct {
             const why = e.str("reason") orelse "not attributed to the session";
             if (std.mem.eql(u8, what, "created")) if (e.path) |p| try r.m.outside_new.put(r.a, p, {});
             try r.outside.put(r.a, e.seq, {});
+            if (@import("../units/systemd.zig").isUnitLink(e.path, e.raw.get("id"))) return;
             const in_dir = if (e.str("under")) |u| try std.fmt.allocPrint(r.a, " in {s}, a directory the session made", .{u}) else "";
             // What a rescan could not look at: nobody's change.
             if (std.mem.eql(u8, what, "not compared")) return r.note(.outside, e, e.path, try std.fmt.allocPrint(r.a, "not compared at the {s}: {s}", .{ e.str("found") orelse "?", why }));

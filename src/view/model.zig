@@ -209,6 +209,8 @@ pub const Model = struct {
     net: []NetChange = &.{},
     /// Changes outside the session in the risk zone, left by rollback.
     outside: []Outside = &.{},
+    /// Those of unit links, the unit part's to report: `blame` only.
+    unit_links: []Outside = &.{},
 
     pub fn deinit(m: *Model) void {
         m.arena.deinit();
@@ -490,11 +492,13 @@ fn buildProcsAndSteps(m: *Model) !void {
     var cps: std.ArrayList(Checkpoint) = .empty;
     var nets: std.ArrayList(NetChange) = .empty;
     var outside: std.ArrayList(Outside) = .empty;
+    var unit_links: std.ArrayList(Outside) = .empty;
     for (m.events, 0..) |*e, idx| {
         // Risk zone: no process of the session; a step's change when
         // attributed to it.
         if (e.eff == .external) {
-            try outside.append(a, .{
+            const list = if (@import("../units/systemd.zig").isUnitLink(e.path, e.raw.get("id"))) &unit_links else &outside;
+            try list.append(a, .{
                 .seq = e.seq,
                 .path = e.path orelse "?",
                 .change = Value.str(e.raw.get("change")) orelse "changed",
@@ -593,6 +597,7 @@ fn buildProcsAndSteps(m: *Model) !void {
     m.checkpoints = cps.items;
     m.net = nets.items;
     m.outside = outside.items;
+    m.unit_links = unit_links.items;
 }
 
 // --------------------------------------------------------------- changes
