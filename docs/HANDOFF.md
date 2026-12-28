@@ -4,9 +4,10 @@
 
 Phase 3, part 3b. Its scope and order are decided (`docs/phases/phase-3.md`
 -> Part 3b): 9a, 12, 12a, 16a, 11, 10, 17, 18. All before 10 and the fixes A
-to H of what blocked v0.2.0 are accepted, and `blame`. In 17 the two causes of
-its first review are fixed (J, a unit's names; K, an older copy) and a
-directory's time (M). It stopped at the review of these three: Questions.
+to H of what blocked v0.2.0 are accepted, and `blame`. 17 is done and waits for
+the maintainer's review: the findings of its reviews are fixed by cause (J and
+N, units; K and P, the last copy; M, a directory's time) or listed as gaps; the
+matrix, the short crash test and the goal scripts are green. 18 is next.
 Part 3a (`try`, `confirm`, health checks) is closed, with its proofs there.
 v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no
 remote: never add one or push.
@@ -29,12 +30,9 @@ remote: never add one or push.
   `ENOENT` is absent (`src/own.zig`; table in `docs/notes.md`; `try-unread-*`).
 - **The session's end is one file per session**, `end_state`
   (`src/rollback/endstate.zig`; `docs/rollback.md` -> The session's end).
-- A rollback goes on from an incomplete one straight to its target
-  (`docs/rollback.md` -> Chains; `rb-incomplete`, `rb-incomplete-sh`).
-- **A closed connection ends the session also through sudo** (sudo-rs and sudo
-  1.9): the supervisor passes a SIGHUP on to the session's root and finishes
-  its record. The command has hostgraph's own signal dispositions and mask, so
-  nohup holds for it too (`try-sudo`, `sighup`, `try-expire`).
+- A rollback goes on from an incomplete one straight to its target (`rb-incomplete*`).
+- **A closed connection ends the session also through sudo**, and nohup holds
+  for the session's command too (`try-sudo`, `sighup`, `try-expire`).
 - **The network of a crashed session goes back**; what is not known is a
   conflict (`docs/rollback.md` -> Network; `rb-net-crashed`). One function
   (`leaves` in `src/cmd/rollback.zig`) decides exit 4.
@@ -48,22 +46,23 @@ remote: never add one or push.
 - **A unit with a file from before runs again from it**, also one a generator
   made from an init script (`docs/rollback.md` -> Units, "Three questions";
   `rb-units-file`, `rb-accept-instance`, `try-units-file`).
-- **Units by every name the session used** (alias, pattern, path: `meant` in
-  `src/units/systemd.zig`), and what went down with one that the rollback
-  started (`takenAlong`; `rb-units-names`, `try-units-names`).
+- **Units by every name the session used** (alias, pattern, path, a name an
+  alias took from another unit: `meant` in `src/units/systemd.zig`), and what
+  went down with one that is up again, but not a job that ended by itself nor
+  what a person stopped (`takenAlong`; `docs/rollback.md` -> Units;
+  `rb-units-names`, `try-units-names`).
 - **A rollback does not remove what may be the last copy of application data,
-  nor put older content over it**: a conflict, unless the path itself says what
-  the file is (`lastCopies` in `src/rollback/plan.zig`, `pathclass.isKnown`;
+  nor put older content over it**, by the step's name and the one the session
+  left: a conflict, unless the path itself says what the file is (`lastCopies` in `src/rollback/plan.zig`, `pathclass.isKnown`;
   `docs/rollback.md` -> Conflicts; `rb-app-move`, `rb-app-names`; PostgreSQL
   `test/goal/moved-database.sh`). The report counts what was left.
 - **A reset right after a session rolls back**: a record is on disk only after
   what it describes (`onDisk` in `src/tx/fsmap.zig`; `rb-reset`; with real
   resets `test/crash/reset-session.sh`).
-- **Verified on all four targets**, leak checks clean, each step with the
-  scenarios it touches: 12a 94 and the short crash test on hg-deb13, 12's last
-  fix 44, 16a 36, 16b 52, E 65, 11 51, F 48, G and 10 `show-*`, H 8, J 79, K 5, M 4.
-  The others and the full crash test have not run with the present `src/`; the
-  whole matrix ran before step 9a.
+- **Verified on all four targets with the present `src/`** (`docs/notes.md`,
+  step 17): the matrix, 184 scenarios, none failed, leak checks clean; the short
+  crash test with `try` and boot modes, 153 crashes, none failed; the goal
+  scripts (`apache2.sh`; databases on hg-deb13 and hg-u24).
 - **The 3a Goal over a real SSH connection, on all four targets** (before
   the shell-history change): expire, confirm, reboot, silent, each OK without
   its safety net; also without IPv6 (`docs/notes.md` -> Step 8).
@@ -74,8 +73,9 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` ->
 Limits; `docs/try.md` -> Limits.
 
 - `hostgraph end` does not end `nohup hostgraph begin` with dash; `exit` does.
-- **The six findings of the second review** (table: `docs/notes.md` -> The
-  review of part 3b), five of them with exit 0.
+- Rare orders of events around units that need each other, and a configuration
+  file moved out of `/etc` under the name of a deleted data file (a conflict):
+  `docs/notes.md` -> Known gaps, the third review.
 - A socket whose service runs without requiring it is not restarted, exit 4
   (`docs/notes.md` -> Known gaps).
 - After a crash, a directory the session made that a daemon outside it put
@@ -100,16 +100,16 @@ Limits; `docs/try.md` -> Limits.
 
 ## Half-done
 
-Step 17: nothing of the second review is fixed. Not run: the matrix, the short
-crash test, the goal scripts (`src/` changes with the fixes).
+Nothing. Not run with the present `src/`: `CRASH_TO=1`, `CRASH_MAXCOPY`, the
+lockout scripts, the manual reboot tests (`test/boot/`, `test/crash/re*.sh`).
 Never run: the net healing a real lockout; a power cycle instead of
 `systemctl reboot`; the net firing while a boot rollback runs; `try` through
 sudo over a real SSH connection (only in the namespace).
 
 ## Next
 
-1. The decision on the six findings, their fixes, then the rest of 17.
-2. Then 18.
+1. The maintainer's review of 17.
+2. Then 18: docs and the release v0.2.0 (`docs/phases/phase-3.md`).
    Before each step the lines expected in `src/` are said, afterwards the
    lines it took. Steps 13 to 16 are not in 3b; 16 is for the cleanup after
    it, which also gets the runs with `CRASH_TO=1` and `CRASH_MAXCOPY`.
@@ -120,8 +120,8 @@ is refused honestly or listed in Known gaps.
 
 ## Questions
 
-- The six findings of the second review: which are fixed, by which rule
-  (`docs/notes.md` -> The review of part 3b).
+- Whether the gaps of the third review stay as they are for v0.2.0
+  (`docs/notes.md` -> The review of part 3b, its last table).
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.

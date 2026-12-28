@@ -5550,17 +5550,80 @@ is-active B` in it names B, and a test of "B was not named" then tests nothing.
 
 **The second review**, `/code-review high` on 8c16e99..d8e4e92 (J, K and M):
 six findings, all reproduced, by the binary and by `rollback.sh` (the last one
-by the binary only), d8e4e92 on hg-sandbox and 8c16e99 on hg-deb13. Nothing is
-fixed: they are second findings with the causes of J and K.
+by the binary only), d8e4e92 on hg-sandbox and 8c16e99 on hg-deb13. They are
+second findings with the causes of J and K, so they were fixed by cause, with
+four neighbours the maintainer found (`rb-units-names` 7 to 10, `rb-app-move` 5
+and 6; red at fe02eef on all four targets, the binary and `rollback.sh`):
 
-| | At 8c16e99 | At d8e4e92 |
-|---|---|---|
-| 1. `cp db/t1 new/t1.tmp; mv new/t1.tmp new/t1; rm -rf db`, `t1.tmp` there before | **old content**, exit 0 | the same |
-| 2. D stopped, B with `Alias=D` enabled (dbus-broker for dbus) | D up | **D down**, "did not name it", exit 0 |
-| 3. a rollback killed after it started A; B (needs A) is down; run again | B down, exit 0 | the same |
-| 4. a job that needs A and ended by itself, then A stopped | not run again | **run a second time**, exit 0 |
-| 5. `chown -h` of a link that has the name of a deleted one | back, exit 0 | conflict, exit 3 |
-| 6. `--to 1` starts B, a person stops B, then the full rollback | B stays down | **B is started** |
+| | At 8c16e99 | At d8e4e92 | Now |
+|---|---|---|---|
+| 1. `cp db/t1 new/t1.tmp; mv new/t1.tmp new/t1; rm -rf db`, `t1.tmp` there before | **old content**, exit 0 | the same | conflict; exit 3 by hand, else 4 |
+| 1, unattended: the copy's name | - | - | stays `t1`, whole |
+| 2. D stopped, B with `Alias=D` enabled (dbus-broker for dbus) | D up | **D down**, "did not name it", exit 0 | D up and enabled, B gone |
+| 2, D never typed | - | **D down**, exit 0 | the same as typed |
+| 3. a rollback killed after it started A; B (needs A) is down; run again | B down, exit 0 | the same | B up |
+| 4. a job that needs A and ended by itself, then A stopped | not run again | **run a second time**, exit 0 | not run again |
+| 4, a oneshot with `RemainAfterExit=yes` | - | up again | up again |
+| 5. `chown -h` of a link that has the name of a deleted one | back, exit 0 | conflict, exit 3 | back, exit 0 |
+| 6. `--to 1` starts B, a person stops B, then the full rollback | B stays down | **B is started** | B stays down, named |
+| 6, A's configuration changed, a person stops B after the session | B stays down | **B is started** | B stays down |
+
+("-": not run in this form.) A name that a snapshot has only as `not-found` is
+no unit. A unit that was up when the run began and that the rollback's own stop
+takes along is started again: the rule "up at the end, down now" alone would
+leave it down.
+
+**The third review**, of fe02eef..427edb2, in two passes (before and after the
+fix of its first finding). Each tried on hg-deb13, and at 8c16e99:
+
+| | At 8c16e99 | Now | |
+|---|---|---|---|
+| 1. a file edited and renamed, then deleted by a person: `--force`, or unattended for an access file | back | back (before its fix: not back, exit 3) | fixed before the commit (`rb-app-move` 7) |
+| 2. the rollback's own stop takes B along and it is killed; run again | B down | the same | gap |
+| 3. after the session a person stops and starts A, B went down with it | B down | the same | gap |
+| 4. B fails by itself after the session, A stays up | B failed, named | the same | gap |
+| 5. a person stops B, then `--to 1`, then the full rollback | B down | B started, named | gap |
+| 6. a process the session left stops and starts A | B down | B up | not reproduced |
+| 7. `--to 1`, that rollback rolled back, then the full one | the plan stops the session's unit | the plan leaves it running, named (both runs stopped at a file conflict, exit 3) | gap |
+| 8. a configuration file edited and moved out of `/etc`, with the name of a deleted file of application data | back | conflict, named; an access file goes back unattended | gap |
+| 9. B on its way up at the checkpoint | B down, named | the same | gap |
+
+### The matrix at 427edb2 (phase 3b, step 17)
+
+2026-12-27 23:48 to 2026-12-28 03:35 UTC, 184 scenarios, `test/remote.sh all`:
+
+| Target | Kernel | Pass | Fail | Skip | Leak check | Time |
+|---|---|---|---|---|---|---|
+| hg-sandbox | 7.0.0-38 | 184 | 0 | 0 | clean | 120m31s |
+| hg-u24 | 6.8.0-151 | 182 | 0 | 2 (`file-setattr`, `xattrat`) | clean | 112m51s |
+| hg-u24@5.15 | 5.15.227 | 181 | 0 | 3 (the same, `landlock`) | clean | 112m19s |
+| hg-deb13 | 6.12.118 | 182 | 0 | 2 (the same without `landlock`) | clean | 111m44s |
+
+The skips are system calls those kernels do not have; Landlock's ABI 1 is not
+used.
+
+### The crash test at 427edb2 (phase 3b, step 17)
+
+2026-12-28, 03:35-05:57 UTC, `test/crash/rollback-crash.sh all 5 3 1`, the same
+form as at 6d86062: per target the 13 failpoints, 5 random crashes, 3 without
+the binary and step 7's 17 modes. Every crash is `sysrq b`:
+
+| Target | Crashes | Failed | Tree identical | Finished by the binary / by `rollback.sh` | Random crash missed the rollback |
+|---|---|---|---|---|---|
+| hg-sandbox 7.0 | 39 | 0 | 39 | 33 / 4 | 1 |
+| hg-u24 6.8 | 38 | 0 | 38 | 33 / 4 | 0 |
+| hg-u24@5.15 | 38 | 0 | 38 | 33 / 4 | 0 |
+| hg-deb13 6.12 | 38 | 0 | 38 | 33 / 4 | 0 |
+
+153 crashes. The one per target that neither finished is `try-dec-confirmed`:
+it has nothing to roll back. At most one reboot was asked for. Every machine
+came back by itself; after the run none had anything armed or pending, nor a
+failed unit. Not run: `CRASH_TO=1`, `CRASH_MAXCOPY`.
+
+The goal scripts after it, once each, every result `ok` and no package left:
+`databases.sh` with postgresql and mariadb-server on hg-deb13 and hg-u24 (6.8),
+`moved-database.sh` on hg-deb13, `apache2.sh` on all four targets (its rollback
+2.3 to 2.6 s, on hg-deb13 7.3 s).
 
 ### Open design question: state directories without a list (after v0.2.0)
 
@@ -5626,6 +5689,21 @@ From the review of part 3b (what was run: "The review of part 3b" above):
 - The rollback's own stop takes B along (`PartOf=X`) and it is killed before it
   starts B again: the next run takes B for one that somebody stopped, and it
   stays down, not named. An uninterrupted run starts it.
+- B needs A, fails by itself after the session (it needed what the session
+  changed in A) while A stays up: left and named.
+- A person stops B after the session, then `--to 1`, then the full rollback: B
+  is down in what the first one left, so the second starts it with A (named).
+  `rollback.sh` leaves it.
+- `--to 1`, a rollback of that rollback, then the full rollback: a unit the
+  session started counts as "started after an earlier rollback of the session"
+  and runs on, named.
+- A configuration file that the session changed and moved out of `/etc` (`mv
+  /etc/nginx/sites-available/default /root/`), with the name of a deleted file
+  of application data: held as its last copy, a conflict; an access file goes
+  back when unattended.
+- A unit that was still on its way up at the state rolled back to (a slow
+  `Type=notify`, a restart loop) is taken for a job that ended by itself: what
+  took it down does not bring it back. It is named.
 - A file whose path does not say what it is and that has the name of a deleted
   file of application data (`rm -rf /var/lib/docker` with an image in it, and
   `.bashrc`, `.profile`, `/var/lib/pam/*` or `/var/lib/shells.state` changed)
