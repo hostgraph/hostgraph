@@ -14,17 +14,23 @@
 # 5. A file and a directory from elsewhere, moved in and written to, with and
 #    without moving them out again: back in their place with what was written.
 #    A file of /etc: back with its old content. The same by --to 1 and then
-#    everything.
+#    everything. In a new directory of the session's on its way: no home of the
+#    data, so that directory goes with what else is in it.
 # 6. A copy of deleted data in a directory of the session's: what the session
 #    makes there after it is kept with it (`cp -a`, `mv` to another disk,
 #    `cp -al`).
+# 7. A package's file over --max-copy-size, moved in and written to, its package
+#    removed: back in its place with what was written, not the version from the
+#    kept .deb over it; exit 4, the package's file is not as the package has it.
 # timeout: 900
 source "$E2E/lib.sh"
 setup rb-app-property
 ALL="/var/lib/cassandra /var/lib/libvirt /var/lib/hgt-property-b /var/cache/hgt-property-b /var/cache/hgt-property-s"
-for d in $ALL /var/lib/cassandra.dpkg-new; do [ ! -e $d ] || die "$d exists"; done
+for d in $ALL /opt/hgt-property /var/lib/cassandra.dpkg-new; do [ ! -e $d ] || die "$d exists"; done
 p_cleanup() {
     chattr -R -i $ALL 2> /dev/null || true
+    dpkg --purge hgt-property > /dev/null 2>&1 || true
+    rm -rf /opt/hgt-property /var/cache/apt/archives/hgt-property_1.0_all.deb
     rm -rf $ALL /var/lib/cassandra.dpkg-new
     umount "$S/b/disk" "$S/s/disk" 2> /dev/null || true
 }
@@ -112,6 +118,16 @@ half() { # b|s
         lines "$E/f" old "$c"
         conf "$c" before
     done
+    c="5 by way of a new directory"
+    for w in "" "--unattended expired"; do
+        [ -z "$w" ] || [ $how = b ] || continue
+        prepare
+        session "mkdir $R/tmp; mv $R/other $D/w; echo more >> $D/w; mv $D/w $R/tmp/w; echo n > $R/tmp/n"
+        roll "$c" 0 $w
+        lines $R/other "other more" "$c"
+        [ ! -e $R/tmp ] || bad "$c ($how $w): $R/tmp is still there"
+        conf "$c" before
+    done
     # 6.
     MORE="echo n > \$N/new; mkdir \$N/newdir; echo m > \$N/newdir/f"
     try "6 cp -a" 3 $R/nd "may be the only one" "cp -a $D/data $R/nd; rm -rf $D; N=$R/nd; $MORE"
@@ -125,5 +141,32 @@ rc=0
 wait -n || rc=1
 wait -n || rc=1
 cat "$S/b.out" "$S/s.out"
-[ $rc = 0 ] || die "see above"
+[ $rc = 0 ] || bad "one of the halves, see above"
+# 7. Not in the halves: there is one dpkg.
+O=/opt/hgt-property D=/var/lib/cassandra DEB=/var/cache/apt/archives/hgt-property_1.0_all.deb
+mkdir -p "$S/pkg/DEBIAN" "$S/pkg$O"
+printf 'Package: hgt-property\nVersion: 1.0\nArchitecture: all\nMaintainer: Hostgraph tests <root@localhost>\nDescription: test package\n' > "$S/pkg/DEBIAN/control"
+head -c 2000000 /dev/zero > "$S/pkg$O/seed.db"
+echo small > "$S/pkg$O/small"
+dpkg-deb --root-owner-group -b "$S/pkg" "$S/hgt-property_1.0_all.deb" > /dev/null
+for out in "" "; mkdir -p $O; mv $D/seed.db $O/seed.db"; do
+    for how in "" "--unattended expired" rollback.sh; do
+        c="7 a package's file${out:+, moved back} (${how:-by hand})"
+        dpkg --purge hgt-property > /dev/null 2>&1 || true
+        rm -rf $D $O
+        mkdir -p $D
+        cp "$S/hgt-property_1.0_all.deb" $DEB
+        dpkg -i $DEB > /dev/null
+        echo before > "$E/conf"
+        hg --max-copy-size 1M -- bash -c "mv $O/seed.db $D/seed.db; echo rows >> $D/seed.db; dpkg -r hgt-property$out; echo new > $E/conf" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "$c: the session failed"; }
+        T=$(txdir) rc=0
+        if [ "$how" = rollback.sh ]; then sh "$T/rollback.sh" > "$S/rb.out" 2>&1 || rc=$?
+        else rb "$(basename "$T")" $how > "$S/rb.out" 2>&1 || rc=$?; fi
+        [ $rc = 4 ] || { bad "$c: exit $rc, want 4"; tail -n 6 "$S/rb.out"; }
+        [ "$(tail -c 5 $O/seed.db)" = rows ] && [ "$(stat -c %s $O/seed.db)" = 2000005 ] || bad "$c: seed.db is $(stat -c %s $O/seed.db) bytes: what was written is gone"
+        [ "$(cat $O/small)" = small ] && [ ! -e $D/seed.db ] && [ "$(cat "$E/conf")" = before ] || bad "$c: the rest is not back"
+        [ "$(dpkg-query -W -f '${db:Status-Status}' hgt-property)" = installed ] || bad "$c: the package is not back"
+    done
+done
+no_bad
 echo "rb-app-property ok"

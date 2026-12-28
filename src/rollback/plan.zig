@@ -795,7 +795,7 @@ const Builder = struct {
             if (eo == null) continue;
             const o: u32 = @intCast(i);
             const ob = b.m.obj(o);
-            if (!try b.mayRestore(o, ob.first_step, false)) continue;
+            if (!try b.mayRestore(o, ob.first_step, b.nnames[o] > 0)) continue; // (there: it would be written over)
             const r = ob.uncaptured orelse "";
             const noted: []const []const u8 = if (b.ext_names.get(o)) |l| l.items else &.{};
             const names: []const []const u8 = if (noted.len > 0) noted else &.{ob.original_path};
@@ -1452,7 +1452,7 @@ pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![
     while (it.next()) |kv| {
         const p = kv.key_ptr.*;
         const o = m.obj(kv.value_ptr.*);
-        if (pathclass.isKnown(p) or o.data == null) continue;
+        if (pathclass.isKnown(p) or o.data == null or o.wrote) continue;
         var up = parentPath(p);
         if (!std.mem.eql(u8, o.kind, "dir") and !going.contains(p)) try homes.put(a, up.?, {});
         if (deleted[1].count() > 0) while (up) |d| : (up = parentPath(d)) if (d.len > 1) try around.put(a, d, {});

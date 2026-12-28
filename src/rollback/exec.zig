@@ -2076,11 +2076,11 @@ pub const Run = struct {
     const Parent = struct { fd: sys.fd_t, name: [:0]const u8 };
 
     fn openParent(r: *Run, path: []const u8) Error!Parent {
-        const d = std.fs.path.dirname(path) orelse return r.fail("no parent directory", .{});
+        const d = std.fs.path.dirname(path) orelse "/"; // (the parent of `/`: itself, its name there `.`)
         const z = try r.host.sa.dupeSentinel(u8, d, 0);
         const how = sys.OpenHow{ .flags = sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, .mode = 0, .resolve = sys.RESOLVE_NO_SYMLINKS };
         const fd = sys.openat2(sys.AT_FDCWD, z, &how) catch return r.fail("open {s}: errno {d}", .{ d, sys.last_errno });
-        return .{ .fd = fd, .name = try r.host.sa.dupeSentinel(u8, std.fs.path.basename(path), 0) };
+        return .{ .fd = fd, .name = try r.host.sa.dupeSentinel(u8, if (path.len == 1) "." else std.fs.path.basename(path), 0) };
     }
 
     fn fail(r: *Run, comptime fmt: []const u8, args: anytype) error{ Action, OutOfMemory } {
