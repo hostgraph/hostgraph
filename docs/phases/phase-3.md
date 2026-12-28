@@ -1671,6 +1671,30 @@ every scenario that needs no hook on the four targets; the hooks build
 scenarios need hooks (they use a `--test-*` option or a test command)
 and `test/remote.sh` takes a given binary instead of building one.
 
+**What step 18 became.** Trying the README's claims for the release showed more
+ways to lose application data, so its rule was made one about objects
+(invariant 6, as the maintainer wrote it), with a limit of 150 net lines in
+`src/`, all of them used. `docs/notes.md` -> Application data as an object,
+Application data as a property of the object, A change directly in `/`.
+Scenarios `rb-app-object`, `rb-app-property`, `rb-root`;
+`test/goal/moved-installed.sh`.
+
+### The cleanup after 3b
+
+No behaviour changes but the wording. Afterwards `CRASH_TO=1` and
+`CRASH_MAXCOPY` once.
+
+- Step 16, the wording of a conflict that follows another.
+- `appData` and `lastCopies` (`src/rollback/plan.zig`) are two rules for one
+  thing: see whether they become one with fewer lines.
+- The usage text of `hostgraph` without arguments leaves out `confirm`.
+- Comments that no longer hold: "one per rollback" for the reboot and "a failed
+  reinstall" (`src/cmd/rollback.zig`), which numbers `--no-units` skips
+  (`src/units/rb.zig`).
+- A `needs_person` that cannot be written at `reason=limit` is an error on
+  stderr only, and the marker goes all the same (read, not run): `list` would not
+  show that a person is needed.
+
 ### Done when (3b)
 
 - `test/remote.sh all` passes on all four targets with clean leak checks,
@@ -1682,6 +1706,33 @@ and `test/remote.sh` takes a given binary instead of building one.
 - The demo's nginx session's `show` fits 24 rows; the README's outputs
   are real.
 - Docs as in step 18; HANDOFF rewritten.
+
+Where each stands:
+
+- **Open: the matrix.** At 427edb2 all 184 scenarios on all four targets, none
+  failed, leak checks clean (`docs/notes.md` -> The matrix at 427edb2). `src/`
+  has changed since. At 3629779 the 51 scenarios nearest to the changes on all
+  four targets, none failed or skipped, leak checks clean: `rb-root`, `rb-app-*`,
+  `rb-units*`, `try-units-*`, `rb-external`, `rb-ops`, `rb-checkpoint`,
+  `rb-dirrename`, `rb-script`, `rb-conflict`, `rb-pkg-*`, `show-*`, `blame` and
+  every one about changes from outside the session. The whole matrix (187
+  scenarios) runs again after the cleanup.
+- **Open: the crash test.** At 427edb2 153 crashes on the four targets, `try`
+  cases included, none failed (`docs/notes.md` -> The crash test at 427edb2). It
+  runs again after the cleanup, then also with `CRASH_TO=1` and `CRASH_MAXCOPY`.
+- **Done: `blame`** reads every transaction or names what it could not read and
+  ends with 1 (scenario `blame`). With 480 transactions, 266 MB: 1.9 s warm,
+  over 1 s, so reported and nothing changed (`docs/notes.md` -> The scan of
+  `blame`).
+- **Done: `show` in 24 rows** (scenario `show-nginx`, on all four targets at
+  3629779). The README's outputs are real: `show last` of 2026-12-28 at 3629779,
+  `blame` of 2026-12-27, run again at 3629779 with the same form.
+- **Done: the docs.** `blame` is in the guide and in `docs/events.md`; the
+  guide's commands were run (`docs/notes.md` -> The guide and the README run);
+  the release notes are complete and marked as not released; HANDOFF is
+  rewritten.
+- **Open: the release itself** (step 18), with the freeze and the review before
+  it: `docs/HANDOFF.md` -> Next.
 
 ## Code layout (proposal)
 

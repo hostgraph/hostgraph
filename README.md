@@ -47,11 +47,15 @@ sudo hostgraph rollback 036a79   # put it all back
 **Alpha**, tested on Ubuntu 24.04, 26.04 and Debian 13 (kernels 5.15 to
 7.0). Try it on a machine you can recreate first.
 
-**Do not use v0.1.0-alpha.1 to roll back a session that installed
-PostgreSQL**: the rollback can delete the database, also data added since.
-Fixed in the source and in the next release.
+Two faults of v0.1.0-alpha.1, fixed in the source and in the next release:
 
-### Works today
+- **Do not use it to roll back a session that installed or moved a
+  database**: the rollback can delete the data, also what was added since.
+- A session that changed something directly in `/` (`mkdir /data`) is rolled
+  back only in part: services and kernel parameters stay as the session left
+  them. What finishes it: [release notes](docs/releases/v0.2.0.md#fixed).
+
+### Works today (v0.1.0-alpha.1)
 
 - [x] Recording: a supervised shell or one command, with checkpoints
 - [x] Every exec and file change tied to its command, originals saved first
@@ -62,15 +66,18 @@ Fixed in the source and in the next release.
 - [x] Survives power loss; a plain shell script works without hostgraph
 - [x] Logs, shell history, caches and app data are never rolled back
 
-### Coming next
+### In main, in the next release
 
-- [ ] Automatic rollback unless you confirm in time, even after SSH is lost
-- [ ] Confirmation from a new SSH login: only a connection from outside
+- [x] [Automatic rollback](docs/guide.md#try-rolled-back-unless-you-confirm)
+      unless you confirm in time, even after SSH is lost or a reboot
+- [x] Confirmation from a new SSH login: only a connection from outside
       proves that the firewall still lets you in, the host cannot test that
       itself
-- [ ] Health checks after a change: sshd, systemd units, your own commands
-- [ ] Rollback stops processes the session left running, not only units
-- [ ] Blame: which session and command changed a file
+- [x] Health checks after a change: sshd, systemd units, your own commands
+- [x] Rollback stops processes the session left running, not only units
+- [x] Blame: which session and command changed a file
+- [x] `show` as a summary on one screen, and `last` for the newest session
+- [x] A database that a session installed or moved keeps its data
 
 ### Later
 
@@ -85,7 +92,7 @@ Fixed in the source and in the next release.
 - Changes made outside a session: cron, other users, another SSH session
 - The outside world: HTTP requests, emails, remote databases and APIs
 - Database contents, and containers that dockerd starts
-- Kernel modules, mounts, tc qdiscs and leftover processes, for now
+- Kernel modules, mounts and tc qdiscs, for now
 - Network state and sysctl go back only in the boot the session ran in
 - Only x86_64, Debian and Ubuntu, and root sessions
 
@@ -125,18 +132,18 @@ sudo hostgraph trace -- ./deploy.sh   # one command instead of a shell
 `nginx.conf` with a typo (next release):
 
 ```console
-session  20261227T035346.641Z-2c2323  shell, finished (exit), status 1
+session  20261228T230148.150Z-d88c40  shell, finished (exit), status 1
 user     root
 host     ..., Ubuntu 26.04.1 LTS, kernel 7.0.0-38-generic
 command  bash --rcfile …/shellrc -i
-started  2026-12-27 03:53:46 UTC, ran 5.9s
-changes  166 paths in 5 steps, 44 originals saved, 1 checkpoint
+started  2026-12-28 23:01:48 UTC, ran 6.2s
+changes  168 paths in 5 steps, 44 originals saved, 1 checkpoint
 packages 2 installed (nginx 1.28.3-2ubuntu1.16, nginx-common 1.28.3-2ubuntu1.16)
 units    nginx.service failed enabled
 sysctl   kernel.core_pattern "|/usr/share/ap…s -c%c -d%d -P%P -u%u -..." → core,
          net.core.somaxconn 4096 → 65535
          32 keys written with their current value (--all)
-  M  /var/lib/update-notifier/updates-available  +2 -1 lines
+  M  /var/lib/update-notifier/updates-available  same lines
   +  /etc/nginx/nginx.conf  new, 84 lines
   +  /etc/sysctl.d/99-tuning.conf  new, 1 line
   +  /var/lib/nginx/body  new dir
@@ -144,10 +151,10 @@ sysctl   kernel.core_pattern "|/usr/share/ap…s -c%c -d%d -P%P -u%u -..." → c
   +  /var/lib/nginx/proxy  new dir
   +  /var/lib/nginx/scgi  new dir
   +  /var/lib/nginx/uwsgi  new dir
-files    63 new, 2 changed: 34 in /etc, 22 in /usr, 9 in /var
-others   dpkg-db 25 in /var, log 5 in /var, runtime 5 (3 in /var; 2 in /run),
-         cache 32 in /var
-hostgraph show 2c2323 --files: every path, --tree: by command, --all: all
+files    62 new, 2 changed: 34 in /etc, 22 in /usr, 8 in /var
+others   dpkg-db 25 in /var, log 7 in /var, runtime 5 (3 in /var; 2 in /run),
+         shell-history 1 in /root, cache 32 in /var
+hostgraph show d88c40 --files: every path, --tree: by command, --all: all
 ```
 
 `blame` after an edit in a second session that was rolled back (next release):

@@ -35,8 +35,8 @@ Without CMD, `try` opens a supervised shell with the same prompt marker,
 - when a check fails before the session;
 - a shell that is not bash, or has no terminal, without `--max-duration`:
   nothing would show that it was left alone;
-- when its watcher does not answer within 10 s ("no watcher: nothing was
-  run").
+- when its watcher does not answer within 10 s ("no watcher within 10 s
+  (UNIT): nothing was run").
 
 `confirm` without TX takes the only `try` that waits. It exits 0 when it
 confirmed, 2 when it refused (nothing changed, the clock keeps running, or it
@@ -107,8 +107,8 @@ back.
 ## Loss signals
 
 A lost SSH connection often ends nothing: sshd noticed a silent peer after
-2 h at an idle prompt and after 16 min with output pending on Ubuntu, after
-8 min on Debian 13's image (`docs/phases/phase-3.md` -> D13: sshd and a
+2 h at an idle prompt on Ubuntu, after 8 min on Debian 13's image, and after
+16 min with output pending on both (`docs/phases/phase-3.md` -> D13: sshd and a
 silent peer). So the watcher looks itself, every 5 s, at the login's TCP
 socket, that of the per-connection sshd above the `try`. A signal starts a
 `loss` clock and ends nothing; life cancels it (`clock_cancelled`).
@@ -133,7 +133,7 @@ back before (60 s more: Limits, How late):
 | the connection is closed (a reset, sshd gives up) | the exit of the shell or CMD: the hangup ends it, also through `sudo` | DUR |
 | shell at its prompt, cut silently | `keepalive` | about 45 s + DUR |
 | a command that writes | `unacked` | until its next output + about 95 s + DUR |
-| a command that writes nothing (`vim`, a hanging `systemctl`) | `keepalive` | about 45 s + DUR |
+| a command that writes nothing (`vim`, a hanging `systemctl`) | `keepalive` | about 45 s + DUR (where sshd sends its own `ClientAlive` messages, as on Debian 13's image, one of them may be pending: then `unacked`, about 95 s + DUR; the same at the prompt) |
 | `try -- CMD`, CMD exits | the exit | DUR |
 | a shell in tmux or screen, on a console | `idle` at the prompt; the maximum duration while a command runs | 30 m + DUR; 4 h after the start + DUR |
 | behind a proxy or bastion that ends the TCP connection itself | `idle`; with CMD the maximum duration | 30 m + DUR; 1 h after the start + DUR |
@@ -262,7 +262,8 @@ Who takes it:
   hostgraph rollback`, `rollback`), removes the marker and stops the
   timer with the last one. If `confirm` won it refuses: "TX was
   confirmed at TS (confirm) first: it is kept; nothing was rolled back".
-  `confirm` after it: "too late: rolled back by NAME... at TS"
+  `confirm` after it: "too late: rolled back by hostgraph rollback (NAME,
+  uid N) at TS, rollback TX"
   ("rolling back since TS (requested by ...)" while it runs). The
   safety net stays: the watcher (and the backstop) find `requested`,
   wait while the decider runs and the marker is there, and if the
@@ -337,7 +338,8 @@ the backstop, the boot parts), then:
   login by the last change in events.jsonl, and the root's end by its
   process. A session whose supervisor died with an incomplete log needs
   `--from-any`: when it died is only in try.jsonl. No health check runs in
-  the watcher (the root's end is not known); `confirm` runs them.
+  the watcher (the root's end is not known), unless it knew the end already
+  or the supervisor dies then; `confirm` runs them.
 - **`checks`**: the clock and its deadline stand, the watcher runs no
   checks and says so once (a `notice` record, `checks_unreadable`);
   `confirm` refuses, names the file and says when it is rolled back, also
@@ -384,8 +386,8 @@ does is in the log before the call goes on; what the session's end adds
 (changes by others in the risk zone) is there only once the end is
 written. So with nothing of the session left running, `confirm` waits
 for the end, up to 5 s. Not written by then:
-- the supervisor lives: "nothing was confirmed: the session is ending and
-  its log is not complete after 5 s, so its last change is not known",
+- the supervisor lives: "nothing was confirmed: TX is ending and its log
+  is not complete after 5 s, so its last change is not known",
   exit 2, no decision, the clock keeps running;
 - the supervisor died, so the end never comes: the login must be newer
   than its death, as the watcher recorded it (`notice` with
@@ -477,7 +479,9 @@ Tested by `try-confirm-idle` (sh, bash; a silent command, a background
 job, a setsid daemon, a write at the command's end).
 
 The last change is the newest event that changes state on a path the
-rollback would put back (phase 3, D15): one rule, no exception. A
+rollback would put back (phase 3, D15), or a command through which a daemon
+changes it (`systemctl` with a verb that changes something, `hostnamectl
+set-*`), a kernel parameter or a network change: one rule, no exception. A
 record-only event never counts: logs, runtime state in `/run`, shell
 history (the shell's history write at its exit), caches, application
 data. A daemon the session started keeps writing under `/run` and into
@@ -586,7 +590,8 @@ where they apply). `--check-failures N` (default 3, from 1).
 When they run:
 1. **Before the session**, each once, by `try`: one that fails refuses
    the start (exit 2, "a check fails before the session (NAME (exit N):
-   OUTPUT); nothing was run"); no transaction is made. Passing: "checks
+   OUTPUT); nothing was run", for `ssh` and `units` what is wrong instead
+   of the exit code); no transaction is made. Passing: "checks
    before the session: ssh, units, CMD: passed." The configuration goes
    to `<txdir>/checks` (synced, before the marker) and these runs to
    try.jsonl (`phase: before`).
@@ -669,8 +674,8 @@ The watcher says it on wall ("the rollback of TX is deferred (WHY);
 retrying every 10 s"), the backstop at each run ("... the backstop
 retries in 30 s").
 
-The retries have no limit, so the same reason is said once, then every
-5 min, in the journal and on wall; a new reason at once. A retry within
+The watcher's retries have no limit, so it says the same reason once, then
+every 5 min, in the journal and on wall; a new reason at once. A retry within
 5 min of the last word (`deferred`'s mtime) keeps its output back: it is
 dropped when the retry ends with the same reason, and comes out in full
 before the retry's first change or when it ends in any other way. Tested
@@ -813,8 +818,9 @@ checks (ctimes instead of the end state), not a partial one.
 - **A health-check run in progress at the deadline** (Health checks):
   the watcher runs the checks in its own loop, so the deadline, a
   `confirm`'s decision and the supervisor's death are seen when the run
-  ends: at most `sshd -T` (10 s) plus the ssh unit queries (up to 3 x 10 s),
-  the banner probe (5 s), `list-units` (20 s) and 10 s per `--check`; a
+  ends: at most `sshd -T` (10 s) plus the ssh unit queries (2 x 10 s),
+  the banner probe (5 s, for a bare port 2 x 5 s), `list-jobs` and
+  `list-units` (20 s each) and 10 s per `--check`; a
   few hundred ms when nothing hangs (sock_diag and the unit queries).
 - **Another rollback holding the state dir's lock** (`rollback.lock`):
   the deadline's rollback defers (exit 5) and the watcher retries every

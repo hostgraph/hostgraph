@@ -15,7 +15,8 @@ tx/<txid>/
                    (also the end content of /var/lib/dpkg/status, see End state)
   debs/            sessions that changed packages only: the .deb of each package
                    whose files were not all saved, in the version before the
-                   session (meta.json `packages.debs`), mode 0600
+                   session (meta.json `packages.debs`): a hard link of the file
+                   in apt's cache, else a copy
   members/<sha256> a rollback's staging of package files from debs/ (D24):
                    the bytes of a member, named by their sha256, mode 0600,
                    synced; written by the rollback (binary or rollback.sh)
@@ -67,15 +68,21 @@ tx/<txid>/
                    -> Chains); durable before the pending marker
   try.jsonl        a `try` only: its record (The record of a `try`)
   checks           a `try` only: its health checks and the ssh ports at the start,
-                   durable before the armed marker (The record of a `try`)
+                   durable before the armed marker (`docs/try.md` -> Health
+                   checks)
   decision         a `try` only: how it was decided, made once (`docs/try.md` ->
                    The decision)
   deferred         a `try` only: why its rollback waits (`docs/try.md` -> The
                    backstop units)
   end_snapshots    sessions whose supervisor died: who took the end snapshots (The
                    record of a `try`)
-  completed        rollback transactions only: written by `rollback.sh --pending`
-                   when it finished a rollback the binary did not (see Resuming)
+  stopped          a rollback stopped what the session left running: its txid
+  rollback-started a rollback started while the supervisor was still in session
+                   end: cancels the .deb downloads
+  keeping          rollback transactions only: its end still keeps .debs (its pid)
+  completed        rollback transactions only: written by that rollback's own
+                   `rollback.sh` (`--pending`, or run by hand) when it finished a
+                   rollback the binary did not (see Resuming)
   needs_person     rollback transactions only: a pending run (`rollback.sh
                    --pending`, `recover --boot`, `recover --late`) stopped; the
                    marker removed, or kept for `reason=reboot` (see Resuming)
@@ -124,7 +131,7 @@ once) and the condition under which it is taken:
 | `nft.txt` | `nft -s list ruleset` | nf_tables is loaded (`/sys/module/nf_tables`): without it there is no rule, and listing would load it |
 | `iptables-nft.txt`, `ip6tables-nft.txt` | `iptables-nft-save`, `ip6tables-nft-save` | the same (the tables iptables-nft manages: their `nft` listing is lossy, `xt` matches `nft -f` cannot load) |
 | `iptables-legacy.txt`, `ip6tables-legacy.txt` | `ip[6]tables-legacy-save` | legacy tables are in use (`/proc/net/ip[6]_tables_names` not empty) |
-| `ipset.txt` | `ipset save` | ip_set is loaded |
+| `ipset.txt` | `ipset save` | ip_set is loaded (as nf_tables above: built into the kernel, or not known, counts as loaded) |
 | `link.json`, `addr.json` | `ip -d -j link show`, `ip -j addr show` | always |
 | `rule4.json`, `rule6.json` | `ip -j -4/-6 rule show` | always |
 | `route4.json`, `route6.json` | `ip -j -4/-6 route show table all` | always |
@@ -150,7 +157,9 @@ written again.
 - synced (`fdatasync`) before the syscall continues: every event with a
   non-null `before` or `to_before` (an original); every `unlink`, `rmdir`,
   `rename`, `setxattr` and `setattr` event unless every object it touches
-  was created in the session (see below); every `uncaptured`, `checkpoint` and `held`
+  was created in the session (see below); a `sysctl` with `value_before`; every
+  `uncaptured` (but those a rescan of the risk zone or of a created directory
+  finds: no syscall waits for them), `checkpoint`, `held` and `left`
   event (a checkpoint the user was told about must survive a crash, and so
   must the states saved with it); except, for all of these but
   `uncaptured` and `checkpoint`, events with `record_only` (D8);
@@ -217,13 +226,15 @@ Every event has, in this order:
 | `step` | int | top-level command, see Steps below. 0 is the session root itself outside any step |
 | `pid` | int | thread group id of the acting process |
 | `ppid` | int or null | its parent's tgid as the supervisor knew it (null if unknown); exact process trees for `show` |
-| ... | | `sys`, then `id`, `of`, `fd` when present (see Object identity) |
 | `chain` | [string] | process names from the session root to the acting process (`exec` events: up to the parent). An ancestor that was never observed is `"?"` |
 | `op` | string | see below |
 | `path` | string or null | canonical absolute path (symlinks in directories resolved; the last component is resolved only if the syscall follows it) |
-| ... | | op-specific fields |
-| `prior` | int | present instead of `before` when the path was already touched in this transaction: the `seq` of the event that holds its original state |
+| ... | | `sys`, then `id`, `of`, `fd` when present (see Object identity) |
+| ... | | op-specific fields, then `for` and `reason` |
 | `record_only` | string | present when every path of the event is in a record-only class (see Record-only paths): the class of `path`, e.g. `"log"` |
+| ... | | `parent_before`, `to_parent_before` |
+| `prior` | int | present when the path was already touched in this transaction: the `seq` of the event that holds its original state (`before` is null then) |
+| ... | | `rb_step`, `rb_of`, `rb_obj` (rollbacks); `attributed`, `found`, `under` (`external`) |
 | `before` | object or null | state of `path` before the session first touched it; `null` = did not exist (or not applicable, see op) |
 | `after` | null | always `null`. The log is append-only, so the state at the end of the session is recorded in `final` events instead |
 
@@ -310,7 +321,9 @@ everything beneath it). Events name the object they act on:
   neither when the filesystem offers neither. (dev, ino, btime or gen) does
   not repeat when an inode number is reused.
 - `id`: the object at `path` as seen before the syscall, on every event
-  whose path existed then (also with `prior`). `link`: the linked inode
+  that changes a path that existed then (also with `prior`); not on `exec` and
+  `sysctl`, nor on an `uncaptured` event that stands for one side of an
+  operation on two paths. `link`: the linked inode
   (the source). `rename`: `id` is the source, `to_id` the destination when
   one is replaced or exchanged.
 - Objects the session creates do not exist yet when their event is written
@@ -442,7 +455,7 @@ Rollback judges a pre-session object by the name it had before the
 session's renames (an object first seen beneath a renamed directory is
 mapped back through them), and a name the session created by the path it
 would have once those renames are undone, so the planner and capture
-agree (`docs/rollback.md` -> Rules).
+agree (`docs/rollback.md` -> The plan).
 
 ## End state (`final`)
 
@@ -465,19 +478,19 @@ computed again from the transaction alone. Rollback compares the host
 with these states to find changes made after the session (conflicts);
 `show` uses them to say when a file was edited after the session. A
 session that did not end cleanly (the supervisor died) has no `final`
-events.
+events, or some that do not count (A partial end, under meta.json).
 
 ## Ops
 
 | `op` | When | Extra fields |
 |---|---|---|
 | `exec` | `execve`, `execveat` | `path` (canonical binary), `argv`, `argv_truncated` (true if over 256 args or 16 KiB), `argv_redacted` (the bash step hook's own `hostgraph _step` exec: argv cut to 3 elements, the typed line is only in the `step` event). No `before`. Not synced: it mutates nothing |
-| `create` | new file via `open*`/`creat` with `O_CREAT`, `mknod*` | `flags`; `node` for `mknod` (`fifo`, `chr`, ...). `before: null` |
+| `create` | new file via `open*`/`creat` with `O_CREAT`, `mknod*` | `flags`; `node` (`fifo`, `chr`, ...) and `new_mode` for `mknod`. `before: null` |
 | `write` | existing regular file opened for writing without `O_TRUNC` | `flags` |
 | `truncate` | `O_TRUNC` open, `truncate(2)` | `flags` for opens |
 | `unlink` | `unlink*` | |
 | `rename` | `rename*` | `to`; `to_before` (object, or `null` = destination did not exist) or `to_prior`; `exchange: true` for `RENAME_EXCHANGE` |
-| `mkdir` / `rmdir` | | |
+| `mkdir` / `rmdir` | | `new_mode` (`mkdir`) |
 | `chmod` / `chown` | `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `chown` family | `new_mode`; `new_uid`, `new_gid` (`-1` = unchanged) |
 | `link` / `symlink` | `link*`, `symlink*` | `path` is the new name, `target` what it points to. For `linkat(fd, "", ..., AT_EMPTY_PATH)` of an `O_TMPFILE`, `target` is the fd's description |
 | `setxattr` | set or remove an xattr (all variants incl. `setxattrat`) | `xattr` (name), `xattr_remove`, `xattr_before` (base64 of the old value, or null), `xattr_before_state` (`absent`, `too large ...`, `unreadable: errno N`), `xattr_new_size` and `xattr_new_sha256` (the value being set) |
@@ -488,11 +501,11 @@ events.
 | `left` | the session's command has ended and other processes of the session have not, about 1 s after it (L, `docs/rollback.md` -> The session's end); at most once | `rt_ns`, `bt_ns` (CLOCK_REALTIME and CLOCK_BOOTTIME, taken after the walk), `boot`, `procs` (`pid`, `comm` of each), `held` (`"major:minor ino"` of every regular file one of them holds open, or mapped shared, for writing), `unstable` (true: 20 walks never found the same twice, or something of a process could not be read though it had not ended; every object then counts as reachable), `snap_ns` (CLOCK_REALTIME when the snapshots `systemd-left.txt`, `sysctl-left.txt` and `net/left.txt`, taken right before the walk, began), `snap_pids` (processes that were there when those snapshots began and had ended at the walk; absent when none). `path: null`, `pid` the supervisor's. Synced |
 | `final` | at session end, once per touched path | `state` (see End state) |
 | `sysctl` | a kernel parameter: a file under `/proc/sys` opened for writing (`sysctl -w`, `echo > /proc/sys/...`) | `key` (dotted, `vm.swappiness`), `value_before` (its value when opened, trailing newline removed; `before: null`). Synced, like a captured original. The first open per capture interval; later ones carry `prior`. A write-only key (an action, e.g. `vm.drop_caches`), a value over 4 KiB, or a writer in another net, uts, ipc or user namespace than the supervisor (its value is not the host's) is `uncaptured` with `for: "sysctl"`, `key` and the reason. In rollback transactions: a value the rollback writes, `value_before` the live value it overwrites, `value` what it writes; synced before the write |
-| `net` | a process used an interface that changes network kernel state (step 13). Attribution only, group-committed: the state is in the `net/` snapshots | `via`: `netlink-route` or `netlink-netfilter` (`socket(AF_NETLINK, *, NETLINK_ROUTE / NETLINK_NETFILTER)`, at most once per process and protocol since its last exec: glibc opens route sockets for address lookups, so a socket is not a change; `netlink-netfilter` has `gen`, the nf_tables generation at that moment: no commit up to it is the process's), `iptables-legacy` / `ip6tables-legacy` (`setsockopt` table replace at `SOL_IP` / `SOL_IPV6`), `ioctl` (a socket ioctl that changes routes, links or addresses, named in `ioctl`: `SIOCADDRT`, `SIOCDELRT`, `SIOCSIF*`, `SIOCDIFADDR`, `SIOCADDMULTI`, `SIOCDELMULTI`, `SIOCBR*`, `SIOCSIFVLAN`), or `nf_tables` (a committed nf_tables transaction, D11: `gen`, its generation, and `tables`, the tables it touched as `"family name"`; `sys: "nf_tables"`). A commit by a process outside the session has `outside_pid` and `outside_name` (the event's `pid` is then the supervisor's, `step` 0, `chain` empty); `pid_from: "proc"` when the committer was known only through `/proc` (still running, in the session's cgroup). `path: null` |
+| `net` | a process used an interface that changes network kernel state (step 13). Attribution only, group-committed: the state is in the `net/` snapshots | `via`: `netlink-route` or `netlink-netfilter` (`socket(AF_NETLINK, *, NETLINK_ROUTE / NETLINK_NETFILTER)`, at most once per process and protocol since its last exec: glibc opens route sockets for address lookups, so a socket is not a change; `netlink-netfilter` has `gen`, the nf_tables generation at that moment: no commit up to it is the process's), `iptables-legacy` / `ip6tables-legacy` (`setsockopt` table replace at `SOL_IP` / `SOL_IPV6`; `tables`, the table as `"family name"`), `ioctl` (a socket ioctl that changes routes, links or addresses, named in `ioctl`: `SIOCADDRT`, `SIOCDELRT`, `SIOCSIF*`, `SIOCDIFADDR`, `SIOCADDMULTI`, `SIOCDELMULTI`, `SIOCBR*`, `SIOCSIFVLAN`), or `nf_tables` (a committed nf_tables transaction, D11: `gen`, its generation, and `objects`, the keys of the objects it touched, as in Network state; `sys: "nf_tables"`). A commit by a process outside the session has `outside_pid` and `outside_name` (the event's `pid` is then the supervisor's, `step` 0, `chain` empty); `pid_from: "proc"` when the committer was known only through `/proc` (still running, in the session's cgroup). `path: null` |
 | `netstate` | at session end, before the `final` events: a network object that differs between `net/before.txt` and `net/after.txt` (see Network state) | `object` (its key), `source` (`nft`, `iptables_nft`, `legacy`, `ipset`, `link`, `addr`, `route`, `rule`), `change` (`added`, `removed`, `changed`), `by` (`process`, `step`, `steps`, `external`), `steps` (the session steps it is attributed to; none when external), `outside` (names of processes outside the session that also changed it, from nf_tables commits). `pid` is the supervisor's, `step` the single attributed step or 0, `path: null`. Group-committed |
 | `external` | a change no session event made, in the risk zone (phase 2 step 14, see Risk zone) or in a directory the session created (see Directories the session created): found at the session's first touch of the path (before that event; risk zone only), at a checkpoint (before its event) or at session end (before the `final` events) | `change` (`modified`, `created`, `removed`; an object replaced at a path, e.g. by a temp file and a rename, is a `removed` and a `created` event, attributed together; outside the risk zone only `created`), `for` (the op it stands for: `write`, `chmod` for a directory, `create`, `mkdir`, `symlink`, `unlink`, `rmdir`), `found` (`touch`, `checkpoint`, `end`), `attributed` (true: the session's, see Attribution under Risk zone; then `step` is the daemon client's step and `by` its argv, up to 4 words, or for rule (b) `UNIT (started by ARGV)`; false: `reason`, and `step` 0), `under` (the nearest directory above the path that the session created, when there is one, whichever walk found it), `before` and `id` as the pre-copy recorded them (or as the last checkpoint saved them) for `modified` and `removed`, the original's content in `undo/`; `id` of the new object for `created`, followed by its `identity`. `pid` is the supervisor's, `chain` empty. A path with an `external` event gets a `final` event. Group-committed |
 | `denied` | the supervisor refused the syscall with `EACCES` (writes beneath the state dir, or beneath `/var/lib/hostgraph` whatever the state dir; a safety guard, not enforcement) | `for` (the op that was refused), `reason` ("the state dir is off-limits to the session", or "Hostgraph's own directory is off-limits to the session"); or with `EIO`, because it could not look at what the call changes (`reason` with the errno; see When the supervisor cannot look). `path` null when not known |
-| `uncaptured` | the mutation happened (or may happen) but the original could not be saved | `for` (the op), `reason`; `before` with metadata when known. Without `before` and `id`: the supervisor could not look at the object at all (see When the supervisor cannot look); `path` as far as it is known, else null; such a path has no `final` for this event, and a rollback lists it under "not covered" |
+| `uncaptured` | the mutation happened (or may happen) but the original could not be saved | `for` (the op), `reason`; `before` with metadata when known. Without `before` and `id`, and not `for` `sysctl` or `net` (these have none): the supervisor could not look at the object at all (see When the supervisor cannot look); `path` as far as it is known, else null; such a path has no `final` for this event, and a rollback lists it under "not covered" |
 | `checkpoint` | `hostgraph checkpoint LABEL` inside the session | `n` (1, 2, ... per session), `label` (at most 256 bytes). `path: null`, `pid` and `step` are the caller's. Synced |
 | `step` | a typed command line starts (bash sessions with the step hook) | `line` (as in bash history, a multi-line command joined by bash; `null` when the line did not reach history: `HISTCONTROL=ignorespace`/`ignoredups`, `set +o history`), `line_truncated` (over 16 KiB). `step` is the new step's number, `pid` the hook process |
 | `step_end` | the shell is back at its prompt after that line | `step` is the step that ended. Missing when the line never returned (`exit`, the hook was removed) |
@@ -503,12 +516,13 @@ A risk-zone change whose original has no copy (a file over the pre-copy's
 caps, or a tar entry that no longer matches its hash) is `uncaptured`
 with the fields of `external` (`for`, `change`, `found`, `before`, `id`)
 and `reason` (`risk-zone cap: over 1 MiB, no copy at session start`,
-`... over 64 MiB in all ...`); never attributed, so rollback reports it.
+`... over 64 MiB in all ...`, also for a file the pre-copy could not read;
+`risk zone: the pre-copy of it is unreadable`); never attributed, so rollback reports it.
 
 `uncaptured` reasons include: file over `--max-copy-size`; unreadable; block
 device; pseudo-filesystem (`/proc` outside `/proc/sys`, `/sys`, `cgroup2`, ...) path; inherited
-writable fd (at session start, `seq` 0..n, `chain: []`); open-by-handle that
-could not be resolved; a file held open at a checkpoint (`for: "held"`).
+writable fd (at session start, `seq` 0..n, `chain: []`); a place the
+supervisor is not allowed to look at (errno); a file held open at a checkpoint (`for: "held"`).
 An `ioctl` that changes filesystem state Hostgraph does not capture (btrfs
 subvolume create/delete/read-only, filesystem label, fs-verity, fscrypt
 policy, ext4 swap-boot and others; `record_only_ioctls` in
@@ -550,7 +564,7 @@ commit that touches no object is not recorded.
 `gen` counts by one with every commit in the namespace, so the log says
 itself whether it has them all: the snapshots have the generation too
 (Network state), and a number between two snapshots that no event has is
-a commit nobody logged (`docs/rollback.md` -> The generation). After an
+a commit nobody logged (`docs/rollback.md` -> Who made an nf_tables change: the generation). After an
 overflow of the subscription's buffer no commit is logged until the
 buffer was empty and one more commit has gone by: that one may be cut,
 its `NEWGEN` there and some of its objects not.
@@ -602,7 +616,8 @@ class. Each entry's line in `n.manifest.jsonl`: `path`, `id`, `before`
 (as in `final` states), `tar` (`off`,
 `size`: where the content is in `n.tar`) for files, symlinks and
 directories, and `capped` (`size`: over 1 MiB; `total`: past 64 MiB for
-the session) for a file whose content was not copied (its hash is).
+the session; both with its hash; `unreadable`: without) for a file whose
+content was not copied.
 The tar is pax: `path`, `linkpath`, `mtime`, `atime` (nanoseconds),
 `uid`, `gid`, `SCHILY.xattr.*`; `tar --xattrs --xattrs-include='*' -xf`
 extracts it (paths relative to `/`).
@@ -836,7 +851,8 @@ files, bytes copied, `fsyncs` in total and per kind with total nanoseconds
 (`fsync_undo_blob`, `fsync_undo_blob_dir`, `fsync_undo_dir`, `fsync_event`,
 `fsync_group_commit`, each also `_ns`), synced events by reason
 (`synced_original`, `synced_unlink`, `synced_rmdir`, `synced_rename`,
-`synced_setxattr`, `synced_uncaptured`, `synced_checkpoint`, and
+`synced_setxattr`, `synced_setattr`, `synced_uncaptured`, `synced_checkpoint`,
+`synced_left`, and
 `synced_policy_all` for events synced only because of `--fsync all`, each
 also `_ns`), events group-committed because they touch only session-created
 objects or only record-only paths (`deferred_*`), session-created objects whose identity was learned
@@ -850,8 +866,9 @@ across `sudo` and `su`; null when unset, e.g. started from a service), and
 `/etc/passwd` and are null when the uid has no entry. `SUDO_USER` is the
 caller's word, not proof. Also records the
 host (`hostname`, `os`, `kernel`), the full `hostgraph probe` result, and
-supervisor settings (`no_new_privs` and why, fsync policy, max copy size,
-state dir, Landlock ABI and decision) and its processes (`supervisor.pid`,
+supervisor settings (its `version`, `no_new_privs` and why, fsync policy, max
+copy size, state dir and its guard, the session's `cgroup`, Landlock ABI and
+decision) and its processes (`supervisor.pid`,
 `supervisor.root_pid`: the session's root, in meta.json from just after
 the clone, while the session runs; `confirm` ends it during a `loss` or
 `max` clock). `rollback_data` (an int, written at
@@ -886,9 +903,9 @@ the reply to a create until its object was found), `held_events` (and `held_ns`)
 `final_ns` and `final_bytes_hashed`, and for record-only paths
 `record_only`, `record_only_bytes` and `final_record_only`.
 
-`systemd` (when PID 1 is systemd): `{"before", "after"}`, each `"saved"`
-or why that snapshot is missing (`systemctl` failed or timed out after
-20 s, the write failed). `stats` counts `systemd_snapshots` and
+`systemd`: `{"before", "after"}`, each `"saved"`
+or why that snapshot is missing (PID 1 is not systemd, no `systemctl`, it
+failed or timed out after 20 s, the write failed). `stats` counts `systemd_snapshots` and
 `systemd_snapshot_ns`.
 
 `net`: `{"netns_cookie", "before", "after"}`. `netns_cookie`: the network
@@ -920,7 +937,8 @@ not all saved (an `uncaptured` original of a path the package listed
 before the session, e.g. over `--max-copy-size`), one entry per package:
 `name`, `arch`, `version` (before the session), `path` and `why` (the
 first such path and why it was not saved), `paths` (every such path,
-each name of a hard link, conffiles included), `deb` (`debs/<file>` in this
+each name of a hard link, without conffiles; if there are only conffiles, the
+first), `deb` (`debs/<file>` in this
 directory, or null), `sha256` of that file, `source` (`archives`: copied
 from `/var/cache/apt/archives`, matched by name, version and
 architecture and checked with `dpkg-deb -f`; `download`: fetched with
@@ -928,7 +946,8 @@ architecture and checked with `dpkg-deb -f`; `download`: fetched with
 download that timed out; null: none) and `error` (why there is none,
 e.g. "download cancelled: a rollback of the session started": a
 rollback that found the supervisor still in session end wrote
-`rollback-started` in this directory, which cancels the downloads).
+`rollback-started` in this directory, or one that stopped the session's
+leftovers `stopped`: both cancel the downloads).
 With a `deb`, `members` lists what a rollback can take from it (D24),
 one object per path whose original was not saved (every such path of
 the package, not only the first, every name of a hard link; conffiles
@@ -961,7 +980,7 @@ what decides is `decision` (`docs/try.md` -> The decision).
 | `armed` | the supervisor, first | `confirm_ms`, `idle_ms`, `max_ms` (0: none), `max_fallback_ms` (a shell's, used without the keepalive signal), `keepalive` (wanted), `shell`, `start_boot_ns`, `tty`, `unit` (the watcher's), `login`: `pid`, `start_ticks`, `inode` (its socket), `peer`; null without an SSH login |
 | `watcher` | a watcher, once it watches | `pid`, `n` (how many before it) |
 | `keepalive` | the watcher, before it changes the login socket | `old`, `new`: `on`, `idle`, `intvl`, `cnt`; or `refused` (the call) and `errno` |
-| | whoever puts it back | `restored`, `now`, `by`; `note` when the socket is gone |
+| | whoever puts it back | `restored`, and `now` (the watcher) or `by` (`confirm`); `note` when the socket is gone |
 | `root_exit` | the supervisor: the shell or CMD exited | `boot_ns`, `status` |
 | `loss` | the watcher: a loss signal | `signal` (`keepalive`, `unacked`, `idle`), `detail` |
 | `clock` | the watcher: a clock started, or its source changed | `source` (`exit`, `crash`, `loss`, `max`), `start_boot_ns`, `deadline_boot_ns`, `now_boot_ns`, `signal` (`loss`) |
@@ -975,7 +994,7 @@ what decides is `decision` (`docs/try.md` -> The decision).
 | `requested` | a person's `rollback` before the deadline | `by`, `pid` |
 | `check_failed` | the watcher | `check`, `output`, `failures` |
 | `aborted` | the supervisor: arming failed, nothing ran | `why` |
-| `rolled_back` | who ran the rollback, at its end | `exit_code`; `by`, `rollback` (its txid) when it was not the watcher |
+| `rolled_back` | who ran the rollback, at its end | `exit_code`; `by` when it was not the watcher, and `rollback` (its txid) when it was not the backstop either |
 
 `<txdir>/end_snapshots`, `key=value` lines: a supervisor that died took no end
 snapshots, so somebody else did. `taken_by` (`watcher` or `rollback`), `at`,
@@ -1015,7 +1034,8 @@ resume; `docs/try.md` -> How late a deadline rollback can be).
 ignores them and judges the session by its end E (`docs/rollback.md` ->
 The session's end), recorded in its `end_state` (see The session's end
 state). The rollback's meta.json says which E it judged by:
-`session_end: {case, at, boot}` (`case` also `finals`; absent when
+`session_end: {case, at, boot}` (`case` also `finals`, then without `at` and
+`boot`; absent when
 `end_state.unread` says that neither tells what the session left).
 
 `hostgraph rollback TX` is itself a transaction (phase 2, D3) in the same
@@ -1027,7 +1047,7 @@ Its `meta.json` has `kind: "rollback"`, `mode: "rollback"`,
 "seq"}` of `--to N`, the checkpoint event's number, label and seq in TX;
 null for a full rollback; `command` then ends in `--to N`),
 `conflicts` (`stop`, `skip_conflicts` or `force`), `rollback_data`,
-`user`, `host` (with `boot_id`), `supervisor` (`pid`, `state_dir`,
+`user`, `host` (with `boot_id`), `supervisor` (`pid`, `version`, `state_dir`,
 `state_dir_canonical`), `filesystems` (rewritten when a new device is
 seen), `status` (`running`, then `finished`: done and verified,
 `incomplete`: steps skipped or verification failed, `interrupted`: an
@@ -1047,14 +1067,14 @@ original's `nlink` less links the session made before it was recorded),
 changes, after its file steps: `changes` as in the session,
 `not_saved`: one object per package with files whose original was not
 saved that no step took from a kept .deb, with `name`, `arch`,
-`version`, `path` (the first), `paths` (every such path), `detail`
+`version`, `paths` (every such path), `detail`
 (e.g. "no .deb kept") and `command` (the repair, by hand); `debs` (D24:
 the rollback's end kept the `.debs` of the versions it took away whose
 files it could not save, in its own `debs/`, for a rollback of it; the
 same objects as a session's `packages.debs`, members included: `version`
 is the version the rollback removed or replaced; written after the
 rollback's summary, its locks released, while `keeping` in its
-directory holds its pid; absent if it crashed meanwhile); `skipped`: one
+directory holds its pid, with downloads of 120 s for all; absent if it crashed meanwhile); `skipped`: one
 object per package with files the rollback skipped (conflicts), with
 `name`, `arch`, `version` (before the session), `paths` and `command`;
 `dpkg_query`
@@ -1064,8 +1084,9 @@ rollback did not put back), `dpkg_verify_as_before` (a count: lines on
 paths put back as they were, which differed from the package before the
 session already), `processes` (processes that still
 map or hold a file the rollback removed or replaced) and, only for an
-unattended rollback that went on past a package database conflict,
-`db_conflict` (its path; no dpkg checks) and
+unattended rollback, `left` (why the package part was left, e.g. dpkg was
+running), `db_conflict` (it went on past a conflict on the package database: its
+path; no dpkg checks) and, with either,
 `access_forced` (the package's access files put back anyway: the
 package database and they now disagree)), `app_data` (one object per application data directory with paths the session
 made, changed or deleted, left as they are: `dir`, `paths`, a count; also in
@@ -1074,7 +1095,7 @@ made, changed or deleted, left as they are: `dir`, `paths`, a count; also in
 1 is not systemd" or a missing snapshot;
 `same_boot`, `actions`: one object per action with `action` (`stop`,
 `start`, `restart`, `enable`, `disable`, `mask`, `unmask`,
-`daemon-reload`), `unit`, `reason`, `outcome` (`done`, `failed`,
+`daemon-reload`, `reset-failed`, `reload` of the ssh service), `unit`, `reason`, `outcome` (`done`, `failed`,
 `not_needed`, `skipped`, `listed`: not done, `--no-units`;
 `unfinished`: the late part's call limit passed; `per_connection`: a
 restart not done, the unit an instance of an `Accept=yes` socket, named
@@ -1085,15 +1106,20 @@ report or not cover: `not_handled` after a reboot, `same_boot`,
 `actions`: one object per key with `key`, `value` (to write), `reason`,
 `external` (changed outside the session's tree), `outcome` (`done`,
 `already`, `forced`, `conflict`, `skipped`, `failed`; in a dry run or a
-stop `todo`) and `detail`; `left`: outside changes left as they are,
+stop `todo`, or `after_stop`: judged after what the session left running is
+stopped) and `detail`; `left`: outside changes left as they are,
 with `key`, `why`), `network` (only when the range has network
-snapshots: `not_handled` after a reboot, for a crashed session or a
-rollback, `same_boot`, `objects`: one per changed object with `object`,
+snapshots: `not_handled`, with why: after a reboot, in another network
+namespace, for a rollback, when the live state cannot be read, or, in a dry run,
+while what the session left still runs; `same_boot`, `objects`: one per changed object with `object`,
 `source`, `change`, `outcome` (`done`, `already`, `todo`, `conflict`,
 `left`: left whole with a conflict in its table or its link not put
 back, `cannot`: not supported, `failed`: not as before after the
 rollback) and `detail`, `forced` (true: it changed after the session
-and was put back anyway, `--force` or unattended); `actions`: per action run, `backend` (`nft`,
+and was put back anyway, `--force` or unattended), `unexplained` (true: no
+commit in the log explains it, Network state); `unknown`: keys of objects that
+what the session left running changed, so what the session left is not known:
+left; `actions`: per action run, `backend` (`nft`,
 `iptables_nft`, `ip6tables_nft`, `netlink`, `iptables_legacy`,
 `ip6tables_legacy`, `ipset_before`, `ipset_after`, `ip`), `label`,
 `outcome` (`done`, `failed`), `detail`; `not_compared`: snapshot parts
@@ -1106,11 +1132,13 @@ not be read: no names, no copy of it; absent for a user-run rollback),
 test options a run used: `early_steps` of `recover --test-crash-at early-steps:N`
 (`early-judged:N` leaves none: nothing was begun),
 `early_slow_ms`, `early_hang` and `passphrase` of the failpoints `early-slow:MS`,
-`early-hang:N`, `boot-passphrase`, `ssh_units`
+`early-hang:N`, `boot-passphrase`, `boot_crash` and `ext_err` of
+`boot-crash:...` and `boot-ext-eio|enospc`, `ssh_units`
 (`SOCKET,SERVICE`) and `sshd_config` of `rollback --test-ssh-units`, `--test-sshd-config`;
 absent otherwise), `reboot` (phase 3 step 5, the boot split's reboots,
 R2' and R5: `state` `wanted` (it changed something in this boot, its
-file plan finished), `not_made` (R5 or a failed request, with `why`),
+file plan finished; also after a request that failed: `needs_person` says why),
+`not_made` (a passphrase, R5, or a failed step, with `why`),
 `made` (the last reboot was requested in an earlier boot), `limit` (it
 changed something again after both reboots); `boot` this run's boot,
 `boots` the `rebooted` mark's; absent when no boot part asked), `planned`
@@ -1209,8 +1237,8 @@ it inverts):
 
 Unit actions (`docs/rollback.md` -> Units) are logged as `exec` events
 with `step: 0`, the `systemctl` path and its `argv`, synced before the
-command runs; they carry no `rb_step`. `daemon-reload` and `is-active`
-are not logged.
+command runs; they carry no `rb_step`. `is-active` is not logged, and
+`daemon-reload` only before the unattended reload of a socket-activated sshd.
 
 Network actions (`docs/rollback.md` -> Network) run after the unit
 stops, before the file steps: each is an `exec` event with `step: 0`,
@@ -1238,7 +1266,11 @@ original times in the same pass.
 
 Mutations of names that existed are synced before the action (invariant
 1); creates of new names are group-committed. After the action is
-durable, `rb_done`; a step not run gets `rb_skipped` with the reason.
+durable, `rb_done`; a step not run, or one that failed in its action, gets
+`rb_skipped` with the reason; one found done that no earlier run of the
+rollback did, neither. If what a step replaces cannot be saved, an `uncaptured`
+event (`for`, `rb_step`, `rb_of`) comes first, and the mutation has its `seq` as
+`prior` or `to_prior`.
 Steps run in batches of up to 256 independent steps (none touches a path
 at, above or beneath another's): the batch's blobs are made durable
 (`syncfs` of the state dir's filesystem), then its events are written
@@ -1313,13 +1345,15 @@ After the early part `meta.json` says `interrupted`; it has no `final`
 events (the late part of the clean boot writes them). An enablement
 link put back or removed as a file is a `symlink` or `unlink` event
 without `rb_step` and `rb_of` (`before` with the link's target,
-`parent_before`), synced before the change; the late part gives it a
+`parent_before`), synced before the change, with an `identity` event for a new
+link and a `mkdir` and its `identity` for a `.wants` directory that was missing;
+the late part gives it a
 `final`, and a rollback of the rollback puts it back as for any such
 event.
 
 A pending run that **stops** (`rollback.sh --pending` exiting 1, 2 or 3:
 a failed step, a refusal, conflicts; `recover --boot` or `--late` with a
-resume exiting 2 or 3) would stop the same way at every boot: it writes
+resume exiting 2 or 3, `--late` also 1) would stop the same way at every boot: it writes
 `needs_person` into the rollback's transaction directory (`key=value`
 lines: `v=1`, `by` (`rollback.sh` or `hostgraph`), `exit_code`, `at`
 (UTC); the boot parts' own stops have `reason` (`failed`: a step
@@ -1328,9 +1362,10 @@ reboots; `reboot`: the reboot was not made, a passphrase or a failed
 request, and the marker stays), `boot` and `why` instead of
 `exit_code`), synced and renamed into place, then removes the marker
 (not for `reason=reboot`: a reboot by a person finishes it). The
-rollback stays unfinished: `list` and `show` give its status as
-`needs_person`, and `hostgraph rollback TX` (or the script without
-`--pending`) continues it. A marker of a rollback started unattended
+rollback stays unfinished, and `hostgraph rollback TX` (or the script without
+`--pending`) continues it; but `reason=limit` ends it (`meta.json` says
+`incomplete`). `list` and `show` give its status as `needs_person` (for
+`reason=reboot` only in the boot it names, then as `interrupted`). A marker of a rollback started unattended
 has the line `unattended=REASON` (`expired`, `check-failed`, `boot`, `requested`):
 `rollback.sh --pending` then forces access objects and leaves the
 package part as the binary does (docs/rollback.md -> Unattended
@@ -1385,9 +1420,12 @@ use the same escaping as the log (`\udc80`–`\udcff` for non-UTF-8 bytes).
 | `originals_saved` | how many of `paths` have `original_saved` (below, Originals saved) |
 | `paths` | net changes over the whole session |
 | `network` | the `netstate` events: `object`, `source`, `change`, `by`, `steps`, `outside` |
+| `outside` | the `external` events not attributed to the session: `path`, `change`, `found`, `reason`, `copied`; not those of unit links |
+| `finished_by` | a rollback that `rollback.sh` finished |
 
 A change: `path`, `to` (renames), `change` (`created`, `changed`,
-`removed`, `renamed`, `denied`), `detail` (the text `show` prints),
+`removed`, `renamed`, `denied`), `detail` (the text `show` prints), `sysctl`
+(a kernel parameter: `key`, `before`, `end`),
 `class` (path class of the final name, see `docs/path-classes.md`),
 `unchanged_now` (opened for writing, but byte for byte the saved original
 now: lock files, `touch`), `changed_since_session` (the file now differs
@@ -1415,7 +1453,12 @@ whole session a file created and then renamed is simply `created` under its
 final name. Directory renames are recorded as one path (see
 `docs/notes.md`, known gaps).
 
-`list --json` is an array of `txid`, `kind`, `status`, `user` (the login
+`list --json` is an array of `txid`, `kind`, `status` (as in `show`; for a
+session that was rolled back what became of it instead, e.g. `rolled back`,
+`rolled back to checkpoint N`, `rolled back, with exceptions`, `rollback
+interrupted`; `unreadable`, with `kind` `?`, for a transaction that cannot be
+read), `try` (a `try` only: `waiting`, its decision, `aborted`, `not armed`,
+`decision unreadable`), `user` (the login
 name, else login uid, else `SUDO_USER`, else the effective user),
 `steps_with_changes` (a rollback's: the session steps it undid),
 `actions` (rollback transactions only: the plan's action count, meta
@@ -1427,8 +1470,7 @@ STEPS column shows it), `paths_changed`, `command` (a rollback:
 `src/view/model.zig`), wherever it is shown: a shell session's end line, the
 `changes` row of `show`, `originals_saved` here. It counts the session's net
 changes (`paths`) whose original a rollback has: of a file, directory or link
-the state before the session, with its content unless the path is record-only;
-of a kernel parameter its value before. Not counted: what the session created
+the state before the session, with its content; of a kernel parameter its value before. Not counted: what the session created
 (there is none), what was not saved (`uncaptured`), a record-only path, a
 denied call, a path that is in the end as if never touched (a temp file). The
 end line leaves the count out if the log is over 64 MiB or cannot be read.

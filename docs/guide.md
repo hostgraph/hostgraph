@@ -51,7 +51,7 @@ you can recreate first.
 
 Tested on Ubuntu 24.04 (kernel 6.8, and 5.15 mainline as the floor),
 Ubuntu 26.04 (7.0) and Debian 13 (6.12): real VMs, no containers. The
-last full run of the end-to-end suite (167 scenarios; on the older kernels
+last full run of the end-to-end suite (184 scenarios; on the older kernels
 2 or 3 skip a syscall or Landlock ABI the kernel lacks) passed on all
 four, each with a leak check that fails the run if anything on the host
 differs afterwards.
@@ -77,11 +77,19 @@ Rollback (`hostgraph rollback TX`):
 - A rollback is itself a transaction, so it can be rolled back: its files, packages and units, not its network changes.
 - A rollback interrupted by power loss finishes at boot (`hostgraph-recover.service`, or `hostgraph recover`); tested by crashing the test machines in the middle of rollbacks.
 - Every finished session's directory has a plain POSIX `rollback.sh` that works even if hostgraph itself is gone.
-- Logs, shell history, caches and application data (`/var/lib/postgresql`, `/var/lib/mysql`, ...) are never rolled back. That includes a database the session itself installed: its data stays, without its package and its user, so its files show numeric owners. A database the session moved to another disk stays there: the rollback stops and says so (`--skip-conflicts` rolls back the rest).
+- Logs, shell history, caches and application data (`/var/lib/postgresql`, `/var/lib/mysql`, ...) are never rolled back. That includes a database the session itself installed: its data stays, without its package and its user, so its files show numeric owners. A database the session moved stays where it is now, with what was added to it since; where the rollback would have to remove or overwrite its last copy, it stops and says so (`--skip-conflicts` rolls back the rest) **(next release)**.
 
-### Coming next and later
+### In main, in the next release
 
-- Phase 3: `hostgraph try --confirm 5m -- CMD` rolls everything back if you don't confirm in time, including when your SSH connection is gone. `hostgraph blame /etc/nginx/nginx.conf` says which session and command changed the file. Both are in the source ([`try`](#try-rolled-back-unless-you-confirm), [`blame`](#blame-who-changed-this-file)) and come with the next release.
+- `hostgraph try --confirm 5m -- CMD` rolls everything back if you don't confirm in time from a new SSH login, including when your SSH connection is gone or the host reboots, and sooner when a health check fails ([`try`](#try-rolled-back-unless-you-confirm)).
+- `hostgraph blame /etc/nginx/nginx.conf` says which session and command changed the file ([`blame`](#blame-who-changed-this-file)).
+- `hostgraph show` starts with a summary on one screen; `last` names the newest session.
+- A rollback stops the processes the session left running, and puts back the network of a session whose supervisor died.
+
+What else changed: [`releases/v0.2.0.md`](releases/v0.2.0.md).
+
+### Later
+
 - Preview (dry run) shows plan vs. reality, with config validators (`nginx -t`, `sshd -t`, ...).
 - The agents' MCP server offers `begin / exec / checkpoint / commit / rollback`.
 - Host-wide recording is `hostgraph record on`.
@@ -182,9 +190,9 @@ from a real run on Ubuntu 26.04, shortened where it says `...`.
 
 ```console
 # hgr begin
-hostgraph: session 20261215T232549.613Z-036a79 started (short id 036a79).
+hostgraph: session 20261228T230148.150Z-d88c40 started (short id d88c40).
 hostgraph: 'exit' or 'hostgraph end' finishes it.
-[hgr 036a79] root@...:~#
+[hgr d88c40] root@...:~#
 ```
 
 **2. Change things**, the way you normally would:
@@ -203,8 +211,8 @@ exit
 ```
 
 ```console
-hostgraph: session 036a79 ended: 5 steps with changes, 44 originals saved.
-hostgraph: see 'hostgraph show 036a79 --tree'.
+hostgraph: session d88c40 ended: 5 steps with changes, 44 originals saved.
+hostgraph: see 'hostgraph show d88c40 --tree'.
 ```
 
 (v0.1.0-alpha.1 says 11: it leaves out the kernel parameters `sysctl
@@ -215,27 +223,26 @@ hostgraph: see 'hostgraph show 036a79 --tree'.
 ```sh
 hostgraph list
 hostgraph show last              # the newest session on one screen (or its id)
-hostgraph show 036a79 --files    # every path
-hostgraph show 036a79 --tree     # by step (the command line you typed) -> processes -> changes
+hostgraph show d88c40 --files    # every path
+hostgraph show d88c40 --tree     # by step (the command line you typed) -> processes -> changes
 ```
 
-`hostgraph show last`, from a newer run of the same session **(next release;
-v0.1.0-alpha.1 prints the list of `--files`)**. What it does not list it
-counts, with the option that lists it:
+`hostgraph show last` **(next release; v0.1.0-alpha.1 prints the list of
+`--files`)**. What it does not list it counts, with the option that lists it:
 
 ```console
-session  20261227T035346.641Z-2c2323  shell, finished (exit), status 1
+session  20261228T230148.150Z-d88c40  shell, finished (exit), status 1
 user     root
 host     ..., Ubuntu 26.04.1 LTS, kernel 7.0.0-38-generic
 command  bash --rcfile …/shellrc -i
-started  2026-12-27 03:53:46 UTC, ran 5.9s
-changes  166 paths in 5 steps, 44 originals saved, 1 checkpoint
+started  2026-12-28 23:01:48 UTC, ran 6.2s
+changes  168 paths in 5 steps, 44 originals saved, 1 checkpoint
 packages 2 installed (nginx 1.28.3-2ubuntu1.16, nginx-common 1.28.3-2ubuntu1.16)
 units    nginx.service failed enabled
 sysctl   kernel.core_pattern "|/usr/share/ap…s -c%c -d%d -P%P -u%u -..." → core,
          net.core.somaxconn 4096 → 65535
          32 keys written with their current value (--all)
-  M  /var/lib/update-notifier/updates-available  +2 -1 lines
+  M  /var/lib/update-notifier/updates-available  same lines
   +  /etc/nginx/nginx.conf  new, 84 lines
   +  /etc/sysctl.d/99-tuning.conf  new, 1 line
   +  /var/lib/nginx/body  new dir
@@ -243,10 +250,10 @@ sysctl   kernel.core_pattern "|/usr/share/ap…s -c%c -d%d -P%P -u%u -..." → c
   +  /var/lib/nginx/proxy  new dir
   +  /var/lib/nginx/scgi  new dir
   +  /var/lib/nginx/uwsgi  new dir
-files    63 new, 2 changed: 34 in /etc, 22 in /usr, 9 in /var
-others   dpkg-db 25 in /var, log 5 in /var, runtime 5 (3 in /var; 2 in /run),
-         cache 32 in /var
-hostgraph show 2c2323 --files: every path, --tree: by command, --all: all
+files    62 new, 2 changed: 34 in /etc, 22 in /usr, 8 in /var
+others   dpkg-db 25 in /var, log 7 in /var, runtime 5 (3 in /var; 2 in /run),
+         shell-history 1 in /root, cache 32 in /var
+hostgraph show d88c40 --files: every path, --tree: by command, --all: all
 ```
 
 The end of `show --tree`:
@@ -256,7 +263,7 @@ The end of `show --tree`:
 ── checkpoint 1: nginx installed ──
 step 4  printf 'net.core.somaxconn = 65535\\n' > …/99-tuning.conf           0.0s
   └─ /etc/sysctl.d/99-tuning.conf  new, 1 line
-step 5  sysctl -q --system                                                  0.1s
+step 5  sysctl -q --system                                                  0.0s
   └─ 34 files in /proc/sys  (34 changed)
 step 6  sed -i 's/768;/65535/' …/nginx.conf    # oops: the ';' is gone      0.0s
   └─ /etc/nginx/nginx.conf  changed
@@ -268,8 +275,8 @@ step 7  systemctl restart nginx          …  # Job for nginx.service failed  0.
 **4. Roll back.** Look at the plan first, then do it:
 
 ```sh
-hostgraph rollback 036a79 --to "nginx installed" --dry-run
-hostgraph rollback 036a79 --to "nginx installed"   # nginx stays, the tuning and the typo go
+hostgraph rollback d88c40 --to "nginx installed" --dry-run
+hostgraph rollback d88c40 --to "nginx installed"   # nginx stays, the tuning and the typo go
 ```
 
 The plan also names every service the rollback will stop, start or restart
@@ -278,45 +285,43 @@ because of a file it puts back, with the reason ("units: restart ssh.service
 alone and lists them.
 
 ```console
-rolling back 036a79 (shell, root, started 2026-12-15 23:25:49 UTC) to checkpoint 1 "nginx installed": 37 actions
+rolling back d88c40 (shell, root, started 2026-12-28 23:01:48 UTC) to checkpoint 1 "nginx installed": 37 actions
   units: reset-failed nginx.service (failed during the session)
   units: start nginx.service (active at the checkpoint)
-hostgraph: installed hostgraph-recover.service (resumes interrupted rollbacks at boot)
+hostgraph: copied this binary (0.1.0-alpha.1-dev) to /var/lib/hostgraph/bin/hostgraph for the boot unit
+hostgraph: installed hostgraph-recover.service and hostgraph-recover-late.service (resume interrupted rollbacks at boot)
 units: reset the failed state of nginx.service (failed during the session)
 units: started nginx.service (active at the checkpoint)
 sysctl: set net.core.somaxconn back to 4096 (set by the session)
 sysctl: set kernel.core_pattern back to "|/usr/share/apport/apport -p%p -s%s -c%c -d%d -P%P -u%u -..." (set by the session)
-rolled back 036a79 to checkpoint 1: 3 steps done, 0 already done, 0 skipped, 0 failed; 3 paths verified
-rollback transaction 20261215T232557.541Z-09c56b (hostgraph show 09c56b)
+rolled back d88c40 to checkpoint 1: 3 steps done, 0 already done, 0 skipped, 0 failed; 3 paths verified
+rollback transaction 20261228T230155.437Z-ef8753 (hostgraph show ef8753)
 ```
 
 nginx answers again (`HTTP/1.1 200 OK`), `/etc/sysctl.d/99-tuning.conf` is
 gone. Now the rest:
 
 ```sh
-hostgraph rollback 036a79                          # nginx goes too
+hostgraph rollback d88c40                          # nginx goes too
 ```
 
 ```console
-rolling back 036a79 (shell, root, started 2026-12-15 23:25:49 UTC): 131 actions
-  packages: 2 installed (nginx 1.28.3-2ubuntu1.14, nginx-common 1.28.3-2ubuntu1.14): back as before the session
+rolling back d88c40 (shell, root, started 2026-12-28 23:01:48 UTC): 161 actions
+  packages: 2 installed (nginx 1.28.3-2ubuntu1.16, nginx-common 1.28.3-2ubuntu1.16): back as before the session
   units: stop nginx.service (its unit file goes)
   units: daemon-reload after the files (unit files change)
 packages: dpkg-query -W: as before the session
 units: stopped nginx.service (its unit file goes)
 units: daemon-reload done (unit files changed)
-...
-units: fwupd.service: stopped during the session, the session did not name it
-units: packagekit.service: started during the session, the session did not name it
-rolled back 036a79: 129 steps done, 2 already done, 0 skipped, 0 failed; 128 paths verified
-rollback transaction 20261215T232558.897Z-e198ad (hostgraph show e198ad)
+rolled back d88c40: 125 steps done, 2 already done, 0 skipped, 0 failed; 124 paths verified
+rollback transaction 20261228T230156.789Z-2a11e8 (hostgraph show 2a11e8)
 ```
 
 `curl localhost` cannot connect, `dpkg -l nginx` finds no package,
 `sysctl net.core.somaxconn` is back to its old value, `/etc/nginx` and
 `/var/lib/nginx` are gone. What stays: the logs (`/var/log/nginx`, apt's
 and dpkg's), the `.deb`s in apt's cache, and services the session did not
-start itself (above: packagekit, which apt woke up), which are reported.
+start itself (packagekit, say, which apt wakes up), which are reported.
 
 **5. When something changed after the session.** Rollback does not
 overwrite a later change. Here a session writes two files, and one of them
@@ -327,14 +332,13 @@ mkdir -p /etc/hostgraph-tut
 printf 'one\n' > /etc/hostgraph-tut/one.conf; printf 'two\n' > /etc/hostgraph-tut/two.conf
 hostgraph trace -- sh -c 'echo ONE > /etc/hostgraph-tut/one.conf; echo TWO > /etc/hostgraph-tut/two.conf'
 echo edited-after >> /etc/hostgraph-tut/one.conf
-hostgraph list | head -2         # the trace's short id: a9a540
+hostgraph list | head -2         # the trace's short id: d20a7d
 ```
 
 ```console
-# hostgraph rollback a9a540
-rolling back a9a540 (trace, root, started 2026-12-15 23:26:01 UTC): 2 actions
-  restore   /etc/hostgraph-tut/one.conf  (changed in step 0)  [CONFLICT: content changed after the session (ctime 2026-12-15 23:26:02 UTC)]
-...
+# hostgraph rollback d20a7d
+rolling back d20a7d (trace, root, started 2026-12-28 23:01:58 UTC): 2 actions
+  restore   /etc/hostgraph-tut/one.conf  (changed in step 0)  [CONFLICT: content changed after the session (ctime 2026-12-28 23:01:58 UTC)]
 stopped before changing anything: 1 conflict, it can be forced.
   --skip-conflicts runs every step that does not depend on a conflict; --force also overwrites the one that can be forced
 ```
@@ -353,8 +357,9 @@ sh   /var/lib/hostgraph/tx/<txid>/rollback.sh
 ```
 
 It takes the same options (`--to`, `--dry-run`, `--skip-conflicts`,
-`--force`) and exit codes. Run again after a rollback, it says "nothing to
-do: every step is already done".
+`--force`) and exit codes. Run again after a rollback, it finds the steps
+"already done"; only the time of a directory that changed since (here `/etc`,
+by step 5) is set once more.
 
 Supervising one command instead of a shell:
 
@@ -468,16 +473,16 @@ What it cannot see: [`events.md`](events.md) → Derived views.
 | `hostgraph checkpoint LABEL` | Inside a session: a numbered checkpoint to roll back to |
 | `hostgraph end` | Inside a shell session: end it (from any process in it) |
 | `hostgraph list [--json]` | Sessions and rollbacks, newest first |
-| `hostgraph show TX [--files] [--tree] [--all] [--json]` | What a session changed: a summary, with `--files` every path, with `--tree` by command. `TX` is the full id, the short id, a unique prefix, or, as for `rollback` and `confirm`, `last`: the newest session, never a rollback **(the summary, `--files` and `last`: next release)** |
+| `hostgraph show TX [--files] [--tree] [--all] [--json]` | What a session changed: a summary, with `--files` every path, with `--tree` by command, with `--all` nothing left out (steps without changes, logs and caches, values written again). `TX` is the full id, the short id, a unique prefix, or, as for `rollback` and `confirm`, `last`: the newest session, never a rollback **(the summary, `--files` and `last`: next release)** |
 | `hostgraph blame PATH` | Who changed a file, a directory or a kernel parameter, over all sessions and rollbacks. Exit 1: not every transaction could be read **(next release)** |
 | `hostgraph rollback TX [--to N\|LABEL] [--dry-run] [-v] [--skip-conflicts \| --force] [--no-units] [--json]` | Put the host back. Exit 3: conflicts, nothing changed; 4: done with exceptions |
 | `hostgraph rollback TX --script` | Write `TX`'s `rollback.sh` again (e.g. for a session that crashed) |
-| `hostgraph recover [--install-unit]` | Finish interrupted rollbacks (run at boot by the boot units); install these units (and `try`'s) |
+| `hostgraph recover [--boot \| --late] [--install-unit]` | Finish interrupted rollbacks (`--boot` and `--late`: the two parts the boot units run); install these units (and `try`'s) |
 | `hostgraph probe [--json]` | What this kernel supports |
 | `hostgraph --version` | Version, target and Zig version |
 
 `OPTIONS` of `begin`, `trace` and `try`: `--state-dir DIR` (default
-`/var/lib/hostgraph`; `list`, `show`, `blame` and `rollback` take it too),
+`/var/lib/hostgraph`; `list`, `show`, `blame`, `rollback` and `confirm` take it too),
 `--max-copy-size N[K|M|G]` (default 256M; larger originals are recorded
 as not saved), `--fsync group|all`, `--fsync-interval MS`,
 `--risk-zone DIR|none` (default `/etc`), `--landlock` (experimental).

@@ -5683,6 +5683,89 @@ from a kept .deb never goes over application data"). `times` was read, not run:
 it sets times and nothing else. The two last columns are what `rb-ops`,
 `rb-script`, `rb-pkg-*` and `file-setattr` test.
 
+### Application data as a property of the object (phase 3b, step 18)
+
+Following an object's names back from where it is now was not enough: the review
+of 00e2904..6d8ec6b found data whose first name was not in the application's
+directory. Each case by hand, unattended and with `rollback.sh`
+(`rb-app-property`; red at 6d8ec6b on hg-sandbox, green now on all four
+targets):
+
+| In the session | At 6d8ec6b | Now |
+|---|---|---|
+| `mkdir db.dpkg-new; mv db.dpkg-new db`, files made in it, `mv db /x/pg` (what dpkg does) | all of it removed, exit 0 | 0, whole |
+| the same, a checkpoint, more rows, `--to 1`, then everything | the rows gone, then the rest | 0 and 0, whole |
+| a backup unpacked in `/x/tmp`, moved into `db`, `mv db /x/pg` | removed, exit 0 | 0, whole |
+| `mv db/data /x/my; mv /x/my db/data`, a new file in a new `/x/my` | the new file left, exit 0 | 0, as before |
+| `mv` of an immutable file, refused; then the destination edited | exit 3 or 4; before a checkpoint, `--to 1`: the edit left, exit 0 | 0, as before |
+| `mv dir /otherdisk/dir; mkdir dir`, files in it | exit 3 | 0, as before |
+| `mv app/data new/data; mv app app.old; mv new app` | right | the same |
+| a file or a directory from `/x`, moved into `db`, written to, also moved out again | back with its old content, exit 0 | 0, back with what was written |
+| the same by `--to 1`, then everything | the same | 0, back with what was written |
+| a file of `/etc`, the same | back with its old content | the same |
+| `cp -a db/data /x/nd; rm -rf db` (also `mv` to another disk, `cp -al`), then new files in `/x/nd` | exit 4, the new ones gone | 3 / 4, `/x/nd` whole |
+| `systemctl enable` of a unit with `Alias=` | right, but the alias named as left | right |
+
+With PostgreSQL installed in the session, its directory moved, 1,000 more rows
+written there (`test/goal/moved-installed.sh`): at 6d8ec6b on hg-sandbox by hand
+and with `rollback.sh` exit 3, unattended exit 4 and the data not whole; now on
+hg-deb13 exit 0 in each of the three, all 1,981 lines of names and hashes the
+same.
+
+A rollback after an earlier one of the session needs the whole log too, not only
+the range: `--to 1` undoes the `mv`, so for the second one the file was never in
+the application's directory, and it put the old content back, exit 0 (found
+before the commit, in `rb-app-property` now).
+
+Cost: the pass and the property make the plan of a log of 285,000 events (71 MB,
+75,000 renames) 3.3 s instead of 2.2 s on hg-u24, warm (a dry run, two runs
+each). `--to` and a second rollback read the log twice.
+
+### A change directly in `/`, and two cases of data from elsewhere (phase 3b, step 18)
+
+Found by the review of 00e2904..1aae56f and while reproducing its findings. By
+hand, unattended and with `rollback.sh`; red at 1aae56f on hg-sandbox:
+
+| In the session | At 1aae56f | Now |
+|---|---|---|
+| an entry of `/` made, removed or renamed, or `chmod 711 /`; a service stopped, a kernel parameter set (`rb-root`) | the binary: exit 1 at the step on `/`, on every run; the files back, the service down, the parameter the session's, the marker stays. A `try` that ran out: the same. `rollback.sh`: 0 | 0, all as before |
+| a package file over `--max-copy-size` moved into `db`, written to, also moved out again; the package removed (`rb-app-property` 7) | the kept `.deb`'s version over it; the binary 1 (the row above: the package's directory in `/opt`), `rollback.sh` 0 | 4, back in its place with what was written |
+| a file from elsewhere moved into `db`, written to, moved into a new directory; another new file there (`rb-app-property` 5) | 3 / 4, the directory left | 0, as before |
+
+The causes: `openParent` had no answer for `/` (its parent is `/`, its name there
+`.`); the step from the package archive did not ask whether it may write
+content; a file on its way back to its place made a home of the data in the
+directory it was in last. The first is in v0.1.0-alpha.1 too.
+
+Its released binary, run on hg-deb13 (`mkdir` in `/`, `chmod 711 /`): exit 1 at
+the step on `/` on every run. The session's `rollback.sh` before the binary: 0,
+all back. After it, the script refuses (exit 2, the rollback did not finish) and
+`rollback.sh --pending MARKER` finishes it, as do `hostgraph rollback TX` and
+`hostgraph recover` of the present binary.
+
+### The guide and the README run (phase 3b, step 18)
+
+2026-12-28, a release build of 3629779 without test hooks, installed as the guide
+says, in an empty `/var/lib/hostgraph`: every command of `docs/guide.md` once on
+hg-deb13, and the same on hg-sandbox for the README's outputs. The install from
+the release, the tutorial, `blame`, the table of commands, a `try` confirmed from
+a second SSH login and one that ran out, uninstalling: each with the exit code
+and the result the text says. One sentence was wrong (`rollback.sh` run again
+after the tutorial's step 5 sets the time of `/etc`) and is right now. From
+source: a fresh clone from GitHub builds and its unit tests pass. Not run again:
+the `try` with `ufw`, which locks SSH out; its output is from step 8's Goal
+runs.
+
+### Open design question: a failed step stops everything after it (review before v0.2.0)
+
+A step that fails (an error the machine returned, not a conflict) stops the
+rollback before the services and the kernel parameters, also when nobody is
+there, and every rerun ends at the same step. A change directly in `/` showed the
+price: the times of one directory could not be set (the fault is fixed,
+`rb-root`), and for that a stopped service stayed down for good and a kernel
+parameter kept the session's value. Which kinds of failed step are worth that,
+and which should be reported while the rest goes on? Record only.
+
 ### Open design question: state directories without a list (after v0.2.0)
 
 The `app-data` list knows only the programs somebody put in it. A rule
@@ -5767,15 +5850,23 @@ From the review of part 3b (what was run: "The review of part 3b" above):
   session)". To get it back: `hostgraph rollback` of the rollback's own
   transaction (its last line names it) puts the data and the file back, tried
   for all three. `rollback.sh` keeps no copy.
+- `try` and a database that the session moved and whose server it started
+  itself, not through systemd: what the server writes at the new place counts as
+  a change, so a login can stay older than the last change and `confirm`
+  refuses; `--from-any` confirms (read in `lastChange`, not run).
+- `hostgraph` without arguments does not list `confirm` in its usage text;
+  `hostgraph confirm --help` and the guide do.
 - A new file that the session made beside a copy of application data, in a
   directory that was there before the session, goes with the rollback, the copy
   stays (in a directory of the session's own it stays with it). So a database
   that a process of the session started on the copy may not be whole after an
   unattended rollback; by hand the conflict comes first (exit 3).
 - A database copied to a new place while the original stays or is only renamed:
-  the copy goes, with what was written to it, exit 0, as before part 3b. To get
-  it back: `hostgraph rollback` of the rollback's own transaction (not possible
-  after `rollback.sh`, which keeps no copy). To avoid it: `hostgraph confirm`
+  the copy goes, with what was written to it, exit 0, as at 8c16e99 (run there by
+  the maintainer: exit 0 by hand, unattended and with `rollback.sh`). To get it
+  back: `hostgraph rollback` of the rollback's own transaction brings the copy
+  back with what was written to it (not possible after `rollback.sh`, which keeps
+  no copy). To avoid it: `hostgraph confirm`
   before the application writes there.
 - Application data with `+i` moved over an older file: the data stays, the `+i`
   is gone after the rollback.
@@ -5783,6 +5874,11 @@ From the review of part 3b (what was run: "The review of part 3b" above):
   (`ln -f /var/lib/X/t /usr/share/P/big`, GNU `ln`: a link and a rename): the
   package file is not put back from its kept `.deb`, "another object is at its
   path", exit 4 with the command that repairs it. As before part 3b.
+- A package file over `--max-copy-size` that the session moved into an
+  application's directory and wrote to, its package removed in the session: the
+  file goes back to its place with what was written, exit 4. The report still
+  advises `apt-get install --reinstall` of the package, which would write the
+  package's version over the data that was kept: copy the file away first.
 - A unit masked by somebody else after the session's command ended, while a
   process of it still runs: the binary names it, `rollback.sh` does not.
 - A file rewritten through a temporary file in an application's directory
@@ -5792,8 +5888,8 @@ From the review of part 3b (what was run: "The review of part 3b" above):
   made there: the same false conflict.
 - A file from elsewhere that was moved into an application's directory and then
   replaced there by a rename: a conflict, exit 3 by hand, 4 unattended. The new
-  file stays; the old one does not go back to its place (it is saved, `--force`
-  puts it back).
+  file stays; the old one does not go back to its place (it is saved; `--force`
+  puts it back and takes the new one away).
 - A directory of the session's that takes the place of one from before it, with
   a directory that the session made in the old one and moved over (`mkdir a/d;
   mkdir n; mv a/d n/d; mv a old; mv n a`): a conflict that cannot be forced,

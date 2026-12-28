@@ -50,9 +50,10 @@ holds them to the end ("dpkg or apt is running (pid N holds ...)"); exit
 
 ## The model
 
-A rollback reads the transaction's `meta.json` and `events.jsonl` and
-nothing else about the session (invariant 4: `rollback.sh` carries the
-same data). `src/rollback/model.zig` replays the log forwards **by object,
+For the files a rollback reads the transaction's `meta.json`, `events.jsonl`
+and what is known about the session's end (`end_state`); for units, kernel
+parameters and the network also their snapshots, each in its section
+(invariant 4: `rollback.sh` carries the same data). `src/rollback/model.zig` replays the log forwards **by object,
 not by path**: an object is what an event acted on, identified by (dev,
 inode, birth time), or inode generation where the filesystem has no birth
 time. The replay keeps name -> object for every path the log mentions and
@@ -68,9 +69,9 @@ under a new name still belongs to the object that existed before.
 - **Session-created objects** got their identity from the `identity`
   event that follows each create.
 - **End state**: each object's `final` event. A session that crashed has
-  none; then everything changed at or after its last logged event
-  (ctime, within the coarse clock's window) counts as changed after the
-  session.
+  none; then what changed at or after its end (The session's end; its last
+  logged event where no end is known), by ctime within the coarse clock's
+  window, counts as changed after the session.
 - An object can have several names (hard links): all names the log
   mentions are tracked.
 
@@ -146,7 +147,8 @@ Rules:
   `mv /etc/app /var/cache/app` is an `/etc` file). A name the session
   created is removed if its path, or that path mapped back through the
   session's earlier renames, is restorable (a file created in
-  `/var/cache/app` above goes, or it would be left in `/etc/app`). What is
+  `/var/cache/app` above goes, or it would be left in `/etc/app`), unless it
+  is application data (Conflicts). What is
   not restored is listed as "left as they are". Their originals are not
   copied (record-only, `docs/events.md` -> Record-only paths).
 - An original whose content was not saved (`uncaptured`: over
@@ -266,7 +268,8 @@ What a rollback does with such an object at its new place:
   report counts it under the application's directory ("app-data, never
   restored").
 - A link the session added to it goes, unless it is its last name: then it
-  stays (exit 0).
+  stays (exit 0; a conflict, as in the next point, where only the host's link
+  count shows that it is the last).
 - A step that would put something else in its place (an older file that `mv` or
   `ln -f` replaced) is a conflict if that is its last name: "application data
   that the session moved here is at this path". By hand exit 3, nothing
@@ -329,8 +332,7 @@ every class other than `system` (the package database, run-config), the access
 objects, and `/etc`, `/boot`, `/usr` (without `/usr/local`) and
 `/var/spool/cron`. Other files with such a name (`.profile`,
 `/var/lib/shells.state`) stay a conflict: a false one costs one `--force`, a
-false removal costs a database. Scenario `rb-app-names`. The path from before
-the session answers first: `/etc/nginx/sites-available/default`, edited and
+false removal costs a database. Scenario `rb-app-names`. In a full rollback the path from before the session answers first: `/etc/nginx/sites-available/default`, edited and
 moved to `/root`, is configuration, and goes back. A file the session made in
 `/etc` and moved out had no path before: it may be the copy.
 
@@ -531,8 +533,9 @@ object with a line is never judged by time again. So the rollback's own
 steps (a move changes the ctime) are no change after the session, and the
 dry run and the real run agree. A dry run reads the file, judges the rest
 as a run would and writes nothing. It cannot be written or read: the run
-does not start (exit 1, `rollback.sh` 2 when it is malformed; unattended:
-retried).
+does not start (exit 1, `rollback.sh` 2 when it is malformed; an unattended
+one tries again, and after 30 s goes on without a file it cannot read,
+Hostgraph's own files that cannot be read).
 
 **An object that cannot be read** (an I/O error, no descriptor; only
 `ENOENT` and `ENOTDIR` mean "not there") gets no line, since a line stands
@@ -629,7 +632,7 @@ Limits).
   before an upgrade (or somebody removed the file). The message names the
   version that started it and how to finish it with that version
   (`--dry-run`, then `--force`, with the checkpoint and the state dir of
-  that rollback). At boot: The marker and the person, below. With `final`
+  that rollback). At boot: A pending run that stops, below. With `final`
   events a rollback alpha.1 started resumes, with the directory times it
   decided.
 
@@ -844,8 +847,8 @@ documented, not meant for people. It differs from a user-run rollback only here:
     SIGKILL does not end within 5 s, an error of the machine before
     anything changed: exit 5 ("unattended rollback deferred: ...; it is
     retried", stderr and the journal), with nothing changed. The watcher
-    retries every 10 s, the backstop every 30 s (`docs/try.md` ->
-    Deferred: what is said, and how often).
+    retries every 10 s, the backstop every 30 s (`docs/try.md`,
+    "Deferred": what is said, and how often).
 - **Without the binary**, `rollback.sh --pending` finishes it as the
   binary would: the marker says `unattended=REASON`, and the script
   forces the access objects (the steps the generator listed as
@@ -1086,9 +1089,8 @@ hostgraph recover
 
 or, without the binary, `sh SCRIPT --pending
 /var/lib/hostgraph/pending/<rollback txid>`, where SCRIPT is the marker's
-`rollback_sh=` line (the session's `rollback.sh` for a full rollback,
-`rollback-to-N.sh` for `--to N`, the rollback's own `rollback.sh` for a
-full rollback after a `--to`). `hostgraph list` shows the rollback as
+`rollback_sh=` line (the rollback's own `rollback.sh`; the session's only when
+the session's files could not be read). `hostgraph list` shows the rollback as
 interrupted until then.
 
 This needs the GRUB menu, and so a console. Many cloud machines have
@@ -1196,7 +1198,7 @@ after a person's reboot finishes the rollback).
 
 Not stops: an early part that failed a step, ran out of time or was
 killed (the marker stays, the late part of the same boot resumes it);
-another rollback holding the state dir's lock (exit 5, the marker stays,
+another rollback holding the state dir's lock (the marker stays,
 retried); a clean last boot with conflicts left (the rollback ends, exit
 4, the conflicts named, the marker removed, no `needs_person`: the
 person decides about them as after any `--skip-conflicts`).
@@ -1226,7 +1228,8 @@ Tested by `rb-marker-unchanged`.
 written through a temp name, synced, renamed, its directory synced, by
 the binary and by `rollback.sh`; a failure of any of the four counts as
 not written. `needs_person` not written: the marker stays, so the next
-boot says it again. The script's `sync FILE` is an fsync with GNU
+boot says it again (not after the second reboot, `reason=limit`: that
+rollback has ended, and the journal, wall and its `meta.json` say so). The script's `sync FILE` is an fsync with GNU
 coreutils; uutils' calls `sync()`, which reports no error, so the script
 uses its `sync -f` (syncfs) there.
 
@@ -1652,7 +1655,7 @@ session", or "its unit file goes" for an install).
   skipped as a conflict (`--skip-conflicts`) stays as it is: the report
   names it per package with the repair, as for a file without a `.deb` ("packages: P V: 1 file skipped, not put back (PATH);
   to repair: apt-get install --reinstall P=V"; exit 4). `rollback.sh`
-  finds the package by its `info/*.list` and prints the same line.
+  knows the package of each step (decided when it is written) and prints the same line.
 - **Reports**: processes that still map or hold open a file the
   rollback removed or replaced, matched by device and inode (the kernel
   names a deleted file by its last name, often dpkg's `.dpkg-new`):
@@ -1697,7 +1700,8 @@ a unit that the rollback started (question 5). Others (pulled in by
 a target the session started, started by socket activation, by a timer
 or by another host process) are reported, not touched: "units: U:
 started during the session, the session did not name it". Enablement follows
-the links: any link the session changed goes back, whoever made it.
+the links: any link of such a unit that changed during the session goes back,
+whoever made it.
 
 **Order.** In one rollback, after the conflict check (nothing is done to
 units when it stops on a conflict) and after the pending marker:
@@ -1729,12 +1733,13 @@ units when it stops on a conflict) and after the pending marker:
    disable fails once the unit file is gone, `docs/notes.md`). Its links do
    not keep the directory they are in (Conflicts);
 3. the file steps, then the package checks;
-4. stop again units of 1. that are not down now (something started
+4. `daemon-reload` when unit files or links changed;
+5. stop again units of 1. that are not down now (something started
    them while the files went back: "active again after the files");
-5. `daemon-reload` when unit files or links changed;
 6. the rest of the enablement: enable, unmask, mask, `--runtime`
    variants; each only while the live links are as the session left
-   them (as before the session already: nothing to do; otherwise "not
+   them (as before the session already: nothing to do; otherwise "enablement,
+   changed after the session: left as it is", in `rollback.sh` "not
    done: its links changed after the session");
 7. failed units: `systemctl reset-failed U` for a unit that is failed
    now, was not failed in the state rolled back to (`systemd-before.txt`,
@@ -1936,7 +1941,7 @@ there is no unit plan (no snapshot, PID 1 is not systemd), gets "units: U: left
 as it is, ..." with the reason. A host without such links gets no line
 (`rb-external` 8 and 9).
 
-**`--no-units`** does none of 1, 2, 4, 6, 7, 8, 9: the report lists each
+**`--no-units`** does none of 1, 2, 5, 6, 7, 8, 9, 10: the report lists each
 ("units: not done (--no-units): stop U (reason)"), a stop only of a unit
 that is not down. `daemon-reload` still
 runs (files changed under PID 1).
@@ -1950,10 +1955,7 @@ started when enabled: "its enablement went back"). A unit that has no unit
 file left after the rollback (the session created it, so it was not active
 before) is stopped in any boot ("its unit file goes"): the boot may have
 started it from the session's links, and a running unit outlives its
-file. At boot that stop is queued even while the unit is inactive (a
-start job may be pending), unless systemd has no file for the unit
-(`LoadState` `not-found`, an earlier file step already removed it): then
-no job is pending, and `stop` would fail. Configuration the
+file. Configuration the
 session wrote in `/run` (the `run-config` class, `docs/path-classes.md`)
 is put back only in the same boot: after a reboot its steps count as
 done ("the reboot since the session discarded its changes in /run").
@@ -1965,15 +1967,9 @@ made it anew. What differs is reported and left, and is no exception: it
 does not make a rollback incomplete (`rb-reboot-state`). In the session's
 own boot an object that cannot go back is one (exit 4).
 
-**At boot**, the early part (`recover --boot`) runs before
-`sysinit.target`; starts and stops are queued with `--no-block` (the
-jobs run after it), and nothing is restarted (services start after it,
-with the files put back). A unit whose enablement goes off is stopped
-even while inactive: the boot transaction, computed from the session's
-links, may have queued its start, and the stop job replaces it. The
-late part (`recover --late`, or `rollback.sh --pending` without the
-binary) runs after `basic.target`, when services may already run with
-the session's files: it restarts them (The boot split). After a reboot
+**At boot** no unit is stopped, started, reloaded or reset, by neither part:
+the enablement goes back as link files, and the boot after the rollback's
+reboot applies it (The boot split, R1 to R3). After a reboot
 but not at boot, affected services are restarted: they started with the
 session's files.
 
@@ -2115,8 +2111,8 @@ a key whose file the rollback removed. The exit code stays 0.
 `rollback.sh` does the same: its data is the plan as the binary
 computes it when the script is written (keys, values, the end values,
 whether a change was outside the tree), checked against the live value
-before each write; conflicts count in its first pass, writes come after
-its units. A `--to` run of `rollback.sh` leaves no record (Chains):
+before each write; conflicts count in its first pass, the writes come in
+the same order. It does not read the `net.*` keys again at its end. A `--to` run of `rollback.sh` leaves no record (Chains):
 after it, a full `rollback.sh` sees its values as conflicts.
 
 ## Network
@@ -2303,8 +2299,8 @@ run while it is there and reported as not compared. Without `nft`, an
 iptables-nft table the session created cannot be deleted: the script
 empties its chains and reports the table left (exit 4); the binary
 deletes it over netlink. A crashed session (no `net/after.txt`) whose
-log shows network activity: nothing is put back, by the binary or the
-script, and both say why. It keeps no log: a rerun finds what is done.
+log shows network activity: the script puts nothing back and says why (the
+binary does, No end snapshot). It keeps no log: a rerun finds what is done.
 
 **Limits.** ipset sends no change notifications: an entry another
 process adds while the session runs is attributed by step to the
