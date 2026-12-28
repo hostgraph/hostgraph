@@ -73,6 +73,26 @@ want "vm.dirty_ratio" "2 --all"
 want "$E/outside" "2 --all"
 want "ran mount" "2 --all"
 
+# 2b. Containers: dockerd (or podman's monitor) runs them, a rollback does not
+#     take them away. Said by `show` and by the rollback. Stand-ins for the tools.
+(
+STATE=$S/state-2b
+mkdir -p "$S/bin"
+for c in docker podman; do printf '#!/bin/sh\nexit 0\n' > "$S/bin/$c"; chmod +x "$S/bin/$c"; done
+PATH=$S/bin:$PATH hg -- bash -c "docker run -d --name web nginx; docker compose -f $S/c.yml -p x up -d; docker create nginx
+    podman run nginx; podman compose up; podman container create nginx
+    docker ps; docker exec web run; docker compose down; podman rm create; echo x > $E/new2" > "$S/run.out" 2>&1 || { cat "$S/run.out"; die "2b: the session"; }
+CT=$(basename "$(txdir)")
+view "$CT" --all > "$S/out"
+names=$(grep -oE 'step [0-9]+ ran [a-z]+ (compose )?[a-z]+' "$S/out" | sed 's/.*ran //' | paste -sd, || true)
+[ "$names" = "docker run,docker compose up,docker create,podman run,podman compose up,podman create" ] || { cat "$S/out"; die "2b: show names '$names'"; }
+rb "$CT" > "$S/out" 2>&1 || { cat "$S/out"; die "2b: rollback"; }
+for c in "docker run" "docker compose up" "docker create" "podman run" "podman compose up" "podman create"; do
+    want "^  step [0-9]+  ran $c: containers are not rolled back" "2b rollback"
+done
+[ "$(grep -c "containers are not rolled back" "$S/out")" = 6 ] || { cat "$S/out"; die "2b: a command that makes no container is named"; }
+)
+
 # 3. `last` is this session; rolled back it still is, and says so.
 as_id "3 finished" "$HG_BIN" show
 rb last > "$S/rb.out" 2>&1 || { rc=$?; cat "$S/rb.out"; [ $rc = 4 ] || die "3: rollback last: exit $rc"; }

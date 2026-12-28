@@ -957,6 +957,17 @@ pub fn idKey(a: std.mem.Allocator, id: ?Value) !?[]const u8 {
 /// not cover (docs/notes.md → Kernel state outside phase 2).
 const not_covered_cmds = [_][]const u8{ "modprobe", "insmod", "rmmod", "mount", "umount", "tc" };
 
+/// `docker run`, `create`, `compose up` (podman the same): what makes
+/// containers, outside the session. Null: another command, or not this host's.
+fn makesContainer(argv: []const []const u8) ?[]const u8 {
+    for (argv[1..], 2..) |x, i| switch (std.meta.stringToEnum(enum { run, create, container, compose }, x) orelse if (std.mem.startsWith(u8, x, "-")) .container else return null) {
+        .run, .create => return x,
+        .container => {},
+        .compose => return for (argv[i..]) |y| (if (std.mem.eql(u8, y, "up")) break "compose up") else null,
+    };
+    return null;
+}
+
 const Replay = struct {
     m: *Model,
     a: std.mem.Allocator,
@@ -1283,6 +1294,7 @@ const Replay = struct {
                     for (not_covered_cmds) |c| if (std.mem.eql(u8, base, c)) {
                         try r.note(.not_covered, e, null, try std.fmt.allocPrint(r.a, "ran {s}: kernel modules, mounts and traffic control are not rolled back", .{base}));
                     };
+                    if (std.mem.eql(u8, base, "docker") or std.mem.eql(u8, base, "podman")) if (makesContainer(argv)) |c| try r.note(.not_covered, e, null, try std.fmt.allocPrint(r.a, "ran {s} {s}: containers are not rolled back", .{ base, c }));
                 }
                 return;
             },
@@ -1876,6 +1888,16 @@ test "failedMoves: a rename is judged by the log's next word on its object" {
         try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/s/a.new\",\"id\":{s},\"of\":0,\"before\":null,\"after\":null", .{try l.id(1, "file")}));
         try H.expect(&l, &.{false});
     }
+}
+
+test "makesContainer" {
+    const t = std.testing;
+    try t.expectEqualStrings("run", makesContainer(&.{ "docker", "run", "-d", "nginx" }).?);
+    try t.expectEqualStrings("run", makesContainer(&.{ "podman", "--log-level=debug", "container", "run", "x" }).?);
+    try t.expectEqualStrings("compose up", makesContainer(&.{ "docker", "compose", "-f", "a.yml", "-p", "x", "up", "-d" }).?);
+    try t.expectEqualStrings("create", makesContainer(&.{ "docker", "create", "x" }).?);
+    for ([_][]const []const u8{ &.{"docker"}, &.{ "docker", "ps" }, &.{ "docker", "exec", "web", "run" }, &.{ "docker", "compose", "down" }, &.{ "docker", "rm", "create" }, &.{ "docker", "--context", "far", "run", "x" } }) |v|
+        try t.expect(makesContainer(v) == null);
 }
 
 test "created objects get their identity; ioctls and modprobe are noted" {

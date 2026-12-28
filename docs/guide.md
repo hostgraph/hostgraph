@@ -103,7 +103,7 @@ Honest limits, by design or not yet:
 - The contents of running databases. Their files are application data and are never restored.
 - Kernel modules, mounts and tc qdiscs, for now. A rollback lists them as not covered when the session ran `modprobe`, `insmod`, `rmmod`, `mount`, `umount` or `tc`.
 - Background processes the session started (`nohup foo &`) keep its session open (still supervised) until they exit. A rollback stops them first and undoes what they changed **(next release)**; v0.1.0-alpha.1 refuses until they have exited.
-- Containers started with `docker run`: dockerd creates them, outside the session, so they are not rolled back.
+- Containers: dockerd creates them, outside the session, so they are not rolled back. A rollback and `show` list them as not covered when the session ran `docker run`, `docker create` or `docker compose up` (`podman` the same).
 - Network state and kernel parameters go back only in the boot the session ran in; after a reboot the restored files take effect when they are next loaded.
 - Only x86_64, only dpkg-based distributions (Debian, Ubuntu). Ubuntu 22.04 and Debian 12 are expected to work but are not in the test matrix.
 - Sessions run as root. Non-root sessions come with the agent work.

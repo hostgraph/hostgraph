@@ -194,8 +194,10 @@ Rules:
   `--json` and the rollback's `meta.json` (`links`) and in `show`
   (`links`); rollback.sh prints it too.
 - Commands rollback does not cover (`modprobe`, `insmod`, `rmmod`,
-  `mount`, `umount`, `tc`, seen in `exec` events) and record-only ioctls
-  are listed as "not covered", with their steps.
+  `mount`, `umount`, `tc`; of `docker` and `podman`: `run`, `create`,
+  `compose up`; seen in `exec` events) and record-only ioctls are listed as
+  "not covered", with their steps. What dockerd did for any other client (the
+  API, `docker start`, another tool) is not.
 
 ## Conflicts
 
