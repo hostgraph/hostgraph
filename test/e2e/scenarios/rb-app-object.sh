@@ -4,9 +4,10 @@
 # moved or linked it. A rollback removes neither it nor its last name, and
 # puts nothing else in its place without --force. Each case by hand,
 # with --skip-conflicts, unattended and with --force, by the binary (b) and by
-# rollback.sh (s), the two at the same time. /var/lib/cassandra and couchdb are
-# the applications (on no test machine), /var/lib/hgt-object-* the new place on
-# the same filesystem.
+# rollback.sh (s), the two at the same time. /var/lib/cassandra and
+# libvirt/images are the applications (on no test machine), hgt-object-* beside
+# them the new place on the same filesystem: each half has its own parent
+# directory, whose times the other must not change.
 # 1. Files over older ones: `mv`, `ln -f`; made in the session; over a file the
 #    session removed; other links left: the added link goes.
 # 2. Links: `cp -al` and `ln`, then the original deleted.
@@ -18,91 +19,12 @@
 # timeout: 900
 source "$E2E/lib.sh"
 setup rb-app-object
-ALL="/var/lib/cassandra /var/lib/couchdb /var/lib/hgt-object-b /var/lib/hgt-object-s /var/cache/hgt-object-b /var/cache/hgt-object-s"
+ALL="/var/lib/cassandra /var/lib/libvirt /var/lib/hgt-object-b /var/cache/hgt-object-b /var/cache/hgt-object-s"
 for d in $ALL; do [ ! -e $d ] || die "$d exists"; done
 CLEANUP_HOOK="chattr -R -i $ALL 2> /dev/null || true; rm -rf $ALL"
-gone() { chattr -i $R/n $R/t1 2> /dev/null || true; rm -rf "${D:?}" "${R:?}" "${C:?}" "${E:?}"; }
-WHY="application data that the session moved here"
-files() { [ ! -e "$1" ] || (if [ -d "$1" ]; then cd "$1"; set -- .; fi; find "$1" -printf '%p %y %m %U:%G\n' | LC_ALL=C sort && find "$1" -type f -exec sha256sum {} + | LC_ALL=C sort -k 2); }
-all() { files $D; echo; files $R; echo; files $C; echo; files "$E"; }
-prepare() {
-    gone
-    mkdir -p $D/data $D/notify $D/hints/deep/empty $R/empty $C/sub "$E"
-    seq 100 > $D/data/t1
-    seq 200 > $D/data/t2
-    ln -s data/t1 $D/current
-    chown -R 4242:4242 $D
-    chmod 700 $D
-    seq 50 > $R/t1
-    echo other > $R/other
-    echo c > $C/sub/c
-    echo before > "$E/conf"
-    all > "$S/before"
-}
-session() { # SCRIPT
-    hg --risk-zone none -- bash -c "$1; echo new > $E/conf" > "$S/session.out" 2>&1 || { cat "$S/session.out"; die "session [$1] failed"; }
-    T=$(txdir)
-    all > "$S/left"
-}
-roll() { # CASE WANT ARGS...
-    local c=$1 want=$2 rc=0 x=rollback.sh
-    shift 2
-    if [ $how = b ]; then rb "$(basename "$T")" "$@" > "$S/rb.out" 2>&1 || rc=$?
-    else
-        [ "${1:-}" != --to ] || { x=rollback-to-$2.sh; shift 2; }
-        sh "$T/$x" "$@" > "$S/rb.out" 2>&1 || rc=$?
-    fi
-    all > "$S/after"
-    [ $rc = "$want" ] || { bad "$c: exit $rc, want $want"; tail -n 6 "$S/rb.out"; }
-}
-same() { diff "$S/$2" "$S/after" > "$S/d" || { bad "$1: not as $2"; head -n 8 "$S/d"; }; }
-has() { grep -qF -- "$2" "$S/rb.out" || { bad "$1: no line: $2"; tail -n 12 "$S/rb.out"; }; }
-conf() { [ "$(cat "$E/conf")" = "$2" ] || bad "$1: the configuration is $(cat "$E/conf")"; }
-# try NAME WANT KEEP SAY SCRIPT [TO]: WANT 3: a conflict by hand, 4 otherwise,
-# and KEEP (a tree) whole; WANT 0: exit 0 in every way, KEEP whole (none: all
-# as before). SAY: a text of the report.
-try() {
-    local c w keep=$3 to=${6:-}
-    for w in "" --skip-conflicts "--unattended expired"; do
-        case $how$w in s--un*) continue ;; esac
-        [ -z "$to" ] || case $w in --un*) continue ;; esac
-        c="$1 ($how ${w:-by hand})"
-        prepare
-        session "$5"
-        [ -z "$keep" ] || files "$keep" > "$S/keep"
-        roll "$c" $([ $2 = 3 ] && [ -n "$w" ] && echo 4 || echo $2) $to $w
-        [ -z "$4" ] || has "$c" "$4"
-        if [ -z "$w" ] && [ $2 = 3 ]; then same "$c" left; continue; fi
-        conf "$c" before
-        if [ -z "$keep" ]; then same "$c" before; continue; fi
-        files "$keep" | diff "$S/keep" - > "$S/d" || { bad "$c: $keep is not whole"; head -n 8 "$S/d"; }
-    done
-}
-# renameat2(RENAME_EXCHANGE)
-xchg() { echo "python3 -c 'import ctypes; exit(ctypes.CDLL(None).syscall(316, -100, b\"$1\", -100, b\"$2\", 2))'"; }
-force() { # NAME WANT SCRIPT: with --force
-    prepare
-    session "$3"
-    roll "$1 ($how --force)" $2 --force
-    conf "$1 ($how --force)" before
-}
-
-# 5. The supervisor is killed: no `final` events.
-crashed() { # SCRIPT
-    rm -f "$S/ready"
-    hg --risk-zone none -- bash -c "$1; echo new > $E/conf; touch $S/ready; exec sleep 120" > "$S/session.out" 2>&1 &
-    local bg=$! c
-    while [ ! -e "$S/ready" ]; do sleep 0.05; done
-    T=$(txdir)
-    kill -9 "$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))['supervisor']['pid'])" "$T/meta.json")"
-    c=/sys/fs/cgroup/hostgraph/$(basename "$T")
-    [ ! -d "$c" ] || echo 1 > "$c/cgroup.kill"
-    wait $bg 2> /dev/null || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do [ ! -d "$c" ] || rmdir "$c" 2> /dev/null || sleep 0.1; done
-    all > "$S/left"
-}
+source "$E2E/appobject.sh"
 half() { # b|s
-    how=$1 D=$2 R=/var/lib/hgt-object-$1 C=/var/cache/hgt-object-$1 S=$S/$1 E=$E/$1
+    how=$1 D=$2 R=$(dirname $2)/hgt-object-$1 C=/var/cache/hgt-object-$1 S=$S/$1 E=$E/$1
     STATE=$S/state
     mkdir -p "$S"
     # 1.
@@ -214,7 +136,7 @@ half() { # b|s
     [ "$(sha256sum < $R/other)" = "$(seq 200 | sha256sum)" ] || bad "6 over older files: the data is not whole"
     [ "$(wc -l < $R/t1)" = 50 ] || bad "6 over older files: $R/t1 is not back"
 }
-for x in "b /var/lib/cassandra" "s /var/lib/couchdb"; do
+for x in "b /var/lib/cassandra" "s /var/lib/libvirt/images"; do
     (half $x; no_bad) > "$S/${x%% *}.out" 2>&1 &
 done
 rc=0

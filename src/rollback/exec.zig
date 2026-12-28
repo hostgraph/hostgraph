@@ -1185,7 +1185,7 @@ pub const Run = struct {
                 else => return e,
             };
             const data = v == .ready and (s.data == .last or s.data == .name and if (r.look(s.path, false)) |l| l == .live and l.live.st.nlink == 1 else |_| true);
-            return if (v == .ready and (data or r.last_copy[i]) and r.mode != .force) conflict(if (data) planmod.data_why else "the session deleted application data of this name, which has no copy: this may be the only one", true) else v;
+            return if (v == .ready and (data or r.last_copy[i]) and r.mode != .force) conflict(if (data) planmod.data_why else "the session deleted application data that has no copy: this may be the only one, or a part of it", true) else v;
         }
     }
 

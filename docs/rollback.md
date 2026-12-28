@@ -223,22 +223,42 @@ application data that the session moved to the step's path, and what may be
 its last copy (both next).
 
 **Application data the session moved** (invariant 6) stays application data. It
-is a matter of the object, not of the path. One function answers for an object
-and the path it has now (`appData` in `src/rollback/plan.zig`):
+is a property of the object (`Obj.data` in `src/rollback/model.zig`), not of
+its path. One function answers for an object and the path it has now (`appData`
+in `src/rollback/plan.zig`):
 
 - The path says what is there (`isKnown` in `src/pathclass.zig`: every class
   other than `system`, the access objects, `/etc`, `/boot`, `/usr` without
   `/usr/local`, `/var/spool/cron`): the object is application data only if that
   class is `app-data`.
-- Else the place it comes from says it: the path it had before the session, or,
-  for what the session made, the path where it made it, followed back through
-  the session's earlier renames. So a file made in `/srv/new` after
-  `mv /var/lib/postgresql /srv/new` is one of the database's.
-- With `--to N` "before the session" is not "at checkpoint N": a database that
-  was moved before the checkpoint is still application data after it. The
-  renames and links before the checkpoint are followed back, too.
-- A rename that failed moved nothing, so it maps nothing (`mv` to another
-  filesystem tries one first; what it then makes there is a copy, next).
+- Else the property decides. The replay sets it after each event, and once over
+  all names at the end:
+  - what was in such a directory before the session: always;
+  - what the session made: once a name of it is in such a directory, or beneath
+    a directory that is application data, wherever that one is by then. So a
+    file made in `/srv/new` after `mv /var/lib/postgresql /srv/new` is one of
+    the database's, and so is the directory dpkg makes as
+    `/var/lib/postgresql.dpkg-new` and renames;
+  - what was somewhere else before the session: only once the session writes to
+    it (write, truncate) under such a name. Its old content is then not put
+    back, but the file goes back to its place, with what was written to it.
+    Not a file whose path before the session says what it is (`/etc`, ...): its
+    old content goes back.
+- With `--to N`, and after an earlier rollback of the session, the whole log is
+  replayed once more, without a range, and the property taken over by identity:
+  a database that was moved before the checkpoint is still application data
+  after it.
+
+**A rename that failed moved nothing** (`mv` to another filesystem tries one
+first; an immutable file), and the log has it all the same: the event is written
+before the call. One pass over all events, backwards, before the replay finds
+them (`failedMoves`). For each renamed object it keeps the log's next word on
+where it is (`id` at `path`, for a link at `target`; `to_id` at `to`; the
+`parent_before` identities at the directories; `final`). That path is taken back
+through the later renames that did move something; if the result is the old name,
+the rename failed. The replay then records both originals and changes no name.
+Where the log says nothing more (the machine died before the call), the rename
+counts as done, and the host decides (`beforeLastMove`).
 
 What a rollback does with such an object at its new place:
 
@@ -259,7 +279,8 @@ Whether a name is the last one is asked twice, in the binary and in
 `rollback.sh`. The plan counts the names in the log and those its own steps
 take, so a dry run says what the run will do. The host's link count is asked at
 the step: after an earlier rollback the log may still know a name that is gone
-(Chains). Scenario `rb-app-object`.
+(Chains). Scenarios `rb-app-object`, `rb-app-property`; with the real
+PostgreSQL `test/goal/moved-installed.sh`.
 
 **The last copy of application data** (invariant 6: a rollback does not
 remove what may be one, nor put older content over it). `mv /var/lib/postgresql /mnt/new/` onto another
@@ -268,13 +289,20 @@ deleted originals are application data: recorded, never copied, never
 restored; the copy is "new in the session". So the removal of a file the
 session created is a conflict when application data with the same base name,
 from before the session or made in it, has no name at the session's end: "the
-session deleted application data of this name, which has no copy: this may
-be the only one". By hand: exit 3, nothing changes. `--skip-conflicts` and
+session deleted application data that has no copy: this may be the only one,
+or a part of it". By hand: exit 3, nothing changes. `--skip-conflicts` and
 unattended: everything else goes back, the copy stays whole, exit 4; it can
 then be moved back by hand. `--force` removes it. By name, not by size or
-time: a database that ran in the new place has changed its files. By file,
-not by tree: of a `mv` killed half way only what it had deleted already is
-kept, and unrelated new files go.
+time: a database that ran in the new place has changed its files.
+
+With such a file stays everything the session made beneath the directory that
+directly holds it, if that directory is the session's own: a server that was
+started on the copy has made new files and directories there, and without them
+the copy may not be whole. The same around a last name of application data
+(`cp -al` and `rm -rf`). A directory that was there before the session holds
+other things too: there only the files with such a name stay. Of a `mv` killed
+half way: the directories that hold something it had deleted already; the other
+directories of the copy go.
 
 The other disk may have an older copy of the file already (`rsync` yesterday,
 again today, then `rm`): the current content is written over it, by rename or

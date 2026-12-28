@@ -330,6 +330,20 @@ for w in --dry-run ""; do
     unshare -m sh -c "mount -t tmpfs none /run/systemd && '$HG_BIN' rollback --state-dir '$STATE' '$TX' $w" > "$S/rb.out" 2>&1 || bad "9 rollback $w: exit $?"
     grep -qE "^ *units: $U-b\.service: left as it is, PID 1 is not systemd" "$S/rb.out" || { bad "9 rollback $w: no line for b"; cat "$S/rb.out"; }
 done
+
+# 10. A unit with Alias=: `enable` makes both links, the rollback takes both, and
+#     says of neither that it is left.
+prepare
+sed "s/risk zone/alias/; /^WantedBy=/a Alias=$U-n.service" $UD/$U-a.service > $UD/$U-b.service
+systemctl daemon-reload
+hg -- systemctl enable $U-b.service > "$S/session.out" 2>&1 || die "session 10 failed"
+[ -L /etc/systemd/system/$U-n.service ] || die "10: no alias link"
+TX=$(basename "$(txdir)")
+for w in --dry-run ""; do
+    rb "$TX" $w > "$S/rb.out" 2>&1 || bad "10 rollback $w: exit $?"
+    ! grep -q "left as it is" "$S/rb.out" || { bad "10 rollback $w: a link is named as left"; grep units: "$S/rb.out"; }
+done
+[ ! -L /etc/systemd/system/$U-n.service ] && [ ! -L $W/$U-b.service ] || bad "10: a link is still there"
 no_bad
 
 # 5. The pre-copy's tar extracts with tar --xattrs (a crashed session

@@ -5767,10 +5767,38 @@ From the review of part 3b (what was run: "The review of part 3b" above):
   session)". To get it back: `hostgraph rollback` of the rollback's own
   transaction (its last line names it) puts the data and the file back, tried
   for all three. `rollback.sh` keeps no copy.
-- A new file that the session made beside a copy of application data (not in
-  data it moved) goes with the rollback, the copy stays. So a database that a
-  process of the session started on the copy may not be whole after an
+- A new file that the session made beside a copy of application data, in a
+  directory that was there before the session, goes with the rollback, the copy
+  stays (in a directory of the session's own it stays with it). So a database
+  that a process of the session started on the copy may not be whole after an
   unattended rollback; by hand the conflict comes first (exit 3).
+- A database copied to a new place while the original stays or is only renamed:
+  the copy goes, with what was written to it, exit 0, as before part 3b. To get
+  it back: `hostgraph rollback` of the rollback's own transaction (not possible
+  after `rollback.sh`, which keeps no copy). To avoid it: `hostgraph confirm`
+  before the application writes there.
+- Application data with `+i` moved over an older file: the data stays, the `+i`
+  is gone after the rollback.
+- Application data linked over a package file whose original was not saved
+  (`ln -f /var/lib/X/t /usr/share/P/big`, GNU `ln`: a link and a rename): the
+  package file is not put back from its kept `.deb`, "another object is at its
+  path", exit 4 with the command that repairs it. As before part 3b.
+- A unit masked by somebody else after the session's command ended, while a
+  process of it still runs: the binary names it, `rollback.sh` does not.
+- A file rewritten through a temporary file in an application's directory
+  (`sed -i`), and a new file of the same name elsewhere: that one is taken for
+  its last copy. Named, exit 3 by hand, 4 unattended; `--force` removes it.
+- Application data moved over an older file and then deleted, and a new file
+  made there: the same false conflict.
+- A file from elsewhere that was moved into an application's directory and then
+  replaced there by a rename: a conflict, exit 3 by hand, 4 unattended. The new
+  file stays; the old one does not go back to its place (it is saved, `--force`
+  puts it back).
+- A directory of the session's that takes the place of one from before it, with
+  a directory that the session made in the old one and moved over (`mkdir a/d;
+  mkdir n; mv a/d n/d; mv a old; mv n a`): a conflict that cannot be forced,
+  "directory holds d", nothing changed; with `--skip-conflicts` or unattended
+  exit 4, everything back, an empty `n` stays. As before part 3b.
 - A unit that was still on its way up at the state rolled back to (a slow
   `Type=notify`, a restart loop) is taken for a job that ended by itself: what
   took it down does not bring it back. It is named.

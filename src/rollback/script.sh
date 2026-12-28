@@ -1311,7 +1311,7 @@ check() {
 	[ "$V$MODE" = readyforce ] || [ "$V" != ready ] || { ! in_list "$1l" "$LASTSTEPS" && { ! in_list "$1n" "$LASTSTEPS" || ! look "$P" "$1" || [ "$L$S_NLINK" != live1 ]; }; } ||
 		conflict_ "application data that the session moved here is at this path" 1
 	[ "$V$MODE" = readyforce ] || [ "$V" != ready ] || ! in_list "$1" "$LASTSTEPS" ||
-		conflict_ "the session deleted application data of this name, which has no copy: this may be the only one" 1
+		conflict_ "the session deleted application data that has no copy: this may be the only one, or a part of it" 1
 	# Already as the rollback wants it: the original's content and
 	# metadata, times aside, at a path the session left otherwise.
 	[ "$V" = conflict ] || return 0

@@ -317,14 +317,17 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    them to: it does not start.
 6. **Application data is not ours.** `/var/lib/postgresql`, `/var/lib/mysql`,
    etc. are excluded by default; changes there are recorded, never restored.
-   It is a matter of the object, not of the path: what was in such a directory
-   before the session, and what the session made in one, stays application data
-   when the session moves it or gives it another name elsewhere. A rollback
-   does not remove it nor its last name, and puts nothing else in its place,
-   unless `--force`. The same holds for what may be the last copy: a file the
-   session created or overwrote under the name of application data it deleted,
-   and a directory it created under such a name, but only with such files
-   around it. Not where the path a file has now says what it is, nor, for a
+   It is a property of the object, not of its path: what was in such a
+   directory before the session, what the session made there or gave a name
+   there, and what it wrote there into a file from elsewhere. It stays
+   application data wherever the session moves it, and so does what is made
+   beneath such a directory. A rollback does not remove it nor its last name,
+   and puts nothing else in its place, unless `--force`; a file from elsewhere
+   goes back to its place with what was written to it. The same holds for what
+   may be the last copy: a file the session created or overwrote under the name
+   of application data it deleted, a directory it created under such a name,
+   but only with such files around it, and everything it made in a directory of
+   its own that holds such a file. Not where the path a file has now says what it is, nor, for a
    copy, the path it had before the session (configuration, programs, the
    package database, access files): there it restores.
 7. **The supervisor records; only the kernel enforces.** seccomp CONTINUE is
@@ -658,6 +661,7 @@ test/
   e2e/scenarios/*.sh    # one scenario per file
   e2e/cases/*.sh        # case lists shared by scenarios (rb-ops, rb-dirrename, rb-hardlink -> rb-script;
                         #   rb-incomplete -> rb-incomplete-sh)
+  e2e/appobject.sh      # helpers of rb-app-object and rb-app-property
   crash/rollback-crash.sh  # rollback crash test (sysrq b) on the matrix, run from the driver's clone
                         #   (phase 3 step 7: a `try` crashed while armed, at a decision, in its rollback; boot parts);
                         #   logs in test/crash/logs/<run>/ (one per run, logs/latest)
@@ -694,6 +698,8 @@ test/
   goal/apache2.sh       # the 2b Goal on a test machine, as root: apt-get install apache2 in a
                         #   session, its rollback, fingerprint/process/port checks, duration
   goal/pgwatch.py       # when PostgreSQL's last process was gone, against a rollback's first file step
+  goal/moved-installed.sh # a PostgreSQL installed in a session and moved on the same filesystem keeps its
+                        #   data when the session is rolled back; on a test machine, as root
   goal/databases.sh     # a real database server (postgresql, mariadb-server) installed in a session keeps
                         #   its data when the session is rolled back; on a test machine, as root
   bench/sync-reasons.py   # why a transaction's events were synced (used by apt-install.sh)

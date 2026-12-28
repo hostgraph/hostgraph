@@ -421,15 +421,15 @@ const Builder = struct {
     }
 
     /// Whether rollback may act on pre-session object `o`, judged by its
-    /// original name; records why not.
-    fn mayRestore(b: *Builder, o: u32, step: u32) !bool {
+    /// original name; records why not. `content`: also write its original there.
+    fn mayRestore(b: *Builder, o: u32, step: u32, content: bool) !bool {
         const ob = b.m.obj(o);
         const p = ob.original_path;
         if (b.m.underStateDir(p)) {
             try b.leave(p, step, .state_dir, "");
             return false;
         }
-        const q = try appData(b.a, b.m, o, p);
+        const q = if (ob.wrote and !content) null else appData(b.m, o, p);
         const c = pathclass.classify(q orelse p);
         if (pathclass.policy(c).restore == .never) {
             try b.leave(q orelse p, step, .class, c.name());
@@ -484,7 +484,7 @@ const Builder = struct {
     fn mayRemoveCreated(b: *Builder, p: []const u8, seq: u64) !bool {
         if (b.mayRemove(p)) return true;
         if (b.m.underStateDir(p)) return false;
-        return b.mayRemove(try b.m.move_index.unmoved(b.a, b.m.moves.items, p, seq, b.stay));
+        return b.mayRemove(try b.m.move_index.unmoved(b.a, b.m.moves.items, p, seq, b.stay, 0));
     }
 
     fn add(b: *Builder, s_in: Step) !void {
@@ -494,7 +494,7 @@ const Builder = struct {
             else => {},
         }
         if (s.displaces) |x| {
-            s.data = if (try appData(b.a, b.m, x, s.path) == null) .no else if (b.nnames[x] > 1) .name else .last;
+            s.data = if (appData(b.m, x, s.path) == null) .no else if (b.nnames[x] > 1) .name else .last;
             // Not even --force: a directory has entries.
             if (std.mem.eql(u8, b.m.obj(x).kind, "dir")) s.refused = if (s.data != .no) data_why else "a directory that the session moved here is at this path";
         }
@@ -514,7 +514,7 @@ const Builder = struct {
                 // `.dpkg-tmp` backup): not one of its names before the
                 // session, no step from the package archive for it.
                 b.dropExt(o, path);
-                const q = try appData(b.a, m, o, path);
+                const q = appData(m, o, path);
                 if (q != null and b.cur.get(path) == o and b.nnames[o] == 1) return b.leave(q.?, e.step, .class, "app-data");
                 if (!try b.mayRemoveCreated(path, e.seq)) return b.leave(path, e.step, .class, pathclass.classify(path).name());
                 if (b.cur.get(path) != null) {
@@ -525,7 +525,7 @@ const Builder = struct {
             },
             .unlink, .rmdir => {
                 if (ob.origin == .created) return;
-                if (!try b.mayRestore(o, e.step) or !try b.haveOriginal(o, e.step, true)) {
+                if (!try b.mayRestore(o, e.step, false) or !try b.haveOriginal(o, e.step, true)) {
                     try b.noteExt(o, path);
                     return b.add(.{ .kind = .keep, .path = path, .obj = o, .of = e.seq, .step = e.step });
                 }
@@ -564,9 +564,9 @@ const Builder = struct {
                     return;
                 }
                 const back = if (ob.origin == .created)
-                    std.mem.eql(u8, ob.kind, "dir") and try appData(b.a, m, o, b.where[o] orelse to) == null
+                    std.mem.eql(u8, ob.kind, "dir") and appData(m, o, b.where[o] orelse to) == null
                 else
-                    try b.mayRestore(o, e.step);
+                    try b.mayRestore(o, e.step, false);
                 if (back) {
                     const src = if (b.cur.get(to) == o) to else (b.where[o] orelse to);
                     // Out of a pinned directory (it held this object), or
@@ -582,7 +582,7 @@ const Builder = struct {
                 const r = e.to_obj orelse return;
                 const rb = m.obj(r);
                 if (rb.origin == .created) return; // the session destroyed its own object
-                if (!try b.mayRestore(r, e.step) or !try b.haveOriginal(r, e.step, true)) {
+                if (!try b.mayRestore(r, e.step, false) or !try b.haveOriginal(r, e.step, true)) {
                     try b.noteExt(r, to);
                     // The session's object stays where the original was.
                     if (!back and b.cur.get(to) == o) {
@@ -619,7 +619,7 @@ const Builder = struct {
         const x = b.cur.get(p) orelse return null;
         if (x == o) return null;
         const xo = b.m.obj(x);
-        if (xo.id == null or (xo.origin != .created or std.mem.eql(u8, xo.kind, "dir")) and try appData(b.a, b.m, x, p) == null) return null;
+        if (xo.id == null or (xo.origin != .created or std.mem.eql(u8, xo.kind, "dir")) and appData(b.m, x, p) == null) return null;
         if (!b.mayRemove(p)) return null;
         return x;
     }
@@ -633,7 +633,7 @@ const Builder = struct {
             if (b.m.underStateDir(p)) return b.leave(p, e.step, .state_dir, "");
             return b.leave(p, e.step, .class, pathclass.classify(p).name());
         }
-        if (try appData(b.a, b.m, o, p)) |q| return b.leave(q, e.step, .class, "app-data");
+        if (appData(b.m, o, p)) |q| return b.leave(q, e.step, .class, "app-data");
         const ob = b.m.obj(o);
         if (ob.id == null) return b.leave(p, e.step, .unidentified, ob.identity_null orelse "no identity event");
         try b.add(.{ .kind = .remove, .path = p, .obj = o, .of = e.seq, .step = e.step });
@@ -651,7 +651,7 @@ const Builder = struct {
             // Put back anew at one name: its other names (hard links the
             // log names) still hold the session's object.
             const p = (if (b.recreated[o]) b.anyName(o, &b.fresh) else b.where[o]) orelse continue;
-            if (!try b.mayRestore(o, ob.first_step)) continue;
+            if (!try b.mayRestore(o, ob.first_step, true)) continue;
             if (!try b.haveOriginal(o, ob.first_step, false)) {
                 try b.noteExt(o, p);
                 continue;
@@ -795,7 +795,7 @@ const Builder = struct {
             if (eo == null) continue;
             const o: u32 = @intCast(i);
             const ob = b.m.obj(o);
-            if (!try b.mayRestore(o, ob.first_step)) continue;
+            if (!try b.mayRestore(o, ob.first_step, false)) continue;
             const r = ob.uncaptured orelse "";
             const noted: []const []const u8 = if (b.ext_names.get(o)) |l| l.items else &.{};
             const names: []const []const u8 = if (noted.len > 0) noted else &.{ob.original_path};
@@ -809,7 +809,7 @@ const Builder = struct {
                 if (b.kept_at.get(p)) |x| {
                     st.kind = .replace;
                     st.displaces = x;
-                    if (try appData(b.a, b.m, x, p) != null) st.data = .last;
+                    if (appData(b.m, x, p) != null) st.data = .last;
                 } else if (b.cur.get(p)) |x| {
                     if (x != o or b.nnames[o] != 1 or names.len != 1) {
                         try b.leaveObj(p, ob.first_step, .uncaptured, try std.fmt.allocPrint(b.a, "{s}; not put back from the package archive: {s}", .{ r, if (x != o) "another object is at its path" else "it has other names" }), o);
@@ -1418,15 +1418,12 @@ pub const provisional_text = "provisional: a process the session left running ch
 
 pub const data_why = "application data that the session moved here is at this path";
 
-/// If object `o`, now at `path`, is application data (invariant 6), the name it
-/// has or had in the application's directory: where the path does not say what it
-/// is, the place it comes from does (what the session made: where it made it).
-fn appData(a: std.mem.Allocator, m: *const Model, o: u32, path: []const u8) !?[]const u8 {
+/// If object `o` at `path` is application data (invariant 6), its name in the
+/// application's directory: where the path does not say what it is, the
+/// object's own property does (`Obj.data`).
+fn appData(m: *const Model, o: u32, path: []const u8) ?[]const u8 {
     if (pathclass.isKnown(path)) return if (pathclass.classify(path) == .app_data) path else null;
-    const ob = m.obj(o);
-    const made = try m.move_index.unmoved(a, m.moves.items, ob.original_path, if (ob.origin == .pre) 0 else ob.first_seq, &.{});
-    const from = try m.early_index.unmoved(a, m.early.items, made, std.math.maxInt(u64), &.{});
-    return if (pathclass.classify(from) == .app_data) from else null;
+    return m.obj(o).data;
 }
 
 /// Per step: whether it removes what may be the last copy of application
@@ -1436,22 +1433,30 @@ fn appData(a: std.mem.Allocator, m: *const Model, o: u32, path: []const u8) !?[]
 /// beneath a directory above it (not `/`). The name: the step's, or the one
 /// the session left the file under; not where that path, or the one the file
 /// had before the session, says what it is (`pathclass.isKnown`). Every step of such a file is one, its move
-/// back too: else the copy would lose its name.
+/// back too: else the copy would lose its name. And what the session made in a
+/// directory of its own that directly holds one, or data that no step takes.
 pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![]const bool {
     const out = try a.alloc(bool, steps.len);
     @memset(out, false);
     var deleted = [2]std.StringHashMapUnmanaged(void){ .empty, .empty }; // files, directories
     const ends = try model.endPaths(a, m);
-    for (m.objs.items, ends, 0..) |o, end, i| if (end == null and try appData(a, m, @intCast(i), o.original_path) != null)
+    for (m.objs.items, ends, 0..) |o, end, i| if (end == null and appData(m, @intCast(i), o.original_path) != null)
         try deleted[@intFromBool(std.mem.eql(u8, o.kind, "dir"))].put(a, std.fs.path.basename(o.original_path), {});
     var around: std.StringHashMapUnmanaged(void) = .empty;
     var held: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var going: std.StringHashMapUnmanaged(void) = .empty;
+    for (steps) |s| if (s.kind == .unlink) try going.put(a, s.path, {});
     // Beside application data the plan leaves, too.
+    var homes: std.StringHashMapUnmanaged(void) = .empty;
     var it = m.names.iterator();
-    while (it.next()) |kv| if (deleted[1].count() > 0 and !pathclass.isKnown(kv.key_ptr.*) and try appData(a, m, kv.value_ptr.*, kv.key_ptr.*) != null) {
-        var up = parentPath(kv.key_ptr.*);
-        while (up) |d| : (up = parentPath(d)) if (d.len > 1) try around.put(a, d, {});
-    };
+    while (it.next()) |kv| {
+        const p = kv.key_ptr.*;
+        const o = m.obj(kv.value_ptr.*);
+        if (pathclass.isKnown(p) or o.data == null) continue;
+        var up = parentPath(p);
+        if (!std.mem.eql(u8, o.kind, "dir") and !going.contains(p)) try homes.put(a, up.?, {});
+        if (deleted[1].count() > 0) while (up) |d| : (up = parentPath(d)) if (d.len > 1) try around.put(a, d, {});
+    }
     for (deleted, 0..) |names, dirs| for (steps, out) |s, *x| {
         const at = s.displaces orelse s.obj;
         const there = m.obj(at);
@@ -1471,9 +1476,14 @@ pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![
                 if (dirs == 0) try around.put(a, d, {}) else x.* = x.* or around.contains(d);
             };
             if (dirs == 0) try held.put(a, at, {});
+            if (dirs == 0) try homes.put(a, parentPath(p).?, {});
         }
     };
-    for (steps, out) |s, *x| x.* = x.* or held.contains(s.displaces orelse s.obj) or held.contains(s.obj) or held.contains(s.other orelse s.obj);
+    for (steps, out) |s, *x| {
+        x.* = x.* or held.contains(s.displaces orelse s.obj) or held.contains(s.obj) or held.contains(s.other orelse s.obj);
+        var up = if (homes.count() > 0 and m.obj(s.displaces orelse s.obj).origin == .created and !pathclass.isKnown(s.path)) parentPath(s.path) else null;
+        while (up) |d| : (up = parentPath(d)) x.* = x.* or homes.contains(d) and if (m.names.get(d)) |h| m.obj(h).made or m.obj(h).origin == .created else false;
+    }
     return out;
 }
 
@@ -1978,11 +1988,22 @@ test "appData: by the object, where its path does not say what it is" {
     try mv(&l, "/etc/x/t3", "/srv/t3", 4, "file");
     try mv(&l, d ++ "/t4", "/mnt/t4", 5, "file"); // failed (another filesystem), then a copy
     try createEv(&l, 1, "/mnt/t4", 6);
+    // Made elsewhere, moved in, moved out; written there, from elsewhere and /etc.
+    try createEv(&l, 1, "/srv/r", 7);
+    try mv(&l, "/srv/r", d ++ "/r", 7, "file");
+    try mv(&l, d ++ "/r", "/srv/r2", 7, "file");
+    for ([_][]const u8{ "/srv/w", "/etc/x/w", "/srv/v" }, 8..) |from, n| {
+        try mv(&l, from, d ++ "/w", @intCast(n), "file");
+        const at = if (n == 10) "/srv/v2" else d ++ "/w"; // (v: written only outside)
+        if (n == 10) try mv(&l, d ++ "/w", at, 10, "file");
+        try l.ev(1, try std.fmt.allocPrint(l.a, "\"op\":\"write\",\"path\":\"{s}\",\"id\":{s},\"before\":{s},\"after\":null", .{ at, try l.id(@intCast(n), "file"), try l.before(@intCast(n), "file", "aa") }));
+        if (n < 10) try mv(&l, d ++ "/w", if (n == 8) "/srv/w2" else "/srv/e2", @intCast(n), "file");
+    }
     for ([_]?u64{ null, cp }) |after| {
         const m = try model.loadRange(t.allocator, model.test_meta, l.buf.items, .{ .after = after });
         defer m.deinit();
-        for ([_][]const u8{ "/srv/new/t9", "/etc/x/t2", "/srv/t3", "/mnt/t4" }, [_]?[]const u8{ d ++ "/16/t9", null, null, null }) |p, want| {
-            const got = try appData(m.alloc(), m, m.names.get(p).?, p);
+        for ([_][]const u8{ "/srv/new/t9", "/etc/x/t2", "/srv/t3", "/mnt/t4", "/srv/r2", "/srv/w2", "/srv/e2", "/srv/v2" }, [_]?[]const u8{ d ++ "/16/t9", null, null, null, d ++ "/r", d ++ "/w", null, null }) |p, want| {
+            const got = appData(m, m.names.get(p).?, p);
             if (want) |w| try t.expectEqualStrings(w, got orelse return error.TestExpectedEqual) else try t.expectEqual(null, got);
         }
     }

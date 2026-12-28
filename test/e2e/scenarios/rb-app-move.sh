@@ -11,8 +11,9 @@
 #    configuration back; --force: the copy goes.
 #    The empty directories of the moved tree stay too (a database does not
 #    start without them), also one two levels deep with no file beside it.
-# 2. `cp -a`, then one original deleted (a `mv` killed half way): only its
-#    copy stays. An unrelated new file beside it goes.
+# 2. `cp -a`, then one original deleted (a `mv` killed half way): its copy
+#    stays, with everything in the new directory that holds it, a new file
+#    beside it too. The other directories of the copy go.
 # 3. `cp -a` alone: the copy goes. `mv` within one filesystem: a rename,
 #    no conflict; application data is never moved, so it stays, whole, at
 #    its new name.
@@ -83,7 +84,7 @@ roll() { # CASE WANT HOW ARGS...: exit code WANT
 }
 same() { diff "$S/$2" "$S/after" > "$S/d" || { bad "$1: not as $2"; head -n 8 "$S/d"; }; }
 has() { grep -qF -- "$2" "$S/rb.out" || { bad "$1: no line: $2"; tail -n 20 "$S/rb.out"; }; }
-WHY="the session deleted application data of this name, which has no copy: this may be the only one"
+WHY="the session deleted application data that has no copy: this may be the only one, or a part of it"
 MOVE="mv $D $M/ && echo data=$M/cassandra > $E/conf && echo row >> $M/cassandra/data/t1"
 conf_back() { grep -qx "data=$D" "$E/conf" || bad "$1: the configuration is not back"; }
 
@@ -125,7 +126,7 @@ for how in b s; do
     roll "$c, by hand" 3 $how
     same "$c, by hand" left
     roll "$c --skip-conflicts" 4 $how --skip-conflicts
-    [ "$(cd "$M/cassandra" && find . ! -type d)" = ./data/t2 ] || bad "$c: left of the copy: $(cd "$M" && find cassandra ! -type d | paste -sd ' ')"
+    [ "$(cd "$M/cassandra" && find . ! -type d | LC_ALL=C sort | paste -sd " ")" = "./data/VERSION ./data/big ./data/t1 ./data/t2 ./data/unrelated" ] || bad "$c: left of the copy: $(cd "$M" && find cassandra ! -type d | paste -sd ' ')"
     [ "$(sha256sum < "$M/cassandra/data/t2")" = "$(seq 200 | sha256sum)" ] || bad "$c: t2 has another content"
     conf_back "$c"
 

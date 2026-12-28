@@ -78,6 +78,8 @@ pub const Ev = struct {
     /// object it replaced at `to` (renames over an existing name).
     obj: ?u32 = null,
     to_obj: ?u32 = null,
+    /// A rename that failed (`failedMoves`): it moved nothing.
+    failed: bool = false,
     /// Not in the log: a `copy` line (From), replayed if it applies.
     copy: bool = false,
 
@@ -150,6 +152,13 @@ pub const Obj = struct {
     /// Its original was saved from a `held` event: copied while a process
     /// held it open for writing, so it can contain part of a write.
     held: bool = false,
+    /// Application data (invariant 6): its name in an application's directory
+    /// (`Replay.mark`). `wrote`: a file from elsewhere that the session wrote to
+    /// there: it goes back to its place as it is.
+    data: ?[]const u8 = null,
+    wrote: bool = false,
+    /// `--to`: the session created it before the range.
+    made: bool = false,
 
     /// The times to put back: whichever was recorded first, the
     /// directory's own `before` or its `parent_before`.
@@ -424,29 +433,15 @@ fn keptEvent(a: std.mem.Allocator, v: Value, line: Value) !Value {
 
 pub const Move = struct { from: []const u8, to: []const u8, exchange: bool, seq: u64, obj: u32 = 0 };
 
-/// The name `path` had before the renames in `moves` with a seq below
-/// `seq` (all of them for maxInt): what a pre-session object first seen
-/// there was called before the session moved it (a file edited after `mv
-/// /etc/app /var/cache/app` is an /etc file).
-pub fn unmovedBefore(a: std.mem.Allocator, moves: []const Move, path: []const u8, seq: u64) ![]const u8 {
-    var p = path;
-    var i = moves.len;
-    while (i > 0) {
-        i -= 1;
-        const mv = moves[i];
-        if (mv.seq >= seq) continue;
-        if (std.mem.eql(u8, p, mv.to) or isBeneath(p, mv.to)) {
-            p = try std.mem.concat(a, u8, &.{ mv.from, p[mv.to.len..] });
-        } else if (mv.exchange and (std.mem.eql(u8, p, mv.from) or isBeneath(p, mv.from))) {
-            p = try std.mem.concat(a, u8, &.{ mv.to, p[mv.from.len..] });
-        }
-    }
-    return p;
+/// The name `p` had before rename `mv` (null: the same).
+fn beforeMove(a: std.mem.Allocator, mv: Move, p: []const u8) !?[]const u8 {
+    if (std.mem.eql(u8, p, mv.to) or isBeneath(p, mv.to)) return try std.mem.concat(a, u8, &.{ mv.from, p[mv.to.len..] });
+    if (mv.exchange and (std.mem.eql(u8, p, mv.from) or isBeneath(p, mv.from))) return try std.mem.concat(a, u8, &.{ mv.to, p[mv.from.len..] });
+    return null;
 }
 
-/// The renames by destination (and an exchange's source too), for
-/// unmovedBefore without a scan of every rename: per path the indexes in
-/// `moves` (ascending) of the renames to it.
+/// The renames by destination (and an exchange's source too): per path the
+/// indexes in `moves` (ascending) of the renames to it.
 pub const MoveIndex = struct {
     at: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty,
 
@@ -483,9 +478,12 @@ pub const MoveIndex = struct {
         return best;
     }
 
-    /// unmovedBefore through the index (the same result), without renames
-    /// the rollback does not undo: of objects that `stay` (empty: none).
-    pub fn unmoved(x: *const MoveIndex, a: std.mem.Allocator, moves: []const Move, path: []const u8, seq: u64, stay: []const bool) ![]const u8 {
+    /// The name `path` had before the renames with a seq below `seq` (all of
+    /// them for maxInt) and not below `from`: what a pre-session object first
+    /// seen there was called before the session moved it (a file edited after
+    /// `mv /etc/app /var/cache/app` is an /etc file). Without renames the
+    /// rollback does not undo: of objects that `stay` (empty: none).
+    pub fn unmoved(x: *const MoveIndex, a: std.mem.Allocator, moves: []const Move, path: []const u8, seq: u64, stay: []const bool, from: u64) ![]const u8 {
         // Renames with a seq below `seq` (moves are in seq order).
         var lo: usize = 0;
         var hi: usize = moves.len;
@@ -497,13 +495,10 @@ pub const MoveIndex = struct {
         var p = path;
         while (x.latest(p, lim)) |j| {
             const mv = moves[j];
+            if (mv.seq < from) break;
             lim = j;
             if (stay.len > 0 and stay[mv.obj]) continue;
-            if (std.mem.eql(u8, p, mv.to) or isBeneath(p, mv.to)) {
-                p = try std.mem.concat(a, u8, &.{ mv.from, p[mv.to.len..] });
-            } else if (mv.exchange and (std.mem.eql(u8, p, mv.from) or isBeneath(p, mv.from))) {
-                p = try std.mem.concat(a, u8, &.{ mv.to, p[mv.from.len..] });
-            }
+            p = try beforeMove(a, mv, p) orelse p;
         }
         return p;
     }
@@ -526,9 +521,23 @@ test MoveIndex {
         .{ "/x/f", 6 },                               .{ "/x/f", 5 },              .{ "/q/a", 8 },
         .{ "/p/a", 8 },                               .{ "/other", 10 },           .{ "/var/cache/app", std.math.maxInt(u64) },
     };
-    for (cases) |c| try std.testing.expectEqualStrings(try unmovedBefore(a, &moves, c[0], c[1]), try x.unmoved(a, &moves, c[0], c[1], &.{}));
+    // The same as a scan of every rename.
+    const scan = struct {
+        fn f(al: std.mem.Allocator, all: []const Move, path: []const u8, seq: u64) ![]const u8 {
+            var p = path;
+            var i = all.len;
+            while (i > 0) {
+                i -= 1;
+                if (all[i].seq < seq) p = try beforeMove(al, all[i], p) orelse p;
+            }
+            return p;
+        }
+    }.f;
+    for (cases) |c| try std.testing.expectEqualStrings(try scan(a, &moves, c[0], c[1]), try x.unmoved(a, &moves, c[0], c[1], &.{}, 0));
+    // Not the renames before seq 9.
+    try std.testing.expectEqualStrings("/var/cache/app/conf", try x.unmoved(a, &moves, "/srv/c/app/conf", 10, &.{}, 9));
     // Object 1 stays at /srv/c: what is beneath has no earlier name.
-    try std.testing.expectEqualStrings("/srv/c/app/conf", try x.unmoved(a, &.{ moves[0], moves[1], moves[2], .{ .from = "/var/cache", .to = "/srv/c", .exchange = false, .seq = 9, .obj = 1 } }, "/srv/c/app/conf", 10, &.{ false, true }));
+    try std.testing.expectEqualStrings("/srv/c/app/conf", try x.unmoved(a, &.{ moves[0], moves[1], moves[2], .{ .from = "/var/cache", .to = "/srv/c", .exchange = false, .seq = 9, .obj = 1 } }, "/srv/c/app/conf", 10, &.{ false, true }, 0));
 }
 
 pub const Model = struct {
@@ -547,11 +556,8 @@ pub const Model = struct {
     strings: std.StringHashMapUnmanaged(void) = .empty,
     /// The session's renames, in log order.
     moves: std.ArrayList(Move) = .empty,
-    /// `moves` by destination (unmovedBefore without a scan).
+    /// `moves` by destination.
     move_index: MoveIndex = .{},
-    /// `--to`: the renames and links (name it has -> name added) before the checkpoint.
-    early: std.ArrayList(Move) = .empty,
-    early_index: MoveIndex = .{},
     /// Lines that could not be parsed; a final line without newline.
     bad_lines: usize = 0,
     partial_tail: bool = false,
@@ -755,10 +761,7 @@ pub fn endPaths(a: std.mem.Allocator, m: *const Model) ![]?[]const u8 {
 /// machine or the supervisor died before the syscall, or it failed).
 pub fn beforeLastMove(a: std.mem.Allocator, m: *const Model, path: []const u8) !?[]const u8 {
     const j = m.move_index.latest(path, m.moves.items.len) orelse return null;
-    const mv = m.moves.items[j];
-    if (std.mem.eql(u8, path, mv.to) or isBeneath(path, mv.to)) return try std.mem.concat(a, u8, &.{ mv.from, path[mv.to.len..] });
-    if (mv.exchange) return try std.mem.concat(a, u8, &.{ mv.to, path[mv.from.len..] });
-    return null;
+    return beforeMove(a, m.moves.items[j], path);
 }
 
 pub const LoadError = error{ BadFrom, OutOfMemory, NoRollbackData, UnknownRollbackData, BadMeta };
@@ -823,11 +826,62 @@ pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const
     }
     if (!copies_in) try addCopies(a, &m.from.?, &evs);
     m.events = evs.items;
+    try failedMoves(m);
     try replay(m, range);
+    if (range.after != null or range.until != null or range.from != null) {
+        // The whole log says what is application data, not what is left of it.
+        const w = try loadRange(gpa, meta_in, events_in, .{});
+        defer w.deinit();
+        var by: std.StringHashMapUnmanaged(*const Obj) = .empty;
+        for (w.objs.items) |*o| if (o.id) |k| try by.put(w.alloc(), k, o);
+        for (m.objs.items) |*o| if (by.get(o.id orelse continue)) |x| {
+            o.made = x.origin == .created;
+            o.data = try m.once(x.data orelse continue);
+            o.wrote = x.wrote;
+        };
+    }
     // A session that touched no path has no final events: it ended
     // cleanly when meta.json has its end.
     if (!m.has_final and m.objs.items.len == 0 and Value.str(m.meta.get("end")) != null) m.has_final = true;
     return m;
+}
+
+/// Marks the renames that failed (`mv` to another filesystem tries one first;
+/// what it then makes there is a new file): the log's next word on where the
+/// object is, taken back through the later renames that did move something,
+/// still is the old name.
+fn failedMoves(m: *Model) !void {
+    const a = m.alloc();
+    var moves: std.ArrayList(Move) = .empty;
+    var index: MoveIndex = .{};
+    // Per object renamed: where the log has it next, and in which event.
+    var next: std.StringHashMapUnmanaged(struct { path: []const u8 = "", at: u64 = 0 }) = .empty;
+    for (m.events, 0..) |e, i| if (e.op == .rename and e.path != null and e.to != null) {
+        try moves.append(a, .{ .from = e.path.?, .to = e.to.?, .exchange = Value.boolean(e.raw.get("exchange")), .seq = i, .obj = @intCast(moves.items.len) });
+        try index.add(a, moves.items, moves.items.len - 1);
+        try next.put(a, try m.key(e.raw.get("id")) orelse "", .{});
+    };
+    const failed = try a.alloc(bool, moves.items.len);
+    var i = m.events.len;
+    var n = moves.items.len;
+    while (n > 0) {
+        i -= 1;
+        const e = &m.events[i];
+        const undone = if (m.from) |*f| f.after(e.seq) and onObject(e.eff) and !f.keep.contains(e.seq) else false;
+        if (moves.items[n - 1].seq == i) {
+            n -= 1;
+            const w = next.get(try m.key(e.raw.get("id")) orelse "").?;
+            e.failed = undone or std.mem.eql(u8, e.path.?, try index.unmoved(a, moves.items, w.path, w.at, failed, i + 1));
+            failed[n] = e.failed;
+        }
+        // (`identity` has the name at the create, and can come after a rename.)
+        if (undone or e.op == .identity) continue;
+        const pb, const tb = .{ e.raw.get("parent_before") orelse .null, e.raw.get("to_parent_before") orelse .null };
+        for ([_]?Value{ e.raw.get("id"), e.raw.get("to_id"), pb.get("id"), tb.get("id") }, [_]?[]const u8{ if (e.eff == .link) e.str("target") else e.path, e.to, std.fs.path.dirname(e.path orelse ""), std.fs.path.dirname(e.to orelse "") }) |id, path|
+            if (next.getPtr(try m.key(id) orelse continue)) |w| {
+                if (path) |p| w.* = .{ .path = p, .at = i };
+            };
+    }
 }
 
 /// A name an earlier rollback made anew, as two events: the session's
@@ -931,14 +985,31 @@ const Replay = struct {
     /// pre-session object first seen at `path` was there (path classes and
     /// the original name judge it by that).
     fn unmoved(r: *Replay, path: []const u8) ![]const u8 {
-        return r.m.move_index.unmoved(r.a, r.m.moves.items, path, std.math.maxInt(u64), &.{});
+        return r.m.move_index.unmoved(r.a, r.m.moves.items, path, std.math.maxInt(u64), &.{}, 0);
     }
 
     fn newObj(r: *Replay, o: Obj) !u32 {
         const i: u32 = @intCast(r.m.objs.items.len);
         try r.m.objs.append(r.a, o);
         if (o.id) |k| try r.by_id.put(r.a, k, i);
+        if (o.origin == .pre and pathclass.classify(o.original_path) == .app_data) r.m.obj(i).data = o.original_path;
         return i;
+    }
+
+    /// Object `i` has or had the name `path`: application data from now on, if
+    /// that is in an application's directory or beneath a directory that is
+    /// application data, wherever that one is now. Made by the session, or
+    /// written there (`wrote`) into a file from a place that does not say what
+    /// it is.
+    fn mark(r: *Replay, i: u32, path: []const u8, wrote: bool) !void {
+        const o = r.m.obj(i);
+        if (o.data != null or o.origin == .pre and (!wrote or pathclass.isKnown(o.original_path))) return;
+        if (pathclass.classify(path) == .app_data) o.data = path;
+        var d = parentOf(path);
+        while (d) |p| : (d = if (o.data == null) parentOf(p) else null) if (r.m.names.get(p)) |x| if (r.m.obj(x).data) |q| {
+            o.data = o.data orelse try std.mem.concat(r.a, u8, &.{ q, path[p.len..] });
+        };
+        o.wrote = o.origin == .pre and o.data != null;
     }
 
     fn setId(r: *Replay, i: u32, key: []const u8, dev: ?[]const u8) !void {
@@ -1171,11 +1242,6 @@ const Replay = struct {
         }
         const in = r.inRange(e);
         if (e.eff == .sysctl or (e.op == .final and e.raw.get("key") != null)) return r.sysctlEvent(e, in);
-        if (m.range.after) |x| if (e.seq <= x) if (e.path) |p| if (if (e.eff == .link) e.str("target") else e.to) |q| {
-            const from, const to = if (e.eff == .link) .{ q, p } else .{ p, q };
-            try m.early.append(r.a, .{ .from = from, .to = to, .exchange = Value.boolean(e.raw.get("exchange")), .seq = e.seq });
-            try m.early_index.add(r.a, m.early.items, m.early.items.len - 1);
-        };
         // Events outside the range: labels only (and `final`, `identity`
         // below, which belong to objects of any range).
         if (!in and e.op != .final and e.op != .identity and e.op != .step and e.op != .exec) return;
@@ -1364,12 +1430,13 @@ const Replay = struct {
                     return;
                 };
                 const i = try r.objAt(e, path, e.before(), "id");
-                e.obj = i;
                 const exchange = Value.boolean(e.raw.get("exchange"));
                 var replaced: ?u32 = null;
                 if (m.names.get(to) != null or e.toBefore() != null or e.raw.get("to_id") != null) {
                     replaced = try r.objAt(e, to, e.toBefore(), "to_id");
                 }
+                e.obj = if (e.failed) null else i;
+                if (e.failed) return;
                 e.to_obj = replaced;
                 try m.moves.append(r.a, .{ .from = path, .to = to, .exchange = exchange, .seq = e.seq, .obj = i });
                 try m.move_index.add(r.a, m.moves.items, m.moves.items.len - 1);
@@ -1542,11 +1609,6 @@ const Replay = struct {
             .symlink => "symlink",
             else => if (e.str("node")) |n| try r.m.once(n) else "file",
         };
-        // Taken by a rename, for the log: that one failed (`mv` to another
-        // filesystem tries it first). It moved nothing, so it maps nothing.
-        if (r.m.names.get(path)) |o| if (r.m.move_index.at.getPtr(path)) |l| if (l.items.len > 0 and r.m.moves.items[l.items[l.items.len - 1]].obj == o) {
-            _ = l.pop();
-        };
         const i = try r.newObj(.{ .origin = .created, .first_seq = e.seq, .first_step = e.step, .kind = kind, .original_path = path });
         e.obj = i;
         if (e.copy) {
@@ -1601,6 +1663,7 @@ fn replay(m: *Model, range: Range) !void {
             try r.fromTimes();
         }
         try r.event(e);
+        if (e.obj) |o| for ([_]?[]const u8{ e.path, e.to }) |p| try r.mark(o, p orelse continue, e.eff == .write or e.eff == .truncate);
         if (m.left) |*l| if (l.since(e)) r.reached(e);
     }
     if (m.left) |*l| for (m.objs.items) |*o| {
@@ -1611,6 +1674,8 @@ fn replay(m: *Model, range: Range) !void {
             break;
         };
     };
+    var names = m.names.iterator();
+    while (names.next()) |kv| try r.mark(kv.value_ptr.*, kv.key_ptr.*, false);
     if (!times_in) try r.fromTimes();
     if (m.from) |*f| try r.laterFinals(f.text, "?");
     for (range.later, 0..) |log, i| try r.laterFinals(log, if (i < range.later_ids.len) try r.a.dupe(u8, range.later_ids[i]) else "?");
@@ -1726,6 +1791,91 @@ test "replay follows objects through directory renames" {
     try t.expect(f.origin == .pre and f.touched);
     try t.expectEqualStrings("bb", Value.str(f.final.?.get("sha256")).?);
     try t.expect(m.has_final and m.notes.items.len == 0);
+}
+
+test "failedMoves: a rename is judged by the log's next word on its object" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const H = struct {
+        fn mv(l: *TestLog, from: []const u8, to: []const u8, n: u32, kind: []const u8) !void {
+            try l.ev(1, try std.fmt.allocPrint(l.a, "\"op\":\"rename\",\"path\":\"{s}\",\"to\":\"{s}\",\"id\":{s},\"to_before\":null,\"before\":{s},\"after\":null", .{ from, to, try l.id(n, kind), try l.before(n, kind, "aa") }));
+        }
+        fn word(l: *TestLog, op: []const u8, key: []const u8, path: []const u8, n: u32, kind: []const u8) !void {
+            try l.ev(1, try std.fmt.allocPrint(l.a, "\"op\":\"{s}\",{s}\"{s}\",\"id\":{s},\"before\":{s},\"after\":null", .{ op, key, path, try l.id(n, kind), try l.before(n, kind, "aa") }));
+        }
+        // Per rename of the log: failed?
+        fn expect(l: *TestLog, want: []const bool) !void {
+            const m = try load(std.testing.allocator, test_meta, l.buf.items);
+            defer m.deinit();
+            var i: usize = 0;
+            for (m.events) |e| if (e.op == .rename) {
+                errdefer std.debug.print("rename {d}: {s} -> {s}\n", .{ i, e.path.?, e.to.? });
+                try std.testing.expectEqual(want[i], e.failed);
+                i += 1;
+            };
+            try std.testing.expectEqual(want.len, i);
+        }
+    };
+    const P = "\"path\":";
+    { // Nothing more is known of it (the machine died): not failed.
+        var l = TestLog{ .a = a };
+        try H.mv(&l, "/s/a", "/m/a", 1, "file");
+        try H.expect(&l, &.{false});
+    }
+    { // `mv` to another filesystem: the rename, a copy, the original deleted.
+        var l = TestLog{ .a = a };
+        try H.mv(&l, "/s/a", "/m/a", 1, "file");
+        try l.ev(1, "\"op\":\"create\",\"path\":\"/m/a\",\"flags\":577,\"before\":null,\"after\":null");
+        try H.word(&l, "unlink", P, "/s/a", 1, "file");
+        try H.expect(&l, &.{true});
+        const m = try load(t.allocator, test_meta, l.buf.items);
+        defer m.deinit();
+        try t.expectEqual(@as(usize, 0), m.moves.items.len);
+        try t.expect(m.obj(m.names.get("/m/a").?).origin == .created);
+    }
+    { // A failed one, tried again: the second word is the first one's.
+        var l = TestLog{ .a = a };
+        try H.mv(&l, "/s/a", "/m/a", 1, "file");
+        try H.mv(&l, "/s/a", "/m/a", 1, "file");
+        try H.word(&l, "write", P, "/m/a", 1, "file");
+        try H.expect(&l, &.{ true, false });
+    }
+    { // mv app/data new/data; mv app app.old; mv new app: at its old name
+        // again, by the later renames of directories.
+        var l = TestLog{ .a = a };
+        try H.mv(&l, "/s/app/data", "/s/new/data", 1, "dir");
+        try H.mv(&l, "/s/app", "/s/app.old", 2, "dir");
+        try H.mv(&l, "/s/new", "/s/app", 3, "dir");
+        try H.word(&l, "final", P, "/s/app/data", 1, "dir");
+        try H.word(&l, "final", P, "/s/app.old", 2, "dir");
+        try H.word(&l, "final", P, "/s/app", 3, "dir");
+        try H.expect(&l, &.{ false, false, false });
+    }
+    { // ...and where the last of them failed too, the first one did.
+        var l = TestLog{ .a = a };
+        try H.mv(&l, "/s/app/data", "/s/new/data", 1, "dir");
+        try H.mv(&l, "/s/new", "/s/app", 3, "dir");
+        try H.word(&l, "final", P, "/s/app/data", 1, "dir");
+        try H.word(&l, "final", P, "/s/new", 3, "dir");
+        try H.expect(&l, &.{ true, true });
+    }
+    { // A link names it at `target`; an entry change its directory.
+        var l = TestLog{ .a = a };
+        try H.mv(&l, "/s/a", "/m/a", 1, "file");
+        try H.mv(&l, "/s/d", "/m/d", 2, "dir");
+        try H.word(&l, "link", "\"path\":\"/m/l\",\"target\":", "/s/a", 1, "file");
+        try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"create\",\"path\":\"/s/d/x\",\"flags\":577,\"parent_before\":{{\"id\":{s}}},\"before\":null,\"after\":null", .{try l.id(2, "dir")}));
+        try H.expect(&l, &.{ true, true });
+    }
+    { // `identity` has the name at the create, whenever it comes.
+        var l = TestLog{ .a = a };
+        try l.ev(1, "\"op\":\"create\",\"path\":\"/s/a.new\",\"flags\":577,\"before\":null,\"after\":null");
+        try H.mv(&l, "/s/a.new", "/s/a", 1, "file");
+        try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/s/a.new\",\"id\":{s},\"of\":0,\"before\":null,\"after\":null", .{try l.id(1, "file")}));
+        try H.expect(&l, &.{false});
+    }
 }
 
 test "created objects get their identity; ioctls and modprobe are noted" {

@@ -262,7 +262,10 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
 /// their unit is the same at the start and at the end (changed after it).
 pub fn leftLinks(pp: *Prep) void {
     for (pp.m.notes.items) |n| if (n.kind == .unit_link) {
-        const u = systemd.unitOfPath(n.path.?) orelse n.path.?;
+        const u = for ([_]?systemd.Snapshot{ pp.base, pp.end orelse pp.now }) |s| {
+            const l = for (if (s) |x| x.links else continue) |l| (if (std.mem.eql(u8, l.path, n.path.?)) break l) else continue;
+            break systemd.linkUnit(l).unit;
+        } else systemd.unitOfPath(n.path.?) orelse n.path.?;
         if (pp.why_not.len == 0) if (!systemd.sameLinks(systemd.linksOf(pp.a, pp.base.?, u, &pp.covered) catch continue, systemd.linksOf(pp.a, pp.end orelse pp.now.?, u, &pp.covered) catch continue)) continue;
         for (pp.plan.left) |l| {
             if (std.mem.eql(u8, l.unit, u)) break;
