@@ -33,6 +33,9 @@
 # 7. Any other file that the session wrote to and renamed, and that a person
 #    then deleted: --force puts it back, and so does an unattended rollback if
 #    it decides who can log in.
+# 8. A file of /etc, edited and moved out of it, with the name of a deleted one:
+#    where it was before the session says what it is, so it goes back, exit 0.
+#    A copy the session made in /etc and moved out is still the copy.
 # timeout: 900
 source "$E2E/lib.sh"
 setup rb-app-move
@@ -266,6 +269,26 @@ for how in b s; do
         roll "$c, an access file, unattended" 4 b --unattended expired --test-ssh-units hgt-none.socket,hgt-none.service --test-sshd-config "$E/conf"
         conf_back "$c, an access file, unattended"
     }
+
+    # 8.
+    outof() { # SCRIPT
+        prepare
+        mkdir "$R"
+        echo setting > "$E/VERSION"
+        { files "$E"; files "$R"; } > "$S/before"
+        session "$1; rm -rf $D"
+    }
+    for w in "" "${ways[@]}"; do
+        c="8$how a file of /etc moved out of it ${w:-by hand}"
+        outof "echo x >> $E/VERSION; mv $E/VERSION $R/VERSION"
+        roll "$c" 0 $how $w
+        { files "$E"; files "$R"; } | diff "$S/before" - > "$S/d" || { bad "$c: not as before"; cat "$S/d"; }
+        c="8$how a copy made in /etc and moved out ${w:-by hand}"
+        outof "cp $D/data/t1 $E/t1; mv $E/t1 $R/t1"
+        roll "$c" $([ -z "$w" ] && echo 3 || echo 4) $how $w
+        has "$c" "$WHY"
+        [ "$(sha256sum < "$R/t1")" = "$(seq 100 | sha256sum)" ] || bad "$c: the copy is not whole"
+    done
     echo "$how: done"
 done
 # The JSON has the same directories and counts.

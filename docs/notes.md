@@ -5585,7 +5585,7 @@ fix of its first finding). Each tried on hg-deb13, and at 8c16e99:
 | 5. a person stops B, then `--to 1`, then the full rollback | B down | B started, named | gap |
 | 6. a process the session left stops and starts A | B down | B up | not reproduced |
 | 7. `--to 1`, that rollback rolled back, then the full one | the plan stops the session's unit | the plan leaves it running, named (both runs stopped at a file conflict, exit 3) | gap |
-| 8. a configuration file edited and moved out of `/etc`, with the name of a deleted file of application data | back | conflict, named; an access file goes back unattended | gap |
+| 8. a configuration file edited and moved out of `/etc`, with the name of a deleted file of application data | back | back (at 427edb2: a conflict, named) | fixed after it: the path from before the session answers first (`rb-app-move` 8) |
 | 9. B on its way up at the checkpoint | B down, named | the same | gap |
 
 ### The matrix at 427edb2 (phase 3b, step 17)
@@ -5697,10 +5697,10 @@ From the review of part 3b (what was run: "The review of part 3b" above):
 - `--to 1`, a rollback of that rollback, then the full rollback: a unit the
   session started counts as "started after an earlier rollback of the session"
   and runs on, named.
-- A configuration file that the session changed and moved out of `/etc` (`mv
-  /etc/nginx/sites-available/default /root/`), with the name of a deleted file
-  of application data: held as its last copy, a conflict; an access file goes
-  back when unattended.
+- A file of `/etc` that has the name of a file of application data, overwritten
+  in place with that data and then moved out of `/etc`: what it was before the
+  session says that it is configuration, so its old content goes back. If the
+  session deleted the data, that was its last copy.
 - A unit that was still on its way up at the state rolled back to (a slow
   `Type=notify`, a restart loop) is taken for a job that ended by itself: what
   took it down does not bring it back. It is named.

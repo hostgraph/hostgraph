@@ -322,8 +322,9 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    older content over it: a file the session created or overwrote under the
    name of application data it deleted stays, and so does a directory it
    created under such a name, but only with such files around it, unless
-   `--force`. Not where the path itself says what the file is (configuration,
-   programs, the package database, access files): there it restores.
+   `--force`. Not where the path a file has now, or had before the session,
+   says what the file is (configuration, programs, the package database,
+   access files): there it restores.
 7. **The supervisor records; only the kernel enforces.** seccomp CONTINUE is
    bookkeeping, and so is any deny the supervisor decides from arguments it
    read in tracee memory: the tracee can change them between our check and

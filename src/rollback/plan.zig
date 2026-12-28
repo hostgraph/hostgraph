@@ -1407,8 +1407,8 @@ pub const provisional_text = "provisional: a process the session left running ch
 /// of a file of it the session deleted; a directory (removed) with the name
 /// of a deleted one only as part of such a copy, with one of those files
 /// beneath a directory above it (not `/`). The name: the step's, or the one
-/// the session left the file under; not where that path itself says what the
-/// file is (`pathclass.isKnown`). Every step of such a file is one, its move
+/// the session left the file under; not where that path, or the one the file
+/// had before the session, says what it is (`pathclass.isKnown`). Every step of such a file is one, its move
 /// back too: else the copy would lose its name.
 pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![]const bool {
     const out = try a.alloc(bool, steps.len);
@@ -1427,7 +1427,7 @@ pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![
             .restore, .replace, .move => if (dirs == 1 or (s.kind == .move and s.displaces == null) or sameContent(m.obj(s.obj).original, there.final)) continue,
             else => continue,
         }
-        if (@intFromBool(std.mem.eql(u8, there.kind, "dir")) != dirs) continue;
+        if (@intFromBool(std.mem.eql(u8, there.kind, "dir")) != dirs or there.origin == .pre and pathclass.isKnown(there.original_path)) continue;
         for ([_]?[]const u8{ s.path, ends[at] }) |name| {
             const p = name orelse continue;
             if (!names.contains(std.fs.path.basename(p)) or pathclass.isKnown(p)) continue;
@@ -1973,6 +1973,30 @@ test "lastCopies: a copy written into an old file that then got the name" {
         kinds[@intFromBool(s.kind == .move)] += @intFromBool(x);
     }
     try t.expectEqual([2]usize{ 1, 1 }, kinds);
+}
+
+test "lastCopies: a file of /etc moved out of it, and a copy made there" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var l = TestLog{ .a = arena.allocator() };
+    // echo >> /etc/x/t1; mv /etc/x/t1 /srv/t1; cp /var/lib/postgresql/t2 /etc/x/t2;
+    // mv /etc/x/t2 /srv/t2; rm /var/lib/postgresql/t1 /var/lib/postgresql/t2.
+    try l.ev(1, try std.fmt.allocPrint(l.a, "\"op\":\"write\",\"path\":\"/etc/x/t1\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.before(1, "file", "aa") }));
+    try renameNew(&l, 1, "/etc/x/t1", "/srv/t1", 1, "file");
+    try createEv(&l, 1, "/etc/x/t2", 2);
+    try renameNew(&l, 1, "/etc/x/t2", "/srv/t2", 2, "file");
+    for ([_][]const u8{ "t1", "t2" }, 3..) |n, i|
+        try l.ev(1, try std.fmt.allocPrint(l.a, "\"op\":\"unlink\",\"path\":\"/var/lib/postgresql/{s}\",\"id\":{s},\"before\":{s},\"after\":null", .{ n, try l.id(@intCast(i), "file"), try l.before(@intCast(i), "file", "bb") }));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    var held: usize = 0;
+    for (p.steps, try lastCopies(m.alloc(), m, p.steps)) |s, x| {
+        try t.expectEqual(std.mem.endsWith(u8, s.path, "/t2"), x);
+        held += @intFromBool(x);
+    }
+    try t.expect(held > 0 and held < p.steps.len);
 }
 
 test sameContent {

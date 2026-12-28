@@ -254,13 +254,17 @@ the conflict at .../t1.tmp".
 A name is the only evidence that a file is a copy, and an image layer below
 `/var/lib/docker` holds a whole system, so it has every name: `hosts`, dpkg's
 `status`, `authorized_keys`, `root`. So one question comes first, for a removal
-and for older content alike: does the path itself say what the file is? Then it
+and for older content alike: does the path the file has now, or had before the
+session, say what the file is? Then it
 is no copy, whatever its name, and goes back (`isKnown` in `src/pathclass.zig`):
 every class other than `system` (the package database, run-config), the access
 objects, and `/etc`, `/boot`, `/usr` (without `/usr/local`) and
 `/var/spool/cron`. Other files with such a name (`.profile`,
 `/var/lib/shells.state`) stay a conflict: a false one costs one `--force`, a
-false removal costs a database. Scenario `rb-app-names`.
+false removal costs a database. Scenario `rb-app-names`. The path from before
+the session answers first: `/etc/nginx/sites-available/default`, edited and
+moved to `/root`, is configuration, and goes back. A file the session made in
+`/etc` and moved out had no path before: it may be the copy.
 
 A directory is part of such a copy, not one by itself: PostgreSQL does not
 start without its empty `pg_notify`. So a directory the session created with
