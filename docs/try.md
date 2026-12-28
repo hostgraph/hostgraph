@@ -768,8 +768,7 @@ it, a disk error, a binary that no longer runs on the kernel. The guard
 is a safety guard, not enforcement (invariant 7). A unit the session
 asks PID 1 to start runs outside the session and outside the guard. So
 does anything the session leaves for a later boot (a timer, cloud-init).
-The gap is a design question for the review before v0.2.0
-(`docs/notes.md`).
+Decided: it stays a limit (`docs/notes.md`).
 
 ### How late a deadline rollback can be
 

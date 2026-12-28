@@ -43,10 +43,13 @@ clone has no remote: never add one or push.
   `src/rollback/exec.zig`; `rb-root`).
 - **Verified.** The matrix (184 scenarios on all four targets) and the short crash
   test (153 crashes) ran at 427edb2, none failed, leak checks clean
-  (`docs/notes.md`, step 17). `src/` has changed since. With the present `src/`:
+  (`docs/notes.md`, step 17). `src/` has changed since. At 3629779:
   51 scenarios on all four targets, none failed or skipped, leak checks clean
   (list: `docs/phases/phase-3.md` -> Done when (3b)); every command of the guide
-  on hg-deb13; `moved-installed.sh` one commit earlier.
+  on hg-deb13; `moved-installed.sh` one commit earlier. The one change of `src/`
+  after it (containers in "not covered", `makesContainer` in
+  `src/rollback/model.zig`): `show-summary`, `rb-sysctl`, `try-deferred`,
+  `rb-stop-dpkg`, `btrfs-subvol` on all four, green.
 - **The 3a Goal over a real SSH connection, on all four targets**, with an
   earlier `src/`: expire, confirm, reboot, silent, each OK without its safety
   net; also without IPv6 (`docs/notes.md` -> Step 8).
@@ -64,7 +67,13 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
   package removed): the report still advises `apt-get install --reinstall`,
   which would overwrite it.
 - A step that fails stops the rollback before the services and the kernel
-  parameters (an open design question).
+  parameters (designed, not built).
+- On a full disk a rollback does not start; one whose undo store is full
+  overwrites without a copy and its report does not say so (designed, not built).
+- A rule somebody else added to a chain the session changed goes with the
+  rollback, without a word (designed, not built).
+- A crashed session rolled back after more than one boot overwrites what was
+  changed in the boots between (designed, not built).
 - Rare orders of events around units that need each other.
 - After a crash, a directory the session made that a daemon outside it put
   files into (`/var/lib/nginx`) stays, exit 3 or 4 (until after v0.2.0).
@@ -88,10 +97,9 @@ real SSH connection (only in the namespace).
 
 ## Next
 
-1. The open design questions (`docs/notes.md`, "Open design question", those
-   marked "review before v0.2.0"): the unattended path's forced table; an armed
-   `try` at boot without the binary; a crashed session first rolled back several
-   boots later; a full disk; a failed step that stops everything after it.
+1. The maintainer's answer to the four designs (`docs/notes.md`, "Design, not
+   decided"): a failed step, a full disk, a chain somebody else changed too, a
+   crashed session rolled back several boots later. Then their code.
 2. The cleanup (`docs/phases/phase-3.md` -> The cleanup after 3b), then the
    crash test with `CRASH_TO=1` and with `CRASH_MAXCOPY`.
 3. The freeze, and the full code and security review in a fresh session.
@@ -106,7 +114,7 @@ worse than before 3b's last steps; anything else goes to Known gaps.
 
 ## Questions
 
-- The open design questions above.
+- The four designs above.
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.

@@ -2930,48 +2930,88 @@ reboot: the heal finished at 7.10 s, `ufw.service` started at 7.12 s,
   back (`after-end-times`, `before-pending-removal`): a clean boot, no
   reboot, 5.15 kept. Waiting for the maintainer (GRUB).
 
-### Open design question: the unattended path's forced table (review before v0.2.0)
+### Decision: the unattended path's forced table stays a table of categories
 
-An unattended rollback forces conflicts on access objects only
-(`pathclass.access_table`, D17). The table is a list of categories,
-complete within them (`/etc/default/ssh` and
-`/etc/systemd/networkd.conf` added at step 5); the files a boot reads
-before sshd outside it are listed in `docs/try.md` -> Limits, and a
-conflict there is left as the other writer made it. For the review:
-keep a table of categories, or replace it with one structural rule for
-the unattended path (e.g. every conflict forced unattended except
-classes that are never restored, or everything the boot reads, by
-some definition that can be computed). `/boot/**` and the initramfs's
-inputs are phase 6's either way.
+Decided by the maintainer: unattended, somebody else's change is overwritten
+only where it decides whether one can get in, because "force everything" would
+overwrite other people's data with nobody there. The table is
+`pathclass.access_table` (D17); the files a boot reads before sshd outside it
+are in `docs/try.md` -> Limits. `/boot/**` and the initramfs's inputs are
+phase 6's.
 
-### Open design question: an armed `try` at boot without the binary (review before v0.2.0)
+### Decision: an armed `try` at a boot without any working binary stays a limit
 
-An armed `try` cut by a crash is rolled back at boot only by the binary
-(the boot units run the copy in `/var/lib/hostgraph/bin/` first).
-`rollback.sh --pending` handles `pending/` only, and such a `try` has
-no `rollback.sh` (its session never ended). Accepted for 3a by the
-maintainer: the copy is beneath `/var/lib/hostgraph`, which the
-session's guard denies (`recover-bin` leg 6: overwrite, move, remove),
-so a missing binary needs a cause outside the session (`docs/try.md`
--> Limits). For the review: whether the boot without a binary must
-roll back an armed `try` too. Doing so means a script for a session
-that has none (written at arming and kept current, or a generic one
-that plans from the log, which is the binary's work).
+Decided by the maintainer: the copy in `/var/lib/hostgraph/bin` is guarded from
+the session (`recover-bin` leg 6), and a second implementation that plans from
+the log would be a second rollback to keep right. `docs/try.md` -> Limits.
 
-### Open design question: a crashed session first rolled back several boots later (review before v0.2.0)
+### Design, not decided: a chain that somebody else changed too
 
-Without `final` events and without an earlier rollback, E is the start of
-the boot in which the first rollback runs (case 3). If that is not the
-next boot, everything changed in the boots between counts as the
-session's and is overwritten; the dry run and the report list those paths
-("counted as the session's"), nothing refuses. Record only.
+A chain the session changed goes back to its state of the start; a rule that
+somebody else added to it meanwhile goes too, exit 0, no word (binary and
+`rollback.sh`, iptables-nft and nft). Measured in network namespaces:
 
-### Open design question: a full disk when a rollback is needed (review before v0.2.0)
+- **The log does not have the name.** `outside_name` is the committing program:
+  `iptables` or `nft`, never `dockerd`. The committer's cgroup
+  (`docker.service`) can be read when the commit's message arrives in 107 of 150
+  commits (hg-deb13), 135 (hg-u24), 150 (hg-sandbox); then it is gone.
+- **The log names the chain, not the rule.** A restart of a real dockerd 29.1
+  commits to its own chains and to FORWARD, OUTPUT, PREROUTING and POSTROUTING,
+  not to INPUT. In FORWARD it deletes its jumps and inserts the same again. So
+  "somebody else committed to this chain" would be a false conflict for a
+  session with one `iptables -A FORWARD`; with `-A INPUT` nothing changes.
+- **The handle identifies a rule**: every NEWRULE and DELRULE message has it
+  (`NFTA_RULE_HANDLE`), `nft -a list chain` prints it, in the order of
+  `iptables-nft-save`'s lines, for both tools (three machines).
 
-A rollback writes its log and what it overwrites (`undo/`) before it
-changes anything, so on a full disk it cannot start, and a full disk may
-be the reason it is needed. Does the state dir need a reserve that a
-rollback frees? Record only.
+### Design, not decided: a crashed session rolled back several boots later (before v0.2.0)
+
+Today E is the start of the boot of the first rollback (case 3), so what
+somebody changed in the boots between is overwritten, exit 0; the report lists
+it ("counted as the session's"). Shown by the binary and by `rollback.sh` on
+all three machines (`laterboot.py`). Proposed: E is the start of the first boot
+after the session's. What the host knows about boots, measured:
+
+- Hostgraph records the session's boot id only. The journal is persistent on
+  all three machines; `wtmp` exists on Ubuntu 24.04 only.
+- `journalctl --list-boots`: 0.3 s (hg-sandbox, 160 boots), 4 to 5 s (hg-u24,
+  100; hg-deb13, 162, cold). `-b ID+1` answers in 10 ms on systemd 257 and 259;
+  on 255 it ignores the offset and shows the boot ID itself, without an error.
+- A boot's start = the first entry's `__REALTIME_TIMESTAMP` less its
+  `__MONOTONIC_TIMESTAMP`: within 1 s of `btime` in `/proc/stat`.
+- **A boot that ends in a crash is often not in the journal**: 34 boots of a
+  crash test (`sysrq b`, 1 to 2 minutes each) are in hg-u24's `wtmp`, none in
+  its journal. So "the session's boot is not in the journal" is the normal
+  picture after a crash and must not mean "not known".
+
+### Design, not decided: a full disk when a rollback is needed (blocks v0.2.0)
+
+Proposed: one reserve per state dir, a file of 64 MiB. Measured, loop
+filesystems on hg-sandbox (7.0), hg-deb13 (6.12), hg-u24 (6.8):
+
+- **What a session's end and a rollback write**, without the copies: 0.9 to
+  2.5 times the session's log, up to 5 KB a step (postgresql on hg-deb13: 5564
+  steps, 28 MB; mariadb-server on hg-sandbox: 8793 steps, 42 MB). About
+  2 KB a step without the generated scripts. The rollback's own copies
+  (`undo/`): 12 to 288 MB, what the session installed; no fixed size holds them.
+- **The space comes back at once** after truncate or unlink on ext4, ext3, xfs
+  (also under an xfs project quota) and btrfs: the first 256 KiB with fdatasync
+  in 5 to 27 ms, 29 of 32 MiB taken. `fallocate` made 32 MiB in 1 to 14 ms;
+  written, 150 to 190 ms. vfat has `fallocate` too. Not tried: ZFS, NFS, btrfs
+  qgroups, user quotas.
+- **A writer that goes on filling takes what is freed**: given back whole, the
+  log got 0.5 to 0.8 of 20 MiB; in slices of 1 MiB, 8. In slices of 4 MiB, each
+  taken for the log at once (`fallocate`, KEEP_SIZE): all 20 on ext4 and xfs;
+  on btrfs 4 to 8, also with `syncfs` between (it frees at its commit).
+- **During the session too**: with the log's write failed once, every later
+  change fails with EIO, also the `rm` that would free the disk (hg-deb13).
+- **The undo store full, the log not**: the rollback overwrites without a copy
+  (`uncaptured` in its log) and ends with exit 0; its report does not say so,
+  only `show` does.
+- **`/` itself full** (one filesystem for all, three files of 3 MB to put back,
+  one of 12 MB to remove): the removal comes first and frees the space, then
+  the batch wants its copies and its temps at once and fails; each further run
+  gets one or two files further. One step at a time would fit.
 
 ### D24: files from the .deb, not a reinstall (decided, phase 3 step 5)
 
@@ -5756,15 +5796,16 @@ source: a fresh clone from GitHub builds and its unit tests pass. Not run again:
 the `try` with `ufw`, which locks SSH out; its output is from step 8's Goal
 runs.
 
-### Open design question: a failed step stops everything after it (review before v0.2.0)
+### Design, not decided: a failed step stops everything after it (before v0.2.0)
 
-A step that fails (an error the machine returned, not a conflict) stops the
-rollback before the services and the kernel parameters, also when nobody is
-there, and every rerun ends at the same step. A change directly in `/` showed the
-price: the times of one directory could not be set (the fault is fixed,
-`rb-root`), and for that a stopped service stayed down for good and a kernel
-parameter kept the session's value. Which kinds of failed step are worth that,
-and which should be reported while the rest goes on? Record only.
+One file on a filesystem that went read-only, with a stopped service and a
+kernel parameter in the same session: by hand, unattended and by `rollback.sh`
+exit 1, the service stays down, the parameter keeps the session's value, and so
+does every file planned after the failed one; a second run ends the same.
+Proposed: a rollback stops only when it cannot record what it does; any other
+failed step is left out with what depends on it. The steps of one batch are
+never related (`Batch.touches`), so nothing in a batch depends on a failure in
+it; `blockedBy` already treats a failed step like a skipped one.
 
 ### Open design question: state directories without a list (after v0.2.0)
 
