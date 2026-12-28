@@ -627,7 +627,8 @@ fn moreOf(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8) !rende
     const none: std.StringHashMapUnmanaged(void) = .empty;
     for (m.events) |*e| {
         if (e.op == .exec) try systemd.namedUnits(a, try Value.strings(e.raw.get("argv"), a), &typed);
-        for ([_]?[]const u8{ e.path, e.to }) |x| if (x) |p| if (systemd.unitOfPath(p)) |u| try files.put(a, u, {});
+        // (What the supervisor found: no change of the session.)
+        if (e.eff != .external and e.op != .identity and e.op != .final) for ([_]?[]const u8{ e.path, e.to }) |x| if (x) |p| if (systemd.unitOfPath(p)) |u| try files.put(a, u, {});
     }
     const named = try systemd.meant(a, &typed, &snaps);
     const p = try systemd.plan(a, .{ .before = before, .end = after, .named = &named, .files = &files, .removed = &none, .covered = &none, .reload = false, .same_boot = true }, after);

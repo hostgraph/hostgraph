@@ -1710,8 +1710,8 @@ pub const Blame = struct {
             if (c.uncaptured) |r| try what.print(a, " (original not saved: {s})", .{try safe(a, r)});
             try b.row(m, e, what.items, if (m.isRollback()) try safe(a, try rowCommand(a, m)) else try std.fmt.allocPrint(a, "step {d}: {s}", .{ x.s.n, try stepLabel(a, m, x.s) }));
         }
-        for ([_][]model.Outside{ m.outside, m.unit_links }) |l| for (l) |x| if (std.mem.eql(u8, x.path, b.name))
-            try b.row(m, eventAt(m, x.seq) orelse continue, try std.fmt.allocPrint(a, "{s} outside the session", .{x.change}), try safe(a, x.reason));
+        for (m.events) |*e| if (e.eff == .external and std.mem.eql(u8, e.path orelse "", b.name))
+            try b.row(m, e, try std.fmt.allocPrint(a, "{s} outside the session", .{Value.str(e.raw.get("change")) orelse "changed"}), try safe(a, Value.str(e.raw.get("reason")) orelse ""));
     }
 };
 

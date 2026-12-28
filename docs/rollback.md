@@ -1899,6 +1899,15 @@ the restored files affect) failed: systemctl show failed (exit N)"
 rollback) runs only when this run did not restart, reload or start an
 ssh unit, so the restart for `/etc/default/ssh` is not followed by it.
 
+**Links the plan does not judge are named.** Every change has one part of the
+report that says what becomes of it, and a unit link's is this one. The report
+goes over the unit links in the record (`external` events): one whose unit has
+the same links at the start and at the end (somebody changed it after the
+session's end was taken, while a process it left still ran), and each one when
+there is no unit plan (no snapshot, PID 1 is not systemd), gets "units: U: left
+as it is, ..." with the reason. A host without such links gets no line
+(`rb-external` 8 and 9).
+
 **`--no-units`** does none of 1, 2, 4, 6, 7, 8, 9: the report lists each
 ("units: not done (--no-units): stop U (reason)"), a stop only of a unit
 that is not down. `daemon-reload` still

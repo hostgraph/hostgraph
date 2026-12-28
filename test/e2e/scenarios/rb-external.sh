@@ -10,7 +10,9 @@
 # attributed. A checkpoint: `--to 1` keeps what changed before it.
 # A unit link is the unit part's to report, whoever made or removed it: it is
 # in no list of changes outside the session, of `rollback` and `show`, text and
-# JSON; a regular unit file is, and `blame` of the link answers (7).
+# JSON; a regular unit file is, and `blame` of the link answers (7). The unit
+# part names those it does not judge too: changed after the session's command
+# ended (8), or no unit plan at all (9).
 # The pre-copy's tar extracts with `tar --xattrs`.
 source "$E2E/lib.sh"
 setup rb-external
@@ -292,6 +294,42 @@ for w in "--dry-run --no-units" --dry-run ""; do
 done
 [ "$(systemctl is-enabled $U-a.service $U-b.service $U-c.service $U-m.service 2> /dev/null | paste -sd ' ')" = "disabled enabled enabled masked" ] || bad "7: $(systemctl is-enabled $U-a.service $U-b.service $U-c.service $U-m.service 2>&1 | paste -sd ' ')"
 grep -q "# other" /etc/systemd/system/$U-d.service || bad "7: the unit file d was rolled back"
+# `show` counts the units that somebody else changed as theirs.
+grep -qE "^units .*$U-c" "$S/show.out" && bad "7 show: c is among the session's units: $(grep ^units "$S/show.out")"
+grep -qE "others? changed, the session did not name" "$S/show.out" || bad "7 show: nothing says that others changed units: $(grep ^units "$S/show.out")"
+
+# 8. As 7, after the session's command has ended and while a process it left
+#    runs: the units are judged by the end of the command, so no action names c
+#    and m. The unit part names both, and leaves them.
+prepare
+for x in b c m; do sed "s/risk zone/$x/" $UD/$U-a.service > $UD/$U-$x.service; done
+systemctl daemon-reload
+hg -- bash -c "systemctl enable $U-a.service; (exec > /dev/null 2>&1 < /dev/null; sleep 4) &" > "$S/session.out" 2>&1 &
+BG=$!
+for _ in $(seq 100); do T=$(txdir 2> /dev/null) && [ -e "$T/systemd-left.txt" ] && break; sleep 0.05; done
+systemctl enable $U-c.service 2> /dev/null
+systemctl mask $U-m.service 2> /dev/null
+wait $BG
+TX=$(basename "$T")
+for w in --dry-run ""; do
+    rb "$TX" $w > "$S/rb.out" 2>&1 || bad "8 rollback $w: exit $?"
+    for x in c m; do grep -qE "^ *units: $U-$x\.service: left as it is, created outside the session" "$S/rb.out" || { bad "8 rollback $w: no line for $x"; cat "$S/rb.out"; }; done
+    grep -qE "^ *units: $U-a\.service: left as it is" "$S/rb.out" && bad "8 rollback $w: a is named as left"
+    grep -qE "^ *units: disabled? $U-a\.service" "$S/rb.out" || bad "8 rollback $w: a is not disabled"
+done
+[ "$(systemctl is-enabled $U-a.service $U-c.service $U-m.service 2> /dev/null | paste -sd ' ')" = "disabled enabled masked" ] || bad "8: $(systemctl is-enabled $U-a.service $U-c.service $U-m.service 2>&1 | paste -sd ' ')"
+
+# 9. PID 1 is not systemd (/run/systemd hidden): no unit plan, and the links the
+#    session made are still named.
+prepare
+for x in b c m; do sed "s/risk zone/$x/" $UD/$U-a.service > $UD/$U-$x.service; done
+systemctl daemon-reload
+hg -- bash -c "systemctl enable $U-b.service; echo x > $E/f9" > "$S/session.out" 2>&1 || die "session 9 failed"
+TX=$(basename "$(txdir)")
+for w in --dry-run ""; do
+    unshare -m sh -c "mount -t tmpfs none /run/systemd && '$HG_BIN' rollback --state-dir '$STATE' '$TX' $w" > "$S/rb.out" 2>&1 || bad "9 rollback $w: exit $?"
+    grep -qE "^ *units: $U-b\.service: left as it is, PID 1 is not systemd" "$S/rb.out" || { bad "9 rollback $w: no line for b"; cat "$S/rb.out"; }
+done
 no_bad
 
 # 5. The pre-copy's tar extracts with tar --xattrs (a crashed session

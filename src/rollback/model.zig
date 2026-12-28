@@ -165,8 +165,9 @@ pub const Obj = struct {
 /// does not cover, or inconsistencies in the log.
 pub const Note = struct {
     /// outside: a change outside the session in the risk zone that
-    /// rollback leaves (unattributed, or with no copy of its original).
-    kind: enum { not_covered, anomaly, outside },
+    /// rollback leaves (unattributed, or with no copy of its original);
+    /// unit_link: one of a unit link, the unit part's to report.
+    kind: enum { not_covered, anomaly, outside, unit_link },
     seq: u64,
     step: u32,
     path: ?[]const u8,
@@ -1279,11 +1280,10 @@ const Replay = struct {
             const why = e.str("reason") orelse "not attributed to the session";
             if (std.mem.eql(u8, what, "created")) if (e.path) |p| try r.m.outside_new.put(r.a, p, {});
             try r.outside.put(r.a, e.seq, {});
-            if (@import("../units/systemd.zig").isUnitLink(e.path, e.raw.get("id"))) return;
             const in_dir = if (e.str("under")) |u| try std.fmt.allocPrint(r.a, " in {s}, a directory the session made", .{u}) else "";
             // What a rescan could not look at: nobody's change.
             if (std.mem.eql(u8, what, "not compared")) return r.note(.outside, e, e.path, try std.fmt.allocPrint(r.a, "not compared at the {s}: {s}", .{ e.str("found") orelse "?", why }));
-            try r.note(.outside, e, e.path, try std.fmt.allocPrint(r.a, "{s} outside the session{s} (found at {s}): {s}", .{ what, in_dir, e.str("found") orelse "?", why }));
+            try r.note(if (@import("../units/systemd.zig").isUnitLink(e.path, e.raw.get("id"))) .unit_link else .outside, e, e.path, try std.fmt.allocPrint(r.a, "{s} outside the session{s} (found at {s}): {s}", .{ what, in_dir, e.str("found") orelse "?", why }));
             return;
         }
         if (e.op == .uncaptured) {

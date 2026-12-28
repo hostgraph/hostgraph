@@ -576,11 +576,10 @@ fn crashedRiskNotes(a: std.mem.Allocator, m: *model.Model, txdir: []const u8) vo
         .text = std.fmt.allocPrint(m.alloc(), "not looked at (errno {d}; {d} such in the risk zone): what changed there is not known", .{ unread.errno, unread.n }) catch return,
     }) catch return;
     for (diffs) |d| {
-        // As `systemd.isUnitLink`: a link before and now is the unit part's.
-        if (systemd.isUnitLinkPath(d.path) and (if (d.stx) |x| event.kindFromMode(x.mode) == .symlink else true) and (if (d.entry) |x| x.kind == .symlink else true)) continue;
+        const link = systemd.isUnitLinkPath(d.path) and (if (d.stx) |x| event.kindFromMode(x.mode) == .symlink else true) and (if (d.entry) |x| x.kind == .symlink else true);
         const what = if (d.change == .replaced) "replaced" else @tagName(d.change);
         m.notes.append(m.alloc(), .{
-            .kind = .outside,
+            .kind = if (link) .unit_link else .outside,
             .seq = m.last_seq,
             .step = 0,
             .path = m.alloc().dupe(u8, d.path) catch return,
@@ -2093,6 +2092,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         .at_boot = o.boot != .none,
         .prev_dir = prev_dir,
     });
+    unitsrb.leftLinks(&up);
     r.boot_changed = !up.same_boot;
     // (At boot the links go after the file steps: docs/rollback.md -> Limits.)
     if (!o.no_units and o.boot == .none) for (up.plan.disable) |x| for (x.had) |l| r.leaving.put(a, l.path, {}) catch return EXIT_ERROR;

@@ -556,7 +556,7 @@ fn attributed(in: Inputs, u: []const u8) bool {
     return in.named.contains(u) or in.files.contains(u);
 }
 
-fn linksOf(a: std.mem.Allocator, s: Snapshot, u: []const u8, covered: *const std.StringHashMapUnmanaged(void)) ![]const Link {
+pub fn linksOf(a: std.mem.Allocator, s: Snapshot, u: []const u8, covered: *const std.StringHashMapUnmanaged(void)) ![]const Link {
     var out: std.ArrayList(Link) = .empty;
     for (s.links) |l| {
         if (covered.contains(l.path)) continue;
@@ -565,7 +565,7 @@ fn linksOf(a: std.mem.Allocator, s: Snapshot, u: []const u8, covered: *const std
     return out.items;
 }
 
-fn sameLinks(x: []const Link, y: []const Link) bool {
+pub fn sameLinks(x: []const Link, y: []const Link) bool {
     if (x.len != y.len) return false;
     outer: for (x) |l| {
         for (y) |m| if (std.mem.eql(u8, l.path, m.path) and std.mem.eql(u8, l.target, m.target)) continue :outer;

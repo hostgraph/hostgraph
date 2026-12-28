@@ -112,6 +112,8 @@ pub const Prep = struct {
     /// The last known state before that: what the newest finished rollback
     /// left, else the session's end (null: it crashed).
     last: ?systemd.Snapshot = null,
+    /// The session's end, whatever a rollback left (null: it crashed).
+    end: ?systemd.Snapshot = null,
     m: *const model.Model,
     /// A dry run: what the run, started now, would restart (`preview`).
     would: ?Candidates = null,
@@ -221,6 +223,7 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
     const prev = if (o.prev_dir) |d| readSnap(a, d, "systemd-after.txt") else null;
     pp.now = now;
     pp.last = prev orelse end;
+    pp.end = end;
     var names: std.StringArrayHashMapUnmanaged(void) = .empty;
     var it = touched.keyIterator();
     while (it.next()) |u| names.put(a, u.*, {}) catch {};
@@ -253,6 +256,18 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         return pp;
     };
     return pp;
+}
+
+/// The unit links in the log that the plan does not judge: there is none, or
+/// their unit is the same at the start and at the end (changed after it).
+pub fn leftLinks(pp: *Prep) void {
+    for (pp.m.notes.items) |n| if (n.kind == .unit_link) {
+        const u = systemd.unitOfPath(n.path.?) orelse n.path.?;
+        if (pp.why_not.len == 0) if (!systemd.sameLinks(systemd.linksOf(pp.a, pp.base.?, u, &pp.covered) catch continue, systemd.linksOf(pp.a, pp.end orelse pp.now.?, u, &pp.covered) catch continue)) continue;
+        for (pp.plan.left) |l| {
+            if (std.mem.eql(u8, l.unit, u)) break;
+        } else pp.plan.left = std.mem.concat(pp.a, systemd.Left, &.{ pp.plan.left, &.{.{ .unit = u, .what = "left as it is", .why = if (pp.why_not.len > 0) pp.why_not else n.text }} }) catch continue;
+    };
 }
 
 /// Has `u` a unit file once the plan is done: its own or its template's, a
@@ -315,9 +330,10 @@ pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8), runs: bool) void {
     const a = pp.a;
     const pre = if (pp.o.no_units) "  units (not done: --no-units): " else "  units: ";
     if (pp.why_not.len > 0) {
-        if (pp.sc != null) txt.print(a, "  units: not rolled back: {s}{s}\n", .{ pp.why_not, if (pp.o.at_boot) "" else "; services the restored files affect are restarted all the same" }) catch {};
+        if (pp.sc != null or pp.plan.left.len > 0) txt.print(a, "  units: not rolled back: {s}{s}\n", .{ pp.why_not, if (pp.o.at_boot or pp.sc == null) "" else "; services the restored files affect are restarted all the same" }) catch {};
         if (pp.plan.reload) txt.appendSlice(a, "  units: daemon-reload after the files (unit files change)\n") catch {};
         restartText(pp, txt, pre);
+        if (!runs) for (pp.plan.left) |l| txt.print(a, "  units: {s}: {s}, {s}\n", .{ l.unit, l.what, l.why }) catch {};
         return;
     }
     if (pp.o.at_boot) {
