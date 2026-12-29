@@ -2945,73 +2945,55 @@ Decided by the maintainer: the copy in `/var/lib/hostgraph/bin` is guarded from
 the session (`recover-bin` leg 6), and a second implementation that plans from
 the log would be a second rollback to keep right. `docs/try.md` -> Limits.
 
-### Design, not decided: a chain that somebody else changed too
+### Decided and built: a chain that somebody else changed too is named
 
 A chain the session changed goes back to its state of the start; a rule that
-somebody else added to it meanwhile goes too, exit 0, no word (binary and
-`rollback.sh`, iptables-nft and nft). Measured in network namespaces:
+somebody else added to it meanwhile goes too. v0.2.0 says so, in the dry run and
+the report: a note, no conflict (`docs/rollback.md` -> Network). Why not a
+conflict: the log names the chain, not the rule, and a restart of a real dockerd
+29.1 commits to FORWARD, OUTPUT, PREROUTING and POSTROUTING without changing
+what is in them, so every session with one `iptables -A FORWARD` would stop
+there. The conflict by rule, for after v0.2.0, with the measurements:
+`docs/later.md`.
 
-- **The log does not have the name.** `outside_name` is the committing program:
-  `iptables` or `nft`, never `dockerd`. The committer's cgroup
-  (`docker.service`) can be read when the commit's message arrives in 107 of 150
-  commits (hg-deb13), 135 (hg-u24), 150 (hg-sandbox); then it is gone.
-- **The log names the chain, not the rule.** A restart of a real dockerd 29.1
-  commits to its own chains and to FORWARD, OUTPUT, PREROUTING and POSTROUTING,
-  not to INPUT. In FORWARD it deletes its jumps and inserts the same again. So
-  "somebody else committed to this chain" would be a false conflict for a
-  session with one `iptables -A FORWARD`; with `-A INPUT` nothing changes.
-- **The handle identifies a rule**: every NEWRULE and DELRULE message has it
-  (`NFTA_RULE_HANDLE`), `nft -a list chain` prints it, in the order of
-  `iptables-nft-save`'s lines, for both tools (three machines).
+### Decided and built: a crashed session rolled back several boots later
 
-### Design, not decided: a crashed session rolled back several boots later (before v0.2.0)
+By hand the start of this boot is the session's end only if the journal's boot
+before this one is the session's; else its last event is (`docs/rollback.md` ->
+The session's end). No list of boots, for these reasons, measured:
 
-Today E is the start of the boot of the first rollback (case 3), so what
-somebody changed in the boots between is overwritten, exit 0; the report lists
-it ("counted as the session's"). Shown by the binary and by `rollback.sh` on
-all three machines (`laterboot.py`). Proposed: E is the start of the first boot
-after the session's. What the host knows about boots, measured:
-
-- Hostgraph records the session's boot id only. The journal is persistent on
-  all three machines; `wtmp` exists on Ubuntu 24.04 only.
-- `journalctl --list-boots`: 0.3 s (hg-sandbox, 160 boots), 4 to 5 s (hg-u24,
-  100; hg-deb13, 162, cold). `-b ID+1` answers in 10 ms on systemd 257 and 259;
-  on 255 it ignores the offset and shows the boot ID itself, without an error.
-- A boot's start = the first entry's `__REALTIME_TIMESTAMP` less its
-  `__MONOTONIC_TIMESTAMP`: within 1 s of `btime` in `/proc/stat`.
+- `journalctl --list-boots` takes 0.3 s (hg-sandbox, 160 boots) to 5 s (hg-u24,
+  100; hg-deb13, 162, cold). `-b ID+1` ignores the offset on systemd 255,
+  without an error. `-b -1 -n 1` gives the previous boot on 255, 257 and 259, in
+  11 to 27 ms.
 - **A boot that ends in a crash is often not in the journal**: 34 boots of a
   crash test (`sysrq b`, 1 to 2 minutes each) are in hg-u24's `wtmp`, none in
-  its journal. So "the session's boot is not in the journal" is the normal
-  picture after a crash and must not mean "not known".
+  its journal. So a list has holes exactly where it is needed, and a missing
+  boot must not count as "no boot between". Accepted cost: after such a crash a
+  person gets a conflict to answer although no boot was between.
 
-### Design, not decided: a full disk when a rollback is needed (blocks v0.2.0)
+### Decided and built: a reserve for a full disk
 
-Proposed: one reserve per state dir, a file of 64 MiB. Measured, loop
-filesystems on hg-sandbox (7.0), hg-deb13 (6.12), hg-u24 (6.8):
+`<state dir>/reserve`, 64 MiB (`docs/rollback.md` -> The reserve). It works in
+the lowest place, for every record, and what must not use it says so: added to
+each kind of record, every new one could forget it. Measured, loop filesystems
+on hg-sandbox (7.0), hg-deb13 (6.12), hg-u24 (6.8):
 
 - **What a session's end and a rollback write**, without the copies: 0.9 to
   2.5 times the session's log, up to 5 KB a step (postgresql on hg-deb13: 5564
-  steps, 28 MB; mariadb-server on hg-sandbox: 8793 steps, 42 MB). About
-  2 KB a step without the generated scripts. The rollback's own copies
-  (`undo/`): 12 to 288 MB, what the session installed; no fixed size holds them.
-- **The space comes back at once** after truncate or unlink on ext4, ext3, xfs
-  (also under an xfs project quota) and btrfs: the first 256 KiB with fdatasync
-  in 5 to 27 ms, 29 of 32 MiB taken. `fallocate` made 32 MiB in 1 to 14 ms;
-  written, 150 to 190 ms. vfat has `fallocate` too. Not tried: ZFS, NFS, btrfs
-  qgroups, user quotas.
+  steps, 28 MB; mariadb-server on hg-sandbox: 8793 steps, 42 MB). The rollback's
+  own copies (`undo/`): 12 to 288 MB, what the session installed; no fixed size
+  holds them, so they have no share.
+- **The space comes back at once** after truncate on ext4, ext3, xfs (also under
+  an xfs project quota) and btrfs: the first 256 KiB with fdatasync in 5 to
+  27 ms. `fallocate` made 32 MiB in 1 to 14 ms; written, 150 to 190 ms. vfat has
+  `fallocate` too. Not tried: ZFS, NFS, btrfs qgroups, user quotas.
 - **A writer that goes on filling takes what is freed**: given back whole, the
   log got 0.5 to 0.8 of 20 MiB; in slices of 1 MiB, 8. In slices of 4 MiB, each
   taken for the log at once (`fallocate`, KEEP_SIZE): all 20 on ext4 and xfs;
   on btrfs 4 to 8, also with `syncfs` between (it frees at its commit).
 - **During the session too**: with the log's write failed once, every later
   change fails with EIO, also the `rm` that would free the disk (hg-deb13).
-- **The undo store full, the log not**: the rollback overwrites without a copy
-  (`uncaptured` in its log) and ends with exit 0; its report does not say so,
-  only `show` does.
-- **`/` itself full** (one filesystem for all, three files of 3 MB to put back,
-  one of 12 MB to remove): the removal comes first and frees the space, then
-  the batch wants its copies and its temps at once and fails; each further run
-  gets one or two files further. One step at a time would fit.
 
 ### D24: files from the .deb, not a reinstall (decided, phase 3 step 5)
 
@@ -5858,6 +5840,39 @@ four targets. With both changes 61 scenarios (packages, units, boot split,
 checks) on all four, 61 passed on each, leak checks clean.
 
 ## Known gaps
+
+- **A full disk: originals and a rollback's own copies have no share of the
+  reserve** (`docs/rollback.md` -> The reserve): 12 to 288 MB measured, no fixed
+  size holds them. A capture that does not fit is `uncaptured`; a copy a rollback
+  cannot make is named in its report, but not in its `--json` (its log has the
+  `uncaptured` event).
+- **The reserve is one per state directory, used up by any record without room**:
+  also by one on another filesystem, which it does not help. A `try` refused for
+  want of room leaves its hidden `tx/.<txid>` directory. Hard links and symlinks
+  of ours (a `try`'s decision, unit links) do not ask it: they need no block, or
+  the step fails.
+- **`/` itself full, with larger files to put back: several runs.** A batch wants
+  its copies and temp files before its removals give space back, so those steps
+  fail (exit 1) and the next run does them. Three files of 3 MB to put back, one
+  of 12 MB to remove: the binary needs 3 runs, by hand and unattended (the
+  watcher makes three), `rollback.sh` one (hg-deb13).
+- **ZFS: the reserve holds nothing** (read, not tried: no ZFS here). `fallocate`
+  there makes a sparse file after a look at the free space, so `try` starts as
+  if a full disk were covered. ZFS is not a tested target.
+- **The names of files overwritten or removed without a copy are missing where a
+  boot part did it**: the early part does not print them, and the late part, a
+  new process, does not know them. `hostgraph show` of the rollback has them.
+- **A step a boot part did, whose repetition then failed** (an access object the
+  boot wrote over, on a disk with an error): a person's next run leaves it,
+  "changed again since: left", exit 4; one more with `--force` puts it back
+  (read; the case of a file that is no access object was run).
+- **A sync that fails right after the temp files of a batch are written**: the
+  steps fail and the temp files (`.hostgraph-rb-*`) stay beside the originals
+  until the rollback is run again (`rollback.sh` removes them at once).
+- **btrfs, a program that keeps filling the disk**: freed space comes back with
+  btrfs's next commit, so a rollback may end with failed steps (exit 1); run
+  again, once there is room, it does what is missing (`rb-full-disk-writer`
+  prints what happens).
 
 From the review of part 3b (what was run: "The review of part 3b" above):
 

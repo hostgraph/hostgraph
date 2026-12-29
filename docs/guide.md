@@ -105,6 +105,7 @@ Honest limits, by design or not yet:
 - Background processes the session started (`nohup foo &`) keep its session open (still supervised) until they exit. A rollback stops them first and undoes what they changed **(next release)**; v0.1.0-alpha.1 refuses until they have exited.
 - Containers: dockerd creates them, outside the session, so they are not rolled back. A rollback and `show` list them as not covered when the session ran `docker run`, `docker create` or `docker compose up` (`podman` the same).
 - Network state and kernel parameters go back only in the boot the session ran in; after a reboot the restored files take effect when they are next loaded.
+- 64 MiB in `/var/lib/hostgraph/reserve` stay taken from the first session on **(next release)**: room for a rollback's own records on a full disk. `hostgraph try` refuses to start without room for it; `trace` and `begin` say so and go on. On a full disk the copies a rollback makes of what it overwrites may not fit: it goes on and names those files, and a rollback of that rollback cannot bring them back.
 - Only x86_64, only dpkg-based distributions (Debian, Ubuntu). Ubuntu 22.04 and Debian 12 are expected to work but are not in the test matrix.
 - Sessions run as root. Non-root sessions come with the agent work.
 
@@ -371,7 +372,8 @@ hostgraph trace -- ./deploy.sh
 
 **(next release)** For a change that may lock you out. `hostgraph try` is a
 session with a deadline: confirm from a new SSH login in time, or everything
-goes back by itself. This is a real run on Ubuntu 26.04, over SSH; the
+goes back by itself. It needs 64 MiB free the first time (a reserve for a full
+disk) and refuses without. This is a real run on Ubuntu 26.04, over SSH; the
 mistake is the missing rule for SSH:
 
 ```console

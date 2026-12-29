@@ -683,6 +683,7 @@ test/
   goal/moved-database.sh  # a PostgreSQL moved to another disk in a session keeps its rows when the
                         #   session is rolled back; on a test machine, as root
   boot/split.sh         # the boot split across real reboots (test sshd socket, firewall unit), manual
+  boot/disk.sh          # an armed `try` at a boot with a read-only disk, or with `/` full, manual
   boot/bootheal.sh      # test/e2e/bootheal.sh at a real boot (ufw, allow 22/tcp kept), manual
   crash/workload.py     # the crash test's tree and session workload
   bench/apt-install.sh  # overhead benchmark (changes the host; test machines only)
@@ -726,6 +727,7 @@ docs/
                         #   --to and chains, rollback.sh, failpoints, limits
   phases/               # one task file per phase
   releases/             # release notes collected during a phase (vX.Y.Z.md)
+  later.md              # decided for after v0.2.0, with the measurements
   notes.md              # durable findings: machines, kernel quirks, measurements, gaps
 ```
 
@@ -911,6 +913,7 @@ they would test Docker rather than Hostgraph.
      test sshd for the `ssh` health check (`$TN_TRY` in trynet.sh).
    - **Reboot tests** (manual, crash or reboot the machine; one-shot,
      recoverable by a power cycle): `test/crash/reboot-units.sh`,
+     `test/boot/disk.sh` (a disk that is read-only, or `/` full, at boot),
      `test/boot/split.sh` (the boot split: a test sshd's socket moved,
      a session's firewall unit, a mask, a netplan file; the ssh reload
      under socket activation; the early part cut short or killed; a

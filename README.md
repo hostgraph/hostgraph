@@ -95,6 +95,7 @@ Two faults of v0.1.0-alpha.1, fixed in the source and in the next release:
 - Kernel modules, mounts and tc qdiscs, for now
 - Network state and sysctl go back only in the boot the session ran in
 - Only x86_64, Debian and Ubuntu, and root sessions
+- 64 MiB of disk stay reserved in `/var/lib/hostgraph`, so that a rollback also works on a full disk
 
 Full list: [docs/rollback.md in Limits](docs/rollback.md#limits).
 
