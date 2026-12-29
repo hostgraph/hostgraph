@@ -752,7 +752,7 @@ const EndJudge = struct {
         if (!all.has_final) {
             if (ending) {
                 const e = f.e orelse blk: {
-                    const e = endOf(a, all, clk, j.judged_before);
+                    const e = endOf(a, all, clk, j.judged_before, !j.unattended);
                     try endstate.lineE(&lines, a, e);
                     // Durable before anything is judged by it, and what
                     // stands (another run may have been first).
@@ -923,15 +923,24 @@ fn lateFinal(f: Value, own_ns: i64, window_ns: i64) bool {
 }
 
 /// E for a session without `final` events that has none recorded: a later
-/// boot, its start; else the session's last event.
-fn endOf(a: std.mem.Allocator, m: *const model.Model, clk: endstate.Clock, judged_before: bool) sessend.Rec {
+/// boot, its start; else the session's last event. By hand also that when
+/// boots between are not excluded: what was changed in them is a conflict.
+fn endOf(a: std.mem.Allocator, m: *const model.Model, clk: endstate.Clock, judged_before: bool, by_hand: bool) sessend.Rec {
     const sboot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
     const later = sboot.len > 0 and clk.boot.len > 0 and !std.mem.eql(u8, sboot, clk.boot);
-    if (later and !judged_before) return endNow(a, .boot);
+    if (later and !judged_before and (!by_hand or bootBefore(a, sboot))) return endNow(a, .boot);
     const rt = @max(1, (vmodel.parseTsMs(m.last_ts) orelse 0) * 1_000_000);
     // The last event on this boot's BOOTTIME, so a clock step from now on
     // is seen; in a later boot it has none.
     return .{ .case = .last_event, .rt_ns = rt, .bt_ns = if (later) 0 else @max(0, rt - (clk.rt - clk.bt)), .boot = if (later) sboot else clk.boot };
+}
+
+/// Whether the journal says that `boot` was the boot before this one.
+fn bootBefore(a: std.mem.Allocator, boot: []const u8) bool {
+    var ob: [4096]u8 = undefined;
+    const r = nettools.run(a, "journalctl", &.{ "-b", "-1", "-n", "1", "-o", "export", "--output-fields=_BOOT_ID", "--no-pager" }, &ob, false) catch return false;
+    const id = std.mem.replaceOwned(u8, a, boot, "-", "") catch return false;
+    return r.status == 0 and std.mem.indexOf(u8, r.out, std.fmt.allocPrint(a, "\n_BOOT_ID={s}\n", .{id}) catch return false) != null;
 }
 
 /// The directory times an alpha.1 rollback decided before its first change

@@ -1714,6 +1714,15 @@ ns_stat() {
 	_ns_s=$(($1 / 1000000000)) _ns_n=$(($1 % 1000000000))
 	printf '%s.%09d +0000' "$(date -u -d "@$_ns_s" '+%Y-%m-%d %H:%M:%S')" "$_ns_n"
 }
+# boot_before: unattended, or the journal says that the session's boot was
+# the one before this one. Else E is the session's last event: what was
+# changed in the boots between is a conflict.
+boot_before() {
+	[ "$UNATT$AT_BOOT" = 00 ] || return 0
+	journalctl -b -1 -n 1 -o export --output-fields=_BOOT_ID --no-pager 2>/dev/null |
+		grep -aqx "_BOOT_ID=$(printf %s "$S_BOOT" | tr -d -)"
+}
+
 judged_before() {
 	(set +f && grep -lE "\"rolls_back\": ?\"$TX\"" "$ETX"/../*/meta.json 2>/dev/null) | while IFS= read -r _jb_m; do
 		grep -Eq '"planned": ?false' "$_jb_m" || echo y
@@ -1757,7 +1766,7 @@ session_end() {
 		[ $HAVE_NS = 1 ] || return 0
 		if [ $SS_DONE != 0 ]; then
 			ES_E="stopped|$SE_NOW|$SE_BT|$_m_boot"
-		elif [ "$BOOT_CHANGED" = 1 ] && [ -n "$_m_boot" ] && ! judged_before; then
+		elif [ "$BOOT_CHANGED" = 1 ] && [ -n "$_m_boot" ] && ! judged_before && boot_before; then
 			ES_E="boot|$SE_OFF|0|$_m_boot"
 		elif [ "$BOOT_CHANGED" = 1 ]; then
 			ES_E="last_event|$LAST_NS|0|$S_BOOT"

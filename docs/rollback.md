@@ -447,9 +447,12 @@ prove it (`src/rollback/sessend.zig`). In order:
    a watcher took them while processes of the session still ran
    (`docs/try.md` -> The supervisor killed).
 3. **`boot`**: the session's boot is over (its boot id differs): the
-   start of the first later boot in which a rollback ran.
+   start of the first later boot in which a rollback ran. By hand only if
+   that boot is the one right after the session's: the journal is asked for
+   the boot before this one (`journalctl -b -1`, its boot id).
 4. **`last_event`**: none of these: the session's last event (a crashed
-   session in its own boot with nothing left running).
+   session in its own boot with nothing left running; by hand also one
+   with other boots between, or when the journal gives no answer).
 
 `rollback.sh` establishes E in the same order, also run by hand: it
 stops what the session left running first.
@@ -648,13 +651,19 @@ Limits).
   named, nothing changed): it cannot tell what they hold open
   (`rb-unkillable`). An unattended rollback then kills the supervisor after its 30 s
   as before, the session judged by its last event.
-- **A boot in which no rollback ran** between the session's boot and the
-  first rollback's counts as the session's in case 3: what changed in it
-  is before E. At boot (`hostgraph-recover.service`) that boot is the
-  next one; a person's first rollback of a crashed session days later
-  takes the boots between as the session's. The dry run and the report
-  list it: "counted as the session's (...): PATHS" (the objects a step
-  compares; directories whose times go back are not among them).
+- **Boots in which no rollback ran**, between the session's boot and the
+  first rollback's. By hand they are not the session's (case 4): what
+  somebody changed since the session's last event is a conflict (exit 3),
+  which `--force` takes; so is a last write of the session itself that came
+  after its last event. The cost: after a crash within minutes of the boot
+  the session's boot may be missing in the journal, and then a person is
+  asked about such a change although no boot was between; nothing is
+  overwritten. Unattended (the boot units, the watcher) the first rollback
+  runs in the next boot, and case 3 holds without asking the journal. What
+  case 3 counts as the session's is listed by the dry run and the report:
+  "counted as the session's (...): PATHS" (the objects a step compares;
+  directories whose times go back are not among them). Scenario:
+  `rb-boots-between`.
 - **Clock steps.** File times come from CLOCK_REALTIME, which a person
   or NTP can step; E is recorded with its CLOCK_BOOTTIME and boot id.
   Within E's boot, a step back since E (REALTIME - BOOTTIME smaller) moves
