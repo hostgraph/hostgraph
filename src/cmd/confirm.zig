@@ -637,6 +637,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
         .absent => return notArmed(a, .{ .tx = txid }),
         .err => |e| return refuse("cannot read the marker {s}/{s} ({s}); nothing was confirmed", .{ arm.ARMED_DIR, txid, e }),
     };
+    sys.state_dir = m.state_dir;
     const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, m.tx }) catch return EXIT_ERROR;
     if (armingLive(a, txdir)) return refuse("{s} is still arming (its watcher is starting; its command has not run): confirm once it runs", .{short});
     const ld = watch.load(a, m, txdir);

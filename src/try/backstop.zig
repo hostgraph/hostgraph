@@ -84,6 +84,7 @@ pub fn main(gpa: std.mem.Allocator) u8 {
         }
         if (systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) continue;
         const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, m.tx }) catch continue;
+        sys.state_dir = m.state_dir;
         const ld = watch.load(a, m, txdir);
         const st = ld.st;
         const decided: ?decision.Decision = switch (decision.follow(a, txdir)) {

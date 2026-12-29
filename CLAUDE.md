@@ -208,6 +208,8 @@ reads events. Never add a feature that bypasses the event log.
 /var/lib/hostgraph/pending/<rollback txid>   # marker of a running rollback, whatever --state-dir is;
                                              # resumed by `hostgraph recover` / hostgraph-recover.service
 <state dir>/rollback.lock                     # one rollback at a time per state dir
+<state dir>/reserve                           # 64 MiB, made when a session starts: room for our own records on a
+                                              #   full disk, 4 MiB at a time (docs/rollback.md -> The reserve)
 ```
 
 Formats: `docs/events.md` (log, meta.json, rollback transactions,
@@ -280,6 +282,9 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    `docs/events.md` → When the supervisor cannot look).
    Record-only paths are not saved by design; their events say so
    (`record_only`).
+   A rollback that cannot copy what it overwrites or removes goes on and
+   names the file; by hand, over somebody else's later change, the step
+   fails instead for lack of room.
 4. **Rollback must not depend on Hostgraph working.** Plain files, documented
    formats, and (from phase 2) a generated `rollback.sh` a human can read and run
    (POSIX sh, coreutils, sed, grep, util-linux's `flock`).
@@ -652,7 +657,9 @@ test/
   e2e/hgpty.py          # drive interactive sessions through a pty (begin-* scenarios)
   e2e/goal-2a.py        # the phase 2a Goal end to end with the default state dir (transcript)
   e2e/procleft.py       # processes a scenario left running (+ .ignore): fails it by name
-  e2e/laterboot.py      # run a command in a boot that began at uptime N (time namespace, another boot id)
+  e2e/laterboot.py      # run a command in a boot that began at uptime N (time namespace, another boot id,
+                        #   a journal that names the boot before it)
+  e2e/fulldisk.sh       # helpers of the rb-full-disk* scenarios (small loop filesystems)
   e2e/fingerprint.sh    # host state fingerprint for leak detection (+ .ignore)
   e2e/bootheal.sh       # a host firewall test's safety net at the next boot (/etc/ufw back, before ufw)
   e2e/fusefs.py         # a small FUSE filesystem run as a normal user, no libfuse (look-fuse)

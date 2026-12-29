@@ -1,0 +1,70 @@
+# A full disk under the state directory (docs/rollback.md -> The reserve):
+# Hostgraph's own records take their room from STATE_DIR/reserve, 64 MiB made
+# when a session starts. Loop filesystems of the scenario's own.
+#   after    0 bytes free after the session: by hand, unattended, rollback.sh:
+#            exit 0, all as before, also a file on the full disk itself
+#   session  the session fills the disk, then makes 1500 files: all in the log,
+#            exit 0, nothing left; the file that filled it, not copied, is named
+#   rm       the session fills the disk and frees it again with rm
+#   start    no room for the reserve: `try` refuses and runs nothing, trace
+#            says it and goes on
+#   size     a file over the size limit is removed, and named
+#   force    --force over somebody else's change without room for its copy:
+#            the step fails, their file stays; with room it goes
+# A program that keeps filling the disk, and a quota: rb-full-disk-writer.
+# rollback.sh keeps no copies and has no name to say (docs/rollback.md).
+source "$E2E/lib.sh"
+setup rb-full-disk
+command -v mkfs.ext4 > /dev/null || skip "no mkfs.ext4"
+source "$E2E/fulldisk.sh"
+for how in hand unattended sh; do
+    up ext4 160
+    session "after, $how" "$CH; echo changed > $M/x"
+    [ "$(stat -c '%a %s' "$STATE/reserve" 2> /dev/null)" = "600 67108864" ] || bad "after, $how: no reserve of 64 MiB, mode 600"
+    fill
+    roll $how; back "after, $how"
+    echo "after, $how: exit $rc"
+
+    up ext4 160
+    session "session, $how" "$CH; cat /dev/zero > $M/fill1; $(many 1500)"
+    [ $rc = 0 ] || bad "session, $how: a change was refused on the full disk (exit $rc)"
+    in_log "session, $how" 1500
+    roll $how; back "session, $how"
+    [ ! -e "$M/fill1" ] || bad "session, $how: the file that filled the disk is left"
+    [ $how = sh ] || grep -qF "no copy of $M/fill1 was made (" "$S/out" || bad "session, $how: a file removed without a copy is not named"
+    echo "session, $how: exit $rc"
+done
+
+up ext4 160
+session rm "echo changed > $E/f1; cat /dev/zero > $M/fill1; echo changed > $E/f2; rm $M/fill1"
+[ $rc = 0 ] && [ ! -e "$M/fill1" ] || bad "rm: the session could not free the disk (exit $rc)"
+roll hand; back rm
+echo "rm: exit $rc"
+
+up ext4 40
+rc=0; "$HG_BIN" try --confirm 1m --checks none --state-dir "$STATE" -- sh -c "echo ran > $E/f1" > "$S/out" 2>&1 || rc=$?
+sed 's/^/start: /' "$S/out"
+[ $rc = 2 ] && [ "$(cat "$E/f1")" = "orig 1" ] || bad "start: try without room: exit $rc, want 2 and nothing run"
+grep -q "no room for $STATE/reserve, 64 MiB" "$S/out" || bad "start: try does not name what it needs"
+session start "echo changed > $E/f1"
+[ $rc = 0 ] && grep -q "no room for $STATE/reserve, 64 MiB" "$S/session.out" || bad "start: trace without room: exit $rc, or not said"
+[ "$(stat -c %s "$STATE/reserve" 2> /dev/null)" = 0 ] || bad "start: a part of the reserve is left on a disk without room"
+roll hand; back start
+
+up ext4 160
+session size "truncate -s 300M $M/fill1"
+roll hand; back size
+grep -F "no copy of $M/fill1 was made (" "$S/out" || bad "size: a file over the limit is not named"
+
+up ext4 160
+head -c 9000000 /dev/urandom > "$E/f1"
+session force "echo changed > $E/f1"
+head -c 9000000 /dev/urandom > "$E/f1"; THEIRS=$(sha "$E/f1")
+fill
+roll hand --force
+grep -F "$E/f1" "$S/out" || true
+[ $rc = 1 ] && [ "$(sha "$E/f1")" = "$THEIRS" ] || bad "force: exit $rc, want 1 and their file kept"
+rm "$M/fill1" "$M/fill2"
+roll hand --force; back "force, with room"
+[ ! -e "$S/bad" ] || die "see BAD"
+echo "rb-full-disk ok"

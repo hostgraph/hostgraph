@@ -549,6 +549,8 @@ pub const Run = struct {
     /// (`ext_why`), or failed (`ext_fail`).
     fn stageExt(r: *Run) Error!void {
         r.ext_staged = true;
+        sys.records = false; // no fixed size
+        defer sys.records = true;
         const a = r.a;
         const dirz = try std.fmt.allocPrintSentinel(a, "{s}/members", .{r.txdir}, 0);
         var debs_seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -1870,6 +1872,8 @@ pub const Run = struct {
     fn attempt(r: *Run, it: *Batch.Item) Error!void {
         const s = r.p.steps[it.i];
         r.cleared_ia = false;
+        sys.records = r.phase == .log; // restored files: no fixed size
+        defer sys.records = true;
         r.act(it.i, s, it.v) catch |e| switch (e) {
             error.BlobCorrupt, error.BlobMissing, error.BlobUnread, error.TimesRefused, error.ExtInPlace => {
                 it.out = .skipped;
@@ -1891,6 +1895,12 @@ pub const Run = struct {
             else => return e,
         };
         if (r.cleared_ia) it.cleared_ia = true;
+        // By hand (--force) somebody else's version goes only with a copy.
+        const nc = r.log.?.no_copy.getLastOrNull() orelse return;
+        if (r.phase == .log and r.mode == .force and it.v == .conflict and nc.step == it.i and (std.mem.endsWith(u8, nc.why, "errno 28") or std.mem.endsWith(u8, nc.why, "errno 122"))) {
+            it.out = .failed;
+            it.why = "changed after the session, and no room for a copy of it: make room, then run it again";
+        }
     }
 
     /// Run a batch with its write-ahead batched (invariant 1 kept: every
@@ -3001,6 +3011,8 @@ pub const Log = struct {
     changed: bool = false,
     /// A boot part: its `rb_done` says so (cmd/rollback.zig loggedSteps).
     at_boot: bool = false,
+    /// What a step takes away or overwrites without a copy.
+    no_copy: std.ArrayList(struct { path: []const u8, why: []const u8, step: usize }) = .empty,
     ctx: ?*anyopaque = null,
 
     pub const Kept = struct { path: []const u8, key: [2]u64, atime: event.Time, mtime: event.Time };
@@ -3210,6 +3222,7 @@ pub const Log = struct {
             if (unc) |why| {
                 var u = l.base(.uncaptured, path, i, s);
                 u.for_op = op;
+                if (op == .unlink or op == .write or op == .truncate) try l.no_copy.append(l.a, .{ .path = try l.a.dupe(u8, path), .why = try l.a.dupe(u8, why), .step = i });
                 u.reason = why;
                 u.id = e.id;
                 u.before = e.before;
@@ -3241,6 +3254,7 @@ pub const Log = struct {
         if (unc) |why| {
             var u = l.base(.uncaptured, to, i, s);
             u.for_op = .rename;
+            try l.no_copy.append(l.a, .{ .path = try l.a.dupe(u8, to), .why = try l.a.dupe(u8, why), .step = i });
             u.reason = why;
             u.id = e.to_id;
             // Its metadata, as for any first touch: a rollback of this

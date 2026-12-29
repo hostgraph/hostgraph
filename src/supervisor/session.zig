@@ -562,11 +562,18 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     };
 
     var tx = Tx{};
+    sys.state_dir = opts.state_dir;
     // Hidden until its first meta.json (a `try`'s says `arming`).
     tx.createStaged(opts.state_dir) catch {
         sys.stderrPrint("hostgraph: cannot create transaction directory under {s} (errno {d})\n", .{ opts.state_dir, sys.last_errno });
         return EXIT_INTERNAL;
     };
+
+    if (!sys.makeReserve()) {
+        const tr = opts.try_ != null;
+        sys.stderrPrint("hostgraph: {s}no room for {s}/reserve, 64 MiB for hostgraph's own records when the disk is full (errno {d}){s}\n", .{ if (tr) "try: " else "", opts.state_dir, sys.last_errno, if (tr) "; nothing was run" else ": going on without; make room, or a full disk may prevent the rollback" });
+        if (tr) return 2;
+    }
 
     // Canonical state dir, as the session will see it in resolved paths.
     var canon_buf: [4096]u8 = undefined;

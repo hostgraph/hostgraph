@@ -74,6 +74,9 @@ pub const Store = struct {
 
     pub fn save(s: *Store, opath_fd: sys.fd_t, size_hint: u64) Result {
         s.look = null;
+        const was = sys.records;
+        sys.records = false; // no fixed size
+        defer sys.records = was;
         if (size_hint > s.max_copy_size) return s.reason("size {d} exceeds --max-copy-size {d}", .{ size_hint, s.max_copy_size });
 
         var pbuf: [64]u8 = undefined;

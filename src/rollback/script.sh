@@ -3453,6 +3453,8 @@ main() {
 	say "$_m_w $SHORT ($TITLE)$TO_SHOW: $_m_na action$(plural "$_m_na")$_m_ng, by rollback.sh"
 	tool_notes
 	left
+	# The lock, its temp files and end_state need the room (docs/rollback.md).
+	[ $DRY = 1 ] || [ ! -s "$ETX/../../reserve" ] || : > "$ETX/../../reserve"
 	state_lock
 	es_read
 	record_lost

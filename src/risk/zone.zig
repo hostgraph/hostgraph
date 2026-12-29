@@ -284,6 +284,8 @@ fn line(w: *Walker, path: []const u8, id: event.Id, b: *const event.Before, off:
 /// (`riskfd`: that directory). Writes `<n>.tar`, `<n>.manifest.jsonl`
 /// and, last, `<n>.done`: one JSON line, the summary or the error.
 pub fn precopy(a: std.mem.Allocator, riskfd: sys.fd_t, n: usize, zone: []const u8, state_dir: []const u8) void {
+    sys.records = false; // no fixed size
+    defer sys.records = true;
     const t0 = sys.clockMonotonic();
     var nb: [64]u8 = undefined;
     var w: Walker = undefined;

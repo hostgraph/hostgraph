@@ -208,6 +208,11 @@ has run, nothing is decided). With its supervisor gone it is `crashed`:
 the boot rolls it back as any armed `try` (an empty session).
 `try-no-watcher` leg 2.
 
+**Room for the records.** Before anything runs, `try` makes
+`<state dir>/reserve` (64 MiB, kept from then on; `docs/rollback.md` -> The
+reserve), so that its rollback also works on a full disk. Without room for it:
+exit 2, nothing was run, the message names the file and its size.
+
 ## The decision: confirmed, expired, requested or check_failed
 
 Exactly one of `confirm`, the deadline, a person's rollback and the

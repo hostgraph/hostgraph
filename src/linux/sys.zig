@@ -64,6 +64,7 @@ pub const ELOOP = 40;
 pub const ENODATA = 61;
 pub const EWOULDBLOCK = EAGAIN;
 pub const EOPNOTSUPP = 95;
+pub const EDQUOT = 122;
 
 // ---------------------------------------------------------------- open flags
 pub const O_RDONLY: u32 = 0o0;
@@ -312,7 +313,7 @@ pub fn shellStatus(info: *const SigInfo) u8 {
 
 // ---------------------------------------------------------------- files
 pub fn openat(dirfd: fd_t, path: [*:0]const u8, flags: u32, mode: u32) Error!fd_t {
-    return @intCast(try check(linux.syscall4(.openat, @bitCast(@as(isize, dirfd)), @intFromPtr(path), flags, mode)));
+    while (true) return @intCast(check(linux.syscall4(.openat, @bitCast(@as(isize, dirfd)), @intFromPtr(path), flags, mode)) catch |e| if (room(-1)) continue else return e);
 }
 
 pub fn open(path: [*:0]const u8, flags: u32, mode: u32) Error!fd_t {
@@ -345,7 +346,63 @@ pub fn write(fd: fd_t, buf: []const u8) Error!usize {
 
 pub fn writeAll(fd: fd_t, buf: []const u8) Error!void {
     var off: usize = 0;
-    while (off < buf.len) off += try write(fd, buf[off..]);
+    while (off < buf.len) off += write(fd, buf[off..]) catch |e| if (fd > 2 and room(fd)) continue else return e;
+}
+
+/// The state dir this command works in. Its `reserve`, 64 MiB made at a
+/// session's start, is for Hostgraph's own records: on a full disk a
+/// session is still recorded, and can be rolled back. Every record has it:
+/// `writeAll`, `openat`, `mkdirat` and `renameat` try again while `room`
+/// finds some (docs/rollback.md -> The reserve).
+pub var state_dir: []const u8 = "";
+/// False while this thread writes what has no fixed size (copies of
+/// originals, restored files, packages): not from the reserve.
+pub threadlocal var records: bool = true;
+const RESERVE: u64 = 64 << 20;
+const SLICE: u64 = 4 << 20;
+
+fn openReserve(flags: u32) Error!fd_t {
+    var b: [4096]u8 = undefined;
+    if (state_dir.len == 0) return error.Sys;
+    return open(bufPrintZ(&b, "{s}/reserve", .{state_dir}), O_RDWR | O_NOFOLLOW | O_CLOEXEC | flags, 0o600);
+}
+
+/// After a call that failed: 4 MiB cut off the reserve, if it failed for
+/// lack of room and there are any. For a log (`fd`, O_APPEND) they are
+/// taken at once, before whoever fills the disk has them; a log always may.
+fn room(fd: fd_t) bool {
+    const e = last_errno;
+    if (e != ENOSPC and e != EDQUOT) return false;
+    defer last_errno = e;
+    const log = fd >= 0 and (fcntl(fd, F_GETFL, 0) catch 0) & O_APPEND != 0;
+    if (!records and !log) return false;
+    const r = openReserve(0) catch return false;
+    defer close(r);
+    var st: Statx = undefined;
+    fstatx(r, &st) catch return false;
+    if (st.size == 0) return false;
+    ftruncate(r, st.size -| SLICE) catch return false;
+    const KEEP_SIZE = 1;
+    if (log) fallocate(fd, KEEP_SIZE, lseek(fd, 0, 2) catch 0, SLICE) catch {};
+    return true;
+}
+
+/// The reserve, whole again; false: no room for it (`last_errno`), what was
+/// there stays.
+pub fn makeReserve() bool {
+    records = false;
+    defer records = true;
+    const r = openReserve(O_CREAT) catch return false;
+    defer close(r);
+    var st: Statx = undefined;
+    fstatx(r, &st) catch return false;
+    if (st.blocks * 512 >= RESERVE) return true;
+    const zeros: [1 << 16]u8 = @splat(0);
+    const full = if (fallocate(r, 0, 0, RESERVE)) |_| true else |_| last_errno == EOPNOTSUPP and for (0..RESERVE / zeros.len) |_| {
+        writeAll(r, &zeros) catch break false;
+    } else true;
+    if (!full) ftruncate(r, st.size) catch {};
+    return full and if (fsync(r)) |_| true else |_| false;
 }
 
 pub fn pread(fd: fd_t, buf: []u8, off: u64) Error!usize {
@@ -401,7 +458,7 @@ pub fn readlinkat(dirfd: fd_t, path: [*:0]const u8, buf: []u8) Error![]u8 {
 }
 
 pub fn mkdirat(dirfd: fd_t, path: [*:0]const u8, mode: u32) Error!void {
-    _ = try check(linux.syscall3(.mkdirat, @bitCast(@as(isize, dirfd)), @intFromPtr(path), mode));
+    while (true) return if (check(linux.syscall3(.mkdirat, @bitCast(@as(isize, dirfd)), @intFromPtr(path), mode))) |_| {} else |e| if (room(-1)) continue else e;
 }
 
 pub fn unlinkat(dirfd: fd_t, path: [*:0]const u8, flags: u32) Error!void {
@@ -409,7 +466,7 @@ pub fn unlinkat(dirfd: fd_t, path: [*:0]const u8, flags: u32) Error!void {
 }
 
 pub fn renameat(olddir: fd_t, old: [*:0]const u8, newdir: fd_t, new: [*:0]const u8) Error!void {
-    _ = try check(linux.syscall5(.renameat2, @bitCast(@as(isize, olddir)), @intFromPtr(old), @bitCast(@as(isize, newdir)), @intFromPtr(new), 0));
+    while (true) return renameat2(olddir, old, newdir, new, 0) catch |e| if (room(-1)) continue else e;
 }
 
 pub fn renameat2(olddir: fd_t, old: [*:0]const u8, newdir: fd_t, new: [*:0]const u8, flags: u32) Error!void {
@@ -540,6 +597,10 @@ pub fn clone3(args: *CloneArgs) Error!i32 {
 
 pub fn fork() Error!i32 {
     return @intCast(try check(linux.syscall0(.fork)));
+}
+
+pub fn fallocate(fd: fd_t, mode: u32, off: u64, len: u64) Error!void {
+    _ = try check(linux.syscall4(.fallocate, @bitCast(@as(isize, fd)), mode, off, len));
 }
 
 pub fn ftruncate(fd: fd_t, len: u64) Error!void {
@@ -1077,4 +1138,28 @@ pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
     const s = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
     // Ignore errors: stderr may be a hung-up terminal after a lost SSH session.
     _ = write(2, s) catch {};
+}
+
+test "the reserve: 4 MiB for a record without room, until it is empty" {
+    const t = std.testing;
+    var nb: [64]u8 = undefined;
+    state_dir = bufPrintZ(&nb, "/tmp/hg-reserve-{d}", .{getpid()});
+    defer state_dir = "";
+    last_errno = ENOSPC;
+    try t.expect(!room(-1)); // none there
+    try mkdirat(AT_FDCWD, @ptrCast(state_dir.ptr), 0o700);
+    defer unlinkat(AT_FDCWD, @ptrCast(state_dir.ptr), AT_REMOVEDIR) catch {};
+    const r = try openReserve(O_CREAT);
+    defer close(r);
+    var pb: [80]u8 = undefined;
+    defer unlinkat(AT_FDCWD, bufPrintZ(&pb, "{s}/reserve", .{state_dir}), 0) catch {};
+    try ftruncate(r, 2 * SLICE + 1);
+    last_errno = EACCES;
+    try t.expect(!room(-1));
+    last_errno = ENOSPC;
+    records = false;
+    try t.expect(!room(-1));
+    records = true;
+    for ([_]bool{ true, true, true, false }) |x| try t.expectEqual(x, room(-1));
+    try t.expectEqual(@as(u16, ENOSPC), last_errno);
 }

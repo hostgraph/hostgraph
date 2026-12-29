@@ -1804,6 +1804,7 @@ fn changedSomething(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8
 
 fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u8) u8 {
     var o = o_in;
+    sys.state_dir = o.state_dir;
     defer o.ran.?.unattended = o.unattended;
     var arena = BigArena.init(gpa);
     defer arena.deinit();
@@ -3959,6 +3960,8 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     var ln_txt: std.ArrayList(u8) = .empty;
     planmod.linkNotes(&ln_txt, a, link_notes) catch {};
     out(ln_txt.items);
+    for (lg.no_copy.items) |x| if (r.status[x.step].tag == .ran or r.status[x.step].tag == .forced)
+        out(std.fmt.allocPrint(a, "no copy of {s} was made ({s}): a rollback of this rollback cannot bring it back\n", .{ x.path, x.why }) catch "");
     for (mism.items) |x| out(std.fmt.allocPrint(a, "verify: {s}: {s}\n", .{ x.path, x.why }) catch "");
     out(pkg_txt.items);
     out(net_txt.items);
@@ -4755,6 +4758,8 @@ fn readFd(a: std.mem.Allocator, fd: sys.fd_t, size: u64) ![]u8 {
 }
 
 fn writeCopy(bytes: []const u8) !void {
+    sys.records = false; // no fixed size
+    defer sys.records = true;
     // /var/lib/hostgraph as the marker and the default state dir make it
     // (0700); only bin/ is 0755.
     txmod.mkdirP("/var/lib/hostgraph", 0o700) catch return error.Sys;
@@ -5023,6 +5028,7 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         // Nothing is decided without the state dir's rollback lock: a
         // rollback that holds it is alive (also one started at boot, or
         // by hand while recover runs), and its marker must stay.
+        sys.state_dir = state_dir.?;
         const lockfd = switch (tryLock(a, state_dir.?)) {
             .held => |fd| fd,
             .busy => {

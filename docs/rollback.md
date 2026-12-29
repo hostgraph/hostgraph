@@ -1480,6 +1480,16 @@ batch that acted (what they did may not be durable; a rerun finds it done
 or does it). A rollback **stops** only when it cannot record what it does:
 its log cannot be written, or the state directory's filesystem not synced.
 
+**A copy that cannot be made** (no room, or the file is over
+`--max-copy-size`) does not stop a step: a session that filled the disk with
+its own files could never be rolled back otherwise. The report names every
+file that was overwritten or removed without one ("no copy of PATH was made
+(WHY): a rollback of this rollback cannot bring it back"), the log has an
+`uncaptured` event, the exit code is unchanged. One exception: by hand, with
+`--force`, over somebody else's later change, without room for the copy: that
+step fails (exit 1), their version stays, and the step runs once there is
+room.
+
 **A step an earlier run did is not done again** (`rb_done`): what differs
 from it now is somebody's later change, and it is left, also with `--force`
 and unattended, and named by the verification. At boot the steps a *boot
@@ -2132,6 +2142,38 @@ whether a change was outside the tree), checked against the live value
 before each write; conflicts count in its first pass, the writes come in
 the same order. It does not read the `net.*` keys again at its end. A `--to` run of `rollback.sh` leaves no record (Chains):
 after it, a full `rollback.sh` sees its values as conflicts.
+
+## The reserve
+
+A full disk is a reason to roll back, and must not be what stops it.
+`<state dir>/reserve` (64 MiB, mode 0600) is room for Hostgraph's own records:
+when a write of theirs gets ENOSPC or EDQUOT, 4 MiB are cut off the file's end
+and the write is tried again, until the file is empty (`room` in
+`src/linux/sys.zig`, the one place, below every write, open, `mkdir` and rename
+of ours). For the event log the slice is taken at once (`fallocate`), before
+whoever fills the disk takes it.
+
+- **What uses it**: every record of a session, a rollback, the watcher,
+  `confirm` and `recover`: the event log (also during the session, or every
+  later change would fail, the `rm` that frees the disk included), `end_state`,
+  `meta.json`, snapshots, the generated scripts, markers, the decision,
+  `needs_person`.
+- **What does not**, because it has no fixed size: copies of originals
+  (`undo/`; one that does not fit is `uncaptured`, and named), the files a
+  rollback puts back (that step fails), kept `.debs` and their members, the
+  risk zone's pre-copy, the boot units' copy of the binary.
+- **Made when a session starts**, if the file has less than 64 MiB allocated;
+  never after a rollback. No room for it: `try` refuses (exit 2, nothing run)
+  and names the space it needs; `trace` and `begin` say so and go on.
+- **`rollback.sh`** has no retry: it empties the reserve before it takes the
+  state dir's lock (xfs cannot create the lock's file on a full disk), not with
+  `--dry-run`. It writes little of its own, but its temp files need room.
+- With another `--state-dir`, a record on another filesystem (a marker in
+  `/var/lib/hostgraph`, a unit in `/etc`) uses slices that do not help it.
+- btrfs gives freed space back only with its next commit: with a program that
+  keeps filling the disk, a part of the reserve is lost to it.
+
+Scenario: `rb-full-disk`.
 
 ## Network
 

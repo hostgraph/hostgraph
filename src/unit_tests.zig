@@ -28,6 +28,7 @@ test {
     _ = @import("capture/pathutil.zig");
     _ = @import("landlock.zig");
     _ = @import("pathclass.zig");
+    _ = @import("linux/sys.zig");
     _ = @import("own.zig");
     _ = @import("pending.zig");
     _ = @import("userinfo.zig");

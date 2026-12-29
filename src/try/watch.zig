@@ -985,6 +985,7 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
     const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, m.tx }) catch return 1;
     const ld = load(a, m, txdir);
     const recs = ld.recs;
+    sys.state_dir = m.state_dir;
     var w: W = .{ .a = a, .txid = m.tx, .txdir = txdir, .state_dir = m.state_dir, .st = ld.st, .m = m };
     if (m.from != .marker) sys.stderrPrint("hostgraph: watcher: {s}/{s} cannot be read; {s}\n", .{ arm.ARMED_DIR, txid, if (m.from == .record) "its `armed` record says the same" else "nor can its record" });
     switch (decision.follow(a, txdir)) {

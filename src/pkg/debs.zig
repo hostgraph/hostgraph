@@ -182,6 +182,8 @@ const Copied = union(enum) { sha: [64]u8, failed, out_of_time };
 /// apt replaces a cached .deb by rename, never in place), else a copy;
 /// the hash by our own read either way, every MiB under the clock.
 fn copyInto(src: [*:0]const u8, dirfd: sys.fd_t, name: [:0]const u8, buf: []u8, clk: *Clock) Copied {
+    sys.records = false; // no fixed size
+    defer sys.records = true;
     const in = sys.open(src, sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return .failed;
     defer sys.close(in);
     var tb: [300]u8 = undefined;
