@@ -5843,7 +5843,10 @@ checks) on all four, 61 passed on each, leak checks clean.
 
 - **A full disk: originals and a rollback's own copies have no share of the
   reserve** (`docs/rollback.md` -> The reserve): 12 to 288 MB measured, no fixed
-  size holds them. A capture that does not fit is `uncaptured`; a copy a rollback
+  size holds them. A capture that does not fit is `uncaptured`, also one of a
+  few bytes: the session's change goes on, the rollback names the file as left,
+  exit 0 (`rb-full-disk`, rm; whether a small file still fits depends on the
+  blocks the filesystem has left: hg-u24 no, hg-sandbox yes). A copy a rollback
   cannot make is named in its report, but not in its `--json` (its log has the
   `uncaptured` event).
 - **The reserve is one per state directory, used up by any record without room**:

@@ -12,11 +12,9 @@ clone has no remote: never add one or push.
 
 - Phases 1 and 2 and parts 3a and 3b as documented (`docs/events.md`,
   `docs/rollback.md`, `docs/path-classes.md`, `docs/try.md`, `docs/guide.md`).
-  Test hooks only in `-Dtest-hooks` builds (`src/testhooks.zig`).
 - **`show` is a summary** on one 24-row screen; `--files` lists every path.
-  `last` is the newest session. **`hostgraph blame PATH`**: `show`'s net change
-  per step for one path, over every transaction (`docs/events.md` -> Derived
-  views; `show-*`, `blame`).
+  `last` is the newest session. **`hostgraph blame PATH`**: the same per step for
+  one path, over every transaction (`docs/events.md` -> Derived views).
 - **"Could not look" is not "is not there"**, in capture (`Call.answer`;
   `look-*`) and in what a rollback reads (`src/own.zig`; `rb-unread`,
   `rb-end-unread`, `try-unread-*`).
@@ -24,7 +22,7 @@ clone has no remote: never add one or push.
   (`docs/rollback.md` -> The session's end). A record counts as on disk only
   after what it describes (`onDisk` in `src/tx/fsmap.zig`; `rb-reset`).
 - A rollback goes on from an incomplete one straight to its target
-  (`rb-incomplete*`).
+  (`rb-incomplete*`), and undoes a change directly in `/` (`rb-root`).
 - **A closed connection ends the session also through sudo**, and nohup holds
   for the session's command too (`try-sudo`, `sighup`, `try-expire`).
 - **The network of a crashed session goes back**; what is not known is a
@@ -50,19 +48,18 @@ clone has no remote: never add one or push.
   `rb-boots-between`).
 - **A rollback names who else changed a chain that it puts back**
   (`docs/rollback.md` -> Network; `rb-net-foreign`).
-- **A change directly in `/` rolls back** (`openParent` in
-  `src/rollback/exec.zig`; `rb-root`).
 - **Verified.** The matrix (184 scenarios on all four targets) and the short crash
   test (153 crashes) ran at 427edb2, none failed, leak checks clean
   (`docs/notes.md`, step 17). `src/` has changed since. At 3629779:
-  51 scenarios on all four targets, none failed or skipped, leak checks clean
-  (list: `docs/phases/phase-3.md` -> Done when (3b)); every command of the guide
-  on hg-deb13; `moved-installed.sh` one commit earlier. The one change of `src/`
-  after it (containers in "not covered", `makesContainer` in
-  `src/rollback/model.zig`): five scenarios on all four, green. The failed step:
-  21 scenarios around it on all four, green, leak checks clean. An armed `try`
-  at a real boot with a disk that is read-only, and with `/` full
-  (`test/boot/disk.sh`, hg-sandbox): both as they should be.
+  51 scenarios on all four, green, leak checks clean (list:
+  `docs/phases/phase-3.md` -> Done when (3b)); every command of the guide on
+  hg-deb13; `moved-installed.sh` one commit earlier. With the
+  present `src/` (failed steps, the reserve, boots between, a changed chain):
+  122 scenarios around them on all four (d185aa5; b0dfca5 corrects two of them
+  and what they left behind). One red, once, on 6.8: `try-weak-shell` (Does not
+  work); one skipped, on 5.15: `landlock`. An armed `try` at a
+  real boot with a disk that is read-only (one commit of `src/` earlier), and
+  with `/` full (`test/boot/disk.sh`, hg-sandbox): both as they should be.
 - **The 3a Goal over a real SSH connection, on all four targets**, with an
   earlier `src/`: expire, confirm, reboot, silent, each OK without its safety
   net; also without IPv6 (`docs/notes.md` -> Step 8).
@@ -96,12 +93,14 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
   is too slow for a distribution upgrade.
 - An armed `try` at boot without a working binary is not rolled back.
 - Kernel modules, mounts, tc qdiscs, containers are not rolled back.
+- `try-weak-shell` may fail with "2: not refused": it starts the next `try` in
+  the 4 ms between the `rolled_back` record and the marker's removal.
 
 ## Half-done
 
 Not run with the present `src/`: the matrix, the crash test (also
 `CRASH_TO=1`, `CRASH_MAXCOPY`), the goal scripts, the
-lockout scripts, the manual reboot tests (`test/boot/`, `test/crash/re*.sh`).
+lockout scripts, the manual reboot tests but `test/boot/disk.sh`.
 Never run: the net healing a real lockout; a power cycle instead of `systemctl
 reboot`; the net firing while a boot rollback runs; `try` through sudo over a
 real SSH connection (only in the namespace).
@@ -122,6 +121,8 @@ worse than before 3b's last steps; anything else goes to Known gaps.
 
 ## Questions
 
+- A boot part does not name a file it overwrote or removed without a copy, only
+  `show` of the rollback does (Known gaps): fix it (8 to 10 lines) or not.
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.
