@@ -370,8 +370,12 @@ fn missingText(pp: *const Prep, txt: *std.ArrayList(u8), indent: []const u8) voi
         if (it.attribution.by != .process and !it.attribution.unexplained) continue;
         if (!said) if (pp.missing) |n| if (n > 0) txt.print(pp.a, "{s}network: the log lacks {d} nf_tables commit{s}: the session's last one, or somebody's since\n", .{ indent, n, if (n == 1) "" else "s" }) catch {};
         said = true;
-        if (!it.attribution.unexplained) continue;
         const who = render.safe(pp.a, std.mem.join(pp.a, ", ", it.attribution.outside) catch "") catch "";
+        if (!it.attribution.unexplained) {
+            // It goes back although somebody else changed it too.
+            if (who.len > 0 and it.verdict != .done and inActions(pp, it)) txt.print(pp.a, "{s}network: {s}: " ++ script.ALSO ++ "\n", .{ indent, labelA(pp.a, it), who }) catch {};
+            continue;
+        }
         txt.print(pp.a, "{s}network: {s}: {s}{s}\n", .{ indent, labelA(pp.a, it), who, if (who.len > 0) " changed it too; the last change may be the session's" else "no commit in the log explains it" }) catch {};
     }
 }
@@ -565,6 +569,7 @@ fn scriptDataE(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     for (p.items, 0..) |it, i| {
         // A conflict here is one because the log lacks a commit: never `e`.
         if (it.verdict == .conflict) gs.list.items[try gs.item(i)].e = "?";
+        if (it.attribution.outside.len > 0 and !it.attribution.unexplained) gs.list.items[try gs.item(i)].also = try render.safe(a, try std.mem.join(a, ", ", it.attribution.outside));
         const why = it.cannot orelse it.blocked orelse continue;
         const g = try gs.item(i);
         if (gs.list.items[g].cannot.len == 0) gs.list.items[g].cannot = why;

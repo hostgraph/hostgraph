@@ -1193,7 +1193,7 @@ stays and the next boot resumes.
 |---|---|---|---|---|
 | Conflicts, in a rollback started without `--skip-conflicts` or `--force` (never an unattended one) | removed | `exit_code=3` | 3 | `hostgraph rollback TX --skip-conflicts` or `--force`, as the conflicts call for |
 | A refusal (the marker or plan not usable, a usage error) | removed | `exit_code=2` | 2 | reads the refusal, `hostgraph rollback TX` |
-| A step that failed (an error, not a skip) in the late part or `rollback.sh --pending`: the rollback is interrupted at it | removed | `exit_code=1` | 1 | reads the error, fixes its cause, `hostgraph rollback TX` |
+| A step that failed (an error, not a skip) in the late part or `rollback.sh --pending`: it is left out with what depends on it, the rest goes back (Batches) | removed | `exit_code=1` | 1 | reads the error, fixes its cause, `hostgraph rollback TX` |
 | It changed something and the session's end is not recorded (a session without `final` events, a rollback started by v0.1.0-alpha.1; The session's end): nothing changed | removed | `exit_code=2` | 2 | finishes it with the version the message names: `rollback TX --dry-run`, then `--force` |
 | The session's end state cannot be written (The session's end): nothing changed | removed | `exit_code=1` | 1 | frees the state dir's disk, `hostgraph rollback TX` |
 | A unit action that failed, in a boot that changed something (the rollback ran to its end) | removed | `reason=failed` | 4 | the same |
@@ -1629,8 +1629,8 @@ session", or "its unit file goes" for an install).
   - **The outcome rule.** A **failed step** blocks the reboot at boot
     (R5): an error the machine returned to the rollback's own calls
     (EIO, ENOSPC, EROFS), the read of the kept `.deb` included. The
-    rollback is interrupted at it (exit 1, `needs_person` `exit_code=1`,
-    the marker removed; the path as the session left it, no temp left)
+    step is left out with what depends on it (Batches; exit 1,
+    `needs_person` `exit_code=1`, the marker removed; the path as the session left it, no temp left)
     and `hostgraph rollback TX` finishes it (`rb-pkg-failed`). **Cannot
     be done** leaves the path as the session left it, is reported (exit
     4) and does not block a reboot: the material is missing or wrong:
@@ -2204,6 +2204,15 @@ leaves it, `--force` puts it back. A table the session created goes as a
 whole, so it is a conflict if anything in it is not as the session left
 it. An interrupted rollback's own half-done work is not a conflict: a
 resumed run takes the objects its earlier run logged as to do.
+
+**Somebody else's rule in a chain the session changed too**, made while the
+session ran, goes with the rollback: the chain goes back to S. That is no
+conflict and does not change the exit code; the dry run and the report say it:
+"network: chain INPUT of ip filter: also changed outside the session, by
+iptables (docker.service): their rules there go too". The name is the
+committing program and, if it could still be asked when its commit arrived,
+the service it ran in. Known for nf_tables (nft and iptables-nft); a legacy
+table's replaces outside the session are not seen. `rb-net-foreign`.
 
 **Actions**, in this order, each logged first (an `exec` event with the
 tool, its arguments and the keys of the objects it puts back in

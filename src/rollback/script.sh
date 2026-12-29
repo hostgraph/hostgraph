@@ -4359,6 +4359,7 @@ net_check() {
 		ng_$_nc_n
 		net_eval
 		eval "NVR_$_nc_n=\$NVR"
+		case $1$NVR$MODE in allrun* | allconflictforce) [ -z "$NG_ALSO" ] || say "  network: $NLB: $NG_ALSO" ;; esac
 		case $NVR in
 		done) _m_done=$((_m_done + 1)) ;;
 		same) [ "$1" = all ] && say "  network: $NLB: put back again (its change is not compared by rollback.sh)" ;;
@@ -4472,6 +4473,7 @@ net_run() {
 			fi
 		elif [ "$NP" = "$NS" ]; then
 			say "network: $NLB: as before the session"
+			[ -z "$NG_ALSO" ] || say "network: $NLB: $NG_ALSO"
 		else
 			say "network: $NLB: not as before the session after the rollback"
 			NET_BAD=1

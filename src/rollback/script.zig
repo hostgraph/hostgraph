@@ -82,7 +82,10 @@ pub const NetGroup = struct {
     cannot: []const u8 = "",
     /// The link group an address or route depends on.
     dep: ?usize = null,
+    /// Who changed it too, outside the session.
+    also: []const u8 = "",
 };
+pub const ALSO = "also changed outside the session, by {s}: their rules there go too";
 
 /// An action of a group: `tool` with `args`, stdin from `input` (written
 /// next to the script as net/NAME-N.txt). `needs`: a tool it needs, else
@@ -535,6 +538,8 @@ const Gen = struct {
             try g.q(x.e);
             try g.w(" NC=");
             try g.q(x.cannot);
+            try g.w(" NG_ALSO=");
+            try g.q(if (x.also.len > 0) try std.fmt.allocPrint(g.a, ALSO, .{x.also}) else "");
             if (x.dep) |d| try g.print(" ND={d}", .{d}) else try g.w(" ND=");
             try g.w("; }\n");
         }

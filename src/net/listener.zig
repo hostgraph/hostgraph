@@ -160,6 +160,7 @@ pub const Listener = struct {
         if (l.pending.count() == 0) return;
         const who = sessionPid(h, pid);
         var cb: [64][]const u8 = undefined;
+        var nb: [300]u8 = undefined;
         var ev = event.Event{
             .seq = 0,
             .ts_sec = 0,
@@ -181,7 +182,7 @@ pub const Listener = struct {
             if (w.from_proc) ev.pid_from = "proc";
         } else {
             ev.outside_pid = pid;
-            ev.outside_name = pname;
+            ev.outside_name = withService(&nb, pid, pname) orelse pname;
         }
         _ = h.emit(ev, false) catch {};
     }
@@ -203,6 +204,16 @@ pub fn generation() ?u32 {
     if (n < 20 or b[4] != NFT_MSG_NEWGEN or b[5] != NFNL_SUBSYS_NFTABLES) return null;
     const v = attr(b[20..n], NFTA_GEN_ID) orelse return null;
     return if (v.len == 4) std.mem.readInt(u32, v[0..4], .big) else null;
+}
+
+/// "iptables (docker.service)": with the service `pid` runs in, if it is
+/// still there to be asked and runs in one.
+fn withService(out: []u8, pid: i32, name: []const u8) ?[]const u8 {
+    var pb: [64]u8 = undefined;
+    var b: [2048]u8 = undefined;
+    const cg = std.mem.trimEnd(u8, sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/cgroup", .{pid}), &b) catch return null, "\n");
+    if (!std.mem.endsWith(u8, cg, ".service")) return null;
+    return std.fmt.bufPrint(out, "{s} ({s})", .{ name, cg[(std.mem.lastIndexOfScalar(u8, cg, '/') orelse return null) + 1 ..] }) catch null;
 }
 
 const Who = struct { tgid: i32, from_proc: bool };
