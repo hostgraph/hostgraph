@@ -5,7 +5,11 @@
 #            exit 0, all as before, also a file on the full disk itself
 #   session  the session fills the disk, then makes 1500 files: all in the log,
 #            exit 0, nothing left; the file that filled it, not copied, is named
-#   rm       the session fills the disk and frees it again with rm
+#   rm       the session fills the disk and frees it again with rm: a file
+#            changed after that is back; one changed while it was full is back
+#            if its original could be copied (originals take nothing from the
+#            reserve, and ext4 may have a block left), else it is `uncaptured`
+#            and the rollback names it
 #   start    no room for the reserve: `try` refuses and runs nothing, trace
 #            says it and goes on
 #   size     a file over the size limit is removed, and named
@@ -40,9 +44,16 @@ for how in hand unattended sh; do
 done
 
 up ext4 160
-session rm "echo changed > $E/f1; cat /dev/zero > $M/fill1; echo changed > $E/f2; rm $M/fill1"
+session rm "echo changed > $E/f1; cat /dev/zero > $M/fill1; echo changed > $E/f2; rm $M/fill1; echo changed > $E/f3"
 [ $rc = 0 ] && [ ! -e "$M/fill1" ] || bad "rm: the session could not free the disk (exit $rc)"
-roll hand; back rm
+roll hand
+if grep -q "\"op\":\"uncaptured\",\"path\":\"$E/f2\".*errno 28" "$STATE/tx/$TX/events.jsonl"; then
+    echo "rm: no room for the original of f2"
+    grep -qF "$E/f2  (original not saved: " "$S/out" || bad "rm: a file whose original was not saved is not named"
+    [ "$(cat "$E/f2")" = changed ] || bad "rm: f2 is neither the original nor what the session left"
+    echo "orig 2" > "$E/f2"
+fi
+back rm
 echo "rm: exit $rc"
 
 up ext4 40
@@ -90,6 +101,10 @@ if [ "$(cat /proc/1/comm)" = systemd ]; then
     rc=0; "$HG_BIN" recover > "$S/out" 2>&1 || rc=$?
     back boot
     [ ! -e "$A" ] || { bad "boot: still armed"; rm -f "$A"; }
+    # The backstop's next run finds nothing armed and stops its timer: now, not in 30 s.
+    systemctl start hostgraph-try.service || true
+    for _ in $(seq 50); do systemctl is-active -q hostgraph-try.timer || break; sleep 0.1; done
+    ! systemctl is-active -q hostgraph-try.timer || bad "boot: the backstop's timer runs on with nothing armed"
 fi
 [ ! -e "$S/bad" ] || die "see BAD"
 echo "rb-full-disk ok"

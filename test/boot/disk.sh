@@ -34,6 +34,7 @@ cleanup() {
     rm -f /var/tmp/hgt-fill1 /var/tmp/hgt-fill2
     ! mountpoint -q $M || umount $M
     for u in $UNITS; do rm -f $SD/$u $SD/*.wants/$u; done
+    rmdir $SD/local-fs.target.wants 2> /dev/null || true # made by `unit`, if empty now
     systemctl daemon-reload; systemctl reset-failed 'hgt-disk*' 2> /dev/null
     for u in pending armed; do
         for m in /var/lib/hostgraph/$u/*; do [ -f "$m" ] && grep -qF "$ST" "$m" && rm -f "$m"; done

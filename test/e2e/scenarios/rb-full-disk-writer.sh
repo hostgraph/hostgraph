@@ -8,6 +8,11 @@ source "$E2E/lib.sh"
 setup rb-full-disk-writer
 for x in mkfs.ext4 mkfs.xfs mkfs.btrfs xfs_quota; do command -v $x > /dev/null || skip "no $x"; done
 source "$E2E/fulldisk.sh"
+# (A module this scenario loaded goes again: xfs brings its own sysctl keys.)
+if ! grep -q '^xfs ' /proc/modules; then
+    unload() { down; for _ in 1 2 3 4 5; do ! grep -q '^xfs ' /proc/modules || modprobe -r xfs 2> /dev/null || sleep 1; done; }
+    CLEANUP_HOOK=unload
+fi
 for fs in ext4 xfs btrfs; do
     for how in hand unattended sh; do
         n=1500; [ $how != sh ] || n=100 # rollback.sh takes some 40 ms a file
