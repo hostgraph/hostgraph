@@ -1020,3 +1020,6 @@ Required sections, in this order:
 - Every new captured syscall gets an e2e scenario.
 - When the kernel surprises you, write it down in `docs/notes.md` with the
   kernel version and a minimal reproducer.
+- A special case names the invariant it protects, or it does not exist.
+- Every finding of a `/code-review` is fixed or answered; the report names each
+  one and what was done with it.
