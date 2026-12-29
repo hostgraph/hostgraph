@@ -39,6 +39,7 @@ const jsonread = @import("../view/jsonread.zig");
 const endstate = @import("endstate.zig");
 const Value = model.Value;
 const Step = planmod.Step;
+const CHANGED_AGAIN = "an earlier run of this rollback did it; changed again since: left";
 const FL_IA = planmod.FL_IA;
 const Status = planmod.Status;
 
@@ -1116,7 +1117,7 @@ pub const Run = struct {
         // follow the steps this run does).
         if (v != .done and i < r.finished.len and r.finished[i]) switch (r.p.steps[i].kind) {
             .times, .flag, .unflag => {},
-            else => return .{ .done = "an earlier run of this rollback did it; changed again since: left" },
+            else => return .{ .done = CHANGED_AGAIN },
         };
         return v;
     }
@@ -3342,8 +3343,8 @@ pub const Log = struct {
     /// (no `final`: its state is not known). error.Action: not on disk.
     pub fn finals(l: *Log, r: *const Run) Error!void {
         for (r.p.steps, r.status) |s, st| switch (st.tag) {
-            .conflict, .skipped, .failed => {
-                if (s.kind == .times) continue;
+            .conflict, .skipped, .failed, .ran => {
+                if (s.kind == .times or (st.tag == .ran and !std.mem.eql(u8, st.note, CHANGED_AGAIN))) continue;
                 _ = l.touched.swapRemove(s.path);
                 if (s.from) |f| _ = l.touched.swapRemove(f);
             },

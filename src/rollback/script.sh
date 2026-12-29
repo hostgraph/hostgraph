@@ -1608,6 +1608,7 @@ es_append() {
 state_lock() {
 	[ $DRY = 0 ] || return 0
 	_sl_f=$ETX/../../rollback.lock
+	(: 8>> "$_sl_f") 2>/dev/null || (: > "$ETX/../../reserve") 2>/dev/null
 	(: 8>> "$_sl_f") 2>/dev/null || refuse "cannot open $_sl_f; nothing was changed"
 	exec 8>> "$_sl_f"
 	flock -n 8 && return 0
@@ -3462,9 +3463,9 @@ main() {
 	say "$_m_w $SHORT ($TITLE)$TO_SHOW: $_m_na action$(plural "$_m_na")$_m_ng, by rollback.sh"
 	tool_notes
 	left
-	# The lock, its temp files and end_state need the room (docs/rollback.md).
-	[ $DRY = 1 ] || [ ! -s "$ETX/../../reserve" ] || : > "$ETX/../../reserve"
 	state_lock
+	# Its temp files and end_state need the room (docs/rollback.md).
+	[ $DRY = 1 ] || [ ! -s "$ETX/../../reserve" ] || : > "$ETX/../../reserve"
 	es_read
 	record_lost
 	stop_session

@@ -2174,9 +2174,10 @@ whoever fills the disk takes it.
 - **Made when a session starts**, if the file has less than 64 MiB allocated;
   never after a rollback. No room for it: `try` refuses (exit 2, nothing run)
   and names the space it needs; `trace` and `begin` say so and go on.
-- **`rollback.sh`** has no retry: it empties the reserve before it takes the
-  state dir's lock (xfs cannot create the lock's file on a full disk), not with
-  `--dry-run`. It writes little of its own, but its temp files need room.
+- **`rollback.sh`** has no retry: it empties the reserve once it has the state
+  dir's lock, not with `--dry-run`; before that only when the lock's file cannot
+  be made (a full xfs), so nobody holds it. It writes little of its own, but its
+  temp files need room.
 - With another `--state-dir`, a record on another filesystem (a marker in
   `/var/lib/hostgraph`, a unit in `/etc`) uses slices that do not help it.
 - btrfs gives freed space back only with its next commit: with a program that

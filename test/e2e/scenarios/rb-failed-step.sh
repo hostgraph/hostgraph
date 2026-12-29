@@ -7,7 +7,8 @@
 #   again   run twice (the same end), writable again: exit 0, all as before
 #   edit    after the first run somebody edits a file it had put back; the
 #           filesystem is writable: a rerun with --force (unattended: as it
-#           is) keeps the edit and does what is missing. The binary only:
+#           is) keeps the edit and does what is missing; a rollback of that
+#           rollback meets the edit as a conflict. The binary only:
 #           rollback.sh keeps no log of its steps
 #   boot    the same at boot: the early part puts the other files back and
 #           does not write files_done; the late part ends with exit 1: no
@@ -90,6 +91,10 @@ for how in hand unattended; do
     [ $rc = 4 ] || bad "$how, edit: exit $rc, want 4"
     [ "$(cat "$D/first")" = "somebody's work" ] || bad "$how, edit: a step already done was done again over it"
     [ "$(cat "$M/a")" = "orig ../ro/a" ] && [ -e "$M/d/in" ] || bad "$how, edit: what was missing is not back"
+    # The edit is not what this rollback left: undoing it is a conflict there.
+    R=$(grep -l "\"rolls_back\": *\"$TX\"" "$STATE"/tx/*/meta.json | head -n 1); R=$(basename "$(dirname "$R")")
+    rc=0; rb "$R" > "$S/out" 2>&1 || rc=$?
+    [ $rc = 3 ] && [ "$(cat "$D/first")" = "somebody's work" ] && grep -q "$D/first .*CONFLICT" "$S/out" || { bad "$how, edit: the rollback rolled back: exit $rc, want 3 for the edit"; grep "$D/first\|CONFLICT" "$S/out" || true; }
 done
 
 for how in bin sh; do

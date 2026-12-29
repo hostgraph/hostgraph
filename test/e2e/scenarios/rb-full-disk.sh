@@ -9,6 +9,10 @@
 #   start    no room for the reserve: `try` refuses and runs nothing, trace
 #            says it and goes on
 #   size     a file over the size limit is removed, and named
+#   boot     an armed `try` of an earlier boot, the disk full: `recover` takes its
+#            decision and rolls it back
+#   lock     rollback.sh while another rollback runs: refused, and that one's
+#            reserve is left to it
 #   force    --force over somebody else's change without room for its copy:
 #            the step fails, their file stays; with room it goes
 # A program that keeps filling the disk, and a quota: rb-full-disk-writer.
@@ -66,5 +70,26 @@ grep -F "$E/f1" "$S/out" || true
 [ $rc = 1 ] && [ "$(sha "$E/f1")" = "$THEIRS" ] || bad "force: exit $rc, want 1 and their file kept"
 rm "$M/fill1" "$M/fill2"
 roll hand --force; back "force, with room"
+
+up ext4 160
+session lock "echo changed > $E/f1"
+(flock 9; exec sleep 2) 9>> "$STATE/rollback.lock" & P=$!
+sleep 0.5; roll sh
+[ $rc = 2 ] && [ "$(stat -c %s "$STATE/reserve")" = 67108864 ] || bad "lock: exit $rc, reserve $(stat -c %s "$STATE/reserve"): want 2 and all of it"
+wait $P
+
+if [ "$(cat /proc/1/comm)" = systemd ]; then
+    up ext4 160
+    state > "$S/before"
+    "$HG_BIN" try --checks none --state-dir "$STATE" --confirm 10m -- sh -c "echo changed > $E/f1; echo changed > $M/x" > "$S/out" 2>&1 || { cat "$S/out"; die "boot: try"; }
+    TX=$(hg_newtx) A=/var/lib/hostgraph/armed/$(hg_newtx)
+    for _ in $(seq 100); do grep -q '"type":"clock"' "$STATE/tx/$TX/try.jsonl" && break; sleep 0.1; done
+    systemctl stop "hostgraph-try-${TX: -6}.service"
+    sed -i "s/^boot=.*/boot=00000000-0000-4000-8000-000000000000/" "$A"
+    fill
+    rc=0; "$HG_BIN" recover > "$S/out" 2>&1 || rc=$?
+    back boot
+    [ ! -e "$A" ] || { bad "boot: still armed"; rm -f "$A"; }
+fi
 [ ! -e "$S/bad" ] || die "see BAD"
 echo "rb-full-disk ok"

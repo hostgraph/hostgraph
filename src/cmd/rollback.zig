@@ -1181,9 +1181,11 @@ fn tryRolledBack(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, i
 }
 
 /// The state dir's rollback lock (`<state dir>/rollback.lock`, flock),
-/// without waiting: one rollback at a time per state dir.
+/// without waiting: one rollback at a time per state dir. Its records are
+/// what this process writes from here on (sys.room).
 const Lock = union(enum) { held: sys.fd_t, busy, failed: []const u8 };
 fn tryLock(a: std.mem.Allocator, state_dir: []const u8) Lock {
+    sys.state_dir = state_dir;
     const lockp = std.fmt.allocPrintSentinel(a, "{s}/rollback.lock", .{state_dir}, 0) catch return .{ .failed = state_dir };
     const fd = sys.open(lockp, sys.O_RDWR | sys.O_CREAT | sys.O_CLOEXEC, 0o600) catch return .{ .failed = lockp };
     sys.flock(fd, sys.LOCK_EX | sys.LOCK_NB) catch {
@@ -5037,7 +5039,6 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         // Nothing is decided without the state dir's rollback lock: a
         // rollback that holds it is alive (also one started at boot, or
         // by hand while recover runs), and its marker must stay.
-        sys.state_dir = state_dir.?;
         const lockfd = switch (tryLock(a, state_dir.?)) {
             .held => |fd| fd,
             .busy => {
