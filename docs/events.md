@@ -509,7 +509,7 @@ events, or some that do not count (A partial end, under meta.json).
 | `checkpoint` | `hostgraph checkpoint LABEL` inside the session | `n` (1, 2, ... per session), `label` (at most 256 bytes). `path: null`, `pid` and `step` are the caller's. Synced |
 | `step` | a typed command line starts (bash sessions with the step hook) | `line` (as in bash history, a multi-line command joined by bash; `null` when the line did not reach history: `HISTCONTROL=ignorespace`/`ignoredups`, `set +o history`), `line_truncated` (over 16 KiB). `step` is the new step's number, `pid` the hook process |
 | `step_end` | the shell is back at its prompt after that line | `step` is the step that ended. Missing when the line never returned (`exit`, the hook was removed) |
-| `rb_done` | rollback transactions: a plan step's action is done and durable | `rb_step`, `rb_of`; `path: null` |
+| `rb_done` | rollback transactions: a plan step's action is done and durable | `rb_step`, `rb_of`; `path: null`; `via` `boot`: done by a boot part |
 | `rb_skipped` | rollback transactions: a plan step was not run | `rb_step`, `rb_of`, `path`, `reason` (the conflict, a corrupted or missing undo blob, or the error that stopped the rollback) |
 
 A risk-zone change whose original has no copy (a file over the pre-copy's

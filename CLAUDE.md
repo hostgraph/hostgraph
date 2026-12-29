@@ -315,6 +315,9 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    judgments made once before its first change (the session's
    `end_state`), never a log of its steps; a state dir it cannot write
    them to: it does not start.
+   A rollback stops only when it cannot record what it does. A step that
+   fails is left out with what depends on it, and the run ends with exit 1;
+   a rerun does what is missing.
 6. **Application data is not ours.** `/var/lib/postgresql`, `/var/lib/mysql`,
    etc. are excluded by default; changes there are recorded, never restored.
    It is a property of the object, not of its path: what was in such a

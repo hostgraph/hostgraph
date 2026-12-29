@@ -1467,10 +1467,26 @@ than these numbers suggest, never less durable. `rollback.sh` has the
 same trade-off at its end: it syncs each temp file before its rename,
 then runs one `sync` of everything before verifying.
 
-A step that fails stops the rollback after the steps before it in the
-batch have finished; the steps after it are logged but not acted on, and
-`hostgraph recover` (or `rollback TX` again) redoes them. A failed `syncfs`
-stops it without any `rb_done` for the batch.
+**A failed step** (an error the machine returned to the rollback's own
+calls: a read-only or full filesystem, an I/O error) is left out with what
+depends on it, exactly like a skipped one: `rb_skipped`, no `rb_done`. The
+rest of the batch and of the plan, the services, the network and the
+kernel parameters go on, the report names it, and the run ends with exit 1,
+its marker and its rerun as for any run that did not finish: the watcher
+tries three times, the late part at boot runs after the early one, a
+person runs it again. There is no second pass within a run; the rerun is
+one. A failed `syncfs` of a target filesystem fails every step of the
+batch that acted (what they did may not be durable; a rerun finds it done
+or does it). A rollback **stops** only when it cannot record what it does:
+its log cannot be written, or the state directory's filesystem not synced.
+
+**A step an earlier run did is not done again** (`rb_done`): what differs
+from it now is somebody's later change, and it is left, also with `--force`
+and unattended, and named by the verification. At boot the steps a *boot
+part* did (`via` `boot`, `docs/events.md`) are judged by the host as
+before: a writer at boot is overwritten again (The boot split, R2').
+`rollback.sh` keeps no log, so its rerun judges every step by the host, and
+with `--force` it takes such a change.
 
 ## Failpoints (tests only)
 

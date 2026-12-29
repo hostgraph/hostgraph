@@ -2236,6 +2236,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     // Unattended, dpkg or apt running outside the session: the package
     // part is left (D17), not a refusal.
     if (o.unattended != null and (pk != null or touchesDpkgDb(p))) r.pkg_busy = dpkgBusy(a, id);
+    r.finished = loggedSteps(a, p.steps.len, earlier_ev, if (o.boot == .none) .finished else .finished_boot) catch &.{};
     seen.fill = false;
     const file_conflicts = r.check() catch |e| {
         if (e == error.Deadline) return earlyOutOfTime(a, o, id, "while it compared the plan with the host");
@@ -2304,7 +2305,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         if (lo) |l| stopText(&txt, a, l, true);
         txt.appendSlice(a, chain.note) catch {};
         packagesHeader(&txt, a, m, p, pk, pk_items);
-        if (o.dry_run) unitsrb.preview(&up, p, r.status, actedSteps(a, p.steps.len, earlier_ev));
+        if (o.dry_run) unitsrb.preview(&up, p, r.status, loggedSteps(a, p.steps.len, earlier_ev, .acted) catch &.{});
         unitsrb.planText(&up, &txt, false);
         sysctlrb.planText(&sp, &txt);
         netrb.planText(&np, &txt);
@@ -2798,7 +2799,7 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
     // Skipped package files: left as they are, with the repair command.
     var skipped: std.ArrayList([]const u8) = .empty;
     for (p.steps, 0..) |s, i| switch (r.status[i].tag) {
-        .skipped, .conflict => skipped.append(a, s.path) catch {},
+        .skipped, .conflict, .failed => skipped.append(a, s.path) catch {},
         else => {},
     };
     const sk = pkgrb.skippedFiles(a, x.changes orelse &.{}, skipped.items);
@@ -3667,7 +3668,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     const copybuf = a.alloc(u8, 1 << 20) catch return EXIT_ERROR;
     var store = undo.Store{ .gpa = gpa, .dirfd = rtx.undofd, .max_copy_size = r.host.max_hash, .stats = &stats, .buf = copybuf };
     defer store.durable.deinit(gpa);
-    var lg = exec.Log{ .a = a, .w = &w, .store = &store, .host = &r.host, .pid = sys.getpid(), .on_new_dev = onNewDev, .on_first_change = onFirstChange, .ctx = &mw };
+    var lg = exec.Log{ .a = a, .w = &w, .store = &store, .host = &r.host, .pid = sys.getpid(), .on_new_dev = onNewDev, .on_first_change = onFirstChange, .at_boot = o.boot != .none, .ctx = &mw };
     mw.lg = &lg;
 
     var code: u8 = EXIT_OK;
@@ -3740,8 +3741,11 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     };
     r.applyNotes();
     if (r.failure != null) code = EXIT_ERROR;
-    if (early) return earlyEnd(a, o, &mw, p, r, up, id, rtx.id, code, r.extLeft());
-    code = if (lg.finals(r)) |_| code else |_| EXIT_ERROR;
+    if (early) return earlyEnd(a, o, &mw, p, r, up, id, rtx.id, if (stepsFailed(a, r)) EXIT_ERROR else code, r.extLeft());
+    lg.finals(r) catch |e| {
+        if (e != error.Action) code = EXIT_ERROR; // else said at the end
+        if (r.failure == null) r.failure = std.fmt.allocPrint(a, "what it left at {s} cannot be recorded (errno {d})", .{ fsmap.not_on_disk, sys.last_errno }) catch "not recorded";
+    };
 
     var mism: std.ArrayList(exec.Run.Mismatch) = .empty;
     const verified = if (code == EXIT_OK) (r.verify(&mism) catch 0) else 0;
@@ -3808,6 +3812,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         .todo => {},
     };
     if (code == EXIT_OK and (mism.items.len > 0 or !pkg_ok or leaves(r, up, sp, np))) code = EXIT_INCOMPLETE;
+    if (stepsFailed(a, r)) code = EXIT_ERROR;
     mw.summary = sum;
     mw.plan = p;
     mw.step_status = r.status;
@@ -3903,7 +3908,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     const word = if (not_made != null) "rolled back, waiting for a reboot:" else if (blocked != null) "rollback stopped, a person is needed:" else switch (code) {
         EXIT_OK => "rolled back",
         EXIT_INCOMPLETE => "rolled back with exceptions",
-        else => "rollback interrupted:",
+        else => if (sum.failed > 0) "not all rolled back:" else "rollback interrupted:",
     };
     var at_b: [32]u8 = undefined;
     const at = if (mw.to) |c| std.fmt.bufPrint(&at_b, " to checkpoint {d}", .{c.n}) catch "" else "";
@@ -4110,10 +4115,6 @@ fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m:
 fn resumeLog(a: std.mem.Allocator, r: *exec.Run, lg: *exec.Log, w: *writer_mod.Writer, log_bytes: []const u8) !void {
     const J = @import("../view/jsonread.zig");
     const n = r.p.steps.len;
-    const acted = try a.alloc(bool, n);
-    const done_logged = try a.alloc(bool, n);
-    @memset(acted, false);
-    @memset(done_logged, false);
     const Temp = struct { path: []const u8, step: usize, dir: bool };
     var temps: std.ArrayList(Temp) = .empty;
     var it = std.mem.splitScalar(u8, log_bytes, '\n');
@@ -4140,10 +4141,7 @@ fn resumeLog(a: std.mem.Allocator, r: *exec.Run, lg: *exec.Log, w: *writer_mod.W
         };
         if (st < 0 or st >= n) continue;
         const i: usize = @intCast(st);
-        if (std.mem.eql(u8, op, "rb_done")) {
-            done_logged[i] = true;
-        } else if (!noAction(op)) {
-            acted[i] = true;
+        if (!noAction(op)) {
             const path = Value.str(v.get("path")) orelse continue;
             // Its paths get `final` events at the end of this run too (a
             // later rollback of a checkpoint before reads them).
@@ -4154,26 +4152,42 @@ fn resumeLog(a: std.mem.Allocator, r: *exec.Run, lg: *exec.Log, w: *writer_mod.W
                 try temps.append(a, .{ .path = path, .step = i, .dir = std.mem.eql(u8, op, "mkdir") });
         }
     }
-    r.acted = acted;
-    r.done_logged = done_logged;
+    r.acted = try loggedSteps(a, n, log_bytes, .acted);
+    r.done_logged = try loggedSteps(a, n, log_bytes, .finished);
     r.log = lg;
     // A temp file still there was never renamed into place: its step
     // starts over with a new one.
-    for (temps.items) |t| try r.removeLeftover(t.step, t.path, t.dir);
+    for (temps.items) |t| r.removeLeftover(t.step, t.path, t.dir) catch |e| if (e != error.Action) return e;
+    r.failure = null;
+}
+
+/// Steps failed, or what they left is not on disk: exit 1, also when the
+/// rest was done.
+fn stepsFailed(a: std.mem.Allocator, r: *exec.Run) bool {
+    var n: usize = 0;
+    for (r.status) |s| n += @intFromBool(s.tag == .failed);
+    if (n == 0) return r.failure != null;
+    if (r.failure == null) r.failure = std.fmt.allocPrint(a, "{d} step{s} failed; what depends on {s} is not done, the rest is", .{ n, plural(n), if (n == 1) "it" else "them" }) catch "a step failed";
+    return true;
 }
 
 /// The steps the interrupted run with the log `log_bytes` acted on, as
-/// `resumeLog` finds them (for a dry run).
-fn actedSteps(a: std.mem.Allocator, n: usize, log_bytes: []const u8) []const bool {
-    const acted = a.alloc(bool, n) catch return &.{};
-    @memset(acted, false);
+/// `resumeLog` finds them, or finished (`rb_done`). At boot not those a boot
+/// part finished: what the boot writes over them goes back again (R2').
+fn loggedSteps(a: std.mem.Allocator, n: usize, log_bytes: []const u8, what: enum { acted, finished, finished_boot }) ![]const bool {
+    const hit = try a.alloc(bool, n);
+    @memset(hit, false);
     var it = std.mem.splitScalar(u8, log_bytes, '\n');
     while (it.next()) |line| {
         const v = @import("../view/jsonread.zig").parseLazy(a, line) catch continue;
         const i = Value.int(v.get("rb_step")) orelse continue;
-        if (i >= 0 and i < n and !noAction(Value.str(v.get("op")) orelse "rb_done")) acted[@intCast(i)] = true;
+        const op = Value.str(v.get("op")) orelse continue;
+        if (i < 0 or i >= n) continue;
+        if (what == .acted) {
+            if (!noAction(op)) hit[@intCast(i)] = true;
+        } else if (std.mem.eql(u8, op, "rb_done")) hit[@intCast(i)] = what == .finished or v.get("via") == null;
     }
-    return acted;
+    return hit;
 }
 
 fn noAction(op: []const u8) bool {
@@ -5103,9 +5117,8 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             _ = writeAttempt(a, state_dir.?, name, .{ .boot = this_boot, .outcome = .done });
         if (bmode == .early and code != EXIT_CONFLICTS and code != EXIT_USAGE) left_for_late = true;
         // At boot, a resume that stops (conflicts, a refusal; in the late
-        // part also an error: a failed step, nothing after it in this
-        // boot) would stop the same way at every boot: a person is
-        // needed. Recorded, the marker removed; `hostgraph rollback`
+        // part also an error: a failed step) would stop the same way at
+        // every boot: a person is needed. Recorded, the marker removed; `hostgraph rollback`
         // continues it (docs/rollback.md -> Stops and the marker).
         if ((boot or late) and (code == EXIT_CONFLICTS or code == EXIT_USAGE or (late and code == EXIT_ERROR))) {
             if (writeNeedsPerson(a, state_dir.?, name, code)) {

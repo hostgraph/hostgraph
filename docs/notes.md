@@ -5796,16 +5796,25 @@ source: a fresh clone from GitHub builds and its unit tests pass. Not run again:
 the `try` with `ufw`, which locks SSH out; its output is from step 8's Goal
 runs.
 
-### Design, not decided: a failed step stops everything after it (before v0.2.0)
+### Decided and built: a failed step does not stop what comes after it
 
 One file on a filesystem that went read-only, with a stopped service and a
 kernel parameter in the same session: by hand, unattended and by `rollback.sh`
-exit 1, the service stays down, the parameter keeps the session's value, and so
-does every file planned after the failed one; a second run ends the same.
-Proposed: a rollback stops only when it cannot record what it does; any other
-failed step is left out with what depends on it. The steps of one batch are
+exit 1, the service stayed down, the parameter kept the session's value, and so
+did every file planned after the failed one; a second run ended the same.
+The rule now: a rollback stops only when it cannot record what it does; any other
+failed step is left out with what depends on it, exit 1. The steps of one batch are
 never related (`Batch.touches`), so nothing in a batch depends on a failure in
-it; `blockedBy` already treats a failed step like a skipped one.
+it; `blockedBy` already treats a failed step like a skipped one. Decided against:
+a second pass in the same run (the rerun is one: the watcher's three tries, the
+late part at boot, a person); an exception for ssh, network or firewall services
+(after a skipped step they start today too); a reboot after a failed step (a
+machine with failing I/O would boot with half of its files: R5 stays). A step
+the log has as done is not done again, also with `--force`; only what a boot part
+did is judged by the host again at boot (`rb_done` `via` `boot`), or a writer at
+boot (R2') would win. A target that cannot be synced also fails the record of the
+end (`final`): exit 1, the services and parameters go back (`rb-failed-step`,
+`sync`, with strace's error injection).
 
 ### Open design question: state directories without a list (after v0.2.0)
 

@@ -2942,7 +2942,10 @@ flush() {
 			q_rename || flush_fail "$_fl"
 			_fl=$((_fl + 1))
 		done
-		q_dirs_sync || SYNC_BAD=1
+		q_dirs_sync || while [ "$_fl" -gt 0 ]; do
+			_fl=$((_fl - 1)) ACT_ERR="cannot sync its directory"
+			flush_fail "$_fl"
+		done
 	else
 		# A group failed: each entry on its own, in order (redoing what
 		# the groups did is harmless).
@@ -2952,7 +2955,7 @@ flush() {
 			_fl=$((_fl + 1))
 		done
 	fi
-	q_lines "$QB"
+	q_lines
 	QB=0
 }
 
@@ -2965,12 +2968,13 @@ q_rename() {
 	return 0
 }
 
-# q_lines N: the lines of the first N entries, as done.
+# q_lines: the lines of the batch's entries that did not fail, as done.
 q_lines() {
 	_ql=0
-	while [ "$_ql" -lt "$1" ]; do
+	while [ "$_ql" -lt "$QB" ]; do
 		eval "_ql_s=\$QS_$_ql _ql_w=\$QW_$_ql _ql_y=\$QY_$_ql _ql_c=\$QC_$_ql"
 		_ql=$((_ql + 1))
+		[ "$_ql_w" != failed ] || continue
 		[ "$_ql_c" = 1 ] && _ql_y="$_ql_y${_ql_y:+; }immutable/append-only cleared"
 		if [ "$_ql_w" = forced ]; then
 			eval "V_$_ql_s=forced"
@@ -2983,23 +2987,22 @@ q_lines() {
 	done
 }
 
-# flush_fail I: entry I failed (ACT_ERR): the entries before it are done,
-# the temps after it removed; stop.
+# flush_fail I: entry I failed (ACT_ERR): left out, the others go on.
 flush_fail() {
-	q_lines "$1"
+	eval "[ \"\$QW_$1\" != failed ]" || return 0
 	q_load "$1"
 	rm_temp "$_q_t"
-	eval "V_$_q_s=failed"
-	notrun "$_q_s"
-	line "$_q_s" failed "${ACT_ERR:-error}"
-	_ff=$(($1 + 1))
-	while [ "$_ff" -lt "$QB" ]; do
-		q_load "$_ff"
-		rm_temp "$_q_t"
-		_ff=$((_ff + 1))
-	done
-	say "stopped at a failed step: $RAN done, $ALREADY already done, $SKIPPED skipped; run it again to go on"
-	exit 1
+	eval "QW_$1=failed"
+	step_failed "$_q_s"
+}
+
+# step_failed N: step N failed (ACT_ERR): like a skipped one, but the run
+# ends with exit 1.
+step_failed() {
+	eval "V_$1=failed"
+	notrun "$1"
+	FAILED=$((FAILED + 1)) DEV=1
+	line "$1" failed "${ACT_ERR:-error}"
 }
 
 # q_exec FIELD VALUE CMD...: CMD run once with the temps of the entries
@@ -3377,7 +3380,7 @@ main() {
 	tools
 	# The session's boot: active states and /run compare only within it.
 	RTX_DIR=
-	BOOT_CHANGED=0 SYNC_BAD= U_BAD= U_STARTED= U_AGAIN= U_BEGAN= U_STOPS= U_ACTS= SC_BAD= NET_BAD= UNATT=0 PKG_LEFT=
+	BOOT_CHANGED=0 U_BAD= U_STARTED= U_AGAIN= U_BEGAN= U_STOPS= U_ACTS= SC_BAD= NET_BAD= UNATT=0 PKG_LEFT=
 	_m_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || _m_boot=
 	{ [ -n "$S_BOOT" ] && [ "$_m_boot" = "$S_BOOT" ]; } || BOOT_CHANGED=1
 	# The session's saved originals: next to the script (or where BLOBS
@@ -3632,7 +3635,7 @@ main() {
 	else
 		clean_temps
 	fi
-	RAN=0 RANF=0 ALREADY=0 SKIPPED=0 _m_n=0 DEV=0 KLAST=
+	RAN=0 RANF=0 ALREADY=0 SKIPPED=0 FAILED=0 _m_n=0 DEV=0 KLAST=
 	while [ $_m_n -lt "$NSTEPS" ]; do
 		progress step $_m_n
 		PFP=
@@ -3712,11 +3715,7 @@ main() {
 				SKIPPED=$((SKIPPED + 1))
 				line $_m_n skipped "$ACT_ERR" 1
 			else
-				eval "V_$_m_n=failed"
-				notrun $_m_n
-				line $_m_n failed "${ACT_ERR:-error}"
-				say "stopped at a failed step: $RAN done, $ALREADY already done, $SKIPPED skipped; run it again to go on"
-				exit 1
+				step_failed $_m_n
 			fi
 		fi
 		eval "_m_st=\$V_$_m_n"
@@ -3733,10 +3732,6 @@ main() {
 	# temps and directories are synced as they go. A rerun after a crash
 	# checks every step again.
 	sync
-	if [ -n "$SYNC_BAD" ]; then
-		say "stopped: the machine could not write changed directories to disk; run it again to go on"
-		exit 1
-	fi
 	CUR=
 
 	verify
@@ -3761,7 +3756,9 @@ main() {
 		_m_w="rolled back with exceptions"
 		_m_rc=4
 	fi
-	say "$_m_w $SHORT$TO_AT: $RAN step$(plural $RAN) done, $ALREADY already done, $SKIPPED skipped; $VER path$(plural $VER) verified"
+	[ $FAILED = 0 ] || _m_w="not all rolled back:"
+	say "$_m_w $SHORT$TO_AT: $RAN step$(plural $RAN) done, $ALREADY already done, $SKIPPED skipped, $FAILED failed; $VER path$(plural $VER) verified"
+	[ $FAILED = 0 ] || { say "what failed, and what depends on it, is not done, the rest is; run it again to go on"; exit 1; }
 	[ $AT_BOOT = 1 ] && boot_end
 	if [ $_m_rc = 0 ]; then _m_st=finished; else _m_st=incomplete; fi
 	finish_pending $_m_st $_m_rc "$RAN" "$ALREADY" "$SKIPPED" "$VER"
@@ -3926,7 +3923,7 @@ pkg_skipped() {
 			case $_ps_seen in *" $_ps "*) continue ;; esac
 			_ps_seen="$_ps_seen$_ps "
 			eval "_ps_v=\$V_$_ps"
-			[ "$_ps_v" = skipped ] || continue
+			case $_ps_v in skipped | failed) ;; *) continue ;; esac
 			# PCS: the steps on paths the package owned (decided when this
 			# script was written, through aliases and diversions).
 			case " $PCS " in *" $_ps "*) ;; *) continue ;; esac

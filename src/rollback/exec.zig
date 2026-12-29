@@ -374,6 +374,8 @@ pub const Run = struct {
     /// without their times.
     same_content: []bool = &.{},
     done_logged: ?[]const bool = null,
+    /// Resuming: the steps an earlier run did (`rb_done`), not done again.
+    finished: []const bool = &.{},
 
     // Execution (run) only.
     log: ?*Log = null,
@@ -1108,6 +1110,12 @@ pub const Run = struct {
             // Packages).
             if (isDpkgDb(r.p.steps[i])) return conflict(v.conflict.why, false);
         }
+        // What differs now is somebody's later change (times and flags
+        // follow the steps this run does).
+        if (v != .done and i < r.finished.len and r.finished[i]) switch (r.p.steps[i].kind) {
+            .times, .flag, .unflag => {},
+            else => return .{ .done = "an earlier run of this rollback did it; changed again since: left" },
+        };
         return v;
     }
 
@@ -1610,7 +1618,8 @@ pub const Run = struct {
     // ---------------------------------------------------------- running
 
     /// Run the steps. `check` must have run, and under Mode.stop found no
-    /// conflicts. Stops at the first unexpected error (`failure`).
+    /// conflicts. A step that fails is left out like a skipped one; only
+    /// what cannot be recorded stops the run (`failure`).
     /// Resuming: remove a temp file (or directory) an interrupted run of
     /// step i created and never renamed into place. Its name is unique
     /// to this rollback; logged like any removal.
@@ -1735,11 +1744,10 @@ pub const Run = struct {
                 if (!r.ext_staged) try r.stageExt();
                 if (r.ext_fail[i]) |why| {
                     // An error of the machine: a failed step (R5).
-                    if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
                     r.status[i] = .{ .tag = .failed, .why = why };
                     try lg.skipped(i, s, why);
-                    r.failure = why;
-                    return;
+                    i += 1;
+                    continue;
                 }
                 if (r.ext_why[i]) |why| {
                     // The material is missing or wrong: the path untouched.
@@ -1857,8 +1865,8 @@ pub const Run = struct {
         }
     };
 
-    /// One phase of step `it`; an error the step survives (skipped) or
-    /// that stops the run (failed) is recorded in `it`.
+    /// One phase of step `it`; an error of its own (skipped, or failed: of
+    /// the machine) is recorded in `it`, which then takes no further phase.
     fn attempt(r: *Run, it: *Batch.Item) Error!void {
         const s = r.p.steps[it.i];
         r.cleared_ia = false;
@@ -1877,6 +1885,7 @@ pub const Run = struct {
             error.Action => {
                 it.out = .failed;
                 it.why = r.failure orelse "error";
+                r.failure = null;
                 return;
             },
             else => return e,
@@ -1894,14 +1903,13 @@ pub const Run = struct {
     ///      (never a half-written object renamed into place);
     ///   4. the actions, then their filesystems synced;
     ///   5. `rb_done` per step (group-committed).
-    /// A step that fails stops the run after the steps before it in the
-    /// batch finished; the ones after it are logged but not done (a
-    /// resume redoes them). Returns false when the run stops.
+    /// A step that fails is left out, the others go on (no two of a batch
+    /// are related). Returns false when the run stops: the state dir's
+    /// filesystem could not be synced.
     fn flush(r: *Run, lg: *Log, b: *Batch) Error!bool {
         defer b.clear();
         defer r.phase = .all;
         const items = b.items.items;
-        var limit = items.len;
 
         lg.store.defer_sync = true;
         lg.w.hold = true;
@@ -1910,13 +1918,7 @@ pub const Run = struct {
         // durable loses nothing; a resume captures again.
         errdefer abortHold(lg);
         r.phase = .log;
-        for (items, 0..) |*it, k| {
-            try r.attempt(it);
-            if (it.out == .failed) {
-                limit = k + 1;
-                break;
-            }
-        }
+        for (items) |*it| try r.attempt(it);
         lg.store.defer_sync = false;
         r.phase = .all;
         sys.syncfs(lg.store.dirfd) catch {
@@ -1929,33 +1931,24 @@ pub const Run = struct {
 
         var any_temp = false;
         r.phase = .temp;
-        for (items[0..limit], 0..) |*it, k| {
+        for (items) |*it| {
             if (it.out != .todo) continue;
             try r.attempt(it);
             if (r.pend[it.i].tmp != null) any_temp = true;
-            if (it.out == .failed) {
-                limit = k + 1;
-                break;
-            }
         }
         r.phase = .all;
-        if (any_temp) if (!try r.syncTargets(items[0..limit])) return false;
+        if (any_temp) try r.syncOrFail(items);
 
         r.phase = .act;
-        for (items[0..limit], 0..) |*it, k| {
+        for (items) |*it| {
             if (it.out != .todo) continue;
             try r.attempt(it);
             if (it.out == .todo) it.out = .acted;
-            if (it.out == .failed) {
-                limit = k + 1;
-                break;
-            }
         }
         r.phase = .all;
-        if (!try r.syncTargets(items[0..limit])) return false;
+        try r.syncOrFail(items);
 
-        var stop = false;
-        for (items[0..limit]) |*it| {
+        for (items) |*it| {
             const s = r.p.steps[it.i];
             switch (it.out) {
                 .acted => {
@@ -1972,13 +1965,22 @@ pub const Run = struct {
                 .failed => {
                     r.status[it.i] = .{ .tag = .failed, .why = it.why };
                     try lg.skipped(it.i, s, it.why);
-                    r.failure = it.why;
-                    stop = true;
                 },
                 .todo => {},
             }
         }
-        return !stop;
+        return true;
+    }
+
+    /// The batch's filesystems synced; else its steps failed: what they
+    /// did may not be durable.
+    fn syncOrFail(r: *Run, items: []Batch.Item) Error!void {
+        if (try r.syncTargets(items)) return;
+        for (items) |*it| if (it.out == .todo or it.out == .acted) {
+            it.out = .failed;
+            it.why = r.failure.?;
+        };
+        r.failure = null;
     }
 
     fn abortHold(lg: *Log) void {
@@ -2997,6 +2999,8 @@ pub const Log = struct {
     /// be made durable, and nothing is changed.
     on_first_change: ?*const fn (*Log) bool = null,
     changed: bool = false,
+    /// A boot part: its `rb_done` says so (cmd/rollback.zig loggedSteps).
+    at_boot: bool = false,
     ctx: ?*anyopaque = null,
 
     pub const Kept = struct { path: []const u8, key: [2]u64, atime: event.Time, mtime: event.Time };
@@ -3293,7 +3297,9 @@ pub const Log = struct {
     }
 
     pub fn done(l: *Log, i: usize, s: Step) Error!void {
-        try l.emit(l.base(.rb_done, null, i, s), false);
+        var e = l.base(.rb_done, null, i, s);
+        if (l.at_boot) e.via = "boot";
+        try l.emit(e, false);
     }
 
     pub fn skipped(l: *Log, i: usize, s: Step, why: []const u8) Error!void {
@@ -3319,7 +3325,7 @@ pub const Log = struct {
 
     /// The paths of the steps `r` left out are not what this rollback left:
     /// an earlier run of it may have changed one, and somebody after that
-    /// (no `final`: its state is not known).
+    /// (no `final`: its state is not known). error.Action: not on disk.
     pub fn finals(l: *Log, r: *const Run) Error!void {
         for (r.p.steps, r.status) |s, st| switch (st.tag) {
             .conflict, .skipped, .failed => {
@@ -3357,7 +3363,7 @@ pub const Log = struct {
             try l.emit(e, false);
             if (e.reason == null) try left.append(l.a, p);
         }
-        fsmap.onDisk(l.a, left.items) catch return error.Log;
+        fsmap.onDisk(l.a, left.items) catch return error.Action;
         l.w.flush();
     }
 };
@@ -3512,6 +3518,10 @@ test "syncTargets: only a directory that is gone needs no sync" {
     // No rb_done follows for it.
     b[0].out = .skipped;
     try t.expect(try r.syncTargets(&b));
+    // The step failed; the run goes on.
+    b[0].out = .acted;
+    try r.syncOrFail(&b);
+    try t.expect(b[0].out == .failed and r.failure == null);
 }
 
 test "nowAt: a move that cannot be looked at is not one that was not done" {

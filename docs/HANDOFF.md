@@ -39,6 +39,9 @@ clone has no remote: never add one or push.
   in the replay; `failedMoves` finds the renames that moved nothing; `appData`
   and `lastCopies` in `src/rollback/plan.zig` ask it. `rb-app-*`; with real
   servers `test/goal/databases.sh`, `moved-database.sh`, `moved-installed.sh`.
+- **A failed step is left out like a skipped one**, the rest goes back, exit 1,
+  a rerun does what is missing and nothing twice (invariant 5;
+  `docs/rollback.md` -> Batches; `rb-failed-step`).
 - **A change directly in `/` rolls back** (`openParent` in
   `src/rollback/exec.zig`; `rb-root`).
 - **Verified.** The matrix (184 scenarios on all four targets) and the short crash
@@ -48,8 +51,8 @@ clone has no remote: never add one or push.
   (list: `docs/phases/phase-3.md` -> Done when (3b)); every command of the guide
   on hg-deb13; `moved-installed.sh` one commit earlier. The one change of `src/`
   after it (containers in "not covered", `makesContainer` in
-  `src/rollback/model.zig`): `show-summary`, `rb-sysctl`, `try-deferred`,
-  `rb-stop-dpkg`, `btrfs-subvol` on all four, green.
+  `src/rollback/model.zig`): five scenarios on all four, green. The failed step:
+  21 scenarios around it on all four, green, leak checks clean.
 - **The 3a Goal over a real SSH connection, on all four targets**, with an
   earlier `src/`: expire, confirm, reboot, silent, each OK without its safety
   net; also without IPv6 (`docs/notes.md` -> Step 8).
@@ -66,14 +69,15 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 - A package file kept with what was written to it (over `--max-copy-size`, its
   package removed): the report still advises `apt-get install --reinstall`,
   which would overwrite it.
-- A step that fails stops the rollback before the services and the kernel
-  parameters (designed, not built).
 - On a full disk a rollback does not start; one whose undo store is full
-  overwrites without a copy and its report does not say so (designed, not built).
+  overwrites without a copy and its report does not say so (decided, not
+  committed: Half-done).
 - A rule somebody else added to a chain the session changed goes with the
-  rollback, without a word (designed, not built).
+  rollback, without a word (decided, not built).
 - A crashed session rolled back after more than one boot overwrites what was
-  changed in the boots between (designed, not built).
+  changed in the boots between (decided, not built).
+- A rerun of `rollback.sh` with `--force` takes a change somebody made to a file
+  its first run had put back: it keeps no log (the binary keeps the change).
 - Rare orders of events around units that need each other.
 - After a crash, a directory the session made that a daemon outside it put
   files into (`/var/lib/nginx`) stays, exit 3 or 4 (until after v0.2.0).
@@ -88,7 +92,9 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 
 ## Half-done
 
-Nothing. Not run with the present `src/`: the matrix, the crash test (also
+The full disk: a draft of its `src/` part, not committed,
+`/var/tmp/hostgraph-item4-draft.patch` (applies to the present `src/`), over its
+line limit (Questions), without scenarios. Not run with the present `src/`: the matrix, the crash test (also
 `CRASH_TO=1`, `CRASH_MAXCOPY`), the goal scripts, the
 lockout scripts, the manual reboot tests (`test/boot/`, `test/crash/re*.sh`).
 Never run: the net healing a real lockout; a power cycle instead of `systemctl
@@ -97,9 +103,11 @@ real SSH connection (only in the namespace).
 
 ## Next
 
-1. The maintainer's answer to the four designs (`docs/notes.md`, "Design, not
-   decided"): a failed step, a full disk, a chain somebody else changed too, a
-   crashed session rolled back several boots later. Then their code.
+1. The four designs, decided by the maintainer: the failed step is built. Then
+   the full disk (Questions), a crashed session rolled back several boots later
+   (`journalctl -b -1` gives the previous boot on systemd 255, 257 and 259), the
+   note about a chain somebody else changed too; two real boots on hg-sandbox;
+   `/code-review high` on them; their scenarios on all four targets; the docs.
 2. The cleanup (`docs/phases/phase-3.md` -> The cleanup after 3b), then the
    crash test with `CRASH_TO=1` and with `CRASH_MAXCOPY`.
 3. The freeze, and the full code and security review in a fresh session.
@@ -114,7 +122,7 @@ worse than before 3b's last steps; anything else goes to Known gaps.
 
 ## Questions
 
-- The four designs above.
+- The full disk: its draft is +168 net lines in `src/`, the limit is +90.
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.
