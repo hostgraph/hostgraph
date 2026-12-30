@@ -40,6 +40,7 @@ const Value = jsonread.Value;
 const Time = event.Time;
 const live = @import("../rollback/live.zig");
 const systemd = @import("../units/systemd.zig");
+const vmodel = @import("../view/model.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const MAX_FILE: u64 = 1 << 20;
@@ -1149,47 +1150,9 @@ fn hostgraphAlive(pid: i64) bool {
 /// after (never attribute on doubt). A transaction that ended before our
 /// start changed nothing the pre-copy did not already see.
 fn endsAfter(end: []const u8, t: Time) bool {
-    const ms = rfc3339Ms(end) orelse return true;
+    const ms = vmodel.parseTsMs(end) orelse return true;
     const t_ms = t.sec * 1000 + @divTrunc(@as(i64, t.nsec), 1_000_000);
     return ms + 1 >= t_ms;
-}
-
-pub fn parseRfc3339(s: []const u8) ?i64 {
-    return rfc3339Sec(s);
-}
-
-/// Milliseconds since the epoch; fraction digits beyond three ignored.
-fn rfc3339Ms(s: []const u8) ?i64 {
-    const sec = rfc3339Sec(s) orelse return null;
-    var ms: i64 = 0;
-    if (s.len > 20 and s[19] == '.') {
-        var i: usize = 20;
-        var scale: i64 = 100;
-        while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
-            ms += (s[i] - '0') * scale;
-            scale = @divTrunc(scale, 10);
-        }
-    }
-    return sec * 1000 + ms;
-}
-
-fn rfc3339Sec(s: []const u8) ?i64 {
-    if (s.len < 19) return null;
-    const y = std.fmt.parseInt(i64, s[0..4], 10) catch return null;
-    const mo = std.fmt.parseInt(u8, s[5..7], 10) catch return null;
-    const d = std.fmt.parseInt(u8, s[8..10], 10) catch return null;
-    const h = std.fmt.parseInt(i64, s[11..13], 10) catch return null;
-    const mi = std.fmt.parseInt(i64, s[14..16], 10) catch return null;
-    const se = std.fmt.parseInt(i64, s[17..19], 10) catch return null;
-    // Days from civil (Howard Hinnant).
-    const yy = if (mo <= 2) y - 1 else y;
-    const era = @divFloor(yy, 400);
-    const yoe = yy - era * 400;
-    const mp: i64 = if (mo > 2) mo - 3 else mo + 9;
-    const doy = @divFloor(153 * mp + 2, 5) + d - 1;
-    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
-    const days = era * 146097 + doe - 719468;
-    return days * 86400 + h * 3600 + mi * 60 + se;
 }
 
 // ------------------------------------------------------------ tests
@@ -1257,12 +1220,7 @@ pub var visited_count: u64 = 0;
 /// when nothing changed).
 pub var hashed_count: u64 = 0;
 
-test rfc3339Sec {
-    try std.testing.expectEqual(@as(?i64, 0), rfc3339Sec("1970-01-01T00:00:00Z"));
-    try std.testing.expectEqual(@as(?i64, 1609556645), rfc3339Sec("2021-01-02T03:04:05.123Z"));
-    try std.testing.expectEqual(@as(?i64, 1609556645123), rfc3339Ms("2021-01-02T03:04:05.123Z"));
-    try std.testing.expectEqual(@as(?i64, 1609556645120), rfc3339Ms("2021-01-02T03:04:05.12Z"));
-    try std.testing.expectEqual(@as(?i64, 1609556645000), rfc3339Ms("2021-01-02T03:04:05Z"));
+test endsAfter {
     const t: Time = .{ .sec = 1609556645, .nsec = 200_000_000 };
     try std.testing.expect(!endsAfter("2021-01-02T03:04:05.123Z", t));
     try std.testing.expect(endsAfter("2021-01-02T03:04:05.199Z", t));

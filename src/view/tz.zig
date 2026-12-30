@@ -191,7 +191,8 @@ pub fn parsePosix(s: []const u8) !Posix {
     return p;
 }
 
-fn daysFromCivil(y: i64, m: i64, d: i64) i64 {
+/// Days since the epoch of a date (Howard Hinnant).
+pub fn daysFromCivil(y: i64, m: i64, d: i64) i64 {
     const yy = if (m <= 2) y - 1 else y;
     const era = @divFloor(yy, 400);
     const yoe = yy - era * 400;

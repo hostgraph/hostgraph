@@ -29,6 +29,7 @@ const sys = @import("../linux/sys.zig");
 const event = @import("../events/event.zig");
 const jsonread = @import("../view/jsonread.zig");
 const vmodel = @import("../view/model.zig");
+const tz = @import("../view/tz.zig");
 const model = @import("model.zig");
 const live = @import("live.zig");
 const sessend = @import("sessend.zig");
@@ -195,20 +196,9 @@ pub fn fromLetters(s: []const u8) ?u32 {
 /// "2020-09-13 12:26:40.123456789 +0000": how `stat -c %y` prints a time
 /// with TZ=UTC0.
 pub fn statTime(a: std.mem.Allocator, sec: i64, nsec: u32) ![]const u8 {
-    const days = @divFloor(sec, 86400);
-    const sod: u32 = @intCast(sec - days * 86400);
-    // Civil from days (H. Hinnant).
-    const z = days + 719468;
-    const era = @divFloor(z, 146097);
-    const doe: i64 = z - era * 146097;
-    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp = @divFloor(5 * doy + 2, 153);
-    const d = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const mo = if (mp < 10) mp + 3 else mp - 9;
-    const y = yoe + era * 400 + @intFromBool(mo <= 2);
+    const c = tz.civil(sec);
     return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>9} +0000", .{
-        @as(u64, @intCast(y)), @as(u64, @intCast(mo)), @as(u64, @intCast(d)), sod / 3600, sod / 60 % 60, sod % 60, nsec,
+        @as(u64, @intCast(c.y)), c.m, c.d, c.hh, c.mm, c.ss, nsec,
     });
 }
 
@@ -223,7 +213,7 @@ pub fn parseStatTime(s: []const u8) ?event.Time {
             return std.fmt.parseInt(i64, x, 10) catch null;
         }
     }.f;
-    var y = num(s[0..4]) orelse return null;
+    const y = num(s[0..4]) orelse return null;
     const mo = num(s[5..7]) orelse return null;
     const d = num(s[8..10]) orelse return null;
     const hh = num(s[11..13]) orelse return null;
@@ -231,15 +221,7 @@ pub fn parseStatTime(s: []const u8) ?event.Time {
     const ss = num(s[17..19]) orelse return null;
     const nsec = num(s[20..29]) orelse return null;
     if (mo < 1 or mo > 12 or d < 1 or d > 31 or hh > 23 or mi > 59 or ss > 60) return null;
-    // Days from civil (H. Hinnant).
-    if (mo <= 2) y -= 1;
-    const era = @divFloor(y, 400);
-    const yoe = y - era * 400;
-    const mp = if (mo > 2) mo - 3 else mo + 9;
-    const doy = @divFloor(153 * mp + 2, 5) + d - 1;
-    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
-    const days = era * 146097 + doe - 719468;
-    return .{ .sec = days * 86400 + hh * 3600 + mi * 60 + ss, .nsec = @intCast(nsec) };
+    return .{ .sec = tz.daysFromCivil(y, mo, d) * 86400 + hh * 3600 + mi * 60 + ss, .nsec = @intCast(nsec) };
 }
 
 pub fn lineE(o: *std.ArrayList(u8), a: std.mem.Allocator, r: sessend.Rec) !void {

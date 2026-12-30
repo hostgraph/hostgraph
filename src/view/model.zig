@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const J = @import("jsonread.zig");
+const tz = @import("tz.zig");
 const Value = J.Value;
 
 pub const Op = enum {
@@ -356,15 +357,7 @@ pub fn parseTsMs(ts: []const u8) ?i64 {
     const s = std.fmt.parseInt(i64, ts[17..19], 10) catch return null;
     var ms: i64 = 0;
     if (ts.len >= 23 and ts[19] == '.') ms = std.fmt.parseInt(i64, ts[20..23], 10) catch 0;
-    // days_from_civil (Howard Hinnant).
-    const yy = if (mo <= 2) y - 1 else y;
-    const era = @divFloor(yy, 400);
-    const yoe = yy - era * 400;
-    const mp = if (mo > 2) mo - 3 else mo + 9;
-    const doy = @divFloor(153 * mp + 2, 5) + d - 1;
-    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
-    const days = era * 146097 + doe - 719468;
-    return ((days * 24 + h) * 60 + mi) * 60 * 1000 + s * 1000 + ms;
+    return ((tz.daysFromCivil(y, mo, d) * 24 + h) * 60 + mi) * 60 * 1000 + s * 1000 + ms;
 }
 
 // ---------------------------------------------------------------- replay

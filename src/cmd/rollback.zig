@@ -555,8 +555,8 @@ fn crashedRiskNotes(a: std.mem.Allocator, m: *model.Model, txdir: []const u8) vo
     const dfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return;
     defer sys.close(dfd);
     var start = riskzone.nowTime();
-    if (Value.str(m.meta.get("start"))) |st| if (riskzone.parseRfc3339(st)) |sec| {
-        start = .{ .sec = sec, .nsec = 0 };
+    if (Value.str(m.meta.get("start"))) |st| if (vmodel.parseTsMs(st)) |ms| {
+        start = .{ .sec = @divFloor(ms, 1000), .nsec = 0 };
     };
     const sd = Value.str(m.meta.get("state_dir_canonical")) orelse "";
     var man = riskzone.load(a, dfd, zones.items, start, sd);

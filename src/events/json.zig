@@ -140,21 +140,10 @@ pub fn writeString(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u
 
 /// RFC 3339 UTC timestamp with milliseconds: 2026-12-08T18:40:12.345Z
 pub fn formatTs(out: *[24]u8, sec: i64, nsec: i64) []const u8 {
-    const days = @divFloor(sec, 86400);
-    const sod: u64 = @intCast(@mod(sec, 86400));
-    // Howard Hinnant's civil_from_days.
-    const z = days + 719468;
-    const era = @divFloor(z, 146097);
-    const doe: u64 = @intCast(z - era * 146097);
-    const yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    const doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    const mp = (5 * doy + 2) / 153;
-    const d = doy - (153 * mp + 2) / 5 + 1;
-    const m = if (mp < 10) mp + 3 else mp - 9;
-    const y = @as(i64, @intCast(yoe)) + era * 400 + @as(i64, if (m <= 2) 1 else 0);
+    const c = @import("../view/tz.zig").civil(sec);
     const ms: u64 = @intCast(@divFloor(nsec, 1_000_000));
     const s = std.fmt.bufPrint(out, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
-        @as(u64, @intCast(y)), m, d, sod / 3600, (sod / 60) % 60, sod % 60, ms,
+        @as(u64, @intCast(c.y)), c.m, c.d, c.hh, c.mm, c.ss, ms,
     }) catch unreachable;
     return s;
 }
