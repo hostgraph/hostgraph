@@ -703,13 +703,10 @@ const W = struct {
     }
 
     fn runRollback(w: *W, reason: [:0]const u8) u8 {
-        var eb: [4096]u8 = undefined;
-        const exe = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &eb) catch return 127;
-        const exe_z = w.a.dupeSentinel(u8, exe, 0) catch return 127;
         const sd = w.a.dupeSentinel(u8, w.state_dir, 0) catch return 127;
         const tx = w.a.dupeSentinel(u8, w.txid, 0) catch return 127;
         var av: std.ArrayList(?[*:0]const u8) = .empty;
-        av.appendSlice(w.a, &.{ exe_z.ptr, "rollback", "--state-dir", sd.ptr, tx.ptr, "--unattended", reason.ptr }) catch return 127;
+        av.appendSlice(w.a, &.{ "/proc/self/exe", "rollback", "--state-dir", sd.ptr, tx.ptr, "--unattended", reason.ptr }) catch return 127;
         // Test only (the crash test): the marker's failpoint for it.
         if (w.m.test_rollback_crash.len > 0) {
             av.appendSlice(w.a, &.{ "--test-crash-at", (w.a.dupeSentinel(u8, w.m.test_rollback_crash, 0) catch return 127).ptr, "--test-crash-mode", "sysrq" }) catch return 127;

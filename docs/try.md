@@ -91,7 +91,11 @@ fails:
    service outside the session and outside the login, started before the
    command. It keeps the clock, sees the loss signals, runs the checks and the
    rollback. It runs `/var/lib/hostgraph/bin/hostgraph`, the copy a session
-   cannot change. systemd restarts it 1 s after a failure, without a limit;
+   cannot change. If another version replaces that file meanwhile, the
+   watcher's rollback still runs with the version that armed the `try`
+   (`try-copy-replaced`); for the file the rule of every rollback holds
+   (`docs/rollback.md` -> Recovery at boot: a newer one stays, an older one or
+   a rebuild is replaced, and the journal says so). systemd restarts it 1 s after a failure, without a limit;
    the kernel's OOM killer takes it last (`OOMScoreAdjust=-900`). All it
    decided is in `try.jsonl`: a new one goes on with the same deadline. After
    the replay it draws the consequences in one place: the command has ended

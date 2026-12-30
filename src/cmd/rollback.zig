@@ -4615,13 +4615,14 @@ fn installUnitFile(a: std.mem.Allocator) ?[]const u8 {
     // Run as the copy (the boot unit resuming a rollback, or by hand): an
     // installed unit stays as it is, so it keeps naming the binary that
     // installed it as the copy's fallback, and the boot unit does not
-    // rewrite itself.
-    if (runningCopy()) {
+    // rewrite itself. The same when this binary's file was replaced while
+    // it runs (a `try`'s watcher): it has no path to name.
+    var lb: [4096]u8 = undefined;
+    const bin = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &lb) catch return "hostgraph: boot unit not installed: cannot find this binary's path";
+    if (runningCopy() or std.mem.endsWith(u8, bin, " (deleted)")) {
         var ux: sys.Statx = undefined;
         if (sys.statx(sys.AT_FDCWD, UNIT_PATH, sys.AT_SYMLINK_NOFOLLOW, &ux)) |_| return null else |_| {}
     }
-    var lb: [4096]u8 = undefined;
-    const bin = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &lb) catch return "hostgraph: boot unit not installed: cannot find this binary's path";
     const text = (unitText(a, bin) catch return null) orelse
         return std.fmt.allocPrint(a, "hostgraph: boot unit not installed: the binary's path {s} cannot be quoted in a unit file", .{bin}) catch null;
     const late = (lateUnitText(a, bin) catch return null) orelse return null;

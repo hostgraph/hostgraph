@@ -160,12 +160,9 @@ pub fn main(gpa: std.mem.Allocator) u8 {
             }
             wall(a, std.fmt.allocPrint(a, "hostgraph: the watcher of {s} does not start: the backstop rolls it back", .{control.shortId(id)}) catch "hostgraph: backstop: rolling back");
             if (!st.expired and reason[0] == 'e') _ = record.append(a, txdir, .expired, null, true) catch {};
-            var eb: [4096]u8 = undefined;
-            const exe = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &eb) catch continue;
-            const exe_z = a.dupeSentinel(u8, exe, 0) catch continue;
             const sd = a.dupeSentinel(u8, m.state_dir, 0) catch continue;
             const tx = a.dupeSentinel(u8, m.tx, 0) catch continue;
-            const argv = [_:null]?[*:0]const u8{ exe_z.ptr, "rollback", "--state-dir", sd.ptr, tx.ptr, "--unattended", reason };
+            const argv = [_:null]?[*:0]const u8{ "/proc/self/exe", "rollback", "--state-dir", sd.ptr, tx.ptr, "--unattended", reason };
             const envp = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C" };
             const code = sys.runWait(&argv, &envp) catch 127;
             switch (code) {
