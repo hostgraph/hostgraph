@@ -5899,6 +5899,12 @@ checks) on all four, 61 passed on each, leak checks clean.
   - An original of up to 1 MiB (over a smaller `--max-copy-size`, or no room for it).
   - A copy that has only the name a hard link gave it: `cp big t; ln t keep; rm t big`,
     also when `t` was there before the session.
+  - One that a process outside the session wrote over an older file, when the session
+    itself changed only that file's mode, owner or times: `chmod 600 big.old`, a service
+    runs `cp big big.old`, `rm big`. The log has no write to `big.old`, so its older
+    content goes back over the copy. Run on hg-deb13, by hand, unattended and with
+    `rollback.sh`, the copy made by a unit the session started and by a process outside
+    it: exit 4, `big` named, and the binary says that it made no copy of `big.old`.
 - **A new file with the name of an unsaved file over 1 MiB, of unknown size** (the
   supervisor killed, or its directory renamed in the session: `mkdir d; echo x > d/big;
   mv d d2; echo y >> big`) is taken for its copy: named, exit 3 by hand, 4 unattended;

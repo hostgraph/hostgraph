@@ -3,8 +3,8 @@
 ## Phase
 
 Phase 3, part 3b, step 18 (docs and the release of v0.2.0). The code of 3b is
-written and its docs are done; the cleanup, the freeze with the full review, the
-final runs and the release are left (Next). Part 3a (`try`, `confirm`, health
+complete (the commit: Verified) and its docs are done; open before the freeze: the
+cleanup, the crash test, the 100 ms question (Next). Part 3a (`try`, `confirm`, health
 checks) is closed. v0.1.0-alpha.1 is published on GitHub; its tag stays. This
 clone has no remote: never add one or push.
 
@@ -55,10 +55,11 @@ clone has no remote: never add one or push.
   test (153 crashes) at 427edb2 (`docs/notes.md`, step 17). Since then `src/` has
   changed: at 3629779 51 scenarios on all four (`docs/phases/phase-3.md` -> Done when
   (3b)), every command of the guide on hg-deb13; `moved-installed.sh` one commit
-  earlier; at d185aa5 122 scenarios on all four (b0dfca5 corrects two; `landlock`
-  skipped on 5.15), an armed `try` at a real boot with `/` full and, one commit of
-  `src/` earlier, with a read-only disk; at 0015ce9 20 scenarios around the changes
-  since then on all four. Green but for `try-weak-shell`, once (a race, corrected).
+  earlier. **At 3213a45, with which 3b's code is complete**: 133 of the 198 scenarios on all
+  four targets, leak checks clean, `landlock` skipped on 5.15; `show-summary` was red
+  on all four (it did not expect exit 4), corrected in b112661 and green on all four
+  with the same `src/`. An armed `try` at a real boot with `/` full (files back, one
+  reboot, exit 0) and with a read-only disk (the rest back, a person needed).
 - **The 3a Goal over a real SSH connection, on all four targets**, with an
   earlier `src/`: expire, confirm, reboot, silent, each OK without its safety
   net; also without IPv6 (`docs/notes.md` -> Step 8).
@@ -96,8 +97,9 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 
 ## Half-done
 
-Not run with the present `src/`: the matrix, the crash test (also `CRASH_TO=1`,
-`CRASH_MAXCOPY`), the goal and lockout scripts, the manual reboot tests.
+Not run with the present `src/`: the other 65 scenarios of the matrix, the crash
+test (also `CRASH_TO=1`, `CRASH_MAXCOPY`), the goal and lockout scripts, the manual
+reboot tests but `test/boot/disk.sh`.
 Never run: the net healing a real lockout; a power cycle instead of `systemctl
 reboot`; the net firing while a boot rollback runs; `try` through sudo over a
 real SSH connection (only in the namespace).
@@ -105,7 +107,7 @@ real SSH connection (only in the namespace).
 ## Next
 
 1. The cleanup (`docs/phases/phase-3.md` -> The cleanup after 3b), then the
-   crash test with `CRASH_TO=1` and with `CRASH_MAXCOPY`.
+   crash test, also with `CRASH_TO=1` and `CRASH_MAXCOPY`; the 100 ms question.
 2. The freeze, and the full code and security review in a fresh session.
 3. The final runs: the matrix and the short crash test, the release binary
    without test hooks, the lockout scripts (agreed time), the manual reboot
@@ -118,8 +120,11 @@ worse than before 3b's last steps; anything else goes to Known gaps.
 
 ## Questions
 
-- Whether the hash of an unsaved original should be recorded at capture
-  (D24 condition 4).
+- The 100 ms question, before the freeze. What the code has: `IN_FLIGHT_NS` in
+  `src/rollback/model.zig`, an event logged up to 100 ms before the session's
+  command ended may still run (`docs/rollback.md` -> The session's end, L). No
+  measurement behind the value is in the docs.
+- Whether an unsaved original's hash is recorded at capture (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.
 
 ## Run
