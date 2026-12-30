@@ -5940,6 +5940,15 @@ checks) on all four, 61 passed on each, leak checks clean.
   sync of the temp files, the rerun wrote them again, and read from the device
   after a fresh mount they were right (run by the maintainer, 9e8f949). Only a
   file written in place (it has other names) has new content at the later sync.
+- **Somebody's edit of a file that a process the session left running wrote less
+  than 100 ms before L counts as the session's** (`IN_FLIGHT_NS` in
+  `src/rollback/model.zig`: a call logged that shortly before L may still run) and
+  is overwritten, as for a file written after L (`docs/rollback.md` -> The session's
+  end). Run by the maintainer at 9e8f949 with 150 files, one written every 20 ms
+  across L, all edited by somebody else afterwards, then `--skip-conflicts`: the
+  edits of the 60 written more than 100 ms before L stayed (conflict), those of the 4
+  written less than 100 ms before it and of the 86 written after it were overwritten,
+  and a rollback of the rollback brought back all 150 edits.
 - **ZFS: the reserve holds nothing** (read, not tried: no ZFS here). `fallocate`
   there makes a sparse file after a look at the free space, so `try` starts as
   if a full disk were covered. ZFS is not a tested target.

@@ -4,8 +4,8 @@
 
 Phase 3, part 3b, step 18 (docs and the release of v0.2.0). The code of 3b is
 complete (the commit: Verified) and its docs are done; open before the freeze: the
-cleanup, the crash test, the 100 ms question (Next). Part 3a (`try`, `confirm`, health
-checks) is closed. v0.1.0-alpha.1 is published on GitHub; its tag stays. This
+cleanup and the crash test (Next). Part 3a (`try`, `confirm`, health checks) is
+closed. v0.1.0-alpha.1 is published on GitHub; its tag stays. This
 clone has no remote: never add one or push.
 
 ## Works
@@ -107,7 +107,7 @@ real SSH connection (only in the namespace).
 ## Next
 
 1. The cleanup (`docs/phases/phase-3.md` -> The cleanup after 3b), then the
-   crash test, also with `CRASH_TO=1` and `CRASH_MAXCOPY`; the 100 ms question.
+   crash test, also with `CRASH_TO=1` and `CRASH_MAXCOPY`.
 2. The freeze, and the full code and security review in a fresh session.
 3. The final runs: the matrix and the short crash test, the release binary
    without test hooks, the lockout scripts (agreed time), the manual reboot
@@ -120,10 +120,6 @@ worse than before 3b's last steps; anything else goes to Known gaps.
 
 ## Questions
 
-- The 100 ms question, before the freeze. What the code has: `IN_FLIGHT_NS` in
-  `src/rollback/model.zig`, an event logged up to 100 ms before the session's
-  command ended may still run (`docs/rollback.md` -> The session's end, L). No
-  measurement behind the value is in the docs.
 - Whether an unsaved original's hash is recorded at capture (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.
 

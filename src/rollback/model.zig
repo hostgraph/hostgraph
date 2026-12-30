@@ -211,7 +211,13 @@ pub const Left = struct {
 
     /// An event is logged before its syscall runs: one by a process still
     /// there at L, logged this long before it, may have run after the walk
-    /// for what they hold open.
+    /// for what they hold open. What it protects: the object of such a call
+    /// is reachable, so what the session wrote there last goes back. Without
+    /// it that would count as somebody else's change. What it costs: an edit
+    /// that somebody makes after L to a file that such a process changed less
+    /// than this before L is overwritten, as with everything the process can
+    /// still reach. The number is a choice; it only moves that border
+    /// (docs/notes.md -> Known gaps).
     const IN_FLIGHT_NS = 100 * std.time.ns_per_ms;
 
     fn of(a: std.mem.Allocator, e: *const Ev) !?Left {
