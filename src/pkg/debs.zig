@@ -207,7 +207,8 @@ fn copyInto(src: [*:0]const u8, dirfd: sys.fd_t, name: [:0]const u8, buf: []u8, 
         h.update(buf[0..n]);
         if (out >= 0) sys.writeAll(out, buf[0..n]) catch return .failed;
     }
-    if (out >= 0) sys.fsync(out) catch return .failed;
+    // It stands for originals: on disk, also when apt's own copy is not yet.
+    sys.fsync(if (linked) in else out) catch return .failed;
     sys.renameat(dirfd, tmp, dirfd, name) catch return .failed;
     ok = true;
     var d: [32]u8 = undefined;
