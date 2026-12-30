@@ -99,7 +99,7 @@ fn shaObject(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Co
             .target = b.resolveTargetQuery(.{
                 .cpu_arch = .x86_64,
                 .cpu_model = .baseline,
-                .cpu_features_add = x86.featureSet(&.{ .ssse3, .sse4_1, .sha }),
+                .cpu_features_add = x86.featureSet(&.{ .avx2, .sha }),
                 .os_tag = target.result.os.tag,
                 .abi = target.result.abi,
             }),
