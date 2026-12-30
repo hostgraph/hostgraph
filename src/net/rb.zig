@@ -280,9 +280,14 @@ pub fn run(pp: *Prep, gpa: std.mem.Allocator, lg: *exec.Log, dirfd: sys.fd_t, cr
                 fail(pp, x, "cannot write its input");
                 continue;
             };
-            sys.writeAll(fd, x.input) catch {};
-            _ = sys.lseek(fd, 0, 0) catch {};
             in_fd = fd;
+            // Never a run with a part of it.
+            sys.writeAll(fd, x.input) catch {
+                fail(pp, x, "cannot write its input");
+                sys.close(fd);
+                continue;
+            };
+            _ = sys.lseek(fd, 0, 0) catch {};
         }
         defer if (in_fd) |fd| sys.close(fd);
         var argv: std.ArrayList([]const u8) = .empty;
