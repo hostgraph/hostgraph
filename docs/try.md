@@ -402,7 +402,10 @@ for the end, up to 5 s. Not written by then:
 - the supervisor died, so the end never comes: the login must be newer
   than its death, as the watcher recorded it (`notice` with
   `supervisor_gone` in `try.jsonl`; no such record yet: refused). What
-  the log lacks was there by then.
+  the log lacks was there by then. Nobody records the root's exit then
+  either: it has exited when no process of the session has its pid, asked
+  once at the start of `confirm` and again after `--end`
+  (`try-confirm-crashed`).
 
 `--from-any` skips this too. Tested by `try-confirm-incomplete`. Limit:
 while something of the session still runs there is no end yet, and what

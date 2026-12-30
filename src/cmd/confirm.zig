@@ -583,12 +583,15 @@ fn endRoot(a: std.mem.Allocator, txdir: []const u8, txid: []const u8, root: i32)
     return rootExited(a, txid, txdir, root);
 }
 
-/// The session's root has exited: its record; when try.jsonl cannot be
-/// read, no process of the session has its pid any more.
+/// The session's root has exited: its record. When try.jsonl cannot be
+/// read, or says that the supervisor is gone (nobody writes that record
+/// then): no process of the session has its pid any more.
 fn rootExited(a: std.mem.Allocator, txid: []const u8, txdir: []const u8, root: i32) bool {
-    if (record.load(a, txdir).orNull()) |recs| return record.last(recs, .root_exit) != null;
-    if (root <= 0) return false;
-    return !control.inSession(root, txid);
+    if (record.load(a, txdir).orNull()) |recs| {
+        if (record.last(recs, .root_exit) != null) return true;
+        if (goneAt(a, txdir) == null) return false;
+    }
+    return root > 0 and !control.inSession(root, txid);
 }
 
 pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
@@ -642,11 +645,11 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     // marker for that; the login is judged by the session's log.
     if (ld.bad) |e| {
         if (st.clock.deadline() == null) return refuse("{s}/" ++ record.NAME ++ " cannot be read ({s}): its watcher sets a new deadline within a minute and says so; confirm again then", .{ txdir, e });
-        st.root_exited = rootExited(a, txid, txdir, rootPid(a, txdir));
         sys.stderrPrint("hostgraph: {s}/" ++ record.NAME ++ " cannot be read ({s}): judged by the marker and the session's log\n", .{ txdir, e });
     }
     if (st.clock.deadline() == null)
         return refuse("{s} is still running; end it, then confirm", .{short});
+    st.root_exited = rootExited(a, txid, txdir, rootPid(a, txdir));
 
     // The login (D15).
     const self_chain = login.chainOf(a, @intCast(sys.getpid())) catch return EXIT_ERROR;
