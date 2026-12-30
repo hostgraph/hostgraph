@@ -1625,18 +1625,30 @@ hg_cmd() {
 	printf ' %s%s' "$SHORT" "${TO_N:+ --to $TO_N}"
 }
 
+# acted DIR: the log of that rollback holds an action.
+acted() { grep '}$' "$1/events.jsonl" 2>/dev/null | grep -Evq '"argv": ?\["stop"'; }
+
 # record_lost: this script goes on with a rollback that changed something
 # (its log holds an action: any event but the stop of the session's
 # processes), and the session's end is not recorded: what it changed cannot
-# be told from a change after the session: refused.
+# be told from a change after the session: refused. So is what any rollback
+# of the session by v0.1.0-alpha.1 did (only it wrote `dir_times`; one that
+# its rollback.sh finished has no log of it).
 record_lost() {
-	[ "$HAS_FINAL" = 0 ] && [ -n "$RTX_DIR" ] && [ -z "$ES_E" ] || return 0
-	unreadable "$RTX_DIR/events.jsonl" &&
-		refuse "$RTX_DIR/events.jsonl cannot be read: whether this rollback changed something is not known, and it has no record of the session's end state ($ES_FILE); nothing was changed"
-	[ -f "$RTX_DIR/events.jsonl" ] || return 0
-	grep '}$' "$RTX_DIR/events.jsonl" | grep -Evq '"argv": ?\["stop"' || return 0
-	_rl_v=$(sed -n 's/.*"supervisor": *{[^}]*"version": *"\([^"]*\)".*/\1/p' "$RTX_DIR/meta.json")
-	refuse "rollback ${RTX_DIR##*/} of $SHORT, started by hostgraph ${_rl_v:-?}, changed something and has no record of the session's end state ($ES_FILE): this script cannot tell its changes from later ones; nothing was changed. Finish it with hostgraph ${_rl_v:-of the version that started it}: '$(hg_cmd) --dry-run' shows what is left, '$(hg_cmd) --force' finishes it"
+	_rl_d=$( (set +f && grep -lE "\"rolls_back\": ?\"$TX\"" "$ETX"/../*/meta.json 2>/dev/null) | while IFS= read -r _rl_m; do
+		_rl_x=${_rl_m%/*}
+		grep -q '"dir_times"' "$_rl_m" || continue
+		if [ -e "$_rl_x/completed" ] || unreadable "$_rl_x/events.jsonl" || acted "$_rl_x"; then echo "$_rl_x"; fi
+	done | tail -n 1)
+	if [ -z "$_rl_d" ]; then
+		[ "$HAS_FINAL" = 0 ] && [ -n "$RTX_DIR" ] && [ -z "$ES_E" ] || return 0
+		unreadable "$RTX_DIR/events.jsonl" || acted "$RTX_DIR" || return 0
+		_rl_d=$RTX_DIR
+	fi
+	unreadable "$_rl_d/events.jsonl" &&
+		refuse "$_rl_d/events.jsonl cannot be read: whether this rollback changed something is not known, and it has no record of the session's end state ($ES_FILE); nothing was changed"
+	_rl_v=$(sed -n 's/.*"supervisor": *{[^}]*"version": *"\([^"]*\)".*/\1/p' "$_rl_d/meta.json")
+	refuse "rollback ${_rl_d##*/} of $SHORT, started by hostgraph ${_rl_v:-?}, changed something and has no record of the session's end state ($ES_FILE): this script cannot tell its changes from later ones; nothing was changed. Finish it with hostgraph ${_rl_v:-of the version that started it}: '$(hg_cmd) --dry-run' shows what is left, '$(hg_cmd) --force' finishes it"
 }
 
 # The session's processes: in its cgroup, or in one it made beneath.
@@ -1710,7 +1722,7 @@ stop_session() {
 # end_state has it; the instant stop_session emptied the cgroup (case
 # stopped); in a later boot than the session's, this boot's start (case
 # boot), unless a rollback judged the session before and recorded none
-# (v0.1.0-alpha.1: by the last event); else the session's last event.
+# (its file removed since: by the last event); else the session's last event.
 # Recorded before anything is judged by it. CT_THR: a ctime from there on
 # is a change after E (less the ctime window, moved back by a clock step:
 # the error falls on the side of a conflict).

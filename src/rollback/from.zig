@@ -290,7 +290,6 @@ const Reducer = struct {
         try w.beginArray();
         try w.int(x.n);
         if (m.from) |f| for (f.cps) |c| if (c != x.n) try w.int(c);
-        if (m.from == null) if (m.range.until) |u| if (u != x.n) try w.int(u);
         try w.endArray();
         try w.fieldStr("of", rid);
         try w.endObject();

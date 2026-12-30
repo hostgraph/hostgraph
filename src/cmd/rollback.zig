@@ -702,15 +702,13 @@ const EndJudge = struct {
     r: *exec.Run,
     lo: ?Leftover = null,
     stop_failed: bool = false,
-    /// An earlier rollback judged the session and left no file
-    /// (v0.1.0-alpha.1): by the session's last event, so E stays that.
+    /// An earlier rollback judged the session (its file may have been
+    /// removed since): E is the session's last event then, not this boot.
     judged_before: bool = false,
     /// Add to the file (not a dry run: it judges the same, and writes
     /// nothing).
     record: bool,
     zone: *const tz.Zone,
-    /// The directory times an unfinished alpha.1 rollback decided.
-    alpha_times: ?Value = null,
     /// An earlier run of this rollback acted without the file (why): this
     /// one goes on the same way, or it would take that run's changes for
     /// somebody's after the session.
@@ -747,7 +745,7 @@ const EndJudge = struct {
         const boot = try a.dupe(u8, bootId(&bb));
         const clk = endstate.Clock{ .rt = tsNs(sys.clockRealtime()), .bt = tsNs(sys.clockBoottime()), .boot = boot };
         var lines: std.ArrayList(u8) = .empty;
-        const mine = m.range.after == null and m.range.until == null and m.from == null;
+        const mine = m.range.after == null and m.from == null;
         const all = if (mine) m else try model.load(j.gpa, j.meta, j.events);
         defer if (!mine) all.deinit();
         const when: endstate.Judge.When = if (j.stop_failed) .stop_failed else if (j.lo) |l| (if (all.left == null and l.sup != 0) .no_left_yet else .before_stop) else .ended;
@@ -820,7 +818,6 @@ const EndJudge = struct {
         // rollback's: whether their times go back.
         if (j.lo == null or j.stop_failed) {
             for (m.objs.items, r.dir_times) |*ob, *t| t.* = try f.times(a, ob);
-            if (j.alpha_times) |x| try alphaTimes(r, a, x, &lines);
             try r.judgeTimes(a, &lines);
             if (lines.items.len > 0) {
                 if (j.record) {
@@ -845,7 +842,7 @@ const EndJudge = struct {
     fn goWithout(j: *EndJudge, why: []const u8) !void {
         const r = j.r;
         const m = r.m;
-        const mine = m.range.after == null and m.range.until == null and m.from == null;
+        const mine = m.range.after == null and m.from == null;
         const all = if (mine) m else try model.load(j.gpa, j.meta, j.events);
         defer if (!mine) all.deinit();
         r.end_unread = why;
@@ -948,35 +945,16 @@ fn bootBefore(a: std.mem.Allocator, boot: []const u8) bool {
     return r.status == 0 and std.mem.indexOf(u8, r.out, std.fmt.allocPrint(a, "\n_BOOT_ID={s}\n", .{id}) catch return false) != null;
 }
 
-/// The directory times an alpha.1 rollback decided before its first change
-/// (its meta.json `dir_times`: the `times` steps to run), as lines: its
-/// own steps have changed those directories since.
-fn alphaTimes(r: *exec.Run, a: std.mem.Allocator, dt: Value, lines: *std.ArrayList(u8)) !void {
-    for (r.p.steps, 0..) |s, i| {
-        if (s.kind != .times or r.dir_times[s.obj] != null or r.m.obj(s.obj).final == null) continue;
-        const goes = if (dt.isArray()) for (dt.array) |x| {
-            if (Value.int(x)) |n| if (n == i) break true;
-        } else false else false;
-        const at: ?event.Time = if (goes) null else blk: {
-            const st = r.host.lookup(r.m.obj(s.obj).final_path orelse s.path, false) catch null;
-            break :blk if (st) |x| x.ctime else .{ .sec = 0, .nsec = 0 };
-        };
-        try endstate.lineT(lines, a, r.m.obj(s.obj), .{ .kept = at });
-    }
-}
-
 /// The refusal of a rollback that has changed something but has no end
-/// recorded (a session without `final` events): only the version that
-/// started it can go on, by its own rules. Null: `u` is not that case.
-fn noRecordWhy(a: std.mem.Allocator, o: Opts, id: []const u8, u: Unfinished, wal: []const u8) ?[]const u8 {
-    if (!endstate.holdsAction(a, wal)) return null;
+/// recorded (a session without `final` events, or a rollback by
+/// v0.1.0-alpha.1): only the version that started it can go on, by its own
+/// rules. `to`: the target to go on to. Null: `u` is not that case.
+fn noRecordWhy(a: std.mem.Allocator, o: Opts, id: []const u8, u: Unfinished, to: []const u8) []const u8 {
     const by = if (u.meta.get("supervisor")) |s| Value.str(s.get("version")) orelse "?" else "?";
     const head = std.fmt.allocPrint(a, "rollback {s} of {s}, started by hostgraph {s}, changed something and has no record of the session's end state ({s}/tx/{s}/" ++ endstate.NAME ++ "): hostgraph {s} cannot tell its changes from later ones; nothing was changed", .{ control.shortId(u.id), control.shortId(id), by, o.state_dir, id, session.VERSION }) catch return "no end record";
     if (std.mem.eql(u8, by, session.VERSION))
         return std.fmt.allocPrint(a, "{s}. This version writes that file before its first change: it was removed since; put it back to go on", .{head}) catch head;
     const sd = if (std.mem.eql(u8, o.state_dir, "/var/lib/hostgraph")) "" else std.fmt.allocPrint(a, " --state-dir {s}", .{o.state_dir}) catch "";
-    // Its target too: another one is refused ("resume it first").
-    const to = if (checkpointIn(u.meta)) |c| std.fmt.allocPrint(a, " --to {d}", .{c.n}) catch "" else "";
     return std.fmt.allocPrint(a, "{s}.\n  Finish it with hostgraph {s} (HOSTGRAPH below: the path of that version's binary, from its release):\n    HOSTGRAPH rollback{s} {s}{s} --dry-run    shows what is left\n    HOSTGRAPH rollback{s} {s}{s} --force      finishes it; what changed after the session is overwritten too", .{
         head, by, sd, control.shortId(id), to, sd, control.shortId(id), to,
     }) catch head;
@@ -1547,11 +1525,6 @@ const Chain = struct {
     /// What the newest earlier rollback left in effect of the session's
     /// events, those before it included (from.zig, `from.jsonl`).
     from: ?[]const u8 = null,
-    /// Rollbacks by a Hostgraph without `from.jsonl`: the checkpoint (seq)
-    /// the newest went back to, and their logs, oldest first.
-    until: ?u64 = null,
-    later: []const []const u8 = &.{},
-    later_ids: []const []const u8 = &.{},
     /// Earlier rollbacks to the same target with the same plan: earlier
     /// runs of this one.
     same: []const []const u8 = &.{},
@@ -1567,8 +1540,7 @@ const ChainOr = union(enum) { ok: Chain, refused: []const u8 };
 
 /// `src.from(a, pr)`: the text of `from.jsonl` of rollback `pr`, if it
 /// has one; `src.reduce(a, pr, base)`: what `pr`, which started from
-/// `base`, left in effect; `src.left(a, pr, until, later, ids)`: the state
-/// `pr` left as a log with `final` events (ChainSource; tests pass a stub).
+/// `base`, left in effect (ChainSource; tests pass a stub).
 fn chainFor(a: std.mem.Allocator, src: anytype, priors_in: []const Prior, target: u64, id: []const u8) ChainOr {
     const short = control.shortId(id);
     var priors = priors_in;
@@ -1613,22 +1585,8 @@ fn startOf(a: std.mem.Allocator, src: anytype, priors: []const Prior, target: u6
         same.append(a, pr.id) catch {};
     };
     c.same = same.items;
-    if (his != null) return .{ .ok = c };
-    // Older versions: the state each one left, from its log.
-    var later: std.ArrayList([]const u8) = .empty;
-    var later_ids: std.ArrayList([]const u8) = .empty;
-    for (priors) |pr| {
-        if (pr.target == target) continue;
-        const evs = switch (src.left(a, pr, c.until, later.items, later_ids.items)) {
-            .ok => |b| b,
-            .refused => |why| return .{ .refused = why },
-        };
-        later.append(a, evs) catch {};
-        later_ids.append(a, pr.id) catch {};
-        c.until = pr.target;
-    }
-    c.later = later.items;
-    c.later_ids = later_ids.items;
+    if (his == null) for (priors) |pr| if (pr.target != target)
+        return .{ .refused = std.fmt.allocPrint(a, "rollback {s} has no " ++ from_mod.NAME ++ ": what rollback {s} left before it is not known", .{ control.shortId(last.id), control.shortId(pr.id) }) catch "an earlier rollback has no " ++ from_mod.NAME };
     return .{ .ok = c };
 }
 
@@ -1643,8 +1601,7 @@ const ChainSource = struct {
     events: []const u8,
     unread: *Unread,
 
-    fn left(s: *const ChainSource, a: std.mem.Allocator, pr: Prior, until: ?u64, later: []const []const u8, later_ids: []const []const u8) Left {
-        if (pr.byScript()) return s.scriptLeft(a, pr, until, later, later_ids);
+    fn left(s: *const ChainSource, a: std.mem.Allocator, pr: Prior) Left {
         const rs = control.shortId(pr.id);
         const evp = std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ s.state_dir, pr.id }) catch return .{ .refused = "out of memory" };
         const evs = view.mapLog(a, evp) catch
@@ -1663,7 +1620,7 @@ const ChainSource = struct {
     /// against the host: which of its steps are done.
     fn again(s: *const ChainSource, a: std.mem.Allocator, pr: Prior, began: Chain) union(enum) { ok: *Checked, refused: []const u8 } {
         const cp = checkpointIn(pr.meta);
-        const m = model.loadRange(a, s.meta, s.events, .{ .after = if (cp) |c| c.seq else null, .until = began.until, .later = began.later, .later_ids = began.later_ids, .from = began.from }) catch return .{ .refused = "the session's log cannot be replayed" };
+        const m = model.loadRange(a, s.meta, s.events, .{ .after = if (cp) |c| c.seq else null, .from = began.from }) catch return .{ .refused = "the session's log cannot be replayed" };
         const p = planmod.plan(m, .{ .ext = debs.readExt(a, m.meta) }) catch return .{ .refused = "out of memory" };
         if (p.refused) |x| return .{ .refused = x };
         const c = a.create(Checked) catch return .{ .refused = "out of memory" };
@@ -1673,7 +1630,7 @@ const ChainSource = struct {
         c.r.boot_changed = !std.mem.eql(u8, boot, bootId(&bb));
         loadEarlierRuns(a, &c.r, s.state_dir, if (began.same.len > 0) began.same else &.{pr.id});
         loadSuccessors(a, &c.r, s.state_dir, s.ids, s.id, s.unread);
-        var ej = EndJudge{ .a = a, .gpa = a, .txdir = s.txdir, .meta = s.meta, .events = s.events, .r = &c.r, .record = false, .zone = &tz.Zone.utc, .judged_before = true, .alpha_times = pr.meta.get("dir_times") };
+        var ej = EndJudge{ .a = a, .gpa = a, .txdir = s.txdir, .meta = s.meta, .events = s.events, .r = &c.r, .record = false, .zone = &tz.Zone.utc, .judged_before = true };
         ej.run() catch |e| return .{ .refused = std.fmt.allocPrint(a, "the session's end state: {s}", .{@errorName(e)}) catch "the session's end state" };
         _ = c.r.checkOnce() catch |e| return .{ .refused = std.fmt.allocPrint(a, "checking its plan failed: {s}", .{@errorName(e)}) catch "checking its plan failed" };
         return .{ .ok = c };
@@ -1697,25 +1654,12 @@ const ChainSource = struct {
         return std.fmt.allocPrint(a, "the state rollback {s} left cannot be rebuilt: {s}", .{ control.shortId(pr.id), what }) catch "the state an earlier rollback left cannot be rebuilt";
     }
 
-    /// A rollback of an older version that `rollback.sh --pending`
-    /// finished (its log has no `final` events).
-    fn scriptLeft(s: *const ChainSource, a: std.mem.Allocator, pr: Prior, until: ?u64, later: []const []const u8, later_ids: []const []const u8) Left {
-        const c = switch (s.again(a, pr, .{ .until = until, .later = later, .later_ids = later_ids })) {
-            .ok => |c| c,
-            .refused => |x| return .{ .refused = unknown(a, pr, x) },
-        };
-        return switch (s.scriptFinals(a, pr, c)) {
-            .ok => |b| .{ .ok = b },
-            .refused => |x| .{ .refused = unknown(a, pr, x) },
-        };
-    }
-
     fn reduce(s: *const ChainSource, a: std.mem.Allocator, pr: Prior, began: Chain) ChainOr {
         const c = switch (s.again(a, pr, began)) {
             .ok => |c| c,
             .refused => |x| return .{ .refused = unknown(a, pr, x) },
         };
-        const finals = switch (if (pr.byScript()) s.scriptFinals(a, pr, c) else s.left(a, pr, null, &.{}, &.{})) {
+        const finals = switch (if (pr.byScript()) s.scriptFinals(a, pr, c) else s.left(a, pr)) {
             .ok => |b| b,
             .refused => |x| return .{ .refused = unknown(a, pr, x) },
         };
@@ -2040,13 +1984,21 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         const u = newestUnfinished(priors) orelse return EXIT_NOTHING_PENDING;
         cp = checkpointIn(u.meta);
     }
+    // What a rollback by v0.1.0-alpha.1 left (only it wrote `dir_times`), or was doing.
+    for (priors) |pr| if (pr.state != .alive and pr.meta.get("dir_times") != null) {
+        const wal = view.mapLog(a, std.fmt.allocPrint(a, "{s}/tx/{s}/events.jsonl", .{ o.state_dir, pr.id }) catch return EXIT_ERROR) catch "";
+        const to = if (pr.state == .unfinished) pr.toArg(a) else if (o.to) |x| std.fmt.allocPrint(a, " --to {s}", .{x}) catch "" else "";
+        // One that its rollback.sh finished has no log of it.
+        if (endstate.holdsAction(a, wal) or own.exists(std.fmt.allocPrint(a, "{s}/tx/{s}/completed", .{ o.state_dir, pr.id }) catch return EXIT_ERROR))
+            return refuse("{s}", .{noRecordWhy(a, o, id, .{ .id = pr.id, .meta = pr.meta }, to)});
+    };
     const src = ChainSource{ .state_dir = o.state_dir, .ids = ids, .id = id, .txdir = txdir, .meta = meta_bytes, .events = ev_bytes, .unread = &unread };
     const chain = switch (chainFor(a, &src, priors, if (cp) |c| c.seq else 0, id)) {
         .ok => |c| c,
         .refused => |why| return if (std.mem.indexOf(u8, why, "another rollback") != null) retryLater(a, o, envp, id, why) else refuse("{s}", .{why}),
     };
 
-    const m = model.loadRange(gpa, meta_bytes, ev_bytes, .{ .after = if (cp) |c| c.seq else null, .until = chain.until, .later = chain.later, .later_ids = chain.later_ids, .from = chain.from }) catch |e| return switch (e) {
+    const m = model.loadRange(gpa, meta_bytes, ev_bytes, .{ .after = if (cp) |c| c.seq else null, .from = chain.from }) catch |e| return switch (e) {
         error.BadFrom => refuse("the rollback's " ++ from_mod.NAME ++ " is damaged", .{}),
         error.NoRollbackData => refuse("{s} was recorded by a Hostgraph without rollback data (before phase 2); it cannot be rolled back", .{id}),
         error.UnknownRollbackData => refuse("{s} has rollback data of a newer Hostgraph; use that version to roll it back", .{id}),
@@ -2171,7 +2123,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         if (!m.has_final and without == null) {
             const f = endstate.read(a, txdir) catch endstate.File{ .e = .{ .case = .last_event, .rt_ns = 1, .bt_ns = 0, .boot = "" } }; // said below
             if (f.e == null) {
-                if (noRecordWhy(a, o, id, u, earlier_ev)) |why| return refuse("{s}", .{why});
+                if (endstate.holdsAction(a, earlier_ev)) return refuse("{s}", .{noRecordWhy(a, o, id, u, if (checkpointIn(u.meta)) |c| std.fmt.allocPrint(a, " --to {d}", .{c.n}) catch "" else "")});
                 started = false;
             }
         }
@@ -2212,7 +2164,6 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         } else false,
         .record = !o.dry_run,
         .zone = r.zone,
-        .alpha_times = if (started) unfinished.?.meta.get("dir_times") else null,
         .without = without,
         .unattended = own.unattended or o.unattended != null,
     };
@@ -4088,7 +4039,7 @@ fn writeScriptFile(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: []const u8, m:
         pko = pkgrb.ownedEach(arena.allocator(), m, txdir, ch, &at);
     };
     // What the script judges the session's objects by.
-    const whole: ?*model.Model = if (m.range.after == null and m.range.until == null and m.from == null) null else try model.load(gpa, try view.readAll(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "{s}/meta.json", .{txdir}), 64 << 20), ev);
+    const whole: ?*model.Model = if (m.range.after == null and m.from == null) null else try model.load(gpa, try view.readAll(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "{s}/meta.json", .{txdir}), 64 << 20), ev);
     defer if (whole) |x| x.deinit();
     var nb: [64]u8 = undefined;
     var tb: [96]u8 = undefined;
@@ -5443,19 +5394,14 @@ test "findCheckpoint: digits are a number, else a unique label" {
 }
 
 /// chainFor's source in tests: each rollback's "log" is its id; one with
-/// "from" in its id has a `from.jsonl`; one with "nolog" cannot be read.
+/// "from" in its id has a `from.jsonl`.
 const StubSource = struct {
     calls: std.ArrayList([]const u8) = .empty,
     fn from(_: *StubSource, a: std.mem.Allocator, pr: Prior) ?[]const u8 {
         return if (std.mem.indexOf(u8, pr.id, "from") != null) a.dupe(u8, pr.id[pr.id.len - 6 ..]) catch null else null;
     }
-    fn left(st: *StubSource, a: std.mem.Allocator, pr: Prior, until: ?u64, later: []const []const u8, _: []const []const u8) Left {
-        st.calls.append(a, std.fmt.allocPrint(a, "left {s} until={?d} later={d}", .{ control.shortId(pr.id), until, later.len }) catch "") catch {};
-        if (std.mem.indexOf(u8, pr.id, "nolog") != null) return .{ .refused = "cannot read it" };
-        return .{ .ok = pr.id };
-    }
     fn reduce(st: *StubSource, a: std.mem.Allocator, pr: Prior, began: Chain) ChainOr {
-        st.calls.append(a, std.fmt.allocPrint(a, "reduce {s} from={s} until={?d} later={d} same={d}", .{ control.shortId(pr.id), began.from orelse "-", began.until, began.later.len, began.same.len }) catch "") catch {};
+        st.calls.append(a, std.fmt.allocPrint(a, "reduce {s} from={s} same={d}", .{ control.shortId(pr.id), began.from orelse "-", began.same.len }) catch "") catch {};
         return .{ .ok = .{ .from = "reduced" } };
     }
 };
@@ -5480,7 +5426,7 @@ test "chainFor: refusals, reruns and chains" {
 
     // Nothing before: a plain plan.
     const c0 = chainFor(a, &src, &.{}, 20, id).ok;
-    try t.expect(c0.from == null and c0.until == null and c0.same.len == 0);
+    try t.expect(c0.from == null and c0.same.len == 0);
 
     // A running rollback blocks every other.
     const alive = [_]Prior{pr("20261210T100000.000Z-000001", to2, 20, .alive)};
@@ -5493,7 +5439,7 @@ test "chainFor: refusals, reruns and chains" {
     try t.expect(std.mem.indexOf(u8, r1, "resume it first") != null);
     try t.expect(std.mem.indexOf(u8, r1, "'hostgraph rollback a1b2c3 --to 2'") != null);
     const c1 = chainFor(a, &src, &unf, 20, id).ok;
-    try t.expect(c1.from == null and c1.until == null and c1.same.len == 1);
+    try t.expect(c1.from == null and c1.same.len == 1);
     const unf2 = [_]Prior{ alive[0], pr("20261210T100000.000Z-from02", full, 0, .unfinished) };
     var fin = unf2;
     fin[0].state = .finished;
@@ -5518,7 +5464,7 @@ test "chainFor: refusals, reruns and chains" {
         const one = [_]Prior{pr("20261210T100000.000Z-000005", to2, 20, st)};
         src.calls.clearRetainingCapacity();
         try t.expectEqualStrings("reduced", chainFor(a, &src, &one, 0, id).ok.from.?);
-        try t.expectEqualStrings("reduce 000005 from=- until=null later=0 same=1", src.calls.items[0]);
+        try t.expectEqualStrings("reduce 000005 from=- same=1", src.calls.items[0]);
         const again = chainFor(a, &src, &one, 20, id).ok;
         const whole = st == .finished or st == .script_finished;
         try t.expect((again.from == null) == whole and again.same.len == @intFromBool(whole));
@@ -5528,20 +5474,14 @@ test "chainFor: refusals, reruns and chains" {
     try t.expectEqualStrings("reduced", chainFor(a, &src, &st, 0, id).ok.from.?);
 
     // A chain: only the newest is judged now; those before it are in its
-    // `from.jsonl`, or (an older version's) in their logs.
+    // `from.jsonl`; without one it is refused.
     src.calls.clearRetainingCapacity();
     const new = [_]Prior{ pr("20261210T100000.000Z-000007", to2, 20, .incomplete), pr("20261210T100000.000Z-from08", to1, 10, .incomplete) };
     _ = chainFor(a, &src, &new, 0, id).ok;
     try t.expectEqual(@as(usize, 1), src.calls.items.len);
-    try t.expectEqualStrings("reduce from08 from=from08 until=null later=0 same=1", src.calls.items[0]);
-    src.calls.clearRetainingCapacity();
+    try t.expectEqualStrings("reduce from08 from=from08 same=1", src.calls.items[0]);
     const old = [_]Prior{ pr("20261210T100000.000Z-000007", to2, 20, .script_finished), pr("20261210T100000.000Z-000008", to1, 10, .finished) };
-    _ = chainFor(a, &src, &old, 0, id).ok;
-    try t.expectEqualStrings("left 000007 until=null later=0", src.calls.items[0]);
-    try t.expectEqualStrings("reduce 000008 from=- until=20 later=1 same=1", src.calls.items[1]);
-    // An earlier rollback whose state cannot be read stops the chain.
-    const nolog = [_]Prior{ pr("20261210T100000.000Z-nolog9", to2, 20, .finished), old[1] };
-    try t.expectEqualStrings("cannot read it", chainFor(a, &src, &nolog, 0, id).refused);
+    try t.expect(std.mem.indexOf(u8, chainFor(a, &src, &old, 0, id).refused, "has no from.jsonl") != null);
 }
 
 /// `<rollback txdir>/test-boot-crash`: a boot-crash failpoint fired.

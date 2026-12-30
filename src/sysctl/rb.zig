@@ -97,7 +97,7 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool, 
     const start = if (m.range.after) |s| cpSnap(a, m, txdir, s) else readSnap(a, txdir, "sysctl-before.txt");
     // The end: the session end's, or the watcher's for a `try` whose
     // supervisor died (written through a temp name, never half).
-    const after = if (m.range.until) |u| cpSnap(a, m, txdir, u) else readSnap(a, txdir, "sysctl-after.txt");
+    const after = readSnap(a, txdir, "sysctl-after.txt");
     // What nothing left running wrote after L: as it was then (null: no
     // snapshot at L, all as at the end).
     const at_l: ?sysctl.Snapshot = switch (m.base()) {
@@ -123,10 +123,7 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool, 
             v
         else if (at_l != null and !x.reach and !x.end_of_rb)
             at_l.?.get(rel)
-        else if (x.end_known) x.end else if (at_stop) |s| s.get(rel)
-            // After an earlier `--to`: as at that checkpoint (a crashed
-            // session has no `final` value).
-        else if (m.range.until != null) (if (after) |s| s.get(rel) else null) else null;
+        else if (x.end_known) x.end else if (at_stop) |s| s.get(rel) else null;
         written.append(a, .{ .rel = rel, .before = before, .end = e, .later = running and e == null, .of = x.of, .step = x.step }) catch {};
     }
     // Keys the session did not write: a daemon that what was left running

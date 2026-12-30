@@ -136,7 +136,7 @@ pub const Obj = struct {
     /// replaced it, with no event of the session): theirs.
     final_other: bool = false,
     /// `final` is not the session's: the state an earlier rollback of it
-    /// (its txid) left (Range.later).
+    /// (its txid) left (Range.from).
     final_of: ?[]const u8 = null,
     /// What the session left running may have changed it after L (Left):
     /// held open for writing then, or the log has an event of such a
@@ -307,23 +307,13 @@ pub const Sysctl = struct {
 pub const Range = struct {
     /// Only events after this seq: a checkpoint's (`--to`).
     after: ?u64 = null,
-    /// ...and not after this one: the checkpoint an earlier rollback of
-    /// the transaction went back to (it undid every later event).
-    until: ?u64 = null,
-    /// Event logs of earlier rollbacks of the transaction, oldest first:
-    /// their `final` events are the state they left, expected instead of
-    /// the session's.
-    later: []const []const u8 = &.{},
-    /// Their txids, in the same order.
-    later_ids: []const []const u8 = &.{},
-    /// Instead of `until` and `later`: what is still in effect of the
+    /// What is still in effect of the
     /// events after the checkpoint an earlier rollback went back to (the
     /// text of a rollback's `from.jsonl`, from.zig).
     from: ?[]const u8 = null,
 
     pub fn has(r: Range, seq: u64) bool {
         if (r.after) |x| if (seq <= x) return false;
-        if (r.until) |x| if (seq > x) return false;
         return true;
     }
 };
@@ -631,7 +621,6 @@ pub const Model = struct {
     pub fn base(m: *const Model) Base {
         const l = m.left orelse return .end;
         if (l.snap_ns == 0) return .end;
-        if (m.range.until) |u| if (u < l.seq) return .end;
         if (m.range.after) |x| if (x > l.seq) return .start;
         return .left;
     }
@@ -781,11 +770,10 @@ pub fn load(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const u8) 
     return loadRange(gpa, meta_in, events_in, .{});
 }
 
-/// Load and replay the events of `range` (the logs in `range.later` are
-/// read, not copied: they must outlive the call only).
+/// Load and replay the events of `range`.
 pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const u8, range: Range) LoadError!*Model {
     const m = try gpa.create(Model);
-    m.* = .{ .arena = BigArena.init(gpa), .meta = .null, .range = .{ .after = range.after, .until = range.until } };
+    m.* = .{ .arena = BigArena.init(gpa), .meta = .null, .range = .{ .after = range.after } };
     errdefer m.deinit();
     const a = m.alloc();
     const meta_src = try a.dupe(u8, meta_in);
@@ -836,8 +824,8 @@ pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const
     if (!copies_in) try addCopies(a, &m.from.?, &evs);
     m.events = evs.items;
     try failedMoves(m);
-    try replay(m, range);
-    if (range.after != null or range.until != null or range.from != null) {
+    try replay(m);
+    if (range.after != null or range.from != null) {
         // The whole log says what is application data, not what is left of it.
         const w = try loadRange(gpa, meta_in, events_in, .{});
         defer w.deinit();
@@ -1605,14 +1593,6 @@ const Replay = struct {
             if (e.op == .uncaptured) try r.note(.not_covered, e, path, try std.fmt.allocPrint(r.a, "sysctl {s}: {s}", .{ e.str("key") orelse path, e.str("reason") orelse "not captured" }));
             return;
         }
-        // After the range (it ends at a checkpoint an earlier rollback went
-        // back to): the first value recorded then is the one at its end.
-        if (m.range.until) |u| if (e.seq > u) if (m.sysctlAt(path)) |x| if (!x.end_known) {
-            if (e.str("value_before")) |v| {
-                x.end = v;
-                x.end_known = true;
-            }
-        };
     }
 
     /// The first value recorded after a checkpoint is the one it had there.
@@ -1678,7 +1658,7 @@ pub fn isBeneath(p: []const u8, dir: []const u8) bool {
     return p.len > dir.len and std.mem.startsWith(u8, p, dir) and p[dir.len] == '/';
 }
 
-fn replay(m: *Model, range: Range) !void {
+fn replay(m: *Model) !void {
     var r = Replay{ .m = m, .a = m.alloc(), .skip_finals = @import("../tx/tx.zig").Tx.openStatus(Value.str(m.meta.get("status")) orelse "") };
     for (m.events) |*e| if (e.op == .left) {
         m.left = try Left.of(r.a, e);
@@ -1706,7 +1686,6 @@ fn replay(m: *Model, range: Range) !void {
     while (names.next()) |kv| try r.mark(kv.value_ptr.*, kv.key_ptr.*, false);
     if (!times_in) try r.fromTimes();
     if (m.from) |*f| try r.laterFinals(f.text, "?");
-    for (range.later, 0..) |log, i| try r.laterFinals(log, if (i < range.later_ids.len) try r.a.dupe(u8, range.later_ids[i]) else "?");
     // A crashed session has no `final`: its end values stay unknown.
 }
 
@@ -2033,33 +2012,4 @@ test "what the session left running can reach" {
 
 fn tsNsOf(s: []const u8) !i64 {
     return (@import("../view/model.zig").parseTsMs(s) orelse return error.Bad) * std.time.ns_per_ms;
-}
-
-test "after a rollback to a checkpoint: the range ends there, its finals are expected" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    var l = TestLog{ .a = arena.allocator() };
-    try checkpointLog(&l);
-    // The rollback to checkpoint 1 left /e/a as a1, put a copy (id 9) of
-    // /e/n back, removed /e/m, recreated /e/old.
-    var rb = TestLog{ .a = arena.allocator() };
-    try rb.ev(0, try std.fmt.allocPrint(rb.a, "\"op\":\"final\",\"path\":\"/e/a\",\"id\":{s},\"state\":{{\"kind\":\"file\",\"sha256\":\"a1\"}},\"before\":null,\"after\":null", .{try rb.id(1, "file")}));
-    try rb.ev(0, "\"op\":\"final\",\"path\":\"/e/m\",\"id\":null,\"state\":null,\"before\":null,\"after\":null");
-    try rb.ev(0, try std.fmt.allocPrint(rb.a, "\"op\":\"final\",\"path\":\"/e/n\",\"id\":{s},\"state\":{{\"kind\":\"file\",\"sha256\":\"n1\"}},\"before\":null,\"after\":null", .{try rb.id(9, "file")}));
-    try rb.ev(0, try std.fmt.allocPrint(rb.a, "\"op\":\"final\",\"path\":\"/e/old\",\"id\":{s},\"state\":{{\"kind\":\"file\",\"sha256\":\"o0\"}},\"before\":null,\"after\":null", .{try rb.id(10, "file")}));
-    const m = try loadRange(t.allocator, test_meta, l.buf.items, .{ .until = 3, .later = &.{rb.buf.items} });
-    defer m.deinit();
-    const a = m.obj(m.names.get("/e/a").?);
-    try t.expectEqualStrings("a0", Value.str(a.original.?.get("sha256")).?);
-    try t.expectEqualStrings("a1", Value.str(a.final.?.get("sha256")).?);
-    const n = m.obj(m.names.get("/e/n").?);
-    try t.expect(n.origin == .created);
-    try t.expectEqualStrings("253:1 1009 1000.000000009", n.id.?);
-    try t.expectEqualStrings("n1", Value.str(n.final.?.get("sha256")).?);
-    // Neither /e/m nor /e/old existed at the checkpoint for this range's
-    // events: not objects of this model.
-    try t.expect(m.names.get("/e/m") == null and m.names.get("/e/old") == null);
-    try t.expectEqual(@as(usize, 2), m.objs.items.len);
-    try t.expectEqual(@as(usize, 0), m.notes.items.len);
 }

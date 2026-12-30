@@ -182,12 +182,11 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
     };
     pp.base = before;
     pp.at_checkpoint = cp != null;
-    // The session's end; after an earlier rollback to a checkpoint, the
-    // state it left is not in a snapshot here: judged from the live one.
-    const after: ?systemd.Snapshot = if (m.range.until != null) null else readSnap(a, txdir, "systemd-after.txt");
+    // The session's end.
+    const after: ?systemd.Snapshot = readSnap(a, txdir, "systemd-after.txt");
     // What nothing the session left running named after L (docs/rollback.md
     // -> The session's end, row 12): as it was at L.
-    const at_l: ?systemd.Snapshot = if (m.range.until != null) null else switch (m.base()) {
+    const at_l: ?systemd.Snapshot = switch (m.base()) {
         .end => null,
         .start => before,
         .left => readSnap(a, txdir, "systemd-left.txt"),

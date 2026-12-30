@@ -22,8 +22,8 @@
 #   7  a file cut by a crash in the middle of a line: that line says
 #      nothing, its object is judged now
 #   8  a session with `final` events: only directory times in the file; an
-#      interrupted rollback without the file, its directory times in its
-#      meta.json (what alpha.1 leaves), resumes and puts them back
+#      interrupted rollback of v0.1.0-alpha.1 (no file, its directory times in
+#      its meta.json), and one after its finished `--to 1`: refused everywhere
 #   9  rollback.sh by hand stops what the session left running first: its
 #      last writes are the session's
 #   10 rollback.sh killed between the steps: `hostgraph rollback` goes by
@@ -222,13 +222,14 @@ RID=$(newest_rb); RX=$STATE/tx/$RID
 ES=$STATE/tx/$TX/end_state
 mv "$ES" "$S/six.rec"
 cp "$RX/meta.json" "$S/six.meta"
-treefp "$D/t" > "$S/six.fp"
+CASE=6
+treefp "$D/t" > "$S/left.fp"
 refused() { # NAME RC FILE: exit 2, the version named, nothing changed
     cat "$3"
-    [ "$2" = 2 ] || die "6: $1: exit $2, want 2"
-    grep -q "started by hostgraph $V, changed something and has no record of the session's end state ($ES).*nothing was changed" "$3" || die "6: $1: the refusal"
-    treefp "$D/t" | diff "$S/six.fp" - >&2 || die "6: $1: the tree changed"
-    [ ! -e "$ES" ] || die "6: $1: a record was made"
+    [ "$2" = 2 ] || die "$CASE: $1: exit $2, want 2"
+    grep -q "started by hostgraph $V, changed something and has no record of the session's end state ($ES).*nothing was changed" "$3" || die "$CASE: $1: the refusal"
+    treefp "$D/t" | diff "$S/left.fp" - >&2 || die "$CASE: $1: the tree changed"
+    [ ! -e "$ES" ] || die "$CASE: $1: a record was made"
 }
 V=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["supervisor"]["version"])' "$RX/meta.json")
 rc=0; rb "$TX" > "$S/six.a" 2>&1 || rc=$?
@@ -291,17 +292,65 @@ RID=$(newest_rb)
 ES=$STATE/tx/$TX/end_state
 ! grep -v '^v=1$' "$ES" | grep -v '|f|session|ok|\.$' || die "8: more than directory times"
 # As v0.1.0-alpha.1 leaves it: no file, the `times` steps to run in meta.json.
-rm "$ES"
-python3 - "$STATE/tx/$RID/meta.json" <<'PY'
+# That version's rollback is not gone on with: refused, by hand, by
+# rollback.sh and at boot (once: a person is needed, the marker goes).
+alpha() { # RID: its rollback becomes one of that version
+    rm -f "$ES"
+    python3 - "$STATE/tx/$1/meta.json" <<'PY'
 import json, sys
-m = json.load(open(sys.argv[1])); m["dir_times"] = [2]
+m = json.load(open(sys.argv[1])); m["dir_times"] = [2]; m["supervisor"]["version"] = "0.1.0-alpha.1"
 json.dump(m, open(sys.argv[1], "w"), separators=(",", ":"))
 PY
-rc=0; rb "$TX" > "$S/eight.res" 2>&1 || rc=$?
-cat "$S/eight.res"
-[ $rc = 0 ] && grep -q "^resuming rollback" "$S/eight.res" || die "8: the resume: exit $rc"
-back 8
-echo "8: a session with final events: alpha.1's interrupted rollback resumed, directory times too"
+}
+alpha "$RID"
+CASE=8 V=0.1.0-alpha.1 RX=$STATE/tx/$RID
+treefp "$D/t" > "$S/left.fp"
+for o in --dry-run "" --force; do
+    rc=0; rb "$TX" $o > "$S/eight.res" 2>&1 || rc=$?
+    refused "by hand $o" $rc "$S/eight.res"
+done
+grep -q "HOSTGRAPH rollback --state-dir $STATE ${TX##*-} --force" "$S/eight.res" || die "8: no way out"
+cp "$PENDING/$RID" "$S/eight.marker"
+rc=0; sh "$(sed -n 's/^rollback_sh=//p' "$PENDING/$RID")" --pending "$PENDING/$RID" > "$S/eight.sh" 2>&1 || rc=$?
+refused "rollback.sh --pending" $rc "$S/eight.sh"
+[ ! -e "$PENDING/$RID" ] && grep -qx exit_code=2 "$RX/needs_person" || die "8: rollback.sh: a person is needed"
+rm "$RX/needs_person"; cp "$S/eight.marker" "$PENDING/$RID"
+rc=0; "$HG_BIN" recover --boot --test-crash-at no-reboot > "$S/eight.boot" 2>&1 || rc=$?
+refused "at boot" $rc "$S/eight.boot"
+[ ! -e "$PENDING/$RID" ] && grep -qx exit_code=2 "$RX/needs_person" || die "8: at boot: a person is needed"
+rc=0; "$HG_BIN" recover --late --test-crash-at no-reboot > "$S/eight.late" 2>&1 || rc=$?
+[ $rc = 0 ] && ! grep -q "$V" "$S/eight.late" || { cat "$S/eight.late"; die "8: the late part: exit $rc"; }
+echo "8: a session with final events: alpha.1's interrupted rollback refused, nothing changed"
+
+# A finished one, to a checkpoint: what it left is not worked out either.
+D=$S/chain; mkdir -p "$D/t"; STATE=$S/state/chain; export STATE
+echo orig > "$D/t/a"
+hg -- sh -c "echo one > $D/t/a; $HG_BIN checkpoint c1; echo two > $D/t/a" > "$D/trace.out" 2>&1 || die "8: chain: session"
+TX=$(hg_newtx)
+rb "$TX" --to 1 > "$S/chain.to" 2>&1 || { cat "$S/chain.to"; die "8: chain: --to 1"; }
+[ "$(cat "$D/t/a")" = one ] || die "8: chain: --to 1 left $(cat "$D/t/a")"
+ES=$STATE/tx/$TX/end_state
+alpha "$(newest_rb)"
+treefp "$D/t" > "$S/left.fp"
+rc=0; rb "$TX" > "$S/chain.res" 2>&1 || rc=$?
+refused "after its --to 1" $rc "$S/chain.res"
+grep -q "HOSTGRAPH rollback --state-dir $STATE ${TX##*-} --force" "$S/chain.res" || die "8: chain: no way out"
+rc=0; sh "$STATE/tx/$TX/rollback.sh" > "$S/chain.sh" 2>&1 || rc=$?
+refused "rollback.sh after its --to 1" $rc "$S/chain.sh"
+echo "8: after a finished rollback of alpha.1 to a checkpoint: refused, nothing changed"
+# The same without an action in its log: its rollback.sh finished it at a boot (`completed`),
+# or the log cannot be read.
+rx=$STATE/tx/$(newest_rb) log=$rx/events.jsonl; mv "$log" "$S/log"
+for how in completed unreadable; do
+    if [ $how = completed ]; then : > "$log"; echo v=1 > "$rx/completed"; else rm "$log" "$rx/completed"; mkdir "$log"; fi
+    for run in binary script; do
+        rc=0
+        if [ $run = binary ]; then rb "$TX" --force; else sh "$STATE/tx/$TX/rollback.sh" --force; fi > "$S/how" 2>&1 || rc=$?
+        [ $rc = 2 ] && [ "$(cat "$D/t/a")" = one ] || { cat "$S/how"; die "8: $how, $run: exit $rc, $(cat "$D/t/a")"; }
+    done
+done
+rmdir "$log"; mv "$S/log" "$log"
+echo "8: also when its rollback.sh finished it, or its log cannot be read"
 
 # -- 9: rollback.sh stops the session's processes first
 # w.py FILE: writes on through a file opened in the session, and once more

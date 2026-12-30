@@ -1194,7 +1194,8 @@ and its directory are synced. A line without its last field was cut by a
 crash and says nothing; whoever adds next ends it first. A file with
 another version, or a whole line of an unknown form, is refused.
 v0.1.0-alpha.1 kept a rollback's directory-times decision in its own transaction
-(`dir_times` in its `meta.json`): read when such a rollback is resumed.
+(`dir_times` in its `meta.json`): such a rollback is not gone on with, nor is one
+made after it (docs/rollback.md -> The session's end).
 
 Its `events.jsonl` is the rollback's write-ahead log. Each plan step logs
 its mutation in the ops a session uses, before the action, with `rb_step`

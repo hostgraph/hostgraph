@@ -101,8 +101,7 @@ pub fn load(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, even
     const s_name = if (m.range.after) |x| cpName(a, m, x) orelse return .none else "before.txt";
     const s = try snapshot.parse(a, readTx(a, txdir, s_name) orelse return .none) orelse return .none;
     var log = try attr.fromEvents(a, events);
-    const e_name: ?[]const u8 = if (m.range.until) |u| cpName(a, m, u) else "after.txt";
-    const saved: ?snapshot.Snap = if (e_name) |n| (if (readTx(a, txdir, n)) |t| try snapshot.parse(a, t) else null) else null;
+    const saved: ?snapshot.Snap = if (readTx(a, txdir, "after.txt")) |t| try snapshot.parse(a, t) else null;
     // A finished session of v0.1.0-alpha.1: as that version judged it.
     if (saved != null and s.gen() == null) log.first = attr.Log.all;
     const after = saved orelse stand_in;

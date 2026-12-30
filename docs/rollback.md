@@ -656,7 +656,7 @@ Two rows need to know which run came before:
 | # | Case | Judged by | Why the file is not enough |
 |---|---|---|---|
 | 8 | an earlier rollback of the session put the object back | that rollback's `final` events, before the line (Chains) | the file says what the session left, not what a rollback made of it since: after `--to 1`, a full rollback would take our own work for somebody's edit |
-| 9 | v0.1.0-alpha.1 judged the session and there is no file | interrupted after it changed something: refused, exit 2. Ended: E is the last event, not row 6 | that version left no trace but its transaction; this boot's start as E would count edits made since as the session's |
+| 9 | a rollback by v0.1.0-alpha.1 changed something, interrupted or ended | refused, exit 2 | that version wrote no record of what the session left: what it changed cannot be told from an edit made since |
 
 The report says what it goes by ("the session's end state, not recorded by
 the session (FILE): N objects judged, K changed after its end, M not found
@@ -682,14 +682,18 @@ Limits).
   end.
 - **A rollback that changed something, and no E** (its log holds an event
   other than the stop): refused, exit 2, nothing changed: what it changed
-  cannot be told from a change after the session. Only v0.1.0-alpha.1
-  leaves that, when its rollback of a crashed session was interrupted
-  before an upgrade (or somebody removed the file). The message names the
+  cannot be told from a change after the session. This version leaves that
+  only if somebody removed the file. The message names the
   version that started it and how to finish it with that version
   (`--dry-run`, then `--force`, with the checkpoint and the state dir of
-  that rollback). At boot: A pending run that stops, below. With `final`
-  events a rollback alpha.1 started resumes, with the directory times it
-  decided.
+  that rollback). At boot: A pending run that stops, below.
+- **Any rollback by v0.1.0-alpha.1 that changed something**, interrupted or
+  ended, also of a session with `final` events, also `--to N`: the same
+  refusal, by hand, by `rollback.sh`, unattended and at boot. An alpha
+  promised no compatibility: that version finishes what it began. A session
+  that alpha.1 recorded and that no rollback of it has touched is rolled
+  back like any other. Known by `dir_times` in the rollback's `meta.json`,
+  which only that version wrote (`rb-end-record`, case 8).
 
 - **The cgroup does not empty in its time** (processes `cgroup.kill`
   does not end within 5 s: uninterruptible sleep): case 2 does not apply.
@@ -1247,7 +1251,7 @@ stays and the next boot resumes.
 | Conflicts, in a rollback started without `--skip-conflicts` or `--force` (never an unattended one) | removed | `exit_code=3` | 3 | `hostgraph rollback TX --skip-conflicts` or `--force`, as the conflicts call for |
 | A refusal (the marker or plan not usable, a usage error) | removed | `exit_code=2` | 2 | reads the refusal, `hostgraph rollback TX` |
 | A step that failed (an error, not a skip) in the late part or `rollback.sh --pending`: it is left out with what depends on it, the rest goes back (Batches) | removed | `exit_code=1` | 1 | reads the error, fixes its cause, `hostgraph rollback TX` |
-| It changed something and the session's end is not recorded (a session without `final` events, a rollback started by v0.1.0-alpha.1; The session's end): nothing changed | removed | `exit_code=2` | 2 | finishes it with the version the message names: `rollback TX --dry-run`, then `--force` |
+| It changed something and the session's end is not recorded (the file was removed, or v0.1.0-alpha.1 started the rollback; The session's end): nothing changed | removed | `exit_code=2` | 2 | finishes it with the version the message names: `rollback TX --dry-run`, then `--force` |
 | The session's end state cannot be written (The session's end): nothing changed | removed | `exit_code=1` | 1 | frees the state dir's disk, `hostgraph rollback TX` |
 | A unit action that failed, in a boot that changed something (the rollback ran to its end) | removed | `reason=failed` | 4 | the same |
 | A disk waits for a typed passphrase (R5) | **stays** | `reason=reboot` | 4 | reboots and types the passphrase: the boot parts after it finish |
@@ -1396,16 +1400,13 @@ line; paths escaped as in `events.jsonl`:
 | `{"op":"final","rb":TXID,"path","id","state"}` | an object as that rollback left it |
 
 The header of the report names R, and how many of its steps are not done.
-Rollbacks by v0.1.0-alpha.1 have no `from.jsonl`: of two or more before
-this one, the older ones are read from their logs' `final` events (one
-finished by its `rollback.sh`: rebuilt from its plan, a path whose ctime
-is within the clock window of the script's end counting as changed).
+A second or later rollback without `from.jsonl` (removed since) is refused,
+and so is every one after a rollback by v0.1.0-alpha.1 (The session's end).
 
 A rollback writes no `final` event for the path of a step it left out: an
 earlier run of it may have changed that path, and somebody since.
 
-**Can never be resumed**: a rollback of a crashed session that
-v0.1.0-alpha.1 began and that has no record of the session's end (the
+**Can never be resumed**: a rollback that v0.1.0-alpha.1 began (the
 message names the version that can finish it), and one whose session cannot
 be read any more (`meta.json` or `events.jsonl` damaged or gone).
 
