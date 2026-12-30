@@ -1475,29 +1475,6 @@ fn checkpointLine(o: *Out, cp: model.Checkpoint) !void {
 
 // ----------------------------------------------------------------- JSON
 
-fn writeValue(w: *jw.W, v: Value) !void {
-    switch (v) {
-        .null => try w.null_(),
-        .bool => |b| try w.boolean(b),
-        .number => |n| try w.rawValue(n),
-        .string => |s| try w.str(s),
-        .array => |xs| {
-            try w.beginArray();
-            for (xs) |x| try writeValue(w, x);
-            try w.endArray();
-        },
-        .object => |fs| {
-            try w.beginObject();
-            for (fs) |f| {
-                try w.key(f.key);
-                try writeValue(w, f.value);
-            }
-            try w.endObject();
-        },
-        .lazy => |t| try w.rawValue(t),
-    }
-}
-
 fn writeShown(w: *jw.W, s: Shown) !void {
     const c = s.c;
     const d = s.d;
@@ -1651,7 +1628,7 @@ pub fn showJson(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files
     }
     try w.endArray();
     try w.key("meta");
-    try writeValue(&w, m.meta.raw);
+    try w.value(m.meta.raw);
     try w.endObject();
     try buf.append(a, '\n');
     return gpa.dupe(u8, buf.items);

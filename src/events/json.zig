@@ -75,6 +75,29 @@ pub const W = struct {
         try w.raw(s);
     }
 
+    /// A value that was read (jsonread.zig), as it was written.
+    pub fn value(w: *W, v: @import("../view/jsonread.zig").Value) Error!void {
+        switch (v) {
+            .null => try w.null_(),
+            .bool => |b| try w.boolean(b),
+            .number, .lazy => |t| try w.rawValue(t),
+            .string => |s| try w.str(s),
+            .array => |xs| {
+                try w.beginArray();
+                for (xs) |x| try w.value(x);
+                try w.endArray();
+            },
+            .object => |fs| {
+                try w.beginObject();
+                for (fs) |f| {
+                    try w.key(f.key);
+                    try w.value(f.value);
+                }
+                try w.endObject();
+            },
+        }
+    }
+
     pub fn fieldStr(w: *W, k: []const u8, v: []const u8) Error!void {
         try w.key(k);
         try w.str(v);

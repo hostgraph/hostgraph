@@ -364,7 +364,7 @@ const Reducer = struct {
             if (e.path) |p| try w.fieldStr("to", try x.now(p));
             if (e.before()) |b| {
                 try w.key("to_before");
-                try writeValue(&w, b);
+                try w.value(b);
             }
             try w.endObject();
             return body.append(a, '\n');
@@ -392,13 +392,13 @@ const Reducer = struct {
             x.before_said[o] = true;
             if (!given) return; // the session's log has it
             try w.key(name);
-            return writeValue(w, b);
+            return w.value(b);
         }
         if (x.before_said[o]) return;
         x.before_said[o] = true;
         const b = ob.original orelse return;
         try w.key(name);
-        try writeValue(w, b);
+        try w.value(b);
     }
 
     /// The objects R's steps put back, as they are now (their steps are
@@ -456,7 +456,7 @@ const Reducer = struct {
                 try w.key("of");
                 try writeId(&w, ob.id.?);
                 try w.key("id");
-                try writeValue(&w, v.get("id") orelse .null);
+                try w.value(v.get("id") orelse .null);
                 try w.fieldInt("seq", s.of);
                 try w.fieldInt("step", s.step);
                 // The file itself is still changed, at another name.
@@ -496,9 +496,9 @@ const Reducer = struct {
         try w.fieldStr("rb", rid);
         try w.fieldStr("path", path);
         try w.key("id");
-        try writeValue(&w, id orelse .null);
+        try w.value(id orelse .null);
         try w.key("state");
-        try writeValue(&w, state);
+        try w.value(state);
         try w.endObject();
         try out.append(x.a, '\n');
     }
@@ -519,30 +519,6 @@ fn writeId(w: *json.W, k: []const u8) !void {
         try w.rawValue(st[1..]);
     } else if (!std.mem.eql(u8, st, "-")) try w.fieldStr("btime", st);
     try w.endObject();
-}
-
-fn writeValue(w: *json.W, v: Value) !void {
-    switch (v) {
-        .null => try w.null_(),
-        .bool => |b| try w.boolean(b),
-        .number => |n| try w.rawValue(n),
-        .string => |s| try w.str(s),
-        .array => |xs| {
-            try w.beginArray();
-            for (xs) |x| try writeValue(w, x);
-            try w.endArray();
-        },
-        .object => |fs| {
-            try w.beginObject();
-            for (fs) |f| {
-                try w.key(f.key);
-                try writeValue(w, f.value);
-            }
-            try w.endObject();
-        },
-        // Its own text: valid JSON as it is.
-        .lazy => |t| try w.rawValue(t),
-    }
 }
 
 // ------------------------------------------------------------------ tests

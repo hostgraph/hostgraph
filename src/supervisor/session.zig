@@ -301,7 +301,7 @@ const Meta = struct {
             try w.beginArray();
             for (r.summaries) |sm| {
                 if (sm.raw) |v| {
-                    try writeValue(&w, v);
+                    try w.value(v);
                 } else {
                     try w.beginObject();
                     try w.fieldStr("zone", sm.zone);
@@ -1271,29 +1271,6 @@ fn childMain(sock: sys.fd_t, parent_sock: sys.fd_t, mask: *const u64, nnp: bool,
     const e = sys.last_errno;
     sys.stderrPrint("hostgraph: exec {s} failed (errno {d})\n", .{ exe, e });
     sys.exit(if (e == sys.ENOENT) 127 else 126);
-}
-
-fn writeValue(w: *json.W, v: @import("../view/jsonread.zig").Value) !void {
-    switch (v) {
-        .null => try w.null_(),
-        .bool => |b| try w.boolean(b),
-        .number => |n| try w.rawValue(n),
-        .string => |x| try w.str(x),
-        .array => |xs| {
-            try w.beginArray();
-            for (xs) |x| try writeValue(w, x);
-            try w.endArray();
-        },
-        .object => |fs| {
-            try w.beginObject();
-            for (fs) |f| {
-                try w.key(f.key);
-                try writeValue(w, f.value);
-            }
-            try w.endObject();
-        },
-        .lazy => |t| try w.rawValue(t),
-    }
 }
 
 pub const HangEnd = enum { none, @"before-snapshots", @"before-finals", @"after-finals" };

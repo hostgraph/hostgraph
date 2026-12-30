@@ -1013,7 +1013,16 @@ pub const Handler = struct {
     fn valueText(a: std.mem.Allocator, v: @import("../view/jsonread.zig").Value, but: ?[]const u8) ?[]const u8 {
         var buf: std.ArrayList(u8) = .empty;
         var w = @import("../events/json.zig").W{ .buf = &buf, .gpa = a };
-        writeValue(&w, v, but) catch return null;
+        const x = if (v.isObject()) but orelse "" else "";
+        if (x.len == 0) w.value(v) catch return null else {
+            w.beginObject() catch return null;
+            var it = @import("../view/jsonread.zig").Fields.of(v);
+            while (it.next()) |f| if (!std.mem.eql(u8, x, f.key)) {
+                w.key(f.key) catch return null;
+                w.value(f.value) catch return null;
+            };
+            w.endObject() catch return null;
+        }
         return buf.items;
     }
 
@@ -2873,29 +2882,4 @@ fn dirIsEmpty(opath_fd: sys.fd_t) bool {
     var it = sys.DirIter{ .buf = &buf, .fd = fd };
     const first = it.next() catch return true;
     return first == null;
-}
-
-fn writeValue(w: *@import("../events/json.zig").W, v: @import("../view/jsonread.zig").Value, but: ?[]const u8) !void {
-    switch (v) {
-        .null => try w.null_(),
-        .bool => |b| try w.boolean(b),
-        .number => |n| try w.rawValue(n),
-        .string => |x| try w.str(x),
-        .array => |xs| {
-            try w.beginArray();
-            for (xs) |x| try writeValue(w, x, null);
-            try w.endArray();
-        },
-        .object, .lazy => {
-            if (v == .lazy and (but == null or !v.isObject())) return w.rawValue(v.lazy);
-            try w.beginObject();
-            var it = @import("../view/jsonread.zig").Fields.of(v);
-            while (it.next()) |f| {
-                if (but) |x| if (std.mem.eql(u8, x, f.key)) continue;
-                try w.key(f.key);
-                try writeValue(w, f.value, null);
-            }
-            try w.endObject();
-        },
-    }
 }
