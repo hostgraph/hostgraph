@@ -1573,10 +1573,7 @@ pub fn showJson(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files
             if (p.ppid) |pp| try w.fieldInt("ppid", pp) else try w.fieldNull("ppid");
             try w.fieldStr("name", p.name);
             if (p.argv) |argv| {
-                try w.key("argv");
-                try w.beginArray();
-                for (argv) |x| try w.str(x);
-                try w.endArray();
+                try w.fieldStrs("argv", argv);
             } else try w.fieldNull("argv");
             try w.fieldBool("daemon_client", p.daemon);
             try w.endObject();
@@ -1620,10 +1617,7 @@ pub fn showJson(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files
         try w.beginArray();
         for (c.steps) |x| try w.int(x);
         try w.endArray();
-        try w.key("outside");
-        try w.beginArray();
-        for (c.outside) |x| try w.str(x);
-        try w.endArray();
+        try w.fieldStrs("outside", c.outside);
         try w.endObject();
     }
     try w.endArray();

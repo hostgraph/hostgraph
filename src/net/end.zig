@@ -194,9 +194,6 @@ pub fn write(gpa: std.mem.Allocator, txdir: []const u8, h: *capture.Handler) Sum
     for (changes) |ch| {
         const at = attr.attribute(a, &x.log, ch.source, ch.key) catch continue;
         var ev = event.Event{
-            .seq = 0,
-            .ts_sec = 0,
-            .ts_nsec = 0,
             .step = if (at.steps.len == 1) at.steps[0] else 0,
             .pid = h.procs.supervisor,
             .chain = &.{},

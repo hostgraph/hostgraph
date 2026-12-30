@@ -2835,7 +2835,7 @@ pub const Run = struct {
             var id: ?event.Id = null;
             const st = r.host.finalState(p, &id) catch continue;
             if (st) |b| if (b.ctime) |ct| if (!beforeEnd(ct, end_ns, window_ns)) continue;
-            const e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 0, .chain = &.{}, .op = .final, .path = p, .state = st, .id = id };
+            const e = event.Event{ .step = 0, .pid = 0, .chain = &.{}, .op = .final, .path = p, .state = st, .id = id };
             try event.encode(&out, r.a, e);
             try out.append(r.a, '\n');
         }
@@ -3128,7 +3128,7 @@ pub const Log = struct {
     /// A directory's times put back by `Run.endTimes`: logged (its state
     /// captured) like any mutation, outside the plan's steps.
     pub fn keptTimes(l: *Log, path: []const u8) Error!void {
-        var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .utimes, .path = path };
+        var e = event.Event{ .step = 0, .pid = l.pid, .chain = &.{}, .op = .utimes, .path = path };
         try l.touch(path);
         var unc: ?[]const u8 = null;
         try l.capture(path, &e.before, &e.id, &unc);
@@ -3143,7 +3143,7 @@ pub const Log = struct {
     };
 
     fn base(l: *Log, op: event.Op, path: ?[]const u8, i: usize, s: Step) event.Event {
-        return .{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = s.step, .pid = l.pid, .chain = &.{}, .op = op, .path = path, .rb_step = @intCast(i), .rb_of = s.of };
+        return .{ .step = s.step, .pid = l.pid, .chain = &.{}, .op = op, .path = path, .rb_step = @intCast(i), .rb_of = s.of };
     }
 
     fn noteDev(l: *Log, id: event.Id, path: []const u8) !void {
@@ -3190,7 +3190,7 @@ pub const Log = struct {
     /// the one written, synced before the write (D3: a rollback of this
     /// rollback puts `value_before` back).
     pub fn sysctl(l: *Log, path: []const u8, key: []const u8, now: []const u8, value: []const u8) Error!void {
-        var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .sysctl, .path = path };
+        var e = event.Event{ .step = 0, .pid = l.pid, .chain = &.{}, .op = .sysctl, .path = path };
         e.key = key;
         e.value_before = now;
         e.value = value;
@@ -3202,7 +3202,7 @@ pub const Log = struct {
     /// objects it puts back, synced before it runs (a resumed rollback
     /// knows its own half-done work).
     pub fn netCommand(l: *Log, path: []const u8, argv: []const []const u8, objects: []const []const u8) Error!void {
-        var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .exec, .path = path };
+        var e = event.Event{ .step = 0, .pid = l.pid, .chain = &.{}, .op = .exec, .path = path };
         e.argv = argv;
         e.objects = objects;
         try l.emit(e, true);
@@ -3214,7 +3214,7 @@ pub const Log = struct {
     /// the removal (invariant 1: it existed when the rollback started).
     /// A rollback of this rollback puts it back like any unlink.
     pub fn linkRemoval(l: *Log, path: []const u8) Error!void {
-        var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .unlink, .path = path };
+        var e = event.Event{ .step = 0, .pid = l.pid, .chain = &.{}, .op = .unlink, .path = path };
         try l.touch(path);
         e.parent_before = try l.parentTimes(path);
         var unc: ?[]const u8 = null;
@@ -3239,7 +3239,7 @@ pub const Log = struct {
     /// of this rollback removes it like any created object.
     /// Returns the event's seq (for `createdIdentity`).
     pub fn linkCreate(l: *Log, path: []const u8, target: []const u8) Error!u64 {
-        var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .symlink, .path = path };
+        var e = event.Event{ .step = 0, .pid = l.pid, .chain = &.{}, .op = .symlink, .path = path };
         e.target = target;
         try l.touch(path);
         e.parent_before = try l.parentTimes(path);
@@ -3250,7 +3250,7 @@ pub const Log = struct {
     /// The identity of an object a stepless create (`linkCreate`,
     /// `dirCreate`, event `of`) made, group-committed.
     pub fn createdIdentity(l: *Log, path: []const u8, of: u64) Error!void {
-        var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .identity, .path = path };
+        var e = event.Event{ .step = 0, .pid = l.pid, .chain = &.{}, .op = .identity, .path = path };
         e.of = of;
         e.id = try l.idOf(path);
         if (e.id == null) e.reason = "absent right after it was created";
@@ -3260,7 +3260,7 @@ pub const Log = struct {
     /// A directory for such a link (`multi-user.target.wants`), created
     /// first: a `mkdir` of no plan step, synced.
     pub fn dirCreate(l: *Log, path: []const u8) Error!u64 {
-        var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .mkdir, .path = path };
+        var e = event.Event{ .step = 0, .pid = l.pid, .chain = &.{}, .op = .mkdir, .path = path };
         try l.touch(path);
         e.parent_before = try l.parentTimes(path);
         try l.emit(e, true);
@@ -3268,7 +3268,7 @@ pub const Log = struct {
     }
 
     pub fn command(l: *Log, path: []const u8, argv: []const []const u8) Error!void {
-        var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .exec, .path = path };
+        var e = event.Event{ .step = 0, .pid = l.pid, .chain = &.{}, .op = .exec, .path = path };
         e.argv = argv;
         try l.emit(e, true);
     }
@@ -3418,7 +3418,7 @@ pub const Log = struct {
     pub fn sysctlFinals(l: *Log) Error!void {
         for (l.touched.keys()) |p| {
             const rel = sysctlmod.relOf(p) orelse continue;
-            var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .final, .path = p };
+            var e = event.Event{ .step = 0, .pid = l.pid, .chain = &.{}, .op = .final, .path = p };
             e.key = sysctlmod.keyOf(l.a, rel) catch null;
             e.value = sysctlmod.readRel(l.a, rel);
             if (e.value == null) e.reason = "unreadable";
@@ -3454,7 +3454,7 @@ pub const Log = struct {
             pass.next();
             // Kernel parameters: written after the units, see sysctlFinals.
             if (sysctlmod.relOf(p) != null) continue;
-            var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = l.pid, .chain = &.{}, .op = .final, .path = p };
+            var e = event.Event{ .step = 0, .pid = l.pid, .chain = &.{}, .op = .final, .path = p };
             var id: ?event.Id = null;
             e.state = l.host.finalState(p, &id) catch |x| blk: {
                 // Not "nothing is there": said, as at a session's end.

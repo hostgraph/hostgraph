@@ -444,7 +444,7 @@ const Reducer = struct {
             var id: ?event.Id = null;
             const st = r.host.finalState(p, &id) catch continue orelse continue;
             if (std.mem.eql(u8, x.m.obj(s.obj).kind, "dir")) continue; // above
-            const e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 0, .chain = &.{}, .op = .final, .path = p, .state = st, .id = id };
+            const e = event.Event{ .step = 0, .pid = 0, .chain = &.{}, .op = .final, .path = p, .state = st, .id = id };
             var b: std.ArrayList(u8) = .empty;
             try event.encode(&b, a, e);
             const v = J.parse(a, b.items) catch continue;

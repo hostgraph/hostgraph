@@ -327,10 +327,7 @@ pub fn precopy(a: std.mem.Allocator, riskfd: sys.fd_t, n: usize, zone: []const u
         jw.fieldInt("bytes", w.bytes) catch return;
         jw.fieldInt("tar_bytes", w.tar_off) catch return;
         jw.fieldInt("capped", w.capped) catch return;
-        jw.key("not_covered") catch return;
-        jw.beginArray() catch return;
-        for (w.not_covered.items) |p| jw.str(p) catch return;
-        jw.endArray() catch return;
+        jw.fieldStrs("not_covered", w.not_covered.items) catch return;
     }
     jw.fieldInt("ms", ms) catch return;
     jw.endObject() catch return;

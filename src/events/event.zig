@@ -197,9 +197,10 @@ pub const Before = struct {
 };
 
 pub const Event = struct {
-    seq: u64,
-    ts_sec: i64,
-    ts_nsec: i64,
+    /// Filled in when it is written (Writer.append).
+    seq: u64 = 0,
+    ts_sec: i64 = 0,
+    ts_nsec: i64 = 0,
     step: u32,
     pid: i32,
     /// Parent tgid of `pid` as the supervisor knew it (null: unknown).
@@ -402,7 +403,7 @@ pub fn syncReason(ev: Event) SyncReason {
 test syncReason {
     const t = std.testing;
     const b = Before{ .kind = .file, .mode = 0o644, .uid = 0, .gid = 0, .size = 1, .nlink = 1, .ino = 1 };
-    const base = Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 1, .chain = &.{}, .op = .write, .path = "/a" };
+    const base = Event{ .step = 0, .pid = 1, .chain = &.{}, .op = .write, .path = "/a" };
     var e = base;
     try t.expect(syncReason(e) == .none); // write to an already-captured path (prior)
     e.before = b;
@@ -452,16 +453,16 @@ test "encode parent_before" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
     const pt = ParentTimes{ .id = .{ .dev_major = 253, .dev_minor = 1, .ino = 7, .btime = .{ .sec = 1, .nsec = 2 }, .kind = .dir }, .atime = .{ .sec = 3, .nsec = 4 }, .mtime = .{ .sec = 5, .nsec = 6 }, .ctime = .{ .sec = 7, .nsec = 8 } };
-    try encode(&buf, gpa, .{ .seq = 1, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 7, .chain = &.{}, .op = .create, .path = "/e/n", .parent_before = pt });
+    try encode(&buf, gpa, .{ .seq = 1, .step = 1, .pid = 7, .chain = &.{}, .op = .create, .path = "/e/n", .parent_before = pt });
     try std.testing.expect(std.mem.find(u8, buf.items, "\"parent_before\":{\"id\":{\"dev\":\"253:1\",\"ino\":7,\"btime\":\"1.000000002\",\"kind\":\"dir\"},\"atime\":\"3.000000004\",\"mtime\":\"5.000000006\",\"ctime\":\"7.000000008\"},\"before\":null") != null);
-    try std.testing.expect(syncReason(.{ .seq = 1, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 7, .chain = &.{}, .op = .create, .path = "/e/n", .parent_before = pt }) == .none);
+    try std.testing.expect(syncReason(.{ .seq = 1, .step = 1, .pid = 7, .chain = &.{}, .op = .create, .path = "/e/n", .parent_before = pt }) == .none);
 }
 
 test "encode left" {
     const gpa = std.testing.allocator;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
-    try encode(&buf, gpa, .{ .seq = 9, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 2, .chain = &.{}, .op = .left, .path = null, .left = .{ .rt_ns = 5, .bt_ns = 3, .boot = "b", .pids = &.{12}, .comms = &.{"sleep"}, .held = &.{"253:1 77"} } });
+    try encode(&buf, gpa, .{ .seq = 9, .step = 0, .pid = 2, .chain = &.{}, .op = .left, .path = null, .left = .{ .rt_ns = 5, .bt_ns = 3, .boot = "b", .pids = &.{12}, .comms = &.{"sleep"}, .held = &.{"253:1 77"} } });
     try std.testing.expect(std.mem.find(u8, buf.items, "\"op\":\"left\",\"path\":null,\"rt_ns\":5,\"bt_ns\":3,\"boot\":\"b\",\"procs\":[{\"pid\":12,\"comm\":\"sleep\"}],\"held\":[\"253:1 77\"]") != null);
 }
 
@@ -469,10 +470,10 @@ test "encode checkpoint and step" {
     const gpa = std.testing.allocator;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
-    try encode(&buf, gpa, .{ .seq = 5, .ts_sec = 0, .ts_nsec = 0, .step = 3, .pid = 7, .chain = &.{ "bash", "hostgraph" }, .op = .checkpoint, .path = null, .n = 1, .label = "after mv" });
+    try encode(&buf, gpa, .{ .seq = 5, .step = 3, .pid = 7, .chain = &.{ "bash", "hostgraph" }, .op = .checkpoint, .path = null, .n = 1, .label = "after mv" });
     try std.testing.expect(std.mem.find(u8, buf.items, "\"op\":\"checkpoint\",\"path\":null,\"n\":1,\"label\":\"after mv\",\"before\":null") != null);
     buf.clearRetainingCapacity();
-    try encode(&buf, gpa, .{ .seq = 6, .ts_sec = 0, .ts_nsec = 0, .step = 4, .pid = 8, .chain = &.{}, .op = .step, .path = null });
+    try encode(&buf, gpa, .{ .seq = 6, .step = 4, .pid = 8, .chain = &.{}, .op = .step, .path = null });
     try std.testing.expect(std.mem.find(u8, buf.items, "\"op\":\"step\",\"path\":null,\"line\":null,\"before\"") != null);
 }
 
@@ -606,10 +607,7 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
     try w.fieldInt("step", e.step);
     try w.fieldInt("pid", e.pid);
     if (e.ppid) |pp| try w.fieldInt("ppid", pp) else try w.fieldNull("ppid");
-    try w.key("chain");
-    try w.beginArray();
-    for (e.chain) |c| try w.str(c);
-    try w.endArray();
+    try w.fieldStrs("chain", e.chain);
     try w.fieldStr("op", @tagName(e.op));
     try w.fieldOptStr("path", e.path);
     if (e.sys) |s| try w.fieldStr("sys", s);
@@ -620,10 +618,7 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
     if (e.of) |o| try w.fieldInt("of", o);
     if (e.fd) |f| try w.fieldInt("fd", f);
     if (e.argv) |argv| {
-        try w.key("argv");
-        try w.beginArray();
-        for (argv) |a| try w.str(a);
-        try w.endArray();
+        try w.fieldStrs("argv", argv);
         if (e.argv_truncated) try w.fieldBool("argv_truncated", true);
         if (e.argv_redacted) try w.fieldBool("argv_redacted", true);
     }
@@ -681,10 +676,7 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
             try w.endObject();
         }
         try w.endArray();
-        try w.key("held");
-        try w.beginArray();
-        for (l.held) |h| try w.str(h);
-        try w.endArray();
+        try w.fieldStrs("held", l.held);
         if (l.unstable) try w.fieldBool("unstable", true);
         if (l.snap_ns > 0) try w.fieldInt("snap_ns", l.snap_ns);
         if (l.snap_pids.len > 0) {
@@ -704,16 +696,10 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
     if (e.via) |x| try w.fieldStr("via", x);
     if (e.gen) |x| try w.fieldInt("gen", x);
     if (e.tables) |ts| {
-        try w.key("tables");
-        try w.beginArray();
-        for (ts) |x| try w.str(x);
-        try w.endArray();
+        try w.fieldStrs("tables", ts);
     }
     if (e.objects) |ts| {
-        try w.key("objects");
-        try w.beginArray();
-        for (ts) |x| try w.str(x);
-        try w.endArray();
+        try w.fieldStrs("objects", ts);
     }
     if (e.object) |x| try w.fieldStr("object", x);
     if (e.source) |x| try w.fieldStr("source", x);
@@ -726,10 +712,7 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, e: Event) json.W.
         try w.endArray();
     }
     if (e.outside) |xs| {
-        try w.key("outside");
-        try w.beginArray();
-        for (xs) |x| try w.str(x);
-        try w.endArray();
+        try w.fieldStrs("outside", xs);
     }
     if (e.outside_pid) |x| try w.fieldInt("outside_pid", x);
     if (e.outside_name) |x| try w.fieldStr("outside_name", x);
@@ -788,7 +771,7 @@ test "encode rename with absent destination" {
     const gpa = std.testing.allocator;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
-    try encode(&buf, gpa, .{ .seq = 1, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 1, .chain = &.{}, .op = .rename, .path = "/a", .to = "/b", .to_absent = true, .prior = 0 });
+    try encode(&buf, gpa, .{ .seq = 1, .step = 0, .pid = 1, .chain = &.{}, .op = .rename, .path = "/a", .to = "/b", .to_absent = true, .prior = 0 });
     try std.testing.expect(std.mem.find(u8, buf.items, "\"to\":\"/b\",\"to_before\":null,\"prior\":0,\"before\":null,\"after\":null}") != null);
 }
 
@@ -800,7 +783,7 @@ test "encode identity, metadata, utimes, setattr and final" {
     const id = Id{ .dev_major = 259, .dev_minor = 1, .ino = 42, .btime = .{ .sec = 1796755212, .nsec = 5 }, .kind = .file };
     // utimes on an object with identity; the first touch carries full metadata.
     try encode(&buf, gpa, .{
-        .seq = 3, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 9, .chain = &.{}, .op = .utimes, .path = "/etc/a",
+        .seq = 3, .step = 1, .pid = 9, .chain = &.{}, .op = .utimes, .path = "/etc/a",
         .sys = "utimensat", .id = id, .new_atime = .now, .new_mtime = .{ .at = .{ .sec = 10, .nsec = 0 } },
         .before = .{
             .kind = .file, .mode = 0o600, .uid = 0, .gid = 0, .size = 0, .nlink = 1, .ino = 42,
@@ -819,7 +802,7 @@ test "encode identity, metadata, utimes, setattr and final" {
     // setattr (chattr): old and new flags, inode generation instead of btime.
     buf.clearRetainingCapacity();
     try encode(&buf, gpa, .{
-        .seq = 4, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 9, .chain = &.{}, .op = .setattr, .path = "/etc/a",
+        .seq = 4, .step = 1, .pid = 9, .chain = &.{}, .op = .setattr, .path = "/etc/a",
         .sys = "ioctl", .id = .{ .dev_major = 8, .dev_minor = 1, .ino = 42, .gen = 77, .kind = .file },
         .flags_before = 0, .flags_new = 0x10, .fsx_before = .{ .xflags = 0, .projid = 0 }, .fsx_new = .{ .xflags = 8, .projid = 0 }, .prior = 3,
     });
@@ -828,22 +811,22 @@ test "encode identity, metadata, utimes, setattr and final" {
 
     // identity: learned after a create, points at the create's seq.
     buf.clearRetainingCapacity();
-    try encode(&buf, gpa, .{ .seq = 5, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 9, .chain = &.{}, .op = .identity, .path = "/etc/new", .id = id, .of = 2 });
+    try encode(&buf, gpa, .{ .seq = 5, .step = 1, .pid = 9, .chain = &.{}, .op = .identity, .path = "/etc/new", .id = id, .of = 2 });
     try t.expect(std.mem.find(u8, buf.items, "\"op\":\"identity\",\"path\":\"/etc/new\",\"id\":{") != null);
     try t.expect(std.mem.find(u8, buf.items, "\"of\":2,\"before\":null") != null);
 
     // final: the state at session end, or null when nothing is there.
     buf.clearRetainingCapacity();
-    try encode(&buf, gpa, .{ .seq = 6, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 1, .chain = &.{}, .op = .final, .path = "/etc/gone" });
+    try encode(&buf, gpa, .{ .seq = 6, .step = 0, .pid = 1, .chain = &.{}, .op = .final, .path = "/etc/gone" });
     try t.expect(std.mem.find(u8, buf.items, "\"op\":\"final\",\"path\":\"/etc/gone\",\"state\":null,\"before\":null") != null);
     buf.clearRetainingCapacity();
-    try encode(&buf, gpa, .{ .seq = 7, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 1, .chain = &.{}, .op = .final, .path = "/etc/a", .id = id, .state = .{ .kind = .file, .mode = 0o644, .uid = 0, .gid = 0, .size = 0, .nlink = 1, .ino = 42, .xattrs_sha256 = @splat('c') } });
+    try encode(&buf, gpa, .{ .seq = 7, .step = 0, .pid = 1, .chain = &.{}, .op = .final, .path = "/etc/a", .id = id, .state = .{ .kind = .file, .mode = 0o644, .uid = 0, .gid = 0, .size = 0, .nlink = 1, .ino = 42, .xattrs_sha256 = @splat('c') } });
     try t.expect(std.mem.find(u8, buf.items, "\"state\":{\"kind\":\"file\",\"mode\":420") != null);
     try t.expect(std.mem.find(u8, buf.items, "\"xattrs_sha256\":\"cccc") != null);
 
     // held: a file open for writing at a checkpoint, with its fd.
     buf.clearRetainingCapacity();
-    try encode(&buf, gpa, .{ .seq = 8, .ts_sec = 0, .ts_nsec = 0, .step = 2, .pid = 9, .chain = &.{}, .op = .held, .path = "/var/lib/x/db", .id = id, .fd = 4 });
+    try encode(&buf, gpa, .{ .seq = 8, .step = 2, .pid = 9, .chain = &.{}, .op = .held, .path = "/var/lib/x/db", .id = id, .fd = 4 });
     try t.expect(std.mem.find(u8, buf.items, "\"op\":\"held\",\"path\":\"/var/lib/x/db\",\"id\":{") != null);
     try t.expect(std.mem.find(u8, buf.items, "\"fd\":4,\"before\":null") != null);
 }

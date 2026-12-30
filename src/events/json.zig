@@ -102,6 +102,12 @@ pub const W = struct {
         try w.key(k);
         try w.str(v);
     }
+    pub fn fieldStrs(w: *W, k: []const u8, vs: []const []const u8) Error!void {
+        try w.key(k);
+        try w.beginArray();
+        for (vs) |v| try w.str(v);
+        try w.endArray();
+    }
     pub fn fieldInt(w: *W, k: []const u8, v: anytype) Error!void {
         try w.key(k);
         try w.int(v);

@@ -513,10 +513,7 @@ pub fn writeJson(pp: *const Prep, w: *json.W) !void {
     if (pp.unknown.len > 0) {
         // Left: changed by what the session left running, its state at the
         // session's end not known.
-        try w.key("unknown");
-        try w.beginArray();
-        for (pp.unknown) |k| try w.str(k);
-        try w.endArray();
+        try w.fieldStrs("unknown", pp.unknown);
     }
     try w.key("actions");
     try w.beginArray();
@@ -529,10 +526,7 @@ pub fn writeJson(pp: *const Prep, w: *json.W) !void {
         try w.endObject();
     }
     try w.endArray();
-    try w.key("not_compared");
-    try w.beginArray();
-    for (pp.dropped) |d| try w.str(d);
-    try w.endArray();
+    try w.fieldStrs("not_compared", pp.dropped);
     try w.endObject();
 }
 

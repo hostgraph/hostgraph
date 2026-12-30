@@ -530,9 +530,6 @@ pub const Handler = struct {
     fn identityEvent(h: *Handler, it: *const objset.Pending, id: ?event.Id, reason: ?[]const u8) void {
         var cb: [64][]const u8 = undefined;
         _ = h.emit(.{
-            .seq = 0,
-            .ts_sec = 0,
-            .ts_nsec = 0,
             .step = it.step,
             .pid = it.pid,
             .chain = h.procs.chain(it.pid, &cb),
@@ -1090,7 +1087,7 @@ pub const Handler = struct {
             ev.under = under;
             const seq = h.emit(ev, false) catch return;
             if (d.id) |id| {
-                _ = h.emit(.{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = ev.step, .pid = h.procs.supervisor, .chain = &.{}, .op = .identity, .path = d.path, .of = seq, .id = id }, false) catch {};
+                _ = h.emit(.{ .step = ev.step, .pid = h.procs.supervisor, .chain = &.{}, .op = .identity, .path = d.path, .of = seq, .id = id }, false) catch {};
                 h.reported_ids.put(h.gpa, idKey(id), {}) catch {};
                 if (d.capped != null) h.capped_ids.put(h.gpa, idKey(id), {}) catch {};
             }
@@ -1101,9 +1098,6 @@ pub const Handler = struct {
     fn externalEvent(h: *Handler, path: []const u8, change: zone.Change, kind: event.FileKind, at: Attribution, found: []const u8) Event {
         h.stats.external_events += 1;
         return .{
-            .seq = 0,
-            .ts_sec = 0,
-            .ts_nsec = 0,
             .step = if (at.attributed) at.step else 0,
             .pid = h.procs.supervisor,
             .chain = &.{},
@@ -1253,9 +1247,6 @@ pub const Handler = struct {
         if (u.n == 0) return;
         h.stats.uncaptured += 1;
         _ = h.emit(.{
-            .seq = 0,
-            .ts_sec = 0,
-            .ts_nsec = 0,
             .step = 0,
             .pid = h.procs.supervisor,
             .chain = &.{},
@@ -1347,9 +1338,6 @@ pub const Handler = struct {
         var cb: [64][]const u8 = undefined;
         h.stats.uncaptured += 1;
         _ = h.emit(.{
-            .seq = 0,
-            .ts_sec = 0,
-            .ts_nsec = 0,
             .step = if (pid) |p| h.procs.stepOf(p) else 0,
             .pid = pid orelse h.procs.root,
             .chain = h.procs.chain(pid orelse h.procs.root, &cb),
@@ -1390,9 +1378,6 @@ pub const Handler = struct {
         const s = h.snap(&t, ro == null);
         var cb: [64][]const u8 = undefined;
         var ev = Event{
-            .seq = 0,
-            .ts_sec = 0,
-            .ts_nsec = 0,
             .step = h.procs.stepOf(pid),
             .pid = pid,
             .chain = h.procs.chain(pid, &cb),
@@ -1447,9 +1432,6 @@ pub const Handler = struct {
         _ = h.arena.reset(.retain_capacity);
         const a = h.arena.allocator();
         var ev = Event{
-            .seq = 0,
-            .ts_sec = 0,
-            .ts_nsec = 0,
             .step = 0,
             .pid = h.procs.supervisor,
             .chain = &.{},
@@ -1847,9 +1829,6 @@ const Call = struct {
 
     fn base(c: *Call, op: Op, path: ?[]const u8) Event {
         return .{
-            .seq = 0,
-            .ts_sec = 0,
-            .ts_nsec = 0,
             .step = 0, // decided in emit()
             .pid = c.tgid,
             .chain = c.chain,

@@ -2528,7 +2528,7 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
         const v = @import("../view/jsonread.zig").parse(a, ln) catch continue;
         if (Value.int(v.get("seq"))) |sq| w.next_seq = @as(u64, @intCast(sq)) + 1;
     }
-    var e = event.Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = sys.getpid(), .chain = &.{}, .op = .exec, .path = cg };
+    var e = event.Event{ .step = 0, .pid = sys.getpid(), .chain = &.{}, .op = .exec, .path = cg };
     e.argv = argv.items;
     _ = w.append(e, true) catch {
         mw.status = "interrupted";
@@ -2799,10 +2799,7 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
             w.fieldStr("name", q.item.pkg.name) catch break :blk;
             w.fieldStr("arch", q.item.pkg.arch) catch break :blk;
             w.fieldStr("version", q.item.pkg.version) catch break :blk;
-            w.key("paths") catch break :blk;
-            w.beginArray() catch break :blk;
-            for (q.paths) |qp| w.str(qp) catch break :blk;
-            w.endArray() catch break :blk;
+            w.fieldStrs("paths", q.paths) catch break :blk;
             w.fieldStr("detail", q.detail) catch break :blk;
             w.fieldStr("command", q.command(a)) catch break :blk;
             w.endObject() catch break :blk;
@@ -2815,32 +2812,20 @@ fn packagesAfter(a: std.mem.Allocator, txt: *std.ArrayList(u8), mw: *MetaW, m: *
             w.fieldStr("name", q.pkg.name) catch break :blk;
             w.fieldStr("arch", q.pkg.arch) catch break :blk;
             w.fieldStr("version", q.pkg.version) catch break :blk;
-            w.key("paths") catch break :blk;
-            w.beginArray() catch break :blk;
-            for (q.paths) |sp| w.str(sp) catch break :blk;
-            w.endArray() catch break :blk;
+            w.fieldStrs("paths", q.paths) catch break :blk;
             w.fieldStr("command", q.command(a)) catch break :blk;
             w.endObject() catch break :blk;
         }
         w.endArray() catch break :blk;
         if (ck.query) |q| w.fieldStr("dpkg_query", if (q.len == 0) "as before" else q) catch break :blk;
         if (ck.audit) |au| w.fieldStr("dpkg_audit", if (au.len == 0) "clean" else au) catch break :blk;
-        w.key("dpkg_verify_problems") catch break :blk;
-        w.beginArray() catch break :blk;
-        for (ck.verify_problems) |l| w.str(l) catch break :blk;
-        w.endArray() catch break :blk;
+        w.fieldStrs("dpkg_verify_problems", ck.verify_problems) catch break :blk;
         w.fieldInt("dpkg_verify_as_before", ck.verify_as_before) catch break :blk;
-        w.key("processes") catch break :blk;
-        w.beginArray() catch break :blk;
-        for (procs) |l| w.str(l) catch break :blk;
-        w.endArray() catch break :blk;
+        w.fieldStrs("processes", procs) catch break :blk;
         if (r.pkg_busy) |b| w.fieldStr("left", b) catch break :blk;
         if (skipped_pkgs) {
             if (r.pkg_conflict) |j| w.fieldStr("db_conflict", p.steps[j].path) catch break :blk;
-            w.key("access_forced") catch break :blk;
-            w.beginArray() catch break :blk;
-            for (forced_access.items) |x2| w.str(x2) catch break :blk;
-            w.endArray() catch break :blk;
+            w.fieldStrs("access_forced", forced_access.items) catch break :blk;
         }
         w.endObject() catch break :blk;
         mw.packages = jb.items;
@@ -3261,10 +3246,7 @@ const MetaW = struct {
             try w.beginObject();
             try w.fieldStr("state", rs);
             try w.fieldStr("boot", mw.boot_id);
-            try w.key("boots");
-            try w.beginArray();
-            for (mw.reboot_boots) |b| try w.str(b);
-            try w.endArray();
+            try w.fieldStrs("boots", mw.reboot_boots);
             if (mw.reboot_why.len > 0) try w.fieldStr("why", mw.reboot_why);
             try w.endObject();
         }
@@ -3278,10 +3260,7 @@ const MetaW = struct {
             for (mw.accounts) |x| {
                 try w.beginObject();
                 try w.fieldStr("path", x.path);
-                try w.key("names");
-                try w.beginArray();
-                for (x.names) |n| try w.str(n);
-                try w.endArray();
+                try w.fieldStrs("names", x.names);
                 if (x.unread) try w.fieldBool("unread", true);
                 try w.endObject();
             }
@@ -5194,14 +5173,8 @@ fn writeLinks(w: *json.W, notes: []const exec.Run.LinkNote) !void {
     try w.beginArray();
     for (notes) |n| {
         try w.beginObject();
-        try w.key("names");
-        try w.beginArray();
-        for (n.names) |x| try w.str(x);
-        try w.endArray();
-        try w.key("separate");
-        try w.beginArray();
-        for (n.separate) |x| try w.str(x);
-        try w.endArray();
+        try w.fieldStrs("names", n.names);
+        try w.fieldStrs("separate", n.separate);
         try w.fieldInt("nlink_before", n.nlink_before);
         try w.fieldInt("nlink_now", n.nlink_now);
         try w.endObject();

@@ -430,9 +430,6 @@ const Ctl = struct {
 
     fn baseEvent(ctl: *Ctl, op: event.Op, pid: i32, step: u32, chain_buf: *[64][]const u8) event.Event {
         return .{
-            .seq = 0,
-            .ts_sec = 0,
-            .ts_nsec = 0,
             .step = step,
             .pid = pid,
             .chain = ctl.procs.chain(pid, chain_buf),
@@ -790,9 +787,6 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         const reason = std.fmt.allocPrint(gpa, "inherited writable fd {d}: writes through it are not seen", .{f.fd}) catch "inherited writable fd";
         stats.uncaptured += 1;
         _ = writer.append(.{
-            .seq = 0,
-            .ts_sec = 0,
-            .ts_nsec = 0,
             .step = 0,
             .pid = self_pid,
             .chain = &.{},
@@ -1195,9 +1189,6 @@ fn recordLeft(gpa: std.mem.Allocator, txid: []const u8, h: *capture.Handler, sna
     var bb: [64]u8 = undefined;
     const boot = std.mem.trim(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n ");
     _ = h.emit(.{
-        .seq = 0,
-        .ts_sec = 0,
-        .ts_nsec = 0,
         .step = 0,
         .pid = h.procs.supervisor,
         .chain = &.{},
