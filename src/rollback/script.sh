@@ -811,7 +811,7 @@ conflict_() { V=conflict; WHY=$1; FC=$2; }
 
 # load N: step N's data as K P F O X Y G RF (s_N sets them as J*; other
 # steps' data is read the same way, through J*, right after s_J).
-load() { s_$1; K=$JK P=$JP F=$JF O=$JO X=$JX Y=$JY G=$JG RF=$JRF NM=$JNM NAT=$JNA; }
+load() { JLC=; s_$1; LC=$JLC; K=$JK P=$JP F=$JF O=$JO X=$JX Y=$JY G=$JG RF=$JRF NM=$JNM NAT=$JNA; }
 
 # ann OBJ: JST JSA JIB of an object (a_O).
 ann() {
@@ -950,7 +950,7 @@ foreign_entry() {
 
 chk_restore() {
 	look "$P" "$1" || return 0
-	if [ "$L" = absent ] && [ $MODE != force ] && in_list "$1" "$LASTSTEPS" && blocked_by "$1" "$P" && s_$BLK && [ "$JO" = "$O" ]; then depends_on "$BLK"; return 0; fi
+	if [ "$L" = absent ] && [ $MODE != force ] && [ -n "$LC" ] && blocked_by "$1" "$P" && s_$BLK && [ "$JO" = "$O" ]; then depends_on "$BLK"; return 0; fi
 	if [ "$L" = absent ]; then conflict_ "missing (removed after the session)" 1; return 0; fi
 	if ! holds "$O"; then
 		if ! orig_differs "$O"; then
@@ -1310,8 +1310,8 @@ check() {
 	chk_$K "$1"
 	[ "$V$MODE" = readyforce ] || [ "$V" != ready ] || { ! in_list "$1l" "$LASTSTEPS" && { ! in_list "$1n" "$LASTSTEPS" || ! look "$P" "$1" || [ "$L$S_NLINK" != live1 ]; }; } ||
 		conflict_ "application data that the session moved here is at this path" 1
-	[ "$V$MODE" = readyforce ] || [ "$V" != ready ] || ! in_list "$1" "$LASTSTEPS" ||
-		conflict_ "the session deleted application data that has no copy: this may be the only one, or a part of it" 1
+	[ "$V$MODE" = readyforce ] || [ "$V" != ready ] || [ -z "$LC" ] ||
+		conflict_ "$LC" 1
 	# Already as the rollback wants it: the original's content and
 	# metadata, times aside, at a path the session left otherwise.
 	[ "$V" = conflict ] || return 0

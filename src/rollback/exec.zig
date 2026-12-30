@@ -251,7 +251,7 @@ pub const Run = struct {
     /// database has a conflict); empty when nothing is blocked.
     blocked: []?[]const u8 = &.{},
     /// planmod.lastCopies.
-    last_copy: []const bool,
+    last_copy: []const ?[]const u8,
     /// Unattended, dpkg or apt running outside the session (why): the
     /// package steps and the files they cover are skipped, access files
     /// excepted, as for a package database conflict (D17).
@@ -1202,7 +1202,7 @@ pub const Run = struct {
                 else => return e,
             };
             const data = v == .ready and (s.data == .last or s.data == .name and if (r.look(s.path, false)) |l| l == .live and l.live.st.nlink == 1 else |_| true);
-            return if (v == .ready and (data or r.last_copy[i]) and r.mode != .force) conflict(if (data) planmod.data_why else "the session deleted application data that has no copy: this may be the only one, or a part of it", true) else v;
+            return if (v == .ready and (data or r.last_copy[i] != null) and r.mode != .force) conflict(if (data) planmod.data_why else r.last_copy[i].?, true) else v;
         }
     }
 
@@ -1242,7 +1242,7 @@ pub const Run = struct {
             .restore => {
                 const l = try r.look(s.path, true);
                 // (Held as a last copy, its move back too: where the session left it.)
-                if (l == .absent and r.last_copy[i] and r.mode != .force) if (r.blockedBy(i, s.path)) |j| if (r.p.steps[j].obj == s.obj) return r.dependsOn(j);
+                if (l == .absent and r.last_copy[i] != null and r.mode != .force) if (r.blockedBy(i, s.path)) |j| if (r.p.steps[j].obj == s.obj) return r.dependsOn(j);
                 if (l == .absent) return conflict("missing (removed after the session)", true);
                 if (!r.holds(l, s.obj)) {
                     if (r.vsOriginal(l, s.obj) == null) return .{ .done = "" };

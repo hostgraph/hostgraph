@@ -336,11 +336,9 @@ const Gen = struct {
         // run forces the latter and leaves the former when it must (D17).
         var pkgs: std.ArrayList(u8) = .empty;
         var acc: std.ArrayList(u8) = .empty;
-        // What may be the last copy of application data (plan.lastCopies); "Nn": takes a name of application data, "Nl": its last.
+        // "Nn": takes a name of application data, "Nl": its last.
         var last: std.ArrayList(u8) = .empty;
-        const copies = try planmod.lastCopies(g.a, g.m, g.p.steps);
         for (g.p.steps, 0..) |s, i| {
-            if (copies[i]) try last.print(g.a, " {d}", .{i});
             if (s.data != .no) try last.print(g.a, " {d}{s}", .{ i, if (s.data == .last) "l" else "n" });
             const on_db = pathclass.classify(s.path) == .dpkg_db or (if (s.from) |f| pathclass.classify(f) == .dpkg_db else false);
             const owned = if (g.o.pkg_paths) |pp| pp.contains(s.path) or (if (s.from) |f| pp.contains(f) else false) else false;
@@ -694,7 +692,7 @@ const Gen = struct {
             \\# from), JO object, JX the session's object it displaces, JY the
             \\# other object (exchange), JG flags (16 immutable, 32 append-only),
             \\# JPD the directory object at JP's parent when the session ended,
-            \\# JRF why it must not run, JE where the session left the directory
+            \\# JRF why it must not run, JLC why only --force runs it (plan.lastCopies), JE where the session left the directory
             \\# (times), JNM 1 on an object's first move back when no step
             \\# restores it (changes after the session are reported), JNA 1 if a
             \\# later step moves the name (nw_N: where to), JD how it is
@@ -702,9 +700,9 @@ const Gen = struct {
             \\# plan's view of a path (pass 1).
             \\
         );
-        for (p.steps, 0..) |s, i| {
+        for (p.steps, try planmod.lastCopies(g.a, g.m, p.steps), 0..) |s, copy, i| {
             try g.next();
-            try g.step(i, s);
+            try g.step(i, s, copy);
         }
         try g.indexes();
 
@@ -730,7 +728,7 @@ const Gen = struct {
         try g.w("\n");
     }
 
-    fn step(g: *Gen, i: usize, s: Step) !void {
+    fn step(g: *Gen, i: usize, s: Step, copy: ?[]const u8) !void {
         const m = g.m;
         try g.print("\n# {d}: undoes seq {d}, step {d}", .{ i, s.of, s.step });
         const label = m.stepLabel(s.step);
@@ -769,6 +767,7 @@ const Gen = struct {
         }
         if (parentAtEnd(m, s)) |d| try g.print("JPD={d}\n\t", .{d}) else try g.w("JPD=\n\t");
         try g.assign("JRF", s.refused orelse "", " ");
+        if (copy) |why| try g.assign("JLC", why, " ");
         const end = if (s.kind == .times) (try g.endPaths())[s.obj] orelse "" else "";
         try g.assign("JE", end, " ");
         try g.print("JNM={d} ", .{@intFromBool(s.moved_only)});

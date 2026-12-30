@@ -516,6 +516,7 @@ const Builder = struct {
                 // `.dpkg-tmp` backup): not one of its names before the
                 // session, no step from the package archive for it.
                 _ = try b.noted(o, path, e.seq, true);
+                try b.needName(path, &.{}); // first: `path` may lie in a directory renamed since
                 // A second name for a file that was not saved, whose first one
                 // (the target) then went: a rename, and undone like one.
                 const here = ob.origin == .pre and ob.uncaptured != null and b.cur.get(path) == o;
@@ -531,7 +532,6 @@ const Builder = struct {
                 if (!try b.mayRemoveCreated(path, e.seq)) return b.leave(path, e.step, .class, pathclass.classify(path).name());
                 if (here and b.nnames[o] == 1 and !try b.haveOriginal(o, e.step, true)) return; // its last name
                 if (b.cur.get(path) != null) {
-                    try b.needName(path, &.{});
                     try b.add(.{ .kind = .unlink, .path = path, .obj = o, .data = if (q != null) .name else .no, .of = e.seq, .step = e.step });
                     b.clear(path);
                 }
@@ -1161,9 +1161,10 @@ fn pass(m: *Model, stay: []const bool, opts: Options) Error!Pass {
             break :gone true;
         };
         const was = m.obj(o).original orelse break true;
+        if (b.where[o] != null and m.obj(o).final == null and m.has_final and !m.obj(o).touched) continue; // (a name the log does not have)
         const now = (if (b.where[o] == null) null else m.obj(o).final) orelse break true; // gone, or not known
-        for ([_][]const u8{ "size", "mode", "uid", "gid" }) |f| if ((Value.int(was.get(f)) orelse -1) != (Value.int(now.get(f)) orelse -1)) break :gone true;
-        if (!std.mem.eql(u8, Value.str(was.get("mtime")) orelse "", Value.str(now.get("mtime")) orelse "")) break true;
+        for ([_][]const u8{ "mode", "uid", "gid" }) |f| if ((Value.int(was.get(f)) orelse -1) != (Value.int(now.get(f)) orelse -1)) break :gone true;
+        if (!sameData(was, now)) break true;
     } else false;
     return .{ .plan = .{ .steps = b.steps.items, .left = b.left.items, .start = start, .ext = b.exts, .stays = stays }, .unpin = b.unpin.items };
 }
@@ -1479,7 +1480,13 @@ fn appData(m: *const Model, o: u32, path: []const u8) ?[]const u8 {
 /// had before the session, says what it is (`pathclass.isKnown`). Every step of such a file is one, its move
 /// back too: else the copy would lose its name. And what the session made in a
 /// directory of its own that directly holds one, or data that no step takes.
-pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![]const bool {
+/// And (invariant 3) what may be the only copy of a file over 1 MiB (of small ones
+/// many have the same size) that was not saved and is gone or rewritten: a file of its
+/// size, or with its name and an ending that packs or puts aside, or, the size unknown,
+/// with its name. Per such step: why it does not run.
+pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![]const ?[]const u8 {
+    const why = try a.alloc(?[]const u8, steps.len);
+    @memset(why, null);
     const out = try a.alloc(bool, steps.len);
     @memset(out, false);
     var deleted = [2]std.StringHashMapUnmanaged(void){ .empty, .empty }; // files, directories
@@ -1528,7 +1535,35 @@ pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![
         var up = if (homes.count() > 0 and m.obj(s.displaces orelse s.obj).origin == .created and !pathclass.isKnown(s.path)) parentPath(s.path) else null;
         while (up) |d| : (up = parentPath(d)) x.* = x.* or homes.contains(d) and if (m.names.get(d)) |h| m.obj(h).made or m.obj(h).origin == .created else false;
     }
-    return out;
+    for (out, why) |x, *w| if (x) {
+        w.* = "the session deleted application data that has no copy: this may be the only one, or a part of it";
+    };
+    for (m.objs.items, ends, 0..) |o, end, i| {
+        const was = o.original orelse continue;
+        const size = Value.int(was.get("size")) orelse 0;
+        if (o.origin != .pre or o.uncaptured == null or !std.mem.eql(u8, o.kind, "file") or size <= 1 << 20) continue;
+        if (end != null and if (o.final) |now| sameData(was, now) else !o.touched) continue;
+        // Content that comes back from a kept .deb is not lost.
+        if (for (steps) |s| {
+            if (s.ext != null and s.obj == i) break true;
+        } else false) continue;
+        const name = std.fs.path.basename(o.original_path);
+        for (steps, why) |s, *w| {
+            const f = m.obj(s.displaces orelse s.obj);
+            if (w.* != null or s.kind != .remove and s.displaces == null and (s.kind != .restore or sameContent(f.original, f.final)) or (s.displaces orelse s.obj) == i or !std.mem.eql(u8, f.kind, "file")) continue;
+            const base = std.fs.path.basename(s.path);
+            const ending = if (std.mem.startsWith(u8, base, name)) base[name.len..] else "-";
+            var may = if (f.final) |x| Value.int(x.get("size")) == size else s.kind == .remove and ending.len == 0;
+            for ([_][]const u8{ ".gz", ".bz2", ".xz", ".zst", ".lz4", ".zip", ".old", ".bak", ".orig", "~" }) |e| may = may or std.mem.eql(u8, ending, e);
+            if (may) w.* = try std.fmt.allocPrint(a, "this may be the only copy of {s}, a file that could not be saved; --skip-conflicts keeps it", .{o.original_path});
+        }
+    }
+    return why;
+}
+
+/// Size and mtime are the same: the content counts as unchanged.
+fn sameData(x: Value, y: Value) bool {
+    return (Value.int(x.get("size")) orelse -1) == (Value.int(y.get("size")) orelse -1) and std.mem.eql(u8, Value.str(x.get("mtime")) orelse "", Value.str(y.get("mtime")) orelse "");
 }
 
 /// A file's bytes, or where a link points.
@@ -2073,8 +2108,8 @@ test "lastCopies: a copy's files, and directories only as part of one" {
     var kept: usize = 0;
     for (p.steps, try lastCopies(m.alloc(), m, p.steps)) |s, x| {
         const want = std.mem.eql(u8, s.path, "/mnt/new/main") or std.mem.eql(u8, s.path, "/mnt/new/main/pg_notify") or std.mem.eql(u8, s.path, "/mnt/new/main/PG_VERSION");
-        try t.expectEqual(want, x);
-        kept += @intFromBool(x);
+        try t.expectEqual(want, x != null);
+        kept += @intFromBool(x != null);
     }
     try t.expectEqual(@as(usize, 3), kept);
 }
@@ -2098,8 +2133,8 @@ test "lastCopies: a copy written into an old file that then got the name" {
     var kinds: [2]usize = .{ 0, 0 };
     for (p.steps, try lastCopies(m.alloc(), m, p.steps)) |s, x| {
         if (s.kind != .move and s.kind != .restore) continue;
-        try t.expectEqual(std.mem.eql(u8, s.path, "/mnt/t1.tmp"), x);
-        kinds[@intFromBool(s.kind == .move)] += @intFromBool(x);
+        try t.expectEqual(std.mem.eql(u8, s.path, "/mnt/t1.tmp"), x != null);
+        kinds[@intFromBool(s.kind == .move)] += @intFromBool(x != null);
     }
     try t.expectEqual([2]usize{ 1, 1 }, kinds);
 }
@@ -2122,8 +2157,8 @@ test "lastCopies: a file of /etc moved out of it, and a copy made there" {
     const p = try plan(m, .{});
     var held: usize = 0;
     for (p.steps, try lastCopies(m.alloc(), m, p.steps)) |s, x| {
-        try t.expectEqual(std.mem.endsWith(u8, s.path, "/t2"), x);
-        held += @intFromBool(x);
+        try t.expectEqual(std.mem.endsWith(u8, s.path, "/t2"), x != null);
+        held += @intFromBool(x != null);
     }
     try t.expect(held > 0 and held < p.steps.len);
 }
@@ -2614,7 +2649,7 @@ test "plan: a package file from a kept .deb never goes over application data" {
             seen = true;
             try t.expectEqual(.replace, s.kind);
             try t.expectEqual(deleted.len == 0, s.data == .last);
-            try t.expectEqual(std.mem.eql(u8, deleted, "big"), copy);
+            try t.expectEqual(std.mem.eql(u8, deleted, "big"), copy != null);
         };
         try t.expect(seen);
     }

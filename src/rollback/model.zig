@@ -983,6 +983,8 @@ const Replay = struct {
     kids: std.StringHashMapUnmanaged(u32) = .empty,
     /// Names counted in an object's `added_links`, by path.
     added_names: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The names `link` events made, as they were before the session's renames.
+    linked: std.StringHashMapUnmanaged(u32) = .empty,
     /// `copied`: the last answer.
     copy_out: bool = false,
     /// Objects whose `final` was found by identity (`from` only).
@@ -1319,6 +1321,9 @@ const Replay = struct {
                 const p = e.path orelse return;
                 const st = e.raw.get("state") orelse Value.null;
                 const key = try m.key(e.raw.get("id"));
+                // Nothing there, or another object: that `link` failed.
+                if (r.linked.get(try r.unmoved(p))) |x| if (m.names.get(p) == x and e.str("reason") == null)
+                    if (if (key) |k| m.obj(x).id != null and !std.mem.eql(u8, k, m.obj(x).id.?) else st == .null) r.removeName(p);
                 // The object the replay has at p, or the one with this id.
                 var i: ?u32 = m.names.get(p);
                 if (key) |k| {
@@ -1389,6 +1394,7 @@ const Replay = struct {
                 const i = try r.objAt(e, src, null, "id");
                 e.obj = i;
                 try r.putName(path, i);
+                try r.linked.put(r.a, try r.unmoved(path), i);
                 const o = m.obj(i);
                 if (o.origin == .pre and o.original == null) {
                     o.added_links += 1;
