@@ -17,7 +17,7 @@ CLEANUP_HOOK='$TM kill-server 2> /dev/null; for m in /var/lib/hostgraph/armed/*;
 ntx() { ls "$STATE/tx" 2> /dev/null | wc -l; }
 newtx() { hg_newtx; }
 waitfor() { local secs=$1 what=$2 i=0; shift 2; until "$@"; do i=$((i + 1)); [ $i -lt $((secs * 10)) ] || die "$what"; sleep 0.1; done; }
-ended() { grep -q '"type":"rolled_back"\|"type":"confirmed"' "$STATE/tx/$1/try.jsonl"; }
+ended() { grep -q '"type":"rolled_back"\|"type":"confirmed"' "$STATE/tx/$1/try.jsonl" && [ ! -e "/var/lib/hostgraph/armed/$1" ]; }
 
 # 1. A non-bash shell.
 rc=0; SHELL=/bin/sh "$HG_BIN" try --checks none --state-dir "$STATE" --confirm 30s < /dev/null > "$S/1.out" 2>&1 || rc=$?
