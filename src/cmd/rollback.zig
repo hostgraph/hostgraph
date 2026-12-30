@@ -4190,16 +4190,7 @@ fn writeMarker(a: std.mem.Allocator, rid: []const u8, id: []const u8, state_dir:
     });
     const dirfd = try sys.open(PENDING_DIR, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     defer sys.close(dirfd);
-    const tmp = try std.fmt.allocPrintSentinel(a, ".{s}.tmp", .{rid}, 0);
-    const name = try a.dupeSentinel(u8, rid, 0);
-    const fd = try sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600);
-    {
-        defer sys.close(fd);
-        try sys.writeAll(fd, body);
-        try sys.fsync(fd);
-    }
-    try sys.renameat(dirfd, tmp, dirfd, name);
-    try sys.fsync(dirfd);
+    try own.write(dirfd, rid, body, 0o600, false);
     const parent = try sys.open("/var/lib/hostgraph", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     defer sys.close(parent);
     try sys.fsync(parent);
@@ -4465,16 +4456,7 @@ fn writeTxFile(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, nam
     const dz = std.fmt.allocPrintSentinel(a, "{s}/tx/{s}", .{ state_dir, rid }, 0) catch return false;
     const dfd = sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return false;
     defer sys.close(dfd);
-    const tmp = std.fmt.allocPrintSentinel(a, ".{s}.tmp", .{name}, 0) catch return false;
-    const nz = a.dupeSentinel(u8, name, 0) catch return false;
-    const fd = sys.openat(dfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return false;
-    {
-        defer sys.close(fd);
-        sys.writeAll(fd, body) catch return false;
-        sys.fsync(fd) catch return false;
-    }
-    sys.renameat(dfd, tmp, dfd, nz) catch return false;
-    sys.fsync(dfd) catch return false;
+    own.write(dfd, name, body, 0o600, false) catch return false;
     return true;
 }
 
@@ -4535,13 +4517,7 @@ fn onTerm(_: i32) callconv(.c) void {
         @memcpy(body[t.head_len..][0..ts.len], ts);
         body[t.head_len + ts.len] = '\n';
         const dfd = sys.open(&t.dir, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch break :blk;
-        const fd = sys.openat(dfd, ".early.tmp", sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch break :blk;
-        const ok = if (sys.writeAll(fd, body[0 .. t.head_len + ts.len + 1])) |_| (if (sys.fsync(fd)) |_| true else |_| false) else |_| false;
-        sys.close(fd);
-        if (ok) {
-            sys.renameat(dfd, ".early.tmp", dfd, "early") catch {};
-            sys.fsync(dfd) catch {};
-        }
+        own.write(dfd, "early", body[0 .. t.head_len + ts.len + 1], 0o600, false) catch {};
         sys.close(dfd);
         sys.writeAll(2, t.msg[0..t.msg_len]) catch {};
     }
@@ -4806,7 +4782,7 @@ fn placeUnits(a: std.mem.Allocator, etc: sys.fd_t, early: []const u8, late: []co
     }) |u| {
         const have = view.readAll(a, u[0], 1 << 16) catch "";
         if (std.mem.eql(u8, have, u[2])) continue;
-        try writeUnitFile(a, etc, u[1], u[2]);
+        try own.write(etc, u[1], u[2], 0o644, false);
         changed = true;
     }
     for ([_][3][]const u8{
@@ -4830,19 +4806,6 @@ fn placeUnits(a: std.mem.Allocator, etc: sys.fd_t, early: []const u8, late: []co
     }
     if (changed) sys.fsync(etc) catch {};
     return changed;
-}
-
-fn writeUnitFile(a: std.mem.Allocator, etc: sys.fd_t, name: []const u8, text: []const u8) !void {
-    const tmp = try std.fmt.allocPrintSentinel(a, ".{s}.tmp", .{name}, 0);
-    const nz = try a.dupeSentinel(u8, name, 0);
-    const fd = try sys.openat(etc, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o644);
-    {
-        defer sys.close(fd);
-        try sys.writeAll(fd, text);
-        try sys.fsync(fd);
-    }
-    try sys.renameat(etc, tmp, etc, nz);
-    try sys.fsync(etc);
 }
 
 fn daemonReload() void {

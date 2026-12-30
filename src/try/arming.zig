@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
+const own = @import("../own.zig");
 const jsonread = @import("../view/jsonread.zig");
 const Value = jsonread.Value;
 const arm = @import("arm.zig");
@@ -284,7 +285,7 @@ pub fn installBackstop(a: std.mem.Allocator) void {
         const have = @import("../cmd/view.zig").readAll(a, p, 1 << 16) catch "";
         if (have.len == 0) first = true;
         if (std.mem.eql(u8, have, u[1])) continue;
-        writeEtcUnit(a, u[0], u[1]) catch |e| {
+        writeEtcUnit(u[0], u[1]) catch |e| {
             sys.stderrPrint("hostgraph: try: cannot write {s} ({s}, errno {d})\n", .{ p, @errorName(e), sys.last_errno });
             return;
         };
@@ -295,19 +296,10 @@ pub fn installBackstop(a: std.mem.Allocator) void {
     if (first) sys.stderrPrint("hostgraph: installed {s} and {s} in /etc/systemd/system (try's backstop, started only while a try is armed; docs/try.md says how to remove them)\n", .{ units.TIMER, units.BACKSTOP });
 }
 
-fn writeEtcUnit(a: std.mem.Allocator, name: []const u8, text: []const u8) !void {
+fn writeEtcUnit(name: []const u8, text: []const u8) !void {
     const etc = try sys.open("/etc/systemd/system", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     defer sys.close(etc);
-    const tmp = try std.fmt.allocPrintSentinel(a, ".{s}.tmp", .{name}, 0);
-    const nz = try a.dupeSentinel(u8, name, 0);
-    const fd = try sys.openat(etc, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o644);
-    {
-        defer sys.close(fd);
-        try sys.writeAll(fd, text);
-        try sys.fsync(fd);
-    }
-    try sys.renameat(etc, tmp, etc, nz);
-    try sys.fsync(etc);
+    try own.write(etc, name, text, 0o644, false);
 }
 
 /// `confirm` decided (`d`): what it may not have finished, because it was

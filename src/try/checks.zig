@@ -339,15 +339,7 @@ pub fn save(a: std.mem.Allocator, txdir: []const u8, c: Config, start_ports: []c
     const dz = try a.dupeSentinel(u8, txdir, 0);
     const dirfd = try sys.open(dz, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     defer sys.close(dirfd);
-    const tmp = try std.fmt.allocPrintSentinel(a, ".{s}.{d}.tmp", .{ FILE, sys.getpid() }, 0);
-    {
-        const fd = try sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600);
-        defer sys.close(fd);
-        try sys.writeAll(fd, body);
-        try sys.fsync(fd);
-    }
-    try sys.renameat(dirfd, tmp, dirfd, FILE);
-    try sys.fsync(dirfd);
+    try own.write(dirfd, FILE, body, 0o600, true);
 }
 
 test format {

@@ -18,6 +18,7 @@
 //! section out for rollback.sh.
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
+const own = @import("../own.zig");
 const tools = @import("tools.zig");
 
 pub const header = "hostgraph net snapshot 1";
@@ -195,18 +196,9 @@ pub fn save(gpa: std.mem.Allocator, dirfd: sys.fd_t, tag: []const u8) Result {
     sys.mkdirat(dirfd, "net", 0o700) catch if (sys.last_errno != sys.EEXIST) return r.failed("cannot create net/");
     const netfd = sys.openat(dirfd, "net", sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return r.failed("cannot open net/");
     defer sys.close(netfd);
-    const name = std.fmt.allocPrintSentinel(a, "{s}.txt", .{tag}, 0) catch return r.failed("out of memory");
-    // Through a temp name: a crash never leaves half a snapshot under its
-    // name (after.txt is the end state rollback trusts).
-    const tmp = std.fmt.allocPrintSentinel(a, "{s}.txt.tmp", .{tag}, 0) catch return r.failed("out of memory");
-    {
-        const f = sys.openat(netfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return r.failed("cannot write the snapshot");
-        defer sys.close(f);
-        sys.writeAll(f, t.text) catch return r.failed("cannot write the snapshot");
-        sys.fsync(f) catch return r.failed("cannot sync the snapshot");
-    }
-    sys.renameat(netfd, tmp, netfd, name) catch return r.failed("cannot write the snapshot");
-    for ([_]sys.fd_t{ netfd, dirfd }) |d| sys.fsync(d) catch return r.failed("cannot sync the snapshot");
+    const name = std.fmt.allocPrint(a, "{s}.txt", .{tag}) catch return r.failed("out of memory");
+    own.write(netfd, name, t.text, 0o600, true) catch return r.failed("cannot write the snapshot");
+    sys.fsync(dirfd) catch return r.failed("cannot sync the snapshot");
     return r;
 }
 

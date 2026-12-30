@@ -18,6 +18,7 @@
 //! filesystem).
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
+const own = @import("../own.zig");
 
 pub const header = "hostgraph sysctl snapshot 1";
 pub const root = "/proc/sys";
@@ -256,18 +257,7 @@ pub fn save(gpa: std.mem.Allocator, dirfd: sys.fd_t, name: [*:0]const u8) ?[]con
     const a = arena.allocator();
     const s = take(a) catch return "cannot read /proc/sys";
     const text = write(a, s) catch return "out of memory";
-    // Through a temp name: a supervisor killed while it writes (an
-    // unattended rollback's bound, B) or a crash never leaves half a
-    // snapshot under its name (the end state rollback trusts).
-    const tmp = std.fmt.allocPrintSentinel(a, ".{s}.{d}.tmp", .{ std.mem.span(name), sys.getpid() }, 0) catch return "out of memory";
-    {
-        const fd = sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return "cannot write the snapshot";
-        defer sys.close(fd);
-        sys.writeAll(fd, text) catch return "cannot write the snapshot";
-        sys.fsync(fd) catch return "cannot sync the snapshot";
-    }
-    sys.renameat(dirfd, tmp, dirfd, name) catch return "cannot write the snapshot";
-    sys.fsync(dirfd) catch return "cannot sync the snapshot";
+    own.write(dirfd, std.mem.span(name), text, 0o600, true) catch return "cannot write the snapshot";
     return null;
 }
 

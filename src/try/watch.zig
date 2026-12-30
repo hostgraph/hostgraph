@@ -951,15 +951,7 @@ pub fn takeEndSnapshotsOf(a: std.mem.Allocator, txdir: []const u8, taken_by: []c
         body.print(a, "after={s}\nrollback={s}\n", .{ e.after, e.rollback }) catch return false;
         if (prev) |pv| body.print(a, "replaced={s}\nreplaced_at={s}\nreplaced_parts={s}\n", .{ pv.taken_by, pv.at, pv.parts }) catch return false;
     }
-    const tmp = std.fmt.allocPrintSentinel(a, ".{s}.{d}.tmp", .{ END_SNAPSHOTS, sys.getpid() }, 0) catch return false;
-    {
-        const fd = sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch return false;
-        defer sys.close(fd);
-        sys.writeAll(fd, body.items) catch return false;
-        sys.fsync(fd) catch {};
-    }
-    sys.renameat(dirfd, tmp, dirfd, END_SNAPSHOTS) catch return false;
-    sys.fsync(dirfd) catch {};
+    own.write(dirfd, END_SNAPSHOTS, body.items, 0o600, true) catch return false;
     if (prev) |pv| {
         sys.stderrPrint("hostgraph: {s}: the session's end snapshots taken again at its end ({s}); its watcher's, at {s}, came while processes of the session still ran\n", .{ taken_by, parts.items, pv.at });
     } else {

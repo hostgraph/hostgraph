@@ -99,12 +99,7 @@ pub const Tx = struct {
 
     /// Atomically replace meta.json.
     pub fn writeMeta(tx: *Tx, content: []const u8) !void {
-        const fd = try sys.openat(tx.dirfd, "meta.json.tmp", sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600);
-        defer sys.close(fd);
-        try sys.writeAll(fd, content);
-        try sys.fsync(fd);
-        try sys.renameat(tx.dirfd, "meta.json.tmp", tx.dirfd, "meta.json");
-        try sys.fsync(tx.dirfd);
+        try @import("../own.zig").write(tx.dirfd, "meta.json", content, 0o600, false);
         if (tx.staged) try tx.publish();
     }
 

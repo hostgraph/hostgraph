@@ -101,6 +101,24 @@ pub fn exists(path: []const u8) bool {
     return true;
 }
 
+/// A file of ours, durable, whole or not at all: a temp name, synced,
+/// renamed over `name`, the directory synced. `many`: several processes
+/// may write it at once, each through a temp name of its own.
+pub fn write(dirfd: sys.fd_t, name: []const u8, body: []const u8, mode: u32, many: bool) sys.Error!void {
+    var nb: [300]u8 = undefined;
+    var tb: [320]u8 = undefined;
+    const nz = sys.bufPrintZ(&nb, "{s}", .{name});
+    const tmp = if (many) sys.bufPrintZ(&tb, ".{s}.{d}.tmp", .{ name, sys.getpid() }) else sys.bufPrintZ(&tb, ".{s}.tmp", .{name});
+    {
+        const fd = try sys.openat(dirfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, mode);
+        defer sys.close(fd);
+        try sys.writeAll(fd, body);
+        try sys.fsync(fd);
+    }
+    try sys.renameat(dirfd, tmp, dirfd, nz);
+    try sys.fsync(dirfd);
+}
+
 test "three answers" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

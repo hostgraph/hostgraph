@@ -202,16 +202,7 @@ pub fn write(a: std.mem.Allocator, dir: []const u8, m: Marker) !void {
 /// back only while `remove` cannot take it away).
 fn writeIn(a: std.mem.Allocator, dfd: sys.fd_t, dir: []const u8, m: Marker) !void {
     const body = try format(a, m);
-    const tmp = try std.fmt.allocPrintSentinel(a, ".{s}.tmp", .{m.tx}, 0);
-    const name = try a.dupeSentinel(u8, m.tx, 0);
-    const fd = try sys.openat(dfd, tmp, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600);
-    {
-        defer sys.close(fd);
-        try sys.writeAll(fd, body);
-        try sys.fsync(fd);
-    }
-    try sys.renameat(dfd, tmp, dfd, name);
-    try sys.fsync(dfd);
+    try own.write(dfd, m.tx, body, 0o600, false);
     const parent = try a.dupeSentinel(u8, std.fs.path.dirname(dir) orelse "/", 0);
     const pfd = try sys.open(parent, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0);
     defer sys.close(pfd);
