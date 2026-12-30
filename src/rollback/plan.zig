@@ -1511,10 +1511,10 @@ pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![
     for (deleted, 0..) |names, dirs| for (steps, out) |s, *x| {
         const at = s.displaces orelse s.obj;
         const there = m.obj(at);
+        // A file from before the session that it did not write to holds no copy.
+        if (there.origin == .pre and !there.written) continue;
         switch (s.kind) {
-            .remove => {},
-            // A name added to a file whose content is not the session's says nothing.
-            .unlink => if (there.origin == .pre and !there.touched) continue,
+            .remove, .unlink => {},
             .restore, .replace, .move => if (dirs == 1 or (s.kind == .move and s.displaces == null) or sameContent(m.obj(s.obj).original, there.final)) continue,
             else => continue,
         }

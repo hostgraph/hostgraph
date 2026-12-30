@@ -331,7 +331,11 @@ step that puts a file back (restored, put in place of the session's file, or
 moved over it: `mv x.db x.bak; cp new x.db`) is the same conflict when it would
 change the content: the sha256 of the original against the one at the session's
 end, for a link its target; one that is not known counts as different. A mode,
-an owner or a time alone is none.
+an owner or a time alone is none: a file from before the session counts only
+if the session wrote to it, as for a file that was not saved (below). After a
+killed supervisor no content at the end is known, and that question is the one
+that remains: `chmod 600 t1` goes back, `echo x > t1` and `cat db/t1 > t1` stay
+held (`rb-written-copy`).
 
 The name is the step's, or the one the session left the file under: a copy
 written into an old `t1.tmp` that was then renamed to `t1` is `t1`. All steps of
