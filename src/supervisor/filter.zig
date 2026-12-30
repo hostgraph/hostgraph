@@ -5,7 +5,8 @@
 //!   nr & __X32_SYSCALL_BIT           -> ERRNO(ENOSYS)
 //!   io_uring_setup                   -> ERRNO(EPERM)  (io_uring bypasses seccomp)
 //!   open/openat/open_by_handle_at    -> USER_NOTIF if flags & (WRONLY|RDWR|TRUNC|CREAT)
-//!   ioctl                            -> USER_NOTIF if the request is a chattr one
+//!   ioctl                            -> USER_NOTIF if the request changes inode flags or
+//!                                       the network, or only to record it
 //!   every other entry in syscalls.zig-> USER_NOTIF
 //!   anything else                    -> ALLOW
 //!

@@ -340,7 +340,7 @@ held (`rb-written-copy`).
 The name is the step's, or the one the session left the file under: a copy
 written into an old `t1.tmp` that was then renamed to `t1` is `t1`. All steps of
 such a file are held, its move back too, else the current `t1` would end as
-`t1.tmp`. The step that would restore `t1.tmp`'s content then says "depends on
+`t1.tmp`. The step that would restore `t1.tmp`'s content then says "follows
 the conflict at .../t1.tmp".
 
 A name is the only evidence that a file is a copy, and an image layer below
@@ -422,7 +422,9 @@ it), an exchange whose names no longer hold the swapped objects, a
 directory to remove that holds entries from outside the session, a
 directory on the path replaced by a symlink, a path that cannot be
 examined, a refused step, a state a checkpoint did not save, a directory that
-the session moved over an empty one, and every step that depends on a conflict.
+the session moved over an empty one, and every step that depends on
+a conflict. Such a step says "follows the conflict at X" when `--force` runs it
+once X is forced, else "cannot be forced: depends on the conflict at X".
 
 A directory to remove that holds an entry says which kind it is: "made
 outside the session and not attributed to it" (an `external` event names

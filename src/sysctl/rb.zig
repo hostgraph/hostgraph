@@ -30,7 +30,7 @@ pub const Prep = struct {
     /// Verdicts at the check, per action.
     verdicts: []planmod.Verdict = &.{},
     conflicts: usize = 0,
-    /// Before the run (dry run, stop): live values, per action.
+    /// What the run did, per action.
     results: std.ArrayList(Result) = .empty,
     left: std.ArrayList(planmod.Left) = .empty,
     ok: bool = true,
@@ -238,8 +238,6 @@ fn rebootedText(pp: *const Prep, txt: *std.ArrayList(u8), indent: []const u8) vo
     }
 }
 
-/// Write the plan's values back (after the files, packages and units).
-/// `mode`: conflicts are skipped, or forced.
 /// Which keys a run writes: net.* with the network (they can cut access
 /// as a firewall can: ip_forward, disable_ipv6, rp_filter), the rest last.
 pub const Part = enum { net, rest };
@@ -259,6 +257,8 @@ pub fn conflictsExceptNet(pp: *const Prep) usize {
     return n;
 }
 
+/// Write the plan's values back (after the files, packages and units).
+/// `mode`: conflicts are skipped, or forced.
 pub fn run(pp: *Prep, lg: ?*exec.Log, mode: exec.Mode, part: Part) void {
     const a = pp.a;
     for (pp.plan.actions) |x| {

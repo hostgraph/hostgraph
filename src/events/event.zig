@@ -306,8 +306,6 @@ pub const Event = struct {
     // held: the holder's fd number
     fd: ?i32 = null,
 
-    // final: state at session end (null: absent). Uses the Before layout
-    // with xattrs_sha256 instead of the xattrs themselves.
     /// `uncaptured` for a record-only ioctl: its name and the fd's
     /// filesystem type.
     ioctl: ?[]const u8 = null,
@@ -338,6 +336,8 @@ pub const Event = struct {
     by: ?[]const u8 = null,
     steps: ?[]const u32 = null,
     outside: ?[]const []const u8 = null,
+    // final: state at session end (null: absent). Uses the Before layout
+    // with xattrs_sha256 instead of the xattrs themselves.
     state: ?Before = null,
 
     // sysctl: the dotted key, the value before (first touch per capture

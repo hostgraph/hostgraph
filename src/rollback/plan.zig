@@ -1189,6 +1189,8 @@ pub const Status = struct {
     why: []const u8 = "",
     /// From a conflict that `--force` does not override.
     unforceable: bool = false,
+    /// Runs with `--force` once the conflict it names is forced.
+    follows: bool = false,
     /// Judged before the stop, on an object a process the session left
     /// running changed or holds open for writing (any verdict; for a
     /// conflict, one it may have caused): judged again from the finished
@@ -1458,7 +1460,7 @@ pub fn stepLine(out: *std.ArrayList(u8), gpa: std.mem.Allocator, s: Step) !void 
 pub fn statusTag(out: *std.ArrayList(u8), gpa: std.mem.Allocator, x: Status) !void {
     if (x.tag != .todo) {
         try out.print(gpa, "  [{s}", .{x.word()});
-        if (x.unforceable and (x.tag == .conflict or x.tag == .skipped)) try out.appendSlice(gpa, ", cannot be forced");
+        if (x.unforceable and !x.follows and (x.tag == .conflict or x.tag == .skipped)) try out.appendSlice(gpa, ", cannot be forced");
         if (x.why.len > 0) try out.print(gpa, ": {s}", .{x.why});
         try out.append(gpa, ']');
     }

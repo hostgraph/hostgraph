@@ -812,7 +812,6 @@ pub fn fateAfter(m: *const Model, path: []const u8, seq: u64, step: u32) ?Fate {
     return null;
 }
 
-/// Indexes of every event (whole-session scope).
 /// Whether the original of a changed path or kernel parameter is saved: the
 /// one rule (docs/events.md -> Originals saved).
 pub fn originalSaved(m: *const Model, c: Change) bool {
@@ -830,6 +829,7 @@ pub fn originalsSaved(m: *const Model, cs: []const Change) usize {
     return n;
 }
 
+/// Indexes of every event (whole-session scope).
 pub fn allEvents(m: *const Model, a: std.mem.Allocator) ![]u32 {
     const out = try a.alloc(u32, m.events.len);
     for (out, 0..) |*x, i| x.* = @intCast(i);

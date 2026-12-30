@@ -55,7 +55,7 @@ const PATH_MAX = resolve.PATH_MAX;
 
 /// Which events are fdatasync'ed before the syscall continues (invariant 1).
 pub const FsyncPolicy = enum {
-    /// Events that must be durable first (see mustSync) are synced before the
+    /// Events that must be durable first (see mustSyncNow) are synced before the
     /// syscall continues; the rest are group-committed by the supervisor loop
     /// (at most --fsync-interval ms later, and at session end). Losing them
     /// in a crash can only leave new files behind after rollback.

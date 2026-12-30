@@ -125,8 +125,7 @@ pub fn netIoctl(req: u32) ?*const NetIoctl {
     return null;
 }
 
-/// ioctl requests that change inode flags (chattr). Only these reach the
-/// supervisor; every other ioctl is allowed in the kernel. The request is
+/// ioctl requests that change inode flags (chattr). The request is
 /// an `unsigned int` in the kernel, so the filter compares the low 32 bits
 /// of the argument, as the kernel does.
 pub const FS_IOC_SETFLAGS: u32 = 0x40086602;

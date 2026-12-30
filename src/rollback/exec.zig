@@ -47,6 +47,9 @@ pub const Mode = enum { stop, skip_conflicts, force };
 pub const Conflict = struct {
     why: []const u8,
     forceable: bool,
+    /// --force does not force it, but runs it once the conflict it names
+    /// is forced.
+    follows: bool = false,
 };
 pub const Verdict = union(enum) {
     /// The done-check holds; `note` says something worth reporting.
@@ -1072,8 +1075,10 @@ pub const Run = struct {
     }
 
     fn dependsOn(r: *Run, j: usize) Error!Verdict {
-        const word = if (r.status[j].tag == .conflict) "the conflict at" else "the step not run at";
-        return conflict(try std.fmt.allocPrint(r.a, "depends on {s} {s}", .{ word, r.p.steps[j].path }), false);
+        const x = r.status[j];
+        const follows = x.tag == .conflict and (!x.unforceable or x.follows);
+        const word = if (follows) "follows the conflict at" else if (x.tag == .conflict) "depends on the conflict at" else "depends on the step not run at";
+        return .{ .conflict = .{ .why = try std.fmt.allocPrint(r.a, "{s} {s}", .{ word, r.p.steps[j].path }), .forceable = false, .follows = follows } };
     }
 
     fn missingParent(r: *Run, i: usize, path: []const u8) Error!Verdict {
@@ -1541,7 +1546,7 @@ pub const Run = struct {
                         // may have changed (its ctime, its identity: a rename
                         // over it) is provisional.
                         const prov = std.mem.indexOf(u8, c.why, provisional_why) != null or r.runningObj(s);
-                        r.status[i] = .{ .tag = .conflict, .why = c.why, .unforceable = !c.forceable, .provisional = prov };
+                        r.status[i] = .{ .tag = .conflict, .why = c.why, .unforceable = !c.forceable, .follows = c.follows, .provisional = prov };
                         conflicts += 1;
                         if (prov) r.provisional += 1;
                     }

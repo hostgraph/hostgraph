@@ -32,7 +32,7 @@ pub const Reason = enum {
     }
 
     /// Why it rolls back, after the short id ("c4d5e6 was not confirmed
-    /// in time"). Step 5 names the deadline.
+    /// in time").
     pub fn why(r: Reason) []const u8 {
         return switch (r) {
             .expired => "was not confirmed in time",

@@ -231,7 +231,7 @@ for how in b s; do
         roll "$c, by hand" 3 $how
         same "$c, by hand" left
         has "$c, by hand" "$WHY"
-        has "$c, by hand" "depends on the conflict at $OLD/t1.tmp"
+        has "$c, by hand" "follows the conflict at $OLD/t1.tmp"
         ! grep -q "removed after the session" "$S/rb.out" || bad "$c: named as removed after the session"
         for w in "${ways[@]}"; do
             [ "$w" = --skip-conflicts ] || temp

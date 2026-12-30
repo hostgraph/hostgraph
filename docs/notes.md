@@ -1525,12 +1525,6 @@ The rest of what is not covered is in Known gaps below and in
   `rollback.sh`). Mind invariant 10 (the state dir is never rolled back)
   and upgrades (replace the copy atomically when a newer binary installs
   the unit).
-- **Conflict wording for dependent steps** (backlog from the 2a review).
-  A step that depends on a conflict prints "CONFLICT, cannot be forced:
-  depends on the conflict at …", yet `--force` runs it once its root
-  conflict is forced (the Goal's `conf.d` and `conf.d.old`). Say
-  "follows the conflict at …" instead (binary and `rollback.sh`; the
-  Goal text and the scenarios that grep for it change with it).
 - **`final` beneath a later-renamed directory**: see Known gaps; the
   fix (replay the ancestors' later renames at session end) is a capture
   change, so it needs the crash tests again.

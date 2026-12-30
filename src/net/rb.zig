@@ -382,7 +382,6 @@ fn unknownText(pp: *const Prep, txt: *std.ArrayList(u8), indent: []const u8) voi
     for (pp.unknown) |k| txt.print(pp.a, "{s}network: {s}: {s}\n", .{ indent, k, if (pp.running) "judged after the stop: what the session left running may still change it" else "left: what the session left running changed it, and its state at the session's end is not known" }) catch {};
 }
 
-/// Of `eo`, the objects of the parts `s` has.
 /// The end `eo` as rollbacks to checkpoints left it: an object that is now
 /// as at one of them (`cps`, the newest rollback's first) was put back
 /// there; the rest is as the session left it.
@@ -407,6 +406,7 @@ fn putBack(a: std.mem.Allocator, eo: diff.Objects, cps: []const diff.Objects, s:
     return o;
 }
 
+/// Of `eo`, the objects of the parts `s` has.
 fn inParts(a: std.mem.Allocator, eo: *const diff.Objects, s: *const snapshot.Snap) !diff.Objects {
     var o = diff.Objects{};
     for (eo.list.items) |x| {

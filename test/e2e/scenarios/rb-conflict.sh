@@ -109,8 +109,8 @@ rc=0; rb "$TX" > "$S/out" || rc=$?
 cat "$S/out"
 [ $rc = 3 ] || die "expected exit 3, got $rc"
 grep -q "c.d/a .*\[CONFLICT: content changed after the session" "$S/out" || die "the edit is not the conflict"
-grep -q "remove .*/c.d  (new in the session)  \[CONFLICT, cannot be forced: depends on the conflict at $D/c.d/a\]" "$S/out" || die "directory removal not attributed"
-grep -q "move back .*\[CONFLICT, cannot be forced: depends on the conflict at $D/c.d\]" "$S/out" || die "move back not attributed"
+grep -q "remove .*/c.d  (new in the session)  \[CONFLICT: follows the conflict at $D/c.d/a\]" "$S/out" || die "directory removal not attributed"
+grep -q "move back .*\[CONFLICT: follows the conflict at $D/c.d\]" "$S/out" || die "move back not attributed"
 grep -q "stopped before changing anything: 3 conflicts, 1 can be forced." "$S/out" || die "stop line names what can be forced"
 grep -q "created after the session\|record does not name\|made outside the session" "$S/out" && die "a leftover blamed on an outside change"
 rc=0; rb "$TX" --force > "$S/out" || rc=$?
@@ -180,7 +180,7 @@ for tool in binary sh; do
     cat "$S/out"
     [ $rc = 3 ] || die "$tool: expected exit 3, got $rc"
     grep -q "move back $D/g -> $D/f  (over the session's file)  \[CONFLICT: content changed after the session (ctime " "$S/out" || die "$tool: no conflict on the displaced file"
-    grep -q "restore   $D/f  (changed in step 0)  \[CONFLICT, cannot be forced: depends on the conflict at $D/f\]" "$S/out" || die "$tool: the restore does not name the conflict it depends on"
+    grep -q "restore   $D/f  (changed in step 0)  \[CONFLICT: follows the conflict at $D/f\]" "$S/out" || die "$tool: the restore does not name the conflict it depends on"
     [ "$(cat "$D/f")" = "$(printf 'nlater')" ] || die "$tool: changed something"
     rc=0; run --force > "$S/out" || rc=$?
     cat "$S/out"

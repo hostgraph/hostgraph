@@ -7,7 +7,7 @@
 //! Exit status: 0 done and verified (or nothing to do); 1 error, the
 //! rollback stays pending (run it again to resume); 2 usage or refused;
 //! 3 conflicts, nothing changed; 4 finished with skipped steps or a failed
-//! verification.
+//! verification; 5 unattended: not now, tried again.
 
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
@@ -239,8 +239,7 @@ pub const BootOut = struct {
     needs_late: bool = false,
 };
 
-/// Pending rollbacks, whatever the state dir: what `hostgraph recover`
-/// and the boot unit resume (invariant 5).
+/// Which part of a boot runs this.
 pub const Boot = enum {
     none,
     /// The boot split's early part (phase 3 step 5, R1): the file plan,
@@ -253,6 +252,8 @@ pub const Boot = enum {
     /// network or kernel-parameter step.
     late,
 };
+/// Pending rollbacks, whatever the state dir: what `hostgraph recover`
+/// and the boot unit resume (invariant 5).
 pub const PENDING_DIR = pending.DIR;
 
 fn out(s: []const u8) void {
@@ -2318,8 +2319,6 @@ fn announceStart(a: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8, o: *O
     announce(a, envp, line, true);
 }
 
-/// What a session left running (step 3): its supervisor, alive, waits for
-/// these processes after the root exited.
 /// A forced account file (D17) and the accounts or groups whose lines
 /// it overwrote.
 const AccountReport = struct {
@@ -4193,7 +4192,7 @@ fn personNeeded(a: std.mem.Allocator, mw: *MetaW, code: *u8, state: []const u8, 
 
 /// R5: why a reboot would not finish the rollback (null: it would).
 /// Only errors: a step not run or failed, an enablement link that could
-/// not be changed, a failed reinstall. A skipped conflict, a difference
+/// not be changed. A skipped conflict, a difference
 /// the verification found or the dpkg checks do not block it: the boot
 /// after the reboot starts from exactly the files a person's power cycle
 /// would boot (D17 already forces what the boot needs before sshd).
@@ -4216,13 +4215,13 @@ fn blockWhy(a: std.mem.Allocator, r: *const exec.Run, up: *const unitsrb.Prep) ?
     return null;
 }
 
-/// R5's second half: a disk that waits for a typed passphrase at boot,
-/// from the restored /etc/crypttab and the kernel command line
-/// (bootsplit.needsPassphrase); null: none.
 /// Failpoint `boot-passphrase` (test only): set by a run that has it,
 /// read by `recover`'s reboot decision in the same process.
 var test_passphrase = false;
 
+/// R5's second half: a disk that waits for a typed passphrase at boot,
+/// from the restored /etc/crypttab and the kernel command line
+/// (bootsplit.needsPassphrase); null: none.
 pub fn passphraseWhy(a: std.mem.Allocator) ?[]const u8 {
     if (test_passphrase) return "test: a disk waits for a typed passphrase (failpoint boot-passphrase)";
     const buf = a.alloc(u8, 256) catch return "out of memory";
@@ -4290,7 +4289,7 @@ fn bootReadersText(a: std.mem.Allocator, p: planmod.Plan, r: *const exec.Run, se
 /// host rebooted, the reboot it asked for happened.
 /// `needs_person` with a reason (docs/rollback.md -> Stops and the
 /// marker): `reboot` (R5, the marker stays: a reboot completes it),
-/// `failed` (a failed reinstall: continued by a person), `limit` (R2':
+/// `failed` (a step failed: continued by a person), `limit` (R2':
 /// changed again after both reboots).
 fn writeNeedsPersonWhy(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8, reason: []const u8, boot: []const u8, why: []const u8) bool {
     const now = sys.clockRealtime();
@@ -4459,7 +4458,7 @@ pub fn unitText(a: std.mem.Allocator, bin: []const u8) !?[]const u8 {
         \\# Boot waits for the early part: services must not start on a
         \\# half-restored /etc. It runs the file plan, the enablement links as
         \\# files, with its own deadline (75 s); its only call to systemd is the
-        \\# reboot request, once the files are back (one per rollback).
+        \\# reboot request, once the files are back (at most two per rollback).
         \\# hostgraph-recover-late.service does the rest. A recovery that hangs
         \\# delays the boot (90 s at most) and never blocks it: sysinit.target
         \\# only wants this unit; an early part that ran out of time is not run

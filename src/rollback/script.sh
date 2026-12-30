@@ -807,6 +807,8 @@ changed_after() {
 
 done_() { V=done; WHY=$1; }
 ready_() { V=ready; WHY=; }
+# conflict_ WHY FC: FC 1: --force overrides it; 2: it does not, but runs
+# the step once the conflict that WHY names is forced; 0: neither.
 conflict_() { V=conflict; WHY=$1; FC=$2; }
 
 # load N: step N's data as K P F O X Y G RF (s_N sets them as J*; other
@@ -851,14 +853,13 @@ blocked_by() {
 notrun() { NOTRUN="$NOTRUN $1"; }
 
 depends_on() {
-	eval "_do_v=\$V_$1"
+	eval "_do_v=\$V_$1 _do_r=\${R1_$1-}"
 	s_$1
-	_do_p=$JP
-	if [ "$_do_v" = conflict ]; then
-		conflict_ "depends on the conflict at $_do_p" 0
-	else
-		conflict_ "depends on the step not run at $_do_p" 0
-	fi
+	case $_do_v$_do_r in
+	conflict[12]*) conflict_ "follows the conflict at $JP" 2 ;;
+	conflict*) conflict_ "depends on the conflict at $JP" 0 ;;
+	*) conflict_ "depends on the step not run at $JP" 0 ;;
+	esac
 }
 
 # need_parent N PATH: true if PATH's directory exists in the plan's view;
@@ -2101,8 +2102,6 @@ own_rtx() {
 	[ "$MODE" = stop ] || say "conflicts: as the interrupted rollback started (--$([ "$MODE" = skip ] && echo skip-conflicts || echo force))"
 }
 
-# pending_rtx: RTX_DIR, the rollback transaction the --pending marker names
-# (a rollback of $TX), or false. Run by hand: own_rtx's.
 # unreadable FILE: it is there (only ENOENT means absent) and cannot be
 # read. For Hostgraph's own files.
 unreadable() {
@@ -2111,6 +2110,8 @@ unreadable() {
 	! cat -- "$1" > /dev/null 2>&1
 }
 
+# pending_rtx: RTX_DIR, the rollback transaction the --pending marker names
+# (a rollback of $TX), or false. Run by hand: own_rtx's.
 pending_rtx() {
 	[ -n "$PENDING" ] || { [ -n "$RTX_DIR" ]; return; }
 	_pr_r=$(sed -n 's/^rollback=//p' "$PENDING")
@@ -3593,7 +3594,7 @@ main() {
 			r1 $_m_n
 			_m_y=$WHY _m_f=$FC
 			_m_u=
-			[ "$_m_f" = 1 ] || _m_u=1
+			[ "$_m_f" != 0 ] || _m_u=1
 			if [ $DRY = 1 ]; then
 				line $_m_n "$_m_v" "$_m_y" $_m_u
 				case $JK$_m_v in times*) ;; *ready | *forced) RANF=1 ;; esac

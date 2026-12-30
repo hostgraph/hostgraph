@@ -197,7 +197,6 @@ pub fn covers(l: Listen, s: sockdiag.Sock) bool {
     return any4 or dual or (s.family == sockdiag.AF_INET and std.mem.eql(u8, sa, l.addr));
 }
 
-/// The listeners no socket covers.
 /// The listeners without the IPv6 ones (a bare port stays: either
 /// family takes it).
 pub fn withoutV6(a: std.mem.Allocator, ls: []const Listen) ![]Listen {

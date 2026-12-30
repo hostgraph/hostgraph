@@ -504,7 +504,7 @@ fn endProcs(a: std.mem.Allocator, txid: []const u8, root: i32, sid: i32) []const
     }
 }
 
-/// Local time of a wall-clock instant, HH:MM:SS (UTC when no zone).
+/// A wall-clock instant as "HH:MM:SS UTC".
 fn hms(buf: []u8, wall_ns: i128) []const u8 {
     const s: i64 = @intCast(@divFloor(wall_ns, std.time.ns_per_s));
     const d: u64 = @intCast(@mod(s, 86400));

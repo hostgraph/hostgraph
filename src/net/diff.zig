@@ -48,8 +48,7 @@ pub const Change = struct {
     after: ?[]const u8,
 };
 
-/// All objects of a parsed snapshot. A part that was not saved has none:
-/// `covered` says which sources were.
+/// All objects of a parsed snapshot. A part that was not saved has none.
 pub const Objects = struct {
     list: std.ArrayList(Obj) = .empty,
     index: std.StringHashMapUnmanaged(usize) = .empty,
@@ -156,7 +155,6 @@ test leftOf {
     try t.expectEqualStrings("1400", p.get("link x").?.text);
 }
 
-/// Changes from `s` to `e`, in `e`'s order then removed objects in `s`'s.
 /// "F T" of a key in a table ("chain inet t c" -> "inet t"), or null.
 pub fn tableOf(key: []const u8) ?[]const u8 {
     var k = key;
@@ -172,6 +170,7 @@ pub fn tableOf(key: []const u8) ?[]const u8 {
     return key[start..end];
 }
 
+/// Changes from `s` to `e`, in `e`'s order then removed objects in `s`'s.
 pub fn diff(a: std.mem.Allocator, s: *const Objects, e: *const Objects) ![]Change {
     var out: std.ArrayList(Change) = .empty;
     for (e.list.items) |x| {

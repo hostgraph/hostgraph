@@ -546,7 +546,7 @@ done < %s/ctl
                 res["pid"] = True
             if not o or "status" not in s:
                 continue
-            dep = "depends on" in (s.get("why") or "")
+            dep = (s.get("why") or "").startswith(("depends on", "follows"))
             if s["status"] in ("conflict", "forced", "skipped") and not dep:
                 res["prov" if s.get("provisional") else "conf"].add(o.name)
             elif s["status"] in ("todo", "done", "ran"):
@@ -564,7 +564,7 @@ done < %s/ctl
     def parse_text(q, out, res):
         for l in out.splitlines():
             bad = "[CONFLICT" in l or "[SKIPPED" in l or "[forced" in l
-            if bad and "depends on" not in l:
+            if bad and "depends on" not in l and ": follows the conflict" not in l:
                 for w in l.split():
                     o = q.by_name(w)
                     if o:
