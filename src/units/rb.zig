@@ -32,8 +32,6 @@ const pathclass = @import("../pathclass.zig");
 const txpkg = @import("../pkg/txpkg.zig");
 const json = @import("../events/json.zig");
 const Value = @import("../view/jsonread.zig").Value;
-const bootsplit = @import("../rollback/bootsplit.zig");
-const stats_mod = @import("../tx/stats.zig");
 
 pub const Opts = struct {
     no_units: bool = false,
@@ -49,15 +47,11 @@ pub const Opts = struct {
     /// back as files (`linkFiles`), the boot after the reboot applies it.
     /// No other unit call at boot.
     at_boot: bool = false,
-    /// The limit of one systemctl call (ms).
-    call_limit_ms: u32 = 120_000,
     /// Unattended (D17): a stop that has not finished within this many ms
     /// is followed by `systemctl kill --signal=SIGKILL` and reported, so
     /// a hanging stop cannot hold the network back (0: no limit but
     /// systemctl's own 120 s).
     stop_limit_ms: u32 = 0,
-    /// Unattended: run the ssh reload after a forced sshd or PAM file.
-    unattended: bool = false,
 };
 
 pub const Outcome = enum {
@@ -66,8 +60,6 @@ pub const Outcome = enum {
     not_needed,
     skipped,
     listed,
-    /// The late part's call limit passed: the job goes on in systemd.
-    unfinished,
     /// A restart not done: the unit is a per-connection instance of a
     /// socket with Accept=yes (`detail`); new connections use the
     /// restored file.
@@ -324,10 +316,6 @@ fn topUnitFile(p: []const u8) ?[]const u8 {
 
 // ------------------------------------------------------------ text
 
-fn verbWord(k: systemd.Kind) []const u8 {
-    return @tagName(k);
-}
-
 /// Lines for the header and the dry run: what the unit plan will do. (What is
 /// left, a run (`runs`) knows after its starts: resultText.)
 pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8), runs: bool) void {
@@ -344,7 +332,7 @@ pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8), runs: bool) void {
         // R1, R3: at boot only the enablement links, as files; no call to
         // PID 1. A runtime link in /run is the reboot's to discard.
         for (pp.plan.disable) |x| if (!x.runtime) txt.print(a, "{s}{s} {s} as files ({s})\n", .{ pre, "disable", x.unit, x.reason }) catch {};
-        for (pp.plan.enablement) |x| if (!x.runtime) txt.print(a, "{s}{s} {s} as files ({s})\n", .{ pre, verbWord(x.kind), x.unit, x.reason }) catch {};
+        for (pp.plan.enablement) |x| if (!x.runtime) txt.print(a, "{s}{s} {s} as files ({s})\n", .{ pre, @tagName(x.kind), x.unit, x.reason }) catch {};
         for (pp.plan.left) |l| txt.print(a, "  units: {s}: {s}, {s}\n", .{ l.unit, l.what, l.why }) catch {};
         if (pp.plan.stop.len > 0 or pp.plan.start.len > 0 or pp.plan.reload or pp.plan.reset_failed.len > 0)
             txt.appendSlice(a, "  units: at boot no unit is stopped, started or reloaded: the boot after the files are back applies them\n") catch {};
@@ -355,7 +343,7 @@ pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8), runs: bool) void {
     groupLine(txt, a, pre, "stop", stop.items);
     for (pp.plan.disable) |x| txt.print(a, "{s}disable{s} {s} ({s})\n", .{ pre, if (x.runtime) " --runtime" else "", x.unit, x.reason }) catch {};
     if (pp.plan.reload) txt.print(a, "  units: daemon-reload after the files (unit files change)\n", .{}) catch {};
-    for (pp.plan.enablement) |x| txt.print(a, "{s}{s}{s} {s} ({s})\n", .{ pre, verbWord(x.kind), if (x.runtime) " --runtime" else "", x.unit, x.reason }) catch {};
+    for (pp.plan.enablement) |x| txt.print(a, "{s}{s}{s} {s} ({s})\n", .{ pre, @tagName(x.kind), if (x.runtime) " --runtime" else "", x.unit, x.reason }) catch {};
     for (pp.plan.reset_failed) |x| if (isFailed(@constCast(pp), x.unit)) {
         txt.print(a, "{s}reset-failed {s} ({s})\n", .{ pre, x.unit, x.reason }) catch {};
         if (x.start) txt.print(a, "{s}start {s} ({s})\n", .{ pre, x.unit, was_up }) catch {};
@@ -410,7 +398,6 @@ pub fn resultText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
         .failed => txt.print(a, "units: {s} {s} failed: {s}\n", .{ r.verb, r.unit, r.detail }) catch {},
         .skipped => txt.print(a, "units: {s} {s} not done: {s}\n", .{ r.verb, r.unit, r.detail }) catch {},
         .listed => txt.print(a, "units: not done (--no-units): {s} {s} ({s})\n", .{ r.verb, r.unit, r.reason }) catch {},
-        .unfinished => txt.print(a, "units: {s} {s}: {s}; systemd goes on with it ({s})\n", .{ r.verb, r.unit, r.detail, r.reason }) catch {},
         .per_connection => txt.print(a, "units: {s}: " ++ per_connection_text, .{ r.unit, r.detail, r.reason }) catch {},
         .not_needed => {},
     };
@@ -461,27 +448,17 @@ pub fn writeJson(pp: *const Prep, w: *json.W) !void {
 
 const env = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "SYSTEMD_COLORS=0", "SYSTEMD_PAGER=" };
 
-const Ran = struct { ok: bool, out: []const u8, timed_out: bool = false, budget: bool = false };
+const Ran = struct { ok: bool, out: []const u8, timed_out: bool = false };
 
 /// Run systemctl ARGS (logged first, synced: a rollback of this rollback
-/// knows the units it acted on), within the call limit.
+/// knows the units it acted on), within 120 s.
 fn systemctl(pp: *Prep, lg: ?*exec.Log, args: []const []const u8, log: bool) Ran {
-    const reload = args.len > 0 and std.mem.eql(u8, args[0], "daemon-reload");
-    const lim: u32 = if (reload and pp.o.at_boot) 10_000 else pp.o.call_limit_ms;
-    return systemctlT(pp, lg, args, log, lim);
+    return systemctlT(pp, lg, args, log, 120_000);
 }
 
-fn outcomeOf(pp: *const Prep, r: Ran) Outcome {
-    _ = pp;
-    if (r.ok) return .done;
-    if (r.budget) return .skipped;
-    return .failed;
-}
-
-fn systemctlT(pp: *Prep, lg: ?*exec.Log, args: []const []const u8, log: bool, timeout_ms: u64) Ran {
+fn systemctlT(pp: *Prep, lg: ?*exec.Log, args: []const []const u8, log: bool, limit: u64) Ran {
     const a = pp.a;
     const sc = pp.sc orelse return .{ .ok = false, .out = "no systemctl" };
-    const limit = timeout_ms;
     var argv: std.ArrayList([]const u8) = .empty;
     argv.append(a, std.mem.span(sc)) catch return .{ .ok = false, .out = "out of memory" };
     argv.appendSlice(a, args) catch return .{ .ok = false, .out = "out of memory" };
@@ -495,7 +472,7 @@ fn systemctlT(pp: *Prep, lg: ?*exec.Log, args: []const []const u8, log: bool, ti
     return .{ .ok = r.status == 0 and !r.timed_out, .out = if (r.timed_out) to_text else last, .timed_out = r.timed_out };
 }
 
-/// Stop a unit: `--no-block` at boot; unattended, within the stop limit,
+/// Stop a unit; unattended, within the stop limit,
 /// then SIGKILL to what is left of it (the stop job then finishes).
 fn stopUnit(pp: *Prep, lg: ?*exec.Log, unit: []const u8) Ran {
     if (pp.o.stop_limit_ms == 0) return systemctl(pp, lg, &.{ "stop", unit }, true);
@@ -686,11 +663,6 @@ pub fn linkFiles(pp: *Prep, lg: *exec.Log) usize {
     return n_all;
 }
 
-fn reloadOnce(pp: *Prep, lg: ?*exec.Log, why: []const u8) void {
-    const r = systemctl(pp, lg, &.{"daemon-reload"}, false);
-    pp.add(.{ .verb = "daemon-reload", .unit = "", .reason = why, .outcome = outcomeOf(pp, r), .detail = r.out });
-}
-
 /// Unattended (D17): after a forced sshd or PAM file, sshd reads its
 /// configuration again (`reload ssh.service` when active), even when
 /// other unit steps were skipped. Not when this run already restarted or
@@ -708,7 +680,7 @@ pub fn sshReload(pp: *Prep, lg: ?*exec.Log) void {
     }
     if (!isActive(pp, pathclass.sshService())) return pp.add(.{ .verb = "reload", .unit = pathclass.sshService(), .reason = why, .outcome = .not_needed, .detail = "not running" });
     const r = systemctl(pp, lg, &.{ "reload", pathclass.sshService() }, true);
-    pp.add(.{ .verb = "reload", .unit = pathclass.sshService(), .reason = why, .outcome = outcomeOf(pp, r), .detail = r.out });
+    pp.add(.{ .verb = "reload", .unit = pathclass.sshService(), .reason = why, .outcome = if (r.ok) .done else .failed, .detail = r.out });
 }
 
 /// The rest of the line of `b` that begins with `k`.
@@ -742,7 +714,7 @@ fn reloadUnits(pp: *Prep, lg: ?*exec.Log, restored: *const Restored) void {
     if (!unit_files and !etc) return;
     const was = if (etc) listening(pp) else null;
     const r = systemctl(pp, lg, &.{"daemon-reload"}, false);
-    if (unit_files or !r.ok) pp.add(.{ .verb = "daemon-reload", .unit = "", .reason = "unit files changed", .outcome = outcomeOf(pp, r), .detail = r.out });
+    if (unit_files or !r.ok) pp.add(.{ .verb = "daemon-reload", .unit = "", .reason = "unit files changed", .outcome = if (r.ok) .done else .failed, .detail = r.out });
     if (!etc) return;
     const now = listening(pp);
     if (was == null or now == null) return pp.add(.{ .verb = "restart", .unit = "(the sockets whose addresses changed)", .reason = "", .outcome = .failed, .detail = "systemctl show failed" });
@@ -830,7 +802,7 @@ fn act(pp: *Prep, lg: ?*exec.Log, verb: []const u8, unit: []const u8, reason: []
     if (pp.o.no_units or !needed) return pp.add(.{ .verb = verb, .unit = unit, .reason = reason, .outcome = if (needed or (pp.o.no_units and !std.mem.eql(u8, verb, "stop"))) .listed else .not_needed });
     const r = if (std.mem.eql(u8, verb, "stop")) stopUnit(pp, lg, unit) else systemctl(pp, lg, &.{ verb, unit }, true);
     if (std.mem.eql(u8, verb, "start")) pp.started.put(pp.a, unit, {}) catch {};
-    pp.add(.{ .verb = verb, .unit = unit, .reason = reason, .outcome = outcomeOf(pp, r), .detail = r.out });
+    pp.add(.{ .verb = verb, .unit = unit, .reason = reason, .outcome = if (r.ok) .done else .failed, .detail = r.out });
 }
 
 fn enablement(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {

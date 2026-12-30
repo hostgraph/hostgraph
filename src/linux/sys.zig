@@ -41,7 +41,6 @@ pub const EINTR = 4;
 pub const EIO = 5;
 pub const E2BIG = 7;
 pub const EBADF = 9;
-pub const ECHILD = 10;
 pub const EAGAIN = 11;
 pub const ENOMEM = 12;
 pub const ENFILE = 23;
@@ -55,14 +54,12 @@ pub const ENOTDIR = 20;
 pub const EISDIR = 21;
 pub const EINVAL = 22;
 pub const ENOSPC = 28;
-pub const EROFS = 30;
 pub const ERANGE = 34;
 pub const ENAMETOOLONG = 36;
 pub const ENOSYS = 38;
 pub const ENOTEMPTY = 39;
 pub const ELOOP = 40;
 pub const ENODATA = 61;
-pub const EWOULDBLOCK = EAGAIN;
 pub const EOPNOTSUPP = 95;
 pub const EDQUOT = 122;
 
@@ -120,7 +117,6 @@ pub const AT_EMPTY_PATH: u32 = 0x1000;
 
 pub const RENAME_NOREPLACE: u32 = 1;
 pub const RENAME_EXCHANGE: u32 = 2;
-pub const RENAME_WHITEOUT: u32 = 4;
 
 pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 pub const RESOLVE_IN_ROOT: u64 = 0x10;
@@ -192,7 +188,6 @@ pub const CloneArgs = extern struct {
     set_tid_size: u64 = 0,
     cgroup: u64 = 0,
 };
-pub const CLONE_PIDFD: u64 = 0x1000;
 pub const CLONE_INTO_CGROUP: u64 = 0x200000000;
 
 // ---------------------------------------------------------------- signals
@@ -210,7 +205,6 @@ pub const SIGTTOU = 22;
 pub const SIG_DFL: usize = 0;
 pub const SIG_IGN: usize = 1;
 pub const SIG_BLOCK: u32 = 0;
-pub const SIG_UNBLOCK: u32 = 1;
 pub const SIG_SETMASK: u32 = 2;
 
 const KSigaction = extern struct { handler: usize, flags: u64, restorer: usize, mask: u64 };
@@ -811,7 +805,6 @@ pub fn waitStatus(pid: i32) Error!u8 {
 
 pub const PR_SET_NO_NEW_PRIVS = 38;
 pub const PR_SET_CHILD_SUBREAPER = 36;
-pub const PR_SET_PDEATHSIG = 1;
 
 pub fn prctl(option: u32, arg2: usize) Error!void {
     _ = try check(linux.syscall5(.prctl, option, arg2, 0, 0, 0));

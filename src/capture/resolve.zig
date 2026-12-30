@@ -33,10 +33,6 @@ pub const Target = struct {
         if (t.fd >= 0) sys.close(t.fd);
         t.fd = -1;
     }
-
-    pub fn mode(t: *const Target) u32 {
-        return t.stx.mode;
-    }
     pub fn isKind(t: *const Target, k: u32) bool {
         return t.exists and (t.stx.mode & sys.S_IFMT) == k;
     }

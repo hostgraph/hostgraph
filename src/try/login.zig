@@ -95,15 +95,6 @@ pub fn ttyKind(tty_nr: u32) Tty {
     return .other;
 }
 
-/// The start-time rule (D15): the per-connection sshd started after the
-/// session's last recorded change. Both in CLOCK_BOOTTIME ns. `start` is
-/// the tick (10 ms) the process started in, so its real start lies in
-/// [start, start + tick); `window_ns` (20 ms) is added so that a doubt
-/// refuses.
-pub fn startedAfter(start_boot_ns: u64, change_boot_ns: u64, window_ns: u64) bool {
-    return order(start_boot_ns, change_boot_ns, window_ns) == .newer;
-}
-
 /// The connection against the last change (D15, three outcomes):
 /// `newer` (started more than `window_ns` after it), `older` (even its
 /// latest possible start, `start + tick`, lies more than `window_ns`
@@ -296,13 +287,6 @@ test ttyKind {
     try std.testing.expectEqual(Tty.console, ttyKind(4 << 8 | 64)); // ttyS0
     try std.testing.expectEqual(Tty.console, ttyKind(229 << 8));
     try std.testing.expectEqual(Tty.other, ttyKind(5 << 8 | 1));
-}
-
-test startedAfter {
-    const ms = 1_000_000;
-    try std.testing.expect(startedAfter(ticksToNs(1000), 9_000 * ms, 20 * ms));
-    try std.testing.expect(!startedAfter(ticksToNs(1000), 9_985 * ms, 20 * ms));
-    try std.testing.expect(!startedAfter(ticksToNs(1000), 10_000 * ms, 20 * ms));
 }
 
 test "order: newer, close, older" {

@@ -55,7 +55,6 @@ pub const DIR = "risk";
 
 const Walker = struct {
     a: std.mem.Allocator,
-    zone: []const u8,
     state_dir: []const u8,
     dev_major: u32 = 0,
     dev_minor: u32 = 0,
@@ -293,7 +292,7 @@ pub fn precopy(a: std.mem.Allocator, riskfd: sys.fd_t, n: usize, zone: []const u
         const tarfd = sys.openat(riskfd, sys.bufPrintZ(&nb, "{d}.tar", .{n}), sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC | sys.O_CLOEXEC, 0o600) catch
             break :blk std.fmt.allocPrint(a, "cannot create the tar: errno {d}", .{sys.last_errno}) catch "cannot create the tar";
         defer sys.close(tarfd);
-        w = .{ .a = a, .zone = zone, .state_dir = state_dir, .tarfd = tarfd, .buf = a.alloc(u8, 1 << 20) catch break :blk "out of memory" };
+        w = .{ .a = a, .state_dir = state_dir, .tarfd = tarfd, .buf = a.alloc(u8, 1 << 20) catch break :blk "out of memory" };
         const zz = a.dupeSentinel(u8, zone, 0) catch break :blk "out of memory";
         var rst: sys.Statx = undefined;
         sys.statx(sys.AT_FDCWD, zz, sys.AT_SYMLINK_NOFOLLOW, &rst) catch
@@ -436,12 +435,11 @@ pub const Manifest = struct {
     }
 };
 
-fn parseEntry(a: std.mem.Allocator, zone: u32, v: Value) ?struct { path: []const u8, e: Entry } {
+fn parseEntry(zone: u32, v: Value) ?struct { path: []const u8, e: Entry } {
     const path = Value.str(v.get("path")) orelse return null;
     const b = v.get("before") orelse return null;
     const id = v.get("id") orelse return null;
     const tar = v.get("tar");
-    _ = a;
     return .{ .path = path, .e = .{
         .zone = zone,
         .kind = std.meta.stringToEnum(event.FileKind, Value.str(b.get("kind")) orelse "") orelse .unknown,
@@ -491,7 +489,7 @@ pub fn load(gpa: std.mem.Allocator, riskfd: sys.fd_t, zones: []const []const u8,
         while (it.next()) |l| {
             if (l.len == 0) continue;
             const v = jsonread.parse(a, l) catch continue;
-            const pe = parseEntry(a, @intCast(i), v) orelse continue;
+            const pe = parseEntry(@intCast(i), v) orelse continue;
             m.entries.put(a, pe.path, pe.e) catch {};
         }
         m.summaries[i].err = null;
@@ -514,12 +512,6 @@ fn readAt(a: std.mem.Allocator, dirfd: sys.fd_t, name: [:0]const u8, max: usize)
 }
 
 // ------------------------------------------------------------ compare
-
-/// The live object at a path, for a rescan or a first touch.
-pub const Live = struct {
-    stx: sys.Statx,
-    kind: event.FileKind,
-};
 
 fn devStr(buf: []u8, stx: *const sys.Statx) []const u8 {
     return std.fmt.bufPrint(buf, "{d}:{d}", .{ stx.dev_major, stx.dev_minor }) catch "";

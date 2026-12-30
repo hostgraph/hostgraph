@@ -32,11 +32,6 @@ pub const Source = enum {
     addr,
     route,
     rule,
-
-    /// The kernel state behind it (what attribution looks at).
-    pub fn nfTables(s: Source) bool {
-        return s == .nft or s == .iptables_nft;
-    }
 };
 
 pub const Obj = struct {

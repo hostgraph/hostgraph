@@ -22,9 +22,6 @@ pub const Written = struct {
     end: ?[]const u8,
     /// Not known yet: what the session left running may still write it.
     later: bool = false,
-    /// The first event of the key in the range, and its session step.
-    of: u64,
-    step: u32,
 };
 
 pub const Inputs = struct {
@@ -34,7 +31,6 @@ pub const Inputs = struct {
     end: ?sysctl.Snapshot = null,
     /// Steps that started or reloaded a service (model.startsCode), ascending.
     daemon_steps: []const u32 = &.{},
-    same_boot: bool = true,
 };
 
 pub const Action = struct {
@@ -47,8 +43,6 @@ pub const Action = struct {
     later: bool = false,
     /// Changed outside the session's tree (from the snapshots, D6).
     external: bool = false,
-    step: u32 = 0,
-    of: u64 = 0,
     reason: []const u8 = "",
 };
 
@@ -63,13 +57,12 @@ pub const Plan = struct {
 
 pub fn plan(a: std.mem.Allocator, in: Inputs) !Plan {
     if (in.written.len == 0 and (in.start == null or in.end == null)) return .{};
-    if (!in.same_boot) return .{ .why_not = "the host rebooted since the session: runtime values were reset and are not written back" };
     var acts: std.ArrayList(Action) = .empty;
     var left: std.ArrayList(Left) = .empty;
     var written: std.StringHashMapUnmanaged(void) = .empty;
     for (in.written) |w| {
         try written.put(a, w.rel, {});
-        try acts.append(a, .{ .rel = w.rel, .key = try sysctl.keyOf(a, w.rel), .want = w.before, .end = w.end, .later = w.later, .step = w.step, .of = w.of, .reason = "set by the session" });
+        try acts.append(a, .{ .rel = w.rel, .key = try sysctl.keyOf(a, w.rel), .want = w.before, .end = w.end, .later = w.later, .reason = "set by the session" });
     }
     if (in.start) |s| if (in.end) |e| {
         // Both are sorted: merge.
@@ -95,7 +88,6 @@ pub fn plan(a: std.mem.Allocator, in: Inputs) !Plan {
                             .want = x.value,
                             .end = y.value,
                             .external = true,
-                            .step = in.daemon_steps[0],
                             .reason = try daemonReason(a, in.daemon_steps),
                         });
                     } else {
@@ -171,7 +163,7 @@ test "plan: written and external keys" {
         .{ .rel = "vm/dirty_ratio", .value = "20" },
         .{ .rel = "vm/swappiness", .value = "10" },
     } };
-    const w = [_]Written{.{ .rel = "net/ipv4/ip_forward", .before = "0", .end = "1", .of = 7, .step = 2 }};
+    const w = [_]Written{.{ .rel = "net/ipv4/ip_forward", .before = "0", .end = "1" }};
     const p = try plan(a, .{ .written = &w, .start = start, .end = end });
     try t.expectEqual(@as(usize, 1), p.actions.len);
     try t.expectEqualStrings("net.ipv4.ip_forward", p.actions[0].key);
@@ -185,9 +177,6 @@ test "plan: written and external keys" {
     try t.expect(p2.actions[2].external);
     try t.expectEqualStrings("60", p2.actions[2].want);
     try t.expectEqualStrings("changed outside the session during it; step 3 started or reloaded a service", p2.actions[2].reason);
-    const p3 = try plan(a, .{ .written = &w, .start = start, .end = end, .same_boot = false });
-    try t.expectEqual(@as(usize, 0), p3.actions.len);
-    try t.expect(p3.why_not.len > 0);
 }
 
 test "evaluate" {

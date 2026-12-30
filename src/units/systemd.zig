@@ -172,12 +172,6 @@ pub fn linkUnit(l: Link) struct { unit: []const u8, kind: LinkKind, runtime: boo
     return .{ .unit = if (t.len > 0) t else name, .kind = .alias, .runtime = runtime };
 }
 
-/// Template instance links (`getty@tty1.service`) belong to the template
-/// for `systemctl enable` (it takes the instance name too).
-fn sameUnit(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
-
 /// The units a session left: as in `left` (the snapshot at the end of
 /// its command), but as in `after` (its end) for those that a process it
 /// left running named after it (`late`), and those on their way to
@@ -516,10 +510,6 @@ pub const Plan = struct {
     left: []const Left = &.{},
     /// Active-state changes not acted on because the host rebooted.
     after_reboot: bool = false,
-
-    pub fn empty(p: Plan) bool {
-        return p.stop.len == 0 and p.disable.len == 0 and !p.reload and p.enablement.len == 0 and p.start.len == 0 and p.reset_failed.len == 0;
-    }
 };
 
 /// The template of an instance (`P@.TYPE` of `P@I.TYPE`), null for others.
@@ -561,7 +551,7 @@ pub fn linksOf(a: std.mem.Allocator, s: Snapshot, u: []const u8, covered: *const
     var out: std.ArrayList(Link) = .empty;
     for (s.links) |l| {
         if (covered.contains(l.path)) continue;
-        if (sameUnit(linkUnit(l).unit, u)) try out.append(a, l);
+        if (std.mem.eql(u8, linkUnit(l).unit, u)) try out.append(a, l);
     }
     return out.items;
 }
@@ -683,11 +673,6 @@ pub fn plan(a: std.mem.Allocator, in: Inputs, now: Snapshot) !Plan {
             try en.append(a, .{ .kind = .disable, .unit = u, .reason = "enabled by the session", .runtime = rt, .want = had, .had = got });
         } else if (on_b and on_e) {
             try en.append(a, .{ .kind = .enable, .unit = u, .reason = "its links changed in the session", .runtime = rt, .want = had, .had = got });
-        }
-        // The last action of a unit carries the full expectation.
-        if (en.items.len > 0 and std.mem.eql(u8, en.items[en.items.len - 1].unit, u)) {
-            en.items[en.items.len - 1].want = had;
-            en.items[en.items.len - 1].had = got;
         }
     }
     // Failed units: judged by what they ran with, not by when they failed.

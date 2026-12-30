@@ -375,11 +375,7 @@ pub const Event = struct {
 /// event were lost, a rollback could not put an original back where it was.
 /// Everything else (exec, new names, changes to already-captured paths) can
 /// only leave new files behind if lost, and is group-committed.
-pub fn mustSync(ev: Event) bool {
-    return syncReason(ev) != .none;
-}
-
-/// Why `mustSync` says yes (meta.json stats count synced events by it).
+/// The answer is the reason (meta.json stats count synced events by it).
 /// `checkpoint` is synced so that a reported checkpoint is durable.
 pub const SyncReason = enum { none, original, unlink, rmdir, rename, setxattr, setattr, uncaptured, checkpoint, left };
 
@@ -403,44 +399,44 @@ pub fn syncReason(ev: Event) SyncReason {
     };
 }
 
-test "mustSync" {
+test syncReason {
     const t = std.testing;
     const b = Before{ .kind = .file, .mode = 0o644, .uid = 0, .gid = 0, .size = 1, .nlink = 1, .ino = 1 };
     const base = Event{ .seq = 0, .ts_sec = 0, .ts_nsec = 0, .step = 0, .pid = 1, .chain = &.{}, .op = .write, .path = "/a" };
     var e = base;
-    try t.expect(!mustSync(e)); // write to an already-captured path (prior)
+    try t.expect(syncReason(e) == .none); // write to an already-captured path (prior)
     e.before = b;
-    try t.expect(mustSync(e)); // first touch of an existing file
+    try t.expect(syncReason(e) != .none); // first touch of an existing file
     e = base;
     e.op = .create;
-    try t.expect(!mustSync(e)); // new file: before null
+    try t.expect(syncReason(e) == .none); // new file: before null
     e.op = .exec;
-    try t.expect(!mustSync(e));
+    try t.expect(syncReason(e) == .none);
     e.op = .unlink;
-    try t.expect(mustSync(e)); // even with prior
+    try t.expect(syncReason(e) != .none); // even with prior
     e.op = .rename;
     e.to = "/b";
     e.to_absent = true;
-    try t.expect(mustSync(e));
+    try t.expect(syncReason(e) != .none);
     e = base;
     e.op = .link;
-    try t.expect(!mustSync(e));
+    try t.expect(syncReason(e) == .none);
     e.op = .setattr; // chattr of an already-captured path: still synced
-    try t.expect(mustSync(e));
+    try t.expect(syncReason(e) != .none);
     e.op = .utimes;
-    try t.expect(!mustSync(e));
+    try t.expect(syncReason(e) == .none);
     e.op = .identity;
-    try t.expect(!mustSync(e));
+    try t.expect(syncReason(e) == .none);
     e.op = .final;
-    try t.expect(!mustSync(e));
+    try t.expect(syncReason(e) == .none);
     e.op = .checkpoint;
-    try t.expect(mustSync(e));
+    try t.expect(syncReason(e) != .none);
     e.op = .left;
-    try t.expect(mustSync(e));
+    try t.expect(syncReason(e) != .none);
     e.op = .step;
-    try t.expect(!mustSync(e));
+    try t.expect(syncReason(e) == .none);
     e.op = .step_end;
-    try t.expect(!mustSync(e));
+    try t.expect(syncReason(e) == .none);
     // Reasons: the op of a removal wins only without an original.
     e = base;
     e.op = .unlink;
@@ -458,7 +454,7 @@ test "encode parent_before" {
     const pt = ParentTimes{ .id = .{ .dev_major = 253, .dev_minor = 1, .ino = 7, .btime = .{ .sec = 1, .nsec = 2 }, .kind = .dir }, .atime = .{ .sec = 3, .nsec = 4 }, .mtime = .{ .sec = 5, .nsec = 6 }, .ctime = .{ .sec = 7, .nsec = 8 } };
     try encode(&buf, gpa, .{ .seq = 1, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 7, .chain = &.{}, .op = .create, .path = "/e/n", .parent_before = pt });
     try std.testing.expect(std.mem.find(u8, buf.items, "\"parent_before\":{\"id\":{\"dev\":\"253:1\",\"ino\":7,\"btime\":\"1.000000002\",\"kind\":\"dir\"},\"atime\":\"3.000000004\",\"mtime\":\"5.000000006\",\"ctime\":\"7.000000008\"},\"before\":null") != null);
-    try std.testing.expect(!mustSync(.{ .seq = 1, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 7, .chain = &.{}, .op = .create, .path = "/e/n", .parent_before = pt }));
+    try std.testing.expect(syncReason(.{ .seq = 1, .ts_sec = 0, .ts_nsec = 0, .step = 1, .pid = 7, .chain = &.{}, .op = .create, .path = "/e/n", .parent_before = pt }) == .none);
 }
 
 test "encode left" {

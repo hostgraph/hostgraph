@@ -251,11 +251,6 @@ pub const Model = struct {
         };
         return @intCast(hi + 1);
     }
-
-    pub fn stepByN(m: *const Model, n: u32) ?*const Step {
-        for (m.steps) |*s| if (s.n == n) return s;
-        return null;
-    }
 };
 
 // ------------------------------------------------------------------ load

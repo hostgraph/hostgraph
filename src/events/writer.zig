@@ -24,17 +24,10 @@ pub const Writer = struct {
     stats: *Stats,
     /// Monotonic ms of the oldest event not yet synced, null if all synced.
     dirty_since_ms: ?i64 = null,
-    /// Group-commit fdatasync failures (the events stay in the page cache;
-    /// they are lost only if the machine also crashes).
-    flush_errors: u64 = 0,
     /// Held events (a rollback's batched write-ahead): numbered and
     /// encoded by `append`, written and synced together by `release`.
     hold: bool = false,
     held: std.ArrayList(u8) = .empty,
-
-    pub fn nextSeq(w: *Writer) u64 {
-        return w.next_seq;
-    }
 
     /// Fill in seq and ts, write, optionally fdatasync. Returns the seq.
     pub fn append(w: *Writer, ev_in: event.Event, sync: bool) !u64 {
@@ -101,9 +94,8 @@ pub const Writer = struct {
         const t0 = stats_mod.monoNs();
         defer w.stats.fsync(.group_commit, stats_mod.monoNs() - t0);
         sys.fdatasync(w.fd) catch {
-            if (w.flush_errors == 0)
+            if (w.stats.group_commit_errors == 0)
                 sys.stderrPrint("hostgraph: fdatasync of the event log failed (errno {d}); events since the last sync are not durable\n", .{sys.last_errno});
-            w.flush_errors += 1;
             w.stats.group_commit_errors += 1;
         };
     }

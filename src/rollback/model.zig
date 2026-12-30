@@ -124,11 +124,9 @@ pub const Obj = struct {
     added_links: u32 = 0,
     /// Why its original content was not saved (an `uncaptured` event).
     uncaptured: ?[]const u8 = null,
-    /// Its `final` state and the path it was found at; `final_seen` tells
-    /// "no final event" (crashed session, or not touched) from "absent".
+    /// Its `final` state and the path it was found at.
     final: ?Value = null,
     final_path: ?[]const u8 = null,
-    final_seen: bool = false,
     /// Its path could not be looked at when the session ended (why): what
     /// the session left is not known (`final` is null).
     final_unread: ?[]const u8 = null,
@@ -279,16 +277,14 @@ pub const Left = struct {
     }
 };
 
-/// Which events a model replays (step 7).
 /// A kernel parameter the range wrote (op `sysctl`, step 12).
 pub const Sysctl = struct {
     /// /proc/sys/... and the dotted key.
     path: []const u8,
     key: []const u8,
     /// The value before the range (its first event); null when that
-    /// event is `uncaptured` (`why`).
+    /// event is `uncaptured`.
     before: ?[]const u8 = null,
-    why: ?[]const u8 = null,
     /// The value at the range's end: the first `value_before` after
     /// `until`, an earlier rollback's `final`, or the session's `final`;
     /// null: unknown (a crashed session).
@@ -300,10 +296,9 @@ pub const Sysctl = struct {
     reach: bool = false,
     /// Its value at each of `From.cps` (null: not written after it).
     at: []?[]const u8 = &.{},
-    of: u64,
-    step: u32,
 };
 
+/// Which events a model replays (step 7).
 pub const Range = struct {
     /// Only events after this seq: a checkpoint's (`--to`).
     after: ?u64 = null,
@@ -693,18 +688,6 @@ pub const Model = struct {
         return &m.objs.items[i];
     }
 
-    /// Class of a path for rollback (`src/pathclass.zig`).
-    pub fn class(m: *const Model, path: []const u8) pathclass.Class {
-        _ = m;
-        return pathclass.classify(path);
-    }
-
-    /// Whether rollback restores objects whose (original) name is `path`.
-    pub fn restorable(m: *const Model, path: []const u8) bool {
-        if (m.underStateDir(path)) return false;
-        return pathclass.policy(m.class(path)).restore != .never;
-    }
-
     /// Beneath the session's state dir or Hostgraph's own fixed directory
     /// (`/var/lib/hostgraph`, spike 1d): never rolled back (invariant 10).
     pub fn underStateDir(m: *const Model, path: []const u8) bool {
@@ -727,18 +710,8 @@ pub const Model = struct {
     }
 };
 
-/// Where the session left object `o`: its `final` path, else (a crashed
+/// Per object where the session left it: its `final` path, else (a crashed
 /// session) its name at the end of the replay.
-pub fn endPath(m: *const Model, o: u32) ?[]const u8 {
-    const ob = m.obj(o);
-    if (ob.final_path) |p| return p;
-    var it = m.names.iterator();
-    while (it.next()) |kv| if (kv.value_ptr.* == o) return kv.key_ptr.*;
-    return null;
-}
-
-/// Per object its name at the end of the replay, or its `final` path
-/// (endPath for all of them, without a scan per object).
 pub fn endPaths(a: std.mem.Allocator, m: *const Model) ![]?[]const u8 {
     const out = try a.alloc(?[]const u8, m.objs.items.len);
     @memset(out, null);
@@ -1349,7 +1322,6 @@ const Replay = struct {
                     if (key) |k| if (o.id) |id| {
                         o.final_other = !std.mem.eql(u8, k, id);
                     };
-                    o.final_seen = true;
                 }
                 return;
             },
@@ -1523,7 +1495,6 @@ const Replay = struct {
             o.final_unread = null;
             o.final_other = false;
             o.final_path = p;
-            o.final_seen = true;
             o.final_of = rid;
             try covered.put(r.a, i.?, {});
         }
@@ -1534,7 +1505,6 @@ const Replay = struct {
             o.final = null;
             o.final_unread = null;
             o.final_path = null;
-            o.final_seen = true;
             o.final_of = rid_in;
         }
     }
@@ -1580,9 +1550,6 @@ const Replay = struct {
                 .path = path,
                 .key = e.str("key") orelse path,
                 .before = if (e.op == .uncaptured) null else e.str("value_before"),
-                .why = if (e.op == .uncaptured) (e.str("reason") orelse "not captured") else null,
-                .of = e.seq,
-                .step = e.step,
                 .at = if (m.from) |*f| blk: {
                     const at = try r.a.alloc(?[]const u8, f.cps.len);
                     @memset(at, null);

@@ -38,25 +38,16 @@ pub fn stateBit(s: u8) u32 {
 /// The fields of `struct tcp_info` the loss signals use (offsets from
 /// include/uapi/linux/tcp.h, stable since 2.6).
 pub const TcpInfo = struct {
-    state: u8,
-    retransmits: u8,
     probes: u8,
-    backoff: u8,
     unacked: u32,
     /// ms since the last ACK received.
     last_ack_recv: u32,
-    /// ms since the last data sent.
-    last_data_sent: u32,
 
     pub fn parse(b: []const u8) ?TcpInfo {
         if (b.len < 60) return null;
         return .{
-            .state = b[0],
-            .retransmits = b[2],
             .probes = b[3],
-            .backoff = b[4],
             .unacked = std.mem.readInt(u32, b[24..28], .little),
-            .last_data_sent = std.mem.readInt(u32, b[44..48], .little),
             .last_ack_recv = std.mem.readInt(u32, b[56..60], .little),
         };
     }
@@ -70,7 +61,6 @@ pub const Sock = struct {
     /// IPv4 in the first 4 bytes, IPv6 in all 16.
     src: [16]u8,
     dst: [16]u8,
-    uid: u32,
     inode: u32,
     tcp: ?TcpInfo = null,
     /// AF_INET6 only: IPV6_V6ONLY (null: not reported).
@@ -126,7 +116,6 @@ pub fn parseReplies(a: std.mem.Allocator, b: []const u8, out: *std.ArrayList(Soc
             .dport = std.mem.readInt(u16, m[6..8], .big),
             .src = m[8..24].*,
             .dst = m[24..40].*,
-            .uid = std.mem.readInt(u32, m[64..68], .little),
             .inode = std.mem.readInt(u32, m[68..72], .little),
         };
         // Attributes: struct rtattr { u16 len; u16 type; }, 4-aligned.

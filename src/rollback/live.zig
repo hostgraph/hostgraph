@@ -385,11 +385,6 @@ pub const Pass = struct {
     }
 };
 
-pub fn hashOpen(fd: sys.fd_t, buf: []u8) ?[64]u8 {
-    const x = hashpool.hashOpen(fd, buf);
-    return if (x == .ok) x.ok else null;
-}
-
 /// What differs between a live state and a recorded one (`before` or
 /// `final` layout), or null if they are equal. Compared: kind, mode (not
 /// for symlinks), owner, content hash, link target, xattrs (the set, or

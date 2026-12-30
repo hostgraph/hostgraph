@@ -368,22 +368,6 @@ fn isUnder(p: []const u8, dir: []const u8) bool {
     return p.len > dir.len and std.mem.startsWith(u8, p, dir) and p[dir.len] == '/';
 }
 
-/// A txid as tx.zig makes them: digits, `T`, `Z`, `.` and `-`.
-fn validTxid(s: []const u8) bool {
-    if (s.len < 10 or s.len > 64) return false;
-    for (s) |c| switch (c) {
-        '0'...'9', 'a'...'f', 'T', 'Z', '.', '-' => {},
-        else => return false,
-    };
-    return true;
-}
-
-test validTxid {
-    try std.testing.expect(validTxid("20261213T084100.580Z-885a70"));
-    try std.testing.expect(!validTxid("../x"));
-    try std.testing.expect(!validTxid("2026/x"));
-}
-
 test parseSize {
     try std.testing.expectEqual(@as(?u64, 1024), parseSize("1K"));
     try std.testing.expectEqual(@as(?u64, 256 * 1024 * 1024), parseSize("256M"));

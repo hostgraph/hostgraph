@@ -239,8 +239,6 @@ pub const Plan = struct {
     /// it back), null for objects the session created or that rollback
     /// does not put back. For verify.
     start: []const ?[]const u8 = &.{},
-    /// The whole transaction cannot be rolled back (yet).
-    refused: ?[]const u8 = null,
     /// Members of kept .debs (`Options.ext`); `Step.ext` indexes it.
     ext: []const Ext = &.{},
     /// A change of the session stays, its original not saved (exit 4).
@@ -988,12 +986,6 @@ fn related(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b) or model.isBeneath(a, b) or model.isBeneath(b, a);
 }
 
-fn touches(s: Step, p: []const u8) bool {
-    if (related(s.path, p)) return true;
-    if (s.from) |f| if (related(f, p)) return true;
-    return false;
-}
-
 fn byPath(_: void, x: Step, y: Step) bool {
     return std.mem.order(u8, x.path, y.path) == .lt;
 }
@@ -1004,8 +996,6 @@ fn deepestFirst(_: void, x: Step, y: Step) bool {
     if (dx != dy) return dx > dy;
     return std.mem.order(u8, x.path, y.path) == .lt;
 }
-
-/// Why the whole transaction cannot be rolled back yet, or null.
 
 /// The plan lives in the model's arena (freed by `Model.deinit`).
 pub fn plan(m: *Model, opts: Options) Error!Plan {
@@ -1215,10 +1205,6 @@ pub fn render(gpa: std.mem.Allocator, m: *const Model, p: Plan, status: ?[]const
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     const txid = Value.str(m.meta.get("txid")) orelse "?";
-    if (p.refused) |r| {
-        try out.print(gpa, "rollback of {s} refused: {s}\n", .{ txid, r });
-        return out.toOwnedSlice(gpa);
-    }
     try out.print(gpa, "rollback plan for {s}: {d} action{s}\n", .{ txid, p.steps.len, if (p.steps.len == 1) "" else "s" });
     try body(&out, gpa, m, p, status, &tz.Zone.utc);
     return out.toOwnedSlice(gpa);
@@ -2380,7 +2366,7 @@ test "plan: refusals (none for the package database)" {
     defer m.deinit();
     const p = try plan(m, .{});
     // The package database is restored like any file (step 10).
-    try t.expect(p.refused == null and p.steps.len == 1 and p.steps[0].kind == .restore);
+    try t.expect(p.steps.len == 1 and p.steps[0].kind == .restore);
     // A device the filesystem map does not know: steps refused.
     var l2 = TestLog{ .a = a };
     try l2.ev(1, "\"op\":\"write\",\"path\":\"/srv/x\",\"id\":{\"dev\":\"0:61\",\"ino\":5,\"btime\":\"1.0\",\"kind\":\"file\"},\"before\":{\"kind\":\"file\",\"sha256\":\"x0\"},\"after\":null");

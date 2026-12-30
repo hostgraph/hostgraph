@@ -461,14 +461,15 @@ pub const Judge = struct {
         var out: std.ArrayList([]const u8) = .empty;
         if (j.when == .before_stop or j.when == .no_left_yet) return &.{};
         for (j.m.objs.items, j.paths) |*ob, p| {
-            if (p == null or ob.id == null or !std.mem.eql(u8, ob.kind, "file") or j.never(ob) or skip.verdict(ob) != null) continue;
+            if (p == null or ob.id == null or !std.mem.eql(u8, ob.kind, "file") or never(ob) or skip.verdict(ob) != null) continue;
             try out.append(j.a, p.?);
         }
         return out.items;
     }
 
-    fn never(j: *const Judge, ob: *const model.Obj) bool {
-        return @import("../pathclass.zig").policy(j.m.class(ob.original_path)).restore == .never;
+    fn never(ob: *const model.Obj) bool {
+        const pathclass = @import("../pathclass.zig");
+        return pathclass.policy(pathclass.classify(ob.original_path)).restore == .never;
     }
 
     /// The object's verdict, or null: none yet (decided after the stop).
@@ -503,7 +504,7 @@ pub const Judge = struct {
                 .xah = if (st.xattrs) |xs| try j.a.dupe(u8, &(try event.xattrsHash(j.host.sa, xs))) else null,
                 .flags = if (st.flags) |f| f & live.FLAGS_MODIFIABLE else null,
                 .projid = if (st.fsx) |fx| fx.projid else null,
-                .sha = if (st.kind == .file and !j.never(ob) and st.size <= j.host.max_hash) try j.a.dupe(u8, &(try j.host.hashAt(p, fd, .{ .dev = st.dev, .ino = st.ino, .size = st.size, .mtime = st.mtime, .ctime = st.ctime }))) else null,
+                .sha = if (st.kind == .file and !never(ob) and st.size <= j.host.max_hash) try j.a.dupe(u8, &(try j.host.hashAt(p, fd, .{ .dev = st.dev, .ino = st.ino, .size = st.size, .mtime = st.mtime, .ctime = st.ctime }))) else null,
                 .late = ct > j.own_ns[o] + j.window_ns,
             } };
         }

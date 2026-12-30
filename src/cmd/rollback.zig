@@ -1320,8 +1320,7 @@ fn lost(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]con
         if (!own.exists(of_session)) return person(a, envp, short, b);
         const ur = o.unattended orelse .boot;
         if (unfinishedOf(a, o.state_dir, id)) |r| {
-            const sd = if (tryDir(a, o.state_dir, r)) |c| c else o.state_dir;
-            if (writeMarker(a, r, id, sd, .skip_conflicts, of_session, null, ur)) |_| break :blk r else |_| {}
+            if (writeMarker(a, r, id, o.state_dir, .skip_conflicts, of_session, null, ur)) |_| break :blk r else |_| {}
         }
         break :blk beginPending(gpa, a, o.state_dir, id, ur, of_session) catch |e|
             return refuse("cannot read {s} ({s}), and a rollback by rollback.sh cannot be started ({s}, errno {d}); nothing was changed", .{ b.path, b.why, @errorName(e), sys.last_errno });
@@ -1353,11 +1352,6 @@ fn lost(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]con
         },
         else => EXIT_USAGE,
     };
-}
-
-fn tryDir(a: std.mem.Allocator, state_dir: []const u8, rid: []const u8) ?[]const u8 {
-    const rm = readMeta(a, state_dir, rid) orelse return null;
-    return Value.str(rm.get("state_dir"));
 }
 
 /// The newest rollback of `id` (all of it) that did not finish.
@@ -1622,7 +1616,6 @@ const ChainSource = struct {
         const cp = checkpointIn(pr.meta);
         const m = model.loadRange(a, s.meta, s.events, .{ .after = if (cp) |c| c.seq else null, .from = began.from }) catch return .{ .refused = "the session's log cannot be replayed" };
         const p = planmod.plan(m, .{ .ext = debs.readExt(a, m.meta) }) catch return .{ .refused = "out of memory" };
-        if (p.refused) |x| return .{ .refused = x };
         const c = a.create(Checked) catch return .{ .refused = "out of memory" };
         c.* = .{ .m = m, .r = exec.Run.init(a, m, p, s.txdir, .stop, maxHash(m)) catch return .{ .refused = "out of memory" } };
         var bb: [64]u8 = undefined;
@@ -2027,12 +2020,6 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     if (!m.has_final and lo == null) crashedRiskNotes(a, m, txdir);
 
     const p = planmod.plan(m, .{ .ext = debs.readExt(a, m.meta) }) catch return EXIT_ERROR;
-    if (p.refused) |why| {
-        if (o.json) {
-            emitJson(a, m, p, null, id, null, 0, null, &.{}, null, null, null, null, EXIT_USAGE);
-        } else sys.stderrPrint("hostgraph: rollback of {s} refused: {s}\n", .{ id, why });
-        return EXIT_USAGE;
-    }
     var r = exec.Run.init(a, m, p, txdir, o.mode, maxHash(m)) catch |e| {
         if (e == error.Unreadable) sys.stderrPrint("hostgraph: cannot read /proc/self/mountinfo (errno {d}); nothing was changed\n", .{sys.last_errno});
         return EXIT_ERROR;
@@ -2091,7 +2078,6 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     if (o.resume_only and unfinished == null) return EXIT_NOTHING_PENDING;
     r.access = o.unattended != null;
     if (o.unattended != null) up.o.stop_limit_ms = 30_000;
-    if (o.unattended != null) up.o.unattended = true;
     // Network: the session's snapshots against the live state (the
     // interrupted run's own actions are not conflicts).
     const earlier_ev: []const u8 = if (unfinished) |u|
@@ -4963,7 +4949,6 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
         out("hostgraph: recover: no interrupted rollback\n");
         return worst;
     }
-    var any_ran = false;
     var left_for_late = false;
     // The boot parts' answers (R2): the reboot is decided once, after
     // every pending rollback.
@@ -5086,10 +5071,9 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             removeMarker(a, name);
             continue;
         }
-        if (code == EXIT_OK or code == EXIT_INCOMPLETE) any_ran = true;
         // An early part that stopped before acting (conflicts, a refusal,
         // nothing pending) had an outcome: not an interrupted attempt.
-        if (bmode == .early and (code == EXIT_CONFLICTS or code == EXIT_USAGE or code == EXIT_NOTHING_PENDING or code == EXIT_RETRY))
+        if (bmode == .early and (code == EXIT_CONFLICTS or code == EXIT_USAGE or code == EXIT_RETRY))
             _ = writeAttempt(a, state_dir.?, name, .{ .boot = this_boot, .outcome = .done });
         if (bmode == .early and code != EXIT_CONFLICTS and code != EXIT_USAGE) left_for_late = true;
         // At boot, a resume that stops (conflicts, a refusal; in the late
@@ -5274,7 +5258,7 @@ fn jsonInner(w: *json.W, m: *model.Model, p: planmod.Plan, status: ?[]const plan
         try w.fieldInt("seq", c.seq);
         try w.endObject();
     } else try w.fieldNull("to_checkpoint");
-    try w.fieldOptStr("refused", p.refused);
+    try w.fieldNull("refused");
     try w.key("steps");
     try w.beginArray();
     for (p.steps, 0..) |s, i| {

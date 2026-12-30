@@ -17,7 +17,6 @@ const exec = @import("../rollback/exec.zig");
 const view = @import("../cmd/view.zig");
 const jsonread = @import("../view/jsonread.zig");
 const Value = jsonread.Value;
-const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const lock_frontend = "/var/lib/dpkg/lock-frontend";
 pub const lock_db = "/var/lib/dpkg/lock";
@@ -39,15 +38,8 @@ pub const Locks = struct {
     frontend: ?sys.fd_t = null,
     db: ?sys.fd_t = null,
 
-    /// Before running dpkg ourselves: it takes `lock` again
-    /// (DPKG_FRONTEND_LOCKED=1 tells it the frontend lock is ours).
-    pub fn releaseDb(l: *Locks) void {
-        if (l.db) |fd| sys.close(fd);
-        l.db = null;
-    }
-
     pub fn deinit(l: *Locks) void {
-        l.releaseDb();
+        if (l.db) |fd| sys.close(fd);
         if (l.frontend) |fd| sys.close(fd);
         l.frontend = null;
     }
@@ -255,9 +247,8 @@ pub const Item = struct {
     paths: []const []const u8 = &.{},
     /// Session end recorded the members of its .deb (D24).
     has_members: bool = false,
-    /// Absolute path of the kept .deb, and its recorded hash.
+    /// Absolute path of the kept .deb.
     deb: ?[]const u8 = null,
-    sha256: ?[]const u8 = null,
 };
 
 /// Package files whose original was not saved and for which the plan
@@ -318,7 +309,6 @@ pub fn items(a: std.mem.Allocator, txdir: []const u8, meta: Value, need: []const
             it.paths = ps.items;
             if (Value.str(d.get("deb"))) |rel| if (std.mem.startsWith(u8, rel, "debs/") and std.mem.indexOf(u8, rel, "/..") == null) {
                 it.deb = std.fmt.allocPrint(a, "{s}/{s}", .{ txdir, rel }) catch null;
-                it.sha256 = Value.str(d.get("sha256"));
             };
             out.append(a, it) catch {};
         }

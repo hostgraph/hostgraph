@@ -508,7 +508,7 @@ pub const Handler = struct {
                 return "the filesystem has no birth times: nothing proves that the object there is the session's";
             const gran = objset.birthGranularity(sys.fstatfsType(fd) catch 0) orelse
                 return "the filesystem's birth times are not this kernel's: nothing proves that the object there is the session's";
-            if (!objset.bornWithin(objset.birthOf(&stx), it.from, to, gran)) return other;
+            if (!objset.bornWithin(sys.statxTime(&stx.btime), it.from, to, gran)) return other;
         }
         h.learned(it, meta.idOf(&stx, null), objset.keyOf(&stx, null));
         return null;
@@ -1060,7 +1060,7 @@ pub const Handler = struct {
             }
         }
         if (d.change != .created) {
-            var ev = h.externalEvent(a, d.path, if (d.change == .replaced) .removed else d.change, e.?.kind, at, found);
+            var ev = h.externalEvent(d.path, if (d.change == .replaced) .removed else d.change, e.?.kind, at, found);
             ev.under = under;
             ev.before_raw = valueText(a, e.?.before, if (uncaptured != null) "sha256" else null);
             ev.id_raw = valueText(a, e.?.id, null);
@@ -1076,7 +1076,7 @@ pub const Handler = struct {
         }
         if (d.change == .created or d.change == .replaced) {
             if (uncaptured != null) at = .{ .attributed = false, .reason = "it replaced a file with no copy (see the uncaptured event before)" };
-            var ev = h.externalEvent(a, d.path, .created, new_kind.?, at, found);
+            var ev = h.externalEvent(d.path, .created, new_kind.?, at, found);
             ev.id = d.id;
             ev.under = under;
             const seq = h.emit(ev, false) catch return;
@@ -1089,8 +1089,7 @@ pub const Handler = struct {
         h.noteFinalPath(d.path);
     }
 
-    fn externalEvent(h: *Handler, a: std.mem.Allocator, path: []const u8, change: zone.Change, kind: event.FileKind, at: Attribution, found: []const u8) Event {
-        _ = a;
+    fn externalEvent(h: *Handler, path: []const u8, change: zone.Change, kind: event.FileKind, at: Attribution, found: []const u8) Event {
         h.stats.external_events += 1;
         return .{
             .seq = 0,

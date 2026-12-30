@@ -604,7 +604,7 @@ const Gen = struct {
             try g.q(c.label);
             try g.w("; }\n");
         }
-        try g.assign("REFUSED", p.refused orelse "", "\n");
+        try g.assign("REFUSED", "", "\n");
         try g.packages();
         try g.units();
         try g.sysctl();
@@ -1127,7 +1127,7 @@ const Gen = struct {
             try g.identity(all, key);
             try g.print("JR={d} ", .{@intFromBool(ob.reach)});
             try g.assign("JL", try statTimeNs(g.t, own[i] + g.o.window_ns), " ");
-            try g.print("JN={d}; }}\n", .{@intFromBool(pathclass.policy(all.class(ob.original_path)).restore == .never)});
+            try g.print("JN={d}; }}\n", .{@intFromBool(pathclass.policy(pathclass.classify(ob.original_path)).restore == .never)});
         }
         try g.print("NJ={d}\n", .{n});
     }

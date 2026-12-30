@@ -126,10 +126,6 @@ pub const Listen = struct {
     addr: []const u8,
     port: u16,
     v6: bool,
-
-    fn wildcard(l: Listen) bool {
-        return l.addr.len == 0 or std.mem.eql(u8, l.addr, "0.0.0.0") or std.mem.eql(u8, l.addr, "::");
-    }
 };
 
 /// `HOST:PORT`, `[V6]:PORT` or a bare `PORT`.

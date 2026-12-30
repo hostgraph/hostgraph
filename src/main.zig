@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const sys = @import("linux/sys.zig");
-const session = @import("supervisor/session.zig");
 const probe = @import("probe.zig");
 const json = @import("events/json.zig");
 const supervise = @import("cmd/supervise.zig");

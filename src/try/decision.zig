@@ -37,15 +37,6 @@ pub const Kind = enum {
     pub fn rollsBack(k: Kind) bool {
         return k != .confirmed;
     }
-
-    /// The unattended rollback's reason for this decision.
-    pub fn reason(k: Kind) [:0]const u8 {
-        return switch (k) {
-            .confirmed, .expired => "expired",
-            .requested => "requested",
-            .check_failed => "check-failed",
-        };
-    }
 };
 
 pub const Decision = struct {

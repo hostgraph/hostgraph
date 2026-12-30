@@ -105,7 +105,7 @@ pub const Idle = struct {
 };
 
 fn ti(unacked: u32, last_ack: u32, probes: u8) TcpInfo {
-    return .{ .state = 1, .retransmits = 0, .probes = probes, .backoff = 0, .unacked = unacked, .last_ack_recv = last_ack, .last_data_sent = 0 };
+    return .{ .probes = probes, .unacked = unacked, .last_ack_recv = last_ack };
 }
 
 test "unacked output: loss at 90 s, life at the next ACK" {

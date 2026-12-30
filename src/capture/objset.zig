@@ -171,10 +171,6 @@ pub fn birthGranularity(magic: u64) ?u32 {
     };
 }
 
-pub fn birthOf(stx: *const sys.Statx) sys.timespec {
-    return .{ .sec = std.mem.readInt(i64, stx.btime[0..8], .little), .nsec = std.mem.readInt(u32, stx.btime[8..12], .little) };
-}
-
 /// Born from `from` (rounded down to the filesystem's granularity) to `to`,
 /// both included. A clock set back or forth in between can only make this
 /// false for the session's own object, or leave it true for one that was

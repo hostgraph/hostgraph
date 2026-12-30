@@ -33,7 +33,6 @@ const live = @import("live.zig");
 const hashpool = @import("hashpool.zig");
 const pathclass = @import("../pathclass.zig");
 const tz = @import("../view/tz.zig");
-const vmodel = @import("../view/model.zig");
 const member = @import("../pkg/member.zig");
 const jsonread = @import("../view/jsonread.zig");
 const endstate = @import("endstate.zig");

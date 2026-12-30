@@ -30,7 +30,6 @@ pub const KeepOpts = struct {
     cancel_dir: ?[]const u8 = null,
     /// apt's archive cache only, no download (a rollback at boot).
     cache_only: bool = false,
-    per_ms: u64 = download_timeout_ms,
     total_ms: u64 = download_total_ms,
     /// Print what is fetched and what could not be kept (stderr).
     say: bool = true,
@@ -284,7 +283,7 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
             k.err = why;
             continue;
         }
-        const limit = @min(ko.per_ms, ko.total_ms - used);
+        const limit = @min(download_timeout_ms, ko.total_ms - used);
         if (ko.say) sys.stderrPrint("hostgraph: fetching {s} {s} (apt-get download, up to {d} s): its files were not all saved\n", .{ n.pkg.name, n.pkg.version, (limit + 999) / 1000 });
         const tmpd = try std.fmt.allocPrintSentinel(a, "{s}/debs/.download", .{txdir}, 0);
         sys.mkdirat(sys.AT_FDCWD, tmpd, 0o755) catch {};

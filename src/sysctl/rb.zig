@@ -41,10 +41,10 @@ pub const Prep = struct {
     rebooted: []const planmod.Action = &.{},
     /// Keys whose first event was not captured (the plan's notes report
     /// them as not covered).
-    not_covered: std.ArrayList([2][]const u8) = .empty,
+    not_covered: bool = false,
 
     pub fn any(pp: *const Prep) bool {
-        return pp.plan.actions.len > 0 or pp.plan.left.len > 0 or pp.plan.why_not.len > 0 or pp.not_covered.items.len > 0;
+        return pp.plan.actions.len > 0 or pp.plan.left.len > 0 or pp.plan.why_not.len > 0 or pp.not_covered;
     }
 
     /// Actions that can run whatever the conflicts of others.
@@ -83,7 +83,7 @@ fn cpSnap(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, seq: u
 /// (the script compares the boot itself).
 pub fn scriptData(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8) script.Sysctl {
     var pp = Prep{ .a = a };
-    const p = planOf(&pp, m, txdir, true, false);
+    const p = planOf(&pp, m, txdir, false);
     var acts: std.ArrayList(script.SysctlAct) = .empty;
     for (p.actions) |x| acts.append(a, .{ .rel = x.rel, .key = x.key, .want = x.want, .end = x.end, .external = x.external, .reason = x.reason }) catch {};
     var left: std.ArrayList(script.SysctlLeft) = .empty;
@@ -92,7 +92,7 @@ pub fn scriptData(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8
 }
 
 /// `running`: what the session left running runs, and will be stopped.
-fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool, running: bool) planmod.Plan {
+fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, running: bool) planmod.Plan {
     const a = pp.a;
     const start = if (m.range.after) |s| cpSnap(a, m, txdir, s) else readSnap(a, txdir, "sysctl-before.txt");
     // The end: the session end's, or the watcher's for a `try` whose
@@ -116,7 +116,7 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool, 
     for (m.sysctls.items) |x| {
         const rel = sysctl.relOf(x.path) orelse continue;
         const before = x.before orelse {
-            pp.not_covered.append(a, .{ x.key, x.why orelse "not captured" }) catch {};
+            pp.not_covered = true;
             continue;
         };
         const e: ?[]const u8 = if (putBack(a, m, txdir, rel, x.at)) |v|
@@ -124,7 +124,7 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool, 
         else if (at_l != null and !x.reach and !x.end_of_rb)
             at_l.?.get(rel)
         else if (x.end_known) x.end else if (at_stop) |s| s.get(rel) else null;
-        written.append(a, .{ .rel = rel, .before = before, .end = e, .later = running and e == null, .of = x.of, .step = x.step }) catch {};
+        written.append(a, .{ .rel = rel, .before = before, .end = e, .later = running and e == null }) catch {};
     }
     // Keys the session did not write: a daemon that what was left running
     // started after L may have set them.
@@ -134,7 +134,6 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, same_boot: bool, 
         .start = start,
         .end = end,
         .daemon_steps = m.daemon_steps.items,
-        .same_boot = same_boot,
     }) catch .{};
 }
 
@@ -176,7 +175,7 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, r
     const sess_boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
     const now_boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
     pp.same_boot = sess_boot.len > 0 and std.mem.eql(u8, sess_boot, now_boot);
-    pp.plan = planOf(&pp, m, txdir, true, running);
+    pp.plan = planOf(&pp, m, txdir, running);
     // net.* are the network namespace's, and left as it is (src/net/rb.zig).
     if (pp.same_boot and @import("../net/end.zig").sameNetns(m.meta) == false) {
         var here: std.ArrayList(planmod.Action) = .empty;
