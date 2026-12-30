@@ -93,7 +93,12 @@ fails:
    rollback. It runs `/var/lib/hostgraph/bin/hostgraph`, the copy a session
    cannot change. systemd restarts it 1 s after a failure, without a limit;
    the kernel's OOM killer takes it last (`OOMScoreAdjust=-900`). All it
-   decided is in `try.jsonl`: a new one goes on with the same deadline.
+   decided is in `try.jsonl`: a new one goes on with the same deadline. After
+   the replay it draws the consequences in one place: the command has ended
+   (`root_exit`, written by the supervisor) and no clock runs: the `exit` clock
+   starts, at the recorded time; a `loss` clock runs: the signal that started
+   it counts as seen, so life cancels it. `confirm` and the backstop read the
+   records the same way (`try-watcher-restart`).
 2. **The backstop**, `hostgraph-try.timer`, every 30 s while a `try` is armed
    (`hostgraph recover --armed`): starts a watcher that is gone, and rolls an
    expired `try` back itself when that fails (The backstop units).

@@ -75,6 +75,7 @@ pub const State = struct {
     want_keepalive: bool = false,
     tty: []const u8 = "",
     root_exited: bool = false,
+    exit_ns: u64 = 0,
     /// The deadline the last `warned` record was for.
     warned_for: u64 = 0,
     expired: bool = false,
@@ -130,7 +131,10 @@ pub fn replay(recs: []const Value) State {
             .warned => st.warned_for = i(r.get("deadline_boot_ns")),
             .expired, .requested, .check_failed => st.expired = true,
             .confirmed, .aborted, .rolled_back => st.ended = t,
-            .root_exit => st.root_exited = true,
+            .root_exit => {
+                st.root_exited = true;
+                st.exit_ns = i(r.get("boot_ns"));
+            },
             else => {},
         }
     }
@@ -140,7 +144,9 @@ pub fn replay(recs: []const Value) State {
 /// A `try`'s records replayed, with its marker's deadline. `bad`: why
 /// try.jsonl cannot be read (tried again unattended); the state then has
 /// only what the marker says.
-pub const Loaded = struct { st: State, recs: []const Value = &.{}, bad: ?[]const u8 = null };
+/// `exit`: the root exited and nobody was there to start its clock (it
+/// runs in `st`; a watcher records it).
+pub const Loaded = struct { st: State, recs: []const Value = &.{}, bad: ?[]const u8 = null, exit: clockmod.Clock.Change = .none };
 
 pub fn load(a: std.mem.Allocator, m: arm.Marker, txdir: []const u8) Loaded {
     var bad: ?[]const u8 = null;
@@ -161,7 +167,8 @@ pub fn load(a: std.mem.Allocator, m: arm.Marker, txdir: []const u8) Loaded {
     var st = replay(recs);
     if (st.clock.dur_ns == 0) st.clock.dur_ns = m.confirm_ms * std.time.ns_per_ms;
     if (m.deadline_boot_ns != 0) st.clock.fixed = m.deadline_boot_ns;
-    return .{ .st = st, .recs = recs, .bad = bad };
+    const exit = if (st.root_exited) st.clock.onExit(st.exit_ns) else .none;
+    return .{ .st = st, .recs = recs, .bad = bad, .exit = exit };
 }
 
 /// The deadline of a `try` whose try.jsonl cannot be read, so that no
@@ -1047,6 +1054,16 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
         const now0 = bootNs();
         w.idle.stepEnd(now0 / std.time.ns_per_ms);
         w.followSteps(now0);
+        // A restarted watcher: the signal whose clock runs has fired (life
+        // after it cancels the clock, the lines typed before it do not);
+        // the root's exit has its clock, and the login socket its values.
+        if (w.st.clock.loss) |l| if (std.mem.eql(u8, l.signal, "idle")) {
+            w.idle.fired = true;
+        } else {
+            w.sock.fired = l.signal;
+        };
+        w.clockChange(ld.exit, now0);
+        if (w.st.root_exited) w.restoreKeepalive();
     }
     if (w.st.expired) {
         w.rec(.watcher, watcherFields(a, w.st.watchers));
