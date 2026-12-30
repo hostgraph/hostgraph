@@ -549,12 +549,12 @@ src/
                         #   resume, pending markers, `recover`, the boot unit; `--to` and chains
                         #   (incl. the state a rollback.sh-finished rollback left, rebuilt from its plan)
   probe.zig             # `hostgraph probe`: kernel feature detection by trying syscalls
-  own.zig               # Hostgraph's own files: one reader with three answers (there, absent, error);
+  own.zig               # Hostgraph's own files: one durable writer, one reader with three answers (there, absent, error);
                         #   only ENOENT is absent; unattended, a failed read is tried again for 30 s
   pending.zig           # the markers in /var/lib/hostgraph/pending: list, read (a damaged one by its name)
   bigarena.zig          # an arena that gives large blocks back (a log's tables)
-  sha256.zig            # SHA-256 by the CPU's instructions if it has them (found at run time), else std's;
-                        #   sha256ni.zig: the blocks, an object of its own built with those features
+  sha256.zig            # SHA-256 by the CPU's instructions if it has them (found at run time), else as built;
+                        #   std's code both times; sha256ni.zig: an object of its own built with those features
   testhooks.zig         # test hooks (`--test-*`, `_crypttab`, `_risk-zone`): only with -Dtest-hooks,
                         #   refused (exit 2) in any other build
   risk/zone.zig         # risk zone: pre-copy (pax tar + manifest, forked at start), rescan,
@@ -582,7 +582,8 @@ src/
     backstop.zig        # `recover --armed`
   supervisor/
     session.zig         # trace and begin: tx setup, cgroup, clone3, child setup, notification loop, finish
-    control.zig         # control socket @hostgraph/<txid>: checkpoint, end, step hooks; peer must be in the session cgroup
+    control.zig         # control socket @hostgraph/<txid>: checkpoint, end, step hooks; peer must be in the session cgroup;
+                        #   `inSession`: the one check for that (in it or in any cgroup beneath)
     shellrc.zig         # session shell kind, prompt marker, generated bash rcfile with the step hooks
     filter.zig          # classic BPF filter, built at comptime, + a test interpreter
     syscalls.zig        # table of notified syscalls and their argument layout
@@ -616,7 +617,7 @@ src/
     sessend.zig         # pure: the session's end E, clock steps
     leftovers.zig       # what a session left running: its cgroup's processes, stopped by pidfd
                         #   (membership checked), cgroup.kill; a crashed session's cgroup removed
-    unattended.zig      # pure: `--unattended` reasons, first line, account names, the ssh reload's choice
+    unattended.zig      # pure: `--unattended` reasons, first line, account names
     bootsplit.zig       # pure: the boot split's marks, the early part's retry rule, the reboot rule
                         #   (R2': clean boot, at most two reboots), R5's crypttab check
     script.sh           # rollback.sh's logic, embedded verbatim: exec.zig ported to POSIX sh

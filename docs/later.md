@@ -41,3 +41,18 @@ another disk a rollback can only guess which file is its last copy
 replaces such a file, give it a second name on its own filesystem. That costs no
 space and no time, and the rollback has the original. It does not help where the
 file is written in place. Planned after v0.2.0.
+
+## Two parts of the cleanup before v0.2.0
+
+Left out then: little gained for the risk.
+
+- **`rollback.sh`** (about 29 lines): `finish_pending` writes `completed` by hand
+  where `tx_file` does it; `same_content` repeats `orig_same`; the blocks for a
+  step that ran, was forced or was skipped stand several times in `q_lines` and
+  `main`; `act_keep` cannot be reached; `keep_dir` and `pk_seed` look up and
+  record the same; `chk_flag` ends twice the same way.
+- **`nftAction` in `src/net/plan.zig`** (about 17 lines): it handles several
+  tables and is only given one. It writes firewall rules.
+
+Also for then: one enum of the operations in place of three (capture, rollback,
+`show`).
