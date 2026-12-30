@@ -70,6 +70,18 @@ pub const Objects = struct {
         const i = o.index.get(key) orelse return null;
         return o.list.items[i];
     }
+
+    /// Are the objects in the table of `key` the same in `q`?
+    pub fn sameTable(p: *const Objects, q: *const Objects, key: []const u8) bool {
+        const t = tableOf(key) orelse return true;
+        const legacy = std.mem.startsWith(u8, key, "legacy ");
+        for ([2][2]*const Objects{ .{ p, q }, .{ q, p } }) |x| for (x[0].list.items) |o| {
+            if (std.mem.startsWith(u8, o.key, "legacy ") != legacy) continue;
+            if (!std.mem.eql(u8, tableOf(o.key) orelse continue, t)) continue;
+            if (!std.mem.eql(u8, (x[1].get(o.key) orelse return false).text, o.text)) return false;
+        };
+        return true;
+    }
 };
 
 pub fn objects(a: std.mem.Allocator, s: *const snapshot.Snap) !Objects {

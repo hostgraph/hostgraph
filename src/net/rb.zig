@@ -99,9 +99,7 @@ const rebooted = "the host rebooted since the session: the boot set the network 
 /// runs, and will be stopped.
 pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, events: []const u8, mode: exec.Mode, earlier_events: []const u8, earlier_dir: ?[]const u8, at_boot: bool, running: bool) Prep {
     var pp = Prep{ .a = a };
-    const sess_boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
-    const now_boot = sys.bootId();
-    pp.same_boot = sess_boot.len > 0 and std.mem.eql(u8, sess_boot, now_boot);
+    pp.same_boot = m.sameBoot();
 
     // A rollback's own network actions: not rolled back yet (its net/
     // snapshots and logged actions are there for a human).
@@ -208,11 +206,7 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
         for (its) |*it| it.blocked = "not after a reboot";
         return pp;
     }
-    pp.plan = planmod.plan(a, its, &pp.start, switch (mode) {
-        .stop => .stop,
-        .skip_conflicts => .skip,
-        .force => .force,
-    }) catch .{ .items = its };
+    pp.plan = planmod.plan(a, its, &pp.start, mode == .force) catch .{ .items = its };
     return pp;
 }
 
@@ -297,7 +291,7 @@ pub fn run(pp: *Prep, gpa: std.mem.Allocator, lg: *exec.Log, dirfd: sys.fd_t, cr
             fail(pp, x, "cannot log it");
             continue;
         };
-        const r = tools.runIn(a, tool, x.args, &ob, in_fd, 30_000) catch {
+        const r = tools.runIn(a, tool, x.args, &ob, true, in_fd, 30_000) catch {
             fail(pp, x, std.fmt.allocPrint(a, "{s} could not be started", .{tool}) catch "");
             continue;
         };
@@ -557,7 +551,7 @@ fn scriptDataE(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     for (try planmod.items(a, changes, &ends.log, &eo, &eo)) |it| if (!attr.among(it.change.key, ends.unknown)) try known.append(a, it);
     const its = known.items;
     if (its.len == 0) return .{ .unknown = ends.unknown };
-    const p = try planmod.plan(a, its, &so, .force);
+    const p = try planmod.plan(a, its, &so, true);
 
     var gs = Groups{ .a = a, .s = &ends.s, .x = &ends, .so = &so, .eo = &eo, .its = p.items };
     // Link groups first: addresses and routes name theirs.
@@ -591,9 +585,9 @@ fn scriptDataE(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
                 var chains: std.ArrayList([]const u8) = .empty;
                 const pre = try std.fmt.allocPrint(a, "chain {s} {s} ", .{ x.family, x.table });
                 for (eo.list.items) |o| if (o.source == .iptables_nft and std.mem.startsWith(u8, o.key, pre)) try chains.append(a, o.key[pre.len..]);
-                for (chains.items) |ch| if (builtinChain(ch)) try in.print(a, ":{s} ACCEPT [0:0]\n", .{ch});
+                for (chains.items) |ch| if (planmod.isBuiltin(ch)) try in.print(a, ":{s} ACCEPT [0:0]\n", .{ch});
                 for (chains.items) |ch| try in.print(a, "-F {s}\n", .{ch});
-                for (chains.items) |ch| if (!builtinChain(ch)) try in.print(a, "-X {s}\n", .{ch});
+                for (chains.items) |ch| if (!planmod.isBuiltin(ch)) try in.print(a, "-X {s}\n", .{ch});
                 try in.appendSlice(a, "COMMIT\n");
                 const fb = acts.items.len + 1;
                 try acts.append(a, .{ .groups = groups.items, .label = x.label, .tool = "nft", .args = try a.dupe([]const u8, &.{ "delete", "table", x.family, x.table }), .needs = "nft", .fallback = fb, .limit = try std.fmt.allocPrint(a, "without nft rollback.sh cannot delete table {s} {s} (iptables created it; the binary deletes it): its chains are emptied, the table is left", .{ x.family, x.table }) });
@@ -603,11 +597,6 @@ fn scriptDataE(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
         }
     }
     return .{ .groups = gs.list.items, .acts = acts.items, .unknown = ends.unknown };
-}
-
-fn builtinChain(c: []const u8) bool {
-    for ([_][]const u8{ "INPUT", "FORWARD", "OUTPUT", "PREROUTING", "POSTROUTING" }) |b| if (std.mem.eql(u8, b, c)) return true;
-    return false;
 }
 
 fn words(a: std.mem.Allocator, key: []const u8) ![]const []const u8 {
@@ -769,7 +758,7 @@ const Groups = struct {
                 g.kind = if (std.mem.eql(u8, w[0], "route6")) "route6" else "route4";
                 g.args = try a.dupe([]const u8, &.{ w[1], w[3], w[2], w[5] });
                 const t = c.before orelse c.after orelse "";
-                if (devOfText(t)) |d| g.dep = gs.linkGroup(d);
+                if (planmod.devOfText(t)) |d| g.dep = gs.linkGroup(d);
             },
             .rule => {
                 const head = c.key[0..5];
@@ -791,13 +780,6 @@ const Groups = struct {
         return null;
     }
 };
-
-fn devOfText(t: []const u8) ?[]const u8 {
-    const k = "\"dev\":\"";
-    const i = std.mem.indexOf(u8, t, k) orelse return null;
-    const r = t[i + k.len ..];
-    return r[0 .. std.mem.indexOfScalar(u8, r, '"') orelse return null];
-}
 
 /// "MTU up|down MASTER|-" of a link's object text, "" when absent (the
 /// script reads the same from `ip -o link show`).

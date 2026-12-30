@@ -314,7 +314,7 @@ pub fn write(a: std.mem.Allocator, s: Snapshot) ![]u8 {
 
 // ------------------------------------------------------------ taking one
 
-const env = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "SYSTEMD_COLORS=0", "SYSTEMD_PAGER=" };
+pub const env = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "SYSTEMD_COLORS=0", "SYSTEMD_PAGER=" };
 
 pub fn systemctlPath() ?[*:0]const u8 {
     for ([_][*:0]const u8{ "/usr/bin/systemctl", "/bin/systemctl" }) |p| {

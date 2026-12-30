@@ -151,8 +151,7 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         left.put(a, s.path, if (s.kind == .remove or s.kind == .unlink) null else s.obj) catch {};
     }
     pp.plan.reload = reload;
-    const sess_boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
-    pp.same_boot = sess_boot.len > 0 and std.mem.eql(u8, sess_boot, sys.bootId());
+    pp.same_boot = m.sameBoot();
     if (!systemd.booted()) {
         pp.why_not = "PID 1 is not systemd";
         return pp;
@@ -441,7 +440,7 @@ pub fn writeJson(pp: *const Prep, w: *json.W) !void {
 
 // ------------------------------------------------------------ actions
 
-const env = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "SYSTEMD_COLORS=0", "SYSTEMD_PAGER=" };
+const env = systemd.env;
 
 const Ran = struct { ok: bool, out: []const u8, timed_out: bool = false };
 
@@ -798,7 +797,7 @@ fn enablement(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {
         return;
     }
     const live = liveLinks(pp, x.unit);
-    if (systemd.sameLinks(live, x.want) and x.kind != .unmask) {
+    if (systemd.sameLinks(live, x.want)) {
         pp.add(.{ .verb = verb, .unit = x.unit, .reason = x.reason, .outcome = .not_needed });
         return;
     }
@@ -865,7 +864,7 @@ fn affected(a: std.mem.Allocator, props: *const Props, restored: *const Restored
     if (props.get("DropInPaths")) |d| for (pathsIn(a, d)) |x| if ((restored.get(x) orelse .gone) != .gone) return std.fmt.allocPrint(a, "{s} put back", .{x}) catch "a drop-in was put back";
     for (path_props) |pn| if (props.get(pn)) |v| for (pathsIn(a, v)) |x| {
         var it = restored.keyIterator();
-        while (it.next()) |r| if (std.mem.eql(u8, r.*, x) or under(r.*, x)) return std.fmt.allocPrint(a, "{s} put back ({s})", .{ r.*, pn }) catch "a path it uses was put back";
+        while (it.next()) |r| if (under(r.*, x)) return std.fmt.allocPrint(a, "{s} put back ({s})", .{ r.*, pn }) catch "a path it uses was put back";
     };
     for (dir_props) |dp| if (props.get(dp.prop)) |v| {
         var vi = std.mem.tokenizeScalar(u8, v, ' ');
@@ -1056,22 +1055,20 @@ pub fn scriptUnits(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan,
     var pp = prepare(a, m, p, txdir, .{ .against_end = true });
     var acts: std.ArrayList(script.UnitAct) = .empty;
     var left: std.ArrayList([]const u8) = .empty;
-    const boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
+    const boot = m.bootId();
     if (pp.why_not.len == 0) {
         for (pp.plan.stop) |x| acts.append(a, .{ .verb = "stop", .unit = x.unit, .reason = x.reason, .pre = true, .any_boot = x.any_boot }) catch {};
         for (pp.plan.disable) |x| acts.append(a, linkAct(a, x, true)) catch {};
         for (pp.plan.enablement) |x| acts.append(a, linkAct(a, x, false)) catch {};
         for (pp.plan.reset_failed) |x| acts.append(a, .{ .verb = "reset-failed", .unit = x.unit, .reason = x.reason, .pre = false, .was_up = x.start }) catch {};
         for (pp.plan.start) |x| acts.append(a, .{ .verb = "start", .unit = x.unit, .reason = x.reason, .pre = false }) catch {};
-        // Restarts only for configuration in /run (`runtime`): none after
-        // a reboot, which discarded it (rollback.sh skips them then).
-        for (scriptRestarts(&pp, m, p)) |c| acts.append(a, .{ .verb = "restart", .unit = c.unit, .reason = c.why, .pre = false, .runtime = c.rc_only, .was_up = c.was_up }) catch {};
         for (pp.plan.left) |l| left.append(a, std.fmt.allocPrint(a, "units: {s}: {s}, {s}", .{ l.unit, l.what, l.why }) catch continue) catch {};
-    } else if (pp.sc != null) {
-        // No unit snapshot: the restarts need none (rollback.sh checks
-        // that each unit is active), as in afterPhase.
-        for (scriptRestarts(&pp, m, p)) |c| acts.append(a, .{ .verb = "restart", .unit = c.unit, .reason = c.why, .pre = false, .runtime = c.rc_only, .was_up = c.was_up }) catch {};
     }
+    // The restarts need no unit snapshot (rollback.sh checks that each
+    // unit is active), as in afterPhase. Only for configuration in /run
+    // (`runtime`): none after a reboot, which discarded it.
+    if (pp.why_not.len == 0 or pp.sc != null)
+        for (scriptRestarts(&pp, m, p)) |c| acts.append(a, .{ .verb = "restart", .unit = c.unit, .reason = c.why, .pre = false, .runtime = c.rc_only, .was_up = c.was_up }) catch {};
     return .{ .boot_id = boot, .reload = pp.plan.reload, .acts = acts.items, .left = left.items };
 }
 
@@ -1247,8 +1244,8 @@ fn linkAct(a: std.mem.Allocator, x: systemd.Action, pre: bool) script.UnitAct {
 /// newline are left out: systemd escapes them in unit names).
 fn linkLines(a: std.mem.Allocator, xs: []const systemd.Link, ys: []const systemd.Link) []const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    outer: for (xs) |l| {
-        for (ys) |m| if (std.mem.eql(u8, l.path, m.path) and std.mem.eql(u8, l.target, m.target)) continue :outer;
+    for (xs) |l| {
+        if (hasLink(ys, l)) continue;
         if (std.mem.findAny(u8, l.path, " \n") != null or std.mem.findAny(u8, l.target, "\n") != null) continue;
         out.append(a, std.fmt.allocPrint(a, "{s} {s}", .{ l.path, l.target }) catch continue) catch {};
     }

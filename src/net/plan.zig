@@ -128,30 +128,13 @@ pub fn items(a: std.mem.Allocator, changes: []const diff.Change, log: *const att
         var v: Verdict = if (eqOpt(l, c.before)) .done else if (eqOpt(l, c.after)) .todo else .conflict;
         // A table the session created goes as a whole: anything else in
         // it now (not in E) would go with it.
-        if (v == .todo and c.what == .added and std.mem.startsWith(u8, c.key, "table ") and !sameTable(live, e, c.key)) v = .conflict;
-        if (v == .todo and c.what == .added and std.mem.startsWith(u8, c.key, "legacy table ") and !sameTable(live, e, c.key)) v = .conflict;
+        const table = std.mem.startsWith(u8, c.key, "table ") or std.mem.startsWith(u8, c.key, "legacy table ");
+        if (v == .todo and c.what == .added and table and !live.sameTable(e, c.key)) v = .conflict;
         // The log lacks a commit, and somebody else changed it too.
         const nk = v == .todo and at.unexplained and at.outside.len > 0;
         try out.append(a, .{ .change = c, .attribution = at, .live = l, .verdict = if (nk) .conflict else v, .not_known = nk, .cannot = try cannot(a, c) });
     }
     return out.items;
-}
-
-/// Are the objects in table `key` ("table F T") the same live as in E?
-fn sameTable(live: *const diff.Objects, e: *const diff.Objects, key: []const u8) bool {
-    const t = diff.tableOf(key) orelse return true;
-    const legacy = std.mem.startsWith(u8, key, "legacy ");
-    for ([2]*const diff.Objects{ live, e }, 0..) |x, side| {
-        const other = if (side == 0) e else live;
-        for (x.list.items) |o| {
-            if (std.mem.startsWith(u8, o.key, "legacy ") != legacy) continue;
-            const ot = diff.tableOf(o.key) orelse continue;
-            if (!std.mem.eql(u8, ot, t)) continue;
-            const p = other.get(o.key) orelse return false;
-            if (!std.mem.eql(u8, p.text, o.text)) return false;
-        }
-    }
-    return true;
 }
 
 /// Why an object cannot be put back, or null.
@@ -191,35 +174,35 @@ const recreatable = [_][]const u8{ "dummy", "bridge", "vlan", "macvlan", "ipvlan
 
 /// The link kind from a link's text (`... linkinfo {"info_kind":"x"...}`).
 fn linkKind(text: []const u8) ?[]const u8 {
-    const k = "\"info_kind\":\"";
-    const i = std.mem.indexOf(u8, text, k) orelse return null;
-    const rest = text[i + k.len ..];
-    const j = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
-    return rest[0..j];
+    return between(text, "\"info_kind\":\"");
 }
 
-pub const Mode = enum { stop, skip, force };
+/// The rest of `t` after `k`, up to the next '"'.
+fn between(t: []const u8, k: []const u8) ?[]const u8 {
+    const i = std.mem.indexOf(u8, t, k) orelse return null;
+    const r = t[i + k.len ..];
+    return r[0 .. std.mem.indexOfScalar(u8, r, '"') orelse return null];
+}
 
-/// The actions for the selected items: to do, and with --force the
+/// The actions for the selected items: to do, and with `force` the
 /// conflicts too. `s` holds the objects of the start snapshot (a chain's
 /// rules, a removed table's contents).
-pub fn plan(a: std.mem.Allocator, its: []Item, s: *const diff.Objects, mode: Mode) !Plan {
+pub fn plan(a: std.mem.Allocator, its: []Item, s: *const diff.Objects, force: bool) !Plan {
     var p = Plan{ .items = its };
     var acts: std.ArrayList(Action) = .empty;
     // The `ip` commands first: an item whose command cannot be built
     // cannot be put back.
     const ipargs = try ipArgs(a, its);
-    for (its) |*it| it.blocked = null;
     const wanted = struct {
-        fn f(it: Item, m: Mode) bool {
-            return it.cannot == null and it.blocked == null and (it.verdict == .todo or (it.verdict == .conflict and m == .force));
+        fn f(it: Item, fc: bool) bool {
+            return it.cannot == null and it.blocked == null and (it.verdict == .todo or (it.verdict == .conflict and fc));
         }
     }.f;
     // A firewall table is restored in one transaction: one with a
     // conflict left whole (unless --force); ipset sets likewise.
     // A set that cannot be put back keeps its elements as they are.
     for (its) |c| {
-        const conflict = mode != .force and c.verdict == .conflict and c.cannot == null;
+        const conflict = !force and c.verdict == .conflict and c.cannot == null;
         const cannot_set = c.cannot != null and c.verdict != .done and c.change.source == .ipset;
         if (!conflict and !cannot_set) continue;
         const g = group(c.change) orelse continue;
@@ -227,25 +210,25 @@ pub fn plan(a: std.mem.Allocator, its: []Item, s: *const diff.Objects, mode: Mod
             try std.fmt.allocPrint(a, "{s} has a conflict ({s})", .{ g, c.change.key })
         else
             try std.fmt.allocPrint(a, "{s} is not put back", .{g});
-        for (its) |*it| if (it.blocked == null and wanted(it.*, mode)) if (group(it.change)) |g2| if (std.mem.eql(u8, g, g2)) {
+        for (its) |*it| if (it.blocked == null and wanted(it.*, force)) if (group(it.change)) |g2| if (std.mem.eql(u8, g, g2)) {
             it.blocked = why;
         };
     }
     // Addresses and routes on a link that is not put back are left too
     // (deleting them but not the link can cut access).
     for (its) |l| {
-        if (l.change.source != .link or wanted(l, mode)) continue;
+        if (l.change.source != .link or wanted(l, force)) continue;
         if (l.verdict == .done) continue;
         const name = l.change.key["link ".len..];
         const why = try std.fmt.allocPrint(a, "its link {s} is not put back", .{name});
         for (its) |*it| {
-            if (it.blocked != null or !wanted(it.*, mode)) continue;
+            if (it.blocked != null or !wanted(it.*, force)) continue;
             const dev = devOf(it.change) orelse continue;
             if (std.mem.eql(u8, dev, name)) it.blocked = why;
         }
     }
     var sel: std.ArrayList(usize) = .empty;
-    for (its, 0..) |it, i| if (wanted(it, mode)) try sel.append(a, i);
+    for (its, 0..) |it, i| if (wanted(it, force)) try sel.append(a, i);
     try ipsetActions(a, &acts, its, sel.items, s, true);
     try nftActions(a, &acts, its, sel.items, s);
     for ([_]Backend{ .iptables_nft, .ip6tables_nft, .iptables_legacy, .ip6tables_legacy }) |b| try iptActions(a, &acts, its, sel.items, b);
@@ -281,13 +264,14 @@ fn devOf(c: diff.Change) ?[]const u8 {
         },
         .route => {
             const t = c.before orelse c.after orelse return null;
-            const k = "\"dev\":\"";
-            const i = std.mem.indexOf(u8, t, k) orelse return null;
-            const r = t[i + k.len ..];
-            return r[0 .. std.mem.indexOfScalar(u8, r, '"') orelse return null];
+            return devOfText(t);
         },
         else => return null,
     }
+}
+
+pub fn devOfText(t: []const u8) ?[]const u8 {
+    return between(t, "\"dev\":\"");
 }
 
 // ------------------------------------------------------------ nft
@@ -497,7 +481,7 @@ fn addTable(a: std.mem.Allocator, ph: *[4]std.ArrayList(u8), s: *const diff.Obje
 
 const builtin = [_][]const u8{ "INPUT", "FORWARD", "OUTPUT", "PREROUTING", "POSTROUTING" };
 
-fn isBuiltin(c: []const u8) bool {
+pub fn isBuiltin(c: []const u8) bool {
     for (builtin) |b| if (std.mem.eql(u8, b, c)) return true;
     return false;
 }
@@ -636,8 +620,7 @@ fn setName(key: []const u8) []const u8 {
 
 // ------------------------------------------------------------ ip
 
-fn field(a: std.mem.Allocator, text: []const u8, prefix_json: bool) !?Value {
-    _ = prefix_json;
+fn field(a: std.mem.Allocator, text: []const u8) !?Value {
     // Link texts are "{...} flags ... linkinfo {...}": the first object.
     const end = matchBrace(text) orelse return null;
     return json.parse(a, text[0..end]) catch null;
@@ -769,7 +752,7 @@ fn ipArgsOf(a: std.mem.Allocator, c: diff.Change) IpError!?[2]?[]const []const u
             if (c.what == .added) {
                 try args.appendSlice(a, &.{ "link", "del", name });
             } else {
-                const v = (try field(a, c.before.?, true)) orelse return error.Syntax;
+                const v = (try field(a, c.before.?)) orelse return error.Syntax;
                 if (c.what == .removed) {
                     // Created again: its kind and data, then its settings.
                     var add: std.ArrayList([]const u8) = .empty;
@@ -943,7 +926,7 @@ test "nft and iptables actions" {
     // Live: as the session left it.
     const its = try items(a, changes, &log, &e, &e);
     for (its) |it| try t.expectEqual(Verdict.todo, it.verdict);
-    const p = try plan(a, its, &s, .stop);
+    const p = try plan(a, its, &s, false);
     try t.expectEqual(@as(usize, 4), p.actions.len);
     try t.expectEqual(Backend.nft, p.actions[1].backend);
     try t.expectEqualStrings("delete table inet made\n", p.actions[1].input);
@@ -973,15 +956,16 @@ test "nft and iptables actions" {
     };
     try t.expectEqual(@as(usize, 1), n);
     // --skip-conflicts: the table with the conflict is left whole.
-    const p2 = try plan(a, its2, &s, .skip);
+    const p2 = try plan(a, its2, &s, false);
     for (p2.actions) |x| try t.expect(x.backend != .iptables_nft);
     for (its2) |it| if (std.mem.startsWith(u8, it.change.key, "chain ip filter HGT")) try t.expect(it.blocked != null);
-    const p3 = try plan(a, its2, &s, .force);
+    for (its2) |*it| it.blocked = null;
+    const p3 = try plan(a, its2, &s, true);
     try t.expect(std.mem.indexOf(u8, p3.actions[2].input, "-F INPUT") != null);
     // Already put back: done.
     const its3 = try items(a, changes, &log, &s, &e);
     for (its3) |it| try t.expectEqual(Verdict.done, it.verdict);
-    try t.expectEqual(@as(usize, 0), (try plan(a, its3, &s, .stop)).actions.len);
+    try t.expectEqual(@as(usize, 0), (try plan(a, its3, &s, false)).actions.len);
 }
 
 test "ip and ipset actions" {
@@ -1006,7 +990,7 @@ test "ip and ipset actions" {
     const changes = try diff.diff(a, &s, &e);
     const log = try testLog(a);
     const its = try items(a, changes, &log, &e, &e);
-    const p = try plan(a, its, &s, .stop);
+    const p = try plan(a, its, &s, false);
     var lines: std.ArrayList(u8) = .empty;
     for (p.actions) |x| {
         try lines.print(a, "{s}:", .{@tagName(x.backend)});
@@ -1048,7 +1032,7 @@ test "a link not put back keeps its addresses and routes" {
     const changes = try diff.diff(a, &s, &e);
     const log = try testLog(a);
     const its = try items(a, changes, &log, &e, &e);
-    const p = try plan(a, its, &s, .stop);
+    const p = try plan(a, its, &s, false);
     try t.expectEqual(@as(usize, 0), p.actions.len);
     var n_cannot: usize = 0;
     var blocked: usize = 0;
@@ -1086,7 +1070,7 @@ test "a removed table comes back whole" {
     const changes = try diff.diff(a, &s, &e);
     const log = try testLog(a);
     const its = try items(a, changes, &log, &e, &e);
-    const p = try plan(a, its, &s, .stop);
+    const p = try plan(a, its, &s, false);
     try t.expectEqual(@as(usize, 1), p.actions.len);
     try t.expectEqualStrings(
         \\add table inet doomed

@@ -54,12 +54,7 @@ pub const Out = struct { status: u8, out: []u8, timed_out: bool };
 /// run several tools reuse one buffer from the page allocator (untouched
 /// pages cost nothing; a safe build fills arena memory).
 pub fn run(a: std.mem.Allocator, name: []const u8, args: []const []const u8, ob: []u8, stderr: bool) !Out {
-    const exe = find(a, name) orelse return error.NoTool;
-    const argv = try a.allocSentinel(?[*:0]const u8, args.len + 1, null);
-    argv[0] = exe.ptr;
-    for (args, 1..) |x, i| argv[i] = (try a.dupeSentinel(u8, x, 0)).ptr;
-    const r = try sys.runCaptureOpt(argv.ptr, envp(), null, ob, 20_000, stderr);
-    return .{ .status = r.status, .out = r.out, .timed_out = r.timed_out };
+    return runIn(a, name, args, ob, stderr, null, 20_000);
 }
 
 /// systemctl's exit code; 127: it could not be run.
@@ -68,13 +63,13 @@ pub fn systemctl(a: std.mem.Allocator, args: []const []const u8) u8 {
     return (run(a, "systemctl", args, &ob, false) catch return 127).status;
 }
 
-/// `name` with `args`, stdin from `stdin_fd`, stdout and stderr in `ob`.
-pub fn runIn(a: std.mem.Allocator, name: []const u8, args: []const []const u8, ob: []u8, stdin_fd: ?sys.fd_t, timeout_ms: u64) !Out {
+/// `name` with `args`, stdin from `stdin_fd`, stdout (and stderr) in `ob`.
+pub fn runIn(a: std.mem.Allocator, name: []const u8, args: []const []const u8, ob: []u8, stderr: bool, stdin_fd: ?sys.fd_t, timeout_ms: u64) !Out {
     const exe = find(a, name) orelse return error.NoTool;
     const argv = try a.allocSentinel(?[*:0]const u8, args.len + 1, null);
     argv[0] = exe.ptr;
     for (args, 1..) |x, i| argv[i] = (try a.dupeSentinel(u8, x, 0)).ptr;
-    const r = try sys.runCaptureIn(argv.ptr, envp(), null, ob, timeout_ms, true, stdin_fd);
+    const r = try sys.runCaptureIn(argv.ptr, envp(), null, ob, timeout_ms, stderr, stdin_fd);
     return .{ .status = r.status, .out = r.out, .timed_out = r.timed_out };
 }
 

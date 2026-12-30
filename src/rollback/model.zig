@@ -613,6 +613,16 @@ pub const Model = struct {
         start,
     };
 
+    /// The boot the session ran in ("": not recorded).
+    pub fn bootId(m: *const Model) []const u8 {
+        return if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
+    }
+
+    pub fn sameBoot(m: *const Model) bool {
+        const b = m.bootId();
+        return b.len > 0 and std.mem.eql(u8, b, @import("../linux/sys.zig").bootId());
+    }
+
     pub fn base(m: *const Model) Base {
         const l = m.left orelse return .end;
         if (l.snap_ns == 0) return .end;

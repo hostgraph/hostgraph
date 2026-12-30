@@ -14,11 +14,6 @@ const attr = @import("attr.zig");
 const model = @import("../rollback/model.zig");
 const Value = @import("../view/jsonread.zig").Value;
 
-pub const Summary = struct {
-    changes: usize = 0,
-    session: usize = 0,
-};
-
 /// The snapshots of a transaction's range as objects, and who changed
 /// what: one place for session end, rollback and rollback.sh. The end is
 /// what the session left (docs/rollback.md -> The session's end, row 11):
@@ -53,20 +48,7 @@ pub const Ends = struct {
             const q = if (l.o.get(key)) |o| o.text else return &x.e;
             return if (std.mem.eql(u8, p, q)) &l.e else &x.e;
         }
-        const t = diff.tableOf(key) orelse key;
-        return if (sub(&x.eo, &l.o, key, t) and sub(&l.o, &x.eo, key, t)) &l.e else &x.e;
-    }
-
-    /// Every object of `p` in the table of `key` is in `q`, the same.
-    fn sub(p: *const diff.Objects, q: *const diff.Objects, key: []const u8, t: []const u8) bool {
-        const legacy = std.mem.startsWith(u8, key, "legacy ");
-        for (p.list.items) |o| {
-            if (std.mem.startsWith(u8, o.key, "legacy ") != legacy) continue;
-            if (!std.mem.eql(u8, diff.tableOf(o.key) orelse continue, t)) continue;
-            const y = q.get(o.key) orelse return false;
-            if (!std.mem.eql(u8, y.text, o.text)) return false;
-        }
-        return true;
+        return if (x.eo.sameTable(&l.o, key)) &l.e else &x.e;
     }
 };
 
@@ -177,20 +159,19 @@ pub fn activity(log: *const attr.Log) bool {
 
 /// Write the `netstate` events of the session in transaction directory
 /// `txdir` (its log flushed first, so the commit events are in it).
-pub fn write(gpa: std.mem.Allocator, txdir: []const u8, h: *capture.Handler) Summary {
+pub fn write(gpa: std.mem.Allocator, txdir: []const u8, h: *capture.Handler) void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const meta = @import("../cmd/view.zig").readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return .{}, 64 << 20) catch return .{};
-    const events = @import("../cmd/view.zig").mapLog(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return .{}) catch return .{};
-    const m = model.load(gpa, meta, events) catch return .{};
+    const meta = @import("../cmd/view.zig").readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return, 64 << 20) catch return;
+    const events = @import("../cmd/view.zig").mapLog(a, std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir}) catch return) catch return;
+    const m = model.load(gpa, meta, events) catch return;
     defer m.deinit();
-    const x = switch (load(a, m, txdir, events, null) catch return .{}) {
+    const x = switch (load(a, m, txdir, events, null) catch return) {
         .ends => |x| x,
-        else => return .{},
+        else => return,
     };
-    const changes = diff.diff(a, &x.so, &x.eo) catch return .{};
-    var sum = Summary{ .changes = changes.len };
+    const changes = diff.diff(a, &x.so, &x.eo) catch return;
     for (changes) |ch| {
         const at = attr.attribute(a, &x.log, ch.source, ch.key) catch continue;
         var ev = event.Event{
@@ -206,9 +187,7 @@ pub fn write(gpa: std.mem.Allocator, txdir: []const u8, h: *capture.Handler) Sum
             .steps = if (at.steps.len > 0) at.steps else null,
             .outside = if (at.outside.len > 0) at.outside else null,
         };
-        if (at.by != .external) sum.session += 1;
         ev.ppid = null;
         _ = h.emit(ev, false) catch {};
     }
-    return sum;
 }

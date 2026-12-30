@@ -451,7 +451,7 @@ const Gen = struct {
             try rc.print(g.a, "{d}", .{i});
         }
         try g.assign("RCSTEPS", rc.items, "\n");
-        const boot = if (g.m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
+        const boot = g.m.bootId();
         const u = g.o.units orelse Units{ .boot_id = boot };
         try g.assign("S_BOOT", if (u.boot_id.len > 0) u.boot_id else boot, "\n");
         try g.print("U_RELOAD={d}\n", .{@intFromBool(u.reload)});

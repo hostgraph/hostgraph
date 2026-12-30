@@ -171,9 +171,7 @@ fn backAt(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, end: ?
 /// `running`: what the session left running runs, and will be stopped.
 pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, running: bool) Prep {
     var pp = Prep{ .a = a };
-    const sess_boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
-    const now_boot = sys.bootId();
-    pp.same_boot = sess_boot.len > 0 and std.mem.eql(u8, sess_boot, now_boot);
+    pp.same_boot = m.sameBoot();
     pp.plan = planOf(&pp, m, txdir, running);
     // net.* are the network namespace's, and left as it is (src/net/rb.zig).
     if (pp.same_boot and @import("../net/end.zig").sameNetns(m.meta) == false) {
@@ -311,28 +309,21 @@ pub fn recheckNet(pp: *Prep) void {
 fn write(pp: *Prep, lg: ?*exec.Log, x: planmod.Action, live: []const u8, outcome: Outcome) void {
     const a = pp.a;
     const path = std.fmt.allocPrintSentinel(a, sysctl.root ++ "/{s}", .{x.rel}, 0) catch return;
-    if (lg) |l| l.sysctl(path, x.key, live, x.want) catch {
-        pp.results.append(a, .{ .x = x, .outcome = .failed, .detail = "cannot log it" }) catch {};
-        pp.ok = false;
-        return;
-    };
-    const fd = sys.open(path, sys.O_WRONLY | sys.O_CLOEXEC, 0) catch {
-        pp.results.append(a, .{ .x = x, .outcome = .failed, .detail = std.fmt.allocPrint(a, "cannot open it (errno {d})", .{sys.last_errno}) catch "cannot open it" }) catch {};
-        pp.ok = false;
-        return;
-    };
+    const failed = struct {
+        fn f(p: *Prep, y: planmod.Action, detail: ?[]const u8) void {
+            p.results.append(p.a, .{ .x = y, .outcome = .failed, .detail = detail orelse "no memory" }) catch {};
+            p.ok = false;
+        }
+    }.f;
+    if (lg) |l| l.sysctl(path, x.key, live, x.want) catch return failed(pp, x, "cannot log it");
+    const fd = sys.open(path, sys.O_WRONLY | sys.O_CLOEXEC, 0) catch
+        return failed(pp, x, std.fmt.allocPrint(a, "cannot open it (errno {d})", .{sys.last_errno}) catch null);
     defer sys.close(fd);
-    sys.writeAll(fd, x.want) catch {
-        pp.results.append(a, .{ .x = x, .outcome = .failed, .detail = std.fmt.allocPrint(a, "the kernel refused it (errno {d})", .{sys.last_errno}) catch "the kernel refused it" }) catch {};
-        pp.ok = false;
-        return;
-    };
+    sys.writeAll(fd, x.want) catch
+        return failed(pp, x, std.fmt.allocPrint(a, "the kernel refused it (errno {d})", .{sys.last_errno}) catch null);
     const back = sysctl.readRel(a, x.rel) orelse "";
-    if (!sysctl.same(back, x.want)) {
-        pp.results.append(a, .{ .x = x, .outcome = .failed, .detail = std.fmt.allocPrint(a, "it reads {s} after the write", .{planmod.show(a, back)}) catch "another value after the write" }) catch {};
-        pp.ok = false;
-        return;
-    }
+    if (!sysctl.same(back, x.want))
+        return failed(pp, x, std.fmt.allocPrint(a, "it reads {s} after the write", .{planmod.show(a, back)}) catch null);
     pp.results.append(a, .{ .x = x, .outcome = outcome }) catch {};
 }
 
@@ -345,8 +336,7 @@ pub fn resultText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
         .done => txt.print(a, "sysctl: set {s} back to {s} ({s})\n", .{ r.x.key, planmod.show(a, r.x.want), r.x.reason }) catch {},
         .forced => txt.print(a, "sysctl: set {s} back to {s} (forced: it had changed after the session)\n", .{ r.x.key, planmod.show(a, r.x.want) }) catch {},
         .already => {},
-        .conflict => txt.print(a, "sysctl: {s}: not set back: {s}\n", .{ r.x.key, r.detail }) catch {},
-        .skipped => txt.print(a, "sysctl: {s}: not set back: {s}\n", .{ r.x.key, r.detail }) catch {},
+        .conflict, .skipped => txt.print(a, "sysctl: {s}: not set back: {s}\n", .{ r.x.key, r.detail }) catch {},
         .failed => txt.print(a, "sysctl: {s}: setting it back failed: {s}\n", .{ r.x.key, r.detail }) catch {},
     };
     for (pp.left.items) |l| txt.print(a, "sysctl: {s}: {s}, left as it is\n", .{ l.key, l.why }) catch {};

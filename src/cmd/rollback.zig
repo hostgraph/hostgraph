@@ -279,7 +279,7 @@ fn announce(a: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8, line: []co
         return;
     }
     if (to_wall) if (a.alloc(u8, 4096)) |ob| {
-        _ = nettools.runIn(a, "wall", &.{line}, ob, null, 5_000) catch {};
+        _ = nettools.runIn(a, "wall", &.{line}, ob, true, null, 5_000) catch {};
     } else |_| {};
     if (view.getenv(envp, "JOURNAL_STREAM") != null) return;
     journalLine(a, line);
@@ -943,7 +943,7 @@ fn lateFinal(f: Value, own_ns: i64, window_ns: i64) bool {
 /// boot, its start; else the session's last event. By hand also that when
 /// boots between are not excluded: what was changed in them is a conflict.
 fn endOf(a: std.mem.Allocator, m: *const model.Model, clk: endstate.Clock, judged_before: bool, by_hand: bool) sessend.Rec {
-    const sboot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
+    const sboot = m.bootId();
     const later = sboot.len > 0 and clk.boot.len > 0 and !std.mem.eql(u8, sboot, clk.boot);
     if (later and !judged_before and (!by_hand or bootBefore(a, sboot))) return endNow(.boot);
     const rt = @max(1, (vmodel.parseTsMs(m.last_ts) orelse 0) * 1_000_000);
@@ -1601,7 +1601,7 @@ const ChainSource = struct {
         const p = planmod.plan(m, .{ .ext = debs.readExt(a, m.meta) }) catch return .{ .refused = "out of memory" };
         const c = a.create(Checked) catch return .{ .refused = "out of memory" };
         c.* = .{ .m = m, .r = exec.Run.init(a, m, p, s.txdir, .stop, maxHash(m)) catch return .{ .refused = "out of memory" } };
-        const boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
+        const boot = m.bootId();
         c.r.boot_changed = !std.mem.eql(u8, boot, sys.bootId());
         loadEarlierRuns(a, &c.r, s.state_dir, if (began.same.len > 0) began.same else &.{pr.id});
         loadSuccessors(a, &c.r, s.state_dir, s.ids, s.id, s.unread);

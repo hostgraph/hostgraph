@@ -1008,7 +1008,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         netl.drain(&handler);
         if (meta.net_after.?.err == null) {
             writer.flush();
-            _ = netend.write(gpa, tx.dir, &handler);
+            netend.write(gpa, tx.dir, &handler);
         }
     };
     // Changes outside the session in the risk zone and in directories it
