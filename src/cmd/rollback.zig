@@ -696,15 +696,11 @@ fn waitFinished(a: std.mem.Allocator, txdir: []const u8, pidfd: sys.fd_t, ms: i3
     }
 }
 
-fn tsNs(t: sys.timespec) i64 {
-    return @as(i64, t.sec) * 1_000_000_000 + t.nsec;
-}
-
 /// The session's end E as of now (cases `stopped`), or this boot's start
 /// (case `boot`).
 fn endNow(c: sessend.Case) sessend.Rec {
-    const rt = tsNs(sys.clockRealtime());
-    const bt = tsNs(sys.clockBoottime());
+    const rt = sys.ns(sys.clockRealtime());
+    const bt = sys.ns(sys.clockBoottime());
     const boot = sys.bootId();
     return if (c == .boot) .{ .case = .boot, .rt_ns = rt - bt, .bt_ns = 0, .boot = boot } else .{ .case = c, .rt_ns = rt, .bt_ns = bt, .boot = boot };
 }
@@ -751,7 +747,7 @@ const EndJudge = struct {
         var kp = endstate.Keeper{ .a = j.a };
         const r = j.r;
         const m = r.m;
-        const t0 = tsNs(sys.clockMonotonic());
+        const t0 = sys.ns(sys.clockMonotonic());
         if (j.without) |why| return j.goWithout(why);
         var f = while (true) {
             break endstate.read(a, j.txdir) catch |e| {
@@ -762,7 +758,7 @@ const EndJudge = struct {
             };
         };
         const boot = sys.bootId();
-        const clk = endstate.Clock{ .rt = tsNs(sys.clockRealtime()), .bt = tsNs(sys.clockBoottime()), .boot = boot };
+        const clk = endstate.Clock{ .rt = sys.ns(sys.clockRealtime()), .bt = sys.ns(sys.clockBoottime()), .boot = boot };
         var lines: std.ArrayList(u8) = .empty;
         const mine = m.range.after == null and m.from == null;
         const all = if (mine) m else try model.load(j.gpa, j.meta, j.events);
@@ -847,7 +843,7 @@ const EndJudge = struct {
         }
         for (m.objs.items, r.verdict) |*ob, *v| v.* = try kp.keep(f.verdict(ob));
         if (!ending) try j.undecided(all, &jd);
-        j.ms = @intCast(@max(0, @divFloor(tsNs(sys.clockMonotonic()) - t0, 1_000_000)));
+        j.ms = @intCast(@max(0, @divFloor(sys.ns(sys.clockMonotonic()) - t0, 1_000_000)));
         r.judged = j.objects;
         r.judged_ms = j.ms;
         m.endstate_note = try j.note(all);
@@ -1414,12 +1410,7 @@ fn finishRequested(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8
     if (rbs.len > 0) f.w.fieldStr("rollback", rbs[rbs.len - 1].id) catch {};
     _ = tryrec.appendUnless(a, txdir, .rolled_back, f, true, &.{.rolled_back}) catch {};
     const tryarm = @import("../try/arm.zig");
-    _ = tryarm.remove(a, tryarm.ARMED_DIR, id) catch {};
-    const left = tryarm.list(a, tryarm.ARMED_DIR) catch return;
-    if (left.len == 0) {
-        var ob: [256]u8 = undefined;
-        _ = @import("../net/tools.zig").run(a, "systemctl", &.{ "stop", "--no-block", @import("../try/units.zig").TIMER }, &ob, false) catch {};
-    }
+    tryarm.disarm(a, id);
 }
 
 /// An earlier run of a rollback of TX that did not finish.

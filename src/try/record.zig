@@ -126,20 +126,11 @@ pub fn appendUnless(a: std.mem.Allocator, txdir: []const u8, t: Type, f: ?*Field
 
 /// Every complete record of `<txdir>/try.jsonl` (empty if there is none).
 pub fn readAll(a: std.mem.Allocator, txdir: []const u8) ![]jsonread.Value {
-    const p = try std.fmt.allocPrintSentinel(a, "{s}/" ++ NAME, .{txdir}, 0);
-    const fd = sys.open(p, sys.O_RDONLY | sys.O_CLOEXEC, 0) catch |e| {
-        if (sys.last_errno == sys.ENOENT) return &.{};
-        return e;
+    return switch (own.read(a, try std.fmt.allocPrint(a, "{s}/" ++ NAME, .{txdir}), 64 << 20)) {
+        .absent => &.{},
+        .err => error.Unreadable,
+        .there => |b| parseAll(a, b),
     };
-    defer sys.close(fd);
-    var body: std.ArrayList(u8) = .empty;
-    var buf: [16384]u8 = undefined;
-    while (true) {
-        const n = try sys.read(fd, &buf);
-        if (n == 0) break;
-        try body.appendSlice(a, buf[0..n]);
-    }
-    return parseAll(a, body.items);
 }
 
 pub fn parseAll(a: std.mem.Allocator, body: []const u8) ![]jsonread.Value {

@@ -534,10 +534,10 @@ fn localAddrs(a: std.mem.Allocator) []const []const u8 {
 const Peer = struct { addr: []const u8, local: bool, why: []const u8 = "" };
 
 fn peerOf(a: std.mem.Allocator, pid: u32) ?Peer {
-    const inodes = keepalive.socketInodes(a, pid) catch return null;
+    const held = keepalive.sockets(a, pid) catch return null;
     const mine_addrs = localAddrs(a);
-    for (inodes) |ino| {
-        const s = (sockdiag.byInode(a, ino) catch null) orelse continue;
+    for (held) |h| {
+        const s = (sockdiag.byInode(a, h.inode) catch null) orelse continue;
         if (s.state != sockdiag.TCP_ESTABLISHED) continue;
         var b: [64]u8 = undefined;
         const addr = a.dupe(u8, sockdiag.fmtAddr(&b, s.family, s.dstAddr())) catch continue;
@@ -549,12 +549,6 @@ fn peerOf(a: std.mem.Allocator, pid: u32) ?Peer {
         return .{ .addr = addr, .local = false };
     }
     return null;
-}
-
-fn systemctl(a: std.mem.Allocator, args: []const []const u8) u8 {
-    var ob: [1024]u8 = undefined;
-    const r = tools.run(a, "systemctl", args, &ob, false) catch return 127;
-    return r.status;
 }
 
 /// Ends the session's root: SIGHUP, then SIGKILL after END_KILL_MS;
@@ -854,14 +848,12 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     if (arm.remove(a, arm.ARMED_DIR, txid)) |_| {
         secured = true;
     } else |e| sys.stderrPrint("hostgraph: cannot remove the marker {s}/{s} ({s}, errno {d})\n", .{ arm.ARMED_DIR, txid, @errorName(e), sys.last_errno });
-    if (arm.list(a, arm.ARMED_DIR)) |left| {
-        if (left.len == 0) _ = systemctl(a, &.{ "stop", "--no-block", units.TIMER });
-    } else |_| {}
+    arm.stopTimer(a) catch {};
 
     // The watcher sees `confirmed`, puts keepalive back and ends.
     var waited: u64 = 0;
-    while (waited < WATCHER_END_MS and systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) : (waited += 200) sys.sleepMs(200);
-    if (systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) _ = systemctl(a, &.{ "stop", m.unit });
+    while (waited < WATCHER_END_MS and tools.systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) : (waited += 200) sys.sleepMs(200);
+    if (tools.systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) _ = tools.systemctl(a, &.{ "stop", m.unit });
     if (record.load(a, txdir).orNull()) |r| st = watch.replay(r);
     if (st.keepalive_old != null and !st.keepalive_restored) restoreKeepalive(a, txdir, st);
 
@@ -953,7 +945,7 @@ fn restoreKeepalive(a: std.mem.Allocator, txdir: []const u8, st: watch.State) vo
     }
     const pfd = sys.pidfdOpen(@intCast(l.pid)) catch return;
     defer sys.close(pfd);
-    const n = keepalive.fdOfSocket(l.pid, l.inode) orelse return;
+    const n = keepalive.fdOfSocket(a, l.pid, l.inode) orelse return;
     const fd = keepalive.getfd(pfd, n) catch return;
     defer sys.close(fd);
     keepalive.write(fd, old) catch {};

@@ -90,10 +90,10 @@ pub fn findLogin(a: std.mem.Allocator) struct { login: ?watch.Login, peer: []con
         k -= 1;
         const q = chain[k];
         if (!std.mem.startsWith(u8, q.comm, "sshd")) continue;
-        const inodes = keepalive.socketInodes(a, q.pid) catch continue;
+        const held = keepalive.sockets(a, q.pid) catch continue;
         for ([_]u8{ sockdiag.AF_INET, sockdiag.AF_INET6 }) |fam| {
             const socks = sockdiag.dump(a, fam, sockdiag.stateBit(sockdiag.TCP_ESTABLISHED), false) catch continue;
-            for (socks) |s| for (inodes) |n| if (s.inode == n) {
+            for (socks) |s| for (held) |h| if (s.inode == h.inode) {
                 var ab: [64]u8 = undefined;
                 const peer = std.fmt.allocPrint(a, "{s} port {d}", .{ sockdiag.fmtAddr(&ab, s.family, s.dstAddr()), s.dport }) catch "";
                 return .{ .login = .{ .pid = q.pid, .start_ticks = q.start_ticks, .inode = s.inode }, .peer = peer, .tty = tty };
@@ -131,12 +131,6 @@ fn netnsPath(a: std.mem.Allocator) []const u8 {
         }
     } else |_| {}
     return std.fmt.allocPrint(a, "/proc/{d}/ns/net", .{sys.getpid()}) catch "";
-}
-
-fn systemctl(a: std.mem.Allocator, args: []const []const u8) bool {
-    var ob: [1024]u8 = undefined;
-    const r = tools.run(a, "systemctl", args, &ob, true) catch return false;
-    return r.status == 0;
 }
 
 pub const Armed = struct {
@@ -221,7 +215,7 @@ pub fn armSession(a: std.mem.Allocator, o: Opts, txid: []const u8, txdir: []cons
     // copy, which the watcher runs), then its timer.
     if (rollback_cmd.installUnit(a)) |line| sys.stderrPrint("{s}\n", .{line});
     installBackstop(a);
-    if (!systemctl(a, &.{ "start", units.TIMER })) {
+    if (tools.systemctl(a, &.{ "start", units.TIMER }) != 0) {
         sys.stderrPrint("hostgraph: try: cannot start {s}; nothing was run\n", .{units.TIMER});
         abort(a, txid, txdir, "the backstop's timer did not start");
         return null;
@@ -230,7 +224,7 @@ pub fn armSession(a: std.mem.Allocator, o: Opts, txid: []const u8, txdir: []cons
     if (o.test_no_watcher) {
         sys.stderrPrint("hostgraph: test: the watcher is not started (--test-no-watcher)\n", .{});
     } else {
-        _ = systemctl(a, &.{ "reset-failed", unit });
+        _ = tools.systemctl(a, &.{ "reset-failed", unit });
         const argv = units.watcherArgv(a, .{ .unit = unit, .exe = rollback_cmd.COPY, .txid = txid, .netns_path = m.netns }) catch return null;
         var ob: [2048]u8 = undefined;
         const r = tools.run(a, "systemd-run", argv[1..], &ob, true) catch |e| {
@@ -259,7 +253,7 @@ pub fn armSession(a: std.mem.Allocator, o: Opts, txid: []const u8, txdir: []cons
         _ = sys.poll(&pf, 100) catch {};
     }
     sys.stderrPrint("hostgraph: try: no watcher within {d} s ({s}): nothing was run\n", .{ WATCHER_WAIT_MS / 1000, unit });
-    _ = systemctl(a, &.{ "stop", unit });
+    _ = tools.systemctl(a, &.{ "stop", unit });
     // A watcher that set keepalive before it was stopped: the old values
     // go back from its record (written before the change).
     watch.restoreKeepaliveOf(a, txdir, "try");
@@ -286,7 +280,7 @@ pub fn installBackstop(a: std.mem.Allocator) void {
         };
         changed = true;
     }
-    if (changed) _ = systemctl(a, &.{"daemon-reload"});
+    if (changed) _ = tools.systemctl(a, &.{"daemon-reload"});
     // Once, when they are new (docs/try.md -> The backstop).
     if (first) sys.stderrPrint("hostgraph: installed {s} and {s} in /etc/systemd/system (try's backstop, started only while a try is armed; docs/try.md says how to remove them)\n", .{ units.TIMER, units.BACKSTOP });
 }
@@ -312,9 +306,7 @@ pub fn followConfirmed(a: std.mem.Allocator, txid: []const u8, txdir: []const u8
     f.w.fieldStr("decided_at", d.ts) catch {};
     f.w.fieldStr("recovered", who) catch {};
     _ = record.appendUnless(a, txdir, .confirmed, f, true, &.{.confirmed}) catch {};
-    _ = arm.remove(a, arm.ARMED_DIR, txid) catch {};
-    const left = arm.list(a, arm.ARMED_DIR) catch return true;
-    if (left.len == 0) _ = systemctl(a, &.{ "stop", "--no-block", units.TIMER });
+    arm.disarm(a, txid);
     return true;
 }
 
@@ -325,9 +317,7 @@ pub fn abort(a: std.mem.Allocator, txid: []const u8, txdir: []const u8, why: []c
     const f = record.Fields.init(a);
     f.w.fieldStr("why", why) catch {};
     _ = record.append(a, txdir, .aborted, f, true) catch {};
-    _ = arm.remove(a, arm.ARMED_DIR, txid) catch {};
-    const left = arm.list(a, arm.ARMED_DIR) catch return;
-    if (left.len == 0) _ = systemctl(a, &.{ "stop", "--no-block", units.TIMER });
+    arm.disarm(a, txid);
 }
 
 /// The session's root exited (the supervisor reaped it): the watcher

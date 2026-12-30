@@ -12,6 +12,7 @@ const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const own = @import("../own.zig");
 const record = @import("record.zig");
+const tools = @import("../net/tools.zig");
 const jsonread = @import("../view/jsonread.zig");
 const Value = jsonread.Value;
 
@@ -100,43 +101,21 @@ pub fn parse(body: []const u8) ParseError!Marker {
         const eq = std.mem.findScalar(u8, l, '=') orelse continue;
         const k = l[0..eq];
         const v = l[eq + 1 ..];
-        if (std.mem.eql(u8, k, "v")) {
-            v1 = std.mem.eql(u8, v, "1");
-        } else if (std.mem.eql(u8, k, "tx")) {
-            m.tx = v;
-        } else if (std.mem.eql(u8, k, "state_dir")) {
-            m.state_dir = v;
-        } else if (std.mem.eql(u8, k, "confirm_ms")) {
-            m.confirm_ms = std.fmt.parseInt(u64, v, 10) catch return error.BadMarker;
-        } else if (std.mem.eql(u8, k, "idle_ms")) {
-            m.idle_ms = std.fmt.parseInt(u64, v, 10) catch return error.BadMarker;
-        } else if (std.mem.eql(u8, k, "max_ms")) {
-            m.max_ms = std.fmt.parseInt(u64, v, 10) catch return error.BadMarker;
-        } else if (std.mem.eql(u8, k, "pid")) {
-            m.pid = std.fmt.parseInt(u32, v, 10) catch return error.BadMarker;
-        } else if (std.mem.eql(u8, k, "start_ticks")) {
-            m.start_ticks = std.fmt.parseInt(u64, v, 10) catch return error.BadMarker;
-        } else if (std.mem.eql(u8, k, "boot")) {
-            m.boot = v;
-        } else if (std.mem.eql(u8, k, "netns")) {
-            m.netns = v;
-        } else if (std.mem.eql(u8, k, "unit")) {
-            m.unit = v;
-        } else if (std.mem.eql(u8, k, "deadline_boot_ns")) {
-            m.deadline_boot_ns = std.fmt.parseInt(u64, v, 10) catch return error.BadMarker;
-        } else if (std.mem.eql(u8, k, "test_crash")) {
-            m.test_crash_after_decision = std.mem.eql(u8, v, "watcher-after-decision");
-        } else if (std.mem.eql(u8, k, "test_watcher")) {
-            m.test_watcher_slow = std.mem.eql(u8, v, "slow");
-        } else if (std.mem.eql(u8, k, "test_getfd")) {
-            m.test_refuse_getfd = std.mem.eql(u8, v, "refused");
-        } else if (std.mem.eql(u8, k, "test_crash_mode")) {
-            m.test_crash_sysrq = std.mem.eql(u8, v, "sysrq");
-        } else if (std.mem.eql(u8, k, "test_rollback_crash")) {
-            m.test_rollback_crash = v;
-        } else if (std.mem.eql(u8, k, "test_rollback_wait")) {
-            m.test_rollback_wait = v;
-        }
+        if (std.mem.eql(u8, k, "v")) v1 = std.mem.eql(u8, v, "1");
+        inline for (.{ "tx", "state_dir", "boot", "netns", "unit", "test_rollback_crash", "test_rollback_wait" }) |f| if (std.mem.eql(u8, k, f)) {
+            @field(m, f) = v;
+        };
+        inline for (.{ "confirm_ms", "idle_ms", "max_ms", "pid", "start_ticks", "deadline_boot_ns" }) |f| if (std.mem.eql(u8, k, f)) {
+            @field(m, f) = std.fmt.parseInt(@TypeOf(@field(m, f)), v, 10) catch return error.BadMarker;
+        };
+        inline for (.{
+            .{ "test_crash", "watcher-after-decision", "test_crash_after_decision" },
+            .{ "test_watcher", "slow", "test_watcher_slow" },
+            .{ "test_getfd", "refused", "test_refuse_getfd" },
+            .{ "test_crash_mode", "sysrq", "test_crash_sysrq" },
+        }) |f| if (std.mem.eql(u8, k, f[0])) {
+            @field(m, f[2]) = std.mem.eql(u8, v, f[1]);
+        };
     }
     if (!v1 or m.tx.len == 0 or m.state_dir.len == 0 or m.confirm_ms == 0) return error.BadMarker;
     return m;
@@ -312,6 +291,17 @@ pub fn load(a: std.mem.Allocator, tx: []const u8) own.Answer(Marker) {
         m.netns = std.fmt.allocPrint(a, "/proc/{d}/ns/net", .{pid}) catch "";
     }
     return .{ .there = m };
+}
+
+/// The marker of `txid` goes (durably), and the timer with the last one.
+pub fn disarm(a: std.mem.Allocator, txid: []const u8) void {
+    _ = remove(a, ARMED_DIR, txid) catch {};
+    stopTimer(a) catch {};
+}
+
+/// The backstop's timer stops if nothing is armed.
+pub fn stopTimer(a: std.mem.Allocator) !void {
+    if ((try list(a, ARMED_DIR)).len == 0) _ = tools.systemctl(a, &.{ "stop", "--no-block", @import("units.zig").TIMER });
 }
 
 fn uint(v: ?Value) u64 {

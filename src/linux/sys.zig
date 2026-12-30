@@ -882,6 +882,10 @@ pub fn clockMonotonic() timespec {
     return ts;
 }
 
+pub fn ns(t: timespec) i64 {
+    return @as(i64, t.sec) * 1_000_000_000 + t.nsec;
+}
+
 /// CLOCK_MONOTONIC in ms.
 pub fn monoMs() u64 {
     const t = clockMonotonic();

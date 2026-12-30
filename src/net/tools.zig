@@ -62,6 +62,12 @@ pub fn run(a: std.mem.Allocator, name: []const u8, args: []const []const u8, ob:
     return .{ .status = r.status, .out = r.out, .timed_out = r.timed_out };
 }
 
+/// systemctl's exit code; 127: it could not be run.
+pub fn systemctl(a: std.mem.Allocator, args: []const []const u8) u8 {
+    var ob: [1024]u8 = undefined;
+    return (run(a, "systemctl", args, &ob, false) catch return 127).status;
+}
+
 /// `name` with `args`, stdin from `stdin_fd`, stdout and stderr in `ob`.
 pub fn runIn(a: std.mem.Allocator, name: []const u8, args: []const []const u8, ob: []u8, stdin_fd: ?sys.fd_t, timeout_ms: u64) !Out {
     const exe = find(a, name) orelse return error.NoTool;

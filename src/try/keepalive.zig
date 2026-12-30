@@ -83,29 +83,13 @@ pub fn getfd(pidfd: sys.fd_t, fd: i32) !sys.fd_t {
     return @intCast(rc);
 }
 
-/// The fd of `pid` that is the socket with this inode, by its
-/// `/proc/PID/fd` link (`socket:[INODE]`).
-pub fn fdOfSocket(pid: u32, inode: u32) ?i32 {
-    var pb: [64]u8 = undefined;
-    const dfd = sys.open(sys.bufPrintZ(&pb, "/proc/{d}/fd", .{pid}), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return null;
-    defer sys.close(dfd);
-    var buf: [4096]u8 align(8) = undefined;
-    var it = sys.DirIter{ .buf = &buf, .fd = dfd };
-    var want: [32]u8 = undefined;
-    const w = std.fmt.bufPrint(&want, "socket:[{d}]", .{inode}) catch return null;
-    while (it.next() catch null) |e| {
-        var nb: [32]u8 = undefined;
-        var lb: [64]u8 = undefined;
-        const l = sys.readlinkat(dfd, sys.bufPrintZ(&nb, "{s}", .{e.name}), &lb) catch continue;
-        if (std.mem.eql(u8, l, w)) return std.fmt.parseInt(i32, e.name, 10) catch null;
-    }
-    return null;
-}
+const Sock = struct { fd: i32, inode: u32 };
 
-/// The inodes of the TCP sockets `pid` holds (`socket:[N]` links): the
-/// caller keeps those sock_diag shows established with a remote peer.
-pub fn socketInodes(a: std.mem.Allocator, pid: u32) ![]u32 {
-    var out: std.ArrayList(u32) = .empty;
+/// The sockets `pid` holds, by its `/proc/PID/fd` links
+/// (`socket:[INODE]`); of those a caller wants, sock_diag shows which are
+/// TCP and established with a remote peer.
+pub fn sockets(a: std.mem.Allocator, pid: u32) ![]Sock {
+    var out: std.ArrayList(Sock) = .empty;
     var pb: [64]u8 = undefined;
     const dfd = sys.open(sys.bufPrintZ(&pb, "/proc/{d}/fd", .{pid}), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return out.items;
     defer sys.close(dfd);
@@ -115,9 +99,16 @@ pub fn socketInodes(a: std.mem.Allocator, pid: u32) ![]u32 {
         var nb: [32]u8 = undefined;
         var lb: [64]u8 = undefined;
         const l = sys.readlinkat(dfd, sys.bufPrintZ(&nb, "{s}", .{e.name}), &lb) catch continue;
-        if (parseSocketLink(l)) |n| try out.append(a, n);
+        const n = parseSocketLink(l) orelse continue;
+        try out.append(a, .{ .fd = std.fmt.parseInt(i32, e.name, 10) catch continue, .inode = n });
     }
     return out.items;
+}
+
+/// The fd of `pid` that is the socket with this inode.
+pub fn fdOfSocket(a: std.mem.Allocator, pid: u32, inode: u32) ?i32 {
+    for (sockets(a, pid) catch return null) |s| if (s.inode == inode) return s.fd;
+    return null;
 }
 
 pub fn parseSocketLink(l: []const u8) ?u32 {

@@ -46,8 +46,7 @@ pub const FAIL_RETRIES: u32 = 3;
 /// CLOCK_BOOTTIME (7), ns: keeps counting across a suspend, as
 /// `/proc/PID/stat` start times do.
 pub fn bootNs() u64 {
-    const ts = sys.clockBoottime();
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return @intCast(sys.ns(sys.clockBoottime()));
 }
 
 fn i(v: ?Value) u64 {
@@ -327,11 +326,10 @@ const W = struct {
     }
 
     fn openLoginSocket(w: *W, l: Login) ?sys.fd_t {
-        _ = w;
         if (!sameProcess(l.pid, l.start_ticks)) return null;
         const pfd = sys.pidfdOpen(@intCast(l.pid)) catch return null;
         defer sys.close(pfd);
-        const n = keepalive.fdOfSocket(l.pid, l.inode) orelse return null;
+        const n = keepalive.fdOfSocket(w.a, l.pid, l.inode) orelse return null;
         return keepalive.getfd(pfd, n) catch null;
     }
 
@@ -728,12 +726,7 @@ const W = struct {
 
     /// The marker goes (durably), and the backstop's timer with the last one.
     fn disarm(w: *W) void {
-        _ = arm.remove(w.a, arm.ARMED_DIR, w.txid) catch {};
-        const left = arm.list(w.a, arm.ARMED_DIR) catch return;
-        if (left.len == 0) {
-            var ob: [256]u8 = undefined;
-            _ = tools.run(w.a, "systemctl", &.{ "stop", "--no-block", units.TIMER }, &ob, false) catch {};
-        }
+        arm.disarm(w.a, w.txid);
     }
 };
 

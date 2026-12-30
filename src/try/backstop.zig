@@ -21,12 +21,6 @@ const tools = @import("../net/tools.zig");
 const rollback_cmd = @import("../cmd/rollback.zig");
 const own = @import("../own.zig");
 
-fn systemctl(a: std.mem.Allocator, args: []const []const u8) u8 {
-    var ob: [1024]u8 = undefined;
-    const r = tools.run(a, "systemctl", args, &ob, false) catch return 127;
-    return r.status;
-}
-
 fn wall(a: std.mem.Allocator, msg: []const u8) void {
     sys.stderrPrint("{s}\n", .{msg});
     var ob: [256]u8 = undefined;
@@ -34,7 +28,7 @@ fn wall(a: std.mem.Allocator, msg: []const u8) void {
 }
 
 fn startWatcher(a: std.mem.Allocator, m: arm.Marker, netns: []const u8) bool {
-    _ = systemctl(a, &.{ "reset-failed", m.unit });
+    _ = tools.systemctl(a, &.{ "reset-failed", m.unit });
     const argv = units.watcherArgv(a, .{ .unit = m.unit, .exe = rollback_cmd.COPY, .txid = m.tx, .netns_path = netns }) catch return false;
     var ob: [2048]u8 = undefined;
     const r = tools.run(a, "systemd-run", argv[1..], &ob, true) catch return false;
@@ -59,7 +53,7 @@ pub fn main(gpa: std.mem.Allocator) u8 {
     };
     if (ids.len == 0) {
         // Nothing armed: the timer goes (a stop a crash skipped).
-        _ = systemctl(a, &.{ "stop", "--no-block", units.TIMER });
+        _ = tools.systemctl(a, &.{ "stop", "--no-block", units.TIMER });
         return 0;
     }
     const boot = sys.bootId();
@@ -82,7 +76,7 @@ pub fn main(gpa: std.mem.Allocator) u8 {
             sys.stderrPrint("hostgraph: backstop: {s} was armed in another boot: the boot units roll it back (hostgraph recover)\n", .{control.shortId(id)});
             continue;
         }
-        if (systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) continue;
+        if (tools.systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) continue;
         const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, m.tx }) catch continue;
         sys.state_dir = m.state_dir;
         const ld = watch.load(a, m, txdir);
@@ -111,7 +105,7 @@ pub fn main(gpa: std.mem.Allocator) u8 {
         // joined: the watcher then runs in the host's, and keeps the clock.
         if (!started and std.mem.startsWith(u8, m.netns, "/proc/")) started = startWatcher(a, m, "");
         // Another run of the backstop started it meanwhile.
-        if (!started) started = systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0;
+        if (!started) started = tools.systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0;
         if (started) {
             var k: u32 = 0;
             while (k < 100) : (k += 1) {
@@ -121,7 +115,7 @@ pub fn main(gpa: std.mem.Allocator) u8 {
             }
             // A watcher that tries a file again (as this run did) has
             // written no record yet, or cannot: its unit running says it.
-            const up = watchers(a, txdir) > before or (own.failed() or ld.bad != null) and systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0;
+            const up = watchers(a, txdir) > before or (own.failed() or ld.bad != null) and tools.systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0;
             if (up) {
                 sys.stderrPrint("hostgraph: backstop: restarted the watcher of {s} ({s})\n", .{ control.shortId(id), m.unit });
                 continue;
@@ -196,8 +190,7 @@ pub fn main(gpa: std.mem.Allocator) u8 {
             rc = 1;
         }
     }
-    const left: []const []const u8 = arm.list(a, arm.ARMED_DIR) catch return 1;
-    if (left.len == 0) _ = systemctl(a, &.{ "stop", "--no-block", units.TIMER });
+    arm.stopTimer(a) catch return 1;
     return rc;
 }
 

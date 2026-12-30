@@ -1187,8 +1187,8 @@ fn recordLeft(gpa: std.mem.Allocator, txid: []const u8, h: *capture.Handler, sna
         .op = .left,
         .path = null,
         .left = .{
-            .rt_ns = @as(i64, rt.sec) * std.time.ns_per_s + rt.nsec,
-            .bt_ns = @as(i64, bt.sec) * std.time.ns_per_s + bt.nsec,
+            .rt_ns = sys.ns(rt),
+            .bt_ns = sys.ns(bt),
             .boot = boot,
             .pids = pids,
             .comms = comms,
@@ -1209,8 +1209,8 @@ fn judgeLeft(gpa: std.mem.Allocator, txdir: []const u8, max_copy: u64) void {
     const rt = sys.clockRealtime();
     const bt = sys.clockBoottime();
     const clk = endstate.Clock{
-        .rt = @as(i64, rt.sec) * std.time.ns_per_s + rt.nsec,
-        .bt = @as(i64, bt.sec) * std.time.ns_per_s + bt.nsec,
+        .rt = sys.ns(rt),
+        .bt = sys.ns(bt),
         .boot = sys.bootId(),
     };
     endstate.supervisorLines(gpa, txdir, max_copy, @import("../rollback/exec.zig").ctimeWindow(sys.coarseResolutionNs()), clk) catch |e|
