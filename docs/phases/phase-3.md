@@ -1681,19 +1681,20 @@ Scenarios `rb-app-object`, `rb-app-property`, `rb-root`;
 
 ### The cleanup after 3b
 
-No behaviour changes but the wording. Afterwards `CRASH_TO=1` and
-`CRASH_MAXCOPY` once.
+Done, after all of `src/` was read. First the faults that the reading found, each
+with a scenario that was red before it; then the cleanup, one commit per kind of
+repeat, about 1,200 lines fewer in `src/`. No behaviour changed but the wording of a
+conflict that follows another and `hostgraph end`, which kills a shell that ignores
+the hangup after 10 s. `CRASH_TO=1` and `CRASH_MAXCOPY` once, afterwards: open.
 
-- Step 16, the wording of a conflict that follows another.
-- `appData` and `lastCopies` (`src/rollback/plan.zig`) are two rules for one
-  thing: see whether they become one with fewer lines.
-- The usage text of `hostgraph` without arguments leaves out `confirm`.
-- Comments that no longer hold: "one per rollback" for the reboot and "a failed
-  reinstall" (`src/cmd/rollback.zig`), which numbers `--no-units` skips
-  (`src/units/rb.zig`).
-- A `needs_person` that cannot be written at `reason=limit` is an error on
-  stderr only, and the marker goes all the same (read, not run): `list` would not
-  show that a person is needed.
+- **How it was shown**: after each commit `show`, `list`, `blame`, the dry runs of
+  `rollback` and the generated `rollback.sh` were compared byte for byte with those
+  of the binary before the cleanup, on 255 transactions that the scenarios left.
+- `appData` and `lastCopies` (`src/rollback/plan.zig`) stay two rules: they ask
+  different questions.
+- A `needs_person` that cannot be written at `reason=limit` stays an error on stderr
+  (`docs/rollback.md` describes it).
+- Left for after v0.2.0: `docs/later.md` -> Two parts of the cleanup.
 
 ### Done when (3b)
 

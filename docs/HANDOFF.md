@@ -2,27 +2,26 @@
 
 ## Phase
 
-Phase 3, part 3b, step 18 (docs and the release of v0.2.0). The code of 3b is
-complete (the commit: Verified) and its docs are done; open before the freeze: the
-cleanup and the crash test (Next). Part 3a (`try`, `confirm`, health checks) is
-closed. v0.1.0-alpha.1 is published on GitHub; its tag stays. This
-clone has no remote: never add one or push.
+Phase 3, part 3b, step 18 (docs and the release of v0.2.0). The code of 3b, the
+repair of the faults found by reading all of `src/`, and the cleanup are done; they
+wait for the maintainer's reading. Open before the freeze: the whole matrix and the
+crash test (Next). Part 3a (`try`, `confirm`, health checks) is closed.
+v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote:
+never add one or push.
 
 ## Works
 
 - Phases 1 and 2 and parts 3a and 3b as documented (`docs/events.md`,
   `docs/rollback.md`, `docs/path-classes.md`, `docs/try.md`, `docs/guide.md`).
-- **`show` is a summary** on one 24-row screen; `--files` lists every path.
-  `last` is the newest session. **`hostgraph blame PATH`**: the same per step for
-  one path, over every transaction (`docs/events.md` -> Derived views).
+- **`show` is a summary** on one screen, `--files` lists every path, `hostgraph blame
+  PATH` one path over every transaction (`docs/events.md` -> Derived views).
 - **"Could not look" is not "is not there"**, in capture (`Call.answer`;
   `look-*`) and in what a rollback reads (`src/own.zig`; `rb-unread`,
   `rb-end-unread`, `try-unread-*`).
 - **The session's end is one file per session**, `end_state`
   (`docs/rollback.md` -> The session's end). A record counts as on disk only
   after what it describes (`onDisk` in `src/tx/fsmap.zig`; `rb-reset`).
-- A rollback goes on from an incomplete one straight to its target
-  (`rb-incomplete*`), and undoes a change directly in `/` (`rb-root`).
+- A rollback goes on from an incomplete one straight to its target (`rb-incomplete*`).
 - **A closed connection ends the session also through sudo**, and nohup holds
   for the session's command too (`try-sudo`, `sighup`, `try-expire`).
 - **The network of a crashed session goes back**; what is not known is a
@@ -51,15 +50,25 @@ clone has no remote: never add one or push.
   `rb-boots-between`).
 - **A rollback names who else changed a chain that it puts back**
   (`docs/rollback.md` -> Network; `rb-net-foreign`).
-- **Verified.** The matrix (184 scenarios on all four targets) and the short crash
-  test (153 crashes) at 427edb2 (`docs/notes.md`, step 17). Since then `src/` has
-  changed: at 3629779 51 scenarios on all four (`docs/phases/phase-3.md` -> Done when
-  (3b)), every command of the guide on hg-deb13; `moved-installed.sh` one commit
-  earlier. **At 3213a45, with which 3b's code is complete**: 133 of the 198 scenarios on all
-  four targets, leak checks clean, `landlock` skipped on 5.15; `show-summary` was red
-  on all four (it did not expect exit 4), corrected in b112661 and green on all four
-  with the same `src/`. An armed `try` at a real boot with `/` full (files back, one
-  reboot, exit 0) and with a read-only disk (the rest back, a person needed).
+- **A socket that listens elsewhere since the files of `/etc` are back is
+  restarted**, whatever file its port came from (`docs/rollback.md` -> Units;
+  `rb-socket-generator`): Ubuntu's `ssh.socket` gets its port from `sshd_config`.
+- **A `try` survives the loss of its watcher or supervisor**: a restarted watcher
+  starts the clock the records ask for, `confirm` works after a killed supervisor
+  (`try-watcher-restart`, `try-confirm-crashed`).
+- **A process in a cgroup beneath the session's belongs to the session**
+  (`inSession` in `src/supervisor/control.zig`; `rb-cgroup-beneath`).
+- **Rollbacks that v0.1.0-alpha.1 started are refused** before anything changes, with
+  the command that finishes them with that version: exit 2; at boot `needs_person`,
+  once. A session it recorded is rolled back (`rb-end-record`; tried with the real
+  binary).
+- **Verified.** The faults' repairs: 83 scenarios on all four targets, leak checks
+  clean, none skipped (54 of them ran before the last fixes of the review and before
+  alpha.1's rollbacks were refused). The cleanup: the scenarios nearest to each commit
+  and 22 on its last commit, on hg-sandbox only; output compared with the binary
+  before it on 255 transactions (`docs/phases/phase-3.md` -> The cleanup after 3b).
+  Older: the whole matrix (184 scenarios) and the short crash test (153 crashes) at
+  427edb2; 133 of 198 scenarios on all four targets at 3213a45.
 - **The 3a Goal over a real SSH connection, on all four targets**, with an
   earlier `src/`: expire, confirm, reboot, silent, each OK without its safety
   net; also without IPv6 (`docs/notes.md` -> Step 8).
@@ -79,11 +88,8 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 - On btrfs, with a program that keeps filling the disk, a rollback may end with
   failed steps. A rerun of `rollback.sh` takes its own half-written file for
   somebody's change (`--force` puts it back).
-- A rule somebody else added to a chain the session changed goes with the
-  rollback; it is named, no conflict (`docs/later.md`).
 - A rerun of `rollback.sh` with `--force` takes a change somebody made to a file
   its first run had put back: it keeps no log (the binary keeps the change).
-- Rare orders of events around units that need each other.
 - After a crash, a directory the session made that a daemon outside it put
   files into (`/var/lib/nginx`) stays, exit 3 or 4 (until after v0.2.0).
 - The state of a program that is not in the `app-data` list is ordinary files
@@ -93,21 +99,25 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 - `rollback.sh` saves nothing it overwrites, cannot itself be rolled back, and
   is too slow for a distribution upgrade.
 - An armed `try` at boot without a working binary is not rolled back.
+- `rollback.sh` cut off between the files and the units, then the binary: "nothing to
+  do", a socket stays on the session's port; `rollback.sh` again restarts it.
+- A debug build aborts a session that names an `O_TMPFILE` file through its
+  descriptor; a release build does not, by luck (`docs/notes.md` -> Known gaps). So
+  e2e runs use release builds, as `test/remote.sh` makes them.
 - Kernel modules, mounts, tc qdiscs, containers are not rolled back.
 
 ## Half-done
 
-Not run with the present `src/`: the other 65 scenarios of the matrix, the crash
-test (also `CRASH_TO=1`, `CRASH_MAXCOPY`), the goal and lockout scripts, the manual
-reboot tests but `test/boot/disk.sh`.
+Not run with the present `src/`: the whole matrix, the crash test (also
+`CRASH_TO=1`, `CRASH_MAXCOPY`), the goal and lockout scripts, the manual reboot tests.
 Never run: the net healing a real lockout; a power cycle instead of `systemctl
 reboot`; the net firing while a boot rollback runs; `try` through sudo over a
 real SSH connection (only in the namespace).
 
 ## Next
 
-1. The cleanup (`docs/phases/phase-3.md` -> The cleanup after 3b), then the
-   crash test, also with `CRASH_TO=1` and `CRASH_MAXCOPY`.
+1. The maintainer reads the faults' repairs and the cleanup; then `test/remote.sh all`
+   and the crash test, also with `CRASH_TO=1` and `CRASH_MAXCOPY`.
 2. The freeze, and the full code and security review in a fresh session.
 3. The final runs: the matrix and the short crash test, the release binary
    without test hooks, the lockout scripts (agreed time), the manual reboot
@@ -116,10 +126,12 @@ real SSH connection (only in the namespace).
 
 A new finding is fixed only if it overwrites somebody's data, loses an original
 without saying so, stops the automatic rollback, or silently leaves the host
-worse than before 3b's last steps; anything else goes to Known gaps.
+worse than before 3b's last steps; anything else goes to Known gaps. What the
+cleanup left for after v0.2.0: `docs/later.md`.
 
 ## Questions
 
+- Whether the debug build's abort (Does not work) is repaired before the freeze.
 - Whether an unsaved original's hash is recorded at capture (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.
 
