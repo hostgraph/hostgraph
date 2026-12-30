@@ -5842,6 +5842,47 @@ checks) on all four, 61 passed on each, leak checks clean.
 
 ## Known gaps
 
+- **A rollback whose end cannot be written to its `meta.json`** removes its marker
+  all the same: exit 0, and `list` calls it crashed. What it did stands.
+- **`rollback.sh` leaves a wrong directory time** after `rm d/f; mv d e; rmdir e`:
+  exit 4, the time of `d` is that of the rollback. The binary puts it back.
+- **Wrong words, right deeds** (exit codes as they should be): `show` lists a rename
+  that failed as a change, says "not saved" of a file that the rollback restores, and
+  "same lines" of a file whose lines changed places. A `max` clock reached during a
+  `loss` clock is announced with its own deadline; the earlier one holds.
+- **`finished` after a sync that failed**: a session's or a rollback's `final` events
+  whose last fdatasync failed are taken as on disk, exit 0 (read, not tried). A power
+  loss right after can cut the log then.
+- **A damaged snapshot** (units, kernel parameters, network: a wrong first line, cut
+  short) counts as one that was not taken: that part is not rolled back or judged from
+  the live state, exit 0 (read, not tried). One that cannot be read is refused, exit 2.
+- **`rollback.sh` and the binary differ** (read, not tried): a file it is to remove
+  and cannot read is "another one is there now (kept)", exit 0, where the binary has a
+  conflict, exit 3; a step that depends on a refused one is skipped, exit 4, also when
+  the file is already as before, where the binary says done; its `--dry-run` after a
+  reboot names stops and starts that the run then leaves out (exit 0, as the run); an
+  unattended dry run that leaves the packages prints a conflict without a reason.
+- **After a rollback by the backstop the login's socket keeps our keepalive values**
+  until it closes (30 s, 10 s, 127 probes); exit 0. The watcher, `confirm` and the
+  shell's exit put them back.
+- **`supervisor_killed` in a rollback's `meta.json` is missing** when the run that
+  killed the supervisor was cut off and a second one ended the rollback; exit 0, the
+  session is judged the same.
+- **The second between two watchers** (systemd starts a new one 1 s after a failure):
+  the backstop's timer firing right then says that the watcher does not start, exit 1,
+  `hostgraph-try.service` stays `failed` until its next run (30 s); the new watcher
+  goes on. A line typed in that second does not cancel a `loss` clock; the next does.
+- **A service that names several files in lines of the same kind** (`EnvironmentFile=`
+  twice, two `ExecStartPre=`): only the last line is looked at, so it is not restarted
+  for a file named on an earlier one, exit 0, not named.
+- **A debug build aborts when a session gives an `O_TMPFILE` file its name through
+  the descriptor** (`linkat` with `AT_EMPTY_PATH`): `Call.link` frees the pending
+  create's path after it cleared the record that holds it. Exit 134, the session's
+  calls fail with ENOSYS from then on. A release build (ReleaseSafe) leaves the old
+  bytes there and passes `rb-ops` and `rb-script`, which do this; correct by luck.
+- **`daemon-reload` in a rollback that restored a file in `/etc`** (three each): 289,
+  290, 311 ms on 7.0; 235, 240, 280 on 6.8; 262, 264, 274 on 5.15; 253, 283, 285 on 6.12.
+
 - **A full disk: a session's originals over 1 MiB have no share of the reserve**,
   nor has a rollback's own copy (`docs/rollback.md` -> The reserve): an original
   that does not fit is `uncaptured`, the session's change goes on, the rollback
