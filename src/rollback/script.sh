@@ -1399,7 +1399,7 @@ trusted() {
 	case $_tr_v in
 	done | conflict) V=$_tr_v; return 0 ;;
 	ready) V=ready ;;
-	forced) V=conflict ;; # act_* treat a forced step as the conflict it is
+	forced) V=conflict ;;
 	*) return 1 ;;
 	esac
 	same_as "$P" "$PST" || return 1
@@ -2682,7 +2682,7 @@ act_restore() {
 		[ "$SHA" = "$OSHA" ] || _ar_cd=1
 	fi
 	_ar_fo=0
-	[ "$V" = conflict ] && ! holds "$O" && _ar_fo=1
+	[ "$V" = forced ] && ! holds "$O" && _ar_fo=1
 	if [ $_ar_cd = 0 ] && [ $_ar_fo = 0 ]; then
 		flush
 		clear_ia "$P"
