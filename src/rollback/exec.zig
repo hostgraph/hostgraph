@@ -792,25 +792,6 @@ pub const Run = struct {
         };
     }
 
-    /// The objects a step compares with what the session left (vsFinal):
-    /// what a restore overwrites, what a replace or move displaces, a file
-    /// a remove takes away.
-    pub fn compared(r: *const Run) ![]bool {
-        const out = try r.a.alloc(bool, r.m.objs.items.len);
-        @memset(out, false);
-        for (r.p.steps) |s| switch (s.kind) {
-            .restore => out[s.obj] = true,
-            .replace, .move => if (s.displaces) |x| {
-                out[x] = true;
-            },
-            .remove => if (!std.mem.eql(u8, r.m.obj(s.obj).kind, "dir")) {
-                out[s.obj] = true;
-            },
-            else => {},
-        };
-        return out;
-    }
-
     /// Lines for the directories with a `final` event that have none yet:
     /// do their times go back (unchanged since that event)? Before the
     /// first change, for all of them at once: from then on the rollback's
@@ -1109,14 +1090,14 @@ pub const Run = struct {
         if (r.blocked.len > 0) if (r.blocked[i]) |why| return conflict(why, false);
         // Configuration in /run after a reboot: the boot rebuilt /run, the
         // session's changes there are gone (docs/path-classes.md).
-        if (r.boot_changed and isRunConfig(r.p.steps[i])) return .{ .done = "the reboot since the session discarded its changes in /run" };
+        if (r.boot_changed and r.p.steps[i].touches(.run_config)) return .{ .done = "the reboot since the session discarded its changes in /run" };
         const v = try r.evaluateStep(i);
         if (v == .conflict) {
             if (r.sameContent(i)) |why| return .{ .done = why };
             // The package database changed after the session: overwriting
             // it would corrupt it for that change (docs/rollback.md ->
             // Packages).
-            if (isDpkgDb(r.p.steps[i])) return conflict(v.conflict.why, false);
+            if (r.p.steps[i].touches(.dpkg_db)) return conflict(v.conflict.why, false);
         }
         // What differs now is somebody's later change (times and flags
         // follow the steps this run does).
@@ -1172,20 +1153,8 @@ pub const Run = struct {
         return "the original's content and metadata are there (written again after the session or after the rollback put it back); its times are left as they are";
     }
 
-    fn isRunConfig(s: Step) bool {
-        if (pathclass.classify(s.path) == .run_config) return true;
-        if (s.from) |f| if (pathclass.classify(f) == .run_config) return true;
-        return false;
-    }
-
-    fn isDpkgDb(s: Step) bool {
-        if (pathclass.classify(s.path) == .dpkg_db) return true;
-        if (s.from) |f| if (pathclass.classify(f) == .dpkg_db) return true;
-        return false;
-    }
-
     pub fn isPackageStep(r: *const Run, s: Step) bool {
-        if (isDpkgDb(s)) return true;
+        if (s.touches(.dpkg_db)) return true;
         if (r.pkg_paths.contains(s.path)) return true;
         if (s.from) |f| if (r.pkg_paths.contains(f)) return true;
         return false;
@@ -1520,7 +1489,7 @@ pub const Run = struct {
         // whatever the mode: its files restored without the database (or
         // the other way round) would not match.
         var db: ?usize = null;
-        for (r.p.steps, 0..) |s, i| if (r.status[i].tag == .conflict and isDpkgDb(s)) {
+        for (r.p.steps, 0..) |s, i| if (r.status[i].tag == .conflict and s.touches(.dpkg_db)) {
             db = i;
             break;
         };
@@ -2910,7 +2879,7 @@ pub const Run = struct {
         @memset(check_content, false);
         for (r.p.steps, r.status) |s, st| {
             // run-config after a reboot: not put back, not checked.
-            const good = (st.tag == .ran or st.tag == .done or st.tag == .forced) and !(r.boot_changed and isRunConfig(s));
+            const good = (st.tag == .ran or st.tag == .done or st.tag == .forced) and !(r.boot_changed and s.touches(.run_config));
             inline for (.{ "obj", "other" }) |f| {
                 const x: ?u32 = @field(s, f);
                 if (x) |o| {
@@ -2956,7 +2925,7 @@ pub const Run = struct {
         // Directory times put back (or found as the original already).
         for (r.p.steps, r.status) |s, st| {
             if (s.kind != .times) continue;
-            if (r.boot_changed and isRunConfig(s)) continue;
+            if (r.boot_changed and s.touches(.run_config)) continue;
             if (!(st.tag == .ran or st.tag == .forced or (st.tag == .done and st.why.len == 0))) continue;
             const want = r.m.obj(s.obj).origTimes() orelse continue;
             const l = (r.timesDir(s) catch {
@@ -2971,7 +2940,7 @@ pub const Run = struct {
         // itself may hold an original again, e.g. a directory moved back).
         for (r.p.steps, r.status) |s, st| {
             if (s.kind != .remove and s.kind != .unlink) continue;
-            if (r.boot_changed and isRunConfig(s)) continue;
+            if (r.boot_changed and s.touches(.run_config)) continue;
             if (st.tag != .ran and st.tag != .done and st.tag != .forced) continue;
             const l = r.look(s.path, false) catch |e| {
                 // (A symlink on the way: the session's name is gone.)
@@ -3214,18 +3183,7 @@ pub const Log = struct {
         var e = event.Event{ .step = 0, .pid = l.pid, .chain = &.{}, .op = .unlink, .path = path };
         try l.touch(path);
         e.parent_before = try l.parentTimes(path);
-        var unc: ?[]const u8 = null;
-        try l.capture(path, &e.before, &e.id, &unc);
-        if (unc) |why| {
-            var u = e;
-            u.op = .uncaptured;
-            u.for_op = .unlink;
-            u.reason = why;
-            u.parent_before = null;
-            try l.emit(u, true);
-            e.before = null;
-            e.prior = l.w.next_seq - 1;
-        }
+        try l.original(&e);
         try l.emit(e, true);
     }
 
@@ -3305,23 +3263,23 @@ pub const Log = struct {
             .create, .mkdir, .symlink, .link, .unlink, .rmdir => e.parent_before = try l.parentTimes(path),
             else => {},
         }
-        if (o.capture) {
-            var unc: ?[]const u8 = null;
-            try l.capture(path, &e.before, &e.id, &unc);
-            if (unc) |why| {
-                var u = l.base(.uncaptured, path, i, s);
-                u.for_op = op;
-                u.reason = why;
-                u.id = e.id;
-                u.before = e.before;
-                try l.emit(u, true);
-                e.before = null;
-                e.prior = l.w.next_seq - 1;
-            }
-        }
+        if (o.capture) try l.original(&e);
         // Creates of new names only leave leftovers if lost; the rest is
         // write-ahead (invariant 1).
         try l.emit(e, !(op == .create or op == .mkdir or op == .symlink or op == .link));
+    }
+
+    /// What is at the path of `e` now, as its original; without a copy of
+    /// it, an `uncaptured` event comes first.
+    fn original(l: *Log, e: *event.Event) Error!void {
+        var unc: ?[]const u8 = null;
+        try l.capture(e.path.?, &e.before, &e.id, &unc);
+        var u = event.Event{ .step = e.step, .pid = e.pid, .chain = e.chain, .op = .uncaptured, .path = e.path, .for_op = e.op, .reason = unc orelse return, .id = e.id, .before = e.before };
+        u.rb_step = e.rb_step;
+        u.rb_of = e.rb_of;
+        try l.emit(u, true);
+        e.before = null;
+        e.prior = l.w.next_seq - 1;
     }
 
     pub fn rename(l: *Log, i: usize, s: Step, from: []const u8, to: []const u8, exchange: bool) Error!void {
@@ -3380,18 +3338,7 @@ pub const Log = struct {
     pub fn flags(l: *Log, i: usize, s: Step, path: []const u8, old: u32, new: u32) Error!void {
         var e = l.base(.setattr, path, i, s);
         try l.touch(path);
-        var unc: ?[]const u8 = null;
-        try l.capture(path, &e.before, &e.id, &unc);
-        if (unc) |why| {
-            var u = l.base(.uncaptured, path, i, s);
-            u.for_op = .setattr;
-            u.reason = why;
-            u.id = e.id;
-            u.before = e.before;
-            try l.emit(u, true);
-            e.before = null;
-            e.prior = l.w.next_seq - 1;
-        }
+        try l.original(&e);
         e.flags_before = old;
         e.flags_new = new;
         try l.emit(e, true);

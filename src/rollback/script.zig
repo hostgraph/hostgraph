@@ -324,7 +324,7 @@ const Gen = struct {
     fn packages(g: *Gen) !void {
         var db: std.ArrayList(u8) = .empty;
         for (g.p.steps, 0..) |s, i| {
-            const on_db = pathclass.classify(s.path) == .dpkg_db or (if (s.from) |f| pathclass.classify(f) == .dpkg_db else false);
+            const on_db = s.touches(.dpkg_db);
             if (!on_db) continue;
             if (db.items.len > 0) try db.append(g.a, ' ');
             try db.print(g.a, "{d}", .{i});
@@ -341,7 +341,7 @@ const Gen = struct {
         var last: std.ArrayList(u8) = .empty;
         for (g.p.steps, 0..) |s, i| {
             if (s.data != .no) try last.print(g.a, " {d}{s}", .{ i, if (s.data == .last) "l" else "n" });
-            const on_db = pathclass.classify(s.path) == .dpkg_db or (if (s.from) |f| pathclass.classify(f) == .dpkg_db else false);
+            const on_db = s.touches(.dpkg_db);
             const owned = if (g.o.pkg_paths) |pp| pp.contains(s.path) or (if (s.from) |f| pp.contains(f) else false) else false;
             if (on_db or owned) {
                 if (pkgs.items.len > 0) try pkgs.append(g.a, ' ');
@@ -445,7 +445,7 @@ const Gen = struct {
     fn units(g: *Gen) !void {
         var rc: std.ArrayList(u8) = .empty;
         for (g.p.steps, 0..) |s, i| {
-            const on = pathclass.classify(s.path) == .run_config or (if (s.from) |f| pathclass.classify(f) == .run_config else false);
+            const on = s.touches(.run_config);
             if (!on) continue;
             if (rc.items.len > 0) try rc.append(g.a, ' ');
             try rc.print(g.a, "{d}", .{i});
@@ -646,7 +646,7 @@ const Gen = struct {
         // compared), and those of them whose `final` event counts a change
         // after its last event on them as the session's, for a session that
         // left processes.
-        const cmp = try g.compared();
+        const cmp = try g.p.compared(g.a, m);
         var cs: std.ArrayList(u8) = .empty;
         var ls: std.ArrayList(u8) = .empty;
         const own = try endstate.ownLast(g.a, m);
@@ -888,20 +888,19 @@ const Gen = struct {
             try g.next();
             // JRL: every path the checks of step N look up.
             var set: std.AutoArrayHashMapUnmanaged(usize, void) = .empty;
-            var seen: std.StringHashMapUnmanaged(usize) = .empty;
-            try x.closure(s.path, n, &set, &seen);
-            if (s.from) |f| try x.closure(f, n, &set, &seen);
-            if (std.fs.path.dirname(s.path)) |d| try x.closure(d, n, &set, &seen);
-            if (s.kind == .exchange) try x.closure(try xchgTemp(g.t, s.path, n), n, &set, &seen);
+            var seen: [2]std.StringHashMapUnmanaged(usize) = @splat(.empty);
+            try x.closure(s.path, n, &set, &seen, false);
+            if (s.from) |f| try x.closure(f, n, &set, &seen, false);
+            if (std.fs.path.dirname(s.path)) |d| try x.closure(d, n, &set, &seen, false);
+            if (s.kind == .exchange) try x.closure(try xchgTemp(g.t, s.path, n), n, &set, &seen, false);
             const later: ?usize = if (last_mv.get(s.obj)) |j| (if (j > n) j else null) else null;
-            if (later) |j| try x.closure(steps[j].path, n, &set, &seen);
+            if (later) |j| try x.closure(steps[j].path, n, &set, &seen, false);
             for ([2]?u32{ s.obj, s.other }) |oo| if (oo) |o| {
-                if (o < g.p.start.len) if (g.p.start[o]) |sp| try x.closure(sp, n, &set, &seen);
-                for (try g.startAncestors(o)) |o2| try x.closure(g.p.start[o2].?, n, &set, &seen);
+                if (o < g.p.start.len) if (g.p.start[o]) |sp| try x.closure(sp, n, &set, &seen, false);
+                for (try g.startAncestors(o)) |o2| try x.closure(g.p.start[o2].?, n, &set, &seen, false);
             };
             // Entries of P, whatever their names (foreign_entry).
-            var seen_b: std.StringHashMapUnmanaged(usize) = .empty;
-            try x.closureBeneath(s.path, n, &set, &seen, &seen_b);
+            try x.closure(s.path, n, &set, &seen, true);
             const rl = set.keys();
             std.mem.sort(usize, rl, {}, std.sort.desc(usize));
             try g.print("i_{d}() {{ JRL='", .{n});
@@ -1056,23 +1055,6 @@ const Gen = struct {
             try g.next();
             try g.object(@intCast(i), ia_orig[i], ia_end[i], paths[i]);
         }
-    }
-
-    /// exec.Run.compared.
-    fn compared(g: *Gen) ![]bool {
-        const out = try g.a.alloc(bool, g.m.objs.items.len);
-        @memset(out, false);
-        for (g.p.steps) |s| switch (s.kind) {
-            .restore => out[s.obj] = true,
-            .replace, .move => if (s.displaces) |x| {
-                out[x] = true;
-            },
-            .remove => if (!std.mem.eql(u8, g.m.obj(s.obj).kind, "dir")) {
-                out[s.obj] = true;
-            },
-            else => {},
-        };
-        return out;
     }
 
     /// The identity of object `ob` of `m`: IINO IMNT IBT IGEN.
@@ -1328,79 +1310,32 @@ const Index = struct {
         return out.items;
     }
 
-    /// Every step before n whose overlay can change a path strictly
-    /// beneath `dir` (names known only when the script runs): the steps
-    /// on paths beneath it, and through the renames of `dir` or an
-    /// ancestor, those beneath where it came from.
-    fn closureBeneath(x: *Index, dir: []const u8, n: usize, set: *std.AutoArrayHashMapUnmanaged(usize, void), seen: *std.StringHashMapUnmanaged(usize), seen_b: *std.StringHashMapUnmanaged(usize)) !void {
-        const e = try seen_b.getOrPut(x.a, dir);
-        if (e.found_existing and e.value_ptr.* >= n) return;
-        e.value_ptr.* = n;
-        for (x.beneath(dir)) |j| if (j < n) {
-            try x.closure(x.steps[j].path, n, set, seen);
-            if (x.steps[j].from) |f| try x.closure(f, n, set, seen);
-        };
-        var d: ?[]const u8 = dir;
-        while (d) |anc| : (d = std.fs.path.dirname(anc)) {
-            for (x.at(anc)) |j| {
-                if (j >= n) break;
-                try set.put(x.a, j, {});
-                const s = x.steps[j];
-                switch (s.kind) {
-                    .move => if (atOrBeneath(dir, s.path)) {
-                        try x.closureBeneath(try std.fmt.allocPrint(x.a, "{s}{s}", .{ s.from.?, dir[s.path.len..] }), j, set, seen, seen_b);
-                    },
-                    .exchange => {
-                        const t = try xchgTemp(x.a, s.path, j);
-                        if (atOrBeneath(dir, s.path)) {
-                            const rest = dir[s.path.len..];
-                            try x.closureBeneath(try std.fmt.allocPrint(x.a, "{s}{s}", .{ s.from.?, rest }), j, set, seen, seen_b);
-                            try x.closureBeneath(try std.fmt.allocPrint(x.a, "{s}{s}", .{ t, rest }), j, set, seen, seen_b);
-                        }
-                        if (atOrBeneath(dir, s.from.?)) {
-                            const rest = dir[s.from.?.len..];
-                            try x.closureBeneath(try std.fmt.allocPrint(x.a, "{s}{s}", .{ s.path, rest }), j, set, seen, seen_b);
-                            try x.closureBeneath(try std.fmt.allocPrint(x.a, "{s}{s}", .{ t, rest }), j, set, seen, seen_b);
-                        }
-                    },
-                    else => {},
-                }
-            }
-        }
-    }
-
     /// Every step before n whose overlay can change `path`, following the
     /// renames back (a move's destination resolves to its source, an
-    /// exchange's sides to each other or the temp name), into `set`.
-    /// `seen` skips a path already explored with at least that bound.
-    fn closure(x: *Index, path: []const u8, n: usize, set: *std.AutoArrayHashMapUnmanaged(usize, void), seen: *std.StringHashMapUnmanaged(usize)) !void {
-        const e = try seen.getOrPut(x.a, path);
+    /// exchange's sides to each other or the temp name), into `set`; with
+    /// `below`, those that can change a path strictly beneath it (names
+    /// known only when the script runs). `seen` (by `below`) skips a path
+    /// already explored with at least that bound.
+    fn closure(x: *Index, path: []const u8, n: usize, set: *std.AutoArrayHashMapUnmanaged(usize, void), seen: *[2]std.StringHashMapUnmanaged(usize), below: bool) !void {
+        const e = try seen[@intFromBool(below)].getOrPut(x.a, path);
         if (e.found_existing and e.value_ptr.* >= n) return;
         e.value_ptr.* = n;
+        if (below) for (x.beneath(path)) |j| if (j < n) {
+            try x.closure(x.steps[j].path, n, set, seen, false);
+            if (x.steps[j].from) |f| try x.closure(f, n, set, seen, false);
+        };
         var d: ?[]const u8 = path;
         while (d) |anc| : (d = std.fs.path.dirname(anc)) {
             for (x.at(anc)) |j| {
                 if (j >= n) break;
                 try set.put(x.a, j, {});
                 const s = x.steps[j];
-                switch (s.kind) {
-                    .move => if (atOrBeneath(path, s.path)) {
-                        try x.closure(try std.fmt.allocPrint(x.a, "{s}{s}", .{ s.from.?, path[s.path.len..] }), j, set, seen);
-                    },
-                    .exchange => {
-                        const t = try xchgTemp(x.a, s.path, j);
-                        if (atOrBeneath(path, s.path)) {
-                            const rest = path[s.path.len..];
-                            try x.closure(try std.fmt.allocPrint(x.a, "{s}{s}", .{ s.from.?, rest }), j, set, seen);
-                            try x.closure(try std.fmt.allocPrint(x.a, "{s}{s}", .{ t, rest }), j, set, seen);
-                        }
-                        if (atOrBeneath(path, s.from.?)) {
-                            const rest = path[s.from.?.len..];
-                            try x.closure(try std.fmt.allocPrint(x.a, "{s}{s}", .{ s.path, rest }), j, set, seen);
-                            try x.closure(try std.fmt.allocPrint(x.a, "{s}{s}", .{ t, rest }), j, set, seen);
-                        }
-                    },
-                    else => {},
+                if (s.kind != .move and s.kind != .exchange) continue;
+                const t = if (s.kind == .exchange) try xchgTemp(x.a, s.path, j) else "";
+                for ([2][2][]const u8{ .{ s.path, s.from.? }, .{ s.from.?, s.path } }, 0..) |side, k| {
+                    if (k == 1 and s.kind == .move or !atOrBeneath(path, side[0])) continue;
+                    for ([2][]const u8{ side[1], t }) |was| if (was.len > 0)
+                        try x.closure(try std.mem.concat(x.a, u8, &.{ was, path[side[0].len..] }), j, set, seen, below);
                 }
             }
         }

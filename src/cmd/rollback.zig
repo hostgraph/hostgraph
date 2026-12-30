@@ -895,7 +895,7 @@ const EndJudge = struct {
         const r = j.r;
         const m = r.m;
         var o: std.ArrayList(u8) = .empty;
-        const cmp = try r.compared();
+        const cmp = try r.p.compared(a, m);
         var judged: usize = 0;
         var changed: usize = 0;
         var missing: usize = 0;
@@ -2165,7 +2165,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     if (ej.stop_failed) lo = null;
     // Unattended, dpkg or apt running outside the session: the package
     // part is left (D17), not a refusal.
-    if (o.unattended != null and (pk != null or touchesDpkgDb(p))) r.pkg_busy = dpkgBusy(a, id);
+    if (o.unattended != null and (pk != null or p.touches(.dpkg_db))) r.pkg_busy = dpkgBusy(a, id);
     r.finished = loggedSteps(a, p.steps.len, earlier_ev, if (o.boot == .none) .finished else .finished_boot) catch &.{};
     r.wrote = loggedSteps(a, p.steps.len, earlier_ev, .wrote) catch &.{};
     seen.fill = false;
@@ -2286,7 +2286,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         // or apt running.
         const open = openSessions(a, o.state_dir, ids, id, false);
         if (open.len > 0 and o.unattended == null) return refuse("sessions are running; end them before a rollback (nothing was stopped):{s}", .{open});
-        if ((pk != null or touchesDpkgDb(p)) and o.unattended == null) switch (pkgrb.lock()) {
+        if ((pk != null or p.touches(.dpkg_db)) and o.unattended == null) switch (pkgrb.lock()) {
             .ok => |lk| {
                 var l2 = lk;
                 l2.deinit();
@@ -2644,14 +2644,6 @@ fn unitsJson(a: std.mem.Allocator, up: *const unitsrb.Prep) ?[]const u8 {
 fn base(a: std.mem.Allocator, m: *const model.Model) []const u8 {
     const c = script.checkpointOf(m) orelse return "before the session";
     return std.fmt.allocPrint(a, "at checkpoint {d}", .{c.n}) catch "at the checkpoint";
-}
-
-fn touchesDpkgDb(p: planmod.Plan) bool {
-    for (p.steps) |s| {
-        if (pathclass.classify(s.path) == .dpkg_db) return true;
-        if (s.from) |f| if (pathclass.classify(f) == .dpkg_db) return true;
-    }
-    return false;
 }
 
 /// After the file steps of a package rollback: name the package files
@@ -3389,7 +3381,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     // until the end, as apt holds them).
     var locks: ?pkgrb.Locks = null;
     defer if (locks) |*l| l.deinit();
-    if ((pk != null or touchesDpkgDb(p)) and r.pkg_busy == null) switch (pkgrb.lock()) {
+    if ((pk != null or p.touches(.dpkg_db)) and r.pkg_busy == null) switch (pkgrb.lock()) {
         .ok => |l| locks = l,
         // Unattended: dpkg started since the check: the package part is
         // left (D17); the plan is checked again without it.

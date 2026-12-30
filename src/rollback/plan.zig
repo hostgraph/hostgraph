@@ -91,6 +91,11 @@ pub const Kind = enum {
 };
 
 pub const Step = struct {
+    /// Is one of its two paths of class `c`?
+    pub fn touches(s: Step, c: pathclass.Class) bool {
+        return pathclass.classify(s.path) == c or (if (s.from) |f| pathclass.classify(f) == c else false);
+    }
+
     kind: Kind,
     /// Where the step acts: the path restored, recreated, replaced or
     /// removed; a move's destination; one side of an exchange.
@@ -243,6 +248,30 @@ pub const Plan = struct {
     ext: []const Ext = &.{},
     /// A change of the session stays, its original not saved (exit 4).
     stays: bool = false,
+
+    pub fn touches(p: Plan, c: pathclass.Class) bool {
+        for (p.steps) |s| if (s.touches(c)) return true;
+        return false;
+    }
+
+    /// The objects a step compares with what the session left (vsFinal):
+    /// what a restore overwrites, what a replace or move displaces, a file
+    /// a remove takes away.
+    pub fn compared(p: Plan, a: std.mem.Allocator, m: *const Model) ![]bool {
+        const out = try a.alloc(bool, m.objs.items.len);
+        @memset(out, false);
+        for (p.steps) |s| switch (s.kind) {
+            .restore => out[s.obj] = true,
+            .replace, .move => if (s.displaces) |x| {
+                out[x] = true;
+            },
+            .remove => if (!std.mem.eql(u8, m.obj(s.obj).kind, "dir")) {
+                out[s.obj] = true;
+            },
+            else => {},
+        };
+        return out;
+    }
 };
 
 pub const Options = struct {
