@@ -115,8 +115,7 @@ const Reducer = struct {
                 .flag, .unflag => if (!done) {
                     x.content_open[s.obj] = true;
                 },
-                .move => try x.put(s.of, s.obj, done),
-                .exchange => try x.put(s.of, s.obj, done),
+                .move, .exchange => try x.put(s.of, s.obj, done),
                 .remove => {
                     x.gone[s.obj] = true;
                     if (!done) x.gone_open[s.obj] = true;
@@ -171,8 +170,7 @@ const Reducer = struct {
         if (e.op == .uncaptured or e.op == .held) return if (if (pre) x.changed(o) else x.stays(o)) all else .none;
         switch (e.eff) {
             .create, .mkdir, .symlink => return if (x.stays(o)) all else .none,
-            .link => return if (if (pre) x.open(e.seq, o) else x.stays(o)) all else .none,
-            .unlink, .rmdir => return if (if (pre) x.open(e.seq, o) else x.stays(o)) all else .none,
+            .link, .unlink, .rmdir => return if (if (pre) x.open(e.seq, o) else x.stays(o)) all else .none,
             .utimes, .write, .truncate, .chmod, .chown, .setxattr, .setattr => {
                 if (!pre) return if (x.stays(o)) all else .none;
                 // A directory's times alone: `times` lines.
@@ -255,8 +253,7 @@ const Reducer = struct {
         const p = e.path orelse return;
         if (e.op == .uncaptured or e.op == .held) return;
         switch (e.eff) {
-            .create, .mkdir, .symlink, .unlink, .rmdir => try x.clear(p),
-            .link => try x.clear(p),
+            .create, .mkdir, .symlink, .unlink, .rmdir, .link => try x.clear(p),
             .rename => {
                 const to = e.to orelse return;
                 const real = part == .all or part == .mover;
@@ -413,7 +410,7 @@ const Reducer = struct {
                 if (std.mem.indexOf(u8, line, "\"op\":\"final\"") == null) continue;
                 const v = J.parse(a, line) catch continue;
                 const p = Value.str(v.get("path")) orelse continue;
-                try x.finalLine(out, Value.str(v.get("rb")) orelse rid, try x.endName(p), v.get("id"), v.get("state") orelse .null);
+                try x.finalLine(out, Value.str(v.get("rb")) orelse rid, try x.now(p), v.get("id"), v.get("state") orelse .null);
             }
         }
         var not_back: std.StringHashMapUnmanaged(void) = .empty;
@@ -482,11 +479,6 @@ const Reducer = struct {
         const nlink = if (ob.original) |b| Value.int(b.get("nlink")) orelse 1 else 1;
         g.value_ptr.* = if (x.named[o] or made < nlink) ob.id.? else first;
         return g.value_ptr.*;
-    }
-
-    /// A name before R's done moves (of the namespace R started from): now.
-    fn endName(x: *Reducer, p: []const u8) ![]const u8 {
-        return x.now(p);
     }
 
     fn finalLine(x: *Reducer, out: *std.ArrayList(u8), rid: []const u8, path: []const u8, id: ?Value, state: Value) !void {

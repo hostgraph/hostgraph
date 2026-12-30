@@ -8,17 +8,18 @@
 
 const std = @import("std");
 
+/// In the order in which `show` lists them.
 pub const Class = enum {
     system,
-    dpkg_db,
-    log,
-    runtime,
     /// Configuration in /run (`systemctl --runtime`, generated units):
     /// restored only while the host has not rebooted since the session.
     run_config,
+    app_data,
+    dpkg_db,
+    log,
+    runtime,
     shell_history,
     cache,
-    app_data,
     /// Hostgraph's own fixed directory, `/var/lib/hostgraph` (spike 1d,
     /// invariant 10): guarded at capture, never restored, record-only,
     /// whatever `--state-dir` is.
@@ -505,15 +506,15 @@ pub fn accessMatches(x: Access, p: []const u8) bool {
     }
 }
 
-/// The access unit a path in a unit directory belongs to, if any.
-fn accessUnitPath(p: []const u8) bool {
+/// Is `p` the file, a drop-in or a link of one of `units` in a unit directory?
+fn unitPath(p: []const u8, units: []const []const u8) bool {
     for (unit_dirs) |d| {
         if (!under(p, d) or p.len == d.len) continue;
         var it = std.mem.splitScalar(u8, p[d.len + 1 ..], '/');
         const first = it.next() orelse return false;
         const second = it.next();
         if (second != null and it.next() != null) return false;
-        for (access_units) |u| {
+        for (units) |u| {
             if (second == null) {
                 if (std.mem.eql(u8, first, u)) return true;
             } else {
@@ -532,9 +533,9 @@ fn accessUnitPath(p: []const u8) bool {
 /// Whether `p` is an access object (D17).
 pub fn isAccess(p: []const u8) bool {
     if (isTestSshd(p)) return true;
-    if (test_ssh) |t| if (testUnitPath(p, t)) return true;
+    if (test_ssh) |t| if (unitPath(p, &.{ t.socket, t.service })) return true;
     for (access_table) |x| if (accessMatches(x, p)) return true;
-    return accessUnitPath(p);
+    return unitPath(p, &access_units);
 }
 
 /// Whether the path itself says what the file is: then it is no copy of
@@ -581,23 +582,6 @@ fn isTestSshd(p: []const u8) bool {
     const c = test_sshd_config orelse return false;
     if (std.mem.eql(u8, p, c)) return true;
     if (std.mem.startsWith(u8, p, c) and std.mem.startsWith(u8, p[c.len..], ".d/")) return true;
-    return false;
-}
-
-/// A test ssh unit's file, drop-in or link in a unit directory.
-fn testUnitPath(p: []const u8, t: TestSsh) bool {
-    for (unit_dirs) |d| {
-        if (!under(p, d) or p.len == d.len) continue;
-        var it = std.mem.splitScalar(u8, p[d.len + 1 ..], '/');
-        const first = it.next() orelse return false;
-        const second = it.next();
-        if (second != null and it.next() != null) return false;
-        for ([_][]const u8{ t.socket, t.service }) |u| {
-            if (second == null and std.mem.eql(u8, first, u)) return true;
-            if (second != null and first.len == u.len + 2 and std.mem.startsWith(u8, first, u) and std.mem.endsWith(u8, first, ".d")) return true;
-            if (second != null and std.mem.eql(u8, second.?, u)) return true;
-        }
-    }
     return false;
 }
 

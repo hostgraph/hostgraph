@@ -612,13 +612,8 @@ fn classTag(class: pathclass.Class) []const u8 {
     return switch (class) {
         .system => "",
         .app_data => " [app-data: never restored]",
-        .dpkg_db => " [dpkg-db]",
-        .log => " [log]",
-        .runtime => " [runtime]",
-        .run_config => " [run-config]",
-        .shell_history => " [shell-history]",
-        .cache => " [cache]",
         .hostgraph => " [hostgraph: never restored]",
+        inline else => |c| " [" ++ comptime c.name() ++ "]",
     };
 }
 
@@ -868,18 +863,6 @@ fn stepCounts(m: *const Model, a: std.mem.Allocator) !usize {
     return n;
 }
 
-const class_order = [_]pathclass.Class{ .system, .run_config, .app_data, .dpkg_db, .log, .runtime, .shell_history, .cache, .hostgraph };
-
-comptime {
-    // `show` lists classes in this order: a class missing here would be
-    // left out of its output.
-    const info = @typeInfo(pathclass.Class).@"enum";
-    for (info.field_names, info.field_values) |n, v| {
-        if (std.mem.findScalar(pathclass.Class, &class_order, @enumFromInt(v)) == null)
-            @compileError("class_order lacks " ++ n);
-    }
-}
-
 /// What the summary says that is not in the log's changes (cmd/view.zig).
 pub const More = struct {
     units: []const []const u8 = &.{},
@@ -941,7 +924,7 @@ fn summaryPaths(out: *Out, m: *const Model, all: []const Change, shown: []const 
         }
     }.lt);
     var others: std.ArrayList([]const u8) = .empty;
-    for (class_order) |class| {
+    for (std.enums.values(pathclass.Class)) |class| {
         var dirs: std.StringArrayHashMapUnmanaged(usize) = .empty;
         var n: usize = 0;
         var new: usize = 0;
@@ -1008,7 +991,7 @@ pub fn show(gpa: std.mem.Allocator, m: *const Model, stat: []const u8, files: Fi
     if (shown.len == 0 and m.net.len == 0) try o.line(&.{if (all.len == 0) "no changes" else "no changes shown"});
     try sessionNetBlock(&o, m);
     var several = false;
-    for (class_order) |class| {
+    for (std.enums.values(pathclass.Class)) |class| {
         var members: std.ArrayList(Shown) = .empty;
         for (shown) |s| if (s.class == class) try members.append(a, s);
         if (members.items.len == 0) continue;
