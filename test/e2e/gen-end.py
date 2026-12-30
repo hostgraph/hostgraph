@@ -51,7 +51,15 @@ def uptime():
 
 def later_boot(boot_id, start):
     """preexec: a boot that began at uptime `start` (a time namespace,
-    another boot id)."""
+    another boot id, a journal that names the kernel's own boot as the one
+    before it, as laterboot.py)."""
+    real, fake = shutil.which("journalctl"), boot_id + ".journalctl"
+    if real and not os.path.exists(fake):
+        prev = open("/proc/sys/kernel/random/boot_id").read().strip().replace("-", "")
+        with open("%s.%d" % (fake, threading.get_ident()), "w") as f:
+            f.write("#!/bin/sh\n[ \"$1 $2\" = '-b -1' ] && printf '__CURSOR=x\\n_BOOT_ID=%s\\n\\n'\n" % prev)
+        os.chmod(f.name, 0o755)
+        os.rename(f.name, fake)
 
     def f():
         if LIBC.unshare(CLONE_NEWTIME | CLONE_NEWNS):
@@ -60,6 +68,8 @@ def later_boot(boot_id, start):
             o.write("boottime -%d 0" % start)
         LIBC.mount(b"none", b"/", None, MS_REC | MS_PRIVATE, None)
         if LIBC.mount(boot_id.encode(), b"/proc/sys/kernel/random/boot_id", None, MS_BIND, None):
+            os._exit(125)
+        if real and LIBC.mount(fake.encode(), os.path.realpath(real).encode(), None, MS_BIND, None):
             os._exit(125)
         # The offset holds for children only.
         pid = os.fork()
