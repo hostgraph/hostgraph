@@ -362,9 +362,7 @@ fn deadlineText(a: std.mem.Allocator, st: watch.State) []const u8 {
 fn stillRunning(a: std.mem.Allocator, txid: []const u8, root: i32, by: []const i32, chg_boot: u64) ?login.Proc {
     for (by) |pid| {
         if (pid == root) return null;
-        var cb: [4096]u8 = undefined;
-        const of = control.sessionOf(pid, &cb) orelse continue;
-        if (!std.mem.eql(u8, of, txid)) continue;
+        if (!control.inSession(pid, txid)) continue;
         var pb: [48]u8 = undefined;
         var sb: [1024]u8 = undefined;
         const st = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}), &sb) catch continue;
@@ -510,9 +508,7 @@ fn endProcs(a: std.mem.Allocator, txid: []const u8, root: i32, sid: i32) []const
         if (waited == 0 or waited >= END_KILL_MS) for (left) |p| {
             const fd = sys.pidfdOpen(@intCast(p.pid)) catch continue;
             defer sys.close(fd);
-            var b: [4096]u8 = undefined;
-            const of = control.sessionOf(@intCast(p.pid), &b) orelse continue;
-            if (!std.mem.eql(u8, of, txid)) continue;
+            if (!control.inSession(@intCast(p.pid), txid)) continue;
             sys.pidfdSendSignal(fd, if (waited == 0) sys.SIGTERM else sys.SIGKILL) catch {};
         };
         sleepMs(100);
@@ -575,17 +571,13 @@ fn systemctl(a: std.mem.Allocator, args: []const []const u8) u8 {
 /// Ends the session's root: SIGHUP, then SIGKILL after END_KILL_MS;
 /// waits for its `root_exit` record.
 fn endRoot(a: std.mem.Allocator, txdir: []const u8, txid: []const u8, root: i32) bool {
-    var b: [512]u8 = undefined;
     // Only a process of this session (pid reuse).
-    const of = control.sessionOf(root, &b) orelse return rootExited(a, txid, txdir, root);
-    if (!std.mem.eql(u8, of, txid)) return rootExited(a, txid, txdir, root);
+    if (!control.inSession(root, txid)) return rootExited(a, txid, txdir, root);
     sys.kill(root, sys.SIGHUP) catch {};
     var waited: u64 = 0;
     while (waited < END_KILL_MS + 5_000) : (waited += 100) {
         if (rootExited(a, txid, txdir, root)) return true;
-        if (waited == END_KILL_MS) {
-            if (control.sessionOf(root, &b)) |o2| if (std.mem.eql(u8, o2, txid)) sys.kill(root, sys.SIGKILL) catch {};
-        }
+        if (waited == END_KILL_MS and control.inSession(root, txid)) sys.kill(root, sys.SIGKILL) catch {};
         sleepMs(100);
     }
     return rootExited(a, txid, txdir, root);
@@ -596,8 +588,7 @@ fn endRoot(a: std.mem.Allocator, txdir: []const u8, txid: []const u8, root: i32)
 fn rootExited(a: std.mem.Allocator, txid: []const u8, txdir: []const u8, root: i32) bool {
     if (record.load(a, txdir).orNull()) |recs| return record.last(recs, .root_exit) != null;
     if (root <= 0) return false;
-    var b: [4096]u8 = undefined;
-    return !std.mem.eql(u8, control.sessionOf(root, &b) orelse "", txid);
+    return !control.inSession(root, txid);
 }
 
 pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {

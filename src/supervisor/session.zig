@@ -54,6 +54,7 @@ const shellrc = @import("shellrc.zig");
 const procs_mod = @import("procs.zig");
 const userinfo = @import("../userinfo.zig");
 const fsmap = @import("../tx/fsmap.zig");
+const leftovers_mod = @import("../rollback/leftovers.zig");
 const capmeta = @import("../capture/meta.zig");
 const arming = @import("../try/arming.zig");
 const tryarm = @import("../try/arm.zig");
@@ -992,12 +993,12 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
             // ended before this had made its changes before them.)
             var pids_arena = std.heap.ArenaAllocator.init(gpa);
             defer pids_arena.deinit();
-            const there = @import("../rollback/leftovers.zig").list(pids_arena.allocator(), tx.id);
+            const there = leftovers_mod.list(pids_arena.allocator(), tx.id);
             if (meta.systemd_before == null) if (snapshotUnits(gpa, &tx, &stats, "systemd-left.txt")) |why| noSnapAtL("unit", why);
             if (meta.sysctl_before == null) if (snapshotSysctl(gpa, &tx, &stats, "sysctl-left.txt")) |why| noSnapAtL("sysctl", why);
             if (meta.net_before) |b| if (b.err == null) if (snapshotNet(gpa, &tx, &stats, "left").err) |why| noSnapAtL("network", why);
             recordLeft(gpa, tx.id, &handler, @as(i64, snap.sec) * std.time.ns_per_s + snap.nsec, there);
-            listCgroupProcs(cg_path, gpa, &leftovers);
+            for (leftovers_mod.list(pids_arena.allocator(), tx.id)) |p| leftovers.append(gpa, p.pid) catch break;
             meta.leftover_pids = leftovers.items;
             var lb: [1024]u8 = undefined;
             var len: usize = 0;
@@ -1047,7 +1048,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     writer.flush();
     ended catch |e| {
         sys.stderrPrint("hostgraph: the session's end is not recorded: what it left at {s} is not on disk ({s}, errno {d}); a rollback judges it as a crashed one\n", .{ fsmap.not_on_disk, @errorName(e), sys.last_errno });
-        removeCgroup(cg_path);
+        removeCgroup(gpa, tx.id);
         return root_status;
     };
     if (leftover_reported) judgeLeft(gpa, tx.dir, opts.max_copy_size);
@@ -1126,7 +1127,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     }
     sys.close(evfd);
     sys.close(cgfd);
-    removeCgroup(cg_path);
+    removeCgroup(gpa, tx.id);
     return root_status;
 }
 
@@ -1175,11 +1176,11 @@ fn readPopulated(evfd: sys.fd_t) ?bool {
 /// holds open for writing, synced. Taken in the notification loop, so an
 /// open by one of them is answered before it or logged after it. Not
 /// logged (the handler says so): a rollback judges as without it.
-fn recordLeft(gpa: std.mem.Allocator, txid: []const u8, h: *capture.Handler, snap_ns: i64, there: []const @import("../rollback/leftovers.zig").Proc) void {
+fn recordLeft(gpa: std.mem.Allocator, txid: []const u8, h: *capture.Handler, snap_ns: i64, there: []const leftovers_mod.Proc) void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const w = @import("../rollback/leftovers.zig").walk(a, txid);
+    const w = leftovers_mod.walk(a, txid);
     const pids = a.alloc(i32, w.procs.len) catch return;
     const comms = a.alloc([]const u8, w.procs.len) catch return;
     for (w.procs, pids, comms) |p, *x, *c| {
@@ -1234,30 +1235,10 @@ fn judgeLeft(gpa: std.mem.Allocator, txdir: []const u8, max_copy: u64) void {
         sys.stderrPrint("hostgraph: cannot judge what was changed while the session's leftover processes ran ({s}, errno {d}); a rollback counts it as the session's\n", .{ @errorName(e), sys.last_errno });
 }
 
-fn listCgroupProcs(cg_path: []const u8, gpa: std.mem.Allocator, out: *std.ArrayList(i32)) void {
-    var pb: [160]u8 = undefined;
-    var b: [8192]u8 = undefined;
-    const s = sys.readFile(sys.bufPrintZ(&pb, "{s}/cgroup.procs", .{cg_path}), &b) catch return;
-    var it = std.mem.tokenizeScalar(u8, s, '\n');
-    while (it.next()) |l| {
-        const p = std.fmt.parseInt(i32, l, 10) catch continue;
-        out.append(gpa, p) catch return;
-    }
-}
-
-fn removeCgroup(path: [:0]const u8) void {
-    var tries: usize = 0;
-    while (tries < 50) : (tries += 1) {
-        sys.unlinkat(sys.AT_FDCWD, path, sys.AT_REMOVEDIR) catch {
-            if (sys.last_errno == sys.EBUSY) {
-                const ts = sys.timespec{ .sec = 0, .nsec = 20_000_000 };
-                _ = std.os.linux.syscall2(.nanosleep, @intFromPtr(&ts), 0);
-                continue;
-            }
-            sys.stderrPrint("hostgraph: cannot remove cgroup {s} (errno {d})\n", .{ path, sys.last_errno });
-        };
-        return;
-    }
+fn removeCgroup(gpa: std.mem.Allocator, txid: []const u8) void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    if (!leftovers_mod.remove(arena.allocator(), txid)) sys.stderrPrint("hostgraph: cannot remove the cgroup of {s} (errno {d})\n", .{ txid, sys.last_errno });
 }
 
 /// Session child. Runs between clone3 and execve; must not allocate and, once

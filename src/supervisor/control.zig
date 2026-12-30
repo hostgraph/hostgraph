@@ -52,7 +52,8 @@ pub fn parse(msg: []const u8) ?Request {
     return null;
 }
 
-/// Txid from the content of /proc/<pid>/cgroup (cgroup v2 line `0::<path>`).
+/// Txid from the content of /proc/<pid>/cgroup (cgroup v2 line `0::<path>`):
+/// the session's cgroup or one a process of it made beneath.
 pub fn txidFromCgroup(content: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, content, '\n');
     while (it.next()) |line| {
@@ -60,9 +61,8 @@ pub fn txidFromCgroup(content: []const u8) ?[]const u8 {
         const p = line[3..];
         const prefix = "/hostgraph/";
         if (!std.mem.startsWith(u8, p, prefix)) return null;
-        const id = p[prefix.len..];
-        if (id.len == 0 or std.mem.findScalar(u8, id, '/') != null) return null;
-        return id;
+        const id = std.mem.sliceTo(p[prefix.len..], '/');
+        return if (id.len == 0) null else id;
     }
     return null;
 }
@@ -73,6 +73,11 @@ pub fn sessionOf(pid: i32, buf: []u8) ?[]const u8 {
     const path = if (pid == 0) sys.bufPrintZ(&pb, "/proc/self/cgroup", .{}) else sys.bufPrintZ(&pb, "/proc/{d}/cgroup", .{pid});
     const s = sys.readFile(path, buf) catch return null;
     return txidFromCgroup(s);
+}
+
+pub fn inSession(pid: i32, txid: []const u8) bool {
+    var b: [4096]u8 = undefined;
+    return std.mem.eql(u8, sessionOf(pid, &b) orelse return false, txid);
 }
 
 pub fn shortId(txid: []const u8) []const u8 {
@@ -178,9 +183,7 @@ pub const Server = struct {
 
     fn answer(s: *Server, fd: sys.fd_t, msg: []const u8, ctx: anytype, out: []u8) Reply {
         const cred = sys.peerCred(fd) catch return .{ .text = "err cannot identify the caller" };
-        var cb: [512]u8 = undefined;
-        const peer_tx = sessionOf(cred.pid, &cb) orelse return .{ .text = "err the caller is not in this session" };
-        if (!std.mem.eql(u8, peer_tx, s.txid)) return .{ .text = "err the caller is not in this session" };
+        if (!inSession(cred.pid, s.txid)) return .{ .text = "err the caller is not in this session" };
         const req = parse(msg) orelse return .{ .text = "err malformed request" };
         return ctx.handleRequest(cred.pid, req, out);
     }
@@ -223,7 +226,7 @@ test txidFromCgroup {
     try t.expectEqualStrings("20261209T101512.031Z-a1b2c3", txidFromCgroup("0::/hostgraph/20261209T101512.031Z-a1b2c3\n").?);
     try t.expect(txidFromCgroup("0::/user.slice/user-0.slice/session-3.scope\n") == null);
     try t.expect(txidFromCgroup("0::/hostgraph/\n") == null);
-    try t.expect(txidFromCgroup("0::/hostgraph/x/y\n") == null);
+    try t.expectEqualStrings("x", txidFromCgroup("0::/hostgraph/x/y\n").?);
     try t.expect(txidFromCgroup("12:pids:/\n0::/hostgraph/abc\n") != null);
     try t.expectEqualStrings("a1b2c3", shortId("20261209T101512.031Z-a1b2c3"));
 }

@@ -38,6 +38,7 @@ const pathutil = @import("pathutil.zig");
 const objset = @import("objset.zig");
 const meta = @import("meta.zig");
 const fsmap = @import("../tx/fsmap.zig");
+const leftovers = @import("../rollback/leftovers.zig");
 const Stats = @import("../tx/stats.zig").Stats;
 const pathclass = @import("../pathclass.zig");
 const sysctl = @import("../sysctl/sysctl.zig");
@@ -1646,15 +1647,15 @@ pub fn checkpointCapture(h: *Handler) void {
     defer h.stats.held_ns += PassStats.monoNs() - t0;
     h.newInterval();
     if (h.cgroup.len == 0) return;
-    var pb: [256]u8 = undefined;
-    const pbuf = h.gpa.alloc(u8, 1 << 16) catch return h.heldUnread(null, sys.ENOMEM);
-    defer h.gpa.free(pbuf);
-    const procs_s = sys.readFile(sys.bufPrintZ(&pb, "{s}/cgroup.procs", .{h.cgroup}), pbuf) catch return h.heldUnread(null, sys.last_errno);
+    var arena = std.heap.ArenaAllocator.init(h.gpa);
+    defer arena.deinit();
+    var whole = true;
+    const procs = leftovers.listed(arena.allocator(), std.fs.path.basename(h.cgroup), &whole);
+    if (!whole) h.heldUnread(null, sys.EIO);
     var seen: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
     defer seen.deinit(h.gpa);
-    var lines = std.mem.tokenizeScalar(u8, procs_s, '\n');
-    while (lines.next()) |line| {
-        const pid = std.fmt.parseInt(i32, std.mem.trim(u8, line, " "), 10) catch continue;
+    for (procs) |p| {
+        const pid = p.pid;
         var db: [64]u8 = undefined;
         const dfd = sys.open(sys.bufPrintZ(&db, "/proc/{d}/fd", .{pid}), sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch {
             h.heldUnread(pid, sys.last_errno);

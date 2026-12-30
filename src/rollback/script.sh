@@ -1639,6 +1639,10 @@ record_lost() {
 	refuse "rollback ${RTX_DIR##*/} of $SHORT, started by hostgraph ${_rl_v:-?}, changed something and has no record of the session's end state ($ES_FILE): this script cannot tell its changes from later ones; nothing was changed. Finish it with hostgraph ${_rl_v:-of the version that started it}: '$(hg_cmd) --dry-run' shows what is left, '$(hg_cmd) --force' finishes it"
 }
 
+# The session's processes: in its cgroup, or in one it made beneath.
+ss_procs() { grep -rhs --include=cgroup.procs . "$SS_CG"; }
+ss_has() { grep -qxE "0::/hostgraph/$TX(/.*)?" "/proc/$1/cgroup" 2>/dev/null; } # PID
+
 # stop_session: what the session left running goes first. What the stop
 # cannot change is judged before it (judge before), as the binary does.
 # Then SIGTERM to every process in its cgroup
@@ -1661,10 +1665,10 @@ stop_session() {
 	[ "$HAS_FINAL" = 0 ] || return 0
 	SS_CG=/sys/fs/cgroup/hostgraph/$TX
 	ss_empty 0 && return 0
-	grep -qx "0::/hostgraph/$TX" /proc/$$/cgroup 2>/dev/null &&
+	ss_has $$ &&
 		refuse "this shell is a process of the session, which is stopped first: run this from another login; nothing was changed"
 	_ss_l= _ss_n=0
-	for _ss_p in $(cat "$SS_CG/cgroup.procs" 2>/dev/null); do
+	for _ss_p in $(ss_procs); do
 		_ss_l="$_ss_l $_ss_p ($(cat "/proc/$_ss_p/comm" 2>/dev/null))"
 		_ss_n=$((_ss_n + 1))
 	done
@@ -1679,19 +1683,19 @@ stop_session() {
 	# dpkg or apt running outside the session refuses the rollback: before
 	# anything is stopped. Unattended: only the package part is left.
 	if [ "$PKG_DB" = 1 ] && [ $UNATT = 0 ] && dpkg_busy &&
-		! grep -qx "0::/hostgraph/$TX" "/proc/${DB_PID:-0}/cgroup" 2>/dev/null; then
+		! ss_has "${DB_PID:-0}"; then
 		refuse "dpkg or apt is running ($DB_BUSY is locked); roll back when it is done; nothing was stopped or changed"
 	fi
 	judge before
 	say "the session's supervisor died; still in its cgroup, stopped first (SIGTERM, cgroup.kill after 10 s):$_ss_l"
-	for _ss_p in $(cat "$SS_CG/cgroup.procs" 2>/dev/null); do
-		grep -qx "0::/hostgraph/$TX" "/proc/$_ss_p/cgroup" 2>/dev/null && kill -TERM "$_ss_p" 2>/dev/null
+	for _ss_p in $(ss_procs); do
+		ss_has "$_ss_p" && kill -TERM "$_ss_p" 2>/dev/null
 	done
 	if ! ss_empty 100; then
 		say "  not empty after 10 s: cgroup.kill"
 		echo 1 2>/dev/null > "$SS_CG/cgroup.kill"
 		ss_empty 50 || {
-			warn "the session's processes could not be stopped:$(for _ss_p in $(cat "$SS_CG/cgroup.procs"); do printf ' %s (%s)' "$_ss_p" "$(cat "/proc/$_ss_p/comm" 2>/dev/null)"; done): they may still change what this would put back; not started, nothing was changed"
+			warn "the session's processes could not be stopped:$(for _ss_p in $(ss_procs); do printf ' %s (%s)' "$_ss_p" "$(cat "/proc/$_ss_p/comm" 2>/dev/null)"; done): they may still change what this would put back; not started, nothing was changed"
 			exit 1
 		}
 	fi
@@ -1984,7 +1988,7 @@ jd_why() {
 # could not be read, not because it ended: any object may be held.
 jd_held() {
 	JHELD_ALL=
-	for _jh_p in $(cat "$SS_CG/cgroup.procs" 2>/dev/null); do
+	for _jh_p in $(ss_procs); do
 		# Every thread: one may have a table of fds of its own.
 		set +f
 		_jh_l=$(grep -l '^flags:[[:space:]]*[0-7]*[1-35-7]$' "/proc/$_jh_p/task"/*/fdinfo/* 2>&1)

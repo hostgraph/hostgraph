@@ -753,6 +753,10 @@ past conflicts) are the processes stopped:
    and has no binary needs a person.
 2. Each process gets SIGTERM through a pidfd, after a check that it is
    still in the session's cgroup (pid reuse); after 10 s, `cgroup.kill`.
+   In the session's cgroup means in it or in any cgroup beneath it: a process
+   of the session can make one (`rb-cgroup-beneath`). One check
+   (`inSession` in `src/supervisor/control.zig`) and one list (`listed` in
+   `src/rollback/leftovers.zig`) say so for everything.
 3. The supervisor sees the cgroup empty and ends the session as usual
    (`final` events, snapshots, `rollback.sh`), with `end_reason`
    `leftovers_stopped`. The rollback waits up to 120 s for it; if it does

@@ -28,6 +28,7 @@ const sys = @import("../linux/sys.zig");
 const capture = @import("../capture/capture.zig");
 const event = @import("../events/event.zig");
 const pathutil = @import("../capture/pathutil.zig");
+const control = @import("../supervisor/control.zig");
 
 const NETLINK_NETFILTER = 12;
 const SOL_NETLINK = 270;
@@ -228,25 +229,8 @@ fn sessionPid(h: *capture.Handler, pid: i32) ?Who {
     const tgid = std.fmt.parseInt(i32, pathutil.statusField(st, "Tgid") orelse return null, 10) catch return null;
     if (h.procs.get(tgid) != null) return .{ .tgid = tgid, .from_proc = false };
     // Fallback: still alive, in the session's cgroup.
-    const cg = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/cgroup", .{tgid}), &b) catch return null;
-    if (inCgroup(cg, h.cgroup)) return .{ .tgid = tgid, .from_proc = true };
+    if (control.inSession(tgid, std.fs.path.basename(h.cgroup))) return .{ .tgid = tgid, .from_proc = true };
     return null;
-}
-
-/// `/proc/<pid>/cgroup` (v2: "0::/path") names the session's cgroup
-/// (`cg_path` is under /sys/fs/cgroup) or one below it.
-fn inCgroup(cg: []const u8, cg_path: []const u8) bool {
-    const root = "/sys/fs/cgroup";
-    if (!std.mem.startsWith(u8, cg_path, root)) return false;
-    const rel = cg_path[root.len..];
-    var it = std.mem.splitScalar(u8, cg, '\n');
-    while (it.next()) |l| {
-        if (!std.mem.startsWith(u8, l, "0::")) continue;
-        const p = l[3..];
-        if (std.mem.eql(u8, p, rel)) return true;
-        if (std.mem.startsWith(u8, p, rel) and p.len > rel.len and p[rel.len] == '/') return true;
-    }
-    return false;
 }
 
 /// "KIND F T NAME" (or "table F T" without a name), owned by `gpa`.
@@ -288,7 +272,4 @@ test "attributes and helpers" {
     try t.expectEqual(@as(u32, 1234), std.mem.readInt(u32, attr(&a, 2).?[0..4], .big));
     try t.expectEqualStrings("nft", std.mem.sliceTo(attr(&a, 3).?, 0));
     try t.expect(attr(&a, 4) == null);
-    try t.expect(inCgroup("0::/hostgraph/abc\n", "/sys/fs/cgroup/hostgraph/abc"));
-    try t.expect(inCgroup("0::/hostgraph/abc/sub\n", "/sys/fs/cgroup/hostgraph/abc"));
-    try t.expect(!inCgroup("0::/hostgraph/abcd\n", "/sys/fs/cgroup/hostgraph/abc"));
 }

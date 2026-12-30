@@ -396,7 +396,7 @@ fn dpkgBusy(a: std.mem.Allocator, id: []const u8) ?[]const u8 {
             return null;
         },
         .held => |h| {
-            if (h.pid > 0 and pidInSession(a, h.pid, id)) return null;
+            if (h.pid > 0 and control.inSession(h.pid, id)) return null;
             return if (h.pid > 0)
                 std.fmt.allocPrint(a, "dpkg or apt is running (pid {d} holds {s})", .{ h.pid, h.path }) catch "dpkg or apt is running"
             else
@@ -2379,7 +2379,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
             },
             // Held by the session itself (a dpkg it runs, ended by the
             // stop): the run after the stop takes the lock.
-            .held => |h| if (!(h.pid > 0 and pidInSession(a, h.pid, id))) return if (h.pid > 0)
+            .held => |h| if (!(h.pid > 0 and control.inSession(h.pid, id))) return if (h.pid > 0)
                 refuse("dpkg or apt is running (pid {d} holds {s}); roll back when it is done (nothing was stopped)", .{ h.pid, h.path })
             else
                 refuse("dpkg or apt is running ({s} is locked); roll back when it is done (nothing was stopped)", .{h.path}),
@@ -2483,13 +2483,6 @@ fn leftoversOf(a: std.mem.Allocator, m: *model.Model, id: []const u8, sup: ?i64)
         };
     }
     return .{ .sup = if (sup) |x| @intCast(x) else 0, .procs = procs, .steps = steps };
-}
-
-fn pidInSession(a: std.mem.Allocator, pid: i32, id: []const u8) bool {
-    var pb: [48]u8 = undefined;
-    const b = a.alloc(u8, 4096) catch return false;
-    const cg = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/cgroup", .{pid}), b) catch return false;
-    return leftovers.inCgroup(cg, id);
 }
 
 /// Unattended, the session still running (its root too): everything in

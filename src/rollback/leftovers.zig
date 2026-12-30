@@ -1,5 +1,5 @@
 //! What a session left running (phase 3 step 3, D20): the processes still
-//! in its cgroup, `/sys/fs/cgroup/hostgraph/<txid>`, after its root has
+//! in its cgroup, `/sys/fs/cgroup/hostgraph/<txid>` (or one it made beneath), after its root has
 //! exited, or after its supervisor died. A rollback stops them before it
 //! plans (from the finished log) or acts. Every signal goes through a
 //! pidfd whose process was checked to be in the cgroup after the pidfd
@@ -9,6 +9,7 @@
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const pathutil = @import("../capture/pathutil.zig");
+const inSession = @import("../supervisor/control.zig").inSession;
 
 pub const CG_ROOT = "/sys/fs/cgroup/hostgraph";
 
@@ -26,24 +27,49 @@ pub fn list(a: std.mem.Allocator, txid: []const u8) []Proc {
 }
 
 /// As `list`; `whole.*` becomes false when some could not be listed.
-fn listed(a: std.mem.Allocator, txid: []const u8, whole: *bool) []Proc {
-    const cg = cgPath(a, txid) catch return &.{};
-    const p = std.fmt.allocPrintSentinel(a, "{s}/cgroup.procs", .{cg}, 0) catch return &.{};
-    const s = (readWhole(a, p) catch {
-        whole.* = false;
-        return &.{};
-    }) orelse return &.{};
+pub fn listed(a: std.mem.Allocator, txid: []const u8, whole: *bool) []Proc {
     var out: std.ArrayList(Proc) = .empty;
-    var it = std.mem.tokenizeScalar(u8, s, '\n');
-    while (it.next()) |l| {
-        const pid = std.fmt.parseInt(i32, std.mem.trim(u8, l, " "), 10) catch continue;
-        const c = comm(a, pid) orelse continue; // exited since
-        out.append(a, .{ .pid = pid, .comm = c }) catch {
+    for (tree(a, txid, whole)) |cg| {
+        const s = (readWhole(a, std.fmt.allocPrintSentinel(a, "{s}/cgroup.procs", .{cg}, 0) catch {
             whole.* = false;
             break;
-        };
+        }) catch {
+            whole.* = false;
+            continue;
+        }) orelse continue;
+        var it = std.mem.tokenizeScalar(u8, s, '\n');
+        while (it.next()) |l| {
+            const pid = std.fmt.parseInt(i32, std.mem.trim(u8, l, " "), 10) catch continue;
+            const c = comm(a, pid) orelse continue; // exited since
+            out.append(a, .{ .pid = pid, .comm = c }) catch {
+                whole.* = false;
+                break;
+            };
+        }
     }
     return out.items;
+}
+
+/// The session's cgroup and every one beneath it, a parent before its children.
+fn tree(a: std.mem.Allocator, txid: []const u8, whole: *bool) []const [:0]const u8 {
+    var out: std.ArrayList([:0]const u8) = .empty;
+    grow(a, txid, &out) catch {
+        whole.* = false;
+    };
+    return out.items;
+}
+
+fn grow(a: std.mem.Allocator, txid: []const u8, out: *std.ArrayList([:0]const u8)) !void {
+    try out.append(a, try cgPath(a, txid));
+    var i: usize = 0;
+    while (i < out.items.len) : (i += 1) {
+        const fd = sys.open(out.items[i], sys.O_RDONLY | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch if (gone()) continue else return error.Unseen;
+        defer sys.close(fd);
+        var buf: [4096]u8 align(8) = undefined;
+        var it = sys.DirIter{ .buf = &buf, .fd = fd };
+        while (it.next() catch if (gone()) null else return error.Unseen) |e| if (e.kind == 4)
+            try out.append(a, try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ out.items[i], e.name }, 0));
+    }
 }
 
 /// A file of /proc or the cgroup filesystem (its size is not known
@@ -231,19 +257,6 @@ fn comm(a: std.mem.Allocator, pid: i32) ?[]const u8 {
     return a.dupe(u8, std.mem.trimEnd(u8, s, "\n")) catch null;
 }
 
-/// Whether `/proc/<pid>/cgroup` content puts the process in the session's
-/// cgroup (cgroup v2: "0::/hostgraph/<txid>").
-pub fn inCgroup(content: []const u8, txid: []const u8) bool {
-    var it = std.mem.tokenizeScalar(u8, content, '\n');
-    while (it.next()) |l| {
-        if (!std.mem.startsWith(u8, l, "0::")) continue;
-        const path = l[3..];
-        const want = "/hostgraph/";
-        return path.len == want.len + txid.len and std.mem.startsWith(u8, path, want) and std.mem.eql(u8, path[want.len..], txid);
-    }
-    return false;
-}
-
 /// `populated` of the session's cgroup; null if it is gone.
 pub fn populated(a: std.mem.Allocator, txid: []const u8) ?bool {
     const cg = cgPath(a, txid) catch return null;
@@ -269,10 +282,7 @@ pub fn stop(a: std.mem.Allocator, txid: []const u8, grace_ms: i64) Result {
     for (list(a, txid)) |p| {
         const fd = sys.pidfdOpen(p.pid) catch continue; // gone
         defer sys.close(fd);
-        var pb: [48]u8 = undefined;
-        var b: [4096]u8 = undefined;
-        const cg = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/cgroup", .{p.pid}), &b) catch continue;
-        if (!inCgroup(cg, txid)) continue; // the pid is someone else's now
+        if (!inSession(p.pid, txid)) continue; // the pid is someone else's now
         sys.pidfdSendSignal(fd, sys.SIGTERM) catch continue;
         r.termed += 1;
     }
@@ -295,10 +305,7 @@ pub fn stop(a: std.mem.Allocator, txid: []const u8, grace_ms: i64) Result {
 pub fn hangupRoot(txid: []const u8, root: i32, ms: i32) bool {
     const fd = sys.pidfdOpen(root) catch return false;
     defer sys.close(fd);
-    var pb: [48]u8 = undefined;
-    var b: [4096]u8 = undefined;
-    const cg = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/cgroup", .{root}), &b) catch return false;
-    if (!inCgroup(cg, txid)) return false;
+    if (!inSession(root, txid)) return false;
     sys.pidfdSendSignal(fd, sys.SIGHUP) catch return false;
     var fds = [_]sys.pollfd{.{ .fd = fd, .events = sys.POLLIN, .revents = 0 }};
     _ = sys.poll(&fds, ms) catch {};
@@ -315,11 +322,19 @@ fn waitEmpty(a: std.mem.Allocator, txid: []const u8, ms: i64) bool {
     }
 }
 
-/// Remove the (empty) cgroup a crashed supervisor left. True if it is gone.
+/// Remove the session's (empty) cgroup, those beneath it first; up to 1 s
+/// while the kernel says busy. True if it is gone.
 pub fn remove(a: std.mem.Allocator, txid: []const u8) bool {
-    const cg = cgPath(a, txid) catch return false;
-    sys.unlinkat(sys.AT_FDCWD, cg, sys.AT_REMOVEDIR) catch return sys.last_errno == sys.ENOENT;
-    return true;
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        var whole = true;
+        const all = tree(a, txid, &whole);
+        var i = all.len;
+        while (i > 0) : (i -= 1) sys.unlinkat(sys.AT_FDCWD, all[i - 1], sys.AT_REMOVEDIR) catch if (!gone()) break;
+        if (i == 0 and whole) return true;
+        if (sys.last_errno != sys.EBUSY or tries == 50) return false;
+        sys.sleepMs(20);
+    }
 }
 
 /// Wait up to `ms` for process `pid` to exit (pidfd). True if it did (or
@@ -335,13 +350,4 @@ pub fn waitExit(pid: i32, ms: i32) bool {
 fn monoMs() i64 {
     const ts = sys.clockMonotonic();
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
-}
-
-test inCgroup {
-    const t = std.testing;
-    try t.expect(inCgroup("0::/hostgraph/20261218T1-ab\n", "20261218T1-ab"));
-    try t.expect(!inCgroup("0::/hostgraph/20261218T1-abc\n", "20261218T1-ab"));
-    try t.expect(!inCgroup("0::/user.slice/x\n", "20261218T1-ab"));
-    try t.expect(!inCgroup("0::/hostgraph/20261218T1-ab/sub\n", "20261218T1-ab"));
-    try t.expect(!inCgroup("", "x"));
 }
