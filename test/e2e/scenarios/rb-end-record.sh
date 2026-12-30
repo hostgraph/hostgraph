@@ -342,11 +342,12 @@ echo "8: after a finished rollback of alpha.1 to a checkpoint: refused, nothing 
 # or the log cannot be read.
 rx=$STATE/tx/$(newest_rb) log=$rx/events.jsonl; mv "$log" "$S/log"
 for how in completed unreadable; do
-    if [ $how = completed ]; then : > "$log"; echo v=1 > "$rx/completed"; else rm "$log" "$rx/completed"; mkdir "$log"; fi
+    if [ $how = completed ]; then : > "$log"; printf 'v=1\nby=rollback.sh\nstatus=finished\nexit_code=0\nend=%s\nend_ns=%s\ndone=1\nalready=0\nskipped=0\nverified=1\n' "$(date -u +%FT%TZ)" "$(date +%s%N)" > "$rx/completed"; else rm "$log" "$rx/completed"; mkdir "$log"; fi
     for run in binary script; do
         rc=0
         if [ $run = binary ]; then rb "$TX" --force; else sh "$STATE/tx/$TX/rollback.sh" --force; fi > "$S/how" 2>&1 || rc=$?
         [ $rc = 2 ] && [ "$(cat "$D/t/a")" = one ] || { cat "$S/how"; die "8: $how, $run: exit $rc, $(cat "$D/t/a")"; }
+        [ $how = unreadable ] || grep -q "started by hostgraph $V, changed something" "$S/how" || { cat "$S/how"; die "8: $how, $run: refused for another reason"; }
     done
 done
 rmdir "$log"; mv "$S/log" "$log"
