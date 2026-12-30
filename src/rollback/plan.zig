@@ -881,10 +881,12 @@ const Builder = struct {
                 .remove, .unlink, .times => need[0] = .{ .o = s.obj, .path = s.path },
                 else => {},
             }
-            // Directories whose entries change: named as the session left
-            // them (a parent moved during the rollback is not followed).
+            // Directories whose entries change (a restored file's, through its
+            // temp name): named as the session left them (a parent moved
+            // during the rollback is not followed).
             const structural = switch (s.kind) {
                 .recreate, .replace, .move, .exchange, .remove, .unlink => true,
+                .restore => !std.mem.eql(u8, m.obj(s.obj).kind, "dir"),
                 else => false,
             };
             if (structural) {
