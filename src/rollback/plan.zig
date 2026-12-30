@@ -1146,6 +1146,8 @@ pub const Status = struct {
     /// failed: at its sync, so not tried again in this run. What can be
     /// read back is no proof that it is on disk (invariant 1).
     unsynced: bool = false,
+    /// failed: not tried, it waits for a related step that failed.
+    waits: bool = false,
     /// Reported with any tag (e.g. a move back that carries changes made
     /// after the session).
     note: []const u8 = "",

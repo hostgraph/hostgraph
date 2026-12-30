@@ -13,7 +13,8 @@
 #   boot    the same at boot: the early part puts the other files back and
 #           does not write files_done; the late part ends with exit 1: no
 #           reboot, the marker removed, needs_person
-#   sync    the filesystem of the files cannot be synced (EIO, by strace): the
+#   sync    the filesystem of the files cannot be synced (EIO, by strace), always or
+#           once (for the temp files, for the finished changes): the
 #           steps of that batch failed, a rerun finishes
 source "$E2E/lib.sh"
 setup rb-failed-step
@@ -65,7 +66,7 @@ rest_back() { # CASE: everything but the read-only filesystem
 said() { # CASE: exit 1, both named
     [ $rc = 1 ] || bad "$1: exit $rc, want 1"
     grep -q "$M/a .*\[FAILED: " "$S/out" || bad "$1: the failed step is not named"
-    grep -q "$M/d/in .*depends on the step not run at $M/d\]" "$S/out" || bad "$1: the step that depends on a failed one"
+    grep -q "$M/d/in .*\[FAILED: waits for a step that failed\]" "$S/out" || bad "$1: the step that depends on a failed one"
 }
 all_back() { [ $rc = 0 ] || { bad "$1: exit $rc, want 0"; tail -n 8 "$S/out"; }; state | diff "$S/before" - || bad "$1: not as before"; }
 marker() { grep -lx "rolls_back=$TX" /var/lib/hostgraph/pending/* 2>/dev/null | head -n 1; }
@@ -140,5 +141,21 @@ if command -v strace > /dev/null; then
         cat "$S/strace"; bad "sync: no syncfs failed"
     fi
 fi
+# One sync of the files' filesystem fails, once: the one of the temp files, the
+# one of the finished changes. The step stays failed, though the file can be read
+# back as wanted: exit 1 and the marker; the rerun leaves no temp file.
+command -v strace > /dev/null || die "no strace"
+mount -o remount,rw "$M"
+for w in 1 2; do
+    echo orig > "$M/a"
+    hg -- sh -c "echo new > $M/a" > "$S/session.out" 2>&1; TX=$(hg_newtx)
+    rc=0; strace -f -o "$S/strace" -P "$M/a" -e trace=syncfs -e inject=syncfs:error=EIO:when=$w "$HG_BIN" rollback --state-dir "$STATE" "$TX" > "$S/out" 2>&1 || rc=$?
+    case $w in 1) have=new ;; 2) have=orig ;; esac
+    [ "$(cat "$M/a")" = $have ] && [ "$(grep -c INJECTED "$S/strace")" = 1 ] || { bad "sync $w: not the sync meant"; cat "$S/strace"; }
+    [ $rc = 1 ] && [ -e "$(marker)" ] && grep -q "\[FAILED: syncfs for " "$S/out" || { bad "sync $w: exit $rc, want 1, the marker and the step named"; tail -n 5 "$S/out"; }
+    echo "sync $w: exit $rc, temp files left: $(find "$M" -name '.hostgraph-rb-*' | wc -l)"
+    run hand
+    [ $rc = 0 ] && [ "$(cat "$M/a")" = orig ] && [ -z "$(find "$M" -name '.hostgraph-rb-*')" ] || { bad "sync $w, again: exit $rc, or a temp file left"; tail -n 5 "$S/out"; }
+done
 [ ! -e "$S/bad" ] || die "see BAD"
 echo "rb-failed-step ok"

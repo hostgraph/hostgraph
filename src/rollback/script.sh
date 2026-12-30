@@ -2941,6 +2941,21 @@ batch_related() {
 	return 1
 }
 
+# held: the step loaded is related to one that failed or waits (HP: their paths, HO: their
+# objects). A directory's own mode, owner and xattrs: not by what is in it.
+held() {
+	for _h_p in $O $X $Y; do in_list "$_h_p" "$HO" && return 0; done
+	ob "$O"
+	for _h_p in "$P" ${F:+"$F"}; do
+		[ "$K$OK" = restoredir ] || case $HP in *"$NL${_h_p%/}/"*) return 0 ;; esac
+		while [ -n "$_h_p" ]; do
+			case $HP in *"$NL$_h_p$NL"*) return 0 ;; esac
+			_h_p=${_h_p%/*}
+		done
+	done
+	return 1
+}
+
 flush() {
 	[ "$QN" -gt 0 ] || return 0
 	QB=$QN QN=0
@@ -3011,6 +3026,8 @@ flush_fail() {
 step_failed() {
 	eval "V_$1=failed"
 	notrun "$1"
+	s_$1
+	HP="$HP$JP$NL${JF:+$JF$NL}" HO="$HO $JO $JX $JY"
 	FAILED=$((FAILED + 1)) DEV=1
 	line "$1" failed "${ACT_ERR:-error}"
 }
@@ -3647,7 +3664,7 @@ main() {
 	else
 		clean_temps
 	fi
-	RAN=0 RANF=0 ALREADY=0 SKIPPED=0 FAILED=0 _m_n=0 DEV=0 KLAST=
+	RAN=0 RANF=0 ALREADY=0 SKIPPED=0 FAILED=0 _m_n=0 DEV=0 KLAST= HP=$NL HO=
 	while [ $_m_n -lt "$NSTEPS" ]; do
 		progress step $_m_n
 		PFP=
@@ -3678,6 +3695,7 @@ main() {
 			_m_n=$((_m_n + 1))
 			continue
 		fi
+		[ $FAILED -gt 0 ] && held && { flush; ACT_ERR="waits for a step that failed"; step_failed $_m_n; _m_n=$((_m_n + 1)); continue; }
 		trusted $_m_n || { flush; load $_m_n; check $_m_n; }
 		_m_v=$V _m_y=$WHY
 		case $V in

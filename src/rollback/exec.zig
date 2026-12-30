@@ -1674,8 +1674,10 @@ pub const Run = struct {
         var times_done = false;
         var b = Batch{};
         var i: usize = 0;
-        // Steps that failed, or were skipped, are tried again while fewer
-        // fail: before the directory times, whose steps come last.
+        // Steps that failed are tried again while fewer fail: before the
+        // directory times, whose steps come last. In the plan's order: what
+        // is related to one of them (`held`) waits, and is tried with it.
+        var held = Batch{};
         var failed: usize = std.math.maxInt(usize);
         var again = false;
         var settled = false;
@@ -1687,16 +1689,18 @@ pub const Run = struct {
         while (i < r.p.steps.len or !settled) {
             if (b.items.items.len == 0) _ = scratch.reset(.{ .retain_with_limit = 1 << 20 });
             if (!settled and (i == r.p.steps.len or r.p.steps[i].kind == .times or r.p.steps[i].kind == .flag)) {
-                if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
+                if (b.items.items.len > 0) if (!try r.flush(lg, &b, &held)) return;
                 var n: usize = 0;
                 for (r.status) |st| n += @intFromBool(st.tag == .failed);
                 again = n > 0 and n < failed;
                 failed = n;
                 settled = !again;
+                if (again) held.clear();
                 if (again) i = 0 else if (r.links) |f| f(r.links_ctx, lg);
                 continue;
             }
-            if (again and (r.status[i].unsynced or r.status[i].tag != .failed and r.status[i].tag != .skipped)) {
+            if (again and (r.status[i].unsynced or r.status[i].tag != .failed)) {
+                if (r.status[i].unsynced) try held.add(r, i, .ready, r.p.steps[i]);
                 i += 1;
                 continue;
             }
@@ -1704,16 +1708,16 @@ pub const Run = struct {
             // The early part's own deadline: what is batched goes, then it
             // stops; the late part resumes (every step is conditional).
             if ((r.deadline_ns != 0 and stats_mod.monoNs() >= r.deadline_ns) or (r.deadline_step != 0 and i + 1 >= r.deadline_step)) {
-                if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
+                if (b.items.items.len > 0) if (!try r.flush(lg, &b, &held)) return;
                 r.timed_out = true;
                 return;
             }
             if (r.test_crash_step != 0 and i + 1 == r.test_crash_step) if (r.test_crash_mark) |mk| {
-                if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
+                if (b.items.items.len > 0) if (!try r.flush(lg, &b, &held)) return;
                 bootCrashOnce(mk, "at a plan step");
             };
             if (r.deadline_ns != 0 and r.test_hang != 0 and i + 1 == r.test_hang) {
-                if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
+                if (b.items.items.len > 0) if (!try r.flush(lg, &b, &held)) return;
                 sys.stderrPrint("hostgraph: test: the early part hangs at plan step {d} (failpoint early-hang)\n", .{i + 1});
                 while (true) sys.sleepMs(60_000);
             }
@@ -1728,8 +1732,8 @@ pub const Run = struct {
             const needs_times = s.kind == .flag and !times_done;
             // A step related to one of the batch's (docs/rollback.md ->
             // Batches) waits for the batch: judged after its actions.
-            if (b.items.items.len > 0 and (needs_times or b.items.items.len >= BATCH_MAX or scratch.queryCapacity() > SCRATCH_MAX or try b.touches(r, s))) {
-                if (!try r.flush(lg, &b)) return;
+            if (b.items.items.len > 0 and (needs_times or b.items.items.len >= BATCH_MAX or scratch.queryCapacity() > SCRATCH_MAX or try b.touches(r, s, false))) {
+                if (!try r.flush(lg, &b, &held)) return;
                 continue;
             }
             if (needs_times) {
@@ -1739,6 +1743,14 @@ pub const Run = struct {
             }
             if (r.skip_ext and r.deferred.len > 0 and r.deferred[i]) {
                 // The late part's (boot split): left as it is here.
+                i += 1;
+                continue;
+            }
+            // (A directory's own mode, owner and xattrs do not wait for what is in it.)
+            if (held.items.items.len > 0 and try held.touches(r, s, s.kind == .restore and std.mem.eql(u8, r.m.obj(s.obj).kind, "dir"))) {
+                r.status[i] = .{ .tag = .failed, .waits = true, .why = "waits for a step that failed" };
+                try lg.skipped(i, s, r.status[i].why);
+                try held.add(r, i, .ready, s);
                 i += 1;
                 continue;
             }
@@ -1757,7 +1769,8 @@ pub const Run = struct {
                     continue;
                 },
                 .conflict => |c| if (!r.overrides(i, c)) {
-                    r.end(i, .{ .tag = .skipped, .why = c.why, .unforceable = !c.forceable });
+                    // (One tried in this run meets its own half-done work: it stays failed.)
+                    if (r.status[i].tag == .failed and !r.status[i].waits) try held.add(r, i, v, s) else r.end(i, .{ .tag = .skipped, .why = c.why, .unforceable = !c.forceable });
                     try lg.skipped(i, s, c.why);
                     i += 1;
                     continue;
@@ -1770,6 +1783,7 @@ pub const Run = struct {
                     // An error of the machine: a failed step (R5).
                     r.status[i] = .{ .tag = .failed, .why = why };
                     try lg.skipped(i, s, why);
+                    try held.add(r, i, v, s);
                     i += 1;
                     continue;
                 }
@@ -1784,7 +1798,7 @@ pub const Run = struct {
             try b.add(r, i, v, s);
             i += 1;
         }
-        if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
+        if (b.items.items.len > 0) if (!try r.flush(lg, &b, &held)) return;
         if (!times_done) try r.endTimes(lg);
     }
 
@@ -1879,8 +1893,8 @@ pub const Run = struct {
             unsynced: bool = false,
         };
 
-        fn related(b: *const Batch, p: []const u8) bool {
-            if (b.paths.contains(p) or b.above.contains(p)) return true;
+        fn related(b: *const Batch, p: []const u8, own: bool) bool {
+            if (b.paths.contains(p) or !own and b.above.contains(p)) return true;
             var d = p;
             while (std.fs.path.dirname(d)) |up| : (d = up) if (b.paths.contains(up)) return true;
             return false;
@@ -1903,9 +1917,10 @@ pub const Run = struct {
             return .{ st.dev, st.ino };
         }
 
-        fn touches(b: *const Batch, r: *Run, s: Step) Error!bool {
-            if (b.related(s.path)) return true;
-            if (s.from) |f| if (b.related(f)) return true;
+        /// `own`: what is beneath its path does not count.
+        fn touches(b: *const Batch, r: *Run, s: Step, own: bool) Error!bool {
+            if (b.related(s.path, own)) return true;
+            if (s.from) |f| if (b.related(f, own)) return true;
             for (objects(s)) |o| if (o) |x| if (b.objs.contains(x)) return true;
             const paths = [2]?[]const u8{ s.path, s.from };
             for (paths) |pp| if (pp) |p| if (try inode(r, p)) |k| if (b.inodes.contains(k)) return true;
@@ -1984,9 +1999,9 @@ pub const Run = struct {
     ///   4. the actions, then their filesystems synced;
     ///   5. `rb_done` per step (group-committed).
     /// A step that fails is left out, the others go on (no two of a batch
-    /// are related). Returns false when the run stops: the state dir's
+    /// are related) and it goes into `held`. Returns false when the run stops: the state dir's
     /// filesystem could not be synced.
-    fn flush(r: *Run, lg: *Log, b: *Batch) Error!bool {
+    fn flush(r: *Run, lg: *Log, b: *Batch, held: *Batch) Error!bool {
         defer b.clear();
         defer r.phase = .all;
         const items = b.items.items;
@@ -2044,6 +2059,7 @@ pub const Run = struct {
                 },
                 .failed => {
                     r.status[it.i] = .{ .tag = .failed, .why = it.why, .unsynced = it.unsynced };
+                    try held.add(r, it.i, it.v, s);
                     try lg.skipped(it.i, s, it.why);
                 },
                 .todo => {},
