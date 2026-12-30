@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const J = @import("../view/jsonread.zig");
+const isStartVerb = @import("../view/model.zig").isStartVerb;
 const BigArena = @import("../bigarena.zig").BigArena;
 const pathclass = @import("../pathclass.zig");
 const pathutil = @import("../capture/pathutil.zig");
@@ -1711,15 +1712,6 @@ fn replay(m: *Model, range: Range) !void {
 
 /// Programs that ask a daemon (PID 1, through D-Bus) to act for them.
 pub const daemon_clients = [_][]const u8{ "systemctl", "service", "invoke-rc.d", "deb-systemd-invoke" };
-
-/// Verbs of a daemon client that start or reload code outside the
-/// session (which may set kernel parameters, e.g. systemd-sysctl).
-const start_verbs = [_][]const u8{ "start", "restart", "reload", "try-restart", "reload-or-restart", "try-reload-or-restart", "force-reload", "condrestart", "isolate" };
-
-fn isStartVerb(x: []const u8) bool {
-    for (start_verbs) |v| if (std.mem.eql(u8, x, v)) return true;
-    return false;
-}
 
 /// An exec of a daemon client that starts or reloads something: a
 /// systemctl start-like verb (or enable/reenable with --now), or

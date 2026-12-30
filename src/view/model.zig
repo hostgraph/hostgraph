@@ -440,11 +440,18 @@ fn replay(m: *Model) !void {
 
 // ------------------------------------------------------- procs and steps
 
+/// A daemon client's verbs that start or reload a unit: code that runs
+/// outside the session (and may set kernel parameters).
+pub fn isStartVerb(x: []const u8) bool {
+    for ([_][]const u8{ "start", "restart", "reload", "try-restart", "reload-or-restart", "try-reload-or-restart", "force-reload", "condrestart", "isolate" }) |v|
+        if (std.mem.eql(u8, x, v)) return true;
+    return false;
+}
+
 const daemon_verbs = [_][]const u8{
-    "start",         "stop",        "restart",       "reload",      "try-restart",
-    "reload-or-restart", "try-reload-or-restart", "enable", "disable", "reenable",
+    "stop",          "enable",      "disable",       "reenable",
     "mask",          "unmask",      "preset",        "preset-all",  "link",
-    "revert",        "set-default", "isolate",       "kill",        "daemon-reload",
+    "revert",        "set-default", "kill",          "daemon-reload",
     "daemon-reexec", "set-property", "edit",         "add-wants",   "add-requires",
     "set-environment", "unset-environment", "import-environment", "reset-failed",
 };
@@ -461,7 +468,7 @@ pub fn isDaemonClient(argv: []const []const u8) bool {
         for (argv[1..]) |x| {
             if (x.len > 0 and x[0] == '-') continue;
             for (daemon_verbs) |v| if (std.mem.eql(u8, x, v)) return true;
-            return false;
+            return isStartVerb(x);
         }
         return false;
     }
@@ -990,6 +997,7 @@ test "made and removed outside the session: what its next event finds" {
 
 test isDaemonClient {
     try std.testing.expect(isDaemonClient(&.{ "systemctl", "--no-block", "restart", "x" }));
+    try std.testing.expect(isDaemonClient(&.{ "systemctl", "force-reload", "x" }) and isDaemonClient(&.{ "systemctl", "condrestart", "x" }));
     try std.testing.expect(!isDaemonClient(&.{ "systemctl", "status", "x" }));
     try std.testing.expect(!isDaemonClient(&.{ "systemctl", "is-active", "x" }));
     try std.testing.expect(isDaemonClient(&.{ "/usr/bin/hostnamectl", "set-hostname", "x" }));

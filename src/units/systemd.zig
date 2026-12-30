@@ -22,6 +22,7 @@
 const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const isDaemonClient = @import("../view/model.zig").isDaemonClient;
+const isStartVerb = @import("../view/model.zig").isStartVerb;
 const Value = @import("../view/jsonread.zig").Value;
 
 pub const header = "hostgraph systemd snapshot 1";
@@ -874,11 +875,8 @@ pub fn startedUnits(a: std.mem.Allocator, argv: []const []const u8, out: *std.St
         if (std.mem.eql(u8, x, "--now")) now = true;
         if (verb.len == 0 and x.len > 0 and x[0] != '-') verb = x;
     }
-    const starts = [_][]const u8{ "start", "restart", "try-restart", "reload-or-restart", "try-reload-or-restart", "condrestart", "force-reload" };
-    var yes = false;
-    for (starts) |v| if (std.mem.eql(u8, verb, v)) {
-        yes = true;
-    };
+    // Not a reload: the unit ran before, and what it writes is its own.
+    var yes = isStartVerb(verb) and !std.mem.eql(u8, verb, "reload");
     if (now and (std.mem.eql(u8, verb, "enable") or std.mem.eql(u8, verb, "reenable"))) yes = true;
     if (yes) try namedUnits(a, argv, out);
 }
@@ -1053,6 +1051,7 @@ test "started units" {
     try startedUnits(a, &.{ "systemctl", "enable", "--now", "y.socket" }, &m);
     try startedUnits(a, &.{ "systemctl", "enable", "z" }, &m);
     try startedUnits(a, &.{ "systemctl", "stop", "w" }, &m);
+    try startedUnits(a, &.{ "systemctl", "reload", "r" }, &m);
     try startedUnits(a, &.{ "systemctl", "is-active", "v" }, &m);
     try T.expect(m.contains("nginx.service") and m.contains("x.service") and m.contains("y.socket"));
     try T.expectEqual(@as(usize, 3), m.count());
