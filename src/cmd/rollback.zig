@@ -84,6 +84,61 @@ const EXIT_NOTHING_PENDING = 250;
 /// started before the files were back, and wants the reboot (R2').
 const EXIT_REBOOT = 251;
 
+/// Hidden test options, recorded in meta.json `test`, in this order.
+const TestRec = struct {
+    /// `recover --test-crash-at early-steps:N`: the early part's time runs
+    /// out at plan step N (not adopted).
+    early_steps: usize = 0,
+    /// `early-slow:MS`, `early-hang:N`: at boot the early part takes MS
+    /// more per plan step (its deadline ends it), or hangs at plan step N
+    /// until the unit's start timeout.
+    early_slow_ms: usize = 0,
+    early_hang: usize = 0,
+    /// `boot-crash:early-files:N`, `:early-reboot`, `:between`, `:late:N`
+    /// (the crash test): a crash (sysrq b) at that point of a boot part,
+    /// once per rollback (`<rollback txdir>/test-boot-crash`, durable
+    /// before it).
+    boot_crash: ?[]const u8 = null,
+    /// `boot-passphrase`: R5's check answers that a disk waits for one.
+    passphrase: bool = false,
+    /// `boot-ext-eio`, `boot-ext-enospc`: an extraction step fails with the
+    /// machine's error, in a boot part only (a person's run finishes).
+    ext_err: ?[]const u8 = null,
+    /// `--test-ssh-units SOCKET,SERVICE`, `--test-sshd-config PATH`: a test
+    /// sshd stands for the host's in the access rules (pathclass.test_ssh).
+    ssh_units: ?[]const u8 = null,
+    sshd_config: ?[]const u8 = null,
+
+    fn write(t: TestRec, w: *json.W) !void {
+        if (std.meta.eql(t, TestRec{})) return;
+        try w.key("test");
+        try w.beginObject();
+        inline for (@typeInfo(TestRec).@"struct".field_names) |f| {
+            const v = @field(t, f);
+            switch (@TypeOf(v)) {
+                usize => if (v > 0) try w.fieldInt(f, v),
+                bool => if (v) try w.fieldBool(f, v),
+                else => if (v) |x| try w.fieldStr(f, x),
+            }
+        }
+        try w.endObject();
+    }
+
+    /// What was not given, as the rollback started with it.
+    fn adopt(t: *TestRec, v: Value) void {
+        inline for (@typeInfo(TestRec).@"struct".field_names[1..]) |f| {
+            const x = &@field(t, f);
+            switch (@TypeOf(x.*)) {
+                usize => if (x.* == 0) {
+                    x.* = @intCast(@max(0, Value.int(v.get(f)) orelse 0));
+                },
+                bool => x.* = x.* or Value.boolean(v.get(f)),
+                else => x.* = x.* orelse Value.str(v.get(f)),
+            }
+        }
+    }
+};
+
 const Opts = struct {
     state_dir: []const u8 = "/var/lib/hostgraph",
     /// --state-dir was not absolute: refused with its reason (main).
@@ -115,36 +170,10 @@ const Opts = struct {
     early_rid: ?[]const u8 = null,
     /// Test only (`early-judged:N`).
     test_early_judged: usize = 0,
-    /// Hidden, test only (failpoint `recover --test-crash-at early-steps:N`): the early
-    /// part's time runs out at plan step N.
-    test_early_steps: usize = 0,
-    /// Hidden, test only (`--test-ssh-units SOCKET,SERVICE`,
-    /// `--test-sshd-config PATH`): a test sshd stands for the host's in
-    /// the access rules (pathclass.test_ssh). Recorded in meta.json
-    /// `test`, adopted on resume.
-    test_ssh_units: ?[]const u8 = null,
+    /// Hidden test options a rollback records and its resume adopts.
+    t: TestRec = .{},
     /// Test only: APT_CONFIG for the rollback's end downloads (D24).
     test_apt_config: ?[]const u8 = null,
-    test_sshd_config: ?[]const u8 = null,
-    /// Hidden, test only (failpoints `--test-crash-at early-slow:MS`, `early-hang:N`):
-    /// at boot the early part takes MS more per plan step (its deadline
-    /// ends it), or hangs at plan step N until the unit's start timeout.
-    /// Recorded in meta.json `test`, adopted on resume (so at boot).
-    test_early_slow_ms: u64 = 0,
-    test_early_hang: usize = 0,
-    /// Failpoints `boot-crash:early-files:N`, `boot-crash:early-reboot`,
-    /// `boot-crash:between`, `boot-crash:late:N` (the crash test, step 7):
-    /// a crash (sysrq b) at that point of a boot part, once per rollback
-    /// (`<rollback txdir>/test-boot-crash`, durable before it). Recorded
-    /// in meta.json `test`, adopted on resume.
-    test_boot_crash: ?[]const u8 = null,
-    /// Failpoint `boot-passphrase`: R5's check answers that a disk waits
-    /// for a passphrase (adopted on resume).
-    test_passphrase: bool = false,
-    /// Failpoints `boot-ext-eio`, `boot-ext-enospc`: an extraction step
-    /// fails at boot with the machine's error (adopted on resume; acts
-    /// only in a boot part, so a person's run after it finishes).
-    test_ext_err: ?[]const u8 = null,
     /// `--no-units`: unit actions are listed, not done (docs/rollback.md -> Units).
     no_units: bool = false,
     /// `recover`: the state dir's rollback lock, already held by this
@@ -460,16 +489,16 @@ fn parse(args: []const [*:0]const u8) ?Opts {
             // Failpoints).
             const v = std.mem.span(args[i]);
             if (std.mem.eql(u8, v, "boot-passphrase")) {
-                o.test_passphrase = true;
+                o.t.passphrase = true;
             } else if (std.mem.eql(u8, v, "boot-ext-eio") or std.mem.eql(u8, v, "boot-ext-enospc")) {
-                o.test_ext_err = v["boot-ext-".len..];
+                o.t.ext_err = v["boot-ext-".len..];
             } else if (std.mem.startsWith(u8, v, "boot-crash:")) {
-                o.test_boot_crash = v["boot-crash:".len..];
-                _ = bootCrashOf(o.test_boot_crash.?) orelse return null;
+                o.t.boot_crash = v["boot-crash:".len..];
+                _ = bootCrashOf(o.t.boot_crash.?) orelse return null;
             } else if (std.mem.startsWith(u8, v, "early-slow:") or std.mem.startsWith(u8, v, "early-hang:")) {
                 const n = std.fmt.parseInt(u64, v["early-slow:".len..], 10) catch return null;
                 if (n == 0) return null;
-                if (v[6] == 's') o.test_early_slow_ms = n else o.test_early_hang = @intCast(n);
+                if (v[6] == 's') o.t.early_slow_ms = n else o.t.early_hang = @intCast(n);
             } else crash_at = v;
         } else if (std.mem.eql(u8, a, "--test-crash-mode")) {
             i += 1;
@@ -482,13 +511,13 @@ fn parse(args: []const [*:0]const u8) ?Opts {
         } else if (std.mem.eql(u8, a, "--test-ssh-units")) {
             i += 1;
             if (i >= args.len) return null;
-            o.test_ssh_units = std.mem.span(args[i]);
-            _ = parseTestSsh(o.test_ssh_units.?) orelse return null;
+            o.t.ssh_units = std.mem.span(args[i]);
+            _ = parseTestSsh(o.t.ssh_units.?) orelse return null;
         } else if (std.mem.eql(u8, a, "--test-sshd-config")) {
             i += 1;
             if (i >= args.len) return null;
-            o.test_sshd_config = std.mem.span(args[i]);
-            if (o.test_sshd_config.?.len < 2 or o.test_sshd_config.?[0] != '/') return null;
+            o.t.sshd_config = std.mem.span(args[i]);
+            if (o.t.sshd_config.?.len < 2 or o.t.sshd_config.?[0] != '/') return null;
         } else if (std.mem.eql(u8, a, "--test-apt-config")) {
             i += 1;
             if (i >= args.len) return null;
@@ -1094,25 +1123,10 @@ fn armedOfEarlierBoots(gpa: std.mem.Allocator, a: std.mem.Allocator, this_boot: 
 fn beginPending(gpa: std.mem.Allocator, a: std.mem.Allocator, state_dir: []const u8, id: []const u8, ur: unattended.Reason, script_in: ?[]const u8) ![]const u8 {
     var rtx = txmod.Tx{};
     try rtx.create(state_dir);
-    var uts: sys.Utsname = undefined;
-    sys.uname(&uts);
-    var mw = MetaW{
-        .a = a,
-        .rtx = &rtx,
-        .rolls_back = id,
-        // Unattended: conflicts skipped (access objects forced), as
-        // `--unattended` sets it; the marker says so for rollback.sh.
-        .mode = .skip_conflicts,
-        .state_dir = state_dir,
-        .start = sys.clockRealtime(),
-        .hostname = a.dupe(u8, cstr(&uts.nodename)) catch "",
-        .kernel = a.dupe(u8, cstr(&uts.release)) catch "",
-        .boot_id = sys.bootId(),
-        .os = session.readOsName(a.alloc(u8, 256) catch &.{}),
-        .state_canon = canonicalStateDir(a, &rtx) orelse state_dir,
-        .to = null,
-        .planned = false,
-    };
+    // Unattended: conflicts skipped (access objects forced), as
+    // `--unattended` sets it; the marker says so for rollback.sh.
+    var mw = MetaW.init(a, &rtx, id, .skip_conflicts, state_dir, null);
+    mw.planned = false;
     mw.unattended = ur;
     mw.write();
     var sh = script_in orelse try ownScriptPath(a, mw.state_canon, rtx.id);
@@ -1873,8 +1887,8 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     if (o.script) {
         // The hidden ssh test options, as given: the script's access
         // steps (ACCSTEPS) follow them (tests only).
-        if (o.test_ssh_units) |x| pathclass.test_ssh = parseTestSsh(x);
-        if (o.test_sshd_config) |x| pathclass.test_sshd_config = x;
+        if (o.t.ssh_units) |x| pathclass.test_ssh = parseTestSsh(x);
+        if (o.t.sshd_config) |x| pathclass.test_sshd_config = x;
         const meta0 = readMeta(a, o.state_dir, id) orelse return refuse("{s}/meta.json is damaged", .{txdir});
         // An unfinished rollback's rollback.sh is the one that finishes it
         // (its marker names it): never replaced by one that undoes it.
@@ -1934,16 +1948,10 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     // Hidden ssh test options: as the rollback started (resume), else as
     // given; in force for the whole process.
     if (newestUnfinished(priors)) |u| if (u.meta.get("test")) |t| {
-        if (o.test_ssh_units == null) o.test_ssh_units = Value.str(t.get("ssh_units"));
-        if (o.test_sshd_config == null) o.test_sshd_config = Value.str(t.get("sshd_config"));
-        if (o.test_early_slow_ms == 0) o.test_early_slow_ms = @intCast(@max(0, Value.int(t.get("early_slow_ms")) orelse 0));
-        if (o.test_early_hang == 0) o.test_early_hang = @intCast(@max(0, Value.int(t.get("early_hang")) orelse 0));
-        if (o.test_boot_crash == null) o.test_boot_crash = Value.str(t.get("boot_crash"));
-        if (Value.boolean(t.get("passphrase"))) o.test_passphrase = true;
-        if (o.test_ext_err == null) o.test_ext_err = Value.str(t.get("ext_err"));
+        o.t.adopt(t);
     };
-    if (o.test_ssh_units) |x| pathclass.test_ssh = parseTestSsh(x);
-    if (o.test_sshd_config) |x| pathclass.test_sshd_config = x;
+    if (o.t.ssh_units) |x| pathclass.test_ssh = parseTestSsh(x);
+    if (o.t.sshd_config) |x| pathclass.test_sshd_config = x;
     var cp: ?model.Checkpoint = null;
     if (o.to) |arg| {
         cp = switch (findCheckpoint(cps, arg)) {
@@ -2036,7 +2044,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     // (At boot the links go after the file steps: docs/rollback.md -> Limits.)
     if (!o.no_units and o.boot == .none) for (up.plan.disable) |x| for (x.had) |l| r.leaving.put(a, l.path, {}) catch return EXIT_ERROR;
     r.crash = o.test_crash;
-    if (o.boot != .none) if (o.test_ext_err) |x| {
+    if (o.boot != .none) if (o.t.ext_err) |x| {
         r.test_ext_err = if (std.mem.eql(u8, x, "eio")) .eio else if (std.mem.eql(u8, x, "enospc")) .enospc else .none;
     };
     if (o.resume_only) {
@@ -2465,24 +2473,8 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
         log_bytes = rtx.open(a, o.state_dir, u.id) catch return unwritten(a, o, envp, id, "cannot reopen rollback {s} (errno {d})", .{ u.id, sys.last_errno });
     } else rtx.create(o.state_dir) catch return unwritten(a, o, envp, id, "cannot create a transaction in {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
     o.ran.?.rid.set(rtx.id);
-    var uts: sys.Utsname = undefined;
-    sys.uname(&uts);
-    const boot = sys.bootId();
-    var mw = MetaW{
-        .a = a,
-        .rtx = &rtx,
-        .rolls_back = id,
-        .mode = o.mode,
-        .state_dir = o.state_dir,
-        .start = sys.clockRealtime(),
-        .hostname = a.dupe(u8, cstr(&uts.nodename)) catch "",
-        .kernel = a.dupe(u8, cstr(&uts.release)) catch "",
-        .boot_id = a.dupe(u8, boot) catch "",
-        .os = session.readOsName(a.alloc(u8, 256) catch &.{}),
-        .state_canon = canonicalStateDir(a, &rtx) orelse o.state_dir,
-        .to = script.checkpointOf(m),
-        .planned = false,
-    };
+    var mw = MetaW.init(a, &rtx, id, o.mode, o.state_dir, script.checkpointOf(m));
+    mw.planned = false;
     if (again) |u| {
         mw.start_str = Value.str(u.meta.get("start"));
         if (u.meta.get("unattended")) |ua| mw.unattended_at = Value.str(ua.get("at"));
@@ -3092,15 +3084,7 @@ const MetaW = struct {
     /// A resumed rollback keeps its first start.
     start_str: ?[]const u8 = null,
     resumes: i64 = 0,
-    /// Hidden test options this run used (recorded: `test`).
-    test_early_steps: usize = 0,
-    test_ssh_units: ?[]const u8 = null,
-    test_sshd_config: ?[]const u8 = null,
-    test_early_slow_ms: u64 = 0,
-    test_early_hang: usize = 0,
-    test_boot_crash: ?[]const u8 = null,
-    test_passphrase: bool = false,
-    test_ext_err: ?[]const u8 = null,
+    t: TestRec = .{},
     end: ?sys.timespec = null,
     status: []const u8 = "running",
     exit_code: ?u8 = null,
@@ -3161,6 +3145,25 @@ const MetaW = struct {
     /// The `stepped` mark of this boot is written (once per run).
     stepped: bool = false,
 
+    fn init(a: std.mem.Allocator, rtx: *txmod.Tx, id: []const u8, mode: exec.Mode, state_dir: []const u8, to: ?model.Checkpoint) MetaW {
+        var uts: sys.Utsname = undefined;
+        sys.uname(&uts);
+        return .{
+            .a = a,
+            .rtx = rtx,
+            .rolls_back = id,
+            .mode = mode,
+            .state_dir = state_dir,
+            .start = sys.clockRealtime(),
+            .hostname = a.dupe(u8, cstr(&uts.nodename)) catch "",
+            .kernel = a.dupe(u8, cstr(&uts.release)) catch "",
+            .boot_id = sys.bootId(),
+            .os = session.readOsName(a.alloc(u8, 256) catch &.{}),
+            .state_canon = canonicalStateDir(a, rtx) orelse state_dir,
+            .to = to,
+        };
+    }
+
     const Summary = struct { steps: usize, ran: usize, done: usize, skipped: usize, failed: usize, verified: usize, mismatches: usize };
 
     fn write(mw: *MetaW) void {
@@ -3210,19 +3213,7 @@ const MetaW = struct {
         try w.fieldStr("status", mw.status);
         try w.fieldStr("start", mw.start_str orelse json.formatTs(&tb, mw.start.sec, mw.start.nsec));
         try w.fieldInt("resumes", mw.resumes);
-        if (mw.test_early_steps > 0 or mw.test_ssh_units != null or mw.test_sshd_config != null or mw.test_early_slow_ms > 0 or mw.test_early_hang > 0 or mw.test_boot_crash != null or mw.test_passphrase or mw.test_ext_err != null) {
-            try w.key("test");
-            try w.beginObject();
-            if (mw.test_early_steps > 0) try w.fieldInt("early_steps", mw.test_early_steps);
-            if (mw.test_early_slow_ms > 0) try w.fieldInt("early_slow_ms", mw.test_early_slow_ms);
-            if (mw.test_early_hang > 0) try w.fieldInt("early_hang", mw.test_early_hang);
-            if (mw.test_boot_crash) |x| try w.fieldStr("boot_crash", x);
-            if (mw.test_passphrase) try w.fieldBool("passphrase", true);
-            if (mw.test_ext_err) |x| try w.fieldStr("ext_err", x);
-            if (mw.test_ssh_units) |x| try w.fieldStr("ssh_units", x);
-            if (mw.test_sshd_config) |x| try w.fieldStr("sshd_config", x);
-            try w.endObject();
-        }
+        try mw.t.write(&w);
         if (mw.reboot_state) |rs| {
             try w.key("reboot");
             try w.beginObject();
@@ -3487,23 +3478,8 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
         if (o.json) errOut(at.items) else out(at.items);
     }
 
-    var uts: sys.Utsname = undefined;
-    sys.uname(&uts);
     const boot = sys.bootId();
-    var mw = MetaW{
-        .a = a,
-        .rtx = &rtx,
-        .rolls_back = id,
-        .mode = o.mode,
-        .state_dir = o.state_dir,
-        .start = sys.clockRealtime(),
-        .hostname = a.dupe(u8, cstr(&uts.nodename)) catch "",
-        .kernel = a.dupe(u8, cstr(&uts.release)) catch "",
-        .boot_id = a.dupe(u8, boot) catch "",
-        .os = session.readOsName(a.alloc(u8, 256) catch &.{}),
-        .state_canon = canonicalStateDir(a, &rtx) orelse o.state_dir,
-        .to = script.checkpointOf(m),
-    };
+    var mw = MetaW.init(a, &rtx, id, o.mode, o.state_dir, script.checkpointOf(m));
     if (unfinished) |u| {
         mw.start_str = Value.str(u.meta.get("start"));
         mw.resumes = (Value.int(u.meta.get("resumes")) orelse 0) + @intFromBool(started);
@@ -3512,15 +3488,9 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     }
     mw.unattended = o.unattended;
     mw.accounts = accts;
-    if (o.boot == .early) mw.test_early_steps = o.test_early_steps;
-    mw.test_ssh_units = o.test_ssh_units;
-    mw.test_sshd_config = o.test_sshd_config;
-    mw.test_early_slow_ms = o.test_early_slow_ms;
-    mw.test_early_hang = o.test_early_hang;
-    mw.test_boot_crash = o.test_boot_crash;
-    mw.test_passphrase = o.test_passphrase;
-    mw.test_ext_err = o.test_ext_err;
-    if (o.test_passphrase) test_passphrase = true;
+    mw.t = o.t;
+    if (o.boot != .early) mw.t.early_steps = 0;
+    if (o.t.passphrase) test_passphrase = true;
     if (a.alloc(u8, 1 << 20)) |pw| {
         if (sys.readFile("/etc/passwd", pw)) |b| mw.user_name = userinfo.nameForUid(b, sys.geteuid()) else |_| {}
     } else |_| {}
@@ -3622,12 +3592,12 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     if (early) {
         // Package files from kept .debs (D24): the late part's.
         r.deferExt() catch {};
-        r.deadline_step = o.test_early_steps;
-        r.test_slow_ms = o.test_early_slow_ms;
-        r.test_hang = o.test_early_hang;
+        r.deadline_step = o.t.early_steps;
+        r.test_slow_ms = o.t.early_slow_ms;
+        r.test_hang = o.t.early_hang;
     }
     // Test only: a boot part's crash at a plan step, once (step 7).
-    if (o.test_boot_crash) |x| if (bootCrashOf(x)) |bc| {
+    if (o.t.boot_crash) |x| if (bootCrashOf(x)) |bc| {
         if ((early and bc.point == .early_files) or (o.boot == .late and bc.point == .late)) {
             r.test_crash_step = bc.n;
             r.test_crash_mark = std.fmt.allocPrintSentinel(a, "{s}/" ++ BOOT_CRASH_MARK, .{rtx.dir}, 0) catch null;
@@ -4178,7 +4148,7 @@ fn earlyEnd(a: std.mem.Allocator, o: Opts, mw: *MetaW, p: planmod.Plan, r: *exec
         const body = bootsplit.formatFilesDone(a, .{ .boot = boot, .mono_ns = stats_mod.monoNs() }, nowTs(&tb)) catch "";
         if (!writeTxFile(a, o.state_dir, rid, "files_done", body)) sys.stderrPrint("hostgraph: cannot write {s}/tx/{s}/files_done (errno {d})\n", .{ o.state_dir, rid, sys.last_errno });
         // Test only: between the parts (files_done durable), once.
-        if (o.test_boot_crash) |x| if (bootCrashOf(x)) |bc| if (bc.point == .between) {
+        if (o.t.boot_crash) |x| if (bootCrashOf(x)) |bc| if (bc.point == .between) {
             if (std.fmt.allocPrintSentinel(a, "{s}/tx/{s}/" ++ BOOT_CRASH_MARK, .{ o.state_dir, rid }, 0)) |mk| exec.bootCrashOnce(mk, "between the parts") else |_| {}
         };
     }
@@ -4968,7 +4938,7 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
             else => "",
         } }) catch "");
         var bo = BootOut{};
-        const o = Opts{ .state_dir = a.dupe(u8, state_dir.?) catch continue, .tx = a.dupe(u8, tx.?) catch continue, .mode = mode, .resume_only = true, .boot = bmode, .lock_fd = lockfd, .deadline_ns = if (bmode == .early) early_deadline else 0, .early_rid = if (bmode == .early) name else null, .test_early_steps = test_early_steps, .test_early_judged = if (bmode == .early) test_early_judged else 0, .boot_out = if (bmode != .none) &bo else null };
+        const o = Opts{ .state_dir = a.dupe(u8, state_dir.?) catch continue, .tx = a.dupe(u8, tx.?) catch continue, .mode = mode, .resume_only = true, .boot = bmode, .lock_fd = lockfd, .deadline_ns = if (bmode == .early) early_deadline else 0, .early_rid = if (bmode == .early) name else null, .t = .{ .early_steps = test_early_steps }, .test_early_judged = if (bmode == .early) test_early_judged else 0, .boot_out = if (bmode != .none) &bo else null };
         var code = runOne(gpa, o, envp);
         term_mark.armed = false;
         tryRolledBack(a, o.state_dir, name, o.tx.?, code);
