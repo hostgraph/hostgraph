@@ -37,29 +37,28 @@ clone has no remote: never add one or push.
   in the replay; `failedMoves` finds the renames that moved nothing; `appData`
   and `lastCopies` in `src/rollback/plan.zig` ask it. `rb-app-*`; with real
   servers `test/goal/databases.sh`, `moved-database.sh`, `moved-installed.sh`.
-- **A failed step is left out like a skipped one**, the rest goes back, exit 1,
-  a rerun does what is missing and nothing twice (invariant 5;
-  `docs/rollback.md` -> Batches; `rb-failed-step`).
-- **A full disk stops neither a session's record nor its rollback**:
-  `<state dir>/reserve`, 64 MiB; `try` refuses without room for it
-  (`docs/rollback.md` -> The reserve; `rb-full-disk*`).
+- **A failed step holds back what is related to it**; both are tried again while
+  fewer fail, but not when a sync failed. What is still missing: exit 1, and a
+  rerun does it, nothing twice (invariant 5; `docs/rollback.md` -> Batches;
+  `rb-failed-step`, `rb-order`).
+- **A full disk stops neither a session's record nor its rollback**: room goes to
+  records, small originals, what is put back, the rollback's copies, in this
+  order (`docs/rollback.md` -> The reserve; `rb-full-disk*`, `rb-no-room`).
+- **Exit 4 when a change of the session stays**, its original not saved
+  (`rb-left-change`).
 - **By hand, boots between a crashed session and its rollback are not the
   session's** (`journalctl -b -1`; `docs/rollback.md` -> The session's end;
   `rb-boots-between`).
 - **A rollback names who else changed a chain that it puts back**
   (`docs/rollback.md` -> Network; `rb-net-foreign`).
 - **Verified.** The matrix (184 scenarios on all four targets) and the short crash
-  test (153 crashes) ran at 427edb2, none failed, leak checks clean
-  (`docs/notes.md`, step 17). `src/` has changed since. At 3629779:
-  51 scenarios on all four, green, leak checks clean (list:
-  `docs/phases/phase-3.md` -> Done when (3b)); every command of the guide on
-  hg-deb13; `moved-installed.sh` one commit earlier. With the
-  present `src/` (failed steps, the reserve, boots between, a changed chain):
-  122 scenarios around them on all four (d185aa5; b0dfca5 corrects two of them
-  and what they left behind). One red, once, on 6.8: `try-weak-shell` (Does not
-  work); one skipped, on 5.15: `landlock`. An armed `try` at a
-  real boot with a disk that is read-only (one commit of `src/` earlier), and
-  with `/` full (`test/boot/disk.sh`, hg-sandbox): both as they should be.
+  test (153 crashes) at 427edb2 (`docs/notes.md`, step 17). Since then `src/` has
+  changed: at 3629779 51 scenarios on all four (`docs/phases/phase-3.md` -> Done when
+  (3b)), every command of the guide on hg-deb13; `moved-installed.sh` one commit
+  earlier; at d185aa5 122 scenarios on all four (b0dfca5 corrects two; `landlock`
+  skipped on 5.15), an armed `try` at a real boot with `/` full and, one commit of
+  `src/` earlier, with a read-only disk; at 0015ce9 20 scenarios around the changes
+  since then on all four. Green but for `try-weak-shell`, once (a race, corrected).
 - **The 3a Goal over a real SSH connection, on all four targets**, with an
   earlier `src/`: expire, confirm, reboot, silent, each OK without its safety
   net; also without IPv6 (`docs/notes.md` -> Step 8).
@@ -76,8 +75,9 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 - A package file kept with what was written to it (over `--max-copy-size`, its
   package removed): the report still advises `apt-get install --reinstall`,
   which would overwrite it.
-- With `/` full and larger files to put back a rollback needs several runs; on
-  btrfs with a program that keeps filling the disk it may end with failed steps.
+- On btrfs, with a program that keeps filling the disk, a rollback may end with
+  failed steps. A rerun of `rollback.sh` takes its own half-written file for
+  somebody's change (`--force` puts it back).
 - A rule somebody else added to a chain the session changed goes with the
   rollback; it is named, no conflict (`docs/later.md`).
 - A rerun of `rollback.sh` with `--force` takes a change somebody made to a file
@@ -93,14 +93,15 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
   is too slow for a distribution upgrade.
 - An armed `try` at boot without a working binary is not rolled back.
 - Kernel modules, mounts, tc qdiscs, containers are not rolled back.
-- `try-weak-shell` may fail with "2: not refused": it starts the next `try` in
-  the 4 ms between the `rolled_back` record and the marker's removal.
 
 ## Half-done
 
-Not run with the present `src/`: the matrix, the crash test (also
-`CRASH_TO=1`, `CRASH_MAXCOPY`), the goal scripts, the
-lockout scripts, the manual reboot tests but `test/boot/disk.sh`.
+**The rule of the last copy holds back too much in one case** (Questions): a saved
+`big.old` of which only mode, owner or xattrs changed, its end state unknown (killed
+supervisor, or its directory renamed), and the unsaved `big` gone or rewritten: exit 3
+by hand; unattended the mode stays. A fix was tried.
+Not run with the present `src/`: the matrix, the crash test (also `CRASH_TO=1`,
+`CRASH_MAXCOPY`), the goal and lockout scripts, the manual reboot tests.
 Never run: the net healing a real lockout; a power cycle instead of `systemctl
 reboot`; the net firing while a boot rollback runs; `try` through sudo over a
 real SSH connection (only in the namespace).
@@ -121,8 +122,7 @@ worse than before 3b's last steps; anything else goes to Known gaps.
 
 ## Questions
 
-- A boot part does not name a file it overwrote or removed without a copy, only
-  `show` of the rollback does (Known gaps): fix it (8 to 10 lines) or not.
+- Three more lines in `src/` for the case in Half-done (+225 since 9e8f949).
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.

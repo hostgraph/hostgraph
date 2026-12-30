@@ -25,3 +25,19 @@ hg-u24, hg-deb13 and hg-sandbox:
   (hg-sandbox); then the process is gone.
 - Without nf_tables (a legacy table) the replaces outside the session are not
   seen at all.
+
+## Mode, owner and group of a file whose content was not saved
+
+v0.2.0 leaves such a file (over `--max-copy-size`, or no room for its original) as
+the session left it, names it, and ends with exit 4. Its mode, owner and group
+before the session are in the log (`before`), so a rollback could put these back
+and leave only the content.
+
+## A large original kept by a hard link
+
+A file over `--max-copy-size` is not saved, so after `gzip big` or `mv big` onto
+another disk a rollback can only guess which file is its last copy
+(`docs/rollback.md` -> The last copy). The answer: before the session removes or
+replaces such a file, give it a second name on its own filesystem. That costs no
+space and no time, and the rollback has the original. It does not help where the
+file is written in place. Planned after v0.2.0.

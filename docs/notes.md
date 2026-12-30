@@ -5789,7 +5789,8 @@ failed step is left out with what depends on it, exit 1. The steps of one batch 
 never related (`Batch.touches`), so nothing in a batch depends on a failure in
 it; `blockedBy` already treats a failed step like a skipped one. Decided against:
 a second pass in the same run (the rerun is one: the watcher's three tries, the
-late part at boot, a person); an exception for ssh, network or firewall services
+late part at boot, a person; decided otherwise since: Passes in
+`docs/rollback.md` -> Batches, three runs were not enough on a full disk); an exception for ssh, network or firewall services
 (after a skipped step they start today too); a reboot after a failed step (a
 machine with failing I/O would boot with half of its files: R5 stays). A step
 the log has as done is not done again, also with `--force`; only what a boot part
@@ -5841,30 +5842,101 @@ checks) on all four, 61 passed on each, leak checks clean.
 
 ## Known gaps
 
-- **A full disk: originals and a rollback's own copies have no share of the
-  reserve** (`docs/rollback.md` -> The reserve): 12 to 288 MB measured, no fixed
-  size holds them. A capture that does not fit is `uncaptured`, also one of a
-  few bytes: the session's change goes on, the rollback names the file as left,
-  exit 0 (`rb-full-disk`, rm; whether a small file still fits depends on the
-  blocks the filesystem has left: hg-u24 no, hg-sandbox yes). A copy a rollback
-  cannot make is named in its report, but not in its `--json` (its log has the
-  `uncaptured` event).
+- **A full disk: a session's originals over 1 MiB have no share of the reserve**,
+  nor has a rollback's own copy (`docs/rollback.md` -> The reserve): an original
+  that does not fit is `uncaptured`, the session's change goes on, the rollback
+  names the file as left, exit 4. The same for small ones once half of the
+  reserve is used. A copy a rollback cannot make is named in its report, but not
+  in its `--json` (its log has the `uncaptured` event).
 - **The reserve is one per state directory, used up by any record without room**:
   also by one on another filesystem, which it does not help. A `try` refused for
   want of room leaves its hidden `tx/.<txid>` directory. Hard links and symlinks
   of ours (a `try`'s decision, unit links) do not ask it: they need no block, or
   the step fails.
-- **`/` itself full, with larger files to put back: several runs.** A batch wants
-  its copies and temp files before its removals give space back, so those steps
-  fail (exit 1) and the next run does them. Three files of 3 MB to put back, one
-  of 12 MB to remove: the binary needs 3 runs, by hand and unattended (the
-  watcher makes three), `rollback.sh` one (hg-deb13).
+- **A rerun of `rollback.sh` takes its own half-written file for somebody's
+  change** (a file with other names, written in place, the script stopped in the
+  middle): a conflict; `--force` puts it back. The binary knows it by its log.
+- **A mode or owner put back whose xattr then fails** (no room for it): exit 1, and
+  a rerun takes the rollback's own half-done work for somebody's change (by hand
+  exit 3, unattended 4); `--force` finishes it.
+- **After `--skip-conflicts`, a file beneath a directory that was not put back goes
+  into the session's directory of that name**, exit 4; then even `--force` cannot
+  finish, because the directory "holds f". The session runs `rm app/f; mv app
+  app.old; mkdir app`, then somebody makes a file in `app`.
+- **After `--skip-conflicts`, a second name of a hard link that is still missing**
+  on a later rollback is named "content not saved", though the other name has the
+  content.
+- **"no copy of PATH was made" can name a file that has one**: a try found no room
+  for the copy and failed, a later try of the same step made it. A rollback of
+  that rollback does not use this copy: it names the file as not saved (read, not
+  tried).
+- **Room is asked for a copy that is already in `undo/`**: a step that failed after
+  its copy was made asks for it again when it is tried again. Without that room the
+  file is named as having no copy; with `--force`, over somebody else's later
+  change, the step fails (exit 1). The way out: make room, then run it again with
+  `--force` (read, not tried).
+- **The room kept for what is still to be put back counts too much**: a file with
+  several names once per name, and steps that will be skipped for a conflict. So
+  a copy can be refused that would have fitted; the file is named (read, not tried).
+- **Exit 4 at boot marks the late unit as failed.** By invariant 5 an exception must
+  not hold back a reboot. It can only do so without the binary and with two
+  rollbacks pending in the same boot, and then the message on the terminals says
+  that a reboot completes it (read, not tried).
+- **A file that was not saved, moved into a directory the session made and removed
+  with it, but for a second name**: `mkdir d; mv big d/two; ln d/two e; rm -r d`. By
+  hand exit 3, "parent directory missing", unattended exit 4; the data stays at
+  `e`. The way out: `--skip-conflicts`, then `mv e big` (`rb-last-name`).
+- **A copy of a file that was not saved which the rollback does not recognize**
+  (which file is a copy can only be guessed; the rule: `docs/rollback.md` -> The last
+  copy). It is removed as new in the session, or the older file goes back over it;
+  exit 4, the report names the original. `hostgraph rollback TX --dry-run` shows
+  beforehand what would be removed: move the copy away first.
+  - Under another name and of another size: `tar czf b.tgz dir; rm -r dir` with such a
+    file in `dir` (`rb-last-copy`).
+  - After a killed supervisor, also one of the same size under another name: the log
+    then has no sizes. The same without a crash for a file in a directory that the
+    session renamed afterwards: `mkdir d; cp big d/c; mv d d2; rm big`.
+  - An original of up to 1 MiB (over a smaller `--max-copy-size`, or no room for it).
+  - A copy that has only the name a hard link gave it: `cp big t; ln t keep; rm t big`,
+    also when `t` was there before the session.
+- **A new file with the name of an unsaved file over 1 MiB, of unknown size** (the
+  supervisor killed, or its directory renamed in the session: `mkdir d; echo x > d/big;
+  mv d d2; echo y >> big`) is taken for its copy: named, exit 3 by hand, 4 unattended;
+  `--force` removes it.
+- **An unsaved file with a second name, its directory renamed, then another file put
+  in its place**: `ln app/big app/big.bak; mv app app2; mv n2 app2/big`. The move back
+  of `big.bak` meets the session's own `big`: "the destination exists (created after
+  the session)", exit 3 by hand; unattended exit 4, the data stays at `app/big.bak`,
+  the session's file at `app/big`, everything else is back. The way out:
+  `--skip-conflicts`, then `mv app/big.bak app/big`. (9e8f949 removed the data, exit 0.)
+- **Of several unsaved files that lost one of their names, the report can name the
+  name that is there**: `: >> one; rm two` (two names of one file) twice, with two such
+  files: `two` is missing and not named, `one` is named and whole. Exit 4, the content is
+  there. With one such file, or without the write, the right name is given.
+- **`ln big c; rm big` after a checkpoint, `--to` it with `--skip-conflicts`, then the
+  full rollback**: `big` is back and unchanged, but the second one ends with exit 4 and
+  names it (`rollback.sh`: exit 0).
+- **A directory that is `+i` since before the session, and the session writes into an
+  existing file in it** without touching the flag: the log does not know the flag,
+  so the rollback cannot make its temp file there. Exit 1 in every run, the file
+  named as FAILED, everything else goes back (seen at 9e8f949). To get it back:
+  `chattr -i` the directory, run the rollback again, set the flag again.
+- **Package files from a kept `.deb` that found no room when they were unpacked
+  are not unpacked again in the same run** (a rerun does it), and the room kept
+  for them (`to_put`) counts them once, though they are written twice: staged in
+  `members/`, then as a temp file. The rollback's own copies can take the rest.
+- **After a sync that failed, a rerun in the same boot can end with exit 0 without
+  proof.** The sync of a batch's finished changes fails once: the run ends with
+  exit 1 and names the steps. The rerun (unattended 10 seconds later) finds the
+  files as wanted and ends with exit 0; the kernel reports a write error once.
+  The window is small: content is written and synced as temp files first. On an
+  ext4 whose device really had no room at writeback, the first run failed at the
+  sync of the temp files, the rerun wrote them again, and read from the device
+  after a fresh mount they were right (run by the maintainer, 9e8f949). Only a
+  file written in place (it has other names) has new content at the later sync.
 - **ZFS: the reserve holds nothing** (read, not tried: no ZFS here). `fallocate`
   there makes a sparse file after a look at the free space, so `try` starts as
   if a full disk were covered. ZFS is not a tested target.
-- **The names of files overwritten or removed without a copy are missing where a
-  boot part did it**: the early part does not print them, and the late part, a
-  new process, does not know them. `hostgraph show` of the rollback has them.
 - **A step a boot part did, whose repetition then failed** (an access object the
   boot wrote over, on a disk with an error): a person's next run leaves it,
   "changed again since: left", exit 4; one more with `--force` puts it back

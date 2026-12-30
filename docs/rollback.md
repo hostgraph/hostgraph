@@ -31,7 +31,7 @@ of a real run (by default only conflicts, skipped and failed steps).
 | 1 | error: the rollback stopped and stays pending; the same command (or `hostgraph recover`) resumes it; or the session's end state could not be written (The session's end): nothing changed |
 | 2 | usage, or refused (running session, running or unfinished rollback, a chain rule, damaged files) |
 | 3 | conflicts: nothing was changed |
-| 4 | finished with exceptions: steps skipped (`--skip-conflicts`), verification found a mismatch, packages are not as they were (a package file not put back: not saved and no usable member of a kept `.deb`, or not the package's version; `dpkg --audit` or `dpkg-query` not clean), a unit action failed, or something of the session's stays that this run does not put back (its network in another namespace, a kernel parameter), also when there was nothing else to do. A run that only had conflicts to skip ends with 3. A dry run ends with 0 or 3. Files restored from the package archive alone are not an exception |
+| 4 | finished with exceptions: steps skipped (`--skip-conflicts`), a change of the session stays because its original was not saved (by the log: the file is gone, or its size, mtime, mode, owner or group is not what it was before the session or not known, or one of the names it had is not back; every such file is named, but one that is as it was, one in `/proc` or `/sys`, and one held open since before the session, "inherited writable fd", that is still there do not count), verification found a mismatch, packages are not as they were (a package file not put back: not saved and no usable member of a kept `.deb`, or not the package's version; `dpkg --audit` or `dpkg-query` not clean), a unit action failed, or something of the session's stays that this run does not put back (its network in another namespace, a kernel parameter), also when there was nothing else to do. A run that only had conflicts to skip ends with 3. A dry run ends with 0 or 3. Files restored from the package archive alone are not an exception |
 | 5 | unattended only: deferred, nothing changed; retried (Unattended rollback) |
 
 A rollback by a person refuses to run inside a session, while a session of
@@ -135,7 +135,9 @@ The order:
 3. **Directory times** (`times`), deepest first: after every other change
    to their entries.
 4. **Flags**: `unflag` before the first step that changes an object (or
-   a directory's entries) the session left immutable or append-only;
+   a directory's entries) the session left immutable or append-only. A file
+   put back in its place counts as a change of the entries: it goes through a
+   temp name in the directory (`rb-order`, flags);
    `flag` at the very end for every original that had them.
 
 Rules:
@@ -153,7 +155,14 @@ Rules:
   copied (record-only, `docs/events.md` -> Record-only paths).
 - An original whose content was not saved (`uncaptured`: over
   `--max-copy-size`, unreadable, a special file) is left as it is and
-  listed; the session's object stays where the original was.
+  listed; the session's object stays where the original was. Its data can still
+  have a name: `ln big c; rm big` is a rename to `c`, and undone like one, `move c
+  -> big` (the `link` event's `target`), also when the session put something else at
+  `big`. So the last name of such data is never removed: if it cannot go back (the
+  old place is never restored), it stays and is listed. The plan notes each name of
+  such a file whose removal cannot be undone (`noteExt`), and drops the names the
+  session added: what is left over at the end is not back, is the name in the
+  report, and makes the exit code 4 (`rb-last-name`).
 - A session-created object whose identity was never learned is not
   removed by name alone (listed).
 - A step on an object whose filesystem cannot be trusted (not in the
@@ -264,6 +273,12 @@ the rename failed. The replay then records both originals and changes no name.
 Where the log says nothing more (the machine died before the call), the rename
 counts as done, and the host decides (`beforeLastMove`).
 
+**A `ln` that failed is not a name**, for whatever reason it failed. The log has
+it too; at the session's end the `final` event of that path says that nothing is
+there, or another object (without a `reason`: then we only could not look). The
+replay then drops the name, so `ln big /other/fs/c; rm big` is a file that is gone
+(exit 4, the rest goes back), not one to move back from `c`.
+
 What a rollback does with such an object at its new place:
 
 - It is not removed and not moved back, a directory with all that is in it. The
@@ -348,7 +363,7 @@ Without that it goes: after `pg_dropcluster` and `pg_createcluster`,
 `/etc/postgresql/16/main` has the name of the deleted
 `/var/lib/postgresql/16/main` and is no copy of it. One function decides
 (`lastCopies` in `src/rollback/plan.zig`), per step, for the binary and for
-`rollback.sh` (`LASTSTEPS`).
+`rollback.sh` (`JLC`: why the step does not run).
 
 No conflict: `cp -a` without a delete (the originals are there), a move
 within one filesystem to a free name (a rename: the data stays whole there).
@@ -356,6 +371,36 @@ A link the session added to a file counts as a copy only if the file's content
 is the session's.
 Scenario `rb-app-move`; with the real PostgreSQL
 `test/goal/moved-database.sh`.
+
+**The last copy of a file that was not saved** (invariant 3) is the same conflict,
+from the same function. `mv big /mnt/other/` onto another filesystem, `gzip big`,
+`cp big big.old; echo x >> big`: the original is gone or rewritten (no name at the
+session's end, or another size or mtime), it is not in `undo/`, and that other file
+is all there is. Which file is a copy can only be guessed, and a file held back
+wrongly is a configuration that does not go back, so the rule is narrow. A step is
+held when the file it removes, or puts other content over, is as the session left it
+
+- exactly as large as the original, under any name; or
+- called like the original with one of these endings: `.gz` `.bz2` `.xz` `.zst`
+  `.lz4` `.zip` `.old` `.bak` `.orig` `~`; or
+- of unknown size, new in the session, about to be removed, and has the original's
+  base name. The size is unknown when the log has no end state for the file: the
+  supervisor was killed, or a directory above the file was renamed after the session
+  had made it there.
+
+The same for a file the session made and for one that was there before it (an older
+`big.old` that the copy was written over). Nothing else by name: `big.service` and
+`big.conf` go back, also after a crash, and so does another `big` elsewhere whose size
+is known and different. Only for originals over 1 MiB (what is smaller may use the
+reserve, so it is rarely left unsaved): two small files of one size say nothing. Not
+for content that comes back from a kept `.deb`.
+
+The message: "this may be the only copy of .../big, a file that could not be saved;
+--skip-conflicts keeps it". Same exit codes as above, and `big` itself is listed as
+left (exit 4 also with `--force`, which takes the copy). While the original is
+unchanged, its copies go as always. What the rule does not recognize is in
+`docs/notes.md`, Known gaps; `--dry-run` shows beforehand what would be removed.
+Scenario `rb-last-copy`.
 
 A conflict on the package database (`dpkg-db` class: `/var/lib/dpkg`,
 debconf, apt's `extended_states`; packages changed after the session)
@@ -1477,23 +1522,52 @@ same trade-off at its end: it syncs each temp file before its rename,
 then runs one `sync` of everything before verifying.
 
 **A failed step** (an error the machine returned to the rollback's own
-calls: a read-only or full filesystem, an I/O error) is left out with what
-depends on it, exactly like a skipped one: `rb_skipped`, no `rb_done`. The
-rest of the batch and of the plan, the services, the network and the
-kernel parameters go on, the report names it, and the run ends with exit 1,
-its marker and its rerun as for any run that did not finish: the watcher
-tries three times, the late part at boot runs after the early one, a
-person runs it again. There is no second pass within a run; the rerun is
-one. A failed `syncfs` of a target filesystem fails every step of the
-batch that acted (what they did may not be durable; a rerun finds it done
-or does it). A rollback **stops** only when it cannot record what it does:
+calls: a read-only or full filesystem, an I/O error) has an `rb_skipped`, no
+`rb_done`. The rest of the batch, what is not related to it in the plan, the
+services, the network and the kernel parameters go on, the report names it, and
+the run ends with exit 1, its marker and its rerun as for any run that did not
+finish: the watcher tries three times, the late part at boot runs after the early
+one, a person runs it again.
+
+**The plan's order holds for it.** Every later step related to a failed one, as
+for a batch (the same object or inode, the same path, above or beneath it),
+**waits**: it is not looked at, counts as failed ("waits for a step that failed"),
+and holds back what is related to it in turn. Otherwise a rerun would judge the
+failed step on a host that later steps have changed: a removed name found "done"
+because the file's other name is back, a file put into the directory that has
+the name now (`rb-order`). So of two names of one file neither is back until both
+can be. One exception, for a directory's access rights: putting back its own mode,
+owner and xattrs waits for nothing that is in it. A step skipped for a conflict
+holds nothing back. `rollback.sh` has the same rule.
+
+**Passes.** Before the first `times` or `flag` step (and, at boot, before the
+enablement links), the steps that failed or waited are tried again in the plan's
+order, as long as fewer fail than before: a step that found no room has it once
+others have given theirs back. Steps that are done or were skipped for a conflict
+are not looked at again; a step that was tried and meets a conflict now stays
+failed (it may be its own half-done work); each try has its own `rb_skipped`.
+`rollback.sh` has no passes: a person runs it again. A failed `syncfs` of a target filesystem fails every step of
+the batch that acted, or whose temp file it was for, and **those get no further
+pass**: that the file can be read back as wanted does not prove that it is on
+disk (invariant 1). So exit 1, and the marker stays; the rerun removes the temp
+files (`rb-failed-step`).
+
+**Our own half file.** A file with other names is written in place. If that ends
+in the middle (no room, a crash), the file holds the first bytes of its original.
+A later try of the step, in the same run or in a resumed one (its `write` is in
+the log), takes exactly that for its own work, in the check before the first
+action too; anything else at the path is a conflict (`rb-no-room`).
+`rollback.sh` keeps no log and cannot tell (`docs/notes.md` -> Known gaps).
+
+A rollback **stops** only when it cannot record what it does:
 its log cannot be written, or the state directory's filesystem not synced.
 
 **A copy that cannot be made** (no room, or the file is over
 `--max-copy-size`) does not stop a step: a session that filled the disk with
 its own files could never be rolled back otherwise. The report names every
 file that was overwritten or removed without one ("no copy of PATH was made
-(WHY): a rollback of this rollback cannot bring it back"), the log has an
+(WHY): a rollback of this rollback cannot bring it back"), once, also what an
+earlier run or a boot part did, and both boot parts name them; the log has an
 `uncaptured` event, the exit code is unchanged. One exception: by hand, with
 `--force`, over somebody else's later change, without room for the copy: that
 step fails (exit 1), their version stays, and the step runs once there is
@@ -2154,7 +2228,10 @@ after it, a full `rollback.sh` sees its values as conflicts.
 
 ## The reserve
 
-A full disk is a reason to roll back, and must not be what stops it.
+A full disk is a reason to roll back, and must not be what stops it. Room goes
+first to Hostgraph's records, then to a session's small originals, then to what a
+rollback puts back, and last to a rollback's own copies.
+
 `<state dir>/reserve` (64 MiB, mode 0600) is room for Hostgraph's own records:
 when a write of theirs gets ENOSPC or EDQUOT, 4 MiB are cut off the file's end
 and the write is tried again, until the file is empty (`room` in
@@ -2167,10 +2244,20 @@ whoever fills the disk takes it.
   later change would fail, the `rm` that frees the disk included), `end_state`,
   `meta.json`, snapshots, the generated scripts, markers, the decision,
   `needs_person`.
-- **What does not**, because it has no fixed size: copies of originals
-  (`undo/`; one that does not fit is `uncaptured`, and named), the files a
-  rollback puts back (that step fails), kept `.debs` and their members, the
+- **A session's small originals**: one of up to 1 MiB may use it too, down to
+  half of it (32 MiB); the other half is for records alone (`sys.keep`: what the
+  writer must leave).
+- **What does not use it**, because it has no fixed size: larger originals
+  (`uncaptured`, and named), copies a rollback makes, the files a rollback puts
+  back (that step fails and is tried again: Batches), kept `.debs` and their members, the
   risk zone's pre-copy, the boot units' copy of the binary.
+- **A rollback's copies** get what is left: before one is written, the free space
+  (as `df` counts it, or on ext4 all free blocks but 4096, if that is more: root may
+  use its reserved blocks, and ext4 keeps at most 4096 from everybody) must hold it and everything the plan has yet to put back on
+  the state directory's filesystem (`Run.to_put`: the originals of `restore`,
+  `recreate` and `replace` steps whose content differs from what the session
+  left, summed once when the run starts; a step done or skipped leaves the sum,
+  a failed one stays in it). Else there is no copy, and the file is named.
 - **Made when a session starts**, if the file has less than 64 MiB allocated;
   never after a rollback. No room for it: `try` refuses (exit 2, nothing run)
   and names the space it needs; `trace` and `begin` say so and go on.
@@ -2183,7 +2270,7 @@ whoever fills the disk takes it.
 - btrfs gives freed space back only with its next commit: with a program that
   keeps filling the disk, a part of the reserve is lost to it.
 
-Scenario: `rb-full-disk`.
+Scenarios: `rb-full-disk`, `rb-no-room`.
 
 ## Network
 

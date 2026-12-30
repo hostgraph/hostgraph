@@ -284,7 +284,11 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    (`record_only`).
    A rollback that cannot copy what it overwrites or removes goes on and
    names the file; by hand, over somebody else's later change, the step
-   fails instead for lack of room.
+   fails instead for lack of room. Putting back comes before copying: a
+   copy gets only room that what is still to be put back does not need.
+   What may be the only copy left of data that was not saved (its last name,
+   or a file of its size, or one packed or put aside under its name) is
+   moved back, or kept and named; only `--force` takes such a file.
 4. **Rollback must not depend on Hostgraph working.** Plain files, documented
    formats, and (from phase 2) a generated `rollback.sh` a human can read and run
    (POSIX sh, coreutils, sed, grep, util-linux's `flock`).
@@ -321,8 +325,11 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    `end_state`), never a log of its steps; a state dir it cannot write
    them to: it does not start.
    A rollback stops only when it cannot record what it does. A step that
-   fails is left out with what depends on it, and the run ends with exit 1;
-   a rerun does what is missing.
+   fails holds back every later step related to it (the same object or
+   path, above or beneath it). They are tried again in the plan's order
+   while the run gets further, unless a sync failed: reading back does
+   not prove that it is on disk. If something is still missing the run
+   ends with exit 1, and a rerun does it.
 6. **Application data is not ours.** `/var/lib/postgresql`, `/var/lib/mysql`,
    etc. are excluded by default; changes there are recorded, never restored.
    It is a property of the object, not of its path: what was in such a
@@ -870,6 +877,12 @@ they would test Docker rather than Hostgraph.
      change) are compared around every scenario; a difference fails that
      scenario by name, unless `test/e2e/host-ssh-allowed` lists it with
      its reason. Use a test sshd (`trynet.sh`, `--test-ssh-units`).
+   - From the code freeze of 3b on, an existing e2e scenario changes only when
+     behaviour it checks was changed on purpose, or when the scenario itself is
+     shown to be wrong (a race, a wrong assumption about the system). The commit
+     message and the report name the scenario, the old and the new expectation,
+     and why. A red scenario counts as a fault of the code until shown otherwise.
+     New scenarios can always be added.
    - Scenarios that need a newer kernel feature exit 77 (SKIP) when the
      syscall is missing; the runner reports them separately.
    - Before risky work (from phase 2: breaking sshd, the network, the boot
