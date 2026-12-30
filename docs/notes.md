@@ -5869,6 +5869,8 @@ checks) on all four, 61 passed on each, leak checks clean.
 - **A service that names several files in lines of the same kind** (`EnvironmentFile=`
   twice, two `ExecStartPre=`): only the last line is looked at, so it is not restarted
   for a file named on an earlier one, exit 0, not named.
+- **Unattended, a rollback that cannot create its transaction** (the disk is full and the
+  reserve is gone too) exits 2, not 5: the watcher says that a person is needed, and tries again.
 - **`daemon-reload` in a rollback that restored a file in `/etc`** (three each): 289,
   290, 311 ms on 7.0; 235, 240, 280 on 6.8; 262, 264, 274 on 5.15; 253, 283, 285 on 6.12.
 
