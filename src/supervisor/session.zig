@@ -419,6 +419,8 @@ const Ctl = struct {
     meta: *Meta,
     root_pid: i32 = 0,
     end_requested: bool = false,
+    /// When SIGKILL follows the hangup (monoMs): a shell may ignore it.
+    kill_at: ?i64 = null,
     /// History number of the last typed line (bash hooks); a repeat means
     /// the line did not reach history.
     last_hist: ?u64 = null,
@@ -522,6 +524,7 @@ const Ctl = struct {
     pub fn endConfirmed(ctl: *Ctl) void {
         // The `hostgraph end` client has gone: hang up the session shell.
         sys.kill(ctl.root_pid, sys.SIGHUP) catch {};
+        if (ctl.kill_at == null) ctl.kill_at = monoMs() + 10_000;
     }
 };
 
@@ -905,6 +908,14 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         var timeout: i64 = if (root_done) 200 else -1;
         if (writer.msUntilDue(interval)) |due| timeout = if (timeout < 0) due else @min(timeout, due);
         if (handler.lookDue()) |due| timeout = if (timeout < 0) due else @min(timeout, due);
+        if (ctl.kill_at) |t| if (!root_done) {
+            const left = @max(0, t - monoMs());
+            timeout = if (timeout < 0) left else @min(timeout, left);
+            if (left == 0) {
+                sys.kill(pid, sys.SIGKILL) catch {};
+                ctl.kill_at = null;
+            }
+        };
         server.fillPoll(fds[NBASE..NWIN]);
         windows.fillPoll(fds[NWIN..]);
         fds[3].fd = netl.fd; // opened lazily

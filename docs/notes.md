@@ -6134,11 +6134,6 @@ hg-sandbox: installed again in the same boot, its `mariadb-install-db` was
 refused by the old profile and the server did not start. `apparmor_parser -R`
 or writing the name to `/sys/kernel/security/apparmor/.remove` unloads it.
 
-**`hostgraph end` does not end a dash session under nohup**: it hangs up the
-session's shell, and in `nohup hostgraph begin` a dash ignores that (bash does
-not). It says "ending session", the session stays open, `exit` ends it, with
-`end_reason` `end`. Seen on 7.0, 6.12 and 6.8.
-
 **`healnet.sh disarm` can report success while the reboot stage works**: when
 the heal stage hangs with the lock, the reboot stage kills it after 150 s and
 goes on without taking the lock itself; a `disarm` that waits gets it and
