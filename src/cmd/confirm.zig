@@ -622,7 +622,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     };
     sys.state_dir = m.state_dir;
     const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ m.state_dir, m.tx }) catch return EXIT_ERROR;
-    if (armingLive(a, txdir)) return refuse("{s} is still arming (its watcher is starting; its command has not run): confirm once it runs", .{short});
+    if (@import("rollback.zig").armingLive(a, txdir)) return refuse("{s} is still arming (its watcher is starting; its command has not run): confirm once it runs", .{short});
     const ld = watch.load(a, m, txdir);
     var recs = ld.recs;
     var st = ld.st;
@@ -894,16 +894,6 @@ fn decidedMsg(a: std.mem.Allocator, short: []const u8, txdir: []const u8) ?[]con
     };
 }
 
-/// meta.json says `arming` (before its marker) and its supervisor runs.
-fn armingLive(a: std.mem.Allocator, txdir: []const u8) bool {
-    const mb = view.readAll(a, std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}) catch return false, 64 << 20) catch return false;
-    const meta = jsonread.parse(a, mb) catch return false;
-    if (!std.mem.eql(u8, Value.str(meta.get("status")) orelse "", "arming")) return false;
-    const sup = meta.get("supervisor") orelse return false;
-    const pid = Value.int(sup.get("pid")) orelse return false;
-    return @import("../cmd/rollback.zig").hostgraphAlive(pid);
-}
-
 /// TX is not armed: what its decision says, when the state dir has it.
 fn notArmed(a: std.mem.Allocator, o: Opts) u8 {
     const ids = view.txids(a, o.state_dir) catch return refuse("cannot read {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
@@ -914,7 +904,7 @@ fn notArmed(a: std.mem.Allocator, o: Opts) u8 {
     };
     const t = hit orelse return refuse("{s} is not waiting for confirmation (hostgraph list)", .{o.tx.?});
     const txdir = std.fmt.allocPrint(a, "{s}/tx/{s}", .{ o.state_dir, t }) catch return EXIT_ERROR;
-    if (armingLive(a, txdir)) return refuse("{s} is still arming (its watcher is starting; its command has not run): confirm once it runs", .{control.shortId(t)});
+    if (@import("rollback.zig").armingLive(a, txdir)) return refuse("{s} is still arming (its watcher is starting; its command has not run): confirm once it runs", .{control.shortId(t)});
     if (decidedMsg(a, control.shortId(t), txdir)) |msg| return refuse("{s}", .{msg});
     return refuse("{s}", .{tooLateMsg(a, t, txdir) orelse std.fmt.allocPrint(a, "{s} is not waiting for confirmation (hostgraph list)", .{control.shortId(t)}) catch "not waiting"});
 }

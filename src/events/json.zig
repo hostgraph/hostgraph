@@ -116,6 +116,13 @@ pub const W = struct {
         try w.key(k);
         try w.boolean(v);
     }
+    /// JSON written before; null: no field.
+    pub fn fieldRaw(w: *W, k: []const u8, v: ?[]const u8) Error!void {
+        const x = v orelse return;
+        try w.key(k);
+        try w.rawValue(x);
+    }
+
     pub fn fieldNull(w: *W, k: []const u8) Error!void {
         try w.key(k);
         try w.null_();

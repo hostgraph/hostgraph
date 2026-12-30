@@ -60,8 +60,8 @@ fn refuseNested() void {
 }
 
 /// Canonical path of an existing file (symlinks resolved), NUL-terminated.
-fn canonical(gpa: std.mem.Allocator, path: [:0]const u8) ?[:0]u8 {
-    const fd = sys.open(path, sys.O_PATH | sys.O_CLOEXEC, 0) catch return null;
+fn canonical(gpa: std.mem.Allocator, path: [:0]const u8, flags: u32) ?[:0]u8 {
+    const fd = sys.open(path, sys.O_PATH | sys.O_CLOEXEC | flags, 0) catch return null;
     defer sys.close(fd);
     var pb: [48]u8 = undefined;
     var out: [4096]u8 = undefined;
@@ -82,7 +82,7 @@ fn shellFromEnv(gpa: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8) sess
         const v = std.mem.span(e);
         if (std.mem.startsWith(u8, v, "SHELL=") and v.len > 6) want = v[6.. :0];
     }
-    const path = canonical(gpa, want) orelse canonical(gpa, "/bin/sh") orelse die("cannot find a shell ($SHELL={s})", .{want});
+    const path = canonical(gpa, want, 0) orelse canonical(gpa, "/bin/sh", 0) orelse die("cannot find a shell ($SHELL={s})", .{want});
     return .{ .path = path, .kind = shellrc.kindOf(path) };
 }
 
@@ -354,13 +354,7 @@ fn mainKind(gpa: std.mem.Allocator, kind: session.Kind, args: []const [*:0]const
 /// The directory `p` (absolute) as the kernel names it (no symlinks).
 fn canonDir(gpa: std.mem.Allocator, p: []const u8) ?[]const u8 {
     if (p.len == 0 or p[0] != '/') return null;
-    const pz = gpa.dupeSentinel(u8, p, 0) catch return null;
-    const fd = sys.open(pz, sys.O_PATH | sys.O_DIRECTORY | sys.O_CLOEXEC, 0) catch return null;
-    defer sys.close(fd);
-    var pb: [48]u8 = undefined;
-    var buf: [4096]u8 = undefined;
-    const r = sys.readlinkat(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{fd}), &buf) catch return null;
-    return gpa.dupe(u8, r) catch null;
+    return canonical(gpa, gpa.dupeSentinel(u8, p, 0) catch return null, sys.O_DIRECTORY);
 }
 
 fn isUnder(p: []const u8, dir: []const u8) bool {
