@@ -244,7 +244,6 @@ pub const Run = struct {
     /// directory times covers the links' directories too.
     links: ?*const fn (ctx: ?*anyopaque, lg: *Log) void = null,
     links_ctx: ?*anyopaque = null,
-    links_done: bool = false,
     /// Links the planned disables take away before the file steps: no
     /// entry that keeps its directory (cleared when the steps run).
     leaving: std.StringHashMapUnmanaged(void) = .empty,
@@ -377,6 +376,13 @@ pub const Run = struct {
     done_logged: ?[]const bool = null,
     /// Resuming: the steps an earlier run did (`rb_done`), not done again.
     finished: []const bool = &.{},
+    /// Steps that began to write a file in place, in an earlier run (by the
+    /// log) or in this one.
+    wrote: []bool = &.{},
+    /// Bytes each step has yet to put back on the state directory's
+    /// filesystem, and their sum: a step done or skipped leaves it.
+    put: []u64 = &.{},
+    to_put: u64 = 0,
 
     // Execution (run) only.
     log: ?*Log = null,
@@ -550,8 +556,8 @@ pub const Run = struct {
     /// (`ext_why`), or failed (`ext_fail`).
     fn stageExt(r: *Run) Error!void {
         r.ext_staged = true;
-        sys.records = false; // no fixed size
-        defer sys.records = true;
+        sys.keep = sys.RESERVE; // no fixed size
+        defer sys.keep = 0;
         const a = r.a;
         const dirz = try std.fmt.allocPrintSentinel(a, "{s}/members", .{r.txdir}, 0);
         var debs_seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -1245,7 +1251,7 @@ pub const Run = struct {
                     return conflict("replaced by another file after the session", true);
                 }
                 if (r.vsOriginal(l, s.obj) == null) return .{ .done = "" };
-                if (r.vsFinal(l, s.obj)) |d| return conflict(try r.changedAfter(l, d), true);
+                if (r.vsFinal(l, s.obj)) |d| if (l != .live or !r.half(i, l.live.path, s.obj)) return conflict(try r.changedAfter(l, d), true);
                 return .ready;
             },
             .recreate => {
@@ -1664,16 +1670,36 @@ pub const Run = struct {
             r.pend = try r.a.alloc(Pend, r.p.steps.len);
             @memset(r.pend, .{});
         }
+        try r.countToPut(lg);
         var times_done = false;
         var b = Batch{};
         var i: usize = 0;
+        // Steps that failed, or were skipped, are tried again while fewer
+        // fail: before the directory times, whose steps come last.
+        var failed: usize = std.math.maxInt(usize);
+        var again = false;
+        var settled = false;
         // What a batch allocates on its way is gone at the next one.
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         r.host.sa = scratch.allocator();
         defer r.host.sa = r.a;
-        while (i < r.p.steps.len) {
+        while (i < r.p.steps.len or !settled) {
             if (b.items.items.len == 0) _ = scratch.reset(.{ .retain_with_limit = 1 << 20 });
+            if (!settled and (i == r.p.steps.len or r.p.steps[i].kind == .times or r.p.steps[i].kind == .flag)) {
+                if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
+                var n: usize = 0;
+                for (r.status) |st| n += @intFromBool(st.tag == .failed);
+                again = n > 0 and n < failed;
+                failed = n;
+                settled = !again;
+                if (again) i = 0 else if (r.links) |f| f(r.links_ctx, lg);
+                continue;
+            }
+            if (again and (r.status[i].unsynced or r.status[i].tag != .failed and r.status[i].tag != .skipped)) {
+                i += 1;
+                continue;
+            }
             r.tick(i);
             // The early part's own deadline: what is batched goes, then it
             // stops; the late part resumes (every step is conditional).
@@ -1699,11 +1725,6 @@ pub const Run = struct {
                 continue;
             }
             const s = r.p.steps[i];
-            if (!r.links_done and r.links != null and (s.kind == .times or s.kind == .flag)) {
-                if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
-                r.runLinks(lg);
-                continue;
-            }
             const needs_times = s.kind == .flag and !times_done;
             // A step related to one of the batch's (docs/rollback.md ->
             // Batches) waits for the batch: judged after its actions.
@@ -1730,13 +1751,13 @@ pub const Run = struct {
                         // rb_done may have been lost with the crash. A
                         // note (the same-content rule) stays.
                         if (!(r.done_logged.?[i])) try lg.done(i, s);
-                        r.status[i] = .{ .tag = .ran, .note = why };
-                    } else r.status[i] = .{ .tag = .done, .why = why };
+                        r.end(i, .{ .tag = .ran, .note = why });
+                    } else r.end(i, .{ .tag = .done, .why = why });
                     i += 1;
                     continue;
                 },
                 .conflict => |c| if (!r.overrides(i, c)) {
-                    r.status[i] = .{ .tag = .skipped, .why = c.why, .unforceable = !c.forceable };
+                    r.end(i, .{ .tag = .skipped, .why = c.why, .unforceable = !c.forceable });
                     try lg.skipped(i, s, c.why);
                     i += 1;
                     continue;
@@ -1754,7 +1775,7 @@ pub const Run = struct {
                 }
                 if (r.ext_why[i]) |why| {
                     // The material is missing or wrong: the path untouched.
-                    r.status[i] = .{ .tag = .skipped, .why = why };
+                    r.end(i, .{ .tag = .skipped, .why = why });
                     try lg.skipped(i, s, why);
                     i += 1;
                     continue;
@@ -1764,13 +1785,60 @@ pub const Run = struct {
             i += 1;
         }
         if (b.items.items.len > 0) if (!try r.flush(lg, &b)) return;
-        if (!r.links_done and r.links != null) r.runLinks(lg);
         if (!times_done) try r.endTimes(lg);
     }
 
-    fn runLinks(r: *Run, lg: *Log) void {
-        r.links_done = true;
-        r.links.?(r.links_ctx, lg);
+    /// `put` and `to_put`, from the originals whose content is not what the
+    /// session left.
+    fn countToPut(r: *Run, lg: *Log) Error!void {
+        r.put = try r.a.alloc(u64, r.p.steps.len);
+        @memset(r.put, 0);
+        r.to_put = 0;
+        var st: sys.Statx = undefined;
+        sys.fstatx(lg.store.dirfd, &st) catch return error.Log;
+        const home = @as(u64, st.dev_major) << 32 | st.dev_minor;
+        const uuid = r.host.desc(home, r.txdir).uuid orelse "-"; // (btrfs: a device per subvolume)
+        var on: std.StringHashMapUnmanaged(bool) = .empty; // per directory
+        for (r.p.steps, r.put, r.status) |s, *n, was| {
+            if (was.tag == .done or (s.kind != .restore and s.kind != .recreate and s.kind != .replace)) continue;
+            const ob = r.m.obj(s.obj);
+            const orig = ob.original orelse continue;
+            if (s.ext == null) if (ob.final) |f| if (std.mem.eql(u8, Value.str(orig.get("sha256")) orelse "", Value.str(f.get("sha256")) orelse "")) continue;
+            var d = std.fs.path.dirname(s.path) orelse "/";
+            const g = try on.getOrPut(r.a, d);
+            if (!g.found_existing) g.value_ptr.* = while (true) : (d = std.fs.path.dirname(d) orelse break false) {
+                sys.statx(sys.AT_FDCWD, try r.host.sa.dupeSentinel(u8, d, 0), 0, &st) catch continue; // to be made: where its parent is
+                const dev = @as(u64, st.dev_major) << 32 | st.dev_minor;
+                break dev == home or std.mem.eql(u8, r.host.desc(dev, d).uuid orelse "", uuid);
+            };
+            if (g.value_ptr.*) n.* = std.mem.alignForward(u64, @intCast(Value.int(orig.get("size")) orelse 0), 4096);
+            r.to_put += n.*;
+        }
+    }
+
+    /// Step i's outcome.
+    fn end(r: *Run, i: usize, st: Status) void {
+        r.status[i] = st;
+        if (st.tag == .failed) return;
+        r.to_put -= r.put[i];
+        r.put[i] = 0;
+    }
+
+    /// The object of step i holds the first bytes of its original, and an
+    /// earlier try of the step began to write them: our own half file.
+    fn half(r: *Run, i: usize, path: []const u8, o: u32) bool {
+        if (i >= r.wrote.len or !r.wrote[i]) return false;
+        const blob = r.openBlob(Value.str(r.m.obj(o).original.?.get("sha256")) orelse return false) catch return false;
+        defer sys.close(blob);
+        const fd = sys.open(r.host.sa.dupeSentinel(u8, path, 0) catch return false, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_NONBLOCK | sys.O_CLOEXEC, 0) catch return false;
+        defer sys.close(fd);
+        const mid = r.host.buf.len / 2;
+        while (true) {
+            const n = sys.read(fd, r.host.buf[0..mid]) catch return false;
+            if (n == 0) return true;
+            const w = sys.read(blob, r.host.buf[mid..][0..n]) catch return false;
+            if (!std.mem.eql(u8, r.host.buf[0..n], r.host.buf[mid..][0..w])) return false;
+        }
     }
 
     fn tick(r: *Run, i: usize) void {
@@ -1808,6 +1876,7 @@ pub const Run = struct {
             out: enum { todo, skipped, failed, acted } = .todo,
             why: []const u8 = "",
             cleared_ia: bool = false,
+            unsynced: bool = false,
         };
 
         fn related(b: *const Batch, p: []const u8) bool {
@@ -1873,8 +1942,9 @@ pub const Run = struct {
     fn attempt(r: *Run, it: *Batch.Item) Error!void {
         const s = r.p.steps[it.i];
         r.cleared_ia = false;
-        sys.records = r.phase == .log; // restored files: no fixed size
-        defer sys.records = true;
+        r.log.?.no_room = false;
+        sys.keep = if (r.phase == .log) 0 else sys.RESERVE; // restored files: no fixed size
+        defer sys.keep = 0;
         r.act(it.i, s, it.v) catch |e| switch (e) {
             error.BlobCorrupt, error.BlobMissing, error.BlobUnread, error.TimesRefused, error.ExtInPlace => {
                 it.out = .skipped;
@@ -1897,8 +1967,7 @@ pub const Run = struct {
         };
         if (r.cleared_ia) it.cleared_ia = true;
         // By hand (--force) somebody else's version goes only with a copy.
-        const nc = r.log.?.no_copy.getLastOrNull() orelse return;
-        if (r.phase == .log and r.mode == .force and it.v == .conflict and nc.step == it.i and (std.mem.endsWith(u8, nc.why, "errno 28") or std.mem.endsWith(u8, nc.why, "errno 122"))) {
+        if (r.phase == .log and r.mode == .force and it.v == .conflict and r.log.?.no_room and r.pend[it.i].how != .meta) {
             it.out = .failed;
             it.why = "changed after the session, and no room for a copy of it: make room, then run it again";
         }
@@ -1965,16 +2034,16 @@ pub const Run = struct {
                 .acted => {
                     var why: []const u8 = if (it.v == .conflict) it.v.conflict.why else "";
                     if (it.cleared_ia) why = try std.fmt.allocPrint(r.a, "{s}; immutable/append-only cleared", .{why});
-                    r.status[it.i] = .{ .tag = if (it.v == .conflict) .forced else .ran, .why = why };
+                    r.end(it.i, .{ .tag = if (it.v == .conflict) .forced else .ran, .why = why });
                     r.failpoint(.before_rb_done, it.i);
                     try lg.done(it.i, s);
                 },
                 .skipped => {
-                    r.status[it.i] = .{ .tag = .skipped, .why = it.why };
+                    r.end(it.i, .{ .tag = .skipped, .why = it.why });
                     try lg.skipped(it.i, s, it.why);
                 },
                 .failed => {
-                    r.status[it.i] = .{ .tag = .failed, .why = it.why };
+                    r.status[it.i] = .{ .tag = .failed, .why = it.why, .unsynced = it.unsynced };
                     try lg.skipped(it.i, s, it.why);
                 },
                 .todo => {},
@@ -1990,6 +2059,7 @@ pub const Run = struct {
         for (items) |*it| if (it.out == .todo or it.out == .acted) {
             it.out = .failed;
             it.why = r.failure.?;
+            it.unsynced = true;
         };
         r.failure = null;
     }
@@ -2529,6 +2599,7 @@ pub const Run = struct {
         const blob = try r.checkedBlob(sha);
         defer sys.close(blob);
         if (r.logs()) try lg.mutation(i, s, .write, s.path, .{ .capture = true });
+        if (r.logs() and i < r.wrote.len) r.wrote[i] = true;
         if (!r.acts()) return;
         r.failpoint(.after_wal, i);
         _ = r.clearIA(pd.fd, pd.name);
@@ -3012,8 +3083,11 @@ pub const Log = struct {
     changed: bool = false,
     /// A boot part: its `rb_done` says so (cmd/rollback.zig loggedSteps).
     at_boot: bool = false,
-    /// What a step takes away or overwrites without a copy.
-    no_copy: std.ArrayList(struct { path: []const u8, why: []const u8, step: usize }) = .empty,
+    /// What was logged as taken away or overwritten without a copy, this
+    /// run's and (`resumeLog`) an earlier one's: path -> why, step.
+    no_copy: std.StringArrayHashMapUnmanaged(struct { why: []const u8, step: usize }) = .empty,
+    /// The step being logged found no room for a copy.
+    no_room: bool = false,
     ctx: ?*anyopaque = null,
 
     pub const Kept = struct { path: []const u8, key: [2]u64, atime: event.Time, mtime: event.Time };
@@ -3073,6 +3147,7 @@ pub const Log = struct {
         id.* = meta.idOfFd(fd, &stx);
         try l.noteDev(id.*.?, path);
         b.* = try l.host.snapshot(fd, path, l.store, unc);
+        if (unc.*) |why| l.no_room = std.mem.endsWith(u8, why, "errno 28") or std.mem.endsWith(u8, why, "errno 122");
     }
 
     /// The times of the directory holding `path` on its first entry change
@@ -3188,6 +3263,7 @@ pub const Log = struct {
             if (l.on_first_change) |f| if (!f(l)) return error.Log;
             l.changed = true;
         }
+        if (e.op == .uncaptured and e.for_op != .setattr) if (e.rb_step) |i| try l.no_copy.put(l.a, try l.a.dupe(u8, e.path.?), .{ .why = try l.a.dupe(u8, e.reason.?), .step = i });
         _ = l.w.append(e, sync) catch return error.Log;
     }
 
@@ -3223,7 +3299,6 @@ pub const Log = struct {
             if (unc) |why| {
                 var u = l.base(.uncaptured, path, i, s);
                 u.for_op = op;
-                if (op == .unlink or op == .write or op == .truncate) try l.no_copy.append(l.a, .{ .path = try l.a.dupe(u8, path), .why = try l.a.dupe(u8, why), .step = i });
                 u.reason = why;
                 u.id = e.id;
                 u.before = e.before;
@@ -3255,7 +3330,6 @@ pub const Log = struct {
         if (unc) |why| {
             var u = l.base(.uncaptured, to, i, s);
             u.for_op = .rename;
-            try l.no_copy.append(l.a, .{ .path = try l.a.dupe(u8, to), .why = try l.a.dupe(u8, why), .step = i });
             u.reason = why;
             u.id = e.to_id;
             // Its metadata, as for any first touch: a rollback of this

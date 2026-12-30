@@ -1143,6 +1143,9 @@ pub const Status = struct {
     /// conflict, one it may have caused): judged again from the finished
     /// log after the stop.
     provisional: bool = false,
+    /// failed: at its sync, so not tried again in this run. What can be
+    /// read back is no proof that it is on disk (invariant 1).
+    unsynced: bool = false,
     /// Reported with any tag (e.g. a move back that carries changes made
     /// after the session).
     note: []const u8 = "",

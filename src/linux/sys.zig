@@ -355,10 +355,11 @@ pub fn writeAll(fd: fd_t, buf: []const u8) Error!void {
 /// `writeAll`, `openat`, `mkdirat` and `renameat` try again while `room`
 /// finds some (docs/rollback.md -> The reserve).
 pub var state_dir: []const u8 = "";
-/// False while this thread writes what has no fixed size (copies of
-/// originals, restored files, packages): not from the reserve.
-pub threadlocal var records: bool = true;
-const RESERVE: u64 = 64 << 20;
+/// What this thread must leave in the reserve: nothing for a record, half
+/// for a session's small original, all of it for what has no fixed size
+/// (other copies, restored files, packages).
+pub threadlocal var keep: u64 = 0;
+pub const RESERVE: u64 = 64 << 20;
 const SLICE: u64 = 4 << 20;
 
 fn openReserve(flags: u32) Error!fd_t {
@@ -375,12 +376,11 @@ fn room(fd: fd_t) bool {
     if (e != ENOSPC and e != EDQUOT) return false;
     defer last_errno = e;
     const log = fd >= 0 and (fcntl(fd, F_GETFL, 0) catch 0) & O_APPEND != 0;
-    if (!records and !log) return false;
     const r = openReserve(0) catch return false;
     defer close(r);
     var st: Statx = undefined;
     fstatx(r, &st) catch return false;
-    if (st.size == 0) return false;
+    if (st.size <= if (log) 0 else keep) return false;
     ftruncate(r, st.size -| SLICE) catch return false;
     const KEEP_SIZE = 1;
     if (log) fallocate(fd, KEEP_SIZE, lseek(fd, 0, 2) catch 0, SLICE) catch {};
@@ -390,8 +390,8 @@ fn room(fd: fd_t) bool {
 /// The reserve, whole again; false: no room for it (`last_errno`), what was
 /// there stays.
 pub fn makeReserve() bool {
-    records = false;
-    defer records = true;
+    keep = RESERVE;
+    defer keep = 0;
     const r = openReserve(O_CREAT) catch return false;
     defer close(r);
     var st: Statx = undefined;
@@ -440,6 +440,15 @@ pub fn fstatfsType(fd: fd_t) Error!u64 {
     var buf: [120]u8 align(8) = undefined;
     _ = try check(linux.syscall2(.fstatfs, @bitCast(@as(isize, fd)), @intFromPtr(&buf)));
     return std.mem.readInt(u64, buf[0..8], .little);
+}
+
+/// What root can still write on the filesystem of `fd`: what `df` shows, or
+/// on ext4 all free blocks but 4096, if more (it keeps at most those from root).
+pub fn available(fd: fd_t) Error!u64 {
+    var buf: [120]u8 align(8) = undefined;
+    _ = try check(linux.syscall2(.fstatfs, @bitCast(@as(isize, fd)), @intFromPtr(&buf)));
+    const ext4 = std.mem.readInt(u64, buf[0..8], .little) == 0xef53;
+    return @max(std.mem.readInt(u64, buf[32..40], .little), if (ext4) std.mem.readInt(u64, buf[24..32], .little) -| 4096 else 0) *| std.mem.readInt(u64, buf[72..80], .little);
 }
 
 pub fn statfsType(path: [*:0]const u8) Error!u64 {
@@ -1157,9 +1166,12 @@ test "the reserve: 4 MiB for a record without room, until it is empty" {
     last_errno = EACCES;
     try t.expect(!room(-1));
     last_errno = ENOSPC;
-    records = false;
+    keep = RESERVE;
     try t.expect(!room(-1));
-    records = true;
+    keep = SLICE;
+    for ([_]bool{ true, true, false }) |x| try t.expectEqual(x, room(-1));
+    try ftruncate(r, 2 * SLICE + 1);
+    keep = 0;
     for ([_]bool{ true, true, true, false }) |x| try t.expectEqual(x, room(-1));
     try t.expectEqual(@as(u16, ENOSPC), last_errno);
 }

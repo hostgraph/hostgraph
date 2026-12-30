@@ -28,6 +28,9 @@ pub const Store = struct {
     max_copy_size: u64,
     stats: *Stats,
     buf: []u8,
+    /// A rollback's store: what it has yet to put back on this filesystem
+    /// (`exec.Run.to_put`). Its copies get only the room that leaves.
+    to_put: ?*const u64 = null,
     tmp_counter: u64 = 0,
     /// Errno of the last `save` that must not be answered with
     /// `uncaptured` (see `failed`); null: none.
@@ -74,9 +77,9 @@ pub const Store = struct {
 
     pub fn save(s: *Store, opath_fd: sys.fd_t, size_hint: u64) Result {
         s.look = null;
-        const was = sys.records;
-        sys.records = false; // no fixed size
-        defer sys.records = was;
+        const was = sys.keep;
+        sys.keep = if (s.to_put == null and size_hint <= 1 << 20) sys.RESERVE / 2 else sys.RESERVE;
+        defer sys.keep = was;
         if (size_hint > s.max_copy_size) return s.reason("size {d} exceeds --max-copy-size {d}", .{ size_hint, s.max_copy_size });
 
         var pbuf: [64]u8 = undefined;
@@ -111,6 +114,10 @@ pub const Store = struct {
                 return .{ .saved = .{ .sha256 = std.fmt.bytesToHex(digest, .lower), .size = first } };
             }
         }
+
+        // A rollback puts back before it copies.
+        if (s.to_put) |n| if ((sys.available(s.dirfd) catch 0) < std.mem.alignForward(u64, size_hint, 4096) + n.*)
+            return s.reason("no room besides what is still to be put back: errno {d}", .{sys.ENOSPC});
 
         var tname_buf: [48]u8 = undefined;
         s.tmp_counter += 1;

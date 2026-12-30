@@ -2249,6 +2249,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     // part is left (D17), not a refusal.
     if (o.unattended != null and (pk != null or touchesDpkgDb(p))) r.pkg_busy = dpkgBusy(a, id);
     r.finished = loggedSteps(a, p.steps.len, earlier_ev, if (o.boot == .none) .finished else .finished_boot) catch &.{};
+    r.wrote = loggedSteps(a, p.steps.len, earlier_ev, .wrote) catch &.{};
     seen.fill = false;
     const file_conflicts = r.check() catch |e| {
         if (e == error.Deadline) return earlyOutOfTime(a, o, id, "while it compared the plan with the host");
@@ -3678,7 +3679,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     var w = writer_mod.Writer{ .fd = rtx.eventsfd, .gpa = gpa, .stats = &stats };
     defer w.buf.deinit(gpa);
     const copybuf = a.alloc(u8, 1 << 20) catch return EXIT_ERROR;
-    var store = undo.Store{ .gpa = gpa, .dirfd = rtx.undofd, .max_copy_size = r.host.max_hash, .stats = &stats, .buf = copybuf };
+    var store = undo.Store{ .gpa = gpa, .dirfd = rtx.undofd, .max_copy_size = r.host.max_hash, .to_put = &r.to_put, .stats = &stats, .buf = copybuf };
     defer store.durable.deinit(gpa);
     var lg = exec.Log{ .a = a, .w = &w, .store = &store, .host = &r.host, .pid = sys.getpid(), .on_new_dev = onNewDev, .on_first_change = onFirstChange, .at_boot = o.boot != .none, .ctx = &mw };
     mw.lg = &lg;
@@ -3970,9 +3971,8 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
     out(txt.items);
     var ln_txt: std.ArrayList(u8) = .empty;
     planmod.linkNotes(&ln_txt, a, link_notes) catch {};
+    noCopies(&ln_txt, a, r, &lg);
     out(ln_txt.items);
-    for (lg.no_copy.items) |x| if (r.status[x.step].tag == .ran or r.status[x.step].tag == .forced)
-        out(std.fmt.allocPrint(a, "no copy of {s} was made ({s}): a rollback of this rollback cannot bring it back\n", .{ x.path, x.why }) catch "");
     for (mism.items) |x| out(std.fmt.allocPrint(a, "verify: {s}: {s}\n", .{ x.path, x.why }) catch "");
     out(pkg_txt.items);
     out(net_txt.items);
@@ -4161,6 +4161,7 @@ fn resumeLog(a: std.mem.Allocator, r: *exec.Run, lg: *exec.Log, w: *writer_mod.W
             // later rollback of a checkpoint before reads them).
             try lg.touch(path);
             if (Value.str(v.get("to"))) |to| try lg.touch(to);
+            if (std.mem.eql(u8, op, "uncaptured") and !std.mem.eql(u8, Value.str(v.get("for")) orelse "", "setattr")) try lg.no_copy.put(a, path, .{ .why = Value.str(v.get("reason")) orelse "?", .step = i });
             const temp = std.mem.startsWith(u8, std.fs.path.basename(path), ".hostgraph-rb-");
             if (temp and (std.mem.eql(u8, op, "create") or std.mem.eql(u8, op, "mkdir") or std.mem.eql(u8, op, "symlink") or std.mem.eql(u8, op, "link")))
                 try temps.append(a, .{ .path = path, .step = i, .dir = std.mem.eql(u8, op, "mkdir") });
@@ -4173,6 +4174,12 @@ fn resumeLog(a: std.mem.Allocator, r: *exec.Run, lg: *exec.Log, w: *writer_mod.W
     // starts over with a new one.
     for (temps.items) |t| r.removeLeftover(t.step, t.path, t.dir) catch |e| if (e != error.Action) return e;
     r.failure = null;
+}
+
+/// What the rollback overwrote or removed without a copy, in all its runs.
+fn noCopies(txt: *std.ArrayList(u8), a: std.mem.Allocator, r: *const exec.Run, lg: *const exec.Log) void {
+    for (lg.no_copy.keys(), lg.no_copy.values()) |path, x| if (r.status[x.step].tag == .ran or r.status[x.step].tag == .forced)
+        txt.print(a, "no copy of {s} was made ({s}): a rollback of this rollback cannot bring it back\n", .{ path, x.why }) catch {};
 }
 
 /// Steps failed, or what they left is not on disk: exit 1, also when the
@@ -4188,7 +4195,7 @@ fn stepsFailed(a: std.mem.Allocator, r: *exec.Run) bool {
 /// The steps the interrupted run with the log `log_bytes` acted on, as
 /// `resumeLog` finds them, or finished (`rb_done`). At boot not those a boot
 /// part finished: what the boot writes over them goes back again (R2').
-fn loggedSteps(a: std.mem.Allocator, n: usize, log_bytes: []const u8, what: enum { acted, finished, finished_boot }) ![]const bool {
+fn loggedSteps(a: std.mem.Allocator, n: usize, log_bytes: []const u8, what: enum { acted, wrote, finished, finished_boot }) ![]bool {
     const hit = try a.alloc(bool, n);
     @memset(hit, false);
     var it = std.mem.splitScalar(u8, log_bytes, '\n');
@@ -4199,6 +4206,8 @@ fn loggedSteps(a: std.mem.Allocator, n: usize, log_bytes: []const u8, what: enum
         if (i < 0 or i >= n) continue;
         if (what == .acted) {
             if (!noAction(op)) hit[@intCast(i)] = true;
+        } else if (what == .wrote) {
+            if (std.mem.eql(u8, op, "write")) hit[@intCast(i)] = true;
         } else if (std.mem.eql(u8, op, "rb_done")) hit[@intCast(i)] = what == .finished or v.get("via") == null;
     }
     return hit;
@@ -4349,6 +4358,7 @@ fn earlyEnd(a: std.mem.Allocator, o: Opts, mw: *MetaW, p: planmod.Plan, r: *exec
     unitsrb.resultText(up, &units_txt);
     var txt: std.ArrayList(u8) = .empty;
     planmod.problems(&txt, a, r.m, p, r.status, r.zone) catch {};
+    noCopies(&txt, a, r, mw.lg.?);
     for (mism.items) |mm| txt.print(a, "verify: {s}: {s}\n", .{ mm.path, mm.why }) catch {};
     out(txt.items);
     out(units_txt.items);
@@ -4383,6 +4393,7 @@ fn lateReboot(a: std.mem.Allocator, mw: *MetaW, m: *model.Model, p: planmod.Plan
     mw.write();
     var txt: std.ArrayList(u8) = .empty;
     planmod.problems(&txt, a, m, p, r.status, r.zone) catch {};
+    noCopies(&txt, a, r, mw.lg.?);
     out(txt.items);
     for (mism) |x| out(std.fmt.allocPrint(a, "verify: {s}: {s}\n", .{ x.path, x.why }) catch "");
     for (texts) |t| out(t);
@@ -4769,8 +4780,8 @@ fn readFd(a: std.mem.Allocator, fd: sys.fd_t, size: u64) ![]u8 {
 }
 
 fn writeCopy(bytes: []const u8) !void {
-    sys.records = false; // no fixed size
-    defer sys.records = true;
+    sys.keep = sys.RESERVE; // no fixed size
+    defer sys.keep = 0;
     // /var/lib/hostgraph as the marker and the default state dir make it
     // (0700); only bin/ is 0755.
     txmod.mkdirP("/var/lib/hostgraph", 0o700) catch return error.Sys;

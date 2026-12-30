@@ -18,7 +18,7 @@ up() { # FSTYPE MIB [mount options]
     down
     rm -f "$S/img"; truncate -s "$2M" "$S/img"
     case $1 in
-    ext4) mkfs.ext4 -q -F -m 0 "$S/img" ;;
+    ext4) mkfs.ext4 -q -F -m ${ROOTS:-0} "$S/img" ;;
     *) mkfs.$1 -q -f "$S/img" > /dev/null ;;
     esac
     mount -o "loop${3:+,$3}" "$S/img" "$M"

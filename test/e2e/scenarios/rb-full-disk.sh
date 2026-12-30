@@ -5,11 +5,12 @@
 #            exit 0, all as before, also a file on the full disk itself
 #   session  the session fills the disk, then makes 1500 files: all in the log,
 #            exit 0, nothing left; the file that filled it, not copied, is named
+#   small    the session fills the disk, then overwrites one small file, removes
+#            another and changes an access file (all but that one on the full
+#            disk): the originals of small files have the reserve too, all back
 #   rm       the session fills the disk and frees it again with rm: a file
-#            changed after that is back; one changed while it was full is back
-#            if its original could be copied (originals take nothing from the
-#            reserve, and ext4 may have a block left), else it is `uncaptured`
-#            and the rollback names it
+#            changed while it was full and one changed after are both back
+#   names    a boot part removes a file over the size limit: it is named there
 #   start    no room for the reserve: `try` refuses and runs nothing, trace
 #            says it and goes on
 #   size     a file over the size limit is removed, and named
@@ -43,17 +44,24 @@ for how in hand unattended sh; do
     echo "session, $how: exit $rc"
 done
 
+A=/home/hgt-fulldisk/.ssh/authorized_keys
+CLEANUP_HOOK='down; rm -rf /home/hgt-fulldisk'
+for how in hand unattended sh; do
+    up ext4 160
+    mkdir -p "$M/etc" /home/hgt-fulldisk/.ssh
+    echo "Port 22" > "$M/etc/app.conf"; echo "orig gone" > "$M/etc/gone.conf"; echo "orig key" > $A
+    session "small, $how" "cat /dev/zero > $M/fill1; echo 'Port 2222' > $M/etc/app.conf; rm $M/etc/gone.conf; echo 'new key' > $A"
+    [ $rc = 0 ] && [ "$(cat $A)" = "new key" ] && [ ! -e "$M/etc/gone.conf" ] || bad "small, $how: a change was refused (exit $rc)"
+    [ "$(stat -c %s "$STATE/reserve")" -ge 33554432 ] || bad "small, $how: more than half of the reserve is gone"
+    roll $how; back "small, $how"
+    [ "$(cat "$M/etc/app.conf")" = "Port 22" ] && [ "$(cat $A)" = "orig key" ] || bad "small, $how: not back"
+    echo "small, $how: exit $rc"
+done
+
 up ext4 160
 session rm "echo changed > $E/f1; cat /dev/zero > $M/fill1; echo changed > $E/f2; rm $M/fill1; echo changed > $E/f3"
 [ $rc = 0 ] && [ ! -e "$M/fill1" ] || bad "rm: the session could not free the disk (exit $rc)"
-roll hand
-if grep -q "\"op\":\"uncaptured\",\"path\":\"$E/f2\".*errno 28" "$STATE/tx/$TX/events.jsonl"; then
-    echo "rm: no room for the original of f2"
-    grep -qF "$E/f2  (original not saved: " "$S/out" || bad "rm: a file whose original was not saved is not named"
-    [ "$(cat "$E/f2")" = changed ] || bad "rm: f2 is neither the original nor what the session left"
-    echo "orig 2" > "$E/f2"
-fi
-back rm
+roll hand; back rm
 echo "rm: exit $rc"
 
 up ext4 40
@@ -70,6 +78,18 @@ up ext4 160
 session size "truncate -s 300M $M/fill1"
 roll hand; back size
 grep -F "no copy of $M/fill1 was made (" "$S/out" || bad "size: a file over the limit is not named"
+
+up ext4 160
+session names "echo changed > $E/f1; truncate -s 300M $M/fill1"
+sed -i 's/"boot_id":"[^"]*"/"boot_id":"00000000-0000-0000-0000-0000000000aa"/' "$STATE/tx/$TX/meta.json"
+rc=0; rb "$TX" --unattended expired --test-crash-at before-units > "$S/out" 2>&1 || rc=$?
+[ $rc = 137 ] || bad "names: not killed (exit $rc)"
+for part in "--boot" "--late"; do
+    "$HG_BIN" recover $part --test-crash-at no-reboot > "$S/out" 2>&1 || true
+    sed "s/^/names, $part: /" "$S/out"
+    [ "$(grep -cF "no copy of $M/fill1 was made (" "$S/out")" = 1 ] || bad "names, $part: a file removed without a copy is not named (once)"
+done
+rc=0; back names
 
 up ext4 160
 head -c 9000000 /dev/urandom > "$E/f1"
