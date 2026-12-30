@@ -306,7 +306,7 @@ pub const Host = struct {
             return error.Unreadable;
         };
         const k = event.kindFromMode(stx.mode);
-        var b = event.Before{ .kind = k, .mode = stx.mode & 0o7777, .uid = stx.uid, .gid = stx.gid, .size = stx.size, .nlink = stx.nlink, .ino = stx.ino };
+        var b = meta.before(&stx);
         _ = meta.fill(h.sa, &b, fd, path, &stx);
         switch (k) {
             .file => switch (store.save(fd, stx.size)) {
@@ -338,7 +338,7 @@ pub const Host = struct {
             return error.Unreadable;
         };
         const k = event.kindFromMode(stx.mode);
-        var b = event.Before{ .kind = k, .mode = stx.mode & 0o7777, .uid = stx.uid, .gid = stx.gid, .size = stx.size, .nlink = stx.nlink, .ino = stx.ino };
+        var b = meta.before(&stx);
         id.* = meta.idOfFd(fd, &stx);
         _ = meta.fill(h.sa, &b, fd, path, &stx);
         if (b.xattrs) |xs| b.xattrs_sha256 = event.xattrsHash(h.sa, xs) catch null;

@@ -204,15 +204,7 @@ fn walkDir(w: *Walker, dfd: sys.fd_t, path: []const u8) anyerror!void {
 
 fn record(w: *Walker, pfd: sys.fd_t, stx: *const sys.Statx, path: []const u8) !void {
     w.entries += 1;
-    var b = event.Before{
-        .kind = event.kindFromMode(stx.mode),
-        .mode = stx.mode & 0o7777,
-        .uid = stx.uid,
-        .gid = stx.gid,
-        .size = stx.size,
-        .nlink = stx.nlink,
-        .ino = stx.ino,
-    };
+    var b = capmeta.before(stx);
     _ = capmeta.fill(w.a, &b, pfd, path, stx);
     const id = capmeta.idOfFd(pfd, stx);
     var data: []const u8 = &.{};
@@ -538,7 +530,8 @@ pub fn compare(a: std.mem.Allocator, e: *const Entry, pfd: sys.fd_t, path: []con
     switch (kind) {
         .file => {
             hashed_count += 1;
-            const h = hashFd(pfd) orelse return .unread;
+            var hb: [65536]u8 = undefined;
+            const h = @import("../rollback/hashpool.zig").hash(pfd, &hb).orNull() orelse return .unread;
             if (e.sha256 == null or !std.mem.eql(u8, &h, e.sha256.?)) return .changed;
         },
         .symlink => {
@@ -549,24 +542,6 @@ pub fn compare(a: std.mem.Allocator, e: *const Entry, pfd: sys.fd_t, path: []con
         else => {},
     }
     return .same;
-}
-
-pub fn hashFd(opath: sys.fd_t) ?[64]u8 {
-    var pb: [48]u8 = undefined;
-    const p = sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{opath});
-    const fd = sys.open(p, sys.O_RDONLY | sys.O_NOATIME | sys.O_NONBLOCK | sys.O_CLOEXEC, 0) catch
-        sys.open(p, sys.O_RDONLY | sys.O_NONBLOCK | sys.O_CLOEXEC, 0) catch return null;
-    defer sys.close(fd);
-    var h = Sha256.init(.{});
-    var buf: [65536]u8 = undefined;
-    while (true) {
-        const n = sys.read(fd, &buf) catch return null;
-        if (n == 0) break;
-        h.update(buf[0..n]);
-    }
-    var d: [32]u8 = undefined;
-    h.final(&d);
-    return std.fmt.bytesToHex(d, .lower);
 }
 
 /// A ctime this close to the pre-copy's start may hide a change made in

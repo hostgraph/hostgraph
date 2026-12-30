@@ -35,6 +35,7 @@ const Writer = @import("../events/writer.zig").Writer;
 const undo = @import("undo.zig");
 const resolve = @import("resolve.zig");
 const pathutil = @import("pathutil.zig");
+const hashpool = @import("../rollback/hashpool.zig");
 const objset = @import("objset.zig");
 const meta = @import("meta.zig");
 const fsmap = @import("../tx/fsmap.zig");
@@ -73,37 +74,6 @@ pub const Verdict = union(enum) {
 };
 
 const Status = struct { tgid: i32, ppid: i32, name: []const u8 };
-
-/// Identity of an inode whose original content was saved. Birth time guards
-/// against inode number reuse; without it we never deduplicate (safe side).
-pub const InodeKey = struct { dev_major: u32, dev_minor: u32, ino: u64, btime_sec: i64, btime_nsec: u32 };
-
-/// A file given a new name in the session (`link`) whose original is not
-/// saved yet. Without a birth time, 0: a reused inode number then only
-/// costs an extra copy.
-pub const LinkKey = struct { dev_major: u32, dev_minor: u32, ino: u64, btime_sec: i64, btime_nsec: u32 };
-
-fn linkKey(stx: *const sys.Statx) LinkKey {
-    const bt = stx.mask & sys.STATX_BTIME != 0;
-    return .{
-        .dev_major = stx.dev_major,
-        .dev_minor = stx.dev_minor,
-        .ino = stx.ino,
-        .btime_sec = if (bt) std.mem.readInt(i64, stx.btime[0..8], .little) else 0,
-        .btime_nsec = if (bt) std.mem.readInt(u32, stx.btime[8..12], .little) else 0,
-    };
-}
-
-fn inodeKey(stx: *const sys.Statx) ?InodeKey {
-    if (stx.mask & sys.STATX_BTIME == 0) return null;
-    return .{
-        .dev_major = stx.dev_major,
-        .dev_minor = stx.dev_minor,
-        .ino = stx.ino,
-        .btime_sec = std.mem.readInt(i64, stx.btime[0..8], .little),
-        .btime_nsec = std.mem.readInt(u32, stx.btime[8..12], .little),
-    };
-}
 
 /// A dpkg file list the session wrote (`/var/lib/dpkg/info/<pkg>.list`).
 const PkgList = struct { pkg: []const u8, step: u32 };
@@ -185,9 +155,9 @@ pub const Handler = struct {
     self_exe: []const u8 = "",
     paths: std.StringHashMapUnmanaged(u64) = .empty,
     /// Inodes whose original content is saved -> seq of that event.
-    inodes: std.AutoHashMapUnmanaged(InodeKey, u64) = .empty,
+    inodes: std.AutoHashMapUnmanaged(objset.Key, u64) = .empty,
     /// Files linked in this interval whose original is not saved yet.
-    linked: std.AutoHashMapUnmanaged(LinkKey, void) = .empty,
+    linked: std.AutoHashMapUnmanaged(objset.Key, void) = .empty,
     /// Objects created in the session (group-commit rule, invariant 1).
     created: objset.Set,
     /// Creates whose object is not known yet, one per thread at most, and
@@ -1259,7 +1229,7 @@ pub const Handler = struct {
         defer sys.close(pfd);
         var stx: sys.Statx = undefined;
         sys.fstatx(pfd, &stx) catch return;
-        var b = event.Before{ .kind = event.kindFromMode(stx.mode), .mode = stx.mode & 0o7777, .uid = stx.uid, .gid = stx.gid, .size = stx.size, .nlink = stx.nlink, .ino = stx.ino };
+        var b = meta.before(&stx);
         _ = meta.fill(ma, &b, pfd, d.path, &stx);
         var capped: ?[]const u8 = null;
         switch (b.kind) {
@@ -1457,29 +1427,17 @@ pub const Handler = struct {
         // directory whose subtree may hold restorable paths) gets a full
         // state, so rollback compares its content by hash.
         const ro_class = h.recordOnlyAt(path, &stx);
-        var b = event.Before{
-            .kind = k,
-            .mode = stx.mode & 0o7777,
-            .uid = stx.uid,
-            .gid = stx.gid,
-            .size = stx.size,
-            .nlink = stx.nlink,
-            .ino = stx.ino,
-        };
+        var b = meta.before(&stx);
         ev.id = meta.idOfFd(fd, &stx);
         if (ro_class) |ro| {
             ev.record_only = ro.name();
-            b.atime = event.Time.of(&stx.atime);
-            b.mtime = event.Time.of(&stx.mtime);
-            b.ctime = event.Time.of(&stx.ctime);
+            meta.times(&b, &stx);
             ev.state = b;
             h.stats.final_record_only += 1;
             return;
         }
         if (resolve.isPseudoFs(fstype)) {
-            b.atime = event.Time.of(&stx.atime);
-            b.mtime = event.Time.of(&stx.mtime);
-            b.ctime = event.Time.of(&stx.ctime);
+            meta.times(&b, &stx);
         } else {
             _ = meta.fill(a, &b, fd, path, &stx);
             if (b.xattrs) |xs| b.xattrs_sha256 = event.xattrsHash(a, xs) catch null;
@@ -1504,9 +1462,9 @@ pub const Handler = struct {
                             b.sha256 = s.sha256;
                             h.stats.final_saved += 1;
                         },
-                        .uncaptured => b.sha256 = h.hashFile(fd),
+                        .uncaptured => b.sha256 = h.hashFile(fd, stx.size),
                     }
-                } else b.sha256 = h.hashFile(fd);
+                } else b.sha256 = h.hashFile(fd, stx.size);
             },
             .symlink => {
                 const buf: []u8 = a.alloc(u8, PATH_MAX) catch return;
@@ -1518,22 +1476,10 @@ pub const Handler = struct {
     }
 
     /// sha256 of the regular file behind an O_PATH fd (null: unreadable).
-    fn hashFile(h: *Handler, opath: sys.fd_t) ?[64]u8 {
-        var pb: [48]u8 = undefined;
-        const p = sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{opath});
-        const fd = sys.open(p, sys.O_RDONLY | sys.O_NOATIME | sys.O_NONBLOCK | sys.O_CLOEXEC, 0) catch
-            sys.open(p, sys.O_RDONLY | sys.O_NONBLOCK | sys.O_CLOEXEC, 0) catch return null;
-        defer sys.close(fd);
-        var hs = std.crypto.hash.sha2.Sha256.init(.{});
-        while (true) {
-            const n = sys.read(fd, h.store.buf) catch return null;
-            if (n == 0) break;
-            hs.update(h.store.buf[0..n]);
-            h.stats.final_bytes_hashed += n;
-        }
-        var d: [32]u8 = undefined;
-        hs.final(&d);
-        return std.fmt.bytesToHex(d, .lower);
+    fn hashFile(h: *Handler, opath: sys.fd_t, size: u64) ?[64]u8 {
+        const x = hashpool.hash(opath, h.store.buf).orNull() orelse return null;
+        h.stats.final_bytes_hashed += size;
+        return x;
     }
 
     /// Original state of an existing object: metadata, full metadata
@@ -1543,21 +1489,11 @@ pub const Handler = struct {
     pub fn snap(h: *Handler, t: *Target, copy: bool) Snap {
         const a = h.arena.allocator();
         const k = event.kindFromMode(t.stx.mode);
-        var s = Snap{ .before = .{
-            .kind = k,
-            .mode = t.stx.mode & 0o7777,
-            .uid = t.stx.uid,
-            .gid = t.stx.gid,
-            .size = t.stx.size,
-            .nlink = t.stx.nlink,
-            .ino = t.stx.ino,
-        } };
+        var s = Snap{ .before = meta.before(&t.stx) };
         if (resolve.isPseudoFs(t.fstype)) {
             // /proc, /sys, cgroupfs: times only; their xattrs and flags are
             // not state we could restore.
-            s.before.atime = event.Time.of(&t.stx.atime);
-            s.before.mtime = event.Time.of(&t.stx.mtime);
-            s.before.ctime = event.Time.of(&t.stx.ctime);
+            meta.times(&s.before, &t.stx);
         } else if (meta.fill(a, &s.before, t.fd, t.path, &t.stx)) |e| {
             // A file's content is read below, and says so itself.
             if (copy and !barredBy(e)) s.look = e;
@@ -1574,7 +1510,7 @@ pub const Handler = struct {
         }
         switch (k) {
             .file => {
-                const key = inodeKey(&t.stx);
+                const key = objset.keyOf(&t.stx, null);
                 if (key) |ik| if (h.inodes.get(ik)) |seq| {
                     // A hardlink of a file whose original we already saved.
                     s.before.same_inode_as = seq;
@@ -1664,7 +1600,7 @@ const Snap = struct {
     /// to go on with: a call fails (Call.snapshot), a checkpoint says so.
     look: ?u16 = null,
     /// Register this inode once the event is written (content was saved).
-    inode: ?InodeKey = null,
+    inode: ?objset.Key = null,
 
     /// Call after the event carrying this snapshot got `seq`.
     fn commit(s: *const Snap, h: *Handler, seq: u64) void {
@@ -2078,8 +2014,8 @@ const Call = struct {
     fn firstChangeOfLinked(c: *Call, op: Op, t: *Target, ro: ?pathclass.Class) bool {
         if (op == .unlink or op == .rmdir or ro != null) return false;
         if (!t.isKind(sys.S_IFREG)) return false;
-        if (!c.h.linked.remove(linkKey(&t.stx))) return false;
-        if (inodeKey(&t.stx)) |k| if (c.h.inodes.contains(k)) return false;
+        if (!c.h.linked.remove(objset.keyOf(&t.stx, 0).?)) return false;
+        if (objset.keyOf(&t.stx, null)) |k| if (c.h.inodes.contains(k)) return false;
         return true;
     }
 
@@ -2561,7 +2497,7 @@ const Call = struct {
         // so remember the inode, and that change saves its original
         // (`touch`). Not now: `cp -al` would copy every file it links.
         if (v == .cont and pre and src_ro == null and src.isKind(sys.S_IFREG))
-            c.h.linked.put(c.h.gpa, linkKey(&src.stx), {}) catch {};
+            c.h.linked.put(c.h.gpa, objset.keyOf(&src.stx, 0).?, {}) catch {};
         if (v == .cont and pre) c.h.markAncestors(dst.path);
         return v;
     }

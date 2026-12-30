@@ -56,14 +56,23 @@ pub fn idOfFd(fd: sys.fd_t, stx: *const sys.Statx) Id {
     return idOf(stx, sys.bufPrintZ(&pb, "/proc/self/fd/{d}", .{fd}));
 }
 
+/// An object's stat fields as `before` and `final` hold them.
+pub fn before(stx: *const sys.Statx) event.Before {
+    return .{ .kind = event.kindFromMode(stx.mode), .mode = stx.mode & 0o7777, .uid = stx.uid, .gid = stx.gid, .size = stx.size, .nlink = stx.nlink, .ino = stx.ino };
+}
+
+pub fn times(b: *event.Before, stx: *const sys.Statx) void {
+    b.atime = Time.of(&stx.atime);
+    b.mtime = Time.of(&stx.mtime);
+    b.ctime = Time.of(&stx.ctime);
+}
+
 /// Fill the metadata fields of `b` (times, xattrs, flags, fsx) for the
 /// object behind `fd` (O_PATH) at canonical `path`. Allocations go to `a`
 /// (an arena: they live as long as the event). Returns the errno with which
 /// the object could not be opened for its flags (null: read, or it has none).
 pub fn fill(a: std.mem.Allocator, b: *event.Before, fd: sys.fd_t, path: []const u8, stx: *const sys.Statx) ?u16 {
-    b.atime = Time.of(&stx.atime);
-    b.mtime = Time.of(&stx.mtime);
-    b.ctime = Time.of(&stx.ctime);
+    times(b, stx);
     var pb: [48]u8 = undefined;
     const is_link = (stx.mode & sys.S_IFMT) == sys.S_IFLNK;
     const xpath: ?[*:0]const u8 = if (is_link)

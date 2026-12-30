@@ -790,15 +790,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
             .flags = f.flags,
             .reason = reason,
             .id = capmeta.idOf(&f.stx, null),
-            .before = .{
-                .kind = .file,
-                .mode = f.stx.mode & 0o7777,
-                .uid = f.stx.uid,
-                .gid = f.stx.gid,
-                .size = f.stx.size,
-                .nlink = f.stx.nlink,
-                .ino = f.stx.ino,
-            },
+            .before = capmeta.before(&f.stx),
         }, true) catch {};
     }
 

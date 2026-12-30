@@ -27,6 +27,10 @@ pub const Sha = union(enum) {
     ok: [64]u8,
     /// errno of the open or read that failed.
     failed: u16,
+
+    pub fn orNull(x: Sha) ?[64]u8 {
+        return if (x == .ok) x.ok else null;
+    }
 };
 
 const Job = struct {
