@@ -3528,6 +3528,9 @@ main() {
 			fi
 			;;
 		esac
+		# For units_reload; a step done already may be that of a run that
+		# was cut off before its units.
+		case $V:$K in conflict:* | *:times) ;; *) case $P::$F in /etc/* | *::/etc/*) ETC=1 ;; esac ;; esac
 		eval "V_$_m_n=\$V R1_$_m_n=\$FC\$TRUST\$PST\$NL\$FST\$NL\$WHY"
 		# Only steps with a note get a variable (dash: every variable costs).
 		[ -n "$NOTE" ] && eval "NT_$_m_n=\$NOTE"
@@ -3728,6 +3731,8 @@ main() {
 			CLEARED=0
 			act $_m_n
 			_m_rc=$?
+			# One behind a forced conflict, too.
+			case $K:$P::$F in times:*) ;; *:/etc/* | *::/etc/*) ETC=1 ;; esac
 			# Staged: the batch prints its line.
 			[ $_m_rc = 3 ] && { _m_n=$((_m_n + 1)); continue; }
 			flush
@@ -4638,21 +4643,41 @@ units_again() {
 	done
 }
 
+# sockets_on: the active sockets and what they listen on, a line each; false:
+# systemctl failed.
+sockets_on() {
+	_so=$(systemctl show -p Id -p ActiveState -p Listen -- '*.socket' 2>/dev/null < /dev/null) || return 1
+	printf '%s\n' "$_so" |
+		sed -n 's/$/ /;H;/^ $/!{$!d;};x;s/\n/ /g;/ ActiveState=active /p;s/.*//;x'
+}
+
+# units_reload: daemon-reload when unit files changed; after a file step in
+# /etc also for the generators, which read files there: U_MOVED, the active
+# sockets that listen elsewhere since (ssh.socket's port from sshd_config).
+units_reload() {
+	U_MOVED= _rl_e=${ETC:-0} _rl_ok=1
+	[ "$NO_UNITS" = 0 ] || _rl_e=0
+	[ "$U_RELOAD$_rl_e" != 00 ] || return 0
+	[ $_rl_e = 0 ] || _rl_was=$(sockets_on) || _rl_ok=0
+	if ! systemctl daemon-reload > /dev/null 2>&1 < /dev/null; then
+		say "units: daemon-reload failed"
+		U_BAD=1
+	elif [ "$U_RELOAD" = 1 ]; then
+		say "units: daemon-reload done (unit files changed)"
+	fi
+	[ $_rl_e = 1 ] || return 0
+	_rl_now=$(sockets_on) && [ $_rl_ok = 1 ] || { say "units: restart (the sockets whose addresses changed) failed: systemctl show failed"; U_BAD=1; return 0; }
+	[ -z "$_rl_was" ] || [ -z "$_rl_now" ] || U_MOVED=$(printf '%s\n' "$_rl_was" | grep -vxF -e "$_rl_now" | sed -n 's/.* Id=\([^ ]*\) .*/\1/p')
+}
+
 # units_run PHASE
 units_run() {
-	[ "$NUA" -gt 0 ] || [ "$U_RELOAD" = 1 ] || [ -n "$U_LEFT" ] || { [ "$1" = pre ] || failed_left ""; return 0; }
+	[ "$NUA" -gt 0 ] || [ "$U_RELOAD" = 1 ] || [ "$1${ETC:-0}" = post1 ] || [ -n "$U_LEFT" ] || { [ "$1" = pre ] || failed_left ""; return 0; }
 	if ! units_on; then
 		[ "$1" = pre ] && [ "$NUA" -gt 0 ] && say "units: not handled: PID 1 is not systemd, or no systemctl"
 		return 0
 	fi
-	if [ "$1" = post ] && [ "$U_RELOAD" = 1 ]; then
-		if systemctl daemon-reload > /dev/null 2>&1 < /dev/null; then
-			say "units: daemon-reload done (unit files changed)"
-		else
-			say "units: daemon-reload failed"
-			U_BAD=1
-		fi
-	fi
+	[ "$1" = pre ] || units_reload
 	if [ "$1" = pre ]; then U_BEGAN=$(units_on_now); else units_again "active again after the files"; fi
 	_ur_n=0
 	while [ $_ur_n -lt "$NUA" ]; do
@@ -4711,6 +4736,11 @@ units_run() {
 	done
 	[ "$1" = post ] || units_again "started again by another unit"
 	if [ "$1" = post ]; then
+		for UN in $U_MOVED; do
+			case " $U_STARTED " in *" $UN "*) continue ;; esac
+			UR="it listens elsewhere since the files are back"
+			unit_do restart && U_STARTED="$U_STARTED $UN "
+		done
 		units_along
 		printf '%s' "$U_LEFT" | while IFS= read -r _ur_l; do
 			_ur_u=${_ur_l#units: }

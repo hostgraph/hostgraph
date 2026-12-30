@@ -92,35 +92,6 @@ fn printable(s: []const u8) bool {
     return true;
 }
 
-/// What follows a forced sshd or PAM file (D17, a proposal that step 5's
-/// scenario 1 checks on a running system).
-pub const SshAction = enum {
-    /// Nothing runs sshd: nothing to reload.
-    none,
-    /// Socket activation whose listening addresses changed with the
-    /// restored files (`sshd-socket-generator` reads `sshd_config`):
-    /// restart `ssh.socket`, after `daemon-reload`.
-    restart_socket,
-    /// `reload ssh.service` (after `daemon-reload` under socket
-    /// activation): sshd reads its configuration again; open connections
-    /// stay.
-    reload_service,
-};
-
-pub const SshState = struct {
-    socket_active: bool,
-    /// `systemctl show -p Listen ssh.socket` before and after the
-    /// daemon-reload differ (only asked under socket activation).
-    listen_changed: bool = false,
-    service_active: bool,
-};
-
-pub fn sshAction(s: SshState) SshAction {
-    if (s.socket_active and s.listen_changed) return .restart_socket;
-    if (s.service_active) return .reload_service;
-    return .none;
-}
-
 test Reason {
     const t = std.testing;
     try t.expectEqual(Reason.check_failed, Reason.parse("check-failed").?);
@@ -149,17 +120,4 @@ test accountNames {
     // A line without a name, or with bytes no name has, is not reported.
     try t.expectEqual(@as(usize, 0), (try accountNames(a, "\n:x\n", ":y\n")).len);
     try t.expectEqual(@as(usize, 0), (try accountNames(a, "a b:x\n", "a b:y\n")).len);
-}
-
-test sshAction {
-    const t = std.testing;
-    // Ubuntu: ssh.socket active, the port changed back: restart the socket.
-    try t.expectEqual(SshAction.restart_socket, sshAction(.{ .socket_active = true, .listen_changed = true, .service_active = true }));
-    try t.expectEqual(SshAction.restart_socket, sshAction(.{ .socket_active = true, .listen_changed = true, .service_active = false }));
-    // Same port: sshd reads the files again; nothing to do until a connection starts it.
-    try t.expectEqual(SshAction.reload_service, sshAction(.{ .socket_active = true, .service_active = true }));
-    try t.expectEqual(SshAction.none, sshAction(.{ .socket_active = true, .service_active = false }));
-    // Debian: no socket activation.
-    try t.expectEqual(SshAction.reload_service, sshAction(.{ .socket_active = false, .service_active = true }));
-    try t.expectEqual(SshAction.none, sshAction(.{ .socket_active = false, .service_active = false }));
 }

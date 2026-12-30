@@ -101,6 +101,8 @@ pub const Prep = struct {
     sockets: std.StringHashMapUnmanaged(bool) = .empty,
     /// Restarted by this run.
     restarted: std.StringHashMapUnmanaged(void) = .empty,
+    /// Active sockets that listen elsewhere since the daemon-reload.
+    moved: []const []const u8 = &.{},
     ok: bool = true,
     /// The state the rollback goes back to (before the session, or the
     /// checkpoint's).
@@ -690,16 +692,12 @@ fn reloadOnce(pp: *Prep, lg: ?*exec.Log, why: []const u8) void {
     pp.add(.{ .verb = "daemon-reload", .unit = "", .reason = why, .outcome = outcomeOf(pp, r), .detail = r.out });
 }
 
-/// Steps 4-7, after the file steps. `p`, `st`:
-/// the file plan and its outcome (which paths went back).
 /// Unattended (D17): after a forced sshd or PAM file, sshd reads its
-/// configuration again, even when other unit steps were skipped. Under
-/// socket activation (`ssh.socket`, whose port `sshd-socket-generator`
-/// takes from `sshd_config`): `daemon-reload`, then a restart of the
-/// socket only when its `Listen` changed, else `reload ssh.service` when
-/// active. Without: `reload ssh.service` when active. Not when this run
-/// already restarted or reloaded it, and never at boot (sshd starts
-/// later, from the restored files).
+/// configuration again (`reload ssh.service` when active), even when
+/// other unit steps were skipped. Not when this run already restarted or
+/// reloaded it or its socket (afterPhase: the port of `ssh.socket` comes
+/// from `sshd_config`), and never at boot (sshd starts later, from the
+/// restored files).
 pub fn sshReload(pp: *Prep, lg: ?*exec.Log) void {
     if (pp.o.at_boot or pp.sc == null) return;
     const why = "a forced sshd or PAM file (unattended)";
@@ -709,45 +707,61 @@ pub fn sshReload(pp: *Prep, lg: ?*exec.Log) void {
         const verb = std.mem.eql(u8, r.verb, "restart") or std.mem.eql(u8, r.verb, "reload") or std.mem.eql(u8, r.verb, "start");
         if (ssh and verb) return;
     }
-    const sock = isActive(pp, pathclass.sshSocket());
-    var changed = false;
-    if (sock) {
-        const before = systemctl(pp, null, &.{ "show", "-p", "Listen", "--value", pathclass.sshSocket() }, false);
-        const dr = systemctl(pp, lg, &.{"daemon-reload"}, true);
-        pp.add(.{ .verb = "daemon-reload", .unit = "", .reason = why, .outcome = outcomeOf(pp, dr), .detail = dr.out });
-        const after = systemctl(pp, null, &.{ "show", "-p", "Listen", "--value", pathclass.sshSocket() }, false);
-        changed = before.ok and after.ok and !std.mem.eql(u8, before.out, after.out);
-    }
-    switch (unattended.sshAction(.{ .socket_active = sock, .listen_changed = changed, .service_active = isActive(pp, pathclass.sshService()) })) {
-        .none => pp.add(.{ .verb = "reload", .unit = pathclass.sshService(), .reason = why, .outcome = .not_needed, .detail = "not running" }),
-        .restart_socket => {
-            const r = systemctl(pp, lg, &.{ "restart", pathclass.sshSocket() }, true);
-            pp.add(.{ .verb = "restart", .unit = pathclass.sshSocket(), .reason = why, .outcome = outcomeOf(pp, r), .detail = r.out });
-        },
-        .reload_service => {
-            const r = systemctl(pp, lg, &.{ "reload", pathclass.sshService() }, true);
-            pp.add(.{ .verb = "reload", .unit = pathclass.sshService(), .reason = why, .outcome = outcomeOf(pp, r), .detail = r.out });
-        },
-    }
+    if (!isActive(pp, pathclass.sshService())) return pp.add(.{ .verb = "reload", .unit = pathclass.sshService(), .reason = why, .outcome = .not_needed, .detail = "not running" });
+    const r = systemctl(pp, lg, &.{ "reload", pathclass.sshService() }, true);
+    pp.add(.{ .verb = "reload", .unit = pathclass.sshService(), .reason = why, .outcome = outcomeOf(pp, r), .detail = r.out });
 }
 
+/// The rest of the line of `b` that begins with `k`.
+fn lineOf(b: []const u8, k: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, b, '\n');
+    while (it.next()) |l| if (std.mem.startsWith(u8, l, k)) return l[k.len..];
+    return null;
+}
+
+/// What the active sockets listen on: Id -> its `systemctl show`. null: not known.
+fn listening(pp: *Prep) ?std.StringArrayHashMapUnmanaged([]const u8) {
+    var out: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+    var why: []const u8 = "";
+    var it = std.mem.splitSequence(u8, showText(pp, "Id,ActiveState,Listen", &.{"*.socket"}, &why) orelse return null, "\n\n");
+    while (it.next()) |b| {
+        const id = lineOf(b, "Id=") orelse continue;
+        if (std.mem.eql(u8, lineOf(b, "ActiveState=") orelse "", "active")) out.put(pp.a, id, std.mem.trim(u8, b, "\n")) catch return null;
+    }
+    return out;
+}
+
+/// daemon-reload; after a file step in /etc also for the generators, which
+/// read files there: a socket's addresses may come from one
+/// (`ssh.socket`'s port from `sshd_config`).
+fn reloadUnits(pp: *Prep, lg: ?*exec.Log, restored: *const Restored) void {
+    const unit_files = pp.plan.reload or pp.plan.enablement.len > 0 or pp.plan.disable.len > 0;
+    var it = restored.keyIterator();
+    const etc = !pp.o.no_units and while (it.next()) |k| {
+        if (under(k.*, "/etc")) break true;
+    } else false;
+    if (!unit_files and !etc) return;
+    const was = if (etc) listening(pp) else null;
+    const r = systemctl(pp, lg, &.{"daemon-reload"}, false);
+    if (unit_files or !r.ok) pp.add(.{ .verb = "daemon-reload", .unit = "", .reason = "unit files changed", .outcome = outcomeOf(pp, r), .detail = r.out });
+    if (!etc) return;
+    const now = listening(pp);
+    if (was == null or now == null) return pp.add(.{ .verb = "restart", .unit = "(the sockets whose addresses changed)", .reason = "", .outcome = .failed, .detail = "systemctl show failed" });
+    var out: std.ArrayList([]const u8) = .empty;
+    for (was.?.keys(), was.?.values()) |id, b| if (now.?.get(id)) |x| if (!std.mem.eql(u8, b, x)) out.append(pp.a, id) catch {};
+    pp.moved = out.items;
+}
+
+/// Steps 4-7, after the file steps. `p`, `st`:
+/// the file plan and its outcome (which paths went back).
 pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmod.Status, acted: []const bool) void {
-    if (pp.sc == null and pp.plan.reload) {
-        // Not systemd: nothing to reload.
-        return;
-    }
-    if (pp.plan.reload or pp.plan.enablement.len > 0 or pp.plan.disable.len > 0) {
-        const r = systemctl(pp, lg, &.{"daemon-reload"}, false);
-        pp.add(.{ .verb = "daemon-reload", .unit = "", .reason = "unit files changed", .outcome = outcomeOf(pp, r), .detail = r.out });
-    }
+    if (pp.sc == null) return; // not systemd
+    const restored = restoredBy(pp, p, st, acted);
+    reloadUnits(pp, lg, &restored);
     // Restarts need no snapshot: the live units and the restored paths
     // (a session whose unit snapshot failed at its start still gets
-    // sshd restarted for /etc/default/ssh put back). Without systemctl
-    // (sc null), none.
-    if (pp.why_not.len > 0) {
-        if (pp.sc != null) restarts(pp, lg, candidates(pp, p, st, acted));
-        return;
-    }
+    // sshd restarted for /etc/default/ssh put back).
+    if (pp.why_not.len > 0) return restarts(pp, lg, candidates(pp, &restored));
     // A unit stopped before the files that runs again (something
     // started it while the files went back).
     if (!pp.o.no_units) for (pp.plan.stop) |x|
@@ -759,7 +773,7 @@ pub fn afterPhase(pp: *Prep, lg: ?*exec.Log, p: planmod.Plan, st: []const planmo
     };
     // Before the starts: what they start (or pull in) reads the files that
     // are back.
-    const cands = candidates(pp, p, st, acted);
+    const cands = candidates(pp, &restored);
     for (pp.plan.start) |x| act(pp, lg, "start", x.unit, x.reason, !isActive(pp, x.unit));
     restarts(pp, lg, cands);
     for (takenAlong(pp)) |x| act(pp, lg, "start", x.unit, x.reason, true);
@@ -914,7 +928,7 @@ const Restored = std.StringHashMapUnmanaged(At);
 /// What the restored paths affect: paths put back by this run (in a dry
 /// run: to do), or by an interrupted earlier one (its restarts may not
 /// have happened).
-fn candidates(pp: *Prep, p: planmod.Plan, st: []const planmod.Status, acted: []const bool) Candidates {
+fn restoredBy(pp: *Prep, p: planmod.Plan, st: []const planmod.Status, acted: []const bool) Restored {
     var restored: Restored = .empty;
     for (p.steps, 0..) |s, i| {
         if (s.kind == .times) continue;
@@ -924,8 +938,12 @@ fn candidates(pp: *Prep, p: planmod.Plan, st: []const planmod.Status, acted: []c
         if (s.from) |f| restored.put(pp.a, f, if (s.kind == .exchange) at else .gone) catch {};
         restored.put(pp.a, s.path, at) catch {};
     }
+    return restored;
+}
+
+fn candidates(pp: *Prep, restored: *const Restored) Candidates {
     const now = systemd.take(pp.a) catch return .{ .list = &.{}, .err = if (restored.count() > 0) "systemctl list-units failed" else null };
-    const c = restartCandidates(pp, &restored, now);
+    const c = restartCandidates(pp, restored, now);
     if (c.err != null) return c;
     // The report: failed, was active, and nothing here is known to help.
     const what = std.fmt.allocPrint(pp.a, "failed, was active {s}; nothing the rollback put back is known to affect it", .{if (pp.at_checkpoint) "at the checkpoint" else "before the session"}) catch return c;
@@ -944,7 +962,7 @@ fn has(xs: anytype, unit: []const u8) bool {
 pub fn preview(pp: *Prep, p: planmod.Plan, st: []const planmod.Status, acted: []const bool) void {
     pp.dry = true;
     if (pp.sc == null or pp.o.at_boot) return;
-    pp.would = candidates(pp, p, st, acted);
+    pp.would = candidates(pp, &restoredBy(pp, p, st, acted));
     pp.along = takenAlong(pp);
 }
 
@@ -976,6 +994,7 @@ fn restarts(pp: *Prep, lg: ?*exec.Log, cands: Candidates) void {
         if (c.failed) act(pp, lg, "reset-failed", c.unit, c.why, true);
         if (c.up) act(pp, lg, "restart", c.unit, c.why, true);
     }
+    for (pp.moved) |u| if (!pp.restarted.contains(u) and !pp.started.contains(u)) act(pp, lg, "restart", u, "it listens elsewhere since the files are back", true);
 }
 
 const Candidate = struct {
@@ -1038,9 +1057,9 @@ fn restartCandidates(pp: *Prep, restored: *const Restored, now: systemd.Snapshot
     return .{ .list = out.items };
 }
 
-/// `systemctl show` of `units`: per unit the properties `names`. null: not
-/// known (`why`).
-fn show(pp: *Prep, names: [*:0]const u8, units: []const []const u8, why: *[]const u8) ?[]const Props {
+/// `systemctl show` of `units` (or patterns), the properties `names`. null:
+/// not known (`why`).
+fn showText(pp: *Prep, names: [*:0]const u8, units: []const []const u8, why: *[]const u8) ?[]const u8 {
     const a = pp.a;
     why.* = "systemctl show could not run";
     var argv: std.ArrayList(?[*:0]const u8) = .empty;
@@ -1053,9 +1072,15 @@ fn show(pp: *Prep, names: [*:0]const u8, units: []const []const u8, why: *[]cons
         why.* = std.fmt.allocPrint(a, "systemctl show failed (exit {d})", .{r.status}) catch "systemctl show failed";
         return null;
     }
+    return r.out;
+}
+
+/// As showText, per unit its properties.
+fn show(pp: *Prep, names: [*:0]const u8, units: []const []const u8, why: *[]const u8) ?[]const Props {
+    const a = pp.a;
     // Blocks separated by an empty line, in the order asked.
     var blocks: std.ArrayList(Props) = .empty;
-    var it = std.mem.splitSequence(u8, r.out, "\n\n");
+    var it = std.mem.splitSequence(u8, showText(pp, names, units, why) orelse return null, "\n\n");
     while (it.next()) |b| {
         var cur: Props = .empty;
         var li = std.mem.splitScalar(u8, b, '\n');

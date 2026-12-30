@@ -853,11 +853,10 @@ documented, not meant for people. It differs from a user-run rollback only here:
   `packages.access_forced`). Access before package.
 - **The ssh reload.** A forced sshd or PAM file (`/etc/ssh/sshd_config`,
   `sshd_config.d/**`, `/etc/pam.d/**`) is followed, after the units, by
-  a reload of sshd, unless the run already restarted or reloaded it:
-  with `ssh.socket` active, `daemon-reload` (the port generator runs
-  again), then `restart ssh.socket` when its `Listen` changed, else
-  `reload ssh.service` when active; without socket activation, `reload
-  ssh.service` when active. Not at boot. Checked with a test sshd behind
+  `reload ssh.service` when it is active, unless the run already restarted
+  or reloaded it. Not at boot. A port that a socket listens on is no matter
+  of this reload: Units, item 9 restarts such a socket in every rollback, by
+  hand too. Checked with a test sshd behind
   its own socket unit (`test/boot/split.sh reload`): connections already
   open survive it; no scenario reloads the host's sshd.
 - **Unit stops have a limit**: 30 s, then `systemctl kill
@@ -1904,7 +1903,21 @@ units when it stops on a conflict) and after the pending marker:
    "units: U: not restarted (per-connection, spawned by S with
    Accept=yes; new connections use the restored file; why)". The socket
    itself follows the rule above (restarted when its own unit file or a
-   drop-in goes back). Scenario `rb-accept-instance`;
+   drop-in goes back). Scenario `rb-accept-instance`.
+   **A socket that listens elsewhere since.** What a socket listens on need
+   not be in its unit files: on Ubuntu a generator makes the port of
+   `ssh.socket` from `/etc/ssh/sshd_config`, at every `daemon-reload`. So when
+   a step put a file in `/etc` back (this run's, or one of an earlier run that was cut
+   off; `rollback.sh`, which keeps no log: any that is back), the run takes all `Listen`
+   lines of every active socket, does a `daemon-reload` (0.25 to 0.3 s on the
+   test machines), takes them again, and restarts each socket whose lines
+   changed: "units: restart U: it listens elsewhere since the files are back".
+   The reload itself is reported only if it failed or if unit files changed
+   (item 7). Not at boot (no unit is called; the reboot starts the
+   socket with the port of the restored file) and not with `--no-units`.
+   `rollback.sh` does the same. Limit: a run killed between that reload and
+   the restart; the next one finds nothing changed. Scenario
+   `rb-socket-generator`;
 10. start what went down with a unit that 7, 8 or 9 started or restarted
    (question 5 below): "went down with A". In any boot.
 
@@ -2026,8 +2039,8 @@ systemd after the files are back, the dry run before; what differs:
   a restored file affects is named, but no longer runs when the run asks. Not
   an instance whose template goes: item 1 stops it, it is no restart. One that
   then starts again with a unit it needs (question 5) is not named.
-- Unattended, the ssh reload (Unattended rollback) may restart the ssh socket
-  instead; that depends on the units as systemd reads them then.
+- A socket that listens elsewhere once the files are back (item 9): what a
+  generator makes of them is known only after the `daemon-reload`.
 - Conflicts without `--skip-conflicts` or `--force`: the run changes nothing
   (exit 3). The dry run shows what is to do besides them, as for files.
 
