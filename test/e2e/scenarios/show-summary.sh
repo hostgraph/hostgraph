@@ -95,13 +95,16 @@ done
 
 # 3. `last` is this session; rolled back it still is, and says so.
 as_id "3 finished" "$HG_BIN" show
-rb last > "$S/rb.out" 2>&1 || { rc=$?; cat "$S/rb.out"; [ $rc = 4 ] || die "3: rollback last: exit $rc"; }
+#    Exit 4: `big` stays changed, its original was not saved.
+rc=0; rb last > "$S/rb.out" 2>&1 || rc=$?
+cat "$S/rb.out"; [ $rc = 4 ] || die "3: rollback last: exit $rc, not 4"
+grep -q "^  $E/big  (original not saved" "$S/rb.out" || die "3: the rollback does not name big"
 [ "$(cat "$E/one")" = one ] || die "3: not rolled back"
 [ "$(ls "$STATE/tx" | wc -l)" = 2 ] || die "3: no rollback transaction"
 as_id "3 rolled back" "$HG_BIN" show
 view last > "$S/out"
 want "^session  $TX " 3
-want '^rolled back .*by ' 3
+want '^rolled back, with exceptions by ' 3
 as_id "3 again" "$HG_BIN" confirm
 
 # 4. A newer one that still runs.
