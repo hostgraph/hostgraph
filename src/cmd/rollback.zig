@@ -1011,7 +1011,7 @@ fn snapNote(a: std.mem.Allocator, txdir: []const u8, zone: anytype) ?[]const u8 
 /// for a run that acted and for one that had nothing to do.
 fn leaves(r: *const exec.Run, up: *const unitsrb.Prep, sp: *const sysctlrb.Prep, np: *const netrb.Prep) bool {
     for (r.status) |s| if (s.tag == .skipped or s.tag == .conflict) return true;
-    return !up.ok or !sp.ok or netrb.exceptions(np) or r.end_unknown;
+    return !up.ok or !sp.ok or netrb.exceptions(np) or r.end_unknown or r.p.stays;
 }
 
 fn markRollbackStarted(txdir: []const u8) void {

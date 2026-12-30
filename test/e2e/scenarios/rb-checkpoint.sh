@@ -177,7 +177,7 @@ rc=0; rb "$TX2" --to 1 --skip-conflicts > "$S/o" || rc=$?
 cat "$S/o"; [ $rc = 4 ] || die "--to 1 --skip-conflicts: exit $rc"
 [ "$(cat "$D2/f")" = "$(printf 'x\na')" ] || die "f not as at the checkpoint"
 rc=0; rb "$TX2" > "$S/o" 2>&1 || rc=$?
-cat "$S/o"; [ $rc = 0 ] && [ "$(cat "$D2/f")" = x ] || die "full after a partial --to: exit $rc, f: $(cat "$D2/f")"
+cat "$S/o"; [ $rc = 4 ] && [ "$(cat "$D2/f")" = x ] || die "full after a partial --to: exit $rc, f: $(cat "$D2/f")"
 grep -q "^  $D2/big  (original not saved" "$S/o" || die "full after a partial --to: big not named"
 
 echo "=== rollback.sh --to"

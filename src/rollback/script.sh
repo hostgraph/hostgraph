@@ -3621,7 +3621,7 @@ main() {
 			units_run post
 			sysctl_run rest
 		fi
-		[ -n "$PK_BAD" ] || [ -n "$U_BAD" ] || [ -n "$SC_BAD" ] || [ -n "$NET_BAD" ] && _m_rc=4
+		[ $STAYS = 1 ] || [ -n "$PK_BAD" ] || [ -n "$U_BAD" ] || [ -n "$SC_BAD" ] || [ -n "$NET_BAD" ] && _m_rc=4
 		RAN=0 SKIPPED=0 BAD= NOTREST=
 		[ $AT_BOOT = 1 ] && boot_end
 		if [ $_m_rc = 0 ]; then finish_pending finished 0 0 "$_m_done" 0 0; else finish_pending incomplete 4 0 "$_m_done" 0 0; fi
@@ -3782,7 +3782,7 @@ main() {
 	sysctl_run rest
 	_m_w="rolled back"
 	_m_rc=0
-	if [ $SKIPPED -gt 0 ] || [ -n "$BAD" ] || [ -n "$NOTREST" ] || [ -n "$PK_BAD" ] || [ -n "$U_BAD" ] || [ -n "$SC_BAD" ] || [ -n "$NET_BAD" ]; then
+	if [ $STAYS = 1 ] || [ $SKIPPED -gt 0 ] || [ -n "$BAD" ] || [ -n "$NOTREST" ] || [ -n "$PK_BAD" ] || [ -n "$U_BAD" ] || [ -n "$SC_BAD" ] || [ -n "$NET_BAD" ]; then
 		_m_w="rolled back with exceptions"
 		_m_rc=4
 	fi

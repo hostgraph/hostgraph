@@ -668,7 +668,7 @@ const Gen = struct {
             try starts.print(g.a, "{d}", .{o});
         };
         try g.assign("STARTS", starts.items, "\n");
-        try g.print("NANN={d}\n", .{p.start.len});
+        try g.print("NANN={d}\nSTAYS={d}\n", .{ p.start.len, @intFromBool(p.stays) });
 
         var left: std.ArrayList(u8) = .empty;
         try planmod.tail(&left, g.a, m, p, true, &tz.Zone.utc);
