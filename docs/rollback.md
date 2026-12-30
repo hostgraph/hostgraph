@@ -1279,7 +1279,9 @@ as yes.
 - **It has not, unattended**: nobody is there to run it again. The marker
   stays, and an error of the machine (a file that cannot be written, a
   supervisor that does not exit after SIGKILL) is deferred: exit 5, the
-  reason in `deferred`, the watcher runs it again. Never dropped.
+  reason in `deferred`, the watcher runs it again. Never dropped. The same
+  before there is a marker: the marker or the stop's log entry that cannot be
+  written (by hand exit 2; `rb-stop-unwritten`).
 
 Tested by `rb-marker-unchanged`.
 

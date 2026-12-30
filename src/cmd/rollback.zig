@@ -385,6 +385,11 @@ fn retryLater(a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8,
     return EXIT_RETRY;
 }
 
+/// The rollback's own record cannot be written, and nothing was done.
+fn unwritten(a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8, id: []const u8, comptime fmt: []const u8, args: anytype) u8 {
+    return retryLater(a, o, envp, id, std.fmt.allocPrint(a, fmt, args) catch "no memory");
+}
+
 /// Unattended (D17): dpkg or apt running outside the session leaves the
 /// package part for later instead of refusing; null if the lock is free
 /// (or held by the session itself, which the stop ends).
@@ -2537,8 +2542,8 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
     var rtx = txmod.Tx{};
     var log_bytes: []const u8 = "";
     if (again) |u| {
-        log_bytes = rtx.open(a, o.state_dir, u.id) catch return refuse("cannot reopen rollback {s} (errno {d})", .{ u.id, sys.last_errno });
-    } else rtx.create(o.state_dir) catch return refuse("cannot create a transaction in {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
+        log_bytes = rtx.open(a, o.state_dir, u.id) catch return unwritten(a, o, envp, id, "cannot reopen rollback {s} (errno {d})", .{ u.id, sys.last_errno });
+    } else rtx.create(o.state_dir) catch return unwritten(a, o, envp, id, "cannot create a transaction in {s}/tx (errno {d})", .{ o.state_dir, sys.last_errno });
     o.ran.?.rid.set(rtx.id);
     var uts: sys.Utsname = undefined;
     sys.uname(&uts);
@@ -2592,7 +2597,7 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
         mw.status = "interrupted";
         mw.exit_code = EXIT_ERROR;
         mw.write();
-        return refuse("cannot write {s}/events.jsonl (errno {d}); nothing was stopped", .{ rtx.dir, sys.last_errno });
+        return unwritten(a, o, envp, id, "cannot write {s}/events.jsonl (errno {d}); nothing was stopped", .{ rtx.dir, sys.last_errno });
     };
     // Its own rollback.sh, before the marker names it. With the supervisor
     // alive the log is not finished and there is no plan yet: written
@@ -2605,7 +2610,7 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
         mw.status = "interrupted";
         mw.exit_code = EXIT_ERROR;
         mw.write();
-        return refuse("cannot write the pending marker in {s} (errno {d}); nothing was stopped", .{ PENDING_DIR, sys.last_errno });
+        return unwritten(a, o, envp, id, "cannot write the pending marker in {s} (errno {d}); nothing was stopped", .{ PENDING_DIR, sys.last_errno });
     };
     // Why the session ends, for its supervisor (its control socket admits
     // only processes in the session's cgroup).
