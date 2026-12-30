@@ -389,7 +389,8 @@ held when the file it removes, or puts other content over, is as the session lef
   had made it there.
 
 The same for a file the session made and for one that was there before it (an older
-`big.old` that the copy was written over). Nothing else by name: `big.service` and
+`big.old` that the copy was written over), but the latter only if the session wrote to
+it or put another file over it: after `chmod 600 big.old` its mode goes back. Nothing else by name: `big.service` and
 `big.conf` go back, also after a crash, and so does another `big` elsewhere whose size
 is known and different. Only for originals over 1 MiB (what is smaller may use the
 reserve, so it is rarely left unsaved): two small files of one size say nothing. Not

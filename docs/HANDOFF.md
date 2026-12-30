@@ -96,10 +96,6 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 
 ## Half-done
 
-**The rule of the last copy holds back too much in one case** (Questions): a saved
-`big.old` of which only mode, owner or xattrs changed, its end state unknown (killed
-supervisor, or its directory renamed), and the unsaved `big` gone or rewritten: exit 3
-by hand; unattended the mode stays. A fix was tried.
 Not run with the present `src/`: the matrix, the crash test (also `CRASH_TO=1`,
 `CRASH_MAXCOPY`), the goal and lockout scripts, the manual reboot tests.
 Never run: the net healing a real lockout; a power cycle instead of `systemctl
@@ -122,7 +118,6 @@ worse than before 3b's last steps; anything else goes to Known gaps.
 
 ## Questions
 
-- Three more lines in `src/` for the case in Half-done (+225 since 9e8f949).
 - Whether the hash of an unsaved original should be recorded at capture
   (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.

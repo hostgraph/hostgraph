@@ -14,12 +14,12 @@ down() { ! mountpoint -q "$M" || umount "$M"; }
 mkdir -p "$M"; truncate -s 64M "$S/img"; mkfs.ext4 -q -F "$S/img"; mount -o loop "$S/img" "$M"; rmdir "$M/lost+found"
 all() { (cd "$S"; find w m -type d -printf '%p dir %m\n' -o -type f -printf '%p %m %U %G %s %T@ %n ' -exec sh -c 'sha256sum < "$1"' - {} \;) | sort; }
 new() { # SCRIPT: a session in $W; $old: a file that was there before, older than the copy
-    rm -rf "$W" "$M"/*; mkdir -p "$W/dir" "$W/sub"
-    head -c 1200000 /dev/urandom > "$W/big"; cp "$W/big" "$W/dir/deep"; echo orig > "$W/small"
+    rm -rf "$W" "$M"/*; mkdir -p "$W/dir" "$W/sub" "$W/app"; echo older > "$W/app/big.old"
+    head -c 1200000 /dev/urandom > "$W/big"; cp "$W/big" "$W/dir/deep"; cp "$W/big" "$W/app/big"; echo orig > "$W/small"
     echo port 1 > "$W/sub/big.conf"; head -c 5000 /dev/urandom > "$W/s1"; echo s2 > "$W/s2"
     [ -z "$old" ] || echo older > "$S/$old"
     chmod 640 "$W/big"; chown 7:8 "$W/big"
-    touch -d '2024-05-06 07:08:09.123456789' "$W"/* "$W/dir/deep" "$W/sub/big.conf"
+    touch -d '2024-05-06 07:08:09.123456789' "$W"/* "$W/dir/deep" "$W/sub/big.conf" "$W"/app/*
     all > "$S/before"; SHA=$(sha256sum < "$W/big")
     (cd "$W"; hg --max-copy-size 1K -- bash -c "$1; echo x > small") > "$S/session" 2>&1 || case $1 in *kill*) ;; *) bad "$how, $1: the session failed" ;; esac
     TX=$(hg_newtx); all > "$S/left"
@@ -102,8 +102,29 @@ big|echo x >> big; echo unit > sub/big.service
 big|echo x > n; mv n big; echo port 2 > n2; mv n2 sub/big.conf
 big|echo x >> big; echo port 2 > sub/big.conf
 big|echo x >> big; mkdir n; echo x > n/big
+big|chmod 600 app/big.old; mv app app2; echo x >> big
+big|chmod 600 app/big.old; echo x >> big; echo y > small; sleep 0.3; /bin/true; kill -9 $PPID; exit 0
 s1|echo x >> s1; head -c 5000 /dev/urandom > s2
 s1|echo x >> s1; head -c 5000 /dev/urandom > s3
+EOC
+    # The size is not known, the directory was renamed after the write: held if the
+    # session wrote to the file, in whatever way (above, `chmod` alone: not held).
+    while read -r c; do
+        c="$c; mv app app2; rm app2/big"
+        new "$c"; roll
+        if [ $how != unattended ]; then
+            skip='^$'; want "$c" 3 left
+            grep -qF "this may be the only copy of $W/app/big, a file" "$S/out" || bad "$how, $c: the message"
+            roll --skip-conflicts
+        fi
+        at=$(cd "$S"; echo w/app*/big.old)
+        skip='^w/app2?(/big|/big.old)? '; want "$c, kept" 4 before; copy "$c, kept" there
+        grep -q "/w/app/big  (original not saved" "$S/out" || bad "$how, $c: app/big is not named"
+        echo "$how, $c: exit $rc, $at there"
+    done << 'EOC'
+python3 -c 'import mmap; d = open("app/big", "rb").read(); f = open("app/big.old", "r+b"); f.truncate(len(d)); m = mmap.mmap(f.fileno(), len(d)); m[:] = d; m.flush()'
+cp app/big app/n; mv app/n app/big.old
+ln app/big.old app/k; cp app/big app/k; rm app/k
 EOC
     # The supervisor killed: no end states in the log, the event of the write is there.
     # (The pause: else the changes are too close to the end to tell whose they are.)

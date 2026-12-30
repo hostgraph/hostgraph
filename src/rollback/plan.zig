@@ -1550,7 +1550,7 @@ pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![
         const name = std.fs.path.basename(o.original_path);
         for (steps, why) |s, *w| {
             const f = m.obj(s.displaces orelse s.obj);
-            if (w.* != null or s.kind != .remove and s.displaces == null and (s.kind != .restore or sameContent(f.original, f.final)) or (s.displaces orelse s.obj) == i or !std.mem.eql(u8, f.kind, "file")) continue;
+            if (w.* != null or s.kind != .remove and s.displaces == null and (s.kind != .restore or !f.written or sameContent(f.original, f.final)) or (s.displaces orelse s.obj) == i or !std.mem.eql(u8, f.kind, "file")) continue;
             const base = std.fs.path.basename(s.path);
             const ending = if (std.mem.startsWith(u8, base, name)) base[name.len..] else "-";
             var may = if (f.final) |x| Value.int(x.get("size")) == size else s.kind == .remove and ending.len == 0;

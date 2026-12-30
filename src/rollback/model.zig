@@ -114,6 +114,8 @@ pub const Obj = struct {
     first_step: u32 = 0,
     /// Content or metadata changed by the session (pre-session objects).
     touched: bool = false,
+    /// Its content too, as far as the log knows (a `write` or `truncate`).
+    written: bool = false,
     /// Names the session added to it (`link`) while its original was not
     /// yet recorded, less those it removed again in that time: counted in
     /// the original's `nlink`, not names it had before the session
@@ -1417,6 +1419,7 @@ const Replay = struct {
                     return;
                 }
                 if (o.origin == .pre) o.touched = true;
+                if (e.eff == .write or e.eff == .truncate) o.written = true;
                 if (from_held) {
                     if (o.first_seq != e.seq) return; // saved earlier in the range
                     o.held = true;
