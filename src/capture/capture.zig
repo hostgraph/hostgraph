@@ -2476,7 +2476,8 @@ const Call = struct {
             sys.fstatx(src.fd, &src.stx) catch return c.no(.ours, sys.last_errno);
             const v = try c.create(ev, dst.path, true);
             if (c.h.fresh) |*it| {
-                defer c.h.gpa.free(it.path);
+                const path = it.path;
+                defer c.h.gpa.free(path);
                 const key = c.h.targetKey(&src);
                 c.h.learned(it, meta.idOfFd(src.fd, &src.stx), if (key) |k| (if (objset.bornAfter(k, c.h.start)) k else null) else null);
                 c.h.fresh = null;

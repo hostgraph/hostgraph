@@ -5869,11 +5869,6 @@ checks) on all four, 61 passed on each, leak checks clean.
 - **A service that names several files in lines of the same kind** (`EnvironmentFile=`
   twice, two `ExecStartPre=`): only the last line is looked at, so it is not restarted
   for a file named on an earlier one, exit 0, not named.
-- **A debug build aborts when a session gives an `O_TMPFILE` file its name through
-  the descriptor** (`linkat` with `AT_EMPTY_PATH`): `Call.link` frees the pending
-  create's path after it cleared the record that holds it. Exit 134, the session's
-  calls fail with ENOSYS from then on. A release build (ReleaseSafe) leaves the old
-  bytes there and passes `rb-ops` and `rb-script`, which do this; correct by luck.
 - **`daemon-reload` in a rollback that restored a file in `/etc`** (three each): 289,
   290, 311 ms on 7.0; 235, 240, 280 on 6.8; 262, 264, 274 on 5.15; 253, 283, 285 on 6.12.
 
