@@ -111,6 +111,14 @@ pub const Time = struct {
     }
 };
 
+pub fn parseTime(s: []const u8) ?Time {
+    const dot = std.mem.findScalar(u8, s, '.') orelse return null;
+    return .{
+        .sec = std.fmt.parseInt(i64, s[0..dot], 10) catch return null,
+        .nsec = std.fmt.parseInt(u32, s[dot + 1 ..], 10) catch return null,
+    };
+}
+
 /// A directory's times before the session first changed its entries in a
 /// capture interval (`parent_before`, `to_parent_before`), with its
 /// identity: rollback puts the times back (rollback_data 2).

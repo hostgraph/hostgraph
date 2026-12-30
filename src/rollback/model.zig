@@ -1605,7 +1605,7 @@ fn kindOf(before: ?Value, id: ?Value) []const u8 {
 /// The parent of a path as isBeneath sees it ("/" for "/a"; the
 /// exchange's temp name "\x00xchgN" for "\x00xchgN/a"), null for "/" and
 /// a name without a slash.
-fn parentOf(p: []const u8) ?[]const u8 {
+pub fn parentOf(p: []const u8) ?[]const u8 {
     if (p.len <= 1) return null;
     const i = std.mem.findScalarLast(u8, p, '/') orelse return null;
     if (i == 0) return if (p[0] == '/') "/" else null;

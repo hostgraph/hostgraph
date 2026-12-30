@@ -471,14 +471,14 @@ pub fn load(gpa: std.mem.Allocator, riskfd: sys.fd_t, zones: []const []const u8,
     for (zones, 0..) |z, i| {
         m.tars[i] = -1;
         m.summaries[i] = .{ .zone = z, .raw = null, .err = "the pre-copy did not finish" };
-        const done = readAt(a, riskfd, sys.bufPrintZ(&nb, "{d}.done", .{i}), 1 << 20) orelse continue;
+        const done = sys.readAllAt(a, riskfd, sys.bufPrintZ(&nb, "{d}.done", .{i}), 1 << 20) orelse continue;
         const dv = jsonread.parse(a, std.mem.trimEnd(u8, done, "\n")) catch continue;
         m.summaries[i].raw = dv;
         if (Value.str(dv.get("error"))) |e| {
             m.summaries[i].err = e;
             continue;
         }
-        const text = readAt(a, riskfd, sys.bufPrintZ(&nb, "{d}.manifest.jsonl", .{i}), 256 << 20) orelse {
+        const text = sys.readAllAt(a, riskfd, sys.bufPrintZ(&nb, "{d}.manifest.jsonl", .{i}), 256 << 20) orelse {
             m.summaries[i].err = "the manifest is unreadable";
             continue;
         };
@@ -493,20 +493,6 @@ pub fn load(gpa: std.mem.Allocator, riskfd: sys.fd_t, zones: []const []const u8,
         m.summaries[i].err = null;
     }
     return m;
-}
-
-fn readAt(a: std.mem.Allocator, dirfd: sys.fd_t, name: [:0]const u8, max: usize) ?[]u8 {
-    const fd = sys.openat(dirfd, name, sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return null;
-    defer sys.close(fd);
-    var out: std.ArrayList(u8) = .empty;
-    var buf: [65536]u8 = undefined;
-    while (true) {
-        const n = sys.read(fd, &buf) catch return null;
-        if (n == 0) break;
-        if (out.items.len + n > max) return null;
-        out.appendSlice(a, buf[0..n]) catch return null;
-    }
-    return out.items;
 }
 
 // ------------------------------------------------------------ compare
@@ -586,14 +572,9 @@ pub fn hashFd(opath: sys.fd_t) ?[64]u8 {
 /// A ctime this close to the pre-copy's start may hide a change made in
 /// the same clock tick after the copy: compare in full.
 pub fn isRacy(m: *const Manifest, e: *const Entry, res_ns: u64) bool {
-    const ct = parseTime(e.ctime) orelse return true;
+    const ct = event.parseTime(e.ctime) orelse return true;
     const d = (@as(i128, m.start.sec) - ct.sec) * 1_000_000_000 + (@as(i128, m.start.nsec) - ct.nsec);
     return d <= @as(i128, res_ns) * 2;
-}
-
-pub fn parseTime(s: []const u8) ?Time {
-    const dot = std.mem.findScalar(u8, s, '.') orelse return null;
-    return .{ .sec = std.fmt.parseInt(i64, s[0..dot], 10) catch return null, .nsec = std.fmt.parseInt(u32, s[dot + 1 ..], 10) catch return null };
 }
 
 // ------------------------------------------------------------ rescan
@@ -700,7 +681,7 @@ pub fn ownedBy(ctx: anytype, path: []const u8, id: event.Id, present: bool) bool
 /// The identity of a manifest entry's object, as `meta.idOf` gives it.
 pub fn entryId(e: *const Entry) event.Id {
     var id = event.Id{ .dev_major = parseDevMajor(e.dev), .dev_minor = parseDevMinor(e.dev), .ino = e.ino, .kind = e.kind };
-    if (Value.str(e.id.get("btime"))) |b| id.btime = parseTime(b);
+    if (Value.str(e.id.get("btime"))) |b| id.btime = event.parseTime(b);
     if (Value.int(e.id.get("gen"))) |g| id.gen = @intCast(g);
     return id;
 }
@@ -1095,7 +1076,7 @@ pub fn concurrentPaths(a: std.mem.Allocator, state_dir: []const u8, own: []const
             // Still running, or crashed (then it ran meanwhile only if its
             // log changed after our start).
             const pid = if (mv.get("supervisor")) |sv| Value.int(sv.get("pid")) else null;
-            if (!(pid != null and hostgraphAlive(pid.?))) {
+            if (!(pid != null and @import("../cmd/rollback.zig").hostgraphAlive(pid.?))) {
                 if (loggedBefore(dfd, a, name, start)) continue;
             }
         } else {
@@ -1132,14 +1113,6 @@ fn loggedBefore(dfd: sys.fd_t, a: std.mem.Allocator, name: []const u8, t: Time) 
     const mt_ms = mt.sec * 1000 + @divTrunc(@as(i64, mt.nsec), 1_000_000);
     const st_ms = t.sec * 1000 + @divTrunc(@as(i64, t.nsec), 1_000_000);
     return mt_ms + 10 < st_ms;
-}
-
-fn hostgraphAlive(pid: i64) bool {
-    if (pid <= 0) return false;
-    var pb: [64]u8 = undefined;
-    var lb: [4096]u8 = undefined;
-    const target = sys.readlinkat(sys.AT_FDCWD, sys.bufPrintZ(&pb, "/proc/{d}/exe", .{pid}), &lb) catch return false;
-    return std.mem.startsWith(u8, std.fs.path.basename(target), "hostgraph");
 }
 
 /// meta.json `end` (RFC 3339 UTC, "2026-12-08T18:40:12.345Z", written
@@ -1180,7 +1153,7 @@ pub fn debugMain(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
     defer sys.close(dfd);
     if (std.mem.eql(u8, mode, "precopy")) {
         precopy(a, dfd, 0, z, "");
-        const done = readAt(a, dfd, "0.done", 1 << 20) orelse return 1;
+        const done = sys.readAllAt(a, dfd, "0.done", 1 << 20) orelse return 1;
         sys.writeAll(1, done) catch {};
         return 0;
     }

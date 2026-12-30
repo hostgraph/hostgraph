@@ -376,11 +376,6 @@ fn readUser(gpa: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8) User {
     return u;
 }
 
-fn readBootId(buf: []u8) []const u8 {
-    const s = sys.readFile("/proc/sys/kernel/random/boot_id", buf) catch return "";
-    return std.mem.trim(u8, s, " \n");
-}
-
 pub fn readOsName(buf: []u8) []const u8 {
     var b: [4096]u8 = undefined;
     const s = sys.readFile("/etc/os-release", &b) catch return "unknown";
@@ -657,7 +652,6 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     var uts: sys.Utsname = undefined;
     sys.uname(&uts);
     var os_buf: [128]u8 = undefined;
-    var boot_buf: [64]u8 = undefined;
     var meta = Meta{
         .tx = &tx,
         .opts = &opts,
@@ -672,7 +666,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
         .os = readOsName(&os_buf),
         .state_canon = state_canon,
         .user = readUser(gpa, opts.envp),
-        .boot_id = readBootId(&boot_buf),
+        .boot_id = sys.bootId(),
     };
     if (ruleset) |r| {
         meta.landlock_rules = r.rules;
@@ -1156,8 +1150,7 @@ fn snapshotSysctl(gpa: std.mem.Allocator, tx: *Tx, stats: *Stats, name: [*:0]con
 }
 
 fn monoMs() i64 {
-    const t = sys.clockMonotonic();
-    return t.sec * 1000 + @divFloor(t.nsec, 1_000_000);
+    return @intCast(sys.monoMs());
 }
 
 fn readPopulated(evfd: sys.fd_t) ?bool {
@@ -1186,8 +1179,7 @@ fn recordLeft(gpa: std.mem.Allocator, txid: []const u8, h: *capture.Handler, sna
     // After the walk: a process it did not find had ended by then.
     const rt = sys.clockRealtime();
     const bt = sys.clockBoottime();
-    var bb: [64]u8 = undefined;
-    const boot = std.mem.trim(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n ");
+    const boot = sys.bootId();
     _ = h.emit(.{
         .step = 0,
         .pid = h.procs.supervisor,
@@ -1216,11 +1208,10 @@ fn judgeLeft(gpa: std.mem.Allocator, txdir: []const u8, max_copy: u64) void {
     const endstate = @import("../rollback/endstate.zig");
     const rt = sys.clockRealtime();
     const bt = sys.clockBoottime();
-    var bb: [64]u8 = undefined;
     const clk = endstate.Clock{
         .rt = @as(i64, rt.sec) * std.time.ns_per_s + rt.nsec,
         .bt = @as(i64, bt.sec) * std.time.ns_per_s + bt.nsec,
-        .boot = std.mem.trim(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n "),
+        .boot = sys.bootId(),
     };
     endstate.supervisorLines(gpa, txdir, max_copy, @import("../rollback/exec.zig").ctimeWindow(sys.coarseResolutionNs()), clk) catch |e|
         sys.stderrPrint("hostgraph: cannot judge what was changed while the session's leftover processes ran ({s}, errno {d}); a rollback counts it as the session's\n", .{ @errorName(e), sys.last_errno });

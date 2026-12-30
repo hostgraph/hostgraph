@@ -35,16 +35,11 @@ pub const RETRY_MS: u64 = 30_000;
 pub var unattended = false;
 var since: u64 = 0;
 
-fn monoMs() u64 {
-    const t = sys.clockMonotonic();
-    return @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
-}
-
 /// After a read that failed: whether to try again (unattended, for
 /// RETRY_MS from the first failure), after a pause.
 pub fn again() bool {
     if (!unattended) return false;
-    const now = monoMs();
+    const now = sys.monoMs();
     if (since == 0) since = now;
     if (now - since >= RETRY_MS) return false;
     var pf = [0]sys.pollfd{};

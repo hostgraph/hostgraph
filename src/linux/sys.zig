@@ -711,8 +711,7 @@ pub fn runCaptureCancel(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const 
     }
     _ = linux.syscall2(.setpgid, @bitCast(@as(isize, pid)), @bitCast(@as(isize, pid)));
     close(p[1]);
-    const t0 = clockMonotonic();
-    const start_ms: u64 = @as(u64, @intCast(t0.sec)) * 1000 + @as(u64, @intCast(t0.nsec)) / 1_000_000;
+    const start_ms = monoMs();
     var n: usize = 0;
     var timed_out = false;
     var cancelled = false;
@@ -720,8 +719,7 @@ pub fn runCaptureCancel(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const 
     while (true) {
         var wait: i32 = -1;
         if (timeout_ms > 0) {
-            const t = clockMonotonic();
-            const now: u64 = @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
+            const now = monoMs();
             if (now - start_ms >= timeout_ms) {
                 timed_out = true;
                 break;
@@ -882,6 +880,36 @@ pub fn clockMonotonic() timespec {
     var ts: timespec = undefined;
     _ = linux.syscall2(.clock_gettime, 1, @intFromPtr(&ts));
     return ts;
+}
+
+/// CLOCK_MONOTONIC in ms.
+pub fn monoMs() u64 {
+    const t = clockMonotonic();
+    return @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
+}
+
+/// This boot's id ("": cannot be read). The text stays.
+pub fn bootId() []const u8 {
+    const S = struct {
+        var b: [64]u8 = undefined;
+    };
+    return std.mem.trimEnd(u8, readFile("/proc/sys/kernel/random/boot_id", &S.b) catch "", "\n");
+}
+
+/// A whole file of at most `max` bytes, read to its end (also in /proc);
+/// null: there is none, it cannot be read or is larger.
+pub fn readAllAt(a: std.mem.Allocator, dirfd: fd_t, name: [*:0]const u8, max: usize) ?[]u8 {
+    const fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC, 0) catch return null;
+    defer close(fd);
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const n = read(fd, &buf) catch return null;
+        if (n == 0) break;
+        if (out.items.len + n > max) return null;
+        out.appendSlice(a, buf[0..n]) catch return null;
+    }
+    return out.items;
 }
 
 pub fn getrandom(buf: []u8) void {

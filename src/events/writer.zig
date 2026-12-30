@@ -102,6 +102,5 @@ pub const Writer = struct {
 };
 
 fn monoMs() i64 {
-    const t = sys.clockMonotonic();
-    return t.sec * 1000 + @divFloor(t.nsec, 1_000_000);
+    return @intCast(sys.monoMs());
 }

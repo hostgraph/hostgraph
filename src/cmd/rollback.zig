@@ -252,7 +252,7 @@ fn announce(a: std.mem.Allocator, envp: [*:null]const ?[*:0]const u8, line: []co
     if (to_wall) if (a.alloc(u8, 4096)) |ob| {
         _ = nettools.runIn(a, "wall", &.{line}, ob, null, 5_000) catch {};
     } else |_| {};
-    if (getenv(envp, "JOURNAL_STREAM") != null) return;
+    if (view.getenv(envp, "JOURNAL_STREAM") != null) return;
     journalLine(a, line);
     if (sys.open("/dev/console", sys.O_WRONLY | sys.O_NOCTTY | sys.O_NONBLOCK | sys.O_CLOEXEC, 0)) |fd| {
         defer sys.close(fd);
@@ -340,15 +340,6 @@ fn journalLine(a: std.mem.Allocator, line: []const u8) void {
     _ = sys.write(fd, msg) catch {};
 }
 
-fn getenv(envp: [*:null]const ?[*:0]const u8, name: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    while (envp[i]) |e| : (i += 1) {
-        const x = std.mem.span(e);
-        if (x.len > name.len and x[name.len] == '=' and std.mem.eql(u8, x[0..name.len], name)) return x[name.len + 1 ..];
-    }
-    return null;
-}
-
 /// A rollback records its state dir (its meta.json, the pending marker
 /// when the kernel cannot name the directory); `recover` and the boot
 /// unit read them from another working directory.
@@ -367,7 +358,7 @@ fn retryLater(a: std.mem.Allocator, o: Opts, envp: [*:null]const ?[*:0]const u8,
     retry_out.drop = false;
     const line = std.fmt.allocPrint(a, "hostgraph: {s}: unattended rollback deferred: {s}; it is retried", .{ control.shortId(id), why }) catch why;
     sys.stderrPrint("{s}\n", .{line});
-    if (getenv(envp, "JOURNAL_STREAM") == null) journalLine(a, line);
+    if (view.getenv(envp, "JOURNAL_STREAM") == null) journalLine(a, line);
     // For the watcher's and the backstop's wall line: why it waits (a
     // message, not synced; `deferred` in the session's directory). Written
     // only when it is said: its mtime is that time.
@@ -671,21 +662,16 @@ fn waitFinished(a: std.mem.Allocator, txdir: []const u8, pidfd: sys.fd_t, ms: i3
     }
 }
 
-fn bootId(buf: *[64]u8) []const u8 {
-    return std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", buf) catch "", "\n");
-}
-
 fn tsNs(t: sys.timespec) i64 {
     return @as(i64, t.sec) * 1_000_000_000 + t.nsec;
 }
 
 /// The session's end E as of now (cases `stopped`), or this boot's start
 /// (case `boot`).
-fn endNow(a: std.mem.Allocator, c: sessend.Case) sessend.Rec {
-    var bb: [64]u8 = undefined;
+fn endNow(c: sessend.Case) sessend.Rec {
     const rt = tsNs(sys.clockRealtime());
     const bt = tsNs(sys.clockBoottime());
-    const boot = a.dupe(u8, bootId(&bb)) catch "";
+    const boot = sys.bootId();
     return if (c == .boot) .{ .case = .boot, .rt_ns = rt - bt, .bt_ns = 0, .boot = boot } else .{ .case = c, .rt_ns = rt, .bt_ns = bt, .boot = boot };
 }
 
@@ -741,8 +727,7 @@ const EndJudge = struct {
                 return j.goWithout(try std.fmt.allocPrint(j.a, "{s}/" ++ endstate.NAME ++ " cannot be read: {s}", .{ j.txdir, why }));
             };
         };
-        var bb: [64]u8 = undefined;
-        const boot = try a.dupe(u8, bootId(&bb));
+        const boot = sys.bootId();
         const clk = endstate.Clock{ .rt = tsNs(sys.clockRealtime()), .bt = tsNs(sys.clockBoottime()), .boot = boot };
         var lines: std.ArrayList(u8) = .empty;
         const mine = m.range.after == null and m.from == null;
@@ -930,7 +915,7 @@ fn lateFinal(f: Value, own_ns: i64, window_ns: i64) bool {
 fn endOf(a: std.mem.Allocator, m: *const model.Model, clk: endstate.Clock, judged_before: bool, by_hand: bool) sessend.Rec {
     const sboot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
     const later = sboot.len > 0 and clk.boot.len > 0 and !std.mem.eql(u8, sboot, clk.boot);
-    if (later and !judged_before and (!by_hand or bootBefore(a, sboot))) return endNow(a, .boot);
+    if (later and !judged_before and (!by_hand or bootBefore(a, sboot))) return endNow(.boot);
     const rt = @max(1, (vmodel.parseTsMs(m.last_ts) orelse 0) * 1_000_000);
     // The last event on this boot's BOOTTIME, so a clock step from now on
     // is seen; in a later boot it has none.
@@ -1111,7 +1096,6 @@ fn beginPending(gpa: std.mem.Allocator, a: std.mem.Allocator, state_dir: []const
     try rtx.create(state_dir);
     var uts: sys.Utsname = undefined;
     sys.uname(&uts);
-    var bb: [64]u8 = undefined;
     var mw = MetaW{
         .a = a,
         .rtx = &rtx,
@@ -1123,7 +1107,7 @@ fn beginPending(gpa: std.mem.Allocator, a: std.mem.Allocator, state_dir: []const
         .start = sys.clockRealtime(),
         .hostname = a.dupe(u8, cstr(&uts.nodename)) catch "",
         .kernel = a.dupe(u8, cstr(&uts.release)) catch "",
-        .boot_id = a.dupe(u8, bootId(&bb)) catch "",
+        .boot_id = sys.bootId(),
         .os = session.readOsName(a.alloc(u8, 256) catch &.{}),
         .state_canon = canonicalStateDir(a, &rtx) orelse state_dir,
         .to = null,
@@ -1618,9 +1602,8 @@ const ChainSource = struct {
         const p = planmod.plan(m, .{ .ext = debs.readExt(a, m.meta) }) catch return .{ .refused = "out of memory" };
         const c = a.create(Checked) catch return .{ .refused = "out of memory" };
         c.* = .{ .m = m, .r = exec.Run.init(a, m, p, s.txdir, .stop, maxHash(m)) catch return .{ .refused = "out of memory" } };
-        var bb: [64]u8 = undefined;
         const boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
-        c.r.boot_changed = !std.mem.eql(u8, boot, bootId(&bb));
+        c.r.boot_changed = !std.mem.eql(u8, boot, sys.bootId());
         loadEarlierRuns(a, &c.r, s.state_dir, if (began.same.len > 0) began.same else &.{pr.id});
         loadSuccessors(a, &c.r, s.state_dir, s.ids, s.id, s.unread);
         var ej = EndJudge{ .a = a, .gpa = a, .txdir = s.txdir, .meta = s.meta, .events = s.events, .r = &c.r, .record = false, .zone = &tz.Zone.utc, .judged_before = true };
@@ -2484,8 +2467,7 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
     o.ran.?.rid.set(rtx.id);
     var uts: sys.Utsname = undefined;
     sys.uname(&uts);
-    var bb: [64]u8 = undefined;
-    const boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
+    const boot = sys.bootId();
     var mw = MetaW{
         .a = a,
         .rtx = &rtx,
@@ -2578,7 +2560,7 @@ fn stopThenResume(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [
         // last one's exit: what it wrote on SIGTERM is before E.
         sys.sleepMs(@intCast(@divFloor(exec.ctimeWindow(sys.coarseResolutionNs()), 1_000_000) + 1));
         var el: std.ArrayList(u8) = .empty;
-        if (endstate.lineE(&el, a, endNow(a, .stopped))) |_| {
+        if (endstate.lineE(&el, a, endNow(.stopped))) |_| {
             if (endstate.append(a, txdir, el.items, &.{})) |f| {
                 mw.session_end = f.e;
             } else |err| sys.stderrPrint("hostgraph: cannot write {s}/" ++ endstate.NAME ++ " ({s}, errno {d})\n", .{ txdir, @errorName(err), sys.last_errno });
@@ -3507,8 +3489,7 @@ fn execute(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]
 
     var uts: sys.Utsname = undefined;
     sys.uname(&uts);
-    var bb: [64]u8 = undefined;
-    const boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
+    const boot = sys.bootId();
     var mw = MetaW{
         .a = a,
         .rtx = &rtx,
@@ -4142,17 +4123,9 @@ fn keepRecorded(a: std.mem.Allocator, lg: *exec.Log, dir: []const u8, pb: Value)
     const maj = std.fmt.parseInt(u64, dev[0..colon], 10) catch return;
     const min = std.fmt.parseInt(u64, dev[colon + 1 ..], 10) catch return;
     const ino: u64 = @intCast(Value.int(idv.get("ino")) orelse return);
-    const at = parseEvTime(Value.str(pb.get("atime")) orelse return) orelse return;
-    const mt = parseEvTime(Value.str(pb.get("mtime")) orelse return) orelse return;
+    const at = event.parseTime(Value.str(pb.get("atime")) orelse return) orelse return;
+    const mt = event.parseTime(Value.str(pb.get("mtime")) orelse return) orelse return;
     _ = try lg.keep(dir, .{ (maj << 32) | min, ino }, at, mt);
-}
-
-fn parseEvTime(x: []const u8) ?event.Time {
-    const dot = std.mem.findScalar(u8, x, '.') orelse return null;
-    return .{
-        .sec = std.fmt.parseInt(i64, x[0..dot], 10) catch return null,
-        .nsec = std.fmt.parseInt(u32, x[dot + 1 ..], 10) catch return null,
-    };
 }
 
 /// The marker of a running rollback in PENDING_DIR: plain `key=value`
@@ -4182,8 +4155,7 @@ fn writeMarker(a: std.mem.Allocator, rid: []const u8, id: []const u8, state_dir:
 /// timeout, so the next boot does not try it early again.
 fn earlyOutOfTime(a: std.mem.Allocator, o: Opts, id: []const u8, where: []const u8) u8 {
     if (o.early_rid) |rid| {
-        var bb: [64]u8 = undefined;
-        const prev = bootsplit.parseAttempt(readTxFile(a, o.state_dir, rid, "early") orelse "") orelse bootsplit.Attempt{ .boot = bootId(&bb) };
+        const prev = bootsplit.parseAttempt(readTxFile(a, o.state_dir, rid, "early") orelse "") orelse bootsplit.Attempt{ .boot = sys.bootId() };
         _ = writeAttempt(a, o.state_dir, rid, .{ .boot = prev.boot, .starts = prev.starts, .outcome = .timeout });
     }
     out(std.fmt.allocPrint(a, "hostgraph: recover: rollback of {s}: the early part's time ran out {s}; nothing was changed; {s} runs it (not retried early at the next boot)\n", .{ control.shortId(id), where, LATE_UNIT }) catch "");
@@ -4200,8 +4172,7 @@ fn earlyOutOfTime(a: std.mem.Allocator, o: Opts, id: []const u8, where: []const 
 /// rollback.
 fn earlyEnd(a: std.mem.Allocator, o: Opts, mw: *MetaW, p: planmod.Plan, r: *exec.Run, up: *unitsrb.Prep, id: []const u8, rid: []const u8, code0: u8, ext_left: bool) u8 {
     var code = code0;
-    var bb: [64]u8 = undefined;
-    const boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
+    const boot = sys.bootId();
     var tb: [24]u8 = undefined;
     if (code == EXIT_OK and !r.timed_out) {
         const body = bootsplit.formatFilesDone(a, .{ .boot = boot, .mono_ns = stats_mod.monoNs() }, nowTs(&tb)) catch "";
@@ -4873,10 +4844,7 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     // decision, then a pending rollback for the loop below (both boot
     // parts, invariant 5).
     var worst: u8 = EXIT_OK;
-    {
-        var bb0: [64]u8 = undefined;
-        if (!armedOfEarlierBoots(gpa, a, bootId(&bb0))) worst = EXIT_ERROR;
-    }
+    if (!armedOfEarlierBoots(gpa, a, sys.bootId())) worst = EXIT_ERROR;
     // Nothing names a script to hand over to: an error of the unit.
     const names = while (true) switch (pending.names(a)) {
         .there => |x| break x,
@@ -4897,8 +4865,7 @@ pub fn recover(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:nul
     const Wanting = struct { state_dir: []const u8, rid: []const u8, tx: []const u8, requested: bool };
     var wanting: std.ArrayList(Wanting) = .empty;
     var need_late_now = false;
-    var bb: [64]u8 = undefined;
-    const this_boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
+    const this_boot = sys.bootId();
     for (names) |name| {
         const path = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ PENDING_DIR, name }, 0) catch continue;
         const mkq: ?pending.Marker = while (true) switch (pending.read(a, name)) {

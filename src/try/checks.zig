@@ -361,11 +361,6 @@ test format {
 
 const env = [_:null]?[*:0]const u8{ "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "HOME=/root" };
 
-fn monoMs() u64 {
-    const t = sys.clockMonotonic();
-    return @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
-}
-
 fn systemctl(a: std.mem.Allocator, args: []const []const u8, out: []u8) ?sys.RunResult {
     const sc = systemd.systemctlPath() orelse return null;
     var argv: std.ArrayList(?[*:0]const u8) = .empty;
@@ -406,9 +401,9 @@ fn sshdPath() ?[*:0]const u8 {
 /// The ssh built-in. `start_ports`: the port set before the session
 /// (empty before it).
 pub fn sshCheck(a: std.mem.Allocator, c: Config, phase: Phase, start_ports: []const u8) Result {
-    const t0 = monoMs();
+    const t0 = sys.monoMs();
     var r = sshRun(a, c, phase, start_ports);
-    r.ms = monoMs() - t0;
+    r.ms = sys.monoMs() - t0;
     return r;
 }
 
@@ -538,9 +533,9 @@ fn bannerAt(t: Target, port: u16) ?[]const u8 {
     if (e != .SUCCESS and e != .INPROGRESS) return "connection refused";
     var buf: [256]u8 = undefined;
     var n: usize = 0;
-    const deadline = monoMs() + BANNER_TIMEOUT_MS;
+    const deadline = sys.monoMs() + BANNER_TIMEOUT_MS;
     while (n < buf.len) {
-        const now = monoMs();
+        const now = sys.monoMs();
         if (now >= deadline) return "no banner within 5 s";
         var fds = [_]sys.pollfd{.{ .fd = fd, .events = sys.POLLIN, .revents = 0 }};
         _ = sys.poll(&fds, @intCast(deadline - now)) catch return "poll failed";
@@ -572,12 +567,12 @@ fn parse6(s: []const u8) ?[16]u8 {
 
 /// The units built-in: no unit failed that was not failed at the start.
 pub fn unitsCheck(a: std.mem.Allocator, txdir: []const u8) Result {
-    const t0 = monoMs();
+    const t0 = sys.monoMs();
     var r: Result = .{ .name = "units", .ok = true };
-    defer r.ms = monoMs() - t0;
-    const p = std.fmt.allocPrint(a, "{s}/systemd-before.txt", .{txdir}) catch return .{ .name = "units", .ok = false, .exit = 1, .output = "out of memory" };
+    defer r.ms = sys.monoMs() - t0;
+    const p = std.fmt.allocPrintSentinel(a, "{s}/systemd-before.txt", .{txdir}, 0) catch return .{ .name = "units", .ok = false, .exit = 1, .output = "out of memory" };
     var before_failed: std.ArrayList([]const u8) = .empty;
-    if (readAll(a, p)) |text| {
+    if (sys.readAllAt(a, sys.AT_FDCWD, p, 1 << 30)) |text| {
         if (systemd.parse(a, text)) |s| {
             for (s.units) |u| if (u.isFailed()) before_failed.append(a, u.name) catch {};
         } else |_| {}
@@ -614,34 +609,20 @@ pub fn unitsCheck(a: std.mem.Allocator, txdir: []const u8) Result {
 /// Before the session, the units check compares with the live state of
 /// now: nothing can have failed since. Its run is the snapshot itself.
 pub fn unitsBefore(a: std.mem.Allocator) Result {
-    const t0 = monoMs();
-    _ = systemd.take(a) catch return .{ .name = "units", .ok = false, .exit = 1, .output = "systemctl list-units failed", .ms = monoMs() - t0 };
-    return .{ .name = "units", .ok = true, .ms = monoMs() - t0 };
-}
-
-fn readAll(a: std.mem.Allocator, p: []const u8) ?[]const u8 {
-    const pz = a.dupeSentinel(u8, p, 0) catch return null;
-    const fd = sys.open(pz, sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return null;
-    defer sys.close(fd);
-    var l: std.ArrayList(u8) = .empty;
-    var b: [65536]u8 = undefined;
-    while (true) {
-        const n = sys.read(fd, &b) catch return null;
-        if (n == 0) break;
-        l.appendSlice(a, b[0..n]) catch return null;
-    }
-    return l.items;
+    const t0 = sys.monoMs();
+    _ = systemd.take(a) catch return .{ .name = "units", .ok = false, .exit = 1, .output = "systemctl list-units failed", .ms = sys.monoMs() - t0 };
+    return .{ .name = "units", .ok = true, .ms = sys.monoMs() - t0 };
 }
 
 /// `--check CMD`: `sh -c CMD`, 10 s, output's first 4 KiB.
 pub fn cmdCheck(a: std.mem.Allocator, cmd: []const u8) Result {
-    const t0 = monoMs();
+    const t0 = sys.monoMs();
     const cz = a.dupeSentinel(u8, cmd, 0) catch return .{ .name = cmd, .ok = false, .exit = -1, .output = "out of memory" };
     const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", cz };
     const ob = a.alloc(u8, OUTPUT_MAX) catch return .{ .name = cmd, .ok = false, .exit = -1, .output = "out of memory" };
     const r = sys.runCapture(&argv, &env, "/", ob, CMD_TIMEOUT_MS) catch
-        return .{ .name = cmd, .ok = false, .exit = -1, .output = "could not run sh", .ms = monoMs() - t0 };
-    const ms = monoMs() - t0;
+        return .{ .name = cmd, .ok = false, .exit = -1, .output = "could not run sh", .ms = sys.monoMs() - t0 };
+    const ms = sys.monoMs() - t0;
     if (r.timed_out) return .{ .name = cmd, .ok = false, .exit = -1, .output = std.fmt.allocPrint(a, "{s}(killed after 10 s)", .{r.out}) catch "killed after 10 s", .ms = ms };
     return .{ .name = cmd, .ok = r.status == 0, .exit = @intCast(r.status), .output = r.out, .ms = ms };
 }

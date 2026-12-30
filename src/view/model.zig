@@ -444,7 +444,7 @@ const daemon_verbs = [_][]const u8{
     "set-environment", "unset-environment", "import-environment", "reset-failed",
 };
 
-fn basename(p: []const u8) []const u8 {
+pub fn basename(p: []const u8) []const u8 {
     return if (std.mem.findScalarLast(u8, p, '/')) |i| p[i + 1 ..] else p;
 }
 

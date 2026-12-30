@@ -16,6 +16,7 @@ const std = @import("std");
 const model = @import("model.zig");
 const planmod = @import("plan.zig");
 const tz = @import("../view/tz.zig");
+const event = @import("../events/event.zig");
 const vmodel = @import("../view/model.zig");
 const pathclass = @import("../pathclass.zig");
 const dpkg = @import("../pkg/dpkg.zig");
@@ -582,7 +583,7 @@ const Gen = struct {
         const p = g.p;
         const txid = Value.str(m.meta.get("txid")) orelse "?";
         try g.assign("TX", txid, "\n");
-        try g.assign("SHORT", shortId(txid), "\n");
+        try g.assign("SHORT", @import("../supervisor/control.zig").shortId(txid), "\n");
         try g.assign("TITLE", try g.title(), "\n");
         try g.assign("STATE_DIR", m.state_dir, "\n");
         try g.assign("BLOBS", g.o.blobs, "\n");
@@ -653,7 +654,7 @@ const Gen = struct {
         for (m.objs.items, 0..) |*ob, o| if (cmp[o]) {
             try cs.print(g.a, "{s}{d}", .{ if (cs.items.len > 0) " " else "", o });
             if (!m.has_final or !left_any or ob.final_of != null) continue;
-            const t = parseTime(Value.str((ob.final orelse continue).get("ctime")) orelse continue) orelse continue;
+            const t = event.parseTime(Value.str((ob.final orelse continue).get("ctime")) orelse continue) orelse continue;
             if (t.sec * std.time.ns_per_s + t.nsec > own[o] + g.o.window_ns) try ls.print(g.a, "{s}{d}", .{ if (ls.items.len > 0) " " else "", o });
         };
         try g.assign("CMPOBJS", cs.items, "\n");
@@ -1422,18 +1423,10 @@ fn maskWithout(a: std.mem.Allocator, ia: u32) ![]const u8 {
     return letters(a, 0x380FF & ~ia);
 }
 
-fn parseTime(s: []const u8) ?struct { sec: i64, nsec: u32 } {
-    const dot = std.mem.findScalar(u8, s, '.') orelse return null;
-    return .{
-        .sec = std.fmt.parseInt(i64, s[0..dot], 10) catch return null,
-        .nsec = std.fmt.parseInt(u32, s[dot + 1 ..], 10) catch return null,
-    };
-}
-
 /// A recorded time ("sec.nsec", as statx gives it: nsec counts forward
 /// from sec, also before 1970) as `touch -d @...` takes it.
 fn epoch(a: std.mem.Allocator, s: ?[]const u8) ![]const u8 {
-    const t = parseTime(s orelse return "") orelse return "";
+    const t = event.parseTime(s orelse return "") orelse return "";
     if (t.sec < 0 and t.nsec > 0) return std.fmt.allocPrint(a, "-{d}.{d:0>9}", .{ -t.sec - 1, 1_000_000_000 - t.nsec });
     return std.fmt.allocPrint(a, "{d}.{d:0>9}", .{ t.sec, t.nsec });
 }
@@ -1452,16 +1445,11 @@ fn varName(a: std.mem.Allocator, s: []const u8) ![]const u8 {
 }
 
 fn statTimeOf(a: std.mem.Allocator, s: ?[]const u8) ![]const u8 {
-    const t = parseTime(s orelse return "") orelse return "";
+    const t = event.parseTime(s orelse return "") orelse return "";
     return statTime(a, t.sec, t.nsec);
 }
 
 pub const statTime = endstate.statTime;
-
-fn shortId(txid: []const u8) []const u8 {
-    const dash = std.mem.findScalarLast(u8, txid, '-') orelse return txid;
-    return txid[dash + 1 ..];
-}
 
 /// `s` on one line (line breaks as "; ", control characters as "?").
 fn oneLine(out: *std.ArrayList(u8), a: std.mem.Allocator, s: []const u8, max: usize) !void {

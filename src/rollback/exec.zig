@@ -3057,11 +3057,8 @@ fn sameTime(t: event.Time, rec: ?[]const u8) bool {
 }
 
 pub fn parseTime(s: []const u8) ?sys.timespec {
-    const dot = std.mem.findScalar(u8, s, '.') orelse return null;
-    return .{
-        .sec = std.fmt.parseInt(i64, s[0..dot], 10) catch return null,
-        .nsec = std.fmt.parseInt(i64, s[dot + 1 ..], 10) catch return null,
-    };
+    const t = event.parseTime(s) orelse return null;
+    return .{ .sec = t.sec, .nsec = t.nsec };
 }
 
 fn setTimes(dirfd: sys.fd_t, name: [:0]const u8, orig: Value) sys.Error!void {

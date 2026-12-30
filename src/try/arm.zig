@@ -319,10 +319,8 @@ fn uint(v: ?Value) u64 {
 }
 
 fn startTicks(pid: u32) u64 {
-    var pb: [64]u8 = undefined;
     var sb: [1024]u8 = undefined;
-    const body = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}), &sb) catch return 0;
-    return (@import("login.zig").parseStat(body) orelse return 0).start_ticks;
+    return (@import("login.zig").stat(&sb, pid) orelse return 0).start_ticks;
 }
 
 test parseDur {

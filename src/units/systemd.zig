@@ -23,6 +23,7 @@ const std = @import("std");
 const sys = @import("../linux/sys.zig");
 const own = @import("../own.zig");
 const isDaemonClient = @import("../view/model.zig").isDaemonClient;
+const basename = @import("../view/model.zig").basename;
 const isStartVerb = @import("../view/model.zig").isStartVerb;
 const Value = @import("../view/jsonread.zig").Value;
 
@@ -138,10 +139,6 @@ pub const Snapshot = struct {
 pub fn actedType(name: []const u8) bool {
     for (acted_types) |t| if (std.mem.endsWith(u8, name, t) and name.len > t.len) return true;
     return false;
-}
-
-fn basename(p: []const u8) []const u8 {
-    return if (std.mem.findScalarLast(u8, p, '/')) |i| p[i + 1 ..] else p;
 }
 
 fn dirname(p: []const u8) []const u8 {

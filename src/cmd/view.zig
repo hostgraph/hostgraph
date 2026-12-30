@@ -4,6 +4,7 @@
 //! crashed transaction (the log is a prefix).
 
 const std = @import("std");
+const control = @import("../supervisor/control.zig");
 const sys = @import("../linux/sys.zig");
 const own = @import("../own.zig");
 const model = @import("../view/model.zig");
@@ -29,7 +30,7 @@ fn fail(code: u8, comptime fmt: []const u8, args: anytype) u8 {
     return code;
 }
 
-fn getenv(envp: [*:null]const ?[*:0]const u8, name: []const u8) ?[]const u8 {
+pub fn getenv(envp: [*:null]const ?[*:0]const u8, name: []const u8) ?[]const u8 {
     var i: usize = 0;
     while (envp[i]) |e| : (i += 1) {
         const s = std.mem.span(e);
@@ -248,10 +249,6 @@ pub fn txids(gpa: std.mem.Allocator, state_dir: []const u8) ![][]const u8 {
     return out.items;
 }
 
-fn shortOf(id: []const u8) []const u8 {
-    return if (std.mem.findScalarLast(u8, id, '-')) |i| id[i + 1 ..] else id;
-}
-
 /// `none`, `unreadable`: what to tell.
 pub const Resolved = union(enum) { one: []const u8, none: []const u8, many: []const []const u8, unreadable: []const u8 };
 
@@ -271,10 +268,10 @@ pub fn resolve(gpa: std.mem.Allocator, state_dir: []const u8, ids: []const []con
     }
     for (ids) |id| if (std.mem.eql(u8, id, arg)) return .{ .one = id };
     var hits: std.ArrayList([]const u8) = .empty;
-    for (ids) |id| if (std.mem.eql(u8, shortOf(id), arg)) try hits.append(gpa, id);
+    for (ids) |id| if (std.mem.eql(u8, control.shortId(id), arg)) try hits.append(gpa, id);
     if (hits.items.len == 0) {
         for (ids) |id| {
-            if (std.mem.startsWith(u8, id, arg) or std.mem.startsWith(u8, shortOf(id), arg)) try hits.append(gpa, id);
+            if (std.mem.startsWith(u8, id, arg) or std.mem.startsWith(u8, control.shortId(id), arg)) try hits.append(gpa, id);
         }
     }
     return switch (hits.items.len) {
@@ -287,14 +284,7 @@ pub fn resolve(gpa: std.mem.Allocator, state_dir: []const u8, ids: []const []con
 /// Is the supervisor of a `running` transaction still there? Its pid must
 /// run a `hostgraph` binary (pid reuse after a crash gives something else).
 fn supervisorAlive(m: *const model.Model) bool {
-    const pid = m.meta.supervisor_pid orelse return false;
-    var pb: [64]u8 = undefined;
-    const p = sys.bufPrintZ(&pb, "/proc/{d}/exe", .{pid});
-    if (p.len == 0) return false;
-    var lb: [4096]u8 = undefined;
-    const target = sys.readlinkat(sys.AT_FDCWD, p, &lb) catch return false;
-    const b = if (std.mem.findScalarLast(u8, target, '/')) |i| target[i + 1 ..] else target;
-    return std.mem.startsWith(u8, b, "hostgraph");
+    return @import("rollback.zig").hostgraphAlive(m.meta.supervisor_pid orelse return false);
 }
 
 /// Which file loadTx could not read, and why.
@@ -392,14 +382,7 @@ pub fn needsPerson(state_dir: []const u8, id: []const u8) bool {
     const p = std.fmt.bufPrintSentinel(&pb, "{s}/tx/{s}/needs_person", .{ state_dir, id }, 0) catch return false;
     var buf: [2048]u8 = undefined;
     const body = sys.readFile(p, &buf) catch return sys.last_errno != sys.ENOENT;
-    return needsPersonNow(body, currentBoot());
-}
-
-fn currentBoot() []const u8 {
-    const S = struct {
-        var b: [64]u8 = undefined;
-    };
-    return std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &S.b) catch "", "\n");
+    return needsPersonNow(body, sys.bootId());
 }
 
 /// A record for a reboot holds only in the boot it names.
@@ -697,7 +680,7 @@ pub fn show(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]c
             defer freeTx(gpa, rm);
             const target = rollbackOf(rm) orelse continue;
             if (!std.mem.eql(u8, target, id)) continue;
-            after.print(a, "{s} by {s} (hostgraph show {s})\n", .{ rollbackState(a, render.status(rm, supervisorAlive(rm)), rm.meta.raw), x, shortOf(x) }) catch break;
+            after.print(a, "{s} by {s} (hostgraph show {s})\n", .{ rollbackState(a, render.status(rm, supervisorAlive(rm)), rm.meta.raw), x, control.shortId(x) }) catch break;
         }
         if (tryState(a, o.state_dir, id)) |ts| after.print(a, "{s}\n", .{ts.line}) catch {};
     }
@@ -780,7 +763,7 @@ pub fn blame(gpa: std.mem.Allocator, args: []const [*:0]const u8, envp: [*:null]
         const m = loadTx(gpa, o.state_dir, b.rows.items[0].tx) catch return fail(1, "cannot read {s}", .{unread});
         defer freeTx(gpa, m);
         const how = if (asLeft(a, m, path)) |same| if (same) "as left by" else "not as left by" else |e| if (e == error.NoEndState) "not compared, no end state in" else "not compared, it cannot be read; last changed by";
-        out.print(a, "now: {s} {s}\n", .{ how, shortOf(m.meta.txid) }) catch return 1;
+        out.print(a, "now: {s} {s}\n", .{ how, control.shortId(m.meta.txid) }) catch return 1;
     } else if (bad == 0) out.print(a, "no recorded change in {d} transaction{s}\n", .{ ids.len, if (ids.len == 1) "" else "s" }) catch return 1;
     if (bad > 0) out.print(a, "not everything was read: {d} of {d} transactions (above) could not be, or not whole\n", .{ bad, ids.len }) catch return 1;
     sys.writeAll(1, out.items) catch {};

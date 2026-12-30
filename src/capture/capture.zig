@@ -125,7 +125,7 @@ const Scan = struct {
         if (sc.lists.get(pkg)) |x| return x;
         const a = sc.arena.allocator();
         const name = std.fmt.allocPrintSentinel(a, "/var/lib/dpkg/info/{s}.list", .{pkg}, 0) catch return null;
-        const text = readAll(a, sys.AT_FDCWD, name, 64 << 20);
+        const text = sys.readAllAt(a, sys.AT_FDCWD, name, 64 << 20);
         const wrapped: ?[]const u8 = if (text) |t| (std.mem.concat(a, u8, &.{ "\n", t, if (std.mem.endsWith(u8, t, "\n")) "" else "\n" }) catch null) else null;
         sc.lists.put(a, a.dupe(u8, pkg) catch return wrapped, wrapped) catch {};
         return wrapped;
@@ -163,20 +163,6 @@ const Scan = struct {
         return null;
     }
 };
-
-fn readAll(a: std.mem.Allocator, dirfd: sys.fd_t, name: [*:0]const u8, max: usize) ?[]u8 {
-    const fd = sys.openat(dirfd, name, sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return null;
-    defer sys.close(fd);
-    var out: std.ArrayList(u8) = .empty;
-    var buf: [65536]u8 = undefined;
-    while (true) {
-        const n = sys.read(fd, &buf) catch return null;
-        if (n == 0) break;
-        if (out.items.len + n > max) return null;
-        out.appendSlice(a, buf[0..n]) catch return null;
-    }
-    return out.items;
-}
 
 pub const Handler = struct {
     gpa: std.mem.Allocator,
@@ -961,7 +947,7 @@ pub const Handler = struct {
             sc.units_loaded = true;
             const name = h.units_snapshot orelse return null;
             if (h.tx_dirfd < 0) return null;
-            const text = readAll(sc.arena.allocator(), h.tx_dirfd, name, 64 << 20) orelse return null;
+            const text = sys.readAllAt(sc.arena.allocator(), h.tx_dirfd, name, 64 << 20) orelse return null;
             sc.units = systemd.parse(sc.arena.allocator(), text) catch null;
         }
         return sc.units;

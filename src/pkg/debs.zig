@@ -65,7 +65,7 @@ pub const Clock = struct {
     end_ms: u64 = std.math.maxInt(u64),
 
     fn now() u64 {
-        return monoMs();
+        return sys.monoMs();
     }
     /// A rollback is waiting (also remembers when it was first seen).
     pub fn rollbackSeen(c: *Clock) bool {
@@ -104,11 +104,6 @@ pub const Clock = struct {
         return .{ .ctx = @ptrCast(c), .f = downloadF };
     }
 };
-
-fn monoMs() u64 {
-    const t = sys.clockMonotonic();
-    return @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
-}
 
 /// A member of a kept .deb that a rollback may take out (D24):
 /// `meta.json` `packages.debs[].members[]`.
@@ -232,7 +227,7 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
     if (ko.apt_config) |c| try envl.append(a, (try std.fmt.allocPrintSentinel(a, "APT_CONFIG={s}", .{c}, 0)).ptr);
     const envz = try a.allocSentinel(?[*:0]const u8, envl.items.len, null);
     @memcpy(envz, envl.items);
-    const t0 = monoMs();
+    const t0 = sys.monoMs();
     var clk = Clock{ .dir = ko.cancel_dir orelse "", .end_ms = t0 + ko.total_ms };
     // Why no more downloads are tried (null: they are).
     var stop: ?[]const u8 = if (ko.cache_only) "not in apt's archive cache (no download at boot)" else null;
@@ -277,7 +272,7 @@ pub fn keep(a: std.mem.Allocator, txdir: []const u8, need: []const txpkg.Need, k
             }
         }
         if (stop == null and clk.rollbackSeen()) stop = "not fetched: a rollback of the session started";
-        const used = monoMs() - t0;
+        const used = sys.monoMs() - t0;
         if (stop == null and used >= ko.total_ms) stop = try std.fmt.allocPrint(a, "not fetched: the downloads took {d} s in all", .{ko.total_ms / 1000});
         if (stop) |why| {
             k.err = why;

@@ -297,7 +297,7 @@ fn fateText(a: std.mem.Allocator, path: []const u8, f: model.Fate) ![]const u8 {
         .removed => std.fmt.allocPrint(a, "removed in step {d}", .{f.step}),
         .renamed => blk: {
             const to = f.to orelse "?";
-            const shown = if (sameDir(path, to)) base(to) else to;
+            const shown = if (sameDir(path, to)) model.basename(to) else to;
             break :blk std.fmt.allocPrint(a, "renamed to {s} in step {d}", .{ try safe(a, shown), f.step });
         },
         .changed_again => std.fmt.allocPrint(a, "changed again in step {d}", .{f.step}),
@@ -601,10 +601,6 @@ fn within(p: []const u8, dir: []const u8) bool {
     return std.mem.startsWith(u8, p, dir) and p.len > dir.len and p[dir.len] == '/';
 }
 
-fn base(p: []const u8) []const u8 {
-    return if (std.mem.findScalarLast(u8, p, '/')) |i| p[i + 1 ..] else p;
-}
-
 fn sameDir(x: []const u8, y: []const u8) bool {
     const i = std.mem.findScalarLast(u8, x, '/') orelse return false;
     const j = std.mem.findScalarLast(u8, y, '/') orelse return false;
@@ -704,8 +700,8 @@ fn changeLine(o: *Out, prefix: []const u8, s: Shown, tag: []const u8) !void {
         const arrow = o.st.arrow();
         const half = (avail -| (cols(arrow) + 2)) / 2;
         // a → b in the same directory: the full source, the new name only.
-        if (sameDir(c.path, t) and cols(sp) + cols(arrow) + 2 + cols(base(tp)) <= avail) {
-            p = try std.mem.concat(a, u8, &.{ sp, " ", arrow, " ", base(tp) });
+        if (sameDir(c.path, t) and cols(sp) + cols(arrow) + 2 + cols(model.basename(tp)) <= avail) {
+            p = try std.mem.concat(a, u8, &.{ sp, " ", arrow, " ", model.basename(tp) });
         } else if (cols(sp) + cols(tp) + cols(arrow) + 2 <= avail) {
             p = try std.mem.concat(a, u8, &.{ sp, " ", arrow, " ", tp });
         } else {
@@ -1718,7 +1714,7 @@ pub fn rowCommand(a: std.mem.Allocator, m: *const Model) ![]const u8 {
         return std.fmt.allocPrint(a, "rollback {s}", .{short});
     }
     if (isShell(m)) {
-        if (m.meta.shell) |sh| return std.fmt.allocPrint(a, "{s} (shell)", .{base(sh)});
+        if (m.meta.shell) |sh| return std.fmt.allocPrint(a, "{s} (shell)", .{model.basename(sh)});
     }
     return joinArgv(a, m.meta.command);
 }

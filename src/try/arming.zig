@@ -133,10 +133,6 @@ fn netnsPath(a: std.mem.Allocator) []const u8 {
     return std.fmt.allocPrint(a, "/proc/{d}/ns/net", .{sys.getpid()}) catch "";
 }
 
-fn bootId(buf: []u8) []const u8 {
-    return std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", buf) catch "", "\n");
-}
-
 fn systemctl(a: std.mem.Allocator, args: []const []const u8) bool {
     var ob: [1024]u8 = undefined;
     const r = tools.run(a, "systemctl", args, &ob, true) catch return false;
@@ -152,9 +148,8 @@ pub const Armed = struct {
 
 /// Steps 1-3. Null after an abort (already reported and recorded).
 pub fn armSession(a: std.mem.Allocator, o: Opts, txid: []const u8, txdir: []const u8, state_dir: []const u8) ?Armed {
-    var bb: [64]u8 = undefined;
     var ub: [64]u8 = undefined;
-    const unit = a.dupe(u8, units.watcherUnit(&ub, watch.shortId(txid))) catch return null;
+    const unit = a.dupe(u8, units.watcherUnit(&ub, @import("../supervisor/control.zig").shortId(txid))) catch return null;
     const start_ns = watch.bootNs();
     // 1. The record of what was asked, then the marker, durable.
     {
@@ -199,7 +194,7 @@ pub fn armSession(a: std.mem.Allocator, o: Opts, txid: []const u8, txdir: []cons
         .max_ms = o.max_ms,
         .pid = @intCast(sys.getpid()),
         .start_ticks = selfStartTicks(),
-        .boot = bootId(&bb),
+        .boot = sys.bootId(),
         .netns = netnsPath(a),
         .unit = unit,
         .test_crash_after_decision = o.test_crash_after_decision,

@@ -730,7 +730,7 @@ const Builder = struct {
             var hit: ?usize = null;
             // The path itself and its ancestors.
             var d: ?[]const u8 = s.path;
-            while (d) |q| : (d = parentPath(q)) {
+            while (d) |q| : (d = model.parentOf(q)) {
                 const l = at.get(q) orelse continue;
                 for (l.items) |j| if (j > i and !gone[j]) {
                     if (hit == null or j < hit.?) hit = j;
@@ -973,14 +973,6 @@ const Builder = struct {
         }
     }
 };
-
-/// The parent of a path as model.isBeneath sees it, null for "/".
-fn parentPath(p: []const u8) ?[]const u8 {
-    if (p.len <= 1) return null;
-    const i = std.mem.findScalarLast(u8, p, '/') orelse return null;
-    if (i == 0) return if (p[0] == '/') "/" else null;
-    return p[0..i];
-}
 
 fn related(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b) or model.isBeneath(a, b) or model.isBeneath(b, a);
@@ -1490,9 +1482,9 @@ pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![
         const p = kv.key_ptr.*;
         const o = m.obj(kv.value_ptr.*);
         if (pathclass.isKnown(p) or o.data == null or o.wrote) continue;
-        var up = parentPath(p);
+        var up = model.parentOf(p);
         if (!std.mem.eql(u8, o.kind, "dir") and !going.contains(p)) try homes.put(a, up.?, {});
-        if (deleted[1].count() > 0) while (up) |d| : (up = parentPath(d)) if (d.len > 1) try around.put(a, d, {});
+        if (deleted[1].count() > 0) while (up) |d| : (up = model.parentOf(d)) if (d.len > 1) try around.put(a, d, {});
     }
     for (deleted, 0..) |names, dirs| for (steps, out) |s, *x| {
         const at = s.displaces orelse s.obj;
@@ -1508,18 +1500,18 @@ pub fn lastCopies(a: std.mem.Allocator, m: *const Model, steps: []const Step) ![
         for ([_]?[]const u8{ s.path, ends[at] }) |name| {
             const p = name orelse continue;
             if (!names.contains(std.fs.path.basename(p)) or pathclass.isKnown(p)) continue;
-            var up = parentPath(p);
-            while (up) |d| : (up = parentPath(d)) if (d.len > 1) {
+            var up = model.parentOf(p);
+            while (up) |d| : (up = model.parentOf(d)) if (d.len > 1) {
                 if (dirs == 0) try around.put(a, d, {}) else x.* = x.* or around.contains(d);
             };
             if (dirs == 0) try held.put(a, at, {});
-            if (dirs == 0) try homes.put(a, parentPath(p).?, {});
+            if (dirs == 0) try homes.put(a, model.parentOf(p).?, {});
         }
     };
     for (steps, out) |s, *x| {
         x.* = x.* or held.contains(s.displaces orelse s.obj) or held.contains(s.obj) or held.contains(s.other orelse s.obj);
-        var up = if (homes.count() > 0 and m.obj(s.displaces orelse s.obj).origin == .created and !pathclass.isKnown(s.path)) parentPath(s.path) else null;
-        while (up) |d| : (up = parentPath(d)) x.* = x.* or homes.contains(d) and if (m.names.get(d)) |h| m.obj(h).made or m.obj(h).origin == .created else false;
+        var up = if (homes.count() > 0 and m.obj(s.displaces orelse s.obj).origin == .created and !pathclass.isKnown(s.path)) model.parentOf(s.path) else null;
+        while (up) |d| : (up = model.parentOf(d)) x.* = x.* or homes.contains(d) and if (m.names.get(d)) |h| m.obj(h).made or m.obj(h).origin == .created else false;
     }
     for (out, why) |x, *w| if (x) {
         w.* = "the session deleted application data that has no copy: this may be the only one, or a part of it";

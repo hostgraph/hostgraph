@@ -126,10 +126,6 @@ fn readSnap(a: std.mem.Allocator, txdir: []const u8, name: []const u8) ?systemd.
     return systemd.parse(a, t) catch null;
 }
 
-fn currentBoot(buf: []u8) []const u8 {
-    return std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", buf) catch "", "\n");
-}
-
 /// The unit plan of rollback plan `p` of `m` (transaction dir `txdir`).
 pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txdir: []const u8, o: Opts) Prep {
     var pp = Prep{ .a = a, .o = o, .m = m };
@@ -155,9 +151,8 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         left.put(a, s.path, if (s.kind == .remove or s.kind == .unlink) null else s.obj) catch {};
     }
     pp.plan.reload = reload;
-    var bb: [64]u8 = undefined;
     const sess_boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
-    pp.same_boot = sess_boot.len > 0 and std.mem.eql(u8, sess_boot, currentBoot(&bb));
+    pp.same_boot = sess_boot.len > 0 and std.mem.eql(u8, sess_boot, sys.bootId());
     if (!systemd.booted()) {
         pp.why_not = "PID 1 is not systemd";
         return pp;
@@ -514,15 +509,6 @@ fn liveLinks(pp: *Prep, unit: []const u8) []const systemd.Link {
     return out.items;
 }
 
-fn sameLinks(x: []const systemd.Link, y: []const systemd.Link) bool {
-    if (x.len != y.len) return false;
-    outer: for (x) |l| {
-        for (y) |m| if (std.mem.eql(u8, l.path, m.path) and std.mem.eql(u8, l.target, m.target)) continue :outer;
-        return false;
-    }
-    return true;
-}
-
 /// Whether a unit action is left to do now (a rerun with every file step
 /// done goes on for these): a stop of an active unit, a start of an
 /// inactive one, an enablement the live links still need, a failed state
@@ -812,7 +798,7 @@ fn enablement(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {
         return;
     }
     const live = liveLinks(pp, x.unit);
-    if (sameLinks(live, x.want) and x.kind != .unmask) {
+    if (systemd.sameLinks(live, x.want) and x.kind != .unmask) {
         pp.add(.{ .verb = verb, .unit = x.unit, .reason = x.reason, .outcome = .not_needed });
         return;
     }

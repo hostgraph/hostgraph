@@ -171,9 +171,8 @@ fn backAt(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, end: ?
 /// `running`: what the session left running runs, and will be stopped.
 pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, running: bool) Prep {
     var pp = Prep{ .a = a };
-    var bb: [64]u8 = undefined;
     const sess_boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
-    const now_boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
+    const now_boot = sys.bootId();
     pp.same_boot = sess_boot.len > 0 and std.mem.eql(u8, sess_boot, now_boot);
     pp.plan = planOf(&pp, m, txdir, running);
     // net.* are the network namespace's, and left as it is (src/net/rb.zig).

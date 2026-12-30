@@ -89,17 +89,10 @@ pub fn parse(body: []const u8) ?Decision {
     return if (have_kind) d else null;
 }
 
-fn thisBoot() []const u8 {
-    const S = struct {
-        var buf: [64]u8 = undefined;
-    };
-    return std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &S.buf) catch "", "\n");
-}
-
 /// The decider still runs: same boot, same pid and start.
 pub fn deciderAlive(d: Decision) bool {
     if (d.pid <= 0 or d.start_ticks == 0) return false;
-    if (d.boot.len > 0 and !std.mem.eql(u8, d.boot, thisBoot())) return false;
+    if (d.boot.len > 0 and !std.mem.eql(u8, d.boot, sys.bootId())) return false;
     return @import("watch.zig").sameProcess(@intCast(d.pid), d.start_ticks);
 }
 
@@ -184,7 +177,7 @@ pub fn take(a: std.mem.Allocator, txdir: []const u8, kind: Kind, by: []const u8)
     }
     var tb: [24]u8 = undefined;
     const now = sys.clockRealtime();
-    const d: Decision = .{ .kind = kind, .ts = try a.dupe(u8, json.formatTs(&tb, now.sec, now.nsec)), .by = by, .pid = sys.getpid(), .start_ticks = @import("arming.zig").selfStartTicks(), .boot = try a.dupe(u8, thisBoot()) };
+    const d: Decision = .{ .kind = kind, .ts = try a.dupe(u8, json.formatTs(&tb, now.sec, now.nsec)), .by = by, .pid = sys.getpid(), .start_ticks = @import("arming.zig").selfStartTicks(), .boot = sys.bootId() };
     var nb: [64]u8 = undefined;
     const tmp = sys.bufPrintZ(&nb, ".decision.{d}.tmp", .{sys.getpid()});
     {

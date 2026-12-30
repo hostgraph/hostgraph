@@ -9,6 +9,7 @@
 //! them back at boot), never acted on here.
 
 const std = @import("std");
+const control = @import("../supervisor/control.zig");
 const sys = @import("../linux/sys.zig");
 const arm = @import("arm.zig");
 const record = @import("record.zig");
@@ -61,8 +62,7 @@ pub fn main(gpa: std.mem.Allocator) u8 {
         _ = systemctl(a, &.{ "stop", "--no-block", units.TIMER });
         return 0;
     }
-    var bb: [64]u8 = undefined;
-    const boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
+    const boot = sys.bootId();
     var rc: u8 = 0;
     for (ids) |id| {
         var m = switch (arm.load(a, id)) {
@@ -76,10 +76,10 @@ pub fn main(gpa: std.mem.Allocator) u8 {
         };
         // The unit's name is the short id's (a marker that cannot be read).
         var ub: [64]u8 = undefined;
-        if (m.unit.len == 0) m.unit = a.dupe(u8, units.watcherUnit(&ub, watch.shortId(id))) catch continue;
+        if (m.unit.len == 0) m.unit = a.dupe(u8, units.watcherUnit(&ub, control.shortId(id))) catch continue;
         // A boot not known (neither the marker nor meta.json): this one's.
         if (m.boot.len > 0 and !std.mem.eql(u8, m.boot, boot)) {
-            sys.stderrPrint("hostgraph: backstop: {s} was armed in another boot: the boot units roll it back (hostgraph recover)\n", .{watch.shortId(id)});
+            sys.stderrPrint("hostgraph: backstop: {s} was armed in another boot: the boot units roll it back (hostgraph recover)\n", .{control.shortId(id)});
             continue;
         }
         if (systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) continue;
@@ -123,7 +123,7 @@ pub fn main(gpa: std.mem.Allocator) u8 {
             // written no record yet, or cannot: its unit running says it.
             const up = watchers(a, txdir) > before or (own.failed() or ld.bad != null) and systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0;
             if (up) {
-                sys.stderrPrint("hostgraph: backstop: restarted the watcher of {s} ({s})\n", .{ watch.shortId(id), m.unit });
+                sys.stderrPrint("hostgraph: backstop: restarted the watcher of {s} ({s})\n", .{ control.shortId(id), m.unit });
                 continue;
             }
         }
@@ -136,7 +136,7 @@ pub fn main(gpa: std.mem.Allocator) u8 {
             const p = watch.setPeriod(a, m, txdir, null) orelse continue;
             deadline = p.deadline_ns;
             wall(a, std.fmt.allocPrint(a, "hostgraph: {s}: {s}/" ++ record.NAME ++ " cannot be read ({s}){s}{s}: it rolls back in {d} s unless confirmed", .{
-                watch.shortId(id), txdir, ld.bad.?, if (p.now_why.len > 0) ", " else "", p.now_why, (p.deadline_ns -| watch.bootNs()) / std.time.ns_per_s,
+                control.shortId(id), txdir, ld.bad.?, if (p.now_why.len > 0) ", " else "", p.now_why, (p.deadline_ns -| watch.bootNs()) / std.time.ns_per_s,
             }) catch "hostgraph: backstop: a try's record cannot be read");
         }
         const expired = decided != null or st.expired or if (deadline) |d| watch.bootNs() >= d else false;
@@ -164,7 +164,7 @@ pub fn main(gpa: std.mem.Allocator) u8 {
                     .expired => {},
                 },
             }
-            wall(a, std.fmt.allocPrint(a, "hostgraph: the watcher of {s} does not start: the backstop rolls it back", .{watch.shortId(id)}) catch "hostgraph: backstop: rolling back");
+            wall(a, std.fmt.allocPrint(a, "hostgraph: the watcher of {s} does not start: the backstop rolls it back", .{control.shortId(id)}) catch "hostgraph: backstop: rolling back");
             if (!st.expired and reason[0] == 'e') _ = record.append(a, txdir, .expired, null, true) catch {};
             var eb: [4096]u8 = undefined;
             const exe = sys.readlinkat(sys.AT_FDCWD, "/proc/self/exe", &eb) catch continue;
@@ -185,14 +185,14 @@ pub fn main(gpa: std.mem.Allocator) u8 {
                 // Deferred (another rollback runs, a supervisor that
                 // survived SIGKILL): wall says why; the next run retries.
                 5 => {
-                    wall(a, std.fmt.allocPrint(a, "hostgraph: the rollback of {s} is deferred ({s}); the backstop retries in 30 s", .{ watch.shortId(id), watch.deferredWhy(a, txdir) }) catch "hostgraph: backstop: deferred");
+                    wall(a, std.fmt.allocPrint(a, "hostgraph: the rollback of {s} is deferred ({s}); the backstop retries in 30 s", .{ control.shortId(id), watch.deferredWhy(a, txdir) }) catch "hostgraph: backstop: deferred");
                     rc = 1;
                 },
                 // Failed: the next run.
                 else => rc = 1,
             }
         } else {
-            wall(a, std.fmt.allocPrint(a, "hostgraph: the watcher of {s} does not start; the backstop tries again in 30 s", .{watch.shortId(id)}) catch "hostgraph: backstop: no watcher");
+            wall(a, std.fmt.allocPrint(a, "hostgraph: the watcher of {s} does not start; the backstop tries again in 30 s", .{control.shortId(id)}) catch "hostgraph: backstop: no watcher");
             rc = 1;
         }
     }

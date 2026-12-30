@@ -19,6 +19,7 @@
 //! - a command that only reads (`reading`) is no cause.
 //! - no candidate: `external` (never restored).
 const std = @import("std");
+const basename = @import("../view/model.zig").basename;
 const json = @import("../view/jsonread.zig");
 const diff = @import("diff.zig");
 
@@ -154,10 +155,6 @@ pub const Log = struct {
 
 const route_tools = [_][]const u8{ "ip", "ifconfig", "route", "ifup", "ifdown", "brctl", "vconfig", "bridge", "netplan", "networkctl", "nmcli", "dhclient", "dhcpcd" };
 
-fn base(p: []const u8) []const u8 {
-    return if (std.mem.lastIndexOfScalar(u8, p, '/')) |i| p[i + 1 ..] else p;
-}
-
 /// The attribution data of a session's events (one JSON object per line).
 pub fn fromEvents(a: std.mem.Allocator, events: []const u8) !Log {
     var log = Log{};
@@ -175,7 +172,7 @@ pub fn fromEvents(a: std.mem.Allocator, events: []const u8) !Log {
             const argv = try json.Value.strings(v.get("argv"), a);
             // argv[0] first: a multi-call binary (xtables-nft-multi) is
             // named by it.
-            const names = [2][]const u8{ if (argv.len > 0) base(argv[0]) else "", base(json.Value.str(v.get("path")) orelse "") };
+            const names = [2][]const u8{ if (argv.len > 0) basename(argv[0]) else "", basename(json.Value.str(v.get("path")) orelse "") };
             _ = readers.remove(pid);
             for (names) |n| {
                 if (onlyReads(n, argv)) {

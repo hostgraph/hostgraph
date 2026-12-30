@@ -348,6 +348,5 @@ pub fn waitExit(pid: i32, ms: i32) bool {
 }
 
 fn monoMs() i64 {
-    const ts = sys.clockMonotonic();
-    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+    return @intCast(sys.monoMs());
 }

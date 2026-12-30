@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const control = @import("../supervisor/control.zig");
 const sys = @import("../linux/sys.zig");
 const sockdiag = @import("../linux/sockdiag.zig");
 const jsonread = @import("../view/jsonread.zig");
@@ -45,8 +46,7 @@ pub const FAIL_RETRIES: u32 = 3;
 /// CLOCK_BOOTTIME (7), ns: keeps counting across a suspend, as
 /// `/proc/PID/stat` start times do.
 pub fn bootNs() u64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.syscall2(.clock_gettime, 7, @intFromPtr(&ts));
+    const ts = sys.clockBoottime();
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
@@ -494,13 +494,13 @@ const W = struct {
         const known: ?u64 = if (w.st.clock.firm != null) w.st.clock.deadline() else null;
         const p = setPeriod(w.a, w.m, w.txdir, known) orelse return null; // the marker is gone: the loop finds why
         if (p.now_why.len > 0) {
-            w.say("hostgraph: {s}: {s}/" ++ record.NAME ++ " cannot be read ({s}), {s}: rolling back now (unattended)", .{ shortId(w.txid), w.txdir, w.rec_why, p.now_why });
+            w.say("hostgraph: {s}: {s}/" ++ record.NAME ++ " cannot be read ({s}), {s}: rolling back now (unattended)", .{ control.shortId(w.txid), w.txdir, w.rec_why, p.now_why });
             return w.expire();
         }
         w.st.clock.fixed = p.deadline_ns;
         var db: [32]u8 = undefined;
         w.say("hostgraph: {s}: {s}/" ++ record.NAME ++ " cannot be read ({s}): when its command ends would not be seen, so it rolls back in {s} unless confirmed (hostgraph confirm {s}, from a new SSH login)", .{
-            shortId(w.txid), w.txdir, w.rec_why, arm.fmtDur(&db, (p.deadline_ns -| bootNs()) / std.time.ns_per_ms), shortId(w.txid),
+            control.shortId(w.txid), w.txdir, w.rec_why, arm.fmtDur(&db, (p.deadline_ns -| bootNs()) / std.time.ns_per_ms), control.shortId(w.txid),
         });
         return null;
     }
@@ -512,7 +512,7 @@ const W = struct {
         w.rec(.warned, f);
         var db: [32]u8 = undefined;
         w.say("hostgraph: {s} is not confirmed: it rolls back in {s} (hostgraph confirm {s}, from a new SSH login)", .{
-            shortId(w.txid), arm.fmtDur(&db, (d -| now) / std.time.ns_per_ms), shortId(w.txid),
+            control.shortId(w.txid), arm.fmtDur(&db, (d -| now) / std.time.ns_per_ms), control.shortId(w.txid),
         });
     }
 
@@ -524,7 +524,7 @@ const W = struct {
             .err => |e| e,
             else => "an error",
         };
-        w.say("hostgraph: {s}: {s}/" ++ decision.NAME ++ " cannot be read ({s}), and it is not armed any more: nothing runs unattended (hostgraph rollback {s} rolls it back)", .{ shortId(w.txid), w.txdir, why, shortId(w.txid) });
+        w.say("hostgraph: {s}: {s}/" ++ decision.NAME ++ " cannot be read ({s}), and it is not armed any more: nothing runs unattended (hostgraph rollback {s} rolls it back)", .{ control.shortId(w.txid), w.txdir, why, control.shortId(w.txid) });
         return 0;
     }
 
@@ -581,7 +581,7 @@ const W = struct {
         for (rs) |r| {
             if (r.notice) |n| if (!std.mem.eql(u8, n, w.last_notice)) {
                 w.last_notice = w.a.dupe(u8, n) catch "";
-                w.say("hostgraph: {s}: {s}", .{ shortId(w.txid), n });
+                w.say("hostgraph: {s}: {s}", .{ control.shortId(w.txid), n });
             };
             if (r.ok) continue;
             if (hit) |h| if (std.mem.eql(u8, h, r.name)) continue;
@@ -592,7 +592,7 @@ const W = struct {
             const name = w.a.dupe(u8, r.name) catch r.name;
             const output = w.a.dupe(u8, r.output) catch "";
             var eb: [32]u8 = undefined;
-            w.say("hostgraph: check failed: {s} ({s}), {d} of {d}: rolling back {s} (unattended)", .{ name, checks.exitText(&eb, r), w.checks.failures, w.checks.failures, shortId(w.txid) });
+            w.say("hostgraph: check failed: {s} ({s}), {d} of {d}: rolling back {s} (unattended)", .{ name, checks.exitText(&eb, r), w.checks.failures, w.checks.failures, control.shortId(w.txid) });
             return w.checkFailed(name, output);
         };
         return null;
@@ -638,10 +638,10 @@ const W = struct {
         const mp = std.fmt.allocPrint(w.a, "{s}/{s}", .{ arm.ARMED_DIR, w.txid }) catch return 0;
         while (decision.deciderAlive(d)) {
             if (!own.exists(mp)) return 0; // the decider finished
-            sleepMs(100);
+            sys.sleepMs(100);
         }
         if (!own.exists(mp)) return 0;
-        w.say("hostgraph: the rollback of {s} requested by {s} did not finish: the watcher finishes it", .{ shortId(w.txid), d.by });
+        w.say("hostgraph: the rollback of {s} requested by {s} did not finish: the watcher finishes it", .{ control.shortId(w.txid), d.by });
         return w.rollbackLoop("requested");
     }
 
@@ -670,7 +670,7 @@ const W = struct {
                     if (last_wall == 0 or now - last_wall >= DEFERRED_WALL_MS * std.time.ns_per_ms or !std.mem.eql(u8, why, last_why)) {
                         last_wall = now;
                         last_why = why;
-                        w.say("hostgraph: the rollback of {s} is deferred ({s}); retrying every 10 s", .{ shortId(w.txid), why });
+                        w.say("hostgraph: the rollback of {s} is deferred ({s}); retrying every 10 s", .{ control.shortId(w.txid), why });
                     }
                 },
                 else => {
@@ -680,12 +680,12 @@ const W = struct {
                         f.w.fieldInt("exit_code", code) catch {};
                         f.w.fieldStr("needs_person", "the unattended rollback failed") catch {};
                         w.rec(.notice, f);
-                        w.say("hostgraph: the rollback of {s} failed (exit {d}) {d} times: a person is needed (hostgraph rollback {s}); the next boot rolls it back", .{ shortId(w.txid), code, fails, shortId(w.txid) });
+                        w.say("hostgraph: the rollback of {s} failed (exit {d}) {d} times: a person is needed (hostgraph rollback {s}); the next boot rolls it back", .{ control.shortId(w.txid), code, fails, control.shortId(w.txid) });
                         return 1;
                     }
                 },
             }
-            sleepMs(RETRY_MS);
+            sys.sleepMs(RETRY_MS);
         }
     }
 
@@ -699,7 +699,7 @@ const W = struct {
         const mp = std.fmt.allocPrint(w.a, "{s}/{s}", .{ arm.ARMED_DIR, w.txid }) catch return 0;
         while (!arming.followConfirmed(w.a, w.txid, w.txdir, d, "watcher")) {
             if (!own.exists(mp)) return 0; // the decider did it
-            sleepMs(100);
+            sys.sleepMs(100);
         }
         return 0;
     }
@@ -802,21 +802,10 @@ fn addPart(a: std.mem.Allocator, l: *std.ArrayList(u8), p: []const u8) void {
     l.appendSlice(a, p) catch {};
 }
 
-pub fn shortId(txid: []const u8) []const u8 {
-    return if (txid.len > 6) txid[txid.len - 6 ..] else txid;
-}
-
-fn sleepMs(ms: u64) void {
-    var pf = [0]sys.pollfd{};
-    _ = sys.poll(&pf, @intCast(ms)) catch {};
-}
-
 /// `pid` is the process that started at `start_ticks` (not a reused pid).
 pub fn sameProcess(pid: u32, start_ticks: u64) bool {
-    var pb: [64]u8 = undefined;
     var sb: [1024]u8 = undefined;
-    const body = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}), &sb) catch return false;
-    const p = @import("login.zig").parseStat(body) orelse return false;
+    const p = @import("login.zig").stat(&sb, pid) orelse return false;
     return p.start_ticks == start_ticks;
 }
 
@@ -1018,7 +1007,7 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
                 const f = record.Fields.init(a);
                 f.w.fieldBool("checks_unreadable", true) catch {};
                 w.rec(.notice, f);
-                w.say("hostgraph: {s}: its health checks, {s}/" ++ checks.FILE ++ ", cannot be read ({s}): none are run, and it cannot be confirmed; its deadline stands", .{ shortId(w.txid), txdir, e });
+                w.say("hostgraph: {s}: its health checks, {s}/" ++ checks.FILE ++ ", cannot be read ({s}): none are run, and it cannot be confirmed; its deadline stands", .{ control.shortId(w.txid), txdir, e });
             }
         },
         .there => |l| {
@@ -1080,7 +1069,7 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
     }
     if (w.m.test_watcher_slow and w.st.watchers == 0) {
         sys.stderrPrint("hostgraph: watcher: test: the watcher record comes late (--test-watcher-slow)\n", .{});
-        sleepMs(@import("arming.zig").WATCHER_WAIT_MS + 5_000);
+        sys.sleepMs(@import("arming.zig").WATCHER_WAIT_MS + 5_000);
     }
     w.rec(.watcher, watcherFields(a, w.st.watchers));
     if (w.sup_fd < 0) w.supervisorGone(bootNs());

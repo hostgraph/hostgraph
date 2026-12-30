@@ -113,11 +113,6 @@ fn refuse(comptime fmt: []const u8, args: anytype) u8 {
     return EXIT_REFUSED;
 }
 
-fn sleepMs(ms: u64) void {
-    var pf = [0]sys.pollfd{};
-    _ = sys.poll(&pf, @intCast(ms)) catch {};
-}
-
 /// The armed marker TX names (a full txid, its short id, or a unique
 /// prefix), or the only one.
 fn findMarker(a: std.mem.Allocator, arg: ?[]const u8) union(enum) { one: []const u8, none, many: []const []const u8, unknown, unreadable } {
@@ -325,7 +320,7 @@ fn logState(a: std.mem.Allocator, txid: []const u8, txdir: []const u8) LogState 
         const gone = if (alive) null else goneAt(a, txdir);
         if (gone != null) return .{ .dead = gone };
         if (waited >= END_LOG_MS) return if (alive) .ending else .{ .dead = null };
-        sleepMs(100);
+        sys.sleepMs(100);
     }
 }
 
@@ -363,12 +358,8 @@ fn stillRunning(a: std.mem.Allocator, txid: []const u8, root: i32, by: []const i
     for (by) |pid| {
         if (pid == root) return null;
         if (!control.inSession(pid, txid)) continue;
-        var pb: [48]u8 = undefined;
-        var sb: [1024]u8 = undefined;
-        const st = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}), &sb) catch continue;
-        var p = login.parseStat(st) orelse continue;
+        const p = statOf(a, pid) orelse continue;
         if (login.ticksToNs(p.start_ticks) > chg_boot + WINDOW_NS) continue;
-        p.comm = a.dupe(u8, p.comm) catch continue;
         return p;
     }
     return null;
@@ -458,10 +449,8 @@ fn procNames(a: std.mem.Allocator, procs: []const login.Proc) []const u8 {
 }
 
 fn statOf(a: std.mem.Allocator, pid: i32) ?login.Proc {
-    var pb: [48]u8 = undefined;
     var sb: [1024]u8 = undefined;
-    const b = sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}), &sb) catch return null;
-    var p = login.parseStat(b) orelse return null;
+    var p = login.stat(&sb, pid) orelse return null;
     p.comm = a.dupe(u8, p.comm) catch return null;
     return p;
 }
@@ -485,7 +474,7 @@ fn busyNow(a: std.mem.Allocator, txid: []const u8, txdir: []const u8, recs: []co
     // A prompt's own helpers (PROMPT_COMMAND) come and go: what is still
     // there a moment later counts.
     if (b.procs.len > 0 and b.step == null and !b.cmd) {
-        sleepMs(300);
+        sys.sleepMs(300);
         var o: std.ArrayList(login.Proc) = .empty;
         for (withSid(a, txid, root, r.sid)) |p| for (b.procs) |q| if (p.pid == q.pid and p.start_ticks == q.start_ticks) {
             o.append(a, p) catch {};
@@ -511,7 +500,7 @@ fn endProcs(a: std.mem.Allocator, txid: []const u8, root: i32, sid: i32) []const
             if (!control.inSession(@intCast(p.pid), txid)) continue;
             sys.pidfdSendSignal(fd, if (waited == 0) sys.SIGTERM else sys.SIGKILL) catch {};
         };
-        sleepMs(100);
+        sys.sleepMs(100);
     }
 }
 
@@ -578,7 +567,7 @@ fn endRoot(a: std.mem.Allocator, txdir: []const u8, txid: []const u8, root: i32)
     while (waited < END_KILL_MS + 5_000) : (waited += 100) {
         if (rootExited(a, txid, txdir, root)) return true;
         if (waited == END_KILL_MS and control.inSession(root, txid)) sys.kill(root, sys.SIGKILL) catch {};
-        sleepMs(100);
+        sys.sleepMs(100);
     }
     return rootExited(a, txid, txdir, root);
 }
@@ -728,7 +717,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
                 while (!rootExited(a, txid, txdir, root) and (!shell or busyNow(a, m.tx, txdir, recs, root).any())) {
                     recs = record.load(a, txdir).orNull() orelse recs;
                     if (tooLateMsg(a, txid, txdir)) |msg| return refuse("{s}", .{msg});
-                    sleepMs(500);
+                    sys.sleepMs(500);
                 }
                 // Again before the root is ended: what ran may have changed
                 // something after this login, and an idle shell need not
@@ -871,7 +860,7 @@ pub fn main(gpa: std.mem.Allocator, args: []const [*:0]const u8) u8 {
 
     // The watcher sees `confirmed`, puts keepalive back and ends.
     var waited: u64 = 0;
-    while (waited < WATCHER_END_MS and systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) : (waited += 200) sleepMs(200);
+    while (waited < WATCHER_END_MS and systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) : (waited += 200) sys.sleepMs(200);
     if (systemctl(a, &.{ "is-active", "--quiet", m.unit }) == 0) _ = systemctl(a, &.{ "stop", m.unit });
     if (record.load(a, txdir).orNull()) |r| st = watch.replay(r);
     if (st.keepalive_old != null and !st.keepalive_restored) restoreKeepalive(a, txdir, st);

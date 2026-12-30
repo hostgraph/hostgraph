@@ -55,6 +55,12 @@ pub fn parseStat(body: []const u8) ?Proc {
     return .{ .pid = pid, .ppid = ppid, .comm = body[lp + 1 .. rp], .start_ticks = start, .tty_nr = tty, .state = state, .sid = sid };
 }
 
+/// Process `pid` now (`comm` lies in `buf`); null: gone, or not readable.
+pub fn stat(buf: *[1024]u8, pid: i64) ?Proc {
+    var pb: [64]u8 = undefined;
+    return parseStat(sys.readFile(sys.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}), buf) catch return null);
+}
+
 fn isSshd(p: Proc) bool {
     return std.mem.eql(u8, p.comm, "sshd") or std.mem.eql(u8, p.comm, "sshd-session") or std.mem.eql(u8, p.comm, "sshd-auth");
 }

@@ -99,9 +99,8 @@ const rebooted = "the host rebooted since the session: the boot set the network 
 /// runs, and will be stopped.
 pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, events: []const u8, mode: exec.Mode, earlier_events: []const u8, earlier_dir: ?[]const u8, at_boot: bool, running: bool) Prep {
     var pp = Prep{ .a = a };
-    var bb: [64]u8 = undefined;
     const sess_boot = if (m.meta.get("host")) |h| Value.str(h.get("boot_id")) orelse "" else "";
-    const now_boot = std.mem.trimEnd(u8, sys.readFile("/proc/sys/kernel/random/boot_id", &bb) catch "", "\n");
+    const now_boot = sys.bootId();
     pp.same_boot = sess_boot.len > 0 and std.mem.eql(u8, sess_boot, now_boot);
 
     // A rollback's own network actions: not rolled back yet (its net/
