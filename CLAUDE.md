@@ -1029,6 +1029,8 @@ Required sections, in this order:
 ## Working agreements
 
 - Code, comments, commit messages, and docs in English.
+- Commits use the identity from the git config; never set an author or an address by
+  hand, also not the address of the Claude account.
 - Before a non-trivial change, state the plan briefly. For anything touching
   invariants, ask first.
 - Every new captured syscall gets an e2e scenario.
