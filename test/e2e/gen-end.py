@@ -574,6 +574,8 @@ done < %s/ctl
     def parse_text(q, out, res):
         for l in out.splitlines():
             bad = "[CONFLICT" in l or "[SKIPPED" in l or "[forced" in l
+            if "[CONFLICT" in l and q.d + "/left.pid" in l.split():
+                res["pid"] = True
             if bad and "depends on" not in l and ": follows the conflict" not in l:
                 for w in l.split():
                     o = q.by_name(w)
