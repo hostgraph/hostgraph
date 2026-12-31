@@ -55,7 +55,7 @@ ONE  created by bash
 END
 }
 blame "$F"
-{ echo "$F"; one; echo "now: not compared, no end state in ONE"; } | eq "1 one session" 0
+{ echo "$F"; one; echo "now: as left by ONE"; } | eq "1 one session" 0
 ptyrun << 'PY' > "$S/pty.out" 2>&1 || { tail -40 "$S/pty.out"; die "1: the shell"; }
 p = begin()
 p.expect(PROMPT)

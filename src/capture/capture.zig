@@ -176,6 +176,9 @@ pub const Handler = struct {
     /// Every path the session touched (all capture intervals): the paths
     /// that get a `final` event at session end.
     all_paths: std.StringHashMapUnmanaged(void) = .empty,
+    /// A directory was renamed: what the session touched beneath it is at a
+    /// name no event gives (`endNames` in session.zig).
+    moved_dir: bool = false,
     /// Devices (major << 32 | minor) named by an `id`, each with the first
     /// path seen on it: meta.json maps them to filesystems (fsmap.zig needs
     /// a path to find a nested btrfs subvolume and its id).
@@ -646,7 +649,7 @@ pub const Handler = struct {
 
     /// `path` gets a `final` event at session end (a directory whose times
     /// were recorded: rollback compares it with its end state).
-    fn noteFinalPath(h: *Handler, path: []const u8) void {
+    pub fn noteFinalPath(h: *Handler, path: []const u8) void {
         if (h.all_paths.contains(path)) return;
         const owned = h.gpa.dupe(u8, path) catch return;
         h.all_paths.put(h.gpa, owned, {}) catch h.gpa.free(owned);
@@ -724,6 +727,7 @@ pub const Handler = struct {
             // A directory renamed (its kind from `id`; unknown: looked at).
             const dir = if (ev.id) |id| id.kind == .dir else true;
             if (dir) if (ev.to) |p| h.putStr(&h.dir_cands, p);
+            h.moved_dir = h.moved_dir or dir or ev.exchange;
         }
         for ([_]?[]const u8{ ev.path, ev.to }) |x| if (x) |p| h.notePkgList(p, ev.step);
     }
@@ -1407,8 +1411,10 @@ pub const Handler = struct {
             return;
         }
         const pz = a.dupeSentinel(u8, path, 0) catch return;
-        const fd = sys.open(pz, sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0) catch {
-            if (sys.last_errno != sys.ENOENT and sys.last_errno != sys.ENOTDIR)
+        // (A symlink on the way: what is behind it has another name.)
+        const how = sys.OpenHow{ .flags = sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, .mode = 0, .resolve = sys.RESOLVE_NO_SYMLINKS };
+        const fd = sys.openat2(sys.AT_FDCWD, pz, &how) catch {
+            if (sys.last_errno != sys.ENOENT and sys.last_errno != sys.ENOTDIR and sys.last_errno != sys.ELOOP)
                 ev.reason = std.fmt.allocPrint(a, "unreadable: errno {d}", .{sys.last_errno}) catch "unreadable";
             return;
         };
@@ -2500,6 +2506,8 @@ const Call = struct {
         if (v == .cont and pre and src_ro == null and src.isKind(sys.S_IFREG))
             c.h.linked.put(c.h.gpa, objset.keyOf(&src.stx, 0).?, {}) catch {};
         if (v == .cont and pre) c.h.markAncestors(dst.path);
+        // Changed through the new name, and that gone: its end is at this one.
+        if (v == .cont and pre) c.h.noteFinalPath(src.path);
         return v;
     }
 

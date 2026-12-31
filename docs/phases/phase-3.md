@@ -1601,13 +1601,23 @@ again (step 17).
 
 ### 15. `final` beneath a later-renamed directory (deferred item 7)
 
-**Not in 3b: stays in Known gaps.**
+**In 3b after all, before the last matrix.** It had been put off because the known gap
+spoke of directory times only. The same missing line made a rollback overwrite
+somebody's edit with exit 0: `echo a > d/f; mv d d2`, somebody writes to `d2/f`.
 
-At session end, find the end path of a directory whose ancestor was
-renamed after its last touch by replaying the ancestors' later renames,
-and record its `final` there. That changes capture and the crash
-workload's expected counts (`no_final`, `no_final_to` in
-`test/crash/workload.py`). Crash tests again (step 17).
+As built: before it writes the `final` events, the supervisor of a session that renamed
+a directory or exchanged two names loads its own log with the rollback's replay
+(`endNames` in `src/supervisor/session.zig`) and gives every name at the end its line.
+If that fails, the session's end is not recorded (`docs/events.md` -> End state). The
+crash test no longer exempts any directory's time. Scenarios `rb-moved-edit`,
+`rb-to-moved`.
+
+Random sessions on few names (`test/e2e/rbrandom.py`) then showed sessions whose
+plain rollback was refused, stopped with exit 1, or ended with exit 0 and a wrong tree,
+although nobody had edited anything. Most had one cause: the plan went back through
+every place an object had been in. It goes straight from the end to the start now, and
+keeps four rules (`docs/rollback.md` -> The plan). Scenarios `rb-names`, `rb-to-link`,
+`rb-random`.
 
 ### 16. Conflict wording (deferred item 6)
 

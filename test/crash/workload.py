@@ -22,7 +22,6 @@ inside renamed directories, sets and removes xattrs, sets and clears inode
 flags, changes modes and owners, and creates files and directories.
 """
 import fcntl
-import json
 import os
 import random
 import shutil
@@ -129,63 +128,6 @@ def setup(root, big):
         os.utime(os.path.join(root, d), ns=(T0, T0))
 
 
-class Dirs:
-    """Pre-session directories, followed through renames, independently of
-    Hostgraph: which ones the session's `final` events cannot describe.
-
-    The session records a directory's state at session end (`final`) at
-    the paths it touched it under: as the parent of an entry it changed,
-    or as a rename's destination. A directory whose path at session end is
-    none of those (an ancestor was renamed after the last touch) has no
-    `final`: the rollback keeps its times ("its state at session end is not
-    recorded"). docs/events.md -> End state."""
-
-    def __init__(self, roots):
-        self.cur = {}  # original path -> current path
-        for root in roots:
-            for d, _, _ in os.walk(root):
-                self.cur[d] = d
-        self.touched = {}  # original path -> paths touched under
-        self.after = None  # touched after the checkpoint (original paths)
-
-    def orig(self, path):
-        for o, c in self.cur.items():
-            if c == path:
-                return o
-        return None
-
-    def entry(self, parent):
-        o = self.orig(parent)
-        if o is not None:
-            self.touched.setdefault(o, set()).add(parent)
-            if self.after is not None:
-                self.after.add(o)
-
-    def renamed(self, src, dst):
-        self.entry(os.path.dirname(src))
-        self.entry(os.path.dirname(dst))
-        moved = self.orig(src)
-        for o, c in self.cur.items():
-            if c == src or c.startswith(src + "/"):
-                self.cur[o] = dst + c[len(src):]
-        if moved is not None:
-            self.touched.setdefault(moved, set()).add(dst)
-            if self.after is not None:
-                self.after.add(moved)
-
-    def checkpoint(self):
-        self.after = set()
-
-    def no_final(self):
-        return sorted(o for o, ps in self.touched.items() if self.cur[o] not in ps)
-
-    def no_final_to(self):
-        """As no_final, among the directories a rollback --to the
-        checkpoint touches: those touched after it. Their `final` comes
-        from the whole session (the paths touched before count too)."""
-        return sorted(o for o in self.after if self.cur[o] not in self.touched[o])
-
-
 def checkpoint(roots):
     """Checkpoint 1 "mid", then the fingerprint of the trees (node.sh's fp
     format), printed with the prefix `cpfp `: the state a rollback --to 1
@@ -202,7 +144,6 @@ def checkpoint(roots):
 
 
 def mutate(roots):
-    dirs = Dirs(roots)
     stats = dict(written=0, removed=0, renamed=0, renamed_over=0, dir_renames=0,
                  xattrs=0, flags=0, meta=0, created=0, after_cp_appended=0,
                  after_cp_removed=0)
@@ -232,11 +173,9 @@ def mutate(roots):
                 fh.write(content(p + "sed", 80 + i % 700))
             os.chmod(tmp, os.stat(p).st_mode & 0o7777)
             os.rename(tmp, p)
-            dirs.entry(os.path.dirname(p))
         stats["written"] += 1
     def unlink(p):
         os.unlink(p)
-        dirs.entry(os.path.dirname(p))
         stats["removed"] += 1
     for p in removed[:250]:
         unlink(p)
@@ -245,7 +184,6 @@ def mutate(roots):
     held = open(written[-1], "ab", buffering=0)
     held.write(b"# before the checkpoint\n")
     checkpoint(roots)
-    dirs.checkpoint()
     held.write(b"# after the checkpoint\n")
 
     for p in removed[250:]:
@@ -267,7 +205,6 @@ def mutate(roots):
         else:  # into another directory
             q = os.path.join(os.path.dirname(written[i]), "from-%d-%s" % (i, os.path.basename(p)))
         os.rename(p, q)
-        dirs.renamed(p, q)
         stats["renamed"] += 1
 
     # Directory renames, nested: d0N -> d0N.old, then a subdirectory of a
@@ -275,7 +212,6 @@ def mutate(roots):
     # created under the new names.
     def rename(src, dst):
         os.rename(src, dst)
-        dirs.renamed(src, dst)
         stats["dir_renames"] += 1
     for t in range(5):
         rename(os.path.join(big, "d%02d" % t), os.path.join(big, "d%02d.old" % t))
@@ -292,7 +228,6 @@ def mutate(roots):
                 with open(p, "ab") as fh:
                     fh.write(b"# under a renamed dir\n")
     os.mkdir(os.path.join(big, "d00"))  # a new directory where one was
-    dirs.entry(big)
     with open(os.path.join(big, "d00", "new.conf"), "wb") as fh:
         fh.write(b"new\n")
 
@@ -325,7 +260,6 @@ def mutate(roots):
     for i in range(20):
         d = os.path.join(big, "new%02d" % i)
         os.mkdir(d)
-        dirs.entry(big)
         for j in range(15):
             with open(os.path.join(d, "n%02d" % j), "wb") as fh:
                 fh.write(content("%s/%d" % (d, j), 100))
@@ -334,11 +268,10 @@ def mutate(roots):
         for i in range(10):
             with open(os.path.join(root, "c%d" % i, "added.conf"), "wb") as fh:
                 fh.write(b"added\n")
-            dirs.entry(os.path.join(root, "c%d" % i))
             stats["created"] += 1
     held.write(b"# at the end\n")
     held.close()
-    return stats, dirs.no_final(), dirs.no_final_to()
+    return stats
 
 
 def main():
@@ -349,10 +282,8 @@ def main():
         for i, root in enumerate(roots):
             setup(root, i == 0)
     else:
-        s, no_final, no_final_to = mutate(roots)
         # Printed, not written: a file written in the session is rolled back.
-        print("no_final " + json.dumps(no_final))
-        print("no_final_to " + json.dumps(no_final_to))
+        s = mutate(roots)
         print(" ".join("%s=%d" % kv for kv in s.items()))
 
 

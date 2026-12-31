@@ -3268,6 +3268,8 @@ pub const Log = struct {
             .create, .mkdir, .symlink, .link, .unlink, .rmdir => e.parent_before = try l.parentTimes(path),
             else => {},
         }
+        // (Which file gets the name: without it a rollback of this one takes it for a new file.)
+        if (op == .link) e.id = try l.idOf(o.target.?);
         if (o.capture) try l.original(&e);
         // Creates of new names only leave leftovers if lost; the rest is
         // write-ahead (invariant 1).
@@ -3379,7 +3381,11 @@ pub const Log = struct {
     /// The paths of the steps `r` left out are not what this rollback left:
     /// an earlier run of it may have changed one, and somebody after that
     /// (no `final`: its state is not known). error.Action: not on disk.
-    pub fn finals(l: *Log, r: *const Run) Error!void {
+    pub fn finals(l: *Log, r: *Run) Error!void {
+        // Where what it changed is now: a later step may have moved its directory.
+        for (r.p.steps, 0..) |s, i| for ([_]?[]const u8{ s.path, s.from }) |x| if (x) |p| {
+            if (l.touched.contains(p)) try l.touched.put(l.a, try r.nowAt(i, p), {});
+        };
         for (r.p.steps, r.status) |s, st| switch (st.tag) {
             .conflict, .skipped, .failed, .ran => {
                 if (s.kind == .times or (st.tag == .ran and !std.mem.eql(u8, st.note, CHANGED_AGAIN))) continue;
@@ -3412,6 +3418,12 @@ pub const Log = struct {
                 break :blk null;
             };
             e.id = id;
+            // The package database's content, as at a session's end: what this
+            // rollback took away (keepNeed) is the difference to it.
+            if (e.state != null and std.mem.eql(u8, p, @import("../pkg/txpkg.zig").status_path)) if (l.host.openPath(p) catch null) |fd| {
+                defer sys.close(fd);
+                _ = l.store.save(fd, e.state.?.size);
+            };
             if (id) |x| try l.noteDev(x, p);
             try l.emit(e, false);
             if (e.reason == null) try left.append(l.a, p);

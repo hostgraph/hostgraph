@@ -471,7 +471,7 @@ copy there (see Record-only paths). A kernel parameter (`/proc/sys`) has
 `state: null`, `key` (dotted) and `value` (its value now), or `reason:
 "unreadable"`.
 Nothing is copied, with one exception: the end content of
-`/var/lib/dpkg/status` is saved in `undo/` under its `sha256` (as an
+`/var/lib/dpkg/status` is saved in `undo/`, by a session and by a rollback, under its `sha256` (as an
 original would be; counted in `stats.final_saved`, not in
 `captured_files`), so the package diff (`meta.json` `packages`) can be
 computed again from the transaction alone. Rollback compares the host
@@ -479,6 +479,18 @@ with these states to find changes made after the session (conflicts);
 `show` uses them to say when a file was edited after the session. A
 session that did not end cleanly (the supervisor died) has no `final`
 events, or some that do not count (A partial end, under meta.json).
+
+**An object the session touched has its `final` event where it is at the end**, also
+if its directory was renamed afterwards. A rollback takes a missing one for "not
+changed since the session", and would overwrite what somebody wrote there. If the
+session renamed a directory or exchanged two names, the supervisor therefore reads
+its log back at the end with the replay a rollback uses (`endNames` in
+`src/supervisor/session.zig`) and gives every name that has an object then a
+`final` event, besides the paths the session touched. If it cannot, it writes no
+`finished`, and says so: a rollback judges the session as a crashed one. The target
+of a `ln` has one too: a file changed through its new name is at its old one when the
+new one is gone. (Logs written by v0.1.0-alpha.1 do not have them: `docs/notes.md` ->
+Known gaps.)
 
 ## Ops
 
@@ -499,7 +511,7 @@ events, or some that do not count (A partial end, under meta.json).
 | `identity` | the identity of an object created earlier, learned now | `id`, `of` (see Object identity). Group-committed |
 | `held` | at a checkpoint, a file held open for writing | `fd`, `flags`, `before` (see Checkpoints). Synced |
 | `left` | the session's command has ended and other processes of the session have not, about 1 s after it (L, `docs/rollback.md` -> The session's end); at most once | `rt_ns`, `bt_ns` (CLOCK_REALTIME and CLOCK_BOOTTIME, taken after the walk), `boot`, `procs` (`pid`, `comm` of each), `held` (`"major:minor ino"` of every regular file one of them holds open, or mapped shared, for writing), `unstable` (true: 20 walks never found the same twice, or something of a process could not be read though it had not ended; every object then counts as reachable), `snap_ns` (CLOCK_REALTIME when the snapshots `systemd-left.txt`, `sysctl-left.txt` and `net/left.txt`, taken right before the walk, began), `snap_pids` (processes that were there when those snapshots began and had ended at the walk; absent when none). `path: null`, `pid` the supervisor's. Synced |
-| `final` | at session end, once per touched path | `state` (see End state) |
+| `final` | at session end, once per touched path, and per name at the end if a directory was renamed | `state` (see End state) |
 | `sysctl` | a kernel parameter: a file under `/proc/sys` opened for writing (`sysctl -w`, `echo > /proc/sys/...`) | `key` (dotted, `vm.swappiness`), `value_before` (its value when opened, trailing newline removed; `before: null`). Synced, like a captured original. The first open per capture interval; later ones carry `prior`. A write-only key (an action, e.g. `vm.drop_caches`), a value over 4 KiB, or a writer in another net, uts, ipc or user namespace than the supervisor (its value is not the host's) is `uncaptured` with `for: "sysctl"`, `key` and the reason. In rollback transactions: a value the rollback writes, `value_before` the live value it overwrites, `value` what it writes; synced before the write |
 | `net` | a process used an interface that changes network kernel state (step 13). Attribution only, group-committed: the state is in the `net/` snapshots | `via`: `netlink-route` or `netlink-netfilter` (`socket(AF_NETLINK, *, NETLINK_ROUTE / NETLINK_NETFILTER)`, at most once per process and protocol since its last exec: glibc opens route sockets for address lookups, so a socket is not a change; `netlink-netfilter` has `gen`, the nf_tables generation at that moment: no commit up to it is the process's), `iptables-legacy` / `ip6tables-legacy` (`setsockopt` table replace at `SOL_IP` / `SOL_IPV6`; `tables`, the table as `"family name"`), `ioctl` (a socket ioctl that changes routes, links or addresses, named in `ioctl`: `SIOCADDRT`, `SIOCDELRT`, `SIOCSIF*`, `SIOCDIFADDR`, `SIOCADDMULTI`, `SIOCDELMULTI`, `SIOCBR*`, `SIOCSIFVLAN`), or `nf_tables` (a committed nf_tables transaction, D11: `gen`, its generation, and `objects`, the keys of the objects it touched, as in Network state; `sys: "nf_tables"`). A commit by a process outside the session has `outside_pid` and `outside_name` (the program and, if it ran in a service that could still be asked, that: `iptables (docker.service)`; the event's `pid` is then the supervisor's, `step` 0, `chain` empty); `pid_from: "proc"` when the committer was known only through `/proc` (still running, in the session's cgroup). `path: null` |
 | `netstate` | at session end, before the `final` events: a network object that differs between `net/before.txt` and `net/after.txt` (see Network state) | `object` (its key), `source` (`nft`, `iptables_nft`, `legacy`, `ipset`, `link`, `addr`, `route`, `rule`), `change` (`added`, `removed`, `changed`), `by` (`process`, `step`, `steps`, `external`), `steps` (the session steps it is attributed to; none when external), `outside` (names of processes outside the session that also changed it, from nf_tables commits). `pid` is the supervisor's, `step` the single attributed step or 0, `path: null`. Group-committed |
@@ -1215,7 +1227,7 @@ it inverts):
   create and its identity. When the original inode is still under
   another name in the same directory, unchanged (a file that had other
   hard links), the temp name is a `link` of it instead (`target`: that
-  name; no content to save), group-committed like a create, with the
+  name, `id`: the file's, as for a session's `link`; no content to save), group-committed like a create, with the
   same rename and `identity` (the original's own identity). The same
   holds for a name that an earlier step of the rollback put back for the
   same file (a file that had several names; `target`: that name, any

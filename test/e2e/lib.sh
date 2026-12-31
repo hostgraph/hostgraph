@@ -273,8 +273,9 @@ treefp() { python3 "$E2E/hgcheck.py" treefp "$@"; }
 # unit counts as restarted when CMD says so and its InvocationID is new.
 # Output: $S/dry.out, $S/rb.out; CMD's exit code: RC. A difference is a BAD
 # line (every leg reports); `no_bad` at the scenario's end fails it.
-bad() { echo "BAD   $*"; BADS=1; }
-no_bad() { [ -z "${BADS:-}" ] || die "see the BAD lines"; }
+# (A file, not a variable: every subshell loses that, `... | eq` too.)
+bad() { echo "BAD   $*"; : > "$S/.bad"; }
+no_bad() { [ ! -e "$S/.bad" ] || die "see the BAD lines"; }
 same_restarts() {
     local what=$1 rc=0 u
     shift

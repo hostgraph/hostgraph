@@ -1035,7 +1035,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) u8 {
     // its own: said in `end_state` before the `final` events hold it as if
     // it were, and once more after them, for a change in between.
     if (leftover_reported) judgeLeft(gpa, tx.dir, opts.max_copy_size);
-    const ended = handler.writeFinal();
+    const ended = if (endNames(gpa, tx.dir, &handler)) |_| handler.writeFinal() else |e| e;
     writer.flush();
     ended catch |e| {
         sys.stderrPrint("hostgraph: the session's end is not recorded: what it left at {s} is not on disk ({s}, errno {d}); a rollback judges it as a crashed one\n", .{ fsmap.not_on_disk, @errorName(e), sys.last_errno });
@@ -1218,6 +1218,40 @@ fn judgeLeft(gpa: std.mem.Allocator, txdir: []const u8, max_copy: u64) void {
     };
     endstate.supervisorLines(gpa, txdir, max_copy, @import("../rollback/exec.zig").ctimeWindow(sys.coarseResolutionNs()), clk) catch |e|
         sys.stderrPrint("hostgraph: cannot judge what was changed while the session's leftover processes ran ({s}, errno {d}); a rollback counts it as the session's\n", .{ @errorName(e), sys.last_errno });
+}
+
+/// The rename of a directory is one event. Where the objects beneath it are
+/// at the session's end, a rollback's replay of the log says: there they get
+/// their `final` events.
+fn endNames(gpa: std.mem.Allocator, txdir: []const u8, h: *capture.Handler) !void {
+    if (!h.moved_dir) return;
+    h.writer.flush();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const meta = try view.readAll(a, try std.fmt.allocPrint(a, "{s}/meta.json", .{txdir}), 64 << 20);
+    const m = try @import("../rollback/model.zig").load(gpa, meta, try view.mapLog(a, try std.fmt.allocPrint(a, "{s}/events.jsonl", .{txdir})));
+    defer m.deinit();
+    var names = m.names.keyIterator();
+    while (names.next()) |p| if (p.*[0] == '/') h.noteFinalPath(p.*);
+    // A rename that failed, with no later word on its directory: that is
+    // still at the old name, and what was touched beneath it too.
+    for (m.events) |e| {
+        if (e.eff != .rename or e.failed or e.obj == null) continue;
+        const to = e.to orelse continue;
+        if (m.names.get(to) != e.obj) continue;
+        if (sys.open(try a.dupeSentinel(u8, to, 0), sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0)) |fd| {
+            defer sys.close(fd);
+            var stx: sys.Statx = undefined;
+            sys.fstatx(fd, &stx) catch continue;
+            const k = m.obj(e.obj.?).id orelse continue;
+            if (std.mem.indexOf(u8, k, try std.fmt.allocPrint(a, " {d} ", .{stx.ino})) != null) continue;
+        } else |_| {}
+        var l: std.ArrayList([]const u8) = .empty;
+        var it = m.names.keyIterator();
+        while (it.next()) |p| if (std.mem.eql(u8, p.*, to) or std.mem.startsWith(u8, p.*, to) and p.*[to.len] == '/') try l.append(a, p.*);
+        for (l.items) |p| h.noteFinalPath(try std.mem.concat(a, u8, &.{ e.path.?, p[to.len..] }));
+    }
 }
 
 fn removeCgroup(gpa: std.mem.Allocator, txid: []const u8) void {

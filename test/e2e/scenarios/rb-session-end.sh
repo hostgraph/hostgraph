@@ -30,16 +30,23 @@ later() { # CMD...: in a boot that started a second ago
     python3 "$E2E/laterboot.py" $(($(cut -d. -f1 /proc/uptime) - 1)) "$S/boot_id" "$@"
 }
 session() { # NAME F|K
-    D=$S/$1; rm -rf "$D"; mkdir -p "$D/t"
+    D=$S/$1; rm -rf "$D"; mkdir -p "$D/t"; mkfifo "$D/go"
     for f in a b c; do echo "orig $f" > "$D/t/$f"; done
     STATE=$S/state/$1; export STATE
-    "$HG_BIN" trace --state-dir "$STATE" -- sh -c "echo new > $D/t/a; $HG_BIN checkpoint one; echo new > $D/t/b; mv $D/t/c $D/t/d; python3 -c '$SX' $D/t/d; sleep 1; sleep 2" > "$D/trace.out" 2>&1 &
+    "$HG_BIN" trace --state-dir "$STATE" -- sh -c "echo new > $D/t/a; $HG_BIN checkpoint one; echo new > $D/t/b; mv $D/t/c $D/t/d; python3 -c '$SX' $D/t/d; sleep 1; sleep 0; read x < $D/go" > "$D/trace.out" 2>&1 &
     local sup=$! i
     for i in $(seq 100); do
         python3 -c 'import os,sys; os.getxattr(sys.argv[1], "user.x")' "$D/t/d" 2> /dev/null && break
         sleep 0.1
     done
-    [ "$2" = F ] || { sleep 1.5; kill -9 $sup; sleep 3; } # past the last exec: E is clear of the last change
+    # The session waits for $D/go. K: its supervisor is killed past the last exec
+    # (`sleep 0`, 1 s after the last change: E is clear of it), then it may end.
+    if [ "$2" = K ]; then
+        for i in $(seq 200); do ! grep -qs '"argv":\["sleep","0"\]' "$STATE"/tx/*/events.jsonl || break; sleep 0.1; done
+        kill -9 $sup
+    fi
+    timeout 20 sh -c ': > "$1"' - "$D/go" || die "$1: the session does not wait for $D/go"
+    [ "$2" = F ] || for i in $(seq 100); do pgrep -f -- "read x < $D/go" > /dev/null || break; sleep 0.1; done
     wait $sup 2> /dev/null || true
     TX=$(hg_newtx)
     n=$(grep -c '"op":"final"' "$STATE/tx/$TX/events.jsonl" || true)

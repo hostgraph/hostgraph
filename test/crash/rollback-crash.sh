@@ -308,8 +308,7 @@ wait
 
 # Summary: one row per target. Columns up to nobin count crashes with
 # the binary present; recovered: the boot unit finished the rollback;
-# identical: the fingerprint equals the reference (directories without a
-# `final` aside, test/crash/workload.py); reruns: crashed before the
+# identical: the fingerprint equals the reference; reruns: crashed before the
 # rollback was durably started; ended-first: a random crash after the
 # rollback ended. nobin: crashes without the binary, nobin-rec finished
 # by rollback.sh from the boot unit, nobin-ident identical. unreachable:
