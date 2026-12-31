@@ -956,6 +956,16 @@ pub const Run = struct {
         return false;
     }
 
+    /// How many names of step i's object this and later steps remove.
+    fn goingFrom(r: *Run, i: usize) u64 {
+        var n: u64 = 0;
+        for (r.of_obj.get(r.p.steps[i].obj).?.items) |k| if (k >= i) switch (r.p.steps[k].kind) {
+            .remove, .unlink => n += 1,
+            else => {},
+        };
+        return n;
+    }
+
     /// The directory holding `path` is the one that held it when the
     /// session ended (or the session did not know it): a name there is
     /// where the session left its object. A directory moved back in its
@@ -1374,7 +1384,13 @@ pub const Run = struct {
                     if (r.earlier_runs) return .{ .done = "" };
                     return .{ .done = "the session's object is gone; another one is there now (kept)" };
                 }
-                if (s.kind == .unlink) return .ready;
+                // A name goes, its content only with the last one.
+                if (s.kind == .unlink) {
+                    if (l != .live or l.live.st.nlink > r.goingFrom(i)) return .ready;
+                    const c = try r.look(s.path, true);
+                    if (r.vsOriginal(c, s.obj) != null) if (r.vsFinal(c, s.obj)) |d| return conflict(try r.changedAfter(c, d), true);
+                    return .ready;
+                }
                 if (std.mem.eql(u8, r.m.obj(s.obj).kind, "dir")) {
                     if (try r.foreignEntry(s.path, l)) |name| {
                         const child = try std.fs.path.join(r.a, &.{ s.path, name });
@@ -2792,13 +2808,14 @@ pub const Run = struct {
     /// script; such a path keeps its earlier expectation, a conflict).
     pub fn endState(r: *Run, end_ns: i64, window_ns: i64) Error![]const u8 {
         var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
-        for (r.p.steps, r.status) |s, st| {
+        for (r.p.steps, r.status, 0..) |s, st, i| {
             if (st.tag != .done or st.why.len > 0) continue;
             switch (s.kind) {
                 .keep => continue,
                 .times, .flag, .unflag => try paths.put(r.a, s.path, {}),
                 .restore, .recreate, .replace, .move, .exchange, .remove, .unlink => {
                     try paths.put(r.a, s.path, {});
+                    if (r.nowAt(i, s.path)) |p| try paths.put(r.a, p, {}) else |e| if (e != error.Unreadable) return e;
                     try paths.put(r.a, std.fs.path.dirname(s.path) orelse "/", {});
                     if (s.from) |f| {
                         try paths.put(r.a, f, {});
@@ -2832,6 +2849,9 @@ pub const Run = struct {
         separate: []const []const u8,
         nlink_before: u64,
         nlink_now: u64,
+        obj: u32,
+        /// The names all its files have now, counted once per file.
+        nlink_all: u64,
     };
 
     /// After a run: the link notes of the files it put back (steps that
@@ -2856,6 +2876,9 @@ pub const Run = struct {
             const st0 = r.host.lookup(s0.path, false) catch continue orelse continue;
             var names: std.ArrayList([]const u8) = .empty;
             var sep: std.ArrayList([]const u8) = .empty;
+            var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            try seen.put(a, st0.ino, {});
+            var all: u64 = st0.nlink;
             try names.append(a, s0.path);
             for (l[1..]) |j| {
                 const t = r.p.steps[j];
@@ -2864,10 +2887,11 @@ pub const Run = struct {
                     else => continue,
                 }
                 const st = r.host.lookup(t.path, false) catch continue orelse continue;
+                if (!(try seen.getOrPut(a, st.ino)).found_existing) all += st.nlink;
                 if (st.dev == st0.dev and st.ino == st0.ino) try names.append(a, t.path) else try sep.append(a, t.path);
             }
             if (sep.items.len == 0 and st0.nlink >= before) continue;
-            try out.append(a, .{ .names = names.items, .separate = sep.items, .nlink_before = before, .nlink_now = st0.nlink });
+            try out.append(a, .{ .names = names.items, .separate = sep.items, .nlink_before = before, .nlink_now = st0.nlink, .obj = s0.obj, .nlink_all = all });
         }
         return out.items;
     }
@@ -2930,6 +2954,36 @@ pub const Run = struct {
             };
             verified += 1;
         }
+        // Every name the session took away or gave, also where the plan has
+        // no step for it: what the plan does not know is not done.
+        var out_of: std.StringHashMapUnmanaged(void) = .empty;
+        for (r.p.left) |l| {
+            try out_of.put(r.a, l.path, {});
+            if (l.obj) |o| ok[o] = false;
+        }
+        for ([_]*const std.StringHashMapUnmanaged(u32){ &r.p.names, &r.m.names }, [_]*const std.StringHashMapUnmanaged(u32){ &r.m.names, &r.p.names }, [_]bool{ true, false }) |names, other, was| {
+            var it = names.iterator();
+            while (it.next()) |kv| {
+                const path, const o = .{ kv.key_ptr.*, kv.value_ptr.* };
+                if (path[0] != '/' or !ok[o] or out_of.contains(path)) continue;
+                // As the session left it, and no step is about it. (What the session made had no name before.)
+                const pre = r.m.obj(o).origin == .pre;
+                if (if (pre) other.get(path) == o and !(was and r.p.start[o] != null) else was) continue;
+                const l = r.look(path, false) catch |e| {
+                    if (e != error.Symlink or was) try out.append(r.a, .{ .path = path, .why = "cannot examine" });
+                    continue;
+                };
+                if (was and l == .absent) try out.append(r.a, .{ .path = path, .why = "missing" }) else if (!was and r.holds(l, o)) try out.append(r.a, .{ .path = path, .why = "still there" }) else verified += 1;
+            }
+        }
+        // A name the log never mentions keeps the session's file: as it was
+        // before only if the session did not change it in place.
+        const known = try r.a.alloc(u32, n);
+        @memset(known, 0);
+        var all = r.p.names.valueIterator();
+        while (all.next()) |o| known[o.*] += 1;
+        for (try r.linkNotes()) |x| if (r.m.obj(x.obj).touched and x.nlink_before > @max(x.nlink_all, known[x.obj]))
+            try out.append(r.a, .{ .path = x.names[0], .why = "changed in the session and had another name, which the log never mentions: that name may still hold the change" });
         // Directory times put back (or found as the original already).
         for (r.p.steps, r.status) |s, st| {
             if (s.kind != .times) continue;
@@ -2942,21 +2996,6 @@ pub const Run = struct {
             }) orelse continue;
             if (!sameTime(l.live.st.mtime, Value.str(want.get("mtime")))) {
                 try out.append(r.a, .{ .path = s.path, .why = "mtime differs from the original" });
-            } else verified += 1;
-        }
-        // Removed names: the session's object is no longer there (the name
-        // itself may hold an original again, e.g. a directory moved back).
-        for (r.p.steps, r.status) |s, st| {
-            if (s.kind != .remove and s.kind != .unlink) continue;
-            if (r.boot_changed and s.touches(.run_config)) continue;
-            if (st.tag != .ran and st.tag != .done and st.tag != .forced) continue;
-            const l = r.look(s.path, false) catch |e| {
-                // (A symlink on the way: the session's name is gone.)
-                if (e != error.Symlink) try out.append(r.a, .{ .path = s.path, .why = "cannot examine" });
-                continue;
-            };
-            if (r.holds(l, s.obj)) {
-                try out.append(r.a, .{ .path = s.path, .why = "still there" });
             } else verified += 1;
         }
         return verified;

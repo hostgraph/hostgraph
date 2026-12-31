@@ -55,7 +55,8 @@ cat "$S/rb.out"
 [ $rc = 0 ] || die "rollback exit $rc"
 fp > "$S/after.fp"
 diff "$S/before.fp" "$S/after.fp" || die "tree differs from before the session"
-grep -q "^rolled back ${TX##*-}: 8 steps done, 0 already done, 0 skipped, 0 failed; 7 paths verified" "$S/rb.out" || die "summary line"
+# (13: every name in the log is looked at, also one that no step names.)
+grep -q "^rolled back ${TX##*-}: 8 steps done, 0 already done, 0 skipped, 0 failed; 13 paths verified" "$S/rb.out" || die "summary line"
 # Default output: header, problems (none), summary; no step lines.
 grep -q "^rolling back ${TX##*-} (" "$S/rb.out" || die "header"
 grep -Eq '^  (recreate|remove|move back|replace|clear|restore|set|times) ' "$S/rb.out" && die "default output lists steps"

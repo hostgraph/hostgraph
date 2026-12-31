@@ -1475,8 +1475,8 @@ Next points here); 1-6 in the order the maintainer named them:
 4. One `syncfs` barrier per removed tree, not per removed directory.
 5. The boot unit's own copy of the binary.
 6. Conflict wording for dependent steps.
-7. `final` for directories whose ancestor was renamed (Known gaps -> No
-   `final` beneath a later-renamed directory).
+7. `final` for directories whose ancestor was renamed (done in phase 3b,
+   `docs/events.md` -> End state).
 8. Kernel modules, mounts and tc qdiscs: recorded and rolled back like
    sysctl and the firewall (added by the maintainer before the alpha).
    **Not in phase 3** (maintainer, phase 3 review): not in the roadmap,
@@ -1525,9 +1525,6 @@ The rest of what is not covered is in Known gaps below and in
   `rollback.sh`). Mind invariant 10 (the state dir is never rolled back)
   and upgrades (replace the copy atomically when a newer binary installs
   the unit).
-- **`final` beneath a later-renamed directory**: see Known gaps; the
-  fix (replay the ancestors' later renames at session end) is a capture
-  change, so it needs the crash tests again.
 - **Kernel modules, mounts and tc qdiscs.** Today they are neither
   recorded nor rolled back; a rollback lists them as not covered when
   the session ran `modprobe`, `insmod`, `rmmod`, `mount`, `umount` or
@@ -5836,6 +5833,29 @@ checks) on all four, 61 passed on each, leak checks clean.
 
 ## Known gaps
 
+- **A swap on a filesystem without `RENAME_EXCHANGE`** (NFS, old vfat): the step fails
+  with EINVAL and its name, exit 1, nothing is lost (read, not tried).
+- **A directory made immutable beneath one the session renamed**: `mv a q; touch
+  q/s/new; chattr +i q/s`: `a` goes home first, then `a/s/new` cannot be removed (the
+  flag is cleared after it): exit 1, also again; the rest is back. `chattr -i a/s`, then
+  the rollback again.
+- **A link that leads to itself in place of a renamed directory**: `echo a > d/f; mv d e;
+  ln -s d d` (also a link into somebody's FUSE mount): the session's end is not
+  recorded ("is not on disk"), it is judged as a crashed one: exit 3, nothing changed.
+- **A hard link's other name that the log never mentions** is named by the binary's first
+  run (exit 4); a second one has nothing to do and ends with 0 (`docs/rollback.md` -> The
+  plan). Also after `--to N`, although the log has that name: `mv d e; echo 13 > o @ chmod
+  600 o2; mv e/f o` (`o`, `o2` one file; the change is at `o2`).
+- **Two names of one file, one kept by `--to N --skip-conflicts`**: `echo 5 > o @ echo 7 >
+  o; rm o o2`, somebody at `o2`: the full rollback after it calls `o` a conflict too, exit 3,
+  nothing changed.
+- **A link made before checkpoint N, its directory moved, all removed after it**: `ln -f
+  d/f d/g/h; mv d/g e/s @ ln e/s/h e/o; rm -r e; rm -r d` (`d/g/h` was a file of its own):
+  `--to 1`, then the full rollback: exit 4, `d/g/h` still has `d/f`'s content ("exists
+  (created after the session)"), again: exit 3; `--force` puts it back. The only one of
+  2000 random sessions (`rbrandom.py`, seeds 501 to 504, 971 rollbacks killed).
+- **`--to N`, a rollback of that rollback, then the full one**: exit 3 ("replaced by another
+  file after the session"), nothing changed; as before phase 3b.
 - **A rollback whose end cannot be written to its `meta.json`** removes its marker
   all the same: exit 0, and `list` calls it crashed. What it did stands.
 - **`rollback.sh` leaves a wrong directory time** after `rm d/f; mv d e; rmdir e`:
@@ -5914,10 +5934,6 @@ checks) on all four, 61 passed on each, leak checks clean.
   not hold back a reboot. It can only do so without the binary and with two
   rollbacks pending in the same boot, and then the message on the terminals says
   that a reboot completes it (read, not tried).
-- **A file that was not saved, moved into a directory the session made and removed
-  with it, but for a second name**: `mkdir d; mv big d/two; ln d/two e; rm -r d`. By
-  hand exit 3, "parent directory missing", unattended exit 4; the data stays at
-  `e`. The way out: `--skip-conflicts`, then `mv e big` (`rb-last-name`).
 - **A copy of a file that was not saved which the rollback does not recognize**
   (which file is a copy can only be guessed; the rule: `docs/rollback.md` -> The last
   copy). It is removed as new in the session, or the older file goes back over it;
@@ -6222,23 +6238,14 @@ Capture and correctness:
   EEXIST) is still logged as a mutation. Rollback steps are conditional,
   so such an event's inverse finds its post-state missing and is reported
   as already done (scenario `rb-failed-syscall`).
-- **Directory renames** record the directory, not the subtree. Rollback is
-  a reverse replay of objects, not of paths, so it handles them (scenario
+- **Directory renames** record the directory, not the subtree. Rollback
+  goes by object, not by path, so it handles them (scenario
   `rb-dirrename`); `show` still lists paths as they were named.
-- **No `final` beneath a later-renamed directory.** A session records a
-  directory's state at its end (`final`) at the paths it touched it
-  under: as the parent of an entry it changed, or as a rename's
-  destination. A directory whose path at session end is none of those
-  (an ancestor was renamed after the last touch; e.g. files changed in
-  `d00/s0`, then `d00` renamed to `d00.old`) has no `final`, so rollback
-  cannot tell whether it changed after the session and keeps its times
-  ("its state at session end is not recorded"): they become the time of
-  the rollback. Accepted (best effort, phase 2 step 4b). In the crash
-  workload: 15 directories, computed independently by
-  `test/crash/workload.py` (`no_final`; for `rollback --to 1`, also 15,
-  `no_final_to`). Deferred to phase 3. Fix: at
-  session end, find such a directory's end path by replaying the later
-  renames of its ancestors, and record its `final` there.
+- **A session recorded by an older version lacks `final` events**: beneath a renamed
+  directory (`echo a > d/f; mv d d2`, no line at `d2/f`), and at the first name of a file
+  changed through a hard link that then went (`ln d/f o; chmod 600 o; rm o`). Its rollback
+  still overwrites what somebody wrote there after the session, exit 0; the text is in
+  the rollback's `undo/`.
 - **chroot / per-process root**: resolution uses `/proc/<pid>/root`, but
   `pivot_root` and mount namespaces created inside the session are untested.
 - **Not captured**: sysctl, netfilter and routing state (phase 2 steps
@@ -6357,9 +6364,6 @@ Capture and correctness:
   small plan the script ends milliseconds after its last change; the
   binary's dry run and plan still found every step done:
   `rb-checkpoint` 20/20 on hg-deb13 (13 ms window).
-- **`final` for directories moved by an ancestor** (below) is still
-  missing: deferred, it changes the supervisor's session end and the
-  crash workload's expected counts (`no_final`), so it is its own change.
 - **Orphans**: a process reparented to the supervisor before its first
   filtered syscall has unknown ancestry: `chain` is `[root, "?", ...]`.
 - **Step labels are hooks, not enforcement**: a bash session can remove or

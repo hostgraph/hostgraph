@@ -1606,6 +1606,12 @@ const ChainSource = struct {
         c.r.boot_changed = !std.mem.eql(u8, boot, sys.bootId());
         loadEarlierRuns(a, &c.r, s.state_dir, if (began.same.len > 0) began.same else &.{pr.id});
         loadSuccessors(a, &c.r, s.state_dir, s.ids, s.id, s.unread);
+        // What its log says it did it did, unless that was rolled back: what differs
+        // there now is somebody's change since.
+        if (!pr.byScript() and priorRollbacks(a, s.state_dir, s.ids, pr.id, true).len == 0) switch (s.left(a, pr)) {
+            .ok => |log| c.r.finished = loggedSteps(a, p.steps.len, log, .finished) catch &.{},
+            .refused => {},
+        };
         var ej = EndJudge{ .a = a, .gpa = a, .txdir = s.txdir, .meta = s.meta, .events = s.events, .r = &c.r, .record = false, .zone = &tz.Zone.utc, .judged_before = true };
         ej.run() catch |e| return .{ .refused = std.fmt.allocPrint(a, "the session's end state: {s}", .{@errorName(e)}) catch "the session's end state" };
         _ = c.r.checkOnce() catch |e| return .{ .refused = std.fmt.allocPrint(a, "checking its plan failed: {s}", .{@errorName(e)}) catch "checking its plan failed" };

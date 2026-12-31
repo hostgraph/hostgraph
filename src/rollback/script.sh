@@ -1201,7 +1201,12 @@ chk_remove() {
 		fi
 		return 0
 	fi
-	[ "$K" = unlink ] && { ready_; return 0; }
+	if [ "$K" = unlink ]; then
+		# A name goes, its content only with the last one (JUN: how many this and
+		# later steps take).
+		if [ "$L" = live ] && [ "$S_NLINK" -le "$JUN" ] && orig_differs "$O" && final_differs "$O"; then conflict_ "$(changed_after "$WHY")" 1; else ready_; fi
+		return 0
+	fi
 	ob "$O"
 	if [ "$OK" = dir ]; then
 		if foreign_entry "$P" "$1"; then
@@ -2200,40 +2205,43 @@ ext_report() {
 # linkNotes): the names that hold the file put back first, separate
 # copies (a link that could not be made), names the log never mentions
 # (OPN, the names before the session, > nlink now). Not an exception,
-# listed apart. The groups (JLF, JLG) are decided when this script was
-# written.
-links_report() {
-	_lr_h=0 _lr_n=0
+# listed apart (LN), but where the session changed the file in place: such a
+# name may hold the change (JLK: the names the log knows, of a file it
+# changed). The groups (JLF, JLG) are decided when this script was written.
+link_notes() {
+	LN= _lr_n=0
 	while [ $_lr_n -lt "$NSTEPS" ]; do
 		eval "_lr_v=\$V_$_lr_n"
 		s_$_lr_n
 		_lr_n=$((_lr_n + 1))
 		[ "$JLF" = 1 ] || continue
 		case $_lr_v in ran | forced | done) ;; *) continue ;; esac
-		_lr_o=$JO _lr_p0=$JP _lr_g=$JLG
+		_lr_o=$JO _lr_p0=$JP _lr_g=$JLG _lr_c=$JLK
 		ob "$_lr_o"
 		[ "$OK" = file ] || continue
 		_lr_s0=$(stat -c '%d:%i %h' -- "$_lr_p0" 2>/dev/null) || continue
 		_lr_id0=${_lr_s0% *} _lr_nl=${_lr_s0#* }
-		_lr_names=$_lr_p0 _lr_sep= _lr_k=1
+		_lr_names=$_lr_p0 _lr_sep= _lr_k=1 _lr_all=$_lr_nl _lr_ids=" $_lr_id0 "
 		for _lr_j in $_lr_g; do
 			eval "_lr_w=\$V_$_lr_j"
 			case $_lr_w in ran | forced | done) ;; *) continue ;; esac
 			s_$_lr_j
-			_lr_x=$(stat -c '%d:%i' -- "$JP" 2>/dev/null) || continue
-			_lr_k=$((_lr_k + 1))
+			_lr_x=$(stat -c '%d:%i %h' -- "$JP" 2>/dev/null) || continue
+			_lr_k=$((_lr_k + 1)) _lr_h=${_lr_x#* } _lr_x=${_lr_x% *}
+			case $_lr_ids in *" $_lr_x "*) ;; *) _lr_ids="$_lr_ids$_lr_x " _lr_all=$((_lr_all + _lr_h)) ;; esac
 			if [ "$_lr_x" = "$_lr_id0" ]; then _lr_names="$_lr_names, $JP"; else _lr_sep="$_lr_sep${_lr_sep:+, }$JP"; fi
 		done
 		[ -n "$_lr_sep" ] || [ "$_lr_nl" -lt "$OPN" ] || continue
-		[ $_lr_h = 1 ] || say "names of one file before the session, not all one file now (content and metadata are back):"
-		_lr_h=1
+		if [ -n "$_lr_c" ] && [ "$OPN" -gt "$_lr_all" ] && [ "$OPN" -gt "$_lr_c" ]; then
+			bad "$_lr_p0" "changed in the session and had another name, which the log never mentions: that name may still hold the change"
+		fi
 		_lr_l="  $_lr_names: $OPN names before the session, $_lr_nl now"
 		[ -z "$_lr_sep" ] || _lr_l="$_lr_l; separate copies (a hard link could not be made): $_lr_sep"
 		if [ "$_lr_nl" -lt "$OPN" ] && [ "$OPN" -gt "$_lr_k" ]; then
 			_lr_u=$((OPN - _lr_k))
 			_lr_l="$_lr_l; $_lr_u name$(plural $_lr_u) the log never mentions: not linked, not proven"
 		fi
-		say "$_lr_l"
+		LN="$LN$_lr_l$NL"
 	done
 	return 0
 }
@@ -3590,6 +3598,7 @@ main() {
 			eval "_m_v=\$V_$_m_n"
 			r1 $_m_n
 			_m_y=$WHY _m_f=$FC
+			[ -z "$_m_y" ] || eval "RW_$_m_n=\$_m_y" # (verify)
 			_m_u=
 			[ "$_m_f" != 0 ] || _m_u=1
 			if [ $DRY = 1 ]; then
@@ -3621,6 +3630,11 @@ main() {
 		# The binary may have ended its steps but not its directory times, and
 		# not looked at the end.
 		[ -n "$RTX_DIR" ] && end_times
+		verify
+		if [ -n "$BAD" ]; then
+			say "verification found differences:"
+			printf '%s' "$BAD"
+		fi
 		PK_BAD= _m_rc=0
 		if [ "$PKG_DB" = 1 ] && [ -z "$PKG_LEFT" ]; then
 			[ "$NPK" -gt 0 ] && dpkg_busy && refuse "dpkg or apt is running ($DB_BUSY is locked); roll back when it is done"
@@ -3639,8 +3653,8 @@ main() {
 			units_run post
 			sysctl_run rest
 		fi
-		[ $STAYS = 1 ] || [ -n "$PK_BAD" ] || [ -n "$U_BAD" ] || [ -n "$SC_BAD" ] || [ -n "$NET_BAD" ] && _m_rc=4
-		RAN=0 SKIPPED=0 BAD= NOTREST=
+		[ $STAYS = 1 ] || [ -n "$BAD$PK_BAD" ] || [ -n "$U_BAD" ] || [ -n "$SC_BAD" ] || [ -n "$NET_BAD" ] && _m_rc=4
+		RAN=0 SKIPPED=0 NOTREST=
 		[ $AT_BOOT = 1 ] && boot_end
 		if [ $_m_rc = 0 ]; then finish_pending finished 0 0 "$_m_done" 0 0; else finish_pending incomplete 4 0 "$_m_done" 0 0; fi
 		exit $_m_rc
@@ -3794,7 +3808,10 @@ main() {
 		printf '%s' "$BAD"
 	fi
 	ext_report
-	links_report
+	if [ -n "$LN" ]; then
+		say "names of one file before the session, not all one file now (content and metadata are back):"
+		printf '%s' "$LN"
+	fi
 	PK_BAD=
 	[ "$PKG_DB" = 1 ] && [ -z "$PKG_LEFT" ] && pkg_after
 	pkg_left_report
@@ -3873,6 +3890,7 @@ verify() {
 		look "$_vf_p" 0 || continue
 		if holds "$_vf_o"; then bad "$_vf_p" "still there"; else VER=$((VER + 1)); fi
 	done
+	link_notes
 }
 
 # verify_objs OBJ...: each object is at its start path (and, if a step

@@ -20,7 +20,7 @@
 //! went back to a checkpoint ends the range there, and its `final` events
 //! replace the session's as the state to expect.
 //!
-//! plan.zig walks the same events backwards to build the rollback steps.
+//! plan.zig undoes the same events, names only, for the names at the start.
 
 const std = @import("std");
 const J = @import("../view/jsonread.zig");
@@ -79,7 +79,7 @@ pub const Ev = struct {
     /// object it replaced at `to` (renames over an existing name).
     obj: ?u32 = null,
     to_obj: ?u32 = null,
-    /// A rename that failed (`failedMoves`): it moved nothing.
+    /// A rename (`failedMoves`) or a link (its `final`) that failed.
     failed: bool = false,
     /// Not in the log: a `copy` line (From), replayed if it applies.
     copy: bool = false,
@@ -806,12 +806,17 @@ pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const
     }
     if (!copies_in) try addCopies(a, &m.from.?, &evs);
     m.events = evs.items;
-    try failedMoves(m);
+    // The whole log says which calls failed and what is application data, not
+    // what is left of it: the session's end answers for all its events.
+    const whole = if (range.after != null or range.from != null) try loadRange(gpa, meta_in, events_in, .{}) else null;
+    defer if (whole) |w| w.deinit();
+    if (whole) |w| {
+        var failed: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        for (w.events) |*e| if (e.failed) try failed.put(w.alloc(), e.seq, {});
+        for (m.events) |*e| e.failed = !e.copy and (failed.contains(e.seq) or e.op == .rename and m.from != null and m.from.?.after(e.seq) and !m.from.?.keep.contains(e.seq));
+    } else try failedMoves(m);
     try replay(m);
-    if (range.after != null or range.from != null) {
-        // The whole log says what is application data, not what is left of it.
-        const w = try loadRange(gpa, meta_in, events_in, .{});
-        defer w.deinit();
+    if (whole) |w| {
         var by: std.StringHashMapUnmanaged(*const Obj) = .empty;
         for (w.objs.items) |*o| if (o.id) |k| try by.put(w.alloc(), k, o);
         for (m.objs.items) |*o| if (by.get(o.id orelse continue)) |x| {
@@ -847,15 +852,15 @@ fn failedMoves(m: *Model) !void {
     while (n > 0) {
         i -= 1;
         const e = &m.events[i];
-        const undone = if (m.from) |*f| f.after(e.seq) and onObject(e.eff) and !f.keep.contains(e.seq) else false;
         if (moves.items[n - 1].seq == i) {
             n -= 1;
             const w = next.get(try m.key(e.raw.get("id")) orelse "").?;
-            e.failed = undone or std.mem.eql(u8, e.path.?, try index.unmoved(a, moves.items, w.path, w.at, failed, i + 1));
+            // (No directory goes above or beneath itself.)
+            e.failed = isBeneath(e.path.?, e.to.?) or isBeneath(e.to.?, e.path.?) or std.mem.eql(u8, e.path.?, try index.unmoved(a, moves.items, w.path, w.at, failed, i + 1));
             failed[n] = e.failed;
         }
         // (`identity` has the name at the create, and can come after a rename.)
-        if (undone or e.op == .identity) continue;
+        if (e.op == .identity) continue;
         const pb, const tb = .{ e.raw.get("parent_before") orelse .null, e.raw.get("to_parent_before") orelse .null };
         for ([_]?Value{ e.raw.get("id"), e.raw.get("to_id"), pb.get("id"), tb.get("id") }, [_]?[]const u8{ if (e.eff == .link) e.str("target") else e.path, e.to, std.fs.path.dirname(e.path orelse ""), std.fs.path.dirname(e.to orelse "") }) |id, path|
             if (next.getPtr(try m.key(id) orelse continue)) |w| {
@@ -964,7 +969,7 @@ const Replay = struct {
     /// Names counted in an object's `added_links`, by path.
     added_names: std.StringHashMapUnmanaged(u32) = .empty,
     /// The names `link` events made, as they were before the session's renames.
-    linked: std.StringHashMapUnmanaged(u32) = .empty,
+    linked: std.StringHashMapUnmanaged(*Ev) = .empty,
     /// `copied`: the last answer.
     copy_out: bool = false,
     /// Objects whose `final` was found by identity (`from` only).
@@ -1302,8 +1307,11 @@ const Replay = struct {
                 const st = e.raw.get("state") orelse Value.null;
                 const key = try m.key(e.raw.get("id"));
                 // Nothing there, or another object: that `link` failed.
-                if (r.linked.get(try r.unmoved(p))) |x| if (m.names.get(p) == x and e.str("reason") == null)
-                    if (if (key) |k| m.obj(x).id != null and !std.mem.eql(u8, k, m.obj(x).id.?) else st == .null) r.removeName(p);
+                if (m.from == null) if (r.linked.get(try r.unmoved(p))) |l| if (m.names.get(p) == l.obj and e.str("reason") == null)
+                    if (if (key) |k| m.obj(l.obj.?).id != null and !std.mem.eql(u8, k, m.obj(l.obj.?).id.?) else st == .null) {
+                        l.failed = true;
+                        r.removeName(p);
+                    };
                 // The object the replay has at p, or the one with this id.
                 var i: ?u32 = m.names.get(p);
                 if (key) |k| {
@@ -1372,8 +1380,9 @@ const Replay = struct {
                 const src = e.str("target") orelse path;
                 const i = try r.objAt(e, src, null, "id");
                 e.obj = i;
+                if (e.failed) return;
                 try r.putName(path, i);
-                try r.linked.put(r.a, try r.unmoved(path), i);
+                try r.linked.put(r.a, try r.unmoved(path), e);
                 const o = m.obj(i);
                 if (o.origin == .pre and o.original == null) {
                     o.added_links += 1;
@@ -1405,7 +1414,9 @@ const Replay = struct {
             },
             .unlink, .rmdir => {
                 const i = try r.objAt(e, path, e.before(), "id");
-                e.obj = i;
+                // A copy at a name the session's own `ln` made: only the copy
+                // goes, no original comes back to that name.
+                e.obj = if (e.copy and if (r.linked.get(try r.unmoved(path))) |l| l.obj == i else false) null else i;
                 if (r.added_names.fetchRemove(path)) |kv| {
                     // Removed before the original was recorded: not in its nlink.
                     const o = m.obj(kv.value);
