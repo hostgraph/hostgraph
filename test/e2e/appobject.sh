@@ -44,7 +44,7 @@ has() { grep -qF -- "$2" "$S/rb.out" || { bad "$1: no line: $2"; tail -n 12 "$S/
 conf() { [ "$(cat "$E/conf")" = "$2" ] || bad "$1: the configuration is $(cat "$E/conf")"; }
 # try NAME WANT KEEP SAY SCRIPT [TO]: WANT 3: a conflict by hand, 4 otherwise,
 # and KEEP (a tree) whole; WANT 0: exit 0 in every way, KEEP whole (none: all
-# as before). SAY: a text of the report.
+# as before). SAY: a text of the report. ALSO (a command): true after each.
 try() {
     local c w keep=$3 to=${6:-}
     for w in "" --skip-conflicts "--unattended expired"; do
@@ -60,6 +60,7 @@ try() {
         conf "$c" before
         if [ -z "$keep" ]; then same "$c" before; continue; fi
         files "$keep" | diff "$S/keep" - > "$S/d" || { bad "$c: $keep is not whole"; head -n 8 "$S/d"; }
+        [ -z "${ALSO:-}" ] || eval "$ALSO" || bad "$c: not true: $ALSO"
     done
 }
 # renameat2(RENAME_EXCHANGE)

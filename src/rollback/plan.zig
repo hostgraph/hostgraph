@@ -1,5 +1,5 @@
-//! Rollback plan: the events of a transaction walked backwards, as
-//! conditional steps (docs/phases/phase-2.md, step 2). Pure.
+//! Rollback plan: every object from where it is at the session's end to where
+//! it was at its start, as conditional steps (docs/rollback.md -> The plan). Pure.
 //!
 //! Each step names the objects it expects (model.zig object numbers) and
 //! what it does; executing it (step 3) checks, against the live host:
@@ -29,14 +29,13 @@
 //! logged syscall that then failed); a step where neither holds is a
 //! conflict.
 //!
-//! Rules (phase-2.md): session-created objects get no structural inverses,
-//! they are removed (or kept, by class) where they are at the end. A
-//! session-created directory is moved back along its renames only where
-//! it must be (`Builder.stay`): when a pre-session object needs a name it
-//! had, or it held one, or when in doubt (no identity, no `final`, an
-//! exchange, a rename over another object). Content and metadata are
-//! restored after all structural steps, directories deepest first. Removing a session file at P followed by putting the original
-//! back at P is one atomic `replace` (or a move over it). When the original
+//! Rules: the names at the start are the names at the end with the events undone
+//! (`Builder.before`: names only). Each gets its object back, the directory
+//! above it first (`place`). What is left then the session made: it is removed
+//! (or kept, by class) where it is, deepest first (`dropBeneath`). Content and
+//! metadata are restored after all structural steps, directories deepest first.
+//! A session file at P that the original goes over is one atomic `replace` (or
+//! a move over it). When the original
 //! at P cannot be put back, the session's object there stays. Never-restored
 //! classes (log, runtime, shell history, cache, app-data) and the state dir
 //! are left as they are, judged by an object's original name.
@@ -67,10 +66,8 @@ pub const Kind = enum {
     /// Set `obj`'s original flags at `path` (its start path), `flags` the
     /// i/a bits among them.
     flag,
-    /// While planning: the pre-session object at `path` cannot be put
-    /// back, so the session's object that took its place stays (cancels
-    /// the `remove` before it). In a finished plan only with `refused`:
-    /// `--to` cannot put back a state the checkpoint did not save.
+    /// Only with `refused`: `--to` cannot put back a state the checkpoint
+    /// did not save.
     keep,
 
     pub fn word(k: Kind) []const u8 {
@@ -211,7 +208,8 @@ pub const Left = struct {
     step: u32,
     why: Why,
     detail: []const u8 = "",
-    /// uncaptured, no_original: the object.
+    /// uncaptured, no_original, what the session made: the object (`path`: of
+    /// application data its name in the application's directory).
     obj: ?u32 = null,
 
     pub const Why = enum {
@@ -234,6 +232,9 @@ pub const Left = struct {
         /// Its original was not saved, and its size or mtime differ from
         /// the kept .deb's member (D24): it was not the package's version.
         not_package,
+        /// A name of the start that the plan does not give its object back, for no
+        /// reason it knows: exit 0 speaks for every name.
+        not_back,
     };
 };
 
@@ -244,10 +245,20 @@ pub const Plan = struct {
     /// it back), null for objects the session created or that rollback
     /// does not put back. For verify.
     start: []const ?[]const u8 = &.{},
+    /// Which object every name had when the session started. For verify.
+    names: std.StringHashMapUnmanaged(u32) = .empty,
     /// Members of kept .debs (`Options.ext`); `Step.ext` indexes it.
     ext: []const Ext = &.{},
+    /// Per object: every name it had at the start is its own again.
+    settled: []const bool = &.{},
     /// A change of the session stays, its original not saved (exit 4).
     stays: bool = false,
+
+    /// The plan leaves object `o` at `path`: only what is there says whether that
+    /// is done, not where a later step or another name of `o` is.
+    pub fn ends(p: *const Plan, path: []const u8, o: u32) bool {
+        return p.names.get(path) == o;
+    }
 
     pub fn touches(p: Plan, c: pathclass.Class) bool {
         for (p.steps) |s| if (s.touches(c)) return true;
@@ -289,9 +300,9 @@ const Builder = struct {
     /// its names (`where`: its original name when it has that one, else the
     /// one it got last) and how many it has (hard links the log names).
     cur: std.StringHashMapUnmanaged(u32) = .empty,
-    /// Directory -> how many names of `cur` are beneath it (moveTree: most
-    /// renames move one name, and need no look at all the others).
-    kids: std.StringHashMapUnmanaged(i32) = .empty,
+    /// Directory -> its entries that are names of `cur` or lead to one: what
+    /// is beneath a directory is found without a look at all other names.
+    kids: std.StringHashMapUnmanaged(std.StringArrayHashMapUnmanaged(void)) = .empty,
     where: []?[]const u8,
     nnames: []u32,
     recreated: []bool,
@@ -301,23 +312,19 @@ const Builder = struct {
     steps: std.ArrayList(Step) = .empty,
     left: std.ArrayList(Left) = .empty,
     left_seen: std.StringHashMapUnmanaged(void) = .empty,
-    /// Per object: a session-created directory that may stay at its name
-    /// at the session's end instead of being moved back along its renames
-    /// (`eligible`, minus those an earlier pass found must move back).
+    /// Per object: a session-created directory whose name is the one at the
+    /// session's end, also for what is in it (`eligible`, minus those that took
+    /// an original with them).
     stay: []const bool,
-    /// Directories whose renames this pass skipped. `vname`: the name each
-    /// had at the point of the reverse replay (the replay's `cur` no
-    /// longer holds it), until the replay passes its create; `ppos`: where
-    /// it is in the plan, its name at the session's end (whether a step
-    /// removes it or not: a skipped remove leaves it there). Ancestors'
-    /// moves back update both.
-    pinned: std.ArrayList(u32) = .empty,
-    vname: []?[]const u8,
-    ppos: []?[]const u8,
-    /// Pinned directories a step of an earlier event needs moved back
-    /// (a pre-session object at or beneath a name they had then): the plan
-    /// is built again with them moved back.
-    unpin: std.ArrayList(u32) = .empty,
+    /// The session's start: path -> object; per object its names there.
+    start: std.StringHashMapUnmanaged(u32) = .empty,
+    homes: []std.ArrayList([]const u8) = &.{},
+    /// Per object: the first event that took a name of it, and its name at
+    /// the session's end.
+    ev: []?*const model.Ev = &.{},
+    ends: []const ?[]const u8 = &.{},
+    /// Names of the start: being placed (false), done (true).
+    placed: std.StringHashMapUnmanaged(bool) = .empty,
     /// Per object: the member of a kept .deb its bytes can come from
     /// (D24: pre-session, not saved, size and mtime the member's); and
     /// those whose size or mtime differ from the member's.
@@ -346,7 +353,7 @@ const Builder = struct {
         } else {
             g.value_ptr.* = o;
             b.nnames[o] += 1;
-            try b.countKid(p, 1);
+            try b.addKid(p);
         }
         // An object keeps its original name as `where` while it has it.
         if (b.where[o]) |w| if (!std.mem.eql(u8, w, p) and std.mem.eql(u8, w, b.m.obj(o).original_path) and b.cur.get(w) == o) return;
@@ -357,16 +364,34 @@ const Builder = struct {
         if (b.cur.fetchRemove(p)) |kv| {
             b.nnames[kv.value] -= 1;
             b.lost(kv.value, p);
-            b.countKid(p, -1) catch {};
+            b.dropKid(p);
         }
     }
 
-    fn countKid(b: *Builder, p: []const u8, d: i32) !void {
+    fn addKid(b: *Builder, p: []const u8) !void {
         var x = p;
         while (std.fs.path.dirname(x)) |up| : (x = up) {
             const k = try b.kids.getOrPut(b.a, up);
-            if (!k.found_existing) k.value_ptr.* = 0;
-            k.value_ptr.* += d;
+            if (!k.found_existing) k.value_ptr.* = .empty;
+            if ((try k.value_ptr.getOrPut(b.a, x)).found_existing) return;
+        }
+    }
+
+    fn dropKid(b: *Builder, p: []const u8) void {
+        var x = p;
+        while (std.fs.path.dirname(x)) |up| : (x = up) {
+            if (b.cur.contains(x)) return;
+            if (b.kids.get(x)) |k| if (k.count() > 0) return;
+            _ = b.kids.getPtr(up).?.swapRemove(x);
+        }
+    }
+
+    /// The names of `cur` beneath `top`.
+    fn beneath(b: *Builder, top: []const u8, l: *std.ArrayList([]const u8)) !void {
+        const k = b.kids.get(top) orelse return;
+        for (k.keys()) |x| {
+            if (b.cur.contains(x)) try l.append(b.a, x);
+            try b.beneath(x, l);
         }
     }
 
@@ -396,47 +421,15 @@ const Builder = struct {
     fn moveTree(b: *Builder, from: []const u8, to: []const u8) !void {
         const Mv = struct { old: []const u8, new: []const u8, obj: u32 };
         var moved: std.ArrayList(Mv) = .empty;
-        const alone = (b.kids.get(from) orelse 0) <= 0;
-        if (alone) if (b.cur.getEntry(from)) |kv| try moved.append(b.a, .{ .old = kv.key_ptr.*, .new = to, .obj = kv.value_ptr.* });
-        var it = b.cur.iterator();
-        while (if (alone) null else it.next()) |kv| {
-            const p = kv.key_ptr.*;
-            if (std.mem.eql(u8, p, from)) {
-                try moved.append(b.a, .{ .old = p, .new = to, .obj = kv.value_ptr.* });
-            } else if (model.isBeneath(p, from)) {
-                try moved.append(b.a, .{ .old = p, .new = try std.mem.concat(b.a, u8, &.{ to, p[from.len..] }), .obj = kv.value_ptr.* });
-            }
-        }
+        var l: std.ArrayList([]const u8) = .empty;
+        if (b.cur.getKey(from)) |k| try l.append(b.a, k);
+        try b.beneath(from, &l);
+        for (l.items) |p| try moved.append(b.a, .{ .old = p, .new = try std.mem.concat(b.a, u8, &.{ to, p[from.len..] }), .obj = b.cur.get(p).? });
         var fr: std.ArrayList(Mv) = .empty;
         for (moved.items) |mv| if (b.fresh.fetchRemove(mv.old)) |kv| try fr.append(b.a, .{ .old = mv.old, .new = mv.new, .obj = kv.value });
         for (moved.items) |mv| b.clear(mv.old);
         for (moved.items) |mv| try b.set(mv.new, mv.obj);
         for (fr.items) |f| try b.fresh.put(b.a, f.new, f.obj);
-        for (b.pinned.items) |o| inline for (.{ "vname", "ppos" }) |f| {
-            if (@field(b, f)[o]) |v| {
-                if (std.mem.eql(u8, v, from)) {
-                    @field(b, f)[o] = to;
-                } else if (model.isBeneath(v, from)) @field(b, f)[o] = try std.mem.concat(b.a, u8, &.{ to, v[from.len..] });
-            }
-        };
-    }
-
-    /// A step that puts a pre-session object at `p`, needs `p` free, or
-    /// takes an object from `p`: if `p` is, holds or lies beneath a pinned
-    /// directory (a name it had then, or where it is), that directory must
-    /// be moved back after all (`unpin`). Except where `p` is the source of
-    /// a move, or beneath one (`carried`): the directory moves along.
-    fn needName(b: *Builder, p: []const u8, carried: []const []const u8) !void {
-        for (b.pinned.items) |o| inline for (.{ "vname", "ppos" }) |f| {
-            if (@field(b, f)[o]) |v| if (related(p, v) and !carriedBy(v, carried)) {
-                if (std.mem.indexOfScalar(u32, b.unpin.items, o) == null) try b.unpin.append(b.a, o);
-            };
-        };
-    }
-
-    fn carriedBy(v: []const u8, carried: []const []const u8) bool {
-        for (carried) |c| if (std.mem.eql(u8, v, c) or model.isBeneath(v, c)) return true;
-        return false;
     }
 
     fn leave(b: *Builder, path: []const u8, step: u32, why: Left.Why, detail: []const u8) !void {
@@ -469,17 +462,18 @@ const Builder = struct {
 
     /// Whether `o`'s original can be written back (content saved);
     /// `create`: also whether it can be created anew (recreate, replace).
-    fn haveOriginal(b: *Builder, o: u32, step: u32, create: bool) !bool {
+    /// `p`: the name of it that is reported if not.
+    fn haveOriginal(b: *Builder, o: u32, p: []const u8, step: u32, create: bool) !bool {
         const ob = b.m.obj(o);
         if (ob.original == null) {
-            try b.leaveObj(ob.original_path, step, .no_original, "", o);
+            try b.leaveObj(p, step, .no_original, "", o);
             return false;
         }
         if (create) {
             const k = ob.kind;
             const ok = std.mem.eql(u8, k, "file") or std.mem.eql(u8, k, "dir") or std.mem.eql(u8, k, "symlink") or std.mem.eql(u8, k, "fifo");
             if (!ok) {
-                try b.leave(ob.original_path, step, .uncaptured, try std.fmt.allocPrint(b.a, "a {s} cannot be recreated", .{k}));
+                try b.leave(p, step, .uncaptured, try std.fmt.allocPrint(b.a, "a {s} cannot be recreated", .{k}));
                 return false;
             }
         }
@@ -487,14 +481,14 @@ const Builder = struct {
             // From the package archive: one step after the others (extSteps).
             if (b.ext_of.len > 0 and b.ext_of[o] != null) return false;
             if (b.not_pkg.len > 0 and b.not_pkg[o]) {
-                try b.leaveObj(ob.original_path, step, .not_package, r, o);
+                try b.leaveObj(p, step, .not_package, r, o);
                 return false;
             }
-            try b.leaveObj(ob.original_path, step, .uncaptured, r, o);
+            try b.leaveObj(p, step, .uncaptured, r, o);
             return false;
         }
         if (std.mem.eql(u8, ob.kind, "file") and Value.str(ob.original.?.get("sha256")) == null) {
-            try b.leaveObj(ob.original_path, step, .uncaptured, "content not saved", o);
+            try b.leaveObj(p, step, .uncaptured, "content not saved", o);
             return false;
         }
         return true;
@@ -530,125 +524,230 @@ const Builder = struct {
         try b.steps.append(b.a, s);
     }
 
-    fn event(b: *Builder, e: *const model.Ev) !void {
-        const m = b.m;
+    /// The names before event `e`, from those after it. Names only: no
+    /// step, nothing on the host.
+    fn before(b: *Builder, e: *const model.Ev) !void {
         const o = e.obj orelse return;
-        const ob = m.obj(o);
         const path = e.path orelse return;
         switch (e.eff) {
-            .create, .mkdir, .symlink => try b.undoCreate(e, o),
-            .link => {
-                if (e.raw.get("id") == null) return b.undoCreate(e, o); // O_TMPFILE
-                // A name the session added to an existing object (dpkg's
-                // `.dpkg-tmp` backup): not one of its names before the
-                // session, no step from the package archive for it.
-                _ = try b.noted(o, path, e.seq, true);
-                try b.needName(path, &.{}); // first: `path` may lie in a directory renamed since
-                // A second name for a file that was not saved, whose first one
-                // (the target) then went: a rename, and undone like one.
-                const here = ob.origin == .pre and ob.uncaptured != null and b.cur.get(path) == o;
-                if (here) if (e.str("target")) |old| if (try b.mayRestore(o, e.step, false) and try b.noted(o, old, e.seq, true)) {
-                    try b.needName(old, &.{path});
-                    const x = try b.displaceable(old, o) orelse if (b.kept_at.fetchRemove(old)) |kv| kv.value else null;
-                    try b.add(.{ .kind = .move, .path = old, .from = path, .obj = o, .displaces = x, .of = e.seq, .step = e.step });
-                    if (x != null) b.clear(old);
-                    return b.moveTree(path, old);
-                };
-                const q = appData(m, o, path);
-                if (q != null and b.cur.get(path) == o and b.nnames[o] == 1) return b.leave(q.?, e.step, .class, "app-data");
-                if (!try b.mayRemoveCreated(path, e.seq)) return b.leave(path, e.step, .class, pathclass.classify(path).name());
-                if (here and b.nnames[o] == 1 and !try b.haveOriginal(o, e.step, true)) return; // its last name
-                if (b.cur.get(path) != null) {
-                    try b.add(.{ .kind = .unlink, .path = path, .obj = o, .data = if (q != null) .name else .no, .of = e.seq, .step = e.step });
-                    b.clear(path);
-                }
-            },
+            .create, .mkdir, .symlink, .link => if (b.cur.get(path) == o) b.clear(path),
             .unlink, .rmdir => {
-                if (ob.origin == .created) return;
-                if (!try b.mayRestore(o, e.step, false) or !try b.haveOriginal(o, e.step, true)) {
-                    try b.noteExt(o, path, e.seq);
-                    return b.add(.{ .kind = .keep, .path = path, .obj = o, .of = e.seq, .step = e.step });
-                }
-                // Only a step that puts the original back needs the name.
-                try b.needName(path, &.{});
-                if (try b.displaceable(path, o)) |x| {
-                    try b.add(.{ .kind = .replace, .path = path, .obj = o, .displaces = x, .of = e.seq, .step = e.step });
-                    b.clear(path);
-                } else try b.add(.{ .kind = .recreate, .path = path, .obj = o, .of = e.seq, .step = e.step });
                 try b.set(path, o);
-                b.recreated[o] = true;
-                try b.fresh.put(b.a, path, o);
+                b.ev[o] = e;
             },
             .rename => {
                 const to = e.to orelse return;
+                b.ev[o] = e;
                 if (Value.boolean(e.raw.get("exchange"))) {
-                    try b.needName(path, &.{});
-                    try b.needName(to, &.{});
-                    try b.add(.{ .kind = .exchange, .path = path, .from = to, .obj = o, .other = e.to_obj, .of = e.seq, .step = e.step });
-                    const tmp = try std.fmt.allocPrint(b.a, "\x00xchg{d}", .{e.seq});
-                    try b.moveTree(to, tmp);
-                    try b.moveTree(path, to);
-                    try b.moveTree(tmp, path);
-                    return;
+                    if (e.to_obj) |x| b.ev[x] = e;
+                    return b.swapTrees(path, to);
                 }
-                // A directory the session created stays where the session
-                // left it: its entries (and its removal or its being kept)
-                // follow it there (`where`). The name it had before this
-                // rename is kept for the steps of earlier events.
-                if (ob.origin == .created and b.stay[o] and b.where[o] != null) {
-                    if (b.ppos[o] == null) {
-                        try b.pinned.append(b.a, o);
-                        b.ppos[o] = b.where[o];
-                    }
-                    b.vname[o] = path;
-                    return;
-                }
-                // Its removal at `to` could not be undone: nothing to move.
-                const lost_there = b.cur.get(to) != o and try b.noted(o, path, e.seq, false);
-                const back = if (ob.origin == .created)
-                    std.mem.eql(u8, ob.kind, "dir") and appData(m, o, b.where[o] orelse to) == null
-                else
-                    !lost_there and try b.mayRestore(o, e.step, false);
-                if (back) {
-                    const src = if (b.cur.get(to) == o) to else (b.where[o] orelse to);
-                    // Out of a pinned directory (it held this object), or
-                    // into one: it must be moved back too.
-                    try b.needName(src, &.{src});
-                    try b.needName(to, &.{to});
-                    try b.needName(path, &.{ src, to });
-                    const x = try b.displaceable(path, o);
-                    try b.add(.{ .kind = .move, .path = path, .from = src, .obj = o, .displaces = x, .of = e.seq, .step = e.step });
-                    if (x != null) b.clear(path);
-                    try b.moveTree(src, path);
-                }
+                if (b.cur.get(to) == o) try b.moveTree(to, path) else if (b.where[o]) |w| try b.moveTree(w, path) else try b.set(path, o);
                 const r = e.to_obj orelse return;
-                const rb = m.obj(r);
-                if (rb.origin == .created) return; // the session destroyed its own object
-                if (!try b.mayRestore(r, e.step, false) or !try b.haveOriginal(r, e.step, true)) {
-                    try b.noteExt(r, to, e.seq);
-                    // The session's object stays where the original was.
-                    if (!back and b.cur.get(to) == o) {
-                        b.clear(to);
-                        try b.kept_at.put(b.a, to, o);
-                    }
-                    return;
-                }
-                try b.needName(to, &.{});
-                if (!back and b.cur.get(to) == o) {
-                    try b.add(.{ .kind = .replace, .path = to, .obj = r, .displaces = o, .of = e.seq, .step = e.step });
-                    b.clear(to);
-                } else if (try b.displaceable(to, r)) |x| {
-                    try b.add(.{ .kind = .replace, .path = to, .obj = r, .displaces = x, .of = e.seq, .step = e.step });
-                    b.clear(to);
-                } else {
-                    try b.add(.{ .kind = .recreate, .path = to, .obj = r, .of = e.seq, .step = e.step });
-                }
                 try b.set(to, r);
-                b.recreated[r] = true;
-                try b.fresh.put(b.a, to, r);
+                b.ev[r] = e;
             },
             else => {},
         }
+    }
+
+    fn swapTrees(b: *Builder, x: []const u8, y: []const u8) !void {
+        const tmp = "\x00swap";
+        try b.moveTree(y, tmp);
+        try b.moveTree(x, y);
+        try b.moveTree(tmp, x);
+    }
+
+    /// Every name of the session's start gets its object back, parents
+    /// first; what is left then is what the session made or added.
+    fn settle(b: *Builder) !void {
+        var l: std.ArrayList([]const u8) = .empty;
+        var it = b.start.iterator();
+        while (it.next()) |kv| try l.append(b.a, kv.key_ptr.*);
+        // (Any order will do: `place` sees to what a name needs. The last
+        // step's first, as the plan is read.)
+        std.mem.sort([]const u8, l.items, b, struct {
+            fn lt(x: *Builder, p: []const u8, q: []const u8) bool {
+                const i, const j = .{ x.stepOf(x.start.get(p).?), x.stepOf(x.start.get(q).?) };
+                return if (i != j) i > j else less({}, p, q);
+            }
+        }.lt);
+        for (l.items) |p| try b.place(p);
+        try b.dropBeneath("/");
+    }
+
+    fn stepOf(b: *Builder, o: u32) u32 {
+        return if (b.ev[o]) |e| e.step else b.m.obj(o).first_step;
+    }
+
+    fn less(_: void, x: []const u8, y: []const u8) bool {
+        return std.mem.order(u8, x, y) == .lt;
+    }
+
+    /// A name of the start that is `o`'s and not back yet, and can be put
+    /// back now: neither it nor a directory above it is being placed.
+    fn home(b: *Builder, o: u32) ?[]const u8 {
+        for (b.homes[o].items) |h| {
+            if (b.cur.get(h) == o or b.placed.contains(h)) continue;
+            var d = std.fs.path.dirname(h);
+            while (d) |q| : (d = std.fs.path.dirname(q)) if (b.placed.get(q) == false) break;
+            if (d == null) return h;
+        }
+        return null;
+    }
+
+    /// A name of `o` that is not one of the start's; first the own name of `at`,
+    /// the object at `o`'s (a ring: the two are exchanged).
+    fn astray(b: *Builder, o: u32, at: ?u32) ?[]const u8 {
+        if (at) |x| for (b.homes[x].items) |h| if (x != o and b.cur.get(h) == o) return h;
+        if (b.nnames[o] == 0) return null;
+        if (b.where[o]) |w| if (b.start.get(w) != o) return w;
+        if (b.nnames[o] == 1) return null;
+        var best: ?[]const u8 = null;
+        var it = b.cur.iterator();
+        while (it.next()) |kv| if (kv.value_ptr.* == o and b.start.get(kv.key_ptr.*) != o) {
+            if (best == null or less({}, kv.key_ptr.*, best.?)) best = kv.key_ptr.*;
+        };
+        return best;
+    }
+
+    /// Put the object the session's start had at `p` back there.
+    fn place(b: *Builder, p: []const u8) Error!void {
+        if (b.placed.contains(p)) return;
+        try b.placed.put(b.a, p, false);
+        defer b.placed.putAssumeCapacity(p, true);
+        var above = std.fs.path.dirname(p);
+        while (above) |up| : (above = std.fs.path.dirname(up)) if (b.start.contains(up)) break try b.place(up);
+        const o = b.start.get(p).?;
+        const ob = b.m.obj(o);
+        const seq, const step = if (b.ev[o]) |e| .{ e.seq, e.step } else .{ ob.first_seq, ob.first_step };
+        const dir = std.mem.eql(u8, ob.kind, "dir");
+        // Never restored, but the session was at it: said, also with its names back.
+        if (b.cur.get(p) == o and b.ev[o] != null) _ = try b.mayRestore(o, step, false);
+        while (b.cur.get(p) != o) {
+            const src = b.astray(o, b.cur.get(p));
+            if (!try b.mayRestore(o, step, false) or src == null and !try b.haveOriginal(o, p, step, true)) {
+                // The session's object stays where the original was.
+                if (src == null) try b.noteExt(o, p, 0);
+                if (b.cur.get(p)) |x| try b.kept_at.put(b.a, p, x);
+                return;
+            }
+            var over: ?u32 = null;
+            if (b.cur.get(p)) |x| {
+                const xo = b.m.obj(x);
+                const xdir = std.mem.eql(u8, xo.kind, "dir");
+                if (xo.origin == .pre) if (b.home(x)) |h| {
+                    try b.place(h);
+                    continue;
+                };
+                const swap = src != null and !related(src.?, p);
+                // Each at the other's name: both go home whole, application data too
+                // (invariant 6: nothing is removed or put over it).
+                const ring = swap and xo.origin == .pre and b.start.get(src.?) == x;
+                over = if (ring) null else try b.displaceable(p, o);
+                if (over != null and !dir and !xdir) {
+                    // One rename puts it over the session's file.
+                } else if (xo.origin == .pre and !ring and !try b.mayRestore(x, step, false) or xo.origin == .created and (xo.id == null or !b.mayRemove(p) or appData(b.m, x, p) != null)) {
+                    over = x; // It is not the rollback's to move: a conflict.
+                } else if (xo.origin == .pre and b.astray(x, null) != null and b.nnames[x] > 1 and !xdir and b.homeless(x)) {
+                    try b.dropName(p, x);
+                    if (b.cur.get(p) != x) continue;
+                    return b.kept_at.put(b.a, p, x); // (a log: it stays)
+                } else if (swap and (xo.origin == .pre or xdir and try b.holdsPre(p) or dir and !xdir)) {
+                    try b.add(.{ .kind = .exchange, .path = p, .from = src.?, .obj = o, .other = x, .of = seq, .step = step });
+                    return b.swapTrees(src.?, p);
+                } else if (src != null and model.isBeneath(src.?, p)) {
+                    try b.hold(src.?, p, o, seq, step);
+                    continue;
+                } else if (xo.origin == .created and (!xdir or !try b.holdsPre(p))) {
+                    if (xdir) try b.dropBeneath(p);
+                    if (b.cur.get(p) == x) try b.dropName(p, x);
+                    if (b.cur.get(p) == null) continue;
+                } else {
+                    try b.hold(p, p, x, seq, step);
+                    continue;
+                }
+            }
+            if (src) |q| {
+                try b.add(.{ .kind = .move, .path = p, .from = q, .obj = o, .displaces = over, .of = seq, .step = step });
+                b.clear(p);
+                try b.moveTree(q, p);
+            } else {
+                try b.add(.{ .kind = if (over != null) .replace else .recreate, .path = p, .obj = o, .displaces = over, .of = seq, .step = step });
+                b.clear(p);
+                try b.set(p, o);
+                b.recreated[o] = true;
+                try b.fresh.put(b.a, p, o);
+            }
+            return;
+        }
+    }
+
+    fn homeless(b: *Builder, o: u32) bool {
+        for (b.homes[o].items) |h| if (b.cur.get(h) != o) return false;
+        return true;
+    }
+
+    /// Whether an object of before the session is beneath `p`.
+    fn holdsPre(b: *Builder, p: []const u8) !bool {
+        var l: std.ArrayList([]const u8) = .empty;
+        try b.beneath(p, &l);
+        for (l.items) |x| if (b.m.obj(b.cur.get(x).?).origin == .pre) return true;
+        return false;
+    }
+
+    /// Out of the way, to a name beside `near`: the one move that a ring of
+    /// names, or a directory within what took its name, needs.
+    fn hold(b: *Builder, from: []const u8, near: []const u8, o: u32, seq: u64, step: u32) !void {
+        const t = try std.fmt.allocPrint(b.a, "{s}/.hostgraph-rb-hold-{d}", .{ std.mem.trimEnd(u8, std.fs.path.dirname(near) orelse "/", "/"), b.steps.items.len });
+        try b.add(.{ .kind = .move, .path = t, .from = from, .obj = o, .of = seq, .step = step });
+        try b.moveTree(from, t);
+    }
+
+    /// What the session made or added beneath `top` goes, deepest first.
+    fn dropBeneath(b: *Builder, top: []const u8) !void {
+        var l: std.ArrayList([]const u8) = .empty;
+        try b.beneath(top, &l);
+        std.mem.sort([]const u8, l.items, {}, less);
+        var i = l.items.len;
+        while (i > 0) {
+            i -= 1;
+            const p, const o = .{ l.items[i], b.cur.get(l.items[i]).? };
+            if (b.start.get(p) != o) try b.dropName(p, o);
+        }
+    }
+
+    /// Name `p` of `o` is not one of the start's: it goes, and `o` with its
+    /// last one if the session made it.
+    /// The name at the session's end that is `p` now (its class counts, not that of
+    /// another name of the object: a log stays, invariant 10).
+    fn endName(b: *Builder, p: []const u8, o: u32) ![]const u8 {
+        if (b.m.names.get(p) == o) return p;
+        if (b.nnames[o] == 1) return b.ends[o] orelse p;
+        var it = b.m.names.iterator();
+        while (it.next()) |kv| if (kv.value_ptr.* == o and std.mem.eql(u8, p, try b.m.move_index.unmoved(b.a, b.m.moves.items, kv.key_ptr.*, std.math.maxInt(u64), &.{}, 0))) return kv.key_ptr.*;
+        return p;
+    }
+
+    fn dropName(b: *Builder, p: []const u8, o: u32) !void {
+        if (b.kept_at.get(p) == o) return;
+        const ob = b.m.obj(o);
+        const seq, const step = .{ ob.first_seq, ob.first_step };
+        if (ob.origin == .pre and b.nnames[o] == 1) return; // not put back: said there
+        // Application data stays where the session moved it, under its own name, not
+        // only under a link's (invariant 6).
+        if (ob.origin == .pre and b.start.get(try b.m.move_index.unmoved(b.a, b.m.moves.items, p, std.math.maxInt(u64), &.{}, 0)) == o and !try b.mayRestore(o, step, false)) return;
+        if (b.m.underStateDir(p)) return b.leaveObj(p, step, .state_dir, "", o);
+        if (!b.mayRemove(p) and !try b.mayRemoveCreated(try b.endName(p, o), std.math.maxInt(u64))) return b.leaveObj(p, step, .class, pathclass.classify(p).name(), o);
+        const q = appData(b.m, o, p);
+        if (b.nnames[o] > 1) {
+            try b.add(.{ .kind = .unlink, .path = p, .obj = o, .data = if (q != null) .name else .no, .of = seq, .step = step });
+            return b.clear(p);
+        }
+        if (q) |d| return b.leaveObj(d, step, .class, "app-data", o);
+        if (ob.id == null) return b.leaveObj(p, step, .unidentified, ob.identity_null orelse "no identity event", o);
+        try b.add(.{ .kind = .remove, .path = p, .obj = o, .of = seq, .step = step });
+        b.clear(p);
     }
 
     /// The session-created file at `p` that a step putting pre-session
@@ -666,22 +765,6 @@ const Builder = struct {
         return x;
     }
 
-    fn undoCreate(b: *Builder, e: *const model.Ev, o: u32) !void {
-        // Before its create it had no name; where it ends (`ppos`) still
-        // counts for earlier events.
-        b.vname[o] = null;
-        const p = b.where[o] orelse return; // replaced or removed in the session
-        if (!try b.mayRemoveCreated(p, e.seq)) {
-            if (b.m.underStateDir(p)) return b.leave(p, e.step, .state_dir, "");
-            return b.leave(p, e.step, .class, pathclass.classify(p).name());
-        }
-        if (appData(b.m, o, p)) |q| return b.leave(q, e.step, .class, "app-data");
-        const ob = b.m.obj(o);
-        if (ob.id == null) return b.leave(p, e.step, .unidentified, ob.identity_null orelse "no identity event");
-        try b.add(.{ .kind = .remove, .path = p, .obj = o, .of = e.seq, .step = e.step });
-        b.clear(p);
-    }
-
     /// Content and metadata of pre-session objects still in place.
     fn restores(b: *Builder) !void {
         const m = b.m;
@@ -694,7 +777,7 @@ const Builder = struct {
             // log names) still hold the session's object.
             const p = (if (b.recreated[o]) b.anyName(o, &b.fresh) else b.where[o]) orelse continue;
             if (!try b.mayRestore(o, ob.first_step, true)) continue;
-            if (!try b.haveOriginal(o, ob.first_step, false)) {
+            if (!try b.haveOriginal(o, ob.original_path, ob.first_step, false)) {
                 try b.noteExt(o, p, 0);
                 continue;
             }
@@ -724,85 +807,6 @@ const Builder = struct {
         }
         std.mem.sort(Step, dirs.items, {}, deepestFirst);
         try b.steps.appendSlice(b.a, dirs.items);
-    }
-
-    /// `remove P X` followed by `recreate P O` or `move S -> P` (nothing in
-    /// between touching P, its parents or anything beneath it) becomes one
-    /// atomic step: P is never missing.
-    fn merge(b: *Builder) !void {
-        // For each `remove`, the first later step that touches its path
-        // (touches: the path, an ancestor or a descendant, as `path` or
-        // `from`), through an index of the steps' paths instead of a scan
-        // of every later step; steps merged away are marked, then dropped.
-        const steps = b.steps.items;
-        var gone = try b.a.alloc(bool, steps.len);
-        @memset(gone, false);
-        var at: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty;
-        var sorted: std.ArrayList(struct { p: []const u8, i: usize }) = .empty;
-        for (steps, 0..) |st, i| {
-            if (st.kind == .keep and b.cur.get(try b.m.move_index.unmoved(b.a, b.m.moves.items, st.path, st.of, &.{}, 0)) == st.obj) continue; // it is back
-            const ps = [2]?[]const u8{ st.path, st.from };
-            for (ps) |pp| if (pp) |q| {
-                const g = try at.getOrPut(b.a, q);
-                if (!g.found_existing) g.value_ptr.* = .empty;
-                try g.value_ptr.append(b.a, i);
-                try sorted.append(b.a, .{ .p = q, .i = i });
-            };
-        }
-        std.mem.sort(@TypeOf(sorted.items[0]), sorted.items, {}, struct {
-            fn lt(_: void, x: @TypeOf(sorted.items[0]), y: @TypeOf(sorted.items[0])) bool {
-                return std.mem.order(u8, x.p, y.p) == .lt;
-            }
-        }.lt);
-        for (steps, 0..) |*s, i| {
-            if (s.kind != .remove or gone[i]) continue;
-            var hit: ?usize = null;
-            // The path itself and its ancestors.
-            var d: ?[]const u8 = s.path;
-            while (d) |q| : (d = model.parentOf(q)) {
-                const l = at.get(q) orelse continue;
-                for (l.items) |j| if (j > i and !gone[j]) {
-                    if (hit == null or j < hit.?) hit = j;
-                    break;
-                };
-            }
-            // Descendants: the sorted paths beneath it.
-            const pre = if (std.mem.eql(u8, s.path, "/")) "/" else try std.mem.concat(b.a, u8, &.{ s.path, "/" });
-            var lo: usize = 0;
-            var hi: usize = sorted.items.len;
-            while (lo < hi) {
-                const mid = (lo + hi) / 2;
-                if (std.mem.order(u8, sorted.items[mid].p, pre) == .lt) lo = mid + 1 else hi = mid;
-            }
-            while (lo < sorted.items.len and std.mem.startsWith(u8, sorted.items[lo].p, pre)) : (lo += 1) {
-                const j = sorted.items[lo].i;
-                if (j > i and !gone[j] and (hit == null or j < hit.?)) hit = j;
-            }
-            if (hit) |h| {
-                const t = &steps[h];
-                if (t.kind == .keep and std.mem.eql(u8, t.path, s.path)) {
-                    // The session's object stays where the original was.
-                    try b.kept_at.put(b.a, s.path, s.obj);
-                    gone[h] = true;
-                    gone[i] = true;
-                    continue;
-                }
-                const dir = std.mem.eql(u8, b.m.obj(s.obj).kind, "dir");
-                if (!dir and std.mem.eql(u8, t.path, s.path) and t.displaces == null and (t.kind == .recreate or t.kind == .move)) {
-                    if (t.kind == .recreate) t.kind = .replace;
-                    t.displaces = s.obj;
-                    gone[i] = true;
-                    continue;
-                }
-            }
-        }
-        var n: usize = 0;
-        for (steps, 0..) |st, i| {
-            if (gone[i] or st.kind == .keep) continue;
-            steps[n] = st;
-            n += 1;
-        }
-        b.steps.shrinkRetainingCapacity(n);
     }
 
     /// A name, as it was at `seq`.
@@ -865,6 +869,10 @@ const Builder = struct {
                         continue;
                     }
                     st.kind = .restore;
+                }
+                if (st.kind != .restore) {
+                    b.clear(p);
+                    try b.set(p, o);
                 }
                 if (!placed) b.where[o] = p;
                 placed = true;
@@ -1020,18 +1028,11 @@ fn deepestFirst(_: void, x: Step, y: Step) bool {
 
 /// The plan lives in the model's arena (freed by `Model.deinit`).
 pub fn plan(m: *Model, opts: Options) Error!Plan {
-    const stay = try eligible(m);
-    // Each pass that finds a directory it must move back after all builds
-    // the plan again without letting it stay (at most once per directory).
-    while (true) {
-        const r = try pass(m, stay, opts);
-        if (r.unpin.len == 0) return r.plan;
-        for (r.unpin) |o| stay[o] = false;
-    }
+    return pass(m, try eligible(m), opts);
 }
 
-/// Session-created directories that may stay at their name at the
-/// session's end (docs/rollback.md -> The plan): not when in doubt
+/// Session-created directories judged by their name at the session's end
+/// (dpkg's `d.dpkg-new -> d`), not by the one before a rename: not when in doubt
 /// (identity never learned, no `final` events, part of an exchange), nor
 /// one renamed over another object (that object is put back at the name).
 /// At a name that is never restored it stays in any case (invariant 6).
@@ -1056,9 +1057,7 @@ fn eligible(m: *Model) ![]bool {
     return out;
 }
 
-const Pass = struct { plan: Plan, unpin: []const u32 };
-
-fn pass(m: *Model, stay: []const bool, opts: Options) Error!Pass {
+fn pass(m: *Model, stay: []bool, opts: Options) Error!Plan {
     const al = m.alloc();
     const n = m.objs.items.len;
     var b = Builder{
@@ -1068,14 +1067,10 @@ fn pass(m: *Model, stay: []const bool, opts: Options) Error!Pass {
         .nnames = try al.alloc(u32, n),
         .recreated = try al.alloc(bool, n),
         .stay = stay,
-        .vname = try al.alloc(?[]const u8, n),
-        .ppos = try al.alloc(?[]const u8, n),
     };
     @memset(b.where, null);
     @memset(b.nnames, 0);
     @memset(b.recreated, false);
-    @memset(b.vname, null);
-    @memset(b.ppos, null);
     // Package files from kept .debs (D24): a full rollback only (`--to`
     // goes back to a checkpoint, not to the package's version before the
     // session).
@@ -1109,15 +1104,51 @@ fn pass(m: *Model, stay: []const bool, opts: Options) Error!Pass {
         }
     }.lt);
     for (names.items) |k| try b.set(k, m.names.get(k).?);
-    var i = m.events.len;
-    while (i > 0) {
-        i -= 1;
-        try b.event(&m.events[i]);
+    b.ev = try al.alloc(?*const model.Ev, n);
+    @memset(b.ev, null);
+    b.homes = try al.alloc(std.ArrayList([]const u8), n);
+    @memset(b.homes, .empty);
+    b.ends = try al.dupe(?[]const u8, b.where);
+    {
+        var s = b;
+        s.cur = try b.cur.clone(al);
+        s.kids = .empty;
+        var ki = b.cur.keyIterator();
+        while (ki.next()) |k| try s.addKid(k.*);
+        s.where = try al.dupe(?[]const u8, b.where);
+        s.nnames = try al.dupe(u32, b.nnames);
+        var i = m.events.len;
+        while (i > 0) {
+            i -= 1;
+            try s.before(&m.events[i]);
+        }
+        var si = s.cur.iterator();
+        while (si.next()) |kv| if (m.obj(kv.value_ptr.*).origin == .pre) {
+            try b.start.put(al, kv.key_ptr.*, kv.value_ptr.*);
+            try b.homes[kv.value_ptr.*].append(al, kv.key_ptr.*);
+        };
     }
+    // A new directory that took an original with it is no cache or database
+    // of the session's own.
+    var ni = m.names.iterator();
+    while (ni.next()) |kv| if (m.obj(kv.value_ptr.*).origin == .pre and b.start.get(kv.key_ptr.*) != kv.value_ptr.*) {
+        var d = std.fs.path.dirname(kv.key_ptr.*);
+        while (d) |q| : (d = std.fs.path.dirname(q)) if (m.names.get(q)) |x| {
+            stay[x] = false;
+        };
+    };
+    try b.settle();
     try b.restores();
     try b.times();
-    try b.merge();
     try b.extSteps();
+    var lost = false;
+    var si = b.start.iterator();
+    while (si.next()) |kv| {
+        const p, const o = .{ kv.key_ptr.*, kv.value_ptr.* };
+        if (b.cur.get(p) == o or b.left_seen.contains(p) or !try b.mayRestore(o, b.stepOf(o), false)) continue;
+        try b.leaveObj(p, b.stepOf(o), .not_back, "", o);
+        lost = true;
+    }
     try b.flagSteps();
     b.refuseUnidentified();
     for (m.inherited_held.items) |path| try b.leave(path, 0, .inherited, "");
@@ -1140,7 +1171,6 @@ fn pass(m: *Model, stay: []const bool, opts: Options) Error!Pass {
         content[s.obj] = true;
         s.moved_only = m.obj(s.obj).final != null;
     }
-    // A plan can take several passes: the tables of one are gone after it.
     defer {
         b.cur.deinit(al);
         b.kids.deinit(al);
@@ -1161,23 +1191,24 @@ fn pass(m: *Model, stay: []const bool, opts: Options) Error!Pass {
             };
         }
     }
-    const stays = gone: for (b.left.items) |*l| {
+    const settled = try al.alloc(bool, n);
+    for (settled, b.homes, 0..) |*x, hs, o| x.* = for (hs.items) |h| {
+        if (b.cur.get(h) != @as(u32, @intCast(o))) break false;
+    } else true;
+    const stays = gone: for (b.left.items) |l| {
         if (l.why != .uncaptured or model.isBeneath(l.path, "/proc") or model.isBeneath(l.path, "/sys")) continue;
         const o = l.obj orelse break true;
         if (b.where[o] != null and std.mem.startsWith(u8, l.detail, "inherited writable fd")) continue;
         if (b.ext_names.get(o)) |lost_names| for (lost_names.items) |x| {
-            const p = try b.m.move_index.unmoved(b.a, b.m.moves.items, x.path, x.seq, &.{}, 0);
-            if (b.cur.get(p) == o) continue;
-            l.path = p; // this one is not back
-            break :gone true;
+            if (b.cur.get(x.path) != o) break :gone true; // this one is not back
         };
         const was = m.obj(o).original orelse break true;
         if (b.where[o] != null and m.obj(o).final == null and m.has_final and !m.obj(o).touched) continue; // (a name the log does not have)
         const now = (if (b.where[o] == null) null else m.obj(o).final) orelse break true; // gone, or not known
         for ([_][]const u8{ "mode", "uid", "gid" }) |f| if ((Value.int(was.get(f)) orelse -1) != (Value.int(now.get(f)) orelse -1)) break :gone true;
         if (!sameData(was, now)) break true;
-    } else false;
-    return .{ .plan = .{ .steps = b.steps.items, .left = b.left.items, .start = start, .ext = b.exts, .stays = stays }, .unpin = b.unpin.items };
+    } else lost;
+    return .{ .steps = b.steps.items, .left = b.left.items, .start = start, .settled = settled, .names = try b.cur.clone(b.a), .ext = b.exts, .stays = stays };
 }
 
 // ------------------------------------------------------------------ text
@@ -1620,6 +1651,7 @@ pub fn tail(out: *std.ArrayList(u8), gpa: std.mem.Allocator, m: *const Model, p:
                 .no_original => try out.print(gpa, "  {s}  (original state not recorded)\n", .{l.path}),
                 .unidentified => try out.print(gpa, "  {s}  (created in the session, identity unknown: {s})\n", .{ l.path, l.detail }),
                 .inherited => try out.print(gpa, "  {s}  (open for writing since before the session, never restored)\n", .{l.path}),
+                .not_back => try out.print(gpa, "  {s}  (not put back)\n", .{l.path}),
                 .not_package => try out.print(gpa, "  {s}  (the original was not the package's version; not restored: {s}, and its size or mtime differ from the kept .deb's)\n", .{ l.path, l.detail }),
             }
         }
@@ -1787,8 +1819,8 @@ test "plan: unlink then create at the same path is one replace" {
     defer m.deinit();
     const p = try plan(m, .{});
     try t.expectEqual(@as(usize, 2), p.steps.len);
-    try t.expect(p.steps[0].kind == .remove and std.mem.eql(u8, p.steps[0].path, "/e/u"));
-    try t.expect(p.steps[1].kind == .replace and std.mem.eql(u8, p.steps[1].path, "/e/f") and p.steps[1].displaces != null);
+    try t.expect(p.steps[0].kind == .replace and std.mem.eql(u8, p.steps[0].path, "/e/f") and p.steps[0].displaces != null);
+    try t.expect(p.steps[1].kind == .remove and std.mem.eql(u8, p.steps[1].path, "/e/u"));
     const txt = try render(t.allocator, m, p, null);
     defer t.allocator.free(txt);
     try t.expect(std.mem.find(u8, txt, "did not end cleanly") != null);
@@ -1857,8 +1889,8 @@ test "plan: dpkg's status rotation (link to -old, rename -new over it)" {
     const a = arena.allocator();
     // unlink status-old (X); link status status-old (A); create status-new
     // (N); rename status-new -> status (to_before: A's original, which the
-    // link did not save). A's original comes from the rename; status gets
-    // it back over N, status-old is X again.
+    // link did not save). A is still there, as status-old: it moves back
+    // over N, status-old is X again.
     var l = TestLog{ .a = a };
     try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"/e/status-old\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.before(1, "file", "x0") }));
     try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"link\",\"path\":\"/e/status-old\",\"id\":{s},\"target\":\"/e/status\",\"prior\":0,\"before\":null,\"after\":null", .{try l.id(2, "file")}));
@@ -1871,8 +1903,7 @@ test "plan: dpkg's status rotation (link to -old, rename -new over it)" {
     const txt = try stepsText(t, m, p);
     defer t.allocator.free(txt);
     try t.expectEqualStrings(
-        \\replace   /e/status  (original back, the session's file goes)
-        \\unlink    /e/status-old  (link added in the session)
+        \\move back /e/status-old -> /e/status  (over the session's file)
         \\recreate  /e/status-old  (removed in the session)
         \\
     , txt);
@@ -1913,7 +1944,7 @@ test "plan: a file created after its directory moved into a cache tree is remove
     defer arena.deinit();
     const a = arena.allocator();
     // `mv /e/app /var/cache/app; echo n > /var/cache/app/new`: rollback
-    // moves app back to /e, so new would be left in /e/app; it is removed.
+    // moves app back to /e, new with it, and removes new there.
     // A file created in /var/cache itself is left.
     var l = TestLog{ .a = a };
     try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/app\",\"to\":\"/var/cache/app\",\"id\":{s},\"before\":{s},\"to_before\":null,\"after\":null", .{ try l.id(1, "dir"), try l.before(1, "dir", "") }));
@@ -1925,13 +1956,12 @@ test "plan: a file created after its directory moved into a cache tree is remove
     defer m.deinit();
     const p = try plan(m, .{});
     try t.expectEqual(@as(usize, 2), p.steps.len);
-    try t.expect(p.steps[0].kind == .remove and std.mem.eql(u8, p.steps[0].path, "/var/cache/app/new"));
-    try t.expect(p.steps[1].kind == .move and std.mem.eql(u8, p.steps[1].path, "/e/app"));
+    try t.expect(p.steps[0].kind == .move and std.mem.eql(u8, p.steps[0].path, "/e/app"));
+    try t.expect(p.steps[1].kind == .remove and std.mem.eql(u8, p.steps[1].path, "/e/app/new"));
 }
 
 test "plan: pre-session file moved into a new directory that is renamed" {
-    // mkdir n; mv f n/f; mv n m  -> move m/f back to f, move m back to n,
-    // remove n. The new directory is moved back so f's path is right.
+    // mkdir n; mv f n/f; mv n m  -> move m/f back to f, remove m where it is.
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1947,11 +1977,10 @@ test "plan: pre-session file moved into a new directory that is renamed" {
     const txt = try render(t.allocator, m, p, null);
     defer t.allocator.free(txt);
     try t.expectEqualStrings(
-        \\rollback plan for 20261210T091502.114Z-a1b2c3: 3 actions
+        \\rollback plan for 20261210T091502.114Z-a1b2c3: 2 actions
         \\step 1
-        \\  move back /e/m -> /e/n
-        \\  move back /e/n/f -> /e/f
-        \\  remove    /e/n  (new in the session)
+        \\  move back /e/m/f -> /e/f
+        \\  remove    /e/m  (new in the session)
         \\the session did not end cleanly (no final events): changes from seq 3 (2026-12-10 09:15:03 UTC) on are conflicts (ctime, judged once before the first change)
         \\
     , txt);
@@ -2204,7 +2233,7 @@ test "plan: a new directory in a cache tree that held a pre-session one is moved
         defer m.deinit();
         const p = try plan(m, .{});
         try t.expectEqual(@as(usize, 0), p.left.len);
-        const want = [_][]const u8{ "/var/cache/new/other", "/e/new", "/e/app", "/e/new" };
+        const want = [_][]const u8{ "/e/app", "/var/cache/new/other", "/var/cache/new" };
         try t.expectEqual(want.len, p.steps.len);
         for (want, p.steps) |x, s| try t.expectEqualStrings(x, s.path);
     }
@@ -2216,8 +2245,7 @@ test "plan: a new directory that held a pre-session object, or took its name, is
     defer arena.deinit();
     const a = arena.allocator();
     {
-        // mkdir n; mv f n/f; mv n m: f moves back out of n, so n goes back
-        // to its name first.
+        // mkdir n; mv f n/f; mv n m: f moves back out of m, never through n.
         var l = TestLog{ .a = a };
         try mkdirEv(&l, 1, "/e/n", 1);
         try renamePre(&l, 1, "/e/f", "/e/n/f", 2, "file");
@@ -2227,9 +2255,8 @@ test "plan: a new directory that held a pre-session object, or took its name, is
         defer std.heap.page_allocator.free(txt);
         try t.expectEqualStrings(
             \\step 1
-            \\  move back /e/m -> /e/n
-            \\  move back /e/n/f -> /e/f
-            \\  remove    /e/n  (new in the session)
+            \\  move back /e/m/f -> /e/f
+            \\  remove    /e/m  (new in the session)
             \\
         , txt);
     }
@@ -2244,14 +2271,13 @@ test "plan: a new directory that held a pre-session object, or took its name, is
         defer std.heap.page_allocator.free(txt);
         try t.expectEqualStrings(
             \\step 1
-            \\  move back /e/x -> /e/x.new
-            \\  remove    /e/x.new  (new in the session)
+            \\  remove    /e/x  (new in the session)
             \\  move back /e/x.old -> /e/x
             \\
         , txt);
     }
     {
-        // No identity learned for it: moved back, when in doubt.
+        // No identity learned for it: it stays where it is, and is named.
         var l = TestLog{ .a = a };
         try l.ev(1, "\"op\":\"mkdir\",\"path\":\"/e/u.tmp\",\"before\":null,\"after\":null");
         try l.ev(1, "\"op\":\"identity\",\"path\":\"/e/u.tmp\",\"id\":null,\"of\":0,\"reason\":\"gone\",\"before\":null,\"after\":null");
@@ -2259,7 +2285,11 @@ test "plan: a new directory that held a pre-session object, or took its name, is
         try finalEvs(&l, &.{ .{ "/e/u.tmp", "", "" } });
         const txt = try planText(t, l.buf.items, .{});
         defer std.heap.page_allocator.free(txt);
-        try t.expect(std.mem.indexOf(u8, txt, "move back /e/u -> /e/u.tmp") != null);
+        try t.expectEqualStrings(
+            \\left as they are:
+            \\  /e/u  (created in the session, identity unknown: gone)
+            \\
+        , txt);
     }
 }
 
@@ -2278,9 +2308,8 @@ test "plan: a new directory renamed over a pre-session one, and one kept by clas
         defer std.heap.page_allocator.free(txt);
         try t.expectEqualStrings(
             \\step 1
-            \\  move back /e/x -> /e/x.new
+            \\  remove    /e/x  (new in the session)
             \\  recreate  /e/x  (removed in the session)
-            \\  remove    /e/x.new  (new in the session)
             \\
         , txt);
     }
@@ -2335,10 +2364,10 @@ test "plan: a new directory beneath a pre-session directory the session renamed"
         const txt = try planText(t, l.buf.items, .{});
         defer std.heap.page_allocator.free(txt);
         try t.expectEqualStrings(
-            \\step 2
-            \\  remove    /e/q/d  (new in the session)
             \\step 1
             \\  move back /e/q -> /e/p
+            \\step 2
+            \\  remove    /e/p/d  (new in the session)
             \\
         , txt);
     }
@@ -2361,8 +2390,8 @@ test "plan --to: a directory created before the checkpoint and renamed after it 
     defer std.heap.page_allocator.free(to);
     try t.expectEqualStrings(
         \\step 3
-        \\  remove    /e/n  (new in the session)
         \\  move back /e/d -> /e/d.new
+        \\  remove    /e/n  (new in the session)
         \\
     , to);
     // The full rollback: both stay where the session left them.
@@ -2372,8 +2401,8 @@ test "plan --to: a directory created before the checkpoint and renamed after it 
         \\step 3
         \\  remove    /e/n  (new in the session)
         \\step 1
-        \\  remove    /e/c.new  (new in the session)
         \\  remove    /e/d  (new in the session)
+        \\  remove    /e/c.new  (new in the session)
         \\
     , full);
 }
@@ -2434,7 +2463,7 @@ test "plan: exchange, mv over a pre-session file, rmdir, uncaptured, edit beneat
         \\  recreate  /e/d  (removed in the session)
         \\  recreate  /e/d/f  (removed in the session)
         \\step 2
-        \\  swap back /e/x <-> /e/y
+        \\  swap back /e/y <-> /e/x
         \\step 1
         \\  move back /e/b -> /e/a
         \\  recreate  /e/b  (removed in the session)
@@ -2471,7 +2500,7 @@ test "plan: a session file over an original that cannot be put back stays" {
     try t.expectEqual(@as(usize, 1), p.steps.len);
     try t.expect(p.steps[0].kind == .remove and std.mem.eql(u8, p.steps[0].path, "/e/g"));
     try t.expectEqual(@as(usize, 3), p.left.len);
-    try t.expect(p.left[0].why == .unidentified and std.mem.eql(u8, p.left[0].path, "/e/h"));
+    try t.expect(p.left[2].why == .unidentified and std.mem.eql(u8, p.left[2].path, "/e/h"));
 }
 
 test "plan: immutable and append-only flags are steps of their own" {

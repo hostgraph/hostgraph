@@ -104,8 +104,10 @@ legs() {
         [ $rc = $([ $MODE = kept ] && echo 4 || echo 0) ] || { sed "s/^/$W: /" "$S/o"; bad "$W: exit $rc"; }
         rc=0; nsrun sh "$STATE/tx/$TX/rollback.sh" > "$S/o" 2>&1 || rc=$?; sed "s/^/$W again: /" "$S/o"
         if [ $MODE = settled ]; then [ $rc = 0 ] || bad "$W again: exit $rc"; asbefore; else
-            [ $rc = 3 ] && grep -q "at $D/d/n now" "$S/o" || bad "$W again: exit $rc, $D/d/n not named"
-            run 3; grep -q "at $D/d/n now" "$S/o" || bad "$W: $D/d/n not named"; fi
+            [ $rc = 3 ] && grep -q " $D/d/n .*CONFLICT" "$S/o" || bad "$W again: exit $rc, $D/d/n not named"
+            [ "$(cat "$D/d/n")" = admin ] || bad "$W again: somebody's n is gone"
+            run 3; grep -q " $D/d/n .*CONFLICT" "$S/o" || bad "$W: $D/d/n not named"
+            [ "$(cat "$D/d/n")" = admin ] || bad "$W: somebody's n is gone"; fi
     fi
 
     begin ren; session "echo one > r" "mv r r2; echo two > g"

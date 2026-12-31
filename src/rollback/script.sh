@@ -973,15 +973,11 @@ chk_recreate() {
 	look "$P" "$1" || return 0
 	if [ "$L" != absent ]; then
 		orig_differs "$O" || { done_ ""; return 0; }
-		# An earlier run put it here, a later step moved it on (back to
-		# where it started) and put its own object here.
-		if later_put_holds "$1" "$P" && at_start "$1" "$O"; then done_ ""; return 0; fi
 		look "$P" "$1" || return 0
 		if blocked_by "$1" "$P"; then depends_on "$BLK"; return 0; fi
 		conflict_ "exists (created after the session)" 1
 		return 0
 	fi
-	if at_start "$1" "$O"; then done_ ""; return 0; fi
 	need_parent "$1" "$P" || return 0
 	ready_
 }
@@ -994,11 +990,9 @@ chk_replace() {
 	fi
 	if [ "$L" != absent ]; then
 		orig_differs "$O" || { done_ ""; return 0; }
-		if later_put_holds "$1" "$P" && at_start "$1" "$O"; then done_ ""; return 0; fi
 		conflict_ "replaced by another file after the session" 1
 		return 0
 	fi
-	if at_start "$1" "$O"; then done_ ""; return 0; fi
 	need_parent "$1" "$P" || return 0
 	conflict_ "missing (removed after the session)" 1
 }
@@ -1057,7 +1051,7 @@ chk_move() {
 later_done() {
 	i_$1
 	_gl=$JLD
-	[ -n "$_gl" ] || return 1
+	[ -n "${_gl#-}" ] || return 1
 	s_$_gl
 	_gl_k=$JK _gl_o=$JO _gl_p=$JP
 	[ "$_gl_o" = "$2" ] || return 1
@@ -1077,11 +1071,12 @@ later_done() {
 }
 
 # at_start N OBJ: OBJ, and every directory above it that the plan puts
-# back, are where they were when the session started. The plan replays the
-# session backwards, so a rerun finds an object that went back through
-# several steps neither where an intermediate step takes it from nor where
-# it puts it.
+# back, are where they were when the session started. A rerun finds an object
+# that went back by way of a name in between (a swap, a name beside) neither
+# where that step takes it from nor where it puts it. No answer for a step that puts it at another name of its own.
 at_start() {
+	i_$1
+	[ "$JLD" != - ] || return 1
 	ann "$2"
 	_as_p=$JST _as_l=$JSA
 	[ -n "$_as_p" ] || return 1
@@ -1152,6 +1147,8 @@ chk_exchange() {
 			return 0
 		fi
 	fi
+	# The other one was the session's, and a later step took it away from there.
+	if [ $_cx_ao = 1 ] && [ $_cx_bo = 0 ] && [ $_cx_ty = 0 ]; then done_ ""; return 0; fi
 	if [ -n "$Y" ] && at_start "$1" "$O" && at_start "$1" "$Y"; then done_ ""; return 0; fi
 	if [ -e "$XT" ] || [ -L "$XT" ]; then
 		conflict_ "the two names no longer hold the swapped objects; $XT is left from an interrupted run" 0
@@ -3621,7 +3618,8 @@ main() {
 		# At boot (R1) the enablement as link files, before the directory
 		# times (one place sets them, the links' directories included).
 		[ $AT_BOOT = 1 ] && unit_links
-		# The binary may have ended its steps but not its directory times.
+		# The binary may have ended its steps but not its directory times, and
+		# not looked at the end.
 		[ -n "$RTX_DIR" ] && end_times
 		PK_BAD= _m_rc=0
 		if [ "$PKG_DB" = 1 ] && [ -z "$PKG_LEFT" ]; then

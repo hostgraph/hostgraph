@@ -70,7 +70,7 @@ half() { # b|s
     has "3 over an empty directory ($how --force)" "cannot be forced"
     conf "3 over an empty directory ($how --force)" before
     files $R/empty | diff "$S/keep" - || bad "3 over an empty directory ($how --force): not whole"
-    # Exchanged: swapped back whole, also when the older file was deleted then.
+    # Exchanged: swapped back whole; the older file deleted then: as a `mv` over it.
     prepare
     session "$(xchg $D/data/t1 $R/t1); echo x >> $R/t1"
     roll "3 exchanged ($how)" 0
@@ -79,11 +79,14 @@ half() { # b|s
     session "$(xchg $D/data $R/empty); echo y > $R/empty/t9; echo x >> $R/empty/t1"
     roll "3 a directory exchanged ($how)" 0
     [ "$(wc -l < $D/data/t1) $(cat $D/data/t9) $(ls -A $R/empty | wc -l)" = "101 y 0" ] || { bad "3 a directory exchanged ($how)"; files $D; files $R; }
-    prepare
-    session "$(xchg $D/data/t1 $R/t1); rm $D/data/t1"
-    roll "3 exchanged, then the older file deleted ($how)" 0
-    [ "$(wc -l < $D/data/t1) $(wc -l < $R/t1)" = "100 50" ] || bad "3 exchanged, then the older file deleted ($how): $(wc -l < $D/data/t1) $(wc -l < $R/t1) lines, want 100 50"
-    try "3 exchanged, then moved on" 3 $R/n "" "$(xchg $D/data/t1 $R/t1); mv $R/t1 $R/n; rm $D/data/t1"
+    try "3 exchanged, then the older file deleted" 3 $R/t1 "$WHY" "$(xchg $D/data/t1 $R/t1); rm $D/data/t1"
+    try "3 exchanged by three mv" 0 "" "" "mv $D/data/t1 $R/tmp; mv $R/t1 $D/data/t1; mv $R/tmp $R/t1"
+    # (The added name is no reason to put the older file over the data.)
+    try "3 exchanged, the older file with a second name" 0 "" "" "ln $R/t1 $E/m; $(xchg $D/data/t1 $R/t1)"
+    # The older file goes back; the data stays where it was moved.
+    ALSO='[ "$(wc -l < $R/t1)" = 50 ] && cmp -s $R/t1 <(seq 50)'
+    try "3 exchanged, then moved on" 0 $R/n "app-data" "$(xchg $D/data/t1 $R/t1); mv $R/t1 $R/n; rm $D/data/t1"
+    ALSO=
     try "3 a copy exchanged, then rm" 3 $R/t1 "may be the only one" "cp $D/data/t1 $R/c; $(xchg $R/c $R/t1); rm $D/data/t1"
     # Immutable: the data, and the older file it lies over.
     try "3 an immutable data file, moved" 0 $R/n "app-data" "chattr +i $D/data/t1; chattr -i $D/data/t1; mv $D/data/t1 $R/n; chattr +i $R/n"

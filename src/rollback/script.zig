@@ -858,7 +858,8 @@ const Gen = struct {
     ///   JRL  earlier steps whose overlay (ov_J) can change a path step N
     ///        looks up in the check pass, most recent first;
     ///   JLP  later steps that put an object at JP (later_put_holds);
-    ///   JLD  the last later step that moves or removes JO (later_done);
+    ///   JLD  the last later step that moves or removes JO (later_done); none
+    ///        if the plan leaves JO at JP, `-` if that is not JST (at_start);
     ///   JEP  remove/unlink: earlier steps that put JO at JP (earlier_put_copy);
     ///   JFB  earlier steps that put an object beneath JP (foreign_entry).
     /// a_O sets, for object O: JST its path when the session started (empty
@@ -893,7 +894,7 @@ const Gen = struct {
             if (s.from) |f| try x.closure(f, n, &set, &seen, false);
             if (std.fs.path.dirname(s.path)) |d| try x.closure(d, n, &set, &seen, false);
             if (s.kind == .exchange) try x.closure(try xchgTemp(g.t, s.path, n), n, &set, &seen, false);
-            const later: ?usize = if (last_mv.get(s.obj)) |j| (if (j > n) j else null) else null;
+            const later: ?usize = if (last_mv.get(s.obj)) |j| (if (j > n and !g.p.ends(s.path, s.obj)) j else null) else null;
             if (later) |j| try x.closure(steps[j].path, n, &set, &seen, false);
             for ([2]?u32{ s.obj, s.other }) |oo| if (oo) |o| {
                 if (o < g.p.start.len) if (g.p.start[o]) |sp| try x.closure(sp, n, &set, &seen, false);
@@ -917,7 +918,12 @@ const Gen = struct {
                 else => {},
             };
             try g.w("'");
-            if (later) |j| try g.print(" JLD={d}", .{j}) else try g.w(" JLD=");
+            const own = for ([2]?u32{ s.obj, s.other }, [2]?[]const u8{ s.path, s.from }) |oo, pp| {
+                const o = oo orelse continue;
+                const p = pp orelse continue;
+                if (g.p.ends(p, o)) if (g.p.start[o]) |sp| if (!std.mem.eql(u8, p, sp)) break true;
+            } else false;
+            if (later) |j| try g.print(" JLD={d}", .{j}) else try g.w(if (own) " JLD=-" else " JLD=");
 
             try g.w(" JEP='");
             first = true;
@@ -1247,12 +1253,11 @@ const Gen = struct {
 };
 
 /// The temp name step n's exchange goes through (script.sh xchg_temp).
-fn xchgTemp(a: std.mem.Allocator, path: []const u8, n: usize) ![]const u8 {
+pub fn xchgTemp(a: std.mem.Allocator, path: []const u8, n: usize) ![]const u8 {
     const d = std.fs.path.dirname(path) orelse "";
     return std.fmt.allocPrint(a, "{s}/.hostgraph-rb-xchg-{d}", .{ d, n });
 }
 
-/// The last step after n that moves or removes O_n (script.sh later_done).
 
 fn atOrBeneath(x: []const u8, p: []const u8) bool {
     return std.mem.startsWith(u8, x, p) and (x.len == p.len or x[p.len] == '/');
@@ -1446,10 +1451,10 @@ test "render: data, overlay functions and quoting" {
     try t.expect(std.mem.startsWith(u8, s, "#!/bin/sh\n# rollback.sh: undo Hostgraph transaction 20261210T091502.114Z-a1b2c3 without Hostgraph.\n"));
     try t.expect(std.mem.indexOf(u8, s, "TX='20261210T091502.114Z-a1b2c3'\nSHORT='a1b2c3'\n") != null);
     // The move back: what is at /e/n was at /e/it's.
-    try t.expect(std.mem.indexOf(u8, s, "s_0() { JK=remove JP='/e/new' ") != null);
-    try t.expect(std.mem.indexOf(u8, s, "ov_0() { case $RP in '/e/new' | '/e/new'/*) R=absent ;; esac; }\n") != null);
-    try t.expect(std.mem.indexOf(u8, s, "s_1() { JK=move JP='/e/it'\\''s' JF='/e/n' ") != null);
-    try t.expect(std.mem.indexOf(u8, s, "ov_1() { case $RP in '/e/it'\\''s' | '/e/it'\\''s'/*) RP='/e/n'${RP#'/e/it'\\''s'} ;; '/e/n' | '/e/n'/*) R=absent ;; esac; }\n") != null);
+    try t.expect(std.mem.indexOf(u8, s, "s_0() { JK=move JP='/e/it'\\''s' JF='/e/n' ") != null);
+    try t.expect(std.mem.indexOf(u8, s, "ov_0() { case $RP in '/e/it'\\''s' | '/e/it'\\''s'/*) RP='/e/n'${RP#'/e/it'\\''s'} ;; '/e/n' | '/e/n'/*) R=absent ;; esac; }\n") != null);
+    try t.expect(std.mem.indexOf(u8, s, "s_1() { JK=remove JP='/e/new' ") != null);
+    try t.expect(std.mem.indexOf(u8, s, "ov_1() { case $RP in '/e/new' | '/e/new'/*) R=absent ;; esac; }\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "s_2() { JK=unflag JP='/e/g' JF='' JO=1 JX= JY= JG=16 JSB='' JLS='' JLF=0 JLG='' JPD=\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "ov_2() { : ; }\n") != null);
     try t.expect(std.mem.indexOf(u8, s, "s_3() { JK=restore JP='/e/g' ") != null);

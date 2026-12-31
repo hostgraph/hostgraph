@@ -279,6 +279,9 @@ path-based restore is wrong. Each object is either:
 
 The end state of each name comes from `final`.
 
+(The plan changed in phase 3b: each object goes from its place at the end straight to
+its place at the start, `docs/rollback.md` -> The plan.)
+
 **Plan: reverse replay.** Walking the events backwards, the planner emits
 inverse steps. Each step carries three things:
 

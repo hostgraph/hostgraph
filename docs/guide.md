@@ -502,8 +502,9 @@ as not saved), `--fsync group|all`, `--fsync-interval MS`,
 - **An append-only event log** (`events.jsonl`, documented in
   [`events.md`](events.md)) is the single source of truth.
   `show`, rollback and everything else read it.
-- **Rollback is a conditional reverse replay.** Each inverse step runs only
-  if the host is in the state the log says the session left it in.
+- **Rollback goes from the end to the start, by object.** The log says where
+  each object was when the session started; it goes there from where it is now.
+  Each step runs only if the host is in the state the log says the session left it in.
   Otherwise it is a conflict, reported before anything changes. The
   rollback's own log is a write-ahead log, so a power cut mid-rollback is
   finished at the next boot.

@@ -40,15 +40,13 @@ pub const Result = struct {
     undone: usize,
 };
 
-/// `finals`: the state a directory was left in by R, by path (R's log, or
-/// the host now for a rollback finished by rollback.sh).
+/// `finals`: the state R left, by path (R's log; for a rollback finished by
+/// rollback.sh, exec.Run.endState).
 pub fn reduce(a: std.mem.Allocator, r: *exec.Run, n: u64, rid: []const u8, finals: []const u8) Error!Result {
     var x = Reducer{ .a = a, .r = r, .m = r.m, .n = n };
     try x.steps();
     return x.write(rid, finals);
 }
-
-const Key = struct { seq: u64, obj: u32 };
 
 const Reducer = struct {
     a: std.mem.Allocator,
@@ -56,7 +54,7 @@ const Reducer = struct {
     m: *model.Model,
     n: u64,
     /// Steps that undo one event for one object, by both: done?
-    by: std.AutoHashMapUnmanaged(Key, bool) = .empty,
+    by: std.AutoHashMapUnmanaged(u32, bool) = .empty,
     /// Per object: it has a step that restores its content, a step that
     /// removes it; one of them is not done; the plan left it.
     content: []bool = &.{},
@@ -81,8 +79,8 @@ const Reducer = struct {
             // Done with a reason: the session's object is gone.
             .remove, .unlink => true,
             // With a reason (the content is there, somebody wrote it): not
-            // what R left.
-            else => st.why.len == 0,
+            // what R left, unless its log says that it did it.
+            else => st.why.len == 0 or i < x.r.finished.len and x.r.finished[i],
         };
     }
 
@@ -92,8 +90,8 @@ const Reducer = struct {
         return f;
     }
 
-    fn put(x: *Reducer, seq: u64, o: u32, done: bool) !void {
-        const g = try x.by.getOrPut(x.a, .{ .seq = seq, .obj = o });
+    fn put(x: *Reducer, o: u32, done: bool) !void {
+        const g = try x.by.getOrPut(x.a, o);
         g.value_ptr.* = if (g.found_existing) g.value_ptr.* and done else done;
     }
 
@@ -106,7 +104,7 @@ const Reducer = struct {
                 .restore, .recreate, .replace => {
                     x.content[s.obj] = true;
                     if (!done) x.content_open[s.obj] = true;
-                    if (s.kind != .restore) try x.put(s.of, s.obj, done);
+                    if (s.kind != .restore) try x.put(s.obj, done);
                 },
                 .keep => {
                     x.content[s.obj] = true;
@@ -115,7 +113,10 @@ const Reducer = struct {
                 .flag, .unflag => if (!done) {
                     x.content_open[s.obj] = true;
                 },
-                .move, .exchange => try x.put(s.of, s.obj, done),
+                .move, .exchange => {
+                    try x.put(s.obj, done);
+                    if (s.other) |o| try x.put(o, done);
+                },
                 .remove => {
                     x.gone[s.obj] = true;
                     if (!done) x.gone_open[s.obj] = true;
@@ -123,7 +124,7 @@ const Reducer = struct {
                 .unlink => if (x.m.obj(s.obj).origin == .created) {
                     x.gone[s.obj] = true;
                     if (!done) x.gone_open[s.obj] = true;
-                } else try x.put(s.of, s.obj, done),
+                } else try x.put(s.obj, done),
                 .times => {},
             }
             if (s.displaces) |d| {
@@ -156,9 +157,9 @@ const Reducer = struct {
         return x.left[o] or x.content_open[o] or !x.content[o];
     }
 
-    /// What event `seq` did to pre-session object `o` is not undone.
-    fn open(x: *Reducer, seq: u64, o: u32) bool {
-        return !(x.by.get(.{ .seq = seq, .obj = o }) orelse false);
+    /// Not every name of pre-session object `o` is back.
+    fn open(x: *Reducer, o: u32) bool {
+        return !(x.by.get(o) orelse true) or !x.r.p.settled[o];
     }
 
     const Part = enum { none, all, mover, replaced };
@@ -170,7 +171,7 @@ const Reducer = struct {
         if (e.op == .uncaptured or e.op == .held) return if (if (pre) x.changed(o) else x.stays(o)) all else .none;
         switch (e.eff) {
             .create, .mkdir, .symlink => return if (x.stays(o)) all else .none,
-            .link, .unlink, .rmdir => return if (if (pre) x.open(e.seq, o) else x.stays(o)) all else .none,
+            .link, .unlink, .rmdir => return if (if (pre) x.open(o) else x.stays(o)) all else .none,
             .utimes, .write, .truncate, .chmod, .chown, .setxattr, .setattr => {
                 if (!pre) return if (x.stays(o)) all else .none;
                 // A directory's times alone: `times` lines.
@@ -178,13 +179,12 @@ const Reducer = struct {
                 return if (x.changed(o)) all else .none;
             },
             .rename => {
-                if (Value.boolean(e.raw.get("exchange"))) return if (x.open(e.seq, o)) all else .none;
-                const done = x.by.get(.{ .seq = e.seq, .obj = o }) orelse false;
-                const mover = !done and (pre or x.stays(o));
+                if (Value.boolean(e.raw.get("exchange"))) return if (x.open(o)) all else .none;
+                const mover = if (pre) x.open(o) else x.stays(o);
                 const t = e.to_obj orelse return if (mover) all else .none;
                 // It replaced an object the session made: gone either way.
                 if (x.m.obj(t).origin == .created) return if (mover) .mover else .none;
-                const over = x.open(e.seq, t);
+                const over = x.open(t);
                 if (mover and over) return all;
                 return if (over) .replaced else .none;
             },
@@ -398,7 +398,7 @@ const Reducer = struct {
         try w.value(b);
     }
 
-    /// The objects R's steps put back, as they are now (their steps are
+    /// The objects R's steps put back, as R left them (their steps are
     /// done), and the directories whose times it answers for.
     fn finalLines(x: *Reducer, out: *std.ArrayList(u8), rid: []const u8, finals: []const u8) Error!void {
         const a = x.a;
@@ -414,14 +414,18 @@ const Reducer = struct {
             }
         }
         var not_back: std.StringHashMapUnmanaged(void) = .empty;
+        var left: std.StringHashMapUnmanaged(Value) = .empty;
         for (r.p.steps, 0..) |s, i| if (s.kind == .times and !x.isDone(i)) try not_back.put(a, s.path, {});
         var it = std.mem.splitScalar(u8, finals, '\n');
         while (it.next()) |line| {
             if (std.mem.indexOf(u8, line, "\"op\":\"final\"") == null) continue;
             const v = J.parse(a, line) catch continue;
             const st = v.get("state") orelse continue;
-            if (!std.mem.eql(u8, Value.str(st.get("kind")) orelse "", "dir")) continue;
             const p = Value.str(v.get("path")) orelse continue;
+            if (!std.mem.eql(u8, Value.str(st.get("kind")) orelse "", "dir")) {
+                try left.put(a, p, v);
+                continue;
+            }
             if (!not_back.contains(p)) try x.finalLine(out, rid, p, v.get("id"), st);
         }
         for (r.p.steps, 0..) |s, i| {
@@ -438,13 +442,10 @@ const Reducer = struct {
             // Not looked at: no line, as below: it is judged by what the
             // session left, which it is not (a conflict).
             const p = r.nowAt(i, s.path) catch |e| if (e == error.Unreadable) continue else return e;
-            var id: ?event.Id = null;
-            const st = r.host.finalState(p, &id) catch continue orelse continue;
-            if (std.mem.eql(u8, x.m.obj(s.obj).kind, "dir")) continue; // above
-            const e = event.Event{ .step = 0, .pid = 0, .chain = &.{}, .op = .final, .path = p, .state = st, .id = id };
-            var b: std.ArrayList(u8) = .empty;
-            try event.encode(&b, a, e);
-            const v = J.parse(a, b.items) catch continue;
+            if (std.mem.eql(u8, ob.kind, "dir")) continue; // above
+            // As R left it, never as it is there now: that can be somebody's
+            // change since. No line: judged by what the session left.
+            const v = left.get(p) orelse continue;
             const key = (model.idKey(a, v.get("id")) catch null) orelse "";
             if (many) if (!std.mem.eql(u8, key, try x.mainId(s.obj, key))) {
                 var w = json.W{ .buf = out, .gpa = a };
@@ -557,7 +558,7 @@ test "reduce: a file left out beneath a directory that went back" {
     }
     try l.ev(0, try std.fmt.allocPrint(a, "\"op\":\"final\",\"path\":\"/e/d2/n\",\"id\":{s},\"state\":{{\"kind\":\"file\",\"sha256\":\"n1\"}},\"before\":null,\"after\":null", .{try l.id(3, "file")}));
     // n was left out: it is at /e/d/n now; m is gone.
-    const m = try h.after(1, &.{"/e/d2/n"});
+    const m = try h.after(1, &.{"/e/d/n"});
     try t.expect(m.names.get("/e/d2") == null and m.names.get("/e/d2/n") == null and m.names.get("/e/d/m") == null);
     const n = m.obj(m.names.get("/e/d/n").?);
     try t.expect(n.origin == .created);
@@ -571,7 +572,7 @@ test "reduce: a file left out beneath a directory that went back" {
     try t.expect(m2.names.get("/e/d/n") == null and m2.names.get("/e/g") != null);
     try t.expectEqual(@as(usize, 0), m2.notes.items.len);
     // Nothing done: as the session left it.
-    const m3 = try h.after(1, &.{ "/e/d2/n", "/e/d2/m", "/e/d" });
+    const m3 = try h.after(1, &.{ "/e/d/n", "/e/d/m", "/e/d" });
     try t.expect(m3.names.get("/e/d2/n") != null and m3.names.get("/e/d2/m") != null and m3.names.get("/e/d") == null);
 }
 

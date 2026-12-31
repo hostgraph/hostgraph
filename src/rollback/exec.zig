@@ -969,12 +969,15 @@ pub const Run = struct {
     /// Object o, and every directory above it that the plan puts back,
     /// are where they were when the session started (the same object or a
     /// copy of its original): the plan's structural steps for o are done.
-    /// The plan replays the session backwards, so a rerun finds an object
-    /// that went back through several steps neither where an intermediate
-    /// step takes it from nor where it puts it.
-    fn atStart(r: *Run, o: u32) Error!bool {
+    /// A rerun finds an object that went back by way of a name in between (a
+    /// swap, a name beside) neither where that step takes it from nor where it
+    /// puts it. No answer for an object the
+    /// session itself left there (another of its names, or put back by it),
+    /// nor for a step that puts it at another name of its own (`path`).
+    fn atStart(r: *Run, o: u32, path: []const u8) Error!bool {
         const p = r.p.start[o] orelse return false;
-        if (!try r.isBack(p, o)) return false;
+        if (r.p.ends(path, o) and !std.mem.eql(u8, path, p)) return false;
+        if (r.m.names.get(p) == o or !try r.isBack(p, o)) return false;
         var d = p;
         while (std.fs.path.dirname(d)) |up| : (d = up) {
             if (r.start_of.get(up)) |a| if (!try r.isBack(up, a)) return false;
@@ -1231,13 +1234,9 @@ pub const Run = struct {
                 const l = try r.look(s.path, true);
                 if (l != .absent) {
                     if (r.vsOriginal(l, s.obj) == null) return .{ .done = "" };
-                    // An earlier run put it here, a later step moved it on
-                    // (back to where it started) and put its own object here.
-                    if (r.laterPutHolds(i, l, s.path) and try r.atStart(s.obj)) return .{ .done = "" };
                     if (r.blockedBy(i, s.path)) |j| return r.dependsOn(j);
                     return conflict("exists (created after the session)", true);
                 }
-                if (try r.atStart(s.obj)) return .{ .done = "" };
                 if (try r.parentMissing(s.path)) return r.missingParent(i, s.path);
                 return .ready;
             },
@@ -1249,9 +1248,7 @@ pub const Run = struct {
                     return .ready;
                 }
                 if (l != .absent and r.vsOriginal(l, s.obj) == null) return .{ .done = "" };
-                if (l != .absent and r.laterPutHolds(i, l, s.path) and try r.atStart(s.obj)) return .{ .done = "" };
                 if (l == .absent) {
-                    if (try r.atStart(s.obj)) return .{ .done = "" };
                     if (try r.parentMissing(s.path)) return r.missingParent(i, s.path);
                     return conflict("missing (removed after the session)", true);
                 }
@@ -1268,8 +1265,8 @@ pub const Run = struct {
                     // session object moved back, then removed): the last
                     // later step that moves or removes it is done, or it is
                     // back where it started (an earlier run).
-                    if (!r.holds(to, s.obj) and try r.laterDone(i, s.obj)) return .{ .done = "" };
-                    if (try r.atStart(s.obj)) return .{ .done = "" };
+                    if (!r.holds(to, s.obj) and !r.p.ends(s.path, s.obj) and try r.laterDone(i, s.obj)) return .{ .done = "" };
+                    if (try r.atStart(s.obj, s.path)) return .{ .done = "" };
                     return conflict(try std.fmt.allocPrint(r.a, "not found at {s} (moved or replaced after the session)", .{s.from.?}), false);
                 }
                 if (to != .absent) {
@@ -1283,7 +1280,7 @@ pub const Run = struct {
                 if (try r.parentMissing(s.path)) {
                     // An intermediate directory an earlier run already
                     // moved back (and o with it, to its start).
-                    if (try r.atStart(s.obj)) return .{ .done = "" };
+                    if (try r.atStart(s.obj, s.path)) return .{ .done = "" };
                     return r.missingParent(i, s.path);
                 }
                 return .ready;
@@ -1295,7 +1292,13 @@ pub const Run = struct {
                 const other_ok_b = if (s.other) |o| r.holds(pb, o) else pb != .absent;
                 if (r.holds(pa, s.obj) and other_ok_b) return .{ .done = "" };
                 if (r.holds(pb, s.obj) and other_ok_a) return .ready;
-                if (try r.atStart(s.obj)) if (s.other) |o| if (try r.atStart(o)) return .{ .done = "" };
+                // The other one was the session's, and a later step took it away
+                // from there (not `rollback.sh`, stopped between its renames).
+                if (r.holds(pa, s.obj) and !r.holds(pb, s.obj)) {
+                    const t = try @import("script.zig").xchgTemp(r.a, s.path, i);
+                    if (try r.look(t, false) == .absent) return .{ .done = "" };
+                }
+                if (try r.atStart(s.obj, s.path)) if (s.other) |o| if (try r.atStart(o, s.from.?)) return .{ .done = "" };
                 return conflict("the two names no longer hold the swapped objects", false);
             },
             .keep => return .{ .done = "" },

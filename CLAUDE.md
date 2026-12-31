@@ -296,7 +296,10 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
    rollback (power loss) resumes after reboot. The WAL is the rollback
    transaction's own `events.jsonl` (D3); every step is conditional (runs
    only if the host is as the session left it, counts as done if it is
-   already as the rollback wants it), so a rerun finds what is done. A
+   already as the rollback wants it), so a rerun finds what is done.
+   Done is said of a name, not of an object: exit 0 means that every name an
+   object had before the session is as it was then, except what the rollback
+   leaves by design. A
    pending marker (`/var/lib/hostgraph/pending/`) is durable before the
    first action; `hostgraph recover` resumes it, at boot through the boot
    units, two parts of the same rollback: `hostgraph-recover.service`
@@ -428,8 +431,10 @@ State dir is configurable (`--state-dir`) so tests can use a temp dir.
 
 ## Phase 2 direction (decided; files implemented in 2a, packages and system state follow in 2b)
 
-- **Rollback is a reverse replay of the event log**, not "restore each path
-  from its first event". Directory renames make path-based restore wrong.
+- **Rollback goes from the end to the start, by object.** The log, read
+  backwards, says which object had which name when the session started. Each
+  goes there from where it is now, never through the places in between, and
+  never by path alone: directory renames make that wrong.
 - **Units roll back around the file steps** (2b step 11, D6): stops and
   disables before, then files and packages, then daemon-reload,
   the rest of the enablement, `reset-failed`, starts, restarts of services a restored file affects; only

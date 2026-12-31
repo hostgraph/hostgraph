@@ -77,8 +77,8 @@ under a new name still belongs to the object that existed before.
 
 ## The plan
 
-`src/rollback/plan.zig` walks the replay backwards and emits
-**conditional steps**. A step runs only when the host is in the state the
+`src/rollback/plan.zig` compares the names at the session's end with those at its
+start and emits **conditional steps**. A step runs only when the host is in the state the
 session left (its precondition); a step whose result is already there is
 "already done" (a resumed or repeated rollback, or a logged syscall that
 failed); anything else is a conflict.
@@ -91,45 +91,76 @@ failed); anything else is a conflict.
 | `move B -> A O` ("move back") | B holds O, A absent (or holds the session object X it displaces, X equal to its `final` state) | A holds O, B absent |
 | `exchange A B` | A and B hold the expected objects | swapped back |
 | `remove P X` | P holds X, X equals its `final` state (a directory: empty but for what later steps remove) | P absent |
-| `unlink P O` | P holds O (a name the session added) | P absent |
+| `unlink P O` | P holds O (a name the session added); its last name: O equals its original or its `final` state | P absent |
 | `times P O` | P holds O, unchanged since the session ended | O's mtime is the original |
 | `unflag P O f` | P holds O | O lacks i/a flags f |
 | `flag P O f` | P holds O (put back or restored) | O has its original i/a flags |
 | `keep P` | (never runs) | a path left as it is (reported) |
 
 "Holds O" is by identity: O's recorded identity, or a copy this
-rollback (or an earlier run of it) put back in O's place (an original
-put back at several names in turn, as dpkg's `status` rotated twice in
-one session, is O at each of them until a step removes the name).
+rollback (or an earlier run of it) put back in O's place. A step that puts O at one
+of its own names is done only if O is at that name, not if it is at another one.
 Without a log of what an interrupted run put back (`rollback.sh`, or
 the binary resuming a run `rollback.sh` began), a copy equal to O's
 original at a name where an earlier step of the plan puts O counts as
 that step's copy, so a later `unlink` or `remove` of O there removes it.
+
+**What exit 0 means.** Four rules, for the binary and `rollback.sh` alike:
+
+1. *Whether a call of the session failed is a fact of the session.* It is decided
+   once, from its whole log, never from what an earlier rollback left in effect
+   (Conflicts: a rename, a `ln` that failed).
+2. *What a session or a rollback left is recorded when it ends, where the object is
+   then, and later read from the record, never from the disk* (`docs/events.md` ->
+   End state). An edit made in between is then a conflict, not taken for the state
+   that was left (Chains).
+3. *A file's last name goes only when what it holds is known.* An `unlink` that takes
+   the last name, counting those that this and later steps take, looks at the content:
+   as the original or as the session left it, else a conflict, as for `remove`.
+4. *Exit 0 speaks for every name, not for the planned steps.* At the end the binary
+   looks at each name in the log: one from before the session holds something, one
+   that the session gave does not hold that object any more ("missing", "still
+   there": exit 4). Not at the objects of steps that were skipped, failed or are
+   conflicts, nor at what the plan leaves. `rollback.sh` looks at the names in its
+   steps. A name of the start that the plan does not give its object back, and says
+   nothing about, it lists itself: "not put back", exit 4, in both.
+
+   **The unknown name.** A file that the session changed in place and that had more
+   names before it than the log mentions (`nlink` of the original, less the session's
+   own links): put back anew at the known names, the change can still be at the other
+   (`echo 11 > o; rm o`, with `o2` the same file). Exit 4, the report names the file
+   and says that another name, which the log never mentions, may still hold what the
+   session changed. Not if the file itself is put back in place: that is right at
+   every name.
+
+Scenarios `rb-names`, `rb-to-link`, `rb-to-moved`, `rb-moved-edit`, `rb-random`.
+
 The order:
 
-1. **Structure**, newest event first: objects the session created are
-   removed (or kept, by path class) where they are at the end, files and
-   directories alike, with no moves for them; renamed originals are
-   moved back; removed originals are recreated. A directory the session
-   created stays at its name at the session's end (dpkg's `d.dpkg-new ->
-   d`: it is removed, or kept, as `d`) unless it must move back along its
-   renames, as an original does: when a step for an earlier event puts a
-   pre-session object at or beneath a name it had (or where it is),
-   needs such a name free, or moves a pre-session object out of it (`mkdir
-   n; mv f n/; mv n m`: f moves back from `n/f`), and when in doubt (its
-   identity was never learned, the session has no `final` events, or it
-   took part in an exchange). At a name that is never restored (a
-   database's `/var/lib/postgresql`) the first two are no reason: it
-   stays, and nothing in it is touched (invariant 6). The plan is built again for each directory
-   found to need it. With `--to N`, a directory created before checkpoint
-   N is an original of the range: renamed after N, it is moved back. "Remove X at P, then put O back at P" (nothing in between
-   touching P) becomes one atomic `replace`, so P is never missing. So
-   does putting O back at P where a session-created file X ended up
-   that rollback removes anyway (a move back displaces X): debconf's
-   `x.dat -> x.dat-old`, `x.dat-new -> x.dat` leaves the new file at
-   `x.dat`, which is removed only at its create, after the step that
-   needs the name. A directory is never displaced (it may hold
-   originals).
+1. **Structure**: every object goes from where it is at the session's end to where
+   it was at its start, never through the places in between.
+   1. The names at the start are computed: the names at the end, with the log's
+      events undone backwards. Names only: no steps, nothing on the host.
+   2. For each name of the start, the directory above it first: the object that
+      belongs there is moved there from where it is now, or put back from its
+      original if it is gone.
+   3. If something else is at that name:
+      - a file the session made: one rename puts the original over it (`replace`,
+        or a move that displaces it), so the name is never missing;
+      - an object from before the session: it goes home first, if its own name is
+        free. In a ring of names two of them are exchanged;
+      - a directory the session made: what the session made in it goes, then the
+        directory. If it still holds something from before the session, it is
+        exchanged with the object that belongs there, or moved to a name beside it
+        (`.hostgraph-rb-hold-N`) until it is empty.
+   4. What is left at a name that is not one of the start's was made by the
+      session: it goes, deepest first, or is kept, by path class.
+
+   With `--to N` the start is checkpoint N: a directory created before it is an
+   original of the range. Two objects from before the session, each at the other's
+   name, are exchanged whatever their class, however the session swapped them: both
+   go home whole, nothing is removed or put over them. An object that was not saved
+   and had several names goes back to one of them; the others are reported.
 2. **Content and metadata** of originals still in place (`restore`):
    files by path, then directories deepest first.
 3. **Directory times** (`times`), deepest first: after every other change
@@ -160,8 +191,7 @@ Rules:
   -> big` (the `link` event's `target`), also when the session put something else at
   `big`. So the last name of such data is never removed: if it cannot go back (the
   old place is never restored), it stays and is listed. The plan notes each name of
-  such a file whose removal cannot be undone (`noteExt`), and drops the names the
-  session added: what is left over at the end is not back, is the name in the
+  the start that such a file does not get back (`noteExt`): it is the name in the
   report, and makes the exit code 4 (`rb-last-name`).
 - A session-created object whose identity was never learned is not
   removed by name alone (listed).
@@ -193,7 +223,7 @@ Rules:
   not count: "names before the session" is the original's `nlink` less
   the links the session made before the original was recorded. Names of
   one file before the session that are not one file after the rollback
-  are listed apart, not an exception (exit 0): "names of one file
+  are listed apart, not an exception (exit 0; but see "The unknown name" above): "names of one file
   before the session, not all one file now (content and metadata are
   back):" with per file its names, the names before the session and now,
   separate copies (a link that could not be made, e.g. another
@@ -277,7 +307,9 @@ counts as done, and the host decides (`beforeLastMove`).
 it too; at the session's end the `final` event of that path says that nothing is
 there, or another object (without a `reason`: then we only could not look). The
 replay then drops the name, so `ln big /other/fs/c; rm big` is a file that is gone
-(exit 4, the rest goes back), not one to move back from `c`.
+(exit 4, the rest goes back), not one to move back from `c`. As for a rename this is
+decided once, from the whole log; a replay of a part of it (`--to N`, Chains) takes
+the answer over. A directory renamed onto one above or beneath it always failed.
 
 What a rollback does with such an object at its new place:
 
@@ -1362,7 +1394,9 @@ also when the earlier one was incomplete. Rules (exit 2 when refused):
 **Every step of the earlier rollback R is done or not done, and the host
 says which.** The new rollback makes R's plan again and checks it as R
 did. A step is done if the host is as that step wants it. So R may have
-been the binary or `rollback.sh --pending`, which records nothing.
+been the binary or `rollback.sh --pending`, which records nothing. Where the log of
+the newest rollback says that it did a step, it did it: what differs there now is
+somebody's change since. An object with several names is done when all are back.
 
 - *Done*: the object is expected as it is now, and the session's events
   after R's checkpoint that the step undid are gone.
@@ -1374,7 +1408,9 @@ been the binary or `rollback.sh --pending`, which records nothing.
   back is at the directory's old name now, and is looked for there.
 - A directory whose times R did not put back keeps its times, and the
   report says so.
-- A name of a hard-linked file that R made anew is a file of its own.
+- A name of a hard-linked file that R made anew is a file of its own. If the session's
+  own `ln` had made that name, nothing from before the session comes back there: the
+  full rollback removes the copy, unless somebody changed it.
 - Application data that R did not move back, and whose new name R gave back to
   the older file there, still has its old name in the events that are left. So
   a step that takes a name of it asks the host how many it has (Conflicts,
@@ -1399,7 +1435,7 @@ line; paths escaped as in `events.jsonl`:
 | `{"times":{"id","atime","mtime"},"path","seq","step"}` | a directory whose times were not put back: what they were |
 | `{"keep":SEQ,...}` | an event after the first checkpoint that is still in effect (any other event on an object is not), with the fields that differ: `path`, `to`, `target`, `before`, `to_before`; `part` of a rename: `replaced` (moved back, what it replaced is still missing), `mover` (what it replaced was the session's own) |
 | `{"copy":PATH,"of":ID,"id":ID,"seq","step"}` | a name of a hard-linked file made anew |
-| `{"op":"final","rb":TXID,"path","id","state"}` | an object as that rollback left it |
+| `{"op":"final","rb":TXID,"path","id","state"}` | an object as that rollback left it: from its own `final` events (for one that `rollback.sh` finished: from the host, only what is as the plan wants it). No line, and the object is judged by what the session left: a conflict, never the state found now |
 
 The header of the report names R, and how many of its steps are not done.
 A second or later rollback without `from.jsonl` (removed since) is refused,
@@ -2593,13 +2629,13 @@ what it leaves as it is and what it does not cover.
   mentions (it was not touched in the session and nothing records it)
   is not found: it keeps the session's inode or none, the names the plan
   puts back are one inode, and the report lists the file apart ("names
-  the log never mentions: not linked, not proven"), exit 0. A link that
+  the log never mentions: not linked, not proven"), exit 0; if the session changed
+  the file in place, exit 4 (The plan, the unknown name). A link that
   cannot be made leaves a separate copy with the right content, listed
   the same way.
 - Directory times are put back only for directories unchanged since the
   session ended; directories created before a checkpoint keep the
-  rollback's times after `--to`; a directory moved only by an ancestor's
-  rename has no `final` and keeps the rollback's times.
+  rollback's times after `--to`.
 - Running processes keep the old files open and mapped; a package
   rollback names them (Packages). Services are restarted only when they
   are tied to a restored file (Units).
@@ -2610,8 +2646,8 @@ what it leaves as it is and what it does not cover.
   to it after the session go back with it (not a conflict, nothing is
   overwritten); the rollback and `--dry-run` say so on its move ("moved
   back with changes made after the session: content, ctime ..."), and so
-  does `rollback.sh`. Only objects with a `final` are judged: a file
-  moved only as part of its directory has none.
+  does `rollback.sh`. Only objects with a `final` are judged: a file that
+  the log does not name, moved only as part of its directory, has none.
 - Record-only ioctls (btrfs subvolumes and snapshots, labels, fs-verity,
   encryption policy, ...), kernel modules, mounts and traffic control are
   recorded, not rolled back. Kernel parameters set through a netlink or

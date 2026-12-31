@@ -461,14 +461,12 @@ cp "$S/marker.copy" "$M"
 grep -q "rollback ${RID##*-} had finished (finished, by rollback.sh); marker removed" "$S/out" || { cat "$S/out"; die "recover output"; }
 [ -e "$M" ] && die "recover left the marker"
 
-echo "--- pending: a copy an earlier step put back (dpkg's status-old)"
+echo "--- pending: between two files put back (dpkg's status-old)"
 # dpkg's database checkpoint, twice: unlink status-old, link status to
-# status-old, rename status-new over status. The plan puts the first
-# status back at status-old (undoing the second run), then at status,
-# then unlinks it from status-old and recreates the first status-old.
-# The binary is killed after putting status back. The script keeps no
-# log: the copy at status-old is the one the earlier step put there, so
-# the unlink removes it (found on hg-u24 by the crash test).
+# status-old, rename status-new over status. The plan puts each file back
+# once, status first. The binary is killed after that: status-old is still
+# the session's (found on hg-u24 by the crash test, with a plan that put
+# status-old back twice).
 D=$E/d
 rm -rf "$D"
 mkdir -p "$D"
@@ -488,10 +486,7 @@ p = json.load(open(sys.argv[1]))
 d = sys.argv[2]
 kinds = [(s["kind"], s["path"][len(d) + 1:]) for s in p["steps"] if s["path"].startswith(d + "/")]
 # The shape this section is about (the step numbers vary with the plan).
-want = [("unlink", "status-old"), ("recreate", "status-old"), ("replace", "status"),
-        ("unlink", "status-old"), ("recreate", "status-old")]
-got = [k for k in kinds if k in want]
-assert got == want, kinds
+assert kinds == [("replace", "status"), ("replace", "status-old")], kinds
 print([s["n"] for s in p["steps"] if s["kind"] == "replace" and s["path"] == d + "/status"][0])
 EOF
 ) || die "plan shape"
@@ -500,7 +495,7 @@ rc=0; rb "$TX" --test-crash-at "after-rename:$N" --test-crash-mode kill > "$S/ou
 RID=$(basename "$(txdir)")
 M=/var/lib/hostgraph/pending/$RID
 [ -f "$M" ] || die "no pending marker after the crash"
-[ "$(cat "$D/status-old")" = db ] && [ "$(cat "$D/status")" = db ] || die "the binary did not put both copies back before its crash"
+[ "$(cat "$D/status-old")" != db ] && [ "$(cat "$D/status")" = db ] || die "the binary's crash: not between status and status-old"
 rbsh "$TX" --pending "$M"
 cat "$S/sh.out"
 [ $RC = 0 ] || die "--pending (status-old): exit $RC"
@@ -508,7 +503,7 @@ cat "$S/sh.out"
 treefp "$D" | diff "$S/d-before.fp" - >&2 || die "tree differs after --pending (status-old)"
 # The binary in the same place, without a record of the interrupted run
 # (its transaction and marker removed, as after a rollback.sh run that
-# records nothing usable): exec.zig takes the copy the same way.
+# records nothing usable).
 rm -rf "$D"
 mkdir -p "$D"
 printf 'db\n' > "$D/status"
@@ -525,10 +520,11 @@ rc=0; rb "$TX" --test-crash-at "after-rename:$N" --test-crash-mode kill > "$S/ou
 RID=$(basename "$(txdir)")
 rm -f "/var/lib/hostgraph/pending/$RID"
 rm -rf "${STATE:?}/tx/$RID"
+rm -f "$D"/.hostgraph-rb-* # (only that log knew the temp name prepared for status-old)
 rc=0; rb "$TX" -v > "$S/out" 2>&1 || rc=$?
 cat "$S/out"
 [ $rc = 0 ] || die "the binary after the interrupted run: exit $rc"
-grep -q "status-old  (link added in the session)  \\[done\\]" "$S/out" || die "the binary did not remove the interrupted run's copy"
+grep -q "status-old  (original back, the session's file goes)  \\[done\\]" "$S/out" || die "the binary did not put status-old back"
 # The directory's times: the interrupted run decided them before its first change
 # (end_state): put back.
 treefp "$D" | diff "$S/d-before2.fp" - >&2 || die "tree differs after the binary (status-old)"

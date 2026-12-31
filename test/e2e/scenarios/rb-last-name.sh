@@ -76,9 +76,9 @@ EOC
     done << 'EOC'
 4|one two|big|mv big c; rm c
 4|one two|big|rm big
-4|big|two|mv two c; rm one; mv c two; mv two x; rm x
+4|big|one two|mv two c; rm one; mv c two; mv two x; rm x
 4|big one|two|ln one c; mv n c; rm two
-4|big two|one|mv two c; rm one
+4|big one|two|mv two c; rm one
 4|big one|two|ln one c; rm one two
 4|big one|two|mv two c; ln c two; rm c two
 4|one two|big|mv big c; ln c big; rm c big
@@ -88,16 +88,10 @@ EOC
 4|one two|big|ln big one || true; rm big
 4|one two|big|ln big p/big || true; mv p q; rm big
 EOC
-    # One that needs a person (docs/notes.md -> Known gaps): a name in a directory
-    # the session made and removed.
-    case $how in unattended) want=4 ;; *) want=3 ;; esac
+    # A name in a directory the session made and removed.
     new "mkdir d; mv big d/two; ln d/two e; rm -r d"; roll
-    [ $rc = $want ] && [ -s "$W/e" ] || bad "$how, gap: exit $rc, want $want and the data at e"
-    if [ $how != unattended ]; then
-        rc=0; if [ $how = sh ]; then sh "$STATE/tx/$TX/rollback.sh" --skip-conflicts; else rb "$TX" --skip-conflicts; fi > "$S/out" 2>&1 || rc=$?
-        [ $rc = 4 ] || bad "$how, gap, --skip-conflicts: exit $rc, want 4"
-    fi
-    mv "$W/e" "$W/big"; all | diff "$S/before" - || bad "$how, gap: not as before after mv e big"
+    [ $rc = 0 ] || bad "$how, gap: exit $rc, want 0"
+    all | diff "$S/before" - || bad "$how, gap: not as before"
     echo "$how: done"
 done
 [ ! -e "$S/bad" ] || die "see BAD"
