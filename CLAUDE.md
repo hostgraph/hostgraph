@@ -668,6 +668,8 @@ test/
   e2e/lib.sh            # scenario helpers (setup, hg, pycheck, ...)
   e2e/hgcheck.py        # event/undo assertions used by scenarios
   e2e/hgpty.py          # drive interactive sessions through a pty (begin-* scenarios)
+  e2e/rbrandom.py       # random sessions on few names, by seed: the tree before and after the rollback,
+                        #   by hand, unattended, rollback.sh, --to 1 first, killed runs (rb-random)
   e2e/goal-2a.py        # the phase 2a Goal end to end with the default state dir (transcript)
   e2e/procleft.py       # processes a scenario left running (+ .ignore): fails it by name
   e2e/laterboot.py      # run a command in a boot that began at uptime N (time namespace, another boot id,
