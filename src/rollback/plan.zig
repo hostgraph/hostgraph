@@ -337,7 +337,7 @@ const Builder = struct {
     /// Objects that were not saved: their names (`noteExt`; from a kept .deb
     /// each of a hard link's names gets its own step), and the member
     /// recorded for a path.
-    ext_names: std.AutoHashMapUnmanaged(u32, std.ArrayList(Noted)) = .empty,
+    ext_names: std.AutoHashMapUnmanaged(u32, std.ArrayList([]const u8)) = .empty,
     ext_by_path: std.StringHashMapUnmanaged(u32) = .empty,
 
     fn set(b: *Builder, p: []const u8, o: u32) !void {
@@ -628,7 +628,7 @@ const Builder = struct {
             const src = b.astray(o, b.cur.get(p));
             if (!try b.mayRestore(o, step, false) or src == null and !try b.haveOriginal(o, p, step, true)) {
                 // The session's object stays where the original was.
-                if (src == null) try b.noteExt(o, p, 0);
+                if (src == null) try b.noteExt(o, p);
                 if (b.cur.get(p)) |x| try b.kept_at.put(b.a, p, x);
                 return;
             }
@@ -778,7 +778,7 @@ const Builder = struct {
             const p = (if (b.recreated[o]) b.anyName(o, &b.fresh) else b.where[o]) orelse continue;
             if (!try b.mayRestore(o, ob.first_step, true)) continue;
             if (!try b.haveOriginal(o, ob.original_path, ob.first_step, false)) {
-                try b.noteExt(o, p, 0);
+                try b.noteExt(o, p);
                 continue;
             }
             const s = Step{ .kind = .restore, .path = p, .obj = o, .of = ob.first_seq, .step = ob.first_step, .late = true, .held = ob.held };
@@ -809,28 +809,11 @@ const Builder = struct {
         try b.steps.appendSlice(b.a, dirs.items);
     }
 
-    /// A name, as it was at `seq`.
-    const Noted = struct { path: []const u8, seq: u64 };
-
-    /// A name the replay found an object that was not saved at, or could not
-    /// put back.
-    fn noteExt(b: *Builder, o: u32, path: []const u8, seq: u64) !void {
-        if (try b.noted(o, path, seq, false)) return;
+    /// A name of the start whose object `o` was not saved: there, or not back.
+    fn noteExt(b: *Builder, o: u32, path: []const u8) !void {
         const gop = try b.ext_names.getOrPut(b.a, o);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.append(b.a, .{ .path = path, .seq = seq });
-    }
-
-    /// Whether o's name `path` before event `seq` was noted at a later one.
-    /// The replay runs backwards: one that a `link` in the session made is
-    /// not the object's before it (`drop`).
-    fn noted(b: *Builder, o: u32, path: []const u8, seq: u64, drop: bool) !bool {
-        const l = b.ext_names.getPtr(o) orelse return false;
-        for (l.items, 0..) |x, k| if (std.mem.eql(u8, path, try b.m.move_index.unmoved(b.a, b.m.moves.items, x.path, x.seq, &.{}, seq))) {
-            if (drop) _ = l.orderedRemove(k);
-            return true;
-        };
-        return false;
+        try gop.value_ptr.append(b.a, path);
     }
 
     /// Package files put back from a kept .deb (D24): one step per name
@@ -849,11 +832,10 @@ const Builder = struct {
             const ob = b.m.obj(o);
             if (!try b.mayRestore(o, ob.first_step, b.nnames[o] > 0)) continue; // (there: it would be written over)
             const r = ob.uncaptured orelse "";
-            const seen: []const Noted = if (b.ext_names.get(o)) |l| l.items else &.{};
-            const names: []const Noted = if (seen.len > 0) seen else &.{.{ .path = ob.original_path, .seq = 0 }};
+            const seen: []const []const u8 = if (b.ext_names.get(o)) |l| l.items else &.{};
+            const names: []const []const u8 = if (seen.len > 0) seen else &.{ob.original_path};
             var placed = false;
-            for (names) |name| {
-                const p = name.path;
+            for (names) |p| {
                 const idx = b.ext_by_path.get(p) orelse {
                     try b.leaveObj(p, ob.first_step, .uncaptured, try std.fmt.allocPrint(b.a, "{s}; not put back from the package archive: no member of the kept .deb for this name", .{r}), o);
                     continue;
@@ -1026,11 +1008,6 @@ fn deepestFirst(_: void, x: Step, y: Step) bool {
     return std.mem.order(u8, x.path, y.path) == .lt;
 }
 
-/// The plan lives in the model's arena (freed by `Model.deinit`).
-pub fn plan(m: *Model, opts: Options) Error!Plan {
-    return pass(m, try eligible(m), opts);
-}
-
 /// Session-created directories judged by their name at the session's end
 /// (dpkg's `d.dpkg-new -> d`), not by the one before a rename: not when in doubt
 /// (identity never learned, no `final` events, part of an exchange), nor
@@ -1057,7 +1034,9 @@ fn eligible(m: *Model) ![]bool {
     return out;
 }
 
-fn pass(m: *Model, stay: []bool, opts: Options) Error!Plan {
+/// The plan lives in the model's arena (freed by `Model.deinit`).
+pub fn plan(m: *Model, opts: Options) Error!Plan {
+    const stay = try eligible(m);
     const al = m.alloc();
     const n = m.objs.items.len;
     var b = Builder{
@@ -1199,8 +1178,8 @@ fn pass(m: *Model, stay: []bool, opts: Options) Error!Plan {
         if (l.why != .uncaptured or model.isBeneath(l.path, "/proc") or model.isBeneath(l.path, "/sys")) continue;
         const o = l.obj orelse break true;
         if (b.where[o] != null and std.mem.startsWith(u8, l.detail, "inherited writable fd")) continue;
-        if (b.ext_names.get(o)) |lost_names| for (lost_names.items) |x| {
-            if (b.cur.get(x.path) != o) break :gone true; // this one is not back
+        if (b.ext_names.get(o)) |lost_names| for (lost_names.items) |p| {
+            if (b.cur.get(p) != o) break :gone true; // this one is not back
         };
         const was = m.obj(o).original orelse break true;
         if (b.where[o] != null and m.obj(o).final == null and m.has_final and !m.obj(o).touched) continue; // (a name the log does not have)
