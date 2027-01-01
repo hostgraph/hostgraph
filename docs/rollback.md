@@ -172,7 +172,9 @@ The order:
 4. **Flags**: `unflag` before the first step that changes an object (or
    a directory's entries) the session left immutable or append-only. A file
    put back in its place counts as a change of the entries: it goes through a
-   temp name in the directory (`rb-order`, flags);
+   temp name in the directory (`rb-order`, flags). The directory is the one the step
+   runs in, at its name then, also when an earlier step moved one above it
+   (`mv a q; touch q/s/new; chattr +i q/s`; `rb-names`);
    `flag` at the very end for every original that had them.
 
 Rules:

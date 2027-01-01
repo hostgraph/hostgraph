@@ -10,7 +10,7 @@
 #         stays, exit 3 by hand, 4 unattended (3 after --to 1, if nothing
 #         else is left to do); without the edit as `back`
 #   skip  the same with --skip-conflicts by hand, and by rollback.sh
-#   back  exit 0, every name with its content and mode as before
+#   back  exit 0, every name with its content, mode and i/a flags as before
 #         (from `mkdir t; mv o t/f` on: sessions whose rollback was refused although
 #         nobody had edited anything)
 #   every as `back`, and also every mtime, link count and link target
@@ -27,11 +27,14 @@ setup rb-names
 W=$S/w PENDING=/var/lib/hostgraph/pending
 STRAY="had another name, which the log never mentions"
 FMT='%p %y %m %U %G\n'
-all() { (cd "$W"; find . -printf "$FMT" | sort; find . -type f -exec sha256sum {} + | sort -k 2); }
+all() { (cd "$W"; find . -printf "$FMT" | sort; find . -type f -exec sha256sum {} + | sort -k 2; flags); }
+flags() { find . \( -type f -o -type d \) -exec lsattr -d {} + | awk '{ gsub(/[^ia]/, "", $1); if ($1 != "") print }' | sort; }
 new() { # CASE
     local f; TO=
+    [ ! -d "$W" ] || chattr -R -ia "$W" # (left by a failed run)
     rm -rf "$W"; mkdir -p "$W/d/sub" "$W/dd"
     for f in s x o d/k dd/q d/sub/h; do echo "orig $f" > "$W/$f"; done
+    case $1 in "mv a q"*) mkdir -p "$W/a/s" ;; esac
     ln "$W/o" "$W/o2"
     find "$W" -depth -exec touch -h -d '2024-05-06 07:08:09.123456789' {} +
     all > "$S/before"; opts=
@@ -158,6 +161,8 @@ back|mkdir t e; mv d/k t/k; mv d e/d; mv t/k x; rmdir t
 back|mv o2 f @ ln -f f d/f; ln -f d/f o2; chmod 600 f; ln -f d/f o2
 back|ln o2 d/n @ echo 69 > o2; mv d/k o
 back|chmod 600 o; rm o @ mv o2 d/f
+back|mv a q; touch q/s/new; chattr +i q/s
+back|mv a q; mkdir q/s/m; echo z > q/s/m/z; chattr +i q/s/m
 again|mv o c; rm o2
 again|rm o2; rm o
 again|rm o2; mv o c

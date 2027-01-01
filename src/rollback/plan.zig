@@ -113,6 +113,8 @@ pub const Step = struct {
     /// event's session step.
     of: u64,
     step: u32,
+    /// The directories `path` and `from` are in, when the step runs (for `unflag`).
+    dirs: [2]?u32 = @splat(null),
     /// Planned but not to be run: the object cannot be identified safely.
     refused: ?[]const u8 = null,
     /// unflag, flag: the i/a bits (FS_IMMUTABLE_FL | FS_APPEND_FL).
@@ -521,6 +523,9 @@ const Builder = struct {
             // Not even --force: a directory has entries.
             if (std.mem.eql(u8, b.m.obj(x).kind, "dir")) s.refused = if (s.data != .no) data_why else "a directory that the session moved here is at this path";
         }
+        for (&s.dirs, [_]?[]const u8{ s.path, s.from }) |*d, p| if (p) |x| {
+            d.* = b.cur.get(std.fs.path.dirname(x) orelse "/");
+        };
         try b.steps.append(b.a, s);
     }
 
@@ -921,8 +926,7 @@ const Builder = struct {
                 else => {},
             }
             // Directories whose entries change (a restored file's, through its
-            // temp name): named as the session left them (a parent moved
-            // during the rollback is not followed).
+            // temp name).
             const structural = switch (s.kind) {
                 .recreate, .replace, .move, .exchange, .remove, .unlink => true,
                 .restore => !std.mem.eql(u8, m.obj(s.obj).kind, "dir"),
@@ -930,10 +934,10 @@ const Builder = struct {
             };
             if (structural) {
                 var k: usize = 2;
-                for ([_]?[]const u8{ s.path, s.from }) |pp| {
+                for ([_]?[]const u8{ s.path, s.from }, s.dirs) |pp, dd| {
                     const p = pp orelse continue;
                     const d = std.fs.path.dirname(p) orelse continue;
-                    if ((if (s.late) b.cur else m.names).get(d)) |o| if (std.mem.eql(u8, m.obj(o).kind, "dir")) {
+                    if (if (s.late) b.cur.get(d) else dd) |o| if (std.mem.eql(u8, m.obj(o).kind, "dir")) {
                         need[k] = .{ .o = o, .path = d };
                         k += 1;
                     };

@@ -5869,10 +5869,6 @@ the 15 directories without a `final` that earlier runs left out are compared too
 
 - **A swap on a filesystem without `RENAME_EXCHANGE`** (NFS, old vfat): the step fails
   with EINVAL and its name, exit 1, nothing is lost (read, not tried).
-- **A directory made immutable beneath one the session renamed**: `mv a q; touch
-  q/s/new; chattr +i q/s`: `a` goes home first, then `a/s/new` cannot be removed (the
-  flag is cleared after it): exit 1, also again; the rest is back. `chattr -i a/s`, then
-  the rollback again.
 - **Open, a wrong exit 0: two `--to` in a row, then another rollback, with hard links**
   (HANDOFF, Questions; `o`, `o2` one file). The first `--to` puts a name of a file with
   several names back as a file of its own; the next rollback knows that from a `copy`
