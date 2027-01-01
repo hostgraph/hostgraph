@@ -5831,6 +5831,40 @@ Runs. `rb-units-failed` and `rb-units-wants` red with the build before, on all
 four targets. With both changes 61 scenarios (packages, units, boot split,
 checks) on all four, 61 passed on each, leak checks clean.
 
+### The matrix and the crash tests of the plan from the end to the start (phase 3b, step 18)
+
+At 01c6d99, 2026-12-31 17:47 UTC to 2027-01-01 04:29 UTC. `test/remote.sh all`, 214
+scenarios per target, leak checks clean:
+
+| Target | Green | Red | Skipped |
+|---|---|---|---|
+| hg-sandbox 7.0 | 214 | 0 | 0 |
+| hg-u24 6.8 | 212 | 0 | `file-setattr`, `xattrat` |
+| hg-u24@5.15 | 210 | `rb-end-gen` | `file-setattr`, `xattrat`, `landlock` |
+| hg-deb13 6.12 | 212 | 0 | `file-setattr`, `xattrat` |
+
+`rb-end-gen` (seed 8715251, "exit 3 without a conflict") was the generator's fault: it
+noted a conflict on `left.pid` in the binary's JSON only, not in `rollback.sh`'s text.
+The conflict was right (the supervisor killed within the clock window of that write).
+The sequence 25 times per version and machine: the old generator red in each run with
+`left.pid` in the window (22 on 6.12, 3 on 6.8) and in no other; the repaired one green
+in 23 and 4 such runs. Repaired (480ddbd, no change in `src/`), green on all four.
+
+Crash tests at 01c6d99, every crash `sysrq b`; crashes (random ones that missed the
+rollback, each followed by another):
+
+| Target | `all 5 3 1` | `CRASH_TO=1`, `all 20 3 1` | `CRASH_MAXCOPY=1048576`, `all 5 3 1` |
+|---|---|---|---|
+| hg-sandbox 7.0 | 38 (0) | 37 (1) | 22 (1) |
+| hg-u24 6.8 | 39 (1) | 38 (2) | 21 (0) |
+| hg-u24@5.15 | 39 (1) | 42 (6) | 24 (3) |
+| hg-deb13 6.12 | 38 (0) | 39 (3) | 24 (3) |
+
+401 crashes, none failed: tree, packages, units and network objects as in the reference,
+at most one reboot asked for, nothing armed or pending afterwards. Nothing was set aside:
+the 15 directories without a `final` that earlier runs left out are compared too.
+`CRASH_STEP7`'s modes did not run with `CRASH_MAXCOPY`, as before.
+
 ## Known gaps
 
 - **A swap on a filesystem without `RENAME_EXCHANGE`** (NFS, old vfat): the step fails

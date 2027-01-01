@@ -1720,17 +1720,13 @@ the hangup after 10 s. `CRASH_TO=1` and `CRASH_MAXCOPY` once, afterwards: open.
 
 Where each stands:
 
-- **Open: the matrix.** At 427edb2 all 184 scenarios on all four targets, none
-  failed, leak checks clean (`docs/notes.md` -> The matrix at 427edb2). `src/`
-  has changed since. At 3629779 the 51 scenarios nearest to the changes on all
-  four targets, none failed or skipped, leak checks clean: `rb-root`, `rb-app-*`,
-  `rb-units*`, `try-units-*`, `rb-external`, `rb-ops`, `rb-checkpoint`,
-  `rb-dirrename`, `rb-script`, `rb-conflict`, `rb-pkg-*`, `show-*`, `blame` and
-  every one about changes from outside the session. The whole matrix (187
-  scenarios) runs again after the cleanup.
-- **Open: the crash test.** At 427edb2 153 crashes on the four targets, `try`
-  cases included, none failed (`docs/notes.md` -> The crash test at 427edb2). It
-  runs again after the cleanup, then also with `CRASH_TO=1` and `CRASH_MAXCOPY`.
+- **Done: the matrix.** At 01c6d99 all 214 scenarios on all four targets, leak checks
+  clean; the one red was a fault of `rb-end-gen` itself, repaired in 480ddbd and green
+  on all four (`docs/notes.md` -> The matrix and the crash tests of the plan from the
+  end to the start). `src/` has not changed since.
+- **Done: the crash test.** At 01c6d99 the short one, `try` cases included, then with
+  `CRASH_TO=1` and with `CRASH_MAXCOPY=1048576`: 401 crashes on the four targets, none
+  failed (the same place).
 - **Done: `blame`** reads every transaction or names what it could not read and
   ends with 1 (scenario `blame`). With 480 transactions, 266 MB: 1.9 s warm,
   over 1 s, so reported and nothing changed (`docs/notes.md` -> The scan of
