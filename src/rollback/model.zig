@@ -81,8 +81,6 @@ pub const Ev = struct {
     to_obj: ?u32 = null,
     /// A rename (`failedMoves`) or a link (its `final`) that failed.
     failed: bool = false,
-    /// Not in the log: a `copy` line (From), replayed if it applies.
-    copy: bool = false,
 
     pub fn before(e: *const Ev) ?Value {
         const b = e.raw.get("before") orelse return null;
@@ -103,6 +101,11 @@ pub const Obj = struct {
     origin: Origin,
     /// Recorded identity as a key ("dev ino stamp"), null if never known.
     id: ?[]const u8 = null,
+    /// The identity in the session's log, when an earlier rollback made the file anew.
+    log_id: ?[]const u8 = null,
+    /// An earlier rollback put it back anew; a name the log never mentions may still hold
+    /// what the session changed.
+    stray: bool = false,
     /// "dev" part of the identity (for the filesystem map).
     dev: ?[]const u8 = null,
     kind: []const u8 = "file",
@@ -160,6 +163,11 @@ pub const Obj = struct {
     wrote: bool = false,
     /// `--to`: the session created it before the range.
     made: bool = false,
+
+    /// Which object of the session's log this is, in every replay of it.
+    pub fn key(o: *const Obj, a: std.mem.Allocator) ![]const u8 {
+        return o.log_id orelse o.id orelse std.fmt.allocPrint(a, "#{d}", .{o.first_seq});
+    }
 
     /// The times to put back: whichever was recorded first, the
     /// directory's own `before` or its `parent_before`.
@@ -302,9 +310,8 @@ pub const Sysctl = struct {
 pub const Range = struct {
     /// Only events after this seq: a checkpoint's (`--to`).
     after: ?u64 = null,
-    /// What is still in effect of the
-    /// events after the checkpoint an earlier rollback went back to (the
-    /// text of a rollback's `from.jsonl`, from.zig).
+    /// Where an earlier rollback left every object (the text of a rollback's
+    /// `from.jsonl`, from.zig). No event is left out for it.
     from: ?[]const u8 = null,
 
     pub fn has(r: Range, seq: u64) bool {
@@ -316,52 +323,36 @@ pub const Range = struct {
 /// `from.jsonl` parsed (docs/rollback.md -> Chains; written by from.zig).
 pub const From = struct {
     /// The checkpoints (seq) earlier rollbacks went back to, the newest
-    /// rollback's first. Object events after cps[0] count only if kept.
+    /// rollback's first.
     cps: []const u64,
-    /// Those kept, by seq: the line, with the fields it replaces.
-    keep: std.AutoHashMapUnmanaged(u64, Value) = .empty,
-    /// Names at the session's end -> where they are now, applied in order.
-    moved: []const []const [2][]const u8 = &.{},
-    /// Times of directories whose `times` step was not done.
-    times: []const Value = &.{},
-    /// Names of files with several names that an earlier rollback made
-    /// anew: a file of their own now.
-    copies: []const Value = &.{},
+    /// Every object of the log as the newest of them left it, by Obj.key.
+    recs: std.StringHashMapUnmanaged(Rec) = .empty,
+    /// The `final` lines, by identity.
+    finals: std.StringHashMapUnmanaged(Value) = .empty,
     /// The text (its `final` lines are read as a rollback's log).
     text: []const u8,
 
     pub fn parse(a: std.mem.Allocator, text: []const u8) !From {
         var f = From{ .cps = &.{}, .text = text };
-        var moved: std.ArrayList([]const [2][]const u8) = .empty;
-        var times: std.ArrayList(Value) = .empty;
-        var copies: std.ArrayList(Value) = .empty;
         var it = std.mem.splitScalar(u8, text, '\n');
         while (it.next()) |line| {
             if (line.len == 0) continue;
             const v = J.parse(a, line) catch return error.BadFrom;
             if (v.get("from")) |x| {
-                if (Value.int(v.get("v")) != 1 or !x.isArray()) return error.BadFrom;
+                if (Value.int(v.get("v")) != 2) return error.OtherFrom;
+                if (!x.isArray()) return error.BadFrom;
                 const cps = try a.alloc(u64, x.array.len);
                 for (x.array, cps) |y, *c| c.* = @intCast(@max(0, Value.int(y) orelse return error.BadFrom));
                 f.cps = cps;
-            } else if (Value.int(v.get("keep"))) |seq| {
-                try f.keep.put(a, @intCast(@max(0, seq)), v);
-            } else if (v.get("moved")) |x| {
-                if (!x.isArray()) return error.BadFrom;
-                const g = try a.alloc([2][]const u8, x.array.len);
-                for (x.array, g) |y, *z| {
-                    if (!y.isArray() or y.array.len != 2) return error.BadFrom;
-                    for (y.array, z) |q, *w| w.* = Value.str(q) orelse return error.BadFrom;
-                }
-                try moved.append(a, g);
-            } else if (v.get("times") != null) {
-                try times.append(a, v);
-            } else if (v.get("copy") != null) try copies.append(a, v);
+            } else if (Value.str(v.get("obj"))) |k| {
+                const l = v.get("names") orelse return error.BadFrom;
+                if (!l.isArray()) return error.BadFrom;
+                const names = try a.alloc([]const u8, l.array.len);
+                for (l.array, names) |y, *z| z.* = Value.str(y) orelse return error.BadFrom;
+                try f.recs.put(a, k, .{ .now = Value.str(v.get("now")), .names = names, .back = Value.boolean(v.get("back")), .times = Value.boolean(v.get("times")), .stray = Value.boolean(v.get("stray")) });
+            } else if (try idKey(a, v.get("id"))) |k| try f.finals.put(a, k, v);
         }
         if (f.cps.len == 0) return error.BadFrom;
-        f.moved = moved.items;
-        f.times = times.items;
-        f.copies = copies.items;
         return f;
     }
 
@@ -371,18 +362,7 @@ pub const From = struct {
         return f.cps[0] == 0 or seq > f.cps[0];
     }
 
-    /// Where the session's end name `p` is now.
-    pub fn nowName(f: *const From, a: std.mem.Allocator, p: []const u8) ![]const u8 {
-        var cur = p;
-        for (f.moved) |g| {
-            var best: ?[2][]const u8 = null;
-            for (g) |mv| if (std.mem.eql(u8, cur, mv[0]) or isBeneath(cur, mv[0])) {
-                if (best == null or mv[0].len > best.?[0].len) best = mv;
-            };
-            if (best) |b| cur = try std.mem.concat(a, u8, &.{ b[1], cur[b[0].len..] });
-        }
-        return cur;
-    }
+    pub const Rec = struct { now: ?[]const u8, names: []const []const u8, back: bool, times: bool, stray: bool };
 };
 
 /// Ops that act on an object of the filesystem.
@@ -391,38 +371,6 @@ pub fn onObject(op: Op) bool {
         .create, .mkdir, .symlink, .link, .write, .truncate, .chmod, .chown, .setxattr, .setattr, .utimes, .unlink, .rmdir, .rename => true,
         else => false,
     };
-}
-
-/// `v` with the fields of `with` instead of its own, less those in `drop`.
-fn withFields(a: std.mem.Allocator, v: Value, with: []const J.Field, drop: []const []const u8) !Value {
-    var out: std.ArrayList(J.Field) = .empty;
-    var it = J.Fields.of(v);
-    next: while (it.next()) |f| {
-        for (with) |w| if (std.mem.eql(u8, w.key, f.key)) continue :next;
-        for (drop) |d| if (std.mem.eql(u8, d, f.key)) continue :next;
-        try out.append(a, f);
-    }
-    try out.appendSlice(a, with);
-    return .{ .object = out.items };
-}
-
-/// Event `v` as the earlier rollbacks left it in effect (`line`: its
-/// `keep` line).
-fn keptEvent(a: std.mem.Allocator, v: Value, line: Value) !Value {
-    var with: std.ArrayList(J.Field) = .empty;
-    const part = Value.str(line.get("part")) orelse "";
-    if (std.mem.eql(u8, part, "replaced")) {
-        // The move was undone, what it replaced was not put back: a removal.
-        const tb = line.get("to_before") orelse v.get("to_before") orelse Value.null;
-        const dir = std.mem.eql(u8, Value.str(tb.get("kind")) orelse "", "dir");
-        try with.append(a, .{ .key = "op", .value = .{ .string = if (dir) "rmdir" else "unlink" } });
-        try with.append(a, .{ .key = "path", .value = line.get("to") orelse v.get("to") orelse .null });
-        try with.append(a, .{ .key = "before", .value = tb });
-        try with.append(a, .{ .key = "id", .value = v.get("to_id") orelse .null });
-        return withFields(a, v, with.items, &.{ "to", "to_before", "to_id", "to_prior", "parent_before", "to_parent_before" });
-    }
-    for ([_][]const u8{ "path", "to", "target", "before", "to_before" }) |k| if (line.get(k)) |x| try with.append(a, .{ .key = k, .value = x });
-    return withFields(a, v, with.items, if (std.mem.eql(u8, part, "mover")) &.{ "to_before", "to_id" } else &.{});
 }
 
 pub const Move = struct { from: []const u8, to: []const u8, exchange: bool, seq: u64, obj: u32 = 0 };
@@ -581,8 +529,12 @@ pub const Model = struct {
     /// Every checkpoint of the session, in order.
     checkpoints: std.ArrayList(Checkpoint) = .empty,
     range: Range = .{},
-    /// What earlier rollbacks left in effect (`range.from`).
+    /// What earlier rollbacks left (`range.from`): `names` are those now, after them.
     from: ?From = null,
+    /// The names at the session's end.
+    end_names: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Every name the whole log knows, now -> the object's key.
+    state: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// `--to`: files held open at a checkpoint that were open for writing
     /// since before the session (an inherited fd): not the session's to
     /// restore, as in a full rollback.
@@ -745,7 +697,7 @@ pub fn beforeLastMove(a: std.mem.Allocator, m: *const Model, path: []const u8) !
     return beforeMove(a, m.moves.items[j], path);
 }
 
-pub const LoadError = error{ BadFrom, OutOfMemory, NoRollbackData, UnknownRollbackData, BadMeta };
+pub const LoadError = error{ BadFrom, OtherFrom, OutOfMemory, NoRollbackData, UnknownRollbackData, BadMeta };
 
 /// Load and replay. The model reads the events where they are: they must
 /// outlive it (meta.json is copied).
@@ -768,10 +720,9 @@ pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const
     if (m.meta.get("supervisor")) |s| m.state_dir = Value.str(s.get("state_dir_canonical")) orelse "";
 
     if (range.from) |t| m.from = try From.parse(a, try a.dupe(u8, t));
-    var copies_in = m.from == null;
     const src = events_in;
     var evs: std.ArrayList(Ev) = .empty;
-    try evs.ensureTotalCapacityPrecise(a, std.mem.count(u8, src, "\n") + (if (m.from) |f| 2 * f.copies.len else 0));
+    try evs.ensureTotalCapacityPrecise(a, std.mem.count(u8, src, "\n"));
     var start: usize = 0;
     while (start < src.len) {
         const nl = std.mem.findScalar(u8, src[start..], '\n') orelse {
@@ -789,22 +740,10 @@ pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const
             m.bad_lines += 1;
             continue;
         };
-        if (m.from) |*f| if (f.after(ev.seq)) {
-            if (ev.op == .final) {
-                if (ev.path) |p| ev.path = try f.nowName(a, p);
-            } else if (onObject(ev.eff)) if (f.keep.get(ev.seq)) |l| {
-                ev = toEv(try keptEvent(a, v, l)) orelse ev;
-            };
-        };
-        if (!copies_in and m.from.?.after(ev.seq)) {
-            copies_in = true;
-            try addCopies(a, &m.from.?, &evs);
-        }
         if (ev.path) |p| ev.path = try m.once(p);
         if (ev.to) |p| ev.to = try m.once(p);
         try evs.append(a, ev);
     }
-    if (!copies_in) try addCopies(a, &m.from.?, &evs);
     m.events = evs.items;
     // The whole log says which calls failed and what is application data, not
     // what is left of it: the session's end answers for all its events.
@@ -813,31 +752,34 @@ pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const
     if (whole) |w| {
         var failed: std.AutoHashMapUnmanaged(u64, void) = .empty;
         for (w.events) |*e| if (e.failed) try failed.put(w.alloc(), e.seq, {});
-        for (m.events) |*e| e.failed = !e.copy and (failed.contains(e.seq) or e.op == .rename and m.from != null and m.from.?.after(e.seq) and !m.from.?.keep.contains(e.seq));
+        for (m.events) |*e| e.failed = failed.contains(e.seq);
     } else try failedMoves(m);
     try replay(m);
     if (whole) |w| {
         var by: std.StringHashMapUnmanaged(*const Obj) = .empty;
         for (w.objs.items) |*o| if (o.id) |k| try by.put(w.alloc(), k, o);
-        for (m.objs.items) |*o| if (by.get(o.id orelse continue)) |x| {
+        for (m.objs.items) |*o| if (by.get(o.log_id orelse o.id orelse continue)) |x| {
             o.made = x.origin == .created;
             o.data = try m.once(x.data orelse continue);
             o.wrote = x.wrote;
         };
         // And the names it had already at checkpoint N: no event after N need
-        // mention them (`ln s f`, checkpoint, `echo 5 > s; rm s`). After an
-        // earlier rollback not those the session gave after its checkpoint.
-        var gone: std.StringHashMapUnmanaged(void) = .empty;
-        if (m.from) |*f| for (w.events) |*e| if (e.eff == .link and !e.failed and f.after(e.seq))
-            try gone.put(w.alloc(), try w.move_index.unmoved(w.alloc(), w.moves.items, e.path orelse continue, e.seq, &.{}, 0), {});
+        // mention them (`ln s f`, checkpoint, `echo 5 > s; rm s`).
         var ids: std.StringHashMapUnmanaged(u32) = .empty;
-        for (m.objs.items, 0..) |*o, i| try ids.put(w.alloc(), o.id orelse continue, @intCast(i));
+        for (m.objs.items, 0..) |*o, i| try ids.put(w.alloc(), o.log_id orelse o.id orelse continue, @intCast(i));
         var it = w.names.iterator();
         while (it.next()) |kv| if (ids.get(w.obj(kv.value_ptr.*).id orelse continue)) |i| {
-            if (gone.contains(try w.move_index.unmoved(w.alloc(), w.moves.items, kv.key_ptr.*, std.math.maxInt(u64), &.{}, 0))) continue;
-            const p = if (m.from) |*f| try f.nowName(a, kv.key_ptr.*) else kv.key_ptr.*;
-            if (!m.names.contains(p)) try m.names.put(a, try m.once(p), i);
+            if (!m.names.contains(kv.key_ptr.*)) try m.names.put(a, try m.once(kv.key_ptr.*), i);
         };
+    }
+    m.end_names = m.names;
+    if (m.from) |*f| {
+        m.names = .empty;
+        try overlay(m, f);
+    } else {
+        const all = if (whole) |w| w else m;
+        var it = all.names.iterator();
+        while (it.next()) |kv| try m.state.put(a, try m.once(kv.key_ptr.*), try m.once(try all.obj(kv.value_ptr.*).key(a)));
     }
     // A session that touched no path has no final events: it ended
     // cleanly when meta.json has its end.
@@ -883,17 +825,31 @@ fn failedMoves(m: *Model) !void {
     }
 }
 
-/// A name an earlier rollback made anew, as two events: the session's
-/// file loses it, a new file takes it (`Replay.copied` decides whether).
-fn addCopies(a: std.mem.Allocator, f: *const From, evs: *std.ArrayList(Ev)) !void {
-    for (f.copies) |c| {
-        const seq: u64 = @intCast(@max(0, Value.int(c.get("seq")) orelse 0));
-        const step: u32 = @intCast(@max(0, Value.int(c.get("step")) orelse 0));
-        const p = Value.str(c.get("copy")) orelse continue;
-        const of = try a.dupe(J.Field, &.{ .{ .key = "id", .value = c.get("of") orelse .null }, .{ .key = "copy_id", .value = c.get("id") orelse .null }, .{ .key = "open", .value = c.get("open") orelse .null } });
-        try evs.append(a, .{ .seq = seq, .step = step, .op = .unlink, .eff = .unlink, .path = p, .to = null, .raw = .{ .object = of }, .copy = true });
-        try evs.append(a, .{ .seq = seq, .step = step, .op = .create, .eff = .create, .path = p, .to = null, .raw = .{ .object = of }, .copy = true });
+/// The names, files and states that the newest earlier rollback left.
+fn overlay(m: *Model, f: *const From) !void {
+    const a = m.alloc();
+    var r = Replay{ .m = m, .a = a };
+    for (m.objs.items, 0..) |*o, i| {
+        const rec = f.recs.get(try o.key(a)) orelse continue;
+        o.stray = rec.stray;
+        if (rec.now) |k| {
+            o.log_id = o.id;
+            o.id = k;
+        }
+        if (o.id) |k| try r.by_id.put(a, k, @intCast(i));
+        for (rec.names) |p| try m.names.put(a, p, @intCast(i));
+        // Where the session left it is where it is now: else the times of a directory
+        // that a rollback moved are not put back.
+        if (o.final_path) |was| {
+            o.final_path = if (rec.names.len > 0) rec.names[0] else null;
+            for (rec.names) |p| if (std.mem.eql(u8, p, was)) {
+                o.final_path = was;
+            };
+        }
     }
+    var it = f.recs.iterator();
+    while (it.next()) |kv| for (kv.value_ptr.names) |p| try m.state.put(a, p, kv.key_ptr.*);
+    try r.laterFinals(f.text, "?");
 }
 
 /// The checkpoints of a log, without a replay.
@@ -967,6 +923,10 @@ fn makesContainer(argv: []const []const u8) ?[]const u8 {
     return null;
 }
 
+pub fn byName(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.order(u8, x, y) == .lt;
+}
+
 const Replay = struct {
     m: *Model,
     a: std.mem.Allocator,
@@ -984,10 +944,6 @@ const Replay = struct {
     added_names: std.StringHashMapUnmanaged(u32) = .empty,
     /// The names `link` events made, as they were before the session's renames.
     linked: std.StringHashMapUnmanaged(*Ev) = .empty,
-    /// `copied`: the last answer.
-    copy_out: bool = false,
-    /// Objects whose `final` was found by identity (`from` only).
-    final_id: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Created objects by the seq of their create event (for `identity`).
     by_create: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// `external` events reported, not replayed: their `identity` events
@@ -1128,7 +1084,7 @@ const Replay = struct {
         };
         if (key) |k| try r.setId(i, k, dev);
         const o = r.m.obj(i);
-        if (o.origin != .pre or o.times != null) return;
+        if (o.origin != .pre or o.times != null or r.undone(e, i, true)) return;
         o.times = try r.m.own(pb);
         o.times_seq = e.seq;
         o.times_step = e.step;
@@ -1191,49 +1147,13 @@ const Replay = struct {
         }
     }
 
-    /// Whether `e` is in the range, and still in effect.
-    fn inRange(r: *Replay, e: *const Ev) bool {
-        if (!r.m.range.has(e.seq)) return false;
-        const f = if (r.m.from) |*x| x else return true;
-        if (e.copy) return r.copied(e);
-        return !f.after(e.seq) or !onObject(e.eff) or f.keep.contains(e.seq);
-    }
-
-    /// Whether the name a `copy` line gives is one the range knows its file
-    /// by another name for (else the name itself is that file, as the
-    /// rollback's `final` says).
-    fn copied(r: *Replay, e: *const Ev) bool {
-        const p = e.path.?;
-        if (e.op == .create) return r.copy_out;
-        r.copy_out = false;
-        const k = (idKey(r.a, e.raw.get("id")) catch null) orelse return false;
-        const o = r.by_id.get(k) orelse return false;
-        const c = (idKey(r.a, e.raw.get("copy_id")) catch null) orelse return false;
-        if (std.mem.eql(u8, c, k)) return false;
-        const other = Value.boolean(e.raw.get("open")) or blk: {
-            var it = r.m.names.iterator();
-            while (it.next()) |kv| if (kv.value_ptr.* == o and !std.mem.eql(u8, kv.key_ptr.*, p)) break :blk true;
-            break :blk false;
-        };
-        // The only name the range knows: this file is the object from now on.
-        if (!other) {
-            if (r.by_id.get(k) == o) _ = r.by_id.remove(k);
-            r.m.obj(o).id = c;
-            r.by_id.put(r.a, c, o) catch {};
-            return false;
-        }
-        r.copy_out = true;
-        return true;
-    }
-
-    /// The directories whose times an earlier rollback did not put back:
-    /// their times before the events it undid.
-    fn fromTimes(r: *Replay) !void {
-        const f = if (r.m.from) |*x| x else return;
-        for (f.times) |v| {
-            const e = Ev{ .seq = @intCast(@max(0, Value.int(v.get("seq")) orelse 0)), .step = @intCast(@max(0, Value.int(v.get("step")) orelse 0)), .op = .utimes, .eff = .utimes, .path = null, .to = null, .raw = v };
-            try r.parentTimes(&e, Value.str(v.get("path")) orelse continue, v.get("times").?);
-        }
+    /// An earlier rollback took this event's change of object `i` back (its content and
+    /// metadata, or `times`): not part of what this one is to undo.
+    fn undone(r: *Replay, e: *const Ev, i: u32, times: bool) bool {
+        const f = if (r.m.from) |*x| x else return false;
+        if (!f.after(e.seq)) return false;
+        const rec = f.recs.get(r.m.obj(i).key(r.a) catch return false) orelse return false;
+        return if (times) rec.times else rec.back;
     }
 
     fn event(r: *Replay, e: *Ev) !void {
@@ -1252,7 +1172,7 @@ const Replay = struct {
             if (try m.key(e.raw.get("id"))) |k| try r.inherited.put(r.a, k, {});
             if (e.path) |p| try r.inherited.put(r.a, p, {});
         }
-        const in = r.inRange(e);
+        const in = m.range.has(e.seq);
         if (e.eff == .sysctl or (e.op == .final and e.raw.get("key") != null)) return r.sysctlEvent(e, in);
         // Events outside the range: labels only (and `final`, `identity`
         // below, which belong to objects of any range).
@@ -1304,7 +1224,7 @@ const Replay = struct {
                 const i = r.by_create.get(of) orelse {
                     // A create outside the range: not this model's object.
                     if (r.outside.contains(of)) return;
-                    if (m.range.has(of) and (m.from == null or !m.from.?.after(of) or m.from.?.keep.contains(of))) try r.note(.anomaly, e, e.path, "identity event for an unknown create");
+                    if (m.range.has(of)) try r.note(.anomaly, e, e.path, "identity event for an unknown create");
                     return;
                 };
                 if (try m.key(e.raw.get("id"))) |k| {
@@ -1321,7 +1241,7 @@ const Replay = struct {
                 const st = e.raw.get("state") orelse Value.null;
                 const key = try m.key(e.raw.get("id"));
                 // Nothing there, or another object: that `link` failed.
-                if (m.from == null) if (r.linked.get(try r.unmoved(p))) |l| if (m.names.get(p) == l.obj and e.str("reason") == null)
+                if (r.linked.get(try r.unmoved(p))) |l| if (m.names.get(p) == l.obj and e.str("reason") == null)
                     if (if (key) |k| m.obj(l.obj.?).id != null and !std.mem.eql(u8, k, m.obj(l.obj.?).id.?) else st == .null) {
                         l.failed = true;
                         r.removeName(p);
@@ -1337,13 +1257,6 @@ const Replay = struct {
                 }
                 if (i) |x| {
                     const o = m.obj(x);
-                    // Two names of the session's end may be one now (from):
-                    // the state of the object itself counts.
-                    if (m.from != null) {
-                        if (key != null and o.id != null and std.mem.eql(u8, key.?, o.id.?)) {
-                            try r.final_id.put(r.a, x, {});
-                        } else if (r.final_id.contains(x)) return;
-                    }
                     if (st != .null) {
                         o.final = try m.own(st);
                         o.final_path = p;
@@ -1410,7 +1323,7 @@ const Replay = struct {
                 if (e.eff == .utimes and std.mem.eql(u8, o.kind, "dir")) {
                     // Only a directory's times changed: a `times` step puts
                     // them back (from its earliest record), not a restore.
-                    if (o.origin == .pre and o.times == null) if (e.before()) |b| {
+                    if (o.origin == .pre and o.times == null and !r.undone(e, i, true)) if (e.before()) |b| {
                         o.times = try m.own(b);
                         o.times_seq = e.seq;
                         o.times_step = e.step;
@@ -1418,7 +1331,7 @@ const Replay = struct {
                     r.markUncaptured(e, i);
                     return;
                 }
-                if (o.origin == .pre) o.touched = true;
+                if (o.origin == .pre and !r.undone(e, i, false)) o.touched = true;
                 if (e.eff == .write or e.eff == .truncate) o.written = true;
                 if (from_held) {
                     if (o.first_seq != e.seq) return; // saved earlier in the range
@@ -1428,9 +1341,7 @@ const Replay = struct {
             },
             .unlink, .rmdir => {
                 const i = try r.objAt(e, path, e.before(), "id");
-                // A copy at a name the session's own `ln` made: only the copy
-                // goes, no original comes back to that name.
-                e.obj = if (e.copy and if (r.linked.get(try r.unmoved(path))) |l| l.obj == i else false) null else i;
+                e.obj = i;
                 if (r.added_names.fetchRemove(path)) |kv| {
                     // Removed before the original was recorded: not in its nlink.
                     const o = m.obj(kv.value);
@@ -1520,6 +1431,7 @@ const Replay = struct {
                 i = m.names.get(p) orelse continue;
                 if (key) |k| {
                     const o = m.obj(i.?);
+                    if (o.id != null) continue; // (of an earlier rollback; the last one put it back anew)
                     o.id = k;
                     o.dev = dev;
                     try r.by_id.put(r.a, k, i.?);
@@ -1606,6 +1518,7 @@ const Replay = struct {
     }
 
     fn markUncaptured(r: *Replay, e: *const Ev, i: u32) void {
+        if (r.undone(e, i, false)) return;
         const o = r.m.obj(i);
         // Saved before (its original), only a later state was not.
         if (o.first_seq != e.seq) if (o.original) |b| if (Value.str(b.get("sha256")) != null) return;
@@ -1621,11 +1534,6 @@ const Replay = struct {
         };
         const i = try r.newObj(.{ .origin = .created, .first_seq = e.seq, .first_step = e.step, .kind = kind, .original_path = path });
         e.obj = i;
-        if (e.copy) {
-            const id = e.raw.get("copy_id").?;
-            if (try idKey(r.a, id)) |k| try r.setId(i, k, Value.str(id.get("dev")));
-            return r.putName(path, i);
-        }
         try r.by_create.put(r.a, e.seq, i);
         try r.putName(path, i);
     }
@@ -1666,12 +1574,7 @@ fn replay(m: *Model) !void {
         m.left = try Left.of(r.a, e);
         break;
     };
-    var times_in = m.from == null;
     for (m.events) |*e| {
-        if (!times_in and m.from.?.after(e.seq)) {
-            times_in = true;
-            try r.fromTimes();
-        }
         try r.event(e);
         if (e.obj) |o| for ([_]?[]const u8{ e.path, e.to }) |p| try r.mark(o, p orelse continue, e.eff == .write or e.eff == .truncate);
         if (m.left) |*l| if (l.since(e)) r.reached(e);
@@ -1686,8 +1589,6 @@ fn replay(m: *Model) !void {
     };
     var names = m.names.iterator();
     while (names.next()) |kv| try r.mark(kv.value_ptr.*, kv.key_ptr.*, false);
-    if (!times_in) try r.fromTimes();
-    if (m.from) |*f| try r.laterFinals(f.text, "?");
     // A crashed session has no `final`: its end values stay unknown.
 }
 

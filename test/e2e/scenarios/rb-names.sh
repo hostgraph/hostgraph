@@ -161,6 +161,8 @@ back|mkdir t e; mv d/k t/k; mv d e/d; mv t/k x; rmdir t
 back|mv o2 f @ ln -f f d/f; ln -f d/f o2; chmod 600 f; ln -f d/f o2
 back|ln o2 d/n @ echo 69 > o2; mv d/k o
 back|chmod 600 o; rm o @ mv o2 d/f
+back|echo 17 > o2; rm o2 @ rm o
+back|chmod 600 o @ rm o; echo 62 > o2
 back|mv a q; touch q/s/new; chattr +i q/s
 back|mv a q; mkdir q/s/m; echo z > q/s/m/z; chattr +i q/s/m
 again|mv o c; rm o2
@@ -183,8 +185,6 @@ every|mv d d2; cp s d2/sub/h
 every|mv d d2; mkdir -p d/sub; cp s d2/sub/h
 every|mkdir e; $HG_HELPER rename-exchange o2 x; mv o e/f
 name|echo 11 > o; rm o|o
-name|echo 17 > o2; rm o2 @ rm o|o2
-name|chmod 600 o @ rm o; echo 62 > o2|o
 EOC
 # A rollback that moved a directory writes where its files are then: an edit there,
 # after it, is kept by a rollback of that rollback.

@@ -813,7 +813,7 @@ conflict_() { V=conflict; WHY=$1; FC=$2; }
 
 # load N: step N's data as K P F O X Y G RF (s_N sets them as J*; other
 # steps' data is read the same way, through J*, right after s_J).
-load() { JLC=; s_$1; LC=$JLC; K=$JK P=$JP F=$JF O=$JO X=$JX Y=$JY G=$JG RF=$JRF NM=$JNM NAT=$JNA; }
+load() { JLC= JLN=; s_$1; LC=$JLC LKS=$JLN; K=$JK P=$JP F=$JF O=$JO X=$JX Y=$JY G=$JG RF=$JRF NM=$JNM NAT=$JNA; }
 
 # ann OBJ: JST JSA JIB of an object (a_O).
 ann() {
@@ -969,8 +969,22 @@ chk_restore() {
 	ready_
 }
 
+# have_src N: what step N makes its name from is there: the file itself at
+# another name (LKS), or the saved original (the binary's noSource).
+have_src() {
+	[ -n "$LKS" ] || return 0
+	ob "$O"
+	[ -z "$OSHA" ] || return 0
+	look "$LKS" "$1" || return 1
+	holds "$O" && return 0
+	if blocked_by "$1" "$LKS"; then depends_on "$BLK"; return 1; fi
+	conflict_ "not found at $LKS (moved or replaced after the session)" 0
+	return 1
+}
+
 chk_recreate() {
 	look "$P" "$1" || return 0
+	[ -n "$LKS" ] && holds "$O" && { done_ ""; return 0; }
 	if [ "$L" != absent ]; then
 		orig_differs "$O" || { done_ ""; return 0; }
 		look "$P" "$1" || return 0
@@ -979,13 +993,15 @@ chk_recreate() {
 		return 0
 	fi
 	need_parent "$1" "$P" || return 0
+	have_src "$1" || return 0
 	ready_
 }
 
 chk_replace() {
 	look "$P" "$1" || return 0
+	[ -n "$LKS" ] && holds "$O" && { done_ ""; return 0; }
 	if holds "$X"; then
-		if final_differs "$X"; then conflict_ "$(changed_after "$WHY")" 1; else ready_; fi
+		if final_differs "$X"; then conflict_ "$(changed_after "$WHY")" 1; elif have_src "$1"; then ready_; fi
 		return 0
 	fi
 	if [ "$L" != absent ]; then
@@ -2233,7 +2249,7 @@ link_notes() {
 		done
 		[ -n "$_lr_sep" ] || [ "$_lr_nl" -lt "$OPN" ] || continue
 		if [ -n "$_lr_c" ] && [ "$OPN" -gt "$_lr_all" ] && [ "$OPN" -gt "$_lr_c" ]; then
-			bad "$_lr_p0" "changed in the session and had another name, which the log never mentions: that name may still hold the change"
+			stray "$_lr_p0"
 		fi
 		_lr_l="  $_lr_names: $OPN names before the session, $_lr_nl now"
 		[ -z "$_lr_sep" ] || _lr_l="$_lr_l; separate copies (a hard link could not be made): $_lr_sep"
@@ -2538,29 +2554,33 @@ syncp() {
 rm_temp() { [ -d "$1" ] && [ ! -L "$1" ] && rmdir -- "$1" 2>/dev/null || rm -f -- "$1" 2>/dev/null; }
 
 # put_orig N PATH OBJ OVER: OBJ's original, written next to PATH under a
-# temp name and renamed into place (over what is there when OVER is 1).
-# put_orig N PATH OBJ OVER: OBJ's original, written next to PATH under a
 # temp name, staged (returns 3): the batch renames it into place (over
 # what is there when OVER is 1).
 put_orig() {
 	mut
 	LSRC= LSIB=
-	[ "$K" = restore ] || link_src "$2" "$3" "$1"
+	# The file itself, still at another name (the plan says which); else a name the log
+	# never mentions, or one put back before.
+	if [ "$K" != restore ] && [ -n "$LKS" ] && nosym "$LKS" && st "$LKS"; then
+		L=live LP=$LKS
+		holds "$3" && LSID=$(stat -c %d:%i -- "$LKS" 2>/dev/null) && LSRC=$LKS LSIB=1
+	fi
+	[ "$K" = restore ] || [ -n "$LSRC" ] || link_src "$2" "$3" "$1"
 	[ "$K" = restore ] || [ -n "$LSRC" ] || sib_src "$1" "$2" "$3"
 	ob "$3"
 	if [ "$OK" = file ] && [ -z "$LSRC" ]; then blob "$OSHA" || return; fi
 	dirof "$2"
 	_po_d=$DIR
 	keep_dir "$_po_d"
-	_po_t=$_po_d/.hostgraph-rb-$1-sh$$
+	_po_t=$_po_d/.hostgraph-rb-$1-sh$$ _po_l=
 	ob "$3"
 	case $OK in
 	file)
 		if [ -n "$LSRC" ] && [ -z "$LSIB" ] && ln -- "$LSRC" "$_po_t" 2>/dev/null && st "$_po_t" && orig_id "$3"; then
-			:
+			_po_l=1
 		elif [ -n "$LSIB" ] && ln -- "$LSRC" "$_po_t" 2>/dev/null &&
 			[ "$(stat -c %d:%i -- "$_po_t" 2>/dev/null)" = "$LSID" ]; then
-			:
+			_po_l=1
 		else
 			[ -z "$LSRC" ] || { rm -f -- "$_po_t"; blob "$OSHA" || return; }
 			(set -C && cat -- "$BLOB" > "$_po_t") 2>/dev/null
@@ -2582,7 +2602,8 @@ put_orig() {
 # that had other names and no immutable or append-only flag. Their put
 # is then a hard link of that name, not a copy, so the names stay one
 # inode (the binary's linkSource). Every candidate is the same inode,
-# so which one does not matter.
+# so which one does not matter. The plan's own links (LKS) do not need it: it
+# finds a name that the log never mentions.
 link_src() {
 	LSRC=
 	ob "$2"
@@ -2640,7 +2661,8 @@ link_scan() {
 # one inode again (the binary's siblingSource). The candidates (JSB) are
 # decided when this script was written: earlier steps at other
 # pre-session names of a file that had several and no immutable or
-# append-only flag (link refuses those).
+# append-only flag (link refuses those). The plan says it too (LKS): this helps
+# when somebody replaced that source since, and for a kept .deb's files.
 sib_src() {
 	LSRC= LSIB= LSID=
 	s_$1
@@ -2667,14 +2689,14 @@ sib_src() {
 finish_one() {
 	q_load "$1"
 	CLEARED=0
-	apply_meta "$_q_t" "$_q_o" 0 "$_q_p" || return 1
+	[ -n "$_q_l" ] || apply_meta "$_q_t" "$_q_o" 0 "$_q_p" || return 1
 	ob "$_q_o"
-	if [ "$OK" = file ]; then syncp "$_q_t" || { ACT_ERR="sync $_q_t: failed"; return 1; }; fi
+	if [ "$OK$_q_l" = file ]; then syncp "$_q_t" || { ACT_ERR="sync $_q_t: failed"; return 1; }; fi
 	[ "$_q_v" = 1 ] && clear_ia "$_q_p"
 	eval "QC_$1=\$CLEARED"
 	q_rename || return 1
 	ob "$_q_o"
-	if [ "$OK" != dir ]; then set_flags "$_q_p" "$_q_o" || return 1; fi # directories: at the end
+	if [ "$OK" != dir ] && [ -z "$_q_l" ]; then set_flags "$_q_p" "$_q_o" || return 1; fi # directories: at the end
 	learn "$_q_p" "$_q_o"
 }
 
@@ -2939,16 +2961,19 @@ QN=0 QB=0 BATCH_MAX=64 KLAST=
 # object, QX the object it displaces, QV over, QT temp, QW verdict, QY
 # why). V and _m_y are the step's, from main.
 stage() {
-	eval "QS_$QN=\$1 QP_$QN=\$2 QO_$QN=\$3 QV_$QN=\$4 QT_$QN=\$5 QX_$QN=\$X QW_$QN=\$V QY_$QN=\$_m_y QC_$QN=0"
+	eval "QS_$QN=\$1 QP_$QN=\$2 QO_$QN=\$3 QV_$QN=\$4 QT_$QN=\$5 QX_$QN=\$X QW_$QN=\$V QY_$QN=\$_m_y QL_$QN=\$_po_l QC_$QN=0"
 	QN=$((QN + 1))
 	[ "$QN" -lt "$BATCH_MAX" ] || flush
 }
 
-# q_load I: entry I as _q_s _q_p _q_o _q_v _q_t.
-q_load() { eval "_q_s=\$QS_$1 _q_p=\$QP_$1 _q_o=\$QO_$1 _q_v=\$QV_$1 _q_t=\$QT_$1"; }
+# q_load I: entry I as _q_s _q_p _q_o _q_v _q_t, _q_l (1: its temp is a link, the file
+# itself: nothing is written through it, content, mode, owner, times, xattrs and flags
+# are for the file's own steps).
+q_load() { eval "_q_s=\$QS_$1 _q_p=\$QP_$1 _q_o=\$QO_$1 _q_v=\$QV_$1 _q_t=\$QT_$1 _q_l=\$QL_$1"; }
 
-# batch_related: the step loaded (P F O X Y) is on a path at, above or
-# beneath a staged one's, or on one of the objects.
+# batch_related: the step loaded (P F LKS O X Y) is on a path at, above or
+# beneath a staged one's, or on one of the objects (LKS: a link is not made in the
+# batch that moves its source's directory).
 batch_related() {
 	_br=0
 	while [ "$_br" -lt "$QN" ]; do
@@ -2956,6 +2981,7 @@ batch_related() {
 		_br=$((_br + 1))
 		related "$_br_p" "$P" && return 0
 		[ -n "$F" ] && related "$_br_p" "$F" && return 0
+		[ -n "$LKS" ] && related "$_br_p" "$LKS" && return 0
 		for _br_j in $O $X $Y; do
 			[ "$_br_j" = "$_br_o" ] || [ "$_br_j" = "$_br_x" ] && return 0
 		done
@@ -2964,11 +2990,12 @@ batch_related() {
 }
 
 # held: the step loaded is related to one that failed or waits (HP: their paths, HO: their
-# objects). A directory's own mode, owner and xattrs: not by what is in it.
+# objects), by a link's source too. A directory's own mode, owner and xattrs: not by
+# what is in it.
 held() {
 	for _h_p in $O $X $Y; do in_list "$_h_p" "$HO" && return 0; done
 	ob "$O"
-	for _h_p in "$P" ${F:+"$F"}; do
+	for _h_p in "$P" ${F:+"$F"} ${LKS:+"$LKS"}; do
 		[ "$K$OK" = restoredir ] || case $HP in *"$NL${_h_p%/}/"*) return 0 ;; esac
 		while [ -n "$_h_p" ]; do
 			case $HP in *"$NL$_h_p$NL"*) return 0 ;; esac
@@ -3103,6 +3130,11 @@ flush_grouped() {
 	_fg=0
 	while [ "$_fg" -lt "$QB" ]; do
 		q_load "$_fg"
+		if [ -n "$_q_l" ]; then
+			eval "QU_$_fg= QM_$_fg= QTB_$_fg= QTA_$_fg= QTM_$_fg= QF_$_fg="
+			_fg=$((_fg + 1))
+			continue
+		fi
 		ob "$_q_o"
 		_fg_m=
 		if [ "$OK" != symlink ] && [ -n "$OMODE" ]; then octal "$OMODE"; _fg_m=$OCT; fi
@@ -3176,7 +3208,7 @@ q_xattrs() {
 		q_load "$_qx"
 		_qx=$((_qx + 1))
 		ob "$_q_o"
-		[ "$OXAR" = 1 ] || continue
+		[ "$OXAR$_q_l" = 1 ] || continue
 		if [ $HAVE_XA = 0 ]; then
 			[ -n "$OXA" ] && not_restored "$_q_p" "extended attributes: no setfattr"
 			continue
@@ -3194,7 +3226,7 @@ q_xattrs() {
 		q_load "$_qx"
 		_qx=$((_qx + 1))
 		ob "$_q_o"
-		[ "$OXAR" = 1 ] || continue
+		[ "$OXAR$_q_l" = 1 ] || continue
 		case $_q_t in *[!\ -~]* | *\\*) continue ;; esac
 		# What the temp has (its block, if any).
 		_qx_b=
@@ -3237,7 +3269,7 @@ q_flags() {
 			q_load "$_qf"
 			_qf=$((_qf + 1))
 			ob "$_q_o"
-			[ "$OK" = file ] && set_flags "$_q_p" "$_q_o"
+			[ "$OK$_q_l" = file ] && set_flags "$_q_p" "$_q_o"
 		done
 		return 0
 	}
@@ -3247,7 +3279,7 @@ q_flags() {
 		q_load "$_qf"
 		eval "QG_$_qf= QJ_$_qf="
 		ob "$_q_o"
-		if [ "$OK" = file ] && { [ "$OFLR" = 1 ] || [ -n "$OPROJ" ]; }; then
+		if [ "$OK$_q_l" = file ] && { [ "$OFLR" = 1 ] || [ -n "$OPROJ" ]; }; then
 			case $_q_t in *"$NL"*) return 1 ;; esac
 			set -- "$@" "$_q_t"
 			_qf_o="$_qf_o $_qf"
@@ -3891,7 +3923,12 @@ verify() {
 		if holds "$_vf_o"; then bad "$_vf_p" "still there"; else VER=$((VER + 1)); fi
 	done
 	link_notes
+	strays
 }
+
+# strays: those that an earlier rollback of the session found (from.jsonl), also where this
+# plan has no step for the file: part of the state it left, so no 0 after its 4.
+stray() { bad "$1" "changed in the session and had another name, which the log never mentions: that name may still hold the change"; }
 
 # verify_objs OBJ...: each object is at its start path (and, if a step
 # restored it, equals its original).

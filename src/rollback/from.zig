@@ -1,32 +1,22 @@
-//! What an earlier rollback R of the session (to checkpoint N) left in
-//! effect (docs/rollback.md -> Chains): R's plan, checked against the
-//! host, says which of its steps are done. The session's events after N
-//! whose step is done are gone; the others stay, their paths as R's done
-//! moves made them. The result is the text of `from.jsonl`, which a
-//! rollback writes into its transaction before its marker, and
-//! model.loadRange reads:
+//! Where a rollback R of the session (to checkpoint N) left every object the
+//! session's log knows (docs/rollback.md -> Chains): R's plan, checked against the
+//! host, says which of its steps are done, and these are applied to the names there
+//! were before R. The result is the text of `from.jsonl`, which a rollback writes into
+//! its transaction before its marker, and model.loadRange reads:
 //!
-//!   {"v":1,"from":[N,...],"of":RID}      the checkpoints (seq) earlier
-//!                                        rollbacks went back to, R's first
-//!   {"moved":[[NAME,NOW],...]}           names at the session's end
-//!   {"times":{...},"path":P,"seq":,"step":}  a directory whose times R
-//!                                        did not put back: those before
-//!   {"keep":SEQ,...}                     an event in effect, with the
-//!                                        fields that differ; "part":
-//!                                        "replaced" (a rename's move is
-//!                                        undone, what it replaced is not
-//!                                        back), "mover" (it replaced an
-//!                                        object of the session, gone)
-//!   {"copy":P,"of":ID,"id":ID,"seq":,"step":}  a name of a file with
-//!                                        several, made anew by R: a file
-//!                                        of its own (id) now
-//!   {"op":"final","rb":RID,...}          an object as R left it
+//!   {"v":2,"from":[N,...],"of":RID}   the checkpoints (seq) earlier rollbacks went
+//!                                     back to, R's first
+//!   {"obj":KEY,"now":ID,"names":[..],"back":B,"times":B}   an object of the log: the
+//!                                     file it is now, its names now, and whether its
+//!                                     content, a directory's times, are those at N
+//!                                     ("stray":true: see exec.Run.strays)
+//!   {"op":"final","rb":RID,...}       an object as a rollback left it
+//!
+//! It is a state: what cannot be said as one of an object does not belong here.
 
 const std = @import("std");
 const model = @import("model.zig");
-const planmod = @import("plan.zig");
 const exec = @import("exec.zig");
-const event = @import("../events/event.zig");
 const json = @import("../events/json.zig");
 const J = @import("../view/jsonread.zig");
 const Value = J.Value;
@@ -43,32 +33,132 @@ pub const Result = struct {
 /// `finals`: the state R left, by path (R's log; for a rollback finished by
 /// rollback.sh, exec.Run.endState).
 pub fn reduce(a: std.mem.Allocator, r: *exec.Run, n: u64, rid: []const u8, finals: []const u8) Error!Result {
-    var x = Reducer{ .a = a, .r = r, .m = r.m, .n = n };
-    try x.steps();
-    return x.write(rid, finals);
+    const m = r.m;
+    const objs = m.objs.items;
+    var by_key = std.StringHashMap(u32).init(a);
+    for (objs, 0..) |*o, i| try by_key.put(try o.key(a), @intCast(i));
+    var x = Reducer{ .a = a, .r = r, .names = try m.state.clone(a) };
+    var undone: usize = 0;
+    // Per object: a step for its content; one that is not done, or the plan left it;
+    // its directory times are not back; R made the file it is now.
+    const content = try flags(a, objs.len);
+    const open = try flags(a, objs.len);
+    const times_open = try flags(a, objs.len);
+    const made = try flags(a, objs.len);
+    const linked = try flags(a, objs.len);
+    steps: for (r.p.steps, 0..) |s, i| {
+        const done = x.isDone(i);
+        if (!done) undone += 1;
+        if (done) try x.apply(s);
+        switch (s.kind) {
+            .restore, .recreate, .replace, .keep, .flag, .unflag => {
+                if (!done) open[s.obj] = true;
+                // A link says nothing of what is in the file: no content put back, and the
+                // `final` at its name is not R's work. Else an edit that R left alone is
+                // taken for R's own content by the next rollback, and overwritten.
+                if (s.link != null) {
+                    linked[s.obj] = linked[s.obj] or done;
+                    continue :steps;
+                }
+                content[s.obj] = true;
+                if (done and s.kind != .flag and s.kind != .unflag) made[s.obj] = true;
+            },
+            .times => if (!done) {
+                times_open[s.obj] = true;
+            },
+            else => {},
+        }
+    }
+    var left = std.StringHashMap(void).init(a);
+    for (r.p.left) |l| {
+        try left.put(l.path, {});
+        if (l.obj orelse if (m.state.get(l.path)) |k| by_key.get(k) else null) |o| open[o] = true;
+    }
+    for (objs, open) |o, *y| y.* = y.* or left.contains(o.original_path);
+
+    var out: std.ArrayList(u8) = .empty;
+    var w = json.W{ .buf = &out, .gpa = a };
+    try w.beginObject();
+    try w.fieldInt("v", 2);
+    try w.key("from");
+    try w.beginArray();
+    try w.int(n);
+    if (m.from) |f| for (f.cps) |c| if (c != n) try w.int(c);
+    try w.endArray();
+    try w.fieldStr("of", rid);
+    try w.endObject();
+    try out.append(a, '\n');
+
+    // As R left them, never as they are there now: that can be somebody's change since.
+    const now = try a.alloc(?[]const u8, objs.len);
+    for (now, objs) |*k, o| k.* = o.id;
+    const said = try flags(a, objs.len);
+    var outside = std.StringHashMap(void).init(a);
+    var it = std.mem.splitScalar(u8, finals, '\n');
+    while (it.next()) |line| {
+        if (std.mem.indexOf(u8, line, "\"op\":\"final\"") == null) continue;
+        const v = J.parse(a, line) catch continue;
+        const st = v.get("state") orelse continue;
+        const p = Value.str(v.get("path")) orelse continue;
+        const key = x.names.get(p) orelse continue;
+        const id = (model.idKey(a, v.get("id")) catch null) orelse continue;
+        const o = by_key.get(key) orelse {
+            // Not in R's range: a directory it only put a file back in. That changed its
+            // times, which the next rollback would take for somebody's change.
+            try outside.put(key, {});
+            try finalLine(a, &out, rid, p, id, st);
+            continue;
+        };
+        const dir = std.mem.eql(u8, objs[o].kind, "dir");
+        // No link could be made: the file is a copy of the original.
+        if (linked[o] and !made[o] and (objs[o].id == null or !std.mem.eql(u8, id, objs[o].id.?))) {
+            made[o] = true;
+            content[o] = true;
+        }
+        if (made[o] or dir) now[o] = id;
+        if (if (dir) times_open[o] else !made[o] or open[o]) continue;
+        said[o] = true;
+        try finalLine(a, &out, rid, p, id, st);
+    }
+    var of = std.StringHashMap(std.ArrayList([]const u8)).init(a);
+    var ni = x.names.iterator();
+    while (ni.next()) |kv| {
+        const g = try of.getOrPut(kv.value_ptr.*);
+        if (!g.found_existing) g.value_ptr.* = .empty;
+        try g.value_ptr.append(a, kv.key_ptr.*);
+    }
+    const stray = try flags(a, objs.len);
+    for (try r.strays()) |s| stray[s.obj] = true;
+    for (objs, now, 0..) |*o, id, i| {
+        const names = of.get(try o.key(a)) orelse std.ArrayList([]const u8).empty;
+        // What rollbacks before R left stays true where R did nothing.
+        if (!said[i] and names.items.len > 0) if (o.final_of) |rb| if (o.final) |st| if (id) |k| try finalLine(a, &out, rb, names.items[0], k, st);
+        _ = of.remove(try o.key(a));
+        try recLine(a, &out, try o.key(a), id, names.items, !open[i] and (content[i] or !o.touched), !times_open[i], stray[i]);
+    }
+    // Objects that only events before N touched, of any earlier state.
+    var oi = of.iterator();
+    while (oi.next()) |kv| {
+        const rec: ?model.From.Rec = if (m.from) |*f| f.recs.get(kv.key_ptr.*) else null;
+        const id = (if (rec) |c| c.now else null) orelse kv.key_ptr.*;
+        if (!outside.contains(kv.key_ptr.*)) if (m.from) |*f| if (f.finals.get(id)) |v|
+            try finalLine(a, &out, Value.str(v.get("rb")) orelse "?", kv.value_ptr.items[0], id, v.get("state") orelse .null);
+        try recLine(a, &out, kv.key_ptr.*, if (rec) |c| c.now else null, kv.value_ptr.items, if (rec) |c| c.back else false, if (rec) |c| c.times else false, if (rec) |c| c.stray else false);
+    }
+    return .{ .text = out.items, .undone = undone };
+}
+
+fn flags(a: std.mem.Allocator, n: usize) ![]bool {
+    const f = try a.alloc(bool, n);
+    @memset(f, false);
+    return f;
 }
 
 const Reducer = struct {
     a: std.mem.Allocator,
     r: *exec.Run,
-    m: *model.Model,
-    n: u64,
-    /// Steps that undo one event for one object, by both: done?
-    by: std.AutoHashMapUnmanaged(u32, bool) = .empty,
-    /// Per object: it has a step that restores its content, a step that
-    /// removes it; one of them is not done; the plan left it.
-    content: []bool = &.{},
-    content_open: []bool = &.{},
-    gone: []bool = &.{},
-    gone_open: []bool = &.{},
-    left: []bool = &.{},
-    named: []bool = &.{},
-    before_said: []bool = &.{},
-    left_path: std.StringHashMapUnmanaged(void) = .empty,
-    /// Name after the session's events so far -> name now, by subtree.
-    tr: std.StringHashMapUnmanaged([]const u8) = .empty,
-    undone: usize = 0,
-    main: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
+    /// Name -> object (Obj.key), as the steps so far left them.
+    names: std.StringHashMapUnmanaged([]const u8),
 
     fn isDone(x: *Reducer, i: usize) bool {
         const s = x.r.p.steps[i];
@@ -84,418 +174,63 @@ const Reducer = struct {
         };
     }
 
-    fn flags(x: *Reducer) ![]bool {
-        const f = try x.a.alloc(bool, x.m.objs.items.len);
-        @memset(f, false);
-        return f;
-    }
-
-    fn put(x: *Reducer, o: u32, done: bool) !void {
-        const g = try x.by.getOrPut(x.a, o);
-        g.value_ptr.* = if (g.found_existing) g.value_ptr.* and done else done;
-    }
-
-    fn steps(x: *Reducer) !void {
-        inline for (.{ "content", "content_open", "gone", "gone_open", "left", "named", "before_said" }) |f| @field(x, f) = try x.flags();
-        for (x.r.p.steps, 0..) |s, i| {
-            const done = x.isDone(i);
-            if (!done) x.undone += 1;
-            switch (s.kind) {
-                .restore, .recreate, .replace => {
-                    x.content[s.obj] = true;
-                    if (!done) x.content_open[s.obj] = true;
-                    if (s.kind != .restore) try x.put(s.obj, done);
-                },
-                .keep => {
-                    x.content[s.obj] = true;
-                    x.content_open[s.obj] = true;
-                },
-                .flag, .unflag => if (!done) {
-                    x.content_open[s.obj] = true;
-                },
-                .move, .exchange => {
-                    try x.put(s.obj, done);
-                    if (s.other) |o| try x.put(o, done);
-                },
-                .remove => {
-                    x.gone[s.obj] = true;
-                    if (!done) x.gone_open[s.obj] = true;
-                },
-                .unlink => if (x.m.obj(s.obj).origin == .created) {
-                    x.gone[s.obj] = true;
-                    if (!done) x.gone_open[s.obj] = true;
-                } else try x.put(s.obj, done),
-                .times => {},
-            }
-            if (s.displaces) |d| {
-                x.gone[d] = true;
-                if (!done) x.gone_open[d] = true;
-            }
-        }
-        for (x.r.p.left) |l| {
-            try x.left_path.put(x.a, l.path, {});
-            if (l.obj) |o| x.left[o] = true;
-        }
-        var it = x.m.names.iterator();
-        while (it.next()) |kv| {
-            x.named[kv.value_ptr.*] = true;
-            if (x.left_path.contains(kv.key_ptr.*)) x.left[kv.value_ptr.*] = true;
-        }
-        for (x.m.objs.items, 0..) |o, i| if (x.left_path.contains(o.original_path)) {
-            x.left[i] = true;
-        };
-    }
-
-    /// A created object is still there (or was left): its events stay.
-    fn stays(x: *Reducer, o: u32) bool {
-        if (x.left[o] or x.gone_open[o]) return true;
-        return x.named[o] and !x.gone[o];
-    }
-
-    /// The content and metadata of pre-session object `o` are not back.
-    fn changed(x: *Reducer, o: u32) bool {
-        return x.left[o] or x.content_open[o] or !x.content[o];
-    }
-
-    /// Not every name of pre-session object `o` is back.
-    fn open(x: *Reducer, o: u32) bool {
-        return !(x.by.get(o) orelse true) or !x.r.p.settled[o];
-    }
-
-    const Part = enum { none, all, mover, replaced };
-
-    fn keep(x: *Reducer, e: *const model.Ev) Part {
-        const o = e.obj orelse return .none;
-        const pre = x.m.obj(o).origin == .pre;
-        const all: Part = .all;
-        if (e.op == .uncaptured or e.op == .held) return if (if (pre) x.changed(o) else x.stays(o)) all else .none;
-        switch (e.eff) {
-            .create, .mkdir, .symlink => return if (x.stays(o)) all else .none,
-            .link, .unlink, .rmdir => return if (if (pre) x.open(o) else x.stays(o)) all else .none,
-            .utimes, .write, .truncate, .chmod, .chown, .setxattr, .setattr => {
-                if (!pre) return if (x.stays(o)) all else .none;
-                // A directory's times alone: `times` lines.
-                if (e.eff == .utimes and std.mem.eql(u8, x.m.obj(o).kind, "dir")) return .none;
-                return if (x.changed(o)) all else .none;
+    fn apply(x: *Reducer, s: @import("plan.zig").Step) !void {
+        const m = x.r.m;
+        switch (s.kind) {
+            .recreate, .replace => try x.names.put(x.a, s.path, try m.obj(s.obj).key(x.a)),
+            .move => if (std.mem.eql(u8, m.obj(s.obj).kind, "dir")) try x.move(s.from.?, s.path) else {
+                // One name: no look at all the others.
+                if (x.names.fetchRemove(s.from.?)) |kv| try x.names.put(x.a, s.path, kv.value);
             },
-            .rename => {
-                if (Value.boolean(e.raw.get("exchange"))) return if (x.open(o)) all else .none;
-                const mover = if (pre) x.open(o) else x.stays(o);
-                const t = e.to_obj orelse return if (mover) all else .none;
-                // It replaced an object the session made: gone either way.
-                if (x.m.obj(t).origin == .created) return if (mover) .mover else .none;
-                const over = x.open(t);
-                if (mover and over) return all;
-                return if (over) .replaced else .none;
+            .exchange => {
+                try x.move(s.path, "\x00");
+                try x.move(s.from.?, s.path);
+                try x.move("\x00", s.from.?);
             },
-            else => return .none,
-        }
-    }
-
-    // --- names ---
-
-    fn now(x: *Reducer, p: []const u8) ![]const u8 {
-        var d = p;
-        while (true) {
-            if (x.tr.get(d)) |t| return std.mem.concat(x.a, u8, &.{ t, p[d.len..] });
-            d = std.fs.path.dirname(d) orelse return p;
-        }
-    }
-
-    /// Where a new name `p` goes: its directory's place now.
-    fn place(x: *Reducer, p: []const u8) ![]const u8 {
-        const d = std.fs.path.dirname(p) orelse return p;
-        const t = try x.now(d);
-        if (t.ptr == d.ptr or std.mem.eql(u8, t, d)) return p;
-        return std.fs.path.join(x.a, &.{ t, std.fs.path.basename(p) });
-    }
-
-    fn clear(x: *Reducer, p: []const u8) !void {
-        if (x.tr.count() == 0) return;
-        var l: std.ArrayList([]const u8) = .empty;
-        var it = x.tr.keyIterator();
-        while (it.next()) |k| if (std.mem.eql(u8, k.*, p) or model.isBeneath(k.*, p)) try l.append(x.a, k.*);
-        for (l.items) |k| _ = x.tr.remove(k);
-    }
-
-    const Pair = struct { k: []const u8, v: []const u8 };
-
-    /// Take the entries at and beneath `from` out, as seen from `to`.
-    fn take(x: *Reducer, from: []const u8, to: []const u8) ![]Pair {
-        var l: std.ArrayList(Pair) = .empty;
-        var it = x.tr.iterator();
-        while (it.next()) |kv| if (model.isBeneath(kv.key_ptr.*, from))
-            try l.append(x.a, .{ .k = try std.mem.concat(x.a, u8, &.{ to, kv.key_ptr.*[from.len..] }), .v = kv.value_ptr.* });
-        try x.clear(from);
-        return l.items;
-    }
-
-    fn set(x: *Reducer, k: []const u8, v: []const u8) !void {
-        if (std.mem.eql(u8, try x.now(k), v)) return;
-        try x.tr.put(x.a, k, v);
-    }
-
-    /// The session renamed `from` to `to`; `real`: so it is now, too (the
-    /// event stays), else the tree is still (again) at its old place.
-    fn renamed(x: *Reducer, from: []const u8, to: []const u8, real: bool) !void {
-        const old = try x.now(from);
-        const inner = try x.take(from, to);
-        try x.clear(to);
-        const new = if (real) try x.place(to) else old;
-        try x.set(to, new);
-        for (inner) |p| {
-            const v = if (real and model.isBeneath(p.v, old)) try std.mem.concat(x.a, u8, &.{ new, p.v[old.len..] }) else p.v;
-            try x.set(p.k, v);
-        }
-    }
-
-    fn follow(x: *Reducer, e: *const model.Ev, part: Part) !void {
-        const p = e.path orelse return;
-        if (e.op == .uncaptured or e.op == .held) return;
-        switch (e.eff) {
-            .create, .mkdir, .symlink, .unlink, .rmdir, .link => try x.clear(p),
-            .rename => {
-                const to = e.to orelse return;
-                const real = part == .all or part == .mover;
-                if (!Value.boolean(e.raw.get("exchange"))) return x.renamed(p, to, real);
-                const np = try x.now(p);
-                const nt = try x.now(to);
-                const ip = try x.take(p, to);
-                const it = try x.take(to, p);
-                // Swapped now too: each name keeps its place (`take` has
-                // removed it).
-                try x.set(p, if (real) np else nt);
-                try x.set(to, if (real) nt else np);
-                for ([_][]Pair{ ip, it }, [_][]const u8{ np, nt }, [_][]const u8{ nt, np }) |l, o, w| for (l) |q|
-                    try x.set(q.k, if (real and model.isBeneath(q.v, o)) try std.mem.concat(x.a, u8, &.{ w, q.v[o.len..] }) else q.v);
-            },
+            .remove, .unlink => _ = x.names.remove(s.path),
             else => {},
         }
     }
 
-    // --- text ---
-
-    fn write(x: *Reducer, rid: []const u8, finals: []const u8) Error!Result {
-        const a = x.a;
-        const m = x.m;
-        var out: std.ArrayList(u8) = .empty;
-        var body: std.ArrayList(u8) = .empty;
-        var w = json.W{ .buf = &out, .gpa = a };
-        try w.beginObject();
-        try w.fieldInt("v", 1);
-        try w.key("from");
-        try w.beginArray();
-        try w.int(x.n);
-        if (m.from) |f| for (f.cps) |c| if (c != x.n) try w.int(c);
-        try w.endArray();
-        try w.fieldStr("of", rid);
-        try w.endObject();
-        try out.append(a, '\n');
-
-        for (m.events) |*e| {
-            if ((x.n != 0 and e.seq <= x.n) or !model.onObject(e.eff) or e.obj == null) continue;
-            const part = x.keep(e);
-            if (part != .none) try x.keepLine(&body, e, part);
-            try x.follow(e, part);
-        }
-        if (m.from) |f| for (f.moved) |g| try movedLine(a, &out, g);
-        var mv: std.ArrayList([2][]const u8) = .empty;
-        var it = x.tr.iterator();
-        while (it.next()) |kv| try mv.append(a, .{ kv.key_ptr.*, kv.value_ptr.* });
-        std.mem.sort([2][]const u8, mv.items, {}, struct {
-            fn lt(_: void, p: [2][]const u8, q: [2][]const u8) bool {
-                return std.mem.order(u8, p[0], q[0]) == .lt;
-            }
-        }.lt);
-        if (mv.items.len > 0) try movedLine(a, &out, mv.items);
-        for (x.r.p.steps, 0..) |s, i| {
-            if (s.kind != .times or x.isDone(i)) continue;
-            const t = m.obj(s.obj).origTimes() orelse continue;
-            var tw = json.W{ .buf = &out, .gpa = a };
-            try tw.beginObject();
-            try tw.key("times");
-            try tw.beginObject();
-            if (m.obj(s.obj).id) |k| {
-                try tw.key("id");
-                try writeId(&tw, k);
-            }
-            inline for (.{ "atime", "mtime" }) |k| if (Value.str(t.get(k))) |v| try tw.fieldStr(k, v);
-            try tw.endObject();
-            try tw.fieldStr("path", s.path);
-            try tw.fieldInt("seq", s.of);
-            try tw.fieldInt("step", s.step);
-            try tw.endObject();
-            try out.append(a, '\n');
-        }
-        try out.appendSlice(a, body.items);
-        try x.finalLines(&out, rid, finals);
-        return .{ .text = out.items, .undone = x.undone };
-    }
-
-    fn movedLine(a: std.mem.Allocator, out: *std.ArrayList(u8), g: []const [2][]const u8) !void {
-        var w = json.W{ .buf = out, .gpa = a };
-        try w.beginObject();
-        try w.key("moved");
-        try w.beginArray();
-        for (g) |p| {
-            try w.beginArray();
-            try w.str(p[0]);
-            try w.str(p[1]);
-            try w.endArray();
-        }
-        try w.endArray();
-        try w.endObject();
-        try out.append(a, '\n');
-    }
-
-    fn keepLine(x: *Reducer, body: *std.ArrayList(u8), e: *const model.Ev, part: Part) !void {
-        const a = x.a;
-        var w = json.W{ .buf = body, .gpa = a };
-        try w.beginObject();
-        try w.fieldInt("keep", e.seq);
-        // What an earlier rollback left of it stays so.
-        const was: Value = if (x.m.from) |*f| f.keep.get(e.seq) orelse .null else .null;
-        const had = Value.str(was.get("part")) orelse "";
-        if (std.mem.eql(u8, had, "replaced")) { // it is a removal now
-            try w.fieldStr("part", had);
-            if (e.path) |p| try w.fieldStr("to", try x.now(p));
-            if (e.before()) |b| {
-                try w.key("to_before");
-                try w.value(b);
-            }
-            try w.endObject();
-            return body.append(a, '\n');
-        }
-        if (part == .mover or part == .replaced) try w.fieldStr("part", @tagName(part)) else if (had.len > 0) try w.fieldStr("part", had);
-        const made = switch (e.eff) {
-            .create, .mkdir, .symlink, .link => e.op != .uncaptured,
-            else => false,
-        };
-        if (e.path) |p| try w.fieldStr("path", if (made) try x.place(p) else try x.now(p));
-        if (e.to) |p| try w.fieldStr("to", if (part == .replaced) try x.now(p) else try x.place(p));
-        if (e.eff == .link) if (e.str("target")) |p| try w.fieldStr("target", try x.now(p));
-        // The original goes with the first event that stays.
-        if (part != .replaced) try x.original(&w, "before", e.obj, e.before(), was.has("before"));
-        if (part != .mover) try x.original(&w, "to_before", e.to_obj, e.toBefore(), was.has("to_before"));
-        try w.endObject();
-        try body.append(a, '\n');
-    }
-
-    fn original(x: *Reducer, w: *json.W, name: []const u8, obj: ?u32, own: ?Value, given: bool) !void {
-        const o = obj orelse return;
-        const ob = x.m.obj(o);
-        if (ob.origin != .pre or ob.parent_only) return;
-        if (own) |b| {
-            x.before_said[o] = true;
-            if (!given) return; // the session's log has it
-            try w.key(name);
-            return w.value(b);
-        }
-        if (x.before_said[o]) return;
-        x.before_said[o] = true;
-        const b = ob.original orelse return;
-        try w.key(name);
-        try w.value(b);
-    }
-
-    /// The objects R's steps put back, as R left them (their steps are
-    /// done), and the directories whose times it answers for.
-    fn finalLines(x: *Reducer, out: *std.ArrayList(u8), rid: []const u8, finals: []const u8) Error!void {
-        const a = x.a;
-        const r = x.r;
-        // What rollbacks before R left stays true where R had no step.
-        if (x.m.from) |f| {
-            var it = std.mem.splitScalar(u8, f.text, '\n');
-            while (it.next()) |line| {
-                if (std.mem.indexOf(u8, line, "\"op\":\"final\"") == null) continue;
-                const v = J.parse(a, line) catch continue;
-                const p = Value.str(v.get("path")) orelse continue;
-                try x.finalLine(out, Value.str(v.get("rb")) orelse rid, try x.now(p), v.get("id"), v.get("state") orelse .null);
-            }
-        }
-        var not_back: std.StringHashMapUnmanaged(void) = .empty;
-        var left: std.StringHashMapUnmanaged(Value) = .empty;
-        for (r.p.steps, 0..) |s, i| if (s.kind == .times and !x.isDone(i)) try not_back.put(a, s.path, {});
-        var it = std.mem.splitScalar(u8, finals, '\n');
-        while (it.next()) |line| {
-            if (std.mem.indexOf(u8, line, "\"op\":\"final\"") == null) continue;
-            const v = J.parse(a, line) catch continue;
-            const st = v.get("state") orelse continue;
-            const p = Value.str(v.get("path")) orelse continue;
-            if (!std.mem.eql(u8, Value.str(st.get("kind")) orelse "", "dir")) {
-                try left.put(a, p, v);
-                continue;
-            }
-            if (!not_back.contains(p)) try x.finalLine(out, rid, p, v.get("id"), st);
-        }
-        for (r.p.steps, 0..) |s, i| {
-            switch (s.kind) {
-                .restore, .recreate, .replace => {},
-                else => continue,
-            }
-            if (!x.isDone(i)) continue;
-            // A name of a file with several is done on its own: it may be a
-            // file of its own now.
-            const ob = x.m.obj(s.obj);
-            const many = s.kind != .restore and ob.id != null and std.mem.eql(u8, ob.kind, "file") and (if (ob.original) |b| Value.int(b.get("nlink")) orelse 1 else 1) > 1;
-            if (x.content_open[s.obj] and !many) continue;
-            // Not looked at: no line, as below: it is judged by what the
-            // session left, which it is not (a conflict).
-            const p = r.nowAt(i, s.path) catch |e| if (e == error.Unreadable) continue else return e;
-            if (std.mem.eql(u8, ob.kind, "dir")) continue; // above
-            // As R left it, never as it is there now: that can be somebody's
-            // change since. No line: judged by what the session left.
-            const v = left.get(p) orelse continue;
-            const key = (model.idKey(a, v.get("id")) catch null) orelse "";
-            if (many) if (!std.mem.eql(u8, key, try x.mainId(s.obj, key))) {
-                var w = json.W{ .buf = out, .gpa = a };
-                try w.beginObject();
-                try w.fieldStr("copy", p);
-                try w.key("of");
-                try writeId(&w, ob.id.?);
-                try w.key("id");
-                try w.value(v.get("id") orelse .null);
-                try w.fieldInt("seq", s.of);
-                try w.fieldInt("step", s.step);
-                // The file itself is still changed, at another name.
-                if (x.content_open[s.obj]) try w.fieldBool("open", true);
-                try w.endObject();
-                try out.append(a, '\n');
-            };
-            try x.finalLine(out, rid, p, v.get("id"), v.get("state") orelse .null);
-        }
-    }
-
-    /// Which inode is file `o` itself, of a file with several names: the
-    /// one it was, if a name of it is left that R did not make; else the
-    /// first R made (`first`), its other names linked to it.
-    fn mainId(x: *Reducer, o: u32, first: []const u8) ![]const u8 {
-        const g = try x.main.getOrPut(x.a, o);
-        if (g.found_existing) return g.value_ptr.*;
-        const ob = x.m.obj(o);
-        var made: i64 = 0;
-        for (x.r.p.steps) |s| if (s.obj == o and (s.kind == .recreate or s.kind == .replace)) {
-            made += 1;
-        };
-        const nlink = if (ob.original) |b| Value.int(b.get("nlink")) orelse 1 else 1;
-        g.value_ptr.* = if (x.named[o] or made < nlink) ob.id.? else first;
-        return g.value_ptr.*;
-    }
-
-    fn finalLine(x: *Reducer, out: *std.ArrayList(u8), rid: []const u8, path: []const u8, id: ?Value, state: Value) !void {
-        var w = json.W{ .buf = out, .gpa = x.a };
-        try w.beginObject();
-        try w.fieldStr("op", "final");
-        try w.fieldStr("rb", rid);
-        try w.fieldStr("path", path);
-        try w.key("id");
-        try w.value(id orelse .null);
-        try w.key("state");
-        try w.value(state);
-        try w.endObject();
-        try out.append(x.a, '\n');
+    fn move(x: *Reducer, from: []const u8, to: []const u8) !void {
+        var l: std.ArrayList([2][]const u8) = .empty;
+        var it = x.names.iterator();
+        while (it.next()) |kv| if (std.mem.eql(u8, kv.key_ptr.*, from) or model.isBeneath(kv.key_ptr.*, from)) try l.append(x.a, .{ kv.key_ptr.*, kv.value_ptr.* });
+        for (l.items) |p| _ = x.names.remove(p[0]);
+        for (l.items) |p| try x.names.put(x.a, try std.mem.concat(x.a, u8, &.{ to, p[0][from.len..] }), p[1]);
     }
 };
+
+fn recLine(a: std.mem.Allocator, out: *std.ArrayList(u8), key: []const u8, now: ?[]const u8, names: [][]const u8, back: bool, times: bool, stray: bool) !void {
+    std.mem.sort([]const u8, names, {}, model.byName);
+    var w = json.W{ .buf = out, .gpa = a };
+    try w.beginObject();
+    try w.fieldStr("obj", key);
+    if (now) |k| if (!std.mem.eql(u8, k, key)) try w.fieldStr("now", k);
+    try w.key("names");
+    try w.beginArray();
+    for (names) |p| try w.str(p);
+    try w.endArray();
+    try w.fieldBool("back", back);
+    try w.fieldBool("times", times);
+    if (stray) try w.fieldBool("stray", true);
+    try w.endObject();
+    try out.append(a, '\n');
+}
+
+fn finalLine(a: std.mem.Allocator, out: *std.ArrayList(u8), rid: []const u8, path: []const u8, id: []const u8, state: Value) !void {
+    var w = json.W{ .buf = out, .gpa = a };
+    try w.beginObject();
+    try w.fieldStr("op", "final");
+    try w.fieldStr("rb", rid);
+    try w.fieldStr("path", path);
+    try w.key("id");
+    try writeId(&w, id);
+    try w.key("state");
+    try w.value(state);
+    try w.endObject();
+    try out.append(a, '\n');
+}
 
 /// An identity key ("dev ino stamp", model.idKey) as an event's `id`.
 fn writeId(w: *json.W, k: []const u8) !void {
@@ -514,120 +249,230 @@ fn writeId(w: *json.W, k: []const u8) !void {
     try w.endObject();
 }
 
-// ------------------------------------------------------------------ tests
+const planmod = @import("plan.zig");
 
-const TestHost = struct {
+/// A session's log, and rollbacks of it one after another, on paper.
+const Chain = struct {
     log: model.TestLog,
-    m: *model.Model = undefined,
     r: exec.Run = undefined,
+    rolled: u32 = 0,
+    /// The record the last one left.
+    text: ?[]const u8 = null,
 
-    /// The plan of a rollback to `n` with every step done but those whose
-    /// path is in `open`; what it left in effect, and the model of a full
-    /// rollback after it.
-    fn after(h: *TestHost, n: u64, open: []const []const u8) !*model.Model {
-        const a = h.log.a;
-        h.m = try model.loadRange(a, model.test_meta, h.log.buf.items, .{ .after = n });
-        const p = try planmod.plan(h.m, .{});
-        h.r = try exec.Run.init(a, h.m, p, "/nonexistent", .stop, 1 << 20);
-        for (p.steps, h.r.status) |s, *st| {
+    /// An event on object `n` at `path` (`more`: further fields).
+    fn ev(c: *Chain, step: u32, op: []const u8, path: []const u8, n: u32, kind: []const u8, sha: []const u8, more: []const u8) !void {
+        const a = c.log.a;
+        try c.log.ev(step, try std.fmt.allocPrint(a, "\"op\":\"{s}\",\"path\":\"{s}\",\"id\":{s},\"before\":{{\"kind\":\"{s}\",\"mode\":420,\"uid\":0,\"gid\":0,\"size\":3,\"nlink\":2,\"ino\":{d},\"sha256\":\"{s}\",\"mtime\":\"5.000000000\",\"xattrs\":{{}}}},\"after\":null{s}", .{ op, path, try c.log.id(n, kind), kind, 1000 + n, sha, more }));
+    }
+
+    fn checkpoint(c: *Chain, n: u32) !void {
+        try c.log.ev(0, try std.fmt.allocPrint(c.log.a, "\"op\":\"checkpoint\",\"n\":{d},\"label\":\"c{d}\"", .{ n, n }));
+    }
+
+    fn final(c: *Chain, path: []const u8, n: u32, kind: []const u8, sha: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(c.log.a, "\"op\":\"final\",\"path\":\"{s}\",\"id\":{s},\"state\":{{\"kind\":\"{s}\",\"sha256\":\"{s}\",\"mtime\":\"9.000000000\"}},\"before\":null,\"after\":null", .{ path, try c.log.id(n, kind), kind, sha });
+    }
+
+    fn load(c: *Chain, n: u64) !*model.Model {
+        return model.loadRange(c.log.a, model.test_meta, c.log.buf.items, .{ .after = if (n > 0) n else null, .from = c.text });
+    }
+
+    /// The next rollback, to `n`: every step is done but those at `open`. Its `finals`.
+    fn roll(c: *Chain, n: u64, open: []const []const u8, finals: []const []const u8) !void {
+        const a = c.log.a;
+        const m = try c.load(n);
+        c.r = try exec.Run.init(a, m, try planmod.plan(m, .{}), "/nonexistent", .stop, 1 << 20);
+        for (c.r.p.steps, c.r.status) |s, *st| {
             st.* = .{ .tag = .done };
-            for (open) |o| if (std.mem.eql(u8, s.path, o)) {
+            for (open) |p| if (std.mem.eql(u8, s.path, p)) {
                 st.* = .{ .tag = .conflict };
             };
         }
-        const res = try reduce(a, &h.r, n, "rb1", "");
-        return model.loadRange(a, model.test_meta, h.log.buf.items, .{ .from = res.text });
+        c.rolled += 1;
+        var l: std.ArrayList(u8) = .empty;
+        for (finals) |f| try l.print(a, "{{{s}}}\n", .{f});
+        c.text = (try reduce(a, &c.r, n, try std.fmt.allocPrint(a, "rb{d}", .{c.rolled}), l.items)).text;
+    }
+
+    fn says(c: *Chain, what: []const u8) bool {
+        return std.mem.indexOf(u8, c.text.?, what) != null;
+    }
+
+    /// The steps of a plan, less the directory times.
+    fn steps(c: *Chain, m: *model.Model) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        for ((try planmod.plan(m, .{})).steps) |s| if (s.kind != .times) {
+            try out.print(c.log.a, "{s} {s}", .{ @tagName(s.kind), s.path });
+            if (s.link orelse s.from) |p| try out.print(c.log.a, " <- {s}", .{p});
+            try out.appendSlice(c.log.a, "; ");
+        };
+        return out.items;
     }
 };
 
-test "reduce: a file left out beneath a directory that went back" {
+/// The content that the file at `path` is expected to have.
+fn expected(m: *model.Model, path: []const u8) []const u8 {
+    return Value.str((m.obj(m.names.get(path).?).final orelse return "none").get("sha256")) orelse "none";
+}
+
+test "a link is no content put back: somebody's change stays somebody's" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var c = Chain{ .log = .{ .a = arena.allocator() } };
+    // /e/o and /e/p are one file: a checkpoint, then rm /e/o; a write to /e/p.
+    try c.log.ev(1, "\"op\":\"exec\",\"argv\":[\"sh\"]");
+    try c.checkpoint(1);
+    try c.ev(2, "unlink", "/e/o", 1, "file", "aa", "");
+    try c.ev(2, "write", "/e/p", 1, "file", "aa", "");
+    try c.log.ev(0, try c.final("/e/p", 1, "file", "s1"));
+    try t.expectEqualStrings("recreate /e/o <- /e/p; restore /e/p; ", try c.steps(try c.load(1)));
+    // Somebody wrote to it: the content step is left out, the link is made.
+    try c.roll(1, &.{"/e/p"}, &.{try c.final("/e/o", 1, "file", "edit")});
+    try t.expect(c.says("\"names\":[\"/e/o\",\"/e/p\"],\"back\":false") and !c.says("\"edit\""));
+    // Both names are there, and the content is judged by what the session left.
+    const m = try c.load(0);
+    try t.expectEqualStrings("s1", expected(m, "/e/o"));
+    try t.expectEqualStrings("restore /e/o; ", try c.steps(m));
+    // All of it done: nothing is left to do.
+    c.text = null;
+    try c.roll(1, &.{}, &.{try c.final("/e/p", 1, "file", "aa")});
+    try t.expect(c.says("\"back\":true"));
+    try t.expectEqualStrings("", try c.steps(try c.load(0)));
+}
+
+test "a rollback that only links: what is in the file is not its work" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var c = Chain{ .log = .{ .a = arena.allocator() } };
+    // A write to /e/p, a checkpoint, rm /e/o: the same file.
+    try c.ev(1, "write", "/e/p", 1, "file", "aa", "");
+    try c.checkpoint(1);
+    try c.ev(2, "unlink", "/e/o", 1, "file", "s1", "");
+    try c.log.ev(0, try c.final("/e/p", 1, "file", "s1"));
+    try t.expectEqualStrings("recreate /e/o <- /e/p; ", try c.steps(try c.load(1)));
+    // Somebody wrote to it before: the file is found with that at the new name.
+    try c.roll(1, &.{}, &.{try c.final("/e/o", 1, "file", "edit")});
+    try t.expect(!c.says("\"edit\""));
+    const m = try c.load(0);
+    try t.expectEqualStrings("s1", expected(m, "/e/p"));
+    try t.expectEqualStrings("restore /e/p; ", try c.steps(m));
+}
+
+test "a link that could not be made: the copy is the file from now on" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var c = Chain{ .log = .{ .a = arena.allocator() } };
+    try c.ev(1, "chmod", "/e/p", 1, "file", "aa", "");
+    try c.checkpoint(1);
+    try c.ev(2, "unlink", "/e/o", 1, "file", "aa", "");
+    try c.log.ev(0, try c.final("/e/p", 1, "file", "aa"));
+    try c.roll(1, &.{}, &.{try c.final("/e/o", 9, "file", "aa")});
+    try t.expect(c.says("\"now\":\"253:1 1009 1000.000000009\"") and c.says("\"op\":\"final\",\"rb\":\"rb1\",\"path\":\"/e/o\""));
+    const m = try c.load(0);
+    const o = m.obj(m.names.get("/e/o").?);
+    try t.expectEqualStrings("253:1 1009 1000.000000009", o.id.?);
+    try t.expectEqualStrings("253:1 1001 1000.000000001", o.log_id.?);
+}
+
+test "names are where the earlier rollback left them, none of an event is lost" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var h = TestHost{ .log = .{ .a = a } };
-    const l = &h.log;
-    // 0: write /e/g; 1: a checkpoint; 2: mv /e/d /e/d2; 3, 4: create
-    // /e/d2/n; 5, 6: create /e/d2/m; then the end.
-    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/e/g\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.before(1, "file", "g0") }));
-    try l.ev(2, "\"op\":\"checkpoint\",\"n\":1,\"label\":\"one\"");
-    try l.ev(3, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/d\",\"to\":\"/e/d2\",\"id\":{s},\"to_before\":null,\"before\":{s},\"after\":null", .{ try l.id(2, "dir"), try l.before(2, "dir", "") }));
-    for ([_]struct { []const u8, u64, u32 }{ .{ "/e/d2/n", 3, 3 }, .{ "/e/d2/m", 5, 4 } }) |x| {
-        try l.ev(3, try std.fmt.allocPrint(a, "\"op\":\"create\",\"path\":\"{s}\",\"before\":null,\"after\":null", .{x[0]}));
-        try l.ev(3, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"{s}\",\"of\":{d},\"id\":{s},\"before\":null,\"after\":null", .{ x[0], x[1], try l.id(x[2], "file") }));
+    var c = Chain{ .log = .{ .a = a } };
+    // 0: write /e/g; 1: a checkpoint; 2: mv /e/d /e/d2; then /e/d2/n and /e/d2/m are made.
+    try c.ev(1, "write", "/e/g", 1, "file", "g0", "");
+    try c.checkpoint(1);
+    try c.ev(3, "rename", "/e/d", 2, "dir", "", ",\"to\":\"/e/d2\",\"to_before\":null");
+    for ([_][]const u8{ "/e/d2/n", "/e/d2/m" }, [_]u32{ 3, 4 }) |p, n| {
+        try c.log.ev(3, try std.fmt.allocPrint(a, "\"op\":\"create\",\"path\":\"{s}\",\"before\":null,\"after\":null", .{p}));
+        try c.log.ev(3, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"{s}\",\"of\":{d},\"id\":{s},\"before\":null,\"after\":null", .{ p, c.log.seq - 1, try c.log.id(n, "file") }));
     }
-    try l.ev(0, try std.fmt.allocPrint(a, "\"op\":\"final\",\"path\":\"/e/d2/n\",\"id\":{s},\"state\":{{\"kind\":\"file\",\"sha256\":\"n1\"}},\"before\":null,\"after\":null", .{try l.id(3, "file")}));
+    try c.log.ev(0, try c.final("/e/d2", 2, "dir", ""));
+    try c.log.ev(0, try c.final("/e/d2/n", 3, "file", "n1"));
     // n was left out: it is at /e/d/n now; m is gone.
-    const m = try h.after(1, &.{"/e/d/n"});
+    try c.roll(1, &.{"/e/d/n"}, &.{});
+    const m = try c.load(0);
     try t.expect(m.names.get("/e/d2") == null and m.names.get("/e/d2/n") == null and m.names.get("/e/d/m") == null);
-    const n = m.obj(m.names.get("/e/d/n").?);
-    try t.expect(n.origin == .created);
-    try t.expectEqualStrings("n1", Value.str(n.final.?.get("sha256")).?);
-    const p = try planmod.plan(m, .{});
-    var kinds: std.ArrayList(u8) = .empty;
-    for (p.steps) |s| if (s.kind != .times) try kinds.print(a, "{s} {s}; ", .{ @tagName(s.kind), s.path });
-    try t.expectEqualStrings("remove /e/d/n; restore /e/g; ", kinds.items);
-    // Everything done: only what came before the checkpoint.
-    const m2 = try h.after(1, &.{});
-    try t.expect(m2.names.get("/e/d/n") == null and m2.names.get("/e/g") != null);
-    try t.expectEqual(@as(usize, 0), m2.notes.items.len);
+    try t.expectEqualStrings("n1", expected(m, "/e/d/n"));
+    try t.expectEqualStrings("remove /e/d/n; restore /e/g; ", try c.steps(m));
+    // The directory too: where the session left it is where it is now (its times are
+    // judged there).
+    try t.expectEqualStrings("/e/d", m.obj(m.names.get("/e/d").?).final_path.?);
     // Nothing done: as the session left it.
-    const m3 = try h.after(1, &.{ "/e/d/n", "/e/d/m", "/e/d" });
-    try t.expect(m3.names.get("/e/d2/n") != null and m3.names.get("/e/d2/m") != null and m3.names.get("/e/d") == null);
+    c.text = null;
+    try c.roll(1, &.{ "/e/d/n", "/e/d/m", "/e/d" }, &.{});
+    const m2 = try c.load(0);
+    try t.expect(m2.names.get("/e/d2/n") != null and m2.names.get("/e/d2/m") != null and m2.names.get("/e/d") == null);
+    try t.expectEqualStrings("/e/d2", m2.obj(m2.names.get("/e/d2").?).final_path.?);
 }
 
-test "reduce: a rename over a file; its original goes with what stays" {
+test "a directory outside the range keeps its state through every later rollback" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var h = TestHost{ .log = .{ .a = a } };
-    const l = &h.log;
-    // 0: exec; 1: a checkpoint; 2: mv /e/a /e/b over a file; 3: a write
-    // to /e/b (its original is in event 2).
-    try l.ev(1, "\"op\":\"exec\",\"argv\":[\"sh\"]");
-    try l.ev(1, "\"op\":\"checkpoint\",\"n\":1,\"label\":\"one\"");
-    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/a\",\"to\":\"/e/b\",\"id\":{s},\"to_id\":{s},\"to_before\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.id(2, "file"), try l.before(2, "file", "b0"), try l.before(1, "file", "a0") }));
-    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/e/b\",\"id\":{s},\"prior\":2,\"before\":null,\"after\":null", .{try l.id(1, "file")}));
-    // Moved back; neither a's content nor b came back. The steps are
-    // named by path: `restore /e/a`, `move /e/a`, `recreate /e/b`.
-    _ = try h.after(1, &.{});
-    for (h.r.p.steps, h.r.status) |s, *st| st.* = .{ .tag = if (s.kind == .move) .done else .conflict };
-    const res = try reduce(a, &h.r, 1, "rb1", "");
-    try t.expectEqual(@as(usize, 2), res.undone);
-    const m = try model.loadRange(a, model.test_meta, l.buf.items, .{ .from = res.text });
-    const o = m.obj(m.names.get("/e/a").?);
-    try t.expectEqualStrings("a0", Value.str(o.original.?.get("sha256")).?);
-    try t.expect(m.names.get("/e/b") == null);
-    const p = try planmod.plan(m, .{});
-    var kinds: std.ArrayList(u8) = .empty;
-    for (p.steps) |s| try kinds.print(a, "{s} {s}; ", .{ @tagName(s.kind), s.path });
-    try t.expectEqualStrings("recreate /e/b; restore /e/a; ", kinds.items);
+    var c = Chain{ .log = .{ .a = a } };
+    // 0: rm /e/d/x; 1: a checkpoint; 2: write /e/y; 3: another; 4: write /e/d/f, whose
+    // rollback renames a file into /e/d.
+    try c.ev(1, "unlink", "/e/d/x", 1, "file", "aa", try std.fmt.allocPrint(a, ",\"parent_before\":{{\"id\":{s},\"atime\":\"4.000000000\",\"mtime\":\"4.000000000\"}}", .{try c.log.id(5, "dir")}));
+    try c.checkpoint(1);
+    try c.ev(2, "write", "/e/y", 2, "file", "yy", "");
+    try c.checkpoint(2);
+    try c.ev(3, "write", "/e/d/f", 3, "file", "ff", "");
+    try c.roll(3, &.{}, &.{ try c.final("/e/d/f", 3, "file", "ff"), try c.final("/e/d", 5, "dir", "") });
+    const line = "\"op\":\"final\",\"rb\":\"rb1\",\"path\":\"/e/d\"";
+    try t.expect(c.says(line));
+    // A rollback that does nothing in it: the line of the first one is passed on.
+    try c.roll(1, &.{}, &.{try c.final("/e/y", 2, "file", "yy")});
+    try t.expect(c.says(line) and c.says("\"rb\":\"rb2\",\"path\":\"/e/y\""));
+    const m = try c.load(0);
+    const d = m.obj(m.names.get("/e/d").?);
+    try t.expectEqualStrings("rb1", d.final_of.?);
+    try t.expectEqualStrings("9.000000000", Value.str(d.final.?.get("mtime")).?);
+    try t.expectEqualStrings("4.000000000", Value.str(d.origTimes().?.get("mtime")).?);
+    // One that puts a file back in it again: its own line.
+    c.text = null;
+    try c.roll(3, &.{}, &.{try c.final("/e/d", 5, "dir", "")});
+    try c.roll(1, &.{}, &.{try c.final("/e/d", 5, "dir", "")});
+    try t.expect(!c.says("\"rb3\"") and c.says("\"rb\":\"rb4\",\"path\":\"/e/d\""));
 }
 
-test "follow: an exchange that stays keeps where its names are" {
+test "a name that the log never mentions may hold the change: until somebody looks" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
-    var x: Reducer = undefined;
-    x.a = a;
-    x.tr = .empty;
-    const ev = struct {
-        fn f(g: std.mem.Allocator, extra: []const u8, p: []const u8, to: []const u8) !model.Ev {
-            const raw = try J.parse(g, try std.fmt.allocPrint(g, "{{\"seq\":1{s}}}", .{extra}));
-            return .{ .seq = 1, .step = 0, .op = .rename, .eff = .rename, .path = p, .to = to, .raw = raw };
-        }
-    }.f;
-    // mv /e/a /e/p, undone; then /e/p and /e/q exchanged, not undone.
-    try x.follow(&try ev(a, "", "/e/a", "/e/p"), .none);
-    try t.expectEqualStrings("/e/a", try x.now("/e/p"));
-    try x.follow(&try ev(a, ",\"exchange\":true", "/e/p", "/e/q"), .all);
-    try t.expectEqualStrings("/e/a", try x.now("/e/p"));
-    try t.expectEqualStrings("/e/q", try x.now("/e/q"));
-    try t.expectEqualStrings("/e/a/f", try x.now("/e/p/f"));
-    // Undone too: each name is where the other was.
-    try x.follow(&try ev(a, ",\"exchange\":true", "/e/p", "/e/q"), .none);
-    try t.expectEqualStrings("/e/q", try x.now("/e/p"));
-    try t.expectEqualStrings("/e/a", try x.now("/e/q"));
+    var c = Chain{ .log = .{ .a = arena.allocator() } };
+    try c.ev(1, "chmod", "/e/o", 1, "file", "aa", "");
+    try c.checkpoint(1);
+    try c.ev(2, "unlink", "/e/o", 1, "file", "aa", "");
+    c.text =
+        \\{"v":2,"from":[1],"of":"rb0"}
+        \\{"obj":"253:1 1001 1000.000000001","now":"253:1 1009 1000.000000009","names":["/e/o"],"back":true,"times":true,"stray":true}
+        \\
+    ;
+    // Nothing to do for the file, and it is said and passed on all the same.
+    try c.roll(1, &.{}, &.{});
+    try t.expectEqual(@as(usize, 0), c.r.p.steps.len);
+    try t.expectEqualStrings("/e/o", (try c.r.strays())[0].path);
+    try t.expect(c.says("\"stray\":true"));
+}
+
+test "a record of another version, and a damaged one" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var c = Chain{ .log = .{ .a = arena.allocator() } };
+    try c.ev(1, "chmod", "/e/o", 1, "file", "aa", "");
+    for ([_][]const u8{ "{\"v\":1,\"from\":[1],\"of\":\"rb0\"}\n", "{\"v\":3,\"from\":[1],\"of\":\"rb0\"}\n" }) |x| {
+        c.text = x;
+        try t.expectError(error.OtherFrom, c.load(0));
+    }
+    for ([_][]const u8{ "", "{\"v\":2,\"from\":[1],", "{\"v\":2,\"from\":1}\n", "{\"v\":2,\"from\":[1]}\n{\"obj\":\"k\"}\n", "{\"v\":2,\"from\":[1]}\n{\"obj\":\"k\",\"names\":1}\n" }) |x| {
+        c.text = x;
+        try t.expectError(error.BadFrom, c.load(0));
+    }
 }

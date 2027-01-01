@@ -86,8 +86,8 @@ failed); anything else is a conflict.
 | Step | Precondition | Done when |
 |---|---|---|
 | `restore P O` | P holds O, O equals its `final` state | P equals O's original |
-| `recreate P O` | P absent | P equals O's original |
-| `replace P O X` | P holds X (a session object) | P equals O's original |
+| `recreate P O` | P absent | P equals O's original; a link: P holds O |
+| `replace P O X` | P holds X (a session object) | the same |
 | `move B -> A O` ("move back") | B holds O, A absent (or holds the session object X it displaces, X equal to its `final` state) | A holds O, B absent |
 | `exchange A B` | A and B hold the expected objects | swapped back |
 | `remove P X` | P holds X, X equals its `final` state (a directory: empty but for what later steps remove) | P absent |
@@ -96,6 +96,23 @@ failed); anything else is a conflict.
 | `unflag P O f` | P holds O | O lacks i/a flags f |
 | `flag P O f` | P holds O (put back or restored) | O has its original i/a flags |
 | `keep P` | (never runs) | a path left as it is (reported) |
+
+**A name whose file is still there is a link.** A name of the start that its file has
+lost, while the file is still on disk under any name the log knows, comes back as a hard
+link to that file. The original is used only when no such name is left. The plan decides
+it and names the source (`Step.link`; `JLN` in `rollback.sh`), and both follow it. What
+goes with that:
+
+- *A link gives a name, nothing else.* It says nothing about what is in the file, and
+  nothing is written through it: content, mode, owner, times, xattrs and flags are for
+  the file's own `restore`, at a name that the file itself still has, never at one the
+  plan has just given it. So an edit of the file, or another file in its place, is a
+  conflict there (`rm o; echo 7 > o2`, then somebody saves `o2` with an editor).
+- *The source is a path of the step*: for what the step looks up, for what may run with
+  it in one batch, and for what a failed step holds back.
+- The source is gone when the step runs (somebody removed or replaced it): a name that
+  holds the original as it was, or one put back before, else a copy of the original
+  (Putting an original back). If that was not saved: a conflict that cannot be forced.
 
 "Holds O" is by identity: O's recorded identity, or a copy this
 rollback (or an earlier run of it) put back in O's place. A step that puts O at one
@@ -130,8 +147,9 @@ that step's copy, so a later `unlink` or `remove` of O there removes it.
    own links): put back anew at the known names, the change can still be at the other
    (`echo 11 > o; rm o`, with `o2` the same file). Exit 4, the report names the file
    and says that another name, which the log never mentions, may still hold what the
-   session changed. Not if the file itself is put back in place: that is right at
-   every name.
+   session changed. It is so until somebody looks: every later rollback of the session
+   says it too, also one with nothing left to do (`stray` in `from.jsonl`). Not if the
+   file itself is put back in place: that is right at every name.
 
 Scenarios `rb-names`, `rb-to-link`, `rb-to-moved`, `rb-moved-edit`, `rb-random`.
 
@@ -159,9 +177,8 @@ The order:
    With `--to N` the start is checkpoint N: a directory created before it is an
    original of the range. **The names at a checkpoint**: an object of the range also has
    the names that the whole log gives it and no event after N mentions (`ln s f`, the
-   checkpoint, `echo 5 > s; rm s`: the changed file is still there, at `f`). After an
-   earlier rollback the same, less the names the session's `ln` gave after the
-   checkpoint that one went back to (`loadRange` in `src/rollback/model.zig`). Two objects from before the session, each at the other's
+   checkpoint, `echo 5 > s; rm s`: the changed file is still there, at `f`;
+   `loadRange` in `src/rollback/model.zig`). Two objects from before the session, each at the other's
    name, are exchanged whatever their class, however the session swapped them: both
    go home whole, nothing is removed or put over them. An object that was not saved
    and had several names goes back to one of them; the others are reported.
@@ -209,8 +226,9 @@ Rules:
   so a crash never leaves half a file at the path. A `restore` whose
   content is unchanged sets metadata only; one whose inode has other
   names is written in place (they get the content too). A `recreate` or
-  `replace` of a file that had other names is a hard link, not a copy,
-  when another name still holds the original exactly as it was:
+  `replace` of a file that had other names, when the plan knows no name that the file
+  still has (or that one is gone since), is a hard link all the same, not a copy, when
+  another name holds the original exactly as it was:
   - another name that still holds the original inode (identity,
     content, metadata), in the step's directory or in that of another of
     the file's names in the plan (a name the log never mentions in
@@ -589,7 +607,7 @@ so in the record and is not synced. The records it holds for:
 | `rb_done` | the rollback | the event (Batches) |
 
 `rollback.sh`'s own values come from the first two. `from.jsonl` holds no
-content: names, and the states of directories an earlier rollback left, from
+content: names, identities, and the states an earlier rollback left, from
 its `final` events or, after one `rollback.sh` finished, from the host, where
 the script synced each of its actions. An original in `undo/` is
 synced file by file (invariant 1).
@@ -1404,19 +1422,16 @@ been the binary or `rollback.sh --pending`, which records nothing. Where the log
 the newest rollback says that it did a step, it did it: what differs there now is
 somebody's change since. An object with several names is done when all are back.
 
-- *Done*: the object is expected as it is now, and the session's events
-  after R's checkpoint that the step undid are gone.
+- *Done*: the object is expected as R left it, and what the step put back is not to be
+  undone again.
 - *Not done* (skipped, failed, or done and changed since): the object is
   expected as the session left it (its line in `end_state`, or its
-  `final` event), and the events stay part of the plan. If somebody's
+  `final` event), and is part of the new plan. If somebody's
   change is still there it is a conflict, as in the first rollback.
-- Paths follow what R moved: a file it left out in a directory it moved
+- Names follow what R moved: a file it left out in a directory it moved
   back is at the directory's old name now, and is looked for there.
 - A directory whose times R did not put back keeps its times, and the
   report says so.
-- A name of a hard-linked file that R made anew is a file of its own. If the session's
-  own `ln` had made that name, nothing from before the session comes back there: the
-  full rollback removes the copy, unless somebody changed it.
 - Application data that R did not move back, and whose new name R gave back to
   the older file there, still has its old name in the events that are left. So
   a step that takes a name of it asks the host how many it has (Conflicts,
@@ -1427,21 +1442,38 @@ somebody's change since. An object with several names is done when all are back.
   checkpoint was put back there; any other is expected as the session
   left it. After a reboot, as in any rollback.
 
-Only the newest rollback is judged. What was in effect before it is in its
+Only the newest rollback is judged. What was there before it is in its
 **`from.jsonl`**, written into the transaction directory of every
-rollback that starts from another one, durable before its pending marker:
+rollback that starts from another one, durable before its pending marker
 and before the `meta.json` that says the rollback is planned: a resume
-reads it, since the host has changed by then. One JSON object per
-line; paths escaped as in `events.jsonl`:
+reads it, since the host has changed by then.
+
+**`from.jsonl` is a state, not a difference**: where every object of the session's log
+is now, which file it is, and what of it is back. It says nothing about events. The
+next rollback replays the whole range up to the session's end and leaves no event out (a
+name or an identity that only one event mentions would be lost with it); then the names,
+identities and final states are those of the record. The names at the session's end
+count only for computing the names at the start. `src/rollback/from.zig` writes it: R's
+steps that are done, applied to the names there were before R. One JSON object per line;
+paths escaped as in `events.jsonl`:
 
 | Line | Meaning |
 |---|---|
-| `{"v":1,"from":[SEQ,...],"of":TXID}` | the checkpoints (seq) earlier rollbacks went back to, the newest rollback's first (0: a full one); its txid |
-| `{"moved":[[NAME,NOW],...]}` | names at the session's end that are elsewhere now, with what is beneath them; several such lines apply one after the other |
-| `{"times":{"id","atime","mtime"},"path","seq","step"}` | a directory whose times were not put back: what they were |
-| `{"keep":SEQ,...}` | an event after the first checkpoint that is still in effect (any other event on an object is not), with the fields that differ: `path`, `to`, `target`, `before`, `to_before`; `part` of a rename: `replaced` (moved back, what it replaced is still missing), `mover` (what it replaced was the session's own) |
-| `{"copy":PATH,"of":ID,"id":ID,"seq","step"}` | a name of a hard-linked file made anew |
-| `{"op":"final","rb":TXID,"path","id","state"}` | an object as that rollback left it: from its own `final` events (for one that `rollback.sh` finished: from the host, only what is as the plan wants it). No line, and the object is judged by what the session left: a conflict, never the state found now |
+| `{"v":2,"from":[SEQ,...],"of":TXID}` | the checkpoints (seq) earlier rollbacks went back to, the newest rollback's first (0: a full one); its txid. Another `v` is refused (exit 2) |
+| `{"obj":KEY,...}` | one line per object of the session's log, by its identity in that log (`#SEQ`, its first event, if it has none): |
+| - `"now":ID` | the file it is now, if a rollback put it back anew |
+| - `"names":[PATH,...]` | all its names now; none: it is not there |
+| - `"back":BOOL` | its content and metadata are those at the checkpoint R went back to (false too when R left it for somebody's change) |
+| - `"times":BOOL` | the same of a directory's times |
+| - `"stray":true` | a name the log never mentions may still hold what the session changed (The unknown name) |
+| `{"op":"final","rb":TXID,"path","id","state"}` | an object as rollback TXID left it: from its own `final` events (for one that `rollback.sh` finished: from the host, only what is as the plan wants it). No line, and the object is judged by what the session left: a conflict, never the state found now |
+
+- A step that only links a name is no "content put back": by itself it makes no file the
+  session changed `back`, and gives it no `final` line of R. Somebody may have changed
+  the file, and their change must not pass for ours.
+- A `final` line lives on through every later rollback until one does something to the
+  object, also for an object that is not in the range: a directory R only put a file
+  back in has R's times, which are not somebody's change.
 
 The header of the report names R, and how many of its steps are not done.
 A second or later rollback without `from.jsonl` (removed since) is refused,

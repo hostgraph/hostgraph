@@ -115,6 +115,9 @@ pub const Step = struct {
     step: u32,
     /// The directories `path` and `from` are in, when the step runs (for `unflag`).
     dirs: [2]?u32 = @splat(null),
+    /// recreate, replace: another name that the object has when the step runs; this
+    /// one becomes a link to it. Null: no name of it is left, the original comes back.
+    link: ?[]const u8 = null,
     /// Planned but not to be run: the object cannot be identified safely.
     refused: ?[]const u8 = null,
     /// unflag, flag: the i/a bits (FS_IMMUTABLE_FL | FS_APPEND_FL).
@@ -251,8 +254,6 @@ pub const Plan = struct {
     names: std.StringHashMapUnmanaged(u32) = .empty,
     /// Members of kept .debs (`Options.ext`); `Step.ext` indexes it.
     ext: []const Ext = &.{},
-    /// Per object: every name it had at the start is its own again.
-    settled: []const bool = &.{},
     /// A change of the session stays, its original not saved (exit 4).
     stays: bool = false,
 
@@ -309,8 +310,10 @@ const Builder = struct {
     where: []?[]const u8,
     has: []std.StringArrayHashMapUnmanaged(void),
     recreated: []bool,
-    /// Paths where a step puts an original anew (recreate, replace): the
-    /// object's other names, if any, still need their own restore.
+    /// Names that a step gives back (recreate, replace: the original anew, or a
+    /// link). The content step of an object is at another one, which the file itself
+    /// still has: only there is somebody's change of it, or another file in its place,
+    /// seen (a link whose source is gone is a copy of the original: nothing to see).
     fresh: std.StringHashMapUnmanaged(u32) = .empty,
     steps: std.ArrayList(Step) = .empty,
     left: std.ArrayList(Left) = .empty,
@@ -627,7 +630,10 @@ const Builder = struct {
         if (b.cur.get(p) == o and b.ev[o] != null) _ = try b.mayRestore(o, step, false);
         while (b.cur.get(p) != o) {
             const src = b.astray(o, b.cur.get(p));
-            if (!try b.mayRestore(o, step, false) or src == null and !try b.haveOriginal(o, p, step, true)) {
+            // The file is still there: this name is a link to it, rather to a name that is
+            // no link of this plan, where its content step judges it.
+            const link = if (src != null or !std.mem.eql(u8, ob.kind, "file")) null else b.anyName(o, &b.fresh) orelse b.anyName(o, null);
+            if (!try b.mayRestore(o, step, false) or src == null and link == null and !try b.haveOriginal(o, p, step, true)) {
                 // The session's object stays where the original was.
                 if (src == null) try b.noteExt(o, p);
                 if (b.cur.get(p)) |x| try b.kept_at.put(b.a, p, x);
@@ -674,7 +680,7 @@ const Builder = struct {
                 b.clear(p);
                 try b.moveTree(q, p);
             } else {
-                try b.add(.{ .kind = if (over != null) .replace else .recreate, .path = p, .obj = o, .displaces = over, .of = seq, .step = step });
+                try b.add(.{ .kind = if (over != null) .replace else .recreate, .path = p, .obj = o, .displaces = over, .link = link, .of = seq, .step = step });
                 b.clear(p);
                 try b.set(p, o);
                 b.recreated[o] = true;
@@ -721,7 +727,7 @@ const Builder = struct {
     /// The name at the session's end that is `p` now (its class counts, not that of
     /// another name of the object: a log stays, invariant 10).
     fn endName(b: *Builder, p: []const u8, o: u32) ![]const u8 {
-        if (b.m.names.get(p) == o) return p;
+        if (b.m.end_names.get(p) == o) return p;
         if (b.has[o].count() == 1) return b.ends[o] orelse p;
         for (b.end_names[o]) |k| if (std.mem.eql(u8, p, try b.m.move_index.unmoved(b.a, b.m.moves.items, k, std.math.maxInt(u64), &.{}, 0))) return k;
         return p;
@@ -773,8 +779,7 @@ const Builder = struct {
         for (m.objs.items, 0..) |ob, i| {
             const o: u32 = @intCast(i);
             if (ob.origin != .pre or !ob.touched) continue;
-            // Put back anew at one name: its other names (hard links the
-            // log names) still hold the session's object.
+            // Some of its names given back (`fresh`): at one the file itself still has.
             const p = (if (b.recreated[o]) b.anyName(o, &b.fresh) else b.where[o]) orelse continue;
             if (!try b.mayRestore(o, ob.first_step, true)) continue;
             if (!try b.haveOriginal(o, ob.original_path, ob.first_step, false)) {
@@ -908,7 +913,10 @@ const Builder = struct {
             var need: [6]?Need = @splat(null);
             switch (s.kind) {
                 .restore => need[0] = .{ .o = s.obj, .path = s.path },
-                .replace => need[0] = .{ .o = s.displaces.?, .path = s.path },
+                .recreate, .replace => {
+                    if (s.displaces) |x| need[0] = .{ .o = x, .path = s.path };
+                    if (s.link) |h| need[1] = .{ .o = s.obj, .path = h };
+                },
                 .move => {
                     need[0] = .{ .o = s.obj, .path = s.from.? };
                     if (s.displaces) |x| need[1] = .{ .o = x, .path = s.path };
@@ -1086,19 +1094,28 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
     @memset(b.ev, null);
     b.homes = try al.alloc(std.ArrayList([]const u8), n);
     @memset(b.homes, .empty);
-    b.ends = try al.dupe(?[]const u8, b.where);
-    const end_names = try al.alloc([]const []const u8, n);
-    for (end_names, b.has) |*x, h| x.* = try al.dupe([]const u8, h.keys());
-    b.end_names = end_names;
     {
+        // Back from the names at the session's end, whatever earlier rollbacks did.
         var s = b;
-        s.cur = try b.cur.clone(al);
+        s.cur = .empty;
         s.kids = .empty;
-        var ki = b.cur.keyIterator();
-        while (ki.next()) |k| try s.addKid(k.*);
-        s.where = try al.dupe(?[]const u8, b.where);
+        s.where = try al.alloc(?[]const u8, n);
+        @memset(s.where, null);
         s.has = try al.alloc(std.StringArrayHashMapUnmanaged(void), n);
-        for (s.has, b.has) |*x, h| x.* = try h.clone(al);
+        @memset(s.has, .empty);
+        var en: std.ArrayList([]const u8) = .empty;
+        var ki = m.end_names.keyIterator();
+        while (ki.next()) |k| try en.append(al, k.*);
+        std.mem.sort([]const u8, en.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .gt;
+            }
+        }.lt);
+        for (en.items) |k| try s.set(k, m.end_names.get(k).?);
+        b.ends = try al.dupe(?[]const u8, s.where);
+        const end_names = try al.alloc([]const []const u8, n);
+        for (end_names, s.has) |*x, h| x.* = try al.dupe([]const u8, h.keys());
+        b.end_names = end_names;
         var i = m.events.len;
         while (i > 0) {
             i -= 1;
@@ -1173,10 +1190,6 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
             };
         }
     }
-    const settled = try al.alloc(bool, n);
-    for (settled, b.homes, 0..) |*x, hs, o| x.* = for (hs.items) |h| {
-        if (b.cur.get(h) != @as(u32, @intCast(o))) break false;
-    } else true;
     const stays = gone: for (b.left.items) |l| {
         if (l.why != .uncaptured or model.isBeneath(l.path, "/proc") or model.isBeneath(l.path, "/sys")) continue;
         const o = l.obj orelse break true;
@@ -1190,7 +1203,7 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
         for ([_][]const u8{ "mode", "uid", "gid" }) |f| if ((Value.int(was.get(f)) orelse -1) != (Value.int(now.get(f)) orelse -1)) break :gone true;
         if (!sameData(was, now)) break true;
     } else lost;
-    return .{ .steps = b.steps.items, .left = b.left.items, .start = start, .settled = settled, .names = try b.cur.clone(b.a), .ext = b.exts, .stays = stays };
+    return .{ .steps = b.steps.items, .left = b.left.items, .start = start, .names = try b.cur.clone(b.a), .ext = b.exts, .stays = stays };
 }
 
 // ------------------------------------------------------------------ text
@@ -1832,6 +1845,47 @@ test "plan: an object with two names in the log is restored under both" {
     try t.expectEqual(p.steps[0].obj, p.steps[1].obj);
     // Verified at its original name.
     try t.expectEqualStrings("/e/f", p.start[p.steps[1].obj].?);
+}
+
+test "plan: a name whose file is still there is a link; the file is judged where it is" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const H = struct {
+        fn ev(l: *TestLog, op: []const u8, path: []const u8, more: []const u8) !void {
+            try l.ev(1, try std.fmt.allocPrint(l.a, "\"op\":\"{s}\",\"path\":\"{s}\",\"id\":{s},\"before\":{s},\"after\":null{s}", .{ op, path, try l.id(1, "file"), try l.before(1, "file", "aa"), more }));
+        }
+        fn expect(l: *TestLog, want: []const u8) !void {
+            const m = try model.load(l.a, model.test_meta, l.buf.items);
+            var out: std.ArrayList(u8) = .empty;
+            for ((try plan(m, .{})).steps) |s| {
+                try out.print(l.a, "{s} {s}", .{ @tagName(s.kind), s.path });
+                if (s.link orelse s.from) |p| try out.print(l.a, " <- {s}", .{p});
+                try out.appendSlice(l.a, "; ");
+            }
+            try std.testing.expectEqualStrings(want, out.items);
+        }
+    };
+    { // rm o; echo 7 > p: the content step at p, not at the name just made.
+        var l = TestLog{ .a = a };
+        try H.ev(&l, "unlink", "/e/o", "");
+        try H.ev(&l, "write", "/e/p", "");
+        try H.expect(&l, "recreate /e/o <- /e/p; restore /e/p; ");
+    }
+    { // mv p q; rm o: moved back to one of its names, the other a link to it.
+        var l = TestLog{ .a = a };
+        try H.ev(&l, "rename", "/e/p", ",\"to\":\"/e/q\",\"to_before\":null");
+        try H.ev(&l, "unlink", "/e/o", "");
+        try H.expect(&l, "move /e/o <- /e/q; recreate /e/p <- /e/o; ");
+    }
+    { // No name of it left: the original, and the second name a link to that.
+        var l = TestLog{ .a = a };
+        try H.ev(&l, "write", "/e/p", "");
+        try H.ev(&l, "unlink", "/e/o", "");
+        try H.ev(&l, "unlink", "/e/p", "");
+        try H.expect(&l, "recreate /e/o; recreate /e/p <- /e/o; ");
+    }
 }
 
 test "plan: a file first touched after its directory moved into a cache tree is an /e file" {

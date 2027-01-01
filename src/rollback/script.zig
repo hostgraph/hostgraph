@@ -631,6 +631,13 @@ const Gen = struct {
             try g.w(") return 0 ;;\n");
         }
         try g.w("\tesac\n\treturn 1\n}\n");
+        try g.w("strays() {\n");
+        for (m.objs.items) |o| if (o.stray) {
+            try g.w("\tstray ");
+            try g.q(o.original_path);
+            try g.w("\n");
+        };
+        try g.w("\treturn 0\n}\n");
         try g.print("NSTEPS={d}\n", .{p.steps.len});
         try g.print("HAS_FINAL={d}\n", .{@intFromBool(m.has_final)});
         // The last event (case 4 of the session's end), ns, and with the
@@ -785,10 +792,11 @@ const Gen = struct {
             const first = l.len > 0 and l[0] == i;
             try g.print("JSB='{s}' JLS='{s}' JLF={d} JLG='{s}' ", .{ sb.items, ls.items, @intFromBool(first), lg.items });
             // The names the log knows of it, if the session changed it (JLK).
-            if (first) if (m.obj(s.obj).touched) try g.print("JLK={d} ", .{g.known[s.obj]}) else try g.w("JLK= ");
+            if (first) if (m.obj(s.obj).touched and !m.obj(s.obj).stray) try g.print("JLK={d} ", .{g.known[s.obj]}) else try g.w("JLK= ");
         }
         if (parentAtEnd(m, s)) |d| try g.print("JPD={d}\n\t", .{d}) else try g.w("JPD=\n\t");
         try g.assign("JRF", s.refused orelse "", " ");
+        if (s.link) |p| try g.assign("JLN", p, " ");
         if (copy) |why| try g.assign("JLC", why, " ");
         const end = if (s.kind == .times) (try g.endPaths())[s.obj] orelse "" else "";
         try g.assign("JE", end, " ");
@@ -914,6 +922,8 @@ const Gen = struct {
             var seen: [2]std.StringHashMapUnmanaged(usize) = @splat(.empty);
             try x.closure(s.path, n, &set, &seen, false);
             if (s.from) |f| try x.closure(f, n, &set, &seen, false);
+            // The source of a link: a move of an earlier step would hide it.
+            if (s.link) |l| try x.closure(l, n, &set, &seen, false);
             if (std.fs.path.dirname(s.path)) |d| try x.closure(d, n, &set, &seen, false);
             if (s.kind == .exchange) try x.closure(try xchgTemp(g.t, s.path, n), n, &set, &seen, false);
             const later: ?usize = if (last_mv.get(s.obj)) |j| (if (j > n and !g.p.ends(s.path, s.obj)) j else null) else null;
@@ -1489,6 +1499,40 @@ test "render: data, overlay functions and quoting" {
     try t.expect(std.mem.indexOf(u8, s, "FFLR=1 FFL='i' FPROJ= FMTS='1970-01-01 00:00:07.000000000 +0000' FCTS='1970-01-01 00:00:08.000000000 +0000' FFLM='ADSTacdstu'\n}") != null);
     // The library follows the data.
     try t.expect(std.mem.endsWith(u8, s, "main \"$@\"\n"));
+}
+
+test "render: a link's source, and the earlier steps that hide it" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = model.TestLog{ .a = a };
+    // /e/two and /e/one are one file: mv two c; rm one.
+    const b = try l.before(1, "file", "aa");
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/e/two\",\"to\":\"/e/c\",\"id\":{s},\"to_before\":null,\"before\":{s},\"after\":null", .{ try l.id(1, "file"), b }));
+    try l.ev(2, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"/e/one\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), b }));
+    const m = try model.load(a, model.test_meta, l.buf.items);
+    const s = try render(a, m, try planmod.plan(m, .{}), .{});
+    try t.expect(std.mem.indexOf(u8, s, "s_0() { JK=move JP='/e/one' JF='/e/c' ") != null);
+    try t.expect(std.mem.indexOf(u8, s, "s_1() { JK=recreate JP='/e/two' ") != null);
+    try t.expect(std.mem.indexOf(u8, s, "JLN='/e/one' ") != null);
+    // The move, step 0, is looked through for it.
+    try t.expect(std.mem.indexOf(u8, s, "i_1() { JRL='0' ") != null);
+}
+
+test "render: a name that may hold the change, from the earlier rollback" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l = model.TestLog{ .a = a };
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"/e/o'\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.before(1, "file", "aa") }));
+    const m = try model.load(a, model.test_meta, l.buf.items);
+    const p = try planmod.plan(m, .{});
+    try t.expect(std.mem.indexOf(u8, try render(a, m, p, .{}), "strays() {\n\treturn 0\n") != null);
+    m.objs.items[0].stray = true;
+    const s = try render(a, m, p, .{});
+    try t.expect(std.mem.indexOf(u8, s, "strays() {\n\tstray '/e/o'\\'''\n\treturn 0\n") != null);
 }
 
 // Shell variables are global: a name that a generated data function sets

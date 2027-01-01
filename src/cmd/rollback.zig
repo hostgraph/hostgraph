@@ -1976,6 +1976,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
 
     const m = model.loadRange(gpa, meta_bytes, ev_bytes, .{ .after = if (cp) |c| c.seq else null, .from = chain.from }) catch |e| return switch (e) {
         error.BadFrom => refuse("the rollback's " ++ from_mod.NAME ++ " is damaged", .{}),
+        error.OtherFrom => refuse("the rollback's " ++ from_mod.NAME ++ " was written by another version of hostgraph", .{}),
         error.NoRollbackData => refuse("{s} was recorded by a Hostgraph without rollback data (before phase 2); it cannot be rolled back", .{id}),
         error.UnknownRollbackData => refuse("{s} has rollback data of a newer Hostgraph; use that version to roll it back", .{id}),
         error.BadMeta => refuse("{s}/meta.json is damaged", .{txdir}),
@@ -2233,9 +2234,12 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     const pkg_stop = if (r.pkg_conflict) |j| o.unattended == null and !r.status[j].provisional else false;
     const stop_now = (o.mode == .stop and conflicts > prov) or pkg_stop;
     if (o.dry_run or nothing or stop_now) {
-        const code: u8 = if (conflicts > prov) EXIT_CONFLICTS else if (!o.dry_run and leaves(&r, &up, &sp, &np)) EXIT_INCOMPLETE else EXIT_OK;
+        // (rollback.sh may have done it all, with exit 4: no 0 after that.)
+        var strays: std.ArrayList(exec.Run.Mismatch) = .empty;
+        if (nothing and conflicts == 0 and !o.dry_run) r.sayStrays(&strays) catch return EXIT_ERROR;
+        const code: u8 = if (conflicts > prov) EXIT_CONFLICTS else if (!o.dry_run and leaves(&r, &up, &sp, &np) or strays.items.len > 0) EXIT_INCOMPLETE else EXIT_OK;
         if (o.json) {
-            emitJson(a, m, p, r.status, id, null, conflicts, null, &.{}, null, unitsJson(a, &up), sysctlJson(a, &sp), netJson(a, &np), code);
+            emitJson(a, m, p, r.status, id, null, conflicts, null, strays.items, null, unitsJson(a, &up), sysctlJson(a, &sp), netJson(a, &np), code);
             return code;
         }
         var txt: std.ArrayList(u8) = .empty;
@@ -2251,6 +2255,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
             planmod.body(&txt, a, m, p, r.status, r.zone) catch return EXIT_ERROR;
             if (o.dry_run) txt.appendSlice(a, planmod.limits_text) catch {};
         } else planmod.problems(&txt, a, m, p, r.status, r.zone) catch return EXIT_ERROR;
+        for (strays.items) |x| txt.print(a, "verify: {s}: {s}\n", .{ x.path, x.why }) catch {};
         const done = p.steps.len - todo - file_conflicts;
         var forceable: usize = sc_conf;
         for (r.status) |st| if (st.tag == .conflict and !st.unforceable) {

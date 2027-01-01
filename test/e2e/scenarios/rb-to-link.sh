@@ -101,17 +101,19 @@ for how in hand unattended; do
 - ln s f @ echo 5 > s; rm s @ mv f d/w
 - ln s d/z @ echo 3 > s; rm s @ mv d q
 EOC
-    # A name from before the session that --to 1 made anew stays, a file of its own
-    # (docs/rollback.md -> Chains); so does an edit of a copy between the rollbacks.
+    # A name from before the session that --to 1 made anew stays (docs/rollback.md ->
+    # Chains).
     c="true @ rm d/k2"
     new "$c"
     rc=0; rb "$TX" $how_args > "$S/out" 2>&1 || rc=$?
     [ $rc = 0 ] && [ "$(cat "$W/k1" "$W/d/k2" | uniq -c | tr -s ' ')" = " 2 orig k" ] || bad "$how, $c: exit $rc, k1 and d/k2: $(cat "$W/k1" "$W/d/k2" 2>&1 | paste -sd' ')"
+    # One that the session had made is a name of s again, as at the checkpoint: what
+    # somebody writes to it between the rollbacks is in s, and stays there.
     c="ln s d/c @ rm d/c"
     new "$c"
     echo somebody > "$W/d/c"
     rc=0; rb "$TX" $how_args > "$S/out" 2>&1 || rc=$?
-    [ "$(cat "$W/d/c" 2>&1)" = somebody ] || bad "$how, $c: exit $rc, the edit is gone"
+    [ "$(cat "$W/s" 2>&1)" = somebody ] || bad "$how, $c: exit $rc, the edit is gone"
     echo "$how, $c, d/c edited: exit $rc"
     echo "$how: done"
 done

@@ -1,5 +1,6 @@
 # Names of files whose content was not saved (over --max-copy-size): `ln big c;
-# rm big` is undone like `mv big c`, the last name of the data is never removed
+# rm big` is undone like `mv big c`, the last name of the data is never removed, and a
+# name whose file is still there under another one is a link to it
 # (docs/rollback.md -> The plan). By hand, unattended, rollback.sh.
 #   back    all is as before the session, exit 0: content, mode, owner, size, mtime
 #           and number of names of every file, the inode of those not saved, the
@@ -54,6 +55,9 @@ mkdir d; mv one d/c; mv d d2
 ln one c; rm one
 ln one c; : >> two; rm one
 ln one c; ln two e; rm one two
+ln one c; mv n c; rm two
+mv two c; rm one
+ln one c; rm one two
 : >> big; ln big c
 ln big c; : >> big
 : >> big; ln big c; rm c
@@ -77,9 +81,6 @@ EOC
 4|one two|big|mv big c; rm c
 4|one two|big|rm big
 4|big|one two|mv two c; rm one; mv c two; mv two x; rm x
-4|big one|two|ln one c; mv n c; rm two
-4|big one|two|mv two c; rm one
-4|big one|two|ln one c; rm one two
 4|big one|two|mv two c; ln c two; rm c two
 4|one two|big|mv big c; ln c big; rm c big
 4|two|big one|mv one c; mv big one; rm one; mv c one; rm one

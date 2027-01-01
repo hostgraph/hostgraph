@@ -64,8 +64,9 @@ tx/<txid>/
                    own, directory times), added to by the supervisor, a
                    rollback and rollback.sh (see The session's end state)
   from.jsonl       rollback transactions that follow another rollback of the
-                   session: what that one left in effect (`docs/rollback.md`
-                   -> Chains); durable before the pending marker
+                   session: where that one left every object of the session's
+                   log, one line each (`docs/rollback.md` -> Chains); durable
+                   before the pending marker
   try.jsonl        a `try` only: its record (The record of a `try`)
   checks           a `try` only: its health checks and the ssh ports at the start,
                    durable before the armed marker (`docs/try.md` -> Health
@@ -1399,10 +1400,10 @@ a failure) get none: an earlier run may have changed one, and somebody
 after that.
 
 **Chained rollbacks.** After `rollback TX --to N`, a rollback of
-TX to an earlier checkpoint (or a full one) replays TX's events only up
-to checkpoint N and of the rest what the newest earlier rollback did not
-undo, as its own `from.jsonl` says (`docs/rollback.md` -> Chains, with
-the format). Refused (exit 2): a rollback of TX to a later point than an
+TX to an earlier checkpoint (or a full one) replays TX's events up to the
+session's end, none left out; where each object is now, which file it is and
+what of it is back comes from its own `from.jsonl` (`docs/rollback.md` ->
+Chains, with the format). Refused (exit 2): a rollback of TX to a later point than an
 earlier one went to, and one to another point than an unfinished one
 (`docs/phases/phase-2.md` step 7 has every rule).
 

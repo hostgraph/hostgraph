@@ -434,6 +434,9 @@ pub const Run = struct {
         link_sib: bool = false,
         /// The inode of link_src when it was checked (link_sib).
         sib_ino: u64 = 0,
+        /// The temp is a hard link: the file itself, so nothing is written through it
+        /// (content, mode, owner, times, xattrs, flags are for the file's own steps).
+        linked: bool = false,
         tmp: ?[:0]u8 = null,
         /// seq of the temp's create (its identity event points at it).
         created: u64 = 0,
@@ -1242,20 +1245,22 @@ pub const Run = struct {
             },
             .recreate => {
                 const l = try r.look(s.path, true);
+                if (s.link != null and r.holds(l, s.obj)) return .{ .done = "" };
                 if (l != .absent) {
                     if (r.vsOriginal(l, s.obj) == null) return .{ .done = "" };
                     if (r.blockedBy(i, s.path)) |j| return r.dependsOn(j);
                     return conflict("exists (created after the session)", true);
                 }
                 if (try r.parentMissing(s.path)) return r.missingParent(i, s.path);
-                return .ready;
+                return try r.noSource(i, s) orelse .ready;
             },
             .replace => {
                 const l = try r.look(s.path, true);
                 const x = s.displaces.?;
+                if (s.link != null and r.holds(l, s.obj)) return .{ .done = "" };
                 if (r.holds(l, x)) {
                     if (r.vsFinal(l, x)) |d| return conflict(try r.changedAfter(l, d), true);
-                    return .ready;
+                    return try r.noSource(i, s) orelse .ready;
                 }
                 if (l != .absent and r.vsOriginal(l, s.obj) == null) return .{ .done = "" };
                 if (l == .absent) {
@@ -1403,6 +1408,15 @@ pub const Run = struct {
                 return .ready;
             },
         }
+    }
+
+    /// Step i's link has no source any more, and the original was not saved.
+    fn noSource(r: *Run, i: usize, s: Step) Error!?Verdict {
+        const h = s.link orelse return null;
+        if (r.holds(try r.look(h, false), s.obj)) return null;
+        if (r.m.obj(s.obj).original) |o| if (o.get("sha256") != null) return null;
+        if (r.blockedBy(i, h)) |j| return try r.dependsOn(j);
+        return conflict(try std.fmt.allocPrint(r.a, "not found at {s} (moved or replaced after the session)", .{h}), false);
     }
 
     /// Where name `p` of step i is now: the later steps that move it (or
@@ -1863,12 +1877,13 @@ pub const Run = struct {
 
     /// Steps run together: no two are related, so each one's evaluation is
     /// what the steps before the batch left, and their actions commute.
-    /// Two steps are related when a path of one (`path` or `from`) is a
+    /// Two steps are related when a path of one (`path`, `from` or `link`) is a
     /// path of the other, an ancestor or a descendant of one (a directory
     /// rename and a step beneath it), or when they share an object
     /// (`obj`, `displaces`, `other`: hard links of one inode are one
     /// object) or the live inode at one of their paths (a link made after
-    /// the session).
+    /// the session). The source of a link is a path of its step: in one batch with
+    /// the step that moves its directory it would be looked for at the old place.
     const Batch = struct {
         items: std.ArrayList(Item) = .empty,
         paths: std.StringHashMapUnmanaged(void) = .empty,
@@ -1912,6 +1927,7 @@ pub const Run = struct {
         /// `own`: what is beneath its path does not count.
         fn touches(b: *const Batch, r: *Run, s: Step, own: bool) Error!bool {
             if (b.related(s.path, own)) return true;
+            if (s.link) |p| if (b.related(p, own)) return true;
             if (s.from) |f| if (b.related(f, own)) return true;
             for (objects(s)) |o| if (o) |x| if (b.objs.contains(x)) return true;
             const paths = [2]?[]const u8{ s.path, s.from };
@@ -1930,6 +1946,7 @@ pub const Run = struct {
             try b.items.append(a, .{ .i = i, .v = v });
             try b.note(a, s.path);
             if (s.from) |f| try b.note(a, f);
+            if (s.link) |p| try b.note(a, p);
             for (objects(s)) |o| if (o) |x| try b.objs.put(a, x, {});
             const paths = [2]?[]const u8{ s.path, s.from };
             for (paths) |pp| if (pp) |p| if (try inode(r, p)) |k| try b.inodes.put(a, k, {});
@@ -2317,18 +2334,22 @@ pub const Run = struct {
         const lg = r.log.?;
         const pe = &r.pend[i];
         const ob = r.m.obj(s.obj);
-        const orig = ob.original.?;
+        const orig = ob.original orelse Value.null;
         const kind = std.meta.stringToEnum(event.FileKind, ob.kind) orelse .file;
         if (r.logs()) {
             pe.link_src = null;
             pe.link_sib = false;
-            // The original inode still under another name, unchanged: a
-            // hard link of it (the names stay one inode). A restore puts
-            // a copy only where the original is gone. Else a name an
-            // earlier step of the same object put back, in any directory:
-            // the names of one inode before the session are one again.
+            // The file itself, still at another name: the plan says which. Else the
+            // original inode at a name the log never mentions, unchanged, or a name an
+            // earlier step of the same object put back: the names of one inode before
+            // the session are one again. A restore puts a copy where the original is gone.
             if (kind == .file and s.kind != .restore) {
-                if (try r.linkSource(i, s)) |src| {
+                const l = if (s.link) |h| r.onHost(h) catch Look.absent else Look.absent;
+                if (l == .live and r.holds(l, s.obj)) {
+                    pe.link_src = try r.host.sa.dupeSentinel(u8, s.link.?, 0);
+                    pe.link_sib = true;
+                    pe.sib_ino = l.live.st.ino;
+                } else if (try r.linkSource(i, s)) |src| {
                     pe.link_src = try r.host.sa.dupeSentinel(u8, src, 0);
                 } else if (try r.siblingSource(i, s)) |src| {
                     pe.link_src = try r.host.sa.dupeSentinel(u8, src.path, 0);
@@ -2355,10 +2376,10 @@ pub const Run = struct {
             try lg.rename(i, s, tmp_path, s.path, false);
         }
         if (r.temps()) {
-            var linked = false;
+            pe.linked = false;
             if (pe.link_src) |src| {
                 if (sys.linkat(sys.AT_FDCWD, src, pd.fd, tmp, 0)) |_| {
-                    linked = true;
+                    pe.linked = true;
                     if (pe.link_sib) {
                         // The inode checked when it was chosen (the source
                         // not replaced since)?
@@ -2366,7 +2387,7 @@ pub const Run = struct {
                         const st_src = try r.host.lookup(src, false);
                         if (st == null or st_src == null or st.?.dev != st_src.?.dev or st.?.ino != st_src.?.ino or pe.sib_ino != st.?.ino) {
                             sys.unlinkat(pd.fd, tmp, 0) catch {};
-                            linked = false;
+                            pe.linked = false;
                         }
                     } else {
                         // Still the original (not replaced since it was chosen)?
@@ -2374,18 +2395,18 @@ pub const Run = struct {
                         const w = live.Want.fromKey(r.m.obj(s.obj).id.?, r.m.meta.get("filesystems") orelse .null);
                         if (st == null or w == null or !r.host.holds(&st.?, tmp_path, w.?)) {
                             sys.unlinkat(pd.fd, tmp, 0) catch {};
-                            linked = false;
+                            pe.linked = false;
                         }
                     }
                 } else |_| {}
-                if (!linked) {
+                if (!pe.linked) {
                     // A copy after all, logged as one (a leftover either way).
                     try lg.mutation(i, s, .create, tmp_path, .{});
                     pe.created = lg.w.next_seq - 1;
                     try r.checkBlob(Value.str(orig.get("sha256")) orelse return error.BlobMissing);
                 }
             }
-            if (!linked) r.writeOriginal(s.obj, pd.fd, tmp) catch |e| {
+            if (!pe.linked) r.writeOriginal(s.obj, pd.fd, tmp) catch |e| {
                 sys.unlinkat(pd.fd, tmp, if (kind == .dir) sys.AT_REMOVEDIR else 0) catch {};
                 // One identity per create, also for one that is gone again.
                 lg.identity(i, s, tmp_path, s.obj, pe.created) catch {};
@@ -2405,7 +2426,7 @@ pub const Run = struct {
             };
             try r.syncDir(pd.fd);
             r.failpoint(.after_rename, i);
-            if (kind != .dir) try r.setFlags(pd.fd, pd.name, s.obj); // directories: at the end
+            if (kind != .dir and !pe.linked) try r.setFlags(pd.fd, pd.name, s.obj); // directories: at the end
             try r.learn(s.path, s.obj);
         }
     }
@@ -2416,7 +2437,8 @@ pub const Run = struct {
     /// session (content, metadata, mtime); the first in byte order. Only
     /// for files that had other names (`nlink`) and no immutable or
     /// append-only flag. Other directories are not searched (rollback.sh
-    /// does the same: `link_src`).
+    /// does the same: `link_src`). The plan's own links (`Step.link`) do not need
+    /// it; it finds a name that the log never mentions.
     fn linkSource(r: *Run, i: usize, s: Step) Error!?[]const u8 {
         const ob = r.m.obj(s.obj);
         const orig = ob.original orelse return null;
@@ -2478,7 +2500,8 @@ pub const Run = struct {
     /// of one inode before the session are one inode again. Only for files
     /// that had other names (`nlink`) and no immutable or append-only flag
     /// (`link` refuses those: EPERM). The earliest such step; rollback.sh
-    /// does the same (`sib_src`).
+    /// does the same (`sib_src`). The plan says it too (`Step.link`); this helps when
+    /// somebody replaced that source since, and for a kept .deb's files.
     fn siblingSource(r: *Run, i: usize, s: Step) Error!?struct { path: []const u8, ino: u64 } {
         const li = try r.linkIndex();
         for (li.others(r.m, r.p, i)) |j| {
@@ -2896,6 +2919,31 @@ pub const Run = struct {
         return out.items;
     }
 
+    pub const Stray = struct { obj: u32, path: []const u8 };
+
+    /// The files that the session changed in place and that had a name the log never
+    /// mentions, put back anew: that name keeps the session's file. Also those an earlier
+    /// rollback put back (`from.jsonl`): it is part of the state it left, and still so
+    /// when there is nothing left to do (a 4 is not followed by a 0).
+    pub fn strays(r: *Run) Error![]const Stray {
+        const known = try r.a.alloc(u32, r.m.objs.items.len);
+        @memset(known, 0);
+        var all = r.p.names.valueIterator();
+        while (all.next()) |o| known[o.*] += 1;
+        var out: std.ArrayList(Stray) = .empty;
+        for (r.m.objs.items, 0..) |*o, i| if (o.stray) try out.append(r.a, .{ .obj = @intCast(i), .path = o.original_path });
+        for (try r.linkNotes()) |x| {
+            const o = r.m.obj(x.obj);
+            if (!o.stray and o.touched and x.nlink_before > @max(x.nlink_all, known[x.obj])) try out.append(r.a, .{ .obj = x.obj, .path = x.names[0] });
+        }
+        return out.items;
+    }
+
+    /// Said at every end of a rollback, also when there was nothing left to do.
+    pub fn sayStrays(r: *Run, out: *std.ArrayList(Mismatch)) Error!void {
+        for (try r.strays()) |x| try out.append(r.a, .{ .path = x.path, .why = "changed in the session and had another name, which the log never mentions: that name may still hold the change" });
+    }
+
     /// Compare the host with the target state: every pre-session object a
     /// step put back is at its start path (and, if restored, equals its
     /// original); every name a step removed is gone. Only steps that ran or
@@ -2976,14 +3024,7 @@ pub const Run = struct {
                 if (was and l == .absent) try out.append(r.a, .{ .path = path, .why = "missing" }) else if (!was and r.holds(l, o)) try out.append(r.a, .{ .path = path, .why = "still there" }) else verified += 1;
             }
         }
-        // A name the log never mentions keeps the session's file: as it was
-        // before only if the session did not change it in place.
-        const known = try r.a.alloc(u32, n);
-        @memset(known, 0);
-        var all = r.p.names.valueIterator();
-        while (all.next()) |o| known[o.*] += 1;
-        for (try r.linkNotes()) |x| if (r.m.obj(x.obj).touched and x.nlink_before > @max(x.nlink_all, known[x.obj]))
-            try out.append(r.a, .{ .path = x.names[0], .why = "changed in the session and had another name, which the log never mentions: that name may still hold the change" });
+        try r.sayStrays(out);
         // Directory times put back (or found as the original already).
         for (r.p.steps, r.status) |s, st| {
             if (s.kind != .times) continue;
@@ -3662,4 +3703,59 @@ test "Log.finals: what cannot be looked at is not absent" {
     const ev = buf[0..try sys.pread(fd, &buf, 0)];
     try t.expect(std.mem.indexOf(u8, ev, "\"reason\":\"unreadable: errno 36\"") != null);
     try t.expect(std.mem.indexOf(u8, ev, "\"state\":null") != null);
+}
+
+test "the source of a link is a path of its step: not in one batch with the move that hides it" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r = try testRun(a, &.{});
+    var s = Step{ .kind = .recreate, .obj = 7, .path = "/nonexistent-hgt/o", .link = "/nonexistent-hgt/d/f", .of = 0, .step = 1 };
+    const mv = Step{ .kind = .move, .obj = 3, .path = "/nonexistent-hgt/d", .from = "/nonexistent-hgt/e", .of = 0, .step = 1 };
+    var b = Run.Batch{};
+    try b.add(&r, 0, .ready, mv);
+    try t.expect(try b.touches(&r, s, false));
+    s.link = null;
+    try t.expect(!try b.touches(&r, s, false));
+    // The other way round too.
+    b.clear();
+    s.link = "/nonexistent-hgt/e/f";
+    try b.add(&r, 0, .ready, s);
+    try t.expect(try b.touches(&r, mv, false));
+}
+
+test "a link is the file itself: nothing is written through it" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try std.fmt.allocPrintSentinel(a, "/tmp/hg-link-{d}", .{sys.getpid()}, 0);
+    const src = try std.fmt.allocPrintSentinel(a, "{s}/p", .{dir}, 0);
+    const dst = try std.fmt.allocPrintSentinel(a, "{s}/o", .{dir}, 0);
+    try sys.mkdirat(sys.AT_FDCWD, dir, 0o700);
+    defer sys.unlinkat(sys.AT_FDCWD, dir, sys.AT_REMOVEDIR) catch {};
+    const f = try sys.open(src, sys.O_WRONLY | sys.O_CREAT | sys.O_CLOEXEC, 0o600);
+    sys.close(f);
+    defer sys.unlinkat(sys.AT_FDCWD, src, 0) catch {};
+    defer sys.unlinkat(sys.AT_FDCWD, dst, 0) catch {};
+
+    // Its original had another mode (0644) and content: for its own step.
+    var l = model.TestLog{ .a = a };
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"{s}\",\"id\":{s},\"before\":{s},\"after\":null", .{ dst, try l.id(1, "file"), try l.before(1, "file", "aa") }));
+    const m = try model.load(a, model.test_meta, l.buf.items);
+    var steps = [_]Step{.{ .kind = .recreate, .obj = 0, .path = dst, .link = src, .of = 0, .step = 1 }};
+    var r = try Run.init(a, m, .{ .steps = &steps, .left = &.{}, .start = &.{null} }, "/nonexistent", .stop, 1 << 20);
+    try r.learn(src, 0);
+    r.pend = try a.dupe(Run.Pend, &.{.{}});
+    const fd: sys.fd_t = @intCast(std.os.linux.memfd_create("link", 0));
+    defer sys.close(fd);
+    var stats = @import("../tx/stats.zig").Stats{};
+    var w = writer_mod.Writer{ .fd = fd, .gpa = a, .stats = &stats };
+    var lg = Log{ .a = a, .w = &w, .store = undefined, .host = &r.host, .pid = 1 };
+    r.log = &lg;
+    try r.act(0, steps[0], .ready);
+    const was = (try r.host.lookup(src, false)).?;
+    const now = (try r.host.lookup(dst, false)).?;
+    try t.expect(was.ino == now.ino and now.nlink == 2 and now.mode & 0o777 == 0o600 and now.size == 0);
 }
