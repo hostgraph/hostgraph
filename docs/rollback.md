@@ -157,7 +157,11 @@ The order:
       session: it goes, deepest first, or is kept, by path class.
 
    With `--to N` the start is checkpoint N: a directory created before it is an
-   original of the range. Two objects from before the session, each at the other's
+   original of the range. **The names at a checkpoint**: an object of the range also has
+   the names that the whole log gives it and no event after N mentions (`ln s f`, the
+   checkpoint, `echo 5 > s; rm s`: the changed file is still there, at `f`). After an
+   earlier rollback the same, less the names the session's `ln` gave after the
+   checkpoint that one went back to (`loadRange` in `src/rollback/model.zig`). Two objects from before the session, each at the other's
    name, are exchanged whatever their class, however the session swapped them: both
    go home whole, nothing is removed or put over them. An object that was not saved
    and had several names goes back to one of them; the others are reported.

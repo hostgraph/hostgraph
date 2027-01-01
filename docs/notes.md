@@ -5873,13 +5873,29 @@ the 15 directories without a `final` that earlier runs left out are compared too
   q/s/new; chattr +i q/s`: `a` goes home first, then `a/s/new` cannot be removed (the
   flag is cleared after it): exit 1, also again; the rest is back. `chattr -i a/s`, then
   the rollback again.
+- **Open, a wrong exit 0: two `--to` in a row, then another rollback, with hard links**
+  (HANDOFF, Questions; `o`, `o2` one file). The first `--to` puts a name of a file with
+  several names back as a file of its own; the next rollback knows that from a `copy`
+  line, but does not pass the line on, and takes one new file at two names for two.
+  - `ln y e/z @ mv e s @ mv x y; mv d n`: `--to 2`, `--to 1`, whole: exit 0, `e/z` is
+    still there. As before phase 3b.
+  - `mv o2 e/y @ mv e/y n; ln -f o e/y @ rm o; echo 39 > n; rm n`: `--to 2`, then `--to 1`:
+    exit 0, `o` is missing (its content is at `e/y`).
+  - `rm x; echo 15 > o2; mv o2 d/f @ rm d/g/h @ ln -f o d/f; rm d/f`, then `d/g` and `o`
+    swapped: the last of the three ends with 0 and `o` holds 15; exit 4 before the names
+    at a checkpoint came from the whole log.
+
+  200 random sessions, each with two checkpoints and rolled back in these three steps
+  (`rbrandom.py`, seeds 711 and 712, no edits, no kills): 4 end wrong with exit 0, as at
+  01c6d99; 28 at 8669e44. None in sessions with one `--to` or none. The full rollback alone is right.
 - **A link that leads to itself in place of a renamed directory**: `echo a > d/f; mv d e;
   ln -s d d` (also a link into somebody's FUSE mount): the session's end is not
   recorded ("is not on disk"), it is judged as a crashed one: exit 3, nothing changed.
 - **A hard link's other name that the log never mentions** is named by the binary's first
   run (exit 4); a second one has nothing to do and ends with 0 (`docs/rollback.md` -> The
   plan). Also after `--to N`, although the log has that name: `mv d e; echo 13 > o @ chmod
-  600 o2; mv e/f o` (`o`, `o2` one file; the change is at `o2`).
+  600 o2; mv e/f o` (`o`, `o2` one file; the change is at `o2`): `--to 1` put `o` back as
+  a file of its own, and the full rollback takes that one for the object.
 - **Two names of one file, one kept by `--to N --skip-conflicts`**: `echo 5 > o @ echo 7 >
   o; rm o o2`, somebody at `o2`: the full rollback after it calls `o` a conflict too, exit 3,
   nothing changed.
@@ -5888,6 +5904,9 @@ the 15 directories without a `final` that earlier runs left out are compared too
   `--to 1`, then the full rollback: exit 4, `d/g/h` still has `d/f`'s content ("exists
   (created after the session)"), again: exit 3; `--force` puts it back. The only one of
   2000 random sessions (`rbrandom.py`, seeds 501 to 504, 971 rollbacks killed).
+- **A link made before checkpoint 1 whose first name another file took after it**: `ln y d/s
+  @ ln -f d/f y @ rm y`: `--to 2`, `--to 1`, then the full rollback: exit 3, `y` is called
+  "created after the session", nothing changed; `--force` brings everything back.
 - **`--to N`, a rollback of that rollback, then the full one**: exit 3 ("replaced by another
   file after the session"), nothing changed; as before phase 3b.
 - **A rollback whose end cannot be written to its `meta.json`** removes its marker

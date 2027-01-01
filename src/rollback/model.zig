@@ -824,6 +824,20 @@ pub fn loadRange(gpa: std.mem.Allocator, meta_in: []const u8, events_in: []const
             o.data = try m.once(x.data orelse continue);
             o.wrote = x.wrote;
         };
+        // And the names it had already at checkpoint N: no event after N need
+        // mention them (`ln s f`, checkpoint, `echo 5 > s; rm s`). After an
+        // earlier rollback not those the session gave after its checkpoint.
+        var gone: std.StringHashMapUnmanaged(void) = .empty;
+        if (m.from) |*f| for (w.events) |*e| if (e.eff == .link and !e.failed and f.after(e.seq))
+            try gone.put(w.alloc(), try w.move_index.unmoved(w.alloc(), w.moves.items, e.path orelse continue, e.seq, &.{}, 0), {});
+        var ids: std.StringHashMapUnmanaged(u32) = .empty;
+        for (m.objs.items, 0..) |*o, i| try ids.put(w.alloc(), o.id orelse continue, @intCast(i));
+        var it = w.names.iterator();
+        while (it.next()) |kv| if (ids.get(w.obj(kv.value_ptr.*).id orelse continue)) |i| {
+            if (gone.contains(try w.move_index.unmoved(w.alloc(), w.moves.items, kv.key_ptr.*, std.math.maxInt(u64), &.{}, 0))) continue;
+            const p = if (m.from) |*f| try f.nowName(a, kv.key_ptr.*) else kv.key_ptr.*;
+            if (!m.names.contains(p)) try m.names.put(a, try m.once(p), i);
+        };
     }
     // A session that touched no path has no final events: it ended
     // cleanly when meta.json has its end.
