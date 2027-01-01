@@ -5876,48 +5876,52 @@ the 15 directories without a `final` that earlier runs left out are compared too
 
 The plan looked for the names of one object among those of all, once per name. Now
 each object has its own (`Builder.has` in `src/rollback/plan.zig`); the printed plans
-(30,016 and 45,019 lines) are the same.
+(30,016 and 45,019 lines) are the same. With links in place of copies and `from.jsonl` as a
+state: 1.93 s, 175 MiB and 2.10 s, 216 MiB.
+
+The same with two checkpoints (an @), the rollbacks run, each after the one before it, one
+run each: before those two rules (fb5f3ef) and with them.
+
+| Session, machine | Rollback | Before | With them |
+|---|---|---|---|
+| `cp -al d d2 @ cp -al d d3 @ mv d d5; mv d3 d`, hg-sandbox 7.0 | `--to 2` | 3.7 s, 145 MiB | 3.8 s, 151 MiB |
+| | `--to 1` | 10.3 s, 251 MiB | 10.3 s, 287 MiB, record 3.1 MB |
+| | whole | 10.6 s, 333 MiB | 11.1 s, 391 MiB, 2.5 MB |
+| `cp -al d d2; cp -al d d3 @ cp -al d d4 @ rm -r d`, hg-u24 6.8 | `--to 2` | 353 s, 261 MiB, exit 0, tree wrong | 9.1 s, 268 MiB |
+| | `--to 1` | 16.9 s, 620 MiB, record 11.6 MB | 12.3 s, 526 MiB, 3.7 MB |
+| | whole | 8.9 s, exit 3 | 14.0 s, 452 MiB, 3.1 MB |
 
 ## Known gaps
 
 - **A swap on a filesystem without `RENAME_EXCHANGE`** (NFS, old vfat): the step fails
   with EINVAL and its name, exit 1, nothing is lost (read, not tried).
-- **Open, a wrong exit 0: two `--to` in a row, then another rollback, with hard links**
-  (HANDOFF, Questions; `o`, `o2` one file). The first `--to` puts a name of a file with
-  several names back as a file of its own; the next rollback knows that from a `copy`
-  line, but does not pass the line on, and takes one new file at two names for two.
-  - `ln y e/z @ mv e s @ mv x y; mv d n`: `--to 2`, `--to 1`, whole: exit 0, `e/z` is
-    still there. As before phase 3b.
-  - `mv o2 e/y @ mv e/y n; ln -f o e/y @ rm o; echo 39 > n; rm n`: `--to 2`, then `--to 1`:
-    exit 0, `o` is missing (its content is at `e/y`).
-  - `rm x; echo 15 > o2; mv o2 d/f @ rm d/g/h @ ln -f o d/f; rm d/f`, then `d/g` and `o`
-    swapped: the last of the three ends with 0 and `o` holds 15; exit 4 before the names
-    at a checkpoint came from the whole log.
-
-  200 random sessions, each with two checkpoints and rolled back in these three steps
-  (`rbrandom.py`, seeds 711 and 712, no edits, no kills): 4 end wrong with exit 0, as at
-  01c6d99; 28 at 8669e44. None in sessions with one `--to` or none. The full rollback alone is right.
 - **A link that leads to itself in place of a renamed directory**: `echo a > d/f; mv d e;
   ln -s d d` (also a link into somebody's FUSE mount): the session's end is not
   recorded ("is not on disk"), it is judged as a crashed one: exit 3, nothing changed.
-- **A hard link's other name that the log never mentions** is named by the binary's first
-  run (exit 4); a second one has nothing to do and ends with 0 (`docs/rollback.md` -> The
-  plan). Also after `--to N`, although the log has that name: `mv d e; echo 13 > o @ chmod
-  600 o2; mv e/f o` (`o`, `o2` one file; the change is at `o2`): `--to 1` put `o` back as
-  a file of its own, and the full rollback takes that one for the object.
-- **Two names of one file, one kept by `--to N --skip-conflicts`**: `echo 5 > o @ echo 7 >
-  o; rm o o2`, somebody at `o2`: the full rollback after it calls `o` a conflict too, exit 3,
-  nothing changed.
-- **A link made before checkpoint N, its directory moved, all removed after it**: `ln -f
-  d/f d/g/h; mv d/g e/s @ ln e/s/h e/o; rm -r e; rm -r d` (`d/g/h` was a file of its own):
-  `--to 1`, then the full rollback: exit 4, `d/g/h` still has `d/f`'s content ("exists
-  (created after the session)"), again: exit 3; `--force` puts it back. On Ubuntu; on
-  Debian 13, where `rm -r` takes the names in another order, all of it is right.
-- **A link made before checkpoint 1 whose first name another file took after it**: `ln y d/s
-  @ ln -f d/f y @ rm y`: `--to 2`, `--to 1`, then the full rollback: exit 3, `y` is called
-  "created after the session", nothing changed; `--force` brings everything back.
-- **`--to N`, a rollback of that rollback, then the full one**: exit 3 ("replaced by another
-  file after the session"), nothing changed; as before phase 3b.
+- **`--to N`, a rollback of that rollback, then the full one**: exit 3, nothing changed
+  ("replaced by another file after the session", or "another object, the same as the
+  session left it"), where the second one put a file back anew: `echo 1 > x @ echo 2 >
+  x`, `echo 1 > x @ rm o; mv d q; echo 5 > new`. It is right where it only moved files
+  (`echo 1 > x @ mv y z`). The record of the first one (`from.jsonl`) does not know what the
+  second one did; as before phase 3b. `--force` brings everything back.
+- **A rollback killed right after it put back a directory that looks like the one the
+  session had made there, finished by `rollback.sh`** (no binary): `rm -r e; mkdir e`,
+  exit 3, "another object, the same as the session left it", a person is needed. The
+  script has no log, so it does not know its own directory. Nothing is lost; the binary
+  finishes it, and so does `rollback.sh --force`.
+- **A `daemon-reload` puts off the backstop of a `try`**: systemd counts
+  `hostgraph-try.timer`'s 30 s from the last one (a 12 s timer with a reload after 8 s ran
+  after about 20 s, 7.0). Only where the watcher is gone too. In a run of the e2e suite a `try`
+  scenario near the end leaves the timer active: leak check failed, nothing leaked.
+- **The time of a `*.wants` directory after `--to N` enabled a unit in it again**: the
+  full rollback after it calls the directory "changed after the session; its times are
+  kept", exit 0: PID 1 made the link for the rollback, and the rollback's log does not have
+  that. The same after a killed supervisor (`dpkg -i X; systemctl disable X; systemctl
+  enable X`). The links themselves are right (`rb-units-relink`).
+- **"Names of one file before the session, not all one file now"** is printed by the
+  rollback that finds it, not by the next one, which has nothing to do for that file
+  (`rm d/k2`, its other name in another directory and not in the log). Exit 0 both times,
+  content and metadata are back.
 - **A rollback whose end cannot be written to its `meta.json`** removes its marker
   all the same: exit 0, and `list` calls it crashed. What it did stands.
 - **Wrong words, right deeds** (exit codes as they should be): `show` lists a rename
@@ -5975,9 +5979,6 @@ each object has its own (`Builder.has` in `src/rollback/plan.zig`); the printed 
   into the session's directory of that name**, exit 4; then even `--force` cannot
   finish, because the directory "holds f". The session runs `rm app/f; mv app
   app.old; mkdir app`, then somebody makes a file in `app`.
-- **After `--skip-conflicts`, a second name of a hard link that is still missing**
-  on a later rollback is named "content not saved", though the other name has the
-  content.
 - **"no copy of PATH was made" can name a file that has one**: a try found no room
   for the copy and failed, a later try of the same step made it. A rollback of
   that rollback does not use this copy: it names the file as not saved (read, not
@@ -6023,13 +6024,6 @@ each object has its own (`Builder.has` in `src/rollback/plan.zig`); the printed 
   the session)", exit 3 by hand; unattended exit 4, the data stays at `app/big.bak`,
   the session's file at `app/big`, everything else is back. The way out:
   `--skip-conflicts`, then `mv app/big.bak app/big`. (9e8f949 removed the data, exit 0.)
-- **Of several unsaved files that lost one of their names, the report can name the
-  name that is there**: `: >> one; rm two` (two names of one file) twice, with two such
-  files: `two` is missing and not named, `one` is named and whole. Exit 4, the content is
-  there. With one such file, or without the write, the right name is given.
-- **`ln big c; rm big` after a checkpoint, `--to` it with `--skip-conflicts`, then the
-  full rollback**: `big` is back and unchanged, but the second one ends with exit 4 and
-  names it (`rollback.sh`: exit 0).
 - **A directory that is `+i` since before the session, and the session writes into an
   existing file in it** without touching the flag: the log does not know the flag,
   so the rollback cannot make its temp file there. Exit 1 in every run, the file

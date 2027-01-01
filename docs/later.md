@@ -51,6 +51,21 @@ of the first release after v0.2.0 that changes which steps a plan has**: it refu
 resume, or to start from, a rollback that another version made, and names that version.
 Every rollback's `meta.json` has it (`supervisor.version`).
 
+## `hostgraph purge`: room back, the record stays
+
+A finished session keeps its originals, its `.deb`s and its snapshots for good. `purge`
+removes, per session, what only a rollback needs: `undo/`, `debs/`, the snapshots
+(`systemd-*.txt`, `sysctl-*.txt`, `net/`) and the `rollback*.sh` files. It keeps
+`meta.json` and `events.jsonl`, so `list`, `show` and `blame` go on; `rollback` of such a
+session is refused, with that reason.
+
+- By hand only, never by a timer of ours: for example `hostgraph purge --older-than 30d`.
+  `--dry-run` lists the sessions and says how much room it frees.
+- Never a running session, a `try` that waits for `confirm`, or a rollback that is not
+  finished.
+- A session and its rollbacks go together: a rollback's own originals are of no use
+  without the session, and a session's not after half of its rollbacks are gone.
+
 ## Two parts of the cleanup before v0.2.0
 
 Left out then: little gained for the risk.

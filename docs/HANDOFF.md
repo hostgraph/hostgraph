@@ -4,10 +4,10 @@
 
 Phase 3, part 3b, step 18 (docs and the release of v0.2.0). The code of 3b, the
 repair of the faults found by reading all of `src/`, the cleanup and the rollback
-straight from the end to the start are done. `src/` is **not frozen yet**: one wrong
-exit 0 is open, with hard links and two `--to` in a row (Half-done, Questions). Part 3a
-(`try`, `confirm`, health checks) is closed. v0.1.0-alpha.1 is published on GitHub; its
-tag stays. This clone has no remote: never add one or push.
+straight from the end to the start are done; **`src/` is frozen for 3b**. Next is the
+full review of the code. Part 3a (`try`, `confirm`, health checks) is closed.
+v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: never
+add one or push.
 
 ## Works
 
@@ -25,9 +25,12 @@ tag stays. This clone has no remote: never add one or push.
   A name it cannot give back is listed, exit 4 (`rb-names`, `rb-app-object`,
   `rb-last-name`). Also from an incomplete rollback (`rb-incomplete*`) and for random
   sessions (`rbrandom.py`, `rb-random`). `--to N` knows the names an object had at N
-  from the whole log (`rb-to-link`); a flag is cleared in the directory a step runs in
-  (`rb-names`); the time of a plan no longer grows with the square of the number of
-  hard links (`docs/notes.md` -> The time of a plan with many hard links).
+  from the whole log (`rb-to-link`). A name whose file is still on disk comes back as a
+  hard link to it, never as a copy.
+- **Several rollbacks of a session in a row** (`--to 2`, `--to 1`, the full one): each gets
+  from the one before it where every object is now and what of it is back (`from.jsonl`,
+  a state; `docs/rollback.md` -> Chains; `rb-chain`, also with packages, units, network
+  and kernel parameters: `rb-chain-host`).
 - **A package file put back from its kept `.deb` counts as back** in the next rollback
   too, and somebody's edit of it stays (`rb-pkg-again`).
 - **A closed connection ends the session also through sudo**; nohup holds (`try-sudo`, `sighup`).
@@ -50,11 +53,12 @@ tag stays. This clone has no remote: never add one or push.
 - **Rollbacks that v0.1.0-alpha.1 started are refused** before anything changes, with
   the way to finish them (exit 2; at boot `needs_person`); a session it recorded is
   rolled back (`rb-end-record`).
-- **Verified with the present `src/`**: all unit tests; 17 scenarios on each of the four
-  targets, leak checks clean (`rb-to-link`, `rb-names`, `rb-random`, `rb-script`,
-  `rb-resume`, `rb-pkg-again` among them). **With the `src/` before the last changes of
-  the plan**: the whole matrix and 401 crashes, none failed (`docs/notes.md` -> The
-  matrix and the crash tests of the plan from the end to the start).
+- **Verified with the present `src/`**: all unit tests; on all four targets, leak checks
+  clean, 55 scenarios (files, hard links, chains, application data, packages, units,
+  network, boot parts) and 500 random sessions each, about half of them chains: nothing
+  found. **With an earlier `src/`, before the last changes of the plan and of the record
+  between rollbacks**: the whole matrix and 401 crashes, none failed (`docs/notes.md` ->
+  The matrix and the crash tests of the plan from the end to the start).
 - **The 3a Goal over a real SSH connection, on all four targets**, with an
   earlier `src/`: expire, confirm, reboot, silent, each OK without its safety
   net; also without IPv6 (`docs/notes.md` -> Step 8).
@@ -84,38 +88,27 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 - An armed `try` at boot without a working binary is not rolled back.
 - `rollback.sh` cut off between the files and the units, then the binary: "nothing to
   do", a socket stays on the session's port; `rollback.sh` again restarts it.
-- **Exit 0 with a wrong tree** after `--to 2`, `--to 1` and then the full rollback, when
-  the session made or removed hard links: a name is missing, left over, or has the
-  session's content (`docs/notes.md` -> Known gaps, the second, with sessions).
-- A few rare orders of renames and links are not put back whole: exit 1, 3 or 4, with
-  the name; for a hard link's name that the log does not know, exit 4 only in the first
-  run, then 0 (`docs/notes.md` -> Known gaps, near the top, each with its session).
+- A few rare orders are refused or left and named, exit 1, 3 or 4: `--to N`, a rollback of
+  that rollback, then the full one (`--force` does it); a link that leads to itself in
+  place of a renamed directory (`docs/notes.md` -> Known gaps, near the top).
+- A name of a changed file that the log never mentions cannot be found: exit 4, named by
+  every rollback of the session.
 - Kernel modules, mounts, tc qdiscs, containers are not rolled back.
 
 ## Half-done
 
-- **The wrong exit 0 after two `--to`** is not repaired; no half-done code is in `src/`.
-  Passing `copy` lines on from one `from.jsonl` to the next repairs some of these
-  sessions and breaks another (`ln o e/s; mv o y @ mv x o2 @ rm e/s`): not enough.
-- **A stricter `test/e2e/rbrandom.py` is in the working tree, not committed**: it judges
-  every exit 0, also after an exit 4, and gives half of the `--to` sessions a second
-  checkpoint. With it `rb-random` is red on all four targets, by session 98 of seed 1
-  only, which is the open fault. It is committed with the repair.
+Nothing in the code.
 
-Not run with the present `src/`: the 500 random sessions per target, the matrix, the
-crash tests, the goal and lockout scripts, the manual reboot tests, the release binary
-without test hooks.
+Not run with the present `src/`: the matrix, the crash tests, the goal and lockout
+scripts, the manual reboot tests, the release binary without test hooks.
 Never run: the net healing a real lockout; a power cycle instead of `systemctl
 reboot`; the net firing while a boot rollback runs; `try` through sudo over a
 real SSH connection (only in the namespace).
 
 ## Next
 
-1. The maintainer's answer to the first question; the repair, with its scenarios and the
-   stricter random sessions; then 500 random sessions per target, once. `src/` is
-   frozen then.
-2. The full review of the code in a fresh session; after it the memory review, then
-   security.
+1. The full review of the code, in a fresh session.
+2. The memory review, then security.
 3. The final runs: the matrix and the short crash test, the release binary
    without test hooks, the lockout scripts (agreed time), the manual reboot
    tests, the goal scripts.
@@ -128,11 +121,6 @@ cleanup left for after v0.2.0: `docs/later.md`.
 
 ## Questions
 
-- **The wrong exit 0 after two `--to`**: (1) one `copy` record per new file with all its
-  names, passed on by every later rollback: `from.zig` and `model.zig`, no change of the
-  plan, a guess of 30 to 40 lines (recommended); (2) such a rollback never ends with 0:
-  exit 4 and the names, the tree stays wrong; (3) a known gap, and `rb-random` leaves
-  these chains out.
 - Whether an unsaved original's hash is recorded at capture (D24 condition 4).
 - A Secure Boot machine (lockdown `integrity`) for phase 5's eBPF work.
 

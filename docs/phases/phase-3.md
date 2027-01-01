@@ -1619,6 +1619,12 @@ every place an object had been in. It goes straight from the end to the start no
 keeps four rules (`docs/rollback.md` -> The plan). Scenarios `rb-names`, `rb-to-link`,
 `rb-random`.
 
+Several rollbacks in a row (`--to 2`, `--to 1`, the full one) then still ended with exit 0
+and a wrong tree where files have several names. Two causes, two rules: a name whose
+file is still on disk comes back as a hard link to it, not as a copy; and a rollback
+tells the next one where every object is now (`from.jsonl`, a state), not which events of
+the session's log still hold. Scenarios `rb-chain`, `rb-chain-host`, `rb-random`.
+
 ### 16. Conflict wording (deferred item 6)
 
 **Not in 3b: goes to the cleanup after it.**
