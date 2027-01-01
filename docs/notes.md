@@ -5865,6 +5865,19 @@ at most one reboot asked for, nothing armed or pending afterwards. Nothing was s
 the 15 directories without a `final` that earlier runs left out are compared too.
 `CRASH_STEP7`'s modes did not run with `CRASH_MAXCOPY`, as before.
 
+### The time of a plan with many hard links (phase 3b, step 18)
+
+`hostgraph rollback TX --dry-run -v`, 15,000 files in `d`, one run each, 4 CPUs:
+
+| Session | Machine | 8669e44 | 01c6d99 | names per object |
+|---|---|---|---|---|
+| `cp -al d d2; cp -al d d3; mv d d5; mv d3 d` | hg-sandbox 7.0 | 7.5 s, 162 MiB | 13.3 s, 163 MiB | 1.95 s, 171 MiB |
+| `cp -al d d2; cp -al d d3; cp -al d d4; rm -r d` | hg-u24 6.8 | 2.0 s, 205 MiB | 7.7 s, 202 MiB | 2.0 s, 211 MiB |
+
+The plan looked for the names of one object among those of all, once per name. Now
+each object has its own (`Builder.has` in `src/rollback/plan.zig`); the printed plans
+(30,016 and 45,019 lines) are the same.
+
 ## Known gaps
 
 - **A swap on a filesystem without `RENAME_EXCHANGE`** (NFS, old vfat): the step fails
