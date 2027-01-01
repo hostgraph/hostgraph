@@ -6,18 +6,23 @@ first, one that fails there is not used, and the next is chosen from what is the
 Few names, so that they meet: x y d/f d/g/h o, o2 the same file as o, three directories.
 A session is `A; checkpoint; B`. It is rolled back whole, or `--to 1` and then whole,
 or whole and then that rollback is rolled back; by hand, unattended, by rollback.sh;
+a part of those with `--to` has a second checkpoint: `--to 2`, `--to 1`, then whole;
 in a part of the runs the rollback is killed at a failpoint and run again. In half of
-them somebody edits a file (mostly one the session changed) before the last rollback.
+them somebody edits a file (mostly one the session changed) before the last rollback,
+or, in half of those with `--to`, before any of them: the ones before the last then run
+with `--skip-conflicts`.
 
-1. An edit by somebody else is found in the tree afterwards.
-2. Exit 0 without an edit: every name, content and mode is as before. (Not which names
-   are one file. Not judged after a run that ended with exit 4.)
+1. An edit by somebody else is found in the tree after every rollback that follows it.
+2. Exit 0: every name, content and mode is as before, and the names that the log has are
+   one file where they were; after the whole rollback every directory's time too. Also
+   after a run that ended with another exit. With an edit all that holds for the rest:
+   not for the names of the edited file, nor the times of the directory it is in.
 3. Without an edit, another exit than 0 is printed. One reason is expected, and only
    counted: a file changed in place had a name that the log never mentions.
 Session K of a SEED is the same on every machine: rbrandom.py DIR SEED 1 K repeats it.
 Exit 1: rule 1 or 2 was broken, or a plain rollback refused without an edit (after an
 earlier rollback that is a known gap, docs/notes.md, and only printed)."""
-import os, random, re, shutil, subprocess, sys
+import json, os, random, re, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT, SEED, N = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -28,6 +33,7 @@ STRAY = "had another name, which the log never mentions"
 POINTS = ["after-wal", "after-temp-write", "after-rename", "before-rb-done"]
 BASES = ["x", "y", "o", "o2", "f", "n", "s"]
 DIRS = ["d", "e", "s", "x", "n"]
+MADE = 1700000000
 
 
 def tree(w):
@@ -42,6 +48,30 @@ def tree(w):
     return out
 
 
+def state(w):
+    """The tree, and which of its names are one file."""
+    t, files = tree(w), {}
+    for p in t:
+        s = os.lstat(f"{w}/{p}")
+        if not p.endswith("/"): files.setdefault((s.st_dev, s.st_ino), set()).add(p)
+    return t, list(files.values())
+
+
+def one_file(files, names):
+    """Of `names`, those that are one file."""
+    return sorted(sorted(f & names) for f in files if len(f & names) > 1)
+
+
+def logged(st, tx, w):
+    """The names in a transaction's log, as they are in the tree."""
+    out = set()
+    with open(f"{st}/tx/{tx}/events.jsonl") as h:
+        for l in h:
+            e = json.loads(l)
+            out.update(os.path.relpath(e[f], w) for f in ("path", "to", "target") if isinstance(e.get(f), str) and e[f].startswith(w))
+    return out
+
+
 def make(w):
     os.makedirs(w + "/d/g")
     os.mkdir(w + "/e")
@@ -51,7 +81,7 @@ def make(w):
     os.link(w + "/o", w + "/o2")
     for d, _, fs in os.walk(w, topdown=False):
         for f in fs + ["."]:
-            os.utime(os.path.join(d, f), (1700000000, 1700000000))
+            os.utime(os.path.join(d, f), (MADE, MADE))
 
 
 def command(r, w):
@@ -100,9 +130,11 @@ def session(k):
     shutil.rmtree(top, ignore_errors=True)
     make(w)
     make(model)
-    before = tree(w)
+    before = state(w)
     parts, states = [], []
-    for most in (4, 5):
+    # (Of a generator of its own: the other sessions of a seed stay what they were.)
+    r2 = random.Random(f"{SEED}/{k}/two")
+    def part(r, most):
         cs, want = [], r.randint(1, most)
         for _ in range(40):
             if len(cs) == want:
@@ -118,17 +150,23 @@ def session(k):
                 shutil.rmtree(model)
                 os.rename(keep, model)
         parts.append("; ".join(cs))
-        states.append(tree(model))
+        states.append(state(model))
+    part(r, 4)
+    part(r, 5)
     how = r.choice(["whole", "to", "to", "again"])
+    if how == "to" and r2.random() < .5:
+        part(r2, 4)
     by = r.choice(["hand", "unattended", "sh"] if how == "whole" else ["hand", "unattended"] if how == "to" else ["hand"])
     log = []
-    name = lambda: f"{SEED} {k} | {how}, {by} | {parts[0]} @ {parts[1]} | " + "; ".join(log)
-    s = sh(f"{HG} trace --state-dir {st} --risk-zone none -- sh -c '{parts[0]}\n{HG} checkpoint one\n{parts[1]}\ntrue'", w)
+    name = lambda: f"{SEED} {k} | {how}, {by} | {' @ '.join(parts)} | " + "; ".join(log)
+    script = "".join(p + (f"\n{HG} checkpoint c{i}\n" if i < len(parts) else "\ntrue") for i, p in enumerate(parts, 1))
+    s = sh(f"{HG} trace --state-dir {st} --risk-zone none -- sh -c '{script}'", w)
     txs = sorted(os.listdir(st + "/tx"))
     if s.returncode != 0 or len(txs) != 1:
         return "broken", f"BROKEN {name()}: the session: {s.stdout[-300:]}", {}
-    tx, after, count, found = txs[0], tree(w), {how: 1}, []
-    if after != states[1]:
+    tx, after, count, found = txs[0], state(w), {how: 1}, []
+    if len(parts) == 3: count["two checkpoints"] = 1
+    if after[0] != states[-1][0]:
         return "broken", f"BROKEN {name()}: the session is not what the copy says", {}
 
     def roll(what, *args, script=False):
@@ -152,68 +190,80 @@ def session(k):
         return x
 
     edited = r.random() < .5
+    r3 = random.Random(f"{SEED}/{k}/edit")
+    # Before which rollback of a chain somebody edits (the others of a seed: the last).
+    early = r3.randrange(len(parts)) if how == "to" and edited and r3.random() < .5 else len(parts) - 1
     tag = f"somebody {k}\n"
 
     def edit():
         now = tree(w)
         fs = [p for p in now if not p.endswith("/")]
-        changed = [p for p in fs if now[p] != before.get(p)]
+        changed = [p for p in fs if now[p] != before[0].get(p)]
         if r.random() < .1 or not fs:
             p = os.path.join(r.choice([p for p in now if p.endswith("/")]), "adm")
         else:
             p = r.choice(changed if changed and r.random() < .8 else fs)
         p = os.path.normpath(p)
         log.append(f"edit {p}")
+        away.add(os.path.dirname(p))
         if r.random() < .25: # as an editor that writes a new file
             with open(f"{w}/{p}.tmp", "w") as h: h.write(tag)
             os.rename(f"{w}/{p}.tmp", f"{w}/{p}")
         else:
             with open(f"{w}/{p}", "w") as h: h.write(tag)
 
-    def judge(x, want, what):
-        """Rules 2 and 3, for a run without an edit; False: nothing after it is judged."""
-        rc = x.returncode
+    away = set() # the directories where somebody edited
+    known = logged(st, tx, w)
+
+    def judge(x, want, what, times=False):
+        """The rules, for one rollback."""
+        rc, (here, files), (there, was) = x.returncode, state(w), want
+        mine = {p for p, (c, _) in here.items() if c == tag}
+        if away and not mine:
+            found.append(f"LOST {name()}: {what}")
         if rc == 0:
-            now = tree(w)
-            if now != want:
-                diff = [f"{p}: {now.get(p, 'missing')}, want {want.get(p, 'nothing')}" for p in sorted(set(now) | set(want)) if now.get(p) != want.get(p)]
+            names = {p for p in set(here) | set(there) if p not in mine}
+            diff = [f"{p}: {here.get(p, 'missing')}, want {there.get(p, 'nothing')}" for p in sorted(names) if here.get(p) != there.get(p)]
+            one = names & known
+            if not diff and one_file(files, one) != one_file(was, one):
+                diff = [f"one file: {one_file(files, one)}, want {one_file(was, one)}"]
+            near = away | {os.path.dirname(p) for p in mine}
+            diff += [f"{p} has another time" for p in sorted(here) if times and p.endswith("/") and p[:-1] not in {d or "." for d in near} and os.lstat(f"{w}/{p}").st_mtime != MADE]
+            if diff:
                 found.append(f"WRONG {name()}: {what}: " + "; ".join(diff[:4]))
-            return True
+            return
+        if away:
+            if rc not in (3, 4): found.append(f"EXIT {name()}: with an edit: {x.stdout[-300:]}")
+            return
         rest = [l for l in x.stdout.splitlines() if STRAY not in l]
-        if rc == 4 and len(rest) < len(x.stdout.splitlines()) and " 0 skipped, 0 failed" in x.stdout and not any(l.startswith("verify: ") for l in rest):
+        if rc == 4 and len(rest) < len(x.stdout.splitlines()) and re.search(" 0 skipped, 0 failed|every step is already done", x.stdout) and not any(l.startswith("verify: ") for l in rest):
             count["unknown name"] = count.get("unknown name", 0) + 1
         else:
             found.append(f"EXIT {name()}: {what}:\n    " + "\n    ".join([l for l in rest if re.search("CONFLICT|verify|FAILED|cannot|differ|rolled|missing", l)][-5:]))
-        return False
 
     un = ["--unattended", "expired"] if by == "unattended" else []
-    ok, want, what = True, before, tx
+    want, what = before, tx
     if how == "to":
-        x = roll(tx, "--to", "1")
-        ok = judge(x, states[0], "--to 1")
+        for i, n in enumerate(range(len(parts) - 1, 0, -1)):
+            if edited and i == early: edit()
+            judge(roll(tx, "--to", str(n), *(["--skip-conflicts"] if early < len(parts) - 1 else [])), states[n - 1], f"--to {n}")
     elif how == "again":
         x = roll(tx)
-        ok = judge(x, before, "the rollback")
+        judge(x, before, "the rollback", times=True)
         rs = [t for t in sorted(os.listdir(st + "/tx")) if t != tx]
-        if not rs or not ok:
+        if not rs:
             shutil.rmtree(top)
             return "done", "\n".join(found), count
         what, want = rs[0], after
+        known = logged(st, what, w) # (its log may have one name of a file only)
     if edited:
         count["edited"] = 1
-        edit()
+        if early < len(parts) - 1: count["edited early"] = 1
+        else: edit()
     x = roll(what, *un, script=by == "sh")
-    if not edited:
-        if ok: judge(x, want, "the last rollback")
-    else:
-        gone = lambda: not any(c == tag for c, _ in tree(w).values())
-        if gone():
-            found.append(f"LOST {name()}")
-        elif x.returncode == 3:
-            x = roll(what, "--skip-conflicts", script=by == "sh")
-            if gone(): found.append(f"LOST {name()}")
-        if x.returncode not in (0, 3, 4):
-            found.append(f"EXIT {name()}: with an edit: {x.stdout[-300:]}")
+    judge(x, want, "the last rollback", times=how != "again")
+    if x.returncode == 3 and edited:
+        judge(roll(what, "--skip-conflicts", script=by == "sh"), want, "the last rollback, again", times=how != "again")
     for m in markers(st): os.unlink(f"{PENDING}/{m}")
     shutil.rmtree(top)
     return "done", "\n".join(found), count
