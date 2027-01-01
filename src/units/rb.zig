@@ -25,6 +25,7 @@ const systemd = @import("systemd.zig");
 const model = @import("../rollback/model.zig");
 const planmod = @import("../rollback/plan.zig");
 const exec = @import("../rollback/exec.zig");
+const livemod = @import("../rollback/live.zig");
 const unattended = @import("../rollback/unattended.zig");
 const script = @import("../rollback/script.zig");
 const view = @import("../cmd/view.zig");
@@ -133,6 +134,7 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
     var left: std.StringHashMapUnmanaged(?u32) = .empty;
     var links: std.ArrayList(systemd.Link) = .empty; // put back, or left by the session where they go
     var reload = false;
+    var host: ?livemod.Host = livemod.Host.init(a, 0) catch null;
     for (p.steps) |s| {
         const rec = if (s.kind == .remove or s.kind == .unlink) m.obj(s.obj).final else m.obj(s.obj).original;
         const target = if (rec) |r| Value.str(r.get("link")) else null;
@@ -140,7 +142,7 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
             const path = maybe orelse continue;
             if (systemd.needsReload(path)) reload = true;
             if (systemd.unitOfPath(path)) |u| pp.files.put(a, u, {}) catch {};
-            pp.covered.put(a, path, {}) catch {};
+            if (!remade(&host, m, s, path)) pp.covered.put(a, path, {}) catch {};
             const link: ?systemd.Link = if (target) |t| .{ .path = path, .target = t } else null;
             if (link) |l| links.append(a, l) catch {};
             // (An alias is only a name of another unit: nothing goes with it.)
@@ -243,6 +245,18 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         return pp;
     };
     return pp;
+}
+
+/// The step removes a unit link that the log saw made (by deb-systemd-helper), but the
+/// file there is another one: PID 1 took the link away and made it again, and no event says
+/// so (`systemctl disable`, `enable`; for a rollback too). The step does not know that
+/// file; the snapshots judge the link, as one that PID 1 alone made.
+fn remade(host: *?livemod.Host, m: *const model.Model, s: planmod.Step, path: []const u8) bool {
+    if (s.kind != .remove and s.kind != .unlink or !systemd.isUnitLinkPath(path)) return false;
+    const h = if (host.*) |*x| x else return false;
+    const st = (h.lookup(path, false) catch return false) orelse return false;
+    const w = livemod.Want.fromKey(m.obj(s.obj).id orelse return false, m.meta.get("filesystems") orelse .null) orelse return false;
+    return !h.holds(&st, path, w);
 }
 
 /// The unit links in the log that the plan does not judge: there is none, or

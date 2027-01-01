@@ -1867,7 +1867,12 @@ a target the session started, started by socket activation, by a timer
 or by another host process) are reported, not touched: "units: U:
 started during the session, the session did not name it". Enablement follows
 the links: any link of such a unit that changed during the session goes back,
-whoever made it.
+whoever made it. A link that the session's own programs made (a package's
+`deb-systemd-helper`) is in the log, and its file step takes it away; but only if the
+file there is still that one. PID 1 may have removed it and made it again since, which no
+event says (`systemctl disable X; systemctl enable X`, or a rollback to a checkpoint that
+enabled X again): then the snapshots judge it, like a link that only PID 1 made
+(`rb-units-relink`).
 
 **Order.** In one rollback, after the conflict check (nothing is done to
 units when it stops on a conflict) and after the pending marker:
