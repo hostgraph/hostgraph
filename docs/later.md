@@ -42,6 +42,15 @@ replaces such a file, give it a second name on its own filesystem. That costs no
 space and no time, and the rollback has the original. It does not help where the
 file is written in place. Planned after v0.2.0.
 
+## A rollback that another version began, once a plan has other steps
+
+A resume, and a rollback after another one, make the earlier rollback's plan again and
+count its steps by number: both rely on the same plan. v0.2.0 needs no check for that:
+v0.1.0-alpha.1's rollbacks are refused, and there is no other release before it. **A duty
+of the first release after v0.2.0 that changes which steps a plan has**: it refuses to
+resume, or to start from, a rollback that another version made, and names that version.
+Every rollback's `meta.json` has it (`supervisor.version`).
+
 ## Two parts of the cleanup before v0.2.0
 
 Left out then: little gained for the risk.

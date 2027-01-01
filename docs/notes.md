@@ -5911,8 +5911,8 @@ each object has its own (`Builder.has` in `src/rollback/plan.zig`); the printed 
 - **A link made before checkpoint N, its directory moved, all removed after it**: `ln -f
   d/f d/g/h; mv d/g e/s @ ln e/s/h e/o; rm -r e; rm -r d` (`d/g/h` was a file of its own):
   `--to 1`, then the full rollback: exit 4, `d/g/h` still has `d/f`'s content ("exists
-  (created after the session)"), again: exit 3; `--force` puts it back. The only one of
-  2000 random sessions (`rbrandom.py`, seeds 501 to 504, 971 rollbacks killed).
+  (created after the session)"), again: exit 3; `--force` puts it back. On Ubuntu; on
+  Debian 13, where `rm -r` takes the names in another order, all of it is right.
 - **A link made before checkpoint 1 whose first name another file took after it**: `ln y d/s
   @ ln -f d/f y @ rm y`: `--to 2`, `--to 1`, then the full rollback: exit 3, `y` is called
   "created after the session", nothing changed; `--force` brings everything back.
@@ -5920,8 +5920,6 @@ each object has its own (`Builder.has` in `src/rollback/plan.zig`); the printed 
   file after the session"), nothing changed; as before phase 3b.
 - **A rollback whose end cannot be written to its `meta.json`** removes its marker
   all the same: exit 0, and `list` calls it crashed. What it did stands.
-- **`rollback.sh` leaves a wrong directory time** after `rm d/f; mv d e; rmdir e`:
-  exit 4, the time of `d` is that of the rollback. The binary puts it back.
 - **Wrong words, right deeds** (exit codes as they should be): `show` lists a rename
   that failed as a change, says "not saved" of a file that the rollback restores, and
   "same lines" of a file whose lines changed places. A `max` clock reached during a

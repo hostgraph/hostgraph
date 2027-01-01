@@ -718,8 +718,6 @@ const Builder = struct {
         }
     }
 
-    /// Name `p` of `o` is not one of the start's: it goes, and `o` with its
-    /// last one if the session made it.
     /// The name at the session's end that is `p` now (its class counts, not that of
     /// another name of the object: a log stays, invariant 10).
     fn endName(b: *Builder, p: []const u8, o: u32) ![]const u8 {
@@ -729,6 +727,8 @@ const Builder = struct {
         return p;
     }
 
+    /// Name `p` of `o` is not one of the start's: it goes, and `o` with its
+    /// last one if the session made it.
     fn dropName(b: *Builder, p: []const u8, o: u32) !void {
         if (b.kept_at.get(p) == o) return;
         const ob = b.m.obj(o);
