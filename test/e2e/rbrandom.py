@@ -18,7 +18,8 @@ with `--skip-conflicts`.
    after a run that ended with another exit. With an edit all that holds for the rest:
    not for the names of the edited file, nor the times of the directory it is in.
 3. Without an edit, another exit than 0 is printed. One reason is expected, and only
-   counted: a file changed in place had a name that the log never mentions.
+   counted, where rollback.sh did some of the work: a file changed in place had a name
+   that the log never mentions. (The binary reaches such a file by its handle.)
 Session K of a SEED is the same on every machine: rbrandom.py DIR SEED 1 K repeats it.
 Exit 1: rule 1 or 2 was broken, or a plain rollback refused without an edit (after an
 earlier rollback that is a known gap, docs/notes.md, and only printed)."""
@@ -172,6 +173,7 @@ def session(k):
     def roll(what, *args, script=False):
         """One rollback, to its end: exit code, output, whether it was killed on the way."""
         if script:
+            count["by rollback.sh"] = 1
             x = sh(" ".join(["sh", f"{st}/tx/{tx}/rollback.sh", *args]), "/")
         else:
             cmd = f"{HG} rollback {what} --state-dir {st} {' '.join(args)}"
@@ -183,6 +185,7 @@ def session(k):
                 mk = markers(st)
                 if mk and how != "again" and r.random() < .4:
                     log.append("goes on by rollback.sh")
+                    count["by rollback.sh"] = 1
                     x = sh(f"sh {st}/tx/{mk[0]}/rollback.sh --pending {PENDING}/{mk[0]}", "/")
                 else:
                     x = sh(cmd, "/")
@@ -236,10 +239,10 @@ def session(k):
             if rc not in (3, 4): found.append(f"EXIT {name()}: with an edit: {x.stdout[-300:]}")
             return
         rest = [l for l in x.stdout.splitlines() if STRAY not in l]
-        if rc == 4 and len(rest) < len(x.stdout.splitlines()) and re.search(" 0 skipped, 0 failed|every step is already done", x.stdout) and not any(l.startswith("verify: ") for l in rest):
+        if rc == 4 and "by rollback.sh" in count and len(rest) < len(x.stdout.splitlines()) and re.search(" 0 skipped, 0 failed|every step is already done", x.stdout) and not any(l.startswith("verify: ") for l in rest):
             count["unknown name"] = count.get("unknown name", 0) + 1
         else:
-            found.append(f"EXIT {name()}: {what}:\n    " + "\n    ".join([l for l in rest if re.search("CONFLICT|verify|FAILED|cannot|differ|rolled|missing", l)][-5:]))
+            found.append(f"EXIT {name()}: {what}:\n    " + "\n    ".join([l for l in x.stdout.splitlines() if re.search("CONFLICT|verify|FAILED|cannot|differ|rolled|missing", l)][-5:]))
 
     un = ["--unattended", "expired"] if by == "unattended" else []
     want, what = before, tx

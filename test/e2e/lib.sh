@@ -104,10 +104,11 @@ cleanup() {
         [ -d "$t" ] || continue
         cg=/sys/fs/cgroup/hostgraph/${t##*/}
         [ -d "$cg" ] || continue
-        if [ -s "$cg/cgroup.procs" ]; then
+        # (Read, not `-s`: a file in cgroupfs always has size 0.)
+        if [ -n "$(cat "$cg/cgroup.procs" 2> /dev/null)" ]; then
             if [ $rc = 0 ]; then echo "FAIL: session ${t##*/} still runs: $(tr '\n' ' ' < "$cg/cgroup.procs")" >&2; rc=1; fi
             echo 1 > "$cg/cgroup.kill" 2>/dev/null || true
-            for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$cg/cgroup.procs" ] || break; sleep 0.2; done
+            for _ in 1 2 3 4 5 6 7 8 9 10; do [ -n "$(cat "$cg/cgroup.procs" 2> /dev/null)" ] || break; sleep 0.2; done
         fi
         rmdir "$cg" 2>/dev/null || true
     done
