@@ -242,7 +242,7 @@ pub const Tar = struct {
             if (pax_mtime) |m| {
                 e.mtime_s = m[0];
                 e.mtime_ns = @intCast(m[1]);
-            } else e.mtime_s = @intCast(num(h[136..148]) orelse return error.BadHeader);
+            } else e.mtime_s = @bitCast(num(h[136..148]) orelse return error.BadHeader); // before 1970: base 256, two's complement
             // Only regular files carry data (a hard link's size is 0).
             t.left = if (e.isFile()) e.size else 0;
             const data_size = if (e.isFile()) e.size else size;

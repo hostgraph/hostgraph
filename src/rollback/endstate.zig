@@ -194,17 +194,24 @@ pub fn fromLetters(s: []const u8) ?u32 {
 }
 
 /// "2020-09-13 12:26:40.123456789 +0000": how `stat -c %y` prints a time
-/// with TZ=UTC0.
+/// with TZ=UTC0: a year before 0 has its sign, one that no C `tm` holds is
+/// left as "SECONDS.NANOSECONDS".
 pub fn statTime(a: std.mem.Allocator, sec: i64, nsec: u32) ![]const u8 {
     const c = tz.civil(sec);
-    return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>9} +0000", .{
-        @as(u64, @intCast(c.y)), c.m, c.d, c.hh, c.mm, c.ss, nsec,
+    if (@abs(c.y - 1900) > std.math.maxInt(i32)) return std.fmt.allocPrint(a, "{d}.{d:0>9}", .{ sec, nsec });
+    var yb: [16]u8 = undefined;
+    const y = if (c.y < 0) std.fmt.bufPrint(&yb, "-{d:0>3}", .{@abs(c.y)}) else std.fmt.bufPrint(&yb, "{d:0>4}", .{@abs(c.y)});
+    return std.fmt.allocPrint(a, "{s}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>9} +0000", .{
+        y catch unreachable, c.m, c.d, c.hh, c.mm, c.ss, nsec,
     });
 }
 
 /// The inverse of statTime (UTC, nine digits of nanoseconds).
-pub fn parseStatTime(s: []const u8) ?event.Time {
-    // YYYY-MM-DD HH:MM:SS.nnnnnnnnn +0000
+pub fn parseStatTime(text: []const u8) ?event.Time {
+    // YYYY-MM-DD HH:MM:SS.nnnnnnnnn +0000, the year of any length
+    const k = std.mem.findScalarPos(u8, text, 1, '-') orelse return event.parseTime(text);
+    if (k < 4) return null;
+    const s = text[k - 4 ..];
     if (s.len != 35 or s[4] != '-' or s[7] != '-' or s[10] != ' ' or s[13] != ':' or s[16] != ':' or s[19] != '.' or
         !std.mem.eql(u8, s[29..], " +0000")) return null;
     const num = struct {
@@ -213,7 +220,10 @@ pub fn parseStatTime(s: []const u8) ?event.Time {
             return std.fmt.parseInt(i64, x, 10) catch null;
         }
     }.f;
-    const y = num(s[0..4]) orelse return null;
+    const neg = text[0] == '-';
+    const year = num(text[@intFromBool(neg)..k]) orelse return null;
+    if (year > std.math.maxInt(i32) + 1900) return null;
+    const y = if (neg) -year else year;
     const mo = num(s[5..7]) orelse return null;
     const d = num(s[8..10]) orelse return null;
     const hh = num(s[11..13]) orelse return null;
@@ -630,13 +640,19 @@ test "statTime round trip" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]i64{ 0, 1, 951782400, 1600000000, 1766300000, 4102444800, -1, -86401 }) |sec| {
+    const lo, const hi = .{ std.math.minInt(i64), std.math.maxInt(i64) };
+    for ([_]i64{ 0, 1, 951782400, 1600000000, 1766300000, 4102444800, -1, -86401, 999999999999, -62167219201, -99999999999, 67768036191676799, 67768036191676800, -67768040609740800, -67768040609740801, lo, hi }) |sec| {
         const s = try statTime(a, sec, 123456789);
         const back = parseStatTime(s).?;
         try t.expectEqual(sec, back.sec);
         try t.expectEqual(@as(u32, 123456789), back.nsec);
     }
     try t.expectEqualStrings("2020-09-13 12:26:40.000000007 +0000", try statTime(a, 1600000000, 7));
+    // As GNU stat prints them (9.4, 9.7).
+    try t.expectEqualStrings("33658-09-27 01:46:39.000000000 +0000", try statTime(a, 999999999999, 0));
+    try t.expectEqualStrings("-001-12-31 23:59:59.000000000 +0000", try statTime(a, -62167219201, 0));
+    try t.expectEqualStrings("-1199-02-15 14:13:21.000000000 +0000", try statTime(a, -99999999999, 0));
+    try t.expectEqualStrings("-9223372036854775808.000000000", try statTime(a, lo, 0));
     try t.expect(parseStatTime("2020-09-13 12:26:40.000000007 +0200") == null);
     try t.expect(parseStatTime("2020-09-13 12:26:40.00000007 +0000") == null);
 }
