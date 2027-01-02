@@ -5938,6 +5938,52 @@ same within 2 MiB. The last row was quadratic: every file's directory was search
 
 ## Known gaps
 
+Found by the full code review, decided to stay:
+
+- **A Unix socket a session process binds is not recorded** (`bind(2)` is not
+  notified). In a directory from before the session it stays, exit 0, not named; in one
+  the session created it counts as made outside the session: a conflict that cannot be
+  forced, exit 3, with `--force` exit 4 and the directory stays.
+- **A FUSE daemon that runs inside the session can block it for ever**: we look at a
+  path on its mount while the daemon waits for our answer to a call of its own (it opens
+  a log for writing). Only killing the daemon releases both. A `try` is released by the
+  rollback at its deadline, which stops what the session left running.
+- **Deep directories cost much**: 1000 levels take 30 s to trace and 39 s to roll back,
+  1900 levels are not finished after 60 s.
+- **`chattr +C` (no copy-on-write, btrfs) is lost on a file put back anew**: the content
+  is right, the flag is not compared, exit 0, not named.
+- **Of more than 32 inherited writable files the first 32 are named** as not captured,
+  the others are not.
+- **After a `loss` clock that life cancelled there is no idle limit until a line is
+  typed**, when the idle limit had fired meanwhile (read, not tried).
+- **Kernel parameters that our own write changed are not put back**: with `ip_forward` 0
+  and `conf.lo.forwarding` 1 before, a session that only sets `ip_forward` to 1 leaves
+  `lo.forwarding` at 0 after the rollback, exit 0, not named (writing `ip_forward` sets
+  every interface's). `conf.all.*` the same. Where the session wrote the interface's
+  key itself it is a conflict, named, exit 4.
+- **The first `meta.json` of a `trace` or `begin` that cannot be written** (no inode
+  left): the command runs all the same, the transaction stays hidden as `tx/.<txid>`,
+  `list` has nothing and there is no rollback. A `try` runs nothing then.
+- **A process that leaves the session's cgroup** (`systemd-run --scope`) is not stopped
+  by the rollback. Its further calls fail (ENOSYS); what it writes through files it has
+  open is a conflict, exit 3 or 4, named.
+- **The supervisor dies before a filesystem mounted in the session is in `meta.json`**:
+  that filesystem's objects are conflicts that cannot be forced, named, exit 3 or 4.
+- **More than about 6000 mounts** (`mountinfo` over 1 MiB): what is beyond is not known;
+  its objects are named conflicts (read, not tried).
+- **`dpkg-query` or `dpkg --audit` that cannot run after the rollback** is not named and
+  the exit code stays 0 (read, not tried). The files are verified one by one all the same.
+- **The watcher of a `try` whose rollback is refused (exit 2) tries without end**: three
+  tries, the message that a person is needed, a new watcher, about every 23 s, on wall
+  each time.
+- **`rollback.sh` and a mount point with a space, tab or backslash in its name**: every
+  object there is "replaced by another file", exit 3. The binary puts it back.
+- **uutils (Ubuntu 26.04) and times after the year 9999**: its `touch` refuses them with
+  nanoseconds, so `rollback.sh` cannot put such a file back: FAILED, named, exit 1. The
+  binary does.
+
+Others:
+
 - **A swap on a filesystem without `RENAME_EXCHANGE`** (NFS, old vfat): the step fails
   with EINVAL and its name, exit 1, nothing is lost (read, not tried).
 - **A link that leads to itself in place of a renamed directory**: `echo a > d/f; mv d e;
