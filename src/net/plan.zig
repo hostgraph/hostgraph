@@ -300,7 +300,8 @@ fn chainParts(a: std.mem.Allocator, text: []const u8) !struct { header: []const 
         if (l.len == 0) continue;
         if (chainHeader(l)) {
             try h.appendSlice(a, l);
-            try h.append(a, ' ');
+            // (nft lists a chain's comment without one.)
+            try h.appendSlice(a, if (std.mem.endsWith(u8, l, ";")) " " else "; ");
         } else try r.append(a, l);
     }
     return .{ .header = std.mem.trim(u8, h.items, " "), .rules = r.items };

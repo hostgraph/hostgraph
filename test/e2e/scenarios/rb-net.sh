@@ -223,4 +223,27 @@ diff -u "$S/before3.txt" "$S/after3.txt" || die "rollback.sh: the network is not
 # Again: everything is done.
 nsrun sh "$T3/rollback.sh" > "$S/sh2.txt" 2>&1 || { cat "$S/sh2.txt"; die "rollback.sh again failed"; }
 grep -q "nothing to do" "$S/sh2.txt" || { cat "$S/sh2.txt"; die "rollback.sh again: not nothing to do"; }
+
+# Comments on a table, a chain, a set, an element and a rule (nft lists a
+# chain's without a semicolon): changed chain, changed set, all flushed.
+for c in "flush chain inet hgtc c; add rule inet hgtc c accept" "delete element inet hgtc s { 192.0.2.1 }" "delete chain inet hgtc c; delete set inet hgtc s" "flush ruleset"; do
+    for how in bin sh; do
+        nsrun nft -f - <<'EOF'
+flush ruleset
+table inet hgtc {
+    comment "the table"
+    set s { type ipv4_addr; comment "a set; of one"; elements = { 192.0.2.1 comment "x, y", 192.0.2.2 } }
+    chain c { comment "the input chain"; type filter hook input priority 0; policy accept; tcp dport 9 drop comment "nine; {"; }
+    chain plain { comment "no hook"; accept; }
+}
+EOF
+        nsrun nft list ruleset > "$S/c.before"
+        nshg -- nft "$c" > "$S/session.out" 2>&1 || die "comments, $c: $(cat "$S/session.out")"
+        t=$(txdir)
+        rc=0
+        if [ $how = bin ]; then nsrb "$(basename "$t")" > "$S/c.txt" 2>&1 || rc=$?; else nsrun sh "$t/rollback.sh" > "$S/c.txt" 2>&1 || rc=$?; fi
+        nsrun nft list ruleset | sort > "$S/c.after"
+        [ $rc = 0 ] && sort "$S/c.before" | diff - "$S/c.after" || { cat "$S/c.txt"; die "comments, $how, $c: exit $rc"; }
+    done
+done
 cleanup
