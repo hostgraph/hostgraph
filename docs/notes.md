@@ -5833,7 +5833,7 @@ checks) on all four, 61 passed on each, leak checks clean.
 
 ### The matrix and the crash tests of the plan from the end to the start (phase 3b, step 18)
 
-At 01c6d99, 2026-12-31 17:47 UTC to 2027-01-01 04:29 UTC. `test/remote.sh all`, 214
+At d370890, 2026-12-31 17:47 UTC to 2027-01-01 04:29 UTC. `test/remote.sh all`, 214
 scenarios per target, leak checks clean:
 
 | Target | Green | Red | Skipped |
@@ -5848,9 +5848,9 @@ noted a conflict on `left.pid` in the binary's JSON only, not in `rollback.sh`'s
 The conflict was right (the supervisor killed within the clock window of that write).
 The sequence 25 times per version and machine: the old generator red in each run with
 `left.pid` in the window (22 on 6.12, 3 on 6.8) and in no other; the repaired one green
-in 23 and 4 such runs. Repaired (480ddbd, no change in `src/`), green on all four.
+in 23 and 4 such runs. Repaired (525b3be, no change in `src/`), green on all four.
 
-Crash tests at 01c6d99, every crash `sysrq b`; crashes (random ones that missed the
+Crash tests at d370890, every crash `sysrq b`; crashes (random ones that missed the
 rollback, each followed by another):
 
 | Target | `all 5 3 1` | `CRASH_TO=1`, `all 20 3 1` | `CRASH_MAXCOPY=1048576`, `all 5 3 1` |
@@ -5869,7 +5869,7 @@ the 15 directories without a `final` that earlier runs left out are compared too
 
 `hostgraph rollback TX --dry-run -v`, 15,000 files in `d`, one run each, 4 CPUs:
 
-| Session | Machine | 8669e44 | 01c6d99 | names per object |
+| Session | Machine | b041a70 | d370890 | names per object |
 |---|---|---|---|---|
 | `cp -al d d2; cp -al d d3; mv d d5; mv d3 d` | hg-sandbox 7.0 | 7.5 s, 162 MiB | 13.3 s, 163 MiB | 1.95 s, 171 MiB |
 | `cp -al d d2; cp -al d d3; cp -al d d4; rm -r d` | hg-u24 6.8 | 2.0 s, 205 MiB | 7.7 s, 202 MiB | 2.0 s, 211 MiB |
@@ -5880,7 +5880,7 @@ each object has its own (`Builder.has` in `src/rollback/plan.zig`); the printed 
 state: 1.93 s, 175 MiB and 2.10 s, 216 MiB.
 
 The same with two checkpoints (an @), the rollbacks run, each after the one before it, one
-run each: before those two rules (fb5f3ef) and with them.
+run each: before those two rules (a5c13ac) and with them.
 
 | Session, machine | Rollback | Before | With them |
 |---|---|---|---|
@@ -5908,9 +5908,20 @@ A file with a name that the log never mentions, changed and removed in the sessi
   `/dev/disk/by-uuid` (a moment after the device appears; reproduced with the links
   hidden: `unshare -m`, a tmpfs over the directory).
 
+Expectations of existing scenarios that changed with it, old -> new, and why:
+
+- `rb-chain`: `chmod 600 o; rm o`: exit 4 -> 0 by the binary, which reaches the file by its
+  handle. The 4 that is repeated is tested with somebody's write to `o2`.
+- `rb-names`: `echo 11 > o; rm o`: 4 -> 0 by the binary, for the same reason. `echo 1 >> x;
+  ln s $K; ln -f s $L.2; rm s`: 4 -> 0, also by `rollback.sh`: the log has both names of x.
+- `rb-hardlink`: `sed -i` on `sub/o`: a copy -> one file with `o2` again. The list of names
+  not linked is tested with `o2` removed after the session.
+- `rb-hardlink`, `rb-resume`: the rollback's `link` event had a `target` -> it has none: the
+  log never mentions the file's other names.
+
 Times, one run each, 15,000 files in `d`; the sessions with `@` as in the table above:
 
-| Session, rollback | hg-sandbox 7.0: e7127e8 | with handles | hg-u24 6.8: e7127e8 | with handles |
+| Session, rollback | hg-sandbox 7.0: 94cd412 | with handles | hg-u24 6.8: 94cd412 | with handles |
 |---|---|---|---|---|
 | `cp -al d d2; cp -al d d3; mv d d5; mv d3 d`, dry run | 1.99 s | 2.05 s | 1.95 s | 1.96 s |
 | `cp -al d d2; cp -al d d3; cp -al d d4; rm -r d`, dry run | 2.27 s | 2.25 s | 2.17 s | 2.19 s |
@@ -6057,11 +6068,11 @@ same within 2 MiB. The last row was quadratic: every file's directory was search
   of `big.bak` meets the session's own `big`: "the destination exists (created after
   the session)", exit 3 by hand; unattended exit 4, the data stays at `app/big.bak`,
   the session's file at `app/big`, everything else is back. The way out:
-  `--skip-conflicts`, then `mv app/big.bak app/big`. (9e8f949 removed the data, exit 0.)
+  `--skip-conflicts`, then `mv app/big.bak app/big`. (eaae2b0 removed the data, exit 0.)
 - **A directory that is `+i` since before the session, and the session writes into an
   existing file in it** without touching the flag: the log does not know the flag,
   so the rollback cannot make its temp file there. Exit 1 in every run, the file
-  named as FAILED, everything else goes back (seen at 9e8f949). To get it back:
+  named as FAILED, everything else goes back (seen at eaae2b0). To get it back:
   `chattr -i` the directory, run the rollback again, set the flag again.
 - **Package files from a kept `.deb` that found no room when they were unpacked
   are not unpacked again in the same run** (a rerun does it), and the room kept
@@ -6074,13 +6085,13 @@ same within 2 MiB. The last row was quadratic: every file's directory was search
   The window is small: content is written and synced as temp files first. On an
   ext4 whose device really had no room at writeback, the first run failed at the
   sync of the temp files, the rerun wrote them again, and read from the device
-  after a fresh mount they were right (run by the maintainer, 9e8f949). Only a
+  after a fresh mount they were right (run by the maintainer, eaae2b0). Only a
   file written in place (it has other names) has new content at the later sync.
 - **Somebody's edit of a file that a process the session left running wrote less
   than 100 ms before L counts as the session's** (`IN_FLIGHT_NS` in
   `src/rollback/model.zig`: a call logged that shortly before L may still run) and
   is overwritten, as for a file written after L (`docs/rollback.md` -> The session's
-  end). Run by the maintainer at 9e8f949 with 150 files, one written every 20 ms
+  end). Run by the maintainer at eaae2b0 with 150 files, one written every 20 ms
   across L, all edited by somebody else afterwards, then `--skip-conflicts`: the
   edits of the 60 written more than 100 ms before L stayed (conflict), those of the 4
   written less than 100 ms before it and of the 86 written after it were overwritten,

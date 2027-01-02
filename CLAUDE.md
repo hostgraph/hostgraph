@@ -888,9 +888,9 @@ they would test Docker rather than Hostgraph.
      its reason. Use a test sshd (`trynet.sh`, `--test-ssh-units`).
    - From the code freeze of 3b on, an existing e2e scenario changes only when
      behaviour it checks was changed on purpose, or when the scenario itself is
-     shown to be wrong (a race, a wrong assumption about the system). The commit
-     message and the report name the scenario, the old and the new expectation,
-     and why. A red scenario counts as a fault of the code until shown otherwise.
+     shown to be wrong (a race, a wrong assumption about the system).
+     `docs/notes.md` and the report name the scenario, the old and the new
+     expectation, and why. A red scenario counts as a fault of the code until shown otherwise.
      New scenarios can always be added.
    - Scenarios that need a newer kernel feature exit 77 (SKIP) when the
      syscall is missing; the runner reports them separately.
@@ -1039,6 +1039,8 @@ Required sections, in this order:
 - Code, comments, commit messages, and docs in English.
 - Commits use the identity from the git config; never set an author or an address by
   hand, also not the address of the Claude account.
+- A commit message is one line: no body, no trailers, no Co-Authored-By. What was
+  run, what was found and why goes into the docs or the report.
 - Before a non-trivial change, state the plan briefly. For anything touching
   invariants, ask first.
 - Every new captured syscall gets an e2e scenario.

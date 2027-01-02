@@ -1726,11 +1726,11 @@ the hangup after 10 s. `CRASH_TO=1` and `CRASH_MAXCOPY` once, afterwards: open.
 
 Where each stands:
 
-- **Done: the matrix.** At 01c6d99 all 214 scenarios on all four targets, leak checks
-  clean; the one red was a fault of `rb-end-gen` itself, repaired in 480ddbd and green
+- **Done: the matrix.** At d370890 all 214 scenarios on all four targets, leak checks
+  clean; the one red was a fault of `rb-end-gen` itself, repaired in 525b3be and green
   on all four (`docs/notes.md` -> The matrix and the crash tests of the plan from the
   end to the start). `src/` has not changed since.
-- **Done: the crash test.** At 01c6d99 the short one, `try` cases included, then with
+- **Done: the crash test.** At d370890 the short one, `try` cases included, then with
   `CRASH_TO=1` and with `CRASH_MAXCOPY=1048576`: 401 crashes on the four targets, none
   failed (the same place).
 - **Done: `blame`** reads every transaction or names what it could not read and
