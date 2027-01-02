@@ -2332,8 +2332,10 @@ has no `sysctl-after.txt` unless a `try`'s watcher took it.
 
 **What goes back.**
 
-- A key the session wrote: its value before the session (or the
-  checkpoint, for `--to`), when the live value is the one the session
+- A key the session wrote: its value in the snapshot of the range's start (the
+  session's, or the checkpoint's for `--to`); the `value_before` of its first event only
+  where that snapshot lacks the key: an earlier write of the session to another key may
+  have changed it by then (`ip_forward` sets every interface's `forwarding`). When the live value is the one the session
   left (its `final`, or the next event's `value_before` for `--to`).
   Already at the value before: done. Any other live value is a conflict,
   as for a file: the rollback stops before changing anything (exit 3),
@@ -2372,7 +2374,9 @@ the end of the rollback they are read again, and one a unit started or
 restarted later changed is reported (exit 4). Each write is logged first (op `sysctl` in the rollback's log:
 `value_before` the live value, `value` the one written; synced, D3),
 then read back: a value the kernel changes or refuses is "setting it
-back failed" (exit 4). Values compare with whitespace collapsed
+back failed" (exit 4). General keys go first (`ip_forward`, `conf.all`,
+`conf.default`, then the interfaces), since writing one sets the others
+(`rb-sysctl-general`; what that does not repair: `docs/notes.md` -> Known gaps). Values compare with whitespace collapsed
 (`kernel.printk` reads `4\t4\t1\t7`). Keys are written by path, never
 through the dotted name (a key with a `.` in a component, such as an
 interface name `eth0.100`, is a path).

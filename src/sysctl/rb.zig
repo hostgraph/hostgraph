@@ -117,10 +117,11 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, running: bool) pl
     var written: std.ArrayList(planmod.Written) = .empty;
     for (m.sysctls.items) |x| {
         const rel = sysctl.relOf(x.path) orelse continue;
-        const before = x.before orelse {
+        const logged = x.before orelse {
             pp.not_covered = true;
             continue;
         };
+        const before = (if (start) |s| s.get(rel) else null) orelse logged;
         const e: ?[]const u8 = if (putBack(a, m, txdir, rel, x.at)) |v|
             v
         else if (at_l != null and !x.reach and !x.end_of_rb)

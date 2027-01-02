@@ -16,7 +16,8 @@ const sysctl = @import("sysctl.zig");
 /// A key the session wrote, from the model.
 pub const Written = struct {
     rel: []const u8,
-    /// The value before the range (the first `value_before` in it).
+    /// The value before the range: the start snapshot's, else the first
+    /// `value_before` in it (which may be what another key's write made it).
     before: []const u8,
     /// The value at the range's end; null: unknown (the session crashed).
     end: ?[]const u8,
@@ -97,7 +98,20 @@ pub fn plan(a: std.mem.Allocator, in: Inputs) !Plan {
             }
         }
     };
+    // General keys first: writing one sets the interfaces' too.
+    std.mem.sort(Action, acts.items, {}, struct {
+        fn f(_: void, x: Action, y: Action) bool {
+            return rank(x.rel) < rank(y.rel);
+        }
+    }.f);
     return .{ .actions = acts.items, .left = left.items };
+}
+
+/// ip_forward, conf/all, conf/default, every other key.
+fn rank(rel: []const u8) usize {
+    return for ([_][]const u8{ "net/ipv4/ip_forward", "/conf/all/", "/conf/default/" }, 0..) |g, i| {
+        if (std.mem.find(u8, rel, g) != null) break i;
+    } else 3;
 }
 
 fn daemonReason(a: std.mem.Allocator, steps: []const u32) ![]const u8 {
