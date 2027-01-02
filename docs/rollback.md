@@ -28,7 +28,7 @@ of a real run (by default only conflicts, skipped and failed steps).
 | Exit | Meaning |
 |---|---|
 | 0 | done and verified, or nothing to do and nothing of the session's left |
-| 1 | error: the rollback stopped and stays pending; the same command (or `hostgraph recover`) resumes it; or the session's end state could not be written (The session's end): nothing changed |
+| 1 | error: the rollback stopped and stays pending, or a step failed (a mount that does not answer: A mount that does not answer); the same command (or `hostgraph recover`) resumes it; or the session's end state could not be written (The session's end): nothing changed |
 | 2 | usage, or refused (running session, running or unfinished rollback, a chain rule, damaged files) |
 | 3 | conflicts: nothing was changed |
 | 4 | finished with exceptions: steps skipped (`--skip-conflicts`), a change of the session stays because its original was not saved, or the log does not have it (by the log: the file is gone, or its size, mtime, mode, owner or group is not what it was before the session or not known, or one of the names it had is not back; every such file is named, but one that is as it was, one in `/proc` or `/sys`, and one held open since before the session, "inherited writable fd", that is still there do not count), verification found a mismatch, packages are not as they were (a package file not put back: not saved and no usable member of a kept `.deb`, or not the package's version; `dpkg --audit` or `dpkg-query` not clean), a unit action failed, or something of the session's stays that this run does not put back (its network in another namespace, a kernel parameter), also when there was nothing else to do. A run that only had conflicts to skip ends with 3. A dry run ends with 0 or 3. Files restored from the package archive alone are not an exception |
@@ -527,6 +527,33 @@ too. Scenario `rb-units-wants`.
 A resumed rollback keeps the conflict choice it started with unless the
 new run names one. Conflicts name the time of the change (ctime) and, if
 a later transaction of this state dir touched the path, that transaction.
+
+## A mount that does not answer
+
+A filesystem whose server or daemon is gone (an NFS server that the session's own
+firewall rule cut off, a stopped FUSE daemon) holds every process that looks at it.
+Before the plan looks at anything, a child per mount that the session's log names a
+path beneath does one `statfs`, all at once, limit 5 s (`findSilent`,
+`src/tx/fsmap.zig`). A mount whose child has not answered by then is not touched in
+this run.
+
+- Its objects are FAILED steps, "the filesystem at M does not answer", not conflicts:
+  everything that does not depend on them goes back, network and services too, and the
+  run ends with exit 1 and stays pending.
+- So a rerun finishes it: by hand the same command, unattended the watcher's next try.
+  Where the rollback gave the network back, the NFS server answers in that next try,
+  and everything is back with exit 0.
+- No child process is waited for without a limit where nobody sits: `waitEnd`
+  (`src/linux/sys.zig`) waits for its time, kills the child's group, waits 2 s more and
+  goes on without it (a process that hangs in the kernel does not die of SIGKILL). The
+  rollback as a whole has no limit: a long one is not a stuck one.
+- `rollback.sh` does the same with `timeout -s KILL`, and syncs only the filesystems it
+  wrote to: a `sync` without an argument waits for every mounted one.
+  It finds a path's mount in `mountinfo` itself: uutils' `stat -c %m` (Ubuntu 26.04)
+  asks every mounted filesystem, whatever file it is for.
+- A mount that stops answering after the check holds the run as before.
+
+Scenarios: `rb-silent-mount` (by hand, unattended, `rollback.sh`), `try-silent-mount`.
 
 ## Directory times
 

@@ -157,7 +157,7 @@ const Walk = struct {
             if (flags & 3 == 0) continue; // O_RDONLY
             var nb: [64]u8 = undefined;
             var stx: sys.Statx = undefined;
-            sys.statx(dfd, sys.bufPrintZ(&nb, "{s}", .{e.name}), 0, &stx) catch if (gone()) continue else return error.Unseen;
+            sys.statx(dfd, sys.bufPrintZ(&nb, "{s}", .{e.name}), sys.AT_STATX_DONT_SYNC, &stx) catch if (gone()) continue else return error.Unseen;
             if (stx.mode & 0o170000 != 0o100000) continue; // regular files only
             try w.add(stx.dev_major, stx.dev_minor, stx.ino);
         }
@@ -173,7 +173,7 @@ const Walk = struct {
             var mbuf: [96]u8 = undefined;
             var stx: sys.Statx = undefined;
             const range = l[0 .. std.mem.findScalar(u8, l, ' ') orelse 0];
-            if (range.len > 0 and range.len < 48) if (sys.statx(sys.AT_FDCWD, sys.bufPrintZ(&mbuf, "/proc/{d}/map_files/{s}", .{ pid, range }), 0, &stx)) |_| {
+            if (range.len > 0 and range.len < 48) if (sys.statx(sys.AT_FDCWD, sys.bufPrintZ(&mbuf, "/proc/{d}/map_files/{s}", .{ pid, range }), sys.AT_STATX_DONT_SYNC, &stx)) |_| {
                 try w.add(stx.dev_major, stx.dev_minor, stx.ino);
                 continue;
             } else |_| {};

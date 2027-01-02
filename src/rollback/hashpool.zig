@@ -13,6 +13,7 @@
 //! No thread is left when `deinit` returns: a rollback forks.
 
 const std = @import("std");
+const fsmap = @import("../tx/fsmap.zig");
 const sys = @import("../linux/sys.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
 const Time = @import("../events/event.zig").Time;
@@ -140,6 +141,10 @@ pub const Pool = struct {
         for (paths) |x| {
             const g = p.at.getOrPutAssumeCapacity(x);
             if (g.found_existing) continue;
+            if (fsmap.silentAt(x) != null) {
+                _ = p.at.remove(x);
+                continue;
+            }
             g.value_ptr.* = @intCast(nj);
             jobs[nj] = .{ .path = x };
             nj += 1;

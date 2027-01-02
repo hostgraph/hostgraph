@@ -164,7 +164,7 @@ pub fn main(gpa: std.mem.Allocator) u8 {
             const tx = a.dupeSentinel(u8, m.tx, 0) catch continue;
             const argv = [_:null]?[*:0]const u8{ "/proc/self/exe", "rollback", "--state-dir", sd.ptr, tx.ptr, "--unattended", reason };
             const envp = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C" };
-            const code = sys.runWait(&argv, &envp) catch 127;
+            const code = sys.runWait(&argv, &envp, 0) catch 127;
             switch (code) {
                 0, 3, 4 => {
                     const f = record.Fields.init(a);

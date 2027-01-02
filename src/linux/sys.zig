@@ -54,6 +54,7 @@ pub const ENOTDIR = 20;
 pub const EISDIR = 21;
 pub const EINVAL = 22;
 pub const ENOSPC = 28;
+pub const ETIMEDOUT = 110;
 pub const ERANGE = 34;
 pub const ENAMETOOLONG = 36;
 pub const ENOSYS = 38;
@@ -111,6 +112,8 @@ pub const O_WRITE_MASK: u32 = O_WRONLY | O_RDWR | O_TRUNC | O_CREAT;
 
 pub const AT_FDCWD: i32 = -100;
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+/// What the kernel has: a silent file server is not asked.
+pub const AT_STATX_DONT_SYNC: u32 = 0x4000;
 pub const AT_REMOVEDIR: u32 = 0x200;
 pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
 pub const AT_EMPTY_PATH: u32 = 0x1000;
@@ -624,29 +627,47 @@ pub fn ftruncate(fd: fd_t, len: u64) Error!void {
     _ = try check(linux.syscall2(.ftruncate, @bitCast(@as(isize, fd)), len));
 }
 
+/// How a child ended: its exit status, 128+signal when killed.
+pub const End = struct { status: u8, timed_out: bool = false };
+
+/// Wait for child `pid`, in a process group of its own, at most `ms` (0: no
+/// limit, a whole rollback). Then the group is killed, and after 2 s more it
+/// goes on without the child (one in the kernel, on a disk that hangs).
+pub fn waitEnd(pid: i32, ms: u64) Error!End {
+    var info: SigInfo = undefined;
+    const t0 = monoMs();
+    var end = End{ .status = 128 + SIGKILL };
+    var nap: i32 = 1;
+    while (true) : (nap = @min(nap * 2, 50)) {
+        info.pid = 0;
+        waitid(P_PID, pid, &info, WEXITED | if (ms == 0) 0 else WNOHANG) catch |e| if (last_errno == EINTR) continue else return e;
+        if (info.pid != 0) break;
+        const t = monoMs() - t0;
+        if (t >= ms and !end.timed_out) {
+            end.timed_out = true;
+            kill(-pid, SIGKILL) catch {};
+            kill(pid, SIGKILL) catch {};
+        } else if (t >= ms + 2000) return end;
+        sleepMs(nap);
+    }
+    end.status = shellStatus(&info);
+    return end;
+}
+
 /// Run `argv` (absolute path in argv[0]) with `envp`, stdin from
-/// /dev/null, and wait for it. Returns its exit status (128+signal when
-/// killed); error if it cannot be started.
-pub fn runWait(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) Error!u8 {
+/// /dev/null, and wait for it (waitEnd). Returns its exit status; error if
+/// it cannot be started.
+pub fn runWait(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, ms: u64) Error!u8 {
     const pid = try fork();
     if (pid == 0) {
+        if (ms > 0) _ = linux.syscall2(.setpgid, 0, 0);
         if (open("/dev/null", O_RDONLY | O_CLOEXEC, 0)) |n| {
             _ = linux.syscall2(.dup2, @bitCast(@as(isize, n)), 0);
         } else |_| {}
         execve(argv[0].?, argv, envp) catch {};
         exit(127);
     }
-    var info: SigInfo = undefined;
-    while (true) {
-        waitid(P_PID, pid, &info, WEXITED) catch |e| {
-            if (last_errno == EINTR) continue;
-            return e;
-        };
-        break;
-    }
-    // CLD_EXITED = 1
-    if (info.code == 1) return @intCast(info.status & 0xff);
-    return @intCast(128 + @as(u32, @intCast(info.status & 0x7f)));
+    return (try waitEnd(pid, ms)).status;
 }
 
 pub const RunResult = struct {
@@ -756,25 +777,14 @@ pub fn runCaptureCancel(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const 
         if (n < out.len) n += k;
     }
     close(p[0]);
-    if (timed_out or cancelled) {
-        kill(-pid, SIGKILL) catch {};
-        kill(pid, SIGKILL) catch {};
-    }
-    var info: SigInfo = undefined;
-    while (true) {
-        waitid(P_PID, pid, &info, WEXITED) catch |e| {
-            if (last_errno == EINTR) continue;
-            return e;
-        };
-        break;
-    }
-    const status: u8 = if (info.code == 1) @intCast(info.status & 0xff) else @intCast(128 + @as(u32, @intCast(info.status & 0x7f)));
-    return .{ .status = status, .out = out[0..n], .timed_out = timed_out, .cancelled = cancelled };
+    // (It may have closed its output and run on: the time that is left.)
+    const end = try waitEnd(pid, if (timed_out or cancelled) 1 else if (timeout_ms > 0) (start_ms + timeout_ms) -| monoMs() + 1 else 0);
+    return .{ .status = end.status, .out = out[0..n], .timed_out = timed_out or end.timed_out and !cancelled, .cancelled = cancelled };
 }
 
 /// Start `argv` in its own process group: stdin /dev/null, stdout into a
 /// pipe whose read end is returned (close-on-exec), stderr into
-/// `err_fd` (null: /dev/null). Reap it with waitStatus.
+/// `err_fd` (null: /dev/null). Reap it with waitEnd.
 pub fn spawnPipe(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, err_fd: ?fd_t) Error!struct { pid: i32, fd: fd_t } {
     var p: [2]fd_t = undefined;
     _ = try check(linux.syscall2(.pipe2, @intFromPtr(&p), O_CLOEXEC));
@@ -800,19 +810,6 @@ pub fn spawnPipe(argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]c
     _ = linux.syscall2(.setpgid, @bitCast(@as(isize, pid)), @bitCast(@as(isize, pid)));
     close(p[1]);
     return .{ .pid = pid, .fd = p[0] };
-}
-
-/// Wait for `pid`: its exit status, 128+signal when killed.
-pub fn waitStatus(pid: i32) Error!u8 {
-    var info: SigInfo = undefined;
-    while (true) {
-        waitid(P_PID, pid, &info, WEXITED) catch |e| {
-            if (last_errno == EINTR) continue;
-            return e;
-        };
-        break;
-    }
-    return if (info.code == 1) @intCast(info.status & 0xff) else @intCast(128 + @as(u32, @intCast(info.status & 0x7f)));
 }
 
 pub const PR_SET_NO_NEW_PRIVS = 38;

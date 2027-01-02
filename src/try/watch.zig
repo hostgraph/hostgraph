@@ -718,7 +718,7 @@ const W = struct {
         // stream (it then does not write its lines to the journal twice).
         const js = journalStream(w.a);
         const envp = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", js };
-        return sys.runWait(argv, &envp) catch 127;
+        return sys.runWait(argv, &envp, 0) catch 127;
     }
 
     /// The marker goes (durably), and the backstop's timer with the last one.

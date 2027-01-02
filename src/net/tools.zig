@@ -185,14 +185,8 @@ pub fn runAll(a: std.mem.Allocator, jobs: []Job, max_out: usize, timeout_ms: u64
     }
     for (jobs) |*j| {
         if (j.pid <= 0) continue;
-        var info: sys.SigInfo = undefined;
-        while (true) {
-            sys.waitid(sys.P_PID, j.pid, &info, sys.WEXITED) catch {
-                if (sys.last_errno == sys.EINTR) continue;
-                break;
-            };
-            j.status = if (info.code == 1) @intCast(info.status & 0xff) else @intCast(128 + @as(u32, @intCast(info.status & 0x7f)));
-            break;
-        }
+        const e = sys.waitEnd(j.pid, if (j.timed_out) 1 else (start_ms + timeout_ms) -| sys.monoMs() + 1) catch continue;
+        j.status = e.status;
+        if (e.timed_out) j.timed_out = true;
     }
 }

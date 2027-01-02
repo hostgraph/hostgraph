@@ -84,7 +84,7 @@ usage() {
 # ------------------------------------------------------------ tools
 
 tools() {
-	for _t_c in stat touch sha256sum readlink mv rm chown chmod mkdir mkfifo ln cat sync \
+	for _t_c in stat touch sha256sum readlink mv rm chown chmod mkdir mkfifo ln cat sync timeout \
 		base64 mktemp sed grep id date flock; do
 		has "$_t_c" || refuse "needs $_t_c"
 	done
@@ -119,6 +119,48 @@ tool_notes() {
 
 # ------------------------------------------------------------ the host
 
+# lim CMD...: a program of the system, killed after 2 minutes (as the binary's).
+lim() { timeout -s KILL 120 "$@"; }
+
+# mounts: the mounts this file names a path beneath, each asked once, all at
+# once, 5 s: MOUNTS answered, SILENT did not (one per line, as "NL PATH NL";
+# ALLM: all there are, and ""). (Killed is 137, with uutils 124.)
+# Nothing beneath a silent one is touched.
+mounts() {
+	MOUNTS=$NL SILENT=
+	_mo=$(printf '%b' "$(cut -d ' ' -f 5 /proc/self/mountinfo | sort -u | sed 's/\\/\\0/g')")
+	ALLM=$NL$NL$_mo$NL
+	# Named here with something beneath or as a whole (grep -o: the innermost).
+	_mo_h=$NL$(printf '%s\n' "$_mo" | sed -n "/^.\$/d; s:\$:/:p; s:/\$:':p" | grep -ohF -f - -- "$0" | sort -u | sed "s/.\$//")$NL
+	_mo=$(printf '%s\n' "$_mo" | while read -r _mo_p; do
+		[ "$_mo_p" != / ] || _mo_p=
+		case $_mo_p$_mo_h in /*"$NL$_mo_p$NL"* | /*"$NL$_mo_p/"* | "$NL"*) ;; *) continue ;; esac
+		{ timeout -s KILL 5 stat -f -- "${_mo_p:-/}" > /dev/null 2>&1; case $? in 124 | 137) _mo_a=n ;; *) _mo_a=y ;; esac; printf '%s%s\n' $_mo_a "$_mo_p"; } &
+	done)
+	while read -r _mo_p; do
+		case $_mo_p in y*) MOUNTS="$MOUNTS${_mo_p#y}$NL" ;; n*) SILENT="${SILENT:-$NL}${_mo_p#n}$NL" ;; esac
+	done <<EOF
+$_mo
+EOF
+}
+# silent PATH: it is on one (SIL).
+silent() {
+	SIL=
+	[ -n "$SILENT" ] || return 1
+	SIL=$1
+	while [ -n "$SIL" ]; do
+		case $SILENT in *"$NL$SIL$NL"*) STE="the filesystem at $SIL does not answer"; return 0 ;; esac
+		SIL=${SIL%/*}
+	done
+	return 1
+}
+# sync_all: every filesystem the plan may have written to.
+sync_all() {
+	while read -r _sa; do (cd -- "$_sa/" && sync -f -- .) 2> /dev/null; done <<EOF
+$MOUNTS
+EOF
+}
+
 # st PATH: the object at PATH itself (a symlink is not followed); false if
 # there is none. Sets S_KIND S_MODE S_UID S_GID S_SIZE S_NLINK S_INO, the
 # times S_MT S_CT S_BT S_AT as `stat -c %y` prints them, and S_MNT.
@@ -128,7 +170,7 @@ st() {
 		st_parse "$PFS" "$1"
 		return 0
 	fi
-	if [ -e "$1" ] || [ -L "$1" ]; then
+	if ! silent "$1" && { [ -e "$1" ] || [ -L "$1" ]; }; then
 		_st=$(stat -c "$STFMT" -- "$1" 2>/dev/null) && { st_parse "$_st" "$1"; return 0; }
 	fi
 	absent "$1" && return 1
@@ -143,7 +185,7 @@ absent() {
 }
 
 # The stat format st parses (one line per path).
-STFMT='%f %u %g %s %h %i|%y|%z|%w|%x|%m'
+STFMT='%f %u %g %s %h %i|%y|%z|%w|%x' # (no %m: uutils' stat asks every mount for it, a silent one too)
 
 # st_parse LINE PATH: S_* from one line of `stat -c "$STFMT"` for PATH.
 st_parse() {
@@ -156,8 +198,10 @@ st_parse() {
 	_sp=${_sp#*|}
 	S_BT=${_sp%%|*}
 	_sp=${_sp#*|}
-	S_AT=${_sp%%|*}
-	S_MNT=${_sp#*|}
+	S_AT=${_sp#*|}
+	case $_sp_p in /*) S_MNT=$_sp_p ;; *) S_MNT= ;; esac
+	until case $ALLM in *"$NL$S_MNT$NL"*) true ;; *) false ;; esac; do S_MNT=${S_MNT%/*}; done
+	S_MNT=${S_MNT:-/}
 	set -- $_sp_a
 	_sp_m=$((0x$1))
 	S_UID=$2 S_GID=$3 S_SIZE=$4 S_NLINK=$5 S_INO=$6
@@ -172,18 +216,12 @@ st_parse() {
 	24576) S_KIND=blk ;;
 	*) S_KIND=unknown ;;
 	esac
-	# A symlink's own mount is its directory's: uutils' stat (Ubuntu
-	# 26.04) prints the target's for %m, nothing for a dangling link;
-	# GNU's, and the binary's record, are the link's own.
-	if [ "$S_KIND" = symlink ] && [ -n "$_sp_p" ]; then
-		_sp_d=${_sp_p%/*}
-		S_MNT=$(stat -c %m -- "${_sp_d:-/}" 2>/dev/null) || S_MNT=
-	fi
 	return 0
 }
 
 # nosym PATH: no directory on the way to PATH is a symlink.
 nosym() {
+	silent "$1" && return 0
 	_ns=${1%/*}
 	while [ -n "$_ns" ]; do
 		[ -L "$_ns" ] && return 1
@@ -403,7 +441,7 @@ pf_args() {
 	for _pa_o in $_pf_all; do
 		$PF_ANN "$_pa_o"
 		case $JST in *"$NL"* | "") continue ;; esac
-		$PF_TEST "$_pa_o" || continue
+		! silent "$JST" && $PF_TEST "$_pa_o" || continue
 		PFO="$PFO $_pa_o"
 		set -- "$@" "$JST"
 	done
@@ -462,7 +500,7 @@ lines_ok() {
 # when it escapes the name), "PROJECT FLAGS NAME" (lsattr -dp) or "FLAGS
 # NAME" (lsattr -d).
 ok_stat() {
-	case $1 in *"|"*"|"*"|"*"|"*"|"*) ;; *) return 1 ;; esac
+	case $1 in *"|"*"|"*"|"*"|"*) ;; *) return 1 ;; esac
 	set -- ${1%%|*}
 	[ $# = 6 ] || return 1
 	case $1 in "" | *[!0-9a-f]*) return 1 ;; esac
@@ -597,6 +635,7 @@ look() {
 	st "$LP" || _lk=$?
 	if [ $_lk = 2 ]; then
 		conflict_ "cannot examine ($STE)" 0
+		[ -z "$SIL" ] || V=failed WHY=$STE
 		return 1
 	elif [ $_lk = 0 ]; then
 		L=live
@@ -930,7 +969,7 @@ foreign_entry() {
 	_fe_d=$LP
 	set +f
 	for _fe in "$_fe_d"/* "$_fe_d"/.[!.]* "$_fe_d"/..?*; do
-		[ -e "$_fe" ] || [ -L "$_fe" ] || continue
+		silent "$_fe" || [ -e "$_fe" ] || [ -L "$_fe" ] || continue
 		_fe_n=${_fe##*/}
 		case $_fe_n in
 		.hostgraph-rb-xchg-*) ;;
@@ -1559,7 +1598,7 @@ EOF
 # pk_seed DIR: DIR kept with the times the binary's log recorded for it.
 pk_seed() {
 	case $_pk_t in *"$NL$1$NL"*) return 0 ;; esac
-	nosym "$1" || return 0
+	! silent "$1" && nosym "$1" || return 0
 	_ps=$(stat -c '%d %i' -- "$1" 2>/dev/null) || return 0
 	set -- "$1" $_ps
 	[ $# = 3 ] || return 0
@@ -1910,6 +1949,7 @@ judge() {
 
 # st_errno PATH: STE, what stat says ("" when it works).
 st_errno() {
+	silent "$1" && return 0
 	STE=$(stat -c %i -- "$1" 2>&1 >/dev/null)
 	STE=${STE##*: }
 }
@@ -2054,6 +2094,7 @@ jd_held() {
 			*) JHELD_ALL=1; continue ;;
 			esac
 			_jh_f=${_jh_f%/fdinfo/*}/fd/${_jh_f##*/}
+			[ -z "$SILENT" ] || ! silent "$(readlink -- "$_jh_f")" || continue
 			[ -f "$_jh_f" ] && JHELD="$JHELD$(stat -L -c %i -- "$_jh_f" 2>/dev/null) $_jh_f$NL"
 		done <<EOF
 $_jh_l
@@ -2328,7 +2369,7 @@ ext_stage() {
 		printf '%s\000' "$EDATA" >> "$_es_t.list" || { ext_all "$_es_deb" 1 "cannot write $_es_t.list"; rm -rf -- "$_es_t" "$_es_t.list"; return 0; }
 	done
 	# dpkg-deb's exit status and stderr apart from tar's.
-	_es_te=$( { { LC_ALL=C dpkg-deb --fsys-tarfile "$_es_d" 2> "$_es_t.err"; echo $? > "$_es_t.rc"; } |
+	_es_te=$( { { LC_ALL=C timeout -s KILL 600 dpkg-deb --fsys-tarfile "$_es_d" 2> "$_es_t.err"; echo $? > "$_es_t.rc"; } |
 		LC_ALL=C tar -x -C "$_es_t" --no-same-owner --no-same-permissions --no-wildcards --anchored --null --verbatim-files-from -T "$_es_t.list"; } 2>&1)
 	_es_rc=$(cat "$_es_t.rc" 2>/dev/null) || _es_rc=
 	if [ "$_es_rc" != 0 ]; then
@@ -2556,8 +2597,7 @@ settimes() {
 # 1 when the machine says they are not.
 # uutils' sync (0.10) rejects names that are not UTF-8 (so does its
 # mkfifo): such a path is synced from inside its directory under a plain
-# name ("." for a directory itself), or else everything is synced (its
-# errors are not reported).
+# name ("." for a directory itself), or else its filesystem is synced.
 syncp() {
 	[ $# -gt 0 ] || return 0
 	sync $SYNC_F -- "$@" 2>/dev/null && return 0
@@ -2567,7 +2607,7 @@ syncp() {
 			return 1
 		else
 			(cd -- "${_sy%/*}/" && sync $SYNC_F -- "${_sy##*/}") 2>/dev/null && continue
-			case ${_sy##*/} in *[!\ -~]*) sync ;; *) return 1 ;; esac
+			case ${_sy##*/} in *[!\ -~]*) (cd -- "${_sy%/*}/" && sync -f -- .) 2>/dev/null || return 1 ;; *) return 1 ;; esac
 		fi
 	done
 	return 0
@@ -2953,6 +2993,7 @@ clean_temps() {
 	while [ "$_ct_n" -lt "$NTD" ]; do
 		eval "DIR=\$TD_$_ct_n"
 		_ct_n=$((_ct_n + 1))
+		silent "$DIR" && continue
 		set +f
 		for _ct in "$DIR"/.hostgraph-rb-[0-9]*; do
 			set -f
@@ -3481,6 +3522,7 @@ main() {
 	fi
 	[ "$(id -u)" = 0 ] || refuse "must run as root"
 	tools
+	mounts
 	# The session's boot: active states and /run compare only within it.
 	RTX_DIR=
 	BOOT_CHANGED=0 U_BAD= U_STARTED= U_AGAIN= U_BEGAN= U_STOPS= U_ACTS= SC_BAD= NET_BAD= UNATT=0 PKG_LEFT=
@@ -3583,11 +3625,13 @@ main() {
 
 	# Pass 1: every step as the steps before it would leave the host.
 	OVERLAY=1
-	_m_conf=0 _m_forceable=0 _m_todo=0 _m_done=0 _m_n=0
+	_m_conf=0 _m_forceable=0 _m_todo=0 _m_done=0 _m_n=0 HP=$NL HO=
 	while [ $_m_n -lt "$NSTEPS" ]; do
 		progress checking $_m_n
-		check $_m_n
+		[ -z "$HO" ] || load $_m_n
+		if [ -n "$HO" ] && held; then V=failed FC=0 TRUST=0 PST= FST= NOTE= WHY="waits for a step that failed"; else check $_m_n; fi
 		case $V in
+		failed) _m_todo=$((_m_todo + 1)) HP="$HP$P$NL${F:+$F$NL}" HO="$HO $O $X $Y" ;;
 		done) _m_done=$((_m_done + 1)) ;;
 		ready) _m_todo=$((_m_todo + 1)) ;;
 		conflict)
@@ -3606,7 +3650,7 @@ main() {
 		eval "V_$_m_n=\$V R1_$_m_n=\$FC\$TRUST\$PST\$NL\$FST\$NL\$WHY"
 		# Only steps with a note get a variable (dash: every variable costs).
 		[ -n "$NOTE" ] && eval "NT_$_m_n=\$NOTE"
-		[ "$V" = conflict ] && notrun $_m_n
+		case $V in conflict | failed) notrun $_m_n ;; esac
 		_m_n=$((_m_n + 1))
 	done
 	# The package database changed after the session: overwriting it
@@ -3785,6 +3829,7 @@ main() {
 		trusted $_m_n || { flush; load $_m_n; check $_m_n; }
 		_m_v=$V _m_y=$WHY
 		case $V in
+		failed) flush; ACT_ERR=$WHY; step_failed $_m_n ;;
 		done)
 			flush
 			eval "V_$_m_n=done RW_$_m_n=\$_m_y"
@@ -3849,7 +3894,7 @@ main() {
 	# Durable before verify and the completion record: only the batches'
 	# temps and directories are synced as they go. A rerun after a crash
 	# checks every step again.
-	sync
+	sync_all
 	CUR=
 
 	verify
@@ -4027,7 +4072,7 @@ pkg_after() {
 		PK_BAD=1
 	done
 	pkg_skipped
-	_pk_a=$(dpkg --audit 2>&1)
+	_pk_a=$(lim dpkg --audit 2>&1)
 	if [ -n "$_pk_a" ]; then
 		say "packages: dpkg --audit:"
 		printf '%s\n' "$_pk_a"
@@ -4110,7 +4155,7 @@ past() {
 unit_do() {
 	_ud_v=$1
 	shift
-	if _ud_o=$(systemctl "$_ud_v" "$@" -- "$UN" 2>&1 < /dev/null); then
+	if _ud_o=$(lim systemctl "$_ud_v" "$@" -- "$UN" 2>&1 < /dev/null); then
 		say "units: $(past "$_ud_v") $UN ($UR)"
 		return 0
 	fi
@@ -4332,13 +4377,13 @@ net_cut() {
 # net_probe: NP is the live text of the loaded group, normalized as the
 # binary normalized the snapshots ("" when absent). Reading never loads
 # a kernel module (or a table). NPE: why it cannot be listed (not: absent).
-net_lists() { "$@" > /dev/null 2>&1 < /dev/null || NPE="$1 failed, or is not installed"; }
+net_lists() { lim "$@" > /dev/null 2>&1 < /dev/null || NPE="$1 failed, or is not installed"; }
 net_probe() {
 	NP= NPE=
 	case $NK in
 	nft | nftb)
 		kmod nf_tables || return 0
-		nft -s list table "$NA1" "$NA2" > "$NTMP" 2> /dev/null || { net_lists nft list tables; return 0; }
+		lim nft -s list table "$NA1" "$NA2" > "$NTMP" 2> /dev/null || { net_lists nft list tables; return 0; }
 		if [ $NK = nft ]; then NP=$(cat "$NTMP"); else NP=$(net_cut nftb < "$NTMP"); fi
 		;;
 	ipt4* | ipt6* | leg4* | leg6*)
@@ -4565,9 +4610,9 @@ net_run() {
 		has "$NT" || { say "network: $NAL: not put back: $NT is not installed"; NET_BAD=1; continue; }
 		eval "set -- $NV"
 		if [ "$NI" = 1 ]; then
-			"$NT" "$@" < "$_m_here/net/${0##*/}-$_nr_a.txt" > "$NTMP" 2>&1
+			lim "$NT" "$@" < "$_m_here/net/${0##*/}-$_nr_a.txt" > "$NTMP" 2>&1
 		else
-			"$NT" "$@" > "$NTMP" 2>&1 < /dev/null
+			lim "$NT" "$@" > "$NTMP" 2>&1 < /dev/null
 		fi || {
 			say "network: $NAL: $NT failed: $(head -n 1 "$NTMP")"
 			NET_BAD=1
@@ -4620,7 +4665,7 @@ units_list() {
 		[ "$UV" != stop ] || ! unit_down || continue
 		[ "$UV" != reset-failed ] || unit_failed || continue
 		# (Not where another unit has its name now, until the files are back.)
-		[ "$UV$BOOT_CHANGED" != start0 ] || ! unit_up || [ "$(systemctl show --value -p Id -- "$UN" 2>/dev/null < /dev/null)" != "$UN" ] || { U_AGAIN="$U_AGAIN $UN "; continue; }
+		[ "$UV$BOOT_CHANGED" != start0 ] || ! unit_up || [ "$(lim systemctl show --value -p Id -- "$UN" 2>/dev/null < /dev/null)" != "$UN" ] || { U_AGAIN="$U_AGAIN $UN "; continue; }
 		[ "$UV" != restart ] || restart_due || continue
 		[ "$UV" = restart ] && unit_failed && say "$_ul_p reset-failed $UN ($UR)"
 		say "$_ul_p $UV $UN ($UR)"
@@ -4632,7 +4677,7 @@ units_list() {
 
 # units_on_now: the units that are not down, on one line. units_were NAME: those
 # up in the snapshot NAME (not `activating`: a job that has not ended).
-units_on_now() { printf ' %s' "$(systemctl list-units --all --plain --no-legend --full 2>/dev/null < /dev/null | sed -nE '/^[^ ]+ +[^ ]+ +(inactive|failed) /!s/^([^ ]+) .*/\1 /p' | tr -d '\n')"; }
+units_on_now() { printf ' %s' "$(lim systemctl list-units --all --plain --no-legend --full 2>/dev/null < /dev/null | sed -nE '/^[^ ]+ +[^ ]+ +(inactive|failed) /!s/^([^ ]+) .*/\1 /p' | tr -d '\n')"; }
 units_were() { sed -nE 's/^unit ([^ ]+\.(service|socket|timer|path)) [^ ]+ (active|reloading|refreshing) .*/\1/p' "$_m_here/$BLOBS/systemd-$1.txt" 2>/dev/null; }
 
 # units_along: what went down with a unit this run started or restarted
@@ -4648,11 +4693,11 @@ units_along() {
 	for _uo_u in $_uo_b; do
 		case "$_uo_on$U_STARTED" in *" $_uo_u "*) continue ;; esac
 		# (A connection: its socket is there and does not say Accept=no.)
-		case "$_uo_u $NL$_uo_b$NL" in *@*.service\ *"$NL${_uo_u%%@*}.socket$NL"*) [ "$(systemctl show --value -p Accept -- "${_uo_u%%@*}.socket" 2>/dev/null < /dev/null)" = no ] || continue ;; esac
+		case "$_uo_u $NL$_uo_b$NL" in *@*.service\ *"$NL${_uo_u%%@*}.socket$NL"*) [ "$(lim systemctl show --value -p Accept -- "${_uo_u%%@*}.socket" 2>/dev/null < /dev/null)" = no ] || continue ;; esac
 		set -- "$@" "$_uo_u"
 	done
 	[ $# -gt 0 ] || return 0
-	[ "$_uo_on" != " " ] && _uo_p=$(systemctl show -p Id -p Requires -p Requisite -p BindsTo -p PartOf -p StopPropagatedFrom -- "$@" 2>/dev/null < /dev/null) ||
+	[ "$_uo_on" != " " ] && _uo_p=$(lim systemctl show -p Id -p Requires -p Requisite -p BindsTo -p PartOf -p StopPropagatedFrom -- "$@" 2>/dev/null < /dev/null) ||
 		{ say "units: start (what went down with the units started) failed: systemctl could not be asked"; U_BAD=1; return 0; }
 	_uo_n=
 	while [ "$_uo_n" != "$U_STARTED" ]; do
@@ -4675,9 +4720,9 @@ EOF
 WAS_UP="active before it failed"
 # unit_down: nothing of UN (a unit, or every instance: P@*.service) runs, is on
 # its way there or down, or has a job (a line of its own), as the binary's isDown.
-unit_down() { _un_s=$(systemctl show --value -p ActiveState -p Job -- "$UN" 2>/dev/null < /dev/null) && ! printf '%s\n' "$_un_s" | grep -qvxE '(inactive|failed)?'; }
-unit_up() { systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null; }
-unit_failed() { systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null; }
+unit_down() { _un_s=$(lim systemctl show --value -p ActiveState -p Job -- "$UN" 2>/dev/null < /dev/null) && ! printf '%s\n' "$_un_s" | grep -qvxE '(inactive|failed)?'; }
+unit_up() { lim systemctl is-active --quiet -- "$UN" 2>/dev/null < /dev/null; }
+unit_failed() { lim systemctl is-failed --quiet -- "$UN" 2>/dev/null < /dev/null; }
 
 # failed_left INDENT: the units failed now without an action here (U_ACTS)
 # that were active in the snapshot of the state rolled back to.
@@ -4685,7 +4730,7 @@ failed_left() {
 	units_on || return 0
 	_fl_t="before the session" _fl_s=before
 	[ -z "$TO_N" ] || _fl_t="at the checkpoint" _fl_s=cp-$TO_N
-	systemctl list-units --all --plain --no-legend --full --state=failed 2>/dev/null < /dev/null | while read -r _fl_u _; do
+	lim systemctl list-units --all --plain --no-legend --full --state=failed 2>/dev/null < /dev/null | while read -r _fl_u _; do
 		case "$_fl_u $U_ACTS" in *" $_fl_u "*) continue ;; *.service\ * | *.socket\ * | *.timer\ * | *.path\ *) ;; *) continue ;; esac
 		grep -F -- "unit $_fl_u " "$_m_here/$BLOBS/systemd-$_fl_s.txt" 2>/dev/null | grep -Eq '^([^ ]+ ){3}(active|activating|reloading|refreshing) ' &&
 			say "$1units: $_fl_u: failed, was active $_fl_t; nothing the rollback put back is known to affect it, left as it is"
@@ -4746,7 +4791,7 @@ units_again() {
 # sockets_on: the active sockets and what they listen on, a line each; false:
 # systemctl failed.
 sockets_on() {
-	_so=$(systemctl show -p Id -p ActiveState -p Listen -- '*.socket' 2>/dev/null < /dev/null) || return 1
+	_so=$(lim systemctl show -p Id -p ActiveState -p Listen -- '*.socket' 2>/dev/null < /dev/null) || return 1
 	printf '%s\n' "$_so" |
 		sed -n 's/$/ /;H;/^ $/!{$!d;};x;s/\n/ /g;/ ActiveState=active /p;s/.*//;x'
 }
@@ -4759,7 +4804,7 @@ units_reload() {
 	[ "$NO_UNITS" = 0 ] || _rl_e=0
 	[ "$U_RELOAD$_rl_e" != 00 ] || return 0
 	[ $_rl_e = 0 ] || _rl_was=$(sockets_on) || _rl_ok=0
-	if ! systemctl daemon-reload > /dev/null 2>&1 < /dev/null; then
+	if ! lim systemctl daemon-reload > /dev/null 2>&1 < /dev/null; then
 		say "units: daemon-reload failed"
 		U_BAD=1
 	elif [ "$U_RELOAD" = 1 ]; then
@@ -4940,7 +4985,7 @@ unit_links() {
 			say "units: $(past "$UV") $UN as files ($UR): $_uk_ch link$(plural $_uk_ch) changed; the next boot applies them"
 		fi
 	done
-	sync
+	sync_all
 }
 
 # needs_passphrase: R5, as bootsplit.needsPassphrase (the same cases:

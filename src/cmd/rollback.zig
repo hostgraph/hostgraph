@@ -1339,7 +1339,7 @@ fn lost(gpa: std.mem.Allocator, a: std.mem.Allocator, o: Opts, envp: [*:null]con
     const mp = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ PENDING_DIR, rid }, 0) catch return EXIT_ERROR;
     const argv = [_:null]?[*:0]const u8{ "/bin/sh", sh.ptr, "--pending", mp.ptr, if (o.boot == .late) "--at-boot" else null };
     const env = [_:null]?[*:0]const u8{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"};
-    const code = sys.runWait(&argv, &env) catch 127;
+    const code = sys.runWait(&argv, &env, 0) catch 127;
     return switch (code) {
         EXIT_OK, EXIT_CONFLICTS, EXIT_INCOMPLETE => code,
         // It asks for the reboot of the boot split, its mark written.
@@ -1869,6 +1869,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
         if (own.again()) continue;
         return lost(gpa, a, o, envp, id, .{ .path = evp, .why = own.errnoText(a) });
     };
+    if (!o.script) fsmap.findSilent(a, ev_bytes, 5_000) catch {};
     // A rollback that rollback.sh finished (`completed`): the script keeps
     // no log, so its own changes are in no event a plan could reverse.
     {
@@ -2199,7 +2200,7 @@ fn runPlan(gpa: std.mem.Allocator, o_in: Opts, envp: [*:null]const ?[*:0]const u
     const writes = sp.ready() + (sp.conflicts - sp_conf) + np.todo() + (np.conflicts() - net_conf);
     const conflicts = file_conflicts + sc_conf;
     var todo: usize = 0;
-    for (r.status) |s| if (s.tag == .todo or s.tag == .forced) {
+    for (r.status) |s| if (s.tag == .todo or s.tag == .forced or s.tag == .failed) {
         todo += 1;
     };
     // A resumed rollback is finished even when nothing is left to do.
@@ -4687,7 +4688,7 @@ fn daemonReload() void {
     const env = [_:null]?[*:0]const u8{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"};
     for ([_][*:0]const u8{ "/usr/bin/systemctl", "/bin/systemctl" }) |sc| {
         const argv = [_:null]?[*:0]const u8{ sc, "daemon-reload" };
-        if (sys.runWait(&argv, &env)) |_| return else |_| {}
+        if (sys.runWait(&argv, &env, 120_000)) |_| return else |_| {}
     }
 }
 

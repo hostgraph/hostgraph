@@ -129,12 +129,21 @@ pub const Tar = struct {
     pad: u64 = 0,
     /// errno of a failed read.
     errno: u32 = 0,
+    /// No data for so long is a failed read (0: no limit).
+    stall_ms: i32 = 0,
 
     fn fill(t: *Tar) TarError!bool {
         if (t.lo > 0) {
             std.mem.copyForwards(u8, t.buf[0 .. t.hi - t.lo], t.buf[t.lo..t.hi]);
             t.hi -= t.lo;
             t.lo = 0;
+        }
+        if (t.stall_ms > 0) {
+            var pf = [1]sys.pollfd{.{ .fd = t.fd, .events = sys.POLLIN, .revents = 0 }};
+            if ((sys.poll(&pf, t.stall_ms) catch 1) == 0) {
+                t.errno = sys.ETIMEDOUT;
+                return error.ReadFailed;
+            }
         }
         const n = sys.read(t.fd, t.buf[t.hi..]) catch {
             t.errno = sys.last_errno;
@@ -353,7 +362,7 @@ pub fn pass(a: std.mem.Allocator, deb: []const u8, hash: ?*const std.StringHashM
         r.err = "dpkg-deb could not be started";
         return r;
     };
-    var t = Tar{ .fd = sp.fd, .buf = try a.alloc(u8, 1 << 20) };
+    var t = Tar{ .stall_ms = 60_000, .fd = sp.fd, .buf = try a.alloc(u8, 1 << 20) };
     const dbuf = try a.alloc(u8, 1 << 20);
     const t0 = sys.clockMonotonic();
     const walk_err: ?[]const u8 = walk: {
@@ -451,7 +460,7 @@ pub fn pass(a: std.mem.Allocator, deb: []const u8, hash: ?*const std.StringHashM
     if (walk_err != null) {
         sys.kill(-sp.pid, sys.SIGKILL) catch {};
     }
-    r.status = sys.waitStatus(sp.pid) catch 255;
+    r.status = (sys.waitEnd(sp.pid, 10_000) catch sys.End{ .status = 255 }).status;
     if (errfd) |f| {
         const eb = try a.alloc(u8, 4096);
         _ = sys.lseek(f, 0, 0) catch 0;

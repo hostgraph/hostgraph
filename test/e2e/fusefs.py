@@ -1,6 +1,6 @@
 """A small FUSE filesystem in memory, no libfuse: fusefs.py DIR, started as
-a normal user. Mounted by fusermount3 (as a user does), or with --fd N on a
-/dev/fuse descriptor somebody mounted already. Only its owner may look into
+a normal user. Mounted by fusermount3 (as a user does), by root with --root DIR,
+or with --fd N on a /dev/fuse descriptor somebody mounted already. Only its owner may look into
 it (no allow_other): root gets EACCES. Files a, b, c (0644) and run (0755)."""
 import array, errno, os, socket, struct, subprocess, sys
 
@@ -16,6 +16,11 @@ def by_fusermount(d):
 
 uid, gid = os.getuid(), os.getgid()
 if sys.argv[1] == '--fd': fd = int(sys.argv[2])
+elif sys.argv[1] == '--root':
+    import ctypes
+    fd = os.open('/dev/fuse', os.O_RDWR)
+    if ctypes.CDLL(None, use_errno=True).mount(b'hgt', sys.argv[2].encode(), b'fuse', 0, b'fd=%d,rootmode=40000,user_id=0,group_id=0' % fd):
+        sys.exit('mount: errno %d' % ctypes.get_errno())
 else: fd = by_fusermount(sys.argv[1])
 nodes = {1: [0o40755, b'']}
 names = {}

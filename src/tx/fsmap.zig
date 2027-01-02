@@ -23,6 +23,84 @@ pub const Mount = struct {
 /// The path `onDisk` failed for; `sys.last_errno` says why.
 pub var not_on_disk: []const u8 = "";
 
+/// Mounts that did not answer when this rollback started: nothing beneath
+/// them is touched (docs/rollback.md -> A mount that does not answer).
+pub var silent: []const []const u8 = &.{};
+
+pub fn silentAt(path: []const u8) ?[]const u8 {
+    for (silent) |mp| if (std.mem.startsWith(u8, path, mp) and (path.len == mp.len or path[mp.len] == '/' or mp.len == 1)) return mp;
+    return null;
+}
+
+/// Find them: one statfs, by a child of its own, per mount that `log`
+/// (events.jsonl) names a path beneath, all at once, `ms` for all.
+pub fn findSilent(a: std.mem.Allocator, log: []const u8, ms: u64) !void {
+    silent = &.{};
+    var at: std.ArrayList([]const u8) = .empty;
+    var pids: std.ArrayList(i32) = .empty;
+    var it = std.mem.splitScalar(u8, try readMounts(a), '\n');
+    while (it.next()) |line| {
+        const mp = try unescape(a, (parseMountinfoLine(line) orelse continue).mount_point);
+        for (at.items) |x| if (std.mem.eql(u8, x, mp)) break else {} else {
+            // As the log writes it, without the closing quote.
+            var q: std.ArrayList(u8) = .empty;
+            try json.writeString(&q, a, mp);
+            if (mp.len > 1 and std.mem.find(u8, log, q.items[0 .. q.items.len - 1]) == null) continue;
+            const z = try a.dupeSentinel(u8, mp, 0);
+            const pid = try sys.fork();
+            if (pid == 0) {
+                _ = sys.statfsType(z) catch {};
+                sys.exit(0);
+            }
+            try at.append(a, mp);
+            try pids.append(a, pid);
+        }
+    }
+    const end = sys.monoMs() + ms;
+    var bad: std.ArrayList([]const u8) = .empty;
+    for (at.items, pids.items) |mp, pid| {
+        const e = sys.waitEnd(pid, end -| sys.monoMs() + 1) catch continue;
+        if (e.timed_out) try bad.append(a, mp);
+    }
+    silent = bad.items;
+}
+
+/// All of /proc/self/mountinfo.
+pub fn readMounts(a: std.mem.Allocator) ![]const u8 {
+    const fd = try sys.open("/proc/self/mountinfo", sys.O_RDONLY | sys.O_CLOEXEC, 0);
+    defer sys.close(fd);
+    var mi: std.ArrayList(u8) = .empty;
+    while (true) {
+        try mi.ensureUnusedCapacity(a, 1 << 16);
+        const n = try sys.read(fd, mi.unusedCapacitySlice());
+        if (n == 0) return mi.items;
+        mi.items.len += n;
+    }
+}
+
+/// A mount point of mountinfo with its octal escapes (\040) read.
+fn unescape(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    var o: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = if (s[i] == '\\' and i + 3 < s.len) std.fmt.parseInt(u8, s[i + 1 ..][0..3], 8) catch null else null;
+        if (c != null) i += 3;
+        try o.append(a, c orelse s[i]);
+    }
+    return o.items;
+}
+
+test "a mount point's escapes, what is beneath a silent one" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const p = try unescape(arena.allocator(), "/mnt/a\\040b\\134");
+    try t.expectEqualStrings("/mnt/a b\\", p);
+    silent = &.{"/mnt/a"};
+    defer silent = &.{};
+    try t.expect(silentAt("/mnt/a") != null and silentAt("/mnt/a/x") != null and silentAt("/mnt/ab") == null);
+}
+
 /// What a record says was left at `paths` is on disk before the record counts
 /// (docs/rollback.md -> On disk first): one syncfs per filesystem. `a`: an arena.
 pub fn onDisk(a: std.mem.Allocator, paths: []const []const u8) !void {

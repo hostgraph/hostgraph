@@ -56,7 +56,11 @@ pub const Verdict = union(enum) {
     done: []const u8,
     ready,
     conflict: Conflict,
+    /// Why it cannot be done in this run (a mount that does not answer).
+    failed: []const u8,
 };
+
+const WAITS = "waits for a step that failed";
 
 const VOp = union(enum) {
     move: struct { from: []const u8, to: []const u8 },
@@ -1188,7 +1192,7 @@ pub const Run = struct {
         while (true) {
             const v = r.evaluateInner(i, s) catch |e| switch (e) {
                 error.Symlink => conflict("a directory on the path is now a symlink", false),
-                error.Unreadable => if (r.host.again()) continue else if (r.host.content) return r.evaluateBlind(i, s) else conflict(try std.fmt.allocPrint(r.a, "cannot examine (errno {d})", .{r.host.errno}), false),
+                error.Unreadable => if (r.host.silent) |mp| return .{ .failed = try std.fmt.allocPrint(r.a, "the filesystem at {s} does not answer", .{mp}) } else if (r.host.again()) continue else if (r.host.content) return r.evaluateBlind(i, s) else conflict(try std.fmt.allocPrint(r.a, "cannot examine (errno {d})", .{r.host.errno}), false),
                 else => return e,
             };
             const data = v == .ready and (s.data == .last or s.data == .name and if (r.look(s.path, false)) |l| l == .live and l.live.st.nlink == 1 else |_| true);
@@ -1214,7 +1218,7 @@ pub const Run = struct {
         return switch (v) {
             .ready => conflict(why, true),
             .conflict => |c| if (c.forceable) conflict(why, true) else v,
-            .done => v,
+            .done, .failed => v,
         };
     }
 
@@ -1562,11 +1566,17 @@ pub const Run = struct {
         try r.decideTimes();
         try r.decideNotes();
         var conflicts: usize = 0;
+        var held = Batch{};
         r.provisional = 0;
         for (r.p.steps, 0..) |s, i| {
             pass.next();
             if (r.outOfTime()) return error.Deadline;
-            switch (try r.evaluate(i)) {
+            const waits = held.items.items.len > 0 and try held.touches(r, s, false);
+            switch (if (waits) Verdict{ .failed = WAITS } else try r.evaluate(i)) {
+                .failed => |why| {
+                    r.status[i] = .{ .tag = .failed, .waits = waits, .why = why };
+                    try held.add(r, i, .ready, s);
+                },
                 .done => |why| r.status[i] = .{ .tag = .done, .why = why },
                 .ready => {
                     r.status[i] = .{ .tag = .todo };
@@ -1756,7 +1766,7 @@ pub const Run = struct {
             }
             // (A directory's own mode, owner and xattrs do not wait for what is in it.)
             if (held.items.items.len > 0 and try held.touches(r, s, s.kind == .restore and std.mem.eql(u8, r.m.obj(s.obj).kind, "dir"))) {
-                r.status[i] = .{ .tag = .failed, .waits = true, .why = "waits for a step that failed" };
+                r.status[i] = .{ .tag = .failed, .waits = true, .why = WAITS };
                 try lg.skipped(i, s, r.status[i].why);
                 try held.add(r, i, .ready, s);
                 i += 1;
@@ -1780,6 +1790,13 @@ pub const Run = struct {
                     // (One tried in this run meets its own half-done work: it stays failed.)
                     if (r.status[i].tag == .failed and !r.status[i].waits) try held.add(r, i, v, s) else r.end(i, .{ .tag = .skipped, .why = c.why, .unforceable = !c.forceable });
                     try lg.skipped(i, s, c.why);
+                    i += 1;
+                    continue;
+                },
+                .failed => |why| {
+                    r.status[i] = .{ .tag = .failed, .why = why };
+                    try lg.skipped(i, s, why);
+                    try held.add(r, i, .ready, s);
                     i += 1;
                     continue;
                 },
@@ -1822,7 +1839,7 @@ pub const Run = struct {
         const uuid = r.host.desc(home, r.txdir).uuid orelse "-"; // (btrfs: a device per subvolume)
         var on: std.StringHashMapUnmanaged(bool) = .empty; // per directory
         for (r.p.steps, r.put, r.status) |s, *n, was| {
-            if (was.tag == .done or (s.kind != .restore and s.kind != .recreate and s.kind != .replace)) continue;
+            if (was.tag == .done or was.tag == .failed or (s.kind != .restore and s.kind != .recreate and s.kind != .replace)) continue;
             const ob = r.m.obj(s.obj);
             const orig = ob.original orelse continue;
             if (s.ext == null) if (ob.final) |f| if (std.mem.eql(u8, Value.str(orig.get("sha256")) orelse "", Value.str(f.get("sha256")) orelse "")) continue;

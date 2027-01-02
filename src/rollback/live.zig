@@ -132,13 +132,15 @@ pub const Host = struct {
     /// The last Unreadable was the content of a file whose metadata could
     /// be read: what is there is known, it can be replaced.
     content: bool = false,
+    /// The last Unreadable: the mount that does not answer (fsmap.silent).
+    silent: ?[]const u8 = null,
     /// Unattended: how long this run may still wait for what cannot be
     /// read to be readable again (`again`), all of it together.
     retry_ms: u32 = 0,
 
     /// After an Unreadable: whether to look once more (waits first).
     pub fn again(h: *Host) bool {
-        if (h.retry_ms == 0) return false;
+        if (h.retry_ms == 0 or h.silent != null) return false;
         const n = @min(h.retry_ms, 500);
         h.retry_ms -= n;
         sys.sleepMs(@intCast(n));
@@ -149,20 +151,18 @@ pub const Host = struct {
     /// recognised, all of them would be "another file".
     pub fn init(a: std.mem.Allocator, max_hash: u64) Error!Host {
         const buf = try a.alloc(u8, 1 << 20);
-        const fd = sys.open("/proc/self/mountinfo", sys.O_RDONLY | sys.O_CLOEXEC, 0) catch return error.Unreadable;
-        defer sys.close(fd);
-        var mi: std.ArrayList(u8) = .empty;
-        while (true) {
-            const n = sys.read(fd, buf) catch return error.Unreadable;
-            if (n == 0) break;
-            try mi.appendSlice(a, buf[0..n]);
-        }
-        return .{ .a = a, .sa = a, .mountinfo = mi.items, .buf = buf, .max_hash = max_hash };
+        const mi = fsmap.readMounts(a) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.Unreadable;
+        return .{ .a = a, .sa = a, .mountinfo = mi, .buf = buf, .max_hash = max_hash };
     }
 
     /// O_PATH fd of `path` (never following a symlink), or null if absent.
     pub fn openPath(h: *Host, path: []const u8) Error!?sys.fd_t {
         h.content = false;
+        h.silent = fsmap.silentAt(path);
+        if (h.silent != null) {
+            h.errno = sys.ETIMEDOUT;
+            return error.Unreadable;
+        }
         const z = try h.sa.dupeSentinel(u8, path, 0);
         const how = sys.OpenHow{ .flags = sys.O_PATH | sys.O_NOFOLLOW | sys.O_CLOEXEC, .mode = 0, .resolve = sys.RESOLVE_NO_SYMLINKS };
         return sys.openat2(sys.AT_FDCWD, z, &how) catch {

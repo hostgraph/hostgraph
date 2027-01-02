@@ -468,7 +468,7 @@ fn usesGone(a: std.mem.Allocator, pid: i32, gone: []const exec.Gone) ?[]const u8
         if (!std.mem.endsWith(u8, l, " (deleted)")) continue;
         // The link resolves to the open file itself, deleted or not.
         var st: sys.Statx = undefined;
-        sys.statx(fdd, z, 0, &st) catch continue;
+        sys.statx(fdd, z, sys.AT_STATX_DONT_SYNC, &st) catch continue;
         if (goneAt(gone, st.dev_major, st.dev_minor, st.ino)) |p| return p;
     }
     return null;
