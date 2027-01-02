@@ -550,10 +550,14 @@ this run.
 - `rollback.sh` does the same with `timeout -s KILL`, and syncs only the filesystems it
   wrote to: a `sync` without an argument waits for every mounted one.
   It finds a path's mount in `mountinfo` itself: uutils' `stat -c %m` (Ubuntu 26.04)
-  asks every mounted filesystem, whatever file it is for.
+  asks every mounted filesystem, whatever file it is for. Like the log it takes the
+  mount that shows the device's root, so a file beneath a bind mount is the same one.
+- A resumed rollback leaves its own temps and kept directory times on such a mount to
+  the next run.
 - A mount that stops answering after the check holds the run as before.
 
-Scenarios: `rb-silent-mount` (by hand, unattended, `rollback.sh`), `try-silent-mount`.
+Scenarios: `rb-silent-mount` (by hand, unattended, `rollback.sh`), `try-silent-mount`,
+`rb-silent-again` (a resumed rollback; a killed supervisor), `rb-bind-mount`.
 
 ## Directory times
 

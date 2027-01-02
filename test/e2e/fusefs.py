@@ -60,6 +60,10 @@ def handle(op, node, b):
     if op == 10:
         names.pop(b.rstrip(b'\0'))
         return b''
+    if op in (12, 45): # rename, rename2 (no exchange)
+        o, n = b[8 if op == 12 else 16:].split(b'\0')[:2]
+        names[n] = names.pop(o)
+        return b''
     if op == 28: return b''
     if op == 17: return struct.pack('<5Q4I24x', 0, 0, 0, 0, 0, 4096, 255, 4096, 0)
     if op in (18, 20, 25, 29, 38): return b''

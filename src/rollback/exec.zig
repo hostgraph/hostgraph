@@ -1651,6 +1651,7 @@ pub const Run = struct {
     /// step i created and never renamed into place. Its name is unique
     /// to this rollback; logged like any removal.
     pub fn removeLeftover(r: *Run, i: usize, path: []const u8, dir: bool) Error!void {
+        if (fsmap.silentAt(path) != null) return; // the next run's
         if (try r.host.lookup(path, false) == null) return;
         const s = r.p.steps[i];
         try r.log.?.mutation(i, s, if (dir) .rmdir else .unlink, path, .{});
@@ -2161,7 +2162,7 @@ pub const Run = struct {
 
     fn keptTimes(r: *Run, lg: *Log, skip: *std.StringHashMapUnmanaged(void)) Error!void {
         for (lg.kept.items) |k| {
-            if (skip.contains(k.path)) continue;
+            if (skip.contains(k.path) or fsmap.silentAt(k.path) != null) continue;
             const pd = r.openParent(k.path) catch {
                 r.failure = null;
                 continue;

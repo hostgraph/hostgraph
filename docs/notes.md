@@ -5981,6 +5981,27 @@ Found by the full code review, decided to stay:
 - **uutils (Ubuntu 26.04) and times after the year 9999**: its `touch` refuses them with
   nanoseconds, so `rollback.sh` cannot put such a file back: FAILED, named, exit 1. The
   binary does.
+- **A directory with files in place of a symlink** (`rm current; mkdir current; echo x >
+  current/f`): link and content are back, the link's mtime is the rollback's time: "mtime
+  differs from the original", exit 4, binary and `rollback.sh` (probably the kept times of
+  the removed directory: `keptTimes` compares device and inode, and the new link got its
+  number). `rollback.sh` also names `current/f`, "a directory on the path is now a
+  symlink", which is no difference.
+- **A file linked by descriptor after its opened name was removed** (`open f; unlink f;
+  linkat(fd, "", ...)`, another name left): the event's `target` is "/dir/f (deleted)", and
+  the check says that this name is missing: exit 4, all real names are back.
+- **A rerun after the rollback removed the network tool that the session had installed**
+  (`apt-get install ipset; ipset create`, and another step failed): the kernel module is
+  still loaded, so the object counts as not looked at. The binary goes on and ends with
+  exit 4; `rollback.sh` stops with exit 3 and goes on only with `--skip-conflicts` (read,
+  not tried).
+- **A unit whose clean stop takes longer than 120 s, rolled back by hand**: systemctl is
+  given up, "stop X failed", and the file steps go on while the unit still stops, exit 4.
+  (Unattended it is killed first.) `rollback.sh` the same; before, it waited.
+- **A kernel parameter that somebody else changed between the session's start and the
+  session's first write to it** goes back to the start snapshot's value, not to
+  theirs, exit 0, not named: the log does not tell it from a change that the session's own
+  write to a more general key made (docs/rollback.md -> Sysctl) (read, not tried).
 
 Others:
 

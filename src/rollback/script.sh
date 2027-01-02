@@ -124,12 +124,23 @@ lim() { timeout -s KILL 120 "$@"; }
 
 # mounts: the mounts this file names a path beneath, each asked once, all at
 # once, 5 s: MOUNTS answered, SILENT did not (one per line, as "NL PATH NL";
-# ALLM: all there are, and ""). (Killed is 137, with uutils 124.)
+# MMAP: all there are, "PATH|MOUNT", "/" as "": the mount the log names for its
+# device, as findMount does). (Killed is 137, with uutils 124.)
 # Nothing beneath a silent one is touched.
 mounts() {
 	MOUNTS=$NL SILENT=
 	_mo=$(printf '%b' "$(cut -d ' ' -f 5 /proc/self/mountinfo | sort -u | sed 's/\\/\\0/g')")
-	ALLM=$NL$NL$_mo$NL
+	MMAP="$NL|/$NL" _mo_h=$NL
+	while read -r _ _ _mo_d _ _mo_p _mo_r; do
+		case $_mo_r in *" - btrfs "*) _mo_a=$_mo_p ;; *)
+			case $_mo_h in *"$NL$_mo_d "*) ;; *) _mo_h="$_mo_h$_mo_d $_mo_p$NL" ;; esac
+			_mo_a=${_mo_h#*"$NL$_mo_d "} ;;
+		esac
+		MMAP="$NL${_mo_p%/}|${_mo_a%%"$NL"*}$MMAP"
+	done <<EOF
+$(grep '^[^ ]* [^ ]* [^ ]* / ' /proc/self/mountinfo; cat /proc/self/mountinfo)
+EOF
+	case $MMAP in *\\*) MMAP=$(printf '%b.' "$(printf '%s' "$MMAP" | sed 's/\\/\\0/g')") MMAP=${MMAP%.} ;; esac
 	# Named here with something beneath or as a whole (grep -o: the innermost).
 	_mo_h=$NL$(printf '%s\n' "$_mo" | sed -n "/^.\$/d; s:\$:/:p; s:/\$:':p" | grep -ohF -f - -- "$0" | sort -u | sed "s/.\$//")$NL
 	_mo=$(printf '%s\n' "$_mo" | while read -r _mo_p; do
@@ -147,7 +158,7 @@ EOF
 silent() {
 	SIL=
 	[ -n "$SILENT" ] || return 1
-	SIL=$1
+	case $1 in /*) SIL=$1 ;; *) return 1 ;; esac # (a pipe or socket of /proc/PID/fd)
 	while [ -n "$SIL" ]; do
 		case $SILENT in *"$NL$SIL$NL"*) STE="the filesystem at $SIL does not answer"; return 0 ;; esac
 		SIL=${SIL%/*}
@@ -200,8 +211,8 @@ st_parse() {
 	_sp=${_sp#*|}
 	S_AT=${_sp#*|}
 	case $_sp_p in /*) S_MNT=$_sp_p ;; *) S_MNT= ;; esac
-	until case $ALLM in *"$NL$S_MNT$NL"*) true ;; *) false ;; esac; do S_MNT=${S_MNT%/*}; done
-	S_MNT=${S_MNT:-/}
+	until case $MMAP in *"$NL$S_MNT|"*) true ;; *) false ;; esac; do S_MNT=${S_MNT%/*}; done
+	S_MNT=${MMAP#*"$NL$S_MNT|"} S_MNT=${S_MNT%%"$NL"*}
 	set -- $_sp_a
 	_sp_m=$((0x$1))
 	S_UID=$2 S_GID=$3 S_SIZE=$4 S_NLINK=$5 S_INO=$6
