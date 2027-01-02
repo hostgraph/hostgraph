@@ -3,9 +3,9 @@
 ## Phase
 
 Phase 3, part 3b, step 18 (docs and the release of v0.2.0). The code of 3b, the
-repair of the faults found by reading all of `src/`, the cleanup and the rollback
-straight from the end to the start are done; **`src/` is frozen for 3b**. Next is the
-full review of the code. Part 3a (`try`, `confirm`, health checks) is closed.
+repair of the faults found by reading all of `src/`, the cleanup, the rollback straight
+from the end to the start and the file by its handle are done; **`src/` is frozen for
+3b**. Next is the full review of the code. Part 3a (`try`, `confirm`, health checks) is closed.
 v0.1.0-alpha.1 is published on GitHub; its tag stays. This clone has no remote: never
 add one or push.
 
@@ -27,6 +27,9 @@ add one or push.
   sessions (`rbrandom.py`, `rb-random`). `--to N` knows the names an object had at N
   from the whole log (`rb-to-link`). A name whose file is still on disk comes back as a
   hard link to it, never as a copy.
+- **A file with a name the log never mentions is reached by its handle** (`docs/rollback.md`
+  -> The unknown name; `rb-unnamed`, also xfs and btrfs): name and original back, exit 0;
+  somebody's change stays, exit 4. The log alone decides whether there is such a name.
 - **Several rollbacks of a session in a row** (`--to 2`, `--to 1`, the full one): each gets
   from the one before it where every object is now and what of it is back (`from.jsonl`,
   a state; `docs/rollback.md` -> Chains; `rb-chain`, also with packages, units, network
@@ -54,11 +57,13 @@ add one or push.
   the way to finish them (exit 2; at boot `needs_person`); a session it recorded is
   rolled back (`rb-end-record`).
 - **Verified with the present `src/`**: all unit tests; on all four targets, leak checks
-  clean, 55 scenarios (files, hard links, chains, application data, packages, units,
-  network, boot parts) and 500 random sessions each, about half of them chains: nothing
-  found. **With an earlier `src/`, before the last changes of the plan and of the record
-  between rollbacks**: the whole matrix and 401 crashes, none failed (`docs/notes.md` ->
-  The matrix and the crash tests of the plan from the end to the start).
+  clean, 29 scenarios (files, hard links, chains, packages, conflicts, interrupted and
+  crashed) and 500 random sessions each: nothing found. Shortly before, without the rule
+  that the log alone decides: all `try-*` on hg-sandbox. **Before the file by its
+  handle**: 55 scenarios on all four targets (also application data, units, network, boot
+  parts). **Before the last changes of the plan**: the whole matrix and 401 crashes, none
+  failed (`docs/notes.md` -> The matrix and the crash tests of the plan from the end to
+  the start).
 - **The 3a Goal over a real SSH connection, on all four targets**, with an
   earlier `src/`: expire, confirm, reboot, silent, each OK without its safety
   net; also without IPv6 (`docs/notes.md` -> Step 8).
@@ -91,8 +96,14 @@ Full lists: `docs/notes.md` -> Known gaps; `docs/rollback.md` -> Limits;
 - A few rare orders are refused or left and named, exit 1, 3 or 4: `--to N`, a rollback of
   that rollback, then the full one (`--force` does it); a link that leads to itself in
   place of a renamed directory (`docs/notes.md` -> Known gaps, near the top).
-- A name of a changed file that the log never mentions cannot be found: exit 4, named by
+- A name that the log never mentions, of a file the session changed: `rollback.sh` cannot
+  reach it, nor the binary on a filesystem without handles (overlayfs), for a session
+  recorded without them, or once somebody removed that name: a copy, exit 4, named by
   every rollback of the session.
+- A rollback of a rollback, after somebody removed the other name, can leave the file as
+  `.hostgraph-rb-hold-N`, named, exit 4.
+- "identity event for an unknown create" under "log anomalies", after every rollback of a
+  rollback that made links, is a false alarm.
 - Kernel modules, mounts, tc qdiscs, containers are not rolled back.
 
 ## Half-done
@@ -107,7 +118,13 @@ real SSH connection (only in the namespace).
 
 ## Next
 
-1. The full review of the code, in a fresh session.
+1. The full review of the code, in a fresh session. On its list:
+   - Two names of one file, one of them in `/var/log`: `echo new > /var/log/L; rm x`
+     leaves `x` missing, exit 0, and nothing says so. The class of the file is taken from
+     the first name the session touched.
+   - The false "identity event for an unknown create" (Does not work).
+   - The report counts a name of the log that the plan does not put back as one "the log
+     never mentions" (`linkNotes`; text only, the exit is right).
 2. The memory review, then security.
 3. The final runs: the matrix and the short crash test, the release binary
    without test hooks, the lockout scripts (agreed time), the manual reboot

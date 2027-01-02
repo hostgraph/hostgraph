@@ -142,14 +142,43 @@ that step's copy, so a later `unlink` or `remove` of O there removes it.
    steps. A name of the start that the plan does not give its object back, and says
    nothing about, it lists itself: "not put back", exit 4, in both.
 
-   **The unknown name.** A file that the session changed in place and that had more
-   names before it than the log mentions (`nlink` of the original, less the session's
-   own links): put back anew at the known names, the change can still be at the other
-   (`echo 11 > o; rm o`, with `o2` the same file). Exit 4, the report names the file
+   **The unknown name.** A file can have a name that the log never mentions (`echo 11 >
+   o; rm o`, with `h/o2` the same file: `nlink` of the original, less the session's own
+   links, is more than the names the log gives it at the start, `Plan.known`). The log
+   alone decides that, never what is not found on the disk. The binary does not look for that name. It
+   opens the file by its handle (`before.handle`, `docs/events.md`; `Run.unnamed` in
+   `src/rollback/exec.zig`), gives it its missing name back and, if the session had
+   changed it, writes the original into it: right at every name it has, exit 0.
+   - *Somebody's change is never overwritten.* The file is written only if it is as the
+     session left it. No `final` event tells what that was (the file had no name in the
+     log), so its ctime must: not later than the first `final` event, nor than the
+     moment the session's command ended if it left processes (the `left` event); in a
+     crashed session clearly before the last event, as in The session's end. Or an
+     earlier try of the same step began to write it, and what it holds now is what that
+     try saved in the rollback's `undo/`, or the first part of the original. It is asked
+     again right before the write. Otherwise a copy of the original comes back, and the
+     file is left alone.
+   - *The content goes in before the name.* The file gets the step's temp name, then the
+     content, then the rename. That it will be written is in the log, with what it held,
+     before the temp name exists: a kill at any point can be finished.
+   - *A file that cannot be written* (a program that runs from it: ETXTBSY), one that is
+     immutable, and one whose original comes from a kept `.deb` (never written in place):
+     a copy too.
+   - *A rollback of that rollback* finds a `link` without `target`: a file that had no
+     known name when the rollback started. It puts the content back, then takes the name
+     away, in this order, and never the last name of the file (a conflict that cannot be
+     forced: "the only name left of a file from before the session").
+
+   A copy is right at the known names only: if the session had changed the file, the
+   change can still be at the other one. Exit 4, the report names the file
    and says that another name, which the log never mentions, may still hold what the
    session changed. It is so until somebody looks: every later rollback of the session
-   says it too, also one with nothing left to do (`stray` in `from.jsonl`). Not if the
-   file itself is put back in place: that is right at every name.
+   says it too, also one with nothing left to do (`stray` in `from.jsonl`). Also if
+   somebody removed the other name since: that the handle finds no file (ESTALE) does not
+   prove that it is gone; another filesystem mounted there says the same.
+
+   That is also the answer where there is no handle (Limits), and always that of
+   `rollback.sh`: a shell has no such call.
 
 Scenarios `rb-names`, `rb-to-link`, `rb-to-moved`, `rb-moved-edit`, `rb-random`.
 
@@ -227,13 +256,12 @@ Rules:
   content is unchanged sets metadata only; one whose inode has other
   names is written in place (they get the content too). A `recreate` or
   `replace` of a file that had other names, when the plan knows no name that the file
-  still has (or that one is gone since), is a hard link all the same, not a copy, when
-  another name holds the original exactly as it was:
-  - another name that still holds the original inode (identity,
-    content, metadata), in the step's directory or in that of another of
-    the file's names in the plan (a name the log never mentions in
-    another directory is not found);
-  - else the name an earlier step of the plan put back for the same
+  still has (or that one is gone since), is a hard link all the same, not a copy:
+  - of the file itself, opened by its handle, at whatever name it still has (The
+    unknown name). `rollback.sh` looks for a name that holds the original exactly as
+    it was (identity, content, metadata), in the step's directory and in those of the
+    file's other names in the plan;
+  - else of the name an earlier step of the plan put back for the same
     file (content, metadata, mtime as the original's), in any directory.
     A file that had several names before the session is one object of
     the model (`same_inode_as`), so its names get one step each, the
@@ -2665,15 +2693,20 @@ what it leaves as it is and what it does not cover.
   unknown: ...").
 - What a step puts back is a new inode: inode numbers and ctime change.
   ctime cannot be restored at all.
-- Hard links: an original put back anew is a hard link of another name
-  that holds the original unchanged (in the directory of one of the
-  file's names in the plan) or that an earlier step put back (any
-  directory). A name of the file that the log never
-  mentions (it was not touched in the session and nothing records it)
-  is not found: it keeps the session's inode or none, the names the plan
-  puts back are one inode, and the report lists the file apart ("names
-  the log never mentions: not linked, not proven"), exit 0; if the session changed
-  the file in place, exit 4 (The plan, the unknown name). A link that
+- Hard links: a file that still has a name which the log never mentions is reached by
+  its handle and is one file again (The plan, the unknown name). Not by `rollback.sh`
+  (it finds such a name only next to one the plan knows, and only if the file was not
+  changed), not on a filesystem without handles (overlayfs, some network filesystems)
+  or where the handle does not reach the file (FUSE, when the kernel has forgotten it), not for a session recorded before `before.handle` was: there that name keeps the
+  session's file, the names the plan puts back are one file, and the report lists it
+  apart ("names the log never mentions: not linked, not proven"), exit 0; if the session
+  changed the file in place, exit 4. The same when somebody changed the file after the
+  session: the edit stays. Also exit 4 when somebody removed the unknown name after the
+  session: the rollback cannot know that.
+- Whether somebody changed such a file is told by its ctime, which has the grain of the
+  clock's tick (1 to 10 ms) and follows the clock: a write within one tick of the first
+  `final` event, or after the clock was set back, counts as the session's.
+- A link that
   cannot be made leaves a separate copy with the right content, listed
   the same way.
 - Directory times are put back only for directories unchanged since the

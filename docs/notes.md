@@ -4693,7 +4693,7 @@ These decide nothing, or decide for the safe side, and stay:
 |---|---|
 | `sameContent` (two looks) | the conflict it could have lifted stays |
 | `evaluateStep`, `evaluateBlind`, `Batch.inode` | the step itself looks and is the conflict |
-| `linkSource`, `siblingSource` | a copy instead of a hard link, and the report says so (`linkNotes`) |
+| `unnamed`, `siblingSource` | a copy instead of a hard link, and the report says so (`linkNotes`); exit 4 if the session had changed the file |
 | `linkNotes`, `noteGone`, `originalContent`, `decideNotes`, `tick` | text of the report only; `decideNotes`: a file moved back whose content cannot be read has no "changed after the session" note |
 | `keptTimes`, `dirTimes`, `Log.parentTimes` | a directory's times stay changed, and nothing says so (times only) |
 | `setXattrs` (`llistxattr`), `setFlags`, `getFsx` | `verify` compares them and reports the difference |
@@ -5891,6 +5891,40 @@ run each: before those two rules (fb5f3ef) and with them.
 | | `--to 1` | 16.9 s, 620 MiB, record 11.6 MB | 12.3 s, 526 MiB, 3.7 MB |
 | | whole | 8.9 s, exit 3 | 14.0 s, 452 MiB, 3.1 MB |
 
+### A file by its handle (phase 3b, step 18)
+
+A file with a name that the log never mentions, changed and removed in the session
+(`docs/rollback.md` -> The unknown name). `name_to_handle_at` with `AT_EMPTY_PATH` and
+`open_by_handle_at` need nothing newer than 5.15; ext4, xfs and btrfs have handles
+(`rb-unnamed` on 5.15, 6.8, 6.12 and 7.0).
+
+- `linkat(fd, "", ..., AT_EMPTY_PATH)` gives the file a new ctime. So what will be written
+  is logged before the link, else a killed run takes its own link for somebody's change.
+- From the last event of a session to its first `final`: 182 to 226 ms; in a rollback 12 to
+  40 ms. A ctime up to 1 ms after the first `final` (its `ts` is cut to milliseconds)
+  counts as the session's.
+- ESTALE does not prove that a file is gone. Another filesystem mounted at the place says
+  it too, and the two cannot be told apart while udev has not made the link in
+  `/dev/disk/by-uuid` (a moment after the device appears; reproduced with the links
+  hidden: `unshare -m`, a tmpfs over the directory).
+
+Times, one run each, 15,000 files in `d`; the sessions with `@` as in the table above:
+
+| Session, rollback | hg-sandbox 7.0: e7127e8 | with handles | hg-u24 6.8: e7127e8 | with handles |
+|---|---|---|---|---|
+| `cp -al d d2; cp -al d d3; mv d d5; mv d3 d`, dry run | 1.99 s | 2.05 s | 1.95 s | 1.96 s |
+| `cp -al d d2; cp -al d d3; cp -al d d4; rm -r d`, dry run | 2.27 s | 2.25 s | 2.17 s | 2.19 s |
+| `cp -al d d2 @ cp -al d d3 @ mv d d5; mv d3 d`: `--to 2` | 3.86 s | 3.88 s | 3.61 s | 3.75 s |
+| `--to 1` | 9.62 s | 10.69 s | 11.48 s | 10.14 s |
+| whole | 10.47 s | 10.68 s | 11.05 s | 11.17 s |
+| `cp -al d d2; cp -al d d3 @ cp -al d d4 @ rm -r d`: `--to 2` | 8.12 s | 8.48 s | 8.31 s | 8.84 s |
+| `--to 1` | 12.26 s | 12.24 s | 12.11 s | 12.17 s |
+| whole | 13.88 s | 13.62 s | 14.16 s | 14.17 s |
+| all of `d` written and removed, the second names in `h`, never mentioned: whole | 264.5 s, exit 4 | 7.0 s, exit 0 | 341.4 s, exit 4 | 7.2 s, exit 0 |
+
+(hg-u24 before the rule that the log alone decides, which only removed work.) Memory is the
+same within 2 MiB. The last row was quadratic: every file's directory was searched.
+
 ## Known gaps
 
 - **A swap on a filesystem without `RENAME_EXCHANGE`** (NFS, old vfat): the step fails
@@ -6354,17 +6388,32 @@ Capture and correctness:
 - **Hardlinks**: the first touch of an inode records `same_inode_as` for later
   paths of the same inode. A link the session added or removed is undone
   (`rb-hardlink`). An atomic replace in the session (`sed -i`, editors,
-  dpkg) breaks a hard link; rollback puts the original back with `link()`
-  of another name that still holds the original inode unchanged (in the
-  directory of any of the file's names in the plan), else of the name an
-  earlier step put back for the same file, in any directory (binary and `rollback.sh`; also for package files
-  from a kept `.deb`, `rb-pkg-hardlink`). Every name the log mentions is
-  one inode again, also when every name was changed. Still not linked: a
-  name the log never mentions (not touched, nothing records it): the
-  report, `--json`, `meta.json` and `show` list the file apart (`links`,
-  exit 0: content right, link structure not provable). Fix if it ever
-  matters: record the inode's other names at capture (a `find -inum` is
-  too slow on a real host).
+  dpkg) breaks a hard link; rollback gives the file its name back with `link()`: of a name the plan
+  knows, else of the file itself by its handle, whatever its names are, else
+  of the name an earlier step put back for the same file (also for package
+  files from a kept `.deb`, `rb-pkg-hardlink`). Every name the log mentions
+  is one inode again, also when every name was changed, and so is a name the
+  log never mentions (`rb-unnamed`).
+- **A name the log never mentions, without a handle**: `rollback.sh` (a shell
+  has no such call; it looks in the directories of the file's other names,
+  `link_src`), a filesystem without handles (overlayfs, some network
+  filesystems) or one whose handle no longer reaches the file (FUSE), a session recorded before
+  there were handles. The name comes back as a copy; if the session had
+  changed the file, every rollback of the session names it, exit 4. An
+  unchanged one is listed apart (`links`: the report, `--json`, `meta.json`,
+  `show`), exit 0. The same with a handle when a program runs from the file
+  (ETXTBSY), when its original comes from a kept `.deb`, or when somebody
+  changed it after the session.
+- **Somebody removed the unknown name after the session**: exit 4 although nothing
+  holds the change any more. The rollback cannot know it: ESTALE can also come from
+  another filesystem mounted there (measured: xfs, its UUID not yet known to udev).
+- **A rollback of a rollback, after somebody removed the other name**: the
+  name the first one gave back is then the file's last and stays. Where another
+  file must go to its place, it can end up as `.hostgraph-rb-hold-N` beside it:
+  named, exit 4, nothing lost.
+- **"identity event for an unknown create" under "log anomalies"** after every
+  rollback of a rollback that made links: a false alarm, the rollback is right
+  (for the full review).
 - **nlink counts the session's own links**: dpkg links `f.dpkg-tmp` to `f`
   before the rename over `f` that records `f`'s original (seq order:
   `link` with `before: null`, then the uncaptured or captured rename), so

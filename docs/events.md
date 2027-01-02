@@ -259,6 +259,15 @@ bytes) are escaped as `\udc80`–`\udcff` (Python's `surrogateescape`):
   `uncaptured`. Missing, without `uncaptured`, on a record-only event
   (`record_only`): the content was not copied by design.
 - `link`: symlinks only, the original target.
+- `handle`: a regular file with more than one name (`nlink` > 1): `"<type>:<hex>"`,
+  the kernel's handle of the file (`name_to_handle_at`). `open_by_handle_at` opens
+  the file by it whatever its names are; a file that got the same inode number later
+  is refused (ESTALE). A rollback reaches by it a file whose remaining name the log
+  never mentions (`docs/rollback.md` -> The unknown name). Missing where the
+  filesystem has no handles (overlayfs, some network filesystems) and in sessions
+  recorded before the field was added. ESTALE does not prove that the file is gone:
+  another filesystem mounted there says it too, and FUSE for a file that the kernel
+  has forgotten.
 - `same_inode_as`: hardlinks. The inode was already captured under another
   name by event `seq` N; the content saved there is the original for this
   path too. Not copied again (its current content may already be modified).
@@ -505,7 +514,7 @@ Known gaps.)
 | `rename` | `rename*` | `to`; `to_before` (object, or `null` = destination did not exist) or `to_prior`; `exchange: true` for `RENAME_EXCHANGE` |
 | `mkdir` / `rmdir` | | `new_mode` (`mkdir`) |
 | `chmod` / `chown` | `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `chown` family | `new_mode`; `new_uid`, `new_gid` (`-1` = unchanged) |
-| `link` / `symlink` | `link*`, `symlink*` | `path` is the new name, `target` what it points to. For `linkat(fd, "", ..., AT_EMPTY_PATH)` of an `O_TMPFILE`, `target` is the fd's description |
+| `link` / `symlink` | `link*`, `symlink*` | `path` is the new name, `target` what it points to. For `linkat(fd, "", ..., AT_EMPTY_PATH)` of an `O_TMPFILE`, `target` is the fd's description. Without `target`, with `id`: a rollback gave the file `id` a name when it knew no other one of it (see Rollback transactions) |
 | `setxattr` | set or remove an xattr (all variants incl. `setxattrat`) | `xattr` (name), `xattr_remove`, `xattr_before` (base64 of the old value, or null), `xattr_before_state` (`absent`, `too large ...`, `unreadable: errno N`), `xattr_new_size` and `xattr_new_sha256` (the value being set) |
 | `setattr` | inode flags: `ioctl` `FS_IOC_SETFLAGS` (`chattr`), `FS_IOC_FSSETXATTR`, `file_setattr` (6.17+) | `flags_before` / `flags_new` (`FS_IOC_SETFLAGS`), `fsx_before` / `fsx_new` (`{"xflags","projid"}`; `FS_IOC_FSSETXATTR`, `file_setattr`). Only those two ioctl requests are notified (the filter compares the low 32 bits of the request, as the kernel does) |
 | `utimes` | `utime`, `utimes`, `futimesat`, `utimensat` (incl. `futimens`, a null path with an fd) | `new_atime`, `new_mtime`: `"now"`, `"omit"` (unchanged) or `"<sec>.<nsec>"`. A call that omits both is not recorded. On a directory, rollback treats its `before` like a `parent_before` (a `times` step) |
@@ -1225,14 +1234,17 @@ it inverts):
   rename has no `id`), then `identity` of the new object with `of` (the
   create) and `rb_obj` (the plan's object number in TX). The one
   exception to the identity rule above: this rename comes between the
-  create and its identity. When the original inode is still under
-  another name in the same directory, unchanged (a file that had other
-  hard links), the temp name is a `link` of it instead (`target`: that
+  create and its identity. When the file itself still has another name,
+  the temp name is a `link` of it instead (`target`: that
   name, `id`: the file's, as for a session's `link`; no content to save), group-committed like a create, with the
   same rename and `identity` (the original's own identity). The same
   holds for a name that an earlier step of the rollback put back for the
   same file (a file that had several names; `target`: that name, any
-  directory): its `identity` is the inode that step made;
+  directory): its `identity` is the inode that step made. A file that the
+  rollback reaches by its `handle` has no name that it knows: that `link` has
+  `id` and no `target`. If the session had changed the file, a `write` of the temp
+  name follows it, before the `rename`: `id` and `before`, the session's content
+  saved in `undo/`, synced with them before the temp name exists;
 - a restore in place (metadata only, or content when other hard links
   share the inode): `setattr` or `write` with `id` and `before` (content
   saved);
