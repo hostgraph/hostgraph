@@ -156,6 +156,8 @@ pub const UnitAct = struct {
     was_up: bool = false,
     had_only: []const []const u8 = &.{},
     want_only: []const []const u8 = &.{},
+    /// All it has then: what systemctl's result is compared with.
+    want: []const []const u8 = &.{},
 };
 
 pub const Units = struct {
@@ -475,6 +477,10 @@ const Gen = struct {
             try g.q(hl.items);
             try g.w(" UW=");
             try g.q(wl.items);
+            var al: std.ArrayList(u8) = .empty;
+            for (x.want) |l| try al.print(g.a, "{s}\n", .{l});
+            try g.w(" UK=");
+            try g.q(al.items);
             try g.w("; }\n");
             n += 1;
         }

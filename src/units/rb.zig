@@ -588,85 +588,95 @@ pub fn linkFiles(pp: *Prep, lg: *exec.Log) usize {
         if (seen.contains(x.unit)) continue;
         seen.put(a, x.unit, {}) catch {};
         const verb = @tagName(x.kind);
-        const live = liveLinks(pp, x.unit);
-        var removed: usize = 0;
-        var made: usize = 0;
-        var left: std.ArrayList(u8) = .empty;
-        var failed: ?[]const u8 = null;
-        // Removals: links the session left, not in the state rolled back to.
-        for (x.had) |h| {
-            // A link the file plan restores (deb-systemd-helper's) is its.
-            if (inRun(h.path) or hasLink(x.want, h) or pp.covered.contains(h.path)) continue;
-            const l = linkAt(live, h.path) orelse continue;
-            if (!std.mem.eql(u8, l.target, h.target)) {
-                left.print(a, "{s}{s} points to {s} (changed after the session)", .{ if (left.items.len > 0) "; " else "", h.path, l.target }) catch {};
-                continue;
-            }
-            lg.linkRemoval(h.path) catch {
-                failed = "cannot write the rollback's log";
-                break;
-            };
-            const pz = a.dupeSentinel(u8, h.path, 0) catch continue;
-            sys.unlinkat(sys.AT_FDCWD, pz, 0) catch if (sys.last_errno != sys.ENOENT) {
-                failed = std.fmt.allocPrint(a, "cannot remove {s} (errno {d})", .{ h.path, sys.last_errno }) catch "cannot remove a link";
-                break;
-            };
-            removed += 1;
-        }
-        // Creations: links of the state rolled back to that are missing.
-        if (failed == null) for (x.want) |w| {
-            if (inRun(w.path) or pp.covered.contains(w.path)) continue;
-            if (linkAt(live, w.path)) |l| {
-                if (!std.mem.eql(u8, l.target, w.target) and !hasLink(x.had, l))
-                    left.print(a, "{s}{s} points to {s} (changed after the session)", .{ if (left.items.len > 0) "; " else "", w.path, l.target }) catch {};
-                if (std.mem.eql(u8, l.target, w.target) or !hasLink(x.had, l)) continue;
-            }
-            const dir = std.fs.path.dirname(w.path) orelse continue;
-            const dz = a.dupeSentinel(u8, dir, 0) catch continue;
-            var st: sys.Statx = undefined;
-            if (sys.statx(sys.AT_FDCWD, dz, sys.AT_SYMLINK_NOFOLLOW, &st)) |_| {} else |_| {
-                const seq = lg.dirCreate(dir) catch {
-                    failed = "cannot write the rollback's log";
-                    break;
-                };
-                sys.mkdirat(sys.AT_FDCWD, dz, 0o755) catch if (sys.last_errno != sys.EEXIST) {
-                    failed = std.fmt.allocPrint(a, "cannot create {s} (errno {d})", .{ dir, sys.last_errno }) catch "cannot create a directory";
-                    break;
-                };
-                lg.createdIdentity(dir, seq) catch {};
-            }
-            const seq = lg.linkCreate(w.path, w.target) catch {
-                failed = "cannot write the rollback's log";
-                break;
-            };
-            const pz = a.dupeSentinel(u8, w.path, 0) catch continue;
-            const tz = a.dupeSentinel(u8, w.target, 0) catch continue;
-            sys.symlinkat(tz, sys.AT_FDCWD, pz) catch {
-                // Already there as wanted (made since the links were read).
-                var lb: [4096]u8 = undefined;
-                if (sys.last_errno == sys.EEXIST) {
-                    if (sys.readlinkat(sys.AT_FDCWD, pz, &lb)) |t| {
-                        if (std.mem.eql(u8, t, w.target)) continue;
-                    } else |_| {}
-                }
-                failed = std.fmt.allocPrint(a, "cannot make {s} (errno {d})", .{ w.path, sys.last_errno }) catch "cannot make a link";
-                break;
-            };
-            lg.createdIdentity(w.path, seq) catch {};
-            made += 1;
-        };
-        n_all += removed + made;
-        if (failed) |f| {
+        const r = putLinks(pp, lg, x, true);
+        n_all += r.removed + r.made;
+        if (r.failed) |f| {
             pp.add(.{ .verb = verb, .unit = x.unit, .reason = x.reason, .outcome = .failed, .detail = f });
-        } else if (left.items.len > 0) {
-            pp.add(.{ .verb = verb, .unit = x.unit, .reason = x.reason, .outcome = .skipped, .detail = left.items });
-        } else if (removed + made == 0) {
+        } else if (r.left.len > 0) {
+            pp.add(.{ .verb = verb, .unit = x.unit, .reason = x.reason, .outcome = .skipped, .detail = r.left });
+        } else if (r.removed + r.made == 0) {
             pp.add(.{ .verb = verb, .unit = x.unit, .reason = x.reason, .outcome = .not_needed });
         } else {
-            pp.add(.{ .verb = verb, .unit = x.unit, .reason = x.reason, .outcome = .done, .as_files = true, .detail = std.fmt.allocPrint(a, "{d} link{s} removed, {d} made; the next boot applies them", .{ removed, if (removed == 1) "" else "s", made }) catch "" });
+            pp.add(.{ .verb = verb, .unit = x.unit, .reason = x.reason, .outcome = .done, .as_files = true, .detail = std.fmt.allocPrint(a, "{d} link{s} removed, {d} made; the next boot applies them", .{ r.removed, if (r.removed == 1) "" else "s", r.made }) catch "" });
         }
     };
     return n_all;
+}
+
+const Put = struct { removed: usize, made: usize, left: []const u8, failed: ?[]const u8 };
+
+/// One unit's links as in `x.want`, those of `x.had` beyond it removed
+/// (`boot`: none in /run).
+fn putLinks(pp: *Prep, lg: *exec.Log, x: systemd.Action, boot: bool) Put {
+    const a = pp.a;
+    const live = liveLinks(pp, x.unit);
+    var removed: usize = 0;
+    var made: usize = 0;
+    var left: std.ArrayList(u8) = .empty;
+    var failed: ?[]const u8 = null;
+    // Removals: links the session left, not in the state rolled back to.
+    for (x.had) |h| {
+        // A link the file plan restores (deb-systemd-helper's) is its.
+        if ((boot and inRun(h.path)) or hasLink(x.want, h) or pp.covered.contains(h.path)) continue;
+        const l = linkAt(live, h.path) orelse continue;
+        if (!std.mem.eql(u8, l.target, h.target)) {
+            left.print(a, "{s}{s} points to {s} (changed after the session)", .{ if (left.items.len > 0) "; " else "", h.path, l.target }) catch {};
+            continue;
+        }
+        lg.linkRemoval(h.path) catch {
+            failed = "cannot write the rollback's log";
+            break;
+        };
+        const pz = a.dupeSentinel(u8, h.path, 0) catch continue;
+        sys.unlinkat(sys.AT_FDCWD, pz, 0) catch if (sys.last_errno != sys.ENOENT) {
+            failed = std.fmt.allocPrint(a, "cannot remove {s} (errno {d})", .{ h.path, sys.last_errno }) catch "cannot remove a link";
+            break;
+        };
+        removed += 1;
+    }
+    // Creations: links of the state rolled back to that are missing.
+    if (failed == null) for (x.want) |w| {
+        if ((boot and inRun(w.path)) or pp.covered.contains(w.path)) continue;
+        if (linkAt(live, w.path)) |l| {
+            if (!std.mem.eql(u8, l.target, w.target) and !hasLink(x.had, l))
+                left.print(a, "{s}{s} points to {s} (changed after the session)", .{ if (left.items.len > 0) "; " else "", w.path, l.target }) catch {};
+            if (std.mem.eql(u8, l.target, w.target) or !hasLink(x.had, l)) continue;
+        }
+        const dir = std.fs.path.dirname(w.path) orelse continue;
+        const dz = a.dupeSentinel(u8, dir, 0) catch continue;
+        var st: sys.Statx = undefined;
+        if (sys.statx(sys.AT_FDCWD, dz, sys.AT_SYMLINK_NOFOLLOW, &st)) |_| {} else |_| {
+            const seq = lg.dirCreate(dir) catch {
+                failed = "cannot write the rollback's log";
+                break;
+            };
+            sys.mkdirat(sys.AT_FDCWD, dz, 0o755) catch if (sys.last_errno != sys.EEXIST) {
+                failed = std.fmt.allocPrint(a, "cannot create {s} (errno {d})", .{ dir, sys.last_errno }) catch "cannot create a directory";
+                break;
+            };
+            lg.createdIdentity(dir, seq) catch {};
+        }
+        const seq = lg.linkCreate(w.path, w.target) catch {
+            failed = "cannot write the rollback's log";
+            break;
+        };
+        const pz = a.dupeSentinel(u8, w.path, 0) catch continue;
+        const tz = a.dupeSentinel(u8, w.target, 0) catch continue;
+        sys.symlinkat(tz, sys.AT_FDCWD, pz) catch {
+            // Already there as wanted (made since the links were read).
+            var lb: [4096]u8 = undefined;
+            if (sys.last_errno == sys.EEXIST) {
+                if (sys.readlinkat(sys.AT_FDCWD, pz, &lb)) |t| {
+                    if (std.mem.eql(u8, t, w.target)) continue;
+                } else |_| {}
+            }
+            failed = std.fmt.allocPrint(a, "cannot make {s} (errno {d})", .{ w.path, sys.last_errno }) catch "cannot make a link";
+            break;
+        };
+        lg.createdIdentity(w.path, seq) catch {};
+        made += 1;
+    };
+    return .{ .removed = removed, .made = made, .left = left.items, .failed = failed };
 }
 
 /// Unattended (D17): after a forced sshd or PAM file, sshd reads its
@@ -830,6 +840,17 @@ fn enablement(pp: *Prep, lg: ?*exec.Log, x: systemd.Action) void {
     if (!r.ok) {
         pp.add(.{ .verb = verb, .unit = x.unit, .reason = x.reason, .outcome = .failed, .detail = r.out });
         return;
+    }
+    // Compared, not believed: systemctl goes by [Install], which need not
+    // name the links the unit had (add-wants, an [Install] since edited).
+    const got = liveLinks(pp, x.unit);
+    if (!systemd.sameLinks(got, x.want)) {
+        var y = x;
+        y.had = got;
+        if (lg) |l| _ = putLinks(pp, l, y, false);
+        _ = systemctl(pp, lg, &.{"daemon-reload"}, false);
+        if (!systemd.sameLinks(liveLinks(pp, x.unit), x.want))
+            return pp.add(.{ .verb = verb, .unit = x.unit, .reason = x.reason, .outcome = .failed, .detail = "its links are not as they were" });
     }
     pp.add(.{ .verb = verb, .unit = x.unit, .reason = x.reason, .outcome = .done });
     if (pp.same_boot) return;
@@ -1257,6 +1278,7 @@ fn linkAct(a: std.mem.Allocator, x: systemd.Action, pre: bool) script.UnitAct {
         .runtime = x.runtime,
         .pre = pre,
         .had_only = linkLines(a, x.had, x.want),
+        .want = linkLines(a, x.want, &.{}),
         .want_only = linkLines(a, x.want, x.had),
     };
 }

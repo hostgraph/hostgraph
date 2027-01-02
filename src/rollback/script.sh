@@ -4164,6 +4164,41 @@ unit_do() {
 	return 1
 }
 
+# unit_has: "PATH TARGET" of every link that enables, masks or names UN.
+unit_has() {
+	(set +f; for _uh_d in /etc/systemd/system /run/systemd/system; do
+		for _uh in "$_uh_d"/* "$_uh_d"/*/"$UN"; do
+			[ -L "$_uh" ] && _uh_t=$(readlink -- "$_uh") || continue
+			case "${_uh##*/}/${_uh_t##*/}" in "$UN/"* | *"/$UN") printf '%s %s\n' "$_uh" "$_uh_t" ;; esac
+		done
+	done) | sort
+}
+
+# unit_off LINKS: what UN's links are not yet, as "rm PATH TARGET" and
+# "ln PATH TARGET". LINKS (before the call) that are not the session's stay.
+unit_off() {
+	_uo=$(unit_has)
+	printf '%s\n' "$_uo" | grep -vxF -e "$UK" | grep -vxF -e "$(printf '%s\n' "$1" | grep -vxF -e "$UH")" | sed 's/^/rm /'
+	printf '%s' "$UK" | grep -vxF -e "$_uo" | sed 's/^/ln /'
+}
+
+# unit_fix LINKS: compared, not believed: systemctl goes by [Install], which
+# need not name the links UN had.
+unit_fix() {
+	[ -n "$(unit_off "$1")" ] || return 0
+	unit_off "$1" | while read -r _uf _uf_p _uf_t; do
+		case $_uf in
+		rm) rm -f -- "$_uf_p" ;;
+		ln) mkdir -p -- "${_uf_p%/*}" && ln -s -- "$_uf_t" "$_uf_p" ;;
+		esac
+	done
+	lim systemctl daemon-reload > /dev/null 2>&1 < /dev/null
+	[ -n "$(unit_off "$1")" ] || return 0
+	say "units: $UV $UN failed: its links are not as they were"
+	U_BAD=1
+	return 1
+}
+
 # unit_act N: action N. Where nothing is stopped (dry run, --no-units), one
 # this run would stop (after a reboot with its enablement) is no restart.
 unit_act() {
@@ -4866,7 +4901,8 @@ units_run() {
 				say "units: $UV $UN not done: its links changed after the session"
 				continue
 			fi
-			if [ "$UT" = 1 ]; then unit_do "$UV" --runtime; else unit_do "$UV"; fi || continue
+			_ur_l=$(unit_has)
+			if [ "$UT" = 1 ]; then unit_do "$UV" --runtime; else unit_do "$UV"; fi && unit_fix "$_ur_l" || continue
 			[ "$BOOT_CHANGED" = 1 ] || continue
 			# Another boot: the unit follows the enablement put back.
 			_ur_r=$UR

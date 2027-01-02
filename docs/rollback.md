@@ -2007,7 +2007,13 @@ units when it stops on a conflict) and after the pending marker:
    variants; each only while the live links are as the session left
    them (as before the session already: nothing to do; otherwise "enablement,
    changed after the session: left as it is", in `rollback.sh` "not
-   done: its links changed after the session");
+   done: its links changed after the session"). What `systemctl` did is compared,
+   not believed: it goes by the unit's `[Install]` section, which need not name the
+   links the unit had (`systemctl add-wants`, an `[Install]` edited since), and exits
+   0. Links of the snapshot that are missing are made, others that the session or this
+   call made are removed, as files, as the boot part does, then a `daemon-reload`; still
+   different is "failed: its links are not as they were", exit 4 (`rb-units-links`).
+   The same for the disables of item 2;
 7. failed units: `systemctl reset-failed U` for a unit that is failed
    now, was not failed in the state rolled back to (`systemd-before.txt`,
    or `systemd-cp-N.txt` for `--to N`), and that the session named or whose
