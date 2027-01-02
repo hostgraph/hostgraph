@@ -1220,7 +1220,15 @@ chk_remove() {
 	if [ "$K" = unlink ]; then
 		# A name goes, its content only with the last one (JUN: how many this and
 		# later steps take).
-		if [ "$L" = live ] && [ "$S_NLINK" -le "$JUN" ] && orig_differs "$O" && final_differs "$O"; then conflict_ "$(changed_after "$WHY")" 1; else ready_; fi
+		if [ "$L" != live ] || [ "$S_NLINK" -gt "$JUN" ]; then
+			ready_
+		elif [ "$JUL" = 1 ]; then
+			conflict_ "the only name left of a file from before the session (kept)" 0
+		elif orig_differs "$O" && final_differs "$O"; then
+			conflict_ "$(changed_after "$WHY")" 1
+		else
+			ready_
+		fi
 		return 0
 	fi
 	ob "$O"
@@ -2601,7 +2609,7 @@ put_orig() {
 # (identity, content, metadata, mtime); empty if none. Only for files
 # that had other names and no immutable or append-only flag. Their put
 # is then a hard link of that name, not a copy, so the names stay one
-# inode (the binary's linkSource). Every candidate is the same inode,
+# inode (the binary reaches the file by its handle: Run.unnamed). Every candidate is the same inode,
 # so which one does not matter. The plan's own links (LKS) do not need it: it
 # finds a name that the log never mentions.
 link_src() {

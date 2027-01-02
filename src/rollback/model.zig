@@ -521,6 +521,10 @@ pub const Model = struct {
     /// op: exec and step markers count).
     last_seq: u64 = 0,
     last_ts: []const u8 = "",
+    /// The time of the first `final` event, or of the `left` event, if the session's
+    /// command left processes (`ended`); a crashed session's: of the last event.
+    ended_ts: []const u8 = "",
+    ended: bool = false,
     /// Typed line or command per session step (labels for the plan text).
     step_labels: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
     state_dir: []const u8 = "",
@@ -1158,6 +1162,10 @@ const Replay = struct {
 
     fn event(r: *Replay, e: *Ev) !void {
         const m = r.m;
+        if (!m.ended) {
+            m.ended_ts = e.str("ts") orelse "";
+            m.ended = e.op == .final or e.op == .left;
+        }
         if (e.op == .final and r.skip_finals) return;
         // Every event before the `final` ones shows the supervisor alive
         // then: a crashed session is judged from the last of them.
@@ -1672,6 +1680,26 @@ test "refuses logs without rollback_data" {
     try t.expectError(error.NoRollbackData, load(t.allocator, "{\"v\":1}", ""));
     try t.expectError(error.UnknownRollbackData, load(t.allocator, "{\"v\":1,\"rollback_data\":9}", ""));
     try t.expectError(error.BadMeta, load(t.allocator, "nope", ""));
+}
+
+test "ended_ts: the first final, or what the command left before it; crashed: the last event" {
+    const t = std.testing;
+    const End = struct { ended: bool, at: u8 };
+    const ts = struct {
+        fn of(ops: []const []const u8) !End {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var b: std.ArrayList(u8) = .empty;
+            for (ops, 0..) |op, i| try b.print(a, "{{\"v\":1,\"seq\":{d},\"ts\":\"2026-12-10T09:15:0{d}.000Z\",\"step\":0,\"pid\":1,\"ppid\":0,\"chain\":[],\"op\":\"{s}\",\"path\":\"/e/f\",\"state\":null,\"before\":null,\"after\":null}}\n", .{ i, i, op });
+            const m = try load(t.allocator, test_meta, b.items);
+            defer m.deinit();
+            return .{ .ended = m.ended, .at = m.ended_ts[18] - '0' };
+        }
+    }.of;
+    try t.expectEqual(End{ .ended = true, .at = 2 }, try ts(&.{ "exec", "exec", "final", "final" }));
+    try t.expectEqual(End{ .ended = true, .at = 1 }, try ts(&.{ "exec", "left", "exec", "final" }));
+    try t.expectEqual(End{ .ended = false, .at = 2 }, try ts(&.{ "exec", "exec", "exec" }));
 }
 
 test "replay follows objects through directory renames" {

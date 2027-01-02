@@ -54,6 +54,14 @@ pub const Store = struct {
         s.pending.clearRetainingCapacity();
     }
 
+    /// A copy of the content `hex` is in the store.
+    pub fn holds(s: *Store, hex: *const [64]u8) bool {
+        var b: [80]u8 = undefined;
+        var st: sys.Statx = undefined;
+        sys.statx(s.dirfd, sys.bufPrintZ(&b, "{s}/{s}", .{ hex[0..2], hex }), 0, &st) catch return false;
+        return true;
+    }
+
     fn known(s: *Store, d: [32]u8) bool {
         return s.durable.contains(d) or (s.defer_sync and s.pending.contains(d));
     }

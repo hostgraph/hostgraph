@@ -61,6 +61,22 @@ pub fn before(stx: *const sys.Statx) event.Before {
     return .{ .kind = event.kindFromMode(stx.mode), .mode = stx.mode & 0o7777, .uid = stx.uid, .gid = stx.gid, .size = stx.size, .nlink = stx.nlink, .ino = stx.ino };
 }
 
+/// "type:hex" (`event.Before.handle`); null: the filesystem has none.
+pub fn handleOf(a: std.mem.Allocator, fd: sys.fd_t) ?[]const u8 {
+    var h = sys.Handle{};
+    sys.nameToHandle(fd, &h) catch return null;
+    return std.fmt.allocPrint(a, "{d}:{x}", .{ h.type, h.bytes[0..h.len] }) catch null;
+}
+
+/// The file that `s` (handleOf) names, `at` any open file of its filesystem. An error
+/// says only that it cannot be reached, not that it is gone.
+pub fn openHandle(at: sys.fd_t, s: []const u8, access: u32) sys.Error!sys.fd_t {
+    const c = std.mem.indexOfScalar(u8, s, ':') orelse return error.Sys;
+    var h = sys.Handle{ .type = std.fmt.parseInt(i32, s[0..c], 10) catch return error.Sys };
+    h.len = @intCast((std.fmt.hexToBytes(&h.bytes, s[c + 1 ..]) catch return error.Sys).len);
+    return sys.openByHandle(at, &h, access | sys.O_NONBLOCK | sys.O_CLOEXEC);
+}
+
 pub fn times(b: *event.Before, stx: *const sys.Statx) void {
     b.atime = Time.of(&stx.atime);
     b.mtime = Time.of(&stx.mtime);
@@ -162,4 +178,22 @@ pub fn getFsx(fd: sys.fd_t) ?event.Fsx {
     var x = sys.FsXattr{};
     _ = sys.ioctl(fd, sys.FS_IOC_FSGETXATTR, @intFromPtr(&x)) catch return null;
     return .{ .xflags = x.xflags, .projid = x.projid };
+}
+
+test "a handle: type:hex; what is none is an error" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const fd = tmp.dir.handle;
+    // (A filesystem without handles, as in some containers: null.)
+    if (handleOf(t.allocator, fd)) |h| {
+        defer t.allocator.free(h);
+        const c = std.mem.findScalar(u8, h, ':').?;
+        _ = try std.fmt.parseInt(i32, h[0..c], 10);
+        var b: [128]u8 = undefined;
+        try t.expect((try std.fmt.hexToBytes(&b, h[c + 1 ..])).len > 0);
+    }
+    for ([_][]const u8{ "", "1", "x:00", "1:0", "1:zz", "1:" ++ @as([258]u8, @splat('0')) }) |bad| {
+        try t.expectError(error.Sys, openHandle(fd, bad, sys.O_RDONLY));
+    }
 }

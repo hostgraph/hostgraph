@@ -222,8 +222,6 @@ const Gen = struct {
     ext_of: ?std.AutoHashMapUnmanaged(u32, u32) = null,
     /// The names of files with several (linkIndex).
     link_index: ?planmod.LinkIndex = null,
-    /// Per object: how many names the log gives it before the session.
-    known: []u32 = &.{},
     /// Per step: how many names of its object this and later steps take.
     going: []u32 = &.{},
     moves: ?planmod.Moves = null,
@@ -707,16 +705,13 @@ const Gen = struct {
             \\# JRF why it must not run, JLC why only --force runs it (plan.lastCopies), JE where the session left the directory
             \\# (times), JNM 1 on an object's first move back when no step
             \\# restores it (changes after the session are reported), JUN how many
-            \\# names of JO an unlink and later steps take, JNA 1 if a
+            \\# names of JO an unlink and later steps take, JUL 1 if it never
+            \\# takes the last one (Step.unnamed), JNA 1 if a
             \\# later step moves the name (nw_N: where to), JD how it is
             \\# printed. ov_N: how the step changes the
             \\# plan's view of a path (pass 1).
             \\
         );
-        g.known = try g.a.alloc(u32, m.objs.items.len);
-        @memset(g.known, 0);
-        var ni = p.names.valueIterator();
-        while (ni.next()) |o| g.known[o.*] += 1;
         const takes = try g.a.alloc(u32, m.objs.items.len);
         @memset(takes, 0);
         g.going = try g.a.alloc(u32, p.steps.len);
@@ -792,7 +787,7 @@ const Gen = struct {
             const first = l.len > 0 and l[0] == i;
             try g.print("JSB='{s}' JLS='{s}' JLF={d} JLG='{s}' ", .{ sb.items, ls.items, @intFromBool(first), lg.items });
             // The names the log knows of it, if the session changed it (JLK).
-            if (first) if (m.obj(s.obj).touched and !m.obj(s.obj).stray) try g.print("JLK={d} ", .{g.known[s.obj]}) else try g.w("JLK= ");
+            if (first) if (m.obj(s.obj).touched and !m.obj(s.obj).stray) try g.print("JLK={d} ", .{g.p.known[s.obj]}) else try g.w("JLK= ");
         }
         if (parentAtEnd(m, s)) |d| try g.print("JPD={d}\n\t", .{d}) else try g.w("JPD=\n\t");
         try g.assign("JRF", s.refused orelse "", " ");
@@ -801,7 +796,7 @@ const Gen = struct {
         const end = if (s.kind == .times) (try g.endPaths())[s.obj] orelse "" else "";
         try g.assign("JE", end, " ");
         try g.print("JNM={d} ", .{@intFromBool(s.moved_only)});
-        if (s.kind == .unlink) try g.print("JUN={d} ", .{g.going[i]});
+        if (s.kind == .unlink) try g.print("JUN={d} JUL={d} ", .{ g.going[i], @intFromBool(s.unnamed) });
         // Where the name goes with the moves after this step (now_at).
         var later: std.ArrayList([]const u8) = .empty;
         if (s.kind == .remove or s.kind == .unlink) {

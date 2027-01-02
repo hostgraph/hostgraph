@@ -308,6 +308,7 @@ pub const Host = struct {
         const k = event.kindFromMode(stx.mode);
         var b = meta.before(&stx);
         _ = meta.fill(h.sa, &b, fd, path, &stx);
+        if (k == .file and stx.nlink > 1) b.handle = meta.handleOf(h.sa, fd);
         switch (k) {
             .file => switch (store.save(fd, stx.size)) {
                 .saved => |r| {

@@ -134,6 +134,9 @@ pub const Step = struct {
     /// session, which the rollback reports ("moved back with changes made
     /// after the session"), comparing it with its `final`.
     moved_only: bool = false,
+    /// unlink: no name of the object at the start is known, so it still has one that the
+    /// log never mentions: this step never takes its last.
+    unnamed: bool = false,
     /// restore, recreate, replace: the original's bytes come from a member
     /// of the package's kept .deb (D24; index into `Plan.ext`), not from
     /// the undo store. Such a step comes after every other content step,
@@ -252,6 +255,10 @@ pub const Plan = struct {
     start: []const ?[]const u8 = &.{},
     /// Which object every name had when the session started. For verify.
     names: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Per object: how many names the log gives it at the session's start, also those the
+    /// plan does not put back. A file whose `nlink` was more (LinkIndex.preNlink) had a name
+    /// that the log never mentions.
+    known: []const u32 = &.{},
     /// Members of kept .debs (`Options.ext`); `Step.ext` indexes it.
     ext: []const Ext = &.{},
     /// A change of the session stays, its original not saved (exit 4).
@@ -739,15 +746,20 @@ const Builder = struct {
         if (b.kept_at.get(p) == o) return;
         const ob = b.m.obj(o);
         const seq, const step = .{ ob.first_seq, ob.first_step };
-        if (ob.origin == .pre and b.has[o].count() == 1) return; // not put back: said there
+        // No name of it at the start is known (a rollback reached it by its handle): it still
+        // has that one. Its content goes back here, before this name goes.
+        const unnamed = ob.origin == .pre and b.homes[o].items.len == 0;
+        if (ob.origin == .pre and b.has[o].count() == 1 and !unnamed) return; // not put back: said there
         // Application data stays where the session moved it, under its own name, not
         // only under a link's (invariant 6).
         if (ob.origin == .pre and b.start.get(try b.m.move_index.unmoved(b.a, b.m.moves.items, p, std.math.maxInt(u64), &.{}, 0)) == o and !try b.mayRestore(o, step, false)) return;
         if (b.m.underStateDir(p)) return b.leaveObj(p, step, .state_dir, "", o);
         if (!b.mayRemove(p) and !try b.mayRemoveCreated(try b.endName(p, o), std.math.maxInt(u64))) return b.leaveObj(p, step, .class, pathclass.classify(p).name(), o);
         const q = appData(b.m, o, p);
-        if (b.has[o].count() > 1) {
-            try b.add(.{ .kind = .unlink, .path = p, .obj = o, .data = if (q != null) .name else .no, .of = seq, .step = step });
+        if (b.has[o].count() > 1 or unnamed) {
+            if (b.has[o].count() == 1 and ob.touched and try b.mayRestore(o, step, true) and try b.haveOriginal(o, p, step, false))
+                try b.add(.{ .kind = .restore, .path = p, .obj = o, .of = seq, .step = step, .held = ob.held });
+            try b.add(.{ .kind = .unlink, .path = p, .obj = o, .data = if (q != null) .name else .no, .of = seq, .step = step, .unnamed = unnamed });
             return b.clear(p);
         }
         if (q) |d| return b.leaveObj(d, step, .class, "app-data", o);
@@ -1203,7 +1215,9 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
         for ([_][]const u8{ "mode", "uid", "gid" }) |f| if ((Value.int(was.get(f)) orelse -1) != (Value.int(now.get(f)) orelse -1)) break :gone true;
         if (!sameData(was, now)) break true;
     } else lost;
-    return .{ .steps = b.steps.items, .left = b.left.items, .start = start, .names = try b.cur.clone(b.a), .ext = b.exts, .stays = stays };
+    const known = try al.alloc(u32, n);
+    for (known, b.homes) |*k, h| k.* = @intCast(h.items.len);
+    return .{ .steps = b.steps.items, .left = b.left.items, .start = start, .names = try b.cur.clone(b.a), .known = known, .ext = b.exts, .stays = stays };
 }
 
 // ------------------------------------------------------------------ text
@@ -1306,13 +1320,16 @@ pub fn fromArchive(out: *std.ArrayList(u8), gpa: std.mem.Allocator, p: Plan, sta
     }
 }
 
+/// A file from before the session keeps its last name (`Step.unnamed`).
+pub const only_name = "the only name left of a file from before the session (kept)";
+
 /// A step that puts a file back anew or restores it (a name it holds).
 pub fn putsName(k: Kind) bool {
     return k == .recreate or k == .replace or k == .restore;
 }
 
 /// The names of files that had several before the session, indexed once
-/// per plan (the binary's linkSource, siblingSource, linkNotes;
+/// per plan (the binary's siblingSource, linkNotes;
 /// rollback.sh's JSB, JLS, JLF, JLG, OPN): one pass over the steps.
 pub const LinkIndex = struct {
     /// Path -> the objects the plan unlinks it for: names the session
@@ -1845,6 +1862,52 @@ test "plan: an object with two names in the log is restored under both" {
     try t.expectEqual(p.steps[0].obj, p.steps[1].obj);
     // Verified at its original name.
     try t.expectEqualStrings("/e/f", p.start[p.steps[1].obj].?);
+}
+
+test "plan: a file whose name at the start is not known: its content back, then the name goes" {
+    // (The rollback of a rollback of `echo new > d/f; rm -r d`, f with a name elsewhere.)
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ true, false }) |written| {
+        var l = TestLog{ .a = a };
+        try l.ev(1, "\"op\":\"mkdir\",\"path\":\"/e/d\",\"before\":null,\"after\":null");
+        try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"identity\",\"path\":\"/e/d\",\"id\":{s},\"of\":0,\"before\":null,\"after\":null", .{try l.id(1, "dir")}));
+        try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"link\",\"path\":\"/e/d/t\",\"id\":{s},\"before\":null,\"after\":null", .{try l.id(2, "file")}));
+        if (written) try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/e/d/t\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(2, "file"), try l.before(2, "file", "f0") }));
+        try l.ev(1, "\"op\":\"rename\",\"path\":\"/e/d/t\",\"to\":\"/e/d/f\",\"to_before\":null,\"before\":null,\"after\":null");
+        const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+        defer m.deinit();
+        const p = try plan(m, .{});
+        const s = p.steps;
+        const n: usize = @intFromBool(written);
+        try t.expectEqual(2 + n, s.len);
+        if (written) try t.expect(s[0].kind == .restore and std.mem.eql(u8, s[0].path, "/e/d/f"));
+        try t.expect(s[n].kind == .unlink and s[n].unnamed and std.mem.eql(u8, s[n].path, "/e/d/f"));
+        try t.expect(s[n + 1].kind == .remove and std.mem.eql(u8, s[n + 1].path, "/e/d"));
+    }
+}
+
+test "plan: `known` counts the names of the log, also one the plan does not put back" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `echo 1 >> x; ln s /var/cache/k; ln -f s /var/log/l.2; rm s`, x and l.2 one file: s
+    // comes back from the cache and keeps the log's name, so x has one name fewer.
+    var l = TestLog{ .a = a };
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"write\",\"path\":\"/e/x\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(1, "file"), try l.before(1, "file", "f0") }));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"link\",\"path\":\"/var/cache/k\",\"target\":\"/e/s\",\"id\":{s},\"before\":null,\"after\":null", .{try l.id(2, "file")}));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"link\",\"path\":\"/var/log/t\",\"target\":\"/e/s\",\"id\":{s},\"before\":null,\"after\":null", .{try l.id(2, "file")}));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"rename\",\"path\":\"/var/log/t\",\"to\":\"/var/log/l.2\",\"id\":{s},\"to_id\":{s},\"to_prior\":0,\"before\":null,\"after\":null", .{ try l.id(2, "file"), try l.id(1, "file") }));
+    try l.ev(1, try std.fmt.allocPrint(a, "\"op\":\"unlink\",\"path\":\"/e/s\",\"id\":{s},\"before\":{s},\"after\":null", .{ try l.id(2, "file"), try l.before(2, "file", "s0") }));
+    const m = try model.load(t.allocator, model.test_meta, l.buf.items);
+    defer m.deinit();
+    const p = try plan(m, .{});
+    const o = m.names.get("/e/x").?;
+    try t.expectEqual(@as(u32, 2), p.known[o]);
+    try t.expect(p.names.get("/e/x") == o and p.names.get("/var/log/l.2") != o);
 }
 
 test "plan: a name whose file is still there is a link; the file is judged where it is" {

@@ -1496,6 +1496,7 @@ pub const Handler = struct {
         const a = h.arena.allocator();
         const k = event.kindFromMode(t.stx.mode);
         var s = Snap{ .before = meta.before(&t.stx) };
+        if (k == .file and t.stx.nlink > 1) s.before.handle = meta.handleOf(a, t.fd);
         if (resolve.isPseudoFs(t.fstype)) {
             // /proc, /sys, cgroupfs: times only; their xattrs and flags are
             // not state we could restore.

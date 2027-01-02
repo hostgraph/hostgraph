@@ -18,8 +18,9 @@
 #         is at its own name afterwards, exit 0
 #   moved somebody writes the file after the session: it goes home with the edit in it,
 #         and the report says so; exit 0, as for a plain `mv`
-#   name  exit 4, and the report names the file: a name of it that the log never
-#         mentions may still hold what the session changed
+#   name  as `every` by the binary (by the file's handle); by rollback.sh exit 4, and the
+#         report names the file: a name of it that the log never mentions may still hold
+#         what the session changed
 #   again exit 0, and the rollback rolled back: exit 0, as the session left it
 # timeout: 600
 source "$E2E/lib.sh"
@@ -65,7 +66,7 @@ as() { # before|left
     all | diff "$S/$1" - > "$S/d" || { bad "$how, $c: not as $1 (exit $rc)"; head -n 6 "$S/d" | cut -c1-140; }
 }
 while IFS='|' read -r kind c f; do
-    [ "$kind" != every ] || FMT='%p %y %m %U %G %n %T@ %l\n'
+    case $kind in every | name) FMT='%p %y %m %U %G %n %T@ %l\n' ;; esac
     for how in hand unattended sh; do
         new "$c"
         case $kind in
@@ -89,6 +90,7 @@ while IFS='|' read -r kind c f; do
             ;;
         name)
             roll
+            [ $how = sh ] || { as before; continue; }
             [ $rc = 4 ] && grep -q "/$f: .*$STRAY" "$S/out" || { bad "$how, $c: exit $rc, want 4 and $f named"; tail -n 4 "$S/out" | cut -c1-200; }
             ;;
         edit)
@@ -222,7 +224,8 @@ for how in hand unattended sh; do
     c="echo 1 >> x; ln s $K; ln -f s $L.2; rm s"; rm -f $L.* $K; new ":"; ln "$W/x" $L.2
     (cd "$W"; hg --risk-zone none -- sh -c "$c") > "$S/session" 2>&1 || bad "$c: the session: $?"
     TX=$(hg_newtx); roll
-    [ $rc = 4 ] && all | diff "$S/before" - || bad "$how, $c: exit $rc, want 4 and all but the log as before"
+    # (The log has both names of x: none that it never mentions.)
+    [ $rc = 0 ] && all | diff "$S/before" - || bad "$how, $c: exit $rc, want 0 and all but the log as before"
 done
 no_bad
 echo "rb-names ok"

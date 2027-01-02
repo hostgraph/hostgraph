@@ -3,8 +3,9 @@
 # still under another name in the same directory, unchanged, is a hard
 # link of it; else a hard link of a name an earlier step of the same
 # file put back (any directory), so the names are one inode again; a
-# name the log never mentions stays apart, listed as not proven (report,
-# meta.json `links`, show). rb-script runs the same cases through
+# name the log never mentions is one file with the others again too, by the
+# file's handle; if somebody removed it after the session, the file is listed
+# (report, meta.json `links`, show). rb-script runs the same cases through
 # rollback.sh.
 source "$E2E/lib.sh"
 setup rb-hardlink
@@ -15,7 +16,7 @@ case_() {
     rbcheck "$D" "$1"
     [ -z "${2:-}" ] || linked "$D" $2
 }
-LINKS_OUT=$S/rb.out
+LINKS_OUT=$S/rb.out BY_HANDLE=1
 source "$E2E/cases/rb-hardlink.sh"
 # A put by link is logged as one (a resume removes a leftover link).
 base
@@ -23,12 +24,16 @@ hg -- bash -c "sed -i s/orig/new/ $D/a" || die "session failed"
 TX=$(basename "$(txdir)")
 rb "$TX" > "$S/o" || { cat "$S/o"; die "rollback exit"; }
 R=$(basename "$(txdir)")
-grep '"op":"link"' "$STATE/tx/$R/events.jsonl" | grep '"path":"'"$D"'/.hostgraph-rb-' | grep -q '"target":"'"$D"'/' || { cat "$STATE/tx/$R/events.jsonl"; die "no link event"; }
-# The name the log never mentions: in meta.json `links` and in show.
+grep '"op":"link"' "$STATE/tx/$R/events.jsonl" | grep '"path":"'"$D"'/.hostgraph-rb-' | grep -qv '"target"' || { cat "$STATE/tx/$R/events.jsonl"; die "no link event"; }
+# The name the log never mentions, removed by somebody after the session: in the
+# report, in meta.json `links` and in show.
 base
 hg -- bash -c "sed -i s/other/x/ $D/sub/o" || die "session failed"
+rm "$D/o2"
 TX=$(basename "$(txdir)")
 rb "$TX" > "$S/o" || { cat "$S/o"; die "rollback exit"; }
+grep -qxF "  $D/sub/o: 2 names before the session, 1 now; 1 name the log never mentions: not linked, not proven" "$S/o" ||
+    { cat "$S/o"; die "the name the log never mentions is not listed"; }
 R=$(basename "$(txdir)")
 python3 - "$STATE/tx/$R/meta.json" "$D" << 'PY' || die "meta.json links"
 import json, sys

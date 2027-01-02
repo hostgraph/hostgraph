@@ -6,7 +6,7 @@
 # same rollback transaction was continued (one, resumes=1), every step that
 # acted has exactly one rb_done, no .hostgraph-rb-* temp is left and the
 # pending marker is gone; h1 and h2, one inode broken by `sed -i` on h1,
-# are one inode again (the original put back as a link of h2, step 8).
+# are one inode again (the original opened by its handle, its name linked back).
 # Also: `hostgraph rollback TX` resumes too, and a
 # crash before the marker's removal leaves recover only the marker to remove.
 source "$E2E/lib.sh"
@@ -114,9 +114,10 @@ else
     rb "$TX" > "$S/plain.out" || { cat "$S/plain.out"; die "plain rollback failed"; }
 fi
 check plain 0
-# h1's original came back as a link of h2, not as a copy.
+# h1 came back as a link of the original, not as a copy: by its handle, so without a
+# `target` (the log never mentions h2).
 RID=$(ls "$STATE/tx" | LC_ALL=C sort | grep -v "^$TX\$" | tail -n 1)
-grep -q "\"op\":\"link\".*\"target\":\"$D/h2\"" "$STATE/tx/$RID/events.jsonl" || die "no link of h2 in the rollback log"
+grep "\"op\":\"link\",\"path\":\"$D/.hostgraph-rb-" "$STATE/tx/$RID/events.jsonl" | grep -qv '"target"' || die "no link by handle in the rollback log"
 echo "plan: $N steps, uninterrupted rollback ok"
 
 crashed=0

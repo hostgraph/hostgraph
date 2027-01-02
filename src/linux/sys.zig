@@ -480,6 +480,20 @@ pub fn linkat(olddir: fd_t, old: [*:0]const u8, newdir: fd_t, new: [*:0]const u8
     _ = try check(linux.syscall5(.linkat, @bitCast(@as(isize, olddir)), @intFromPtr(old), @bitCast(@as(isize, newdir)), @intFromPtr(new), flags));
 }
 
+/// A file's handle: it finds the file whatever its names are, and no other one that got
+/// its inode number later (ESTALE). Kernel: `struct file_handle`.
+pub const Handle = extern struct { len: u32 = 128, type: i32 = 0, bytes: [128]u8 = undefined };
+
+pub fn nameToHandle(fd: fd_t, h: *Handle) Error!void {
+    var mount: i32 = 0;
+    _ = try check(linux.syscall5(.name_to_handle_at, @bitCast(@as(isize, fd)), @intFromPtr(""), @intFromPtr(h), @intFromPtr(&mount), AT_EMPTY_PATH));
+}
+
+/// `at`: any open file or directory on the same filesystem.
+pub fn openByHandle(at: fd_t, h: *const Handle, flags: u32) Error!fd_t {
+    return @intCast(try check(linux.syscall3(.open_by_handle_at, @bitCast(@as(isize, at)), @intFromPtr(h), flags)));
+}
+
 pub fn symlinkat(target: [*:0]const u8, dirfd: fd_t, path: [*:0]const u8) Error!void {
     _ = try check(linux.syscall3(.symlinkat, @intFromPtr(target), @bitCast(@as(isize, dirfd)), @intFromPtr(path)));
 }

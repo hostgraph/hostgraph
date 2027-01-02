@@ -179,6 +179,9 @@ pub const Before = struct {
     gid: u32,
     size: u64,
     nlink: u32,
+    /// A file with several names: "type:hex" of its handle (sys.Handle). The rollback
+    /// reaches it by this when the log does not know a name it still has.
+    handle: ?[]const u8 = null,
     ino: u64,
     /// Hex sha256 of the saved original content (undo/<2>/<64>), regular files only.
     sha256: ?[64]u8 = null,
@@ -538,6 +541,7 @@ pub fn writeBefore(w: *json.W, b: Before) json.W.Error!void {
     try w.fieldInt("gid", b.gid);
     try w.fieldInt("size", b.size);
     try w.fieldInt("nlink", b.nlink);
+    if (b.handle) |h| try w.fieldStr("handle", h);
     try w.fieldInt("ino", b.ino);
     if (b.sha256) |h| try w.fieldStr("sha256", &h);
     if (b.link) |l| try w.fieldStr("link", l);

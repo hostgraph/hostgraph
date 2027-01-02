@@ -428,11 +428,12 @@ pub const Run = struct {
         /// recreate, replace: a name that holds the original inode,
         /// unchanged; the temp is a hard link of it, not a copy.
         link_src: ?[:0]const u8 = null,
-        /// link_src is a name an earlier step of this object put back
-        /// (a new inode with the original's content and metadata), not
-        /// the original inode.
-        link_sib: bool = false,
-        /// The inode of link_src when it was checked (link_sib).
+        /// The same by the file's handle: no name of it is known (Run.unnamed). Its
+        /// ctime when it was checked.
+        unnamed: ?event.Time = null,
+        /// The session changed it: the original goes in under the temp name.
+        changed: bool = false,
+        /// The inode of link_src when it was checked.
         sib_ino: u64 = 0,
         /// The temp is a hard link: the file itself, so nothing is written through it
         /// (content, mode, owner, times, xattrs, flags are for the file's own steps).
@@ -1392,6 +1393,7 @@ pub const Run = struct {
                 // A name goes, its content only with the last one.
                 if (s.kind == .unlink) {
                     if (l != .live or l.live.st.nlink > r.goingFrom(i)) return .ready;
+                    if (s.unnamed) return conflict(planmod.only_name, false);
                     const c = try r.look(s.path, true);
                     if (r.vsOriginal(c, s.obj) != null) if (r.vsFinal(c, s.obj)) |d| return conflict(try r.changedAfter(c, d), true);
                     return .ready;
@@ -1847,11 +1849,16 @@ pub const Run = struct {
     /// The object of step i holds the first bytes of its original, and an
     /// earlier try of the step began to write them: our own half file.
     fn half(r: *Run, i: usize, path: []const u8, o: u32) bool {
+        const fd = sys.open(r.host.sa.dupeSentinel(u8, path, 0) catch return false, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_NONBLOCK | sys.O_CLOEXEC, 0) catch return false;
+        defer sys.close(fd);
+        return r.halfOf(i, fd, o);
+    }
+
+    fn halfOf(r: *Run, i: usize, fd: sys.fd_t, o: u32) bool {
         if (i >= r.wrote.len or !r.wrote[i]) return false;
         const blob = r.openBlob(Value.str(r.m.obj(o).original.?.get("sha256")) orelse return false) catch return false;
         defer sys.close(blob);
-        const fd = sys.open(r.host.sa.dupeSentinel(u8, path, 0) catch return false, sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_NONBLOCK | sys.O_CLOEXEC, 0) catch return false;
-        defer sys.close(fd);
+        _ = sys.lseek(fd, 0, 0) catch return false;
         const mid = r.host.buf.len / 2;
         while (true) {
             const n = sys.read(fd, r.host.buf[0..mid]) catch return false;
@@ -2336,30 +2343,33 @@ pub const Run = struct {
         const ob = r.m.obj(s.obj);
         const orig = ob.original orelse Value.null;
         const kind = std.meta.stringToEnum(event.FileKind, ob.kind) orelse .file;
+        var held: ?sys.fd_t = null;
+        defer if (held) |fd| sys.close(fd);
         if (r.logs()) {
             pe.link_src = null;
-            pe.link_sib = false;
+            pe.unnamed = null;
+            pe.changed = false;
             // The file itself, still at another name: the plan says which. Else the
-            // original inode at a name the log never mentions, unchanged, or a name an
-            // earlier step of the same object put back: the names of one inode before
-            // the session are one again. A restore puts a copy where the original is gone.
+            // file by its handle, at a name the log never mentions, or a name an earlier
+            // step of the same object put back: the names of one inode before the
+            // session are one again. A restore puts a copy where the original is gone.
             if (kind == .file and s.kind != .restore) {
                 const l = if (s.link) |h| r.onHost(h) catch Look.absent else Look.absent;
                 if (l == .live and r.holds(l, s.obj)) {
                     pe.link_src = try r.host.sa.dupeSentinel(u8, s.link.?, 0);
-                    pe.link_sib = true;
                     pe.sib_ino = l.live.st.ino;
-                } else if (try r.linkSource(i, s)) |src| {
-                    pe.link_src = try r.host.sa.dupeSentinel(u8, src, 0);
+                } else if (try r.unnamed(i, s, pd.fd)) |f| {
+                    held = f.fd;
+                    pe.unnamed = f.ctime;
+                    pe.changed = f.changed;
                 } else if (try r.siblingSource(i, s)) |src| {
                     pe.link_src = try r.host.sa.dupeSentinel(u8, src.path, 0);
-                    pe.link_sib = true;
                     pe.sib_ino = src.ino;
                 }
             }
             // A missing or damaged blob skips the step before anything is
             // logged (no rename in the log that never happened).
-            if (kind == .file and pe.link_src == null) try r.checkBlob(Value.str(orig.get("sha256")) orelse return error.BlobMissing);
+            if (kind == .file and (pe.changed or pe.link_src == null and pe.unnamed == null)) try r.checkBlob(Value.str(orig.get("sha256")) orelse return error.BlobMissing);
             pe.tmp = try r.tmpName(i);
         }
         const tmp = pe.tmp.?;
@@ -2367,46 +2377,57 @@ pub const Run = struct {
         if (r.logs()) {
             if (pe.link_src) |src| {
                 try lg.mutation(i, s, .link, tmp_path, .{ .target = src });
+            } else if (held) |fd| {
+                try lg.mutation(i, s, .link, tmp_path, .{ .fd = fd });
             } else try lg.mutation(i, s, switch (kind) {
                 .dir => .mkdir,
                 .symlink => .symlink,
                 else => .create,
             }, tmp_path, .{ .node = if (kind == .fifo) .fifo else null, .target = if (kind == .symlink) Value.str(orig.get("link")) else null });
             pe.created = lg.w.next_seq - 1;
+            if (pe.changed) {
+                // Before the temp name exists: the link alone gives the file a new ctime, and
+                // from then on only this event and its copy tell it from somebody's change.
+                try lg.mutation(i, s, .write, tmp_path, .{ .capture = true, .fd = held });
+                if (i < r.wrote.len) r.wrote[i] = true;
+            }
             try lg.rename(i, s, tmp_path, s.path, false);
         }
         if (r.temps()) {
             pe.linked = false;
-            if (pe.link_src) |src| {
+            // (Opened again: a batch holds no file open per step.)
+            const file = if (pe.unnamed != null) meta.openHandle(pd.fd, Value.str(orig.get("handle")).?, if (pe.changed) sys.O_WRONLY else sys.O_RDONLY) catch null else null;
+            defer if (file) |fd| sys.close(fd);
+            if (file) |fd| {
+                // Somebody's change since it was checked is not overwritten either.
+                var stx: sys.Statx = undefined;
+                sys.fstatx(fd, &stx) catch return r.fail("look at the file of {s}: errno {d}", .{ s.path, sys.last_errno });
+                if (std.meta.eql(event.Time.of(&stx.ctime), pe.unnamed.?)) {
+                    if (sys.linkat(fd, "", pd.fd, tmp, sys.AT_EMPTY_PATH)) |_| pe.linked = true else |_| {}
+                }
+            } else if (pe.link_src) |src| {
                 if (sys.linkat(sys.AT_FDCWD, src, pd.fd, tmp, 0)) |_| {
                     pe.linked = true;
-                    if (pe.link_sib) {
-                        // The inode checked when it was chosen (the source
-                        // not replaced since)?
-                        const st = try r.host.lookup(tmp_path, false);
-                        const st_src = try r.host.lookup(src, false);
-                        if (st == null or st_src == null or st.?.dev != st_src.?.dev or st.?.ino != st_src.?.ino or pe.sib_ino != st.?.ino) {
-                            sys.unlinkat(pd.fd, tmp, 0) catch {};
-                            pe.linked = false;
-                        }
-                    } else {
-                        // Still the original (not replaced since it was chosen)?
-                        const st = try r.host.lookup(tmp_path, false);
-                        const w = live.Want.fromKey(r.m.obj(s.obj).id.?, r.m.meta.get("filesystems") orelse .null);
-                        if (st == null or w == null or !r.host.holds(&st.?, tmp_path, w.?)) {
-                            sys.unlinkat(pd.fd, tmp, 0) catch {};
-                            pe.linked = false;
-                        }
+                    // The inode checked when it was chosen (the source
+                    // not replaced since)?
+                    const st = try r.host.lookup(tmp_path, false);
+                    const st_src = try r.host.lookup(src, false);
+                    if (st == null or st_src == null or st.?.dev != st_src.?.dev or st.?.ino != st_src.?.ino or pe.sib_ino != st.?.ino) {
+                        sys.unlinkat(pd.fd, tmp, 0) catch {};
+                        pe.linked = false;
                     }
                 } else |_| {}
-                if (!pe.linked) {
-                    // A copy after all, logged as one (a leftover either way).
-                    try lg.mutation(i, s, .create, tmp_path, .{});
-                    pe.created = lg.w.next_seq - 1;
-                    try r.checkBlob(Value.str(orig.get("sha256")) orelse return error.BlobMissing);
-                }
             }
-            if (!pe.linked) r.writeOriginal(s.obj, pd.fd, tmp) catch |e| {
+            if (!pe.linked and (pe.unnamed != null or pe.link_src != null)) {
+                // A copy after all, logged as one (a leftover either way).
+                try lg.mutation(i, s, .create, tmp_path, .{});
+                pe.created = lg.w.next_seq - 1;
+                try r.checkBlob(Value.str(orig.get("sha256")) orelse return error.BlobMissing);
+            }
+            // The content goes in before the file gets its name back: a kill at any point
+            // leaves the step to do.
+            const put = if (!pe.linked) r.writeOriginal(s.obj, pd.fd, tmp) else if (pe.changed) r.writeThrough(s, file.?, .{ .fd = pd.fd, .name = tmp }) else {};
+            put catch |e| {
                 sys.unlinkat(pd.fd, tmp, if (kind == .dir) sys.AT_REMOVEDIR else 0) catch {};
                 // One identity per create, also for one that is gone again.
                 lg.identity(i, s, tmp_path, s.obj, pe.created) catch {};
@@ -2431,67 +2452,53 @@ pub const Run = struct {
         }
     }
 
-    /// A name in step s's directory, or in the directory of another of
-    /// the object's names in the plan, other than its path, that holds
-    /// s's object, the original inode, exactly as it was before the
-    /// session (content, metadata, mtime); the first in byte order. Only
-    /// for files that had other names (`nlink`) and no immutable or
-    /// append-only flag. Other directories are not searched (rollback.sh
-    /// does the same: `link_src`). The plan's own links (`Step.link`) do not need
-    /// it; it finds a name that the log never mentions.
-    fn linkSource(r: *Run, i: usize, s: Step) Error!?[]const u8 {
+    const Unnamed = struct { fd: sys.fd_t, ctime: event.Time, changed: bool };
+
+    /// The file of step i still has a name, which the log never mentions: it, open, when it
+    /// is exactly as before the session, or as the session left it (`changed`). Else null:
+    /// the step makes a copy, also where there is no handle, where the file cannot be reached
+    /// by it (ESTALE does not prove that it is gone), and where it cannot be read, or not
+    /// written (a program runs from it). One from a kept .deb is never written in place.
+    fn unnamed(r: *Run, i: usize, s: Step, at: sys.fd_t) Error!?Unnamed {
         const ob = r.m.obj(s.obj);
         const orig = ob.original orelse return null;
-        if ((Value.int(orig.get("nlink")) orelse 1) < 2) return null;
-        if (@as(u32, @intCast(Value.int(orig.get("flags")) orelse 0)) & FL_IA != 0) return null;
-        const key = ob.id orelse return null;
-        const w = live.Want.fromKey(key, r.m.meta.get("filesystems") orelse .null) orelse return null;
-        // The listing of a large directory, for each such file: gone when
-        // the name is found.
-        const keep_in = r.host.sa;
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        r.host.sa = a;
-        defer r.host.sa = keep_in;
-        var cands: std.ArrayList([]const u8) = .empty;
-        // s's directory, and those of the object's other names in the plan
-        // (all hold the same inode: which one does not matter).
-        var dirs: std.ArrayList([]const u8) = .empty;
-        try dirs.append(a, std.fs.path.dirname(s.path) orelse "/");
-        for ((try r.linkIndex()).others(r.m, r.p, i)) |j| {
-            const d = std.fs.path.dirname(r.p.steps[j].path) orelse "/";
-            for (dirs.items) |x| {
-                if (std.mem.eql(u8, x, d)) break;
-            } else try dirs.append(a, d);
+        const h = Value.str(orig.get("handle")) orelse return null;
+        const fd = meta.openHandle(at, h, sys.O_RDONLY) catch return null;
+        var ok = false;
+        defer if (!ok) sys.close(fd);
+        const st = r.host.stateOf(fd, s.path, true) catch |e| return if (e == error.OutOfMemory) e else null;
+        const l = Look{ .live = .{ .st = st, .path = s.path } };
+        if (st.nlink == 0 or (st.ia orelse 0) & FL_IA != 0 or !r.holds(l, s.obj)) return null;
+        const changed = r.vsOriginal(l, s.obj) != null;
+        if (changed) {
+            if (s.ext != null or !ob.touched or orig.get("sha256") == null or !r.asLeft(i, fd, &st, s.obj)) return null;
+            sys.close(meta.openHandle(at, h, sys.O_WRONLY) catch return null);
         }
-        for (dirs.items) |dir| if (a.dupeSentinel(u8, dir, 0)) |z| {
-            if (sys.open(z, sys.O_RDONLY | sys.O_DIRECTORY | sys.O_NOFOLLOW | sys.O_CLOEXEC, 0)) |fd| {
-                defer sys.close(fd);
-                var buf: [4096]u8 align(8) = undefined;
-                var di = sys.DirIter{ .buf = &buf, .fd = fd };
-                while (di.next() catch null) |e| {
-                    if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
-                    if (e.kind != 0 and e.kind != 8) continue; // DT_UNKNOWN or DT_REG
-                    try cands.append(a, try std.fs.path.join(a, &.{ dir, e.name }));
-                }
-            } else |_| {}
-        } else |_| {};
-        std.mem.sort([]const u8, cands.items, {}, struct {
-            fn lt(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.order(u8, x, y) == .lt;
-            }
-        }.lt);
-        for (cands.items) |c| {
-            if (std.mem.eql(u8, c, s.path)) continue;
-            if (std.mem.startsWith(u8, std.fs.path.basename(c), ".hostgraph-rb-")) continue;
-            const st0 = r.host.lookup(c, false) catch continue orelse continue;
-            if (!r.host.holds(&st0, c, w)) continue;
-            const st = r.host.lookup(c, true) catch continue orelse continue;
-            if (r.vsOriginal(.{ .live = .{ .st = st, .path = c } }, s.obj) != null) continue;
-            return try keep_in.dupe(u8, c);
-        }
-        return null;
+        ok = true;
+        return .{ .fd = fd, .ctime = st.ctime, .changed = changed };
+    }
+
+    /// Nobody but the session changed the file open at `fd`, which has no `final` event (no
+    /// name of it was in the log at the end): somebody's change is never overwritten. By
+    /// its ctime; or an earlier try of step i began to write it, and it holds what that
+    /// try saved, or the first bytes of the original.
+    fn asLeft(r: *Run, i: usize, fd: sys.fd_t, st: *const live.State, o: u32) bool {
+        const ended = (@import("../view/model.zig").parseTsMs(r.m.ended_ts) orelse 0) * std.time.ns_per_ms;
+        // (`ts` is cut to milliseconds.)
+        if (if (r.m.ended) endstate.ns(st.ctime) <= ended + std.time.ns_per_ms else beforeEnd(st.ctime, ended, r.ctime_window_ns)) return true;
+        if (i >= r.wrote.len or !r.wrote[i]) return false;
+        if (st.sha256) |sha| if (r.log.?.store.holds(&sha)) return true;
+        return r.halfOf(i, fd, o);
+    }
+
+    /// The original into the file open at `fd`, whose temp name is `t`.
+    fn writeThrough(r: *Run, s: Step, fd: sys.fd_t, t: Parent) Error!void {
+        const blob = try r.checkedBlob(Value.str(r.m.obj(s.obj).original.?.get("sha256")).?);
+        defer sys.close(blob);
+        sys.ftruncate(fd, 0) catch return r.fail("truncate the file of {s}: errno {d}", .{ s.path, sys.last_errno });
+        try r.copy(blob, fd, s.path);
+        if (r.syncsEach()) sys.fsync(fd) catch return r.fail("fsync {s}: errno {d}", .{ s.path, sys.last_errno });
+        try r.applyMeta(t.fd, t.name, s.obj, true);
     }
 
     /// The name an earlier step of the plan put s's object back at, when it
@@ -2924,17 +2931,14 @@ pub const Run = struct {
     /// The files that the session changed in place and that had a name the log never
     /// mentions, put back anew: that name keeps the session's file. Also those an earlier
     /// rollback put back (`from.jsonl`): it is part of the state it left, and still so
-    /// when there is nothing left to do (a 4 is not followed by a 0).
+    /// when there is nothing left to do (a 4 is not followed by a 0). Whether there is such
+    /// a name the log decides (`Plan.known`), never what is not found on the disk.
     pub fn strays(r: *Run) Error![]const Stray {
-        const known = try r.a.alloc(u32, r.m.objs.items.len);
-        @memset(known, 0);
-        var all = r.p.names.valueIterator();
-        while (all.next()) |o| known[o.*] += 1;
         var out: std.ArrayList(Stray) = .empty;
         for (r.m.objs.items, 0..) |*o, i| if (o.stray) try out.append(r.a, .{ .obj = @intCast(i), .path = o.original_path });
         for (try r.linkNotes()) |x| {
             const o = r.m.obj(x.obj);
-            if (!o.stray and o.touched and x.nlink_before > @max(x.nlink_all, known[x.obj])) try out.append(r.a, .{ .obj = x.obj, .path = x.names[0] });
+            if (!o.stray and o.touched and x.nlink_before > @max(x.nlink_all, r.p.known[x.obj])) try out.append(r.a, .{ .obj = x.obj, .path = x.names[0] });
         }
         return out.items;
     }
@@ -3194,6 +3198,10 @@ pub const Log = struct {
         capture: bool = false,
         node: ?event.FileKind = null,
         target: ?[]const u8 = null,
+        /// link, write: the file, when no name of it is known. (A `link` event with an `id`
+        /// and no `target`: a rollback of this one puts the content back, then takes the
+        /// name away, never the file's last: plan.Builder.dropName.)
+        fd: ?sys.fd_t = null,
     };
 
     fn base(l: *Log, op: event.Op, path: ?[]const u8, i: usize, s: Step) event.Event {
@@ -3211,6 +3219,10 @@ pub const Log = struct {
     fn capture(l: *Log, path: []const u8, b: *?event.Before, id: *?event.Id, unc: *?[]const u8) Error!void {
         const fd = try l.host.openPath(path) orelse return;
         defer sys.close(fd);
+        return l.captureFd(fd, path, b, id, unc);
+    }
+
+    fn captureFd(l: *Log, fd: sys.fd_t, path: []const u8, b: *?event.Before, id: *?event.Id, unc: *?[]const u8) Error!void {
         var stx: sys.Statx = undefined;
         sys.fstatx(fd, &stx) catch return error.Unreadable;
         id.* = meta.idOfFd(fd, &stx);
@@ -3352,8 +3364,8 @@ pub const Log = struct {
             else => {},
         }
         // (Which file gets the name: without it a rollback of this one takes it for a new file.)
-        if (op == .link) e.id = try l.idOf(o.target.?);
-        if (o.capture) try l.original(&e);
+        if (op == .link) e.id = if (o.fd) |fd| try l.idOfFd(fd, path) else try l.idOf(o.target.?);
+        if (o.capture) try l.originalOf(&e, o.fd);
         // Creates of new names only leave leftovers if lost; the rest is
         // write-ahead (invariant 1).
         try l.emit(e, !(op == .create or op == .mkdir or op == .symlink or op == .link));
@@ -3362,8 +3374,12 @@ pub const Log = struct {
     /// What is at the path of `e` now, as its original; without a copy of
     /// it, an `uncaptured` event comes first.
     fn original(l: *Log, e: *event.Event) Error!void {
+        return l.originalOf(e, null);
+    }
+
+    fn originalOf(l: *Log, e: *event.Event, fd: ?sys.fd_t) Error!void {
         var unc: ?[]const u8 = null;
-        try l.capture(e.path.?, &e.before, &e.id, &unc);
+        if (fd) |f| try l.captureFd(f, e.path.?, &e.before, &e.id, &unc) else try l.capture(e.path.?, &e.before, &e.id, &unc);
         var u = event.Event{ .step = e.step, .pid = e.pid, .chain = e.chain, .op = .uncaptured, .path = e.path, .for_op = e.op, .reason = unc orelse return, .id = e.id, .before = e.before };
         u.rb_step = e.rb_step;
         u.rb_of = e.rb_of;
@@ -3405,6 +3421,10 @@ pub const Log = struct {
     fn idOf(l: *Log, path: []const u8) Error!?event.Id {
         const fd = try l.host.openPath(path) orelse return null;
         defer sys.close(fd);
+        return l.idOfFd(fd, path);
+    }
+
+    fn idOfFd(l: *Log, fd: sys.fd_t, path: []const u8) Error!?event.Id {
         var stx: sys.Statx = undefined;
         sys.fstatx(fd, &stx) catch return null;
         const id = meta.idOfFd(fd, &stx);

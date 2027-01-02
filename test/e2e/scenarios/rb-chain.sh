@@ -94,14 +94,26 @@ echo 5 > o; rm o o2
 rm o; echo 7 > o2
 EOC
 for how in hand unattended sh; do
-    # o2 may hold the change, and the log never mentions it: every rollback says so, also
-    # one that has nothing to do for o, or nothing at all, and after rollback.sh the binary.
     for c in "chmod 600 o; rm o" "mv d/g/h d/g/s @ chmod 600 o; rm o"; do
+        # The log never mentions o2. The binary reaches the file by its handle: all back
+        # (also by --to 1, before rollback.sh has its turn).
         new "$c"
-        [ $N = 0 ] || { to 1; named "--to 1"; }
-        roll; named "the first rollback"
-        roll; named "the second"
-        rc=0; rb "$TX" > "$S/out" 2>&1 || rc=$?; named "the binary after them"
+        [ $N = 0 ] || { to 1; ended 0 "--to 1"; tree "$W" > "$S/now"; as at1 "--to 1"; }
+        if [ $how$N != sh0 ]; then roll; ended 0 "the whole rollback"; all > "$S/now"; as before "the whole rollback"
+        else
+            # rollback.sh cannot, and says so; so does the binary after it.
+            roll; named "the first rollback"
+            roll; named "the second"
+            rc=0; rb "$TX" > "$S/out" 2>&1 || rc=$?; named "the binary after them"
+        fi
+        # Somebody writes to o2 after the session: that stays. o2 may hold the change, and
+        # every rollback says so, also one that has nothing to do for o, or nothing at
+        # all, and after rollback.sh the binary.
+        new "$c"; echo somebody > "$W/o2"
+        [ $N = 0 ] || { to 1; named "--to 1, o2 edited"; }
+        roll; named "the first rollback, o2 edited"; holds o "orig o"; holds o2 somebody
+        roll; named "the second, o2 edited"
+        rc=0; rb "$TX" > "$S/out" 2>&1 || rc=$?; named "the binary after them, o2 edited"; holds o2 somebody
     done
     # Somebody's editor put another file at the name that still held the session's: a
     # conflict, never "done".
