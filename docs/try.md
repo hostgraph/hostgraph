@@ -99,7 +99,9 @@ fails:
    the kernel's OOM killer takes it last (`OOMScoreAdjust=-900`). All it
    decided is in `try.jsonl`: a new one goes on with the same deadline. After
    the replay it draws the consequences in one place: the command has ended
-   (`root_exit`, written by the supervisor) and no clock runs: the `exit` clock
+   (`root_exit`, written by the supervisor; where that record is missing and
+   `meta.json` has the session's end, the watcher writes it with the time of that end,
+   `by_session_end`, `try-exit-unrecorded`) and no clock runs: the `exit` clock
    starts, at the recorded time; a `loss` clock runs: the signal that started
    it counts as seen, so life cancels it. `confirm` and the backstop read the
    records the same way (`try-watcher-restart`).
@@ -518,7 +520,7 @@ who takes them: **whoever establishes the session's end E takes the end
 snapshots at E** (`docs/rollback.md` -> The session's end).
 
 - **The watcher** sees the pidfd become readable with no `root_exit`
-  record. It takes the snapshots the supervisor could not:
+  record and no end in `meta.json`. It takes the snapshots the supervisor could not:
   `systemd-after.txt`, `sysctl-after.txt` and `net/after.txt` (only in
   the session's network namespace, by its cookie, `docs/rollback.md` ->
   Network; a `try` in a named namespace has its watcher there), each only where

@@ -200,6 +200,8 @@ const W = struct {
     sock: loss.Socket = .{ .keepalive = false },
     idle: loss.Idle = .{ .limit_ms = 0, .prompt_since = null },
     ev_off: u64 = 0,
+    /// From the start also in a restarted watcher: one record more than its
+    /// replay read may be there, and a record seen twice changes nothing.
     rec_off: u64 = 0,
     sup_fd: sys.fd_t = -1,
     sup_gone: bool = false,
@@ -447,7 +449,18 @@ const W = struct {
         }
         // The root's exit was recorded before the session's end.
         w.followRecords(now);
-        if (w.sessionEnded()) return;
+        if (w.sessionEnd(now)) |at| {
+            // The record of the root's exit is missing (a write that failed,
+            // a command that never ran): the end stands for it, for all.
+            if (w.st.root_exited) return;
+            w.st.root_exited = true;
+            const f = record.Fields.init(w.a);
+            f.w.fieldInt("boot_ns", at) catch {};
+            f.w.fieldBool("by_session_end", true) catch {};
+            w.rec(.root_exit, f);
+            w.restoreKeepalive();
+            return w.clockChange(w.st.clock.onExit(at), now);
+        }
         sys.stderrPrint("hostgraph: watcher: the supervisor of {s} is gone without ending the session{s}\n", .{
             w.txid, if (w.st.root_exited) " (its root had exited)" else "",
         });
@@ -464,13 +477,15 @@ const W = struct {
         if (!w.st.root_exited) w.clockChange(w.st.clock.onCrash(now), now);
     }
 
-    /// meta.json has the session's end (written by session end, last).
-    fn sessionEnded(w: *W) bool {
-        const p = std.fmt.allocPrint(w.a, "{s}/meta.json", .{w.txdir}) catch return false;
-        const body = @import("../cmd/view.zig").readAll(w.a, p, 64 << 20) catch return false;
-        const v = jsonread.parse(w.a, body) catch return false;
-        const e = v.get("end") orelse return false;
-        return !Value.isNull(e);
+    /// The session's end in meta.json (written by session end, last), on
+    /// CLOCK_BOOTTIME, `now` at the latest; null: it has none.
+    fn sessionEnd(w: *W, now: u64) ?u64 {
+        const p = std.fmt.allocPrint(w.a, "{s}/meta.json", .{w.txdir}) catch return null;
+        const body = @import("../cmd/view.zig").readAll(w.a, p, 64 << 20) catch return null;
+        const v = jsonread.parse(w.a, body) catch return null;
+        const end = @import("../view/model.zig").parseTsMs(Value.str(v.get("end")) orelse return null) orelse return now;
+        const ago = @divTrunc(sys.ns(sys.clockRealtime()), std.time.ns_per_ms) - end;
+        return now -| @as(u64, @intCast(@max(ago, 0))) *| std.time.ns_per_ms;
     }
 
     /// The supervisor died without ending the session: the end snapshots
@@ -1016,8 +1031,6 @@ pub fn main(gpa: std.mem.Allocator, txid: []const u8) u8 {
         },
     }
     w.idle = .{ .limit_ms = w.st.idle_ms, .prompt_since = null };
-    // Lines already read by the replay are not followed again.
-    w.rec_off = fileSize(a, txdir, record.NAME);
     // The idle limit from the start: at the prompt since the last step's
     // end (a restarted watcher), else since the session's start.
     w.ev_off = 0;
@@ -1149,13 +1162,6 @@ fn inotifyInit() sys.fd_t {
     const rc = linux.syscall1(.inotify_init1, sys.O_NONBLOCK | sys.O_CLOEXEC);
     if (sys.errnoOf(rc) != 0) return -1;
     return @intCast(rc);
-}
-
-fn fileSize(a: std.mem.Allocator, dir: []const u8, name: []const u8) u64 {
-    const p = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, name }, 0) catch return 0;
-    var stx: sys.Statx = undefined;
-    sys.statx(sys.AT_FDCWD, p, 0, &stx) catch return 0;
-    return stx.size;
 }
 
 test replay {
