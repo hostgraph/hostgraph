@@ -28,6 +28,22 @@ pub const Writer = struct {
     /// encoded by `append`, written and synced together by `release`.
     hold: bool = false,
     held: std.ArrayList(u8) = .empty,
+    /// Half a line could not be cut off again: nothing can follow it.
+    broken: bool = false,
+
+    /// Whole lines or nothing: what follows half a line would be lost with it.
+    fn write(w: *Writer, lines: []const u8) !void {
+        if (w.broken) return error.Sys;
+        const at = try sys.lseek(w.fd, 0, 2);
+        sys.writeAll(w.fd, lines) catch |e| {
+            const why = sys.last_errno;
+            sys.ftruncate(w.fd, at) catch {
+                w.broken = true;
+            };
+            sys.last_errno = why;
+            return e;
+        };
+    }
 
     /// Fill in seq and ts, write, optionally fdatasync. Returns the seq.
     pub fn append(w: *Writer, ev_in: event.Event, sync: bool) !u64 {
@@ -45,7 +61,7 @@ pub const Writer = struct {
             w.stats.events += 1;
             return ev.seq;
         }
-        try sys.writeAll(w.fd, w.buf.items);
+        try w.write(w.buf.items);
         w.next_seq += 1;
         w.stats.events += 1;
         if (sync) {
@@ -66,7 +82,7 @@ pub const Writer = struct {
     pub fn release(w: *Writer) !void {
         w.hold = false;
         if (w.held.items.len == 0) return;
-        try sys.writeAll(w.fd, w.held.items);
+        try w.write(w.held.items);
         w.held.clearRetainingCapacity();
         const t0 = stats_mod.monoNs();
         try sys.fdatasync(w.fd);

@@ -676,10 +676,13 @@ const Gen = struct {
             try starts.print(g.a, "{d}", .{o});
         };
         try g.assign("STARTS", starts.items, "\n");
-        try g.print("NANN={d}\nSTAYS={d}\n", .{ p.start.len, @intFromBool(p.stays) });
+        // (A rollback's own log may hold half a line: a crash cut it, the next run went on.)
+        const lost = if (std.mem.eql(u8, Value.str(m.meta.get("kind")) orelse "", "rollback")) 0 else m.bad_lines;
+        try g.print("NANN={d}\nSTAYS={d}\n", .{ p.start.len, @intFromBool(p.stays or lost > 0) });
 
         var left: std.ArrayList(u8) = .empty;
         try planmod.tail(&left, g.a, m, p, true, &tz.Zone.utc);
+        if (lost > 0) try left.print(g.a, "the session's log is damaged ({d} line{s}): what it says there is not known, and not put back\n", .{ lost, if (lost == 1) "" else "s" });
         try g.w("\n# What the rollback leaves as it is (printed when it runs).\nleft() {\n");
         var li = std.mem.splitScalar(u8, std.mem.trimEnd(u8, left.items, "\n"), '\n');
         var any = false;

@@ -1573,6 +1573,9 @@ hashes) as shell functions, and the undo blobs stay in `undo/`.
 - A look has three answers, as in the binary: there, not there (ENOENT, ENOTDIR), or
   could not look ("cannot examine", any other error), a conflict that `--force` does
   not run (`rb-not-looked`).
+- **Made from a log with a damaged line** (`log_bad_lines`), it says so, "the session's
+  log is damaged (N lines)", and ends with exit 4 at best: what the line says is not
+  known, and not put back (`log-half-line`). The binary refuses by hand (exit 2).
 - It has no log: a rerun after an interruption finds what is done and
   goes on, by the session's `end_state` as every run; temp names left in the plan's directories are removed first.
 - **Package files from kept `.debs`** (D24): the script stages the

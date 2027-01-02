@@ -113,13 +113,17 @@ pub fn appendUnless(a: std.mem.Allocator, txdir: []const u8, t: Type, f: ?*Field
         for (unless) |u| if (last(recs, u) != null) return null;
     }
     const seq = nextSeq(tail[0..got]);
-    // A cut-short last line (power loss) would glue onto ours: end it.
-    var lead: []const u8 = "";
-    if (got > 0 and tail[got - 1] != '\n') lead = "\n";
+    // Whole lines only: one cut short (a power loss, a write that failed) is cut off first.
+    const end = size - got + if (std.mem.findScalarLast(u8, tail[0..got], '\n')) |i| i + 1 else 0;
+    if (end != size) try sys.ftruncate(fd, end);
     const now = sys.clockRealtime();
     const line = try encode(a, seq, now.sec, now.nsec, t, if (f) |x| x.buf.items else "");
-    const all = try std.mem.concat(a, u8, &.{ lead, line });
-    try sys.writeAll(fd, all);
+    sys.writeAll(fd, line) catch |e| {
+        const why = sys.last_errno;
+        sys.ftruncate(fd, end) catch {};
+        sys.last_errno = why;
+        return e;
+    };
     if (sync) try sys.fdatasync(fd);
     return seq;
 }
@@ -148,7 +152,7 @@ pub fn parseAll(a: std.mem.Allocator, body: []const u8) ![]jsonread.Value {
 
 /// The records, with three answers (own.zig): a file without its `armed`
 /// record, the first one written, is damaged. A complete line that does
-/// not parse is a write cut short that a later one ended: skipped.
+/// not parse is skipped (older versions ended a write cut short so).
 pub fn load(a: std.mem.Allocator, txdir: []const u8) own.Answer([]jsonread.Value) {
     const p = std.fmt.allocPrint(a, "{s}/" ++ NAME, .{txdir}) catch return .{ .err = "out of memory" };
     return switch (own.read(a, p, 64 << 20)) {

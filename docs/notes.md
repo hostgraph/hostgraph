@@ -6302,8 +6302,8 @@ review, and so have the network, unit and kernel-parameter parts); open:
   counts it; the rollback's report has it).
 - With try.jsonl unreadable the watcher runs no health check (the root's
   end is not known); `confirm` does. A complete line of try.jsonl that
-  does not parse is skipped (a write that was cut short, ended by the next
-  one, looks the same).
+  does not parse is skipped (older versions ended a write that was cut short with
+  the next one).
 - **A `/usr` that is not the host's** (a chroot or image tree) has no
   exemption from the lock names: linux-headers' directory
   `.../rcutorture/configs/lock` in it is left as runtime state, and the

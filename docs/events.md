@@ -199,7 +199,10 @@ objects after rollback, or lose the record of a change to a record-only
 path, never lose, overwrite or misplace a pre-session object that rollback
 restores. Since any `fdatasync` makes all
 earlier lines durable, the log after a crash is always a prefix of what was
-written.
+written. The log has whole lines only: a write that fails or is short is cut back to
+the end of the last whole line, and that call fails; if it cannot be cut back, every
+later call fails too (the same for `try.jsonl`, whose next writer also cuts off half a
+line a crash left; `log-half-line`).
 
 `--fsync all`: every event that precedes a mutation is synced before its
 syscall continues (slower; `meta.json` records the policy and interval).
