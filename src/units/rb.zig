@@ -154,20 +154,15 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
     }
     pp.plan.reload = reload;
     pp.same_boot = m.sameBoot();
-    if (!systemd.booted()) {
-        pp.why_not = "PID 1 is not systemd";
-        return pp;
-    }
-    pp.sc = systemd.systemctlPath() orelse {
-        pp.why_not = "no systemctl";
-        return pp;
-    };
+    const booted = systemd.booted();
+    pp.sc = if (booted) systemd.systemctlPath() else null;
     const cp = script.checkpointOf(m);
     const bname = if (cp) |c| std.fmt.allocPrint(a, "systemd-cp-{d}.txt", .{c.n}) catch "" else "systemd-before.txt";
     const before = readSnap(a, txdir, bname) orelse {
-        pp.why_not = "no unit snapshot in the transaction (taken from phase 2 step 11 on)";
+        pp.why_not = if (!booted) "PID 1 is not systemd" else if (pp.sc == null) "no systemctl" else "no unit snapshot in the transaction (taken from phase 2 step 11 on)";
         return pp;
     };
+    if (pp.sc == null) return notCompared(&pp, if (booted) "no systemctl" else "PID 1 is not systemd");
     pp.base = before;
     pp.at_checkpoint = cp != null;
     // The session's end.
@@ -189,8 +184,7 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         break :blk .{ .units = if (after orelse at_l) |e| e.units else before.units, .links = ln.links };
     } else null;
     const live = (if (o.against_end) after else null) orelse early_now orelse systemd.take(a) catch {
-        pp.why_not = "systemctl list-units failed";
-        return pp;
+        return notCompared(&pp, "systemctl list-units failed");
     };
     const known = [_]systemd.Snapshot{ before, at_l orelse before, after orelse live, live, .{ .links = links.items } };
     var typed = [2]systemd.Names{ .empty, .empty };
@@ -241,10 +235,23 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, p: planmod.Plan, txd
         .script = o.against_end,
         .prev = prev,
     }, now) catch {
-        pp.why_not = "out of memory";
-        return pp;
+        return notCompared(&pp, "out of memory");
     };
     return pp;
+}
+
+/// The live units could not be looked at: those the session named, and those whose files
+/// the rollback changes, are left as they are, each named, and that is an exception.
+fn notCompared(pp: *Prep, why: []const u8) Prep {
+    pp.why_not = why;
+    var us = pp.files.clone(pp.a) catch pp.files;
+    for (pp.m.systemctl.items) |argv| systemd.namedUnits(pp.a, argv, &us) catch {};
+    var out: std.ArrayList(systemd.Left) = .empty;
+    var it = us.keyIterator();
+    while (it.next()) |u| out.append(pp.a, .{ .unit = u.*, .what = "left as it is", .why = why }) catch {};
+    pp.plan.left = out.items;
+    pp.ok = us.count() == 0 or pp.o.no_units;
+    return pp.*;
 }
 
 /// The step removes a unit link that the log saw made (by deb-systemd-helper), but the

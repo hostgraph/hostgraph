@@ -37,6 +37,9 @@ pub const Prep = struct {
     /// `why_not` leaves the host other than before the session: an
     /// exception (exit 4), as in rollback.sh.
     not_put_back: bool = false,
+    /// The comparison got to its end: what is not in `plan` is not to do. Until then
+    /// nothing is known, and that is an exception (as what is in no part read now).
+    compared: bool = false,
     same_boot: bool = true,
     plan: planmod.Plan = .{},
     start: diff.Objects = .{},
@@ -59,7 +62,7 @@ pub const Prep = struct {
     ok: bool = true,
 
     pub fn any(pp: *const Prep) bool {
-        return pp.plan.items.len > 0 or pp.why_not.len > 0 or pp.unknown.len > 0;
+        return pp.plan.items.len > 0 or pp.why_not.len > 0 or pp.unknown.len > 0 or !pp.compared;
     }
 
     pub fn todo(pp: *const Prep) usize {
@@ -106,6 +109,7 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     if (std.mem.eql(u8, Value.str(m.meta.get("kind")) orelse "", "rollback")) {
         if (netend.readTx(a, txdir, "before.txt") != null)
             pp.why_not = "network changes of a rollback are not rolled back (its net/before.txt has the state before it)";
+        pp.compared = true;
         return pp;
     }
     // No end snapshot (its supervisor died, or could not save one): the
@@ -124,8 +128,12 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
         loaded = netend.load(a, m, txdir, events, first orelse now) catch return pp;
     }
     const x = switch (loaded) {
-        .none => return pp,
+        .none => {
+            pp.compared = true;
+            return pp;
+        },
         .no_end => {
+            pp.compared = true; // (`not_put_back` says it)
             // Said only when the session may have changed the network.
             pp.why_not = if (!pp.same_boot)
                 rebooted
@@ -152,7 +160,10 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
         const at_i = if (i < cps.len) inParts(a, &cps[i], &x.s) catch return pp else x.eo;
         for (planmod.items(a, diff.diff(a, &x.so, &at_i) catch return pp, &log, &x.so, &at_i) catch return pp) |_| mine = true;
     }
-    if (!mine) return pp;
+    if (!mine) {
+        pp.compared = true;
+        return pp;
+    }
     if (!pp.same_boot) {
         // Compared anyway, for the report; never acted on. The boot set
         // the network up from the files it found (the session's, if it
@@ -162,6 +173,7 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     }
     const l = now orelse (if (here == false) null else takeLive(a)) orelse {
         pp.why_not = if (here == false) other_netns else "the live network state cannot be read";
+        pp.compared = true;
         pp.not_put_back = pp.same_boot;
         return pp;
     };
@@ -182,6 +194,12 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     const changes = diff.diff(a, &pp.start, &eo) catch return pp;
     var kept: std.ArrayList(planmod.Item) = .empty;
     for (planmod.items(a, changes, &log, &lo, &eo) catch return pp) |it| if (!attr.among(it.change.key, x.unknown)) kept.append(a, it) catch return pp;
+    // What the session changed in a part that cannot be read now.
+    for (planmod.items(a, diff.diff(a, &x.so, &x.eo) catch return pp, &log, &x.eo, &x.eo) catch return pp) |it| if (c2.s.sections.get(partOf(it.change.source, it.change.key)) == null) {
+        var y = it;
+        y.cannot = "its live state cannot be read";
+        kept.append(a, y) catch return pp;
+    };
     const its = kept.items;
     pp.missing = log.missing;
     // The live state stands for the end: only the generation says that
@@ -204,9 +222,11 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, e
     if (!pp.same_boot) {
         pp.plan = .{ .items = its };
         for (its) |*it| it.blocked = "not after a reboot";
+        pp.compared = true;
         return pp;
     }
-    pp.plan = planmod.plan(a, its, &pp.start, mode == .force) catch .{ .items = its };
+    pp.plan = planmod.plan(a, its, &pp.start, mode == .force) catch return pp;
+    pp.compared = true;
     return pp;
 }
 
@@ -320,11 +340,12 @@ fn fail(pp: *Prep, x: planmod.Action, why: []const u8) void {
 
 fn verify(pp: *Prep) void {
     const a = pp.a;
-    const l = takeLive(a) orelse return;
-    const lo = diff.objects(a, &l) catch return;
+    const l = takeLive(a) orelse snapshot.Snap{};
+    const lo = diff.objects(a, &l) catch diff.Objects{};
     for (pp.plan.actions) |x| for (x.items) |k| {
         const it = pp.plan.items[k];
-        if (!planmod.eqOpt(textOf(&lo, it.change.key), it.change.before)) {
+        // (Not read: not verified, whatever was there before the session.)
+        if (!snapshot.usable(l.status(partOf(it.change.source, it.change.key))) or !planmod.eqOpt(textOf(&lo, it.change.key), it.change.before)) {
             pp.mismatches.append(a, it.change.key) catch {};
             pp.ok = false;
         }
@@ -335,10 +356,15 @@ fn labelA(a: std.mem.Allocator, it: planmod.Item) []const u8 {
     return render.netLabel(a, @tagName(it.change.source), it.change.key);
 }
 
+fn whyNot(pp: *const Prep) ?[]const u8 {
+    if (pp.why_not.len > 0) return pp.why_not;
+    return if (pp.compared) null else "could not be compared with the live state: nothing is put back";
+}
+
 /// Plan lines ("  network: ...").
 pub fn planText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
     const a = pp.a;
-    if (pp.why_not.len > 0) txt.print(a, "  network: {s}\n", .{pp.why_not}) catch {};
+    if (whyNot(pp)) |w| txt.print(a, "  network: {s}\n", .{w}) catch {};
     for (pp.plan.items) |it| {
         const what = switch (it.change.what) {
             .added => "remove",
@@ -410,26 +436,30 @@ fn putBack(a: std.mem.Allocator, eo: diff.Objects, cps: []const diff.Objects, s:
 fn inParts(a: std.mem.Allocator, eo: *const diff.Objects, s: *const snapshot.Snap) !diff.Objects {
     var o = diff.Objects{};
     for (eo.list.items) |x| {
-        const legacy = x.source == .legacy;
-        const v6 = std.mem.indexOf(u8, x.key, " ip6 ") != null;
-        const f: []const u8 = switch (x.source) {
-            .nft => "nft.txt",
-            .iptables_nft, .legacy => if (v6) (if (legacy) "ip6tables-legacy.txt" else "ip6tables-nft.txt") else (if (legacy) "iptables-legacy.txt" else "iptables-nft.txt"),
-            .ipset => "ipset.txt",
-            .link => "link.json",
-            .addr => "addr.json",
-            .route => if (std.mem.startsWith(u8, x.key, "route6")) "route6.json" else "route4.json",
-            .rule => if (std.mem.startsWith(u8, x.key, "rule6")) "rule6.json" else "rule4.json",
-        };
-        if (s.sections.get(f) != null) try o.add(a, x.source, x.key, x.text);
+        if (s.sections.get(partOf(x.source, x.key)) != null) try o.add(a, x.source, x.key, x.text);
     }
     return o;
+}
+
+/// The snapshot's part that has the object.
+fn partOf(source: diff.Source, key: []const u8) []const u8 {
+    const legacy = source == .legacy;
+    const v6 = std.mem.indexOf(u8, key, " ip6 ") != null;
+    return switch (source) {
+        .nft => "nft.txt",
+        .iptables_nft, .legacy => if (v6) (if (legacy) "ip6tables-legacy.txt" else "ip6tables-nft.txt") else (if (legacy) "iptables-legacy.txt" else "iptables-nft.txt"),
+        .ipset => "ipset.txt",
+        .link => "link.json",
+        .addr => "addr.json",
+        .route => if (std.mem.startsWith(u8, key, "route6")) "route6.json" else "route4.json",
+        .rule => if (std.mem.startsWith(u8, key, "rule6")) "rule6.json" else "rule4.json",
+    };
 }
 
 /// Report lines after the run.
 pub fn resultText(pp: *const Prep, txt: *std.ArrayList(u8)) void {
     const a = pp.a;
-    if (pp.why_not.len > 0) txt.print(a, "network: {s}\n", .{pp.why_not}) catch {};
+    if (whyNot(pp)) |w| txt.print(a, "network: {s}\n", .{w}) catch {};
     unknownText(pp, txt, "");
     for (pp.results.items) |r| switch (r.outcome) {
         .done => {
@@ -478,7 +508,7 @@ fn leftWhy(pp: *const Prep, it: planmod.Item) ?[]const u8 {
 pub fn exceptions(pp: *const Prep) bool {
     if (!pp.ok or pp.not_put_back) return true;
     if (!pp.same_boot) return false;
-    if (pp.unknown.len > 0 and !pp.running) return true;
+    if (pp.unknown.len > 0 and !pp.running or !pp.compared) return true;
     for (pp.plan.items) |it| if (leftWhy(pp, it) != null) return true;
     return false;
 }
@@ -486,7 +516,7 @@ pub fn exceptions(pp: *const Prep) bool {
 /// `network` in the rollback's JSON report and meta.json.
 pub fn writeJson(pp: *const Prep, w: *json.W) !void {
     try w.beginObject();
-    if (pp.why_not.len > 0) try w.fieldStr("not_handled", pp.why_not);
+    if (whyNot(pp)) |why| try w.fieldStr("not_handled", why);
     try w.fieldBool("same_boot", pp.same_boot);
     try w.key("objects");
     try w.beginArray();

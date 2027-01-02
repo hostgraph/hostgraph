@@ -6266,7 +6266,8 @@ rule, `docs/events.md` -> When the supervisor cannot look), from the
 judging of objects (no line in `end_state` after a failed read, a conflict
 in that run) and from the rollback's steps (one pass over `exec.zig`,
 `live.zig`, `endstate.zig`, `from.zig`: "Looks the rollback swallowed"
-below); open:
+below; `script.sh` has the same three answers since the repairs after the full
+review, and so have the network, unit and kernel-parameter parts); open:
 
 - A session with `final` events that left processes running (L): what
   counts as the session's although changed after its last event is not

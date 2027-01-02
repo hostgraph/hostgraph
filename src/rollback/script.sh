@@ -128,9 +128,18 @@ st() {
 		st_parse "$PFS" "$1"
 		return 0
 	fi
-	[ -e "$1" ] || [ -L "$1" ] || return 1
-	_st=$(stat -c "$STFMT" -- "$1" 2>/dev/null) || return 1
-	st_parse "$_st" "$1"
+	if [ -e "$1" ] || [ -L "$1" ]; then
+		_st=$(stat -c "$STFMT" -- "$1" 2>/dev/null) && { st_parse "$_st" "$1"; return 0; }
+	fi
+	absent "$1" && return 1
+	return 2
+}
+# absent PATH: nothing is there; false, and STE why, when that cannot be told.
+absent() {
+	st_errno "$1"
+	case $STE in "No such file or directory" | "Not a directory") return 0 ;; esac
+	STE=${STE:-"a read failed, the next one did not"}
+	return 1
 }
 
 # The stat format st parses (one line per path).
@@ -584,7 +593,12 @@ look() {
 		conflict_ "a directory on the path is now a symlink" 0
 		return 1
 	fi
-	if st "$LP"; then
+	_lk=0
+	st "$LP" || _lk=$?
+	if [ $_lk = 2 ]; then
+		conflict_ "cannot examine ($STE)" 0
+		return 1
+	elif [ $_lk = 0 ]; then
 		L=live
 		if [ $HAVE_NS = 1 ] && [ -n "$RTHR" ] && [ "$S_CT" \< "$RTHR" ]; then
 			LSTAMP="$S_INO|$S_CT|$S_MT|$S_SIZE|$S_MNT"
@@ -1896,14 +1910,14 @@ judge() {
 
 # st_errno PATH: STE, what stat says ("" when it works).
 st_errno() {
-	if STE=$(stat -c %i -- "$1" 2>&1 >/dev/null); then STE=; else STE=${STE##*: }; fi
+	STE=$(stat -c %i -- "$1" 2>&1 >/dev/null)
+	STE=${STE##*: }
 }
 # jd_gone PATH, after `st` found nothing: nothing is there; false, and JUW
 # why, when that cannot be told (it can be looked at now: look again).
 jd_gone() {
-	st_errno "$1"
-	case $STE in "No such file or directory" | "Not a directory") return 0 ;; esac
-	JUW=${STE:-"a read failed, the next one did not"}
+	absent "$1" && return 0
+	JUW=$STE
 	return 1
 }
 # jd_unread WHY: object _jo could not be read; that says nothing of it.
@@ -3927,7 +3941,7 @@ verify() {
 		case $_vf_v in ran | done | forced) ;; *) continue ;; esac
 		# run-config after a reboot: not put back, not checked.
 		[ "$BOOT_CHANGED" = 1 ] && case " $RCSTEPS " in *" $((_vf_n - 1)) "*) continue ;; esac
-		look "$_vf_p" 0 || continue
+		look "$_vf_p" 0 || { bad "$_vf_p" "$WHY"; continue; }
 		if holds "$_vf_o"; then bad "$_vf_p" "still there"; else VER=$((VER + 1)); fi
 	done
 	link_notes
@@ -4317,13 +4331,14 @@ net_cut() {
 
 # net_probe: NP is the live text of the loaded group, normalized as the
 # binary normalized the snapshots ("" when absent). Reading never loads
-# a kernel module (or a table).
+# a kernel module (or a table). NPE: why it cannot be listed (not: absent).
+net_lists() { "$@" > /dev/null 2>&1 < /dev/null || NPE="$1 failed, or is not installed"; }
 net_probe() {
-	NP=
+	NP= NPE=
 	case $NK in
 	nft | nftb)
-		kmod nf_tables && has nft || return 0
-		nft -s list table "$NA1" "$NA2" > "$NTMP" 2> /dev/null || return 0
+		kmod nf_tables || return 0
+		nft -s list table "$NA1" "$NA2" > "$NTMP" 2> /dev/null || { net_lists nft list tables; return 0; }
 		if [ $NK = nft ]; then NP=$(cat "$NTMP"); else NP=$(net_cut nftb < "$NTMP"); fi
 		;;
 	ipt4* | ipt6* | leg4* | leg6*)
@@ -4333,7 +4348,6 @@ net_probe() {
 		leg4*) _np_t=iptables-legacy-save ;;
 		*) _np_t=ip6tables-legacy-save ;;
 		esac
-		has $_np_t || return 0
 		case $NK in
 		ipt*) kmod nf_tables || return 0 ;;
 		leg4*) grep -qx "$NA1" /proc/net/ip_tables_names 2> /dev/null || return 0 ;;
@@ -4342,6 +4356,8 @@ net_probe() {
 		# The whole output, cut to the table: with -t, iptables-nft-save
 		# prints a table that does not exist with its builtin chains.
 		case $NA1 in *[!a-z]* | '') return 0 ;; esac
+		net_lists $_np_t
+		[ -z "$NPE" ] || return 0
 		$_np_t 2> /dev/null | sed -n -e '/^#/d' -e "/^\*$NA1\$/,/^COMMIT\$/p" |
 			sed -e 's/ \[[0-9]*:[0-9]*\]$//' > "$NTMP" || return 0
 		case $NK in
@@ -4358,7 +4374,9 @@ net_probe() {
 		esac
 		;;
 	ipset | ipsete)
-		has ipset && kmod ip_set || return 0
+		kmod ip_set || return 0
+		net_lists ipset list -n
+		[ -z "$NPE" ] || return 0
 		ipset save "$NA1" 2> /dev/null | sed -e 's/ timeout [0-9]*//g' -e 's/ initval [0-9a-fx]*//g' \
 			-e 's/ packets [0-9]*//g' -e 's/ bytes [0-9]*//g' | LC_ALL=C sort > "$NTMP" || return 0
 		if [ $NK = ipset ]; then
@@ -4372,7 +4390,7 @@ net_probe() {
 		fi
 		;;
 	link)
-		_np_l=$(ip -o link show dev "$NA1" 2> /dev/null) || return 0
+		_np_l=$(ip -o link show dev "$NA1" 2> /dev/null) || { net_lists ip -o link show; return 0; }
 		[ -n "$_np_l" ] || return 0
 		_np_f=${_np_l#*<}
 		_np_f=${_np_f%%>*}
@@ -4389,13 +4407,13 @@ net_probe() {
 		NP="$_np_m $_np_u $_np_ms"
 		;;
 	addr)
-		ip -o addr show dev "$NA1" 2> /dev/null > "$NTMP" || return 0
+		ip -o addr show dev "$NA1" 2> /dev/null > "$NTMP" || { net_lists ip -o addr show; return 0; }
 		while read -r _np_1 _np_2 _np_3 _np_4 _np_r; do
 			[ "$_np_4" = "$NA2" ] && NP=1 && break
 		done < "$NTMP"
 		;;
 	route4 | route6)
-		ip -${NK#route} route show table "$NA1" exact "$NA2" 2> /dev/null > "$NTMP" || return 0
+		ip -${NK#route} route show table "$NA1" exact "$NA2" 2> /dev/null > "$NTMP" || { net_lists ip -${NK#route} route show; return 0; }
 		while read -r _np_l; do
 			# shellcheck disable=SC2086
 			set -- $_np_l
@@ -4410,7 +4428,7 @@ net_probe() {
 		done < "$NTMP"
 		;;
 	rule4 | rule6)
-		ip -${NK#rule} rule show pref "$NA1" 2> /dev/null > "$NTMP" || return 0
+		ip -${NK#rule} rule show pref "$NA1" 2> /dev/null > "$NTMP" || { net_lists ip -${NK#rule} rule show; return 0; }
 		while read -r _np_l; do
 			case "$_np_l " in *" lookup $NA2 "*) NP=1 && break ;; esac
 		done < "$NTMP"
@@ -4423,18 +4441,19 @@ net_probe() {
 # run (as the session left it), done (as before the session), same (an
 # object at both ends whose change the script cannot read back: an
 # address's or route's attributes; put back again while it is there),
-# conflict, cannot, left.
+# conflict, unread (a conflict that --force does not run), cannot, left.
 net_eval() {
 	NWY=
 	if [ -n "$NC" ]; then NVR=cannot NWY=$NC; return; fi
 	if [ -n "$ND" ]; then
 		eval "_ne_d=\$NVR_$ND"
 		case $_ne_d in
-		cannot | left) NVR=left NWY="its link is not put back"; return ;;
+		cannot | left | unread) NVR=left NWY="its link is not put back"; return ;;
 		conflict) net_forcing || { NVR=left NWY="its link is not put back"; return; } ;;
 		esac
 	fi
 	net_probe
+	if [ -n "$NPE" ]; then NVR=unread NWY="its live state cannot be read ($NPE)"; return; fi
 	if [ "$NS" = "$NE" ]; then
 		if [ "$NP" = "$NE" ]; then NVR=same; else NVR=conflict NWY="changed after the session"; fi
 		return
@@ -4477,6 +4496,10 @@ net_check() {
 				_m_conf=$((_m_conf + 1)) _m_forceable=$((_m_forceable + 1))
 				say "  network: $NLB: a conflict: $NWY"
 			fi
+			;;
+		unread)
+			_m_conf=$((_m_conf + 1))
+			say "  network: $NLB: a conflict: $NWY"
 			;;
 		cannot | left) [ "$1" = all ] && say "  network: $NLB: left: $NWY" ;;
 		esac
@@ -4559,14 +4582,17 @@ net_run() {
 		[ -n "$_nr_l" ] && say "network: $NLB: $_nr_l"
 		case $_nr_v in
 		done) continue ;;
-		cannot | left | conflict)
+		cannot | left | conflict | unread)
 			say "network: $NLB: not put back: $_nr_w"
 			NET_BAD=1
 			continue
 			;;
 		esac
 		net_probe
-		if [ $_nr_v = same ]; then
+		if [ -n "$NPE" ]; then
+			say "network: $NLB: not verified: $NPE"
+			NET_BAD=1
+		elif [ $_nr_v = same ]; then
 			if [ "$NP" = "$NS" ]; then
 				say "network: $NLB: put back (its change is not compared by rollback.sh)"
 			else

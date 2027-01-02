@@ -34,6 +34,8 @@ pub const Prep = struct {
     results: std.ArrayList(Result) = .empty,
     left: std.ArrayList(planmod.Left) = .empty,
     ok: bool = true,
+    /// Whether the plan could be made: until then nothing is known to be to do.
+    compared: bool = false,
     same_boot: bool = true,
     /// After a reboot: what the plan would write in the session's boot
     /// (reported where the live value differs, never written). Empty at
@@ -129,12 +131,14 @@ fn planOf(pp: *Prep, m: *const model.Model, txdir: []const u8, running: bool) pl
     // Keys the session did not write: a daemon that what was left running
     // started after L may have set them.
     const end = backAt(a, m, txdir, if (at_l != null and !m.daemon_left) at_l else after);
-    return planmod.plan(a, .{
+    const p = planmod.plan(a, .{
         .written = written.items,
         .start = start,
         .end = end,
         .daemon_steps = m.daemon_steps.items,
-    }) catch .{};
+    }) catch return .{ .why_not = "could not be compared (out of memory): nothing is set back" };
+    pp.compared = true;
+    return p;
 }
 
 /// After rollbacks to checkpoints: key `rel`'s value now, if one of them
@@ -173,12 +177,13 @@ pub fn prepare(a: std.mem.Allocator, m: *const model.Model, txdir: []const u8, r
     var pp = Prep{ .a = a };
     pp.same_boot = m.sameBoot();
     pp.plan = planOf(&pp, m, txdir, running);
+    pp.ok = pp.compared or !pp.same_boot;
     // net.* are the network namespace's, and left as it is (src/net/rb.zig).
     if (pp.same_boot and @import("../net/end.zig").sameNetns(m.meta) == false) {
         var here: std.ArrayList(planmod.Action) = .empty;
         for (pp.plan.actions) |x| if (!isNet(x.key)) here.append(a, x) catch {};
-        pp.ok = here.items.len == pp.plan.actions.len;
-        if (!pp.ok) pp.plan.why_not = "net.*: this is not the network namespace the session ran in: left as they are";
+        if (here.items.len != pp.plan.actions.len) pp.ok = false;
+        if (!pp.ok and pp.compared) pp.plan.why_not = "net.*: this is not the network namespace the session ran in: left as they are";
         pp.plan.actions = here.items;
     }
     if (!pp.same_boot and pp.any()) {
@@ -298,10 +303,11 @@ pub fn recheckNet(pp: *Prep) void {
     const a = pp.a;
     for (pp.results.items) |*r| {
         if (!isNet(r.x.key) or (r.outcome != .done and r.outcome != .forced)) continue;
-        const live = sysctl.readRel(a, r.x.rel) orelse continue;
-        if (sysctl.same(live, r.x.want)) continue;
+        const now = sysctl.readRel(a, r.x.rel);
+        const live = now orelse "";
+        if (now != null and sysctl.same(live, r.x.want)) continue;
         r.outcome = .failed;
-        r.detail = std.fmt.allocPrint(a, "set back, then changed to {s} later in the rollback (a unit it started or restarted?)", .{planmod.show(a, live)}) catch "changed again later in the rollback";
+        r.detail = if (now == null) "set back, but it cannot be read any more" else std.fmt.allocPrint(a, "set back, then changed to {s} later in the rollback (a unit it started or restarted?)", .{planmod.show(a, live)}) catch "changed again later in the rollback";
         pp.ok = false;
     }
 }

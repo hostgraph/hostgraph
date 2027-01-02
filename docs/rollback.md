@@ -1543,6 +1543,9 @@ hashes) as shell functions, and the undo blobs stay in `undo/`.
   changing nothing: with a conflict it stops (exit 3) unless
   `--skip-conflicts` or `--force`. Pass 2 runs the steps; pass 3
   verifies. Options and exit codes as the binary's.
+- A look has three answers, as in the binary: there, not there (ENOENT, ENOTDIR), or
+  could not look ("cannot examine", any other error), a conflict that `--force` does
+  not run (`rb-not-looked`).
 - It has no log: a rerun after an interruption finds what is done and
   goes on, by the session's `end_state` as every run; temp names left in the plan's directories are removed first.
 - **Package files from kept `.debs`** (D24): the script stages the
@@ -1914,7 +1917,10 @@ and `/run/systemd/system` (top level and `*.wants`, `*.requires`,
 `*.upholds`), read as symlinks. Enablement is these links, not
 `systemctl list-unit-files` (0.3-0.6 s: PID 1 scans every unit
 directory). A snapshot costs 25-29 ms on the matrix machines
-(`docs/notes.md` -> Units).
+(`docs/notes.md` -> Units). Where the live units cannot be listed when the
+rollback starts (`systemctl list-units` fails), the units the session named and
+those whose files the rollback changes are left as they are, each named, exit 4;
+without a unit snapshot in the transaction it is a note.
 
 **Which units (D6).** Only `.service`, `.socket`, `.timer` and `.path`
 units are started or stopped. A unit whose active state changed is
@@ -2416,8 +2422,15 @@ runs in. What the session changed comes from its snapshots (`net/`,
 `--to`), E (the end, or the checkpoint an earlier rollback went back to),
 and L, taken live when the rollback starts. Only objects the session
 changed and that are attributed to it (`by` not `external`) are acted
-on; a part missing from any of the three (a tool not installed, a
-snapshot that failed) is not compared, and the plan says so.
+on. A part missing from S or E (a tool not installed, a snapshot that
+failed) is not compared, and the plan says so: a note, no exception. A part
+missing from L alone (nft fails, hangs or was removed since) is one that could
+not be looked at: each object of the session in it is named, "cannot be put
+back: its live state cannot be read", exit 4, and the rest goes back. The check
+after the run follows the same rule: what cannot be read then is not verified.
+In the code the comparison starts as not done (`Prep.compared`) and only its end
+says otherwise, so no early return is taken for "nothing to do"; the same in
+`src/units/rb.zig` and `src/sysctl/rb.zig`.
 
 **Per object**: L equal to S is done; L equal to E is to do; anything
 else is a conflict (another process changed it after the session): the
@@ -2589,7 +2602,10 @@ with the same tools, normalized as the snapshots are:
 | link | MTU, up or down, master |
 | address, route, rule | present or not |
 
-Equal to the end: to do; equal to the start: done; else a conflict.
+Equal to the end: to do; equal to the start: done; else a conflict. What cannot be
+listed (the tool fails or is gone, while the kernel has such state) is a conflict that
+`--force` does not run: exit 3, with `--skip-conflicts` or `--force` the rest goes
+back, exit 4 (the binary has no such stop: exit 4 at once).
 An action runs when every object it puts back is to do or done: a table
 or set with a conflict is left whole, as the binary leaves it. Rules
 other processes add to other chains, during or after the session, do
