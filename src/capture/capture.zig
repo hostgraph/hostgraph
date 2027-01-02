@@ -153,7 +153,7 @@ pub const Handler = struct {
     /// Canonical path of this binary: an exec of it with argv[1] `_step` is
     /// a bash step hook (internal, gets no step of its own).
     self_exe: []const u8 = "",
-    paths: std.StringHashMapUnmanaged(u64) = .empty,
+    paths: std.StringHashMapUnmanaged(Saved) = .empty,
     /// Inodes whose original content is saved -> seq of that event.
     inodes: std.AutoHashMapUnmanaged(objset.Key, u64) = .empty,
     /// Files linked in this interval whose original is not saved yet.
@@ -480,6 +480,9 @@ pub const Handler = struct {
         // The session's own object, wherever a rename takes it (the
         // rescans' ownership rule).
         h.touched_ids.put(h.gpa, idKey(id), {}) catch {};
+        if (h.paths.getPtr(it.path)) |s| if (s.id == null) {
+            s.id = idKey(id);
+        };
         if (key) |k| {
             h.created.add(k);
             h.stats.created_tracked += 1;
@@ -597,19 +600,40 @@ pub const Handler = struct {
         return c;
     }
 
-    pub fn priorOf(h: *Handler, path: []const u8) ?u64 {
-        return h.paths.get(path);
+    /// A path whose original is saved in this capture interval: the event that
+    /// has it, and the object last known there (null: one a create is making).
+    const Saved = struct { seq: u64, id: ?[4]u64 };
+
+    /// The event with the original of what is at `path` (`t`: that object, `id`
+    /// its identity; null: nothing is there), if it is saved. A path says so only
+    /// while its object is the one that was saved there: for another one null, it is
+    /// saved now, unless the session made it. (Saved under another name: `snap`.)
+    /// Where a number does not stay with its object, the path alone decides: saved
+    /// again, the session's own content would be the original. The plan names it then.
+    fn priorOf(h: *Handler, path: []const u8, t: ?*const Target, id: ?event.Id) ?u64 {
+        const s = h.paths.get(path) orelse return null;
+        const x = t orelse return s.seq;
+        if (!x.exists or id == null or !objset.keepsNumber(x.fstype)) return s.seq;
+        if (s.id) |k| if (std.mem.eql(u64, &k, &idKey(id.?))) return s.seq;
+        if (h.created.contains(h.targetKey(x))) return s.seq;
+        for (h.pending.items) |*it| if (std.mem.eql(u8, it.path, path)) return s.seq;
+        return null;
     }
 
-    pub fn mark(h: *Handler, path: []const u8, seq: u64) void {
+    /// `seq` has the original of what was at `path`; `id`: what is there now.
+    pub fn mark(h: *Handler, path: []const u8, seq: u64, id: ?event.Id) void {
         if (!h.all_paths.contains(path)) {
             if (h.gpa.dupe(u8, path)) |owned| {
                 h.all_paths.put(h.gpa, owned, {}) catch h.gpa.free(owned);
             } else |_| {}
         }
-        if (h.paths.contains(path)) return;
+        const s = Saved{ .seq = seq, .id = if (id) |x| idKey(x) else null };
+        if (h.paths.getPtr(path)) |have| {
+            have.* = s;
+            return;
+        }
         const owned = h.gpa.dupe(u8, path) catch return;
-        h.paths.put(h.gpa, owned, seq) catch h.gpa.free(owned);
+        h.paths.put(h.gpa, owned, s) catch h.gpa.free(owned);
     }
 
     fn noteDev(h: *Handler, id: event.Id, path: []const u8) void {
@@ -1333,7 +1357,8 @@ pub const Handler = struct {
         if (t.path.len == 0 or t.path[0] != '/') return;
         if (pathutil.isOwn(t.path, h.state_dir)) return;
         t.fstype = sys.fstatfsType(ofd) catch 0;
-        if (h.priorOf(t.path) != null) return; // already captured in this interval
+        const id = meta.idOfFd(ofd, &t.stx);
+        if (h.priorOf(t.path, &t, id) != null) return; // already captured in this interval
         const ro = h.recordOnlyAt(t.path, &t.stx);
         const s = h.snap(&t, ro == null);
         var cb: [64][]const u8 = undefined;
@@ -1346,7 +1371,7 @@ pub const Handler = struct {
             .sys = "checkpoint",
             .fd = fdn,
             .flags = fl,
-            .id = meta.idOfFd(ofd, &t.stx),
+            .id = id,
             .before = s.before,
             .record_only = if (ro) |c| c.name() else null,
         };
@@ -1361,7 +1386,7 @@ pub const Handler = struct {
         // held ones is synced anyway.
         const seq = h.emit(ev, ro == null or h.fsync_policy == .all) catch return;
         h.stats.held_events += 1;
-        h.mark(t.path, seq);
+        h.mark(t.path, seq, id);
         s.commit(h, seq);
     }
 
@@ -1934,7 +1959,7 @@ const Call = struct {
         ev.id = meta.idOfFd(t.fd, &t.stx);
         const ro = c.h.recordOnlyAt(t.path, &t.stx);
         if (ro) |cl| ev.record_only = cl.name();
-        if (c.h.priorOf(t.path)) |p| {
+        if (c.h.priorOf(t.path, t, ev.id)) |p| {
             if (!c.firstChangeOfLinked(ev.op, t, ro)) {
                 ev.prior = p;
                 _ = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
@@ -1954,7 +1979,7 @@ const Call = struct {
             if (s.before.kind == .file) ev.before.?.sha256 = null;
         }
         const seq = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
-        c.h.mark(t.path, seq);
+        c.h.mark(t.path, seq, ev.id);
         s.commit(c.h, seq);
         return .cont;
     }
@@ -1970,7 +1995,7 @@ const Call = struct {
         ev.op = .sysctl;
         ev.path = t.path;
         ev.key = sysctl.keyOf(c.arena(), rel) catch null;
-        if (c.h.priorOf(t.path)) |p| {
+        if (c.h.priorOf(t.path, null, null)) |p| {
             ev.prior = p;
             _ = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
             return .cont;
@@ -2000,7 +2025,7 @@ const Call = struct {
             ev.reason = r;
         }
         const seq = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
-        c.h.mark(t.path, seq);
+        c.h.mark(t.path, seq, null);
         return .cont;
     }
 
@@ -2033,7 +2058,7 @@ const Call = struct {
         if (c.guard(ev_in.op, path)) |v| return v;
         var ev = ev_in;
         ev.path = path;
-        if (c.h.priorOf(path)) |p| ev.prior = p;
+        ev.prior = c.h.priorOf(path, null, null);
         // A new name for an existing object (link) is record-only only if
         // that object is too (the caller says so through ev_in).
         if (ev.op != .link or ev.id == null or ev.record_only != null) {
@@ -2041,7 +2066,7 @@ const Call = struct {
         }
         ev.parent_before = try c.parentTimes(path);
         const seq = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
-        c.h.mark(path, seq);
+        c.h.mark(path, ev.prior orelse seq, ev.id);
         if (new_object) c.h.fresh = .{
             .path = c.h.gpa.dupe(u8, path) catch return .{ .fail = sys.EIO },
             .of = seq,
@@ -2386,7 +2411,7 @@ const Call = struct {
         // Source: original state at its old name.
         var src_snap: ?Snap = null;
         var dst_snap: ?Snap = null;
-        if (c.h.priorOf(src.path)) |p| {
+        if (c.h.priorOf(src.path, &src, ev.id)) |p| {
             ev.prior = p;
         } else {
             const s = try c.snapshot(&src, !ro);
@@ -2398,7 +2423,7 @@ const Call = struct {
             }
         }
         // Destination: original state of what gets replaced.
-        if (c.h.priorOf(dst.path)) |p| {
+        if (c.h.priorOf(dst.path, &dst, ev.to_id)) |p| {
             ev.to_prior = p;
         } else if (dst.exists) {
             const s = try c.snapshot(&dst, !ro);
@@ -2416,8 +2441,8 @@ const Call = struct {
         const seq = c.emit(ev, true) orelse return .{ .fail = sys.EIO };
         if (src_snap) |s| s.commit(c.h, seq);
         if (dst_snap) |s| s.commit(c.h, seq);
-        c.h.mark(src.path, seq);
-        c.h.mark(dst.path, seq);
+        c.h.mark(src.path, ev.prior orelse seq, if (exchange) ev.to_id else ev.id);
+        c.h.mark(dst.path, ev.to_prior orelse seq, ev.id);
         // A restorable pre-session object now at a record-only path (for an
         // exchange also the other way round): later first touches copy it.
         if (!ro) {
@@ -2441,7 +2466,6 @@ const Call = struct {
         if (s.before.kind == .file) ev.before.?.sha256 = null;
         c.h.stats.uncaptured += 1;
         const seq = c.emit(ev, true) orelse return null;
-        c.h.mark(path, seq);
         return seq;
     }
 
@@ -2468,33 +2492,35 @@ const Call = struct {
         defer dst.deinit();
         if (dst.exists) return .cont; // EEXIST
         var ev = c.base(.link, dst.path);
-        if (old.len == 0) {
-            // linkat(fd, "", ..., AT_EMPTY_PATH): typically an O_TMPFILE fd.
+        var src = if (old.len > 0) try c.resolvePath(odir, old, flags & sys.AT_SYMLINK_FOLLOW != 0) else by_fd: {
+            // linkat(fd, "", ..., AT_EMPTY_PATH). resolveFd takes no fd without
+            // a name: opened here.
             if (flags & sys.AT_EMPTY_PATH == 0) return .cont;
-            ev.target = c.fdLinkName(odir) orelse "(unknown fd)";
-            // Usually an O_TMPFILE inode. Its identity is known from the fd
-            // before the call: recorded at once, not looked up at the name
-            // (whatever is there later, this is the object the call names).
-            // resolveFd takes no fd without a name: opened here.
             var pb: [64]u8 = undefined;
-            var src = Target{ .exists = true, .fd = sys.open(sys.bufPrintZ(&pb, "/proc/{d}/fd/{d}", .{ c.tid, odir }), sys.O_PATH | sys.O_CLOEXEC, 0) catch
+            break :by_fd Target{ .exists = true, .path = c.fdLinkName(odir) orelse "(unknown fd)", .fd = sys.open(sys.bufPrintZ(&pb, "/proc/{d}/fd/{d}", .{ c.tid, odir }), sys.O_PATH | sys.O_CLOEXEC, 0) catch
                 return c.no(if (sys.last_errno == sys.ENOENT) .kernel else .ours, sys.last_errno) };
-            defer src.deinit();
-            sys.fstatx(src.fd, &src.stx) catch return c.no(.ours, sys.last_errno);
-            const v = try c.create(ev, dst.path, true);
-            if (c.h.fresh) |*it| {
-                const path = it.path;
-                defer c.h.gpa.free(path);
-                const key = c.h.targetKey(&src);
-                c.h.learned(it, meta.idOfFd(src.fd, &src.stx), if (key) |k| (if (objset.bornAfter(k, c.h.start)) k else null) else null);
-                c.h.fresh = null;
-            }
-            return v;
-        }
-        var src = try c.resolvePath(odir, old, flags & sys.AT_SYMLINK_FOLLOW != 0);
+        };
         defer src.deinit();
         if (!src.exists) return .cont;
         ev.target = src.path;
+        if (old.len == 0) {
+            sys.fstatx(src.fd, &src.stx) catch return c.no(.ours, sys.last_errno);
+            // A file with names is linked like one named by its path. An
+            // O_TMPFILE inode has none. Its identity is known from the fd
+            // before the call: recorded at once, not looked up at the name
+            // (whatever is there later, this is the object the call names).
+            if (src.stx.nlink == 0) {
+                const v = try c.create(ev, dst.path, true);
+                if (c.h.fresh) |*it| {
+                    const path = it.path;
+                    defer c.h.gpa.free(path);
+                    const key = c.h.targetKey(&src);
+                    c.h.learned(it, meta.idOfFd(src.fd, &src.stx), if (key) |k| (if (objset.bornAfter(k, c.h.start)) k else null) else null);
+                    c.h.fresh = null;
+                }
+                return v;
+            }
+        }
         ev.id = meta.idOfFd(src.fd, &src.stx);
         const src_ro = c.h.recordOnlyAt(src.path, &src.stx);
         if (src_ro) |cl| ev.record_only = cl.name();

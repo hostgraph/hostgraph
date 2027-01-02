@@ -3,7 +3,9 @@
 
 The session's commands work on names that exist: each is run in a copy of the tree
 first, one that fails there is not used, and the next is chosen from what is there.
-Few names, so that they meet: x y d/f d/g/h o, o2 the same file as o, three directories.
+Few names, so that they meet: x y d/f d/g/h e/f o, o2 the same file as o, three directories.
+d and e have a file of the same name: a directory swapped for another one brings another
+object to a path whose original is saved. A part of the sessions does just that.
 A session is `A; checkpoint; B`. It is rolled back whole, or `--to 1` and then whole,
 or whole and then that rollback is rolled back; by hand, unattended, by rollback.sh;
 a part of those with `--to` has a second checkpoint: `--to 2`, `--to 1`, then whole;
@@ -76,7 +78,7 @@ def logged(st, tx, w):
 def make(w):
     os.makedirs(w + "/d/g")
     os.mkdir(w + "/e")
-    for n in ("x", "y", "o", "d/f", "d/g/h"):
+    for n in ("x", "y", "o", "d/f", "d/g/h", "e/f"):
         with open(f"{w}/{n}", "w") as h:
             h.write("orig " + n + "\n")
     os.link(w + "/o", w + "/o2")
@@ -109,6 +111,21 @@ def command(r, w):
     return f"rm -r {d}"
 
 
+def swap(r, w):
+    """A file is written, its directory swapped for another one with a file of that name,
+    and that one written or removed; None: no such directories now."""
+    t = tree(w)
+    has = {}
+    for p in t:
+        if not p.endswith("/") and "/" in p: has.setdefault(os.path.basename(p), []).append(os.path.dirname(p))
+    two = [(f, a, b) for f, ds in sorted(has.items()) for a in ds for b in ds if a != b and not (a + "/").startswith(b + "/") and not (b + "/").startswith(a + "/")]
+    if not two: return None
+    f, a, b = r.choice(two)
+    change = lambda: r.choice([f"echo {r.randrange(10, 99)} > {a}/{f}", f"chmod 600 {a}/{f}", f"rm {a}/{f}"])
+    away = r.choice([f"rm -r {a} && mv -T {b} {a}", f"mv -T {a} n9 && mv -T {b} {a}", f"$H rename-exchange {a} {b}"])
+    return f"{change()} && {away} && {change()}"
+
+
 def sh(cmd, cwd, **env):
     return subprocess.run(["sh", "-c", cmd], cwd=cwd, env={**os.environ, "H": HELPER, **env}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
 
@@ -135,12 +152,15 @@ def session(k):
     parts, states = [], []
     # (Of a generator of its own: the other sessions of a seed stay what they were.)
     r2 = random.Random(f"{SEED}/{k}/two")
+    r4 = random.Random(f"{SEED}/{k}/swap")
     def part(r, most):
         cs, want = [], r.randint(1, most)
         for _ in range(40):
             if len(cs) == want:
                 break
             c = command(r, model)
+            if not cs and r4.random() < .15:
+                c = swap(r4, model) or c
             keep = top + "/keep"
             shutil.rmtree(keep, ignore_errors=True)
             subprocess.run(["cp", "-a", model, keep], check=True)

@@ -116,8 +116,10 @@ One JSON object per line, schema versioned (`"v":1`). Minimum fields:
   UUID so identities survive a reboot.
 - `before` is recorded on the first touch of a path per capture interval;
   later events on the same path carry `prior` (the seq of that first
-  event). A checkpoint starts a new interval, so without checkpoints each
-  path's original state is in exactly one event. `before` carries full
+  event) while the object there is the one that was saved, or the session's:
+  another object at the path gets its own `before`. A checkpoint starts a new
+  interval, so without checkpoints the original state of each object at a path
+  is in exactly one event. `before` carries full
   metadata: times, every xattr (incl. `security.*`, ACLs), inode flags;
   of a file with several names also its `handle`.
 - `parent_before` / `to_parent_before`: on the first entry change of a

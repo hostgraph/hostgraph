@@ -1156,7 +1156,10 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
     var si = b.start.iterator();
     while (si.next()) |kv| {
         const p, const o = .{ kv.key_ptr.*, kv.value_ptr.* };
-        if (b.cur.get(p) == o or b.left_seen.contains(p) or !try b.mayRestore(o, b.stepOf(o), false)) continue;
+        // (A name that is never restored, or application data, wherever it is. Not by the
+        // object's class alone: that is the one of the name the session touched first.)
+        const never = pathclass.policy(pathclass.classify(p)).restore == .never or appData(m, o, m.obj(o).original_path) != null;
+        if (b.cur.get(p) == o or b.left_seen.contains(p) or never and !try b.mayRestore(o, b.stepOf(o), false)) continue;
         try b.leaveObj(p, b.stepOf(o), .not_back, "", o);
         lost = true;
     }
@@ -1203,7 +1206,7 @@ pub fn plan(m: *Model, opts: Options) Error!Plan {
         }
     }
     const stays = gone: for (b.left.items) |l| {
-        if (l.why != .uncaptured or model.isBeneath(l.path, "/proc") or model.isBeneath(l.path, "/sys")) continue;
+        if (l.why != .uncaptured and l.why != .no_original or model.isBeneath(l.path, "/proc") or model.isBeneath(l.path, "/sys")) continue;
         const o = l.obj orelse break true;
         if (b.where[o] != null and std.mem.startsWith(u8, l.detail, "inherited writable fd")) continue;
         if (b.ext_names.get(o)) |lost_names| for (lost_names.items) |p| {

@@ -171,6 +171,15 @@ pub fn birthGranularity(magic: u64) ?u32 {
     };
 }
 
+/// Whether an object of this filesystem keeps its inode number (and birth time)
+/// as long as it exists. Not vfat and exfat (numbered anew when read again), not
+/// overlayfs (a copy to the upper layer is born then), none that another machine or a
+/// daemon numbers (NFS, CIFS, FUSE), none not looked at.
+pub fn keepsNumber(magic: u64) bool {
+    const gran = birthGranularity(magic) orelse return false;
+    return gran < 10 * std.time.ns_per_ms and magic != 0x794c7630;
+}
+
 /// Born from `from` (rounded down to the filesystem's granularity) to `to`,
 /// both included. A clock set back or forth in between can only make this
 /// false for the session's own object, or leave it true for one that was
@@ -247,6 +256,8 @@ test "born within the window" {
     try t.expect(bornWithin(B.at(3999, 0), from, forth, 1));
     try t.expect(!bornWithin(B.at(100, 0), from, forth, 1));
     try t.expect(birthGranularity(0x6969) == null); // NFS
+    for ([_]u64{ 0xef53, 0x01021994, 0x9123683e }) |m| try t.expect(keepsNumber(m));
+    for ([_]u64{ 0x4d44, 0x2011bab0, 0x794c7630, 0x6969, 0x65735546, 0 }) |m| try t.expect(!keepsNumber(m));
 }
 
 test "made between two readings of a tmpfs's inode counter" {

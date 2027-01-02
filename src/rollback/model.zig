@@ -1318,6 +1318,7 @@ const Replay = struct {
                 if (e.failed) return;
                 try r.putName(path, i);
                 try r.linked.put(r.a, try r.unmoved(path), e);
+                try r.outside.put(r.a, e.seq, {}); // (its `identity`: no create of the model's)
                 const o = m.obj(i);
                 if (o.origin == .pre and o.original == null) {
                     o.added_links += 1;

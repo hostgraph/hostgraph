@@ -3,7 +3,7 @@
 # its last name is removed. A file created and removed in the session, then
 # re-created at the same path with the same inode number by a process
 # outside the session, is not session-created: renaming it in the session
-# is synced, not group-committed.
+# saves its original and is synced, not group-committed.
 source "$E2E/lib.sh"
 setup inode-reuse
 W=$S/w
@@ -44,8 +44,9 @@ s = tx.meta["stats"]
 # The session's own `a`: tracked, its removal group-committed.
 assert s["created_tracked"] >= 1, s
 assert s["deferred_unlink"] == 2, s  # a and waiting
-# The foreign `a` with the reused inode number: its rename is synced.
-assert s["synced_rename"] == 1 and s["deferred_rename"] == 0, s
+# The foreign `a` with the reused inode number: another object at a path the
+# session knows, so its original is saved now, and the event is synced for it.
+assert s["synced_original"] == 1 and s["deferred_rename"] == 0, s
 r = tx.one(op="rename", path=env("W") + "/a")
-assert r.get("prior") is not None and r.get("before") is None, r
+assert r.get("prior") is None and r["before"]["sha256"], r
 PY

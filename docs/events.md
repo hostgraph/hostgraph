@@ -297,9 +297,19 @@ bytes) are escaped as `\udc80`–`\udcff` (Python's `surrogateescape`):
 
 First-touch rule: per canonical path and capture interval, the first event
 records `before` (including `null` for "did not exist"). Every later event
-on that path in the same interval carries `prior` instead. A session without
-checkpoints is one interval, so the original state of each path is in
-exactly one event. A checkpoint starts a new interval (see Checkpoints and
+on that path in the same interval carries `prior` instead, while the object
+there is the one whose state was saved or one the session made. The original
+belongs to the object, not to the path: when another object is at the path
+(`mv cur old; mv new cur`, and both have a file `conf`; a mount gone; a file
+replaced by another program), the next event there records that object's `before`,
+and `prior` names this event from then on. A session without checkpoints is one
+interval, so the original state of each object at a path is in exactly one event.
+Objects are told apart by their identity (below). Where an inode number or a birth
+time does not stay with its object the path alone decides, since saved again the
+session's own content would be the original: every filesystem but ext2/3/4, XFS,
+btrfs, tmpfs, f2fs, bcachefs, ZFS and ntfs3 (`keepsNumber` in
+`src/capture/objset.zig`), so vfat, exfat, overlayfs, FUSE, NFS, CIFS. Another object
+there has no original in the log, and a rollback names it (exit 4). A checkpoint starts a new interval (see Checkpoints and
 capture intervals): the first touch after it records `before` again, the
 state at the checkpoint.
 
@@ -338,7 +348,8 @@ everything beneath it). Events name the object they act on:
   one is replaced or exchanged.
 - Objects the session creates do not exist yet when their event is written
   (`create`, `mkdir`, `mknod`, `symlink`, and `link` of an `O_TMPFILE`,
-  the one `link` without `id`). Their identity is learned afterwards and
+  the one `link` without `id`; a file with names that is linked by its
+  descriptor has one). Their identity is learned afterwards and
   written as an `identity` event: `path`, `id`, and `of` (the `seq` of the
   create). Rule: every such event has exactly one `identity` event, and it
   comes before any later event of the same thread. When nothing proves
